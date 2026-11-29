@@ -59,7 +59,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')][string]$SubscriptionId,
     # the resource group of the SQL server
     [Parameter(Mandatory)][string]$ResourceGroup,
-    # the SQL server name or its FQDN (sql-x or sql-x.database.windows.net)
+    # the SQL server name or its FQDN (<sql-server> or <sql-server>.database.windows.net)
     [Parameter(Mandatory)][string]$SqlServerName,
     [string]$SqlDatabase = 'PimPlatform',
     # the Invardia Support app's application (client) id. In the Support app's own session it may be left out.

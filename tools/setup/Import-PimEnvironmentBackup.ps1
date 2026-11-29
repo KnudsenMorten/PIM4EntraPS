@@ -39,7 +39,7 @@
     -Apply writes (and pauses the engine). -ResumeEngine only switches the scheduled jobs back on.
 .EXAMPLE
     .\Import-PimEnvironmentBackup.ps1 -SourceConnectionString 'Server=.\SQLEXPRESS;Database=PimRestore_old;Integrated Security=True;TrustServerCertificate=True' `
-        -TargetServer sql-x.database.windows.net -TargetTenantId <tenant> -SourceLabel 'old env 2026-10-02'
+        -TargetServer <sql-server>.database.windows.net -TargetTenantId <tenant> -SourceLabel 'old env 2026-10-02'
 #>
 [CmdletBinding()]
 param(

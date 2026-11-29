@@ -1,0 +1,21 @@
+{
+  "version": "3.1.74",
+  "date": "2026-11-29",
+  "type": "fix-only",
+  "summary": "An update no longer waits for a PIM Manager job run that hung or never started, and request and approval mails are clearer.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Updates no longer wait for stuck job runs",
+      "text": "An update no longer waits for a PIM Manager job run that hung or never started: the update stops that one run, tells Invardia support, and goes on."
+    },
+    {
+      "title": "Clearer request and approval mails",
+      "text": "Request and approval mails are clearer: they say \"temporary membership\" and \"sponsor department\", leave out an empty company line, and point to the Microsoft Entra admin center to activate a role."
+    },
+    {
+      "title": "Support access wording",
+      "text": "Settings > Support access now reads \"Wait for approval by your admins (default)\" and \"Apply automatically\"."
+    }
+  ]
+}

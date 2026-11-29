@@ -25,7 +25,7 @@
     It does NOT start the job and grants NOTHING to the Invardia Support app (Grant-PimSupportAccess.ps1 does, on consent).
 
 .EXAMPLE
-    .\Deploy-PimAsBuiltJob.ps1 -SubscriptionId <s> -ResourceGroup rg-pim -EnvName cae-pim -AcrName acrpim -SqlServerFqdn sql-pim.database.windows.net
+    .\Deploy-PimAsBuiltJob.ps1 -SubscriptionId <s> -ResourceGroup rg-pim -EnvName cae-pim -AcrName acrpim -SqlServerFqdn <sql-server>.database.windows.net
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(

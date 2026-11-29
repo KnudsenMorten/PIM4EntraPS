@@ -41,7 +41,7 @@
 
 .EXAMPLE
   ./Grant-PimSupportAccess.ps1 -AppId 00000000-0000-0000-0000-000000000000 -Level setup -TenantId <t> -SubscriptionId <s> `
-      -ResourceGroup rg-pim -SqlServer sql-pim-ab12cd.database.windows.net
+      -ResourceGroup rg-pim -SqlServer <sql-server>.database.windows.net
 
 .LINK
   https://invardia.com/docs/pim/scripts/Grant-PimSupportAccess/

@@ -59,7 +59,7 @@ param(
     # PACKAGE-CLEAN-WORDLIST: Invardia's machine-local word list the content scan reads too (unreadable = REFUSED)
     [string]$WordListPath = 'C:\ProgramData\Invardia\package-clean\words.txt',
     # EXACT-COMMIT GATE (Invardia 2026-11-11, from 3.1.5): the ring call carries the test-gate proof
-    # "testGate": { commit (7-40 hex), run (runner run id or lane), result green|red, at (ISO UTC) }. Given as JSON text;
+    # "testGate": { commit (the full 40-hex commit), run (runner run id or lane), result green|red, at (ISO UTC) }. Given as JSON text;
     # a malformed one is refused HERE (nothing sent) -- Invardia would answer 422. Not given = not sent (flagged by Invardia).
     [string]$TestGateJson = '',
     # IMAGE-ONLY-SEND (owner 2026-11-11, framework IMAGE-PATCH-1 point 8 / IMAGE-ONLY-AUTO-1): the ring call claims
@@ -94,15 +94,34 @@ param(
 if ($PlanCheck) { $CheckOnly = [switch]$true }
 $ErrorActionPreference = 'Stop'
 function Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
+function Test-PimImageOnlyCheckAccepted {
+    <# PURE. IMAGE-ONLY-CHECK-OK (framework dry-run point 2b, Invardia 2026-11-28, main e78678bb4). -Body = the ring-call body,
+       -CheckBody = the /check answer. A body that claims imageOnly is accepted ONLY when the answer's imageOnly.ok is the boolean
+       true -- false, missing, a string or no answer = NOT ok, whatever the outcome says. A body without the claim = ok.
+       -> @{ ok; okText; reasons[]; files[] } #>
+    param($Body, $CheckBody)
+    $cv = if ($Body -is [System.Collections.IDictionary]) { $Body['imageOnly'] } elseif ($Body) { $Body.imageOnly } else { $null }
+    if ($cv -ne $true) { return @{ ok = $true; okText = ''; reasons = @(); files = @() } }
+    $io = if ($CheckBody -and $CheckBody -isnot [string]) { $CheckBody.imageOnly } else { $null }
+    $isObj = ($null -ne $io -and $io -isnot [string] -and $io -isnot [bool] -and $io -isnot [ValueType])
+    $ok = ($isObj -and $io.ok -is [bool] -and $io.ok -eq $true)
+    $reasons = @(if ($isObj) { @($io.reasons) | Where-Object { $_ } | ForEach-Object { if ($_ -is [string]) { $_ } else { $_ | ConvertTo-Json -Compress -Depth 4 } } })
+    $diff = if ($Body -is [System.Collections.IDictionary]) { $Body['imageDiff'] } else { $Body.imageDiff }
+    $files = @(if ($diff) { @($diff.files) | Where-Object { $_ } | ForEach-Object { "$($_.path)" } | Where-Object { $_ } })
+    $okText = if ($null -eq $io) { 'missing' } elseif (-not $isObj) { "'$io' (not an object)" } elseif ($null -eq $io.ok) { 'missing' } else { "$($io.ok)" }
+    return @{ ok = $ok; okText = $okText; reasons = $reasons; files = $files }
+}
 function ConvertTo-PimTestGateBody {
     <# PURE (EXACT-COMMIT GATE, Invardia 2026-11-11). -TestGateJson -> the ring call's "testGate" { commit; run; result; at }.
-       Throws (nothing is sent) on a malformed proof: commit 7-40 hex, run non-empty, result green|red, at ISO UTC.
+       Throws (nothing is sent) on a malformed proof: commit = the full 40-hex commit (lower case), run non-empty, result green|red, at ISO UTC.
        ConvertFrom-Json turns an ISO "at" into a [datetime] ("$x" is then the LOCAL format -- 3.1.4's ring 2/3 calls were
        refused locally by exactly that): a [datetime] is re-made as ISO UTC, never refused for it. #>
     param([Parameter(Mandatory)][string]$Json)
     $tg = $null; try { $tg = $Json | ConvertFrom-Json } catch { throw "-TestGateJson is not JSON; nothing was sent" }
     $at = if ($tg.at -is [datetime]) { $tg.at.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { "$($tg.at)".Trim() }
-    if ("$($tg.commit)" -notmatch '^[0-9a-f]{7,40}$' -or -not "$($tg.run)".Trim() -or "$($tg.result)" -notin @('green', 'red') -or $at -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}') { throw "-TestGateJson malformed (commit 7-40 hex, run, result green|red, at ISO UTC): $Json; nothing was sent" }
+    # TESTGATE-COMMIT-40 (framework, Invardia 2026-11-27): testGate.commit is the FULL 40-hex build commit, lower case -- a short
+    # or upper-case commit is refused here (nothing sent). ⛔ SUPERSEDED (3.1.74): "commit 7-40 hex".
+    if ("$($tg.commit)" -cnotmatch '^[0-9a-f]{40}$' -or -not "$($tg.run)".Trim() -or "$($tg.result)" -notin @('green', 'red') -or $at -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}') { throw "-TestGateJson malformed (commit = the full 40-hex build commit, lower case; run, result green|red, at ISO UTC): $Json; nothing was sent" }
     $out = [ordered]@{ commit = "$($tg.commit)"; run = "$($tg.run)"; result = "$($tg.result)"; at = $at }
     # TWO-AGENT-CHECK-1 (owner via Invardia, framework bfbccf0f; wire 2026-11-26): reviews [{agent, verdict PASS|FAIL, at, commit}]
     # (two PASS from two different agents) + findings {raised, agreedRight, agreedWrong}. Passed through when present, checked
@@ -410,6 +429,16 @@ if ($Promote) {
     Write-Host ("    CHECK ring {0} {1}: outcome={2}{3}" -f $Ring, $Version, $(if ($ckOutcome) { $ckOutcome } else { "(none; HTTP $($ck.status))" }), $(if ($ckProblems.Count) { "; problems: $($ckProblems -join ' | ')" } else { '' }))
     $ckOk = ([int]$ck.status -ge 200 -and [int]$ck.status -lt 300 -and $ckOutcome -match '^(releases|standing-approves|standing-waits-for-proof)$')
     if (-not $ckOk -and $AskOwner -and -not $ImageOnly -and $Ring -ge 2 -and [int]$ck.status -ge 200 -and [int]$ck.status -lt 300 -and $ckOutcome -eq 'owner-asked') { $ckOk = $true; Write-Host '    (-AskOwner: the approval request -- owner-asked is the wanted outcome; his click releases)' -ForegroundColor DarkGray }
+    # IMAGE-ONLY-CHECK-OK (framework dry-run point 2b, Invardia 2026-11-28, main e78678bb4): a call that claims imageOnly stops on
+    # EVERY ring when the check's imageOnly.ok is not true -- even with outcome 'releases' (rings 0/1 need no approval)
+    $ckIo = Test-PimImageOnlyCheckAccepted -Body $pBody -CheckBody $ckBody
+    # TWO-AGENT-CHECK-1 3.1.74 round 1 (reviewer 1): the refusal is ALSO the LAST "CHECK ring <r> <v>: outcome=..." line, with
+    # outcome=image-only-not-accepted -- release-pim-fix's plan check reads only that line (the last one), so it now stops
+    # BEFORE the gate and the upload instead of seeing the 'releases' printed above.
+    if (-not $ckIo.ok) {
+        $ckOk = $false; $ckProblems = @($ckProblems) + @("imageOnly.ok $($ckIo.okText); imageOnly.reasons: $($ckIo.reasons -join ' | '); files: $($ckIo.files -join ', ')")
+        Write-Host ("    CHECK ring {0} {1}: outcome=image-only-not-accepted; /check said '{2}' but imageOnly.ok {3} -- reasons: {4}; files: {5}" -f $Ring, $Version, $ckOutcome, $ckIo.okText, $(if ($ckIo.reasons.Count) { $ckIo.reasons -join ' | ' } else { '(none given)' }), ($ckIo.files -join ', ')) -ForegroundColor Red
+    }
     if ($CheckOnly) { return [pscustomobject]@{ promoted = $false; checked = $true; ok = $ckOk; outcome = $ckOutcome; problems = @($ckProblems); version = $Version; ring = $Ring; url = $ckUrl } }
     if (-not $ckOk) { throw "CHECK refused the ring $Ring call for ${Version}: outcome '$ckOutcome' (HTTP $($ck.status))$(if ($ckProblems.Count) { " -- $($ckProblems -join ' | ')" }) -- nothing was sent" }
     Step "POST $purl"

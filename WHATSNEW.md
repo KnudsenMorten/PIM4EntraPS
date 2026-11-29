@@ -1,5 +1,19 @@
 # What's new in PIM Manager
 
+## 3.1.74 · 2026-11-29 · Fix-only
+
+An update no longer waits for a PIM Manager job run that hung or never started, and request and approval mails are clearer.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Updates no longer wait for stuck job runs** - An update no longer waits for a PIM Manager job run that hung or never started: the update stops that one run, tells Invardia support, and goes on.
+- **Clearer request and approval mails** - Request and approval mails are clearer: they say "temporary membership" and "sponsor department", leave out an empty company line, and point to the Microsoft Entra admin center to activate a role.
+- **Support access wording** - Settings > Support access now reads "Wait for approval by your admins (default)" and "Apply automatically".
+
 ## 3.1.73 · 2026-11-27 · Feature update
 
 Security image updates now apply within 15 minutes of reaching your update ring, and old images are removed after each update.

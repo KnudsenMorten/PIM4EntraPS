@@ -21,7 +21,7 @@
     { "name": "TenantId", "required": true, "default": null, "help": "The tenant id. Every sign-in is pinned to it." },
     { "name": "SubscriptionId", "required": true, "default": null, "help": "The subscription of the PIM SQL server." },
     { "name": "ResourceGroup", "required": true, "default": null, "help": "The resource group of the PIM SQL server." },
-    { "name": "SqlServerName", "required": true, "default": null, "help": "The SQL server name or its FQDN (sql-x or sql-x.database.windows.net)." },
+    { "name": "SqlServerName", "required": true, "default": null, "help": "The SQL server name or its FQDN (<sql-server> or <sql-server>.database.windows.net)." },
     { "name": "SqlDatabase", "required": false, "default": "PimPlatform", "help": "The PIM database." },
     { "name": "SupportAppId", "required": false, "default": "the application of the Support session in this window", "help": "The Invardia Support app's application (client) id. Required with a browser sign-in. In the Support app's own session it may be left out; a different id is refused." },
     { "name": "DbUserName", "required": false, "default": "invardia-support", "help": "The name for the database user when one has to be created. An existing user with the Support app's id keeps its name." },

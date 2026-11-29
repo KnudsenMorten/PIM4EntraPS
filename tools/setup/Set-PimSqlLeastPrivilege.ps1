@@ -23,7 +23,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')][string]$TenantId,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')][string]$SubscriptionId,
-    # the SQL server name or its FQDN (sql-x or sql-x.database.windows.net)
+    # the SQL server name or its FQDN (<sql-server> or <sql-server>.database.windows.net)
     [Parameter(Mandatory)][string]$SqlServerName,
     [string]$SqlDatabase = 'PimPlatform',
     # the client id of the shared pull identity id-pim-<token>: it must have NO database user

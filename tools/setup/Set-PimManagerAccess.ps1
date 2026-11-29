@@ -45,7 +45,7 @@
   writes nothing.
 
 .EXAMPLE
-  pwsh -File Set-PimManagerAccess.ps1 -TenantId <t> -SqlServerFqdn sql-x.database.windows.net -UseSignedInAccount `
+  pwsh -File Set-PimManagerAccess.ps1 -TenantId <t> -SqlServerFqdn <sql-server>.database.windows.net -UseSignedInAccount `
        -AccessJson '{"managerAccess":[{"identity":"a@x.io","role":"SuperAdmin"}]}' -WhatIf
 
 .LINK

@@ -1327,7 +1327,11 @@ function Get-PimUpdaterRunLogLines {
 function Stop-PimUpdaterHungExecution {
     param([string]$Job, [string]$Execution)
     $shBase = "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$Job"
-    $null = Invoke-PimArm -Method POST -Path "$shBase/executions/$Execution/stop" -ApiVersion '2024-03-01'
+    # FIXED 3.1.74 (support fix request af4a93aa, SUP-2026-00698 / 00729): WITH an empty JSON body. Invoke-PimRest sets the
+    # Content-Type only when a body is given, and ARM answers a body-less POST .../stop with HTTP 415 (no error body) -- read on
+    # a ring-2 install 2026-11-28: every 15-min retry failed that way until the hung run hit its 24 h replica timeout. The Manager's
+    # cancel (Open-PimManager) and Stop-PimAcaJobExecutions already send -Body @{}.
+    $null = Invoke-PimArm -Method POST -Path "$shBase/executions/$Execution/stop" -ApiVersion '2024-03-01' -Body @{}
     $shSt = ''
     for ($shI = 0; $shI -lt 12; $shI++) {
         Start-Sleep -Seconds 10
@@ -1338,6 +1342,60 @@ function Stop-PimUpdaterHungExecution {
         if ($shSt -and $shSt -ine 'Running') { break }
     }
     return $shSt
+}
+# STUCK-RUN-TELEMETRY-1 (3) (owner 2026-11-28, 3.1.74): the start evidence of ONE execution from the job environment's Log
+# Analytics workspace (the same workspace and right as Get-PimUpdaterRunLogLines; READ ONLY). Counts its replica's system-log
+# lines: the scheduling line (AssigningReplica), the start lines (image pull / container created / started / ended) and its
+# console lines. THROWS when the log cannot be read, so "could not read" is never taken for "never started".
+function Get-PimUpdaterReplicaStartCounts {
+    param([string]$Job, [string]$Execution)
+    if (-not $script:PimSqLogCid) {
+        $rsJ = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$Job" -ApiVersion $script:PimAcaApi
+        $rsE = Invoke-PimArm -Method GET -Path "$($rsJ.properties.environmentId)" -ApiVersion $script:PimAcaApi
+        $script:PimSqLogCid = "$($rsE.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId)".Trim()
+    }
+    if (-not $script:PimSqLogCid) { throw "the job environment sends its logs to no Log Analytics workspace" }
+    $rsX = "$Execution".Replace("'", "''")
+    $rsQ = "let x = '$rsX'; let sys = ContainerAppSystemLogs_CL | where TimeGenerated > ago(2d) and ReplicaName_s startswith strcat(x, '-'); " +
+           "print scheduled = toscalar(sys | where Reason_s =~ 'AssigningReplica' | count), " +
+           # 3.1.74 round 1 (reviewer 1; SUP-2026-00781: PulledImage, then no ContainerCreated for 3.5 h): a pulled image is NOT a
+           # start -- only a created / started / ended container is (a healthy run logs ContainerCreated ~25 s after scheduling)
+           "started = toscalar(sys | where Reason_s in~ ('ContainerCreated', 'ContainerStarted', 'ContainerTerminated', 'ProcessExited') | count), " +
+           "console = toscalar(ContainerAppConsoleLogs_CL | where TimeGenerated > ago(2d) and ContainerGroupName_s startswith x | count)"
+    $rsR = Invoke-PimRest -Method POST -Url "https://api.loganalytics.io/v1/workspaces/$($script:PimSqLogCid)/query" -Resource 'https://api.loganalytics.io' -Body @{ query = $rsQ; timespan = 'P2D' }
+    $rsRow = @(@(@($rsR.tables)[0].rows)[0])
+    if ($rsRow.Count -lt 3) { throw "the log query returned no row" }
+    return @{ scheduled = $rsRow[0]; started = $rsRow[1]; console = $rsRow[2] }
+}
+# STUCK-RUN-TELEMETRY-1 (3): EVERY updater execution (the 15-minute quick check and the waiting quiesce of a full run) stops a
+# run of any PIM job the platform never started (engine/_shared/PIM-SchemaQuiesce.ps1 Invoke-PimNeverStartedScan): one ARM read
+# per job, the log only for a run Running 10+ min, the stop = Stop-PimUpdaterHungExecution, one fix request each, kept in
+# UpdateState hungStops. Prints nothing when nothing runs that long (the quick check stays ONE line). NEVER throws.
+function Invoke-PimUpdaterNeverStartedScan {
+    param([AllowEmptyString()][string]$Cs = '')
+    try {
+        $nsRec = $null; if ("$Cs".Trim()) { try { $nsRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames' } catch { $nsRec = $null } }
+        $nsExisting = $null
+        try { $nsList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $nsExisting = @(@($nsList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" }) } catch { $nsExisting = $null }
+        $nsJobs = @(Get-PimSchemaQuiesceJobNames -Record $nsRec -ManagerApp $managerApp -Existing $nsExisting -Self $selfJob)
+        $nsReport = $null
+        if ("$Cs".Trim()) {
+            $nsRepCs = "$Cs"
+            $nsReport = { param($e) Register-PimNeverStartedReport -Entry $e -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $nsRepCs -Name $n } -SetSetting { param($n, $v) Set-PimSqlSetting -ConnectionString $nsRepCs -Name $n -ValueJson (ConvertTo-Json -InputObject $v -Depth 6 -Compress) } }
+        }
+        $ns = Invoke-PimNeverStartedScan -Jobs $nsJobs `
+                -ReadExecutions { param($j) ConvertTo-PimUpdateNowExecutions -Items (Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$j/executions" -ApiVersion $script:PimAcaApi) } `
+                -ReadStart { param($j, $x) Get-PimUpdaterReplicaStartCounts -Job $j -Execution $x } `
+                -StopExecution { param($j, $x) Stop-PimUpdaterHungExecution -Job $j -Execution $x } `
+                -ReportRun $nsReport
+        foreach ($l in @($ns.lines)) { Say $l 'Yellow' }
+        $nsAll = @(@($ns.stopped) + @($ns.stopFailed) | Where-Object { $_ })
+        if ($nsAll.Count) {
+            Save-PimUpdaterHungStops -Cs "$Cs" -Entries $nsAll
+            foreach ($rp in @($ns.reports | Where-Object { $_ })) { Say "never-started check: the fix request $(if ($rp.registered) { "is filed ($($rp.id))" } else { "was not filed: $($rp.reason)" })" 'DarkGray' }
+        }
+        return $ns
+    } catch { Say "never-started check: not run ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray'; return $null }
 }
 # ROLL-HUNG-1: each stop (or failed stop) in UpdateState 'hungStops' (read-modify-write; the outcome record carries it on), so
 # the Jobs page and the heartbeat can show it. Best effort: never changes the update.
@@ -1357,6 +1415,9 @@ function Save-PimUpdaterHungStops {
 function Invoke-PimUpdaterSchemaQuiesce {
     <# -Once: ONE read, no wait, no hold (the as-built converge on a run that did not quiesce): go only when nothing runs. #>
     param([AllowEmptyString()][string]$Cs = '', [switch]$Once)
+    # STUCK-RUN-TELEMETRY-1 (3): a run the platform never started is stopped BEFORE the quiesce reads the jobs, so it never holds a
+    # roll (the waiting quiesce only; the one-read -Once check changes nothing)
+    if (-not $Once) { $null = Invoke-PimUpdaterNeverStartedScan -Cs "$Cs" }
     $sqRec = $null; if ("$Cs".Trim()) { try { $sqRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames' } catch { $sqRec = $null } }
     $sqExisting = $null
     try { $sqList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $sqExisting = @(@($sqList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" }) } catch { $sqExisting = $null }
@@ -1655,6 +1716,9 @@ if ($unNightly) {
 }
 if ($unKind.kind -eq 'quick') {
     $unCs = Get-PimUpdaterStoreCsHealed
+    # STUCK-RUN-TELEMETRY-1 (3) (owner 2026-11-28): every 15 minutes, not only while an update waits -- silent when nothing has
+    # been Running 10+ min, so the quick check stays ONE line on a quiet install
+    if (Get-Command Invoke-PimUpdaterNeverStartedScan -ErrorAction SilentlyContinue) { $null = Invoke-PimUpdaterNeverStartedScan -Cs "$unCs" }
     . (Join-Path $solRoot 'engine\_shared\PIM-LicenceRequest.ps1')   # Invoke-PimLicenceHttp (the manifest read of the approval)
     . (Join-Path $solRoot 'engine\_shared\PIM-InvardiaUpdate.ps1')   # the install key + the signal call
     $unKey = ''; $unStrict = $false; $unStrictUntil = ''

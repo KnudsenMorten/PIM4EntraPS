@@ -40,7 +40,7 @@
 param(
     [Parameter(Mandatory)][string]$SubscriptionId,
     [Parameter(Mandatory)][string]$ResourceGroup,
-    # the SQL server name or its FQDN (sql-x or sql-x.database.windows.net)
+    # the SQL server name or its FQDN (<sql-server> or <sql-server>.database.windows.net)
     [Parameter(Mandatory)][string]$ServerName,
     [switch]$Disable,
     [switch]$Enable,

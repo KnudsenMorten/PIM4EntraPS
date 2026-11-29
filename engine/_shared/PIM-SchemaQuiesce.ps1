@@ -326,7 +326,8 @@ function New-PimRollHungStopRecord {
     param([AllowNull()][object[]]$Previous, [Parameter(Mandatory)]$Entry, [datetime]$NowUtc = [datetime]::UtcNow)
     $row = [pscustomobject][ordered]@{ job = "$($Entry.job)"; execution = "$($Entry.execution)"; startUtc = "$($Entry.startUtc)"
         ranMinutes = $Entry.ranMinutes; usualMinutes = $Entry.usualMinutes; stoppedUtc = "$($Entry.stoppedUtc)"
-        readBack = "$($Entry.readBack)"; ok = [bool]$Entry.ok; error = "$($Entry.error)" }
+        readBack = "$($Entry.readBack)"; ok = [bool]$Entry.ok; error = "$($Entry.error)"
+        kind = $(if ("$($Entry.kind)".Trim()) { "$($Entry.kind)".Trim() } else { 'hung' }) }   # STUCK-RUN-TELEMETRY-1: hung | never-started
     $keep = New-Object System.Collections.Generic.List[object]; [void]$keep.Add($row)
     foreach ($p in @($Previous | Where-Object { $null -ne $_ })) {
         if ("$($p.job)" -eq $row.job -and "$($p.execution)" -eq $row.execution) { continue }
@@ -337,6 +338,128 @@ function New-PimRollHungStopRecord {
     return @($keep.ToArray())
 }
 function Get-PimRollHungKeep { <# PURE. LITERAL. How many stop records UpdateState keeps. #> return 10 }
+
+# ---- STUCK-RUN-TELEMETRY-1 (3) (owner 2026-11-28, 3.1.74): a run the PLATFORM never started --------------------------------
+# Seen on a ring-2 install 2026-11-25 / 11-27 (support fix request af4a93aa): a job replica was "scheduled to run on a node" and
+# then got NO image pull and NO container start until Azure suspended it 24 h later; no PIM code ran in it. The updater's
+# 15-minute run (every kind: quick, nightly, hand-started) reads the executions of every PIM job; one Running for at least
+# Get-PimNeverStartedMinutes whose system log has its AssigningReplica line but NO ContainerCreated / ContainerStarted line and NO
+# console line is NEVER STARTED: nothing of PIM runs in it, so the updater stops that one execution (the same stop and read-back
+# as ROLL-HUNG-1), keeps it in UpdateState hungStops (kind never-started) and files ONE fix request (UPDATE-RUN-NEVER-STARTED;
+# the stop failed -> UPDATE-RUN-HUNG-STOP-FAILED, '.held'). FAIL SAFE: an unreadable log, or no AssigningReplica line for it
+# (the log cannot prove the platform even scheduled it), is never "never started" -- nothing is stopped.
+function Get-PimNeverStartedMinutes { <# PURE. LITERAL. Running at least this long with no container start = never started. #> return 10 }
+function Get-PimNeverStartedCode    { <# PURE. LITERAL. The fix request's class when a never-started run was stopped. #> return 'UPDATE-RUN-NEVER-STARTED' }
+
+function ConvertTo-PimNeverStartedLog {
+    <#
+      PURE. What a -ReadStart seam answered -> @{ readable; scheduled; started; error }. Readable ONLY with whole, non-negative
+      counts 'scheduled' (AssigningReplica lines), 'started' (ContainerCreated / ContainerStarted / ContainerTerminated /
+      ProcessExited lines -- a pulled image alone is NOT a start, 3.1.74 round 1, SUP-2026-00781) and
+      'console' (console lines); started = started + console. Anything else is NOT readable -- never "not started".
+    #>
+    param([AllowNull()][object]$Answer)
+    $bad = { param($e) [pscustomobject]@{ readable = $false; scheduled = $null; started = $null; error = $e } }
+    if ($null -eq $Answer) { return (& $bad 'no answer') }
+    $get = { param($k) if ($Answer -is [System.Collections.IDictionary]) { if ($Answer.Contains($k)) { $Answer[$k] } else { $null } } elseif ($Answer.PSObject.Properties[$k]) { $Answer.$k } else { $null } }
+    if ((& $get 'readable') -eq $false) { $e = "$(& $get 'error')".Trim(); return (& $bad $(if ($e) { (($e -split "`n")[0]).Trim() } else { 'not readable' })) }
+    $n = @{}
+    foreach ($k in 'scheduled', 'started', 'console') {
+        $v = & $get $k; $i = [long]-1
+        if ($null -eq $v -or -not [long]::TryParse("$v", [ref]$i) -or $i -lt 0) { return (& $bad "the answer holds no $k count") }
+        $n[$k] = $i
+    }
+    return [pscustomobject]@{ readable = $true; scheduled = $n.scheduled; started = ($n.started + $n.console); error = '' }
+}
+
+function Get-PimNeverStartedVerdict {
+    <#
+      PURE. THE decision for ONE execution: @{ neverStarted; state; line; ranMinutes }.
+        state = not-candidate (not Running / Processing, no start time, or running less than -Minutes) | unreadable (NOT stopped) |
+                not-scheduled (no AssigningReplica line: unproven, NOT stopped) | started (it pulled / started / logged: never
+                stopped by this rule) | never-started
+      -Run @{ job; execution; status; startUtc }. -Log: ConvertTo-PimNeverStartedLog's object.
+    #>
+    param([Parameter(Mandatory)]$Run, [AllowNull()][object]$Log, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = (Get-PimNeverStartedMinutes))
+    $out = [ordered]@{ neverStarted = $false; state = 'not-candidate'; line = ''; ranMinutes = $null }
+    if ("$($Run.status)".Trim() -notmatch '^(?i)(Running|Processing)$') { return [pscustomobject]$out }
+    $st = ConvertTo-PimSchemaQuiesceUtc $Run.startUtc
+    if ($null -eq $st) { return [pscustomobject]$out }
+    $ran = ($NowUtc.ToUniversalTime() - $st).TotalMinutes; $out.ranMinutes = [math]::Round($ran, 1)
+    if ($ran -lt $Minutes) { return [pscustomobject]$out }
+    $what = "{0} ({1}) has been Running {2} min" -f $Run.job, $Run.execution, [math]::Round($ran)
+    $lg = $Log; if ($null -eq $lg) { $lg = ConvertTo-PimNeverStartedLog $null }
+    if (-not $lg.readable) { $out.state = 'unreadable'; $out.line = "never-started check: $what; its system log could not be read ($($lg.error)), so it is NOT called never-started and is NOT stopped"; return [pscustomobject]$out }
+    if ([long]$lg.started -gt 0) { $out.state = 'started'; return [pscustomobject]$out }
+    if ([long]$lg.scheduled -le 0) { $out.state = 'not-scheduled'; $out.line = "never-started check: $what with no container start, but the system log holds no scheduling line for it either, so it is NOT called never-started and is NOT stopped"; return [pscustomobject]$out }
+    $out.neverStarted = $true; $out.state = 'never-started'
+    $out.line = "never-started check: $what; the platform scheduled it onto a node but never created or started its container, so no PIM code runs in it -- the updater stops this one run"
+    return [pscustomobject]$out
+}
+
+function Invoke-PimNeverStartedScan {
+    <#
+      The scan over every PIM job (never the updater itself). Seams: -ReadExecutions { param($job) } -> the ARM executions answer
+      (ConvertTo-PimUpdateNowExecutions shape after conversion; a throw = that job is skipped); -ReadStart { param($job, $execution) }
+      -> @{ scheduled; started; console } (a throw = unreadable); -StopExecution { param($job, $execution) } -> the status read
+      back ('Stopped' = stopped; a throw = the stop failed); -ReportRun { param($entry) } -> Register-PimNeverStartedReport's result.
+      The system log is read ONLY for a run past -Minutes (nothing else reads it), so a quiet install costs one ARM read per job.
+      Returns @{ checked; found; stopped; stopFailed; reports; lines }. NEVER throws.
+    #>
+    param([AllowNull()][string[]]$Jobs, [Parameter(Mandatory)][scriptblock]$ReadExecutions, [Parameter(Mandatory)][scriptblock]$ReadStart,
+          [Parameter(Mandatory)][scriptblock]$StopExecution, [scriptblock]$ReportRun = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = (Get-PimNeverStartedMinutes))
+    $res = [ordered]@{ checked = 0; found = 0; stopped = @(); stopFailed = @(); reports = @(); lines = @() }
+    $stopped = New-Object System.Collections.Generic.List[object]; $failed = New-Object System.Collections.Generic.List[object]
+    $reports = New-Object System.Collections.Generic.List[object]; $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($j in @($Jobs | Where-Object { "$_".Trim() })) {
+        $execs = $null
+        try { $execs = @(& $ReadExecutions "$j") } catch { $execs = $null }
+        if ($null -eq $execs) { continue }
+        foreach ($e in @($execs | Where-Object { $null -ne $_ })) {
+            $run = [pscustomobject]@{ job = "$j"; execution = "$($e.name)"; status = "$($e.status)"; startUtc = $e.startUtc }
+            $pre = Get-PimNeverStartedVerdict -Run $run -Log ([pscustomobject]@{ readable = $true; scheduled = 1; started = 0; error = '' }) -NowUtc $NowUtc -Minutes $Minutes
+            if ($pre.state -eq 'not-candidate') { continue }   # not Running, or too young: the log is not read
+            $res.checked++
+            $ans = $null; try { $ans = & $ReadStart "$j" "$($e.name)" } catch { $ans = [pscustomobject]@{ readable = $false; error = "$($_.Exception.Message)" } }
+            $v = Get-PimNeverStartedVerdict -Run $run -Log (ConvertTo-PimNeverStartedLog $ans) -NowUtc $NowUtc -Minutes $Minutes
+            if ($v.line) { [void]$lines.Add($v.line) }
+            if (-not $v.neverStarted) { continue }
+            $res.found++
+            $entry = [ordered]@{ kind = 'never-started'; job = "$j"; execution = "$($e.name)"; startUtc = "$(ConvertTo-PimSchemaQuiesceUtc $e.startUtc | ForEach-Object { $_.ToString('o') })"
+                                 ranMinutes = $v.ranMinutes; usualMinutes = $null; stoppedUtc = ''; readBack = ''; ok = $false; error = '' }
+            try {
+                $rb = "$(& $StopExecution "$j" "$($e.name)")".Trim()
+                $entry.readBack = $rb; $entry.stoppedUtc = $NowUtc.ToUniversalTime().ToString('o'); $entry.ok = ($rb -ieq 'Stopped')
+                if (-not $entry.ok) { $entry.error = "read back '$rb', not Stopped" }
+            } catch { $entry.error = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() }
+            $eo = [pscustomobject]$entry
+            if ($eo.ok) { [void]$stopped.Add($eo); [void]$lines.Add("never-started check: $j ($($e.name)) stopped and read back Stopped") }
+            else { [void]$failed.Add($eo); [void]$lines.Add("never-started check: $j ($($e.name)) could NOT be stopped ($($eo.error)) -- reported") }
+            if ($ReportRun) { try { [void]$reports.Add((& $ReportRun $eo)) } catch { [void]$reports.Add([pscustomobject]@{ registered = $false; id = ''; reason = "$($_.Exception.Message)" }) } }
+        }
+    }
+    $res.stopped = @($stopped.ToArray()); $res.stopFailed = @($failed.ToArray()); $res.reports = @($reports.ToArray()); $res.lines = @($lines.ToArray())
+    return [pscustomobject]$res
+}
+
+function Register-PimNeverStartedReport {
+    <#
+      ONE fix request per never-started execution, through the same register-once run report as ROLL-HUNG-1: job pim-update,
+      item <job>.<execution suffix>.notstarted, since = its start. Stopped -> UPDATE-RUN-NEVER-STARTED; the stop failed ->
+      UPDATE-RUN-HUNG-STOP-FAILED ('.held', as ROLL-HUNG-1). NEVER throws. Returns @{ registered; id; reason }.
+    #>
+    param([Parameter(Mandatory)]$Entry, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        if (-not (Get-Command Register-PimTrustStaleReport -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ registered = $false; id = ''; reason = 'the run report is not loaded in this process' } }
+        $seams = @{}; if ($GetSetting) { $seams['GetSetting'] = $GetSetting }; if ($SetSetting) { $seams['SetSetting'] = $SetSetting }
+        if ([bool]$Entry.ok) {
+            $part = ConvertTo-PimRollHungPart -Job "$($Entry.job)" -Execution "$($Entry.execution)" -Suffix 'notstarted'
+            return (Register-PimTrustStaleReport -Job (Get-PimRollHungFixJob) -Part $part -Code (Get-PimNeverStartedCode) -SinceUtc "$($Entry.startUtc)" -NowUtc $NowUtc @seams)
+        }
+        $part = ConvertTo-PimRollHungPart -Job "$($Entry.job)" -Execution "$($Entry.execution)" -Suffix 'held'
+        return (Register-PimTrustStaleReport -Job (Get-PimRollHungFixJob) -Part $part -Code (Get-PimRollHungStopFailedCode) -SinceUtc "$($Entry.startUtc)" -NowUtc $NowUtc @seams)
+    } catch { return [pscustomobject]@{ registered = $false; id = ''; reason = "$($_.Exception.Message)" } }
+}
 
 function New-PimSchemaHoldRecord {
     # PURE. The hold row: set now, expires by itself after -Minutes.
@@ -399,7 +522,7 @@ function Invoke-PimSchemaQuiesce {
                        longWait = $false; maxWaitSeconds = $MaxWaitSeconds; hung = @(); notes = @(); stopped = @(); stopFailed = @(); reports = @() }
     $keep = $false
     $reported = @{}
-    $judged = @{}; $stoppedKeys = @{}
+    $judged = @{}; $stoppedKeys = @{}; $rhHung = @{}   # rhHung: runs ROLL-HUNG-1 called HUNG (stopped or not) -- rule (3) says nothing more on them
     try {
         if (-not $NoHold) {
             if ($SetHold) {
@@ -437,6 +560,7 @@ function Invoke-PimSchemaQuiesce {
                     $v = Get-PimRollHungVerdict -Run $rr -UsualSeconds $us -Log $lg -NowUtc $tNow
                     $out.notes += $v.line; if ($Log) { & $Log $v.line }
                     if (-not $v.hung) { continue }
+                    $rhHung[$key] = $true
                     $rb = ''; $err = ''
                     try { $rb = "$(& $StopExecution "$($rr.job)" "$($rr.execution)")".Trim() } catch { $err = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
                     $ok = (-not $err -and $rb -ieq 'Stopped')
@@ -474,7 +598,9 @@ function Invoke-PimSchemaQuiesce {
             }
             # (3) hung = past 3x its usual length AND silent > 30 min in its log -- reported once per execution, never stopped.
             foreach ($rr in @($st.running)) {
-                $key = "$($rr.job)|$($rr.execution)"; if ($reported.ContainsKey($key)) { continue }
+                # 3.1.74 round 1 (reviewer 1; seen on a ring-1 test install 2026-11-29): a run ROLL-HUNG-1 already called HUNG (its stop failed, so it is
+                # still running) got a second, contradictory "log could not be read, so it is NOT called hung" line here -- skip it
+                $key = "$($rr.job)|$($rr.execution)"; if ($reported.ContainsKey($key) -or $rhHung.ContainsKey($key)) { continue }
                 $rdh = @($reads | Where-Object { "$($_.job)" -ieq "$($rr.job)" } | Select-Object -First 1)
                 $us = $(if ($rdh.Count) { Get-PimSchemaQuiesceUsualSeconds -Executions @($rdh[0].executions) } else { $null })
                 if ($null -eq $us) { continue }

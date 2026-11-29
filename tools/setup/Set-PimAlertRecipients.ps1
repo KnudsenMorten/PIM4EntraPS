@@ -19,7 +19,7 @@
     (pinned to -TenantId; no az CLI).
 
 .EXAMPLE
-    .\Set-PimAlertRecipients.ps1 -SqlServerFqdn sql-pim-x.database.windows.net -TenantId <t> -SubscriptionId <s> -SuperAdmins admin@contoso.com -UseSignedInAccount
+    .\Set-PimAlertRecipients.ps1 -SqlServerFqdn <sql-server>.database.windows.net -TenantId <t> -SubscriptionId <s> -SuperAdmins admin@contoso.com -UseSignedInAccount
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(

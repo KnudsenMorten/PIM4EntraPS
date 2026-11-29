@@ -16,7 +16,7 @@
   "parameters": [
     { "name": "SubscriptionId", "required": true, "default": null, "help": "The subscription of the SQL server." },
     { "name": "ResourceGroup", "required": true, "default": null, "help": "The resource group of the SQL server." },
-    { "name": "ServerName", "required": true, "default": null, "help": "The SQL server name or its FQDN (sql-x or sql-x.database.windows.net)." },
+    { "name": "ServerName", "required": true, "default": null, "help": "The SQL server name or its FQDN (<sql-server> or <sql-server>.database.windows.net)." },
     { "name": "Disable", "required": false, "default": false, "help": "Turn public network access OFF. Refused unless the server has an Approved private endpoint connection. Give exactly one of -Disable or -Enable." },
     { "name": "Enable", "required": false, "default": false, "help": "Turn public network access back ON (the rollback). The existing firewall and VNet rules apply again." },
     { "name": "TenantId", "required": false, "default": null, "help": "The tenant. Pins the sign-in; a session or subscription of another tenant is refused." },

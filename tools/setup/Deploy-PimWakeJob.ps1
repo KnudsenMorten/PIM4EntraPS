@@ -20,7 +20,7 @@
     its shipped allow-list, nothing else) and audits it.
 
 .EXAMPLE
-    .\Deploy-PimWakeJob.ps1 -SubscriptionId <s> -ResourceGroup rg-pim -TenantId <t> -SqlServerFqdn sql-pim.database.windows.net
+    .\Deploy-PimWakeJob.ps1 -SubscriptionId <s> -ResourceGroup rg-pim -TenantId <t> -SqlServerFqdn <sql-server>.database.windows.net
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(

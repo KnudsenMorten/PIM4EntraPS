@@ -83,7 +83,7 @@ if ($Mode -eq 'Open') {
         Note "this host's egress IP: $HostIp -- read from https://api.ipify.org (a third-party service; pass -HostIp to skip the lookup)"
     } else { Note "this host's egress IP: $HostIp (from -HostIp; no external lookup)" }
     if ("$HostIp" -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { throw "could not determine this host's egress IP ('$HostIp')" }
-    if ($shape -eq 'privateEndpoint') { Write-Warning "'$srv' has a private endpoint: this host can use the window only if its DNS resolves $srv.privatelink.database.windows.net (the build host's DNS does NOT -- measured 2026-09-17)." }
+    if ($shape -eq 'privateEndpoint') { Write-Warning "'$srv' has a private endpoint. This computer can use the build window only if its DNS resolves the server's name in Microsoft's private zone privatelink.database.windows.net." }   # wording: Invardia 2026-11-28 (the build host's DNS does not -- measured 2026-09-17)
     if ($PSCmdlet.ShouldProcess($srv, "open build window for $HostIp")) {
         # BUG-246 (§73.9, a customer build 2026-09-23): the enable was not checked, so a policy refusal (Deny on public network
         # access) surfaced only as the firewall rule's 'DenyPublicEndpointEnabled' -- the real cause never shown.

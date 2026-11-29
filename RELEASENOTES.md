@@ -13,6 +13,12 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.74 -- 2026-11-29
+
+- An update no longer waits for a PIM Manager job run that hung or never started: the update stops that one run, tells Invardia support, and goes on.
+- Request and approval mails are clearer: they say "temporary membership" and "sponsor department", leave out an empty company line, and point to the Microsoft Entra admin center to activate a role.
+- Settings > Support access now reads "Wait for approval by your admins (default)" and "Apply automatically".
+
 ## 3.1.73 -- 2026-11-27
 
 - Security image updates now apply within 15 minutes of reaching your update ring, and old images are removed after each update.

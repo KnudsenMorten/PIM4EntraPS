@@ -40,7 +40,7 @@
   environment knows its own infrastructure subnet; a parameter is only the fallback.
 
 .PARAMETER SqlServerFqdn
-  The store's server, e.g. sql-x.database.windows.net. Only its first label is used.
+  The store's server, e.g. <sql-server>.database.windows.net. Only its first label is used.
 
 .PARAMETER EnvName
   The Container Apps environment to read the infrastructure subnet from (authoritative).

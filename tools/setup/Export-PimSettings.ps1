@@ -42,10 +42,10 @@
 
 .EXAMPLE
     .\Export-PimSettings.ps1 -Name NamingConventions -Path .\baseline\naming.json `
-        -Server sql-a.database.windows.net -TenantId <a> -ClientId <a> -CertThumbprint <a>
+        -Server <sql-server>.database.windows.net -TenantId <a> -ClientId <a> -CertThumbprint <a>
 
 .EXAMPLE
-    .\Export-PimSettings.ps1 -All -Path .\baseline\settings.json -Server sql-a.database.windows.net -TenantId <a> -ClientId <a> -CertThumbprint <a>
+    .\Export-PimSettings.ps1 -All -Path .\baseline\settings.json -Server <sql-server>.database.windows.net -TenantId <a> -ClientId <a> -CertThumbprint <a>
 
 .LINK
     https://invardia.com/docs/pim/scripts/Export-PimSettings/

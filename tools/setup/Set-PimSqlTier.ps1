@@ -57,7 +57,7 @@
 param(
     [Parameter(Mandatory)][string]$SubscriptionId,
     [Parameter(Mandatory)][string]$ResourceGroup,
-    # the SQL server name or its FQDN (sql-x or sql-x.database.windows.net)
+    # the SQL server name or its FQDN (<sql-server> or <sql-server>.database.windows.net)
     [Parameter(Mandatory)][string]$Server,
     [string]$Database = 'PimPlatform',
     # a Standard objective (S0, S1, S2, S3, S4, S6, S7, S9, S12); never Basic

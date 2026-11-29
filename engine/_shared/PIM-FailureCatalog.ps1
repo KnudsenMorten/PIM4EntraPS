@@ -961,6 +961,9 @@ function Get-PimFailureCodeTable {
         # A fix request to Invardia through the register-once run report (Register-PimRollHungReport); never a customer mail.
         ,@('UPDATE-RUN-HUNG-STOPPED',          'pim-upd-0107',   'platform-timeout',  'support',  '',      '3.1.60')
         ,@('UPDATE-RUN-HUNG-STOP-FAILED',      'pim-upd-0108',   'platform-timeout',  'support',  '',      '3.1.60')
+        # 3.1.74 STUCK-RUN-TELEMETRY-1 (owner 2026-11-28): the updater's 15-minute run stopped ONE run the platform never started
+        # (scheduled onto a node, no image pull / container start for 10 min). Register-PimNeverStartedReport; never a mail.
+        ,@('UPDATE-RUN-NEVER-STARTED',         'pim-upd-0109',   'platform-timeout',  'support',  '',      '3.1.74')
         # the generic code of each CauseClass (framework 8.16: "an unknown failure gets the generic code of its CauseClass")
         ,@('UNCLASSIFIED',                     'pim-gen-0001',   'unclassified',      'product',  '',      '2.4.638')
         ,@('GENERIC:customer-config',          'pim-gen-0002',   'customer-config',   'customer', '',      '2.4.638')
@@ -1061,6 +1064,9 @@ function Get-PimFailureClassOwnText {
                                  'Nothing to do for you: the job runs again on its next schedule, and Invardia support looks at why it stopped working.') }
         'UPDATE-RUN-HUNG-STOP-FAILED' { return @('One PIM Manager job run had stopped working, and the update could not stop it. The update waits and nothing was changed. Invardia support has been told.',
                                  'Nothing to do for you: Invardia support looks at it, and the update tries again by itself.') }
+        # 3.1.74 STUCK-RUN-TELEMETRY-1 -- customer words OK'd by Invardia 2026-11-28
+        'UPDATE-RUN-NEVER-STARTED' { return @('One PIM Manager job run never started: Azure gave it a place to run but did not start it. PIM stopped that one run; nothing was changed. Invardia support has been told.',
+                                 'Nothing to do for you: the job runs again on its next schedule.') }
     }
     return $null
 }

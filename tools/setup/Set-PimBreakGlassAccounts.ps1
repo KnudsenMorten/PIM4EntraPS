@@ -43,7 +43,7 @@
   app (-TenantId -AdminAppId -AdminCertThumbprint) or as the signed-in az user (-UseSignedInAccount).
 
 .EXAMPLE
-  pwsh -File Set-PimBreakGlassAccounts.ps1 -SqlServer sql-x.database.windows.net -TenantId <t> -UseSignedInAccount `
+  pwsh -File Set-PimBreakGlassAccounts.ps1 -SqlServer <sql-server>.database.windows.net -TenantId <t> -UseSignedInAccount `
        -Accounts 'breakglass01@contoso.onmicrosoft.com','breakglass02@contoso.onmicrosoft.com' `
        -Justification 'only one SuperAdmin in this environment' -WhatIf
 

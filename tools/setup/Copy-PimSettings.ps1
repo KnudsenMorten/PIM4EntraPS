@@ -52,8 +52,8 @@
 .EXAMPLE
     # managing tenant -> managed tenant, naming conventions, dry run
     .\Copy-PimSettings.ps1 -Name NamingConventions `
-        -FromServer sql-a.database.windows.net -FromTenantId <a> -FromClientId <a> -FromCertThumbprint <a> `
-        -ToServer   sql-b.database.windows.net -ToTenantId   <b> -ToClientId   <b> -ToCertThumbprint   <b>
+        -FromServer <sql-server-a>.database.windows.net -FromTenantId <a> -FromClientId <a> -FromCertThumbprint <a> `
+        -ToServer   <sql-server-b>.database.windows.net -ToTenantId   <b> -ToClientId   <b> -ToCertThumbprint   <b>
 
 .EXAMPLE
     # ...and for real

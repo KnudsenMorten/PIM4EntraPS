@@ -52,7 +52,7 @@
 .EXAMPLE
     # plan
     .\Import-PimSettings.ps1 -Path .\baseline\naming.json -EnvironmentName 'Contoso test' `
-        -Server sql-b.database.windows.net -TenantId <b> -ClientId <b> -CertThumbprint <b>
+        -Server <sql-server>.database.windows.net -TenantId <b> -ClientId <b> -CertThumbprint <b>
 
 .EXAMPLE
     # ...and for real

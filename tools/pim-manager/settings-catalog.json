@@ -3230,17 +3230,17 @@
       "where": "Manager access & roles > Support access",
       "route": "/api/settings/support-fix-mode",
       "type": "choice",
-      "default": "Wait for approval",
+      "default": "Wait for approval by your admins (default)",
       "feature": "",
       "confirmOn": false,
       "confirmOff": false,
       "info": {
         "what": "How fixes that Invardia support makes on a support ticket are applied: only after an Admin or SuperAdmin of this environment approves each one (the default), or automatically.",
         "enabled": "Apply automatically: a fix Invardia support makes on a ticket is applied at once. Every fix carries the ticket number, goes through the same checks as your own changes, is written to the audit trail, and your admins get a mail for it.",
-        "disabled": "Wait for our approval (the default): every fix Invardia support prepares waits on the Approvals page until an Admin or SuperAdmin of this environment approves or rejects it. Your admins get a mail that it is waiting.",
+        "disabled": "Wait for approval by your admins (the default): every fix Invardia support prepares waits on the Approvals page until an Admin or SuperAdmin of this environment approves or rejects it. Your admins get a mail that it is waiting.",
         "risk": "Automatic fixes are applied without a person of yours looking first. A support fix can change admin accounts, definitions and role or group assignments, so it can grant access; it needs a ticket number, passes the same guards as your own changes and is limited to 25 such changes per hour. Waiting for approval means a fix you asked for is applied only after one of your admins approves it.",
         "requires": "SuperAdmin, signed in to PIM Manager. An application can never change this setting.",
-        "recommended": "Wait for approval (the default). Choose Apply automatically only if you accept support fixes without a person of yours approving each one.",
+        "recommended": "Wait for approval by your admins (the default). Choose Apply automatically only if you accept support fixes without a person of yours approving each one.",
         "docUrl": "https://invardia.com/docs/pim/settings/SupportFixMode/"
       }
     },

@@ -11719,8 +11719,8 @@
     host.innerHTML = '<div class="set-card"><h3 style="margin:0 0 6px 0;font-size:14px;">Support access</h3>' +
       '<div style="font-size:12px;color:#57606a;margin-bottom:6px;">Invardia support fixes known problems on a support ticket. Your admins get a mail for every fix.</div>' +
       '<label style="font-size:13px;">Fixes by Invardia support' + settingInfoBtn('SupportFixMode') + ': <select id="setSupportFixMode"' + dis + '>' +
-      '<option value="approve"' + (mode === 'approve' ? ' selected' : '') + '>wait for our approval (default)</option>' +
-      '<option value="auto"' + (mode === 'auto' ? ' selected' : '') + '>apply automatically</option></select></label>' +
+      '<option value="approve"' + (mode === 'approve' ? ' selected' : '') + '>Wait for approval by your admins (default)</option>' +
+      '<option value="auto"' + (mode === 'auto' ? ' selected' : '') + '>Apply automatically</option></select></label>' +
       ' <span id="setSupportFixMsg" style="font-size:12px;"></span></div>';
     const sel = document.getElementById('setSupportFixMode');
     if (sel && d && d.canWrite) sel.onchange = async () => {
