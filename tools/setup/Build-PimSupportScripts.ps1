@@ -73,7 +73,14 @@
                                           scripts and the libraries they load travel inside the file (BUILD-CARRY: a table
                                           <file> -> <sha256>:<base64>, each vetted like a published script); the script checks
                                           every hash before it starts and, with -Apply, runs them from a private temp folder.
-                                          A child it calls but does not carry FAILS the build.
+                                          A child it calls but does not carry FAILS the build. It carries the SHARED hybrid
+                                          worker host scripts (tools\hybrid-worker-host) as its infra / peering / egress steps.
+      hybrid-worker\ (HYBRID-WORKER-1, Invardia decision B, 2026-11-29) -- the SHARED hybrid worker host setup, product
+                                          "hybrid-worker": New-HybridWorkerHost.ps1, Set-HybridWorkerHostPeering.ps1,
+                                          Set-HybridWorkerHostEgress.ps1, each ONE self-contained file (built exactly like the
+                                          scripts above), their manifests, README.txt and SHA256SUMS.txt, stamped with the
+                                          host's OWN version (tools\hybrid-worker-host\VERSION). Published at
+                                          https://invardia.com/support/hybrid-worker/. -HostScripts selects them.
       Set-PimEmergencyPassphrase.ps1   -- SETTINGS-CLARITY (owner 2026-11-10: "what to do where?"): set up the emergency override
                                           passphrase once (a salted PBKDF2 check of it into the installation's PIM database --
                                           SECURE-WEB-1 3.1.26: no Key Vault, no role grant). The two lines Settings >
@@ -102,6 +109,12 @@ param(
     [string[]]$Scripts = @('Initialize-PimSqlAdminGroup.ps1', 'pim-activator/Deploy-PimActivatorBackend.ps1', 'pim-activator/Publish-PimActivatorRemediation.ps1', 'pim-activator/Deploy-PimActivatorClient.ps1', 'Grant-PimEnginePermissions.ps1', 'Initialize-PimWorkloadPrereqs.ps1', 'Initialize-PimMailSender.ps1', 'Set-PimSmtpRelayPassword.ps1', 'Set-PimSqlTier.ps1', 'New-PimHubPrepareScript.ps1', 'pim-hybrid-worker/Initialize-PimHybridWorkerAd.ps1', 'pim-hybrid-worker/Install-PimHybridWorker.ps1', 'pim-hybrid-worker/Deploy-PimHybridWorker.ps1', 'Set-PimLicense.ps1', 'Grant-PimSupportSqlAccess.ps1', 'Invoke-PimSupportSqlAccessJob.ps1', 'Start-PimManagerInstall.ps1', 'Import-PimV1Data.ps1', 'Set-PimEmergencyPassphrase.ps1'),
     # Also hand over the manifests of the in-scope package scripts (default: only when -Scripts is the default list).
     [switch]$IncludePackageManifests,
+    # HYBRID-WORKER-1 (Invardia decision B, 2026-11-29): the SHARED hybrid worker host scripts, built the same way into the
+    # hand-over's sub-folder 'hybrid-worker' (product "hybrid-worker", published at invardia.com/support/hybrid-worker/ with
+    # its own SHA256SUMS.txt and README.txt, stamped with the host's OWN version: tools\hybrid-worker-host\VERSION). Default:
+    # the three host scripts when -Scripts is the default list, none when -Scripts is given. A -Scripts entry under
+    # 'hybrid-worker-host/' is built there too.
+    [string[]]$HostScripts = @('hybrid-worker-host/New-HybridWorkerHost.ps1', 'hybrid-worker-host/Set-HybridWorkerHostPeering.ps1', 'hybrid-worker-host/Set-HybridWorkerHostEgress.ps1'),
     # PACKAGE-CLEAN-WORDLIST (Invardia 2026-11-03): Invardia's machine-local word list (never in the repository). Every word
     # in it is a forbidden name in a published script, like the internal denylist's. Not on this machine = a warning.
     [string]$WordListPath = 'C:\ProgramData\Invardia\package-clean\words.txt'
@@ -115,8 +128,15 @@ $version = "$(Get-Content -Raw -LiteralPath (Join-Path (Split-Path $tools -Paren
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $docDir = Join-Path $setup 'script-docs'
 if (-not $PSBoundParameters.ContainsKey('Scripts')) { $IncludePackageManifests = $true }
+# HYBRID-WORKER-1: the host scripts go to <OutDir>\hybrid-worker (never into PIM's own folder)
+if ($PSBoundParameters.ContainsKey('Scripts') -and -not $PSBoundParameters.ContainsKey('HostScripts')) { $HostScripts = @() }
+$isHostEntry = { param($s) ("$s" -replace '\\', '/') -like 'hybrid-worker-host/*' }
+$HostScripts = @(@(@($HostScripts) + @($Scripts | Where-Object { & $isHostEntry $_ })) | Where-Object { "$_".Trim() } | ForEach-Object { "$_" -replace '\\', '/' } | Select-Object -Unique)
+$Scripts = @($Scripts | Where-Object { -not (& $isHostEntry $_) })
+$hostVersionFile = Join-Path $tools 'hybrid-worker-host\VERSION'
+$hostVersion = if (Test-Path -LiteralPath $hostVersionFile) { "$([IO.File]::ReadAllText($hostVersionFile))".Trim() } else { '' }
 $inScope = @{}
-foreach ($e in $script:PimScriptDocScripts) { $inScope[(Get-PimScriptDocName -Script $e.Path).ToLowerInvariant()] = $e }
+foreach ($e in @($script:PimScriptDocScripts) + @($script:HybridWorkerHostDocScripts)) { $inScope[(Get-PimScriptDocName -Script $e.Path).ToLowerInvariant()] = $e }
 
 function Read-PimScriptDocManifest {
     # The source manifest for one in-scope script, or $null when the script is not in scope. In scope + missing = throw.
@@ -129,10 +149,10 @@ function Read-PimScriptDocManifest {
 
 function ConvertTo-PimScriptDocNotes {
     # The .NOTES text (help-safe: no comment terminators) listing what the person needs and what the script changes.
-    param([object]$Manifest, [string]$DocUrl)
+    param([object]$Manifest, [string]$DocUrl, [string]$Label = "PIM Manager $version")
     $safe = { param($s) ("$s" -replace '#>', '# >' -replace '<#', '< #' -replace '\s+', ' ').Trim() }
     $l = New-Object System.Collections.Generic.List[string]
-    $l.Add("    PERMISSIONS AND CHANGES (from $(& $safe $Manifest.script) manifest, PIM Manager $version; full page: $DocUrl)")
+    $l.Add("    PERMISSIONS AND CHANGES (from $(& $safe $Manifest.script) manifest, $Label; full page: $DocUrl)")
     $l.Add('    The person running it needs:')
     $ra = @($Manifest.runAs)
     if (-not $ra.Count) { $l.Add('      (no directory or Azure role)') }
@@ -221,6 +241,15 @@ function Set-PimInstallProExamples {
     $help = $help.Replace($gh, 'https://invardia.com/support/pim/Start-PimManagerInstall.ps1')
     $help = $help.Replace('The most common: PIM Manager Community in your own subscription', 'The most common: PIM Manager Pro (or trial) in your own subscription')
     return $help + $Text.Substring($end)
+}
+
+function Set-HybridWorkerHostBuildVersion {
+    # PURE. HYBRID-WORKER-1: "$script:HybridWorkerHostScriptVersion = ''   # BUILD-HOST-VERSION" (in _PimScriptDoc.ps1) -> the
+    # hybrid worker host's OWN version, so a host script's banner names the host version it was built from.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string]$Version)
+    if ($Version -notmatch '^[0-9A-Za-z.+-]+$') { throw "host VERSION '$Version' is not a version string" }
+    $rx = [regex]("(?m)^(?<indent>[ \t]*)\`$script:HybridWorkerHostScriptVersion = ''[ \t]*# BUILD-HOST-VERSION[ \t]*(?=\r?$)")
+    return $rx.Replace($Text, { param($m) "$($m.Groups['indent'].Value)`$script:HybridWorkerHostScriptVersion = '$Version'   # BUILD-HOST-VERSION stamped by Build-PimSupportScripts" })
 }
 
 function Test-PimScriptBuildVersionStamped {
@@ -398,6 +427,7 @@ function Add-PimSupportScriptCarriedFiles {
             $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
             $t = [IO.File]::ReadAllText($carried[$rel])
             $t = Set-PimScriptBuildVersion -Text $t -Version $Version
+            if ("$($script:PimHostBuildVersion)".Trim()) { $t = Set-HybridWorkerHostBuildVersion -Text $t -Version "$($script:PimHostBuildVersion)".Trim() }
             $t = ConvertTo-PimPublicScriptText -Text $t -Name "$Name (carried $rel)"
             $perr = $null
             $cast = [System.Management.Automation.Language.Parser]::ParseInput($t, [ref]$null, [ref]$perr)
@@ -581,7 +611,16 @@ $sums = New-Object System.Collections.Generic.List[string]
 $built = New-Object System.Collections.Generic.List[string]
 $lines = New-Object System.Collections.Generic.List[string]
 $docs = New-Object System.Collections.Generic.List[object]
-foreach ($s in $Scripts) {
+$script:PimHostBuildVersion = $hostVersion
+function Invoke-PimSupportScriptBuild {
+    <#
+      ONE published script: inlined, vetted, stamped, written to -Dest and checked there. Returns @{ Name; Sha; DocUrl;
+      DocName; Manifest }. -Product hybrid-worker (HYBRID-WORKER-1) = a shared hybrid worker host script: its header and
+      .NOTES name the host's own version, and its inlined helper must carry the stamped host version.
+    #>
+    param([Parameter(Mandatory)][string]$Entry, [Parameter(Mandatory)][string]$Dest, [ValidateSet('pim', 'hybrid-worker')][string]$Product = 'pim')
+    $s = $Entry
+    $OutDir = $Dest
     $rel = $s -replace '/', '\'
     $src = if ($rel -match '\\') { Join-Path $tools $rel } else { Join-Path $setup $rel }
     if (-not (Test-Path -LiteralPath $src)) { throw "script not found: $s" }
@@ -603,17 +642,22 @@ foreach ($s in $Scripts) {
     $body = Set-PimSupportScriptPublishRequires -Text $body
     # the blank line after the header matters: a line comment directly above the help block makes PowerShell treat them
     # as one comment group, and the help is lost (Get-Help shows only the syntax).
-    $hdr = "# PIM Manager $version -- $name, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: $(@($seen) -join ', ')$(if ($carriedPaths.Count) { "; files carried, each checked by SHA-256 and unpacked to a private temp folder at run time: $($carriedPaths.Count)" }))`r`n`r`n"
+    $hdrWho = if ($Product -eq 'hybrid-worker') { "Hybrid worker host $hostVersion" } else { "PIM Manager $version" }
+    $hdr = "# $hdrWho -- $name, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: $(@($seen) -join ', ')$(if ($carriedPaths.Count) { "; files carried, each checked by SHA-256 and unpacked to a private temp folder at run time: $($carriedPaths.Count)" }))`r`n`r`n"
     # 12.7: .LINK + the permissions .NOTES from the manifest (in-scope scripts only)
     $docName = Get-PimScriptDocName -Script $name
     $manifest = Read-PimScriptDocManifest -Name $docName
     $docUrl = Get-PimScriptDocUrl -Script $docName
-    if ($manifest) { $body = Set-PimScriptDocHelp -Text $body -Notes (ConvertTo-PimScriptDocNotes -Manifest $manifest -DocUrl $docUrl) -DocUrl $docUrl }
+    $notesLabel = if ($Product -eq 'hybrid-worker') { "hybrid worker host $hostVersion" } else { "PIM Manager $version" }
+    if ($manifest) { $body = Set-PimScriptDocHelp -Text $body -Notes (ConvertTo-PimScriptDocNotes -Manifest $manifest -DocUrl $docUrl -Label $notesLabel) -DocUrl $docUrl }
     # 100.52: the header names the version for a reader; the banner ("<Script> version <x.y.z> - documentation: <page>")
     # reads it from the inlined _PimScriptDoc.ps1, whose BUILD-VERSION line is stamped here (no repository, no VERSION
     # file next to a downloaded script). An in-scope script whose standalone carries no stamp fails the build.
     $body = Set-PimScriptBuildVersion -Text $body -Version $version
     if ($manifest -and -not (Test-PimScriptBuildVersionStamped -Text $body -Version $version)) { throw "$name`: the inlined _PimScriptDoc.ps1 has no stamped version (BUILD-VERSION line) -- its banner would not name the version" }
+    # HYBRID-WORKER-1: the host's OWN version (tools\hybrid-worker-host\VERSION) -- a host script's banner names it
+    if ($Product -eq 'hybrid-worker' -and $hostVersion) { $body = Set-HybridWorkerHostBuildVersion -Text $body -Version $hostVersion }
+    if ($Product -eq 'hybrid-worker' -and $body -notmatch ("(?m)^[ \t]*\`$script:HybridWorkerHostScriptVersion = '" + [regex]::Escape($hostVersion) + "'[ \t]*# BUILD-HOST-VERSION stamped")) { throw "$name`: the inlined _PimScriptDoc.ps1 has no stamped host version (BUILD-HOST-VERSION line) -- its banner would not name the host version" }
     $body = ConvertTo-PimPublicScriptText -Text $body -Name $name   # public: no customer / internal names (100.14)
     # keep '#Requires' first if the script starts with it
     if ($body -match '^(#Requires[^\r\n]*\r?\n)') { $body = $Matches[1] + $hdr + $body.Substring($Matches[1].Length) } else { $body = $hdr + $body }
@@ -666,11 +710,15 @@ foreach ($s in $Scripts) {
         if ($dots.Count) { throw "$name still dot-sources after inlining (line $($dots[0].Extent.StartLineNumber): $($dots[0].Extent.Text))" }
     }
     $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $out).Hash.ToLowerInvariant()
-    $sums.Add("$h  $name")
-    $built.Add($name)
-    $lines.Add(('{0}  {1}  sha256 {2}' -f $name, $docUrl, $h))
-    Write-Host "built $name ($((Get-Item $out).Length) bytes, sha256 $h)"
-    if ($manifest) { $docs.Add(@{ Manifest = $manifest; Name = $docName; Sha = $h; Standalone = $true }) }
+    Write-Host "built $(if ($Product -ne 'pim') { "$Product/" })$name ($((Get-Item $out).Length) bytes, sha256 $h)"
+    return [pscustomobject]@{ Name = $name; Sha = $h; DocUrl = $docUrl; DocName = $docName; Manifest = $manifest }
+}
+foreach ($s in $Scripts) {
+    $b = @(Invoke-PimSupportScriptBuild -Entry $s -Dest $OutDir -Product 'pim')[-1]
+    $sums.Add("$($b.Sha)  $($b.Name)")
+    $built.Add($b.Name)
+    $lines.Add(('{0}  {1}  sha256 {2}' -f $b.Name, $b.DocUrl, $b.Sha))
+    if ($b.Manifest) { $docs.Add(@{ Manifest = $b.Manifest; Name = $b.DocName; Sha = $b.Sha; Standalone = $true }) }
 }
 # 12.7: the package scripts' manifests (installers, operator routes) -- they have a page too, no download
 if ($IncludePackageManifests) {
@@ -699,6 +747,68 @@ foreach ($d in $docs) {
     [IO.File]::WriteAllText($mf, ($o | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
     $sums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath $mf).Hash.ToLowerInvariant())  $($d.Name).doc.json")
 }
+# ---- HYBRID-WORKER-1 (Invardia decision B, 2026-11-29): the SHARED hybrid worker host scripts -> <OutDir>\hybrid-worker,
+# published at https://invardia.com/support/hybrid-worker/<Script>.ps1 with their own SHA256SUMS.txt and README.txt and the
+# host's OWN version. Each one is built exactly like a PIM support script (one self-contained file, vetted, help .LINK +
+# .NOTES from its manifest). The top-level SHA256SUMS.txt lists these files too (DLV-04: every file of the hand-over).
+$hostBuilt = New-Object System.Collections.Generic.List[object]
+if (@($HostScripts).Count) {
+    if (-not $hostVersion) { throw "the hybrid worker host has no version (tools\hybrid-worker-host\VERSION not found or empty) -- nothing handed over" }
+    if ($hostVersion -notmatch '^\d+\.\d+\.\d+$') { throw "the hybrid worker host version '$hostVersion' is not x.y.z -- nothing handed over" }
+    $hostDir = Join-Path $OutDir 'hybrid-worker'
+    New-Item -ItemType Directory -Force -Path $hostDir | Out-Null
+    $hSums = New-Object System.Collections.Generic.List[string]
+    $hLines = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $HostScripts) {
+        if (-not (Test-HybridWorkerHostScript -Script $s)) { throw "$s is not one of the hybrid worker host scripts (tools\setup\_PimScriptDoc.ps1 HybridWorkerHostDocScripts)" }
+        $b = @(Invoke-PimSupportScriptBuild -Entry $s -Dest $hostDir -Product 'hybrid-worker')[-1]
+        if (-not $b.Manifest) { throw "$($b.Name): a hybrid worker host script has no manifest (tools\setup\script-docs\$($b.DocName).doc.json)" }
+        $hostBuilt.Add($b)
+        $hSums.Add("$($b.Sha)  $($b.Name)")
+        $hLines.Add(('{0}  {1}  sha256 {2}' -f $b.Name, $b.DocUrl, $b.Sha))
+        $o = [ordered]@{}
+        foreach ($p in $b.Manifest.PSObject.Properties) { $o[$p.Name] = $p.Value }
+        $o['product'] = 'hybrid-worker'
+        $o['version'] = $hostVersion
+        $o['docUrl'] = Get-PimScriptDocUrl -Script $b.DocName
+        $o['standalone'] = $true
+        $o['download'] = Get-PimSupportScriptUrl -Script $b.DocName
+        $o['sha256'] = $b.Sha
+        foreach ($k in 'signed', 'signer') { if ($o.Contains($k)) { $o.Remove($k) } }
+        $mf = Join-Path $hostDir "$($b.DocName).doc.json"
+        [IO.File]::WriteAllText($mf, ($o | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+        $hSums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath $mf).Hash.ToLowerInvariant())  $($b.DocName).doc.json")
+    }
+    $hFirst = $hostBuilt[0].Name
+    @"
+Hybrid worker host $hostVersion -- the shared host setup scripts for https://invardia.com/support/hybrid-worker/<file>
+The same scripts and parameters for every product's hybrid worker. Each file is self-contained (no other files needed).
+Documentation index: $($script:HybridWorkerHostDocBaseUrl)
+
+Run a script -- two lines, download then run (never pipe to Invoke-Expression):
+  Invoke-WebRequest $($script:HybridWorkerHostSupportBaseUrl)$hFirst -OutFile $hFirst
+  .\$hFirst -WhatIf
+
+Optional, for whoever verifies a download (never part of the shown command): its SHA256 is its line in SHA256SUMS.txt
+(Get-FileHash .\<file> -Algorithm SHA256).
+
+Scripts (name, documentation page, SHA256):
+$($hLines -join "`r`n")
+
+Manifests: <Script>.doc.json next to each script -- the source of each documentation page.
+Checksums: SHA256SUMS.txt (every file of this folder).
+"@ | Set-Content -LiteralPath (Join-Path $hostDir 'README.txt') -Encoding utf8
+    $hSums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $hostDir 'README.txt')).Hash.ToLowerInvariant())  README.txt")
+    [IO.File]::WriteAllLines((Join-Path $hostDir 'SHA256SUMS.txt'), $hSums)
+    # the top-level SHA256SUMS.txt covers these files too (its own SHA256SUMS.txt excepted, like community\)
+    # review B (H): ONLY the files THIS build wrote (the folder's own SHA256SUMS lines) -- never a leftover of an earlier build
+    # in a reused output folder
+    foreach ($hl in @($hSums)) {
+        if ("$hl" -match '^([0-9a-f]{64})  (.+)$') { $sums.Add("$($Matches[1])  hybrid-worker/$($Matches[2])") }
+    }
+    Write-Host "built hybrid-worker/ (hybrid worker host $hostVersion, $($hostBuilt.Count) scripts)"
+}
+
 $first = if ($built.Count) { $built[0] } else { 'Initialize-PimSqlAdminGroup.ps1' }
 # This README is PUBLISHED (invardia.com/support/pim/README.txt). Owner 2026-10-28: public text says what the product does and
 # never what it does not check; scripts are never signed (owner 2026-11-03), so it says nothing about signing.
@@ -718,6 +828,7 @@ $($lines -join "`r`n")
 
 Manifests: <Script>.doc.json next to each script (framework 12.7) -- the source of each documentation page.
 Checksums: SHA256SUMS.txt (every file of this folder). Rebuilt with every PIM release that changes them (tools/setup/Build-PimSupportScripts.ps1).
+$(if ($hostBuilt.Count) { "The hybrid worker HOST setup (shared by every product, its own version $hostVersion) is published apart: $($script:HybridWorkerHostSupportBaseUrl) (folder hybrid-worker/ of this hand-over)." })
 "@ | Set-Content -LiteralPath (Join-Path $OutDir 'README.txt') -Encoding utf8
 # DLV-04 (framework 0.1 B (3), Invardia's alignment checklist 2026-11-03): SHA256SUMS.txt covers EVERY file of the hand-over --
 # the scripts, the manifests, README.txt and the community launcher copy (community/<name>; community\SHA256SUMS.txt keeps its

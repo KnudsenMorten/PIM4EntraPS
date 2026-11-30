@@ -376,7 +376,7 @@ function Get-PimNeverStartedVerdict {
     <#
       PURE. THE decision for ONE execution: @{ neverStarted; state; line; ranMinutes }.
         state = not-candidate (not Running / Processing, no start time, or running less than -Minutes) | unreadable (NOT stopped) |
-                not-scheduled (no AssigningReplica line: unproven, NOT stopped) | started (it pulled / started / logged: never
+                not-scheduled (no AssigningReplica line: unproven, NOT stopped) | started (a container was created / started / ended, or it logged: never
                 stopped by this rule) | never-started
       -Run @{ job; execution; status; startUtc }. -Log: ConvertTo-PimNeverStartedLog's object.
     #>

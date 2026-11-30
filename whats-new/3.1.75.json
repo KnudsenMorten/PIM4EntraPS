@@ -1,0 +1,21 @@
+{
+  "version": "3.1.75",
+  "date": "2026-11-30",
+  "type": "fix-only",
+  "summary": "The hybrid worker installs reliably on a new server, a new licence is used at once, and the sign-in setup waits until PIM Manager runs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Hybrid worker installs on a new server",
+      "text": "The hybrid worker now installs on a new Windows server: PowerShell 7 is found from Windows PowerShell 5.1, and the worker's managed service account and the one-time domain join are set up securely."
+    },
+    {
+      "title": "A new licence is used at once",
+      "text": "An approved licence is picked up on time, and the hybrid worker gets its install key right after it instead of up to 6 hours later."
+    },
+    {
+      "title": "The sign-in setup waits until PIM Manager runs",
+      "text": "Turning on the sign-in now waits until PIM Manager really runs, and restarts it once if it got stuck. The setup checks also give a PIM Manager that starts on demand time to wake up."
+    }
+  ]
+}

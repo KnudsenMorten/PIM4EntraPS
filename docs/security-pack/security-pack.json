@@ -1121,7 +1121,7 @@
             [
               "Hybrid worker VM identity",
               "SQL",
-              "Role pim_hybrid (read settings and definitions; write its own results; no schema right)",
+              "Role pim_hybrid (read settings and definitions; write its own results and its audit records; no schema right)",
               "The PIM database",
               "Read settings and definitions; record results",
               "Hybrid AD",

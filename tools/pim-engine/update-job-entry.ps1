@@ -1345,7 +1345,7 @@ function Stop-PimUpdaterHungExecution {
 }
 # STUCK-RUN-TELEMETRY-1 (3) (owner 2026-11-28, 3.1.74): the start evidence of ONE execution from the job environment's Log
 # Analytics workspace (the same workspace and right as Get-PimUpdaterRunLogLines; READ ONLY). Counts its replica's system-log
-# lines: the scheduling line (AssigningReplica), the start lines (image pull / container created / started / ended) and its
+# lines: the scheduling line (AssigningReplica), the start lines (container created / started / ended; a pulled image alone is not a start) and its
 # console lines. THROWS when the log cannot be read, so "could not read" is never taken for "never started".
 function Get-PimUpdaterReplicaStartCounts {
     param([string]$Job, [string]$Execution)
@@ -1412,9 +1412,30 @@ function Save-PimUpdaterHungStops {
         Say "schema quiesce: $(@($Entries).Count) hung run record(s) $(if ($hsSaved.ok) { 'kept in the update state' } else { "NOT kept ($($hsSaved.reason))" })" 'DarkGray'
     } catch { Say "schema quiesce: the hung run record was not kept ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray' }
 }
+function Invoke-PimUpdaterForceStop {
+    <#
+      UPDATE-NOW-FORCE-1 step 1: a FORCED update stops every running PIM run first and goes on only when they are confirmed
+      ended (engine/_shared/PIM-UpdateNow.ps1 Stop-PimUpdateNowForceRuns). The job set is EXACTLY the one the schema quiesce
+      reads (Get-PimSchemaQuiesceJobNames: the install's PIM jobs, never this updater). Called before the signal is marked
+      handled (a failed stop never uses up the force) and again at the quiesce (a run that started in between).
+    #>
+    param([AllowEmptyString()][string]$Cs = '')
+    $fsRec = $null; if ("$Cs".Trim()) { try { $fsRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames' } catch { $fsRec = $null } }
+    $fsExisting = $null
+    try { $fsList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $fsExisting = @(@($fsList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" }) } catch { $fsExisting = $null }
+    $fsJobs = @(Get-PimSchemaQuiesceJobNames -Record $fsRec -ManagerApp $managerApp -Existing $fsExisting -Self $selfJob)
+    $fsIds = @($fsJobs | Where-Object { "$_".Trim() -and "$_" -ne "$selfJob" } | ForEach-Object { "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$_" })
+    $fsArm = { param($m, $p) if ($m -eq 'GET') { @(Invoke-PimArm -Method GET -Path $p -All) } else { Invoke-PimArm -Method $m -Path $p -Body @{} } }
+    $r = Stop-PimUpdateNowForceRuns -JobIds $fsIds -Arm $fsArm -ApiVersion $script:PimAcaApi
+    Say "$($r.line) [$($fsIds.Count) job(s)]" $(if ($r.ok) { 'Cyan' } else { 'Yellow' })
+    return $r
+}
+
 function Invoke-PimUpdaterSchemaQuiesce {
     <# -Once: ONE read, no wait, no hold (the as-built converge on a run that did not quiesce): go only when nothing runs. #>
     param([AllowEmptyString()][string]$Cs = '', [switch]$Once)
+    # UPDATE-NOW-FORCE-1: a forced update stops a run that started since the first stop, before the (now short) quiesce read
+    if (-not $Once -and $script:PimUpdateForce) { $null = Invoke-PimUpdaterForceStop -Cs "$Cs" }
     # STUCK-RUN-TELEMETRY-1 (3): a run the platform never started is stopped BEFORE the quiesce reads the jobs, so it never holds a
     # roll (the waiting quiesce only; the one-read -Once check changes nothing)
     if (-not $Once) { $null = Invoke-PimUpdaterNeverStartedScan -Cs "$Cs" }
@@ -1751,7 +1772,31 @@ if ($unKind.kind -eq 'quick') {
                -Signal { param($et) if ($unRingN -lt 0 -or $unRingN -gt 3) { @{ status = 0 } } else { Invoke-PimInvardiaUpdateSignal -BaseUrl $unBase -InstallKey $unKey -Ring $unRingN -ETag $et } } `
                -UpdateWindow "$($env:PIM_UPDATE_WINDOW)" -NightlyUtc $unNightly `
                -GetState $unGet -SetState $unSet `
-               -IsRunning { Get-PimUpdateNowOtherRunning -Executions $unExecs -OwnExecution $unOwnExec }
+               -IsRunning { Get-PimUpdateNowOtherRunning -Executions $unExecs -OwnExecution $unOwnExec } `
+               -Switches {
+                   # UPDATE-NOW-FORCE-1: the customer's own switches, read ONLY when a force arrived. This execution runs, so the
+                   # updater job is not disabled. Unreadable = $null = FAIL CLOSED: the force is not started (L-F13: the quick
+                   # check refuses on $null / a throw, Invoke-PimUpdateNowQuickCheck).
+                   if (-not "$unCs".Trim()) { return $null }
+                   if (-not (Get-Command Resolve-PimFeatureGate -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-FeatureCatalog.ps1') }
+                   $fg = Resolve-PimFeatureGate -Raw (Get-PimSqlSettingRaw -ConnectionString $unCs -Name 'FeatureGates')
+                   @{ updates = [bool]$fg.gates['updates.invardia']; jobs = [bool]$fg.gates['scheduler.jobs']; updaterDisabled = $false }
+               }
+    # UPDATE-NOW-FORCE-1 point 6: a force refused by the customer's own switch is reported AT ONCE (once per raisedAt) --
+    # the heartbeat carries UpdatePending.force { outcome refused; switches }; never a silent skip.
+    if ($unQ.forceRefused) {
+        Say $unQ.line 'Yellow'
+        if ($unQ.forceReport -and -not (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue)) { try { . (Join-Path $solRoot 'engine\_shared\PIM-Uplink.ps1') } catch { Say "force refused: the report could not be loaded ($($_.Exception.Message)) -- the hourly heartbeat carries it" 'Yellow' } }
+        if ($unQ.forceReport -and (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue)) { [void](Send-PimUplinkPostUpdateHeartbeat -Version "$($script:PimRunningVersion)" -By 'updater (force refused)' -Log { param($l) Say $l 'DarkGray' }) }
+        exit 0
+    }
+    # review A M2: a force this install acted on whose update did not land is reported AT ONCE as failed (once: the state keeps
+    # 'failed'); the run then goes on as a normal quick slot (the nightly run or a retry takes the update)
+    if ($unQ.forceFailed) {
+        Say 'update now: the FORCED update did not land (outcome failed) -- reported to Invardia at once' 'Yellow'
+        if (-not (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue)) { try { . (Join-Path $solRoot 'engine\_shared\PIM-Uplink.ps1') } catch { } }
+        if (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue) { [void](Send-PimUplinkPostUpdateHeartbeat -Version "$($script:PimRunningVersion)" -By 'updater (force failed)' -Log { param($l) Say $l 'DarkGray' }) }
+    }
     if (-not $unQ.run) {
         # ROLL-RETRY-1: a roll the schema quiesce HELD (UpdateState 'schema' / 'waiting') is retried HERE, on the next
         # 15-minute run, when the ring's head is ahead of the running version -- the same path as the nightly (no exit below),
@@ -1831,10 +1876,17 @@ if ($unKind.kind -eq 'quick') {
         $unAp = Get-PimUpdateNowRingApproval -Cs $unCs
         # 3.1.72 review N1/C1: a run let through by an IMAGE-ONLY signal (UPDATE NOW on or off) starts only when the ring
         # approves an image-only build of the RUNNING version; otherwise exit 0 below ("waits for the nightly window").
-        $unAd = Get-PimUpdateNowApprovalDecision -SignalVersion "$($unQ.signal.version)" -ApprovedVersion "$($unAp.version)" -RunningVersion "$($script:PimRunningVersion)" -Ring $ring -ImageOnly ([bool]($unQ.imageOnly -or $unQ.securityOnly))
+        $unAd = Get-PimUpdateNowApprovalDecision -SignalVersion "$($unQ.signal.version)" -ApprovedVersion "$($unAp.version)" -RunningVersion "$($script:PimRunningVersion)" -Ring $ring -ImageOnly ([bool](-not $unQ.force -and ($unQ.imageOnly -or $unQ.securityOnly)))   # review A H1: a force is a code release too (security-only / weekday installs included)
         if (-not $unAd.ok) { Say "$($unAd.line) ($($unAp.reason))" 'DarkGray'; exit 0 }
+        # UPDATE-NOW-FORCE-1 step 1: a force stops every running PIM run and goes on only when they are confirmed ended -- BEFORE
+        # the signal is marked handled, so a stop that fails never uses up the force (the next 15-minute slot tries again).
+        if ($unQ.force) {
+            $script:PimUpdateForce = [pscustomobject]@{ reason = "$($unQ.forceReason)"; overriddenHold = [bool]$unQ.overriddenHold; raisedAt = $unQ.signal.raisedAt }
+            $unFs = Invoke-PimUpdaterForceStop -Cs $unCs
+            if (-not $unFs.ok) { exit 0 }
+        }
         # Mark FIRST, update second: at most ONE update per raisedAt, whatever happens next (a failed one is the nightly's to retry).
-        if (-not (Set-PimUpdateNowHandled -GetState $unGet -SetState $unSet -Signal $unQ.signal)) { Say 'update now: the start could not be recorded -- not started (the nightly run takes it)' 'Yellow'; exit 0 }
+        if (-not (Set-PimUpdateNowHandled -GetState $unGet -SetState $unSet -Signal $unQ.signal -ForceStarting:([bool]$unQ.force))) { Say 'update now: the start could not be recorded -- not started (the nightly run takes it)' 'Yellow'; exit 0 }
         Say $unQ.line 'Cyan'
         Say $unAd.line 'Cyan'
         $script:PimUpdateNowSignal = $unQ.signal
@@ -1910,7 +1962,13 @@ try {
     else { Say "update track: not reported -- $($script:PimUpdTrack.why)" 'DarkGray'; $script:PimUpdTrack = $null }
 } catch { $script:PimUpdTrack = $null; Say "update track: not started ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update continues" 'DarkGray' }
 
-if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1') {
+# UPDATE-NOW-FORCE-1 (Invardia 2026-11-30 boundary): PIM_UPDATE_HOLD is PIM's own / staff hold, not the customer's switch -- a
+# force from the owner goes past it (the report names it: UpdatePending.force.overriddenHold).
+if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and $script:PimUpdateForce) {
+    Say "PIM_UPDATE_HOLD=1 -- overridden by a FORCED update ($(if ($script:PimUpdateForce.reason) { "the owner: $($script:PimUpdateForce.reason)" } else { 'the owner' })); the ring channel is consulted." 'Yellow'
+}
+# the chain below: a forced update never takes the frozen branch, it goes on to the ring channel (the Invardia branch)
+if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and -not $script:PimUpdateForce) {
     Say "PIM_UPDATE_HOLD=1 -- this environment is frozen; the ring channel is not consulted." 'Yellow'
     # §71.43 -- a held environment has NO approved version to show, and saying so is the point: the
     # Manager must not display the last version some earlier run happened to read as if it still applied.
@@ -3055,6 +3113,24 @@ if ($fu.start) {
 # Invoke-PimUplinkJob -PostUpdate), named with the version the install now runs -- so Invardia sees it within minutes, not at
 # the next hourly slot. Nothing rolled (the Manager already on the target: a quiet run, a follow-up run) = none. BOUNDED: it
 # never changes the outcome or the exit code; any failure is one line. Loaded only here, after everything else of the run.
+# UPDATE-NOW-FORCE-1 steps 3 + 4: after a FORCED update that rolled healthy -- the force's outcome 'updated' goes into
+# UpdateNowState (the heartbeat below carries UpdatePending.force), and ONE full run is queued (full-reconcile, the Run-now
+# queue the engine's next tick drains). Bounded: never changes the outcome or the exit code.
+if ($script:PimUpdateForce -and $roll.rolled -and $roll.healthy) {
+    $fuCs = $(if ("$csUpd".Trim()) { "$csUpd" } else { "$unCs" })
+    if ("$fuCs".Trim()) {
+        try {
+            $fuSt = ConvertFrom-PimUpdateNowStored (Get-PimSqlSetting -ConnectionString $fuCs -Name (Get-PimUpdateNowStateName))
+            if ($null -ne $fuSt -and $null -ne (Get-PimUpdateNowField $fuSt 'force')) {
+                $fuSt.force | Add-Member -NotePropertyName outcome -NotePropertyValue 'updated' -Force
+                Set-PimSqlSetting -ConnectionString $fuCs -Name (Get-PimUpdateNowStateName) -ValueJson (ConvertTo-Json -InputObject $fuSt -Depth 5 -Compress)
+            }
+        } catch { Say "force: the outcome could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- the heartbeat's Update block still carries the version" 'DarkGray' }
+        $fuRun = Add-PimUpdateNowFullRunTrigger -GetRaw { Get-PimSqlSettingRaw -ConnectionString $fuCs -Name 'SchedulerTriggers' } `
+                     -SetIfUnchanged { param($n, $e) Set-PimSqlSettingIfUnchanged -ConnectionString $fuCs -Name 'SchedulerTriggers' -NewValueJson $n -ExpectedValueJson $e } -Reason 'forced update'
+        Say "force: $($fuRun.line)" $(if ($fuRun.ok) { 'Cyan' } else { 'Yellow' })
+    }
+}
 try {
     if (-not (Get-Command Get-PimUplinkPostUpdateDecision -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-Uplink.ps1') }
     $puDec = Get-PimUplinkPostUpdateDecision -ManagerRolled ([bool]$roll.rolled) -Healthy $roll.healthy

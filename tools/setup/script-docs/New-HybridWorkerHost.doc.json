@@ -1,0 +1,265 @@
+{
+  "script": "New-HybridWorkerHost.ps1",
+  "product": "hybrid-worker",
+  "title": "Hybrid worker host: build the host's Azure side (or check an Azure Arc server)",
+  "purpose": "Builds the Azure side of a hybrid worker host -- its own resource group, network, deny-all firewall, NAT gateway egress and Windows VM -- or, for an Azure Arc-enabled on-premises server, checks the machine and builds nothing.",
+  "whenToRun": "Once per hybrid worker host, first step, the same for every product (HYBRID-WORKER-1 shared host setup). Sharing one host between two products is not supported yet: build one host per product. Azure VM host: with -PeerVnetId and -DnsServers. On-premises host: with -ArcMachineResourceId after the server is onboarded to Azure Arc. A product's one-command deploy (e.g. Deploy-PimHybridWorker.ps1) runs it for you; the product's own worker install follows.",
+  "standalone": true,
+  "sourcePath": "tools/hybrid-worker-host/New-HybridWorkerHost.ps1",
+  "runAs": [
+    {
+      "kind": "azureRbac",
+      "name": "Contributor",
+      "scope": "the worker's subscription (Azure VM); Reader on the Arc machine (Arc)",
+      "why": "creates the resource group, VNet, NSG, NAT gateway and VM; reads the Arc machine"
+    },
+    {
+      "kind": "azureRbac",
+      "name": "Network Contributor",
+      "scope": "every VNet the worker peers with (-PeerVnetId)",
+      "why": "the script creates both sides of each peering"
+    },
+    {
+      "kind": "azureRbac",
+      "name": "SQL Server Contributor",
+      "scope": "the SQL server (-SqlServerId)",
+      "why": "the VNet rule for the worker subnet (Azure VM) or the firewall rules for -SqlAllowedPublicIp (Arc)"
+    },
+    {
+      "kind": "azureRbac",
+      "name": "Network Contributor",
+      "scope": "the existing subnet (-ExistingSubnetId); Reader on its VNet",
+      "why": "the VM's network interface joins the subnet (subnets/join/action); the subnet is changed only with -AddSqlServiceEndpoint"
+    }
+  ],
+  "changes": [
+    {
+      "target": "Azure (Azure VM worker)",
+      "action": "create",
+      "object": "resource group, VNet + subnet (Microsoft.Sql and Microsoft.Storage service endpoints, DNS = your DCs), NSG with deny-all inbound, NAT gateway + its public IP (Set-HybridWorkerHostEgress.ps1), peerings in both directions, the VM (Windows Server 2022 Azure Edition Core, Trusted Launch, system-assigned identity, NO public IP), a SQL VNet rule",
+      "why": "the worker's own isolated network and machine; the local admin password is generated, used once and discarded",
+      "undo": "delete the resource group, the remote peerings and the SQL VNet rule 'hybridworker-<vm>'"
+    },
+    {
+      "target": "privatelink.database.windows.net (-PrivateSqlDnsZoneId / -PrivateDnsZoneResourceGroup)",
+      "action": "create",
+      "object": "a virtual network link 'link-hybridworker-<vnet>' (tagged hybrid-worker-host) to the worker VNet and each -PrivateDnsLinkVnetId; the standard zone itself only with -CreatePrivateDnsZone when missing; a DNS zone group on the SQL private endpoint only when its A record is missing and the endpoint has none",
+      "why": "a private-only database must resolve to its private address; the DCs' conditional forwarder is printed, never written",
+      "undo": "the product's worker removal (for a PIM host: Remove-PimHybridWorker.ps1, which reads both tags) (the worker VNet's link); delete other links yourself"
+    },
+    {
+      "target": "VNet peerings (-UseRemoteGateways / -AllowForwardedTraffic)",
+      "action": "update",
+      "object": "useRemoteGateways / allowForwardedTraffic on the worker-side peering; allowGatewayTransit on the hub side only when the host setup created that peering (otherwise printed for the hub owner)",
+      "why": "DCs reached through a hub VPN / ExpressRoute gateway",
+      "undo": "Set-HybridWorkerHostPeering.ps1 cannot turn them off; set them in the portal, or remove the worker"
+    },
+    {
+      "target": "SQL server (Arc, -SqlAllowedPublicIp)",
+      "action": "create",
+      "object": "one firewall rule per on-premises egress address (hybridworker-arc-<server>-<n>)",
+      "why": "an on-premises worker reaching a public SQL endpoint; not needed with a private endpoint",
+      "undo": "delete those firewall rules"
+    },
+    {
+      "target": "Azure (Azure VM host in an existing subnet, -ExistingSubnetId)",
+      "action": "create",
+      "object": "the VM (no public IP), its network interface in YOUR subnet with the host's OWN deny-all-inbound NSG nsg-<vm> on it (the host is contacted by nobody; your subnet's NSG is only read) (its own DNS servers only when the VNet has none and -DnsServers was given) and its disk, in -ResourceGroup (created, tagged, only when missing); the SQL VNet rule 'hybridworker-<vm>' for that subnet when the database is public; with -AddSqlServiceEndpoint only: the Microsoft.Sql service endpoint on that subnet (read first, every other property kept); with -LinkPrivateDnsZoneToVnet only: the privatelink zone's link to that subnet's VNet (tagged as the host's)",
+      "why": "the host joins your network; your VNet, subnet, peerings, DNS servers, NSG, NAT gateway and route table are read and reported, never changed and never tagged",
+      "undo": "the product's worker removal with -ExistingSubnetId (for a PIM host: Remove-PimHybridWorker.ps1, also from the deploy state) removes the VM, NIC, its NSG, disk, SQL rule and the zone link it made, and never touches your network; a service endpoint you asked for stays"
+    }
+  ],
+  "parameters": [
+    {
+      "name": "SubscriptionId",
+      "required": true,
+      "default": null,
+      "help": "The worker's subscription (Azure VM) or the Arc machine's."
+    },
+    {
+      "name": "TenantId",
+      "required": true,
+      "default": null,
+      "help": "The tenant; the script refuses a subscription in another one."
+    },
+    {
+      "name": "ArcMachineResourceId",
+      "required": false,
+      "default": null,
+      "help": "On-premises worker: the Azure Arc machine's resource id. Builds nothing; checks it is connected, Windows and has an identity."
+    },
+    {
+      "name": "ArcApiVersion",
+      "required": false,
+      "default": "2024-07-10",
+      "help": "Microsoft.HybridCompute api-version."
+    },
+    {
+      "name": "SqlAllowedPublicIp",
+      "required": false,
+      "default": null,
+      "help": "Arc with a public SQL endpoint: the site's egress address(es)."
+    },
+    {
+      "name": "ResourceGroup",
+      "required": false,
+      "default": "rg-hybridworker",
+      "help": "Azure VM: the worker's resource group. A NEW host's default; an existing host keeps its own (give it)."
+    },
+    {
+      "name": "Location",
+      "required": false,
+      "default": "westeurope",
+      "help": "Azure VM: the region (your choice)."
+    },
+    {
+      "name": "VmName",
+      "required": false,
+      "default": "HYBRIDWRK",
+      "help": "Azure VM: VM and computer name, max 15 characters."
+    },
+    {
+      "name": "VmSize",
+      "required": false,
+      "default": "Standard_B2s",
+      "help": "Azure VM: the size (4 GiB recommended)."
+    },
+    {
+      "name": "VnetName",
+      "required": false,
+      "default": "vnet-hybridworker",
+      "help": "Azure VM: the worker VNet."
+    },
+    {
+      "name": "AddressPrefix",
+      "required": false,
+      "default": "10.221.16.0/24",
+      "help": "Azure VM: VNet range (must not overlap the peered networks)."
+    },
+    {
+      "name": "SubnetPrefix",
+      "required": false,
+      "default": "10.221.16.0/27",
+      "help": "Azure VM: the worker subnet."
+    },
+    {
+      "name": "PeerVnetId",
+      "required": false,
+      "default": null,
+      "help": "Azure VM (required there): the VNet(s) with the domain controllers, optionally the product's."
+    },
+    {
+      "name": "DnsServers",
+      "required": false,
+      "default": null,
+      "help": "Azure VM (required there): the domain controllers' addresses. With -ExistingSubnetId only when the subnet's VNet has no DNS servers of its own: then the host's own network interface uses them (the VNet is never changed)."
+    },
+    {
+      "name": "ExistingSubnetId",
+      "required": false,
+      "default": null,
+      "help": "Existing subnet (HYBRID-WORKER-1): /subscriptions/<s>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<v>/subnets/<n> of YOUR network, in -SubscriptionId (a network interface must be in its VNet's subscription and region: a subnet in another subscription is refused). Only the VM, its network interface (never a public IP) with its own deny-all-inbound NSG, and its disk are created, plus the SQL VNet rule for that subnet when the database is public. No VNet, subnet, peering, DNS servers change, subnet NSG or NAT gateway; your network is never tagged. The subnet is read and reported, and the run refuses (writing nothing) when it has no outbound path (NAT gateway or a 0.0.0.0/0 route to a firewall / gateway -- or -Egress None), its VNet has no DNS servers (unless -DnsServers), a public database finds no Microsoft.Sql service endpoint on it (unless -AddSqlServiceEndpoint), or a private database finds the VNet not linked to the privatelink zone (unless -LinkPrivateDnsZoneToVnet) or linked to another zone of that name."
+    },
+    {
+      "name": "AddSqlServiceEndpoint",
+      "required": false,
+      "default": "false",
+      "help": "With -ExistingSubnetId and a public database: add the missing Microsoft.Sql service endpoint to that subnet (it is read first; every other subnet property is kept). Without it, the exact change for the network owner is printed and the run refuses."
+    },
+    {
+      "name": "LinkPrivateDnsZoneToVnet",
+      "required": false,
+      "default": "false",
+      "help": "With -ExistingSubnetId and a private store (-PrivateSqlDnsZoneId): link the privatelink zone to the existing subnet's VNet (one link, read first, tagged as the host's; the host's Remove deletes it). A link changes name resolution for the WHOLE VNet (a privatelink name that is only in another zone stops resolving there), so without it a missing link is printed for the network owner and the run refuses. A VNet already linked to this zone needs nothing; one linked to ANOTHER zone of that name is refused."
+    },
+    {
+      "name": "SqlServerId",
+      "required": false,
+      "default": null,
+      "help": "The SQL server's resource id (VNet rule / firewall rules)."
+    },
+    {
+      "name": "Egress",
+      "required": false,
+      "default": "NatGateway",
+      "help": "Azure VM: NatGateway, or None when your network routes outbound. Never a public IP on the VM. With -ExistingSubnetId only None (you say outbound comes another way, e.g. a default route learned over VPN / ExpressRoute) -- a NAT gateway is never added to your subnet."
+    },
+    {
+      "name": "Image",
+      "required": false,
+      "default": "MicrosoftWindowsServer:WindowsServer:2022-datacenter-azure-edition-core-smalldisk:latest",
+      "help": "Azure VM: the image (Publisher:Offer:Sku:Version)."
+    },
+    {
+      "name": "PrivateSqlDnsZoneId",
+      "required": false,
+      "default": null,
+      "help": "Private-only database: the EXISTING privatelink.database.windows.net zone (no other zone name is accepted). It is linked to the worker VNet (Azure VM) and to every -PrivateDnsLinkVnetId."
+    },
+    {
+      "name": "PrivateDnsLinkVnetId",
+      "required": false,
+      "default": null,
+      "help": "More VNets to link the zone to: the DCs' VNet when the DCs are Azure VMs (Azure DNS answers from the zones linked to the ASKING DNS server's VNet), or the DNS Private Resolver's VNet (Arc / on-premises DCs)."
+    },
+    {
+      "name": "CreatePrivateDnsZone",
+      "required": false,
+      "default": "false",
+      "help": "Create the standard zone privatelink.database.windows.net ONLY when it is missing (with -PrivateDnsZoneResourceGroup or -PrivateSqlDnsZoneId); attaches it to the SQL private endpoint when that endpoint has no DNS zone group yet."
+    },
+    {
+      "name": "PrivateDnsZoneResourceGroup",
+      "required": false,
+      "default": null,
+      "help": "Where the standard zone lives (in -SubscriptionId), instead of -PrivateSqlDnsZoneId."
+    },
+    {
+      "name": "PrivateSql",
+      "required": false,
+      "default": "false",
+      "help": "Print the conditional forwarder the DNS administrator adds (implied by the zone options). This script never writes AD / on-premises DNS."
+    },
+    {
+      "name": "DnsForwarderIp",
+      "required": false,
+      "default": "168.63.129.16 (Azure VM) / the Private Resolver inbound endpoint (Arc)",
+      "help": "The address the printed forwarder points at: 168.63.129.16 for DCs that are Azure VMs, an Azure DNS Private Resolver inbound endpoint for DCs on-premises."
+    },
+    {
+      "name": "UseRemoteGateways",
+      "required": false,
+      "default": "false",
+      "help": "Azure VM: DCs reached through the hub's VPN / ExpressRoute gateway -- the worker-side peering to -GatewayVnetId uses it (Set-HybridWorkerHostPeering.ps1; the hub must have a gateway and allow gateway transit)."
+    },
+    {
+      "name": "GatewayVnetId",
+      "required": false,
+      "default": null,
+      "help": "Azure VM: the hub VNet with the gateway (one of -PeerVnetId)."
+    },
+    {
+      "name": "AllowForwardedTraffic",
+      "required": false,
+      "default": "false",
+      "help": "Azure VM: the worker-side peering(s) accept traffic the hub forwards (an NVA / firewall in the hub)."
+    },
+    {
+      "name": "Product",
+      "required": false,
+      "default": null,
+      "help": "The product that runs the host setup (lower-case id, e.g. pim). Only written into the created-by tag; the host itself is product-neutral."
+    }
+  ],
+  "readsOnly": [
+    "the subscription's tenant",
+    "what already exists (read-before-write): resource group, NSG, VNet, peerings, VM, SQL rules",
+    "the Arc machine (status, OS, identity)"
+  ],
+  "network": [
+    "management.azure.com (ARM REST) and login.microsoftonline.com -- browser sign-in or an Invardia support session; no Azure CLI, no PowerShell module"
+  ],
+  "whatIf": "Prints every resource it would create (or, for Arc, the checks and the firewall rules) and changes nothing.",
+  "undo": "the product's worker removal (for a PIM host: Remove-PimHybridWorker.ps1, which reads both tags) deletes everything this script created (it carries the tag hybrid-worker-host). By hand: Azure VM: delete the worker's resource group, the remote peerings '<remote>-to-hybridworker', the SQL VNet rule 'hybridworker-<vm>' and the zone link. Arc: delete the hybridworker-arc-* SQL firewall rules.",
+  "docUrl": "https://invardia.com/docs/hybrid-worker/scripts/New-HybridWorkerHost/"
+}

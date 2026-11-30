@@ -34,6 +34,22 @@ $script:PimSupportScriptSumsUrl = 'https://invardia.com/support/pim/SHA256SUMS.t
 $script:PimScriptDocVersion = ''   # BUILD-VERSION
 $script:PimScriptDocHelperDir = "$PSScriptRoot"
 
+# --- HYBRID-WORKER-1 (owner 2026-11-29; Invardia decision B): the SHARED hybrid worker host scripts (tools\hybrid-worker-host)
+# are published at ONE product-neutral path with their OWN version (tools\hybrid-worker-host\VERSION). Their banner names
+# that version (Build-PimSupportScripts.ps1 stamps the NEXT line in a standalone copy; in the repository it stays empty and the
+# VERSION file is read), their page and download live under the hybrid-worker paths below. They are listed apart from PIM's
+# in-scope list: they are not PIM Manager scripts, and the PIM hand-over folder does not carry them (its 'hybrid-worker'
+# sub-folder does).
+$script:HybridWorkerHostScriptVersion = ''   # BUILD-HOST-VERSION
+$script:HybridWorkerHostDocBaseUrl     = 'https://invardia.com/docs/hybrid-worker/scripts/'
+$script:HybridWorkerHostSupportBaseUrl = 'https://invardia.com/support/hybrid-worker/'
+$script:HybridWorkerHostSumsUrl        = 'https://invardia.com/support/hybrid-worker/SHA256SUMS.txt'
+$script:HybridWorkerHostDocScripts = @(
+    @{ Path = 'hybrid-worker-host/New-HybridWorkerHost.ps1';        Standalone = $true; Product = 'hybrid-worker' }
+    @{ Path = 'hybrid-worker-host/Set-HybridWorkerHostPeering.ps1'; Standalone = $true; Product = 'hybrid-worker' }
+    @{ Path = 'hybrid-worker-host/Set-HybridWorkerHostEgress.ps1';  Standalone = $true; Product = 'hybrid-worker' }
+)
+
 # --- every script 12.7 covers: path relative to tools\ ; Standalone = published as one file by Build-PimSupportScripts --
 $script:PimScriptDocScripts = @(
     @{ Path = 'setup/Initialize-PimSqlAdminGroup.ps1';             Standalone = $true }
@@ -98,10 +114,19 @@ function Get-PimScriptDocName {
     return ($leaf -replace '(?i)\.ps1$', '')
 }
 
-function Get-PimScriptDocUrl {
-    # PURE. The script's documentation page at Invardia: <base><Script>/ (no .ps1, trailing slash).
+function Test-HybridWorkerHostScript {
+    # PURE. HYBRID-WORKER-1: is this one of the shared hybrid worker host scripts (own page, download path and version)?
     param([Parameter(Mandatory)][string]$Script)
-    return ($script:PimScriptDocBaseUrl + (Get-PimScriptDocName -Script $Script) + '/')
+    $n = Get-PimScriptDocName -Script $Script
+    return [bool](@($script:HybridWorkerHostDocScripts | Where-Object { (Get-PimScriptDocName -Script $_.Path) -ieq $n }).Count)
+}
+
+function Get-PimScriptDocUrl {
+    # PURE. The script's documentation page at Invardia: <base><Script>/ (no .ps1, trailing slash). A shared hybrid worker
+    # host script has its page under the hybrid-worker documentation base.
+    param([Parameter(Mandatory)][string]$Script)
+    $base = if (Test-HybridWorkerHostScript -Script $Script) { $script:HybridWorkerHostDocBaseUrl } else { $script:PimScriptDocBaseUrl }
+    return ($base + (Get-PimScriptDocName -Script $Script) + '/')
 }
 
 function Get-PimSupportScriptUrl {
@@ -111,6 +136,7 @@ function Get-PimSupportScriptUrl {
     param([Parameter(Mandatory)][string]$Script)
     $name = Get-PimScriptDocName -Script $Script
     if ($name -eq 'Start-PimManagerInstall') { return "$script:PimInstallReleaseDownloadBase$name.ps1" }
+    if (Test-HybridWorkerHostScript -Script $name) { return ($script:HybridWorkerHostSupportBaseUrl + $name + '.ps1') }   # HYBRID-WORKER-1: one shared path
     return ($script:PimSupportScriptBaseUrl + $name + '.ps1')
 }
 
@@ -181,7 +207,20 @@ function Add-PimSupportScriptDocLines {
 function Get-PimScriptVersion {
     # The PIM version this script is: the build stamp in a standalone file, else the solution's VERSION file (resolved
     # from this helper's folder), else 'unknown' (a copied helper with nothing around it -- never a failure).
-    param([string]$Stamp = "$($script:PimScriptDocVersion)", [string]$HelperDir = "$($script:PimScriptDocHelperDir)")
+    # HYBRID-WORKER-1: -Script naming a shared hybrid worker host script answers the HOST's own version instead -- its build
+    # stamp (BUILD-HOST-VERSION), else tools\hybrid-worker-host\VERSION next to this helper's folder, else 'unknown'.
+    param([string]$Stamp = "$($script:PimScriptDocVersion)", [string]$HelperDir = "$($script:PimScriptDocHelperDir)", [string]$Script = '',
+          [string]$HostStamp = "$($script:HybridWorkerHostScriptVersion)")
+    if ("$Script".Trim() -and (Test-HybridWorkerHostScript -Script $Script)) {
+        if ("$HostStamp".Trim()) { return "$HostStamp".Trim() }
+        if ("$HelperDir".Trim()) {
+            try {
+                $hf = Join-Path (Join-Path (Split-Path $HelperDir -Parent) 'hybrid-worker-host') 'VERSION'
+                if (Test-Path -LiteralPath $hf -PathType Leaf) { $hv = "$([IO.File]::ReadAllText($hf))".Trim(); if ($hv) { return $hv } }
+            } catch { }
+        }
+        return 'unknown'
+    }
     if ("$Stamp".Trim()) { return "$Stamp".Trim() }
     if ("$HelperDir".Trim()) {
         try {
@@ -222,7 +261,7 @@ function Write-PimScriptBanner {
     }
     $global:PimScriptBannerOwner = $name
     $env:PIM_SCRIPT_BANNER_PID = "$PID"
-    Write-Host (Get-PimScriptBannerText -Script $name -Version (Get-PimScriptVersion))
+    Write-Host (Get-PimScriptBannerText -Script $name -Version (Get-PimScriptVersion -Script $name))
     return $true
 }
 

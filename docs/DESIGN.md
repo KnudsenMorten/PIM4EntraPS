@@ -2167,6 +2167,24 @@ A new KDS root key is usable by the domain controllers only ~10 hours after it i
 gMSAs will work, and the one-command deploy waits for it before Configure (the backdated key is a single-DC lab shortcut
 only, never the default).
 
+**Who may fetch a gMSA's password.** The AD step writes each gMSA's password-access list itself (LDAP, no AD module): owner
+BUILTIN\Administrators and one allow entry for the identity's `-PrincipalsAllowedAccess` group with the full access mask
+`0xF01FF` -- the same descriptor `New-ADServiceAccount` writes. (Before the fix in the next release the mask was `0x3`, and a
+worker in the group was refused when it installed the gMSA, NTSTATUS `0xC0000022`.) A re-run of the AD step reads an
+existing gMSA's list and repairs **only** that earlier descriptor, exactly as PIM wrote it; any other list belongs to the
+domain and is reported, never changed.
+
+**The one-time join blob.** For an Azure VM host the AD step creates the computer account (`djoin /provision`) and prints
+the offline-join blob between `ODJ-BLOB-BEGIN` / `ODJ-BLOB-END`. The blob is a one-time secret, so it is written to the
+console only and never reaches the run's log file. Because of that the step refuses `-ProvisionOdj`, before it changes
+anything, in a host whose console does not reach the person (PowerShell ISE, a remote session): run it in a PowerShell
+console window on a domain controller.
+
+**PowerShell 7 on a new host.** Configure installs PowerShell 7 from Microsoft's official releases: the highest-version
+stable release that ships a `win-x64` MSI (the newest release does not always carry one), checked for a valid Microsoft
+Authenticode signature before it is installed. Configure itself runs in Windows PowerShell 5.1 there, so the release list
+is read in a way that works in both.
+
 **Jobs and tasks.**
 
 | Job | Cadence | Task / identity | What it does |
@@ -4366,6 +4384,11 @@ keeps every job's cadence, because the covering pass read the live tenant moment
 **Optional external scheduler (fallback, not default):** the same engine
 entrypoints can be invoked by a **cron / scheduled task on the management VM** or
 an **Azure Automation runbook** for shops that prefer scheduling outside the app.
+
+**The next run counts from the finish** *(moved from the framework 2026-11-29: SCHED-1.3)*. A job's next run is the time
+its last run FINISHED plus its interval (`Get-PimNextRunAfterRun -FinishedUtc`, recorded as `lastFinishedUtc`), not the
+start of the tick that ran it; a cadence change re-derives the next run from that finish. The Jobs view says "Every (min)
+after it finishes".
 
 ### 11.3a Run history + the Manager Jobs tab (read model)
 
@@ -8306,6 +8329,16 @@ Optional sink: events can additionally be forwarded to a Log Analytics custom ta
 (config-gated, off by default; §18.8). Manager: **Audit & Settings → Audit trail**, a filterable,
 exportable read-only viewer (Reader role may view; §18.11).
 
+**Retention, scoped reading and an audited export** *(moved from the framework 2026-11-29: AUDIT-1.3, AUDIT-1.4)*. By
+default every row is kept forever. The one deliberate delete path is the scheduled `audit-retention` job: when the setting
+`AuditRetentionMonths` is set (13 months or more; 1-12 is refused, 0 / empty = keep everything) it deletes rows older than
+that, at most 50,000 per run, and records `audit.retention` (cutoff, deleted, remaining) in the trail it pruned. The
+database itself refuses a delete unless the session carries the retention marker and every row touched is older than the
+setting. A delegated (scoped) administrator reads only their own actions and the events whose target is a department,
+group or admin they own; a whole-table save that names no single object is not shown (fail closed). The CSV export and
+"Print as evidence" stay Admin-only and are themselves audited (`audit.export` / `audit.print`, with the filter and the row
+count; the rows are not copied).
+
 ### 17.12 Manager RBAC — Reader / Admin / SuperAdmin
 
 - **Identity**: hosted, the acting identity is the Easy Auth principal of the request (verified,
@@ -10413,7 +10446,7 @@ trail, written by both the engine `Write-PimAuditEvent` and the Manager
 > **Where the trail lives.** The store is the database table `pim.AuditEvents`, created
 > by the common store initialiser alongside the desired-state tables — audit is a
 > standard feature of every topology, not an add-on for the largest one. It is
-> append-only by intent: there is a writer and a reader and deliberately no update or
+> append-only by intent (the one exception is the opt-in retention job, §17.11): there is a writer and a reader and deliberately no update or
 > delete helper. There is no audit file in any mode (SQL-only). A file-based installation
 > that moves to the database carries its existing history across with
 > `Import-PimAuditFileTrail.ps1`, which preserves each event's original timestamp and
@@ -11497,7 +11530,17 @@ unresolvable and its assignments are already gone), and repairs them after the r
 The portal's built-in sign-in (Container Apps authentication) has **no client secret**: the sign-in app
 registration trusts the web identity `id-pim-web` by a federated credential, and the platform signs in
 with it (`Set-PimManagerEasyAuth.ps1` sets this up and removes the old `easyauth*` client secrets once
-the new sign-in reads back). Nothing expires on a timer. The text below describes the rotation that an
+the new sign-in reads back). Nothing expires on a timer.
+
+**The portal must run, not just be configured.** Turning the sign-in on can change a copy of the portal
+that is still starting, and that copy can get stuck. So the setup does not stop when Azure accepts the
+change: it waits until every running copy of the portal is up and ready. It reads each copy, because the
+old copy can report healthy while the new one is still starting. A stuck copy is restarted once. If it
+is still stuck, the setup stops and asks for the install to be run again. A portal that scales down to
+nothing when idle has no running copy to read; the first request starts one, and the setup's checks
+allow that first request extra time.
+
+The text below describes the rotation that an
 installation set up before this change needed, until its next setup run.
 
 It is the one thing in the design that fails on a timer. Today it is **reported, then renewed by a
@@ -12020,6 +12063,12 @@ through exactly the same checks as any other, so the heartbeat answer alone can 
 note is removed once the new licence is installed. A missing or malformed answer changes nothing, and a rejection still
 stops further requests until the administrator asks again.
 
+**Timing.** Invardia says when to ask again (`pollAfterSeconds`); PIM never asks faster than its 30-minute job, and a
+check is due within 60 seconds of the time Invardia named, so a run that starts a few seconds early still asks (before
+the fix in the next release such a run waited another half hour). When a run installs a licence it queues the
+`install-key` job at once (the same queue as *Run now*), so the install key that comes with a Pro licence is claimed in
+the same scheduler run instead of on that job's 6-hourly schedule -- a hybrid worker installs only once the key is there.
+
 ### 29.2 The Invardia support link (job `uplink`, feature `telemetry.uplink`)
 Every hour PIM sends one report per job that ran since the last send, and every hour a heartbeat. A job that ran many times
 sends one report: *failed* if any of its runs failed (with that run's failure), *warning* if one was held for approval,
@@ -12222,6 +12271,14 @@ next heartbeat. The hosted engine sends the list; an installation that still run
 sends the cleared records but not the list, and says so once in its log. None of this changes what a guard does, or when
 a hold is recorded or cleared.
 
+**Switches for added fields, and the asset counts** *(moved from the framework 2026-11-29: §8.5, §8.11, §12.22)*. A run
+report carries `FixKind` (the kind of fix Invardia should raise), on by default; `PIM_UPLINK_FIXKIND` = 0 / false / off / no
+switches it off. Every other additive field hangs on ONE switch, `PIM_UPLINK_ADDITIVE` (on by default; 0 / false / off / no
+sends the records exactly as before): when Invardia refuses a record as invalid because of an added field, the record is
+sent once more in its old form and the additive fields then stay off for 24 hours. The heartbeat's asset counts (users,
+guests, service principals, groups, plus total and disabled users) are recorded by the engine's tenant-cache refresh and
+sent with the heartbeat -- PIM sends only what it already reads.
+
 ### 29.3 Pro updates from Invardia (job `install-key`, feature `updates.invardia`, `PIM_UPDATE_SOURCE=invardia`)
 A Pro installation takes its updates from Invardia's update platform; it is the only supported update source. PIM owns the
 release: PIM decides which version goes to which ring, and Invardia signs and serves what PIM published (one signed
@@ -12336,6 +12393,28 @@ end time. A value PIM does not know (the next start, steps done and total) is le
 the engine's own run history and its lock progress marks -- no new right, no Azure read. Its own switch
 `PIM_UPLINK_PIPELINE` (on by default on rings 0-3; 0 / false / off / no switches it off; a refusal naming it holds just
 that field for 24 hours).
+
+**"Update now" and the major-version rule** *(moved from the framework 2026-11-29: §8.18, PUB-8)*. The engine has no right
+to start the updater, so the updater checks for itself: its schedule runs every 15 minutes on the minutes of its nightly
+time, and each slot asks Invardia whether an "update now" was raised for this installation or its ring. It acts at most once
+per raised signal (marked before the update starts); a failed update is not retried by the signal, the next slot or the
+nightly run is. The heartbeat reports `UpdatePending { signal, raisedAt, startedUtc }`. Every update path refuses a MAJOR
+version jump when the running major is 3 or higher (`Test-PimUpdateMajorJump`); a move from 2.x to 3.0 is allowed (the
+renumbering of 2026-10-28 carried no breaking change), as is any move inside one major. A planned major is let through only
+by `PIM_UPDATE_ALLOW_MAJOR=1`, set on purpose for one environment.
+
+**A forced update** (framework UPDATE-NOW). The owner can force one installation to update at once. Invardia marks the
+installation's own update signal as forced; the 15-minute check sees the mark, reads the signal, and then:
+
+1. It respects the customer's own switches. When "Pro updates from Invardia" or "Scheduled jobs" is off, nothing is
+   updated, and the installation reports at once, once per forced signal, that updates are switched off there.
+2. Otherwise it stops every running PIM job run, the same way an update stops a run on an older version, and goes on only
+   when it has read back that they ended. The forced signal is marked as handled only after that, so a stop that fails
+   never uses the force up.
+3. It installs the version the installation's ring approves, from the ring's signed release only. A hold set by PIM
+   itself, or by support for an incident, does not stop it, and the report says so.
+4. After a healthy update it queues one full run and sends the heartbeat at once, with the outcome in
+   `UpdatePending.force` (fixed values only).
 ### 29.4 Get support: a ticket opened from PIM Manager
 
 A **Get support** button opens a support ticket at Invardia. It is the third kind of call an installation can make, and
@@ -12865,6 +12944,13 @@ the calling application is registered.
 Every release is published with a fingerprint of the engine code and `engineChanged`; a publish whose answer is lost is
 read back before any retry. Rings 0 and 1 take every release; rings 2 and 3 take only a version the release owner marked
 APPROVED, inside named waves, with evidence collected after an engine change **(in build)**.
+
+*Moved from the framework 2026-11-29 (§12.11e item 3, §12.22).* After a release whose engine code changed, PIM is in
+**release mode** for 4 hours (the same start as Strict guard mode, 32.2): the uplink job runs, and the heartbeat goes, every
+15 minutes instead of hourly (an interval already set shorter is kept). PIM's components are its **engine scopes**: the
+publish call and the ring call carry `changedScopes[]` (a change to a core engine file = all scopes), and each scope is
+*Testing* after a change and *Stable* after three good daily runs with no code change. The `engineChanged` value on the
+publish call has its own switch, `PIM_PUBLISH_ENGINECHANGED`, so it can be turned off without a release.
 
 ### 32.7 The manual inside the portal
 

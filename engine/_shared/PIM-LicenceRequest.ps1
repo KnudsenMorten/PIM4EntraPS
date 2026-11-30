@@ -59,7 +59,10 @@ function Get-PimLicenceRequestDecision {
     $st = "$($State.status)"
     if ($st -eq 'Pending' -and $HasToken) {
         $next = $null; try { if ("$($State.nextPollUtc)") { $next = ([datetime]"$($State.nextPollUtc)").ToUniversalTime() } } catch { }
-        if ($next -and $NowUtc -lt $next) { return @{ action = 'none'; reason = "waiting for Invardia (next check $($next.ToString('u')))"; clearHint = $clear } }
+        # lab 2026-11-29 (finding k): the job runs every 30 min = Invardia's pollAfter, and nextPollUtc is stamped a few seconds
+        # AFTER a run starts -- so the next run came 4 s "early", did nothing, and an approved licence waited another 30 min.
+        # A poll is due within 60 s of its time.
+        if ($next -and $NowUtc.AddSeconds(60) -lt $next) { return @{ action = 'none'; reason = "waiting for Invardia (next check $($next.ToString('u')))"; clearHint = $clear } }
         return @{ action = 'pull'; reason = 'a request is pending at Invardia'; clearHint = $clear }
     }
     # 2026-10-16 (owner via Invardia: "i chose community edt to a test environment" / "but get license req mail"): a COMMUNITY install
@@ -368,6 +371,13 @@ function Invoke-PimLicenceHttp {
     }
 }
 
+function Test-PimLicenceInstalledNow {
+    <# PURE. $true when this run of the cycle installed a licence (a pull whose state is now Installed), never on -WhatIf. #>
+    param($Result, [bool]$WhatIf = $false)
+    if ($WhatIf -or -not $Result) { return $false }
+    return [bool]("$($Result.action)" -eq 'pull' -and $Result.ok -and "$($Result.state.status)" -eq 'Installed')
+}
+
 function Invoke-PimLicenceRequestJob {
     <#
       Job 'licence-request' (every 30 min -- Invardia's poll interval). Inert unless the feature 'licence.autoRequest' is ON.
@@ -396,5 +406,12 @@ function Invoke-PimLicenceRequestJob {
     $base = "$(& $get 'LicenceRequestBaseUrl')".Trim()
     $r = Invoke-PimLicenceRequestCycle -Http { param($m, $u, $b, $h) Invoke-PimLicenceHttp -Method $m -Url $u -Body $b -Headers $h } -GetSetting $get -SetSetting $set -StoreLicence $store `
             -Version $ver -Enabled $true -NowUtc $NowUtc -BaseUrl $base -CreateSetting $create
-    [pscustomobject]@{ ran = ($r.action -ne 'none'); whatIf = [bool]$WhatIf; detail = "licence-request: $($r.action) -- $($r.message)" }
+    # lab 2026-11-29 (finding l): the install key is claimed WITH the licence (job install-key, every 6 h) -- after a licence
+    # arrived the hybrid worker waited up to 6 h for it. A freshly installed licence queues an install-key run at once (the
+    # same queue Run now uses); that job decides by itself whether a claim is needed.
+    $kq = ''
+    if ((Test-PimLicenceInstalledNow -Result $r -WhatIf ([bool]$WhatIf)) -and (Get-Command Add-PimJobTrigger -ErrorAction SilentlyContinue)) {
+        try { [void](Add-PimJobTrigger -Type 'install-key' -Reason 'licence installed' -JobName 'install-key' -NowUtc $NowUtc); $kq = ' (install-key queued)' } catch { $kq = " (install-key not queued: $((("$($_.Exception.Message)") -split "`n")[0]))" }
+    }
+    [pscustomobject]@{ ran = ($r.action -ne 'none'); whatIf = [bool]$WhatIf; detail = "licence-request: $($r.action) -- $($r.message)$kq" }
 }

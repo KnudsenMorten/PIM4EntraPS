@@ -200,7 +200,10 @@
   /* WHATS-NEW-1 (framework): the small "New" label on the What's new entry after an update, until the page is opened once.
      A word, not a number (menu numbers stay errors / actions only). */
   .pim-wn-new { display:inline-block; margin-left:6px; padding:0 6px; height:15px; line-height:15px; border-radius:10px;
-    background:#ddf4ff; color:#0969da; border:1px solid #54aeff; font-size:10px; font-weight:600; vertical-align:middle; }
+    background:#1B4FE4; color:#ffffff; border:1px solid #1B4FE4; font-size:10px; font-weight:600; vertical-align:middle; }
+  /* WHATS-NEW-1 point 2 (owner 2026-11-29: "red makes peope think something is wrong, standardize across all"): the "New" pill is
+     Invardia brand blue #1B4FE4 with white text -- never red / amber (reserved for problems). PIM Manager has no dark theme;
+     the framework's dark value #4493F8 applies only where a product has one. */
   .pim-wn-new[hidden] { display:none; }
   /* WHATS-NEW-1: the shared renderer (tools/pim-manager/whatsnew/whats-new.css, Invardia's, unchanged) themed with PIM
      Manager's own colours -- ONLY through its --wn-* custom properties. PIM Manager has no dark theme, so this light set

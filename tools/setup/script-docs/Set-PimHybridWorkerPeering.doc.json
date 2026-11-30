@@ -3,7 +3,7 @@
   "product": "pim",
   "title": "PIM for Active Directory: show, cut or restore the hybrid worker's network reach",
   "purpose": "Shows, cuts or restores the hybrid worker's network reach by turning its VNet peerings off and on, without deleting anything.",
-  "whenToRun": "-State Show to check the Azure VM worker's peerings after the build; -State Disconnected to stop the worker acting at once (its AD jobs then fail visibly); -State Connected to restore. Not used for an Azure Arc worker (its network is yours).",
+  "whenToRun": "DEPRECATED (kept one release, HYBRID-WORKER-1): a thin wrapper that forwards every parameter to the shared host setup Set-HybridWorkerHostPeering.ps1 (tools/hybrid-worker-host), keeping its old default names; use that script. -State Show to check the Azure VM worker's peerings after the build; -State Disconnected to stop the worker acting at once (its AD jobs then fail visibly); -State Connected to restore. Not used for an Azure Arc worker (its network is yours).",
   "standalone": false,
   "sourcePath": "tools/pim-hybrid-worker/Set-PimHybridWorkerPeering.ps1",
   "runAs": [

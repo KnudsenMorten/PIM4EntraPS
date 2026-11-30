@@ -271,6 +271,62 @@ function Get-PimRevisionRestartVerdict {
     if (-not $still.Count) { return @{ ok = $true; done = $true; reason = "replica(s) replaced ($($b.Count) before, $($a.Count) now)" } }
     return @{ ok = $false; done = $false; reason = "the replica(s) running before the restart are still running: $($still -join ', ')" }
 }
+function Get-PimEaRevisionReadyVerdict {
+    <#
+      PURE (finding (m), EPS live 2026-11-29). Does the Manager RUN on the new sign-in configuration? A PUT of authConfigs while
+      a revision is still starting changes that revision IN PLACE (the sign-in sidecar is added to its pod); EPS saw the app
+      container stuck in ImagePullBackOff, the revision ActivationFailed after 10 min and the web app answering 503. ARM's
+      provisioningState says nothing about that, and neither does healthState alone: the OLD pod reads Healthy while the changed
+      pod is still pulling or being created -- so every REPLICA is read.
+      -Revision: the latest revision (ARM object); -Replicas: its replicas (ARM objects, .properties.containers[]);
+      -MinReplicas: the app's template.scale.minReplicas (0 = on demand); -ReplicasRead: $false when the replica list could not
+      be read (an ARM error) -- then nothing is judged from "no replica".
+      -> @{ state = ready | wait | stuck; idle (bool: no replica, scaled to zero); reason }
+         stuck = a failed revision or a replica container that cannot start (image pull / crash back-off): the caller restarts
+         once, after two stuck reads in a row (a single ErrImagePull / CrashLoopBackOff read can be transient).
+    #>
+    param($Revision, [object[]]$Replicas = @(), [int]$MinReplicas = 0, [bool]$ReplicasRead = $true)
+    if (-not $Revision -or -not $Revision.properties) { return @{ state = 'wait'; idle = $false; reason = 'the latest revision cannot be read yet' } }
+    $p = $Revision.properties
+    $ps = "$($p.provisioningState)".Trim(); $rs = "$($p.runningState)".Trim(); $hs = "$($p.healthState)".Trim(); $det = "$($p.runningStateDetails)".Trim()
+    $name = "$($Revision.name)".Trim()
+    # the known failed values only -- free text in runningStateDetails ("probe failed, retrying") is not a failed revision
+    if ($ps -match '(?i)^failed$' -or $rs -match '(?i)^(failed|activationfailed)$' -or $det -match '(?i)\bActivationFailed\b') {
+        return @{ state = 'stuck'; idle = $false; reason = "revision $name reads provisioning '$ps', running '$rs'$(if ($det) { " ($det)" })" }
+    }
+    if ($ps -match '(?i)^(provisioning|deprovisioning)$') { return @{ state = 'wait'; idle = $false; reason = "revision $name is still $($ps.ToLowerInvariant())" } }
+    if (-not $ReplicasRead) { return @{ state = 'wait'; idle = $false; reason = "the replicas of revision $name could not be read" } }
+    $reps = @(@($Replicas) | Where-Object { $_ })
+    $waiting = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $reps) {
+        $rn = "$($r.name)".Trim()
+        $bad = '(?i)ImagePullBackOff|ErrImagePull|InvalidImageName|CrashLoopBackOff|CreateContainerConfigError|CreateContainerError'
+        if ("$($r.properties.runningStateDetails)" -match $bad) { return @{ state = 'stuck'; idle = $false; reason = "replica ${rn}: $($r.properties.runningStateDetails)" } }
+        foreach ($c in @(@($r.properties.initContainers) + @($r.properties.containers) | Where-Object { $_ })) {
+            $cd = "$($c.runningStateDetails)".Trim()
+            if ($cd -match '(?i)ImagePullBackOff|ErrImagePull|InvalidImageName|CrashLoopBackOff|CreateContainerConfigError|CreateContainerError') {
+                return @{ state = 'stuck'; idle = $false; reason = "replica $rn, container $($c.name): $cd" }
+            }
+        }
+        $notRun = @(@($r.properties.containers) | Where-Object { $_ -and ("$($_.runningState)" -notmatch '(?i)^running$' -or "$($_.ready)" -notmatch '(?i)^true$') })
+        if ("$($r.properties.runningState)" -notmatch '(?i)^running$' -or $notRun.Count) {
+            $why = @($notRun | ForEach-Object { "$($_.name) $($_.runningState)$(if ("$($_.runningStateDetails)".Trim()) { " ($($_.runningStateDetails))" })" }) -join ', '
+            $waiting.Add("$rn$(if ($why) { ": $why" } else { " $($r.properties.runningState)" })")
+        }
+    }
+    if (-not $reps.Count) {
+        # ON DEMAND (WEBAPP-ONDEMAND-1): a revision scaled to zero has no replica to read; nothing is stuck, and the next request
+        # starts a replica from the new configuration (the smoke allows its cold start). PROVISIONAL until EPS reports what an
+        # idle revision reads live (finding (m)).
+        # a revision still starting (Processing / Activating / Degraded) has not listed its first replica yet: not idle
+        if ($MinReplicas -le 0 -and $rs -match '(?i)^(processing|activating|degraded)$') { return @{ state = 'wait'; idle = $false; reason = "revision $name is still starting ($rs)" } }
+        if ($MinReplicas -le 0) { return @{ state = 'ready'; idle = $true; reason = "revision $name is scaled to zero (on demand): no replica to read; the next request starts one on the new configuration" } }
+        return @{ state = 'wait'; idle = $false; reason = "revision $name has no replica running yet" }
+    }
+    if ($waiting.Count) { return @{ state = 'wait'; idle = $false; reason = "replica(s) not running yet: $($waiting -join '; ')" } }
+    if ($hs -match '(?i)^unhealthy$') { return @{ state = 'wait'; idle = $false; reason = "revision $name reads Unhealthy" } }
+    return @{ state = 'ready'; idle = $false; reason = "revision $name runs: $($reps.Count) replica(s), every container running and ready" }
+}
 function Get-PimManagerMembersGroupSpec {
     # PURE. The dynamic "every member, no guests" group -- the body POSTed to /groups, and the rule it must still carry.
     param([string]$DisplayName = 'PIM4EntraPS Manager users (members, no guests)', [string]$MailNickname = 'pim4entraps-manager-members')
@@ -843,6 +899,7 @@ if (-not $WhatIfPreference -and "$appId".Trim()) {
 # 2024-10-02-preview: the token store's managed identity exists only from that version -- an older read-modify-write drops it.
 # excludedPaths = EXACTLY the protected-resource metadata documents (Get-PimBuiltinAuthExcludedPaths); anything else is removed.
 $authPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$App/authConfigs/current"
+$script:PimEaAuthPutAt = $null
 if ($PSCmdlet.ShouldProcess($App, 'put Microsoft built-in authentication on (the standard)')) {
     Step 'built-in authentication ON: RedirectToLoginPage, no client secret, token store, account picker, 8-hour session'
     $authBefore = Invoke-PimSetupArm -Path $authPath -ApiVersion $script:PimBa.authApi -NotFoundOk -ErrorAsNull
@@ -857,6 +914,7 @@ if ($PSCmdlet.ShouldProcess($App, 'put Microsoft built-in authentication on (the
         $authProps = New-PimBuiltinAuthConfig -TenantId $TenantId -ClientId $appId -SecretSettingName $script:PimBa.secretName `
                          -BlobContainerUri $script:PimEaBlobUri -WebIdentityResourceId "$($script:PimEaWeb.resourceId)" -ExcludedPaths $keepEx
         [void](Invoke-PimEaBusyRetry -Write { Invoke-PimSetupArm -Method PUT -Path $authPath -ApiVersion $script:PimBa.authApi -Body @{ properties = $authProps } })
+        $script:PimEaAuthPutAt = Get-Date   # finding (m): the wait in 6b2 holds "ready" until the change can have reached the pod
     } catch {
         $result.reason = "turning built-in authentication on failed: $($_.Exception.Message)"
         Write-ResultFile; throw "Set-PimManagerEasyAuth: $($result.reason)"
@@ -929,6 +987,60 @@ if (-not $WhatIfPreference) {
         }
         Note "set and read back$(if ($front) { '; the opt-in sign-in front container was removed (built-in sign-in is in front now)' })$(if ($leftover.Count) { "; leftover settings removed: $($leftover -join ', ')" })"
     } else { Note 'already set' }
+
+    # ---- 6b2. the Manager RUNS on the new configuration (finding (m)) ------------------------------------------------------
+    # ARM's "Succeeded" above is the RESOURCE, not the pod: the sign-in PUT can change a revision that is still starting in
+    # place and leave it stuck (EPS live 2026-11-29: ImagePullBackOff -> ActivationFailed -> 503). Wait until every replica
+    # of the latest revision runs; a stuck revision is restarted ONCE; still stuck = stop, and the admin runs the install again.
+    Step 'wait until the Manager runs on the new sign-in configuration (every replica, not only the revision health)'
+    # Ready counts only when it holds: two ready reads at least 60 s apart (the sign-in change reaches the pod 1-3 min after
+    # the PUT -- a single read a few seconds after it can see only the old pod). A stuck read restarts only when it repeats
+    # (one ErrImagePull / CrashLoopBackOff read can be transient). A failed ARM read is a wait, never a verdict.
+    $restartedRev = ''; $deadline = (Get-Date).AddSeconds(600); $graceUntil = Get-Date; $rv = $null; $readySince = $null; $stuckRun = 0
+    while ($true) {
+        $caR = Get-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $App -ErrorAsNull
+        $revName = "$($caR.properties.latestRevisionName)".Trim()
+        $minRep = 0; if ($caR -and $null -ne $caR.properties.template.scale.minReplicas) { $minRep = [int]$caR.properties.template.scale.minReplicas }
+        $revObj = $null; $reps = @(); $repsRead = $false
+        if ($revName) {
+            $revObj = Get-PimArmAcaRevision -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $App -Revision $revName -ErrorAsNull
+            $rr = Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$App/revisions/$revName/replicas" -ApiVersion (Get-PimSetupApiVersion aca) -ErrorAsNull
+            $repsRead = ($null -ne $rr); $reps = @(@($rr.value) | Where-Object { $_ })
+        }
+        $rv = if (-not $caR) { @{ state = 'wait'; idle = $false; reason = "the app $App could not be read" } } else { Get-PimEaRevisionReadyVerdict -Revision $revObj -Replicas $reps -MinReplicas $minRep -ReplicasRead $repsRead }
+        if ($rv.state -eq 'ready') {
+            if (-not $readySince) { $readySince = Get-Date }
+            # held 60 s AND (for a running revision) at least 180 s after the auth PUT: the change reaches the pod 1-3 min after it,
+            # so an earlier "ready" can be only the OLD pod. A revision scaled to zero has no pod for the change to reach.
+            $sincePut = if ($script:PimEaAuthPutAt) { ((Get-Date) - $script:PimEaAuthPutAt).TotalSeconds } else { 999 }
+            if (((Get-Date) - $readySince).TotalSeconds -ge 60 -and ($rv.idle -or $sincePut -ge 180)) { break }
+            Start-Sleep -Seconds 15; continue
+        }
+        $readySince = $null
+        $stuckRun = if ($rv.state -eq 'stuck') { $stuckRun + 1 } else { 0 }
+        $late = (Get-Date) -gt $deadline
+        # after the restart the replaced pod can still read stuck for a while: a stuck read counts only after a grace period
+        if ($restartedRev -and $rv.state -eq 'stuck' -and -not $late -and (Get-Date) -lt $graceUntil) { Start-Sleep -Seconds 15; continue }
+        if (($rv.state -eq 'stuck' -and $stuckRun -ge 2) -or $late) {
+            $why = if ($late -and $rv.state -ne 'stuck') { "not running after 10 minutes: $($rv.reason)" } else { $rv.reason }
+            if ($restartedRev -or -not $revName) {
+                if (-not $revName) { $why = "Azure did not answer the read of the Manager app ($("$($global:PimSetupRestLastError)".Trim())); $why" }
+                $result.reason = "the Manager did not start on the new sign-in configuration$(if ($restartedRev) { ' after one restart' }): $why"
+                Write-ResultFile; throw "Set-PimManagerEasyAuth: $($result.reason). Built-in authentication IS on and protects the Manager. Run the install again."
+            }
+            if (-not $PSCmdlet.ShouldProcess("$App revision $revName", "restart once (stuck: $why)")) {
+                $result.reason = "the Manager is stuck ($why) and the restart was declined"
+                Write-ResultFile; throw "Set-PimManagerEasyAuth: $($result.reason). Built-in authentication IS on and protects the Manager. Run the install again."
+            }
+            Warn "$why -- restarting revision $revName once"
+            try { [void](Invoke-PimArmAcaRevisionAction -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $App -Revision $revName -Action restart) }
+            catch { $result.reason = "the Manager is stuck ($why) and the restart was refused: $($_.Exception.Message)"; Write-ResultFile; throw "Set-PimManagerEasyAuth: $($result.reason). Built-in authentication IS on and protects the Manager. Run the install again." }
+            $restartedRev = $revName; $deadline = (Get-Date).AddSeconds(600); $graceUntil = (Get-Date).AddSeconds(300); $stuckRun = 0
+            Start-Sleep -Seconds 20; continue
+        }
+        Start-Sleep -Seconds 15
+    }
+    Note "$($rv.reason)$(if ($restartedRev) { " (after one restart of $restartedRev)" })"
 
     # ---- 6c. the old Easy Auth client secrets: nothing uses them now -- removed and read back ------------------------
     Step 'remove the old Easy Auth client secrets (nothing uses them any more)'

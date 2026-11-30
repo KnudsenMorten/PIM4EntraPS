@@ -13,6 +13,21 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.77 -- 2026-11-30
+
+- When Invardia support asks your installation to update at once, the status shows the update as started only after the running jobs have stopped.
+
+## 3.1.76 -- 2026-11-30
+
+- Invardia support can ask your installation to update at once. It stops running jobs, installs the version your update ring approves and runs a full check. If Pro updates or scheduled jobs are off, nothing updates and Invardia is told.
+- The hybrid worker records the Active Directory accounts it creates or updates in the audit log, also where its database access is limited to what it needs.
+
+## 3.1.75 -- 2026-11-30
+
+- The hybrid worker now installs on a new Windows server: PowerShell 7 is found from Windows PowerShell 5.1, and the worker's managed service account and the one-time domain join are set up securely.
+- An approved licence is picked up on time, and the hybrid worker gets its install key right after it instead of up to 6 hours later.
+- Turning on the sign-in now waits until PIM Manager really runs, and restarts it once if it got stuck. The setup checks also give a PIM Manager that starts on demand time to wake up.
+
 ## 3.1.74 -- 2026-11-29
 
 - An update no longer waits for a PIM Manager job run that hung or never started: the update stops that one run, tells Invardia support, and goes on.

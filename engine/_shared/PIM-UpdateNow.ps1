@@ -509,6 +509,12 @@ function ConvertFrom-PimUpdateNowSignal {
     $res.scope = $(if ($sc -in @('ring', 'environment')) { $sc } else { 'ring' })
     $by = ("$(Get-PimUpdateNowField $b 'by')" -replace '\s+', ' ').Trim(); if ($by.Length -gt 80) { $by = $by.Substring(0, 80) }
     $res.by = $by
+    # UPDATE-NOW-FORCE-1: force (a real boolean true) counts ONLY on an environment signal -- a ring signal never forces.
+    # forceReason = the owner's words: for the log and the report only, never parsed (Invardia enforces the large-4 rule).
+    $fv = Get-PimUpdateNowField $b 'force'
+    $res.force = [bool]($fv -is [bool] -and $fv -and $res.scope -eq 'environment')
+    $fr = ("$(Get-PimUpdateNowField $b 'forceReason')" -replace '\s+', ' ').Trim(); if ($fr.Length -gt 200) { $fr = $fr.Substring(0, 200) }
+    $res.forceReason = $(if ($res.force) { $fr } else { '' })
     # UPDATE-NOW-HEAD: a STORED record of a /head expedite carries its source + apply / until / sequence / key
     $res.source = 'signal'; $res.apply = ''; $res.until = $null; $res.sequence = 0; $res.key = ''
     if ("$(Get-PimUpdateNowField $b 'source')".Trim() -eq 'head') {
@@ -528,6 +534,7 @@ function ConvertTo-PimUpdateNowSignalRecord {
     if ($null -eq $Signal) { return $null }
     $o = [ordered]@{ updateNow = [bool]$Signal.updateNow; version = "$($Signal.version)"
                      raisedAt = $(if ($Signal.raisedAt) { ([datetime]$Signal.raisedAt).ToString('o') } else { '' }); scope = "$($Signal.scope)" }
+    if ($Signal.force) { $o['force'] = $true; $o['forceReason'] = "$($Signal.forceReason)" }   # UPDATE-NOW-FORCE-1
     if ("$($Signal.source)" -eq 'head') {
         $o['source'] = 'head'; $o['apply'] = "$($Signal.apply)"
         $o['until'] = $(if ($Signal.until) { ([datetime]$Signal.until).ToString('o') } else { '' })
@@ -543,7 +550,7 @@ function ConvertFrom-PimUpdateNowHead {
     #>
     param([AllowNull()][object]$Body)
     $b = ConvertFrom-PimUpdateNowStored $Body
-    $res = @{ ok = $false; version = ''; sequence = [int64]0; wave = ''; apply = ''; until = $null; reason = '' }
+    $res = @{ ok = $false; version = ''; sequence = [int64]0; wave = ''; apply = ''; until = $null; reason = ''; force = $false }
     if ($null -eq $b -or $b -is [string] -or $b -is [ValueType]) { return $res }
     $res.ok = $true
     $v = "$(Get-PimUpdateNowField $b 'version')".Trim(); if ($v -match '^\d+(\.\d+){1,5}$') { $res.version = $v }
@@ -556,8 +563,123 @@ function ConvertFrom-PimUpdateNowHead {
         $res.until = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $x 'until')
         $r = ("$(Get-PimUpdateNowField $x 'reason')" -replace '\s+', ' ').Trim(); if ($r.Length -gt 120) { $r = $r.Substring(0, 120) }
         $res.reason = $r
+        # UPDATE-NOW-FORCE-1 (Invardia 2026-11-30): expedite.force === true = this install's newest live ENVIRONMENT signal
+        # carries a live force -> the quick check reads GET /signal for force / forceReason / version. Only a real boolean true.
+        $fv = Get-PimUpdateNowField $x 'force'
+        $res.force = [bool]($fv -is [bool] -and $fv -and $res.apply -eq 'now')
     }
     return $res
+}
+
+function Get-PimUpdateNowForceDecision {
+    <#
+      PURE. UPDATE-NOW-FORCE-1 (framework UPDATE-NOW, owner 2026-11-29 "yes, add it to framework now"; point 6 + boundary,
+      Invardia 2026-11-30). What does a FORCED environment signal do here?
+        -Signal          the parsed /signal (force, forceReason, raisedAt, version)
+        -UpdatesFeatureOn  feature 'updates.invardia' (Pro updates from Invardia) -- a CUSTOMER switch
+        -JobsFeatureOn     feature 'scheduler.jobs' (Scheduled jobs = the jobs master switch) -- a CUSTOMER switch
+        -UpdaterDisabled   the updater job is disabled -- a CUSTOMER switch
+        -Hold              PIM_UPDATE_HOLD=1 -- PIM's own / staff hold, NOT the customer's: a force goes past it, the report names it
+        -ReportedRaisedAt  the raisedAt this install last reported a refusal for (once per raisedAt)
+      -> @{ force; act ('update' | 'refuse' | 'none'); reportNow; line; overriddenHold; setting }
+         refuse = a customer switch is off: NOT updated, and the line is reported AT ONCE, once per raisedAt -- never silent.
+    #>
+    param([AllowNull()][hashtable]$Signal, [bool]$UpdatesFeatureOn = $true, [bool]$JobsFeatureOn = $true, [bool]$UpdaterDisabled = $false,
+          [bool]$Hold = $false, [AllowNull()][object]$ReportedRaisedAt = $null)
+    $out = @{ force = $false; act = 'none'; reportNow = $false; line = ''; overriddenHold = $false; setting = '' }
+    if ($null -eq $Signal -or -not $Signal.force) { return $out }
+    $out.force = $true
+    $why = $(if ("$($Signal.forceReason)".Trim()) { "forced by the owner: $("$($Signal.forceReason)".Trim())" } else { 'forced by the owner' })
+    $off = @()
+    if (-not $UpdatesFeatureOn) { $off += "feature 'updates.invardia' (Pro updates from Invardia) is off" }
+    if (-not $JobsFeatureOn)    { $off += "feature 'scheduler.jobs' (Scheduled jobs) is off" }
+    if ($UpdaterDisabled)       { $off += 'the updater job is disabled' }
+    if ($off.Count) {
+        $out.act = 'refuse'; $out.setting = ($off -join '; ')
+        $out.line = "NOT updated: updates are switched off at this install ($($out.setting)) -- $why ($($Signal.version))"
+        $rep = ConvertTo-PimUpdateNowUtc $ReportedRaisedAt
+        $out.reportNow = -not ($null -ne $rep -and $null -ne $Signal.raisedAt -and $rep -eq $Signal.raisedAt)
+        return $out
+    }
+    $out.act = 'update'; $out.overriddenHold = [bool]$Hold
+    $out.line = "update now: $why -- $($Signal.version) is installed now$(if ($Hold) { ', past the update hold (PIM_UPDATE_HOLD)' })"
+    return $out
+}
+
+function Stop-PimUpdateNowForceRuns {
+    <#
+      UPDATE-NOW-FORCE-1 step 1 ("cancel the running engine run ... and confirm it ended"). The SAME stop the updater already
+      uses for a run on another version (PIM-ArmContainerApps.ps1 Stop-PimAcaJobOtherVersionExecutions, PIM 100.166 (b) /
+      framework 12.24): ARM POST <job>/executions/<name>/stop for every execution of -JobIds that is Running / Processing; the
+      scheduler then closes their 'running' records as interrupted by the update (never a failure; they run again on the new
+      code). Then the executions are READ AGAIN until none is Running / Processing (bounded by -MaxWaitSeconds): ok only when
+      every one is confirmed ended. Never the updater's own job (the caller leaves it out). Never throws.
+      -Arm param($Method, $Path) -> GET: the list's items; POST: the answer. -Sleep param($s).
+      Returns @{ ok; stopped[]; failed[]; stillRunning[]; line }.
+    #>
+    param([string[]]$JobIds = @(), [Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          [int]$MaxWaitSeconds = 180, [int]$PollSeconds = 15, [string]$ApiVersion = '2024-03-01')
+    $out = @{ ok = $false; stopped = @(); failed = @(); stillRunning = @(); line = '' }
+    $live = { param($jid)
+        $l = @(& $Arm 'GET' "$jid/executions?api-version=$ApiVersion")
+        @(foreach ($x in $l) { if ($x -and $x.PSObject.Properties['value']) { @($x.value) } elseif ($x) { $x } }) |
+            Where-Object { $_ -and "$($_.properties.status)".Trim() -match '^(?i)(Running|Processing)$' -and "$($_.name)".Trim() } }
+    try {
+        $stopped = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]
+        foreach ($jid in @($JobIds | Where-Object { "$_".Trim() })) {
+            $run = @(); try { $run = @(& $live $jid) } catch {
+                # review A L5: a job that does not exist (404) is not here -- the same rule as the schema quiesce; any other error = failed
+                if ("$($_.Exception.Message)" -match '(?i)\b404\b|NotFound|ResourceNotFound') { continue }
+                $failed.Add("$(("$jid" -split '/')[-1]): the runs could not be listed"); continue }
+            foreach ($e in $run) {
+                try { [void](& $Arm 'POST' "$jid/executions/$($e.name)/stop?api-version=$ApiVersion"); $stopped.Add("$($e.name)") }
+                catch { $m = "$($_.Exception.Message)"; if ($m -match '(?i)\b404\b|NotFound') { $stopped.Add("$($e.name) (already ended)") } else { $failed.Add("$($e.name): $((($m) -split "`n")[0])") } }
+            }
+        }
+        $out.stopped = @($stopped.ToArray()); $out.failed = @($failed.ToArray())
+        if ($failed.Count) { $out.line = "force: NOT every running run could be stopped ($($failed -join '; ')) -- the update is NOT started"; return $out }
+        $waited = 0; $still = @()
+        while ($true) {
+            $still = @(); $readOk = $true
+            foreach ($jid in @($JobIds | Where-Object { "$_".Trim() })) { try { $still += @(& $live $jid | ForEach-Object { "$($_.name)" }) } catch { if ("$($_.Exception.Message)" -notmatch '(?i)\b404\b|NotFound|ResourceNotFound') { $readOk = $false } } }
+            if ($readOk -and -not $still.Count) { break }
+            if ($waited -ge $MaxWaitSeconds) { break }
+            & $Sleep $PollSeconds; $waited += $PollSeconds
+        }
+        $out.stillRunning = @($still)
+        if (-not $readOk) { $out.line = 'force: the runs could not be read back -- the update is NOT started (it is tried again next slot)'; return $out }
+        if ($still.Count) { $out.line = "force: still running after ${MaxWaitSeconds}s: $($still -join ', ') -- the update is NOT started (it is tried again next slot)"; return $out }
+        $out.ok = $true
+        $out.line = $(if ($stopped.Count) { "force: $($stopped.Count) running run(s) stopped and confirmed ended ($($stopped -join ', '))" } else { 'force: no PIM run was running' })
+    } catch { $out.line = "force: the running runs could not be stopped ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is NOT started" }
+    return $out
+}
+
+function Add-PimUpdateNowFullRunTrigger {
+    <#
+      UPDATE-NOW-FORCE-1 step 3 ("start a full run"): queue ONE full run -- the same SchedulerTriggers record a "Run now" on
+      the full-reconcile job writes (type engine-full, scope All, job full-reconcile; PIM-Scheduler.ps1 Add-PimJobTrigger), so
+      the engine's next tick runs it under the job's own name. Compare-and-set on the stored text (a tick draining the list
+      at the same moment is never overwritten); an equal pending trigger = nothing written. Never throws.
+      Seams: -GetRaw { } -> the stored text or $null; -SetIfUnchanged { param($New, $Expected) } -> rows written (1 = won).
+      Returns @{ ok; queued; line }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$GetRaw, [Parameter(Mandatory)][scriptblock]$SetIfUnchanged, [string]$Reason = 'forced update', [datetime]$NowUtc = [datetime]::UtcNow, [int]$Attempts = 6)
+    $out = @{ ok = $false; queued = $false; line = '' }
+    try {
+        for ($i = 0; $i -lt $Attempts; $i++) {
+            $raw = & $GetRaw
+            $cur = @(); if ("$raw".Trim()) { try { $p = "$raw" | ConvertFrom-Json; if ($p -is [string]) { $p = $p | ConvertFrom-Json }; $cur = @($p | Where-Object { $null -ne $_ }) } catch { $out.line = 'full run: the queued runs could not be read -- not queued (the next scheduled full run takes it)'; return $out } }
+            if (@($cur | Where-Object { "$($_.type)" -eq 'engine-full' -and "$($_.scope)" -eq 'All' }).Count) { $out.ok = $true; $out.line = 'full run: already queued'; return $out }
+            $new = @($cur) + @([pscustomobject][ordered]@{ type = 'engine-full'; scope = 'All'; reason = "$Reason"; requestedUtc = $NowUtc.ToUniversalTime().ToString('o'); job = 'full-reconcile' })
+            $json = ConvertTo-Json -InputObject @($new) -Depth 6 -Compress
+            $n = 0; try { $n = [int](& $SetIfUnchanged $json $raw) } catch { $n = 0 }
+            if ($n -ge 1) { $out.ok = $true; $out.queued = $true; $out.line = 'full run: queued (full-reconcile; the engine''s next tick runs it)'; return $out }
+            Start-Sleep -Milliseconds (40 * ($i + 1))
+        }
+        $out.line = "full run: the queue changed under every one of $Attempts attempts -- not queued (the next scheduled full run takes it)"
+    } catch { $out.line = "full run: not queued ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    return $out
 }
 
 function Test-PimUpdateNowImageOnly {
@@ -651,8 +773,13 @@ function Invoke-PimUpdateNowQuickCheck {
     param([bool]$Enabled = $false, [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$Ring = '',
           [AllowEmptyString()][string]$RunningVersion = '', [bool]$Hold = $false, [bool]$StrictActive = $false, [AllowEmptyString()][string]$StrictUntil = '',
           [scriptblock]$Head, [scriptblock]$Signal, [scriptblock]$GetState, [scriptblock]$SetState, [scriptblock]$IsRunning,
-          [AllowEmptyString()][string]$UpdateWindow = '', [AllowEmptyString()][string]$NightlyUtc = '', [datetime]$NowUtc = [datetime]::UtcNow)
-    $res = @{ run = $false; line = ''; signal = $null; stateSaved = $false; source = ''; imageOnly = $false; securityOnly = $false }
+          [AllowEmptyString()][string]$UpdateWindow = '', [AllowEmptyString()][string]$NightlyUtc = '', [datetime]$NowUtc = [datetime]::UtcNow,
+          # UPDATE-NOW-FORCE-1: the customer's own switches (a force never overrides them; it reports instead)
+          [bool]$UpdatesFeatureOn = $true, [bool]$JobsFeatureOn = $true, [bool]$UpdaterDisabled = $false,
+          # read ONLY when a force arrives: -> @{ updates = bool; jobs = bool; updaterDisabled = bool } (overrides the three above)
+          [scriptblock]$Switches)
+    $res = @{ run = $false; line = ''; signal = $null; stateSaved = $false; source = ''; imageOnly = $false; securityOnly = $false
+              force = $false; forceReason = ''; forceRefused = $false; forceReport = $false; overriddenHold = $false; forceFailed = $false }
     try {
         $now = $NowUtc.ToUniversalTime()
         $ringN = -1; [void][int]::TryParse("$Ring".Trim(), [ref]$ringN)
@@ -667,6 +794,18 @@ function Invoke-PimUpdateNowQuickCheck {
         $prevEtag = "$(Get-PimUpdateNowField $st 'etag')"
         $prevSig = Get-PimUpdateNowField $st 'signal'
         $newEtag = $prevEtag; $sig = $null; $sigNote = ''
+        $forceRep = ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $st 'forceReportedRaisedAt')
+        # UPDATE-NOW-FORCE-1: the last force's outcome, CLOSED values only (the heartbeat's UpdatePending carries it):
+        #   { raisedAt; outcome 'refused' | 'starting'; switches [updates.invardia | scheduler.jobs | updater-disabled]; overriddenHold }
+        $forceNorm = {
+            # the stored force object in ONE form (PowerShell 7 reads raisedAt back as a [datetime]; compared raw, an unchanged
+            # state would be written again every slot) -- review B round 1 M1
+            param($f)
+            if ($null -eq $f) { return $null }
+            [ordered]@{ raisedAt = (ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $f 'raisedAt')); outcome = "$(Get-PimUpdateNowField $f 'outcome')"
+                        switches = @(@(Get-PimUpdateNowField $f 'switches') | Where-Object { "$_".Trim() } | ForEach-Object { "$_" }); overriddenHold = [bool](Get-PimUpdateNowField $f 'overriddenHold') }
+        }
+        $forceInfo = & $forceNorm (Get-PimUpdateNowField $st 'force')
 
         $save = {
             param($line)
@@ -676,9 +815,10 @@ function Invoke-PimUpdateNowQuickCheck {
             $prevNorm = $(if ($null -ne $prevSig) { $pp = ConvertFrom-PimUpdateNowSignal -Body $prevSig; if ($pp.ok) { ConvertTo-PimUpdateNowSignalRecord -Signal $pp } else { $prevSig } } else { $null })
             $o = [ordered]@{ etag = $newEtag; signal = $(if ($null -ne $sig) { ConvertTo-PimUpdateNowSignalRecord -Signal $sig } else { $prevNorm })
                              handledRaisedAt = (ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $st 'handledRaisedAt')); handledVersion = "$(Get-PimUpdateNowField $st 'handledVersion')"
-                             startedUtc = (ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $st 'startedUtc')); lastResult = "$line"; changedUtc = $now.ToString('o') }
-            $a = ConvertTo-Json -InputObject ([ordered]@{ e = $o.etag; s = $o.signal; r = $o.lastResult }) -Depth 4 -Compress
-            $b = ConvertTo-Json -InputObject ([ordered]@{ e = $prevEtag; s = $prevNorm; r = "$(Get-PimUpdateNowField $st 'lastResult')" }) -Depth 4 -Compress
+                             startedUtc = (ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $st 'startedUtc')); lastResult = "$line"; changedUtc = $now.ToString('o')
+                             forceReportedRaisedAt = "$forceRep"; force = $(if ($null -ne $forceInfo) { [pscustomobject](& $forceNorm $forceInfo) } else { $null }) }
+            $a = ConvertTo-Json -InputObject ([ordered]@{ e = $o.etag; s = $o.signal; r = $o.lastResult; f = $o.forceReportedRaisedAt; fo = (& $forceNorm $o.force) }) -Depth 4 -Compress
+            $b = ConvertTo-Json -InputObject ([ordered]@{ e = $prevEtag; s = $prevNorm; r = "$(Get-PimUpdateNowField $st 'lastResult')"; f = (ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $st 'forceReportedRaisedAt')); fo = (& $forceNorm (Get-PimUpdateNowField $st 'force')) }) -Depth 4 -Compress
             if ($a -ne $b -and $SetState) { try { & $SetState ([pscustomobject]$o); $res.stateSaved = $true } catch { } }
         }
 
@@ -701,6 +841,17 @@ function Invoke-PimUpdateNowQuickCheck {
                     }
                     if ($hp.ok) { $sig = ConvertTo-PimUpdateNowHeadSignal -Head $hp -Previous $prevSig -NowUtc $now }
                     else { $sigNote = 'the quick-check answer could not be read' }
+                    # UPDATE-NOW-FORCE-1: /head says a live FORCE is on this install's environment signal -> read GET /signal once
+                    # (fresh, no ETag) for force / forceReason / version / raisedAt; only an environment signal with force:true
+                    # counts. Unreadable = no force this slot (the expedite still goes the normal way; the next slot reads again).
+                    if ($hp.ok -and $hp.force -and $Signal) {
+                        $fAns = $null; try { $fAns = & $Signal '' } catch { $fAns = $null }
+                        $fCode = 0; try { $fCode = [int](Get-PimUpdateNowField $fAns 'status') } catch { $fCode = 0 }
+                        if ($fCode -eq 200) {
+                            $fp = ConvertFrom-PimUpdateNowSignal -Body (Get-PimUpdateNowField $fAns 'body')
+                            if ($fp.ok -and $fp.force -and $fp.updateNow) { $fp.source = 'signal-force'; $sig = $fp; $newEtag = "$(Get-PimUpdateNowField $fAns 'etag')".Trim() }
+                        }
+                    }
                 } elseif ($hCode -in @(401, 403, 422)) {
                     & $save (Get-PimUpdateNowRefusalLine -Status $hCode -Body (Get-PimUpdateNowField $hAns 'body')); return $res
                 } else {
@@ -736,7 +887,59 @@ function Invoke-PimUpdateNowQuickCheck {
             } else { & $save 'update now: no update-now signal for this environment -- nothing to do' }
             return $res
         }
-        if (-not $Enabled) {
+        # UPDATE-NOW-FORCE-1: a forced environment signal. A CUSTOMER switch that is off wins: not updated, reported once per
+        # raisedAt (never silent). Otherwise the force goes past PIM's own hold and the update window (it applies now); the
+        # age, once-per-raisedAt, version and another-updater-running gates below still hold.
+        # review A L1: a force for a version this install already runs (or newer) is no force here -- the normal gates below say
+        # "nothing to do"; never a "NOT updated" refusal for an install that is already up to date
+        if ($sig.force) { $fCmp = Compare-PimUpdateNowVersion -A $sig.version -B $RunningVersion; if ($null -ne $fCmp -and $fCmp -le 0) { $sig.force = $false } }
+        if ($sig.force) {
+            if ($Switches) {
+                $sw = $null; $swErr = ''; try { $sw = & $Switches } catch { $sw = $null; $swErr = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+                if ($null -eq $sw) {
+                    # review A M1: FAIL CLOSED -- the customer's switches could not be read, so a force cannot know it may go:
+                    # not started (no run stopped), the line says why; the next 15-minute slot reads them again
+                    $res.force = $true; $res.forceReason = "$($sig.forceReason)"
+                    $forceInfo = [pscustomobject]@{ raisedAt = $(if ($null -ne $sig.raisedAt) { ([datetime]$sig.raisedAt).ToString('o') } else { '' }); outcome = 'not-started'; switches = @(); overriddenHold = $false }
+                    & $save "update now: a FORCED update for $($sig.version), but this install's own update switches could not be read$(if ($swErr) { " ($swErr)" }) -- not started (a force never goes past the customer's switches unread; tried again next slot)"
+                    return $res
+                }
+                if ($null -ne $sw.updates) { $UpdatesFeatureOn = [bool]$sw.updates }
+                if ($null -ne $sw.jobs) { $JobsFeatureOn = [bool]$sw.jobs }
+                if ($null -ne $sw.updaterDisabled) { $UpdaterDisabled = [bool]$sw.updaterDisabled }
+            }
+            $fd = Get-PimUpdateNowForceDecision -Signal $sig -UpdatesFeatureOn $UpdatesFeatureOn -JobsFeatureOn $JobsFeatureOn -UpdaterDisabled $UpdaterDisabled -Hold $Hold -ReportedRaisedAt $forceRep
+            $res.force = $true; $res.forceReason = "$($sig.forceReason)"
+            $fSw = @(); if (-not $UpdatesFeatureOn) { $fSw += 'updates.invardia' }; if (-not $JobsFeatureOn) { $fSw += 'scheduler.jobs' }; if ($UpdaterDisabled) { $fSw += 'updater-disabled' }
+            $fRaised = $(if ($null -ne $sig.raisedAt) { ([datetime]$sig.raisedAt).ToString('o') } else { '' })
+            # review B round 1 M1: a force this install ALREADY acted on (handledRaisedAt = this raisedAt) keeps its recorded outcome
+            # ('starting' / 'updated') -- the gates below say "acted on", and the next slot never turns 'updated' back into 'not-started'
+            $fHandled = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $st 'handledRaisedAt')
+            $fActed = [bool]($null -ne $fHandled -and $null -ne $sig.raisedAt -and $fHandled -eq $sig.raisedAt)
+            # review B round 1 L2: a forced signal WITHOUT raisedAt cannot be reported "once" -- it is not reported at once (the
+            # line + the hourly heartbeat carry it), never every 15 minutes
+            if ($null -eq $sig.raisedAt) { $fd.reportNow = $false }
+            # review A M2: a force this install acted on whose update did not land (outcome still 'starting', no updater running
+            # now, the install still older than the forced version) FAILED -- outcome 'failed', reported AT ONCE, once (the
+            # stored 'failed' is never turned back); the gates below then say "acted on" (the nightly run retries the update)
+            if ($fActed -and $null -ne $forceInfo -and "$($forceInfo.outcome)" -eq 'starting') {
+                $fRun = $null; if ($IsRunning) { try { $fRun = & $IsRunning } catch { $fRun = $null } }
+                if ($fRun -is [bool] -and -not $fRun) {
+                    $forceInfo = [pscustomobject]@{ raisedAt = $fRaised; outcome = 'failed'; switches = @(); overriddenHold = [bool]$fd.overriddenHold }
+                    $res.forceFailed = $true
+                }
+            }
+            if ($fd.act -eq 'refuse') {
+                $res.forceRefused = $true; $res.forceReport = [bool]$fd.reportNow
+                if ($fd.reportNow -and $fRaised) { $forceRep = $fRaised }
+                $forceInfo = [pscustomobject]@{ raisedAt = $fRaised; outcome = 'refused'; switches = @($fSw); overriddenHold = $false }
+                & $save $fd.line; return $res
+            }
+            $res.overriddenHold = [bool]$fd.overriddenHold
+            # 'not-started' until every gate below passed (a later gate's line says why); 'starting' is set with run = $true
+            if (-not $fActed) { $forceInfo = [pscustomobject]@{ raisedAt = $fRaised; outcome = 'not-started'; switches = @(); overriddenHold = [bool]$fd.overriddenHold } }
+        }
+        if (-not $Enabled -and -not $res.force) {
             # security only: a code release (an expedite, or the old /signal for a non-image-only version) waits for the nightly
             # window, exactly as before; an image-only build of the running release goes on through every gate below.
             if (-not $isHead -and (Test-PimUpdateNowImageOnly -Running $RunningVersion -Target "$($sig.version)")) { $res.imageOnly = $true }
@@ -766,14 +969,17 @@ function Invoke-PimUpdateNowQuickCheck {
                 & $save ("update now: signal for $who names $($sig.version), but {0:HH:mm} UTC is outside this install's update window $($ws.text) UTC ($($ws.source))$wn -- not started (checked again next slot)" -f $now); return $res
             }
         }
-        if ($Hold) { & $save "update now: signal for $who ($($sig.version)), but this environment is HELD (PIM_UPDATE_HOLD=1) -- not started"; return $res }
+        if ($Hold -and -not $res.force) { & $save "update now: signal for $who ($($sig.version)), but this environment is HELD (PIM_UPDATE_HOLD=1) -- not started"; return $res }
         # OWNER 2026-11-09: "we have no guards anywhere that blocks updates. strict mode lowers guards in the solution" --
         # -StrictActive is accepted for older callers and IGNORED: guard Strict mode never holds an update.
         $running = $null; if ($IsRunning) { try { $running = & $IsRunning } catch { $running = $null } }
         if ($running -is [bool] -and $running) { & $save "update now: signal for $who ($($sig.version)), but another updater execution is running -- not started"; return $res }
         if (-not ($running -is [bool])) { & $save "update now: signal for $who ($($sig.version)), but the updater's executions could not be read -- not started"; return $res }
         $res.run = $true
-        & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion -- checking the ring's approval" -f $raised)
+        # L-F14 (3.1.76 release review A): the quick check leaves 'not-started' -- 'starting' is written only by the handled
+        # mark (Set-PimUpdateNowHandled -ForceStarting), i.e. after the ring approved the version AND the running runs were stopped
+        $fTag =$(if ($res.force) { " -- FORCED ($(if ($res.forceReason) { "by the owner: $($res.forceReason)" } else { 'by the owner' }))$(if ($res.overriddenHold) { ', past the update hold' })" } else { '' })
+        & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion$fTag -- checking the ring's approval" -f $raised)
         return $res
     } catch {
         $res.run = $false; $res.line = "update now: the check failed quietly ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing started"
@@ -969,13 +1175,25 @@ function Set-PimUpdateNowHandled {
       Mark the signal as acted on BEFORE the update starts (at most ONE update per raisedAt, whatever happens next).
       Returns $true when the mark was stored; $false = the caller must NOT start (it could not promise "once").
     #>
-    param([scriptblock]$GetState, [Parameter(Mandatory)][scriptblock]$SetState, [AllowNull()][hashtable]$Signal, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([scriptblock]$GetState, [Parameter(Mandatory)][scriptblock]$SetState, [AllowNull()][hashtable]$Signal, [datetime]$NowUtc = [datetime]::UtcNow,
+          # L-F14: a FORCED update: the stored force outcome becomes 'starting' with the mark (the runs are stopped by then)
+          [switch]$ForceStarting)
     try {
         if ($null -eq $Signal -or $null -eq $Signal.raisedAt) { return $false }
         $st = $null; if ($GetState) { try { $st = ConvertFrom-PimUpdateNowStored (& $GetState) } catch { $st = $null } }
         $o = [ordered]@{ etag = "$(Get-PimUpdateNowField $st 'etag')"; signal = (ConvertTo-PimUpdateNowSignalRecord -Signal $Signal)
                          handledRaisedAt = ([datetime]$Signal.raisedAt).ToString('o'); handledVersion = "$($Signal.version)"; startedUtc = $NowUtc.ToUniversalTime().ToString('o')
                          lastResult = "update now: the update started for the signal raised $(([datetime]$Signal.raisedAt).ToString('u'))"; changedUtc = $NowUtc.ToUniversalTime().ToString('o') }
+        # UPDATE-NOW-FORCE-1: the force fields the quick check wrote are KEPT (the heartbeat reports them)
+        $fk = Get-PimUpdateNowField $st 'forceReportedRaisedAt'; if ($null -ne $fk) { $o['forceReportedRaisedAt'] = "$fk" }
+        $fo = Get-PimUpdateNowField $st 'force'
+        if ($null -ne $fo) {
+            if ($ForceStarting) {
+                $fo = [pscustomobject][ordered]@{ raisedAt = (ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $fo 'raisedAt')); outcome = 'starting'
+                                                  switches = @(@(Get-PimUpdateNowField $fo 'switches') | Where-Object { "$_".Trim() } | ForEach-Object { "$_" }); overriddenHold = [bool](Get-PimUpdateNowField $fo 'overriddenHold') }
+            }
+            $o['force'] = $fo
+        }
         & $SetState ([pscustomobject]$o)
         return $true
     } catch { return $false }
@@ -993,6 +1211,18 @@ function New-PimUpdateNowPendingFields {
     $st = ConvertFrom-PimUpdateNowStored $State
     $out = [ordered]@{ signal = 'none'; raisedAt = $null; startedUtc = $null }
     if ($null -eq $st) { return $out }
+    # UPDATE-NOW-FORCE-1: the last force's outcome -- closed values only (raisedAt; refused | not-started | starting; the
+    # customer switch keys that refused it; overriddenHold). Younger than 24 h only.
+    $fo = Get-PimUpdateNowField $st 'force'
+    if ($null -ne $fo) {
+        $fRa = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $fo 'raisedAt')
+        $fOc = "$(Get-PimUpdateNowField $fo 'outcome')"
+        if ($null -ne $fRa -and ($NowUtc.ToUniversalTime() - $fRa).TotalHours -lt (Get-PimUpdateNowMaxAgeHours) -and $fOc -in @('refused', 'not-started', 'starting', 'updated', 'failed')) {
+            $out['force'] = [ordered]@{ raisedAt = $fRa.ToString('o'); outcome = $fOc
+                                        switches = @(@(Get-PimUpdateNowField $fo 'switches') | Where-Object { "$_" -in @('updates.invardia', 'scheduler.jobs', 'updater-disabled') } | ForEach-Object { "$_" })
+                                        overriddenHold = [bool](Get-PimUpdateNowField $fo 'overriddenHold') }
+        }
+    }
     $sg = Get-PimUpdateNowField $st 'signal'
     if ($null -eq $sg) { return $out }
     $p = ConvertFrom-PimUpdateNowSignal -Body $sg

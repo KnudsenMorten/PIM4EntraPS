@@ -962,7 +962,7 @@ function Get-PimFailureCodeTable {
         ,@('UPDATE-RUN-HUNG-STOPPED',          'pim-upd-0107',   'platform-timeout',  'support',  '',      '3.1.60')
         ,@('UPDATE-RUN-HUNG-STOP-FAILED',      'pim-upd-0108',   'platform-timeout',  'support',  '',      '3.1.60')
         # 3.1.74 STUCK-RUN-TELEMETRY-1 (owner 2026-11-28): the updater's 15-minute run stopped ONE run the platform never started
-        # (scheduled onto a node, no image pull / container start for 10 min). Register-PimNeverStartedReport; never a mail.
+        # (scheduled onto a node, no container created / started for 10 min; a pulled image alone is not a start). Register-PimNeverStartedReport; never a mail.
         ,@('UPDATE-RUN-NEVER-STARTED',         'pim-upd-0109',   'platform-timeout',  'support',  '',      '3.1.74')
         # the generic code of each CauseClass (framework 8.16: "an unknown failure gets the generic code of its CauseClass")
         ,@('UNCLASSIFIED',                     'pim-gen-0001',   'unclassified',      'product',  '',      '2.4.638')

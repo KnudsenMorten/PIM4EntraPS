@@ -26,7 +26,7 @@ only the rights its own job needs.
 | As-built job | pim_asbuilt | Read one view (the installation's configuration, without people or secrets) |
 | Publish job (managing tenant) | pim_publish | Read named objects; write its own last-run row |
 | Downlink job (managed tenant) | pim_downlink | Read and write the settings it applies |
-| Hybrid worker | pim_hybrid | Read settings and definitions; write its own results |
+| Hybrid worker | pim_hybrid | Read settings and definitions; write its own results and its audit records |
 | Image pull identity | none | No database access |
 | SQL admin group | server administrator | Empty after the install, or the Invardia Support app when you name one |
 

@@ -131,6 +131,11 @@ function ConvertTo-PimTestGateBody {
         foreach ($r in @($tg.reviews)) {
             $rat = if ($r.at -is [datetime]) { $r.at.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { "$($r.at)".Trim() }
             if (-not "$($r.agent)".Trim() -or "$($r.verdict)" -cnotin @('PASS', 'FAIL') -or $rat -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}' -or "$($r.commit)" -notmatch '^[0-9a-f]{7,40}$') { throw "-TestGateJson reviews malformed (agent, verdict PASS|FAIL, at ISO UTC, commit 7-40 hex): $Json; nothing was sent" }
+            # REVIEWS-DROPPED-1 (Invardia 2026-11-30, packages/core/src/testgate.ts:36 TEST_GATE_AGENT_MAX): an agent name over 60
+            # characters (or with < > or a control character) makes Invardia drop the WHOLE review list quietly -- 3.1.75's rings
+            # 0/1 lost their reviews that way. Refused here: nothing is sent.
+            $an = "$($r.agent)".Trim()
+            if ($an.Length -gt 60 -or $an -match '[<>\p{Cc}]') { throw "-TestGateJson: the review agent name '$an' ($($an.Length) characters) is over Invardia's 60-character limit or holds < > / a control character -- Invardia would drop every review; nothing was sent" }
             [void]$rv.Add([ordered]@{ agent = "$($r.agent)".Trim(); verdict = "$($r.verdict)"; at = $rat; commit = "$($r.commit)" })
         }
         $out['reviews'] = $rv
@@ -143,6 +148,24 @@ function ConvertTo-PimTestGateBody {
     }
     return $out
 }
+function Get-PimDroppedListText {
+    <#
+      PURE. REVIEWS-DROPPED-1 (Invardia site 1.0.1479, 2026-11-30): a ring-call answer (201 / 409 / 422) or /check answer that
+      carries reviewsDropped { reason, index?, field? } or findingsDropped { reason, field? } = Invardia threw that list away
+      quietly. -> '' when neither field is there, else ONE line naming both (reason / index / field) -- the caller STOPS on it.
+    #>
+    param([AllowNull()][object]$Body)
+    if ($null -eq $Body -or $Body -is [string] -or $Body -is [ValueType]) { return '' }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($k in 'reviewsDropped', 'findingsDropped') {
+        $v = $null; if ($Body.PSObject.Properties[$k]) { $v = $Body.$k } elseif ($Body -is [System.Collections.IDictionary] -and $Body.Contains($k)) { $v = $Body[$k] }
+        if ($null -eq $v -or ($v -is [bool] -and -not $v)) { continue }
+        $d = @(); foreach ($f in 'reason', 'index', 'field') { $x = $null; if ($v.PSObject -and $v.PSObject.Properties[$f]) { $x = $v.$f } elseif ($v -is [System.Collections.IDictionary] -and $v.Contains($f)) { $x = $v[$f] }; if ($null -ne $x -and "$x".Trim()) { $d += "${f}=$x" } }
+        $parts.Add("$k ($(if ($d.Count) { $d -join ', ' } else { 'no reason given' }))")
+    }
+    return ($parts -join '; ')
+}
+
 function Test-PimClaimFallbackAllowed {
     <# PURE. 3.1.71 J1 (re-review A1/B1). May a ring / register call whose image-only claim Invardia refused (HTTP 422 naming
        imageOnly / imageDiff) be sent ONCE more WITHOUT the claim? Only when its testGate carries two PASS reviews from two
@@ -439,6 +462,12 @@ if ($Promote) {
         $ckOk = $false; $ckProblems = @($ckProblems) + @("imageOnly.ok $($ckIo.okText); imageOnly.reasons: $($ckIo.reasons -join ' | '); files: $($ckIo.files -join ', ')")
         Write-Host ("    CHECK ring {0} {1}: outcome=image-only-not-accepted; /check said '{2}' but imageOnly.ok {3} -- reasons: {4}; files: {5}" -f $Ring, $Version, $ckOutcome, $ckIo.okText, $(if ($ckIo.reasons.Count) { $ckIo.reasons -join ' | ' } else { '(none given)' }), ($ckIo.files -join ', ')) -ForegroundColor Red
     }
+    # REVIEWS-DROPPED-1: /check says a list we send would be dropped -> STOP before anything is sent
+    $ckDrop = Get-PimDroppedListText -Body $ckBody
+    if ($ckDrop) {
+        $ckOk = $false; $ckProblems = @($ckProblems) + @("Invardia would DROP: $ckDrop")
+        Write-Host ("    CHECK ring {0} {1}: outcome=list-dropped; {2}" -f $Ring, $Version, $ckDrop) -ForegroundColor Red
+    }
     if ($CheckOnly) { return [pscustomobject]@{ promoted = $false; checked = $true; ok = $ckOk; outcome = $ckOutcome; problems = @($ckProblems); version = $Version; ring = $Ring; url = $ckUrl } }
     if (-not $ckOk) { throw "CHECK refused the ring $Ring call for ${Version}: outcome '$ckOutcome' (HTTP $($ck.status))$(if ($ckProblems.Count) { " -- $($ckProblems -join ' | ')" }) -- nothing was sent" }
     Step "POST $purl"
@@ -464,6 +493,11 @@ if ($Promote) {
     Write-Host ("    HTTP {0} {1}" -f $status, $content.Substring(0, [Math]::Min(400, $content.Length))) -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
     $na = Get-PimNotApprovedText -Status $status -Content $content -Version $Version -Ring $Ring -ImageOnly:([bool]$ImageOnly)
     if ($na) { throw $na }
+    # REVIEWS-DROPPED-1: the ring call's answer says a list was dropped -- even on 201 the release is NOT proven: STOP (the
+    # release tool goes red, no ring-2/3 ask is sent); the ring itself may already be released (the line says so)
+    $prBody = $null; try { $prBody = $content | ConvertFrom-Json } catch { $prBody = $null }
+    $prDrop = Get-PimDroppedListText -Body $prBody
+    if ($prDrop) { throw "Invardia DROPPED part of the ring $Ring call for $Version (HTTP $status$(if ($ok) { ': the ring IS released' })): $prDrop -- fix the list and send the next ring call with it; no ring 2/3 ask until then" }
     if (-not $ok -and $status -ge 500) {
         # §12.22 3(c): a 5xx is "unknown" -- read the ring back before any retry or failure report
         $rb = Get-PimInvardiaReadBackVerdict -State (Invoke-PimInvardiaReadBack -Endpoint $Endpoint -Token $token -Kind $Kind -Version $Version) -Call promote -Version $Version -Ring $Ring

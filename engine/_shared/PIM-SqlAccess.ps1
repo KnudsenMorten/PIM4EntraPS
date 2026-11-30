@@ -78,6 +78,9 @@ function Get-PimSqlAccessCatalog {
         pim_hybrid = @(
             & $g @('SELECT', 'INSERT', 'UPDATE') 'pim.Settings'
             & $g @('SELECT') 'pim.Rows'
+            # finding (p), 2026-11-30: hybrid-ad-apply records every AD account it creates / updates in the audit trail
+            # (Write-PimAdminLifecycleAudit, engine/hybrid-ad/PIM-HybridAd.ps1) -- INSERT only, never read / change / delete
+            & $g @('INSERT') 'pim.AuditEvents'
         )
     }
 }

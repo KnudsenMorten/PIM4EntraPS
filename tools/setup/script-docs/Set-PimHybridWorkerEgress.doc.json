@@ -3,7 +3,7 @@
   "product": "pim",
   "title": "PIM for Active Directory: NAT gateway egress for the hybrid worker VM (no public IP)",
   "purpose": "Puts the hybrid worker VM's outbound traffic behind a NAT gateway and makes sure the VM itself has no public IP address.",
-  "whenToRun": "Run for you by New-PimHybridWorkerInfra.ps1 (-Egress NatGateway). Run it yourself to migrate a worker built with a public IP on its VM, or to verify the egress. Azure VM worker only.",
+  "whenToRun": "DEPRECATED (kept one release, HYBRID-WORKER-1): a thin wrapper that forwards every parameter to the shared host setup Set-HybridWorkerHostEgress.ps1 (tools/hybrid-worker-host), keeping its old default names; use that script. Run for you by New-PimHybridWorkerInfra.ps1 (-Egress NatGateway). Run it yourself to migrate a worker built with a public IP on its VM, or to verify the egress. Azure VM worker only.",
   "standalone": false,
   "sourcePath": "tools/pim-hybrid-worker/Set-PimHybridWorkerEgress.ps1",
   "runAs": [

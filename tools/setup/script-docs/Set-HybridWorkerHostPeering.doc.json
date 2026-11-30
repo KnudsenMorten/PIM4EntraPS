@@ -1,0 +1,99 @@
+{
+  "script": "Set-HybridWorkerHostPeering.ps1",
+  "product": "hybrid-worker",
+  "title": "Hybrid worker host: show, cut or restore the host's network reach",
+  "purpose": "Shows, cuts or restores the hybrid worker host's network reach by turning its VNet peerings off and on, without deleting anything.",
+  "whenToRun": "-State Show to check the Azure VM host's peerings after the build; -State Disconnected to stop every worker on the host acting at once (their AD jobs then fail visibly); -State Connected to restore. Not used for an Azure Arc host (its network is yours).",
+  "standalone": true,
+  "sourcePath": "tools/hybrid-worker-host/Set-HybridWorkerHostPeering.ps1",
+  "runAs": [
+    {
+      "kind": "azureRbac",
+      "name": "Network Contributor",
+      "scope": "the worker VNet and every VNet it is peered with",
+      "why": "updates allowVirtualNetworkAccess on both sides of each peering. -State Show needs only Reader."
+    }
+  ],
+  "changes": [
+    {
+      "target": "VNet peerings of the worker VNet (both sides)",
+      "action": "update",
+      "object": "allowVirtualNetworkAccess = false (Disconnected) or true (Connected); the peerings stay",
+      "why": "an isolation switch that keeps the topology",
+      "undo": "run it again with the other -State"
+    },
+    {
+      "target": "the worker-side peering to the hub (-UseRemoteGateways / -AllowForwardedTraffic)",
+      "action": "update",
+      "object": "useRemoteGateways = true / allowForwardedTraffic = true; allowGatewayTransit = true on the hub side ONLY when the host setup created that peering ('<hub>-to-hybridworker' (or '<hub>-to-pimhybridwrk' on a host built before 2026-11-29)) -- otherwise the hub owner's step is printed and useRemoteGateways stays off",
+      "why": "domain controllers reached through the hub's VPN / ExpressRoute gateway",
+      "undo": "set the flags back on the peerings in the portal, or the product's worker removal (for a PIM host: Remove-PimHybridWorker.ps1, which reads both tags)"
+    }
+  ],
+  "parameters": [
+    {
+      "name": "SubscriptionId",
+      "required": true,
+      "default": null,
+      "help": "The worker's subscription."
+    },
+    {
+      "name": "TenantId",
+      "required": true,
+      "default": null,
+      "help": "The tenant; the script refuses a subscription in another one."
+    },
+    {
+      "name": "State",
+      "required": true,
+      "default": null,
+      "help": "Show, Disconnected or Connected."
+    },
+    {
+      "name": "ResourceGroup",
+      "required": false,
+      "default": "rg-hybridworker",
+      "help": "The worker's resource group. A NEW host's default; an existing host keeps its own (give it)."
+    },
+    {
+      "name": "VnetName",
+      "required": false,
+      "default": "vnet-hybridworker",
+      "help": "The worker VNet."
+    },
+    {
+      "name": "UseRemoteGateways",
+      "required": false,
+      "default": "false",
+      "help": "With -State Connected: the worker-side peering to -GatewayVnetId uses the hub's VPN / ExpressRoute gateway. Checked first: the hub has a gateway; the hub side allows gateway transit (set by the host setup only on a hub-side peering the host setup created, otherwise printed for the hub owner)."
+    },
+    {
+      "name": "AllowForwardedTraffic",
+      "required": false,
+      "default": "false",
+      "help": "With -State Connected: the worker-side peering(s) accept traffic the hub forwards (to -GatewayVnetId only when given)."
+    },
+    {
+      "name": "GatewayVnetId",
+      "required": false,
+      "default": null,
+      "help": "The hub VNet with the gateway (required with -UseRemoteGateways)."
+    },
+    {
+      "name": "Product",
+      "required": false,
+      "default": null,
+      "help": "The product that runs the host setup (lower-case id, e.g. pim). Accepted so every host command takes the same parameters; this script creates and tags nothing."
+    }
+  ],
+  "readsOnly": [
+    "the subscription's tenant",
+    "the peerings of the worker VNet and of each remote VNet"
+  ],
+  "network": [
+    "management.azure.com (ARM REST) and login.microsoftonline.com -- browser sign-in or an Invardia support session; no Azure CLI, no PowerShell module"
+  ],
+  "whatIf": "Prints each peering and the access change it would make; changes nothing. -State Show is read-only by itself.",
+  "undo": "Run it again with the other -State; nothing is ever deleted.",
+  "docUrl": "https://invardia.com/docs/hybrid-worker/scripts/Set-HybridWorkerHostPeering/"
+}
