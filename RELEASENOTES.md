@@ -13,6 +13,10 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.79 -- 2026-11-30
+
+- The installer now accepts a smaller network block for the app (a /27 or larger, instead of a /23), so a private installation fits in a /24 network your team provides.
+
 ## 3.1.77 -- 2026-11-30
 
 - When Invardia support asks your installation to update at once, the status shows the update as started only after the running jobs have stopped.

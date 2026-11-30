@@ -577,7 +577,9 @@ function Test-PimInstallNetworkAnswers {
     $v.appsSubnetName = $an; $v.appsSubnetPrefix = $ap; $v.subnetAddressPrefix = $ap
     $as = ConvertFrom-PimInstallCidr $ap
     if (-not $as) { $err.Add("appsSubnetPrefix '$ap' is not an IPv4 CIDR (a.b.c.d/n, the network address itself)") }
-    elseif ($as.Length -gt 23) { $err.Add("appsSubnetPrefix '$ap' is smaller than /23 -- Container Apps needs a /23 or larger") }
+    # 2026-11-30 (a customer network team gives one /24): the environment PIM builds is the WORKLOAD-PROFILES kind, whose
+    # subnet minimum is /27 (New-PimHostingPrerequisites.ps1 enforces the same). /23 was the legacy Consumption-only number.
+    elseif ($as.Length -gt 27) { $err.Add("appsSubnetPrefix '$ap' is smaller than /27 -- Container Apps needs a /27 or larger") }
     elseif ($vn -and -not $v.vnetId -and -not (Test-PimInstallCidrInside $as $vn)) { $err.Add("appsSubnetPrefix '$ap' is not inside the VNet '$vnetPfx'") }
     # the private endpoints subnet (private only): default = the /26 right after the apps subnet
     $en = & $s 'endpointsSubnetName'; $ep = & $s 'endpointsSubnetPrefix'

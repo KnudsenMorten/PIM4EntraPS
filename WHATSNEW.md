@@ -1,5 +1,17 @@
 # What's new in PIM Manager
 
+## 3.1.79 · 2026-11-30 · Fix-only
+
+A private installation now fits in a smaller network.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Smaller subnet for a private installation** - The installer now accepts a smaller network block for the app (a /27 or larger, instead of a /23), so a private installation fits in a /24 network your team provides.
+
 ## 3.1.77 · 2026-11-30 · Fix-only
 
 An urgent update now reports its progress more accurately.

@@ -34,7 +34,7 @@
     { "name": "VnetId", "required": false, "default": null, "help": "A private install: use this existing virtual network (any resource group of the installation's subscription) instead of making one (passed through)." },
     { "name": "VnetName", "required": false, "default": "vnet-pim", "help": "The name of the virtual network the installation makes (passed through)." },
     { "name": "AppsSubnetName", "required": false, "default": "snet-pim-aca", "help": "The Container Apps subnet's name (passed through)." },
-    { "name": "AppsSubnetPrefix", "required": false, "default": "10.220.0.0/23", "help": "The Container Apps subnet's range, a /23 or larger inside the network (passed through)." },
+    { "name": "AppsSubnetPrefix", "required": false, "default": "10.220.0.0/23", "help": "The Container Apps subnet's range, a /27 or larger inside the network (passed through)." },
     { "name": "EndpointsSubnetName", "required": false, "default": "pim-endpoints", "help": "A private install: the private endpoints subnet's name (passed through)." },
     { "name": "EndpointsSubnetPrefix", "required": false, "default": "the /26 after the apps subnet", "help": "A private install: the private endpoints subnet's range, a /28 or larger (passed through)." },
     { "name": "PrivateDnsZonesResourceGroupId", "required": false, "default": null, "help": "A private install: your central privatelink zones (a resource group id) -- used, never created or written (passed through)." },

@@ -54,7 +54,7 @@
     { "name": "VnetId", "required": false, "default": null, "help": "A private install: use this existing virtual network instead of making one. It must be in the installation's subscription (any resource group) and in the chosen region; a missing subnet is created, an existing one is used as it is." },
     { "name": "VnetName", "required": false, "default": "vnet-pim", "help": "The name of the virtual network the installation makes." },
     { "name": "AppsSubnetName", "required": false, "default": "snet-pim-aca", "help": "The Container Apps subnet's name." },
-    { "name": "AppsSubnetPrefix", "required": false, "default": "10.220.0.0/23", "help": "The Container Apps subnet's range: a /23 or larger, inside the virtual network range." },
+    { "name": "AppsSubnetPrefix", "required": false, "default": "10.220.0.0/23", "help": "The Container Apps subnet's range: a /27 or larger, inside the virtual network range." },
     { "name": "EndpointsSubnetName", "required": false, "default": "pim-endpoints", "help": "A private install: the subnet for the private endpoints (not delegated)." },
     { "name": "EndpointsSubnetPrefix", "required": false, "default": "the /26 right after the apps subnet", "help": "A private install: the private endpoints subnet's range, a /28 or larger, not overlapping the apps subnet." },
     { "name": "PrivateDnsZonesResourceGroupId", "required": false, "default": null, "help": "A private install: the resource group id of your central privatelink zones. They are used, never created or written; a zone that is not there stops the checks before anything is created." },
