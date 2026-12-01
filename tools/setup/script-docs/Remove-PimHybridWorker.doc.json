@@ -52,6 +52,7 @@
     { "name": "ServerOu", "required": false, "default": null, "help": "AD (printed only): the OUs the servers GPO is linked to." },
     { "name": "ServerAdminGpoName", "required": false, "default": "PIM for AD: <ServerGmsaName>-PermissionGroup is local administrator (servers)", "help": "AD (printed only): the servers GPO's name." },
     { "name": "ComputerOu", "required": false, "default": null, "help": "AD (printed only): the OU of the worker VM's computer account." },
+    { "name": "WorkerComputerName", "required": false, "default": "-VmName", "help": "AD (printed only): the worker's computer name in AD, when it was given at the install." },
     { "name": "GroupsOu", "required": false, "default": null, "help": "AD (printed only): the OU where the PermissionGroup holds rights." },
     { "name": "AdminAccountsOu", "required": false, "default": null, "help": "AD (printed only): the admin-account OUs where the PermissionGroup holds rights." },
     { "name": "GrantProtectedGroupMembership", "required": false, "default": "false", "help": "AD (printed only): the worker was given the AdminSDHolder right." },

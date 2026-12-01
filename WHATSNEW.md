@@ -1,5 +1,17 @@
 # What's new in PIM Manager
 
+## 3.1.80 · 2026-11-30 · Feature update
+
+The hybrid worker server can have a name and an Active Directory OU you choose, joined by hand in two steps.
+
+### New features
+
+- **Choose the hybrid worker's server name and OU** - The hybrid worker server can now get a name and an Active Directory OU you choose. Someone with AD rights joins it by hand in two steps, with their own sign-in. No tool holds an AD sign-in.
+
+### Fixes
+
+None in this version.
+
 ## 3.1.79 · 2026-11-30 · Fix-only
 
 A private installation now fits in a smaller network.

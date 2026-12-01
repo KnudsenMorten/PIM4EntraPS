@@ -13,6 +13,10 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.80 -- 2026-11-30
+
+- The hybrid worker server can now get a name and an Active Directory OU you choose. Someone with AD rights joins it by hand in two steps, with their own sign-in. No tool holds an AD sign-in.
+
 ## 3.1.79 -- 2026-11-30
 
 - The installer now accepts a smaller network block for the app (a /27 or larger, instead of a /23), so a private installation fits in a /24 network your team provides.

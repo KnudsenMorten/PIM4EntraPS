@@ -1,0 +1,67 @@
+{
+  "script": "Join-HybridWorkerHost.ps1",
+  "product": "hybrid-worker",
+  "title": "Hybrid worker host: the manual domain join (a name and an OU you choose)",
+  "purpose": "Joins the hybrid worker server to your Active Directory domain in two manual steps, with the computer name and the OU you choose. A person with AD rights creates the computer account and a one-time join file with their own sign-in; the file is then applied on the server. No tool ever holds an AD credential.",
+  "whenToRun": "After the host is built (New-HybridWorkerHost.ps1) and before the product's worker install. Step 1 (-Provision) on any domain-joined machine, signed in as yourself; step 2 (-Apply) on the server (by you, or by the product's install through run-command); step 3 (-Verify) after the server restarts. An Azure Arc server is already joined: only -Verify applies.",
+  "standalone": true,
+  "sourcePath": "tools/hybrid-worker-host/Join-HybridWorkerHost.ps1",
+  "runAs": [
+    {
+      "kind": "other",
+      "name": "Active Directory: create computer objects in the chosen OU (-Provision)",
+      "why": "djoin /provision creates the server's computer account; the person runs it with their own sign-in"
+    },
+    {
+      "kind": "other",
+      "name": "Local administrator on the worker server (-Apply)",
+      "why": "applies the offline domain join and restarts the server"
+    }
+  ],
+  "changes": [
+    {
+      "target": "Active Directory: the chosen OU (default: the Computers container)",
+      "action": "create",
+      "object": "the server's computer account (-Provision; with -Reuse an existing account in the same OU gets a new password)",
+      "why": "the server joins the domain with the name and in the OU you chose",
+      "undo": "delete the computer account"
+    },
+    {
+      "target": "the folder you give (-BlobPath; default: your own profile folder)",
+      "action": "create",
+      "object": "<name>.odj.txt: the one-time join blob (a secret until it is applied)",
+      "why": "carries the join to the server without line of sight to a domain controller",
+      "undo": "delete the file (do so after -Apply)"
+    },
+    {
+      "target": "the worker server",
+      "action": "update",
+      "object": "offline domain join (djoin /requestODJ), then a restart (-Apply)",
+      "why": "completes the join",
+      "undo": "remove the server from the domain"
+    }
+  ],
+  "parameters": [
+    { "name": "Provision", "required": false, "default": null, "help": "Step 1: create the computer account and write the join blob (on a domain-joined machine, signed in as yourself)." },
+    { "name": "Apply", "required": false, "default": null, "help": "Step 2: apply the join blob on the server, then restart it." },
+    { "name": "Verify", "required": false, "default": null, "help": "Step 3: read back the computer's name and OU after the restart." },
+    { "name": "ComputerName", "required": true, "default": null, "help": "The server's computer name (the Azure VM name): 1-15 letters, digits or '-', not all digits. -WorkerComputerName is accepted too." },
+    { "name": "ComputerOu", "required": false, "default": "the domain's Computers container", "help": "The distinguished name of the OU the computer goes into; it must exist." },
+    { "name": "BlobPath", "required": false, "default": "<your profile folder>\\<ComputerName>.odj.txt", "help": "Where -Provision writes the join blob. An existing file is never overwritten." },
+    { "name": "Reuse", "required": false, "default": null, "help": "-Provision: provision a computer that already exists in the same OU again (its password is reset)." },
+    { "name": "BlobFile", "required": false, "default": null, "help": "-Apply: the file -Provision wrote. It is deleted once the join is applied." },
+    { "name": "Blob", "required": false, "default": null, "help": "-Apply: the blob text itself (for run-command, sent as a protected parameter)." },
+    { "name": "NoReboot", "required": false, "default": null, "help": "-Apply: do not restart; the join completes at the next restart." },
+    { "name": "AnyOu", "required": false, "default": null, "help": "-Verify: report the computer's OU without checking it (an Azure Arc server keeps its own OU)." }
+  ],
+  "readsOnly": [
+    "the domain, the OU and the computer account (LDAP, as the signed-in person)",
+    "whether the server is already domain-joined and whether it is an Azure Arc server"
+  ],
+  "network": [
+    "the domain controllers (LDAP) for -Provision and -Verify; nothing for -Apply; no internet, no Azure, no PowerShell module"
+  ],
+  "whatIf": "Checks the name, the OU and the computer account and prints the djoin it would run; creates no account and writes no file.",
+  "undo": "Delete the computer account in AD and the blob file; a joined server is removed from the domain the usual way.",
+  "docUrl": "https://invardia.com/docs/hybrid-worker/scripts/Join-HybridWorkerHost/"
+}

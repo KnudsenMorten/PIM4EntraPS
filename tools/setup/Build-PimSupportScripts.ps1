@@ -77,7 +77,7 @@
                                           worker host scripts (tools\hybrid-worker-host) as its infra / peering / egress steps.
       hybrid-worker\ (HYBRID-WORKER-1, Invardia decision B, 2026-11-29) -- the SHARED hybrid worker host setup, product
                                           "hybrid-worker": New-HybridWorkerHost.ps1, Set-HybridWorkerHostPeering.ps1,
-                                          Set-HybridWorkerHostEgress.ps1, each ONE self-contained file (built exactly like the
+                                          Set-HybridWorkerHostEgress.ps1, Join-HybridWorkerHost.ps1, each ONE self-contained file (built exactly like the
                                           scripts above), their manifests, README.txt and SHA256SUMS.txt, stamped with the
                                           host's OWN version (tools\hybrid-worker-host\VERSION). Published at
                                           https://invardia.com/support/hybrid-worker/. -HostScripts selects them.
@@ -114,7 +114,7 @@ param(
     # its own SHA256SUMS.txt and README.txt, stamped with the host's OWN version: tools\hybrid-worker-host\VERSION). Default:
     # the three host scripts when -Scripts is the default list, none when -Scripts is given. A -Scripts entry under
     # 'hybrid-worker-host/' is built there too.
-    [string[]]$HostScripts = @('hybrid-worker-host/New-HybridWorkerHost.ps1', 'hybrid-worker-host/Set-HybridWorkerHostPeering.ps1', 'hybrid-worker-host/Set-HybridWorkerHostEgress.ps1'),
+    [string[]]$HostScripts = @('hybrid-worker-host/New-HybridWorkerHost.ps1', 'hybrid-worker-host/Set-HybridWorkerHostPeering.ps1', 'hybrid-worker-host/Set-HybridWorkerHostEgress.ps1', 'hybrid-worker-host/Join-HybridWorkerHost.ps1'),
     # PACKAGE-CLEAN-WORDLIST (Invardia 2026-11-03): Invardia's machine-local word list (never in the repository). Every word
     # in it is a forbidden name in a published script, like the internal denylist's. Not on this machine = a warning.
     [string]$WordListPath = 'C:\ProgramData\Invardia\package-clean\words.txt'
@@ -263,8 +263,10 @@ function Test-PimScriptBuildVersionStamped {
 # Install-PimHybridWorker.ps1 (Azure run-command runs it as SYSTEM in Windows PowerShell on a fresh server; it installs
 # PowerShell 7 for the worker's tasks), Initialize-PimHybridWorkerAd.ps1 (Windows GroupPolicy module, Add-KdsRootKey) and
 # (agreed with Invardia 2026-11-02) Deploy-PimActivatorClient.ps1 (customers push it through Group Policy startup scripts /
-# Configuration Manager, which run Windows PowerShell 5.1 on machines without PowerShell 7).
-$script:PimSupportScriptPs51Exceptions = @('Install-PimHybridWorker.ps1', 'Initialize-PimHybridWorkerAd.ps1', 'Deploy-PimActivatorClient.ps1')
+# Configuration Manager, which run Windows PowerShell 5.1 on machines without PowerShell 7) and (HW-NAME-OU-1, 2026-11-30)
+# the shared hybrid worker host's Join-HybridWorkerHost.ps1 (-Apply runs on the fresh server before PowerShell 7 is there;
+# -Provision on a domain controller).
+$script:PimSupportScriptPs51Exceptions = @('Install-PimHybridWorker.ps1', 'Initialize-PimHybridWorkerAd.ps1', 'Deploy-PimActivatorClient.ps1', 'Join-HybridWorkerHost.ps1')
 
 function Get-PimSupportScriptRequirementProblems {
     <#

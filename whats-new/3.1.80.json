@@ -1,0 +1,13 @@
+{
+  "version": "3.1.80",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "The hybrid worker server can have a name and an Active Directory OU you choose, joined by hand in two steps.",
+  "new": [
+    {
+      "title": "Choose the hybrid worker's server name and OU",
+      "text": "The hybrid worker server can now get a name and an Active Directory OU you choose. Someone with AD rights joins it by hand in two steps, with their own sign-in. No tool holds an AD sign-in."
+    }
+  ],
+  "fixes": []
+}

@@ -19,7 +19,7 @@
   ],
   "parameters": [
     { "name": "WorkerComputerName", "required": true, "default": null, "help": "The worker's computer name (Azure VM name or the Arc server's name)." },
-    { "name": "ComputerOu", "required": true, "default": null, "help": "The OU of the worker's computer account." },
+    { "name": "ComputerOu", "required": false, "default": null, "help": "Only with -ProvisionOdj (kept for one release): the OU of the worker's computer account. The join is Join-HybridWorkerHost.ps1 -Provision now." },
     { "name": "GmsaName", "required": false, "default": "gMSA-PIM-L1-T0", "help": "The Tier-0 worker identity." },
     { "name": "GmsaOu", "required": true, "default": null, "help": "Where the gMSAs and their groups are created." },
     { "name": "GroupsOu", "required": true, "default": null, "help": "Where PIM creates and maintains AD groups." },

@@ -48,6 +48,7 @@ $script:HybridWorkerHostDocScripts = @(
     @{ Path = 'hybrid-worker-host/New-HybridWorkerHost.ps1';        Standalone = $true; Product = 'hybrid-worker' }
     @{ Path = 'hybrid-worker-host/Set-HybridWorkerHostPeering.ps1'; Standalone = $true; Product = 'hybrid-worker' }
     @{ Path = 'hybrid-worker-host/Set-HybridWorkerHostEgress.ps1';  Standalone = $true; Product = 'hybrid-worker' }
+    @{ Path = 'hybrid-worker-host/Join-HybridWorkerHost.ps1';       Standalone = $true; Product = 'hybrid-worker' }   # HW-NAME-OU-1: the manual join
 )
 
 # --- every script 12.7 covers: path relative to tools\ ; Standalone = published as one file by Build-PimSupportScripts --
