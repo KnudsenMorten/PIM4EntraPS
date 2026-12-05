@@ -55,7 +55,7 @@ function Get-PimWhoNeedsWhat {
     )
     $ids = @(
         [ordered]@{ role = 'engine'; label = 'Engine identity';  name = "$EngineName".Trim(); objectId = "$EngineObjectId".Trim() }
-        [ordered]@{ role = 'web';    label = 'Web app identity'; name = "$WebName".Trim();    objectId = "$WebObjectId".Trim() }
+        [ordered]@{ role = 'web';    label = 'PIM Manager website'; name = "$WebName".Trim();    objectId = "$WebObjectId".Trim() }
     )
     $scopes = @(@($AzureScopes) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
     $sender = "$MailSender".Trim()

@@ -1693,7 +1693,8 @@ if ($WorkerMode -eq 'cron') {
 # on private SQL, survives the admin moving, and grants database rights only -- never server admin.
 if ("$SupportDbAppId".Trim()) {
     # Not a runtime component (opt-in, PIM_SUPPORT_DB_APPID): its declared read/write/ddl set is kept as it was. The
-    # Invardia Support app reaches the store through the SQL admin group (framework 12.23 P5), not through this user.
+    # Invardia Support app is not this user and holds NO standing SQL admin group membership (framework SECAUDIT-1a): its
+    # read-only user in pim_support_read, and db_owner only just-in-time inside an open support session.
     Grant-PimMiSqlHere -DbUserName $SupportDbUserName -MiAppId $SupportDbAppId -Roles @('db_datareader', 'db_datawriter', 'db_ddladmin')
 }
 # 🔴 2026-09-13 -- THE NIGHTLY UPDATER CONNECTS TO THE STORE TOO. Its schema step runs as its own managed
@@ -1713,7 +1714,7 @@ if ($updJob -and "$($updJob.kind)" -eq 'user') {
     # 100.156 B: the updater = a contained user with db_ddladmin (the one schema right a runtime identity keeps) + its
     # pim_updater role (EXECUTE on the signed procedure, given by the access model below).
     Grant-PimMiSqlHere -DbUserName $UpdateJobName -MiAppId $updAppId -Roles @(Get-PimSetupSqlUserRoles -DbUserName $UpdateJobName -Component 'updater')
-    Note "MI $updAppId granted SQL (db user [$UpdateJobName]: pim_updater + db_ddladmin) -- the nightly updater's schema step"
+    Note "MI $updAppId granted SQL (db user [$UpdateJobName]: $(@(Get-PimSetupSqlUserRoles -DbUserName $UpdateJobName -Component 'updater') -join ' + ') on PIM's database; d4a324be: never the SQL admin group) -- the nightly updater's schema step"
 } elseif ($updJob) {
     Warn "'$UpdateJobName' has no system identity -- it cannot be granted a database user; re-run Deploy-PimUpdateJob."
 } else {

@@ -1,0 +1,38 @@
+{
+  "version": "3.1.81",
+  "date": "2026-12-04",
+  "type": "feature",
+  "summary": "Intune and Defender XDR coverage works when you switch the connector on, and groups you adopt get the right type from their name.",
+  "new": [
+    {
+      "title": "A feature switches on what it needs",
+      "text": "When you switch a feature on in Settings, PIM Manager also switches on the features it depends on and tells you which ones."
+    },
+    {
+      "title": "Read-only support access",
+      "text": "In the Invardia customer portal you can now give support Read only access: support can look at your installation, but never gets admin rights."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Intune and Defender XDR read with the connector",
+      "text": "Discovery and gaps now reads your Intune and Defender XDR roles as soon as the Intune + Defender XDR connector is on. Check again reads them first, then refreshes the page."
+    },
+    {
+      "title": "Adopted groups get the right type",
+      "text": "Groups you adopt on the Desired vs Live page now get their type from their name. A permission-group name becomes a permission group, and PIM Manager asks once if your choice differs from the name."
+    },
+    {
+      "title": "A new installation asks for its licence sooner",
+      "text": "A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later."
+    },
+    {
+      "title": "Get Started counts what is left",
+      "text": "The Get Started menu entry shows how many required steps are still open, and each step has its own address, so Back returns to the previous step."
+    },
+    {
+      "title": "Licences are checked for the right product",
+      "text": "PIM Manager accepts only a licence issued for PIM Manager, and says which product another licence was issued for."
+    }
+  ]
+}

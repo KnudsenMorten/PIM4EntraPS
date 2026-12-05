@@ -231,7 +231,8 @@ function Get-PimSqlAccessAdminBatches {
           TOP-UP), the CURRENT signer gets CONTROL on each product schema -- an install signed by an older release before
           one of the schemas existed is repaired by its next admin run, without a re-sign.
         4 the updater's role + EXECUTE on the procedure (the only security-related grant the updater ever holds)
-        5 -UpdaterUserName / -UpdaterAppId given: the updater's contained user, in pim_updater + db_ddladmin
+        5 -UpdaterUserName / -UpdaterAppId given: the updater's contained user, in pim_updater + db_ddladmin + db_owner
+          (owner decision d4a324be: db_owner on PIM's own database replaces the standing SQL admin group membership)
     #>
     [CmdletBinding()]
     param([string]$UpdaterUserName = '', [string]$UpdaterAppId = '')
@@ -307,6 +308,7 @@ END
         [void]$b.Add(@"
 EXEC [pim].[usp_ApplyAccess] @Action = N'user', @Role = N'pim_updater', @UserName = N'$n', @AppId = '$g';
 IF IS_ROLEMEMBER('db_ddladmin', N'$n') = 0 ALTER ROLE [db_ddladmin] ADD MEMBER $q;
+IF IS_ROLEMEMBER('db_owner', N'$n') = 0 ALTER ROLE [db_owner] ADD MEMBER $q;
 "@)
     }
     return @($b.ToArray())
@@ -631,11 +633,15 @@ function Get-PimSqlComponentAccess {
       the hybrid-worker grant all ask here, so the model cannot differ between them.
         web       pim_web                       engine    pim_engine (also every other ca-pim-* worker app)
         updater   pim_updater + db_ddladmin     asbuilt   pim_asbuilt
+                  + db_owner (d4a324be)
         publish   pim_publish                   downlink  pim_downlink + pim_engine (ca-pim-downlink*; it runs the
                                                           managed tenant's engine apply as a child)
         hybrid    pim_hybrid                    vmhost    pim_web + pim_engine + pim_updater + db_ddladmin (the VM
                                                           runs the Manager AND the engine AND applies its own schema)
-      NEVER db_datareader / db_datawriter / db_owner. db_ddladmin only for the one identity that applies the schema.
+      NEVER db_datareader / db_datawriter. db_ddladmin only for the identities that apply the schema. db_owner ONLY for
+      the updater -- OWNER DECISION d4a324be (2026-12-01, "UPDATER-SQL-ADMIN: narrow to db_owner on PIM's database"): the
+      updater is no longer a standing member of the SQL admin group (full server administrator); its own contained user is
+      db_owner of PIM's OWN database and nothing at server level.
       -Component wins; else the user name is matched against the install's names (Get-PimSqlAccessInstallNameMap).
       Returns { component; roles[] }.
     #>
@@ -655,7 +661,7 @@ function Get-PimSqlComponentAccess {
     }
     $roles = switch ($c) {
         'web'      { @('pim_web') }
-        'updater'  { @('pim_updater', 'db_ddladmin') }
+        'updater'  { @('pim_updater', 'db_ddladmin', 'db_owner') }   # d4a324be: db_owner on PIM's own database, never the admin group
         'asbuilt'  { @('pim_asbuilt') }
         'publish'  { @('pim_publish') }
         # the downlink job also runs the ENGINE APPLY of the managed tenant (Invoke-PimScenarioRun, a child of
@@ -814,7 +820,8 @@ function New-PimSqlAccessVerdict {
                               SETUPSTEPS-TRUTH (a): -FactsRun2 -- the same answer read through the signed access facts
                               procedure (Get-PimAccessFactsRun2: $true / $false / $null) -- is used when -BroadUsers is not
                               known; absent / not determined = $null, never a guess
-        updaterInAdminGroup   the converge ran as dbo / db_owner (the updater is still in the SQL admin group)
+        updaterInAdminGroup   the converge ran as dbo (the updater is still in the SQL admin group); d4a324be: its OWN user
+                              in db_owner is NOT the admin group (runAs = its own name decides; db_owner only when unnamed)
         checkedUtc            when
         run2Source            SQLACCESS-STORED (2026-11-05): 'live' = run2 was read in THIS run; 'stored' = the live read was
                               not possible (an updater that left the SQL admin group, no readable facts procedure) and run2
@@ -833,8 +840,11 @@ function New-PimSqlAccessVerdict {
     $model = $null; $admin = $null
     if ($null -ne $Converge -and $Converge.PSObject.Properties['applied']) {
         $model = if ([bool]$Converge.applied) { 'least-privilege' } else { 'broad' }
-        if ($Converge.PSObject.Properties['dbOwner']) { $admin = [bool]$Converge.dbOwner }
-        if ($Converge.PSObject.Properties['runAs'] -and "$($Converge.runAs)" -eq 'dbo') { $admin = $true }
+        # d4a324be: the updater's OWN user is db_owner of PIM's database, so db_owner no longer means "in the SQL admin group".
+        # A member of the server's Entra admin group signs in as dbo; its own contained user signs in under its own name.
+        # The name decides when it is known; only an unnamed answer falls back to db_owner (records written before 3.x).
+        if ($Converge.PSObject.Properties['runAs'] -and "$($Converge.runAs)".Trim()) { $admin = ("$($Converge.runAs)".Trim() -eq 'dbo') }
+        elseif ($Converge.PSObject.Properties['dbOwner']) { $admin = [bool]$Converge.dbOwner }
     } elseif ("$ErrorText" -match 'refused through the signed procedure') {
         # the procedure IS installed and ran; some statements were refused (e.g. a schema the signer has no CONTROL on)
         $model = 'least-privilege'

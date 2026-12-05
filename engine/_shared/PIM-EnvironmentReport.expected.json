@@ -107,12 +107,13 @@
         { "role": "AcrPull", "scope": "registry", "required": false, "coveredBy": [ "Contributor", "Owner" ], "why": "Reads the registry it builds into" }
       ],
       "sql": [
+        { "role": "db_owner", "required": false, "why": "Owner decision d4a324be (2026-12-01): the updater's own contained user is db_owner of PIM's database ONLY -- it replaces the standing SQL admin group membership (full server administration). Database scope, nothing at server level" },
         { "role": "db_ddladmin", "required": false, "why": "Applies the store schema before every roll (framework 12.23 P4: the updater's DDL is the one schema right a runtime identity keeps). Its own contained user; not needed while the updater is still a member of the SQL admin group" },
         { "role": "pim_updater", "required": false, "why": "Reads and writes the store's update state, and may EXECUTE the signed access procedure -- the only way it changes database access; it holds no security right of its own (framework 12.23 P4 / P9)" },
-        { "role": "db_datareader", "required": false, "why": "Before the least-privilege cut-over only (an older setup gave it); a new install gives the updater pim_updater + db_ddladmin and nothing else" },
-        { "role": "db_datawriter", "required": false, "why": "Before the least-privilege cut-over only (an older setup gave it); a new install gives the updater pim_updater + db_ddladmin and nothing else" }
+        { "role": "db_datareader", "required": false, "why": "Before the least-privilege cut-over only (an older setup gave it); a new install gives the updater pim_updater + db_ddladmin + db_owner on PIM's database (d4a324be) and nothing else" },
+        { "role": "db_datawriter", "required": false, "why": "Before the least-privilege cut-over only (an older setup gave it); a new install gives the updater pim_updater + db_ddladmin + db_owner on PIM's database (d4a324be) and nothing else" }
       ],
-      "sqlForbidden": [ "db_owner" ]
+      "sqlForbidden": [ ]
     },
     {
       "role": "support",

@@ -24,7 +24,9 @@
       * stage: open mark = not-built; in-progress = ring-2 when the line says ring 2, ring-1 when it says released /
         ring 1 / ring 0/1, merged when it says built in the tree / committed / merged / not released, else on-branch;
       * tags: blocked when it says blocked / awaiting / waits for; later when it says later / parked / deferred;
-      * waitingOn: owner when it says the owner decides / approves / an owner decision / awaits the owner;
+      * waitingOn: owner ONLY when it names an open decision ("OWNER-DECISION-OPEN <8-hex id>"); invardia when it says
+        "OWNER-DECISION-ASKED"; pim when it only quotes / waits for the owner (2026-12-01: AUTO-DECIDE-1 -- never "owner"
+        for a quote);
       * title = its bold lead (the ID label), else the first 120 characters; missing = the line, shortened.
     PURE except Send-PimBacklogSnapshot (its -Transport is the test seam). ASCII code; 5.1 + 7.
 #>
@@ -110,8 +112,15 @@ function ConvertFrom-PimBacklogLine {
     $item.missing = ConvertTo-PimBacklogText $plain 600
     $vm = [regex]::Match($plain, '\b2\.4\.\d{2,4}\b|\b3\.\d+\.\d+\b')
     if ($stage -ne 'not-built' -and $vm.Success) { $item.version = $vm.Value }
-    # "the owner's decision" (apostrophe, no space) counts too -- the reconcile of 2026-11-03 writes "waits for the owner's decision"
-    if ($plain -match "(?i)owner(?:'s| 's)? (decides|decision|approves|approval|to decide|ok|words)|(?:a)?waits? (for )?the owner|needs? (an? )?(owner )?decision|ask(ed)? (the )?owner") { $item.waitingOn = 'owner' }
+    # WAITING ON THE OWNER = AN OPEN DECISION, nothing else (Invardia backlog clean-up 2026-12-01; owner: "what backlog is this and
+    # why is it waiting on me"; framework AUTO-DECIDE-1 + "owner action = a decision with buttons"). A line that only QUOTES the
+    # owner, or says it waits for him without an open decision, is PIM's to decide. Markers written in REQUIREMENTS:
+    #   OWNER-DECISION-OPEN <8-hex id>  -> owner   (the decision Invardia raised, with option buttons)
+    #   OWNER-DECISION-ASKED            -> invardia (asked of Invardia to raise; the id follows)
+    #   the old owner wordings          -> pim     (⛔ SUPERSEDED: they used to mean "owner")
+    if ($plain -match '(?i)\bOWNER-DECISION-OPEN\s+[0-9a-f]{8}\b') { $item.waitingOn = 'owner' }
+    elseif ($plain -match '\bOWNER-DECISION-ASKED\b') { $item.waitingOn = 'invardia' }
+    elseif ($plain -match "(?i)owner(?:'s| 's)? (decides|decision|approves|approval|to decide|ok|words)|(?:a)?waits? (for )?the owner|needs? (an? )?(owner )?decision|ask(ed)? (the )?owner") { $item.waitingOn = 'pim' }
     $qm = [regex]::Match($rest, '\*"([^"]{2,600})"\*')
     if ($qm.Success) { $q = ConvertTo-PimBacklogText $qm.Groups[1].Value $script:PimBacklog.Len.ownerQuote; if ($q) { $item.ownerQuote = $q } }
     [pscustomobject]@{ IdToken = $idTok; Chapter = "$Chapter"; Item = $item }

@@ -1,7 +1,10 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    NIGHTLY FULL SUITE (PIM REQUIREMENTS 100.20; framework DOCS/REQUIREMENTS.md 12.1 SPEED RULE item 2): the whole offline
+    ⛔ SUPERSEDED AS THE NIGHTLY (2026-12-01, framework RELEASE-FLOW-2 THE CONTRACT): PIM's nightly full run is tests/nightly.json,
+    run BY INVARDIA on its test runner (one execution per part, tests/_shared/Invoke-PimNightlyPart.ps1). This script is kept only
+    as an on-demand diagnostic (never scheduled -- Register-PimFastReleaseTasks.ps1 makes no task for it).
+    (was:) NIGHTLY FULL SUITE (PIM REQUIREMENTS 100.20; framework DOCS/REQUIREMENTS.md 12.1 SPEED RULE item 2): the whole offline
     suite on origin/main, on the test VM, every night; a red night becomes a FIX REQUEST for the next morning.
 
 .DESCRIPTION

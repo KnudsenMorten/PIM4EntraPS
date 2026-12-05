@@ -95,6 +95,11 @@ $script:PimProSingleTenantFeatures = @('AccessReviews', 'ApiApplications', 'ApiR
 
 $script:PimLicenseCache = $null
 $script:PimLicenseWarned = @{}
+# Framework LICENCE-PRODUCT-SIGNED: PIM's licence code in Invardia's catalogue (case-sensitive), and whether a licence
+# WITHOUT a signed `product` is refused. $false during the transition; set to $true in the release after Invardia
+# confirms PIM's live licences were re-issued with the product inside the signature.
+$script:PimLicenceProductCode     = 'PIM4EntraPS'
+$script:PimLicenceRequireProduct  = $false
 
 Function Get-PimProFeatureCatalog {
     # The gateable Pro feature names. The SQL data store is deliberately ABSENT
@@ -319,6 +324,10 @@ Function Get-PimLicense {
         Path       = $null
         # Framework §12.6 LICENCE-DIMENSION: the SIGNED payload's optional `limits` object ($null = none = Pro Enterprise).
         Limits     = $null
+        # Framework LICENCE-PRODUCT-SIGNED: the signed payload's `product` ('' = absent) and the check's outcome
+        # ('' not checked yet | ok | wrongProduct | noProduct).
+        Product      = ''
+        ProductCheck = ''
     }
 
     # 🔴 IMP-42 (§33.28) -- THE LICENCE LIVES IN SQL, NOT IN A FILE. It used to be found by scanning config/ for
@@ -352,6 +361,26 @@ Function Get-PimLicense {
         if (-not $ok) { $result.Status = 'Invalid'; $result.Reason = 'signature verification FAILED (file tampered or not issued by the PIM4EntraPS licensing key)'; if (-not $useOverride) { $script:PimLicenseCache = $result }; return $result }
 
         $p = [System.Text.Encoding]::UTF8.GetString($payloadBytes) | ConvertFrom-Json
+        # Framework LICENCE-PRODUCT-SIGNED (owner 2026-12-01): the PRODUCT is read from the SIGNED payload only -- the
+        # envelope's `product` ($doc.product) is unsigned and never read. Another product's licence is not valid here
+        # (reason wrongProduct). A licence issued before format revision 2 has no `product` (reason noProduct): accepted
+        # during the transition only, until Invardia confirms PIM's live licences were re-issued; then
+        # $script:PimLicenceRequireProduct is set and it is refused. Free behaviour is never gated by either.
+        $pProduct = if ($p.PSObject.Properties.Name -contains 'product') { "$($p.product)".Trim() } else { '' }
+        $result.Product = $pProduct
+        if ($pProduct -and $pProduct -cne $script:PimLicenceProductCode) {
+            $result.Status = 'Invalid'; $result.ProductCheck = 'wrongProduct'
+            $result.Reason = "this licence is for $pProduct, not for PIM Manager -- register the PIM Manager licence in Settings > Licence"
+            if (-not $useOverride) { $script:PimLicenseCache = $result }; return $result
+        }
+        if (-not $pProduct) {
+            $result.ProductCheck = 'noProduct'
+            if ($script:PimLicenceRequireProduct) {
+                $result.Status = 'Invalid'
+                $result.Reason = 'this licence does not name its product (issued before the signed product field) -- ask Invardia for a re-issued licence'
+                if (-not $useOverride) { $script:PimLicenseCache = $result }; return $result
+            }
+        } else { $result.ProductCheck = 'ok' }
         $result.Customer  = "$($p.customer)"
         $result.Sku       = "$($p.sku)"
         $result.LicenseId = "$($p.licenseId)"

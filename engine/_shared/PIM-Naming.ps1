@@ -1114,6 +1114,46 @@ function Test-PimGroupName {
 }
 
 # ---------------------------------------------------------------------------
+# IMPORT-TYPE-FROM-NAME-1 (owner 2026-12-04: "default it should have selected permission group when your have the
+# naming convention for the group type"). 71 live PIM-AzDevOps-*-WDP-ID / PIM-AzRes-*-WDP-ID groups adopted on the
+# Desired-vs-Live page were filed as ROLE groups because the import asked ONE kind for the whole batch, default
+# 'Roles'. The NAME says what the group is; this classifier reads it. The Manager carries the same rule in JS
+# (pim-manager.html driftGroupEntityFromName) -- change both together.
+# ---------------------------------------------------------------------------
+function Get-PimGroupDefinitionEntityFromName {
+    <#
+      PURE. A live group NAME -> the PIM group-definition entity its name says it is, or '' (no suggestion).
+        * permission-group naming  ...-L<n>-T<n>-<WDP|MP|CP>-<Platform>  (the name or its tag)  -> PIM-Definitions-Services
+        * direct-group naming: the tag (the name through the tenant's PimGroupPattern) starts with a GroupTypePrefixes
+          value (ROLE- / ORG- / DEPT- / PROJ- / CORG- by default)  -> Roles / Organization / Departments / Projects / CrossOrg
+        * neither -> ''  (the caller keeps the person's choice; never a silent 'Roles').
+    #>
+    [CmdletBinding()] param([AllowNull()][AllowEmptyString()][string]$Name, [string]$Pattern)
+    # Kept inside the function (no script-scope variables): hosts dot-source this file into a function scope too.
+    $permRx = '(?i)-L[0-9]+-T[0-9]+-(WDP|MP|CP)-[A-Za-z0-9]+(-S_[A-Za-z0-9]+)?$'
+    $direct = [ordered]@{
+        role = 'PIM-Definitions-Roles'; organisation = 'PIM-Definitions-Organization'; department = 'PIM-Definitions-Departments'
+        project = 'PIM-Definitions-Projects'; crossorg = 'PIM-Definitions-CrossOrg'
+    }
+    $n = "$Name".Trim()
+    if (-not $n) { return '' }
+    $tag = ''
+    try { $tag = "$(ConvertFrom-PimGroupNameToTag -Name $n -Pattern $Pattern)".Trim() } catch { $tag = '' }
+    foreach ($s in @($n, $tag)) { if ($s -and [regex]::IsMatch($s, $permRx)) { return 'PIM-Definitions-Services' } }
+    if (-not $tag) { $tag = $n }
+    $best = ''; $bestLen = 0
+    foreach ($k in @($direct.Keys)) {
+        $p = ''
+        try { $p = "$(Get-PimNamingMapValue -Map 'GroupTypePrefixes' -Key $k)".Trim() } catch { $p = '' }
+        if (-not $p) { continue }
+        if ($tag.Length -gt $p.Length -and $tag.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) -and $p.Length -gt $bestLen) {
+            $best = $direct[$k]; $bestLen = $p.Length
+        }
+    }
+    return $best
+}
+
+# ---------------------------------------------------------------------------
 # Convention summary -- one object the GUI/migration report can render.
 # ---------------------------------------------------------------------------
 function Get-PimNamingSummary {

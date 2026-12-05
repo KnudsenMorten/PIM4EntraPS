@@ -103,6 +103,7 @@ if (Test-Path -LiteralPath $aiChatLib) { . $aiChatLib }
 . (Join-Path $solRoot 'engine\_shared\PIM-UpdateTrack.ps1')      # OPEN-13 / framework 8.8 UPDATE-TRACK: the run's stages to Invardia (best effort)
 . (Join-Path $solRoot 'engine\_shared\PIM-RunningImages.ps1')    # SEC-LANE-1: the images the install runs NOW (digest + .NET) -> heartbeat Update.runningImages
 . (Join-Path $solRoot 'engine\_shared\PIM-RevisionMode.ps1')     # SEC-PATCH-PIPELINE-1 pt 6: nothing old answers after a swap (the LAST step, Save-PimUpdaterRevisions)
+. (Join-Path $solRoot 'engine\_shared\PIM-WebAppSizing.ps1')     # WEBAPP-ONDEMAND-1 pt 4: the Manager's on-demand state -> pim.Settings WebAppSizingFact (reporting only)
 . (Join-Path $solRoot 'engine\_shared\PIM-RegistryPrune.ps1')    # IMAGE-PRUNE (framework IMAGE-PATCH-1): the own registry keeps current + previous (step 3b)
 . (Join-Path $solRoot 'engine\_shared\PIM-RightsList.ps1')       # WEB-TRIM-1: the approved rights list (the web identity's approved set, step 2h)
 . (Join-Path $solRoot 'engine\_shared\PIM-JobLanes.ps1')         # WEB-TRIM-1: Register-PimTrustStaleReport -- ONE fix request per reported item (step 2h)
@@ -1163,7 +1164,12 @@ function Send-PimUpdateOutcome {
         # the tenant cache and then the drift check at the engine's next tick (within 5 minutes) instead of up to 12 h / 4 h
         # later -- a new version reads with new code, so its pages should not show what the old one cached. Queued in
         # order (the tick drains triggers in list order); a trigger already queued for a type is not queued twice.
-        if ($Action -eq 'rolled' -and $Outcome -eq 'ok' -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue)) {
+        # DRIFT-RERUN-1 (2026-12-01): an IMAGE-ONLY roll (same code, new base image; Get-PimImageOnlyUpdateDecision) queues
+        # nothing -- the pages would read with the same code. Internal ran drift-snapshot (18-34 min) 21x in 5 days, every
+        # one right after a roll, incl. the nightly image rolls. Unknown (decision not made on this path) = queue, as before.
+        $__imgOnlyRoll = [bool]($script:PimImageOnly -and $script:PimImageOnly.imageOnly)
+        if ($Action -eq 'rolled' -and $Outcome -eq 'ok' -and $__imgOnlyRoll) { Say "after the update: image-only roll -- no cache / drift refresh queued (same code)" 'DarkGray' }
+        if ($Action -eq 'rolled' -and $Outcome -eq 'ok' -and -not $__imgOnlyRoll -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue)) {
             try {
                 $list = @(@(Get-PimSqlSetting -ConnectionString $csState -Name 'SchedulerTriggers') | Where-Object { $null -ne $_ })
                 $added = @()
@@ -1680,7 +1686,9 @@ try {
         }
         $scTw = Get-PimDbInitTokenWait -AddedUtc $scAdded -LastWaitUtc $scLastWait
         if ($scTw.hold) { return @{ ok = $true; skipped = $true; reason = $scTw.reason; status = ''; problems = @() } }
-        $scJob = Invoke-PimSupportConsentJob -Decision $Decision -Answer $Answer -Arm $scArm -SubscriptionId $sub -ResourceGroup $rg -TemplateJobName $scTpl
+        # SECAUDIT-1a close path (2026-12-04): -Graph lets a close-admin / remove-user also take back (and read back) a SQL
+        # admin group membership of the Support app -- the close leaves NO admin, not only no database role
+        $scJob = Invoke-PimSupportConsentJob -Decision $Decision -Answer $Answer -Arm $scArm -SubscriptionId $sub -ResourceGroup $rg -TemplateJobName $scTpl -Graph $scGraph
         if ($scJob -and -not $scJob.ok -and -not $scJob.skipped) {
             $scTw2 = Get-PimDbInitTokenWait -AddedUtc $scAdded -Problems @($scJob.problems)
             if ($scTw2.wait) {
@@ -1704,6 +1712,19 @@ try {
 # support SQL access job (tools/setup/Invoke-PimSupportSqlAccessJob.ps1): the Support app's database user in db_owner until a
 # set time, taken back by that job. The updater no longer puts the Support app into the SQL admin GROUP (and since framework
 # G5a, 3.1.26, it holds no PIM-for-Groups right to do so -- the step could only refuse); its library is deleted.
+
+# ---- WEBAPP-ONDEMAND-1 point 4 (owner 2026-12-04 via Invardia: "make sure all solutions report it daily") -- REPORTING ONLY --
+# The Manager app as THIS run already read it ($app above: no extra ARM call) -> pim.Settings 'WebAppSizingFact' { readUtc; name;
+# minReplicas; maxReplicas; cpu; memoryGi; alwaysOnTag }, written when it changed or is 6 h old; the heartbeat sends it as Sizing
+# (engine/_shared/PIM-WebAppSizing.ps1). Every run, the 15-minute check too -- SILENT there (it stays ONE line); never fails the update.
+try {
+    $wsCs = $(if ($app) { Get-PimUpdaterStoreCsHealed } else { $null })
+    if ($app -and "$wsCs".Trim()) {
+        $wsRes = Save-PimWebAppSizingFact -App $app -Name $managerApp -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $wsCs -Name $n } `
+                     -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $wsCs -Name $n -ValueJson $j }
+        if (-not $wsRes.written -and "$($wsRes.reason)" -match '^not recorded') { Say "  web app sizing: $($wsRes.reason) -- the update is not affected" 'DarkGray' }
+    }
+} catch { Say "  web app sizing: not recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'DarkGray' }   # never silent (Test-PimCodeAudit SWALLOWED-MUTATION)
 
 $script:PimUpdateNowSignal = $null
 $script:PimUpdateRollRetry = $null   # ROLL-RETRY-1: the retry decision when THIS quick run retries a roll the quiesce held
@@ -2541,7 +2562,7 @@ if ($schemaRefused) {
     exit 1
 }
 if ($schemaLoginRefusal) {
-    Say "NOT ROLLING: the schema could not be verified -- add the updater's identity to the SQL admin group '$sqlAdminGroup'." 'Red'
+    Say "NOT ROLLING: the schema could not be verified -- the updater's identity needs its own db_owner database user (re-run Deploy-PimUpdateJob.ps1 as an SQL admin), not the SQL admin group '$sqlAdminGroup'." 'Red'
     Send-PimUpdateOutcome -Action 'schema' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText "$($schemaLoginRefusal.errorText)"
     exit 1
 }

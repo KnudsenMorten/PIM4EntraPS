@@ -1167,7 +1167,17 @@ function Get-PimDriftExtraActions {
         # the imported definition says what the group really is. Absent on the live row = left out (never guessed).
         $ra = Get-PimDriftSnapshotField $Payload 'isAssignableToRole'; if ($null -eq $ra -or "$ra" -eq '') { $ra = Get-PimDriftSnapshotField $Payload 'IsAssignableToRole' }
         if ($null -ne $ra -and "$ra".Trim() -ne '') { $row['IsRoleAssignable'] = $(if ("$ra".Trim() -ieq 'true') { 'TRUE' } else { 'FALSE' }) }
-        $out.keep = [ordered]@{ base = 'PIM-Definitions-Roles'; kind = 'group'; groupId = $gid; row = $row }
+        # IMPORT-TYPE-FROM-NAME-1 (owner 2026-12-04): the entity comes from the group's NAME (PIM-Naming.ps1
+        # Get-PimGroupDefinitionEntityFromName) -- a ...-L<n>-T<n>-<WDP|MP|CP>-<Platform> name is a PERMISSION group
+        # (PIM-Definitions-Services), never silently a role group. 'suggested' = what the name says ('' = nothing); the
+        # Manager pre-selects it per group and asks only for the rest. 'Roles' is the base only when the name says nothing.
+        # A host that has not loaded PIM-Naming.ps1 gets it in THIS call's scope only (never clobbers the caller's functions).
+        $sugg = ''
+        if (-not (Get-Command Get-PimGroupDefinitionEntityFromName -ErrorAction SilentlyContinue)) {
+            $nl = Join-Path $PSScriptRoot 'PIM-Naming.ps1'; if (Test-Path -LiteralPath $nl) { try { . $nl } catch { } }
+        }
+        if (Get-Command Get-PimGroupDefinitionEntityFromName -ErrorAction SilentlyContinue) { try { $sugg = "$(Get-PimGroupDefinitionEntityFromName -Name "$dn")" } catch { $sugg = '' } }
+        $out.keep = [ordered]@{ base = $(if ($sugg) { $sugg } else { 'PIM-Definitions-Roles' }); kind = 'group'; suggested = $sugg; groupId = $gid; row = $row }
         if ("$gid".Trim()) { $out['groupDelete'] = [ordered]@{ action = 'group-delete'; kind = 'group'; groupId = "$gid".Trim(); groupName = "$dn".Trim() } }
         return $out
     }

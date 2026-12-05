@@ -2,8 +2,8 @@
   "script": "Initialize-PimSqlAdminGroup.ps1",
   "product": "pim",
   "title": "Make the SQL admin group the Entra admin of the PIM Manager database server",
-  "purpose": "Make a role-assignable security group (default grp-pim-sql-admins) the Microsoft Entra admin of a PIM Manager environment's Azure SQL server, with the environment's managed identities and the nightly updater as its members. The Invardia Support app is never added.",
-  "whenToRun": "Once per environment when the install could not set up the SQL admin group itself (the installing identity did not hold the rights to create a role-assignable group), or when PIM Manager or the updater reports that its identity cannot log in to the database. Invardia support's database access is its read-only user (Grant-PimSupportAccess.ps1), not this group. Safe to run again: a second run reports no changes.",
+  "purpose": "Make a role-assignable security group (default grp-pim-sql-admins) the Microsoft Entra admin of a PIM Manager environment's Azure SQL server, with the environment's managed identities as its members. Standing members: the database job identity. The Invardia Support app is never added (SQL admin only just-in-time, inside an open support session). The updater is not a member: it has its own database user, db_owner of the PIM database only.",
+  "whenToRun": "Once per environment when the install could not set up the SQL admin group itself (the installing identity did not hold the rights to create a role-assignable group), or when PIM Manager or the updater reports that its identity cannot log in to the database. Invardia support's standing database access is its read-only user (Grant-PimSupportAccess.ps1), not this group. Safe to run again: a second run reports no changes.",
   "standalone": true,
   "sourcePath": "tools/setup/Initialize-PimSqlAdminGroup.ps1",
   "runAs": [
@@ -45,10 +45,10 @@
     {
       "target": "Microsoft Graph",
       "action": "grant",
-      "object": "member of grp-pim-sql-admins: the environment identity (id-pim-<token>), the SQL identity (id-pim-sql-<token>, private SQL only), the nightly updater's identity (ca-pim-update), a build's own application (-SetupIdentityAppId) for the length of that build, every -ExtraMemberObjectIds, and the previous SQL admin (kept, so nobody loses access). Never the Invardia Support app: named with -SupportAppId / -SupportObjectId it is not added, and the run says so.",
+      "object": "member of grp-pim-sql-admins: the environment identity (id-pim-<token>), the SQL identity (id-pim-sql-<token>, private SQL only), a build's own application (-SetupIdentityAppId) for the length of that build, every -ExtraMemberObjectIds, and the previous SQL admin (kept, so nobody loses access). The updater is not a member: it has its own database user, db_owner of the PIM database only. Never the Invardia Support app: named with -SupportAppId / -SupportObjectId it is not added, and the run says so (no standing membership; SQL admin only just-in-time inside an open support session).",
       "permission": "group member of the SQL server's Microsoft Entra admin group = administrator of the SQL server and every database on it",
       "scope": "the environment's Azure SQL server",
-      "why": "The updater checks the database schema before it rolls a release, and a setup or build administers the store while it runs.",
+      "why": "A setup or build administers the store while it runs.",
       "undo": "Remove the member from the group (Entra admin center > Groups > grp-pim-sql-admins > Members). Removing the PIM identities stops PIM Manager."
     },
     {
@@ -80,8 +80,8 @@
     { "name": "GroupObjectId", "required": false, "default": null, "help": "Use this existing group (object id) instead of looking it up by name." },
     { "name": "EnvironmentIdentityName", "required": false, "default": "the one id-pim-* identity in the resource group", "help": "The environment's user-assigned identity, when there is more than one candidate." },
     { "name": "SqlAdminIdentityName", "required": false, "default": "the one id-pim-sql-* identity in the resource group", "help": "The in-network SQL identity (private SQL)." },
-    { "name": "UpdateJobName", "required": false, "default": "ca-pim-update", "help": "The nightly updater job whose system-assigned identity becomes a member." },
-    { "name": "SupportAppId", "required": false, "default": null, "help": "The Invardia Support app's application id. It is not added as a member (no standing database administrator); the run says so. The old name -TroubleshootingAppId still works." },
+    { "name": "UpdateJobName", "required": false, "default": "ca-pim-update", "help": "The nightly updater job. Its identity is not made a member: it has its own database user, db_owner of the PIM database only." },
+    { "name": "SupportAppId", "required": false, "default": null, "help": "The Invardia Support app's application id. It is not added as a member (no standing database administrator; SQL admin only just-in-time inside an open support session); the run says so. The old name -TroubleshootingAppId still works." },
     { "name": "SupportObjectId", "required": false, "default": null, "help": "The Invardia Support app's service principal object id, instead of -SupportAppId (also not added). The old name -TroubleshootingObjectId still works." },
     { "name": "SetupIdentityAppId", "required": false, "default": null, "help": "The application id a build runs as: a member for the length of that build." },
     { "name": "ReleaseOwnMembership", "required": false, "default": "off", "help": "Take the application this run signs in as out of the group and read it back; nothing else is changed." },

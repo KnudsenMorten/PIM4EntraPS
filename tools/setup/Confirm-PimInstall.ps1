@@ -288,7 +288,12 @@ function Get-CvFact([string]$Id) {
                 $key = "$(Get-CvSetting 'InvardiaInstallKey')".Trim()
                 $trig = @(@(Get-CvSetting 'SchedulerTriggers') | Where-Object { $_ -and "$($_.type)" -eq 'install-key' })
                 $claim = Get-CvSetting 'InstallKeyClaimState'
-                return @{ readable = $true; present = [bool]$txt; status = $st; reason = $(if ($st -notin 'Valid', 'Grace') { $why } else { '' }); installKey = ([bool]$key -or "$(Get-PimFactValue $claim 'action')" -eq 'claimed'); claimQueued = [bool]$trig.Count }
+                # INSTALL-LICENCE-KNOCK-1: has the engine sent the licence request (LicenceRequestState.requestedUtc), or is it queued?
+                $knTrig = @(@(Get-CvSetting 'SchedulerTriggers') | Where-Object { $_ -and "$($_.type)" -eq 'licence-request' })
+                $lrs = $null; try { $lrs = Get-CvSetting 'LicenceRequestState' } catch { $lrs = $null }
+                $knAt = Get-PimFactValue $lrs 'requestedUtc'; $knAt = if ($knAt -is [datetime]) { $knAt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { "$knAt" }
+                return @{ readable = $true; present = [bool]$txt; status = $st; reason = $(if ($st -notin 'Valid', 'Grace') { $why } else { '' }); installKey = ([bool]$key -or "$(Get-PimFactValue $claim 'action')" -eq 'claimed'); claimQueued = [bool]$trig.Count
+                          knockQueued = [bool]$knTrig.Count; knockSentUtc = "$knAt".Trim(); knockStatus = "$(Get-PimFactValue $lrs 'status')".Trim() }
             }
             'mailsender' {
                 $sender = "$(Get-CvSetting 'MailSender')".Trim().Trim('"')

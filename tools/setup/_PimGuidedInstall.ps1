@@ -878,6 +878,60 @@ function Set-PimInstallEditionSetting {
     return @{ ok = $true; written = $true; value = $e; reason = "recorded as a $e installation -- it asks Invardia for its licence by itself" }
 }
 
+function Get-PimInstallLicenceKnockJobs { <# PURE. LITERAL. The engine jobs a trial / Pro install queues once its edition is recorded. #> return @('licence-request', 'uplink') }
+
+function Add-PimInstallLicenceKnockTrigger {
+    <#
+      INSTALL-LICENCE-KNOCK-1 (3.1.81, live 2026-12-04): the engine job's FIRST tick can run while the installer is still
+      going -- before 'InstallEdition' is recorded -- so licence-request said "community edition" and uplink "nothing sent",
+      and the knock then waited for the 30-minute interval. Once the installer has recorded the trial / Pro edition it QUEUES
+      the two jobs (Get-PimInstallLicenceKnockJobs) in the scheduler's trigger list (pim.Settings 'SchedulerTriggers', the
+      same queue as the Manager's "Run now": { type; scope 'All'; reason; requestedUtc; job }), so the next 5-minute tick
+      runs them at once. Deduped by type + scope (a trigger already queued is kept as it is). One compare-and-set per try
+      (UPDATE ... WHERE ValueJson = <what was read>; the engine writes the same row), read back. Community: NOTHING is
+      queued and no SQL is run (a Community install never knocks). -Sql = param([string]$Sql) -> one scalar, as
+      Set-PimInstallEditionSetting. Returns @{ ok; queued (types); reason }. Never throws.
+    #>
+    param([AllowNull()][string]$Edition, [Parameter(Mandatory)][scriptblock]$Sql, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Attempts = 5)
+    $e = "$Edition".Trim().ToLowerInvariant()
+    if ($e -notin 'trial', 'pro') { return @{ ok = $true; queued = @(); reason = 'the Community edition queues nothing (it never requests a licence)' } }
+    $types = @(Get-PimInstallLicenceKnockJobs)
+    $q = { param($s) "N'" + ("$s" -replace "'", "''") + "'" }
+    $parse = { param($raw)
+        $t = "$raw".Trim(); if (-not $t) { return @() }
+        $v = $t | ConvertFrom-Json
+        # both stored shapes: an array, or JSON TEXT of one (Set-PimSetting of a JSON string)
+        if ($v -is [string]) { $s = $v.Trim(); if (-not $s) { return @() }; if ($s.StartsWith('[') -or $s.StartsWith('{')) { $v = $s | ConvertFrom-Json } else { return @() } }
+        return @(@($v) | Where-Object { $null -ne $_ -and $_ -isnot [string] }) }
+    $sel = "SELECT ValueJson FROM pim.Settings WHERE Name = N'SchedulerTriggers'"
+    $req = $NowUtc.ToUniversalTime().ToString('o')
+    try {
+        for ($i = 0; $i -lt [Math]::Max(1, $Attempts); $i++) {
+            $raw = "$(& $Sql $sel)"
+            $cur = @(& $parse $raw)
+            $add = @($types | Where-Object { $ty = $_; -not @($cur | Where-Object { "$($_.type)" -eq $ty -and "$($_.scope)" -eq 'All' }).Count } | ForEach-Object {
+                [pscustomobject][ordered]@{ type = $_; scope = 'All'; reason = 'install: edition recorded (INSTALL-LICENCE-KNOCK-1)'; requestedUtc = $req; job = $_ } })
+            if (-not $add.Count) { break }
+            $json = ConvertTo-Json -InputObject @(@($cur) + @($add)) -Depth 6 -Compress
+            $w = if ("$raw".Trim()) {
+                "UPDATE pim.Settings SET ValueJson = $(& $q $json), UpdatedUtc = SYSUTCDATETIME() WHERE Name = N'SchedulerTriggers' AND ValueJson = $(& $q $raw); SELECT @@ROWCOUNT;"
+            } else {
+                "IF EXISTS (SELECT 1 FROM pim.Settings WHERE Name = N'SchedulerTriggers') UPDATE pim.Settings SET ValueJson = $(& $q $json), UpdatedUtc = SYSUTCDATETIME() WHERE Name = N'SchedulerTriggers' AND (ValueJson IS NULL OR LTRIM(RTRIM(ValueJson)) = N'') " +
+                "ELSE INSERT INTO pim.Settings (Name, ValueJson, UpdatedUtc) VALUES (N'SchedulerTriggers', $(& $q $json), SYSUTCDATETIME()); SELECT @@ROWCOUNT;"
+            }
+            $n = 0; try { $n = [int]"$(& $Sql $w)".Trim() } catch { $n = 0 }   # 0 / a duplicate key = the engine wrote in between: read again
+            if ($n -ge 1) { break }
+            Start-Sleep -Milliseconds (50 * ($i + 1))
+        }
+        $back = @(& $parse (& $Sql $sel))
+    } catch { return @{ ok = $false; queued = @(); reason = "the licence request was not queued: $((("$($_.Exception.Message)") -split "`n")[0]) -- the engine still sends it within 30 minutes" } }
+    $have = @($types | Where-Object { $ty = $_; @($back | Where-Object { "$($_.type)" -eq $ty -and "$($_.scope)" -eq 'All' }).Count })
+    if ($have.Count -ne $types.Count) {
+        return @{ ok = $false; queued = @($have); reason = "the licence request was not read back as queued (found: $(if ($have.Count) { $have -join ', ' } else { 'none' })) -- the engine still sends it within 30 minutes" }
+    }
+    return @{ ok = $true; queued = @($have); reason = "the licence request and the status link are queued (read back) -- the engine sends them on its next run (about 5 minutes)" }
+}
+
 function New-PimInstallSqlSettingSeams {
     <#
       COMMUNITY-CLAIM-ON-YES: pim.Settings get / set / create-if-absent over the installer's ONE-scalar SQL seam (-Sql =

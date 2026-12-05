@@ -122,7 +122,7 @@ function Get-PimIdentityMoveSqlRoles {
     $comp = switch ($Role) { 'web' { 'web' } 'updater' { 'updater' } 'asbuilt' { 'asbuilt' } 'publish' { 'publish' } 'downlink' { 'downlink' } default { 'engine' } }
     if (Get-Command Get-PimSqlComponentAccess -ErrorAction SilentlyContinue) { return @((Get-PimSqlComponentAccess -Component $comp).roles) }
     switch ($comp) {
-        'web' { return @('pim_web') } 'updater' { return @('pim_updater', 'db_ddladmin') } 'asbuilt' { return @('pim_asbuilt') }
+        'web' { return @('pim_web') } 'updater' { return @('pim_updater', 'db_ddladmin', 'db_owner') } 'asbuilt' { return @('pim_asbuilt') }
         'publish' { return @('pim_publish') } 'downlink' { return @('pim_downlink', 'pim_engine') } default { return @('pim_engine') }
     }
 }

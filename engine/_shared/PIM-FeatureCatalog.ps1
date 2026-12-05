@@ -185,7 +185,7 @@ $script:PimFeatureCatalog = @(
     # ---- Scheduler / automated jobs (advanced) --------------------------------
     [ordered]@{ key='licence.autoRequest'; label='Request the licence from Invardia automatically'; group='Automation'; tier='advanced'; license='free'; scope='single'; defaultEnabled=$true; dependsOn=@('scheduler.jobs'); proFeature=''; description='Every 30 minutes, when no Pro licence is valid for this tenant or it ends within 30 days, PIM asks Invardia for its licence and installs the signed file after checking it here (signature, Pro, this tenant). Sends the product, the tenant id, the version and an installation id, plus the id and end date of the installed licence when there is one -- nothing else. On by default (owner decision 2026-10-05); switch it off here.' }
     [ordered]@{ key='updates.invardia'; label='Pro updates from Invardia'; group='Automation'; tier='advanced'; license='free'; scope='single'; defaultEnabled=$true; dependsOn=@('scheduler.jobs'); proFeature=''; description='For a Pro install: PIM claims its Invardia install key with its licence and this tenant, so the nightly update can take signed releases from Invardia for the ring Invardia has set for this environment. An update is installed only after its signature, its release number and its archive checksum are checked here; a release that asks for a manual step is held. The update source itself is chosen when the update job is deployed. On by default (owner decision 2026-10-05); switch it off here.' }
-    [ordered]@{ key='telemetry.uplink'; label='Invardia support link'; group='Automation'; tier='advanced'; license='free'; scope='single'; defaultEnabled=$true; dependsOn=@('scheduler.jobs'); proFeature=''; description='Sends PIM Manager''s health and run results to Invardia support, so support can see problems and updates can roll out. Turning it off stops all reports to Invardia support. Every hour the Invardia support link job reports which jobs ran and whether they succeeded, and once a day its version, edition and licence state. Without an install key it is anonymous: no tenant, no server name, no error text -- only an error class and rounded counts. With a Pro install key from Invardia the reports carry the error text (secrets removed), so Invardia support can see a failure before you call. On by default (owner decision 2026-10-04, framework UPDATE-1.4); switch it off here to stop it -- an opt-out is reported once.' }
+    [ordered]@{ key='telemetry.uplink'; label='Invardia support link'; group='Automation'; tier='advanced'; license='free'; scope='single'; defaultEnabled=$true; dependsOn=@('scheduler.jobs'); proFeature=''; description='Sends PIM Manager''s health and run results to Invardia support, so support can see problems and updates can roll out. Turning it off stops all reports to Invardia support. Every hour the Invardia support link job reports which jobs ran and whether they succeeded, and once a day its version, edition and licence state. A Community installation that is not connected to Invardia sends nothing at all. A Pro or connected installation that has no install key yet sends an anonymous report: no tenant, no server name, no error text -- only an error class and rounded counts. With an install key from Invardia the reports carry the error text (secrets removed), so Invardia support can see a failure before you call. On by default (owner decision 2026-10-04, framework UPDATE-1.4); switch it off here to stop it -- a Pro or connected installation reports the opt-out once.' }
     [ordered]@{ key='telemetry.causes'; label='Send error codes and causes to Invardia'; group='Automation'; tier='advanced'; license='free'; scope='single'; defaultEnabled=$true; dependsOn=@('telemetry.uplink'); proFeature=''; description='With every job report PIM also sends the stable error code and cause of each problem (for example pim-entra-0104), what is needed to solve it and a short technical line, and with the hourly status the Microsoft services your tenant is licensed for, so Invardia support can name the cause and the fix before you call. Only with a Pro install key; no secrets. On by default since Invardia receives it (1.0.477, 2026-10-15; framework 8.16 UPLINK-CAUSES).' }
     [ordered]@{ key='telemetry.setup'; label='Send setup health to Invardia'; group='Automation'; tier='advanced'; license='free'; scope='single'; defaultEnabled=$true; dependsOn=@('telemetry.uplink'); proFeature=''; description='Once a day and whenever it changes, PIM tells Invardia support the state of its critical settings (updater deployed and scheduled, update ring, install key, licence, mail sender, alert recipients, engine permissions, last successful run, backup) as ok / missing / wrong / unknown, and how many engine permissions are missing, so support can help before you call. Only with a Pro install key (an anonymous Community install sends nothing of this); no names, no tenant data, no secrets. On by default (owner decision 2026-10-09, framework UPLINK-SETUP); switch it off here.' }
     [ordered]@{ key='scheduler.jobs';   label='Scheduled jobs';          group='Automation';   tier='advanced'; license='free'; scope='single'; defaultEnabled=$false; dependsOn=@();                       proFeature='';                  description='The in-container/VM scheduler that drives reminders, digests, discovery, queue-apply, tenant-cache and engine runs on a cadence. Off = no scheduled job runs (manual/commit triggers still work via their own gates).' }
@@ -789,4 +789,85 @@ function Get-PimFeatureDependencyIssues {
         }
     }
     return @($issues.ToArray())
+}
+
+# ---------------------------------------------------------------------------
+# COVERAGE-CATALOG-GATE-1 (owner 2026-12-04: "when i enable fx intune, then discovery sweep must go on automatically as
+# it is a dependency"). Enabling a feature switches on EVERY feature it needs -- dependsOn, transitively -- in the same
+# save, and the save says so in one line. Pure: the Manager's PUT /api/settings/feature-gates calls it before it stores.
+# ---------------------------------------------------------------------------
+function Get-PimFeatureDependencyClosure {
+    # Every feature key $Key needs, transitively (dependsOn of dependsOn ...), without $Key itself. Cycle-safe. Unknown
+    # keys are skipped. Order: nearest first.
+    param([Parameter(Mandatory)][string]$Key)
+    $byKey = @{}; foreach ($f in (Get-PimFeatureCatalog)) { $byKey["$($f.key)"] = $f }
+    $out = New-Object System.Collections.Generic.List[string]
+    $seen = @{ "$Key" = $true }
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    $queue.Enqueue("$Key")
+    while ($queue.Count) {
+        $k = $queue.Dequeue()
+        if (-not $byKey.ContainsKey($k)) { continue }
+        foreach ($d in @($byKey[$k].dependsOn)) {
+            $dk = "$d".Trim()
+            if (-not $dk -or $seen.ContainsKey($dk) -or -not $byKey.ContainsKey($dk)) { continue }
+            $seen[$dk] = $true; $out.Add($dk); $queue.Enqueue($dk)
+        }
+    }
+    return @($out.ToArray())
+}
+
+function Add-PimFeatureGateDependencies {
+    # Given the gate map a person is about to save (flat key->bool, or { gates = ... }), switch ON every ADVANCED feature
+    # an enabled feature needs (transitively). Core features are always on and are never added. A dependency the SAME
+    # save deliberately switches off (it was on before -- -CurrentGates -- and is now false) is left off: that is a choice
+    # made on this screen, and the dependency warning still names it. Returns
+    #   @{ gates = <ordered flat key->bool>; added = @(@{ key; label; for; forLabel }); message = '<one line>' | '' }
+    param([object]$Gates, [object]$CurrentGates)
+    $src = $Gates
+    if ($null -ne $src) { $gn = Get-PimFeatureCatalogValue -Object $src -Key 'gates'; if ($null -ne $gn) { $src = $gn } }
+    $out = [ordered]@{}
+    if ($null -ne $src) {
+        $pairs = if ($src -is [System.Collections.IDictionary]) { @($src.Keys | ForEach-Object { ,@("$_", $src[$_]) }) } else { @($src.PSObject.Properties | ForEach-Object { ,@("$($_.Name)", $_.Value) }) }
+        foreach ($p in $pairs) { $out[$p[0]] = [bool]$p[1] }
+    }
+    $catalog = Get-PimFeatureCatalog
+    $byKey = @{}; foreach ($f in $catalog) { $byKey["$($f.key)"] = $f }
+    $wasOn = {
+        param($k)
+        if ($null -eq $CurrentGates) { return $false }
+        $v = Get-PimFeatureCatalogValue -Object $CurrentGates -Key $k
+        return ($null -ne $v -and [bool]$v)
+    }
+    # 3.1.81 review B (blocker): ONLY a feature switched ON IN THIS SAVE (on now, off before) pulls its dependencies on. The
+    # page sends the WHOLE map on every save, so expanding every feature that is merely on re-enabled a dependency a person
+    # had switched off earlier (e.g. the Invardia support link opt-out, or scheduler.jobs paused by an import) the next time
+    # anyone saved the card for an unrelated change. "Off before" = the stored gate (-CurrentGates); with no stored state
+    # the catalog default decides.
+    $wasOnBefore = {
+        param($k)
+        if ($null -ne $CurrentGates) { return [bool](& $wasOn $k) }
+        return ($byKey.ContainsKey($k) -and [bool]$byKey[$k].defaultEnabled)
+    }
+    $added = New-Object System.Collections.Generic.List[object]
+    foreach ($k in @($out.Keys)) {
+        if (-not [bool]$out[$k] -or -not $byKey.ContainsKey($k)) { continue }
+        if (& $wasOnBefore $k) { continue }   # already on before this save: its dependencies are as the person left them
+        foreach ($dep in @(Get-PimFeatureDependencyClosure -Key $k)) {
+            $df = $byKey[$dep]
+            if ("$($df.tier)" -eq 'core') { continue }
+            if ($out.Contains($dep) -and [bool]$out[$dep]) { continue }
+            # switched off in THIS save (was on, now explicitly false): the person's choice stands
+            if ($out.Contains($dep) -and -not [bool]$out[$dep] -and (& $wasOn $dep)) { continue }
+            # not in the map and no explicit false: it rides the stored / default value -- add it only if that is off
+            if (-not $out.Contains($dep) -and ((& $wasOn $dep) -or [bool]$df.defaultEnabled)) { continue }
+            $out[$dep] = $true
+            $added.Add([ordered]@{ key = $dep; label = "$($df.label)"; for = $k; forLabel = "$($byKey[$k].label)" })
+        }
+    }
+    $msg = ''
+    if ($added.Count) {
+        $msg = 'Also switched on because a feature you enabled needs it: ' + ((@($added.ToArray()) | ForEach-Object { "$($_.label) (needed by $($_.forLabel))" }) -join '; ') + '.'
+    }
+    return @{ gates = $out; added = @($added.ToArray()); message = $msg }
 }

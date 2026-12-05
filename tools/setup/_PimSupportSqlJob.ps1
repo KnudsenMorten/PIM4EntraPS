@@ -602,9 +602,17 @@ function Invoke-PimSupportSqlJobGrant {
         [string]$ConsentAction = '',
         [string]$UntilUtc = '',
         [datetime]$NowUtc = [datetime]::UtcNow,
+        # SECAUDIT-1a CLOSE (owner 2026-12-04): Microsoft Graph for the close's SQL admin group check ONLY (default -Graph).
+        # The updater hands in its own Graph here (its -Graph stays $null, so the Support-app lookup of step 2 is unchanged).
+        [scriptblock]$AdminGroupGraph,
+        [string]$SqlAdminGroupName = 'grp-pim-sql-admins',
         [switch]$WhatIfOnly
     )
     $api = Get-PimSupportSqlJobAcaApi
+    # SECAUDIT-1a: a support session's CLOSE takes back EVERYTHING its open gave -- the database role (the job, signed
+    # procedure) AND any SQL admin group membership of the Support app (Invoke-PimSupportSqlAdminGroupClose, read back)
+    $closing = ($Mode -eq 'close' -or ($Mode -eq 'consent' -and "$ConsentAction".Trim().ToLowerInvariant() -in @('close-admin', 'remove-user')))
+    $groupGraph = if ($AdminGroupGraph) { $AdminGroupGraph } else { $Graph }
     $jit = ($Mode -eq 'grant')
     $role = Get-PimSupportJitAdminRole          # the role a time-limited setup session adds (and takes back)
     $readRole = Get-PimSupportSqlRoleName       # OPEN-01: the Support app's only standing role
@@ -616,7 +624,7 @@ function Invoke-PimSupportSqlJobGrant {
     $warnings = New-Object System.Collections.Generic.List[string]
     $problems = New-Object System.Collections.Generic.List[string]
     $res = [ordered]@{ ok = $false; exit = 1; whatIf = [bool]$WhatIfOnly; plan = $null; leftover = $false; jobCreated = $false; jobRemoved = $false; jobKept = $false
-                       execution = ''; status = ''; logLines = @(); result = $null; warnings = @(); problems = @() }
+                       execution = ''; status = ''; logLines = @(); result = $null; sqlAdminGroup = $null; warnings = @(); problems = @() }
     $say = { param([string]$m, [string]$c = 'Gray') Write-Host "  $m" -ForegroundColor $c }
     $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
     $get = {
@@ -719,6 +727,7 @@ function Invoke-PimSupportSqlJobGrant {
             Write-Host "What if: in the database $($plan.sqlDatabase) it runs the support access step (consent '$(if ("$ConsentLevel".Trim()) { (ConvertTo-PimSupportJitLevel "$ConsentLevel") } else { 'as recorded, else troubleshoot' })'): the user [$DbUserName] from the Support app's client id (SID $sid) when no user has that id, in $readRole only (read-only); an existing user of the Support app is reused whatever its name; no database owner role and no SQL admin group membership is given"
             Write-Host "What if: read the execution's result and its log lines, then remove the job '$JobName' and read back that it is gone"
         }
+        if ($closing) { Write-Host "What if: then the Invardia Support app's membership of the SQL admin group, when it has one, is REMOVED and read back (SECAUDIT-1a: no standing SQL admin; the close takes back everything the open gave)" }
         Write-Host 'What if: the script the job would run (built from the same functions Grant-PimSupportSqlAccess.ps1 uses):'
         foreach ($line in @($plan.script -split "`n")) { Write-Host "    | $($line.TrimEnd())" }
         return (& $finish)
@@ -845,6 +854,20 @@ function Invoke-PimSupportSqlJobGrant {
             $left = & $remove
             if (-not $left) { $res.jobRemoved = $true; & $say "removed: the one-time job '$JobName' (read back: it is gone)" 'Green' }
             else { $problems.Add("the one-time job '$JobName' is STILL in resource group $ResourceGroup ($left). It carries the SQL admin identity and does nothing until it is started; remove it: Azure portal > resource group $ResourceGroup > $JobName > Delete -- or run this script again, which removes it first.") }
+        }
+        # ---- 7. SECAUDIT-1a CLOSE: the Support app's SQL admin group membership (what a session may have given beside the
+        # database role) is taken back and READ BACK -- also when the SQL close failed. Only on a close; never on an open.
+        if ($closing) {
+            if ($groupGraph) {
+                # the group is the SQL server's Entra admin: found by the server's admin sid (READ only, in the helper), else by name
+                $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $groupGraph -SupportAppId $SupportAppId -GroupName $SqlAdminGroupName -Sleep $Sleep `
+                          -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName "$($plan.sqlServer)"
+                $res.sqlAdminGroup = $gc
+                if ($gc.ok) { & $say "SQL admin group: $($gc.detail)" $(if ("$($gc.state)" -eq 'removed') { 'Yellow' } else { 'Green' }) }
+                else { $problems.Add("the close did NOT remove all admin access: $($gc.detail)") }
+            } else {
+                $warnings.Add('SQL admin group: the Support app''s membership was not checked at the close (no Microsoft Graph session in this run)')
+            }
         }
     }
     return (& $finish)

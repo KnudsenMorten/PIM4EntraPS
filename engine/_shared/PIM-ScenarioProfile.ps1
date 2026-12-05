@@ -103,7 +103,7 @@ function Get-PimScenarioCatalog {
             spnModel         = 'local-spn'
             syncModel        = 'none'
             licenseTier      = 'Pro-DesignPartner'
-            summary          = "Operator's own customer. GUI + SQL hosted in that tenant. Updates from the internal AutomateIT source. Pro (Design Partner) license."
+            summary          = "Operator's own customer. GUI + SQL hosted in that tenant. Updates from the internal AutomateIT source. Pro license."
             bindings         = [pscustomobject]@{ configVariant = 'local'; updateSourceProfile = 'sync-automateit'; ringGated = $false; activeEdition = 'Pro-DesignPartner'; grantBasis = 'design-partner' }
         },
         [pscustomobject]@{
@@ -117,7 +117,7 @@ function Get-PimScenarioCatalog {
             spnModel         = 'local-spn'
             syncModel        = 'none'
             licenseTier      = 'Community'
-            summary          = 'Community install. GUI + SQL hosted in that tenant. Updates from GitHub (public mirror). Community license (Core features; advanced need Pro).'
+            summary          = 'Community install. GUI + SQL hosted in that tenant. Updates from GitHub (public mirror). Community license (the essential features; advanced need Pro).'
             bindings         = [pscustomobject]@{ configVariant = 'local'; updateSourceProfile = 'git-pull'; ringGated = $false; activeEdition = 'Core'; grantBasis = '' }
         },
         [pscustomobject]@{
@@ -131,7 +131,7 @@ function Get-PimScenarioCatalog {
             spnModel         = 'local-spn'
             syncModel        = 'none'
             licenseTier      = 'Pro-DesignPartner'
-            summary          = "Managing tenant. GUI + SQL hosted in the managing tenant. Updates from the internal AutomateIT source. Operator's customers. Pro (Design Partner) license."
+            summary          = "Managing tenant. GUI + SQL hosted in the managing tenant. Updates from the internal AutomateIT source. Operator's customers. Pro license."
             bindings         = [pscustomobject]@{ configVariant = 'msp'; updateSourceProfile = 'sync-automateit'; ringGated = $false; activeEdition = 'Pro-DesignPartner'; grantBasis = 'design-partner' }
         },
         # S4 (managing tenant -- Community edition) is RETIRED, not supported (operator 2026-09-26: "msp editions will not be made in a

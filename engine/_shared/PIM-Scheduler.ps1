@@ -2198,8 +2198,28 @@ function Register-PimDiscoveryHandler {
 # Map a scheduled job TYPE to the PIM-FeatureCatalog feature key it belongs to, so
 # the scheduler gate (REQUIREMENTS s29) covers "gates everywhere, not just GUI":
 # a disabled feature performs no work no matter how it is triggered (incl. schedule).
+# COVERAGE-CATALOG-GATE-1 (owner 2026-12-04): the WORKLOAD role-catalog jobs (discovery-defender / discovery-intune) are
+# type 'discovery' but they only READ the Intune / Defender XDR role catalogs the Coverage page needs. They belong to the
+# feature that owns those workloads -- connectors.workload ("Workload connectors: Intune + Defender XDR", free) -- and NOT
+# to discovery.sweep (Pro, off by default: the Azure / Power BI resource sweep). Mapping every 'discovery' job to the sweep
+# left a customer who had switched Intune + Defender on with "feature 'discovery.sweep' disabled -- skipped" every day, and
+# the Coverage page never got the catalogs. Keyed on the job's service (or its scope, for a trigger-built job), exactly as
+# the discovery handler picks its branch. Returns 'defender' / 'intune', or '' for every other job.
+function Get-PimJobWorkloadCatalogService {
+    param([object]$Job)
+    if ($null -eq $Job) { return '' }
+    $svc = ''
+    if ($Job.PSObject.Properties['service'] -and "$($Job.service)".Trim()) { $svc = "$($Job.service)".Trim().ToLowerInvariant() }
+    elseif ($Job.PSObject.Properties['scope'] -and "$($Job.scope)".Trim() -in @('Defender', 'Intune')) { $svc = "$($Job.scope)".Trim().ToLowerInvariant() }
+    if ($svc -in @('defender', 'intune')) { return $svc }
+    return ''
+}
+
 function Get-PimJobFeatureKey {
-    param([Parameter(Mandatory)][string]$Type)
+    # -Job (COVERAGE-CATALOG-GATE-1): the job itself, so a 'discovery' job that is a workload role catalog maps to the
+    # workload connector feature instead of the discovery sweep. Without -Job the answer is the type's, as before.
+    param([Parameter(Mandatory)][string]$Type, [object]$Job)
+    if ("$Type".ToLowerInvariant() -eq 'discovery' -and (Get-PimJobWorkloadCatalogService -Job $Job)) { return 'connectors.workload' }
     switch ("$Type".ToLowerInvariant()) {
         'discovery'        { return 'discovery.sweep' }
         'daily-summary'    { return 'alerting.email' }
@@ -2216,7 +2236,10 @@ function Get-PimJobFeatureKey {
 # REQ-Y (operator 2026-09-19, "Hard, like MSP"): the scheduled job types that ARE a Pro feature of the catalog. Each is
 # inert without a Pro licence (Invoke-PimScheduledJob). A job type may carry a kill-switch key (above) AND a Pro key.
 function Get-PimJobProFeatureKeys {
-    param([Parameter(Mandatory)][string]$Type)
+    # COVERAGE-CATALOG-GATE-1: a workload role-catalog job (discovery-defender / discovery-intune) belongs to
+    # connectors.workload, which is FREE (REQ-Y 2026-09-19: "intune and defender is free") -- so it carries no Pro key.
+    param([Parameter(Mandatory)][string]$Type, [object]$Job)
+    if ("$Type".ToLowerInvariant() -eq 'discovery' -and (Get-PimJobWorkloadCatalogService -Job $Job)) { return @() }
     switch ("$Type".ToLowerInvariant()) {
         'discovery'     { return @('discovery.sweep') }
         'coverage'      { return @('coverage.gaps') }
@@ -2282,14 +2305,14 @@ function Invoke-PimScheduledJob {
         # REQ-Y: a job that IS a Pro feature (coverage, the tier-impact report, access review campaigns, discovery) is
         # inert without a Pro licence -- recorded as skipped with the licence line (contact + register command), never as
         # a failure. Asked BEFORE the kill switch: "you need a licence" is the answer that is true either way.
-        foreach ($pk in @(Get-PimJobProFeatureKeys -Type "$($Job.type)")) {
+        foreach ($pk in @(Get-PimJobProFeatureKeys -Type "$($Job.type)" -Job $Job)) {
             if (-not (Get-Command Test-PimFeatureProLicence -ErrorAction SilentlyContinue)) { break }
             $pl = Test-PimFeatureProLicence -Key $pk
             if ($pl.required -and -not $pl.ok) {
                 return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$true; ran=$false; detail="skipped -- $($pl.message)"; skippedFeature=$pk; licence=$true; ranUtc=$NowUtc.ToString('o') }
             }
         }
-        $fk = Get-PimJobFeatureKey -Type "$($Job.type)"
+        $fk = Get-PimJobFeatureKey -Type "$($Job.type)" -Job $Job
         if ($fk -and -not (Test-PimFeatureAvailable -Key $fk -Quiet)) {
             return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$true; ran=$false; detail="feature '$fk' disabled -- skipped"; skippedFeature=$fk; ranUtc=$NowUtc.ToString('o') }
         }

@@ -635,8 +635,8 @@ $script:PimFailureRules = @(
     @{ code = 'DEFENDER-ROLE-MISSING'
        match = { param($m, $row) $m -match '(?i)^\s*(\[DefenderXdrRoles\]\s*)?DEFENDER-ROLE-MISSING:' }
        title = 'The Defender XDR role a binding names does not exist -- the assignment waits'
-       cause = 'The workload binding names a Defender XDR role that does not exist in the tenant. PIM Manager never creates a Defender role, so the group''s assignment is held until the role exists.'
-       remedy = 'Create the role in the Defender portal (Settings > Permissions > Roles) with that name and the permissions the warning lists; the next run assigns the group.'
+       cause = 'The workload binding names a Defender XDR role that does not exist in the tenant. Microsoft has no built-in Defender XDR roles, so every role of the Defender XDR pack is created once by the customer. PIM Manager never creates or changes a Defender role, so the group''s assignment is held until the role exists.'
+       remedy = 'Create the role once in the Defender portal (Permissions > Microsoft Defender XDR > Roles) with that name and the permissions the warning lists; the next run adds the group''s assignment.'
        retryable = $true; severity = 'environment'
        fixes = @() }
     @{ code = 'DEFENDER-ROLE-DIFFERS'
@@ -1298,9 +1298,9 @@ function Get-PimFailureSolutionCatalog {
                       'Or set the permissions of the role in Workload templates to the ones the existing role has, and commit in Pending changes.')
             after = $next }
         'DEFENDER-ROLE-MISSING' = @{ short = 'the Defender XDR role a binding names does not exist, so the group is not assigned yet'
-            what = 'The Defender XDR role a workload binding names does not exist in the tenant, and PIM Manager never creates a Defender role: {item}.'
+            what = 'The Defender XDR role a workload binding names does not exist in the tenant. Microsoft has no built-in Defender XDR roles, so you create each role once, and PIM Manager never creates or changes a Defender role: {item}.'
             affected = 'The group is not assigned to that role yet (the assignment waits). Nothing was changed, and everything else is applied.'
-            steps = @('In the Defender portal open Settings > Permissions > Roles and create the role with exactly that name and the permissions the warning lists.')
+            steps = @('In the Defender portal open Permissions > Microsoft Defender XDR > Roles and create the role once, with exactly that name and the permissions the warning lists.')
             after = 'The next run finds the role, adds the group''s assignment, and the warning clears by itself.' }
         'DEFENDER-ROLE-DIFFERS' = @{ short = 'a Defender XDR role has fewer permissions than its definition'
             what = 'A Defender XDR role has fewer permissions than its definition; PIM Manager never changes a Defender role: {item}.'

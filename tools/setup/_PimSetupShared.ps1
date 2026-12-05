@@ -162,7 +162,13 @@ function Get-PimSetupSqlUserGrantSql {
     [CmdletBinding()] param([Parameter(Mandatory)][string]$DbUserName, [Parameter(Mandatory)][string]$Sid, [string[]]$Roles = @(), [string[]]$LegacyRoles = @())
     if ("$DbUserName" -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$') { throw "Grant-PimMiSql: '$DbUserName' is not a safe database user name." }
     $okFixed = @('db_datareader', 'db_datawriter', 'db_ddladmin')
-    foreach ($r in @($Roles)) { if (-not ("$r" -cmatch '^pim_[a-z]{2,30}$' -or "$r" -in $okFixed)) { throw "Grant-PimMiSql: '$r' is neither a pim_<letters> component role nor one of $($okFixed -join ', ')." } }
+    # d4a324be (owner 2026-12-01): db_owner ONLY together with pim_updater -- the updater's own user (db_owner on PIM's
+    # database replaces its standing SQL admin group membership). Any other user asking for db_owner is refused.
+    $ownerOk = [bool](@($Roles) -ccontains 'pim_updater')
+    foreach ($r in @($Roles)) {
+        if ("$r" -eq 'db_owner' -and $ownerOk) { continue }
+        if (-not ("$r" -cmatch '^pim_[a-z]{2,30}$' -or "$r" -in $okFixed)) { throw "Grant-PimMiSql: '$r' is neither a pim_<letters> component role nor one of $($okFixed -join ', ') (db_owner only for the updater's user, with pim_updater)." }
+    }
     $n = "$DbUserName".Replace("'", "''"); $q = "[$("$DbUserName".Replace(']', ']]'))]"
     $l = New-Object System.Collections.Generic.List[string]
     # BUG-47 -- NOT an unconditional DROP + CREATE (an owner of a schema cannot be dropped): only recreate when the SID

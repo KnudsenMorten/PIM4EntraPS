@@ -723,11 +723,31 @@ $seedRode = $false     # set when the seed went in with the grant's bootstrap-jo
 # against an environment still on a single-principal admin changes nothing (it says so).
 $groupMember = $false
 # PIM 100.156 B (framework 12.23 P5): whether the updater joins the group at all is the ONE switch
-# Get-PimSqlAdminGroupKeepsUpdater (_PimSqlAdminGroup.ps1) -- $true until the "updater out of the SQL admin group" lane
-# lands. Either way the updater ALSO gets its own contained user (pim_updater + db_ddladmin) in the next step.
+# Get-PimSqlAdminGroupKeepsUpdater (_PimSqlAdminGroup.ps1) -- $false since OWNER DECISION d4a324be (2026-12-01): the updater
+# never joins; it gets its own contained user (pim_updater + db_ddladmin + db_owner on PIM's database) in the next step, and
+# an updater an earlier version put in the group leaves it in step 2c once that user is read back.
 $keepsUpdater = [bool](Get-PimSqlAdminGroupKeepsUpdater)
 if (-not $keepsUpdater -and -not $WhatIfPreference -and $storePlan.hasStore) {
-    Note "SQL admin group '$SqlAdminGroupName': the updater is NOT made a member -- it reaches the store as its own contained user (framework 12.23 P5)"
+    Note "SQL admin group '$SqlAdminGroupName': the updater is NOT made a member -- it reaches the store as its own contained user, db_owner on PIM's database (owner decision d4a324be)"
+}
+# d4a324be MIGRATION, part 1 (an EXISTING install): is the updater still a standing member? READ ONLY here. When it is, the
+# database user step below must PROVE its db_owner user in THIS run (granted + read back) before step 2c takes it out of
+# the group -- never the other way round. $null = not readable / not asked (nothing is removed then).
+$updDbOwnerProof = $null
+$updExitCtx = $null
+$updExitKept = ''
+if (-not $keepsUpdater -and -not $WhatIfPreference -and -not $SkipSqlAdminGroup -and $storePlan.hasStore -and $storePlan.writes.Contains('PIM_SqlServer')) {
+    try {
+        $invX = New-PimSqlAdminGroupInvokers -SubscriptionId $SubscriptionId
+        $srvX = Resolve-PimSqlServerFromFqdn -Arm $invX.Arm -SubscriptionId $SubscriptionId -Server "$($storePlan.writes['PIM_SqlServer'])"
+        $oidX = Get-PimUpdJobPrincipal -Name $JobName
+        if ($srvX -and "$oidX".Trim()) {
+            $msX = Get-PimUpdaterAdminGroupMembership -Graph $invX.Graph -Arm $invX.Arm -SubscriptionId $SubscriptionId -SqlResourceGroup $srvX.resourceGroup `
+                       -SqlServerName $srvX.name -UpdaterObjectId "$oidX".Trim() -GroupName $SqlAdminGroupName
+            $updExitCtx = @{ inv = $invX; srv = $srvX; oid = "$oidX".Trim(); member = $msX.member }
+            if ($msX.member -eq $true) { Note "the updater identity is still a member of '$($msX.groupName)' -- its own db_owner user is granted and read back first, then it leaves the group (d4a324be)" }
+        }
+    } catch { Warn "the updater's SQL admin group membership was not read: $($_.Exception.Message) -- nothing will be removed" }
 }
 if ($keepsUpdater -and -not $WhatIfPreference -and -not $SkipSqlAdminGroup -and $storePlan.hasStore -and $storePlan.writes.Contains('PIM_SqlServer')) {
     Step "SQL admin group '$SqlAdminGroupName' -- the updater identity"
@@ -768,9 +788,11 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
     $grantPlan = Get-PimUpdaterSqlGrantPlan -HasStore $true -SqlPrivate ([bool]$SqlPrivate) -HaveAdminCredential $haveCred `
                     -DbInitJobExists $dbInitExists -UpdateJobName $JobName -DbInitJobName $DbInitJobName
     Step "database user for $JobName ($($grantPlan.action))"
-    if ($grantPlan.action -in @('infra', 'manual') -and $groupMember) {
-        # Group membership already gives the updater its database access; a contained user is not needed.
-        Note "no contained user granted from here ($($grantPlan.action)) -- not needed: the updater is a member of '$SqlAdminGroupName'"
+    if ($grantPlan.action -in @('infra', 'manual') -and ($groupMember -or ($updExitCtx -and $updExitCtx.member -eq $true))) {
+        # Group membership already gives the updater its database access; a contained user is not needed NOW. d4a324be: an
+        # updater an earlier version put in the group keeps it (no db_owner user can be granted and read back from here),
+        # so step 2c leaves it a member and says so.
+        Note "no contained user granted from here ($($grantPlan.action)) -- the updater is (still) a member of '$SqlAdminGroupName'; it leaves the group once its own db_owner user is granted and read back (re-run with an SQL admin credential)"
     } elseif ($grantPlan.action -in @('infra', 'manual')) {
         $sqlGrantProblem = $grantPlan.message
         Write-Host "    $($grantPlan.message)" -ForegroundColor Red
@@ -806,6 +828,20 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
                 $acc = Invoke-PimSetupSqlAccessModel @sqlAuth -UpdaterUserName $JobName -UpdaterAppId $updAppId
                 if ($acc.skipped) { Warn "least-privilege model: $($acc.reason)" }
                 else { Note "least-privilege model: signer $($acc.signer) (expires $($acc.signerExpiry)); $($acc.converge.statements) statement(s) converged; users $(@($acc.converge.users) -join ', ')" }
+                # d4a324be: READ BACK the updater's own user -- its SID and db_owner on PIM's database -- as the SQL admin that
+                # granted it. This read-back is the ONLY proof step 2c accepts before it takes the updater out of the group.
+                try {
+                    $pc = Open-PimSetupAdminSqlConnection @sqlAuth
+                    $prow = $null
+                    try {
+                        $pcm = $pc.CreateCommand(); $pcm.CommandTimeout = 60
+                        $pcm.CommandText = Get-PimUpdaterDbOwnerProofSql -DbUserName $JobName -Sid (ConvertTo-PimSqlSidFromAppId -AppId $updAppId)
+                        $prd = $pcm.ExecuteReader()
+                        try { if ($prd.Read()) { $prow = [pscustomobject]@{ userExists = $prd['userExists']; sidMatches = $prd['sidMatches']; dbOwner = $prd['dbOwner'] } } } finally { $prd.Close() }
+                    } finally { $pc.Close() }
+                    $updDbOwnerProof = Test-PimUpdaterDbOwnerProof -Row $prow -DbUserName $JobName
+                } catch { $updDbOwnerProof = [pscustomobject]@{ ok = $false; reason = "the db_owner read-back of [$JobName] failed: $($_.Exception.Message)" } }
+                if ($updDbOwnerProof.ok) { Note $updDbOwnerProof.reason } else { Warn $updDbOwnerProof.reason }
             } else {
                 $dbPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$DbInitJobName"
                 $dbEnv  = ConvertTo-PimJobEnvMap -Job (& $armInvoker -Method GET -Path $dbPath -ApiVersion $script:PimAcaApi) -ContainerName $DbInitJobName
@@ -815,7 +851,10 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
                 # gets pim_updater + db_ddladmin + EXECUTE on the signed procedure in the same run.
                 $accWant = ConvertTo-Json -Compress -InputObject ([ordered]@{ mode = 'setup'; updaterUserName = $JobName; updaterAppId = $updAppId })
                 $accHave = $(if ($dbEnv.Contains('PIM_DBINIT_SQL_ACCESS')) { "$($dbEnv['PIM_DBINIT_SQL_ACCESS'])".Trim() } else { '' })
-                if (-not $merged.changed -and $accHave -eq $accWant) {
+                # d4a324be: an updater that is still in the SQL admin group needs its db_owner user PROVEN in THIS run, so the
+                # job runs again even when nothing changed (it reads every principal back and exits non-zero on a missing role).
+                $needProof = [bool]($updExitCtx -and $updExitCtx.member -eq $true)
+                if (-not $merged.changed -and $accHave -eq $accWant -and -not $needProof) {
                     Note "[$JobName] is already one of $DbInitJobName's principals -- created by its last run"
                 } else {
                     # ARM, never az: the value is a JSON array, and cmd.exe strips its quotes (measured twice).
@@ -835,12 +874,37 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
                     }
                     if ($status -ne 'Succeeded') { throw "the database bootstrap '$exec' ended '$status' (az containerapp job logs show -g $ResourceGroup -n $DbInitJobName --execution $exec --subscription $SubscriptionId)." }
                     Note "database user [$JobName] created in-cloud ($exec)"
+                    # d4a324be: the job READ BACK every principal with its SID and EVERY wanted role and exits non-zero on a
+                    # miss (dbinit-job-entry.ps1), so 'Succeeded' with db_owner among the roles IS the read-back proof.
+                    $dbRolesX = @(Get-PimSetupSqlUserRoles -DbUserName $JobName -Component 'updater')
+                    $updDbOwnerProof = if ($dbRolesX -contains 'db_owner') {
+                        [pscustomobject]@{ ok = $true; reason = "database user [$JobName] read back by $DbInitJobName execution $exec with $($dbRolesX -join ' + ') (db_owner on PIM's database)" }
+                    } else { [pscustomobject]@{ ok = $false; reason = "the updater's roles ($($dbRolesX -join ' + ')) do not include db_owner -- not proven" } }
                 }
             }
         } catch {
             $sqlGrantProblem = "the database user for $JobName was NOT granted: $($_.Exception.Message)"
             Write-Host "    $sqlGrantProblem" -ForegroundColor Red
         }
+    }
+}
+
+# ---- 2c. d4a324be MIGRATION, part 2 -- THE UPDATER LEAVES THE SQL ADMIN GROUP (owner 2026-12-01) -------------------------
+# Only AFTER its own db_owner user was granted AND read back in this run ($updDbOwnerProof, step 2b). The removal is made
+# by THIS deploy's identity (the person or the Support-app session running it): the group is role-assignable, and the
+# updater itself holds no right to change its members. Not proven / not readable / refused = the membership STAYS and
+# this says so -- an updater without database rights cannot apply the schema, which would break every later update.
+if ($updExitCtx -and $updExitCtx.member -eq $true) {
+    Step "SQL admin group '$SqlAdminGroupName' -- the updater leaves it (db_owner on PIM's database instead; d4a324be)"
+    $proofNow = $updDbOwnerProof
+    $updExit = Invoke-PimUpdaterAdminGroupExit -Graph $updExitCtx.inv.Graph -Arm $updExitCtx.inv.Arm -SubscriptionId $SubscriptionId `
+              -SqlResourceGroup $updExitCtx.srv.resourceGroup -SqlServerName $updExitCtx.srv.name -UpdaterObjectId $updExitCtx.oid `
+              -GroupName $SqlAdminGroupName -ProveDbOwner { $proofNow }.GetNewClosure()
+    if ($updExit.removed) { Note $updExit.reason }
+    elseif ($updExit.ok) { Note $updExit.reason }
+    else {
+        Warn "the updater STAYS in '$SqlAdminGroupName': $($updExit.reason)"
+        $updExitKept = "the updater is still a member of the SQL admin group '$SqlAdminGroupName' (d4a324be not finished; it keeps updating as before): $($updExit.reason)"
     }
 }
 
@@ -958,6 +1022,9 @@ if ($sqlGrantProblem -or $storePlan.level -eq 'error') {
     Write-Host '==> STORE: this updater cannot verify schema yet, so it REFUSES every release that moves the version.' -ForegroundColor Red
     if ($sqlGrantProblem) { Write-Host "    $sqlGrantProblem" -ForegroundColor Red }
 }
+# d4a324be: a membership kept on purpose (db_owner not proven, or the removal refused) is REPORTED, never a failed deploy --
+# the updater keeps working through the group until a later run (or a Privileged Role Administrator) finishes the move.
+if ($updExitKept) { Write-Host "==> SQL ADMIN GROUP: $updExitKept" -ForegroundColor Yellow }
 # 🔴 BUG-173 -- A BACKWARD RING IS A FAILED DEPLOY, NOT A YELLOW LINE ABOVE "installed".
 # The BUG-162 shape: a new ring-1 environment deployed without -UpdateRing 1 comes up on ring 2, whose
 # channel entry is OLDER than what the environment runs. This used to print the BACKWARD warning in

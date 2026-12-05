@@ -10,11 +10,13 @@
     {
       "kind": "other",
       "name": "Active Directory: create computer objects in the chosen OU (-Provision)",
+      "scope": "the chosen OU (default: the domain's Computers container)",
       "why": "djoin /provision creates the server's computer account; the person runs it with their own sign-in"
     },
     {
       "kind": "other",
       "name": "Local administrator on the worker server (-Apply)",
+      "scope": "the worker server",
       "why": "applies the offline domain join and restarts the server"
     }
   ],

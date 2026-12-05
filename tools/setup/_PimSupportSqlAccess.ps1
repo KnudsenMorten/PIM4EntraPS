@@ -13,7 +13,9 @@
   below) and the job's 'standing' mode. Nothing here adds the Support app to db_owner or to the SQL admin group: the
   write statement takes the read role only (Get-PimSupportSqlUserSql refuses any other), and the group is only READ
   (Get-PimSupportSqlAdminGroupMember). A db_owner or a membership an earlier version gave is REPORTED, never kept as
-  "in place" and never removed here (its removal is a separate, owner-approved step).
+  "in place" and never removed by a grant (its removal is a separate, owner-approved step). ONE exception (SECAUDIT-1a,
+  owner 2026-12-04 "all must folow the framework"): when a support session CLOSES, Invoke-PimSupportSqlAdminGroupClose
+  takes the Support app's own SQL admin group membership back and reads it back -- the close leaves NO admin.
 
 .DESCRIPTION
   Why a database user and not only the group: membership of the SQL admin group has not given an APPLICATION a database
@@ -282,6 +284,76 @@ function Get-PimSupportSqlAdminGroupMember {
         if ($ids.Contains($o.spObjectId.ToLowerInvariant())) { $o.state = 'member'; $o.detail = "already a member of '$GroupName'"; return [pscustomobject]$o }
         $o.state = 'not-member'; $o.detail = "not a member of '$GroupName'"
     } catch { $o.state = 'refused'; $o.detail = "the group membership could not be read: $((("$($_.Exception.Message)" -split "`n")[0]).Trim())" }
+    return [pscustomobject]$o
+}
+
+function Invoke-PimSupportSqlAdminGroupClose {
+    <#
+      SECAUDIT-1a just-in-time CLOSE (owner 2026-12-04 "all must folow the framework"; the close-path bug found live
+      2026-12-04: a setup-level support session left the Support app a MEMBER of the SQL admin group, and the session's close
+      took back only the database role). The Support app holds NO standing SQL admin group membership: when a support
+      session CLOSES, a membership found here is REMOVED -- the Support app's OWN service principal only (resolved from
+      -SupportAppId, never a name, never another member) -- and READ BACK from the member side. Called ONLY by the close of a
+      support session (Invoke-PimSupportSqlJobGrant: mode close, or consent close-admin / remove-user).
+      Removal: on a ROLE-ASSIGNABLE group the membership is a PIM-for-Groups assignment (adminRemove); otherwise, or when that
+      is refused, members/$ref. Never throws.
+      Returns { ok; state = not-member | removed | still-member | no-group | no-sp | unread; spObjectId; groupId; detail }.
+        ok = $true only when the Support app is proven NOT a member now (not-member, removed, no-group, no-sp).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$SupportAppId, [string]$GroupName = 'grp-pim-sql-admins',
+          [string]$GroupId = '', [int]$ReadBackTries = 6, [int]$PollSeconds = 10, [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds },
+          # optional: the SQL server, READ only (its Entra administrator's sid IS the group's id when it is a group); without
+          # it, or when the read fails, the group is found by -GroupName
+          [scriptblock]$Arm, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [string]$SqlServerName = '')
+    $o = [ordered]@{ ok = $false; state = 'unread'; spObjectId = ''; groupId = ''; detail = '' }
+    $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
+    if (-not "$GroupId".Trim() -and $Arm -and "$SubscriptionId".Trim() -and "$ResourceGroup".Trim() -and "$SqlServerName".Trim()) {
+        try {
+            $srv = ("$SqlServerName".Trim() -replace '^tcp:', '' -replace ',\d+$', '').Split('.')[0].ToLowerInvariant()
+            $sv = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Sql/servers/$srv`?api-version=$(Get-PimSupportSqlArmApi)" $null
+            $ad = Get-PimSupportSqlAdminSnapshot -Server $sv
+            if ($ad -and "$($ad['principalType'])" -ieq 'Group' -and "$($ad['sid'])".Trim()) { $GroupId = "$($ad['sid'])".Trim() }
+        } catch { $GroupId = '' }   # the server may sit in another resource group: the group is then found by its name
+    }
+    try {
+        $g = Get-PimSupportSqlAdminGroupMember -Graph $Graph -SupportAppId $SupportAppId -GroupName $GroupName -GroupId $GroupId
+        $o.spObjectId = "$($g.spObjectId)"; $o.groupId = "$($g.groupId)"
+        switch ("$($g.state)") {
+            'not-member' { $o.ok = $true; $o.state = 'not-member'; $o.detail = "the Invardia Support app is not a member of the SQL admin group (read)"; return [pscustomobject]$o }
+            'no-group'   { $o.ok = $true; $o.state = 'no-group'; $o.detail = "$($g.detail) -- no SQL admin group membership to take back"; return [pscustomobject]$o }
+            'no-sp'      { $o.ok = $true; $o.state = 'no-sp'; $o.detail = "$($g.detail) -- no SQL admin group membership to take back"; return [pscustomobject]$o }
+            'member'     { }
+            default      { $o.state = 'unread'; $o.detail = "the Support app's SQL admin group membership could not be read ($($g.detail)) -- NOT proven closed"; return [pscustomobject]$o }
+        }
+        $sp = "$($g.spObjectId)".Trim(); $gid = "$($g.groupId)".Trim()
+        if ($sp -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -or $gid -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+            $o.state = 'unread'; $o.detail = 'the Support app or the SQL admin group has no readable object id -- NOT proven closed'; return [pscustomobject]$o
+        }
+        $assignable = $false
+        try { $gr = & $Graph 'GET' "/groups/$gid`?`$select=id,isAssignableToRole" $null; $assignable = [bool]($gr -and $gr.isAssignableToRole -eq $true) } catch { $assignable = $false }
+        $how = ''; $errs = New-Object System.Collections.Generic.List[string]
+        if ($assignable) {
+            try {
+                [void](& $Graph 'POST' '/identityGovernance/privilegedAccess/group/assignmentScheduleRequests' @{ accessId = 'member'; principalId = $sp; groupId = $gid; action = 'adminRemove'; justification = 'PIM: the support session closed -- the Invardia Support app leaves the SQL admin group (SECAUDIT-1a, just-in-time only)' })
+                $how = 'PIM-for-Groups adminRemove'
+            } catch { $errs.Add("adminRemove: $(& $first $_)") }
+        }
+        if (-not $how) {
+            try { [void](& $Graph 'DELETE' "/groups/$gid/members/$sp/`$ref" $null); $how = 'members/$ref' }
+            catch {
+                if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|Request_ResourceNotFound|does not exist') { $how = 'members/$ref (already gone)' }
+                else { $errs.Add('member removal: ' + (& $first $_)) }
+            }
+        }
+        # READ BACK from the member side (checkMemberObjects, then the list): never "removed" from a request alone
+        for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
+            $r = Get-PimSupportSqlAdminGroupMember -Graph $Graph -SupportAppId $SupportAppId -GroupName $GroupName -GroupId $gid
+            if ("$($r.state)" -eq 'not-member') { $o.ok = $true; $o.state = 'removed'; $o.detail = "the Invardia Support app LEFT the SQL admin group (via $how; read back)"; return [pscustomobject]$o }
+            if ($i -lt [Math]::Max(1, $ReadBackTries) - 1) { & $Sleep $PollSeconds }
+        }
+        $o.state = 'still-member'
+        $o.detail = "the Invardia Support app is STILL a member of the SQL admin group after the close$(if ($errs.Count) { " ($($errs -join '; '))" }) -- a Privileged Role Administrator removes it: Grant-PimSupportAccess.ps1 -Remove, or Entra admin center > Groups > $GroupName > Members"
+    } catch { $o.state = 'unread'; $o.detail = "the SQL admin group close stopped: $(& $first $_) -- NOT proven closed" }
     return [pscustomobject]$o
 }
 

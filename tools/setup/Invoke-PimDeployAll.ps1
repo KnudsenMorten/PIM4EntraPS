@@ -1957,7 +1957,7 @@ function Get-PimDeployAllStepChanges {
                          "Entra ID: Microsoft Graph application permissions with admin consent (the engine set) -> '$EngineAppDisplayName' @ tenant") }
         'prereq'     { @("Azure: resource group $rg, virtual network + subnet, container registry $AcrName ($AcrSku), Log Analytics workspace, managed identity, Azure SQL server $sql + database $SqlDatabase",
                          "Azure: AcrPull -> the pull identity @ registry $AcrName",
-                         "Entra ID: group $SqlAdminGroupName (role-assignable) as the SQL server's Entra admin; members: the environment identities$(if ("$SupportAppId".Trim()) { ' + the Invardia Support app' })",
+                         "Entra ID: group $SqlAdminGroupName (role-assignable) as the SQL server's Entra admin; members: the environment identities (never the Invardia Support app: SQL admin only just-in-time, SECAUDIT-1a)",
                          "Azure SQL: firewall rule AllowSetupHost for this host's public IP (removed at the end of the run)") }
         'image'      { @("Azure: build + push image $ImageRepo`:$(Get-EffectiveImageTag) in registry $AcrName (az acr build from this folder's source)") }
         'infra'      { @("Azure: Container Apps environment $EnvName ($Exposure), app $ManagerApp, job $TickJobName ($TickCron), bootstrap job $DbInitJobName",

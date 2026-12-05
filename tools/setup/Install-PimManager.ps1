@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 
 <#
 .SYNOPSIS
@@ -875,6 +875,13 @@ if (-not $community) {
         $edR = Set-PimInstallEditionSetting -Edition "$($cfg.edition)" -Sql $StoreSql
         Write-Host "    install edition: $($edR.reason)" -ForegroundColor $(if ($edR.ok) { 'DarkGray' } else { 'Yellow' })
         if (-not $edR.ok) { $editionNote = " (the install edition was not recorded, so the licence is not requested by itself: $($edR.reason) -- run the installation again with -Resume)" }
+        else {
+            # INSTALL-LICENCE-KNOCK-1 (3.1.81): the engine's first tick may have run BEFORE the edition was recorded (it then
+            # said "community edition" and waited 30 minutes). Now that it is recorded, queue licence-request + uplink so the
+            # next 5-minute tick sends them at once. Read back; never a failed install (the 30-minute interval still covers it).
+            $knR = Add-PimInstallLicenceKnockTrigger -Edition "$($cfg.edition)" -Sql $StoreSql
+            Write-Host "    licence request: $($knR.reason)" -ForegroundColor $(if ($knR.ok) { 'DarkGray' } else { 'Yellow' })
+        }
     }
 }
 if ($community) { Emit 'licence' 'skipped' "the Community edition has no licence -- a licence can be added later in PIM Manager > Settings > Licence$connectNote" }
@@ -976,9 +983,10 @@ else { Emit 'verify-install' 'ok' "$($vr.sentence)" -Detail ([ordered]@{ lines =
 # PIM 100.156 B (framework 12.23 P5): the installer was a member of the SQL admin group only for the length of the install
 # (the deploy keeps it -- -SkipInstallVerify -- because the licence, support and verify steps above still needed SQL). Now
 # it leaves the group again, read back. Never fatal, never an event of its own (the install is complete either way); not
-# for a Support-app session (-ViaSupportApp): PIM never removes the Support app from the group (100.116) -- recorded as an
-# OPEN-01 follow-up in docs/REQUIREMENTS.md, unchanged here.
-if ("$($script:who.objectId)".Trim() -and -not "$($script:who.supportAppId)".Trim()) {
+# for a Support-app session (-ViaSupportApp) too: SECAUDIT-1a (owner 2026-12-04 "all must folow the framework") -- the Support app
+# is never a standing member, so a Support-app install releases its OWN temporary membership at the end (-OwnObjectId = the
+# identity running this, the only case in which Remove-PimSqlAdminGroupMember removes a Support-app member), read back.
+if ("$($script:who.objectId)".Trim()) {
     $relR = $null
     try {
         if ($ReleaseSqlAdmin) { $relR = & $ReleaseSqlAdmin "$($script:who.objectId)" "$($names.sqlServer)" "$($names.resourceGroup)" }
@@ -986,7 +994,7 @@ if ("$($script:who.objectId)".Trim() -and -not "$($script:who.supportAppId)".Tri
             if (-not (Get-Command Invoke-PimSqlAdminGroupSetupRelease -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
             $invR = New-PimSqlAdminGroupInvokers -SubscriptionId $cfg.subscriptionId -TenantId $cfg.tenantId
             $relR = Invoke-PimSqlAdminGroupSetupRelease -Graph $invR.Graph -Arm $invR.Arm -SubscriptionId $cfg.subscriptionId -SqlResourceGroup $names.resourceGroup `
-                        -SqlServerName $names.sqlServer -MemberObjectId "$($script:who.objectId)" -Label 'the signed-in administrator'
+                        -SqlServerName $names.sqlServer -MemberObjectId "$($script:who.objectId)" -OwnObjectId "$($script:who.objectId)" -Label $(if ("$($script:who.supportAppId)".Trim()) { 'the Invardia Support app (this install''s own session)' } else { 'the signed-in administrator' })
         }
     } catch { $relR = @{ ok = $false; reason = "$($_.Exception.Message)" } }
     if ($relR) { Write-Host "    SQL admin group: $($relR.reason)" -ForegroundColor $(if ($relR.ok) { 'DarkGray' } else { 'Yellow' }) }

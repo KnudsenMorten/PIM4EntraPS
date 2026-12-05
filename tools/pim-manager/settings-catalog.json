@@ -449,7 +449,7 @@
         }
       },
       "info": {
-        "what": "Sends PIM Manager's health and run results to Invardia support, so support can see problems and updates can roll out. Turning it off stops all reports to Invardia support. The Invardia support link job runs every hour (job name 'uplink' in schedules and run history). It reports to Invardia which jobs ran and whether they succeeded (one report per job, never one per run), and every hour a heartbeat with version, edition and licence state. Without an install key nothing is sent: a Community installation that is not connected to Invardia sends no report. With a Pro install key, reports carry the error text with secrets removed.",
+        "what": "Sends PIM Manager's health and run results to Invardia support, so support can see problems and updates can roll out. Turning it off stops all reports to Invardia support. The Invardia support link job runs every hour (job name 'uplink' in schedules and run history). It reports to Invardia which jobs ran and whether they succeeded (one report per job, never one per run), and every hour a heartbeat with version, edition and licence state. A Community installation that is not connected to Invardia sends nothing at all. A Pro or connected installation that has no install key yet sends only an anonymous report: no tenant, no server name, no error text. With an install key, reports carry the error text with secrets removed.",
         "enabled": "From the next hourly run, the job reports at most 20 job results per cycle and the heartbeat every hour. A failed send never fails anything else and is retried on the next cycle; the job turns amber on the Jobs page only after 3 failed cycles in a row, and a delivery failure is never mailed to you (Invardia sees the missing report on its side).",
         "disabled": "Nothing is sent. If it was on before, one opt-out notice is sent once, then nothing more.",
         "risk": "When on, it sends status data out of your environment to invardia.com. With a Pro install key that includes shortened, redacted error messages. Reversible: switch it off and the next run sends only the one-time opt-out notice.",
@@ -609,15 +609,15 @@
       "where": "Settings > Features & edition > Edition & license",
       "route": "/api/settings/edition",
       "type": "choice",
-      "default": "Not set (shows Pro when a valid Pro licence for this tenant is installed, otherwise Core)",
+      "default": "Not set (shows Pro when a valid Pro licence for this tenant is installed, otherwise Community)",
       "feature": "free-and-pro",
       "confirmOn": false,
       "confirmOff": false,
       "info": {
-        "what": "Records the commercial edition of this tenant (Core, Pro, or Pro (Design Partner)), with a grant basis (paid or design partner) and a note. The value is stored, shown and audited. Which Pro features actually work is decided by the installed licence, not by this choice.",
+        "what": "Records the commercial edition of this tenant (Community or Pro), with a grant basis and a note. The value is stored, shown and audited. Which Pro features actually work is decided by the installed licence, not by this choice.",
         "enabled": "When set: the chosen edition and grant basis are shown here and in the edition field of Feature customization. No feature is unlocked or locked by it. A Pro feature still needs a Pro licence that covers this tenant.",
-        "disabled": "When not set: the card shows Pro if a valid Pro licence for this tenant is installed, otherwise Core.",
-        "risk": "Low. Choosing Pro does not grant Pro features, and choosing Core does not take them away, so it can disagree with what the licence allows. Reversible: choose another value and save.",
+        "disabled": "When not set: the card shows Pro if a valid Pro licence for this tenant is installed, otherwise Community.",
+        "risk": "Low. Choosing Pro does not grant Pro features, and choosing Community does not take them away, so it can disagree with what the licence allows. Reversible: choose another value and save.",
         "requires": "Free (Community) and Pro. SuperAdmin to change it. What it unlocks comes from the licence under Settings > Licence.",
         "recommended": "Leave it unset, or set it to match your licence, so the record matches what you bought.",
         "docUrl": "https://invardia.com/docs/pim/settings/Edition/"

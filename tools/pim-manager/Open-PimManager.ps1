@@ -14750,9 +14750,15 @@ function Invoke-PimManagerGetRouteActiveAssignments {
             # assignments -- it must require at least Admin (it previously had NO
             # gate), and a non-SuperAdmin delegated caller must only see assignments
             # inside their scope. The cache stays tenant-wide; we filter on the way out.
+            # OWNER DECISION d6a324be (2026-12-01): a DEPARTMENT ADMIN (delegated administrator, read on the server) sees the
+            # assignments inside HIS OWN scope -- so he can revoke them -- and nothing else (filtered below, fail closed).
+            $aaDeleg = $null
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) {
-                Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required to view active assignments. Roles are stored in SQL -- ask a SuperAdmin to grant you access.' }
-                return 403
+                try { $aaDeleg = Get-PimManagerDelegatedContext } catch { $aaDeleg = $null }
+                if (-not ($aaDeleg -and $aaDeleg.isDelegated)) {
+                    Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required to view active assignments (a department admin sees the ones inside his own scope). Roles are stored in SQL -- ask a SuperAdmin to grant you access.' }
+                    return 403
+                }
             }
             $script:lastHeartbeat = Get-Date
             # 🔒 §70.1b opt 2: serve the stored snapshot, never read the tenant; ?refresh=1 only queues a scheduler trigger.
@@ -14767,6 +14773,8 @@ function Invoke-PimManagerGetRouteActiveAssignments {
                 if ($stateOnly) { Write-JsonResponse -Response $resp -Status 200 -Body (Get-PimActiveAssignmentsState); return 200 }
                 # REQ 100.112 (D): a repeat load of the unfiltered answer is served from memory (not ?refresh=1, not a delegated caller).
                 $aaScope = Get-PimManagerCallerScope
+                # d6a324be: a department admin is judged under his DELEGATED profile -- never the paged / kept (unfiltered) answer.
+                if ($aaDeleg) { $aaScope = @{ isSuperAdmin = $false; profile = $aaDeleg.profile; identity = "$($aaDeleg.identity)" } }
                 # REQ 100.114 (2): ?page=N = counts + ONE page from SQL; $null = not a paged case, the whole set below.
                 $aaPaged = Get-PimActiveAssignmentsPagedAnswer -Request $req -QueueRefresh:$queueRefresh -Scope $aaScope
                 if ($null -ne $aaPaged) { Write-PimJsonBytesResponse -Response $resp -Status 200 -Bytes $aaPaged; return 200 }
@@ -14779,7 +14787,11 @@ function Invoke-PimManagerGetRouteActiveAssignments {
                 # write-side revoke gate still re-checks); placeable-but-out-of-scope
                 # rows are dropped here so a delegated caller never even enumerates them.
                 $aaDelegated = $false
-                if (-not $aaScope.isSuperAdmin -and $aaScope.profile -and (Get-Command Test-PimPortalRowsInScope -ErrorAction SilentlyContinue)) {
+                if ($aaDeleg) {
+                    # d6a324be: ONLY the rows inside the department admin's own scope (fail closed; _revaudit.ps1)
+                    Limit-PimRevauditDelegatedAnswer -Body $body -Scope $aaScope -DelegatedContext $aaDeleg
+                    $aaDelegated = $true
+                } elseif (-not $aaScope.isSuperAdmin -and $aaScope.profile -and (Get-Command Test-PimPortalRowsInScope -ErrorAction SilentlyContinue)) {
                     $allRows = @($body.rows)
                     $kept = New-Object System.Collections.ArrayList
                     foreach ($row in $allRows) {
@@ -17744,7 +17756,7 @@ function Handle-Request {
                 # same answer the header mode badge shows (Get-PimActiveScenario -> role); single = no MSP requirement.
                 Write-JsonResponse -Response $resp -Status 200 -Body (Get-PimManagerLicenseBody)
             } else {
-                Write-JsonResponse -Response $resp -Status 200 -Body @{ status = 'Missing'; statusText = 'Core (free)'; reason = 'license library not loaded' }
+                Write-JsonResponse -Response $resp -Status 200 -Body @{ status = 'Missing'; statusText = 'Community (free)'; reason = 'license library not loaded' }
             }
             return 200
         }
@@ -20427,6 +20439,16 @@ function Handle-Request {
             }
             $body = Read-RequestJson -Request $req
             $payload = if ($body -and $body.PSObject.Properties['value']) { $body.value } else { $body }
+            # COVERAGE-CATALOG-GATE-1 (owner 2026-12-04: "when i enable fx intune, then discovery sweep must go on
+            # automatically as it is a dependency"): every feature an enabled feature needs (dependsOn, transitively) is
+            # switched on in the SAME save, stored and read back, and the answer says so in one line (dependencyNote).
+            # Done BEFORE the Pro check below, so a dependency that is Pro is checked like any feature switched on.
+            $depAdd = $null
+            if ($null -ne $payload -and (Get-Command Add-PimFeatureGateDependencies -ErrorAction SilentlyContinue)) {
+                $curForDeps = $null; try { $curForDeps = (Get-PimFeatureGateState).gates } catch { $curForDeps = $null }
+                $depAdd = Add-PimFeatureGateDependencies -Gates $payload -CurrentGates $curForDeps
+                if (@($depAdd.added).Count) { $payload = [pscustomobject]@{ gates = $depAdd.gates } }
+            }
             # REQ-Y: switching a Pro feature ON (off -> on) needs a Pro licence -- 403 with the licence line. A Pro
             # feature that is ALREADY on may be re-sent unchanged (the card saves the whole map), and turning one OFF is
             # always allowed.
@@ -20447,7 +20469,11 @@ function Handle-Request {
             try {
                 $cfg = Set-PimFeatureGates -Gates $payload
                 $enabled = @(); foreach ($k in $cfg.gates.Keys) { if ([bool]$cfg.gates[$k]) { $enabled += "$k" } }
-                Write-PimManagerAuditEvent -Action 'settings.feature-gates.save' -Target 'settings:feature-gates' -After ([ordered]@{ enabled = ($enabled -join ',') }) -Result 'ok'
+                $depKeys = @(); $depNote = ''
+                if ($depAdd -and @($depAdd.added).Count) { $depKeys = @(@($depAdd.added) | ForEach-Object { "$($_.key)" }); $depNote = "$($depAdd.message)" }
+                $cfg['dependenciesSwitchedOn'] = @($depKeys)
+                $cfg['dependencyNote'] = $depNote
+                Write-PimManagerAuditEvent -Action 'settings.feature-gates.save' -Target 'settings:feature-gates' -After ([ordered]@{ enabled = ($enabled -join ','); dependenciesSwitchedOn = ($depKeys -join ',') }) -Result 'ok'
                 Write-JsonResponse -Response $resp -Status 200 -Body $cfg
                 return 200
             } catch {
@@ -23216,6 +23242,23 @@ function Handle-Request {
             # then ONE batched Graph call for the whole read -- see Get-PimQueueDisplayNameMap.
             $nameMap = @{}
             try { $nameMap = Get-PimQueueDisplayNameMap -Entries $rows } catch { $nameMap = @{} }
+            # OWNER DECISION d6a324be: for a caller BELOW Admin the page offers Commit only on the entries he may commit -- a
+            # department admin's staged revokes inside his own scope (the SAME rule the commit asks, one verdict for all);
+            # nothing for a plain Reader. $null = an Admin / SuperAdmin (as before). The commit route stays the gate.
+            # (a Demo viewer keeps the page as before: every control to try, every write refused by the demo gate)
+            $qMarks = $null; $qNoCommit = ''
+            $qRoleNow = ''; try { $qRoleNow = "$((Get-PimManagerRole).role)" } catch { $qRoleNow = '' }
+            if ($qRoleNow -ne 'Demo' -and -not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) {
+                $qMarks = @{}
+                $qDeleg = $null; try { $qDeleg = Get-PimManagerDelegatedContext } catch { $qDeleg = $null }
+                if ($qDeleg -and $qDeleg.isDelegated) {
+                    try { $qMarks = Get-PimRevauditQueueCommitMarks -Entries @($rows) -DelegatedContext $qDeleg } catch { $qMarks = @{}; $qNoCommit = "your scope could not be checked ($($_.Exception.Message))" }
+                } else {
+                    $qNoCommit = if ($qRoleNow -eq 'Delegated') { "your delegated scope cannot be established ($(if ($qDeleg) { $qDeleg.reason } else { 'not read' }))" } else { 'committing needs the Admin role in PIM Manager (a department admin commits the revokes inside his own scope)' }
+                }
+            }
+            $qCanCommit = { param($e) if ($null -eq $qMarks) { return $true }; $k = "$($e.id)".ToLowerInvariant(); return [bool]($qMarks.ContainsKey($k) -and "$($qMarks[$k])" -eq '') }
+            $qCommitBlock = { param($e) if ($null -eq $qMarks -or "$($e.status)" -ne 'pending') { return '' }; $k = "$($e.id)".ToLowerInvariant(); if ($qMarks.ContainsKey($k)) { return "$($qMarks[$k])" }; return $(if ($qNoCommit) { $qNoCommit } else { 'not yours to commit' }) }
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{
                 ok       = $true
                 readable = $true
@@ -23253,7 +23296,8 @@ function Handle-Request {
                         discardReason = "$($_.discardReason)"
                         # 🔒 PIM 100.22 (d): a group DELETE is never part of a bulk commit -- not committable here, but
                         # ownCommittable: its own explicit "Commit this DELETE" (POST /api/queue/commit, one id, deleteCommit).
-                        committable   = ("$($_.status)" -eq 'pending' -and -not (Test-PimManagerQueueEntryNeedsOwnCommit -Entry $_))
+                        committable   = ("$($_.status)" -eq 'pending' -and -not (Test-PimManagerQueueEntryNeedsOwnCommit -Entry $_)) -and (& $qCanCommit $_)
+                        commitBlock   = (& $qCommitBlock $_)   # d6a324be: why a caller below Admin may not commit this entry ('' = he may, or an Admin)
                         ownCommit     = [bool](Test-PimManagerQueueEntryNeedsOwnCommit -Entry $_)
                         ownCommittable = ("$($_.status)" -eq 'pending' -and (Test-PimManagerQueueEntryNeedsOwnCommit -Entry $_))
                         # Discard is allowed for pending AND failed only -- never committed/applying/applied.
@@ -23269,9 +23313,19 @@ function Handle-Request {
             # Committing is what actually authorises a directory change, so it is an ADMIN act --
             # the same bar the direct revoke used to sit behind. A Reader can see the queue (above)
             # and commit nothing.
+            # OWNER DECISION d6a324be (2026-12-01): a DEPARTMENT ADMIN (a delegated administrator of the delegated model,
+            # read on the server) may commit HIS staged revokes inside his own scope -- every entry is judged below
+            # (Test-PimRevauditQueueCommit -DelegatedContext); a commit holding anything else is refused whole.
+            $qcDeleg = $null
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) {
-                Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required to commit queue entries.' }
-                return 403
+                try { $qcDeleg = Get-PimManagerDelegatedContext } catch { $qcDeleg = @{ isDelegated = $false; reason = "the delegated scope could not be read: $($_.Exception.Message)" } }
+                if (-not ($qcDeleg -and $qcDeleg.isDelegated)) {
+                    $qcRole = ''; try { $qcRole = "$((Get-PimManagerRole).role)" } catch { }
+                    $qcWhy = if ($qcRole -eq 'Delegated') { "Nothing was committed: your delegated scope cannot be established ($(if ($qcDeleg) { $qcDeleg.reason } else { 'not read' })) -- nothing is committed outside a scope that can be read." } else { 'Admin role required to commit queue entries (a department admin commits only the revokes inside his own scope).' }
+                    try { Write-PimManagerAuditEvent -Action 'revoke.refused.commit' -Target 'role' -Result 'refused' -After ([ordered]@{ code = $(if ($qcRole -eq 'Delegated') { 'scope-unknown' } else { 'role' }); reason = $qcWhy; callerRole = $qcRole; stage = 'commit' }) } catch { }
+                    Write-JsonResponse -Response $resp -Status 403 -Body ([ordered]@{ ok = $false; error = $qcWhy; code = $(if ($qcRole -eq 'Delegated') { 'scope-unknown' } else { 'role' }) })
+                    return 403
+                }
             }
             $cs = (Get-PimManagerStoreCs)
             if (-not $cs -or -not (Get-Command Set-PimSqlQueueCommitted -ErrorAction SilentlyContinue)) {
@@ -23303,7 +23357,10 @@ function Handle-Request {
             $delCommitted = @($pendNow | Where-Object { $split.commit -contains "$($_.id)" -and (Test-PimManagerQueueEntryNeedsOwnCommit -Entry $_) })
             # Owner decisions (34)-(36) (lane revaudit): a STAGED revoke is checked again for the person who commits, from the
             # stored rows as they are now -- an Admin cannot commit a not-managed revoke a SuperAdmin staged. Refused whole.
-            $rvCommit = Test-PimRevauditQueueCommit -Ids @($split.commit) -Entries $pendNow
+            # d6a324be: a department admin's commit is judged on EVERY id he sent (an entry left for its own commit included),
+            # so a commit holding anything outside his scope is refused whole, never committed in part.
+            if ($qcDeleg) { $rvCommit = Test-PimRevauditQueueCommit -Ids @($ids) -Entries $pendNow -DelegatedContext $qcDeleg }
+            else { $rvCommit = Test-PimRevauditQueueCommit -Ids @($split.commit) -Entries $pendNow }
             if (-not $rvCommit.allowed) {
                 Write-PimRevauditRefusalAudit -Verdict $rvCommit -Stage 'commit'
                 Write-JsonResponse -Response $resp -Status 403 -Body (Get-PimRevauditRefusalBody -Verdict $rvCommit -Stage 'commit')
@@ -23332,10 +23389,14 @@ function Handle-Request {
             }
             $res = @(@($res) + @($ownSkipped))
             $okN = @($res | Where-Object { $_.committed }).Count
+            # d6a324be: the commit's audit names the committer's role and scope (a department admin's delegated profile).
+            $qcCaller = if ($rvCommit -and $rvCommit.PSObject.Properties['caller'] -and $rvCommit.caller) { $rvCommit.caller } else { $null }
+            if ($null -eq $qcCaller) { try { $qcCaller = ConvertTo-PimRevauditCaller -Role (Get-PimManagerRole) -Scope (Get-PimManagerCallerScope) -DelegatedContext $qcDeleg } catch { $qcCaller = $null } }
+            $qcAud = Get-PimRevauditCallerAudit -Caller $qcCaller
             foreach ($r in $res) {
                 Write-PimManagerAuditEvent -Action 'queue.commit' -Target "$($r.id)" `
                     -Result $(if ($r.committed) { 'ok' } else { 'skipped' }) `
-                    -After ([ordered]@{ queueId = "$($r.id)"; state = "$($r.state)"; reason = "$($r.reason)"; committedBy = $who })
+                    -After ([ordered]@{ queueId = "$($r.id)"; state = "$($r.state)"; reason = "$($r.reason)"; committedBy = $who; callerRole = "$($qcAud.callerRole)"; callerScope = "$($qcAud.callerScope)" })
             }
             # §70.21: start the engine now so a committed action applies in about a minute, not at the next cron start.
             $kick = if ($okN -gt 0) { Start-PimManagerTickNow -Reason 'queue-commit' } else { $null }

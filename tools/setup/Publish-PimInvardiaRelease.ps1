@@ -123,6 +123,12 @@ function ConvertTo-PimTestGateBody {
     # or upper-case commit is refused here (nothing sent). ⛔ SUPERSEDED (3.1.74): "commit 7-40 hex".
     if ("$($tg.commit)" -cnotmatch '^[0-9a-f]{40}$' -or -not "$($tg.run)".Trim() -or "$($tg.result)" -notin @('green', 'red') -or $at -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}') { throw "-TestGateJson malformed (commit = the full 40-hex build commit, lower case; run, result green|red, at ISO UTC): $Json; nothing was sent" }
     $out = [ordered]@{ commit = "$($tg.commit)"; run = "$($tg.run)"; result = "$($tg.result)"; at = $at }
+    # RELEASE-FLOW-2 (Invardia contract 2026-11-30): testGate.changeLabel text | logic | data | image, passed through when present;
+    # another value is left out and named (the contract: Invardia ignores it -- PIM never sends it)
+    if ($tg.PSObject.Properties['changeLabel'] -and "$($tg.changeLabel)".Trim()) {
+        if ("$($tg.changeLabel)" -cin @('text', 'logic', 'data', 'image')) { $out['changeLabel'] = "$($tg.changeLabel)" }
+        else { Write-Warning "-TestGateJson changeLabel '$($tg.changeLabel)' is not text | logic | data | image -- left out of the ring call" }
+    }
     # TWO-AGENT-CHECK-1 (owner via Invardia, framework bfbccf0f; wire 2026-11-26): reviews [{agent, verdict PASS|FAIL, at, commit}]
     # (two PASS from two different agents) + findings {raised, agreedRight, agreedWrong}. Passed through when present, checked
     # here (a malformed block = nothing sent). Invardia refuses a ring-0 call without them from 2026-12-01.

@@ -168,7 +168,8 @@ param(
     [string]$SqlAdminGroupName = 'grp-pim-sql-admins',
     # CR5 step 1 (PIM 100.149): the updater job's name, a parameter (today's name is the default), never a literal below
     [string]$UpdateJobName = 'ca-pim-update',
-    # The Invardia Support app's application id (added to the SQL admin group). The old name -TroubleshootingAppId still binds.
+    # The Invardia Support app's application id -- NEVER added to the SQL admin group (framework SECAUDIT-1a: SQL admin only
+    # just-in-time inside an open support session); the group step only says so. The old name -TroubleshootingAppId still binds.
     [Alias('TroubleshootingAppId')][string]$SupportAppId,
     [switch]$SkipSqlAdminGroup,
     # IMP-49 t -- THIS host's public IP for the setup-host firewall rule. Without it the IP is read from
@@ -335,7 +336,7 @@ if ($WhatIfPreference) {
         "find or create the image-pull identity id-pim-$Token with AcrPull on $acr",
         "find or create SQL server and database $sqlPlan",
         $(if (-not $SkipSql -and $SqlPrivateEndpoint) { "find or create the SQL identity id-pim-sql-$Token (it administers the private database from inside the network)" }),
-        $(if (-not $SkipSql -and -not $SkipSqlAdminGroup) { "converge the SQL server's Entra admin on the group $SqlAdminGroupName$(if ("$SupportAppId".Trim()) { ' (with the Invardia Support app)' })" }),
+        $(if (-not $SkipSql -and -not $SkipSqlAdminGroup) { "converge the SQL server's Entra admin on the group $SqlAdminGroupName (never with the Invardia Support app)" }),
         $(if (-not $SkipSql) { "switch on SQL auditing of $sqlSrv to $law (security events: sign-ins, schema and permission changes; kept 90 days)" }))) {
         if ("$w".Trim()) { Write-Host "What if: would $w" }
     }

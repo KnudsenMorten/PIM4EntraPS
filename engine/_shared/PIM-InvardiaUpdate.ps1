@@ -470,8 +470,8 @@ function Get-PimCommunityConnectView {
     if (-not $Community) { $o.text = 'Pro installs are always connected to Invardia (licensed).'; return $o }
     if ($Choice -eq 'yes' -and $HasStoredKey) { $o.text = 'Connected: health reports, the update track and Update now work as for Pro.' }
     elseif ($Choice -eq 'yes') { $o.text = "Connecting: $(if ($st -and "$($st.message)") { "$($st.message)" } else { 'the install key is claimed by the engine within a few minutes.' })" }
-    elseif ($Choice -eq 'no' -and $HasStoredKey) { $o.text = 'Not connected: reports are anonymous and Update now is off. The install key claimed earlier is kept but not used; switch on to use it again.' }
-    else { $o.text = 'Not connected: reports are anonymous and Update now is off. New versions still arrive with the nightly update.' }
+    elseif ($Choice -eq 'no' -and $HasStoredKey) { $o.text = 'Not connected: nothing is sent to Invardia and Update now is off. The install key claimed earlier is kept but not used; switch on to use it again.' }
+    else { $o.text = 'Not connected: nothing is sent to Invardia and Update now is off. New versions still arrive with the nightly update.' }
     return $o
 }
 

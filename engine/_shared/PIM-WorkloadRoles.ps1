@@ -682,8 +682,10 @@ function Get-PimDefenderRoleMissingText {
     # spec (no permissions list: the role is named, not described).
     param([string]$Name, [string[]]$Actions = @())
     $a = @(@($Actions) | Where-Object { "$_".Trim() })
-    $what = if ($a.Count) { "create it in the Defender portal (Settings > Permissions > Roles) with these permissions: [$($a -join '; ')]" } else { 'create it in the Defender portal (Settings > Permissions > Roles), or correct the role name in the binding' }
-    return ("DEFENDER-ROLE-MISSING: the Defender XDR role '{0}' does not exist -- {1}. PIM Manager never creates a Defender role; the group's assignment is held (not created) until the role exists, and the next run assigns it." -f $Name, $what)
+    # d2a324be (owner 2026-12-01; option 2, 2026-12-02): Microsoft has no built-in Defender XDR roles, so the customer
+    # creates each role once -- the text says so plainly; PIM still only adds the group's assignment.
+    $what = if ($a.Count) { "create it once in the Defender portal (Permissions > Microsoft Defender XDR > Roles) with these permissions: [$($a -join '; ')]" } else { 'create it once in the Defender portal (Permissions > Microsoft Defender XDR > Roles), or correct the role name in the binding' }
+    return ("DEFENDER-ROLE-MISSING: the Defender XDR role '{0}' does not exist -- {1}. Microsoft has no built-in Defender XDR roles, and PIM Manager never creates or changes a Defender role; the group's assignment is held (not created) until the role exists, and the next run adds it." -f $Name, $what)
 }
 
 # ===========================================================================

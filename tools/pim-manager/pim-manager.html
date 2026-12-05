@@ -3065,15 +3065,17 @@
   // (BUG-96 had moved the one-time 'cutover' migration into Settings; the tab itself is gone since
   // 2026-09-12 -- the Manager has no file store to migrate from.)
   const NAV_GROUPS = [
-    { id: 'overview', label: 'Overview',
-      title: 'Privileged-estate health at a glance',
-      // 100.68 (owner 2026-10-10): the Counters overview -- the impact counters with how each is counted.
-      items: ['home', { tab: 'impact', label: 'Counters overview', desc: 'What PIM Manager has done here, cumulative: activations, eligible instead of standing, standing hours removed, engine changes, approvals, reviews, guard holds, tenants -- each with how it is counted' }] },
+    // WIZARD-1 (framework §12.4, owner 2026-12-04): Get Started is the FIRST main-menu entry (before Overview), with the badge
+    // for the open required steps, and it stays in the menu after every step is done.
     // 97.1 (operator 2026-10-07: "I want to have an Get Started in the menu, similar to how i have made it in another product ...
     // it should show the incompleted steps"): the guided steps, each done / open from the data; a red ! while one is open.
     { id: 'getstarted', label: 'Get Started',
       title: 'The steps that make this environment work -- each one marked done or still open',
       items: [{ tab: 'getstarted', label: 'Get Started', desc: 'Licence, permissions, mail, your departments, roles, admins and access, policies, alerts, break-glass and a first run -- step by step' }] },
+    { id: 'overview', label: 'Overview',
+      title: 'Privileged-estate health at a glance',
+      // 100.68 (owner 2026-10-10): the Counters overview -- the impact counters with how each is counted.
+      items: ['home', { tab: 'impact', label: 'Counters overview', desc: 'What PIM Manager has done here, cumulative: activations, eligible instead of standing, standing hours removed, engine changes, approvals, reviews, guard holds, tenants -- each with how it is counted' }] },
     // Operator 2026-10-06: "i need a new menu left of Access called Admins Accounts" -- the accounts themselves (update,
     // TAP, offboarding flag) and inviting a guest / consultant moved here from Access.
     { id: 'admins', label: 'Admin accounts',
@@ -3770,6 +3772,7 @@
     // switch, so a Pro page in the Free edition still shows what Pro adds).
     if (pimProPageLocked(name)) { PIM_PRO_WANTED = name; name = 'proupgrade'; }
     if (!isFeatureEnabled(name)) { showFeatureOffPage(name); return; }
+    if (name !== 'getstarted') { try { gsStepFromUrlClear(); } catch (_) { } }   // WIZARD-1: the step leaves the address with the page
     document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === name + 'Tab'));
     injectTabGuidance(name);
@@ -8135,7 +8138,7 @@
                         downlink: 'msp', msptenants: 'msp', replication: 'msp' };
   // The Free vs Pro page MIRRORS README.md 'Editions -- what is free and what is paid' word for word (operator 2026-09-26:
   // "free vs pro is already documented ... what goes where"). tests/Test-PimEditionPage.ps1 fails when they drift apart.
-  var PIM_EDITION_FREE = ["the full portal — model, review, commit, and see what changed", "eligible, time-boxed access with approval and a complete audit trail", "a second approver for sensitive changes (separation of duties)", "the evidence export — who may hold what, who held it, and who approved", "delegated administration — portal users limited to a tier, level, service or scope", "Entra ID roles, PIM for Groups, administrative units and Azure RBAC", "Intune and Defender XDR role delegation — PIM Manager adds your groups to Defender roles you create and keep; it never creates, changes or deletes a Defender role, and reports a role that is missing or grants more than defined", "delegation by group — permission groups and tiering, so access is granted by membership rather than by hand", "access packages — a Microsoft Entra access package decides who joins a delegation group, and PIM Manager decides how it is activated; each package gets new groups of its own (names ending in -AP), existing groups are never used or renamed, and nothing happens until you define a package (the tenant needs a Microsoft Entra ID Governance licence)", "existing accounts as administrators — an administrator of the type \"Existing account (office user)\" gets delegations only: PIM Manager never creates, changes, disables or deletes that account", "policy templates — a Standard and a RequireApproval template per kind, renameable, with a default per kind", "drift detection — what exists in the directory versus what your model says", "reports, including standing access and expiring access, and the current delegations list", "administrator accounts and first-time access passes, issued and tracked", "permission templates imported in the portal (Templates > Workload templates)", "updates itself each night to signed releases from Invardia's Community channel, checked and built in your own registry — or by one command you run, with the same checks", "community support (GitHub issues on the public repository)"];
+  var PIM_EDITION_FREE = ["the full portal — model, review, commit, and see what changed", "eligible, time-boxed access with approval and a complete audit trail", "a second approver for sensitive changes (separation of duties)", "the evidence export — who may hold what, who held it, and who approved", "delegated administration — Manager users limited to a tier, level, service or scope", "Entra ID roles, PIM for Groups, administrative units and Azure RBAC", "Intune and Defender XDR role delegation — PIM Manager adds your groups to Defender roles you create and keep; it never creates, changes or deletes a Defender role, and reports a role that is missing or grants more than defined", "delegation by group — permission groups and tiering, so access is granted by membership rather than by hand", "access packages — a Microsoft Entra access package decides who joins a delegation group, and PIM Manager decides how it is activated; each package gets new groups of its own (names ending in -AP), existing groups are never used or renamed, and nothing happens until you define a package (the tenant needs a Microsoft Entra ID Governance licence)", "existing accounts as administrators — an administrator of the type \"Existing account (office user)\" gets delegations only: PIM Manager never creates, changes, disables or deletes that account", "policy templates — a Standard and a RequireApproval template per kind, renameable, with a default per kind", "drift detection — what exists in the directory versus what your model says", "reports, including standing access and expiring access, and the current delegations list", "administrator accounts and first-time access passes, issued and tracked", "permission templates imported in the portal (Templates > Workload templates)", "updates itself each night to signed releases from Invardia's Community channel, checked and built in your own registry — or by one command you run, with the same checks", "community support (GitHub issues on the public repository)"];
   var PIM_EDITION_PRO_SINGLE = ["Discovery and gaps — what is and is not delegated through PIM across every workload, and the scheduled jobs that find new roles, groups and resources", "the other workload connectors — Power BI, enterprise-app roles, Azure DevOps, Dataverse, Business Central and Power Platform", "revoking current delegations from the portal (the list itself is free)", "access reviews — campaigns with decisions recorded and enforced", "the tier-impact report — everyone who can reach tier 0, including through nested groups", "the management report — a PowerPoint for management under Reports > Management report: key figures with trends, risk and exceptions, changes and audit, and compliance evidence, on demand or every month by mail (the monthly report is off until you switch it on)", "the access request API — a ticketing system such as ServiceNow switches a disabled admin account on for a set time, reads the request's status or cancels it, and PIM switches the account off again when the time is up", "the AI assistant connection — an AI assistant reads every view of the portal and does routine work under the person's own role; closed on every installation (it answers \"not found\") until it is opened for your installation through Invardia support, and then a SuperAdmin switches it on under Settings > Features", "the chat in the Manager — ask questions in plain words and have changes prepared, answered by your own Azure OpenAI deployment without a key, under the person's own role; a change is only prepared, and a person saves it. Off by default: it needs the AI assistant connection opened and switched on, and then its own switch", "API applications — scripts and services use the PIM Manager API with their own application, as Reader or Admin: they manage settings with code, and propose changes to admins and their roles that a person approves; closed on every installation (it answers \"not found\") until it is opened for your installation through Invardia support", "the API and MCP reference in the portal — every route and assistant tool of the version you run, for your role", "PIM for on-premises Active Directory — admin accounts in on-premises AD, PIM groups mirrored to AD groups and just-in-time AD membership for activated PIM groups, applied by a small hybrid worker"];
   var PIM_EDITION_PRO_MULTI = ["define once, target many — target tenants by tag and by rollout wave rather than editing each tenant", "signed definition sets, verified on arrival — a tenant applies a definition set only if it verifies against a key that tenant trusts", "see what reaches each tenant and what is held back, per definition", "per-customer rules where one customer must differ", "a read-only preview of exactly what a tenant would receive, before it does", "fleet conformance — which tenants are on which version of which definition set", "rollout waves — reach one wave of customers before the rest", "central accounts whose lifecycle flows down to the tenants they belong to", "removals remain the tenant's call — the provider proposes, the tenant disposes", "controlled release rings for the software itself", "the provider-hosted option — the provider runs the portal and database for the customer", "support with an agreed response time, at portal.invardia.com"];
   var PIM_PRO_WANTED = '';
@@ -8441,6 +8444,32 @@
   // basis; loads via GET /api/settings/edition, saves via PUT. SuperAdmin to edit.
   // ===================================================================
   let PIM_EDITION_CACHE = null;
+  // d1a324be (owner 2026-12-01): the page names the edition Community or Pro, nothing else. The stored values are
+  // unchanged (edition Core / Pro / Pro-DesignPartner, grant basis paid / design-partner) -- only the shown text is mapped.
+  function pimEditionLabel(x) {
+    const v = String(x == null ? '' : x).trim();
+    if (!v) return '';
+    if (/^(core|community)$/i.test(v)) return 'Community';
+    if (/^pro(-.+)?$/i.test(v)) return 'Pro';
+    return v;
+  }
+  function pimGrantBasisLabel(x) {
+    const v = String(x == null ? '' : x).trim().toLowerCase();
+    if (v === 'paid') return 'Paid';
+    if (v === 'design-partner') return 'No charge';
+    return v;
+  }
+  // One option per shown label; the stored value keeps its own option, so saving never rewrites it by itself.
+  function pimEditionOptions(editions, current) {
+    const shown = [];
+    (editions || []).forEach(x => {
+      const label = pimEditionLabel(x);
+      const at = shown.findIndex(o => o.label === label);
+      if (at < 0) shown.push({ value: x, label: label });
+      else if (x === current) shown[at] = { value: x, label: label };
+    });
+    return shown;
+  }
   async function renderEditionCard(canEdit) {
     const host = document.getElementById('setEditionBody');
     if (!host) return;
@@ -8451,16 +8480,15 @@
     PIM_EDITION_CACHE = e;
     const editions = e.editions || ['Core','Pro','Pro-DesignPartner'];
     const dis = canEdit ? '' : ' disabled';
-    const labelFor = (x) => x === 'Pro-DesignPartner' ? 'Pro (Design Partner)' : x;
     let h = '';
-    h += `<div style="margin-bottom:8px;">Active edition: <b>${esc(labelFor(e.edition || 'Core'))}</b></div>`;
+    h += `<div style="margin-bottom:8px;">Active edition: <b>${esc(pimEditionLabel(e.edition || 'Core'))}</b></div>`;
     h += `<label style="font-size:12px;color:#57606a;">Edition <select id="edSel"${dis} style="margin-left:6px;">`;
-    editions.forEach(x => { h += `<option value="${esc(x)}"${x===e.edition?' selected':''}>${esc(labelFor(x))}</option>`; });
+    pimEditionOptions(editions, e.edition).forEach(o => { h += `<option value="${esc(o.value)}"${o.value===e.edition?' selected':''}>${esc(o.label)}</option>`; });
     h += `</select></label>` + settingInfoBtn('Edition');
     h += ` <label style="font-size:12px;color:#57606a;margin-left:12px;">Grant basis <select id="edGrant"${dis} style="margin-left:6px;">` +
          `<option value=""${!e.grantBasis?' selected':''}>(none)</option>` +
-         `<option value="paid"${e.grantBasis==='paid'?' selected':''}>Paid</option>` +
-         `<option value="design-partner"${e.grantBasis==='design-partner'?' selected':''}>Design partner</option>` +
+         `<option value="paid"${e.grantBasis==='paid'?' selected':''}>${esc(pimGrantBasisLabel('paid'))}</option>` +
+         (e.grantBasis==='design-partner' ? `<option value="design-partner" selected>${esc(pimGrantBasisLabel('design-partner'))}</option>` : '') +
          `</select></label>`;
     h += `<div style="margin-top:8px;"><input id="edNote" type="text" placeholder="note (optional)" value="${esc(e.note||'')}"${dis} style="width:340px;"></div>`;
     if (canEdit) {
@@ -8803,7 +8831,7 @@
         h += knob('Config variant', rv.configVariant);
         h += knob('Ring-gated updates', rv.ringGated ? 'yes' : 'no');
         h += knob('Sync admins + permissions', rv.syncAdminsPermissions ? 'yes' : 'no');
-        h += knob('License edition', rv.activeEdition + (rv.grantBasis ? ' (' + rv.grantBasis + ')' : ''));
+        h += knob('License edition', pimEditionLabel(rv.activeEdition) + (rv.grantBasis ? ' (' + pimGrantBasisLabel(rv.grantBasis) + ')' : ''));
       }
       h += `</table>`;
     }
@@ -8943,15 +8971,21 @@
         };
         syncRow();
         if (cb.checked) {
-          // ENABLING: ensure each prerequisite is (or becomes) enabled.
+          // ENABLING: each prerequisite is switched on WITH it -- COVERAGE-CATALOG-GATE-1 (owner 2026-12-04: "when i
+          // enable fx intune, then discovery sweep must go on automatically as it is a dependency"). No question: the
+          // prerequisite's own change handler runs too, so its prerequisites follow (transitively). One line says what
+          // was switched on; Save stores it (the server adds the same dependencies and answers with dependencyNote).
           const f = catByKey[key] || {};
           const missing = (f.dependsOn || []).filter(dep => !isEnabledNow(dep));
+          const autoOnNow = [];
           for (const dep of missing) {
             const depToggle = toggleByKey(dep);
             const depCanEnable = depToggle && !depToggle.disabled;
             if (depCanEnable) {
-              const go = await pimConfirm({ title: 'Enable a prerequisite?', body: '"' + labelOf(key) + '" needs "' + labelOf(dep) + '", which is currently off. Enable "' + labelOf(dep) + '" too?', okLabel: 'Enable both' });
-              if (go) { depToggle.checked = true; depToggle.dispatchEvent(new Event('change')); }
+              depToggle.checked = true; depToggle.dispatchEvent(new Event('change'));
+              autoOnNow.push(labelOf(dep));
+              const fm = document.getElementById('featGateMsg');
+              if (fm) { fm.textContent = 'Also switched on: ' + autoOnNow.join(', ') + ' -- "' + labelOf(key) + '" needs it. Press Save to apply.'; fm.style.color = '#9a6700'; }
             } else {
               await pimConfirm({ title: 'Prerequisite unavailable', body: '"' + labelOf(key) + '" needs "' + labelOf(dep) + '", which cannot be enabled here (it may require Pro or be unavailable). "' + labelOf(key) + '" will not work until "' + labelOf(dep) + '" is available.', okLabel: 'Understood' });
             }
@@ -8971,7 +9005,15 @@
       const msg = document.getElementById('featGateMsg'); msg.textContent = 'Saving…'; msg.style.color = '#57606a';
       const out = {};
       document.querySelectorAll('#setFeatureGatesBody .featGateToggle:not(:disabled)').forEach(cb => { out[cb.dataset.key] = !!cb.checked; });
-      try { await api('PUT', '/api/settings/feature-gates', { value: { gates: out } }); msg.textContent = 'Saved ✓'; msg.style.color = '#116329'; renderFeatureGatesCard(canEdit); }
+      try {
+        const saved = await api('PUT', '/api/settings/feature-gates', { value: { gates: out } });
+        // COVERAGE-CATALOG-GATE-1: the server switches on what an enabled feature needs and says so (dependencyNote) --
+        // shown after the card is drawn again from the read-back.
+        const depNote = (saved && saved.dependencyNote) ? String(saved.dependencyNote) : '';
+        await renderFeatureGatesCard(canEdit);
+        const m2 = document.getElementById('featGateMsg');
+        if (m2) { m2.textContent = 'Saved ✓' + (depNote ? ' ' + depNote : ''); m2.style.color = '#116329'; }
+      }
       catch (ex) { msg.textContent = 'Failed: ' + ex.message; msg.style.color = '#cf222e'; }
     };
   }
@@ -9912,7 +9954,7 @@
          // NEVER consults the old Test-PimProLicenseEnforced switch, and every Pro feature of the catalog
          // runs through it (Test-PimFeatureProLicence). A settings page that tells the operator a gate is
          // off while the gate is refusing calls is worse than no text at all.
-         `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">Choose the active edition for this tenant. <b>Core</b> includes every essential PIM feature for free &mdash; Core is never gated. <b>Pro</b> and <b>Pro (Design Partner)</b> cover the advanced integrations. <b>The Pro features listed under Licence above are enforced:</b> each one is allowed only while an installed Pro licence covers that feature and this tenant, and a feature that is not covered is refused with the reason (this includes managing tenant / managed tenant mode). The edition you pick here records the commercial basis; what is actually unlocked is decided by the installed <b>licence</b>, not by this dropdown.</div>` +
+         `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">Choose the active edition for this tenant. <b>Community</b> includes every essential PIM feature for free &mdash; it is never gated. <b>Pro</b> covers the advanced integrations. <b>The Pro features listed under Licence above are enforced:</b> each one is allowed only while an installed Pro licence covers that feature and this tenant, and a feature that is not covered is refused with the reason (this includes managing tenant / managed tenant mode). The edition you pick here records the commercial basis; what is actually unlocked is decided by the installed <b>licence</b>, not by this dropdown.</div>` +
          `<div id="setEditionBody"><div style="color:#57606a;font-size:12px;">Loading edition&hellip;</div></div></div>`;
 
     // --- Deployment scenario (REQUIREMENTS §31): which of the six supported
@@ -13572,14 +13614,93 @@
     return (k && m[k]) ? String(m[k]) : '';
   }
   // The group-definition kinds an imported group can be filed under (the entities the engine's Groups provider reads).
-  const DRIFT_GROUP_KINDS = ['Roles', 'Tasks', 'Services', 'Processes', 'Organization', 'Projects', 'CrossOrg'];
-  function driftAskGroupKind(n, verb) {
-    const ans = window.prompt(verb + ' ' + n + ' group(s) as which kind of PIM group definition?\n\nType one of: ' + DRIFT_GROUP_KINDS.join(', ') +
-      '\n\nThe group is matched by its exact name -- PIM adopts the EXISTING group, it never creates a second one.', 'Roles');
+  const DRIFT_GROUP_KINDS = ['Roles', 'Tasks', 'Services', 'Processes', 'Organization', 'Departments', 'Projects', 'CrossOrg'];
+  // IMPORT-TYPE-FROM-NAME-1 (owner 2026-12-04: "default it should have selected permission group when your have the naming
+  // convention for the group type"). PURE: a live group NAME -> the definition entity its name says it is, or '' (no
+  // suggestion). The SAME rule as the engine's Get-PimGroupDefinitionEntityFromName (PIM-Naming.ps1) -- change both together:
+  //   ...-L<n>-T<n>-<WDP|MP|CP>-<Platform> (the name or its tag) -> PIM-Definitions-Services (a permission group);
+  //   the tag (the name through the tenant's pattern) starts with a direct-group prefix (ROLE- / ORG- / DEPT- / PROJ- / CORG-
+  //   by default, Settings > Naming) -> that type's entity; neither -> ''.
+  const DRIFT_PERMISSION_NAME_RX = /-L[0-9]+-T[0-9]+-(WDP|MP|CP)-[A-Za-z0-9]+(-S_[A-Za-z0-9]+)?$/i;
+  function driftGroupEntityFromName(name) {
+    const n = String(name || '').trim();
+    if (!n) return '';
+    let tag = '';
+    try { tag = String(pimGroupTagFromName(n) || '').trim(); } catch (_) { tag = ''; }
+    if (DRIFT_PERMISSION_NAME_RX.test(n) || (tag && DRIFT_PERMISSION_NAME_RX.test(tag))) return 'PIM-Definitions-Services';
+    if (!tag) tag = n;
+    let types = [];
+    try { types = pimDirectTypes(); } catch (_) { types = []; }
+    let best = '', bestLen = 0;
+    types.forEach(t => {
+      const p = String((t && t.tag) || '').trim();
+      if (p && tag.length > p.length && tag.toLowerCase().indexOf(p.toLowerCase()) === 0 && p.length > bestLen) { best = t.entity; bestLen = p.length; }
+    });
+    return best;
+  }
+  function driftKindLabel(base) { return String(base || '').replace(/^PIM-Definitions-/, ''); }
+  // PURE: how a batch of group imports is filed. names[] + the person's answer ('Auto' = by name; a kind = that kind for all)
+  // -> { byName: {name: base}, unknown: [names with no type in the name], contradicts: [{ name, suggested }] }.
+  // A group whose name says nothing takes the person's kind; a kind that CONTRADICTS a name is listed (asked once, never silent).
+  function driftGroupKindPlan(names, answerBase, suggestFn) {
+    const sug = suggestFn || driftGroupEntityFromName;
+    const out = { byName: {}, unknown: [], contradicts: [] };
+    (names || []).forEach(nm => {
+      const s = sug(nm);
+      if (answerBase) {
+        out.byName[nm] = answerBase;
+        if (s && s !== answerBase) out.contradicts.push({ name: nm, suggested: s });
+      } else if (s) out.byName[nm] = s;
+      else out.unknown.push(nm);
+    });
+    return out;
+  }
+  // The kind a person types ('' = cancelled or not one of the kinds; 'auto' = file each by its name, when allowed).
+  function driftParseGroupKind(ans, allowAuto) {
     if (ans === null || ans === undefined) return '';
-    const k = DRIFT_GROUP_KINDS.find(x => x.toLowerCase() === String(ans).trim().toLowerCase());
-    if (!k) { alert('"' + ans + '" is not one of: ' + DRIFT_GROUP_KINDS.join(', ') + '. Nothing was staged.'); return ''; }
+    const a = String(ans).trim().toLowerCase();
+    if (allowAuto && (a === 'auto' || a === '')) return 'auto';
+    const k = DRIFT_GROUP_KINDS.find(x => x.toLowerCase() === a);
+    if (!k) { alert('"' + ans + '" is not one of: ' + DRIFT_GROUP_KINDS.join(', ') + '. Nothing was staged for these groups.'); return ''; }
     return 'PIM-Definitions-' + k;
+  }
+  // Asks which kind the groups are filed under, PRE-SELECTED from their names (never one 'Roles' default for the batch).
+  // groups = [{ name, serverSuggested }] -> { name: base } (a group left out = not staged), or null = cancelled.
+  function driftAskGroupKinds(groups, verb) {
+    const names = groups.map(g => g.name);
+    const sugFn = (nm) => { const g = groups.find(x => x.name === nm); return driftGroupEntityFromName(nm) || String((g && g.serverSuggested) || ''); };
+    const auto = driftGroupKindPlan(names, '', sugFn);
+    const counts = {};
+    Object.keys(auto.byName).forEach(nm => { const k = driftKindLabel(auto.byName[nm]); counts[k] = (counts[k] || 0) + 1; });
+    const sugLines = Object.keys(counts).map(k => '- ' + counts[k] + ' as ' + k + (k === 'Services' ? ' (permission groups -- their names follow the permission-group naming)' : ''));
+    const hasSug = Object.keys(auto.byName).length > 0;
+    const unkTxt = auto.unknown.length ? '- ' + auto.unknown.length + ' with no type in the name: ' + auto.unknown.slice(0, 5).join(', ') + (auto.unknown.length > 5 ? ', ...' : '') : '';
+    const msg = verb + ' ' + names.length + ' group(s) as PIM group definitions.\n\n' +
+      (hasSug ? 'By their names:\n' + sugLines.join('\n') + (unkTxt ? '\n' + unkTxt : '') + '\n\nPress OK (Auto) to file each group by its name' + (auto.unknown.length ? ' -- you are then asked for the ones with no type in the name' : '') + ', or type ONE kind to file all of them under it.'
+               : 'Their names do not say which kind they are.\n\nType the kind to file them under.') +
+      '\n\nKinds: ' + DRIFT_GROUP_KINDS.join(', ') + '\n\nThe group is matched by its exact name -- PIM adopts the EXISTING group, it never creates a second one.';
+    const raw = window.prompt(msg, hasSug ? 'Auto' : '');
+    if (raw === null || raw === undefined) return null;
+    const ans = driftParseGroupKind(raw, hasSug);
+    if (!ans) return null;
+    if (ans !== 'auto') {
+      const plan = driftGroupKindPlan(names, ans, sugFn);
+      if (plan.contradicts.length) {
+        const ex = plan.contradicts.slice(0, 5).map(c => '- ' + c.name + '  (its name says ' + driftKindLabel(c.suggested) + ')').join('\n');
+        const keep = window.confirm(plan.contradicts.length + ' of these group(s) are named as a different kind than ' + driftKindLabel(ans) + ':\n\n' + ex + (plan.contradicts.length > 5 ? '\n...' : '') +
+          '\n\nOK = file them as ' + driftKindLabel(ans) + ' anyway.\nCancel = file them as their names say (the others stay ' + driftKindLabel(ans) + ').');
+        if (!keep) plan.contradicts.forEach(c => { plan.byName[c.name] = c.suggested; });
+      }
+      return plan.byName;
+    }
+    const res = Object.assign({}, auto.byName);
+    if (auto.unknown.length) {
+      const r2 = window.prompt(auto.unknown.length + ' group(s) have no type in their name:\n\n' + auto.unknown.slice(0, 8).map(n => '- ' + n).join('\n') + (auto.unknown.length > 8 ? '\n...' : '') +
+        '\n\nType the kind to file them under (' + DRIFT_GROUP_KINDS.join(', ') + '), or Cancel to leave them out (the others are still staged).', '');
+      const b2 = (r2 === null || r2 === undefined) ? '' : driftParseGroupKind(r2, false);
+      if (b2) auto.unknown.forEach(nm => { res[nm] = b2; });
+    }
+    return res;
   }
   // PURE: the tag a group adopted by its name gets (the tenant's naming pattern stripped, then only tag characters).
   function driftTagFromGroupName(name) {
@@ -13611,10 +13732,16 @@
     let stage = its.filter(it => it && it.keep && it.keep.base && it.keep.row);
     if (!stage.length) return;
     const groups = stage.filter(s => s.keep.kind === 'group');
-    let groupBase = '';
+    // IMPORT-TYPE-FROM-NAME-1: each group's kind is pre-selected from ITS name (never one 'Roles' default for the batch).
+    let groupBaseOf = {};
     if (groups.length) {
-      groupBase = driftAskGroupKind(groups.length, 'Import');
-      if (!groupBase) { if (stage.length === groups.length) { say('Nothing imported.', false); return; } stage = stage.filter(s => s.keep.kind !== 'group'); }
+      const asked = driftAskGroupKinds(groups.map(s => ({ name: String(s.keep.row.GroupName || ''), serverSuggested: s.keep.suggested || '' })), 'Import');
+      groupBaseOf = asked || {};
+      const left = groups.filter(s => !groupBaseOf[String(s.keep.row.GroupName || '')]);
+      if (left.length) {
+        if (stage.length === left.length) { say('Nothing imported.', false); return; }
+        stage = stage.filter(s => left.indexOf(s) < 0);
+      }
     }
     let added = 0, had = 0;
     const plan = stage.map(s => {
@@ -13622,7 +13749,7 @@
       if (s.keep.kind !== 'group') return { base: s.keep.base, row: Object.assign({}, s.keep.row), src };
       const row = Object.assign({}, s.keep.row);
       row.GroupTag = row.GroupTag || driftTagFromGroupName(row.GroupName);
-      return { base: groupBase, row, group: true, src };
+      return { base: groupBaseOf[String(row.GroupName || '')], row, group: true, src };
     });
     for (const base of Array.from(new Set(plan.map(s => s.base)))) {
       const data = await loadCsv(base);
@@ -14178,7 +14305,10 @@
         try { await api('POST', '/api/jobs/run', { name: (data && data.selfCheckJob) || 'workload-prereqs' }); _pimPrereqCache = null; }
         catch (e) { if (m) m.textContent = 'The prerequisite check could not be started (' + ((e && e.body && e.body.error) || (e && e.message) || e) + '). '; }
         if (m) m.textContent += 'A new read is started -- this page refreshes itself when the result is in (a few minutes).';
-        covQueueCheck(d.computedUtc || null);
+        // COVERAGE-CATALOG-GATE-1: an Intune / Defender XDR block names its workload, so the server queues that role-catalog
+        // job (discovery-intune / discovery-defender) BEFORE the coverage run -- not only the coverage run, which re-read
+        // the same missing catalog ("nothing happens when i do a check again").
+        covQueueCheck(d.computedUtc || null, blk ? [blk.getAttribute('data-workload') || ''].filter(Boolean) : []);
       });
     };
     draw(null);   // at once: the plain statement and the reason, before the prerequisite read answers
@@ -14304,12 +14434,14 @@
     if (btn) btn.onclick = () => covQueueCheck(d.computedUtc || null);
   }
   // Queue a new check (Admin, POST /api/coverage/check) and re-poll every 30 s, for up to 10 minutes, until it changes.
-  async function covQueueCheck(since) {
+  // workloads (COVERAGE-CATALOG-GATE-1): the not-read workloads whose role catalog is read again first ('Intune', 'Defender XDR').
+  async function covQueueCheck(since, workloads) {
     const msg = document.getElementById('covCheckMsg');
     const btn = document.getElementById('covCheckNow');
     if (btn) btn.disabled = true;
     let q;
-    try { q = await api('POST', '/api/coverage/check'); }
+    const wl = asList(workloads).filter(Boolean);
+    try { q = wl.length ? await api('POST', '/api/coverage/check', { workloads: wl }) : await api('POST', '/api/coverage/check'); }
     catch (e) { if (msg) msg.textContent = 'could not queue a check: ' + ((e && e.body && (e.body.refreshError || e.body.error)) || e.message); if (btn) btn.disabled = false; return; }
     if (q && q.refreshQueued) {
       if (msg) msg.textContent = 'queued — results in a few minutes';
@@ -17187,11 +17319,11 @@
     if (Array.isArray(p.whoNeedsWhat) && p.whoNeedsWhat.length) return p.whoNeedsWhat;
     // an older server: the engine as the permission check names it; the web app not known yet
     return [{ role: 'engine', label: 'Engine identity', name: String(p.engineName || ''), objectId: String(p.objectId || ''), known: !!p.objectId, graph: { count: null, roles: [] }, azure: [], exchange: '' },
-            { role: 'web', label: 'Web app identity', name: '', objectId: '', known: false, graph: { count: null, roles: [] }, azure: [], exchange: '' }];
+            { role: 'web', label: 'PIM Manager website', name: '', objectId: '', known: false, graph: { count: null, roles: [] }, azure: [], exchange: '' }];
   }
   function gsIdentityText(c, role) {
     const i = gsWhoList(c).find(x => x && x.role === role);
-    const label = role === 'web' ? 'Web app identity' : 'Engine identity';
+    const label = role === 'web' ? 'PIM Manager website' : 'Engine identity';
     if (!i) return label + ' -- ' + GS_WHO_UNKNOWN;
     const n = String(i.name || '').trim(), o = String(i.objectId || '').trim();
     if (!n && !o) return label + ' -- ' + GS_WHO_UNKNOWN;
@@ -17214,7 +17346,7 @@
       const exLine = String(i.exchange || '').trim() ? 'Exchange: ' + esc(String(i.exchange)) : '';
       const oidId = 'gsWhoOid-' + esc(role);
       return '<tr class="gsWhoRow" data-who-role="' + esc(role) + '" data-who-known="' + (o ? '1' : '0') + '">' +
-        '<td><b>' + esc(String(i.label || (role === 'web' ? 'Web app identity' : 'Engine identity'))) + '</b><div class="gsWhoName">' + (n ? esc(n) : '<i>name ' + esc(GS_WHO_UNKNOWN) + '</i>') + '</div></td>' +
+        '<td><b>' + esc(String(i.label || (role === 'web' ? 'PIM Manager website' : 'Engine identity'))) + '</b><div class="gsWhoName">' + (n ? esc(n) : '<i>name ' + esc(GS_WHO_UNKNOWN) + '</i>') + '</div></td>' +
         '<td>' + (o ? '<code id="' + oidId + '" class="gsWhoOid">' + esc(o) + '</code> <button type="button" class="gsCopy btn-sec" data-src="' + oidId + '" style="font-size:11px;padding:1px 6px;">Copy</button>'
                     : '<span class="gsWhoOid gsWhoUnknown" style="color:#57606a;">' + esc(GS_WHO_UNKNOWN) + '</span>') + '</td>' +
         '<td style="font-size:12px;"><div>' + graphLine + '</div><div>' + azLine + '</div>' + (exLine ? '<div>' + exLine + '</div>' : '') + '</td></tr>';
@@ -17228,12 +17360,14 @@
     if (typeof j.policyHoldCount === 'number') return j.policyHoldCount;
     return Number(j.heldCount || 0);
   }
+  // The open REQUIRED steps -- ONE computation for the page (renderGetStarted) and the menu badge (WIZARD-1).
+  function gsOpenRequired(steps) { return (steps || []).filter(s => s.required && !s.done && !s.deferred); }
   function gsPaintBadge(steps) {
-    const openRequired = (steps || []).filter(s => s.required && !s.done && !s.deferred).length;
-    // PIM 100.94 "only red numbers" (owner 2026-10-12): an open REQUIRED step is an action that waits and blocks nothing
-    // -- NO number and no dot in the menu (it was an amber "!", then an amber count). The Get Started page shows the open
-    // steps (the chips, "x of y steps done"); data-menu-waiting keeps the count on the hidden badge.
-    pimMenuBadge('getStartedBadge', { actions: openRequired });
+    const openRequired = gsOpenRequired(steps).length;
+    // WIZARD-1 (framework, 2026-12-04): the menu badge is the COUNT of open required steps, a red number -- painted as a
+    // blocking action, so it shows (the "only red numbers" rule, PIM 100.94, holds: it is a red number, never "!").
+    pimMenuBadge('getStartedBadge', { actions: openRequired, blocking: true,
+      title: r => pimMenuWords(r.n, 'required Get Started step is', 'required Get Started steps are') + ' still open' });
     pimMenuSync();
   }
   // Break-glass reminder (owner 2026-10-08): while no break-glass account is protected -- skipped for now or never set --
@@ -19214,6 +19348,39 @@
     card.querySelectorAll('.gsErr').forEach(el => { el.textContent = ''; el.style.display = 'none'; });
     const prob = card.querySelector('.gsProblem'); if (prob) { prob.textContent = ''; prob.style.display = 'none'; }
   }
+  // WIZARD-1 (framework, 2026-12-04): the step is in the address (?tab=getstarted&step=<id>) -- a NEW history entry when
+  // the step changes (Back returns to the previous step), the same entry when it is re-drawn. The id comes from the
+  // step list, never from the address unchecked (the load reads ?step= through the same allow-list).
+  function gsStepToUrl(id) {
+    try {
+      if (!window.history || !history.pushState || !/^[a-z0-9-]{1,40}$/.test(String(id || ''))) return;
+      const u = new URL(location.href);
+      const had = u.searchParams.get('tab') === 'getstarted' ? u.searchParams.get('step') : null;
+      if (had === id) return;
+      u.searchParams.set('tab', 'getstarted'); u.searchParams.set('step', id);
+      const url = u.pathname + '?' + u.searchParams.toString() + u.hash;
+      // the FIRST step shown (no step in the address yet) replaces the entry; only a MOVE to another step adds one, so Back
+      // always lands on the previous step (review 3.1.81)
+      if (had) history.pushState({ gsStep: id }, '', url); else history.replaceState({ gsStep: id }, '', url);
+    } catch (_) { }
+  }
+  // leaving Get Started takes its step out of the address (a reload then opens the page you are on, not Get Started)
+  function gsStepFromUrlClear() {
+    try {
+      const u = new URL(location.href);
+      if (u.searchParams.get('tab') !== 'getstarted' && !u.searchParams.has('step')) return;
+      u.searchParams.delete('tab'); u.searchParams.delete('step');
+      const q = u.searchParams.toString();
+      history.replaceState(null, '', u.pathname + (q ? '?' + q : '') + u.hash);
+    } catch (_) { }
+  }
+  window.addEventListener('popstate', (e) => {
+    try {
+      let id = e && e.state && e.state.gsStep;
+      if (!id) { const q = new URLSearchParams(location.search); if (q.get('tab') === 'getstarted') id = q.get('step'); }
+      if (id && /^[a-z0-9-]{1,40}$/.test(String(id)) && GET_STARTED_STEPS.some(s => s.id === id)) { const p = document.getElementById('getstartedTab'); if (p && p.classList.contains('active')) renderGetStarted(id); else { GS_OPEN_AT = id; switchTab('getstarted'); } }
+    } catch (_) { }
+  });
   async function renderGetStarted(stepId, opts) {
     const host = document.getElementById('getStartedBody'); if (!host) return;
     if (!isServer) { host.innerHTML = '<div style="padding:20px;color:#57606a;">Get Started needs the server -- it reads and saves this environment&rsquo;s settings.</div>'; return; }
@@ -19223,15 +19390,16 @@
     const c = GS_FACTS || { rows: {} };
     const done = steps.filter(s => s.done).length, total = steps.length, pct = Math.round(100 * done / total);
     let idx = stepId ? steps.findIndex(s => s.id === stepId) : -1;
-    if (idx < 0) idx = Math.max(0, steps.findIndex(s => s.required && !s.done && !s.deferred));
+    if (idx < 0) { const firstOpen = gsOpenRequired(steps)[0]; idx = Math.max(0, firstOpen ? steps.indexOf(firstOpen) : 0); }
     const cur = steps[idx]; GS_CUR = cur.id;
+    gsStepToUrl(cur.id);
     const f = GS_FORMS[cur.id] || {};
     const blocked = !!(cur.need && !roleAtLeast(cur.need));
     let st = null, loadErr = '';
     if (f.load && !blocked) { try { st = await f.load(c); } catch (e) { loadErr = gsErrText(e); } }
     const last = idx === total - 1;
     const staged = gsStagedCount();
-    const openReq = steps.filter(s => s.required && !s.done && !s.deferred);
+    const openReq = gsOpenRequired(steps);
     // a step skipped for now (break-glass) is grey like an optional one: not open, not done
     const amberOf = (s) => (s.required && !s.deferred) || !!s.attention;   // GS-AZURE-WORKLOADS: an optional step in use and not ready is amber too
     const pill = (s, i) => '<button type="button" class="gsPill" data-step="' + escapeHtml(s.id) + '" data-gs-kind="' + (s.done ? 'done' : s.deferred ? 'deferred' : s.required ? 'open' : s.attention ? 'attention' : 'optional') + '" style="border-radius:16px;padding:4px 12px;margin:0 6px 6px 0;font-size:12.5px;cursor:pointer;border:1px solid ' +
@@ -20942,6 +21110,8 @@
         (e.key ? ('<div class="queueRawKey" style="color:#8c959f;font-size:10.5px;word-break:break-all;">' + esc(e.op || '') + ' &middot; ' + esc(e.entity || '') + ' &middot; ' + esc(e.key) + '</div>') : '') +
         (st === 'discarded' ? ('<div style="color:#57606a;font-size:11px;">discarded' + (e.discardedBy ? ' by ' + esc(e.discardedBy) : '') + (e.discardReason ? ': &ldquo;' + esc(e.discardReason) + '&rdquo;' : '') + '</div>') : '') +
         (e.ownCommittable ? '<div class="queueOwnCommitNote" style="color:#cf222e;font-size:11px;font-weight:600;">Committed on its own &mdash; Commit selected / Commit all never include it.</div>' : '') +
+        // d6a324be: for a caller below Admin the SERVER says why he may not commit this entry (committable is false then)
+        (e.commitBlock ? '<div class="queueCommitBlock" style="color:#57606a;font-size:11px;">Not committable by you: ' + esc(String(e.commitBlock)) + '</div>' : '') +
         (e.justification ? ('<div style="color:#57606a;font-size:11px;font-style:italic;">&ldquo;' + esc(e.justification) + '&rdquo;</div>') : '');
       // A failed entry shows its error. §65.8 keeps failures rather than deleting them, so the
       // table must actually show why -- a retained failure nobody can read is not an improvement.
@@ -37145,7 +37315,8 @@
       // §70.1b option 2: a row whose revoke was queued from this page stays in the snapshot until the next read.
       const queuedAt = REV.revokeQueued.get(r.id);
       out.push('<tr class="rev-row' + (sel ? ' rev-row-sel' : '') + (queuedAt ? ' rev-row-queued' : '') + '" data-id="' + escapeHtml(r.id) + '">');
-      out.push('<td class="rev-sel-col"><input type="checkbox" class="rev-row-check"' + (sel ? ' checked' : '') + (queuedAt ? ' disabled title="Revoke already queued"' : (r.carried ? ' disabled title="Not from today: this row could not be read this time and is shown from the last complete read. Revoke is offered once it is read again."' : '') + (queuedAt || r.carried ? '' : revIsApiPermission(r) ? ' disabled title="' + escapeHtml(REV_API_PERM_HINT) + '"' : (revCentralOf(r).readOnly ? ' disabled title="From the managing tenant (central): read-only here. It is changed on the managing tenant."' : ''))) + '></td>');
+      out.push('<td class="rev-sel-col"><input type="checkbox" class="rev-row-check"' + (sel ? ' checked' : '') + (queuedAt ? ' disabled title="Revoke already queued"' : (r.carried ? ' disabled title="Not from today: this row could not be read this time and is shown from the last complete read. Revoke is offered once it is read again."' : '') + (queuedAt || r.carried ? '' : revIsApiPermission(r) ? ' disabled title="' + escapeHtml(REV_API_PERM_HINT) + '"' : (revCentralOf(r).readOnly ? ' disabled title="From the managing tenant (central): read-only here. It is changed on the managing tenant."' : ''))) +
+        ((!queuedAt && !r.carried && !revIsApiPermission(r) && !revCentralOf(r).readOnly && pimRevauditCallerBlock(r)) ? ' disabled title="' + escapeHtml(pimRevauditCallerBlock(r)) + '"' : '') + '></td>');
       // BUG-98: identity first, technical key second -- the same rule as the findings list and
       // IMP-15. A reviewer cannot approve or revoke what they cannot identify, and this column
       // was 689 rows of bare objectIds.
@@ -37302,7 +37473,7 @@
   }
   // DELEGATION-SCOPE-1: an app's API permission is read-only on this page (never selectable)
   // TRUST-1: a carried row (not read today, shown from the last complete read) is never selectable for a revoke
-  function revSelectable(r) { return !REV.revokeQueued.has(r.id) && !revCentralOf(r).readOnly && String((r && r.type) || '') !== 'app-permission' && !(r && r.carried); }
+  function revSelectable(r) { return !REV.revokeQueued.has(r.id) && !revCentralOf(r).readOnly && String((r && r.type) || '') !== 'app-permission' && !(typeof pimRevauditCallerBlock === 'function' && pimRevauditCallerBlock(r)) && !(r && r.carried); }
   function revCentralChip(r) {
     const c = revCentralOf(r);
     if (!c.admin) return '';
@@ -37877,7 +38048,9 @@
     [['all', 'All'], ['reach', 'Reaches a role'], ['noreach', 'Reaches no role']],
     [['all', 'All'], ['entra', 'Entra roles'], ['azure', 'Azure roles']]
   ];
-  function dgvCanRevoke() { return !!(isServer && typeof roleAtLeast === 'function' && roleAtLeast('Admin')); }
+  // d6a324be: a department admin (Delegated) revokes too -- the server shows him only the rows inside his own scope and
+  // stays the gate (pimRevauditCanRevokeRole, lane revaudit block).
+  function dgvCanRevoke() { return !!(isServer && typeof roleAtLeast === 'function' && (roleAtLeast('Admin') || pimRevauditCanRevokeRole(pimRevauditRoleName()))); }
   function dgvTargetKind(r) {
     if (r.type === 'azure-rbac') return 'az-resource';
     const sc = String(r.directoryScopeId || '').trim();
@@ -38190,7 +38363,7 @@
     if (sections.length) h += '<span class="dgv-act">' + (can
         ? '<button type="button" id="dgvSelAll">Select all</button><button type="button" id="dgvSelNone">Clear</button>' +
           '<button type="button" id="dgvRevoke" class="rev-danger" title="Revoke the ticked live assignments -- queued under Pending changes, exactly like Revoke selected in the list">Revoke</button>'
-        : '<span class="dgv-note">Read-only: revoking needs the Admin role in PIM Manager.</span>') + '</span>';
+        : '<span class="dgv-note">Read-only: revoking needs the Admin role in PIM Manager (or a department admin, inside his own scope).</span>') + '</span>';
     h += '<button type="button" id="dgvCollapse" class="dgv-toggle"></button></div>';
     if (!sections.length) h += '<div class="dgv-note">No live assignment of its own in this filter.</div>';
     else {
@@ -42573,8 +42746,19 @@
     if (row.managed === true) return '';
     return 'PIM Manager does not manage this assignment (an old manual assignment or a leftover), so only a SuperAdmin can revoke it -- you are signed in as ' + String(role || 'Reader');
   }
+  // OWNER DECISION d6a324be (2026-12-01): a department admin (role Delegated) revokes and commits inside his own scope.
+  // PURE. May this role press Revoke at all? (The server shows a Delegated caller only the rows inside his scope and judges
+  // every row again at staging and at commit -- this only decides whether the buttons are drawn.)
+  function pimRevauditCanRevokeRole(role) { const r = String(role || ''); return r === 'Admin' || r === 'SuperAdmin' || r === 'Delegated'; }
+  // PURE. The server's per-row word for a department admin (row.callerRevokeBlock: the level rule) -- '' for every other role.
+  function pimRevauditCallerRowReason(row, role) {
+    if (String(role) !== 'Delegated' || !row) return '';
+    return String(row.callerRevokeBlock || '');
+  }
+  function pimRevauditCallerBlock(row) { return pimRevauditCallerRowReason(row, pimRevauditRoleName()); }
   // The Delegation overview's per-row check (revRowBlockReason calls this first).
   function pimRevauditRowBlock(row) {
+    { const cb = pimRevauditCallerBlock(row); if (cb) return cb; }
     let known = false;
     try { known = !!(typeof REV !== 'undefined' && REV && REV.managedKnown); } catch (_) { known = false; }
     return pimRevauditRowReason(row, pimRevauditRoleName(), known);

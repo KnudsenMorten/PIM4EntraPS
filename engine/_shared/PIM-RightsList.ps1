@@ -21,6 +21,9 @@
         rights map (engine\_shared\PIM-IdentityMove.ps1 Get-PimIdentityMoveRoleNeeds): every Azure role that map gives a role
         is in the list for that identity, and nothing else.
       * Out of this file by the format: SQL, Exchange RBAC, group memberships, ownership, federated credentials.
+        The Invardia Support app holds NO standing membership of PIM's SQL admin group (framework SECAUDIT-1a; the d7a324be
+        standing membership of 2026-12-01 is SUPERSEDED, owner 2026-12-04 "all must folow the framework"): SQL admin only
+        just-in-time, opened by a setup-level support session and fully removed at its close. PIM declares no such row.
 
     PURE: no network, no Azure, no Graph. ASCII only; PS 5.1 + 7; no modules. The JSON is written by its own serializer
     (fixed key order, 2-space indent, LF), so the same input gives byte-identical output on 5.1 and 7.

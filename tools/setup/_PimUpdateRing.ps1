@@ -1004,13 +1004,13 @@ function Get-PimUpdaterSqlGrantPlan {
             return [pscustomobject]@{ action = 'dbinit'; message = "SQL is private: adding '$UpdateJobName' to $DbInitJobName's principals and running it inside the environment" }
         }
         return [pscustomobject]@{ action = 'infra'
-            message = "SQL is private and '$DbInitJobName' does not exist yet: the database user for '$UpdateJobName' is created by the INFRA step (Setup-PimContainers queues it). Until then the updater cannot reach the store and REFUSES every release that moves the version." }
+            message = "SQL is private and '$DbInitJobName' does not exist yet: the database user for '$UpdateJobName' is created by the INFRA step (Setup-PimContainers queues it). Until then the updater cannot reach the store and REFUSES every release that moves the version. NEXT: run the installation again with -Resume (its INFRA step creates '$DbInitJobName' and the user), then run this deploy again." }
     }
     if ($HaveAdminCredential) {
         return [pscustomobject]@{ action = 'direct'; message = "granting '$UpdateJobName' a contained database user (SID from its managed identity's appId) from this host" }
     }
     return [pscustomobject]@{ action = 'manual'
-        message = "no SQL-admin credential (-SqlAdminClientId + -SqlAdminCertThumbprint) -- the database user for '$UpdateJobName' was NOT granted. Re-run with it, or run the INFRA step. Until then the updater REFUSES every release that moves the version." }
+        message = "no SQL-admin credential (-SqlAdminClientId + -SqlAdminCertThumbprint) -- the database user for '$UpdateJobName' was NOT granted. Until then the updater REFUSES every release that moves the version. NEXT: run this deploy again signed in as a member of the SQL admin group with -UseSignedInAccount (or with -SqlAdminClientId <id> -SqlAdminCertThumbprint <thumbprint>), or run the installation again with -Resume." }
 }
 
 function Get-PimUpdateStateSeedPlan {

@@ -1,5 +1,34 @@
 # What's new in PIM Manager
 
+## 3.1.81 · 2026-12-04 · Feature update
+
+Intune and Defender XDR coverage works when you switch the connector on, and groups you adopt get the right type from their name.
+
+### New features
+
+- **A feature switches on what it needs** - When you switch a feature on in Settings, PIM Manager also switches on the features it depends on and tells you which ones.
+- **Read-only support access** - In the Invardia customer portal you can now give support Read only access: support can look at your installation, but never gets admin rights.
+
+### Fixes
+
+- **Intune and Defender XDR read with the connector** - Discovery and gaps now reads your Intune and Defender XDR roles as soon as the Intune + Defender XDR connector is on. Check again reads them first, then refreshes the page.
+- **Adopted groups get the right type** - Groups you adopt on the Desired vs Live page now get their type from their name. A permission-group name becomes a permission group, and PIM Manager asks once if your choice differs from the name.
+- **A new installation asks for its licence sooner** - A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later.
+- **Get Started counts what is left** - The Get Started menu entry shows how many required steps are still open, and each step has its own address, so Back returns to the previous step.
+- **Licences are checked for the right product** - PIM Manager accepts only a licence issued for PIM Manager, and says which product another licence was issued for.
+
+## 3.1.80.1 · 2026-12-02 · Security
+
+A security update from Microsoft.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update from Microsoft** - Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
+
 ## 3.1.80 · 2026-11-30 · Feature update
 
 The hybrid worker server can have a name and an Active Directory OU you choose, joined by hand in two steps.

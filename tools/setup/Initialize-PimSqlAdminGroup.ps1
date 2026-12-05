@@ -3,8 +3,9 @@
 <#
 .SYNOPSIS
     Make a role-assignable security group (default grp-pim-sql-admins) the Microsoft Entra admin of a PIM Manager
-    environment's Azure SQL server, with the environment's managed identities and the nightly updater as its members.
-    The Invardia Support app is never added. One command, idempotent, every change read back; -WhatIf shows every
+    environment's Azure SQL server, with the environment's managed identities as its members.
+    Standing members: the database job identity. The Invardia Support app is never added (SQL admin only just-in-time,
+    inside an open support session). The updater is not a member: it has its own database user, db_owner of the PIM database only. One command, idempotent, every change read back; -WhatIf shows every
     change first. Signs in in the browser as the person running it (or, inside an Invardia support session, as the
     Invardia Support app), or uses a certificate identity from the repository -- never a client secret, no other tools
     or modules.
@@ -14,13 +15,14 @@
     these members:
       * the environment's user-assigned identity  (id-pim-<token>; found in the resource group, or named)
       * the SQL identity id-pim-sql-<token>, when the environment has one (private SQL)
-      * the nightly updater's system-assigned identity (ca-pim-update), when the job exists
       * the application a build runs as (-SetupIdentityAppId), for the length of that build
       * any -ExtraMemberObjectIds
       * the CURRENT admin, so converging never takes access away from whoever has it now
-    The Invardia Support app is NOT a member: its one standing database right is its read-only database user
-    (Grant-PimSupportAccess.ps1); admin rights only inside an open support session. Named with -SupportAppId or
-    -SupportObjectId, it is not added and the run says so. A membership an earlier version gave is left as found.
+    Standing members: the database job identity. The updater is not a member: it has its own database user, db_owner of the PIM database only.
+    The Invardia Support app is NOT a member (framework SECAUDIT-1a; owner 2026-12-04 "all must folow the framework"):
+    its one standing database right is its read-only database user (Grant-PimSupportAccess.ps1); database administration
+    only just-in-time, opened by a setup-level support session and fully removed when that session closes. Named with
+    -SupportAppId or -SupportObjectId, it is not added and the run says so.
     Entra-only authentication is left as it is and verified afterwards. Existing contained database users
     are not touched. Every change is read back; a second run reports no changes.
 
@@ -28,15 +30,14 @@
     Support session) out of the group again, and reads it back. Only that one membership: no other member is touched.
     The one-shot MSP build uses it at its end when its setting releaseOwnBuildMembership is on (off by default).
 
-    Why: the unattended updater checks the database schema before it rolls a release. It can only do that
-    if its managed identity can log in, and a group that holds every identity that must administer the
-    store is the one arrangement that survives an identity being added later without a database login
+    Why: a group that holds every identity that must administer the store is the one arrangement that survives an identity being added later without a database login
     being created by hand. See docs/DESIGN.md (the SQL admin group) and the framework contract in the
     repository's DOCS/REQUIREMENTS.md section 4.5.
 
 .PARAMETER SupportAppId
     The application (client) id of the Invardia Support app. It is NOT added as a member (no standing database
-    administrator); the run says so. The old name -TroubleshootingAppId still works.
+    administrator; SQL admin only just-in-time inside an open support session); the run says so. The old name
+    -TroubleshootingAppId still works.
 
 .PARAMETER SupportObjectId
     The Invardia Support app's service principal object id, instead of -SupportAppId (also not added).
@@ -67,7 +68,7 @@
 .EXAMPLE
     # A browser window opens: sign in as yourself (an administrator of the tenant).
     .\Initialize-PimSqlAdminGroup.ps1 -SubscriptionId <subscription id> -ResourceGroup <resource group> -SqlServerName <sql server> `
-        -TenantId <tenant id> -SupportAppId <Invardia Support app id> -WhatIf
+        -TenantId <tenant id> -WhatIf
     Preview, then run the same command without -WhatIf.
 
 .NOTES

@@ -715,9 +715,9 @@ function Get-PimUpdateSchemaLoginRefusal {
       refusal must say WHO and WHAT TO DO -- not "SCHEMA STEP FAILED: Login failed for user
       '<token-identified principal>'", which names nobody and reads like a permissions puzzle.
       Returns $null when -ErrorText is not a login failure; otherwise { message; detail; errorText }.
-      The fix it names is the environment's SQL admin group: every environment's store is administered by
-      a group holding its managed identities and the troubleshooting identity (framework DOCS/REQUIREMENTS
-      4.5), so adding the updater's identity to that group is the one step that makes it able to verify.
+      The fix it names is the updater's OWN database user (owner decision d4a324be, 2026-12-01: db_owner on PIM's
+      database, never the SQL admin group): re-running Deploy-PimUpdateJob.ps1 as an SQL admin creates it and reads it
+      back. -GroupName is named only as what NOT to do (the group is full server administration).
     #>
     param(
         [AllowEmptyString()][string]$ErrorText,
@@ -735,11 +735,12 @@ function Get-PimUpdateSchemaLoginRefusal {
            else { "$UpdateJobName's managed identity (the identity it signs in as -- id-pim-updater after the identity move; object id not readable here, see the System Documentation)" }
     $srv = if ("$SqlServer".Trim()) { "$SqlServer".Trim() } else { 'the SQL server' }
     $msg = "the updater's identity cannot log in to $srv -- schema NOT checked"
-    $detail = ("$who was refused by $srv. Add it to the SQL admin group '$g' (tools/setup/Initialize-PimSqlAdminGroup.ps1, " +
-               "or re-run tools/setup/Deploy-PimUpdateJob.ps1, which ensures the membership when '$g' is the server's Entra admin). NOT rolling.")
+    $detail = ("$who was refused by $srv. Give it its own database user, db_owner on PIM's database: re-run " +
+               "tools/setup/Deploy-PimUpdateJob.ps1 as an SQL admin (it creates the user and reads it back). Do not add it to the SQL admin group '$g' " +
+               "(full server administration; owner decision d4a324be). NOT rolling.")
     [pscustomobject]@{
         message   = $msg
         detail    = $detail
-        errorText = "updater identity $(if ($oid) { $oid } else { '<unknown>' }) cannot log in to $srv -- add it to SQL admin group '$g' (roll refused: schema not verified)"
+        errorText = "updater identity $(if ($oid) { $oid } else { '<unknown>' }) cannot log in to $srv -- needs its own db_owner database user (re-run Deploy-PimUpdateJob.ps1), never SQL admin group '$g' (roll refused: schema not verified)"
     }
 }

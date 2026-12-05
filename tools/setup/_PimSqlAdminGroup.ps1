@@ -23,8 +23,11 @@
       * the in-VNet SQL identity id-pim-sql-<token> on private SQL, so the in-cloud bootstrap still works
       * the previous admin, so converging never takes access away from whoever had it
     NOT members any more: the environment's user-assigned identity id-pim-<token> (it only pulls the image; added only
-    when named explicitly) and -- once the as-built GRANT runs through the signed procedure on a real update -- the
-    updater (Get-PimSqlAdminGroupKeepsUpdater, the ONE switch below; still $true until then).
+    when named explicitly) and the updater (OWNER DECISION d4a324be, 2026-12-01: "narrow to db_owner on PIM's database"
+    -- Get-PimSqlAdminGroupKeepsUpdater, the ONE switch below, is $false). The updater reaches the store as its own
+    contained user (db_owner on PIM's own database only); an EXISTING install whose updater is still a member leaves the
+    group through Invoke-PimUpdaterAdminGroupExit (Deploy-PimUpdateJob): the db_owner user is granted AND read back first,
+    only then is the membership removed and read back -- never the other way round.
     Contained users that exist keep working; nothing here drops one.
 
   GRAPH / ARM FACTS THIS HANDLES, EACH MEASURED LIVE ON both test tenants 2026-09-15
@@ -79,14 +82,162 @@ $script:PimGraphBase = 'https://graph.microsoft.com/v1.0'
 function Get-PimSqlAdminGroupKeepsUpdater {
     <#
       THE ONE SWITCH (PIM 100.156 B): does the updater's identity stay a member of the SQL admin group on a NEW install?
-      $true UNTIL the lane "updater out of the SQL admin group" lands (owner wizard 2026-10-16 (b): the as-built reader's
-      GRANT through the signed procedure first, proven on a real update on rings 0 + 1). The updater also gets its own
-      contained user (pim_updater + db_ddladmin, Deploy-PimUpdateJob) either way, so flipping this to $false is the whole
-      change for new installs. Every caller (the prerequisites, Deploy-PimUpdateJob, Initialize-PimSqlAdminGroup) asks here.
+      $false since OWNER DECISION d4a324be (2026-12-01, as recommended: "UPDATER-SQL-ADMIN -- narrow to db_owner on PIM's
+      database"): the updater is never added; it reaches the store as its own contained user (pim_updater + db_ddladmin +
+      db_owner on PIM's OWN database only -- Get-PimSqlComponentAccess, Deploy-PimUpdateJob). Every caller (the
+      prerequisites, Deploy-PimUpdateJob, Initialize-PimSqlAdminGroup) asks here.
       A literal in a FUNCTION, never a $script: variable (the child-scope trap: a $script: value is $null in a dot-sourcing
       caller's scope).
     #>
-    return $true
+    return $false
+}
+
+function Get-PimUpdaterDbOwnerProofSql {
+    <#
+      PURE (d4a324be). READ-ONLY T-SQL that PROVES the updater's own database user: it exists under -DbUserName with the SID
+      of the identity's app id (-Sid, '0x' + 32 hex) and is a member of db_owner in THIS database. One row: userExists,
+      sidMatches, dbOwner (0/1). Run by the setup identity (an SQL admin), never by the updater. No write, no server scope.
+    #>
+    param([Parameter(Mandatory)][string]$DbUserName, [Parameter(Mandatory)][string]$Sid)
+    if ("$DbUserName" -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$') { throw "Get-PimUpdaterDbOwnerProofSql: '$DbUserName' is not a safe database user name." }
+    if ("$Sid" -notmatch '^0x[0-9A-Fa-f]{32}$') { throw "Get-PimUpdaterDbOwnerProofSql: '$Sid' is not a 16-byte SID literal." }
+    $n = "$DbUserName".Replace("'", "''")
+    return ("SELECT CASE WHEN DATABASE_PRINCIPAL_ID(N'$n') IS NULL THEN 0 ELSE 1 END AS userExists, " +
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$n' AND sid = $Sid) THEN 1 ELSE 0 END AS sidMatches, " +
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id " +
+            "JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE r.name = N'db_owner' AND u.name = N'$n' AND u.sid = $Sid) THEN 1 ELSE 0 END AS dbOwner;")
+}
+
+function Test-PimUpdaterDbOwnerProof {
+    <#
+      PURE (d4a324be). Judge the read-back of Get-PimUpdaterDbOwnerProofSql. ok only when the user exists, its SID is the
+      updater identity's and it is in db_owner. A missing row is NOT a proof. Returns { ok; reason }.
+    #>
+    param([AllowNull()][object]$Row, [string]$DbUserName = 'the updater')
+    if ($null -eq $Row) { return [pscustomobject]@{ ok = $false; reason = "the read-back of [$DbUserName] returned no row -- db_owner is NOT proven" } }
+    if ("$($Row.userExists)" -ne '1') { return [pscustomobject]@{ ok = $false; reason = "database user [$DbUserName] does not exist -- db_owner is NOT proven" } }
+    if ("$($Row.sidMatches)" -ne '1') { return [pscustomobject]@{ ok = $false; reason = "database user [$DbUserName] exists but with ANOTHER identity's SID -- db_owner is NOT proven" } }
+    if ("$($Row.dbOwner)" -ne '1') { return [pscustomobject]@{ ok = $false; reason = "database user [$DbUserName] is NOT in db_owner -- db_owner is NOT proven" } }
+    return [pscustomobject]@{ ok = $true; reason = "database user [$DbUserName] (its own SID) is in db_owner (read back)" }
+}
+
+function Get-PimUpdaterAdminGroupExitPlan {
+    <#
+      PURE (d4a324be). May the updater's identity leave the SQL admin group NOW?
+        -KeepsUpdater : Get-PimSqlAdminGroupKeepsUpdater ($true = the switch keeps it: nothing to do)
+        -Member       : is the updater's identity a member ($true / $false / $null = not readable)
+        -Proof        : { ok; reason } -- its own db_owner user, granted AND read back in THIS run ($null = not proven)
+      Returns { action = 'none' | 'remove' | 'keep'; reason }. FAIL SAFE: 'remove' ONLY with a proven db_owner user; an
+      unproven grant or an unreadable membership KEEPS the membership (an updater without database rights cannot apply the
+      schema, and that breaks every later update).
+    #>
+    param([bool]$KeepsUpdater, [AllowNull()][object]$Member, [AllowNull()][object]$Proof)
+    if ($KeepsUpdater) { return [pscustomobject]@{ action = 'none'; reason = 'the switch keeps the updater in the SQL admin group -- nothing to do' } }
+    if ($Member -eq $false) { return [pscustomobject]@{ action = 'none'; reason = 'the updater is not a member of the SQL admin group -- nothing to do' } }
+    if ($null -eq $Member) { return [pscustomobject]@{ action = 'keep'; reason = 'the updater''s SQL admin group membership could not be read -- nothing removed' } }
+    if ($null -eq $Proof -or -not [bool]$Proof.ok) {
+        $why = if ($Proof -and "$($Proof.reason)".Trim()) { "$($Proof.reason)".Trim() } else { 'its own db_owner database user was not granted and read back in this run' }
+        return [pscustomobject]@{ action = 'keep'; reason = "the updater STAYS in the SQL admin group: $why. Without that user it could not apply the schema, and every later update would fail" }
+    }
+    return [pscustomobject]@{ action = 'remove'; reason = "its own db_owner user is proven ($($Proof.reason)) -- the updater leaves the SQL admin group (owner decision d4a324be)" }
+}
+
+function Get-PimUpdaterAdminGroupMembership {
+    <#
+      READ-ONLY (d4a324be). Is the updater's identity a member of the SQL admin group? The group by its configured name, else
+      the server's Entra admin read as a group (a RENAMED group, as Invoke-PimSqlAdminGroupSetupRelease does). Membership =
+      the group's list (typed casts) OR the member's own side (checkMemberGroups: a role-assignable group's list can hide its
+      members). Returns { groupId (''= no group); groupName; member ($true / $false / $null = not readable) }. Throws only
+      when the group itself cannot be looked up.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId,
+          [Parameter(Mandatory)][string]$SqlResourceGroup, [Parameter(Mandatory)][string]$SqlServerName,
+          [Parameter(Mandatory)][string]$UpdaterObjectId, [string]$GroupName = 'grp-pim-sql-admins')
+    $oid = "$UpdaterObjectId".Trim()
+    $flt = [uri]::EscapeDataString("displayName eq '$($GroupName.Replace("'", "''"))'")
+    $grp = @((& $Graph -Method GET -Path ('/groups?$filter=' + $flt + '&$select=id,displayName')).value | Where-Object { $_ }) | Select-Object -First 1
+    if (-not $grp) {
+        $srvPath = "/subscriptions/$SubscriptionId/resourceGroups/$SqlResourceGroup/providers/Microsoft.Sql/servers/$SqlServerName"
+        $adm = $null
+        try { $adm = @((& $Arm -Method GET -Path "$srvPath/administrators?api-version=$($script:PimSqlApi)").value | Where-Object { $_ }) | Select-Object -First 1 } catch { $adm = $null }
+        $sid = if ($adm) { "$($adm.properties.sid)".Trim() } else { '' }
+        if (Test-PimSqlAdminGuid $sid) {
+            try { $grp = & $Graph -Method GET -Path ("/groups/$sid" + '?$select=id,displayName') } catch { $grp = $null }
+            if ($grp -and "$($grp.id)".Trim()) { if ("$($grp.displayName)".Trim()) { $GroupName = "$($grp.displayName)".Trim() } } else { $grp = $null }
+        }
+    }
+    if (-not $grp) { return [pscustomobject]@{ groupId = ''; groupName = $GroupName; member = $false } }
+    $gid = "$($grp.id)".Trim()
+    $member = $null
+    try {
+        $ids = @(Get-PimGraphGroupMemberIds -Graph $Graph -GroupId $gid | ForEach-Object { "$_".ToLowerInvariant() })
+        $side = Test-PimSqlAdminMemberSide -Graph $Graph -ObjectId $oid -GroupId $gid
+        $member = if ($ids -contains $oid.ToLowerInvariant() -or $side -eq $true) { $true } elseif ($side -eq $false -or $ids.Count) { $false } else { $null }
+    } catch { $member = $null }
+    return [pscustomobject]@{ groupId = $gid; groupName = $GroupName; member = $member }
+}
+
+function Invoke-PimUpdaterAdminGroupExit {
+    <#
+      d4a324be MIGRATION (an EXISTING install whose updater is still a standing member of the SQL admin group). Run by the
+      SETUP identity (Deploy-PimUpdateJob: the person / the Support-app session that runs the deploy) -- never by the
+      updater: the group is ROLE-ASSIGNABLE, and changing its members needs a Privileged Role Administrator or
+      RoleManagement.ReadWrite.Directory / the PIM-for-Groups assignment right, which the updater does not hold (framework G5a).
+      ORDER (never reversed):
+        1 read the membership (the group's list + the member's side, Remove-PimSqlAdminGroupMember's reads)
+        2 -ProveDbOwner: a scriptblock returning { ok; reason } -- the caller's grant of the updater's db_owner user, READ
+          BACK; called only when the updater is a member
+        3 Get-PimUpdaterAdminGroupExitPlan: 'remove' only on a proven grant
+        4 Remove-PimSqlAdminGroupMember, which reads the removal back
+      Never throws. Returns { ok; action; member; proof; removed; kept; reason }. kept = the membership was left on purpose
+      (fail safe) -- ok is $false then, so the caller REPORTS it.
+    #>
+    param(
+        [Parameter(Mandatory)][scriptblock]$Graph,
+        [Parameter(Mandatory)][scriptblock]$Arm,
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$SqlResourceGroup,
+        [Parameter(Mandatory)][string]$SqlServerName,
+        [AllowEmptyString()][string]$UpdaterObjectId,
+        [Parameter(Mandatory)][scriptblock]$ProveDbOwner,
+        [string]$GroupName = 'grp-pim-sql-admins',
+        [string]$Label = 'the updater identity',
+        [int]$PollSeconds = 5, [int]$PollCount = 24,
+        [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds }
+    )
+    $out = [ordered]@{ ok = $true; action = 'none'; member = $null; proof = $null; removed = $false; kept = $false; reason = '' }
+    $oid = "$UpdaterObjectId".Trim()
+    if (-not (Test-PimSqlAdminGuid $oid)) { $out.ok = $false; $out.action = 'keep'; $out.kept = $true; $out.reason = 'the updater''s identity (object id) is not known -- its SQL admin group membership was not checked, nothing removed'; return [pscustomobject]$out }
+    try {
+        $ms = Get-PimUpdaterAdminGroupMembership -Graph $Graph -Arm $Arm -SubscriptionId $SubscriptionId -SqlResourceGroup $SqlResourceGroup `
+                  -SqlServerName $SqlServerName -UpdaterObjectId $oid -GroupName $GroupName
+        if (-not $ms.groupId) { $out.member = $false; $out.reason = "there is no SQL admin group '$GroupName' -- nothing to leave"; return [pscustomobject]$out }
+        $gid = $ms.groupId; $GroupName = $ms.groupName
+        $member = $ms.member
+        $out.member = $member
+        $proof = $null
+        if ($member -eq $true) {
+            try { $proof = & $ProveDbOwner } catch { $proof = [pscustomobject]@{ ok = $false; reason = "the db_owner read-back failed: $($_.Exception.Message)" } }
+        }
+        $out.proof = $proof
+        $plan = Get-PimUpdaterAdminGroupExitPlan -KeepsUpdater ([bool](Get-PimSqlAdminGroupKeepsUpdater)) -Member $member -Proof $proof
+        $out.action = $plan.action; $out.reason = $plan.reason
+        if ($plan.action -eq 'keep') { $out.ok = $false; $out.kept = $true; return [pscustomobject]$out }
+        if ($plan.action -ne 'remove') { return [pscustomobject]$out }
+        $rm = Remove-PimSqlAdminGroupMember -Graph $Graph -MemberObjectId $oid -GroupObjectId $gid -GroupName $GroupName -Label $Label `
+                 -PollSeconds $PollSeconds -PollCount $PollCount -Sleep $Sleep
+        if ($rm.ok) {
+            $out.removed = [bool]$rm.removed
+            $out.reason = $(if ($rm.removed) { "$Label left '$GroupName' (read back); it reaches PIM's database as its own db_owner user" } else { "$Label was not a member of '$GroupName' -- nothing removed" })
+        } else {
+            $out.ok = $false; $out.kept = $true
+            $out.reason = "$($rm.problem) -- $Label is STILL a member of '$GroupName' (its db_owner user is in place). A Privileged Role Administrator removes it (Entra admin center > Groups > $GroupName > Members), or re-run Deploy-PimUpdateJob.ps1 as one."
+        }
+    } catch {
+        $out.ok = $false; $out.kept = $true; $out.action = 'keep'
+        $out.reason = "the updater's SQL admin group membership could not be checked: $($_.Exception.Message) -- nothing removed"
+    }
+    return [pscustomobject]$out
 }
 
 function Test-PimSqlAdminGuid {
@@ -592,7 +743,7 @@ function Invoke-PimSqlAdminGroupStep {
         & $pick $SqlAdminIdentityName '^(?i)id-pim-sql-' '' 'SQL identity'
     }
     if ("$UpdateJobName".Trim() -and -not (Get-PimSqlAdminGroupKeepsUpdater)) {
-        [void]$resolveNotes.Add("$("$UpdateJobName".Trim()) is not a member: the updater reaches the store as its own contained user (pim_updater + db_ddladmin; framework 12.23 P5)")
+        [void]$resolveNotes.Add("$("$UpdateJobName".Trim()) is not a member: the updater reaches the store as its own contained user (db_owner on PIM's database only; owner decision d4a324be)")
     } elseif ("$UpdateJobName".Trim()) {
         # CR5 step 2 (PIM 100.149): the updater is ca-pim-update at every install made before the new names and
         # caj-pim-updater at a new one. The named job is read first (as always); only when it is NOT there and the name is
@@ -622,7 +773,8 @@ function Invoke-PimSqlAdminGroupStep {
     # OPEN-01 (framework SECAUDIT-1a): the Invardia Support app is NEVER added -- not a standing SQL administrator. Its one
     # standing database right is the read-only user (Grant-PimSupportAccess / Grant-PimSupportSqlAccess); admin rights only
     # inside an open support session. Named here, it is said and left out (a membership an earlier version gave is not
-    # removed here either: 100.116 -- PIM never removes the Support app).
+    # removed by THIS step: the support session's close takes it back -- SECAUDIT-1a, owner 2026-12-04 -- or the customer's
+    # Grant-PimSupportAccess.ps1 -Remove).
     if ("$SupportObjectId".Trim() -or "$SupportAppId".Trim()) {
         [void]$resolveNotes.Add('the Invardia Support app is not added to the SQL admin group (no standing database administrator; its read-only database user comes from Grant-PimSupportAccess.ps1)')
     }
@@ -720,8 +872,9 @@ function Remove-PimSqlAdminGroupMember {
         $side = Test-PimSqlAdminMemberSide -Graph $Graph -ObjectId $oid -GroupId $gid
         if ($ids -notcontains $oid.ToLowerInvariant() -and $side -ne $true) { $out.ok = $true; return [pscustomobject]$out }
         $out.wasMember = $true
-        # PIM 100.116 / framework 4.1b (owner 2026-10-18): the Invardia Support app is the group's STANDING member -- PIM never
-        # removes it (only the customer's Grant-PimSupportAccess.ps1 -Remove does). A member that is not a service principal
+        # PIM 100.116: this generic removal never takes the Invardia Support app out (that is the customer's
+        # Grant-PimSupportAccess.ps1 -Remove, or the support session's own close -- SECAUDIT-1a: it holds no standing
+        # membership, the just-in-time close removes what its open added). A member that is not a service principal
         # (a person) answers 404 here; anything that cannot be PROVEN not to be the Support app is left a member.
         $isSupport = Test-PimSqlAdminMemberIsSupportApp -Graph $Graph -ObjectId $oid
         $ownMembership = [bool]((Test-PimSqlAdminGuid "$OwnObjectId".Trim()) -and "$OwnObjectId".Trim() -ieq $oid)
@@ -782,7 +935,7 @@ function Get-PimSqlAdminGroupSetupReleasePlan {
 function Invoke-PimSqlAdminGroupSetupRelease {
     <#
       PIM 100.156 B (framework 12.23 P5): at the END of an install, take the setup identity out of the SQL admin group again
-      and read it back -- the standing member is the Invardia Support app only. Never throws; a Graph refusal (a role-
+      and read it back -- no other member is touched (SECAUDIT-1a: the Invardia Support app is no standing member). Never throws; a Graph refusal (a role-
       assignable group needs RoleManagement.ReadWrite.Directory) leaves it a member and says so with the command to run.
       Returns { ok; released; skipped; reason }.
     #>

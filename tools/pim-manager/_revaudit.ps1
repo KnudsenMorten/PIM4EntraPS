@@ -13,6 +13,13 @@
         - and the target is not an admin at a MORE privileged level than the caller (level 0 = most privileged;
           a level-4 admin never revokes a level-0 or level-1 admin; the same level or a less privileged one is allowed).
     * a refused revoke is refused WHOLE, with the reason per row, whoever staged it.
+    * OWNER DECISION d6a324be (2026-12-01): a DEPARTMENT ADMIN -- a delegated administrator of the delegated model (§79.9,
+      Get-PimManagerDelegatedContext: ManagerAccess 'Delegated', or a Reader who owns a department) -- revokes and commits a
+      MANAGED assignment inside HIS OWN scope, under exactly the rule above (profile ceiling + level), and only when EVERY
+      group the assignment involves is a group he owns (the groups the page shows him; no group = an admin of his
+      department). His scope is read on the server from the stored rows -- never from the page. A scope that cannot be read
+      refuses (fail closed). Not managed / NOT KNOWN stay a SuperAdmin's. A commit of his may hold staged revokes only.
+      A plain Reader (no department, no Delegated role) revokes and commits nothing.
 
   MANAGED / NOT MANAGED / NOT KNOWN -- three answers, never two:
     MANAGED      the row's identity (Get-PimActiveRowIdentity) is in the engine's 'managed-live' list. That alone is
@@ -321,6 +328,31 @@ function Test-PimRevauditScope {
     return ''
 }
 
+function Test-PimRevauditDelegatedOwnership {
+    <#
+      PURE. Decision d6a324be: is this managed assignment inside a DELEGATED caller's own scope, as the delegated model reads
+      it (-Ownership = Get-PimManagerDelegatedContext().ownership = Get-PimDelegatedOwnership: groupTags / groupNames / admins
+      he owns)? EVERY group the assignment involves (the group it is held in, the group that holds it) must be a group he
+      owns -- the same groups the page shows him (Read-PimRows' delegated scope); an assignment that involves no defined group
+      must be held by an admin of one of his departments. '' = his; otherwise the reason. Unreadable = refused (fail closed).
+    #>
+    param([AllowNull()][hashtable]$Ownership, [AllowNull()][hashtable]$Facts)
+    if ($null -eq $Ownership) { return 'your delegated scope (the groups and admins you own) could not be read' }
+    if (-not $Facts -or -not $Facts.known) { return 'it is not in the stored read of the tenant, so it cannot be placed inside your scope' }
+    $tags = $Ownership.groupTags; $names = $Ownership.groupNames; $adms = $Ownership.admins
+    $groups = @(@($Facts.containerGroup, $Facts.principalGroup) | Where-Object { $null -ne $_ })
+    foreach ($g in $groups) {
+        $t = (Get-PimRevauditRowValue $g @('GroupTag')).ToLowerInvariant(); $n = (Get-PimRevauditRowValue $g @('GroupName')).ToLowerInvariant()
+        $own = [bool](($t -and $tags -and $tags.ContainsKey($t)) -or ($n -and $names -and $names.ContainsKey($n)))
+        if (-not $own) { return "the group '$(Get-PimRevauditRowValue $g @('GroupName'))' is not one of the groups you own" }
+    }
+    if ($groups.Count) { return '' }
+    if (-not $Facts.adminRow) { return "'$($Facts.principal)' is not held through a group you own, and is not an admin of one of your departments" }
+    $keys = @(@((Get-PimRevauditRowValue $Facts.adminRow @('UserName')), (Get-PimRevauditRowValue $Facts.adminRow @('UserPrincipalName'))) | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
+    if (-not @($keys | Where-Object { $adms -and $adms.ContainsKey($_) }).Count) { return "'$($Facts.principal)' is not an admin of one of your departments" }
+    return ''
+}
+
 function Get-PimRevauditLevelRefusal {
     <#
       PURE. THE LEVEL RULE, in ONE place (CODE REVIEW 1 FIXES 2026-10-13, owner decisions (36), (52), (55)): a caller below
@@ -520,7 +552,16 @@ function Test-PimRevauditRevoke {
             if ($ManagedOnly -and (-not $m -or "$($m.state)" -ne 'managed')) { & $add $it 'not-managed' "${label}: this view revokes only what PIM Manager manages, and this assignment is not established as managed -- revoke it from Delegation overview (All privileged permissions)" }
             continue
         }
-        if ($role -ne 'Admin') { & $add $it 'role' "${label}: an Admin or a SuperAdmin is needed to revoke"; continue }
+        # Decision d6a324be: a DELEGATED caller (department admin) is judged by the same rule, inside his own scope. His scope
+        # comes from the delegated model on the server; when it cannot be read he is refused (fail closed), whatever the row.
+        $isDeleg = ($role -eq 'Delegated')
+        if ($isDeleg) {
+            if ("$($Caller.scopeError)".Trim() -or $null -eq $Caller.profile -or $null -eq $Caller.ownership) {
+                $se = if ("$($Caller.scopeError)".Trim()) { "$($Caller.scopeError)" } else { 'no delegated profile or ownership was found for you' }
+                & $add $it 'scope-unknown' "${label}: your delegated scope cannot be established ($se), so nothing is revoked for you -- fail closed (an Admin with permission over it, or a SuperAdmin, can)"
+                continue
+            }
+        } elseif ($role -ne 'Admin') { & $add $it 'role' "${label}: an Admin, a department admin inside his own scope, or a SuperAdmin is needed to revoke -- you are signed in as $(if ($role) { $role } else { 'Reader' })"; continue }
         $state = if ($m) { "$($m.state)" } else { 'unknown' }
         if ($state -eq 'mismatch') { & $add $it 'stored-row-mismatch' "${label}: $($m.why) -- nothing was staged for it; refresh the page and select the row again"; continue }
         if ($state -eq 'not-managed') {
@@ -543,6 +584,10 @@ function Test-PimRevauditRevoke {
         }
         $why = Test-PimRevauditScope -Profile $Caller.profile -Facts $f
         if ($why) { & $add $it 'out-of-scope' "${label}: outside your scope -- $why"; continue }
+        if ($isDeleg) {
+            $ow = Test-PimRevauditDelegatedOwnership -Ownership $Caller.ownership -Facts $f
+            if ($ow) { & $add $it 'out-of-scope' "${label}: outside your delegated scope -- $ow"; continue }
+        }
         $lv = Get-PimRevauditLevelRefusal -CallerLevel $Caller.level -TargetLevel $f.targetLevel -TargetLevelUnreadable ([bool]($f.adminRow -and $f.adminLevelUnreadable)) -Who $who -Verb 'revoke'
         if ($lv) { if ($lv.code -ne 'more-privileged') { $needsSuper = $true }; & $add $it $lv.code "${label}: $($lv.reason)"; continue }
     }
@@ -639,17 +684,64 @@ function Get-PimRevauditDirectory {
     return $o
 }
 
+function ConvertTo-PimRevauditCaller {
+    <#
+      PURE. The caller the revoke rule judges, from what the server read for THIS request:
+        -Role   Get-PimManagerRole (role, identity)       -Scope  Get-PimManagerCallerScope (isSuperAdmin, portal profile)
+        -DelegatedContext  Get-PimManagerDelegatedContext (decision d6a324be) -- given ONLY by the two revoke routes and the
+                 queue read for a caller below Admin; $null = the caller is judged as before (an Admin / SuperAdmin / Reader).
+      A delegated administrator becomes role 'Delegated' with the delegated model's profile + ownership. A ManagerAccess
+      'Delegated' whose scope cannot be read stays 'Delegated' with scopeError set (refused, fail closed). An Admin or a
+      SuperAdmin is never re-read as delegated. Returns @{ role; identity; isSuperAdmin; profile; ownership; level;
+      scopeSource; scopeError }.
+    #>
+    param([AllowNull()][object]$Role, [AllowNull()][object]$Scope, [AllowNull()][object]$DelegatedContext = $null)
+    $r = "$(if ($Role) { $Role.role })"
+    $c = @{ role = $r; identity = "$(if ($Role) { $Role.identity })"; isSuperAdmin = [bool]($Scope -and $Scope.isSuperAdmin)
+            profile = $(if ($Scope) { $Scope.profile } else { $null }); ownership = $null; level = $null; scopeSource = ''; scopeError = '' }
+    if ($c.isSuperAdmin -or $r -in @('Admin', 'SuperAdmin') -or $null -eq $DelegatedContext) { return $c }
+    if ([bool]$DelegatedContext.isDelegated) {
+        $c.role = 'Delegated'; $c.profile = $DelegatedContext.profile; $c.ownership = $DelegatedContext.ownership
+        $c.scopeSource = "$($DelegatedContext.source)"
+        if ("$($DelegatedContext.identity)".Trim()) { $c.identity = "$($DelegatedContext.identity)" }
+        return $c
+    }
+    if ($r -eq 'Delegated') {
+        $c.profile = $null; $c.ownership = $null
+        $c.scopeError = $(if ("$($DelegatedContext.reason)".Trim()) { "$($DelegatedContext.reason)" } else { 'the delegated scope could not be read' })
+    }
+    return $c
+}
+
+function Get-PimRevauditCallerAudit {
+    # PURE. The caller's role and scope as the audit records them with a revoke / commit (decision d6a324be).
+    param([AllowNull()][hashtable]$Caller)
+    if ($null -eq $Caller) { return [ordered]@{ callerRole = ''; callerScope = '' } }
+    $sc = 'no portal profile (role gate)'
+    if ([bool]$Caller.isSuperAdmin) { $sc = 'whole tenant (SuperAdmin)' }
+    elseif ($null -ne $Caller.profile) {
+        $deps = @(@($Caller.profile.departments) | Where-Object { "$_".Trim() })
+        $kind = if ("$($Caller.role)" -eq 'Delegated') { 'delegated profile' } else { 'portal profile' }
+        $src = if ("$($Caller.scopeSource)".Trim()) { " ($($Caller.scopeSource))" } else { '' }
+        $dt = if ($deps.Count) { "; departments: $($deps -join ', ')" } else { '' }
+        $sc = "$kind$src$dt"
+    }
+    if ("$($Caller.scopeError)".Trim()) { $sc = "delegated scope unreadable: $($Caller.scopeError)" }
+    return [ordered]@{ callerRole = "$($Caller.role)"; callerScope = $sc; callerLevel = $(if ($null -ne $Caller.level) { "L$($Caller.level)" } else { '' }) }
+}
+
 function Test-PimRevauditRequest {
     <#
       The verdict for the rows of ONE request, for the person who makes it (POST /api/revoke: preview and commit;
       Test-PimRevauditQueueCommit for the commit of staged entries). A SuperAdmin without -ManagedOnly is allowed without
       a single read. Anything that cannot be read refuses (fail closed) and says what could not be read.
+      -DelegatedContext (decision d6a324be): the caller's delegated context, read by the route for a caller below Admin.
     #>
-    param([object[]]$Rows = @(), [bool]$ManagedOnly = $false)
+    param([object[]]$Rows = @(), [bool]$ManagedOnly = $false, [AllowNull()][object]$DelegatedContext = $null)
     $rows = @(@($Rows) | Where-Object { $null -ne $_ })
     $role = $null; try { $role = Get-PimManagerRole } catch { $role = $null }
     $scope = $null; try { $scope = Get-PimManagerCallerScope } catch { $scope = $null }
-    $caller = @{ role = "$(if ($role) { $role.role })"; identity = "$(if ($role) { $role.identity })"; isSuperAdmin = [bool]($scope -and $scope.isSuperAdmin); profile = $(if ($scope) { $scope.profile } else { $null }); level = $null }
+    $caller = ConvertTo-PimRevauditCaller -Role $role -Scope $scope -DelegatedContext $DelegatedContext
     if ($caller.isSuperAdmin -and -not $ManagedOnly) { return [pscustomobject]@{ allowed = $true; reason = 'SuperAdmin'; refused = @(); checked = $rows.Count; needsSuperAdmin = $false; caller = $caller } }
     if (-not $rows.Count) { return [pscustomobject]@{ allowed = $true; reason = 'no rows'; refused = @(); checked = 0; needsSuperAdmin = $false; caller = $caller } }
     $ml = Get-PimRevauditManagedLive
@@ -708,10 +800,19 @@ function Test-PimRevauditQueueCommit {
       rows as they are NOW. -Ids = the ids this commit would move; -Entries = the pending queue entries. Entries that are
       not a revoke are not this rule's. Returns the verdict; refused[].id is the QUEUE id.
     #>
-    param([string[]]$Ids = @(), [object[]]$Entries = @())
+    param([string[]]$Ids = @(), [object[]]$Entries = @(), [AllowNull()][object]$DelegatedContext = $null)
     $want = @{}; foreach ($i in @($Ids)) { if ("$i".Trim()) { $want["$i".Trim().ToLowerInvariant()] = $true } }
     $rows = New-Object System.Collections.Generic.List[object]
     $unreadable = New-Object System.Collections.Generic.List[object]
+    # Decision d6a324be: a DELEGATED caller's commit may hold his staged REVOKES only -- any other entry (or an id that is
+    # not a pending entry at all) refuses the WHOLE commit, with the entry and the reason. Nothing is committed in part.
+    if ($null -ne $DelegatedContext) {
+        $dRef = @(Get-PimRevauditDelegatedCommitRefusals -Ids @($Ids) -Entries @($Entries))
+        if ($dRef.Count) {
+            $msg = ("Nothing was committed: {0} of {1} selected entr{2} may not be committed by a department admin. " -f $dRef.Count, @($want.Keys).Count, $(if (@($want.Keys).Count -eq 1) { 'y' } else { 'ies' })) + ((@($dRef | Select-Object -First 5 | ForEach-Object { "$($_.reason)" })) -join ' | ')
+            return [pscustomobject]@{ allowed = $false; reason = $msg; refused = $dRef; checked = @($want.Keys).Count; needsSuperAdmin = $false }
+        }
+    }
     # Decision (30): the DELETE of a whole extra group is a SuperAdmin's at commit too (its own commit stays as it is).
     $gd = @(@($Entries) | Where-Object { $null -ne $_ -and $want.ContainsKey("$($_.id)".Trim().ToLowerInvariant()) -and (Test-PimRevauditQueueEntryIsGroupDelete -Entry $_) })
     if ($gd.Count) {
@@ -729,13 +830,121 @@ function Test-PimRevauditQueueCommit {
         $rows.Add($row)
     }
     if (-not $rows.Count -and -not $unreadable.Count) { return [pscustomobject]@{ allowed = $true; reason = 'no staged revoke in this commit'; refused = @(); checked = 0; needsSuperAdmin = $false } }
-    $v = Test-PimRevauditRequest -Rows @($rows.ToArray())
+    $v = Test-PimRevauditRequest -Rows @($rows.ToArray()) -DelegatedContext $DelegatedContext
     if ($unreadable.Count -and -not ($v.caller -and $v.caller.isSuperAdmin)) {
         $extra = @($unreadable | ForEach-Object { [ordered]@{ id = "$($_.id)"; principal = ''; type = ''; code = 'managed-unknown'; reason = "queue entry $($_.id): the staged revoke cannot be read, so it cannot be checked -- a SuperAdmin commits it, or discard it and stage it again" } })
         $all = @(@($v.refused) + $extra)
         $v = [pscustomobject]@{ allowed = $false; reason = ("Nothing was committed: {0} staged revoke(s) may not be committed by you. " -f $all.Count) + ((@($all | Select-Object -First 5 | ForEach-Object { "$($_.reason)" })) -join ' | '); refused = $all; checked = $v.checked + $unreadable.Count; needsSuperAdmin = $true; caller = $v.caller }
     }
     return $v
+}
+
+function Get-PimRevauditDelegatedCommitRefusals {
+    <#
+      PURE. Decision d6a324be: which of the ids a DELEGATED caller asks to commit are not his to commit at all, before the
+      scope rule is asked -- an id that is not a pending queue entry, or a pending entry that is not a staged revoke
+      (PIM-Action-Revoke). Returns @( @{ id; principal; type; code ('not-pending' | 'not-a-revoke'); reason } ).
+    #>
+    param([string[]]$Ids = @(), [object[]]$Entries = @())
+    $byId = @{}
+    foreach ($e in @($Entries)) { if ($null -ne $e -and "$($e.id)".Trim()) { $byId["$($e.id)".Trim().ToLowerInvariant()] = $e } }
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($i in @(@($Ids) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)) {
+        $e = $byId[$i.ToLowerInvariant()]
+        if ($null -eq $e) {
+            $out.Add([ordered]@{ id = $i; principal = ''; type = ''; code = 'not-pending'; reason = "queue entry ${i}: it is not a pending entry, so it cannot be checked against your scope" })
+            continue
+        }
+        if ("$($e.entity)" -ne 'PIM-Action-Revoke') {
+            $out.Add([ordered]@{ id = $i; principal = ''; type = "$($e.entity)"; code = 'not-a-revoke'; reason = "queue entry $i ($($e.entity)): a department admin commits only the revokes inside his own scope -- an Admin or a SuperAdmin commits this entry" })
+        }
+    }
+    return @($out.ToArray())
+}
+
+function Get-PimRevauditQueueCommitMarks {
+    <#
+      Decision d6a324be, the page side of the commit rule (GET /api/queue): for a caller BELOW Admin, which PENDING entries
+      may he commit? @{ lower queue id -> '' (his) | the reason he may not }. ONE verdict for all staged revokes (the same
+      Test-PimRevauditRequest the commit asks); every other entry is not his. Never throws: a failure marks every entry
+      with the reason (the server's commit stays the gate either way).
+    #>
+    param([object[]]$Entries = @(), [AllowNull()][object]$DelegatedContext = $null)
+    $marks = @{}
+    $pending = @(@($Entries) | Where-Object { $null -ne $_ -and "$($_.status)" -eq 'pending' })
+    foreach ($r in @(Get-PimRevauditDelegatedCommitRefusals -Ids @($pending | ForEach-Object { "$($_.id)" }) -Entries $pending)) { $marks["$($r.id)".ToLowerInvariant()] = "$($r.reason)" }
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $pending) {
+        if ("$($e.entity)" -ne 'PIM-Action-Revoke' -or (Test-PimRevauditQueueEntryIsGroupDelete -Entry $e)) {
+            if (-not $marks.ContainsKey("$($e.id)".ToLowerInvariant())) { $marks["$($e.id)".ToLowerInvariant()] = 'only a SuperAdmin commits this entry' }
+            continue
+        }
+        $row = ConvertTo-PimRevauditRowFromQueueEntry -Entry $e
+        if ($null -eq $row -or -not "$($row.type)") { $marks["$($e.id)".ToLowerInvariant()] = 'the staged revoke cannot be read, so it cannot be checked against your scope'; continue }
+        $rows.Add($row)
+    }
+    if ($rows.Count) {
+        try {
+            $v = Test-PimRevauditRequest -Rows @($rows.ToArray()) -DelegatedContext $DelegatedContext
+            $ref = @{}; foreach ($x in @($v.refused)) { $k = "$($x.id)".Trim().ToLowerInvariant(); if ($k) { $ref[$k] = "$($x.reason)" } }
+            foreach ($row in $rows) {
+                $k = "$($row.id)".ToLowerInvariant()
+                if ($ref.ContainsKey($k)) { $marks[$k] = $ref[$k] }
+                elseif (-not $v.allowed -and -not @($v.refused | Where-Object { "$($_.id)".Trim() }).Count) { $marks[$k] = "$($v.reason)" }   # refused as a whole (the stored rows unreadable)
+                else { $marks[$k] = '' }
+            }
+        } catch {
+            foreach ($row in $rows) { $marks["$($row.id)".ToLowerInvariant()] = "your scope could not be checked ($($_.Exception.Message))" }
+        }
+    }
+    return $marks
+}
+
+function Select-PimRevauditDelegatedRows {
+    <#
+      PURE. Decision d6a324be, the page side of the revoke rule (GET /api/active-assignments for a department admin): the
+      STORED rows inside his own scope -- his profile's ceiling (Test-PimRevauditScope) AND the groups / admins he owns
+      (Test-PimRevauditDelegatedOwnership). A row that cannot be placed is NOT shown (never "kept because unknown"). Each kept
+      row carries callerRevokeBlock = the level rule's reason ('' = nothing on the page's side; the server still decides
+      managed / not managed and refuses at staging and at commit). -Caller as ConvertTo-PimRevauditCaller returns him.
+    #>
+    param([hashtable]$Caller, [object[]]$Rows = @(), [hashtable]$Definitions = @{}, [object[]]$Admins = @())
+    if ($null -eq $Caller -or "$($Caller.role)" -ne 'Delegated' -or "$($Caller.scopeError)".Trim() -or $null -eq $Caller.profile -or $null -eq $Caller.ownership) { return @() }
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $f = Get-PimRevauditTargetFacts -Row $r -Definitions $Definitions -Admins $Admins
+        if (Test-PimRevauditScope -Profile $Caller.profile -Facts $f) { continue }
+        if (Test-PimRevauditDelegatedOwnership -Ownership $Caller.ownership -Facts $f) { continue }
+        $who = Get-PimRevauditRowValue $r @('principal', 'principalId')
+        $lv = Get-PimRevauditLevelRefusal -CallerLevel $Caller.level -TargetLevel $f.targetLevel -TargetLevelUnreadable ([bool]($f.adminRow -and $f.adminLevelUnreadable)) -Who $who -Verb 'revoke'
+        $why = if ($lv) { "$($lv.reason)" } else { '' }
+        # a COPY carries the mark: the stored row object may be shared with another caller's answer
+        if ($r -is [System.Collections.IDictionary]) { $c = [ordered]@{}; foreach ($k in @($r.Keys)) { $c[$k] = $r[$k] }; $c['callerRevokeBlock'] = $why }
+        else { $c = $r.PSObject.Copy(); $c | Add-Member -NotePropertyName callerRevokeBlock -NotePropertyValue $why -Force }
+        $kept.Add($c)
+    }
+    return @($kept.ToArray())
+}
+
+function Limit-PimRevauditDelegatedAnswer {
+    <#
+      Decision d6a324be: GET /api/active-assignments for a department admin -- the answer's rows are cut to the ones inside
+      his own scope (his delegated profile AND the groups / admins he owns: Select-PimRevauditDelegatedRows, the revoke rule's
+      own check). A row that cannot be placed is not shown; stored definitions that cannot be read show nothing (fail closed).
+      Changes -Body in place (rows, portalFiltered, delegatedScope, delegatedScopeError).
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Body, [AllowNull()][object]$Scope, [Parameter(Mandatory)][object]$DelegatedContext)
+    $dir = Get-PimRevauditDirectory
+    $role = $null; try { $role = Get-PimManagerRole } catch { $role = $null }
+    $caller = ConvertTo-PimRevauditCaller -Role $role -Scope $Scope -DelegatedContext $DelegatedContext
+    if ($dir.ok) {
+        $caller.level = Get-PimRevauditCallerLevel -Profile $caller.profile -Identity $caller.identity -Admins @($dir.admins)
+        $Body['rows'] = @(Select-PimRevauditDelegatedRows -Caller $caller -Rows @($Body['rows']) -Definitions $dir.definitions -Admins @($dir.admins))
+    } else {
+        $Body['rows'] = @(); $Body['delegatedScopeError'] = "the stored definitions could not be read ($($dir.error)), so your scope cannot be placed -- nothing is shown"
+    }
+    $Body['portalFiltered'] = $true; $Body['delegatedScope'] = $true
 }
 
 function Get-PimRevauditRefusalBody {
@@ -750,10 +959,11 @@ function Write-PimRevauditRefusalAudit {
     # One audit event per refused row (who tried, what, why). Never throws: the refusal itself must reach the caller.
     param([Parameter(Mandatory)][object]$Verdict, [string]$Stage = 'stage')
     if (-not (Get-Command Write-PimManagerAuditEvent -ErrorAction SilentlyContinue)) { return }
+    $ca = Get-PimRevauditCallerAudit -Caller $(if ($Verdict.PSObject.Properties['caller']) { $Verdict.caller } else { $null })
     foreach ($r in @($Verdict.refused)) {
         try {
             Write-PimManagerAuditEvent -Action "revoke.refused.$Stage" -Target ("{0} | {1}" -f "$($r.principal)", "$($r.type)") -Result 'refused' `
-                -After ([ordered]@{ id = "$($r.id)"; code = "$($r.code)"; reason = "$($r.reason)"; stage = $Stage })
+                -After ([ordered]@{ id = "$($r.id)"; code = "$($r.code)"; reason = "$($r.reason)"; stage = $Stage; callerRole = "$($ca.callerRole)"; callerScope = "$($ca.callerScope)" })
         } catch { Write-Warning "[revoke] the refusal could not be audited: $($_.Exception.Message)" }
     }
 }

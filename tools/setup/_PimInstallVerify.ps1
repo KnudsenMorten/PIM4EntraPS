@@ -65,6 +65,17 @@ function New-PimInstallVerifyRow {
     [pscustomobject][ordered]@{ id = $Id; title = $t; required = $Required; state = $State; detail = "$Detail"; fix = "$Fix" }
 }
 
+function Get-PimInstallLicenceKnockText {
+    # PURE. INSTALL-LICENCE-KNOCK-1: the licence line's tail for a trial / Pro install without a licence -- whether the engine
+    # has SENT the licence request to Invardia (LicenceRequestState.requestedUtc) or it is QUEUED (a 'licence-request' trigger).
+    # '' when neither is known (the engine asks on its own 30-minute interval).
+    param([AllowNull()]$Fact)
+    $at = "$(Get-PimFactValue $Fact 'knockSentUtc')".Trim()
+    if ($at) { $st = "$(Get-PimFactValue $Fact 'knockStatus')".Trim(); return "; the licence request was sent to Invardia at $at$(if ($st) { " (status: $st)" })" }
+    if ([bool](Get-PimFactValue $Fact 'knockQueued')) { return '; the licence request is queued -- the engine sends it to Invardia on its next run (about 5 minutes)' }
+    return ''
+}
+
 function Get-PimFactValue {
     # PURE. A field of a fact that may be a hashtable or an object; $null when absent.
     param([AllowNull()]$Fact, [string]$Name)
@@ -299,7 +310,7 @@ function Get-PimInstallVerifyRows {
                 $bad = if ($LicenceLater) { 'warning' } else { 'failed' }; $req = -not $LicenceLater
                 if (-not $readable) { $rows.Add((New-PimInstallVerifyRow $id $bad $unread (& $fx $id) $req)); break }
                 if (-not [bool](Get-PimFactValue $f 'present')) {
-                    if ($LicenceLater) { $rows.Add((New-PimInstallVerifyRow $id 'warning' 'no licence yet -- sign in to PIM Manager and add your licence in Settings > Licence; the Pro features switch on with it' (& $fx $id) $false)); break }
+                    if ($LicenceLater) { $rows.Add((New-PimInstallVerifyRow $id 'warning' "no licence yet -- sign in to PIM Manager and add your licence in Settings > Licence; the Pro features switch on with it$(Get-PimInstallLicenceKnockText -Fact $f)" (& $fx $id) $false)); break }
                     $rows.Add((New-PimInstallVerifyRow $id 'failed' 'no licence is registered -- the Pro features are off' (& $fx $id))); break
                 }
                 $st = "$(Get-PimFactValue $f 'status')".Trim()

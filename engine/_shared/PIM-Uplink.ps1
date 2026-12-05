@@ -272,6 +272,12 @@ function New-PimStallRunReportRecord {
         $cls = "$(Get-PimUplinkField $Entry 'errorClass')".ToLowerInvariant(); if ($cls -notmatch '^[a-z0-9-]{1,40}$') { return $null }
         if ($step -notmatch '^[a-z0-9][a-z0-9.-]{0,59}$') { return $null }
         $stxt = "source not read for more than a week (TRUST-1 point 8): job $job, part $step (not read since $(Get-PimUplinkField $Entry 'sinceUtc')). Its last findings stay listed with their date; nothing was resolved."
+        # SUP-2026-00743 (support fix 0b0ee693): a REFUSED approved right is not a week-stale source -- it is registered with
+        # no since-date, so the generic sentence above read "(not read since )". Own words, the right named per part.
+        if ($cls -eq 'coverage-right-missing') {
+            $right = switch -Regex ($step) { '^power-?bi$' { 'the Entra role Fabric Administrator plus the Fabric admin API settings (Initialize-PimWorkloadPrereqs.ps1 -Workload PowerBI -GrantFabricAdministrator)' } '^azure$' { 'Reader at the subscriptions / tenant root' } default { 'the right its approved rights list names for this part' } }
+            $stxt = "coverage right missing (pim-src-0104): job $job, part $step -- the source answered 401 / 403 on a part never read before while its feature is on; it needs $right. The right is on PIM's approved list and is granted on the customer side. That part is not read; its findings are not shown; nothing was changed."
+        }
         # WEB-TRIM-1 (REQUIREMENTS 102): the same register-once channel carries a right of the internet-facing web identity
         # that the updater found outside its approved set and may not remove itself (engine\_shared\PIM-WebIdentityTrim.ps1)
         if ($cls -eq 'web-identity-excess') { $stxt = "the internet-facing web identity holds a right outside its approved set that the updater may not remove: job $job, item $step. Remove it through the Support app; the update run lists it." }
@@ -2303,6 +2309,12 @@ function ConvertTo-PimUplinkCount {
     $n = 0L
     if ([long]::TryParse("$Value", [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -ge 0) { return $n }
     return $null
+}
+
+function Get-PimUplinkSupportLevels {
+    <# PURE. SUPPORT-ACCESS-1: the consent levels the updater applies, for the heartbeat's SupportLevels. A copy of the
+       updater's Get-PimSupportConsentLevels (the engine never loads the consent library); Test-PimSupportConsent keeps them equal. #>
+    return @('none', 'read', 'troubleshoot', 'setup')
 }
 
 function ConvertFrom-PimUplinkStoredValue {
@@ -4342,6 +4354,24 @@ function Invoke-PimUplinkCycle {
                     if ($null -ne $srHb) { $hb | Add-Member -NotePropertyName 'SignedRequests' -NotePropertyValue $srHb -Force; $hbAdd += 'SignedRequests' }
                 }
             } catch { }
+            # WEBAPP-ONDEMAND-1 point 4 (owner 2026-12-04 via Invardia: "make sure all solutions report it daily"): Sizing
+            # { countedUtc; webAppAlwaysOn; items: [ { name; kind 'app'; reservedCpu; reservedMemGi; minReplicas } ] } -- the shared
+            # soft block (Invardia heartbeatstate.ts SIZING), from the UPDATER's recorded fact (pim.Settings WebAppSizingFact; the
+            # heartbeat reads no ARM). No fact = no Sizing (never invented). Every identified heartbeat (hourly). Its own switch
+            # (PIM_UPLINK_SIZING, ON by default); additive (a refusal naming it holds just it 24 h); PROVEN in the text before it leaves.
+            try {
+                if (-not (Get-Command New-PimUplinkSizingField -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-WebAppSizing.ps1') }
+                if (Test-PimUplinkSizingOn) {
+                    $szHb = New-PimUplinkSizingField -Fact (& $GetSetting (Get-PimWebAppSizingSettingName))
+                    if ($null -ne $szHb) {
+                        $hb | Add-Member -NotePropertyName 'Sizing' -NotePropertyValue $szHb -Force
+                        $szText = ''; try { $szText = "$($hb | ConvertTo-Json -Depth 6 -Compress)" } catch { $szText = '' }
+                        $szOk = $szText.Contains('"Sizing":{') -and (-not $szHb.PSObject.Properties['items'] -or $szText.Contains('"items":[{'))
+                        if ($szOk) { $hbAdd += 'Sizing' }
+                        else { $hb.PSObject.Properties.Remove('Sizing'); Write-Warning '[uplink] Sizing could not be written as the agreed JSON -- the heartbeat goes without it.' }
+                    }
+                }
+            } catch { try { $hb.PSObject.Properties.Remove('Sizing') } catch { } }
             if ($SetupEnabled -and $null -ne $SetupFacts) {
                 $ctl = @(); try { $ctl = @(ConvertTo-PimUplinkHeartbeatControls -Facts $SetupFacts -Extended:$SetupExtended -NowUtc $NowUtc) } catch { $ctl = @() }
                 if ($ctl.Count) {
@@ -4395,6 +4425,21 @@ function Invoke-PimUplinkCycle {
                                                              Tickets = (Get-PimUplinkField $SetupFacts 'SetupStepTickets') })
                     if (Add-PimUplinkSetupStepsField -Record $hb -Steps $stSteps) { $hbAdd += 'setupSteps' }
                 } catch { Write-Warning "[uplink] setupSteps could not be built: $($_.Exception.Message)" }
+            }
+            # SUPPORT-ACCESS-1 pts 2 + 3 (framework, 2026-12-04): SupportLevels = the consent levels the UPDATER applies (Invardia
+            # sends 'read' only to an install that lists it), SupportSessions = the support sessions the updater's own job opened
+            # (pim.Settings SupportConsentState.sessions), newest first, at most 20. Information only; additive.
+            if ($null -ne $SetupFacts) {
+                try {
+                    $scRecHb = ConvertFrom-PimUplinkStoredValue (Get-PimUplinkField $SetupFacts 'SupportConsentState')
+                    $ssList = @(); if ($scRecHb -and $scRecHb.PSObject.Properties['sessions']) { $ssList = @(@($scRecHb.sessions) | Where-Object { $null -ne $_ } | Select-Object -First 20) }
+                    # PROVEN as JSON arrays before they count (review 3.1.81: the 5.1 one-entry trap, as for Controls / Sizing)
+                    $slProbe = ConvertTo-Json -InputObject ([pscustomobject]@{ SupportLevels = [object[]]@(Get-PimUplinkSupportLevels); SupportSessions = [object[]]$ssList }) -Depth 5 -Compress
+                    if ($slProbe -match '"SupportLevels":\[' -and $slProbe -match '"SupportSessions":\[') {
+                        $hb | Add-Member -NotePropertyName 'SupportLevels' -NotePropertyValue ([object[]]@(Get-PimUplinkSupportLevels)) -Force; $hbAdd += 'SupportLevels'
+                        $hb | Add-Member -NotePropertyName 'SupportSessions' -NotePropertyValue ([object[]]$ssList) -Force; $hbAdd += 'SupportSessions'
+                    }
+                } catch { Write-Warning "[uplink] SupportLevels / SupportSessions could not be built: $($_.Exception.Message)" }
             }
             # UPLINK-ROUNDS-84 / framework 8.4: UplinkBacklog { pending; oldestUtc; checkedUtc } -- PURE from the run history,
             # the job watermarks and when the PREVIOUS cycle started (UplinkState.lastCycleStartUtc, else lastCycleUtc: the

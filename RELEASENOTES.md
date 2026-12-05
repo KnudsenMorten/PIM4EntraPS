@@ -13,6 +13,14 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.81 -- 2026-12-04
+
+- Intune and Defender XDR role catalogs are read whenever the Intune + Defender XDR connector is on (no longer only with Discovery sweep), and Check again on Discovery and gaps reads them first. Enabling a feature also switches on the features it needs. Groups adopted from the Desired vs Live page get their type from their name (permission-group names become permission groups). A new Pro installation asks for its licence on the engine's next run. The updater uses its own database user, and the Invardia Support app gets database admin access only while a support session is open. The v1 data importer can write its rows again. The Get Started menu entry shows how many required steps are still open, and each step has its own address (Back returns to the previous step). A licence issued for another product is refused with a message that names that product. Support access can be set to Read only in the Invardia customer portal, which never gives admin rights.
+
+## 3.1.80.1 -- 2026-12-02
+
+- Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
+
 ## 3.1.80 -- 2026-11-30
 
 - The hybrid worker server can now get a name and an Active Directory OU you choose. Someone with AD rights joins it by hand in two steps, with their own sign-in. No tool holds an AD sign-in.

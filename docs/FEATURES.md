@@ -2509,8 +2509,7 @@ Everything an organisation needs to govern its own tenant:
 - **eligible, time-boxed access** with approval and a complete audit trail;
 - a **second approver** for sensitive changes (separation of duties);
 - the **evidence export** — who may hold what, who held it, and who approved;
-- **delegated administration** — Manager users limited to a tier, level, service or scope (*in both editions since
-  2026-11-20*);
+- **delegated administration** — Manager users limited to a tier, level, service or scope;
 - **Entra ID roles, PIM for Groups, administrative units and Azure RBAC**;
 - **Intune and Defender XDR** role delegation — PIM Manager adds your groups to Defender roles you create and keep; it
   never creates, changes or deletes a Defender role, and reports a role that is missing or grants more than defined;
