@@ -3,7 +3,7 @@
 <#
 .SYNOPSIS
   Install PIM Manager into your own Azure subscription in one guided run: check the answers, check your sign-in, rights and subscription, deploy PIM Manager, give the Invardia Support app its access when you named one, and verify the installation.
-  §95.2 -- the GUIDED INSTALL of the PIM Manager. ONE-LINE-INSTALL (owner 2026-11-02): one line, every value a parameter.
+  section 95.2 -- the GUIDED INSTALL of the PIM Manager. ONE-LINE-INSTALL (owner 2026-11-02): one line, every value a parameter.
 
 .DESCRIPTION
   -WhatIf: runs the checks (sign-in, subscription, rights, resource providers, names, every service PIM Manager needs in the chosen region -- reads only),
@@ -16,7 +16,7 @@
       [-PrivateNetwork [-VnetId <id>] [-EndpointsSubnetName <name>] [-EndpointsSubnetPrefix <cidr>]
        [-PrivateDnsZonesResourceGroupId <id>] [-HubVnetId <id> [-PeerToHub] [-LinkZonesToHub]]
        [-InternalRanges <cidr,...> -FirewallIp <ip>] [-WebAppAccess internal]]
-      [-Edition Community|Trial|Pro] [-UpdateRing 2|3] [-KeyVaultName <name>] [-EngineAzureRootUserAccessAdmin] [-InstallId <id>]
+      [-Edition Community|Trial|Pro] [-UpdateRing 2|3] [-KeyVaultName <name>] [-EngineAzureRootUserAccessAdmin] [-WebAppAlwaysOn] [-InstallId <id>]
       [-SupportAppId <client id> [-SupportAccess troubleshoot|setup|asbuilt]] [-FirstSuperAdminUpn <upn>] [-Reporter <scriptblock>] [-StatePath <dir>]
       [-Resume] [-PreflightOnly] [-ViaSupportApp] [-WhatIf]
 
@@ -173,8 +173,11 @@ param(
     [ValidateSet('', '2', '3')][string]$UpdateRing = '',
     # the install's own Key Vault name (where PIM keeps its secrets); default kv-pim-<token>
     [string]$KeyVaultName = '',
-    # §97: also give the engine User Access Administrator at the tenant root (off by default; Reader there is always given)
+    # section 97: also give the engine User Access Administrator at the tenant root (off by default; Reader there is always given)
     [switch]$EngineAzureRootUserAccessAdmin,
+    # WEBAPP-ONDEMAND-1 point 2: run the PIM Manager website 24x7 (one replica always). Not given = on demand (the default):
+    # the first page after a quiet period takes a few seconds. Changeable later in PIM Manager > Settings > Features & edition.
+    [switch]$WebAppAlwaysOn,
     # the installation id (resource names + the state folder); default: derived from tenant, subscription and resource group
     [string]$InstallId = '',
     # the Invardia Support app's client id -- only when you want Invardia support to have access (nothing is granted otherwise)
@@ -241,7 +244,7 @@ $sol = Split-Path -Parent (Split-Path -Parent $here)
 # COMMUNITY-CLAIM-ON-YES: the question, the answer rules and the Community claim (the same functions the engine uses)
 . (Join-Path $sol 'engine\_shared\PIM-InvardiaUpdate.ps1')
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')     # framework 12.7: the Documentation line + the transcript
-# §100.41 (NO-AZ, framework 12.17): the installer's reads go over ARM / Graph REST with PIM-Rest's ONE token client (the
+# section 100.41 (NO-AZ, framework 12.17): the installer's reads go over ARM / Graph REST with PIM-Rest's ONE token client (the
 # Invardia Support-app session, else the person's browser sign-in -- Get-PimSignedInIdentity). Loaded at FILE scope (71.32).
 . (Join-Path $sol 'engine\_shared\PIM-Rest.ps1')
 . (Join-Path $sol 'engine\_shared\PIM-ArmSetup.ps1')
@@ -306,6 +309,16 @@ function Invoke-PimInstallRestRead {
                 -Body @{ name = $name; type = 'Microsoft.ContainerRegistry/registries' }
         }
         'acr show' { Get-PimArmAcr -SubscriptionId $sub -ResourceGroup $rg -Name $name }
+        # GLOBAL-NAME-TOKEN-1 point 3: the Key Vault name -- free in all of Azure? ours? held by a deleted vault? (reads only)
+        # GLOBAL-NAME-TOKEN-1 point 2 (review B 3.1.82): the install's resource group, ONE paged read: { found; names }.
+        # A plain 404 (no such group) = found false, no names; any OTHER failure THROWS (401 / 403 / 429 / 5xx / network).
+        # Review of 3.1.82, lupd round 3: only an HTTP 404 / ResourceGroupNotFound is "not there" (Get-PimArmResourceGroupResources).
+        'resource list' { Get-PimArmResourceGroupResources -SubscriptionId $sub -ResourceGroup $rg }
+        'keyvault check-name' {
+            Invoke-PimSetupArm -Method POST -Path "/subscriptions/$sub/providers/Microsoft.KeyVault/checkNameAvailability" -ApiVersion (Get-PimSetupApiVersion keyVault) `
+                -Body @{ name = $name; type = 'Microsoft.KeyVault/vaults' }
+        }
+        'keyvault list-deleted' { @(Invoke-PimSetupArm -Path "/subscriptions/$sub/providers/Microsoft.KeyVault/deletedVaults" -ApiVersion (Get-PimSetupApiVersion keyVault) -All) }
         'containerapp job show' { Get-PimArmAcaJob -SubscriptionId $sub -ResourceGroup $rg -Name $name }
         'containerapp show' { Get-PimArmAcaApp -SubscriptionId $sub -ResourceGroup $rg -Name $name }
         'monitor log-analytics workspace show' { Get-PimArmLogAnalytics -SubscriptionId $sub -ResourceGroup $rg -Name $name }
@@ -386,10 +399,10 @@ function Get-InstallRestRefused([string]$Url, [string]$Resource) {
 # REQ 98.4 (b): what this install remembers for its next run, written to the state file with the completed steps: the SQL
 # firewall rule this install opened. Read as a plain variable (never $script:): the state is also saved from the deploy's
 # -OnStep, a CHILD script, where $script: is the deploy's own.
-$pimInstallMem = @{ hostRule = $null; signedIn = $false }
+$pimInstallMem = @{ hostRule = $null; signedIn = $false; installToken = '' }
 function Save-InstallState {
-    # -WhatIf: the state file lives outside the temp folder (clouddrive / home), so a preview never writes it.
-    if (-not $WhatIfPreference) { Save-PimInstallState -StatePath $StatePath -InstallId $installId -Completed @($done) -SetupHostRule $pimInstallMem.hostRule }
+    # -WhatIf: the state file lives outside the temp folder (clouddrive / home), so a preview never writes it. GLOBAL-NAME-TOKEN-1 point 2: the chosen name token travels in it (a resume pins it).
+    if (-not $WhatIfPreference) { Save-PimInstallState -StatePath $StatePath -InstallId $installId -Completed @($done) -SetupHostRule $pimInstallMem.hostRule -InstallToken "$($pimInstallMem.installToken)" }
 }
 function Close-InstallHostRule {
     # REQ 98.4 (b): close the SQL firewall rule THIS install opened -- on every way out (the normal end, a failed step, a
@@ -424,6 +437,7 @@ $cliAnswers = @{ tenantId = $TenantId; subscriptionId = $SubscriptionId; locatio
 # a switch is an answer only when it is GIVEN (a "False" text would read as true)
 if ($AllowAllMembers) { $cliAnswers['allowAllMembers'] = $true }
 if ($EngineAzureRootUserAccessAdmin) { $cliAnswers['engineAzureRootUserAccessAdmin'] = $true }
+if ($WebAppAlwaysOn) { $cliAnswers['webAppAlwaysOn'] = $true }   # WEBAPP-ONDEMAND-1 point 2
 # PRIVATE NETWORK (INSTALL-1 item 5): SI's names, only what was GIVEN (Test-PimInstallNetworkAnswers checks them)
 foreach ($nk in 'VnetId', 'VnetName', 'AppsSubnetName', 'AppsSubnetPrefix', 'EndpointsSubnetName', 'EndpointsSubnetPrefix', 'PrivateDnsZonesResourceGroupId', 'HubVnetId', 'WebAppAccess') {
     if ($pimCli.ContainsKey($nk)) { $cliAnswers[$nk.Substring(0, 1).ToLowerInvariant() + $nk.Substring(1)] = "$($pimCli[$nk])" }
@@ -537,7 +551,7 @@ function Pre([string]$Id, [scriptblock]$Body) {
 }
 
 Pre 'preflight-signin' {
-    # §100.41: a real install signs in over REST (Get-PimSignedInIdentity: the Support-app session, else the browser);
+    # section 100.41: a real install signs in over REST (Get-PimSignedInIdentity: the Support-app session, else the browser);
     # the az-shaped -Az seam (Get-PimInstallSignedInIdentity, _PimGuidedInstall.ps1) is for the offline tests only.
     $script:who = if ($azSeam) { Get-PimInstallSignedInIdentity -TenantId $cfg.tenantId -SubscriptionId $cfg.subscriptionId -Az $Az } else { Get-PimSignedInIdentity -TenantId $cfg.tenantId -SubscriptionId $cfg.subscriptionId }
     if (-not $script:who.ok) { return @{ state = 'failed'; message = $script:who.reason; actionText = 'Run the installation in a PowerShell window (a browser sign-in opens), or connect the Invardia Support app first:'; actionCommand = 'Connect-InvardiaSupport.ps1 -Environment <handle>' } }
@@ -563,6 +577,46 @@ if ($hoAccepted -contains (Get-PimHandoffAudienceKey 'https://management.azure.c
 } else {
     Emit 'signin' 'ok' 'signed in in the browser' -Detail ([ordered]@{ source = 'browser'; handedOver = @($hoAccepted) })
 }
+
+# GLOBAL-NAME-TOKEN-1 (framework 12.11d, owner 2026-12-04; PIM 3.1.82): a NEW install's globally unique names (database server,
+# registry, Key Vault) carry a 12-hex token; an EXISTING or half-done install keeps the token its resources already carry (6 hex
+# before 3.1.82 -- Azure cannot rename). Decided ONCE, right after the sign-in and on EVERY run (a resume included -- never
+# inside a check a resume skips), from reads of the install's own resource group only. The names below follow it.
+# Review B 3.1.82 (blocker): THREE states -- found / not there (a plain 404, or a group without these names) / NOT READABLE
+# (401 / 403 / 429 / 5xx / network). Not readable = STOP before anything is created: the 12-hex names are never used on a
+# failed read. The read is ONE list of the resource group (Invoke-PimInstallRestRead 'resource list', which throws on a failed
+# read -- the default az wrapper would turn a failure into ''), so the database server, registry AND Key Vault are probed. The
+# chosen token goes into the install's state file and a resume reads it back as the pinned token.
+# Review of 3.1.82, lupd round 3: the answers' installToken is -Pinned; the STATE FILE's token is -Recorded (kept only when it
+# is this install id's own token); and a FAILED read stops the install whatever is pinned (-ReadError).
+$tokPinned = if ($cfg.PSObject.Properties['installToken'] -and "$($cfg.installToken)".Trim()) { "$($cfg.installToken)" } else { '' }
+$tokRecorded = if ($state.installId -eq $installId) { "$($state.installToken)" } else { '' }
+$tokRgNames = @(); $tokRgErr = ''
+try {
+    $tokArgs = @('resource', 'list', '-g', $cfg.resourceGroup, '--subscription', $cfg.subscriptionId, '-o', 'json')
+    # the offline seam answers az-shaped; '' there = nothing in the group. The real read is REST and never answers '' (it throws).
+    $tokText = if ($azSeam) { "$(@(& $Az $tokArgs) -join "`n")".Trim() } else { "$(Invoke-PimInstallRestRead -AzArgs $tokArgs)".Trim() }
+    if ($tokText) { $tokList = $tokText | ConvertFrom-Json -ErrorAction Stop; $tokRgNames = @(@($tokList.names) | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() }) }
+} catch { $tokRgErr = ((("$($_.Exception.Message)") -split "`n")[0]); if (-not $tokRgErr) { $tokRgErr = 'the read failed' } }
+$tokRes = Resolve-PimInstallNameToken -InstallId $installId -Pinned $tokPinned -Recorded $tokRecorded -ReadError $tokRgErr -Exists {
+    param($Kind, $Name)
+    if ($tokRgErr) { throw $tokRgErr }
+    return ($tokRgNames -contains "$Name".ToLowerInvariant())
+}
+if ($tokRes.stop) {
+    $tokAction = if ("$($tokRes.source)" -eq 'ambiguous') { "Remove (or move to another resource group) the set of names in resource group '$($cfg.resourceGroup)' that is not in use, then resume:" }
+                 else { "Give the signed-in account Reader on resource group '$($cfg.resourceGroup)' (Azure portal > Resource groups > $($cfg.resourceGroup) > Access control (IAM)), then resume:" }
+    Emit 'preflight-names' 'failed' "$($tokRes.reason)" $tokAction $resumeCmd
+    Finish 2
+}
+$pimInstallMem.installToken = "$($tokRes.token)"
+if ("$($tokRes.token)" -ne "$($names.token)") {
+    $cfg | Add-Member -NotePropertyName installToken -NotePropertyValue "$($tokRes.token)" -Force
+    $names = Get-PimInstallNames -Config $cfg
+    $hostRuleTarget.server = "$($names.sqlServer)"
+    if ($state.installId -eq $installId -and (Test-PimInstallSetupHostRuleRecord -Record $state.setupHostRule -Target $hostRuleTarget)) { $pimInstallMem.hostRule = $state.setupHostRule }
+} elseif (-not $cfg.PSObject.Properties['installToken']) { $cfg | Add-Member -NotePropertyName installToken -NotePropertyValue "$($tokRes.token)" -Force }
+Write-Host "    names: $($tokRes.reason) ($($names.sqlServer), $($names.acr), $($names.keyVault))" -ForegroundColor DarkGray
 
 Pre 'preflight-target' {
     $acc = Az-Json @('account', 'show', '--subscription', $cfg.subscriptionId)
@@ -610,13 +664,39 @@ Pre 'preflight-names' {
     $grp = Az-Json @('group', 'show', '-n', $names.resourceGroup, '--subscription', $cfg.subscriptionId)
     if ($grp) { $msgs += "resource group '$($names.resourceGroup)' exists and is used" ; if ("$($grp.location)" -and "$($grp.location)" -ne $cfg.location) { $msgs += "(it is in $($grp.location); the new resources go to $($cfg.location))" } }
     $ours = if ($grp) { Az-Json @('sql', 'server', 'show', '-g', $names.resourceGroup, '-n', $names.sqlServer, '--subscription', $cfg.subscriptionId) } else { $null }
-    if (-not $ours -and (& $ResolveHost $names.sqlFqdn)) { return @{ state = 'failed'; message = "the database server name '$($names.sqlServer)' is already taken in Azure -- run the command again with another -InstallId (a new installation id gives new names)" } }
+    if (-not $ours -and ($tokRgNames -contains "$($names.sqlServer)".ToLowerInvariant())) { $ours = $true }   # the group list read above
+    # GLOBAL-NAME-TOKEN-1 point 3: a globally unique name another subscription / tenant holds stops HERE, before anything is
+    # created, in plain words with the way out (Get-PimInstallNameTakenMessage) -- never a raw 409 from a later create.
+    if (-not $ours -and (& $ResolveHost $names.sqlFqdn)) { return @{ state = 'failed'; message = (Get-PimInstallNameTakenMessage -Kind sql -Name $names.sqlServer) } }
     $acrFree = Az-Text @('acr', 'check-name', '-n', $names.acr, '--subscription', $cfg.subscriptionId, '--query', 'nameAvailable', '-o', 'tsv')
     if ($acrFree -eq 'false') {
         $acrOurs = if ($grp) { Az-Json @('acr', 'show', '-g', $names.resourceGroup, '-n', $names.acr, '--subscription', $cfg.subscriptionId) } else { $null }
-        if (-not $acrOurs) { return @{ state = 'failed'; message = "the registry name '$($names.acr)' is already taken in Azure -- run the command again with another -InstallId" } }
+        if (-not $acrOurs -and ($tokRgNames -contains "$($names.acr)".ToLowerInvariant())) { $acrOurs = $true }
+        if (-not $acrOurs) { return @{ state = 'failed'; message = (Get-PimInstallNameTakenMessage -Kind acr -Name $names.acr) } }
     }
-    $msgs += "names: $($names.sqlServer), $($names.acr), $($names.environment)"
+    $kvFree = Az-Text @('keyvault', 'check-name', '-n', $names.keyVault, '--subscription', $cfg.subscriptionId, '--query', 'nameAvailable', '-o', 'tsv')
+    if ($kvFree -eq 'false') {
+        # ours = in the install's own resource group, from the list read above (a read that worked -- a failed read stopped the
+        # install before this check, so a failed read is never "taken elsewhere"); held = a DELETED vault of this name anywhere
+        # in the subscription (as New-PimTenantKeyVault does)
+        $kvOurs = ($tokRgNames -contains "$($names.keyVault)".ToLowerInvariant())
+        if (-not $kvOurs) {
+            # review of 3.1.82, lupd round 3: read DIRECTLY (Invoke-PimInstallRestRead throws on a failed read) -- the Az-Text
+            # wrapper turns a failure into '', which read as "not held, so taken elsewhere". A failed read STOPS: the
+            # deleted-vault state is unknown, and "taken by another subscription" is never said on a read that did not work.
+            $kvDelArgs = @('keyvault', 'list-deleted', '--subscription', $cfg.subscriptionId, '--query', '[].name', '-o', 'tsv')
+            $kvDel = ''
+            try { $kvDel = if ($azSeam) { "$(@(& $Az $kvDelArgs) -join "`n")" } else { "$(Invoke-PimInstallRestRead -AzArgs $kvDelArgs)" } }
+            catch {
+                $kvWhy = ((("$($_.Exception.Message)") -split "`n")[0]); if (-not $kvWhy) { $kvWhy = 'the read failed' }
+                return @{ state = 'failed'; message = "the Key Vault name '$($names.keyVault)' is not free, and the subscription's deleted Key Vaults could not be read ($kvWhy) -- whether a deleted vault of this install holds it is unknown, so nothing was created and no new -InstallId is advised"
+                          actionText = "Give the signed-in account Reader (or more) on subscription $($cfg.subscriptionId), then resume:"; actionCommand = $resumeCmd }
+            }
+            $kvHeld = @("$kvDel" -split "`r?`n" | Where-Object { "$_".Trim() -ieq "$($names.keyVault)" }).Count -gt 0
+            return @{ state = 'failed'; message = (Get-PimInstallNameTakenMessage -Kind kv -Name $names.keyVault -Held $kvHeld) }
+        }
+    }
+    $msgs += "names: $($names.sqlServer), $($names.acr), $($names.keyVault), $($names.environment)"
     @{ state = 'ok'; message = ($msgs -join ' ') }
 }
 
@@ -626,9 +706,16 @@ Pre 'preflight-names' {
 # has no such step.
 if ($cfg.privateNetwork) {
     Write-Host "    network: PRIVATE -- PIM Manager has no public address (Container Apps environment internal, database over a private endpoint)" -ForegroundColor Cyan
+    # PRIVATE-NO-TLS-INSPECT-1 point 1 (framework, owner 2026-12-07): BEFORE anything is created, the hosts each subnet must
+    # reach with no TLS inspection (the same lines are in the network hand-off and the private-install docs)
+    foreach ($tl in @(Get-PimInstallNoTlsInspectionLines -Config $cfg)) { Write-Host "    $tl" -ForegroundColor Yellow }
     Pre 'preflight-network' {
         $armGet = { param([string]$Id, [string]$Api) if (-not "$Id".Trim()) { return $null }; Get-InstallRest "https://management.azure.com$("$Id".Trim())?api-version=$Api" 'https://management.azure.com/' }
         $vn = if ("$($cfg.vnetId)".Trim()) { & $armGet $cfg.vnetId '2023-09-01' } else { $null }
+        # PRIVATE-NO-TLS-INSPECT-1: a subnet of your network whose route table sends 0.0.0.0/0 to a firewall appliance -> ask to
+        # confirm the exemption (reads only; the setupSteps step 'private-no-tls-inspection' follows it after the install)
+        $tlsAsk = Get-PimInstallTlsApplianceAsk -Config $cfg -Vnet $vn -GetRouteTable { param($rtId) & $armGet $rtId '2023-09-01' }
+        if ($tlsAsk) { Write-Host "    $tlsAsk" -ForegroundColor Yellow }
         $hb = if ("$($cfg.hubVnetId)".Trim()) { & $armGet $cfg.hubVnetId '2023-09-01' } else { $null }
         $zs = @{}
         if ("$($cfg.privateDnsZonesResourceGroupId)".Trim()) { foreach ($z in @(Get-PimInstallPrivateZoneNames)) { $zs[$z] = Get-InstallRestRefused "https://management.azure.com$("$($cfg.privateDnsZonesResourceGroupId)".Trim())/providers/Microsoft.Network/privateDnsZones/$z`?api-version=2020-06-01" 'https://management.azure.com/' } }   # rule 16: found | missing | refused
@@ -762,7 +849,7 @@ if ("$($who.supportAppId)".Trim()) {
 # runs it by hand), then the deploy below continues on the private shape (idempotent). A stop where the network team must
 # act (its exit 10) ends this run with the -Resume command; the conversion then continues where it stopped.
 if ($cfg.privateNetwork -and -not $done.Contains('convert-private')) {
-    $cvEnv = Get-InstallRest "https://management.azure.com/subscriptions/$($cfg.subscriptionId)/resourceGroups/$($names.resourceGroup)/providers/Microsoft.App/managedEnvironments/$($names.environment)?api-version=2024-03-01" 'https://management.azure.com/'
+    $cvEnv = Get-InstallRest "https://management.azure.com/subscriptions/$($cfg.subscriptionId)/resourceGroups/$($names.resourceGroup)/providers/Microsoft.App/managedEnvironments/$($names.environment)?api-version=2025-01-01" 'https://management.azure.com/'
     $cvd = Get-PimInstallConvertDecision -Config $cfg -Environment $cvEnv
     if ($cvd.refuse) { Emit 'prereq' 'failed' "$($cvd.reason) -- nothing was changed" 'Run the same command without -VnetId.'; Finish 2 }
     if ($cvd.convert -or $done.Contains('convert-started')) {
@@ -810,17 +897,17 @@ if (-not $summary -or "$($summary.status)" -notin 'success', 'unverified') {
     Finish 1
 }
 
-# Framework §5.5 THE AGREED LIST (owner 2026-11-04, the new names ON by default): the deploy decided the names from what the
+# Framework section 5.5 THE AGREED LIST (owner 2026-11-04, the new names ON by default): the deploy decided the names from what the
 # resource group already holds (Resolve-PimSetupInstallNameChoice) -- an install made before keeps today's names. Every
 # later step here follows what the deploy really used: read back; the new ENGINE job absent but today's there = today's names.
 # JOB-RENAME 3.0.68: the web app is never renamed (ca-pim-manager either way), so the ENGINE JOB tells the two apart.
 if ($names.newNames -and -not $azSeam) {
     $nnBase = "/subscriptions/$($cfg.subscriptionId)/resourceGroups/$($names.resourceGroup)/providers/Microsoft.App/jobs"
     $nnWeb = $null; $nnOld = $null
-    try { $nnWeb = Invoke-PimSetupArm -Path "$nnBase/$($names.tickJob)" -ApiVersion '2024-03-01' -NotFoundOk -ErrorAsNull } catch { $nnWeb = $null }
+    try { $nnWeb = Invoke-PimSetupArm -Path "$nnBase/$($names.tickJob)" -ApiVersion '2025-01-01' -NotFoundOk -ErrorAsNull } catch { $nnWeb = $null }
     if (-not $nnWeb) {
         $nnDef = Get-PimInstallNameDefaults
-        try { $nnOld = Invoke-PimSetupArm -Path "$nnBase/$($nnDef.engine)" -ApiVersion '2024-03-01' -NotFoundOk -ErrorAsNull } catch { $nnOld = $null }
+        try { $nnOld = Invoke-PimSetupArm -Path "$nnBase/$($nnDef.engine)" -ApiVersion '2025-01-01' -NotFoundOk -ErrorAsNull } catch { $nnOld = $null }
         if ($nnOld) {
             $names.managerApp = $nnDef.web; $names.tickJob = $nnDef.engine; $names.updateJob = $nnDef.updater; $names.newNames = $false
             Write-Host "    names: this resource group already runs PIM Manager's engine as $($nnDef.engine) -- today's names kept (Rename-PimJobs.ps1 moves the jobs)" -ForegroundColor DarkGray
@@ -828,7 +915,7 @@ if ($names.newNames -and -not $azSeam) {
     }
 }
 
-# Framework §5.5 / OPEN-30 (owner 2026-11-04): the resource group carries the 7 tags (product, ring, edition, hosting,
+# Framework section 5.5 / OPEN-30 (owner 2026-11-04): the resource group carries the 7 tags (product, ring, edition, hosting,
 # tenant, owner, purpose) -- the names carry no edition / ring. Merged: the customer's own tags are kept. Read back; a
 # refusal is a warning, never a failed install. Every run, -Resume too (idempotent).
 if (-not $azSeam) {
@@ -1032,7 +1119,7 @@ Mark 'completed'
 # the end-of-install summary: a Pro / trial environment says what to do next, in the completed line and on the screen
 $doneMsg = $(if ($outputs.portalUrl) { "open the PIM Manager: $($outputs.portalUrl)" } else { 'installation complete' })
 if ($licenceLater) { $doneMsg += " -- next: $licenceHint" }
-# PRIVATE NETWORK (INSTALL-1 item 5, EPS DESIGN §2b): the network hand-off -- peering, DNS for the PIM Manager and the
+# PRIVATE NETWORK (INSTALL-1 item 5, EPS DESIGN section 2b): the network hand-off -- peering, DNS for the PIM Manager and the
 # database, where later scripts run -- on the screen, in the completed event and in network-hand-off.txt in the state folder
 # (named "network notes" in code: the word handoff is reserved for the sign-in tokens, which are never written -- Test-PimInstallHandoff D2)
 $netNotes = @(Get-PimInstallNetworkHandoff -Config $cfg -Names $names -PortalFqdn $fqdn -ReturnRouteState "$global:PimReturnRouteState")

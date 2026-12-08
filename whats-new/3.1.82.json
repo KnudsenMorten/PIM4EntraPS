@@ -1,0 +1,34 @@
+{
+  "version": "3.1.82",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Updates follow the ring Invardia keeps for your installation, your PIM database now records every statement and who ran it, and every action you start in PIM Manager is followed to its result.",
+  "new": [
+    {
+      "title": "Full database audit",
+      "text": "Your PIM database now records every statement and who ran it, in your Log Analytics workspace, kept for 90 days. No identity is left out. Existing installations are brought to this by the updater."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Updates follow Invardia's ring record",
+      "text": "Your installation now asks Invardia which update ring it is on, instead of telling Invardia its own setting. When the answer is unclear, nothing is updated in that check."
+    },
+    {
+      "title": "New installations get longer unique names",
+      "text": "A new installation uses a longer name code for its database, registry and key vault, so a name is almost never taken. Existing installations keep their names, and a taken name is explained in plain words before anything is created."
+    },
+    {
+      "title": "Support access changes only on clear answers",
+      "text": "Support access changes only when Invardia's answer is clear. An incomplete answer changes nothing, and closing support access also takes back what was scheduled for it."
+    },
+    {
+      "title": "PIM Manager shows what really happened",
+      "text": "Actions you start, such as Run now or Check again, are followed until they finish and the result is shown. Settings show a dot when stored, Reset returns the default, and an unreadable store is said instead of showing defaults."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Update and licence checks wait and try again when Invardia asks them to wait. A group membership added outside PIM is shown as its own state instead of a repeated alarm."
+    }
+  ]
+}

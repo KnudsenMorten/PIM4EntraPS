@@ -76,7 +76,7 @@ Set-StrictMode -Off
 $script:PimSqlAdminGroupDefaultName = 'grp-pim-sql-admins'
 $script:PimSqlApi  = '2021-11-01'
 $script:PimMiApi   = '2023-01-31'
-$script:PimJobApi  = '2024-03-01'
+$script:PimJobApi  = '2025-01-01'
 $script:PimGraphBase = 'https://graph.microsoft.com/v1.0'
 
 function Get-PimSqlAdminGroupKeepsUpdater {
@@ -172,7 +172,9 @@ function Get-PimUpdaterAdminGroupMembership {
     try {
         $ids = @(Get-PimGraphGroupMemberIds -Graph $Graph -GroupId $gid | ForEach-Object { "$_".ToLowerInvariant() })
         $side = Test-PimSqlAdminMemberSide -Graph $Graph -ObjectId $oid -GroupId $gid
-        $member = if ($ids -contains $oid.ToLowerInvariant() -or $side -eq $true) { $true } elseif ($side -eq $false -or $ids.Count) { $false } else { $null }
+        # ROLE-ASSIGNABLE-MEMBERS-READ-1: "not a member" ONLY from the member's side; a /members list that does not name it
+        # (however many others it names) is no proof -- the group is role-assignable and its list can read short.
+        $member = Get-PimSqlAdminMembershipVerdict -ListIds $ids -ObjectId $oid -MemberSide $side
     } catch { $member = $null }
     return [pscustomobject]@{ groupId = $gid; groupName = $GroupName; member = $member }
 }
@@ -548,6 +550,14 @@ function Invoke-PimSqlAdminGroup {
     if ($group) {
         try { $memberIds = @(Get-PimGraphGroupMemberIds -Graph $Graph -GroupId "$($group.id)") }
         catch { & $fail "read members of '$GroupName'" $_.Exception.Message; return (& $result $null $false @{}) }
+        # ROLE-ASSIGNABLE-MEMBERS-READ-1: a desired member the list does not name is asked from ITS side (a role-assignable
+        # group's /members can read short) -- so the plan sees it as present and never re-adds a member that is there
+        $listSet = @{}; foreach ($x in $memberIds) { $listSet["$x".ToLowerInvariant()] = $true }
+        foreach ($dm in @($Members | Where-Object { $_ -and "$($_.objectId)".Trim() })) {
+            $dmo = "$($dm.objectId)".Trim().ToLowerInvariant()
+            if ($listSet.ContainsKey($dmo) -or $dmo -eq "$($group.id)".Trim().ToLowerInvariant()) { continue }
+            if ((Test-PimSqlAdminMemberSide -Graph $Graph -ObjectId $dmo -GroupId "$($group.id)") -eq $true) { $memberIds = @($memberIds) + @($dmo); $listSet[$dmo] = $true }
+        }
     }
 
     $plan = Get-PimSqlAdminGroupPlan -GroupName $GroupName -Group $group -CurrentMemberIds $memberIds -DesiredMembers $Members `
@@ -651,6 +661,11 @@ function Invoke-PimSqlAdminGroup {
             for ($i = 0; $i -lt [Math]::Max(1, $PollCount); $i++) {
                 $after = @(Get-PimGraphGroupMemberIds -Graph $Graph -GroupId $gid)
                 $afterSet = @{}; foreach ($x in $after) { $afterSet["$x".ToLowerInvariant()] = $true }
+                # ROLE-ASSIGNABLE-MEMBERS-READ-1: a wanted member the list does not name is asked from ITS side before it is
+                # called missing (a role-assignable group's /members can read short)
+                foreach ($wid in @($wantIds | Where-Object { -not $afterSet.ContainsKey($_) })) {
+                    if ((Test-PimSqlAdminMemberSide -Graph $Graph -ObjectId $wid -GroupId $gid) -eq $true) { $afterSet[$wid] = $true }
+                }
                 if (-not $added.Count -or -not @($wantIds | Where-Object { -not $afterSet.ContainsKey($_) }).Count) { break }
                 & $Sleep $PollSeconds
             }
@@ -817,10 +832,27 @@ function Test-PimSqlAdminMemberIsSupportApp {
     }
 }
 
+function Get-PimSqlAdminMembershipVerdict {
+    <#
+      PURE. ROLE-ASSIGNABLE-MEMBERS-READ-1 (framework SUPPORT-SQL-JIT-1, "from the member's side", 2026-12-04, a test install): on a
+      ROLE-ASSIGNABLE group, /groups/{id}/members can read 0 entries to the caller even when the member IS there. ONE verdict:
+        the member side says member, or the list names it -> $true
+        the member side says NOT a member                 -> $false
+        the member side could not be read ($null)          -> $null (unknown) -- a list MISS is never "not a member"
+    #>
+    param([AllowNull()][string[]]$ListIds = @(), [Parameter(Mandatory)][string]$ObjectId, [AllowNull()][object]$MemberSide)
+    $o = "$ObjectId".Trim().ToLowerInvariant()
+    if ($MemberSide -eq $true -or @(@($ListIds) | ForEach-Object { "$_".ToLowerInvariant() }) -contains $o) { return $true }
+    if ($MemberSide -is [bool] -and $MemberSide -eq $false) { return $false }
+    return $null
+}
+
 function Test-PimSqlAdminMemberSide {
     <#
       3.0.53: is -ObjectId a member of -GroupId, read from the MEMBER's side (POST /directoryObjects/{id}/checkMemberGroups,
       transitive) -- the read a role-assignable group's own member list cannot hide. $true / $false; $null = not readable.
+      TRANSITIVE matters on removal: a membership through a nested group still reads $true after the DIRECT one is removed,
+      so a removal reads back "STILL a member" -- never a false "removed" (SQL admin rights are transitive too).
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$ObjectId, [Parameter(Mandatory)][string]$GroupId)
     try {
@@ -870,7 +902,10 @@ function Remove-PimSqlAdminGroupMember {
         # caller (the Invardia Support app read 0 members at two test installs while the member side showed them) -- so the
         # MEMBER side (checkMemberGroups) is asked too, and "not a member" needs both to say so ($null = not readable).
         $side = Test-PimSqlAdminMemberSide -Graph $Graph -ObjectId $oid -GroupId $gid
-        if ($ids -notcontains $oid.ToLowerInvariant() -and $side -ne $true) { $out.ok = $true; return [pscustomobject]$out }
+        # ROLE-ASSIGNABLE-MEMBERS-READ-1: "not a member" only from the member's side; unread = not proven, never ok
+        $verdict = Get-PimSqlAdminMembershipVerdict -ListIds $ids -ObjectId $oid -MemberSide $side
+        if ($verdict -eq $false) { $out.ok = $true; return [pscustomobject]$out }
+        if ($null -eq $verdict) { $out.problem = "$Label ($oid): the membership of '$GroupName' could not be read from the member's side (checkMemberGroups) -- a member list that does not name it is no proof; nothing was removed"; return [pscustomobject]$out }
         $out.wasMember = $true
         # PIM 100.116: this generic removal never takes the Invardia Support app out (that is the customer's
         # Grant-PimSupportAccess.ps1 -Remove, or the support session's own close -- SECAUDIT-1a: it holds no standing
@@ -900,10 +935,11 @@ function Remove-PimSqlAdminGroupMember {
         for ($i = 0; $i -lt [Math]::Max(1, $PollCount); $i++) {
             $ids = @(Get-PimGraphGroupMemberIds -Graph $Graph -GroupId $gid | ForEach-Object { "$_".ToLowerInvariant() })
             $side = Test-PimSqlAdminMemberSide -Graph $Graph -ObjectId $oid -GroupId $gid
-            if ($ids -notcontains $oid.ToLowerInvariant() -and $side -ne $true) { $out.removed = $true; $out.ok = $true; return [pscustomobject]$out }
+            # removed = the MEMBER's side says so (a short /members list after the removal is no proof)
+            if ((Get-PimSqlAdminMembershipVerdict -ListIds $ids -ObjectId $oid -MemberSide $side) -eq $false) { $out.removed = $true; $out.ok = $true; return [pscustomobject]$out }
             & $Sleep $PollSeconds
         }
-        $out.problem = "read-back: $Label ($oid) is STILL a member of '$GroupName' after the removal"
+        $out.problem = "read-back: $Label ($oid) is STILL a member of '$GroupName' after the removal (or the member's side could not be read)"
     } catch {
         $m = "$($_.Exception.Message)"
         if (Test-PimSqlAdminPermissionError $m) { $m += ' -- removing a member needs GroupMember.ReadWrite.All (and, on a ROLE-ASSIGNABLE group, RoleManagement.ReadWrite.Directory)' }

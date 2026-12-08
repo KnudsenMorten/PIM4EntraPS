@@ -62,7 +62,7 @@ if (-not (Get-Command Start-PimAcaJobExecution -ErrorAction SilentlyContinue)) {
 
 function Get-PimIdentityMoveApi {
     <# PURE. The ARM api-versions the mover uses (a literal: child-scope safe). #>
-    return @{ aca = '2024-03-01'; msi = '2023-01-31'; auth = '2022-04-01'; kv = '2023-07-01'; rg = '2021-04-01'; sql = '2021-11-01'; st = '2023-01-01' }
+    return @{ aca = '2025-01-01'; msi = '2023-01-31'; auth = '2022-04-01'; kv = '2023-07-01'; rg = '2021-04-01'; sql = '2021-11-01'; st = '2023-01-01' }
 }
 
 function Get-PimIdentityMoveField {
@@ -932,6 +932,117 @@ function Invoke-PimIdentityMoveDefaultDbInit {
     return @{ ok = $r.ok; detail = "database job execution $exe : $($r.status)"; execution = $exe }
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+# MOVE-IDENTITIES-INSTALLNAMES-1 (2026-12-07, found at a test install): a move of the docs job to id-pim-docs left the install
+# record (pim.Settings 'InstallNames') naming id-pim-asbuilt, and the updater's as-built converge put the old identity back.
+# The mover now writes the moved role's identity name into the record THROUGH THE DATABASE JOB it already uses for the
+# database user (PIM_DBINIT_INSTALL_NAMES on the job definition, one execution, read back by the job; no new right), and
+# refuses the clean-up of an old identity while the record is not read back naming the new one.
+# ---------------------------------------------------------------------------------------------------------------------
+function Get-PimIdentityMoveRecordKeys {
+    <# PURE. The install-record keys that hold the IDENTITY name of -Role (same table as Get-PimInstallNamesIdentityKeys). #>
+    param([Parameter(Mandatory)][string]$Role)
+    switch ("$Role".Trim().ToLowerInvariant()) {
+        'asbuilt' { return @('asbuiltIdentity') }
+        'docs'    { return @('asbuiltIdentity') }
+        'dbinit'  { return @('dbinitIdentity') }
+        default   { return @() }
+    }
+}
+
+function Test-PimIdentityMoveCleanupAllowed {
+    <#
+      PURE. May the clean-up of -Role's old identities start? Only when every record key of the role (Get-PimIdentityMoveRecordKeys)
+      was READ BACK (-RecordNames: key -> name, as the database job read it; $null = not read) naming -Target, and none still
+      names an old identity (-SourceNames). A role whose identity the record does not name: allowed. @{ ok; reason }.
+    #>
+    param([Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)][string]$Target, [AllowNull()][object]$RecordNames, [string[]]$SourceNames = @())
+    $keys = @(Get-PimIdentityMoveRecordKeys -Role $Role)
+    if (-not $keys.Count) { return @{ ok = $true; reason = 'the install record names no identity for this role' } }
+    $why = @()
+    foreach ($k in $keys) {
+        $v = ''
+        if ($null -ne $RecordNames) {
+            if ($RecordNames -is [System.Collections.IDictionary]) { if ($RecordNames.Contains($k)) { $v = "$($RecordNames[$k])".Trim() } }
+            elseif ($RecordNames.PSObject.Properties[$k]) { $v = "$($RecordNames.$k)".Trim() }
+        }
+        $old = @($SourceNames | Where-Object { "$_".Trim() -and "$_".Trim() -ieq $v })
+        if ($old.Count) { $why += "the install record still names $v for $k" }
+        elseif (-not $v) { $why += "the install record was not read back for $k" }
+        elseif ($v -ine $Target) { $why += "the install record names $v for $k, not $Target" }
+    }
+    if ($why.Count) { return @{ ok = $false; reason = (($why -join '; ') + " -- the old identity is NOT cleaned up (the updater's converge would put it back); fix the record through the database job, then run this role again") } }
+    return @{ ok = $true; reason = "the install record names $Target ($($keys -join ', '))" }
+}
+
+function Set-PimIdentityMoveJobEnv {
+    <# The database job definition with one env value set (-Value) or removed (-Remove) on every container; PATCH, then READ BACK. @{ ok; detail } #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobId, [Parameter(Mandatory)][string]$Name, [string]$Value = '', [switch]$Remove)
+    $api = Get-PimIdentityMoveApi
+    $jobPath = "$JobId`?api-version=$($api.aca)"
+    $job = Invoke-PimIdentityMoveGet -Seam $Arm -Path $jobPath
+    if (-not $job) { return @{ ok = $false; detail = "the database job $(@($JobId -split '/')[-1]) is not there" } }
+    $tpl = Get-PimIdentityMoveField (Get-PimIdentityMoveField $job 'properties') 'template'
+    $conts = New-Object System.Collections.Generic.List[object]; $changed = $false
+    foreach ($c in @(Get-PimIdentityMoveField $tpl 'containers')) {
+        if (-not $c) { continue }
+        $envL = New-Object System.Collections.Generic.List[object]; $had = $false
+        foreach ($e in @(Get-PimIdentityMoveField $c 'env')) {
+            if (-not $e) { continue }
+            if ("$(Get-PimIdentityMoveField $e 'name')" -ne $Name) { $envL.Add($e); continue }
+            $had = $true
+            if ($Remove) { $changed = $true; continue }
+            if ("$(Get-PimIdentityMoveField $e 'value')" -ne $Value) { $changed = $true }
+            $envL.Add([pscustomobject]@{ name = $Name; value = $Value })
+        }
+        if (-not $had -and -not $Remove) { $changed = $true; $envL.Add([pscustomobject]@{ name = $Name; value = $Value }) }
+        $h = [ordered]@{}
+        if ($c -is [System.Collections.IDictionary]) { foreach ($k in $c.Keys) { $h[$k] = $c[$k] } } else { foreach ($pp in $c.PSObject.Properties) { $h[$pp.Name] = $pp.Value } }
+        $h['env'] = @($envL.ToArray())
+        $conts.Add([pscustomobject]$h)
+    }
+    if (-not $conts.Count) { return @{ ok = $false; detail = 'the database job has no container' } }
+    if ($changed) {
+        $tplH = [ordered]@{}
+        if ($tpl -is [System.Collections.IDictionary]) { foreach ($k in $tpl.Keys) { $tplH[$k] = $tpl[$k] } } else { foreach ($pp in $tpl.PSObject.Properties) { $tplH[$pp.Name] = $pp.Value } }
+        $tplH['containers'] = @($conts.ToArray())
+        [void](& $Arm 'PATCH' $jobPath @{ properties = @{ template = [pscustomobject]$tplH } })
+    }
+    $back = Invoke-PimIdentityMoveGet -Seam $Arm -Path $jobPath
+    foreach ($c in @(Get-PimIdentityMoveField (Get-PimIdentityMoveField (Get-PimIdentityMoveField $back 'properties') 'template') 'containers')) {
+        if (-not $c) { continue }
+        $v = @(@(Get-PimIdentityMoveField $c 'env') | Where-Object { $_ -and "$(Get-PimIdentityMoveField $_ 'name')" -eq $Name } | ForEach-Object { "$(Get-PimIdentityMoveField $_ 'value')" })
+        if ($Remove -and $v.Count) { return @{ ok = $false; detail = "$Name is still on the database job definition on read-back" } }
+        if (-not $Remove -and ($v.Count -ne 1 -or $v[0] -ne $Value)) { return @{ ok = $false; detail = "$Name does not read back on the database job definition" } }
+    }
+    return @{ ok = $true; detail = $(if ($Remove) { "$Name removed from the definition" } else { "$Name on the definition" }) }
+}
+
+function Invoke-PimIdentityMoveDefaultInstallNames {
+    <#
+      The record write through the database job: PIM_DBINIT_INSTALL_NAMES = -Names (JSON) on the job definition, read back, ONE
+      execution through the shared start, waited for -- the job's 'install-names' step writes pim.Settings 'InstallNames' and
+      exits 0 only when every name READS BACK -- then the setting is taken off the definition again (read back). Returns
+      @{ ok; detail; execution; record } (record = the names the job read back, $null when it did not succeed).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobId, [Parameter(Mandatory)][hashtable]$Names,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$MaxPolls = 60)
+    $envName = 'PIM_DBINIT_INSTALL_NAMES'
+    $json = ConvertTo-Json -Compress -InputObject ([pscustomobject]$Names)
+    $set = Set-PimIdentityMoveJobEnv -Arm $Arm -JobId $JobId -Name $envName -Value $json
+    if (-not $set.ok) { return @{ ok = $false; detail = $set.detail; execution = ''; record = $null } }
+    $st = Start-PimIdentityMoveJob -Arm $Arm -JobId $JobId -Sleep $Sleep
+    $exe = "$($st.execution)"
+    $r = $null
+    if ($st.ok -and $exe) { $r = Wait-PimIdentityMoveJobExecution -Arm $Arm -JobId $JobId -Execution $exe -Sleep $Sleep -MaxPolls $MaxPolls }
+    # the ask is one-off: taken off the definition whatever happened (a value left behind is idempotent, and said)
+    $off = Set-PimIdentityMoveJobEnv -Arm $Arm -JobId $JobId -Name $envName -Remove
+    $offTxt = $(if ($off.ok) { '' } else { "; $envName could not be taken off the definition ($($off.detail)) -- harmless, it names the same identity" })
+    if (-not $st.ok -or -not $exe) { return @{ ok = $false; detail = "the database job did not start$(if ($st.reason -and $st.reason -ne 'started') { ': ' + $st.reason })$offTxt"; execution = ''; record = $null } }
+    if (-not $r.ok) { return @{ ok = $false; detail = "database job execution $exe : $($r.status) -- the record was not read back$offTxt"; execution = $exe; record = $null } }
+    return @{ ok = $true; detail = "database job execution $exe : $($r.status) (written and read back by the job)$offTxt"; execution = $exe; record = $Names }
+}
+
 function Wait-PimIdentityMoveJobExecution {
     <# Poll one job execution until it ends. Returns @{ ok; status; execution }. #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobId, [Parameter(Mandatory)][string]$Execution,
@@ -1045,8 +1156,12 @@ function Invoke-PimIdentityMoveRole {
           [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Graph,
           [scriptblock]$DbInit, [scriptblock]$Prove, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
           [string[]]$StartJobRoles = @('engine'), [switch]$DryRun, [switch]$NoCleanup,
-          [switch]$RootLater,   # a root right the customer has not granted yet: move anyway, keep it an OPEN customer step
-          [scriptblock]$Http)   # item 21 (c): the web proof's HTTP seam -- passed by the caller (Move-PimIdentities.ps1); none = the web proof stays pending
+          # (no -RootLater: removed 2026-12-06, framework IDENTITY-MOVE-1 + 1.12 -- a move never goes on with a root right
+          #  missing; Invardia decision A that allowed it was withdrawn. A missing root right always stops at 'customer-step'.)
+          [scriptblock]$Http,   # item 21 (c): the web proof's HTTP seam -- passed by the caller (Move-PimIdentities.ps1); none = the web proof stays pending
+          # MOVE-IDENTITIES-INSTALLNAMES-1: { param($jobId, $names) -> @{ ok; detail; record } } -- the install-record write
+          # (default: Invoke-PimIdentityMoveDefaultInstallNames, the database job)
+          [scriptblock]$InstallNames)
     $api = Get-PimIdentityMoveApi
     $rp = @($Plan.roles | Where-Object { $_.role -eq $Role }) | Select-Object -First 1
     $rec = [ordered]@{ role = $Role; target = (Get-PimIdentityMoveTargetName -Role $Role); state = ''; steps = New-Object System.Collections.Generic.List[object]; copied = New-Object System.Collections.Generic.List[string]
@@ -1064,6 +1179,7 @@ function Invoke-PimIdentityMoveRole {
         $rb = @($rec.rollback); $rev = New-Object System.Collections.Generic.List[object]; for ($i = $rb.Count - 1; $i -ge 0; $i--) { $rev.Add($rb[$i]) }; $rec.rollback = @($rev.ToArray())
     }
     $dbJobFn = if ($DbInit) { $DbInit } else { { param($jobId, $userName, $appId, $roles) Invoke-PimIdentityMoveDefaultDbInit -Arm $Arm -JobId $jobId -UserName $userName -AppId $appId -Roles $roles -Sleep $Sleep } }
+    $installNamesFn = if ($InstallNames) { $InstallNames } else { { param($jobId, $names) Invoke-PimIdentityMoveDefaultInstallNames -Arm $Arm -JobId $jobId -Names $names -Sleep $Sleep } }
     $proveFn = if ($Prove) { $Prove } else { { param($row, $clientId) $pa = @{ Arm = $Arm; Row = $row; ClientId = $clientId; StartJobRoles = $StartJobRoles; Sleep = $Sleep }; if ($Http) { $pa['Http'] = $Http }; Invoke-PimIdentityMoveDefaultProve @pa } }
     $tgtName = $rp.target; $tgtId = "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$tgtName"
     $tgtPid = "$($rp.targetPrincipalId)"; $tgtCid = "$($rp.targetClientId)"
@@ -1168,20 +1284,12 @@ function Invoke-PimIdentityMoveRole {
             if (@($rp.toCopy.azureRootCustomer).Count -and -not $DryRun) {
                 $now = Read-PimIdentityMoveRights -Arm $Arm -Graph $Graph -SubscriptionId $Plan.subscriptionId -PrincipalId $tgtPid -TenantId $Plan.tenantId -ExtraScopes $Plan.extraScopes -PimGroupNames $Plan.pimGroupNames
                 $missing = @(Get-PimIdentityRightsToCopy -SourceAzure @($rp.toCopy.azureRootCustomer) -TargetAzure @($now.azure)).azure
-                if (@($missing).Count -and -not $RootLater) {
+                # IDENTITY-MOVE-1.12: never take over with fewer rights -- a missing root right ALWAYS stops here
+                if (@($missing).Count) {
                     $rec.state = 'customer-step'; $rec.error = "the customer grants $(@($missing).Count) right(s) at the tenant root first (the Support app has no root access); then run again -- nothing switched, nothing removed"
                     return $rec
                 }
-                $missKeys = @(@($missing) | ForEach-Object { "$($_.roleDefinitionId)|$($_.scope)".ToLowerInvariant() })
-                foreach ($a in @($rp.toCopy.azureRootCustomer)) {
-                    $rn = @("$($a.roleDefinitionId)" -split '/')[-1]
-                    if ("$($a.roleDefinitionId)|$($a.scope)".ToLowerInvariant() -in $missKeys) {
-                        # -RootLater (Invardia decision A, 2026-11-09): the move goes on with everything the Support app can
-                        # grant; the root right stays an OPEN customer step (ROOT-RIGHTS-1: the customer's grant)
-                        foreach ($cs in @($rec.customerSteps | Where-Object { "$($_.command)" -match [regex]::Escape($rn) })) { $cs.when = 'open -- waiting for the customer (the move went on without it)' }
-                        $rec.kept.Add("root right $rn not yet on $tgtName -- open customer step (-RootLater)")
-                    } else { $rec.copied.Add("azure (customer): $rn at the tenant root, read back") }
-                }
+                foreach ($a in @($rp.toCopy.azureRootCustomer)) { $rec.copied.Add("azure (customer): $(@("$($a.roleDefinitionId)" -split '/')[-1]) at the tenant root, read back") }
             }
             # ------------------------------------------------------------------ 4 kv (access policies; RBAC + AcrPull were step 3)
             $cur = 'kv'
@@ -1238,6 +1346,27 @@ function Invoke-PimIdentityMoveRole {
             $rec.proof.Add("$($row.resource): $($pv.detail)")
             & $step 'prove' "$($row.resource) proven: $($pv.detail)" 'proof' ''
         }
+        # ------------------------------------------------------------------ 7b install-names (MOVE-IDENTITIES-INSTALLNAMES-1)
+        # the record names the role's identity (asbuiltIdentity / dbinitIdentity): it is set to the target THROUGH THE DATABASE
+        # JOB and read back, right after the switch, in every state ('cleanup' too: an install an earlier mover left half done)
+        $cur = 'install-names'
+        $recKeys = @(Get-PimIdentityMoveRecordKeys -Role $Role)
+        $recNames = $null
+        $srcNames = @($rp.sources | ForEach-Object { "$($_.name)" } | Where-Object { $_ })
+        if ($recKeys.Count) {
+            $want = @{}; foreach ($k in $recKeys) { $want[$k] = $tgtName }
+            $wantTxt = (@($recKeys) | ForEach-Object { "$_=$tgtName" }) -join ', '
+            if ($DryRun) { & $step 'install-names' "would write the install record ($wantTxt) through $(if ($rp.sql.job) { $rp.sql.job } else { 'the database job' }) and read it back" '' '' }
+            elseif (-not "$($rp.sql.jobId)".Trim()) { throw "the install record must name $tgtName ($wantTxt) and the in-network database job that writes it is not on this install -- the old identity is NOT cleaned up" }
+            else {
+                $inR = & $installNamesFn $rp.sql.jobId $want
+                if (-not $inR -or -not $inR.ok) { throw "the install record was not written / read back ($wantTxt): $(if ($inR) { $inR.detail }) -- the old identity is NOT cleaned up" }
+                $recNames = $inR.record
+                $oldUa = "$(@($srcNames | Where-Object { $_ -like 'id-pim-*' -and $_ -ne $tgtName } | Sort-Object)[0])"   # 3.1.84 gate: never the TARGET (it may be among the sources), and a stable pick; if (-not $oldUa) { $oldUa = '<previous name>' }
+                $undoRec = "start the database job once with PIM_DBINIT_INSTALL_NAMES = {" + ((@($recKeys) | ForEach-Object { "`"$_`":`"$oldUa`"" }) -join ',') + "} on its definition"
+                & $step 'install-names' "install record: $wantTxt through $($rp.sql.job)" "read back by the job: $($inR.detail)" $undoRec
+            }
+        }
         if ($DryRun) {
             foreach ($row in @($rp.resources)) { foreach ($s in @($row.sources)) { & $step 'cleanup' "would then remove the copied rights of $($s.name) (after the proof)" '' '' } }
             $rec.state = 'dry-run'; return $rec
@@ -1245,6 +1374,10 @@ function Invoke-PimIdentityMoveRole {
         if ($rec.state -eq 'proof-pending') { return $rec }
         if ($NoCleanup) { $rec.state = 'proven'; return $rec }
         # ------------------------------------------------------------------ 8 cleanup (only after EVERY app / job of the role is proven)
+        # MOVE-IDENTITIES-INSTALLNAMES-1 (b): never while the install record (read back) still names an old identity of the role
+        $cur = 'install-names'
+        $clean = Test-PimIdentityMoveCleanupAllowed -Role $Role -Target $tgtName -RecordNames $recNames -SourceNames $srcNames
+        if (-not $clean.ok) { throw "$($clean.reason)" }
         $cur = 'cleanup'
         Invoke-PimIdentityMoveCleanup -Plan $Plan -RolePlan $rp -Arm $Arm -Graph $Graph -TargetId $tgtId -TargetPrincipalId $tgtPid -TargetClientId $tgtCid -Record $rec -Step $step
         $rec.state = 'done'

@@ -646,7 +646,7 @@ function Invoke-PimSchemaQuiesce {
 function Get-PimDbInitStepsSettingName { <# PURE. LITERAL. The per-execution setting of the step filter. #> return 'PIM_DBINIT_STEPS' }
 function Get-PimDbInitStepIds {
     <# PURE. LITERAL. Every step of the database job, in the order the job runs them. #>
-    return @('users', 'schema', 'schema-upgrade', 'statistics', 'access-prerequisites', 'access', 'access-facts', 'access-run2', 'policy-templates', 'mail-templates', 'feature-gates', 'manager-access', 'update-seed', 'drop-old-users', 'support-legacy-owner')
+    return @('users', 'schema', 'schema-upgrade', 'statistics', 'access-prerequisites', 'access', 'access-facts', 'access-run2', 'policy-templates', 'mail-templates', 'feature-gates', 'manager-access', 'update-seed', 'install-names', 'drop-old-users', 'support-legacy-owner')
 }
 function Get-PimDbInitStepClass {
     <#
@@ -672,7 +672,8 @@ function Get-PimDbInitStepClass {
         'feature-gates'        { return 'data' }
         'manager-access'       { return 'data' }
         'update-seed'          { return 'data' }
-        default                { return 'schema' }
+        'install-names'        { return 'data' }      # MOVE-IDENTITIES-INSTALLNAMES-1: the identity mover's record write (pim.Settings InstallNames)
+        default               { return 'schema' }
     }
 }
 function ConvertTo-PimDbInitStepFilter {

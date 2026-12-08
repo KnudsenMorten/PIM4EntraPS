@@ -388,7 +388,10 @@ function Save-PimActiveAssignmentsSnapshotRows {
     }
     $table.Dispose()
     $header = ConvertTo-PimActiveAssignmentsHeaderJson -Entry $Entry -SnapshotId $sid -RowCount $seq
-    Complete-PimSqlActiveAssignmentSnapshot -ConnectionString $ConnectionString -SnapshotId $sid -ExpectedRows $seq -HeaderJson $header
+    # TRUST-1-KEEP-3 (framework TRUST-1 point 1): the run records its own trust on the generation -- every surface read (ok, not
+    # partial); the switch stores it in the same transaction and the keep rule (Start-PimSqlActiveAssignmentSnapshot) reads it
+    $trusted = ([bool]$Entry['ok'] -and -not [bool]$Entry['partial'])
+    Complete-PimSqlActiveAssignmentSnapshot -ConnectionString $ConnectionString -SnapshotId $sid -ExpectedRows $seq -HeaderJson $header -Trusted $trusted
     # Framework 12.27 SQL-STATS: a whole generation of rows was just written (and the previous ones deleted) -> refresh the
     # stale pim.* statistics, AFTER the switch committed. Best effort: never throws, one warning line; the snapshot stands.
     if (Get-Command Invoke-PimSqlStatisticsRefresh -ErrorAction SilentlyContinue) { [void](Invoke-PimSqlStatisticsRefresh -ConnectionString $ConnectionString -Reason 'active-assignments snapshot') }

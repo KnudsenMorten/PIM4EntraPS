@@ -107,7 +107,7 @@ if (@($plan.problems).Count) {
 # OPEN-06: the updater writes this job on EVERY install with PIM_DBINIT_PRINCIPALS = [] (no user to create). An EMPTY list
 # skips only the user step; the schema, the access model, the feature gates, the Manager access and the update record still
 # run when they are asked for. Nothing at all asked for = exit 0. (An UNSET list is still a configuration error, exit 2.)
-$otherWork = @('PIM_DBINIT_SCHEMA', 'PIM_DBINIT_SCHEMA_UPGRADE', 'PIM_DBINIT_DROP_USERS', 'PIM_DBINIT_SQL_ACCESS', 'PIM_DBINIT_FEATURE_GATES', 'PIM_DBINIT_FEATURE_DISABLE', 'PIM_DBINIT_MANAGER_ACCESS', 'PIM_DBINIT_UPDATE_SEED', 'PIM_DBINIT_SUPPORT_LEGACY_OWNER', (Get-PimFirstAdminVaultEnvName)) |
+$otherWork = @('PIM_DBINIT_SCHEMA', 'PIM_DBINIT_SCHEMA_UPGRADE', 'PIM_DBINIT_DROP_USERS', 'PIM_DBINIT_SQL_ACCESS', 'PIM_DBINIT_FEATURE_GATES', 'PIM_DBINIT_FEATURE_DISABLE', 'PIM_DBINIT_MANAGER_ACCESS', 'PIM_DBINIT_UPDATE_SEED', 'PIM_DBINIT_SUPPORT_LEGACY_OWNER', (Get-PimFirstAdminVaultEnvName), (Get-PimInstallNamesDbInitSettingName)) |
              Where-Object { $v = "$([Environment]::GetEnvironmentVariable($_))".Trim(); $v -and ($_ -ne 'PIM_DBINIT_SCHEMA' -or $v -in @('1', 'true', 'yes', 'TRUE', 'Yes')) }
 if (-not @($plan.users).Count) {
     if (-not @($otherWork).Count) { Say 'no principals to create and nothing else asked for.' 'Yellow'; exit 0 }
@@ -142,6 +142,8 @@ if ("$($env:PIM_DBINIT_SQL_ACCESS)".Trim()) {
 if ("$($env:PIM_DBINIT_FEATURE_GATES)$($env:PIM_DBINIT_FEATURE_DISABLE)".Trim()) { [void]$askedSteps.Add('feature-gates'); [void]$explicitSteps.Add('feature-gates') }
 if ("$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim()) { [void]$askedSteps.Add('manager-access'); [void]$explicitSteps.Add('manager-access') }
 if ("$($env:PIM_DBINIT_UPDATE_SEED)".Trim()) { [void]$askedSteps.Add('update-seed'); [void]$explicitSteps.Add('update-seed') }
+# MOVE-IDENTITIES-INSTALLNAMES-1: the identity mover's record write -- data, asked on purpose (refused beside a run under 'grants')
+if ("$([Environment]::GetEnvironmentVariable((Get-PimInstallNamesDbInitSettingName)))".Trim()) { [void]$askedSteps.Add('install-names'); [void]$explicitSteps.Add('install-names') }
 # SECAUDIT-1a 4a: the setting stays on the job definition once the updater set it, so it is a DEFAULT step of the definition
 # (held, one line, under 'grants' -- never a refusal of a grants-only run); it runs only in a full run (after the quiesce)
 $slAsk = ConvertTo-PimSupportLegacyOwnerAsk -Value "$([Environment]::GetEnvironmentVariable((Get-PimSupportLegacyOwnerEnvName)))"
@@ -666,6 +668,27 @@ try {
         } catch {
             Say "update state NOT recorded: $($_.Exception.Message) -- the update job records it on its first run" 'Yellow'
         }
+    }
+    # ---- INSTALL NAMES (MOVE-IDENTITIES-INSTALLNAMES-1, 2026-12-07) ------------------------------------------------------
+    # The identity mover moved a role (the docs job: id-pim-asbuilt -> id-pim-docs) and hands the new IDENTITY name in here, so
+    # the install record (pim.Settings 'InstallNames') names what the job now runs as -- else the updater's as-built converge
+    # puts the old identity back. Only identity keys, only id-pim-<word> values (ConvertTo-PimInstallNamesIdentityAsk); every
+    # other key of the record is kept; a read failure fails (never overwrites an unread record); READ BACK, else the job fails
+    # -- and the mover does not clean up the old identity.
+    $inRaw = "$([Environment]::GetEnvironmentVariable((Get-PimInstallNamesDbInitSettingName)))".Trim()
+    if (-not $failed -and $inRaw -and (& $runStep 'install-names')) {
+        Step 'install names'
+        try {
+            $inAsk = ConvertTo-PimInstallNamesIdentityAsk -Value $inRaw
+            if (-not $inAsk.ok) { Say "install names REFUSED: $($inAsk.reason)" 'Red'; $failed++ }
+            else {
+                $inStep = Invoke-PimInstallNamesIdentityStep -Names $inAsk.names `
+                              -Read { Get-PimSqlSetting -ConnectionString $cs -Name 'InstallNames' } `
+                              -Write { param($r) Set-PimSqlSetting -ConnectionString $cs -Name 'InstallNames' -Value $r }
+                foreach ($l in @($inStep.lines)) { Say $l $(if ($inStep.ok) { 'Green' } else { 'Red' }) }
+                if (-not $inStep.ok) { $failed++ }
+            }
+        } catch { Say "FAILED install names: $($_.Exception.Message)" 'Red'; $failed++ }
     }
     # ---- SUPPORT-LEGACY-OWNER (framework SECAUDIT-1a 4a, REQUIREMENTS 104.8) -- THE SWITCH'S LAST STEP -------------------
     # The Invardia Support app's LEGACY standing db_owner (one no support grant marker added, so the JIT revoke never takes it)

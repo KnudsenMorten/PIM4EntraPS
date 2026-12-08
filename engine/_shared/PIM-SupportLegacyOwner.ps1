@@ -248,7 +248,7 @@ function Invoke-PimSupportLegacyOwnerJobRun {
         $st = & $Start $SubscriptionId $ResourceGroup $JobName
         if (-not $st -or -not $st.ok) { $o.reason = "the database job could not be started ($("$($st.reason)"))"; return [pscustomobject]$o }
         $o.started = $true; $o.execution = "$($st.execution)"
-        $base = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName/executions/$($o.execution)?api-version=2024-03-01"
+        $base = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName/executions/$($o.execution)?api-version=2025-01-01"
         $waited = 0
         while ($waited -lt $WaitSeconds) {
             & $Sleep $PollSeconds; $waited += $PollSeconds

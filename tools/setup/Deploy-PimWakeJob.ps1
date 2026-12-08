@@ -68,9 +68,9 @@ Note "engine job $TickJobName ; web app $ManagerApp ; resource group $ResourceGr
 # ARM seam: the path carries its api-version (PIM-Wake.ps1); a GET of an absent resource answers $null
 $arm = {
     param($m, $p, $b)
-    if ($m -eq 'GET') { return (Invoke-PimSetupArm -Path $p -ApiVersion '2024-03-01' -NotFoundOk -ErrorAsNull) }
+    if ($m -eq 'GET') { return (Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' -NotFoundOk -ErrorAsNull) }
     if ($WhatIfPreference) { Note "WhatIf: $m $(($p -split '\?')[0])"; return $null }
-    return (Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2024-03-01')
+    return (Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01')
 }
 $grant = $null
 if (-not $SkipGrant) {

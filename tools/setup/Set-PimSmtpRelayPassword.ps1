@@ -242,7 +242,7 @@ if ("$ManagerAppName".Trim()) {
     if (-not "$ResourceGroup".Trim()) { Note "-ManagerAppName needs -ResourceGroup (where the web app runs) -- the identities given are not checked against it." 'DarkYellow' }
     else {
         $webApp = $null
-        try { $webApp = Arm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$ManagerAppName`?api-version=2024-03-01" }
+        try { $webApp = Arm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$ManagerAppName`?api-version=2025-01-01" }
         catch { Note "the Manager app '$ManagerAppName' could not be read, so the identities given are not checked against it: $(ErrText $_)" 'DarkYellow' }
         if ($webApp) {
             $webSel = Select-PimMailNonWebIdentityIds -ObjectIds $miIds -WebObjectIds (Get-PimAppManagedIdentityObjectIds -App $webApp)

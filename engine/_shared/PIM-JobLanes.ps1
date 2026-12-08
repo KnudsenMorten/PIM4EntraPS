@@ -671,7 +671,9 @@ function Get-PimStalledRuns {
         }
         if (-not $noProg -and -not $over) { continue }
         $npDue = [bool]($noProg -and ($null -eq $npRep -or $npRep -lt $mark))
-        $ouDue = [bool]($over -and ($null -eq $ouRep -or $ouRep -lt $start))
+        # ALERT-QUIET-1 (framework ALERT-MAIL-1 point 2, 2026-12-06): a long run is REPORTED (run report + mail) only once it has
+        # run 60 min; from the 30-min floor until then it is listed here (heartbeat stalledSteps), not reported
+        $ouDue = [bool]($over -and $runMin -ge (Get-PimNoProgressThresholdMinutes) -and ($null -eq $ouRep -or $ouRep -lt $start))
         $trigger = if ($noProg) { 'no-progress' } else { 'over-2x-usual' }
         $usualR = if ($null -ne $usual) { [Math]::Round([double]$usual, 1) } else { $null }
         $text = if ($noProg) { "No progress for $minNp min -- the run keeps going; this clears itself when it moves on or ends." }
@@ -1074,6 +1076,65 @@ function Get-PimRunningVersion {
     return $v
 }
 
+# ---- LASTRUN-VERSION-1 (framework PERF-REGRESS-1 point 1): the data model a run STARTED on ----------------------------
+# Every engine run record carries 'modelMark' = a short fingerprint of the store's data model (every column of every table
+# in schema pim: table, column, type, length, precision, scale, nullability) read when the run STARTS. The heartbeat's
+# LastRun.firstOfModel compares it with the previous finished engine run's mark (New-PimUplinkLastRunField). The runtime
+# identities hold CRUD on SCHEMA::pim (PIM-SqlAccess), so every pim column is visible to them: the mark changes only when
+# a schema step really changed the model. Read live every time (never cached): a long-lived Manager must not stamp a run
+# with the model it saw before an update's schema step.
+function Get-PimDataModelMarkSql {
+    <# PURE. LITERAL. Read-only: the columns of every table in schema pim. #>
+    return @'
+SET NOCOUNT ON;
+SELECT t.name AS t, c.name AS c, TYPE_NAME(c.user_type_id) AS ty, c.max_length AS ml, c.precision AS pr, c.scale AS sc, c.is_nullable AS nu
+FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id
+WHERE s.name = N'pim';
+'@
+}
+
+function ConvertTo-PimDataModelMark {
+    <#
+      PURE. The rows of Get-PimDataModelMarkSql -> 'm1-' + 16 hex characters (SHA-256 of the sorted, case-folded column lines),
+      or '' when there is nothing to mark (no rows, or a row without a table / column name) -- '' is "unknown", never a mark.
+      The order of the rows does not matter (the lines are sorted ordinally).
+    #>
+    param([AllowNull()][object[]]$Rows)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r -or $r -is [System.DBNull]) { continue }
+        $t = "$($r.t)".Trim(); $c = "$($r.c)".Trim()
+        if (-not $t -or -not $c) { return '' }
+        $lines.Add(("{0}|{1}|{2}|{3}|{4}|{5}|{6}" -f $t, $c, "$($r.ty)".Trim(), "$($r.ml)", "$($r.pr)", "$($r.sc)", $(if ("$($r.nu)" -match '^(?i)(1|true)$') { '1' } else { '0' })).ToLowerInvariant())
+    }
+    if (-not $lines.Count) { return '' }
+    $arr = $lines.ToArray(); [Array]::Sort($arr, [StringComparer]::Ordinal)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($arr -join "`n"))) } finally { $sha.Dispose() }
+    return 'm1-' + (-join @($h[0..7] | ForEach-Object { $_.ToString('x2') }))
+}
+
+function Get-PimDataModelMark {
+    <#
+      The store's data model mark NOW (ConvertTo-PimDataModelMark), or '' when it cannot be read (no store, a read that
+      failed) -- never throws, never delays a run by more than one small read. -Query (a test seam): { param($sql) rows }.
+    #>
+    param([scriptblock]$Query)
+    try {
+        $q = $Query
+        if (-not $q) {
+            if (-not (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) { return '' }
+            $st = Get-PimCasStore; if (-not $st -or -not "$($st.Cs)".Trim()) { return '' }
+            $mmCs = "$($st.Cs)"
+            # a store this process cannot sign in to (no token source loaded, no password / integrated login in the string --
+            # New-PimSqlConnection's own rule) is not tried: a connect that can only fail must not delay the run it marks
+            if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue) -and $mmCs -notmatch '(?i)Integrated\s*Security' -and $mmCs -notmatch '(?i)(^|;)\s*(Password|Pwd)\s*=') { return '' }
+            $q ={ param($sql) @(Invoke-PimSqlQuery -ConnectionString $mmCs -Sql $sql) }
+        }
+        return (ConvertTo-PimDataModelMark -Rows @(& $q (Get-PimDataModelMarkSql)))
+    } catch { Write-Verbose "[scheduler] data model mark not read: $($_.Exception.Message)"; return '' }
+}
+
 function Get-PimInterruptedRunVerdict {
     <#
       PURE. A 'running' record whose run will never report back: what happened, and is it a product failure?
@@ -1236,7 +1297,7 @@ function Save-PimSchedulerJobStamps {
 # a late write by the dying run cannot turn it back (Add-PimJobRunRecord keeps a cancelled record). The job runs again on its
 # next normal turn, as a NEW run. Other jobs of the same execution stop with it; the scheduler closes those the normal way
 # (platform Stopped = interrupted, runs again). The Manager never runs the engine (section 22): it only asks the platform.
-$script:PimJobCancelApi = '2024-03-01'
+$script:PimJobCancelApi = '2025-01-01'
 
 function Get-PimJobCancelTarget {
     <#

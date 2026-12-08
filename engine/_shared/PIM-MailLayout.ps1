@@ -808,16 +808,18 @@ function ConvertTo-PimAlertFindingList {
     $by = @{}
     foreach ($f in @($Findings)) {
         if ($null -eq $f) { continue }
-        $kind = ''; $name = ''
-        if ($f -is [System.Collections.IDictionary]) { if ($f.Contains('kind')) { $kind = "$($f['kind'])" }; if ($f.Contains('name')) { $name = "$($f['name'])" } }
+        $kind = ''; $name = ''; $about = @()
+        if ($f -is [System.Collections.IDictionary]) { if ($f.Contains('kind')) { $kind = "$($f['kind'])" }; if ($f.Contains('name')) { $name = "$($f['name'])" }; if ($f.Contains('about')) { $about = @($f['about']) } }
         elseif ($f -is [string]) { $name = $f }
-        else { if ($f.PSObject.Properties['kind']) { $kind = "$($f.kind)" }; if ($f.PSObject.Properties['name']) { $name = "$($f.name)" } }
+        else { if ($f.PSObject.Properties['kind']) { $kind = "$($f.kind)" }; if ($f.PSObject.Properties['name']) { $name = "$($f.name)" }; if ($f.PSObject.Properties['about']) { $about = @($f.about) } }
+        # COVERAGE-MAIL-WORDS-1: optional plain-words lines about this ONE finding (what / why / proposal / answer)
+        $about = @(@($about) | ForEach-Object { ("$_" -replace '\s+', ' ').Trim() } | Where-Object { $_ })
         $kind = ($kind -replace '\s+', ' ').Trim(); $name = ($name -replace '\s+', ' ').Trim()
         if (-not $name) { continue }
         if (-not $kind) { $kind = 'Finding' }
         $key = $kind.ToLowerInvariant()
         if (-not $by.ContainsKey($key)) { $by[$key] = New-Object System.Collections.Generic.List[object]; $order.Add($key) }
-        $by[$key].Add([pscustomobject]@{ kind = $kind; name = $name })
+        $by[$key].Add([pscustomobject]@{ kind = $kind; name = $name; about = @($about) })
     }
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($key in $order) { foreach ($x in $by[$key]) { $out.Add($x) } }
@@ -1029,6 +1031,8 @@ function Get-PimAlertMailModel {
             if (-not $severity) {
                 # MAIL-SEV-1: an INFORMATION mail says so -- nothing to do; what can be done is offered "when it suits you"
                 $summary = $problem + '. No action is needed.'
+                # COVERAGE-MAIL-WORDS-1: a coverage mail says FIRST that nothing is broken and nothing was changed
+                if ($evt -eq 'coverage') { $summary = 'Nothing is broken and nothing was changed. ' + $summary }
                 if ($todo -and $todo -notmatch '^(?i)(nothing|no action)\b') { $summary += ' When it suits you: ' + $todo.Substring(0, 1).ToLowerInvariant() + $todo.Substring(1) + '.' }
             } else { $summary = $problem + '.' + $(if ($todo) { ' ' + $todo + '.' } else { '' }) }
         }
@@ -1051,6 +1055,15 @@ function Get-PimAlertMailModel {
         $show = @($detailLines | Select-Object -First 25)
         if ($detailLines.Count -gt $show.Count) { $show += ('and ' + ($detailLines.Count - $show.Count) + ' more lines in PIM Manager') }
         $sections = @(@{ title = $(if ($kind -eq 'guard') { 'What was held back' } else { 'What it is about' }); lines = $show })
+    }
+    # COVERAGE-MAIL-WORDS-1: findings that carry 'about' lines get ONE section each ("<kind>: <name>", then its lines) --
+    # the first 10; the rest are counted in a last line (they are still all listed, grouped, under "What was found")
+    $withAbout = @($findings | Where-Object { @($_.about).Count })
+    if ($kind -ne 'failure' -and $withAbout.Count) {
+        $fs = New-Object System.Collections.Generic.List[object]
+        foreach ($f in @($withAbout | Select-Object -First 10)) { $fs.Add(@{ title = ("{0}: {1}" -f $f.kind, $f.name); lines = @($f.about) }) }
+        if ($withAbout.Count -gt 10) { $fs[$fs.Count - 1].lines = @($fs[$fs.Count - 1].lines) + @("and $($withAbout.Count - 10) more, explained in PIM Manager") }
+        $sections = @($sections) + @($fs.ToArray())
     }
     # ---- the ONE button ----
     $label = switch ($kind) {

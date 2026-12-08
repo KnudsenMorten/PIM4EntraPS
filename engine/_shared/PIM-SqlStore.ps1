@@ -1327,7 +1327,8 @@ CREATE TABLE pim.ActiveAssignmentSnapshots (
     CompletedUtc  DATETIME2     NULL,
     RowsExpected  INT           NOT NULL CONSTRAINT DF_pim_AaSnapshots_Rows DEFAULT 0,
     MarksKey      NVARCHAR(100) NULL,
-    MarksUtc      DATETIME2     NULL
+    MarksUtc      DATETIME2     NULL,
+    Trusted       BIT           NULL
 );
 IF OBJECT_ID('pim.ActiveAssignmentRows') IS NULL
 CREATE TABLE pim.ActiveAssignmentRows (
@@ -1370,6 +1371,9 @@ CREATE INDEX IX_pim_AaRows_GroupId ON pim.ActiveAssignmentRows (SnapshotId, Grou
 -- DELEGATION-SCOPE-1 (2026-11-11): active | eligible. ADDITIVE: a table made before it gets the column, and its rows read 'active'.
 IF COL_LENGTH('pim.ActiveAssignmentRows', 'State') IS NULL
     ALTER TABLE pim.ActiveAssignmentRows ADD State NVARCHAR(10) NOT NULL CONSTRAINT DF_pim_AaRows_State DEFAULT N'active';
+-- TRUST-1-KEEP-3 (2026-12-07): the run's own record of whether it finished every step. ADDITIVE, NULL = written before it.
+IF COL_LENGTH('pim.ActiveAssignmentSnapshots', 'Trusted') IS NULL
+    ALTER TABLE pim.ActiveAssignmentSnapshots ADD Trusted BIT NULL;
 '@
 }
 
@@ -1585,16 +1589,111 @@ function Get-PimSqlActiveAssignmentsCurrentSnapshotId {
     return [long]$m.Groups[1].Value
 }
 
+function Get-PimActiveAssignmentSnapshotsKeepTrusted { return 3 }   # TRUST-1 point 4: the newest trusted generation + the 2 before it (never below 2)
+
+function Select-PimActiveAssignmentSnapshotPrune {
+    <#
+      PURE. TRUST-1-KEEP-3 (framework TRUST-1 points 1, 4, 5; owner decision 2026-12-07: a PIM snapshot generation = a TRUST-1
+      "collection"). Which stored generations stay and which go, from what the runs themselves recorded:
+        -Generations   one object per pim.ActiveAssignmentSnapshots row { SnapshotId; State; Trusted } (Trusted = 1 / 0 /
+                       $null), plus -OrphanIds: generations that have rows but no record (never recorded as finished)
+        TRUSTED        State 'complete' AND Trusted = 1 -- the run finished every step it records (all rows written, the
+                       count checked in the switch, no surface failed). A 'complete' generation with Trusted NULL was
+                       written before the run recorded trust (it was the published snapshot then): it COUNTS as trusted,
+                       which only ever keeps it LONGER -- it is the oldest, so it leaves first once newer trusted ones exist.
+        UNTRUSTED      State <> 'complete' (the write stopped / failed), Trusted = 0 (a partial run), or rows with no record.
+      Kept: the generation being written (-NewSnapshotId), the one the header names (-CurrentSnapshotId -- a reader that
+      read the header still finds its rows, whatever its trust), and the newest -Keep trusted ones. Every other generation is
+      deleted: an untrusted one, or a trusted one older than the newest -Keep. Returns { keep = long[]; delete = @({ id;
+      reason }) } with the deletes oldest first.
+    #>
+    param([AllowNull()][object[]]$Generations, [AllowNull()][long[]]$OrphanIds, [long]$CurrentSnapshotId = 0, [long]$NewSnapshotId = 0,
+          [int]$Keep = (Get-PimActiveAssignmentSnapshotsKeepTrusted))
+    if ($Keep -lt 2) { $Keep = 2 }   # TRUST-1 point 4: never below 2
+    $gens = @(@($Generations) | Where-Object { $null -ne $_ } | Sort-Object -Property @{ Expression = { [long]$_.SnapshotId } } -Descending)
+    $isTrusted = { param($g) "$($g.State)" -eq 'complete' -and ($null -eq $g.Trusted -or $g.Trusted -is [System.DBNull] -or [bool]$g.Trusted) }
+    $keptIds = [System.Collections.Generic.List[long]]::new()
+    if ($NewSnapshotId -gt 0) { $keptIds.Add($NewSnapshotId) }
+    if ($CurrentSnapshotId -gt 0 -and -not $keptIds.Contains($CurrentSnapshotId)) { $keptIds.Add($CurrentSnapshotId) }
+    $trustedSeen = 0
+    $del = [System.Collections.Generic.List[object]]::new()
+    foreach ($g in $gens) {
+        $id = [long]$g.SnapshotId
+        if ($id -eq $NewSnapshotId) { continue }
+        $trusted = [bool](& $isTrusted $g)
+        if ($trusted) {
+            $trustedSeen++
+            if ($trustedSeen -le $Keep) { if (-not $keptIds.Contains($id)) { $keptIds.Add($id) }; continue }
+        }
+        if ($keptIds.Contains($id)) { continue }   # the generation the header names stays, whatever its trust
+        $why = if ($trusted) { "trusted, older than the newest $Keep trusted generation(s)" }
+               elseif ("$($g.State)" -ne 'complete') { "untrusted: the run never finished its write (state '$($g.State)')" }
+               else { 'untrusted: the run did not finish every step (a partial read)' }
+        $del.Add([pscustomobject]@{ id = $id; reason = $why })
+    }
+    foreach ($o in @(@($OrphanIds) | Where-Object { $null -ne $_ } | Sort-Object -Descending)) {
+        $oid = [long]$o
+        if ($oid -le 0) { continue }
+        if ($keptIds.Contains($oid) -or @($del | Where-Object { $_.id -eq $oid }).Count) { continue }
+        $del.Add([pscustomobject]@{ id = $oid; reason = 'untrusted: rows with no generation record (never recorded as finished)' })
+    }
+    return [pscustomobject]@{ keep = [long[]]@($keptIds); delete = @($del | Sort-Object -Property @{ Expression = { [long]$_.id } }) }
+}
+
+function Invoke-PimSqlActiveAssignmentSnapshotPrune {
+    <#
+      TRUST-1-KEEP-3: delete the generations Select-PimActiveAssignmentSnapshotPrune names, ONE AT A TIME, each said by id
+      as it goes (-Log; default Write-Host), its rows in bounded deletes (DELETE TOP (5000) ... WHERE SnapshotId = @s, the
+      clustered key) and then its record. When the trust of the stored generations CANNOT BE READ (the Trusted column is not
+      there yet -- the schema step adds it -- or the read fails), NOTHING is deleted and that is said (Write-Warning): no
+      generation is ever deleted on a guess. A failed DELETE throws (the snapshot write then fails, as before).
+      Returns { pruned; reason; removedRows; removed = @({ id; reason; rows }); keep }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [long]$CurrentSnapshotId = 0, [Parameter(Mandatory)][long]$NewSnapshotId, [scriptblock]$Log = $null)
+    if (-not $Log) { $Log = { param($t) Write-Host $t -ForegroundColor DarkGray } }
+    $timeout = Get-PimActiveAssignmentRowsCommandTimeoutSec
+    $gens = $null; $orphans = $null; $why = ''
+    try {
+        $cl = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql "SELECT COL_LENGTH('pim.ActiveAssignmentSnapshots', 'Trusted')"
+        if ($null -eq $cl -or $cl -is [System.DBNull]) { $why = 'the Trusted column of pim.ActiveAssignmentSnapshots is not there yet (the schema step adds it)' }
+        else {
+            $gens = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql 'SELECT SnapshotId, State, Trusted FROM pim.ActiveAssignmentSnapshots')
+            $orphans = [long[]]@(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql 'SELECT DISTINCT r.SnapshotId FROM pim.ActiveAssignmentRows r WHERE NOT EXISTS (SELECT 1 FROM pim.ActiveAssignmentSnapshots s WHERE s.SnapshotId = r.SnapshotId)' | ForEach-Object { [long]$_.SnapshotId })
+        }
+    } catch { $why = "the trust of the stored generations could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    if ($why) {
+        Write-Warning "  [active-assignments] TRUST-1: $why -- NOTHING deleted this run (no generation is deleted when its trust cannot be read)"
+        return [pscustomobject]@{ pruned = $false; reason = $why; removedRows = 0; removed = @(); keep = [long[]]@() }
+    }
+    $plan = Select-PimActiveAssignmentSnapshotPrune -Generations $gens -OrphanIds $orphans -CurrentSnapshotId $CurrentSnapshotId -NewSnapshotId $NewSnapshotId
+    $removed = [System.Collections.Generic.List[object]]::new(); $total = 0
+    foreach ($d in @($plan.delete)) {
+        $n = 0
+        for ($i = 0; $i -lt 100000; $i++) {
+            $k = Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql 'DELETE TOP (5000) FROM pim.ActiveAssignmentRows WHERE SnapshotId = @s' -Parameters @{ s = [long]$d.id } -CommandTimeoutSec $timeout
+            if ([int]$k -le 0) { break }
+            $n += [int]$k
+        }
+        [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql 'DELETE FROM pim.ActiveAssignmentSnapshots WHERE SnapshotId = @s' -Parameters @{ s = [long]$d.id } -CommandTimeoutSec $timeout)
+        $total += $n
+        $removed.Add([pscustomobject]@{ id = [long]$d.id; reason = "$($d.reason)"; rows = $n })
+        & $Log ("  [active-assignments] TRUST-1: generation {0} deleted ({1}; {2} row(s)) -- kept: {3}" -f $d.id, $d.reason, $n, ((@($plan.keep) | Sort-Object -Descending) -join ', '))
+    }
+    return [pscustomobject]@{ pruned = $true; reason = ''; removedRows = $total; removed = $removed.ToArray(); keep = [long[]]@($plan.keep) }
+}
+
 function Start-PimSqlActiveAssignmentSnapshot {
     <#
-      Open a NEW generation for the snapshot write and return its id (greater than every id in the store). Removes what
-      no reader can need any more: every generation that is neither the one the header points at nor this new one -- the
-      leftovers of a failed write and generations before the current one -- in bounded deletes. The CURRENT generation is
-      never touched here: it stays complete and readable until the header is switched (Complete-...), and after the switch
-      it stays as the previous generation until the NEXT write starts, so a reader that read the header just before the
-      switch still finds its rows.
+      Open a NEW generation for the snapshot write and return its id (greater than every id in the store). TRUST-1-KEEP-3
+      (framework TRUST-1 points 4 + 5): then removes what the keep rule lets go -- Invoke-PimSqlActiveAssignmentSnapshotPrune:
+      the newest TRUSTED generation + the 2 trusted ones before it stay, and so do this new one and the one the header names;
+      untrusted generations (a stopped / failed write, a partial read) and older trusted ones are deleted, each said by id.
+      Trust unreadable = nothing deleted. The CURRENT generation is never touched here: it stays complete and readable
+      until the header is switched (Complete-...), and after the switch it stays as a previous generation, so a reader that
+      read the header just before the switch still finds its rows.
+      -Log: param($text) for the per-generation line (default Write-Host) -- the test seam.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [int]$ExpectedRows = 0, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$ConnectionString, [int]$ExpectedRows = 0, [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Log = $null)
     $timeout = Get-PimActiveAssignmentRowsCommandTimeoutSec
     $current = Get-PimSqlActiveAssignmentsCurrentSnapshotId -ConnectionString $ConnectionString
     $max = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql 'SELECT ISNULL(MAX(SnapshotId), 0) FROM pim.ActiveAssignmentSnapshots'
@@ -1604,14 +1703,8 @@ function Start-PimSqlActiveAssignmentSnapshot {
     if ($id -le $maxId) { $id = $maxId + 1 }
     if ($id -le $current) { $id = $current + 1 }
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql "INSERT INTO pim.ActiveAssignmentSnapshots (SnapshotId, State, RowsExpected) VALUES (@s, N'writing', @n)" -Parameters @{ s = $id; n = $ExpectedRows } -CommandTimeoutSec $timeout)
-    $removed = 0
-    for ($i = 0; $i -lt 100000; $i++) {
-        $n = Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql 'DELETE TOP (5000) FROM pim.ActiveAssignmentRows WHERE SnapshotId <> @keep AND SnapshotId <> @new' -Parameters @{ keep = $current; new = $id } -CommandTimeoutSec $timeout
-        if ([int]$n -le 0) { break }
-        $removed += [int]$n
-    }
-    [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql 'DELETE FROM pim.ActiveAssignmentSnapshots WHERE SnapshotId <> @keep AND SnapshotId <> @new' -Parameters @{ keep = $current; new = $id } -CommandTimeoutSec $timeout)
-    return [pscustomobject]@{ snapshotId = $id; previousSnapshotId = $current; removedRows = $removed }
+    $pr = Invoke-PimSqlActiveAssignmentSnapshotPrune -ConnectionString $ConnectionString -CurrentSnapshotId $current -NewSnapshotId $id -Log $Log
+    return [pscustomobject]@{ snapshotId = $id; previousSnapshotId = $current; removedRows = [int]$pr.removedRows; removed = @($pr.removed); pruned = [bool]$pr.pruned; pruneReason = "$($pr.reason)" }
 }
 
 function Complete-PimSqlActiveAssignmentSnapshot {
@@ -1619,9 +1712,13 @@ function Complete-PimSqlActiveAssignmentSnapshot {
       THE SWITCH. One transaction: the generation's row count is checked against what was written, the generation is
       marked complete and the pim.TenantCache header is replaced by -HeaderJson (which names this generation). A count
       that does not match rolls everything back and throws -- the header keeps pointing at the previous generation.
+      TRUST-1-KEEP-3 (framework TRUST-1 point 1): -Trusted is the run's own record of whether it finished every step (no
+      surface failed); it is stored on the generation (Trusted) in the same transaction, and the keep rule
+      (Select-PimActiveAssignmentSnapshotPrune) reads it. A store whose schema step has not added the column yet is switched
+      as before, without it (the prune then deletes nothing).
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][long]$SnapshotId, [Parameter(Mandatory)][int]$ExpectedRows,
-          [Parameter(Mandatory)][string]$HeaderJson, [datetime]$RefreshedUtc = [datetime]::UtcNow)
+          [Parameter(Mandatory)][string]$HeaderJson, [datetime]$RefreshedUtc = [datetime]::UtcNow, [bool]$Trusted = $false)
     $sql = @'
 SET XACT_ABORT ON;
 BEGIN TRAN;
@@ -1638,12 +1735,14 @@ BEGIN
     THROW 51115, N'a newer active-assignments snapshot was stored while this run read the tenant -- it is left as it is', 1;
 END
 UPDATE pim.ActiveAssignmentSnapshots SET State = N'complete', CompletedUtc = SYSUTCDATETIME(), RowsExpected = @n WHERE SnapshotId = @s;
+IF COL_LENGTH('pim.ActiveAssignmentSnapshots', 'Trusted') IS NOT NULL
+    EXEC sp_executesql N'UPDATE pim.ActiveAssignmentSnapshots SET Trusted = @t WHERE SnapshotId = @s', N'@t BIT, @s BIGINT', @t = @t, @s = @s;
 MERGE pim.TenantCache AS t USING (SELECT @k AS Kind) AS src ON t.Kind = src.Kind
 WHEN MATCHED THEN UPDATE SET ValueJson = @v, RefreshedUtc = @r, UpdatedUtc = SYSUTCDATETIME()
 WHEN NOT MATCHED THEN INSERT (Kind, ValueJson, RefreshedUtc, UpdatedUtc) VALUES (@k, @v, @r, SYSUTCDATETIME());
 COMMIT;
 '@
-    [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $sql -Parameters @{ s = $SnapshotId; n = $ExpectedRows; k = 'active-assignments'; v = $HeaderJson; r = $RefreshedUtc.ToUniversalTime() } -CommandTimeoutSec (Get-PimActiveAssignmentRowsCommandTimeoutSec))
+    [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $sql -Parameters @{ s = $SnapshotId; n = $ExpectedRows; k = 'active-assignments'; v = $HeaderJson; r = $RefreshedUtc.ToUniversalTime(); t = [bool]$Trusted } -CommandTimeoutSec (Get-PimActiveAssignmentRowsCommandTimeoutSec))
 }
 
 function Get-PimSqlActiveAssignmentsHeaderStamp {

@@ -3270,7 +3270,8 @@ See §17.7 for the full template/approval mechanics.
     server, never open to an API application); the server seals it to that key (RSA-OAEP-SHA256 wraps a random
     AES-256-GCM key; the vault, the secret name and the key id are bound into the seal), stores **only the sealed
     copy** in `pim.Settings` `SecretHandoverPending`, drops the plain value and records the action in the audit
-    trail without it. The person needs no Key Vault and no SQL right; the web identity still holds no Key Vault
+    trail without it (action `secret.value.set` from 3.1.84, naming the setting, vault and secret name; earlier rows
+    read `settings.mail.relay-password.sealed`). The person needs no Key Vault and no SQL right; the web identity still holds no Key Vault
     right. The page shows the status (waiting, written and when, refused and why) from `SecretHandoverResult`.
     Invardia support can do the same with `Set-PimSmtpRelayPassword.ps1 -SqlServerFqdn` as the Support app. On its next run the updater -- the only writer of the
     installation's secrets -- opens it, refuses a changed copy, one sealed to another key or for another vault,
@@ -3748,6 +3749,22 @@ new deployments; §11.4):
   (framework rule 11g): tier S2 with no instances between builds -- each build scales it to two instances, and sets it back
   to none afterwards (also after a failed build), read back; the nightly update moves an older S1 pool to S2 only while no
   build is running, and the heartbeat reports the pool's tier, instance count and whether it is building.
+  **No TLS inspection (framework PRIVATE-NO-TLS-INSPECT-1, 3.1.84).** A firewall that decrypts outbound HTTPS breaks the
+  build pool and the image pulls with no reason from Azure. One list (`engine/_shared/PIM-TlsInspection.ps1`,
+  `Get-PimNoTlsInspectionHosts`) names, per source subnet, every host the install reaches -- the build pool subnet (the
+  pool's own needs, the base image, the NuGet restore and the apt upgrade of the image, the push to the registry) and the
+  Container Apps subnet (sign-in, Azure Resource Manager, Microsoft Graph, Key Vault, blob storage, invardia.com, and the
+  mail sender / Defender / Power BI hosts when used). `Install-PimManager -PrivateNetwork` prints it, with the install's
+  own subnet names, before anything is created, and the network hand-off repeats it; when a subnet of the customer's
+  network (`-VnetId`) sends 0.0.0.0/0 to a firewall appliance, the preflight asks the customer to confirm the exemption.
+  The setup step `private-no-tls-inspection` (how: customer) follows it after the install: `n/a` without such a route,
+  `unknown` until the build pool reaches Succeeded through it, then `ok`. Where PIM's own code makes the call -- the
+  updater's outcome (every exit path; the updater runs in the Container Apps subnet, and a failed image build names the
+  build pool subnet) and the Manager's connectivity check -- an EOF or a reset in a TLS call, or a certificate not from a
+  public certificate authority, is reported as "your firewall inspects or drops TLS to *host* - exempt these hosts" with
+  the source subnet and its hosts; the updater first opens a TLS handshake (nothing sent) to its own concrete hosts to name
+  the inspected ones. A build pool that ends not Succeeded behind a firewall appliance names TLS inspection as the first
+  thing to check.
   **The pool's lifecycle, as built (3.0.42, 3.0.44):**
   - *Idle shape.* S2 with 0 instances between builds. A build scales it to 2, waits for it, builds, and sets it back to 0
     in a `finally`, then reads it back. A failed scale-down is one warning that names the pool and its cost; it never
@@ -5480,19 +5497,20 @@ Before 3.0.45 both reached Invardia as an unclassified failure.
 
 **Old images leave the installation's registry (IMAGE-PRUNE, built 2026-11-12, release pending).** The registry's
 vulnerability scan reads every image stored in it, so the images of old releases kept reporting old findings long after
-the installation stopped running them. After a successful update, the updater keeps only the current release's image
-and the one previous release's image in the installation's own registry, per PIM repository (the Manager image; the retired sign-in front's
-stored images are removed outright). Rolling back one version uses the previous image; an older rollback builds its image again.
+the installation stopped running them. After a successful update, the updater keeps only the images the installation
+runs in its own registry, per PIM repository (the Manager image; the retired sign-in front's stored images are removed
+outright). No previous release's image is kept: a fix after a release comes as a new release (*changed 2026-11-27,
+3.1.72: until then one previous release's image was kept for a rollback*). The roll's own rollback keeps working,
+because the prune runs only after the update read back healthy.
 - *When.* Only after the update succeeded: the Manager passed its health check, every job is on the new build, the
   installation is not held, and the Manager's image read again at that moment is the new one. A failed, held or
   rolled-back update prunes nothing.
-- *What stays.* Every image tagged with the current version or a newer one, every image tagged with the previous version
-  (the highest version below the current one, compared as versions: 3.1.10 is newer than 3.1.9), and only what is really
+- *What stays.* Every image tagged with the current version, and only what is really
   in use: an image a container app or job of the installation runs at that moment, or the updater's recorded
   last-known-good image (read again right before anything is deleted), the platform images of a kept multi-platform
   image, and images locked against deletion (reported as locked, never unlocked). A setting that only asks for a version
-  does not count as use. Every other image goes, tagged or untagged, whatever its age (3.1.15). Each image kept beyond
-  the current and previous release is listed with its reason: the app or job that uses it, locked, or the kept image it
+  does not count as use. Every other image goes, tagged or untagged, whatever its age (3.1.15), also an image tagged
+  with a newer version that nothing runs. Each image kept beyond the current release is listed with its reason: the app or job that uses it, locked, or the kept image it
   belongs to.
 - *What it never touches.* Any other registry or resource, any repository other than PIM's, and a repository whose current
   version tag is not there. The retired sign-in front's repository is emptied outright (2026-11-19), unless one of its
@@ -8229,8 +8247,13 @@ primitives.
   pim.Settings `EditionUpgrade` (community -> pro). While that marker exists and no in-cloud updater run is recorded
   after it (pim.Settings `UpdateState`), the environment reads **upgrade-pending**: the ring gate lets its Community
   update through (audited, naming the upgrade step) and the Licence page shows the command.
-  `tools/setup/Upgrade-PimToPro.ps1 -SourceUrlTemplate <feed> -Apply` re-runs the deploy from the saved profile with the
-  feed and ring 2, which installs `ca-pim-update`; from then on the ring governs.
+  The step (`Get-PimProUpgradeCommand`) is the Pro install in place: Invardia's Pro copy of `Start-PimManagerInstall.ps1`
+  run with the same values, whose updater step deploys `ca-pim-update` with `-UpdateSource Invardia` (the install's
+  recorded ring is kept); `Deploy-PimUpdateJob.ps1 -UpdateSource Invardia` does the same move on its own, and gives the job
+  the Pro channel's address in place of the Community one (`Get-PimUpdateSourceChannelTemplate`). An updater whose
+  `UpdateState` source is `invardia-community` keeps the step pending whatever the dates (it never takes a Pro release);
+  `invardia` ends it. The earlier upgrade script (an unsigned update feed, the install left on the Community channel) was
+  removed.
 - **Automatic extension** — `engine/_shared/PIM-AutoExtend.ps1`. When the engine
   compares an existing time-limited assignment with its row (all six assignment kinds), it extends it
   (Graph `adminExtend` / ARM `AdminExtend`, falling back to an update) once the live end is within the

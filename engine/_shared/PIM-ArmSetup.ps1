@@ -40,7 +40,7 @@ $script:PimSetupApi = @{
     authorization = '2022-04-01'
     sql           = '2021-11-01'
     logAnalytics  = '2022-10-01'
-    aca           = '2024-03-01'
+    aca           = '2025-01-01'
     # BUILT-IN-AUTH-1: authConfigs/current only -- the token store's managed identity (login.tokenStore.azureBlobStorage.
     # managedIdentityResourceId) exists from this version on; a read-modify-write with an older one DROPS it
     acaAuth       = '2024-10-02-preview'
@@ -205,7 +205,10 @@ function Connect-PimSetupRest {
 
 function Test-PimSetupNotFound {
     # PURE. Is this REST failure text "the thing does not exist" (as opposed to a refusal or an outage)?
-    param([AllowEmptyString()][string]$Text)
+    # -Strict (the RESOURCE-GROUP reads; review of 3.1.82, lupd round 3, as SI; framework GLOBAL-NAME-TOKEN-1 "any error but a
+    # clear 'not found' STOPS"): ONLY an HTTP 404 or the code ResourceGroupNotFound -- never any text that merely says NotFound.
+    param([AllowEmptyString()][string]$Text, [switch]$Strict)
+    if ($Strict) { return ("$Text" -match '(?i)\bHTTP 404\b|\bResourceGroupNotFound\b') }
     return ("$Text" -match '(?i)HTTP 404\b|\bResourceNotFound\b|\bResourceGroupNotFound\b|\bParentResourceNotFound\b|\bNotFound\b|Request_ResourceNotFound|does not exist')
 }
 
@@ -222,7 +225,9 @@ function Invoke-PimSetupRest {
         [switch]$All,
         [switch]$NotFoundOk,
         [switch]$ErrorAsNull,
-        [hashtable]$Headers = @{}
+        [hashtable]$Headers = @{},
+        # with -NotFoundOk: only an HTTP 404 / ResourceGroupNotFound answers $null (Test-PimSetupNotFound -Strict)
+        [switch]$NotFoundStrict
     )
     # 🪤 No `return` inside the try/catch: Windows PowerShell 5.1's compiler (it compiles a function after enough calls)
     # fails such a body with "Argument types do not match". The result is assigned and returned once, below.
@@ -236,6 +241,8 @@ function Invoke-PimSetupRest {
     $pimWaits = @(3, 8, 15)
     $pimAttempt = 0
     $pimRetryable = ("$Method".ToUpperInvariant() -in @('GET', 'PUT', 'PATCH', 'DELETE', 'HEAD'))
+    # ACA-WRITE-API-1: a job / app write below 2025-01-01 is refused before the call (stubbed or not)
+    if (Get-Command Test-PimAcaWriteApiRefusal -ErrorAction SilentlyContinue) { $pimAw = Test-PimAcaWriteApiRefusal -Method $Method -Url $Url; if ($pimAw) { throw $pimAw } }
     while ($true) {
         $failure = $null
         try {
@@ -253,7 +260,7 @@ function Invoke-PimSetupRest {
     $msg = "$($failure.Exception.Message)"
     $global:PimSetupRestLastError = $msg
     if ($ErrorAsNull) { return $null }
-    if ($NotFoundOk -and (Test-PimSetupNotFound -Text $msg)) { return $null }
+    if ($NotFoundOk -and (Test-PimSetupNotFound -Text $msg -Strict:$NotFoundStrict)) { return $null }
     $raw = ''
     try { if ($global:PimLastRestError -and "$($global:PimLastRestError.url)" -eq $Url) { $raw = "$($global:PimLastRestError.body)" } } catch { $raw = '' }
     if (("$msg $raw") -match 'RequestDisallowedByPolicy') { Write-PimArmPolicyDenial -Text "$raw $msg" }
@@ -269,11 +276,25 @@ function Invoke-PimSetupArm {
         [Parameter(Mandatory)][string]$ApiVersion,
         [switch]$All,
         [switch]$NotFoundOk,
-        [switch]$ErrorAsNull
+        [switch]$ErrorAsNull,
+        [switch]$NotFoundStrict
     )
     $url = if ($Path -match '^https?://') { $Path } else { "https://management.azure.com$Path" }
     if ($url -notmatch '[?&]api-version=') { $url += ($(if ($url -match '\?') { '&' } else { '?' }) + "api-version=$ApiVersion") }
-    Invoke-PimSetupRest -Method $Method -Url $url -Body $Body -Resource 'arm' -All:$All -NotFoundOk:$NotFoundOk -ErrorAsNull:$ErrorAsNull
+    Invoke-PimSetupRest -Method $Method -Url $url -Body $Body -Resource 'arm' -All:$All -NotFoundOk:$NotFoundOk -ErrorAsNull:$ErrorAsNull -NotFoundStrict:$NotFoundStrict
+}
+
+function Get-PimArmResourceGroupResources {
+    <#
+      GLOBAL-NAME-TOKEN-1 point 2 (framework 12.11d, precise 2026-12-04: "a FAILED read of the existing resources (any error but
+      a clear 'not found') STOPS the install"): the install's resource group, ONE paged read -> @{ found; names }. ONLY an
+      HTTP 404 / ResourceGroupNotFound = found $false (Test-PimSetupNotFound -Strict, as SI); any other failure (401 / 403 /
+      429 / 5xx / network, or a 4xx whose text merely says NotFound) THROWS.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    $rl = Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/resources" -ApiVersion (Get-PimSetupApiVersion resources) -All -NotFoundOk -NotFoundStrict
+    if ($null -eq $rl) { return [pscustomobject]@{ found = $false; names = @() } }
+    return [pscustomobject]@{ found = $true; names = @(@($rl) | ForEach-Object { "$($_.name)" } | Where-Object { $_ }) }
 }
 
 function Invoke-PimSetupGraph {
@@ -412,7 +433,8 @@ function Register-PimArmProvider {
 
 function Get-PimArmResourceGroup {
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$Name, [switch]$ErrorAsNull)
-    Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId/resourcegroups/$Name" -ApiVersion (Get-PimSetupApiVersion resources) -NotFoundOk -ErrorAsNull:$ErrorAsNull
+    # the resource-group read: only an HTTP 404 / ResourceGroupNotFound is "not there" (-NotFoundStrict; review of 3.1.82, as SI)
+    Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId/resourcegroups/$Name" -ApiVersion (Get-PimSetupApiVersion resources) -NotFoundOk -NotFoundStrict -ErrorAsNull:$ErrorAsNull
 }
 
 function Set-PimArmResourceGroup {

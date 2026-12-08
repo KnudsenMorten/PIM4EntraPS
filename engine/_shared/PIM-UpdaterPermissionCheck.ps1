@@ -39,7 +39,7 @@ Set-StrictMode -Off
 
 $script:PimUpdPermGraphAppId = '00000003-0000-0000-c000-000000000000'
 $script:PimUpdPermAuthzApi   = '2022-04-01'
-$script:PimUpdPermAcaApi     = '2024-03-01'
+$script:PimUpdPermAcaApi     = '2025-01-01'
 # Owner, User Access Administrator, Role Based Access Control Administrator -- the roles that can write role assignments
 # (the same three the Manager's check counts as an Azure role-management scope).
 $script:PimUpdPermRbacWriters = @('8e3af657-a8ff-443c-a75c-2fe8c4bcb635', '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9', 'f58310d9-a9f6-439a-9e8d-f62e7b41a168')

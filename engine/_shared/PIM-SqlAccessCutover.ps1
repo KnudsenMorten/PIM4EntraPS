@@ -87,9 +87,9 @@ function Invoke-PimSqlAccessCutoverStep {
         }
         # ---- the in-network admin job: there, and on THIS release (the self job's tag) ------------------------------------
         $jobOk = $false; $job = $null
-        try { $job = & $Arm 'GET' "$base/providers/Microsoft.App/jobs/$AdminJob`?api-version=2024-03-01" $null } catch { $job = $null }
+        try { $job = & $Arm 'GET' "$base/providers/Microsoft.App/jobs/$AdminJob`?api-version=2025-01-01" $null } catch { $job = $null }
         if ($job) {
-            $self = $null; try { $self = & $Arm 'GET' "$base/providers/Microsoft.App/jobs/$UpdaterJob`?api-version=2024-03-01" $null } catch { $self = $null }
+            $self = $null; try { $self = & $Arm 'GET' "$base/providers/Microsoft.App/jobs/$UpdaterJob`?api-version=2025-01-01" $null } catch { $self = $null }
             $jt = Get-PimAcaImageTag -Resource $job; $st = Get-PimAcaImageTag -Resource $self
             $jobOk = ($jt -and $st -and $jt -eq $st)
             if (-not $jobOk) { [void]$lines.Add("admin job $AdminJob runs '$jt', this updater '$st' -- it must be on this release first") }
@@ -132,7 +132,7 @@ function Invoke-PimSqlAccessCutoverStep {
         while ($waited -lt $WaitSeconds) {
             & $Sleep $PollSeconds; $waited += $PollSeconds
             $ex = $null
-            try { $ex = & $Arm 'GET' "$base/providers/Microsoft.App/jobs/$AdminJob/executions/$($st.execution)?api-version=2024-03-01" $null } catch { $ex = $null }
+            try { $ex = & $Arm 'GET' "$base/providers/Microsoft.App/jobs/$AdminJob/executions/$($st.execution)?api-version=2025-01-01" $null } catch { $ex = $null }
             $s = if ($ex) { "$($ex.properties.status)" } else { '' }
             if ($s -in @('Succeeded', 'Failed', 'Stopped', 'Degraded')) { $out.status = $s; break }
         }

@@ -3377,6 +3377,26 @@
       }
     },
     {
+      "key": "WebAppAlwaysOn",
+      "label": "PIM Manager website: on demand or 24x7",
+      "where": "Settings > Features & edition > PIM Manager website",
+      "route": "/api/settings/webapp-alwayson",
+      "type": "boolean",
+      "default": "Off (on demand)",
+      "feature": "",
+      "confirmOn": false,
+      "confirmOff": false,
+      "info": {
+        "what": "Decides whether the PIM Manager website runs all the time or starts when someone opens it. The same choice exists in every Invardia product and can also be made at install. PIM Manager stores your choice; the updater, which checks every 15 minutes, applies it to the website and records it on it, so it survives every update. The card shows what the website runs now.",
+        "enabled": "24x7: one copy of the website runs all the time, so every page opens at once.",
+        "disabled": "On demand (the default): no copy runs while nobody uses PIM Manager. The first page after a quiet period takes a few seconds while the website starts; a page open in your browser keeps it running. Nothing is missed while it sleeps: the engine and its scheduled jobs run on their own, not in the website.",
+        "risk": "Low. 24x7 costs more each month (one copy running all the time). On demand only adds a short wait to the first page after a quiet period.",
+        "requires": "SuperAdmin to change it. The change takes effect at the updater's next run (within 15 minutes).",
+        "recommended": "On demand, unless your administrators open PIM Manager many times a day and the first-page wait bothers them.",
+        "docUrl": "https://invardia.com/docs/pim/settings/WebAppAlwaysOn/"
+      }
+    },
+    {
       "key": "EnableAutomaticOffboarding",
       "label": "Automatic offboarding",
       "where": "Settings > Approvals & policy > Automatic offboarding",

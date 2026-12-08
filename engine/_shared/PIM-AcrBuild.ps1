@@ -417,6 +417,169 @@ function New-PimAcrBuildPoolIdle {
     return @{ ok = $true; stage = ''; pool = $made; body = $body; reason = '' }
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+# POOL-RECREATE-WAIT-1 (found 2026-12-07 at a customer install's private build pool): a pool DELETE reads 404 long before
+# Azure has removed the old pool's storage queue, and a create in that window ends Failed in seconds with
+# "409 QueueBeingDeleted - The specified queue is being deleted" (activity log, agentPools/write). So: after the delete
+# reads 404 a FIXED pause (Get-PimAcrPoolRecreatePauseSeconds, >= 180 s -- proven by hand the same day) comes before the
+# PUT; a create whose failure names QueueBeingDeleted waits and is made once more (it is never reported as the pool's
+# cause); any other failure is not retried and its message quotes the pool's activity-log / provisioning statusMessage.
+# Every wait goes through -Sleep { param($seconds) } so a test proves the pause without sleeping.
+# ---------------------------------------------------------------------------------------------------------------------
+function Get-PimAcrPoolRecreatePauseSeconds {
+    <# The fixed pause between a pool delete reading 404 and the next create (seconds). A function so a test can replace it. #>
+    return 180
+}
+
+function Get-PimAcrPoolDefaultSleep {
+    return { param([int]$Seconds) if ($Seconds -gt 0) { Start-Sleep -Seconds $Seconds } }
+}
+
+function Test-PimAcrPoolQueueBeingDeleted {
+    <# PURE. True when a create failure is Azure still removing the old pool's queue (not the pool's own fault). #>
+    param([string]$Text)
+    return ("$Text" -match '(?i)QueueBeingDeleted|queue is being deleted')
+}
+
+function ConvertFrom-PimAcrPoolStatusMessage {
+    <# PURE. An activity-log statusMessage (a JSON string, or plain text) -> the readable error text ('' when empty). #>
+    param($StatusMessage)
+    $t = "$StatusMessage".Trim()
+    if (-not $t) { return '' }
+    $o = $null
+    try { $o = $t | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null }
+    if ($null -eq $o -or $o -is [string]) { return $t }
+    $parts = New-Object System.Collections.Generic.List[string]
+    $err = $null
+    if ($o.PSObject.Properties['error']) { $err = $o.error }
+    if ($null -ne $err) {
+        $c = "$($err.code)".Trim(); $m = "$($err.message)".Trim()
+        if ($c -or $m) { $parts.Add((@($c, $m) | Where-Object { $_ }) -join ': ') }
+        if ($err.PSObject.Properties['details']) {
+            foreach ($d in @($err.details)) { $dm = "$($d.message)".Trim(); $dc = "$($d.code)".Trim(); if ($dm -or $dc) { $parts.Add((@($dc, $dm) | Where-Object { $_ }) -join ': ') } }
+        }
+    } elseif ($o.PSObject.Properties['message']) { $parts.Add("$($o.message)".Trim()) }
+    if ($parts.Count -eq 0) { return $t }
+    return ($parts -join ' | ')
+}
+
+function Get-PimAcrPoolFailureDetail {
+    <#
+      The reason a pool create failed, as Azure wrote it: the pool's activity-log entries (agentPools/write, Failed) since
+      -SinceUtc, their properties.statusMessage made readable; then the pool's own provisioning error when it carries one.
+      Reads through the caller's -Arm (the installer: Invoke-PimSetupArm). NEVER throws: '' when nothing could be read.
+      The activity log lags a few minutes: -Reads reads (with -Sleep -GapSeconds between) before it gives up.
+    #>
+    param([Parameter(Mandatory)][string]$PoolPath, $Pool = $null, [datetime]$SinceUtc = ([datetime]::UtcNow.AddMinutes(-30)),
+          [int]$Reads = 3, [int]$GapSeconds = 30, [scriptblock]$Arm, [scriptblock]$Sleep)
+    if (-not $Arm) { $Arm = Get-PimAcrPoolArm }
+    if (-not $Sleep) { $Sleep = Get-PimAcrPoolDefaultSleep }
+    $found = New-Object System.Collections.Generic.List[string]
+    $sub = if ($PoolPath -match '(?i)^/subscriptions/([^/]+)/') { $Matches[1] } else { '' }
+    if ($sub) {
+        $since = $SinceUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        $f = [uri]::EscapeDataString("eventTimestamp ge '$since' and resourceUri eq '$PoolPath'")
+        $logPath = "/subscriptions/$sub/providers/Microsoft.Insights/eventtypes/management/values?`$filter=$f"
+        for ($i = 0; $i -lt [Math]::Max(1, $Reads) -and $found.Count -eq 0; $i++) {
+            if ($i -gt 0) { & $Sleep $GapSeconds }
+            $log = $null
+            try { $log = & $Arm 'GET' $logPath $null '2015-04-01' } catch { $log = $null }
+            foreach ($e in @($log.value)) {
+                if (-not $e) { continue }
+                $st = "$($e.status.value)"; $op = "$($e.operationName.value)"
+                if ($st -notmatch '(?i)^Failed$' -or $op -notmatch '(?i)agentPools/write') { continue }
+                $msg = ''
+                if ($e.properties) { $msg = ConvertFrom-PimAcrPoolStatusMessage $e.properties.statusMessage }
+                if ($msg -and -not $found.Contains($msg)) { $found.Add($msg) }
+            }
+        }
+    }
+    if ($found.Count -eq 0 -and $null -ne $Pool -and $Pool.properties) {
+        foreach ($k in 'statusMessage', 'error', 'provisioningError') {
+            $p = $Pool.properties.PSObject.Properties[$k]
+            if ($p -and $null -ne $p.Value) {
+                $v = if ($p.Value -is [string]) { ConvertFrom-PimAcrPoolStatusMessage $p.Value } else { ConvertFrom-PimAcrPoolStatusMessage ($p.Value | ConvertTo-Json -Depth 6 -Compress) }
+                if ($v) { $found.Add($v); break }
+            }
+        }
+    }
+    return ($found -join ' | ')
+}
+
+function Remove-PimAcrBuildPoolForRecreate {
+    <#
+      DELETE a pool (left Failed / Canceled), wait until its GET reads 404, then the fixed pause before any create
+      (POOL-RECREATE-WAIT-1). NEVER throws: @{ ok; gone; pausedSeconds; reason }. ok = $false when the pool still reads
+      back at the end of the wait -- the caller does NOT create over a pool that is still being deleted.
+    #>
+    param([Parameter(Mandatory)][string]$PoolPath, [int]$PollSeconds = 10, [int]$WaitSeconds = 600, [scriptblock]$Arm, [scriptblock]$Sleep)
+    if (-not $Arm) { $Arm = Get-PimAcrPoolArm }
+    if (-not $Sleep) { $Sleep = Get-PimAcrPoolDefaultSleep }
+    $api = (Get-PimAcrBuildPoolPolicy).ApiVersion
+    $note = ''
+    try { [void](& $Arm 'DELETE' $PoolPath $null $api) } catch { $note = "$($_.Exception.Message)" }
+    $max = [Math]::Max(1, [int]($WaitSeconds / [Math]::Max(1, $PollSeconds)))
+    $p = $null
+    for ($i = 0; $i -le $max; $i++) {
+        $p = $null
+        try { $p = & $Arm 'GET' $PoolPath $null $api } catch { $p = [pscustomobject]@{ properties = [pscustomobject]@{ provisioningState = 'Unknown' } } }
+        if ($null -eq $p -or -not "$($p.properties.provisioningState)".Trim()) { break }
+        if ($i -lt $max) { & $Sleep $PollSeconds }
+    }
+    if ($null -ne $p -and "$($p.properties.provisioningState)".Trim()) {
+        return @{ ok = $false; gone = $false; pausedSeconds = 0
+                  reason = "the old pool still reads back '$($p.properties.provisioningState)' after $WaitSeconds s$(if ($note) { " (delete: $note)" })" }
+    }
+    $pause = [int](Get-PimAcrPoolRecreatePauseSeconds)
+    & $Sleep $pause
+    return @{ ok = $true; gone = $true; pausedSeconds = $pause; reason = '' }
+}
+
+function New-PimAcrBuildPoolAfterDelete {
+    <#
+      New-PimAcrBuildPoolIdle with POOL-RECREATE-WAIT-1's one retry. A create that fails (stage put / provision) is
+      explained from the pool's activity log (Get-PimAcrPoolFailureDetail). When that text -- or the PUT's own error --
+      names QueueBeingDeleted, the failed pool is removed (Remove-PimAcrBuildPoolForRecreate: 404, then the fixed pause)
+      and the create runs ONCE more. Any other failure is NOT retried. Same result as New-PimAcrBuildPoolIdle, plus
+      detail (Azure's own statusMessage, '' when none could be read), retried, queueWait.
+    #>
+    param([Parameter(Mandatory)][string]$PoolPath, [Parameter(Mandatory)][string]$Location, [string]$Tier = '', [int]$Count = -1,
+          [string]$Os = 'Linux', [string]$SubnetId = '', $Tags = $null, [int]$PollSeconds = 10, [int]$WaitSeconds = -1,
+          [int]$DetailReads = 3, [scriptblock]$Arm, [scriptblock]$Sleep)
+    if (-not $Arm) { $Arm = Get-PimAcrPoolArm }
+    if (-not $Sleep) { $Sleep = Get-PimAcrPoolDefaultSleep }
+    $mk = @{ Location = $Location; Tier = $Tier; Count = $Count; Os = $Os; SubnetId = $SubnetId; Tags = $Tags; PollSeconds = $PollSeconds; WaitSeconds = $WaitSeconds; Arm = $Arm }
+    $retried = $false; $queueWait = $false
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $since = [datetime]::UtcNow.AddMinutes(-5)
+        $r = New-PimAcrBuildPoolIdle -PoolPath $PoolPath @mk
+        $r['detail'] = ''; $r['retried'] = $retried; $r['queueWait'] = $queueWait
+        if ($r.ok -or $r.stage -notin 'put', 'provision') { return $r }
+        $detail = Get-PimAcrPoolFailureDetail -PoolPath $PoolPath -Pool $r.pool -SinceUtc $since -Reads $DetailReads -Arm $Arm -Sleep $Sleep
+        $r['detail'] = $detail
+        $isQueue = (Test-PimAcrPoolQueueBeingDeleted $detail) -or (Test-PimAcrPoolQueueBeingDeleted "$($r.reason)")
+        if (-not $isQueue) {
+            # a real provisioning failure: quoted, never retried
+            if ($detail) { $r['reason'] = "$($r.reason) -- Azure says: $detail" }
+            else { $r['reason'] = "$($r.reason) -- the pool's activity log carried no statusMessage (read $DetailReads time(s))" }
+            return $r
+        }
+        $queueWait = $true; $r['queueWait'] = $true
+        if ($attempt -ge 2) {
+            $r['reason'] = ("Azure was still removing the old pool's storage queue (QueueBeingDeleted) after a second pause of " +
+                            "$(Get-PimAcrPoolRecreatePauseSeconds) s -- this is not the pool's own fault; run the install again")
+            return $r
+        }
+        # the old pool's queue is still going: remove what the failed create left, wait the pause, create once more
+        $rm = Remove-PimAcrBuildPoolForRecreate -PoolPath $PoolPath -PollSeconds $PollSeconds -Arm $Arm -Sleep $Sleep
+        if (-not $rm.ok) {
+            $r['reason'] = "Azure was still removing the old pool's storage queue (QueueBeingDeleted); the failed create could not be removed: $($rm.reason)"
+            return $r
+        }
+        $retried = $true
+    }
+}
+
 function Get-PimAcrBuildPoolScaleUpLine {
     <# PURE. The line when a pool was made but could not be set back to 0: it is UP, it is billed, the next run sets it to 0. #>
     param([string]$PoolName, [string]$Reason)
@@ -444,12 +607,19 @@ function Invoke-PimAcrBuildPoolConverge {
       the pool missing -- makes it from that intent. The seam is three scriptblocks (the updater: pim.Settings
       'BuildPoolRecreate'): -SaveIntent { param($intent) }, -ReadIntent { <intent or $null> }, -ClearIntent { }.
       No -SaveIntent = no intent is kept (the behaviour before); a -SaveIntent that fails = NOTHING is deleted.
+      POOL-RECREATE-WAIT-2 (3.1.84; the gap POOL-RECREATE-WAIT-1 left in the updater): a pool this converge deletes is made again
+      only after the delete reads 404 AND the fixed pause (Get-PimAcrPoolRecreatePauseSeconds -- Azure is still removing the old
+      pool's storage queue), and every create here (after the delete, and from a kept intent) goes through
+      New-PimAcrBuildPoolAfterDelete: a create that fails QueueBeingDeleted is removed, paused and made ONCE more; any other
+      failure is not retried and quotes Azure's statusMessage. Every wait goes through -Sleep { param($seconds) } (a test seam).
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
           [Parameter(Mandatory)][string]$RegistryName, [Parameter(Mandatory)][string]$PoolName,
           [int]$PollSeconds = 10, [scriptblock]$Arm, [datetime]$NowUtc = [datetime]::UtcNow,
-          [scriptblock]$SaveIntent, [scriptblock]$ReadIntent, [scriptblock]$ClearIntent, [int]$DeleteWaitSeconds = -1)
+          [scriptblock]$SaveIntent, [scriptblock]$ReadIntent, [scriptblock]$ClearIntent, [int]$DeleteWaitSeconds = -1,
+          [scriptblock]$Sleep)
     if (-not $Arm) { $Arm = Get-PimAcrPoolArm }
+    if (-not $Sleep) { $Sleep = Get-PimAcrPoolDefaultSleep }
     $pol = Get-PimAcrBuildPoolPolicy; $api = $pol.ApiVersion
     if ($DeleteWaitSeconds -lt 0) { $DeleteWaitSeconds = $pol.DeleteWaitSeconds }
     $regPath  = Get-PimAcrRegistryPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -RegistryName $RegistryName
@@ -471,8 +641,10 @@ function Invoke-PimAcrBuildPoolConverge {
                       line = "build pool '$PoolName': not found in registry $RegistryName -- a private registry builds only on it; run the install again to make it$(if ($intentWhy) { " (the recreate record could not be read: $intentWhy)" })" }
         }
         $ib = $intent.body; $ip = $ib.properties
-        $mk = New-PimAcrBuildPoolIdle -PoolPath $poolPath -Location "$($ib.location)" -Tier $pol.Tier -Count $pol.IdleCount -Os "$($ip.os)" `
-                  -SubnetId "$($ip.virtualNetworkSubnetResourceId)" -Tags $ib.tags -PollSeconds $PollSeconds -Arm $Arm
+        # POOL-RECREATE-WAIT-2: the delete an earlier run started may have just finished -- a create that meets QueueBeingDeleted
+        # waits the fixed pause and is made once more (never reported as the pool's own fault)
+        $mk = New-PimAcrBuildPoolAfterDelete -PoolPath $poolPath -Location "$($ib.location)" -Tier $pol.Tier -Count $pol.IdleCount -Os "$($ip.os)" `
+                  -SubnetId "$($ip.virtualNetworkSubnetResourceId)" -Tags $ib.tags -PollSeconds $PollSeconds -Arm $Arm -Sleep $Sleep
         $since = "$($intent.savedUtc)"
         if (-not $mk.ok) {
             if ($mk.stage -eq 'scale') {
@@ -531,7 +703,7 @@ function Invoke-PimAcrBuildPoolConverge {
             $max = [Math]::Max(1, [int]($DeleteWaitSeconds / [Math]::Max(1, $PollSeconds)))
             for ($i = 0; $i -lt $max; $i++) {
                 if (-not (& $Arm 'GET' $poolPath $null $api)) { $gone = $true; break }
-                if ($PollSeconds -gt 0) { Start-Sleep -Seconds $PollSeconds }
+                if ($PollSeconds -gt 0) { & $Sleep $PollSeconds }
             }
         } catch {
             return @{ ok = $false; action = 'failed'; state = $null
@@ -541,8 +713,11 @@ function Invoke-PimAcrBuildPoolConverge {
             return @{ ok = $false; action = 'failed'; state = $null
                       line = "build pool '$PoolName': the $tier pool is still being deleted after $([int]($DeleteWaitSeconds / 60)) minutes -- $(if ($kept) { "the record is kept: the next update run makes it again at $($pol.Tier)" } else { 'the next update run tries again' })" }
         }
-        $mk = New-PimAcrBuildPoolIdle -PoolPath $poolPath -Location "$($pool.location)" -Tier $pol.Tier -Count $pol.IdleCount -Os $os `
-                  -SubnetId $subnet -Tags $pool.tags -PollSeconds $PollSeconds -Arm $Arm
+        # POOL-RECREATE-WAIT-2: the GET reads 404 before Azure has removed the old pool's storage queue -- the fixed pause first
+        # (as the installer's Remove-PimAcrBuildPoolForRecreate), then the create with POOL-RECREATE-WAIT-1's one retry
+        & $Sleep ([int](Get-PimAcrPoolRecreatePauseSeconds))
+        $mk = New-PimAcrBuildPoolAfterDelete -PoolPath $poolPath -Location "$($pool.location)" -Tier $pol.Tier -Count $pol.IdleCount -Os $os `
+                  -SubnetId $subnet -Tags $pool.tags -PollSeconds $PollSeconds -Arm $Arm -Sleep $Sleep
         if (-not $mk.ok) {
             if ($mk.stage -eq 'scale') {
                 if ($kept -and $ClearIntent) { try { [void](& $ClearIntent) } catch { } }

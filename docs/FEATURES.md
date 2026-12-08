@@ -70,6 +70,8 @@ deployment is a supported choice) and no credentials lying around.
   the Manager switched to "assignment required" — in that order, so it can never lock
   everyone out. Leave it out and the installation tells you plainly that anyone in the
   organisation can open it (their role inside the Manager still decides what they can do).
+- **Updates follow the ring Invardia keeps for your installation.** ✅ 2026-12-05 (3.1.82) Your installation asks Invardia which update ring it is on, instead of telling Invardia its own setting. When the answer is unclear, nothing is updated in that check.
+- **Update and licence checks wait when Invardia asks them to.** ✅ 2026-12-05 (3.1.82) When Invardia answers that it is busy, the update and licence checks wait the time it asks for and try again, instead of failing.
 
 ## 2. Containers
 - **One image, many roles.** A single configurable engine image runs as manager,
@@ -204,6 +206,20 @@ deployment is a supported choice) and no credentials lying around.
   update by hand instead, install without the updater and run the update command, which checks the same signed release
   before it deploys anything. Proven on a community test installation: the updater was installed on its nightly schedule,
   read the Community channel and verified the signed release with the built-in key.
+- **Security updates of the images apply within 15 minutes (Pro).** ✅ 2026-11-24 (3.1.63) — Every 15 minutes the
+  installation asks Invardia whether a security update of its images has been released to its update ring. A security
+  update that keeps the same code and database is applied at once, without waiting for the nightly update and without
+  stopping running jobs. A code release still waits for the nightly update. After each update only the images still in
+  use are kept (*changed 2026-11-27, 3.1.72*).
+- **Only signed updates.** ✅ 2026-11-24 (3.1.64) — Your installation and its hybrid worker update only from Invardia's
+  signed release of their update ring. The older unsigned update source is gone: an installation still set to it does not
+  update and says what to set instead. The hybrid worker no longer needs a storage right.
+- **Invardia support can update one installation at once.** ✅ 2026-11-30 (3.1.76) — When a case needs it, Invardia
+  support can ask one installation to update at once. The installation's own updater stops the running PIM jobs and checks
+  that they stopped, installs the version its update ring approves and starts a full engine run. A hold on the updater
+  does not stop it. When Pro updates from Invardia or Scheduled jobs is off, or the updater job is disabled, nothing
+  updates and Invardia is told at once. Invardia sees the update as started only after the running jobs have stopped
+  (*changed 2026-11-30, 3.1.77*). Proven on a live installation.
 - **Give your Invardia support access, and take it back.** ✅ 2026-10-04 — One command gives your Invardia Support
   app its own read-only user in the PIM database. At the troubleshoot level that is all; at the setup level (it may
   repair and upgrade), more than read access exists only inside an open support session: time-limited access in the
@@ -215,8 +231,9 @@ deployment is a supported choice) and no credentials lying around.
   only when Invardia's answer matches the document's size and SHA-256 checksum. Your storage stays closed to the
   outside: no network opening or access key is needed. The copy in your own storage is kept for one day, as before.
 - **Support's database access is time-limited and needs your consent.** ✅ 2026-11-02 — You decide, once, how far
-  Invardia support may go in the PIM database (none, Troubleshoot or Setup — *named read and owner before 2026-11-04*);
-  only you can change that setting. When support
+  Invardia support may go in the PIM database (none, Read only, Troubleshoot or Setup — *named read and owner before
+  2026-11-04; Read only added 2026-12-04, 3.1.81*); only you can change that setting, in the Invardia customer portal.
+  Read only and Troubleshoot give the read-only database user and never admin rights; none removes the database user. When support
   needs more than read access, it asks for a number of hours (at most 8) with a ticket and a reason, within your
   consent. The access ends at that time by itself: the job that gave it takes it back, and the PIM heartbeat, the job
   and PIM Manager each also remove any access whose end has passed, so it never outlives its window. Access that was
@@ -337,6 +354,8 @@ deployment is a supported choice) and no credentials lying around.
 - **The mail relay password vault is protected against purge.** ✅ 2026-11-07 — A Key Vault created by the SMTP relay
   password script has purge protection on: a deleted vault and its secret cannot be permanently removed before the
   retention period ends.
+- **New installations get longer unique names.** ✅ 2026-12-05 (3.1.82) A new installation uses a longer name code for its database, registry and key vault, so a name is almost never taken. Existing installations keep their names, and a taken name is explained in plain words before anything is created.
+- **A new installation asks for its licence sooner.** ✅ 2026-12-04 (3.1.81) A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later.
 
 ## 4. MSP
 - **Support sees where your environment lives.** ✅ 2026-10-10 — With an install key, the heartbeat names the
@@ -575,6 +594,7 @@ deployment is a supported choice) and no credentials lying around.
   request after an idle period suffers a cold start. The health endpoint **tolerates a brief
   database hiccup** (a single blip is reported as a transient warning but the service stays up)
   and only reports unhealthy on a **sustained** outage.
+- **Full database audit.** ✅ 2026-12-05 (3.1.82) Your PIM database records every statement and who ran it, in your Log Analytics workspace, kept for 90 days. No identity is left out. Existing installations are brought to this by the updater.
 
 ## 6. Engine — Core
 - **Modern, dependency-free engine.** The engine talks directly to Microsoft's APIs and
@@ -796,6 +816,7 @@ deployment is a supported choice) and no credentials lying around.
   approve for that department. Re-import any time: existing imported departments are refreshed in
   place, nothing is duplicated, and any department you added by hand is left untouched. You set
   and confirm the pattern right in Settings before importing.
+- **Intune and Defender XDR are read with the connector.** ✅ 2026-12-04 (3.1.81) Discovery and gaps reads your Intune and Defender XDR roles as soon as the Intune + Defender XDR connector is on. Check again reads them first, then refreshes the page.
 
 ## 9. Auth / Identity
 - **The web portal never reads your directory.** ✅ 2026-11-16 — The internet-facing PIM Manager portal makes no
@@ -915,9 +936,12 @@ deployment is a supported choice) and no credentials lying around.
   roles; a person with the Approver role approves each one, and it is then saved through the same checks as a change made
   in the page. Proposals always show on the Approvals page. The audit trail shows the application that proposed it and the
   person who approved it.
-- **Invardia support fixes known problems automatically (Pro).** 🟡 3.1.31 — Invardia support fixes known problems
-  automatically; you can choose to approve each fix first (Settings › Manager access & roles › Support access). Invardia
-  support can also make the change you ask for on a support ticket. Your admins get a mail for every such change. Each
+- **Invardia support fixes known problems, with your approval (Pro).** 🟡 3.1.31 — Invardia support fixes known problems
+  and can make the change you ask for on a support ticket. Each fix waits on the Approvals page until an Admin or
+  SuperAdmin of your environment approves or rejects it; a SuperAdmin can choose to apply fixes automatically instead
+  (Settings › Manager access & roles › Support access: "Wait for approval by your admins (default)" or "Apply
+  automatically"). (*changed 2026-11-24, 3.1.64: before, fixes applied automatically unless you chose to approve them;
+  an environment where a SuperAdmin chose "Apply automatically" keeps that choice.*) Your admins get a mail for every such change. Each
   change carries the ticket number, goes through the same checks as your own changes and is shown in the audit trail.
   When a Defender XDR role that your PIM definition names is missing, support can create it on a ticket with exactly the
   permissions your definition lists. Support never changes your security settings. Support is on by default; your admin
@@ -996,6 +1020,7 @@ deployment is a supported choice) and no credentials lying around.
   run privileged workstations is never blocked), and you turn it on with a single setting when
   your environment is ready for it. The classification is fully configurable to match your own
   segmentation, and emergency super-admin access is never locked out.
+- **A membership added outside PIM is shown as what it is.** ✅ 2026-12-05 (3.1.82) A group membership that was added outside PIM is shown as its own state, instead of a repeated alarm.
 
 ## 11. GUI / Manager
 
@@ -1969,6 +1994,10 @@ deployment is a supported choice) and no credentials lying around.
   browser tab. Off by default; it needs the AI assistant connection opened and switched on (the chat uses its tools),
   and then a SuperAdmin sets it up under **Settings › Features & edition › AI chat**, and **Check** proves the sign-in
   and one test answer.
+- **PIM Manager shows what really happened.** ✅ 2026-12-05 (3.1.82) Actions you start, such as Run now or Check again, are followed until they finish and the result is shown. Settings show a dot when a value is stored, Reset returns the default, and an unreadable store is said instead of showing defaults.
+- **A feature switches on what it needs.** ✅ 2026-12-04 (3.1.81) When you switch a feature on in Settings, PIM Manager also switches on the features it depends on and tells you which ones.
+- **Adopted groups get the right type.** ✅ 2026-12-04 (3.1.81) Groups you adopt on the Desired vs Live page get their type from their name. A permission-group name becomes a permission group, and PIM Manager asks once if your choice differs from the name.
+- **Get Started counts what is left.** ✅ 2026-12-04 (3.1.81) The Get Started menu entry shows how many required steps are still open, and each step has its own address, so Back returns to the previous step.
 
 ## 12. Notifications / Email
 - **Run PIM Manager without mail, on purpose.** ✅ 2026-11-17 (built, not released) — Settings > Mail & alerting (and Get Started > Mail sender) offers **Not set up (on purpose)**. PIM Manager then sends no mail (TAP codes, approvals and alerts are not sent) and says so once a day in its log. The Mail sender step counts as done, and nothing reports mail as a problem: no reminder, no warning, no support case. Choose a shared mailbox or an SMTP relay at any time to start sending.
@@ -2386,8 +2415,8 @@ deployment is a supported choice) and no credentials lying around.
   installation and the Pro features switch on at once; the edition shown, the features unlocked and the update
   path all follow the same check (a Pro licence for **this** tenant), so a licence for another tenant -- or one
   that is not a Pro licence -- is refused at the door instead of showing "Pro" with everything locked. The
-  Licence page then shows the one step that gives the installation the Pro updater
-  (`Upgrade-PimToPro.ps1`); until it runs, the Community update keeps working.
+  Licence page then shows the one step that moves the installation's updater to the Pro update channel: the Pro
+  installer, run once with the same values you installed with; until it runs, the Community update keeps working.
 - **A capability that cannot work here cannot be switched on.** ✅ 2026-09-20 — the feature switches now know
   the shape of your deployment. On a single-tenant install the **managed-tenant downlink** surface is locked
   off with the reason shown, instead of offering a switch that would reveal a page with nothing behind it.
@@ -2416,6 +2445,9 @@ deployment is a supported choice) and no credentials lying around.
   or is simply not a licence is rejected outright rather than partially trusted. Expiry is handled kindly —
   a licence past its end date enters a clearly reported **grace period** before it is treated as expired, and
   one that is not yet valid is reported as such rather than silently accepted.
+- **Read-only support access.** ✅ 2026-12-04 (3.1.81) In the Invardia customer portal you can give support Read only access: support can look at your installation, but never gets admin rights.
+- **Support access changes only on clear answers.** ✅ 2026-12-05 (3.1.82) Support access changes only when Invardia's answer is clear. An incomplete answer changes nothing, and closing support access also takes back what was scheduled for it.
+- **Licences are checked for the right product.** ✅ 2026-12-04 (3.1.81) PIM Manager accepts only a licence issued for PIM Manager, and says which product another licence was issued for.
 
 ### Licensing — what is free and what is paid
 
@@ -2735,6 +2767,25 @@ finally the two app registrations (the Manager sign-in and the deploy identity).
 - An Azure **subscription** in the tenant you want to govern.
 - A sign-in that is **Owner** of the subscription and **Privileged Role Administrator** and **Application
   Administrator** in Microsoft Entra ID (Exchange Administrator only for the optional mail sender).
+- **Private network installs (`-PrivateNetwork`): no TLS inspection for PIM Manager's hosts.** When
+  your firewall decrypts (inspects) outbound HTTPS, the image build and the updates fail without a clear reason. Your
+  firewall must allow these hosts outbound and must not inspect their TLS traffic; the installation prints the same list,
+  with your subnet names, before it creates anything, and again in the network hand-off:
+  - from the **build pool subnet** (the private endpoints subnet): login.microsoftonline.com, login.windows.net,
+    \*.identity.azure.net, \*.vault.azure.net, \*.blob.core.windows.net, \*.queue.core.windows.net,
+    \*.table.core.windows.net, \*.servicebus.windows.net, \*.monitor.azure.com, \*.ods.opinsights.azure.com,
+    \*.oms.opinsights.azure.com, AzureMonitor service tag (port 12000), mcr.microsoft.com, \*.data.mcr.microsoft.com,
+    \*.azurecr.io, api.nuget.org, archive.ubuntu.com and security.ubuntu.com (port 80);
+  - from the **Container Apps subnet**: login.microsoftonline.com, login.windows.net, management.azure.com,
+    graph.microsoft.com, \*.vault.azure.net, \*.blob.core.windows.net, invardia.com, and only when you use them:
+    outlook.office365.com (mail sender), api.securitycenter.microsoft.com (Microsoft Defender connector),
+    api.powerbi.com (Power BI connector);
+  - **DNS:** both subnets resolve these names (Azure DNS, or your DNS servers forwarding to it).
+
+  When your network sends all outbound traffic (0.0.0.0/0) to a firewall appliance, the installation asks you to confirm
+  the exemption, and the installation's setup status shows the step until the build pool has been created through it. If
+  a call from inside the network still meets TLS inspection, PIM Manager says so in plain words -- "your firewall
+  inspects or drops TLS to *host* - exempt these hosts" -- with the subnet the call came from, instead of a bare error.
 
 ### Install: two lines
 
@@ -2801,18 +2852,21 @@ there yet; nothing breaks, and the Manager says that the next update creates the
 
 Register the licence file you received under **Settings ▸ Licence** (pick the file or paste it). The Pro
 features switch on at once -- nothing is redeployed -- and a licence for another tenant, or one that is not a Pro
-licence, is refused without changing anything. The page then shows one last step: give the installation the
-in-cloud updater, so it receives Pro releases by itself through the customer ring, from the update feed you
-received with your licence:
+licence, is refused without changing anything. The page then shows one last step: move the installation's updater
+from the Community channel to the Pro update channel, so it receives the signed Pro releases by itself. Run the Pro
+installer once, with the same values you installed with (add the same extra parameters, for example `-ResourceGroup` or
+`-PrivateNetwork`, if you used them):
 
 ```powershell
-.\tools\setup\Upgrade-PimToPro.ps1 -SourceUrlTemplate '<the Pro update feed>'          # the plan
-.\tools\setup\Upgrade-PimToPro.ps1 -SourceUrlTemplate '<the Pro update feed>' -Apply   # upgrade
+Invoke-WebRequest https://invardia.com/support/pim/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+.\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'
 ```
 
-It re-runs the deploy with your saved parameters and installs the updater; nothing else changes. Until then
-`Update-PimCommunity.ps1` keeps working as before; after it, the installation updates itself -- stop using
-`Update-PimCommunity.ps1`.
+It installs PIM Manager Pro over your installation: every step that is already in place is kept, your data and your
+update ring stay as they are, and the updater now takes its releases from the Pro channel. An installation that was not
+made with the installer can move its updater instead with `.\tools\setup\Deploy-PimUpdateJob.ps1` (from a copy of the
+release) and `-UpdateSource Invardia`. Until the move, the Community updates keep arriving as before; after it, the
+Licence page no longer shows the step.
 
 An environment that updates itself does so **only forward**: before it builds
 anything it compares the version its release ring approves with the highest version

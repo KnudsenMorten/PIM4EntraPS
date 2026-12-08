@@ -124,6 +124,14 @@
       "undo": "Nothing to undo: a normal run."
     },
     {
+      "target": "The PIM database",
+      "action": "update",
+      "object": "the install record (the identity name of the moved role: the docs job and the database job), written by one run of PIM's own database job (inside your network) and read back by it",
+      "scope": "the PIM database",
+      "why": "The updater keeps each job on the identity the install record names; without the new name it would put the old identity back. Nothing old is removed while the record still names the old identity.",
+      "undo": "Run the database job once with the old identity name (the command is in the run record)."
+    },
+    {
       "target": "Microsoft Entra ID and Azure",
       "action": "remove",
       "object": "ONLY after the proof: the old identity's copied rights (application permissions, PIM group memberships, directory roles, Azure role assignments, access policies); a shared user-assigned identity is detached from the app and keeps its rights while anything else uses it; a system-assigned identity stays enabled",
@@ -192,12 +200,6 @@
       "required": false,
       "default": false,
       "help": "Stop after the proof; the old rights stay."
-    },
-    {
-      "name": "RootLater",
-      "required": false,
-      "default": false,
-      "help": "A right at the tenant root that only the customer can grant does not stop the move: every other right is copied and the switch goes ahead, and the root right stays an open customer step with its command."
     },
     {
       "name": "NeedOnly",

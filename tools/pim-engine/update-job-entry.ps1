@@ -75,6 +75,7 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 . (Join-Path $solRoot 'engine\_shared\PIM-JobSelfId.ps1')        # 100.166 (a) pull / publish learn their own id + Reader on themselves
 . (Join-Path $solRoot 'engine\_shared\PIM-KeyVaultPrivate.ps1')  # rule 11: a private install's Key Vault is private (step 2g-bis)
 . (Join-Path $solRoot 'engine\_shared\PIM-ReturnRoute.ps1')      # rule 11d: a private install's return route -- REPORTED only (step 2g-ter)
+. (Join-Path $solRoot 'engine\_shared\PIM-TlsInspection.ps1')    # PRIVATE-NO-TLS-INSPECT-1: a failed run that met TLS inspection names it (Send-PimUpdateOutcome)
 . (Join-Path $solRoot 'engine\_shared\PIM-ConvergeDefaults.ps1') # 100.40 / framework 12.16 the install defaults an EXISTING install converges to
 . (Join-Path $solRoot 'engine\_shared\PIM-UpdaterPermissionCheck.ps1') # 95.2i the engine's rights vs. what this version needs (report only, never a grant)
 . (Join-Path $solRoot 'engine\_shared\PIM-EngineAzureAccess.ps1') # 95.2k the engine's Azure rights vs the DEFINED scopes -- REPORT only here
@@ -104,6 +105,10 @@ if (Test-Path -LiteralPath $aiChatLib) { . $aiChatLib }
 . (Join-Path $solRoot 'engine\_shared\PIM-RunningImages.ps1')    # SEC-LANE-1: the images the install runs NOW (digest + .NET) -> heartbeat Update.runningImages
 . (Join-Path $solRoot 'engine\_shared\PIM-RevisionMode.ps1')     # SEC-PATCH-PIPELINE-1 pt 6: nothing old answers after a swap (the LAST step, Save-PimUpdaterRevisions)
 . (Join-Path $solRoot 'engine\_shared\PIM-WebAppSizing.ps1')     # WEBAPP-ONDEMAND-1 pt 4: the Manager's on-demand state -> pim.Settings WebAppSizingFact (reporting only)
+. (Join-Path $solRoot 'engine\_shared\PIM-WebAppAlwaysOn.ps1')   # WEBAPP-ONDEMAND-1 pts 2+5 / WEBAPP-ALWAYSON-APPLY-1: the updater applies 24x7 / on demand (step 2-ao)
+. (Join-Path $solRoot 'engine\_shared\PIM-PolicyTemplateStore.ps1') # WEBAPP-ONDEMAND-1 (F): the policy-template upgrade, moved out of the Manager's start (step 2-ms)
+. (Join-Path $solRoot 'engine\_shared\PIM-ManagerStartSteps.ps1') # WEBAPP-ONDEMAND-1 (E)(F)(I): the Manager's three start steps, run + read back by the updater (step 2-ms)
+. (Join-Path $solRoot 'engine\_shared\PIM-UpdaterSupportSweep.ps1') # SECAUDIT-1a 4c: the updater is an independent sweeper, every run (step 2-sj); a small copy of the signed revoke call -- PIM-SupportJit's install SQL never enters the update path
 . (Join-Path $solRoot 'engine\_shared\PIM-RegistryPrune.ps1')    # IMAGE-PRUNE (framework IMAGE-PATCH-1): the own registry keeps current + previous (step 3b)
 . (Join-Path $solRoot 'engine\_shared\PIM-RightsList.ps1')       # WEB-TRIM-1: the approved rights list (the web identity's approved set, step 2h)
 . (Join-Path $solRoot 'engine\_shared\PIM-JobLanes.ps1')         # WEB-TRIM-1: Register-PimTrustStaleReport -- ONE fix request per reported item (step 2h)
@@ -763,8 +768,14 @@ function Invoke-PimUpdaterConvergeStep {
         if ($script:PimBuiltinAuthResult) { $ssF['builtinSignin'] = "$($script:PimBuiltinAuthResult.state)"; $ssF['builtinSigninDetail'] = ConvertTo-PimSetupStepDetail -Text "$($script:PimBuiltinAuthResult.detail)" }
         # D3 (3.1.73, step 2f-days): updaterCodeDays = ok | unreadable -> the heartbeat's setup control 'updater-schedule'
         if ($script:PimCodeDaysFact) { $ssF['updaterCodeDays'] = "$($script:PimCodeDaysFact.state)" }
+        # UPDATER-SWEEP-RIGHT-1 (Invardia 2026-12-08; RIGHTS-1.8): may this updater's database user run the support-grant sweep
+        # (step 2-sj)? ONE SELECT as the updater (updaterSweepRight = ok | missing | n/a | unknown) -> setup step live-rights-updater
+        if (Get-Command Read-PimUpdaterSupportSweepRightFact -ErrorAction SilentlyContinue) {
+            try { $swF = Read-PimUpdaterSupportSweepRightFact -SqlScalar $ssSql; foreach ($k in @($swF.Keys)) { $ssF[$k] = $swF[$k] } } catch { $ssF['updaterSweepRight'] = 'unknown' }
+            if ("$($ssF['updaterSweepRight'])" -eq 'missing') { Say "converge: the updater may NOT run the support-grant sweep ($($ssF['updaterSweepRightDetail'])) -- the grant job and the hourly job still sweep" 'Yellow' }
+        }
         $script:PimSetupFacts = $ssF
-        $ssUnk = @(@($ssF.Keys) | Where-Object { $_ -notin @('checkedUtc', 'asBuiltDetail', 'dbJobDetail', 'appRegOwnerDetail', 'appRegOwnerProofUtc', 'appRegOwnerProofDetail', 'sqlTierDetail', 'sqlTierCurrent', 'downlinkDbUserDetail', 'identityNamesDetail', 'builtinSigninDetail') -and ($null -eq $ssF[$_] -or "$($ssF[$_])" -eq 'unknown') })
+        $ssUnk = @(@($ssF.Keys) | Where-Object { $_ -notin @('checkedUtc', 'asBuiltDetail', 'dbJobDetail', 'appRegOwnerDetail', 'appRegOwnerProofUtc', 'appRegOwnerProofDetail', 'sqlTierDetail', 'sqlTierCurrent', 'downlinkDbUserDetail', 'identityNamesDetail', 'builtinSigninDetail', 'updaterSweepRightDetail') -and ($null -eq $ssF[$_] -or "$($ssF[$_])" -eq 'unknown') })
         Say ("setup steps: facts recorded for the heartbeat$(if ($ssUnk.Count) { " (not readable: $($ssUnk -join ', '))" })") 'DarkGray'
     } catch { Say "  setup steps not checked: $($_.Exception.Message)" 'Yellow' }
     # ---- 2g-bis. KV-POLICY-DENIED-PRIVATE / framework installer rule 11 -- A PRIVATE INSTALL'S KEY VAULT IS PRIVATE ------------
@@ -841,7 +852,7 @@ function Invoke-PimUpdaterFirstAdminTrimStep {
         $faRec = $null; try { if ($faCs.Trim()) { $faRec = Get-PimSqlSetting -ConnectionString $faCs -Name 'InstallNames' } } catch { $faRec = $null }
         $faJobName = Get-PimDbInitJobName -ManagerApp $managerApp -Record $faRec
         $faArm = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
-        $faJob = Invoke-PimFirstAdminArmGet -Arm $faArm -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$faJobName`?api-version=2024-03-01"
+        $faJob = Invoke-PimFirstAdminArmGet -Arm $faArm -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$faJobName`?api-version=2025-01-01"
         $faVault = ''
         if ($faJob) { $faVault = "$(@(@(@($faJob.properties.template.containers)[0].env) | Where-Object { $_ -and "$($_.name)" -ceq (Get-PimFirstAdminVaultEnvName) }) | Select-Object -First 1 | ForEach-Object { $_.value })".Trim() }
         if ($faVault) {
@@ -941,9 +952,9 @@ function Invoke-PimUpdaterWebTrimStep {
         # the gates of every full database job run the updater starts: on THIS release, its identity a member, no PIM job running
         $slGate = {
             $base = "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs"
-            $j = $null; try { $j = & $slArm 'GET' "$base/$slJob`?api-version=2024-03-01" $null } catch { $j = $null }
+            $j = $null; try { $j = & $slArm 'GET' "$base/$slJob`?api-version=2025-01-01" $null } catch { $j = $null }
             if (-not $j) { return @{ start = $false; reason = "no database job '$slJob'" } }
-            $me = $null; try { $me = & $slArm 'GET' "$base/$selfJob`?api-version=2024-03-01" $null } catch { $me = $null }
+            $me = $null; try { $me = & $slArm 'GET' "$base/$selfJob`?api-version=2025-01-01" $null } catch { $me = $null }
             $jt = Get-PimAcaImageTag -Resource $j; $mt = Get-PimAcaImageTag -Resource $me
             if (-not $jt -or $jt -ne $mt) { return @{ start = $false; reason = "the database job runs '$jt', this updater '$mt' -- it must be on this release first" } }
             $pf = $null; if ($slCs.Trim()) { try { $pf = Get-PimDbInitStoredProof (Get-PimSqlSetting -ConnectionString $slCs -Name (Get-PimDbInitProofSetting)) } catch { $pf = $null } }
@@ -1091,6 +1102,22 @@ function Send-PimUpdateOutcome {
     Clear-PimUpdaterSchemaHold
     if ($script:PimTelemetrySent) { return }        # one record per run, never two
     $script:PimTelemetrySent = $true
+    # PRIVATE-NO-TLS-INSPECT-1 (framework point 2): an error that shows a firewall inspecting or dropping TLS (an EOF / reset
+    # in a TLS call, a certificate not from a public authority) is said as that, with the source subnet and its hosts --
+    # never only the bare error. The updater runs in the Container Apps subnet: its own hosts are probed once (TLS handshake
+    # only) to name the inspected ones; a failed image build names the build pool subnet. Every exit path comes here.
+    # Never changes the outcome and never throws.
+    if ("$ErrorText".Trim() -and (Get-Command Get-PimTlsInspectionNote -ErrorAction SilentlyContinue)) {
+        try {
+            $tlsPool = "$($env:PIM_ACR_AGENT_POOL)".Trim()
+            $tlsReg = ''; try { if ($loginServer) { $tlsReg = "$((Split-PimImageReference -Image "$loginServer/x:y").registryName)" } } catch { $tlsReg = '' }
+            $tlsArm = { param($p) Invoke-PimArm -Method GET -Path $p }
+            $tlsNote = Get-PimTlsInspectionNote -Text $ErrorText -HasPool:([bool]$tlsPool) `
+                           -ResolveSubnet { param($sn) Resolve-PimTlsSourceSubnetLabel -Arm $tlsArm -Subnet $sn -SubscriptionId "$sub" -ResourceGroup "$rg" -ManagerApp "$managerApp" -RegistryName $tlsReg -PoolName $tlsPool } `
+                           -LineOfSight { param($sn) Invoke-PimTlsLineOfSight -Subnet $sn }
+            if ($tlsNote) { Say $tlsNote 'Yellow'; $ErrorText = "$ErrorText -- $tlsNote" }
+        } catch { }
+    }
     # OPEN-13 / framework 8.8: the run's last stage event (done | failed | rollback | waiting) -- every exit path comes here.
     # Best effort: never throws, never changes the outcome below.
     if ($script:PimUpdTrack) {
@@ -1107,7 +1134,11 @@ function Send-PimUpdateOutcome {
     if ($TelemetryOutcome) { $telOutcome = $TelemetryOutcome }
     try {
         if (-not (Get-Command New-PimUpdateTelemetryRecord -ErrorAction SilentlyContinue)) { return }
-        $rec = New-PimUpdateTelemetryRecord -Environment $rg -Ring "$($env:PIM_UPDATE_RING)" `
+        # RING-AUTHORITY-1: the EFFECTIVE ring of this run (the ring /head named), else PIM_UPDATE_RING (framework 8.4 Ring); a
+        # malformed / refused / busy ring check reports the LAST recorded ring (Get-PimUpdaterRunRing), never the own ring
+        $telPrev = $null
+        if (Test-PimUpdaterRingInDoubt) { try { $telCs = Get-PimSqlConnectionString; if ("$telCs".Trim()) { $telPrev = Read-PimUpdateState -ConnectionString $telCs } } catch { $telPrev = $null } }
+        $rec = New-PimUpdateTelemetryRecord -Environment $rg -Ring "$((Get-PimUpdaterRunRing -Previous $telPrev).ring)" `
                     -FromVersion "$($env:PIM_UPDATE_LAST_BUILT)" -ToVersion $ToVersion `
                     -Action $Action -Outcome $telOutcome -ErrorText $ErrorText `
                     -DurationSeconds ([int]([datetime]::UtcNow - $script:PimUpdateStartedUtc).TotalSeconds)
@@ -1148,7 +1179,13 @@ function Send-PimUpdateOutcome {
             return
         }
         $prev = Read-PimUpdateState -ConnectionString $csState
-        $stateRec = New-PimUpdateStateRecord -Environment $rg -Ring "$($env:PIM_UPDATE_RING)" `
+        # RING-AUTHORITY-1 point 4(d): Ring = the EFFECTIVE ring this run updated from; updateRingSource 'record' | 'own' -> the
+        # heartbeat's Update.ringSource (New-PimUplinkUpdateField). A run that never asked (Community, an early exit) records ''.
+        # A malformed / refused / busy ring check updated from nothing: the LAST record's ring + source are carried on
+        # (Get-PimUpdaterRunRing; as EPS keeps its last stored values) -- never the own ring reported as the effective one.
+        $runRing = Get-PimUpdaterRunRing -Previous $prev
+        $stateRec = New-PimUpdateStateRecord -Environment $rg -Ring "$($runRing.ring)" `
+                        -UpdateRingSource "$($runRing.source)" `
                         -Hold ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1') `
                         -ApprovedVersion $script:PimRingApproved -ApprovedReason $script:PimRingApprovedReason `
                         -RunningVersion $script:PimRunningVersion `
@@ -1186,6 +1223,34 @@ function Send-PimUpdateOutcome {
             } catch { Say "after the update: the cache refresh could not be queued ($($_.Exception.Message)) -- it runs on its own schedule" 'DarkGray' }
         }
     } catch { }                                      # recording can never break the update
+}
+
+# Defined right AFTER Send-PimUpdateOutcome (which calls them at run time), so a test that lifts the function from its header
+# to the next marker carries them too.
+function Test-PimUpdaterRingInDoubt {
+    <# RING-AUTHORITY-1 4(c)/(d): this run's RING CHECK (the one /head) was malformed, refused or busy (503 / 429) -- it named no
+       ring this run updated from. A later busy call (the manifest pull) does not count: the ring check itself was answered. #>
+    return [bool]($script:PimRingAuth -and ($script:PimRingAuth.malformed -or $script:PimRingAuth.refused -or $script:PimRingAuth.busy))
+}
+function Get-PimUpdaterRunRing {
+    <#
+      RING-AUTHORITY-1 4(d) (review of 3.1.82, lupd round 3; EPS keeps its last stored values): the ring + ring source a run
+      reports (UpdateState ring / updateRingSource, the telemetry Ring). Normally the ring this run's /head named (else
+      PIM_UPDATE_RING) and $script:PimRingSource. A run whose ring check was MALFORMED, REFUSED or BUSY updated from nothing:
+      it carries the previous record's ring and updateRingSource on (-Previous), so the heartbeat keeps saying the ring the
+      install last updated from -- never the own ring as if it were the effective one. No previous ring = as before.
+      @{ ring; source; carried }. Never throws.
+    #>
+    param([AllowNull()][object]$Previous)
+    try {
+        if ((Test-PimUpdaterRingInDoubt) -and $null -ne $Previous -and -not ($Previous -is [string])) {
+            $pRing = "$(Get-PimUpdateStateField -Object $Previous -Key 'ring')".Trim()
+            $pSrc = "$(Get-PimUpdateStateField -Object $Previous -Key 'updateRingSource')".Trim()
+            if ($pRing -match '^[0-3]$') { return @{ ring = $pRing; source = $pSrc; carried = $true } }
+        }
+    } catch { }
+    return @{ ring = $(if ($script:PimRingAuth -and "$($script:PimRingAuth.ring)") { "$($script:PimRingAuth.ring)" } else { "$($env:PIM_UPDATE_RING)" })
+              source = "$($script:PimRingSource)"; carried = $false }
 }
 
 # ---- SEC-LANE-1 (owner 2026-11-14) -- WHAT THIS INSTALL RUNS, REPORTED BY THE INSTALL ITSELF ----------------------------------
@@ -1266,6 +1331,21 @@ function Save-PimUpdaterRevisions {
     } catch { Say "revisions: not checked ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray' }
 }
 
+# ---- RING-AUTHORITY-1 4(c) (Invardia 2026-12-04: "per-run converges that do not depend on the ring still run") ----------------
+# Review of 3.1.82, lupd round 3: the malformed / refused / busy exits of the ring check skipped the per-run steps the quiet
+# exit runs. These three need no ring and make no Invardia call (ARM + the install's own registry + the store), so they run on
+# every one of those exits, in the quiet exit's order: the leftover caj-pim-secupdate removal BEFORE the outcome record, the
+# running images and the revisions AFTER it (they write into the run record). Best effort: never changes the exit.
+function Invoke-PimUpdaterRingFreeSteps {
+    param([Parameter(Mandatory)][ValidateSet('before-outcome', 'after-outcome')][string]$Phase)
+    if ($Phase -eq 'before-outcome') {
+        if (Get-Command Invoke-PimUpdaterSecUpdateRemoval -ErrorAction SilentlyContinue) { [void](Invoke-PimUpdaterSecUpdateRemoval) }
+        return
+    }
+    Save-PimUpdaterRunningImages -MaxAgeMinutes 360   # SEC-LANE-1
+    Save-PimUpdaterRevisions -MaxAgeMinutes 360       # SEC-PATCH-PIPELINE-1 pt 6
+}
+
 # ---- SCHEMA-QUIESCE-818 (framework 8.18; owner 2026-11-05 "it can destroy schema") -- NO DATABASE CHANGE UNDER A RUN -------
 # An update never cancels a running run and never changes the database schema under one: before ANY DDL this run makes it
 # reads the executions of the install's PIM jobs (the same ARM read as its own, engine/_shared/PIM-SchemaQuiesce.ps1), holds
@@ -1337,7 +1417,7 @@ function Stop-PimUpdaterHungExecution {
     # Content-Type only when a body is given, and ARM answers a body-less POST .../stop with HTTP 415 (no error body) -- read on
     # a ring-2 install 2026-11-28: every 15-min retry failed that way until the hung run hit its 24 h replica timeout. The Manager's
     # cancel (Open-PimManager) and Stop-PimAcaJobExecutions already send -Body @{}.
-    $null = Invoke-PimArm -Method POST -Path "$shBase/executions/$Execution/stop" -ApiVersion '2024-03-01' -Body @{}
+    $null = Invoke-PimArm -Method POST -Path "$shBase/executions/$Execution/stop" -ApiVersion '2025-01-01' -Body @{}
     $shSt = ''
     for ($shI = 0; $shI -lt 12; $shI++) {
         Start-Sleep -Seconds 10
@@ -1570,6 +1650,7 @@ $ring = "$($env:PIM_UPDATE_RING)".Trim()
 # unchanged. PIM-InvardiaUpdate.ps1 has the rules.
 $updSource = "$($env:PIM_UPDATE_SOURCE)".Trim().ToLowerInvariant()
 $script:PimInvardiaContext = ''; $script:PimInvardiaSequence = 0; $script:PimInvardiaApplied = 0; $script:PimInvardiaAhead = $false
+$script:PimInvardiaManifest = $null   # COMMUNITY-IMAGE-PATCH-1 (b): the verified signed manifest of this run's pull (Pro or Community)
 # SEC-95 (SECAUDIT-1, the cloud updater's half): WHICH source this run may read (PIM-UpdateSource.ps1 Resolve-PimUpdateSourceMode).
 # UPDATE-SIGNED-ONLY-1 (owner 2026-11-24): Invardia (signed, Pro or Community) is the ONLY source. The unsigned storage
 # container (PIM_UPDATE_SOURCE=pim-src / blob) was removed: it is REFUSED below, like a container ADDRESS without a source
@@ -1605,6 +1686,10 @@ function Get-PimUpdateNowRingApproval {
     <# The version THIS ring approves right now, read the way the normal run reads it, without downloading anything:
        @{ version; reason }. '' = nothing approved / not readable (the signal then starts nothing). #>
     param([string]$Cs)
+    # UPDATE-RETRY-AFTER-1: a check that met a 503 / 429 makes no further Invardia call; RING-AUTHORITY-1: a refused head
+    # check pulls nothing. $ring is this execution's EFFECTIVE ring (the ring /head named).
+    if ($script:PimInvardiaBusy -or ($script:PimRingAuth -and $script:PimRingAuth.busy)) { return @{ version = ''; reason = 'Invardia asked to wait (503 / 429) in this check -- not asked again until the next check' } }
+    if ($script:PimRingAuth -and ($script:PimRingAuth.refused -or $script:PimRingAuth.malformed)) { return @{ version = ''; reason = "$($script:PimRingAuth.line)" } }
     try {
         if ($updSource -eq 'invardia') {
             $lic = ConvertTo-PimInvardiaLicenceText -Value (Get-PimSqlSetting -ConnectionString $Cs -Name 'License')
@@ -1616,7 +1701,8 @@ function Get-PimUpdateNowRingApproval {
             # INV-S16: the install's lasting id, READ from the store (the updater never creates one); none = no header
             $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { $iid = Resolve-PimInvardiaInstallId -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $Cs -Name $n } }
             $p = Invoke-PimInvardiaManifestPull -Http { param($m, $u, $bd, $h) Invoke-PimLicenceHttp -Method $m -Url $u -Body $bd -Headers $h } `
-                     -BaseUrl $b -InstallKey $k -LicenceText $lic -Ring $ringN -InstallId $iid
+                     -BaseUrl $b -InstallKey $k -LicenceText $lic -Ring $ringN -InstallId $iid -Retry ([bool]$script:PimInvardiaRetryOn)
+            if ($p.busy) { $script:PimInvardiaBusy = $true }
             if ($p.status -eq 204) { return @{ version = ''; reason = 'Invardia has nothing released for this ring' } }
             if ($p.status -ne 200) { return @{ version = ''; reason = "the ring's manifest could not be read ($($p.reason))" } }
             $v = Test-PimInvardiaManifest -Response $p.body -AppliedSequence ([int]$seq.applied) -RunningVersion "$($script:PimRunningVersion)" -Ring $ringN
@@ -1635,6 +1721,42 @@ function Get-PimUpdateNowRingApproval {
         # UPDATE-SIGNED-ONLY-1: the unsigned storage-container channel was removed -- only the signed Invardia manifests approve.
         return @{ version = ''; reason = 'this environment has no ring source to approve a version' }
     } catch { return @{ version = ''; reason = "the ring's approval could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+function Get-PimUpdateNowPatchApproval {
+    <# IPRC-HEAD-FAST-1: the approval of a quick slot let through by the /head answer's imagePatch -- the manifest pull WITH
+       runningVersion (Pro POST /manifest, or the Community channel), then the SAME install-side check the nightly run uses
+       (Get-PimUpdateNowPatchDecision: Test-PimInvardiaManifest + Get-PimInvardiaImagePatchChoice + Select-PimInvardiaRingOrPatch).
+       Nothing downloaded. @{ ok; version; sequence; line }; ok only for a verified image-only patch of the running version. #>
+    param([string]$Cs)
+    $pre = "update now: the image-only patch of the running $($script:PimRunningVersion)"
+    if ($script:PimInvardiaBusy -or ($script:PimRingAuth -and $script:PimRingAuth.busy)) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- Invardia asked to wait (503 / 429) in this check; not started" } }
+    if ($script:PimRingAuth -and ($script:PimRingAuth.refused -or $script:PimRingAuth.malformed)) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- $($script:PimRingAuth.line)" } }
+    try {
+        $ringN = -1; if (-not [int]::TryParse($ring, [ref]$ringN) -or $ringN -lt 0 -or $ringN -gt 3) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- no update ring ('$ring'); not started" } }
+        $b = ''; try { $b = "$(Get-PimSqlSetting -ConnectionString $Cs -Name 'LicenceRequestBaseUrl')".Trim() } catch { }
+        $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
+        $dArgs = @{ RunningVersion = "$($script:PimRunningVersion)"; Ring = $ringN; HighestKnownVersion = $(if ($hk.Count) { "$($hk[0])" } else { '' })
+                    AllowDowngrade = ("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1'); AllowMajor = ("$($env:PIM_UPDATE_ALLOW_MAJOR)".Trim() -eq '1') }
+        if ($updSource -eq 'invardia') {
+            $lic = ConvertTo-PimInvardiaLicenceText -Value (Get-PimSqlSetting -ConnectionString $Cs -Name 'License')
+            if (-not "$lic".Trim()) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- no licence in the store; not started" } }
+            $k = Resolve-PimInvardiaInstallKey -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $Cs -Name $n }
+            $seq = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring
+            if ([int]$seq.unprovenLegacy -gt 0) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- the replay watermark needs a decision (see the nightly run); not started" } }
+            $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { $iid = Resolve-PimInvardiaInstallId -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $Cs -Name $n } }
+            $p = Invoke-PimInvardiaManifestPull -Http { param($m, $u, $bd, $h) Invoke-PimLicenceHttp -Method $m -Url $u -Body $bd -Headers $h } `
+                     -BaseUrl $b -InstallKey $k -LicenceText $lic -Ring $ringN -InstallId $iid -Retry ([bool]$script:PimInvardiaRetryOn) -RunningVersion "$($script:PimRunningVersion)"
+            if ($p.busy) { $script:PimInvardiaBusy = $true }
+            return (Get-PimUpdateNowPatchDecision -Status ([int]$p.status) -Body $p.body -PullReason "$($p.reason)" -AppliedSequence ([int]$seq.applied) -Kind 'code' @dArgs)
+        }
+        if ($updSource -eq 'invardia-community') {
+            $seq = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring -Kind 'community'
+            $p = Invoke-PimInvardiaCommunityPull -BaseUrl $b -Ring $ringN -RunningVersion "$($script:PimRunningVersion)"
+            if ($p.busy) { $script:PimInvardiaBusy = $true }
+            return (Get-PimUpdateNowPatchDecision -Status ([int]$p.status) -Body $p.body -PullReason "$($p.reason)" -AppliedSequence ([int]$seq.applied) -Kind 'community' @dArgs)
+        }
+        return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- this environment has no signed Invardia source; not started" }
+    } catch { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- could not be checked ($((("$($_.Exception.Message)") -split "`n")[0])); not started" } }
 }
 # ---- OPEN-01 (framework "SUPPORT ACCESS" points 1 + 2) -- INVARDIA'S CONSENT CHANNEL, ON EVERY RUN ----------------------
 # EVERY execution -- the nightly run, a hand-started one and each 15-minute "update now" check (it exits just below) -- asks
@@ -1713,6 +1835,76 @@ try {
 # set time, taken back by that job. The updater no longer puts the Support app into the SQL admin GROUP (and since framework
 # G5a, 3.1.26, it holds no PIM-for-Groups right to do so -- the step could only refuse); its library is deleted.
 
+# ---- 2-ao. WEBAPP-ONDEMAND-1 points 2 + 5 / WEBAPP-ALWAYSON-APPLY-1 (owner 2026-11-29 / 2026-12-04) -- 24x7 OR ON DEMAND ------
+# The UPDATER applies the choice; the web identity only stores it (pim.Settings 'WebAppAlwaysOn', Settings page). Order: the
+# setting, else the app's tag invardia-webapp-alwayson (the install parameter), else the product default = ON DEMAND (min
+# replicas 0) -- an existing install that never chose moves to on demand here (point 5, owner 2026-11-29; gated by
+# Get-PimWebAppAlwaysOnMoveUnchosen); a chosen 24x7 is kept. Every run, the
+# 15-minute check too, so a change in Settings is applied within 15 minutes: ONE PATCH of min replicas (+ the tag when the
+# setting / tag decided), read back (engine/_shared/PIM-WebAppAlwaysOn.ps1). The Contributor the updater holds on the PIM
+# resource group (PIM-RightsList.ps1) -- no new right. SILENT when nothing changes (the quick check stays ONE line); a
+# setting that cannot be read changes nothing (a chosen 24x7 is never lowered on a failed read). Never fails the update.
+try {
+    if ($app) {
+        $aoCs = Get-PimUpdaterStoreCsHealed
+        $aoSet = $null; $aoRead = $true
+        if ("$aoCs".Trim()) { try { $aoSet = Get-PimSqlSettingRaw -ConnectionString $aoCs -Name (Get-PimWebAppAlwaysOnSettingName) } catch { $aoRead = $false; Say "  web app 24x7 / on demand: the setting could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing changed this run" 'Yellow' } }
+        if ($aoRead) {
+            $aoArm = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
+            $ao = Invoke-PimWebAppAlwaysOnApply -SubscriptionId $sub -ResourceGroup $rg -AppName $managerApp -Arm $aoArm -Setting $aoSet -ApiVersion $script:PimAcaApi
+            if ($ao.changed -or -not $ao.ok) {
+                Say "web app: $($ao.detail)" $(if (-not $ao.ok) { 'Yellow' } else { 'Cyan' })
+                if ("$($ao.note)") { Say "  web app: WARNING: $($ao.note)" 'Yellow' }
+            }
+            if ($ao.changed -and $ao.app) { $app = $ao.app }   # the fact below records what the app declares NOW
+        }
+    }
+} catch { Say "  web app 24x7 / on demand: not applied ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
+
+# ---- 2-ms. WEBAPP-ONDEMAND-1 (PIM's PROOF 2026-12-04, steps E / F / I) -- THE MANAGER'S THREE START STEPS, RUN BY THE UPDATER ---
+# A cold start of a web app scaled to zero only serves pages, so the settings seed (E), the policy-template upgrade (F) and the
+# web app's identity record for the engine (I) are run HERE, each read back, recorded as pim.Settings 'ManagerStartSteps'
+# (engine/_shared/PIM-ManagerStartSteps.ps1). Due once per updater version (and every 6 h); never from an updater older than
+# the Manager (the follow-up run on the new updater does it). Silent when not due. Never fails the update.
+try {
+    $msCs = $(if ($app) { Get-PimUpdaterStoreCsHealed } else { $null })
+    if ($app -and "$msCs".Trim()) {
+        $msVer = ''; try { $msVer = "$(Get-Content -LiteralPath (Join-Path $solRoot 'VERSION') -Raw -ErrorAction Stop)".Trim() } catch { $msVer = '' }
+        $msAct = @(); $msActFile = Join-Path $solRoot 'tools/pim-activator/_PimActivatorBuild.ps1'
+        if (Test-Path -LiteralPath $msActFile) { $msAct = @(Get-PimActivatorAppNamesFromSource -Text (Get-Content -LiteralPath $msActFile -Raw)) }
+        $msGrp = ''; try { $msGrp = "$(Get-PimInstallName -Role sqlAdminGroup)" } catch { $msGrp = '' }
+        $msSeed = $(if ($global:PIM_NamingConventions -is [hashtable]) { $global:PIM_NamingConventions } else { @{} })
+        $ms = Invoke-PimManagerStartSteps -App $app -OwnVersion $msVer -RunningVersion "$($script:PimRunningVersion)" -Seed $msSeed `
+                  -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $msCs -Name $n } `
+                  -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $msCs -Name $n -ValueJson $j } `
+                  -SeedSettings { Import-PimSettingsSeed -ConnectionString $msCs -Seed $msSeed } `
+                  -PolicyTemplates { Initialize-PimPolicyTemplateStore -ConnectionString $msCs -TemplateDir (Join-Path $solRoot 'templates/policy') -Actor 'system:updater' } `
+                  -ReadBreakGlass { @(@(Get-PimSqlSetting -ConnectionString $msCs -Name 'BreakGlassAccounts') + @("$(Get-PimManagerAppEnvValue -App $app -Name 'PIM_BREAKGLASS_ACCOUNTS')" -split '[;,]')) } `
+                  -ActivatorAppNames $msAct -SqlAdminGroupName $msGrp
+        if ($ms.ran) {
+            foreach ($l in @($ms.lines)) { Say "  manager start steps: $l" $(if ("$l" -match 'FAILED|not written') { 'Yellow' } else { 'DarkGray' }) }
+            Say ("manager start steps ($($ms.reason)): " + $(if ($ms.ok) { 'done, each read back' } else { 'NOT all done -- the next run tries again' })) $(if ($ms.ok) { 'Cyan' } else { 'Yellow' })
+        } elseif (-not $ms.ok) { Say "  manager start steps: $($ms.reason)" 'Yellow' }
+    }
+} catch { Say "  manager start steps: not run ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
+
+# ---- 2-sj. SECAUDIT-1a 4c (framework) / WEBAPP-ONDEMAND-1 point 3 -- THE UPDATER SWEEPS ENDED SUPPORT GRANTS, EVERY RUN ------
+# An independent sweeper beside the grant job (at the grant's end) and the hourly uplink job (every run): the web app no
+# longer sweeps (it sleeps when on demand), so this run -- the 15-minute check too -- closes every time-limited support grant
+# past its end through the SIGNED procedure [pimsupport].[usp_SupportRevoke] @Mode = 'expired'. The updater's OWN database
+# user executes it with the right it already holds (db_owner on PIM's database, owner decision d4a324be); no right is added.
+# Silent when nothing ended; a problem is reported ONCE (engine/_shared/PIM-UpdaterSupportSweep.ps1). Never fails the update.
+try {
+    $sjCs = $(if (Get-Command Invoke-PimUpdaterSupportSweep -ErrorAction SilentlyContinue) { Get-PimUpdaterStoreCsHealed } else { '' })   # loaded at the top; absent only in a test harness
+    if ("$sjCs".Trim()) {
+        $sjRes = Invoke-PimUpdaterSupportSweep -Sql { param($q) Invoke-PimSqlScalar -ConnectionString $sjCs -Sql $q } `
+                    -Audit { param($a) Write-PimSqlAuditEvent -ConnectionString $sjCs -Actor $selfJob -ActorSource 'update' -Action "$($a.action)" -Target "$($a.target)" -After $a -Result "$($a.result)" } `
+                    -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $sjCs -Name $n } `
+                    -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $sjCs -Name $n -ValueJson $j } `
+                    -Say { param($t, $c) Say $t $c }
+    }
+} catch { Say "  support access: the updater's sweep did not run ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
+
 # ---- WEBAPP-ONDEMAND-1 point 4 (owner 2026-12-04 via Invardia: "make sure all solutions report it daily") -- REPORTING ONLY --
 # The Manager app as THIS run already read it ($app above: no extra ARM call) -> pim.Settings 'WebAppSizingFact' { readUtc; name;
 # minReplicas; maxReplicas; cpu; memoryGi; alwaysOnTag }, written when it changed or is 6 h old; the heartbeat sends it as Sizing
@@ -1727,6 +1919,7 @@ try {
 } catch { Say "  web app sizing: not recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'DarkGray' }   # never silent (Test-PimCodeAudit SWALLOWED-MUTATION)
 
 $script:PimUpdateNowSignal = $null
+$script:PimUpdateNowPatchOnly = $null   # IPRC-HEAD-FAST-1: a quick slot that rolls ONLY the verified image patch of the running code
 $script:PimUpdateRollRetry = $null   # ROLL-RETRY-1: the retry decision when THIS quick run retries a roll the quiesce held
 $unEnabled = Test-PimUpdateNowEnabled -Ring $ring -Value "$($env:PIM_UPDATE_NOW)"
 $unNightly = "$($env:PIM_UPDATE_NIGHTLY_UTC)".Trim()
@@ -1756,6 +1949,61 @@ if ($unNightly) {
     }
     $unKind = Get-PimUpdaterRunKind -NightlyUtc $unNightly -StartUtc $unStart -Executions $unExecs -OwnExecution $unOwnExec -ToleranceSeconds $unTol -Enabled $unEnabled -NightlyDays $unNightlyDays
 }
+
+# ---- UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04) -- WHICH CALLS OF THIS EXECUTION WAIT AND ASK AGAIN ----------------
+# The nightly full run (and a legacy full run) waits on a 503 / 429 (Retry-After, <= 120 s, 3 attempts): a miss costs a night.
+# The 15-minute quick check's calls and a "Run now" started by a person are ONE call each (the answer is final).
+# NOTE: Get-PimUpdaterRunKind's 'manual' is ANY execution off the schedule -- a person's "Run now" AND a machine-started one
+# (the Manager's Run now / wake, an ops start). They all make ONE call per Invardia request and leave the waits to the nightly
+# run; a quick slot that a signal turns into an update (UPDATE-NOW) keeps the quick slot's one-call rule too.
+$script:PimInvardiaRetryOn = ("$($unKind.kind)" -in @('nightly', 'legacy'))
+
+# ---- RING-AUTHORITY-1 (framework; owner 2026-11-30 "Invardia's record (Recommended)") -- THIS RUN'S EFFECTIVE RING -------------
+# A PRO install (PIM_UPDATE_SOURCE=invardia) asks POST /head WITHOUT a ring, ONCE per execution: Invardia answers for its RECORDED
+# ring and names it; that ring is the ring of everything below (the manifest pull, its replay watermark, the update track, the
+# run record and so the heartbeat's Ring) -- PIM_UPDATE_RING only on the fallbacks (Invardia not reached, 409 noRingOnRecord,
+# 422 from an older Invardia). A 401 / 403 / 404 is a refusal and a 200 without a usable ring is malformed: nothing is pulled
+# (the full run stops below; the ring's approval reader answers nothing). The quick check uses THIS
+# answer as its /head answer (no second call). The anonymous Community channel keeps its own ring (point 1: out of scope).
+# Recorded as UpdateState.updateRingSource -> heartbeat Update.ringSource ('record' | 'own').
+$script:PimOwnRing = $ring
+$script:PimRingAuth = $null
+$script:PimRingSource = ''
+$script:PimInvardiaBusy = $false   # UPDATE-RETRY-AFTER-1: this execution met a 503 / 429 -> no further Invardia update call
+if ($updSource -eq 'invardia') {
+    try {
+        if (-not (Get-Command Resolve-PimInvardiaRingAuthority -ErrorAction SilentlyContinue)) {
+            . (Join-Path $solRoot 'engine\_shared\PIM-LicenceRequest.ps1')
+            . (Join-Path $solRoot 'engine\_shared\PIM-InvardiaUpdate.ps1')
+        }
+        $raCs = Get-PimUpdaterStoreCsHealed
+        $raGet = $(if ("$raCs".Trim()) { { param($n) Get-PimSqlSetting -ConnectionString $raCs -Name $n } } else { $null })
+        $raKey = Resolve-PimInvardiaInstallKey -GetSetting $raGet
+        $raLic = ''; $raIid = ''; $raBase = ''
+        if ($raGet) {
+            try { $raLic = ConvertTo-PimInvardiaLicenceText -Value (& $raGet 'License') } catch { $raLic = '' }
+            if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { try { $raIid = Resolve-PimInvardiaInstallId -GetSetting $raGet } catch { $raIid = '' } }
+            try { $raBase = "$(& $raGet 'LicenceRequestBaseUrl')".Trim() } catch { $raBase = '' }
+        }
+        # IMAGE-PATCH-FOR-RUNNING-CODE-1: the head call names the code version this install RUNS (its Manager image's tag; not a
+        # release version = left out) -- Invardia's first ask starts making the image-only patch of exactly that version
+        $script:PimRingAuth = Resolve-PimInvardiaRingAuthority -BaseUrl $raBase -InstallKey $raKey -LicenceText $raLic -InstallId $raIid -OwnRing $script:PimOwnRing -Retry $script:PimInvardiaRetryOn -RunningVersion "$($script:PimRunningVersion)"
+        $script:PimRingSource = "$($script:PimRingAuth.ringSource)"
+        $script:PimInvardiaBusy = [bool]$script:PimRingAuth.busy
+        if ("$($script:PimRingAuth.ring)" -and "$($script:PimRingAuth.ring)" -ne $ring) {
+            $ring = "$($script:PimRingAuth.ring)"
+            # UPDATE NOW's default follows the ring (Test-PimUpdateNowEnabled), so it is read again for the effective ring
+            $unEnabled = Test-PimUpdateNowEnabled -Ring $ring -Value "$($env:PIM_UPDATE_NOW)"
+            if (-not (ConvertFrom-PimUpdateNowDays -Text $unNightlyDays).every) { $unEnabled = $false }
+        }
+        # the 15-minute check stays ONE line: the ring line is said only on a full run (the quick line names the ring)
+        if ($unKind.kind -ne 'quick') { Say $script:PimRingAuth.line $(if ($script:PimRingAuth.refused -or $script:PimRingAuth.malformed -or $script:PimRingAuth.busy) { 'Yellow' } else { 'DarkGray' }) }
+    } catch {
+        $script:PimRingAuth = $null; $script:PimRingSource = 'own'
+        if ($unKind.kind -ne 'quick') { Say "update ring: not asked ($((("$($_.Exception.Message)") -split "`n")[0])) -- this run uses its own ring $ring" 'Yellow' }
+    }
+}
+
 if ($unKind.kind -eq 'quick') {
     $unCs = Get-PimUpdaterStoreCsHealed
     # STUCK-RUN-TELEMETRY-1 (3) (owner 2026-11-28): every 15 minutes, not only while an update waits -- silent when nothing has
@@ -1786,11 +2034,15 @@ if ($unKind.kind -eq 'quick') {
     # (unchanged); a Community install with its key sends kind community and no licence (Get-PimUpdateNowHeadKind), and
     # Invardia answers the "Update now" mark. No key = no call (Invoke-PimUpdateNowQuickCheck's own gate).
     $unHeadKind = Get-PimUpdateNowHeadKind -UpdateSource $updSource
-    $unHead = { if ($unRingN -lt 0 -or $unRingN -gt 3) { @{ status = 0 } } else { Invoke-PimInvardiaUpdateHead -BaseUrl $unBase -InstallKey $unKey -LicenceText $unLic -Ring $unRingN -InstallId $unIid -Kind $unHeadKind } }
+    # RING-AUTHORITY-1: a Pro install's /head was asked ONCE above, ring-less (Resolve-PimInvardiaRingAuthority) -- that answer
+    # IS the quick check's answer ($unRingN is already the ring it named). A Community install asks with its own channel ring.
+    $unHead = { if ($unHeadKind -eq 'code' -and $script:PimRingAuth -and $null -ne $script:PimRingAuth.head) { $script:PimRingAuth.head }
+                elseif ($unRingN -lt 0 -or $unRingN -gt 3) { @{ status = 0 } }
+                else { $unHh = Invoke-PimInvardiaUpdateHead -BaseUrl $unBase -InstallKey $unKey -LicenceText $unLic -Ring $unRingN -InstallId $unIid -Kind $unHeadKind -RunningVersion "$($script:PimRunningVersion)"; if ($unHh.busy) { $script:PimInvardiaBusy = $true }; $unHh } }
     $unQ = Invoke-PimUpdateNowQuickCheck -Enabled $unEnabled -InstallKey $unKey -Ring $ring -RunningVersion "$($script:PimRunningVersion)" `
                -Hold ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1') -StrictActive $unStrict -StrictUntil $unStrictUntil `
                -Head $unHead `
-               -Signal { param($et) if ($unRingN -lt 0 -or $unRingN -gt 3) { @{ status = 0 } } else { Invoke-PimInvardiaUpdateSignal -BaseUrl $unBase -InstallKey $unKey -Ring $unRingN -ETag $et } } `
+               -Signal { param($et) if ($unRingN -lt 0 -or $unRingN -gt 3 -or ($script:PimRingAuth -and $script:PimRingAuth.busy)) { @{ status = 0 } } else { Invoke-PimInvardiaUpdateSignal -BaseUrl $unBase -InstallKey $unKey -Ring $unRingN -ETag $et } } `
                -UpdateWindow "$($env:PIM_UPDATE_WINDOW)" -NightlyUtc $unNightly `
                -GetState $unGet -SetState $unSet `
                -IsRunning { Get-PimUpdateNowOtherRunning -Executions $unExecs -OwnExecution $unOwnExec } `
@@ -1894,6 +2146,22 @@ if ($unKind.kind -eq 'quick') {
     # ROLL-RETRY-1: a retry runs the normal update below -- no signal is consumed, nothing is marked handled.
     if (-not $script:PimUpdateRollRetry) {
         if (-not $unSet) { Say 'update now: a signal, but there is no store to record it in (at most one update per signal) -- not started' 'Yellow'; exit 0 }
+        if ($unQ.imagePatch) {
+            # IPRC-HEAD-FAST-1: the slot was let through by /head's imagePatch -- the SAME install-side check of the SIGNED patch
+            # the nightly uses decides (never the ring's approval: the ring serves another version). Not ok = nothing marked,
+            # exit 0 (the next slot / the nightly run asks again). Ok = this run rolls ONLY that patch, on the image-only path.
+            $unPa = Get-PimUpdateNowPatchApproval -Cs $unCs
+            if (-not $unPa.ok) { Say "$($unPa.line)" 'DarkGray'; exit 0 }
+            # never a force here (a force is a code release, not this path): no run is stopped; mark FIRST, update second
+            $unPaMarked = Set-PimUpdateNowHandled -GetState $unGet -SetState $unSet -Signal $unQ.signal
+            if (-not $unPaMarked) { Say 'update now: the start could not be recorded -- not started (the nightly run takes it)' 'Yellow'; exit 0 }
+            Say $unQ.line 'Cyan'
+            Say $unPa.line 'Cyan'
+            $script:PimUpdateNowSignal = $unQ.signal
+            $script:PimUpdateNowPatchOnly = [pscustomobject]@{ version = "$($unPa.version)"; patchOf = "$($unQ.patchOf)" }
+        }
+    }
+    if (-not $script:PimUpdateRollRetry -and -not $script:PimUpdateNowPatchOnly) {
         $unAp = Get-PimUpdateNowRingApproval -Cs $unCs
         # 3.1.72 review N1/C1: a run let through by an IMAGE-ONLY signal (UPDATE NOW on or off) starts only when the ring
         # approves an image-only build of the RUNNING version; otherwise exit 0 below ("waits for the nightly window").
@@ -2061,18 +2329,66 @@ if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and -not $script:PimUpdateForce) {
     $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
     if ($hk.Count) { $highestKnown = "$($hk[0])" }
     $allowMajor = ("$($env:PIM_UPDATE_ALLOW_MAJOR)".Trim() -eq '1')   # PUB-8: the owner's planned major, for one run
+    # RING-AUTHORITY-1 4(c): a MALFORMED head answer (a 200 without a usable ring) changes nothing this run -- no update, no
+    # fallback to the own ring -- and is said once in the run record (attention, exit 0); the next run asks again.
+    if (-not $invCommunity -and $script:PimRingAuth -and $script:PimRingAuth.malformed -and "$invKey".Trim()) {
+        $raWhy = "$($script:PimRingAuth.line)"
+        Say "Invardia: $raWhy" 'Yellow'
+        $script:PimRingApproved = ''; $script:PimRingApprovedReason = "Invardia: $raWhy"
+        Invoke-PimUpdaterRingFreeSteps -Phase 'before-outcome'   # 4(c): the per-run steps that need no ring still run
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'attention' -ErrorText "Invardia: $raWhy"
+        Invoke-PimUpdaterRingFreeSteps -Phase 'after-outcome'
+        exit 0
+    }
+    # RING-AUTHORITY-1 4(c) (framework changed 2026-12-06: "the updater reports state 'waiting'"; UPDATE-RETRY-AFTER-1): a check
+    # that met a 503 / 429 (after its waits) ENDS -- no own ring, no pull, no further Invardia call -- and is WAITING, not failed:
+    # Invardia answered "busy / slow down", nothing is wrong at the install (a Failed execution would feed the watchdog and the
+    # run alerts). Exit 0, telemetry 'skipped'; the next scheduled run asks again.
+    if (-not $invCommunity -and $script:PimRingAuth -and -not $script:PimRingAuth.refused -and ($script:PimRingAuth.busy -or $script:PimInvardiaBusy) -and "$invKey".Trim()) {
+        $raWhy = "$($script:PimRingAuth.line)"
+        Say "Invardia: $raWhy" 'DarkGray'
+        $script:PimRingApproved = ''; $script:PimRingApprovedReason = "Invardia: $raWhy"
+        Invoke-PimUpdaterRingFreeSteps -Phase 'before-outcome'   # 4(c): the per-run steps that need no ring (no Invardia call) still run
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'waiting' -ErrorText "Invardia: $raWhy" -TelemetryOutcome 'skipped'
+        Invoke-PimUpdaterRingFreeSteps -Phase 'after-outcome'
+        exit 0
+    }
+    # RING-AUTHORITY-1: a refused head check (401 / 403 / 404) pulls nothing -- never a fallback to the own ring = FAILED as before.
+    if (-not $invCommunity -and $script:PimRingAuth -and ($script:PimRingAuth.refused -or $script:PimRingAuth.busy -or $script:PimInvardiaBusy) -and "$invKey".Trim()) {
+        $raWhy = "$($script:PimRingAuth.line)"
+        Say "Invardia: $raWhy" 'Red'
+        $script:PimRingApproved = ''; $script:PimRingApprovedReason = "Invardia: $raWhy"
+        Invoke-PimUpdaterRingFreeSteps -Phase 'before-outcome'   # 4(c): the per-run steps that need no ring (no Invardia call) still run
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ErrorText "Invardia: $raWhy"
+        Invoke-PimUpdaterRingFreeSteps -Phase 'after-outcome'
+        exit 1
+    }
     if ($invCommunity) {
         $t = Get-PimInvardiaCommunityTarget -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
                 -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $lastBuilt -Ring $ring `
-                -HighestKnownVersion $highestKnown -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor
+                -HighestKnownVersion $highestKnown -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
+                -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)"
     } else {
+    # RING-AUTHORITY-1: $ring is the EFFECTIVE ring (the ring /head named; PIM_UPDATE_RING only on the fallbacks) -- the pull asks
+    # for exactly that ring and the signed manifest must name it. UPDATE-RETRY-AFTER-1: the nightly run's pull + archive wait.
     $t = Get-PimInvardiaUpdateTarget -Http { param($m, $u, $b, $h) Invoke-PimLicenceHttp -Method $m -Url $u -Body $b -Headers $h } `
             -InstallKey $invKey -InstallId $invId -LicenceText $licText -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
             -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $lastBuilt -Ring $ring `
             -UnprovenLegacySequence ([int]$seqRes.unprovenLegacy) -HighestKnownVersion $highestKnown `
-            -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor   # UPDATE-1.7: this environment's own ring
+            -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
+            -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)"
     }
+    # IMAGE-PATCH-FOR-RUNNING-CODE-1: -PatchRunningVersion = the running image's version; a target with imagePatch is the verified
+    # image-only <running>.N Invardia offered beside the ring's answer -- it rolls on the image-only path below
+    # (Get-PimImageOnlyUpdateDecision: no schema step), its sequence is the running version's own (the watermark stays).
     Say "Invardia: $($t.reason)" $(if ($t.ok) { 'DarkGray' } elseif ($t.attention -or $t.noKey) { 'Yellow' } else { 'Red' })
+    # IPRC-HEAD-FAST-1: a quick slot let through by /head's imagePatch rolls ONLY the verified image-only patch of the running
+    # code -- anything else the pull chose (the ring's code release, a hold, ahead, a failed pull) moves NOTHING here; the
+    # nightly run decides it. The patch itself goes on below on the image-only path (Get-PimImageOnlyUpdateDecision).
+    if ($script:PimUpdateNowPatchOnly -and -not ($t.ok -and $t.imagePatch -and (Test-PimUpdateNowImageOnly -Running "$($script:PimRunningVersion)" -Target "$($t.version)"))) {
+        Say "update now: the 15-minute slot was for the image-only patch $($script:PimUpdateNowPatchOnly.version) of the running $($script:PimRunningVersion), but the pull chose '$($t.version)' ($($t.reason)) -- nothing moved (a code release is never taken by the 15-minute check; the nightly run decides)" 'Yellow'
+        exit 0
+    }
     $script:PimRingApproved = "$($t.version)"; $script:PimRingApprovedReason = "Invardia: $($t.reason)"
     $script:PimInvardiaAhead = [bool]$t.ahead
     if ($t.noKey) {
@@ -2115,6 +2431,7 @@ if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and -not $script:PimUpdateForce) {
     }
     $targetVer = "$($t.version)"
     $script:PimInvardiaContext = "$($t.contextPath)"; $script:PimInvardiaSequence = [int]$t.sequence
+    $script:PimInvardiaManifest = $t.manifest   # COMMUNITY-IMAGE-PATCH-1 (b): Pro and Community alike -> Get-PimImageOnlyUpdateDecision -Manifest
     # The plan builds only when it has a source; the Invardia archive IS the source (already verified + re-packed above).
     if ($targetVer) { $srcUrlTpl = 'invardia://pim-manager-src-{version}' }
 } elseif ($ring -and -not $srcUrlTpl) {
@@ -2401,7 +2718,9 @@ try {
     # swaps images only. No DDL, no database-access converge and no SCHEMA-QUIESCE wait: a running PIM job keeps its image and
     # never holds a security patch back. Decided by Get-PimImageOnlyUpdateDecision (PIM-UpdateLifecycle.ps1), from the
     # version names alone; release-pim-fix.ps1 refuses a 4-part version that changes anything but the image inputs.
-    $script:PimImageOnly = Get-PimImageOnlyUpdateDecision -RunningVersion $(if ($ref) { "$($ref.tag)" } else { '' }) -TargetVersion $tgtVerForSchema
+    # COMMUNITY-IMAGE-PATCH-1 (b) (3.1.84): the SAME decision for a Community install (PIM_UPDATE_SOURCE=invardia-community) -- a
+    # 4-part image-only version swaps images only there too; a signed manifest that says the release is NOT image-only is a full update.
+    $script:PimImageOnly = Get-PimImageOnlyUpdateDecision -RunningVersion $(if ($ref) { "$($ref.tag)" } else { '' }) -TargetVersion $tgtVerForSchema -Manifest $script:PimInvardiaManifest
     if ($script:PimImageOnly.imageOnly) {
         $script:PimSchemaDeferred = $null
         Say "  schema step skipped: $($script:PimImageOnly.reason)" 'Green'
@@ -2836,7 +3155,7 @@ try {
 # before the roll). An ARM GET only; nothing is written or started. Never fails the update.
 try {
     if ($script:PimDbInitResult -and [bool]$script:PimDbInitResult.present -and -not [bool]$script:PimDbInitResult.onVersion -and "$($script:PimDbInitResult.jobName)".Trim()) {
-        $dbBack = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$($script:PimDbInitResult.jobName)?api-version=2024-03-01"
+        $dbBack = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$($script:PimDbInitResult.jobName)?api-version=2025-01-01"
         $script:PimDbInitResult = Update-PimDbInitResultImage -Result $script:PimDbInitResult -Job $dbBack
         if ($script:PimSetupFacts) {
             $dbF = Get-PimSetupStepDbJobFacts -DbInitResult $script:PimDbInitResult

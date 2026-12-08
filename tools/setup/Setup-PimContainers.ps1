@@ -263,7 +263,13 @@ param(
     # Manager replicas. 0 = SCALE TO ZERO: the GUI costs nothing while nobody is using it and
     # cold-starts on the first request. Nothing is lost by being asleep -- the Manager is a
     # read/write front end over SQL, not a listener that could miss an event.
-    [int]$ManagerMinReplicas = 1,
+    # WEBAPP-ONDEMAND-1 (framework, owner 2026-11-29: "ondemand by default for all solutions"): default 0 (was 1) -- the same
+    # as Invoke-PimDeployAll. The updater keeps it to the customer's choice afterwards (WEBAPP-ALWAYSON-APPLY-1).
+    [int]$ManagerMinReplicas = 0,
+    # WEBAPP-ONDEMAND-1 point 2: the install parameter WebAppAlwaysOn -- 24x7 (min replicas 1), recorded on the Manager app
+    # as the tag invardia-webapp-alwayson = true so every update keeps it. Not given = on demand (the default, no tag).
+    # A switch (survives `pwsh -File`); changed later in PIM Manager > Settings > Features & edition.
+    [switch]$WebAppAlwaysOn,
 
     # §38.2a -- ACA environment exposure.
     # 🪤 A STRING ENUM, NOT [bool] AND NOT [switch], AND THAT IS THE WHOLE POINT.
@@ -418,7 +424,7 @@ if (-not $ManagerApp) { $ManagerApp = 'ca-pim-manager' }
 Step "Target: sub $SubscriptionId / RG $ResourceGroup / env $EnvName / $Location"
 Note "image=$image  subnet=$SubnetName ($SubnetPrefix)  sql=$SqlServerFqdn/$SqlDatabase"
 Note ("mode: $WorkerMode" + $(if ($WorkerMode -eq 'cron') { "  tick='$TickCron' -> $TickJobName" } else { '' }))
-Note ("apps: " + (($Workers | ForEach-Object { $_.name }) -join ', ') + "  (manager min-replicas $ManagerMinReplicas$(if ($ManagerMinReplicas -eq 0) { ' = scale-to-zero' } else { '' }))")
+Note ("apps: " + (($Workers | ForEach-Object { $_.name }) -join ', ') + $(if ($WebAppAlwaysOn) { '  (manager: 24x7, min-replicas 1 -- WebAppAlwaysOn)' } else { "  (manager min-replicas $ManagerMinReplicas$(if ($ManagerMinReplicas -eq 0) { ' = on demand (scale-to-zero)' } else { '' }))" }))
 if ($WhatIfPreference) { Note 'WhatIf — plan only, nothing created.'; }
 
 # SEC-11: exactly ONE credential, and refusing both is not pedantry -- silently preferring one
@@ -1325,6 +1331,8 @@ foreach ($w in $Workers) {
             $wContainer.resources = @{ cpu = [double]::Parse("$($mgrSize.Cpu)", [Globalization.CultureInfo]::InvariantCulture); memory = "$($mgrSize.Memory)" }
             $mgrSizeTags = Get-PimManagerSizingTags -Size $mgrSize
             $wTags = @{}; foreach ($tk in @($mgrSizeTags.Keys)) { if ("$($mgrSizeTags[$tk])".Trim()) { $wTags["$tk"] = "$($mgrSizeTags[$tk])" } }
+            # WEBAPP-ONDEMAND-1 point 2: the choice made at install is recorded on the app (the updater applies setting -> tag -> default)
+            if ($WebAppAlwaysOn) { $wTags['invardia-webapp-alwayson'] = 'true' }
             Note ("Manager web app size: {0} CPU / {1} ({2})" -f $mgrSize.Cpu, $mgrSize.Memory, $mgrSize.Source)
             foreach ($mn in @($mgrSize.Notes)) { Note "  $mn" }
             # The system-assigned identity is kept in BOTH paths: the app still needs its own identity for
@@ -1344,7 +1352,7 @@ foreach ($w in $Workers) {
             # min-replicas 0 = scale to zero: ACA keeps the HTTP scale rule and cold-starts
             # the Manager on the first request. Safe here because the Manager holds NO state
             # of its own -- it is a front end over the SQL store.
-            $wScale = @{ minReplicas = [int]$ManagerMinReplicas; maxReplicas = 1 }
+            $wScale = @{ minReplicas = $(if ($WebAppAlwaysOn) { 1 } else { [int]$ManagerMinReplicas }); maxReplicas = 1 }
             if ($useEngineSecret) { Note "  engine secret: an ACA secret ($engineSecretName) + a secretRef env var -- never clear text in the container spec" }
         } else {
             # worker: same image, scheduler entrypoint. The command is a real ARRAY in the body (the reason the YAML era
@@ -1383,6 +1391,17 @@ foreach ($w in $Workers) {
             throw "container app update failed for '$($w.name)': $($_.Exception.Message)"
         }
         Note 'updated existing'
+        if ($w.entry -eq 'manager' -and $WebAppAlwaysOn) {
+            # WEBAPP-ONDEMAND-1 point 2 on an EXISTING Manager: the choice is recorded as the tag (merged, every other tag kept) and
+            # read back; the UPDATER applies the min replicas on its next run (WEBAPP-ALWAYSON-APPLY-1) -- never this script.
+            try {
+                $aoTagPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$($w.name)/providers/Microsoft.Resources/tags/default"
+                [void](Invoke-PimArm -Method PATCH -Path $aoTagPath -ApiVersion '2021-04-01' -Body @{ operation = 'Merge'; properties = @{ tags = @{ 'invardia-webapp-alwayson' = 'true' } } })
+                $aoBack = Invoke-PimArm -Method GET -Path $aoTagPath -ApiVersion '2021-04-01'
+                if ("$($aoBack.properties.tags.'invardia-webapp-alwayson')" -eq 'true') { Note 'web app 24x7: recorded (tag invardia-webapp-alwayson = true, read back) -- the updater sets one replica always on its next run' }
+                else { Warn 'web app 24x7: the tag invardia-webapp-alwayson did not read back -- choose 24x7 in PIM Manager > Settings > Features & edition' }
+            } catch { Warn "web app 24x7: not recorded ($($_.Exception.Message)) -- choose 24x7 in PIM Manager > Settings > Features & edition" }
+        }
         if ($w.entry -eq 'manager') {
             # read back: the size the Manager declares now, against the decision
             $mgrApp = Get-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $w.name -ErrorAsNull

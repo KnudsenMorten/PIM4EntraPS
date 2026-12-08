@@ -1,5 +1,105 @@
 # What's new in PIM Manager
 
+## 3.1.86 · 2026-12-08 · Security
+
+A maintenance release on Microsoft's newest security update of the base image, with tightened internal checks. Nothing else changes.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update from Microsoft** - Your installation now runs on a Microsoft security update of the base image: dotnet/sdk:10.0-noble. Nothing else changes.
+- **Internal quality checks** - Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you.
+
+## 3.1.85 · 2026-12-08 · Fix-only
+
+A maintenance release with tightened internal checks. Nothing changes in how PIM Manager works for you.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Internal quality checks** - Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you.
+
+## 3.1.84 · 2026-12-08 · Feature update
+
+PIM Manager can start on demand to save cost, your installation gets Microsoft's security patches on the version it runs, and a page tells you when a setting it needs is switched off.
+
+### New features
+
+- **PIM Manager on demand or always on** - In Settings, choose whether the web app runs all the time or starts when someone opens it. On demand is the default and costs less; the first page after a quiet period opens a little slower. Updates keep your choice.
+- **Security patches for the version you run** - When Microsoft publishes a security fix for the image PIM Manager runs on, your installation receives it on the version it already runs. You no longer need to move to a newer version to get the fix.
+- **Pages show when a needed setting is off** - When a page depends on a setting that is switched off, a bar at the top says so and links to that setting.
+- **Private installations: firewall advice** - For a private installation, the setup prints the addresses that must pass your firewall without TLS inspection. When a secure connection breaks inside your network, the message names TLS inspection as the likely cause.
+
+### Fixes
+
+- **Support access ends on time** - Time-limited support access is closed by the updater within about 15 minutes of its end, also while the web app is not running.
+- **Licence checks** - An installation that already holds its current licence no longer asks for a new one. An installation waiting for its licence, or holding one it cannot read, now says so.
+- **Upgrading from Community to Pro** - The Licence page now explains the upgrade from Community to Pro through the installer, which keeps your data and your update ring. The separate upgrade script is retired.
+- **Smaller fixes** - After an update, the installation reports its full status again instead of a partial one. Image builds wait while Azure recreates the build pool. Older snapshots of active assignments are cleaned up while the newest trusted ones are kept.
+
+## 3.1.83 · 2026-12-07 · Feature update
+
+Alerts about failing jobs are calmer and clearer, the coverage mail explains each finding, and the hybrid worker and the installer always use your installation's own update ring.
+
+### New features
+
+- **Calmer job alerts** - You get an alert from the 3rd failed run in a row. Critical jobs, and jobs that run daily or less, alert at the first failure. A run that takes much longer than usual alerts once, after 60 minutes.
+- **Clearer coverage mail** - The coverage mail now starts by saying whether anything is broken, then explains each finding: what it is, why it matters, what PIM Manager proposes, and what Stage and Ignore do.
+
+### Fixes
+
+- **The hybrid worker follows your update ring** - The hybrid worker now asks for updates on the same update ring as your installation, instead of the ring it was set up with. It no longer reports a ring your installation is not on.
+- **The installer keeps your update ring** - Running the installer again keeps your installation's update ring and downloads that ring's package. A new installation starts on the ring Invardia records for it.
+- **Admin access passes are sent sooner** - When you set a mail sender or change the temporary access pass options, PIM Manager plans the admin accounts that waited for it on its next run, instead of hours later.
+- **Access reviews read every department owner** - Access reviews now find every owner of a department when the owners are separated by a vertical bar, as well as by a comma or semicolon.
+- **Smaller fixes** - Database auditing is set up without an empty filter, which Azure refused. A busy update check waits and tries again. A Pro installation is no longer reported as Community after an update.
+
+## 3.1.82.1 · 2026-12-07 · Security
+
+A security update from Microsoft.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update from Microsoft** - Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
+
+## 3.1.82 · 2026-12-05 · Feature update
+
+Updates follow the ring Invardia keeps for your installation, your PIM database now records every statement and who ran it, and every action you start in PIM Manager is followed to its result.
+
+### New features
+
+- **Full database audit** - Your PIM database now records every statement and who ran it, in your Log Analytics workspace, kept for 90 days. No identity is left out. Existing installations are brought to this by the updater.
+
+### Fixes
+
+- **Updates follow Invardia's ring record** - Your installation now asks Invardia which update ring it is on, instead of telling Invardia its own setting. When the answer is unclear, nothing is updated in that check.
+- **New installations get longer unique names** - A new installation uses a longer name code for its database, registry and key vault, so a name is almost never taken. Existing installations keep their names, and a taken name is explained in plain words before anything is created.
+- **Support access changes only on clear answers** - Support access changes only when Invardia's answer is clear. An incomplete answer changes nothing, and closing support access also takes back what was scheduled for it.
+- **PIM Manager shows what really happened** - Actions you start, such as Run now or Check again, are followed until they finish and the result is shown. Settings show a dot when stored, Reset returns the default, and an unreadable store is said instead of showing defaults.
+- **Smaller fixes** - Update and licence checks wait and try again when Invardia asks them to wait. A group membership added outside PIM is shown as its own state instead of a repeated alarm.
+
+## 3.1.81.1 · 2026-12-07 · Security
+
+A security update from Microsoft.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update from Microsoft** - Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
+
 ## 3.1.81 · 2026-12-04 · Feature update
 
 Intune and Defender XDR coverage works when you switch the connector on, and groups you adopt get the right type from their name.
@@ -13,9 +113,21 @@ Intune and Defender XDR coverage works when you switch the connector on, and gro
 
 - **Intune and Defender XDR read with the connector** - Discovery and gaps now reads your Intune and Defender XDR roles as soon as the Intune + Defender XDR connector is on. Check again reads them first, then refreshes the page.
 - **Adopted groups get the right type** - Groups you adopt on the Desired vs Live page now get their type from their name. A permission-group name becomes a permission group, and PIM Manager asks once if your choice differs from the name.
-- **A new installation asks for its licence sooner** - A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later.
 - **Get Started counts what is left** - The Get Started menu entry shows how many required steps are still open, and each step has its own address, so Back returns to the previous step.
 - **Licences are checked for the right product** - PIM Manager accepts only a licence issued for PIM Manager, and says which product another licence was issued for.
+- **Smaller fixes** - A new Pro installation asks for its licence within minutes. The updater uses its own database user, and support gets database admin access only during a support session. The v1 data importer works again.
+
+## 3.1.80.2 · 2026-12-03 · Security
+
+A security update from Microsoft.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update from Microsoft** - Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
 
 ## 3.1.80.1 · 2026-12-02 · Security
 
@@ -31,11 +143,11 @@ None in this version.
 
 ## 3.1.80 · 2026-11-30 · Feature update
 
-The hybrid worker server can have a name and an Active Directory OU you choose, joined by hand in two steps.
+You choose the hybrid worker server's name and its Active Directory OU.
 
 ### New features
 
-- **Choose the hybrid worker's server name and OU** - The hybrid worker server can now get a name and an Active Directory OU you choose. Someone with AD rights joins it by hand in two steps, with their own sign-in. No tool holds an AD sign-in.
+- **Choose the hybrid worker's server name and OU** - You can now choose the name and the Active Directory OU of the hybrid worker server. Someone with AD rights joins it to the domain by hand, with their own sign-in.
 
 ### Fixes
 
@@ -108,7 +220,7 @@ None in this version.
 
 ## 3.1.73 · 2026-11-27 · Feature update
 
-Security image updates now apply within 15 minutes of reaching your update ring, and old images are removed after each update.
+The 15-minute security update check starts at your installation's first nightly update on this version.
 
 ### New features
 
@@ -120,7 +232,7 @@ None in this version.
 
 ## 3.1.72 · 2026-11-27 · Feature update
 
-Security image updates now apply within 15 minutes of reaching your update ring, and old images are removed after each update.
+PIM Manager checks every 15 minutes for a security update of its images and applies it at once.
 
 ### New features
 
@@ -167,7 +279,7 @@ One mail sender everywhere, a security image overview, and admins in protected g
 
 ### Fixes
 
-- **Disable admins in protected groups** - Admins in role-assignable groups can be disabled and enabled again. Microsoft protects these accounts, so the engine now holds the Microsoft role Privileged Authentication Administrator. Setup grants it, and the permission check reports it when missing.
+- **Disable admins in protected groups** - Admins in role-assignable groups can be disabled and enabled again. Setup now gives the engine the Microsoft role this needs, and the permission check reports it when missing.
 - **Each change shows its own result** - In the commit view, a change no longer shows the error of a later change to the same row.
 
 ## 3.1.68 · 2026-11-25 · Feature update
@@ -287,7 +399,7 @@ None in this version.
 
 ## 3.1.59 · 2026-11-20 · Fix-only
 
-Get Started shows exactly which identity holds the mail right, and the install command uses plain words.
+Get Started shows exactly which identity holds the mail right.
 
 ### New features
 
@@ -296,7 +408,7 @@ None in this version.
 ### Fixes
 
 - **Mail right shown for the right identity** - The Who needs what table on Engine permissions shows the mail send right only on the engine identity, the one that sends mail. The web app identity holds no mail right.
-- **Plainer install command** - The install command now takes -Source hosted for a hosted installation. Commands you already use keep working unchanged.
+- **Smaller fixes** - An advanced deploy option now has a plainer name. Commands you already use keep working unchanged.
 
 ## 3.1.58 · 2026-11-20 · Security
 

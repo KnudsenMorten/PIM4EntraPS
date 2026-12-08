@@ -159,7 +159,7 @@ if ($ChangesFile) {
     }
     $results | Format-Table -AutoSize -Wrap | Out-Host
     if (-not $Apply) { Write-Host 'PREVIEW only -- nothing was changed. Run the same command with -Apply to set it once.' -ForegroundColor Yellow }
-    if ($OutFile) { [IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject @($results) -Depth 5), (New-Object System.Text.UTF8Encoding($false))); Write-Host "written: $OutFile" }
+    if ($OutFile) { [IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $results.ToArray() -Depth 5), (New-Object System.Text.UTF8Encoding($false))); Write-Host "written: $OutFile" }
     return
 }
 

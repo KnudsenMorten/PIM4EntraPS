@@ -13,62 +13,156 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.86 -- 2026-12-08
+
+Type: Security update
+
+- Fix: Your installation now runs on a Microsoft security update of the base image: dotnet/sdk:10.0-noble (sha256:aff8e56307cc). Nothing else changes.
+- Fix: Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you.
+
+## 3.1.85 -- 2026-12-08
+
+Type: Fix-only
+
+- Fix: Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you.
+
+## 3.1.84 -- 2026-12-08
+
+Type: Feature update
+
+- New: Settings has a new card where you choose whether the PIM Manager web app runs all the time or starts when someone opens it. On demand is the default and costs less: the first page after a quiet period takes a little longer to open. Your choice is kept on every update.
+- New: When Microsoft publishes a security fix for the image PIM Manager runs on, your installation receives it on the version it already runs. You no longer need to move to a newer version to get the fix.
+- New: When a page depends on a setting that is switched off, a bar at the top says so and links to that setting.
+- New: For a private installation, the setup prints the addresses that must pass your firewall without TLS inspection. When a secure connection breaks inside your network, the message names TLS inspection as the likely cause.
+- Fix: Time-limited support access is closed by the updater within about 15 minutes of its end, also while the web app is not running.
+- Fix: An installation that already holds its current licence no longer asks for a new one. An installation waiting for its licence, or holding one it cannot read, now says so.
+- Fix: The Licence page now explains the upgrade from Community to Pro through the installer, which keeps your data and your update ring. The separate upgrade script is retired.
+- Fix: After an update, the installation reports its full status again instead of a partial one. Image builds wait while Azure recreates the build pool. Older snapshots of active assignments are cleaned up while the newest trusted ones are kept.
+
+## 3.1.83 -- 2026-12-07
+
+Type: Feature update
+
+- New: Alerts about failing jobs are calmer. An alert comes from the 3rd failed run in a row; critical jobs and jobs that run daily or less alert at the first failure.
+- New: The coverage mail starts by saying whether anything is broken, then explains each finding.
+- Fix: The hybrid worker and the installer use the installation's own update ring.
+- Fix: Admin accounts that waited for a mail sender or for new temporary access pass options are planned on the engine's next run, instead of hours later.
+- Fix: Access reviews find every owner of a department when the owners are separated by a vertical bar, a comma or a semicolon.
+- Fix: The base image is Microsoft's current sdk:10.0-noble 10.0.404.
+- Fix: Database auditing is set up without an empty filter, which Azure refused, and a busy update check waits and tries again.
+- Fix: A Pro installation no longer reports Community after an update.
+
+## 3.1.82 -- 2026-12-05
+
+Type: Feature update
+
+- New: The SQL database audit records every statement of every identity and keeps it 90 days. The updater brings existing installations to it.
+- Fix: Updates follow the ring Invardia keeps for each installation (the ring is no longer sent with the check). When the answer is unclear, nothing is updated.
+- Fix: Update and licence calls wait and retry when Invardia answers busy.
+- Fix: New installations use a 12-character name code. Existing installations keep theirs, and a taken name stops the install before anything is created.
+- Fix: Support access changes only on a clear answer from Invardia, and closing it takes back its schedules.
+- Fix: PIM Manager follows every action it starts to its result. Settings show what is stored, with Reset to the default, and an unreadable store is said, never shown as defaults.
+- Fix: Membership reads on role-assignable groups are made from the member's side.
+- Fix: A group membership added outside PIM is reported as its own state instead of a convergence alarm.
+
 ## 3.1.81 -- 2026-12-04
 
-- Intune and Defender XDR role catalogs are read whenever the Intune + Defender XDR connector is on (no longer only with Discovery sweep), and Check again on Discovery and gaps reads them first. Enabling a feature also switches on the features it needs. Groups adopted from the Desired vs Live page get their type from their name (permission-group names become permission groups). A new Pro installation asks for its licence on the engine's next run. The updater uses its own database user, and the Invardia Support app gets database admin access only while a support session is open. The v1 data importer can write its rows again. The Get Started menu entry shows how many required steps are still open, and each step has its own address (Back returns to the previous step). A licence issued for another product is refused with a message that names that product. Support access can be set to Read only in the Invardia customer portal, which never gives admin rights.
+Type: Feature update
+
+- New: Support access can be set to Read only in the Invardia customer portal, which never gives admin rights.
+- New: Enabling a feature also switches on the features it needs.
+- Fix: Intune and Defender XDR role catalogs are read whenever the Intune + Defender XDR connector is on (no longer only with Discovery sweep), and Check again on Discovery and gaps reads them first.
+- Fix: Groups adopted from the Desired vs Live page get their type from their name (permission-group names become permission groups).
+- Fix: A new Pro installation asks for its licence on the engine's next run.
+- Fix: The updater uses its own database user, and the Invardia Support app gets database admin access only while a support session is open.
+- Fix: The v1 data importer can write its rows again.
+- Fix: The Get Started menu entry shows how many required steps are still open, and each step has its own address (Back returns to the previous step).
+- Fix: A licence issued for another product is refused with a message that names that product.
 
 ## 3.1.80.1 -- 2026-12-02
+
+Type: Security update
 
 - Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
 
 ## 3.1.80 -- 2026-11-30
 
-- The hybrid worker server can now get a name and an Active Directory OU you choose. Someone with AD rights joins it by hand in two steps, with their own sign-in. No tool holds an AD sign-in.
+Type: Feature update
+
+- New: The hybrid worker server can get a name and an Active Directory OU you choose. Someone with AD rights joins it to the domain by hand in two steps, with their own sign-in. No tool holds an AD sign-in.
 
 ## 3.1.79 -- 2026-11-30
 
-- The installer now accepts a smaller network block for the app (a /27 or larger, instead of a /23), so a private installation fits in a /24 network your team provides.
+Type: Fix-only
+
+- Fix: The installer accepts a smaller network block for the app (a /27 or larger, instead of a /23), so a private installation fits in a /24 network your team provides.
 
 ## 3.1.77 -- 2026-11-30
 
-- When Invardia support asks your installation to update at once, the status shows the update as started only after the running jobs have stopped.
+Type: Fix-only
+
+- Fix: When Invardia support asks your installation to update at once, the status shows the update as started only after the running jobs have stopped.
 
 ## 3.1.76 -- 2026-11-30
 
-- Invardia support can ask your installation to update at once. It stops running jobs, installs the version your update ring approves and runs a full check. If Pro updates or scheduled jobs are off, nothing updates and Invardia is told.
-- The hybrid worker records the Active Directory accounts it creates or updates in the audit log, also where its database access is limited to what it needs.
+Type: Fix-only
+
+- Fix: Invardia support can ask your installation to update at once. It stops running jobs, installs the version your update ring approves and runs a full check. If Pro updates or scheduled jobs are off, nothing updates and Invardia is told.
+- Fix: The hybrid worker records the Active Directory accounts it creates or updates in the audit log, also where its database access is limited to what it needs.
 
 ## 3.1.75 -- 2026-11-30
 
-- The hybrid worker now installs on a new Windows server: PowerShell 7 is found from Windows PowerShell 5.1, and the worker's managed service account and the one-time domain join are set up securely.
-- An approved licence is picked up on time, and the hybrid worker gets its install key right after it instead of up to 6 hours later.
-- Turning on the sign-in now waits until PIM Manager really runs, and restarts it once if it got stuck. The setup checks also give a PIM Manager that starts on demand time to wake up.
+Type: Fix-only
+
+- Fix: The hybrid worker installs on a new Windows server: PowerShell 7 is found from Windows PowerShell 5.1, and the worker's managed service account and the one-time domain join are set up securely.
+- Fix: An approved licence is picked up on time, and the hybrid worker gets its install key right after it instead of up to 6 hours later.
+- Fix: Turning on the sign-in waits until PIM Manager really runs, and restarts it once if it got stuck. The setup checks also give a PIM Manager that starts on demand time to wake up.
 
 ## 3.1.74 -- 2026-11-29
 
-- An update no longer waits for a PIM Manager job run that hung or never started: the update stops that one run, tells Invardia support, and goes on.
-- Request and approval mails are clearer: they say "temporary membership" and "sponsor department", leave out an empty company line, and point to the Microsoft Entra admin center to activate a role.
-- Settings > Support access now reads "Wait for approval by your admins (default)" and "Apply automatically".
+Type: Fix-only
+
+- Fix: An update no longer waits for a PIM Manager job run that hung or never started: the update stops that one run, tells Invardia support, and goes on.
+- Fix: Request and approval mails are clearer: they say "temporary membership" and "sponsor department", leave out an empty company line, and point to the Microsoft Entra admin center to activate a role.
+- Fix: Settings > Support access now reads "Wait for approval by your admins (default)" and "Apply automatically".
 
 ## 3.1.73 -- 2026-11-27
 
-- Security image updates now apply within 15 minutes of reaching your update ring, and old images are removed after each update.
+Type: Feature update
+
+- New: The 15-minute security image check starts at the installation's first nightly update on this version, and after each update only the images still in use are kept.
 
 ## 3.1.72 -- 2026-11-27
 
-- Security image updates now apply within 15 minutes of reaching your update ring, and old images are removed after each update.
+Type: Feature update
+
+- New: PIM Manager checks every 15 minutes for a security image update released to its update ring and applies it at once, separately from normal updates. Old images are removed after each update.
 
 ## 3.1.71 -- 2026-11-26
 
-- Safer rollbacks and a stricter check before a new SMTP sender is used.
+Type: Fix-only
+
+- Fix: After a rollback, PIM Manager keeps serving the version you rolled back to until the next update, instead of switching back on its own.
+- Fix: A new SMTP sender is used only after a test sent over SMTP passes. If the test fails, the reason is shown.
 
 ## 3.1.70 -- 2026-11-26
 
-- PIM Manager now reports its run history and when it last published data, serves only the newest version after an update, uses a new SMTP sender only after its test mail passes, and re-checks the Request for Access sender hourly.
+Type: Feature update
+
+- New: PIM Manager reports its run history and when it last published data.
+- Fix: After an update, only the newest version answers.
+- Fix: A new SMTP sender is used only after its test mail passes.
+- Fix: The Request for Access sender is checked again every hour.
 
 ## 3.1.69 -- 2026-11-26
 
-- One mail sender for every part of PIM Manager with a daily check; admins in role-assignable groups can be disabled again; a Security image release overview page; the Environment report is now System Documentation.
+Type: Feature update
+
+- New: One mail sender for every part of PIM Manager, the access request portal included, with a daily check that sending works.
+- New: Operations > Security image release overview lists PIM Manager's security image releases: when each was detected, when work started and when it reached each ring.
+- New: The Environment report is now called System Documentation.
+- Fix: Admins in role-assignable groups can be disabled and enabled again.
+- Fix: In the commit view, a change no longer shows the error of a later change to the same row.
 
 ## 3.1.68 -- 2026-11-25
 

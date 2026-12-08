@@ -23,16 +23,16 @@
       "text": "Groups you adopt on the Desired vs Live page now get their type from their name. A permission-group name becomes a permission group, and PIM Manager asks once if your choice differs from the name."
     },
     {
-      "title": "A new installation asks for its licence sooner",
-      "text": "A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later."
-    },
-    {
       "title": "Get Started counts what is left",
       "text": "The Get Started menu entry shows how many required steps are still open, and each step has its own address, so Back returns to the previous step."
     },
     {
       "title": "Licences are checked for the right product",
       "text": "PIM Manager accepts only a licence issued for PIM Manager, and says which product another licence was issued for."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "A new Pro installation asks for its licence within minutes. The updater uses its own database user, and support gets database admin access only during a support session. The v1 data importer works again."
     }
   ]
 }

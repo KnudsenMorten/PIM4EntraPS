@@ -357,7 +357,7 @@ function Get-PimJobOwnExecutionStatus {
         }
     }
     try {
-        $r = & $ArmGet "$j/executions/$e`?api-version=2024-03-01"
+        $r = & $ArmGet "$j/executions/$e`?api-version=2025-01-01"
         $s = "$($r.properties.status)".Trim()
         return [pscustomobject]@{ status = $s; reason = $(if ($s) { '' } else { 'the platform returned no status' }) }
     } catch {

@@ -98,7 +98,8 @@ function Get-PimRightsCodeGraphSets {
       PURE (reads the grant files). The Graph application permissions the CODE grants, per identity role:
         @{ engine = <name -> id>; web = ...; updater = ...; downlink = ... }   (ordered name -> appRole id)
     #>
-    param([string]$SetupSharedPath = (Join-Path (Get-PimRightsListRoot) 'tools\setup\_PimSetupShared.ps1'))
+    param([string]$SetupSharedPath = (Join-Path (Get-PimRightsListRoot) 'tools\setup\_PimSetupShared.ps1'),
+          [string]$HybridGrantPath = (Join-Path (Get-PimRightsListRoot) 'tools\pim-hybrid-worker\Grant-PimHybridWorkerAccess.ps1'))
     $engine = Get-PimRightsSetupMapFromSource -Variable '$script:PimGraphAppRoles' -Path $SetupSharedPath
     # GRAPH-PICKER (2026-11-17): the web identity's Graph set is EMPTY -- the pickers and lookups read PIM's database
     $web = Get-PimRightsSetupMapFromSource -Variable '$script:PimGraphAppRolesManager' -Path $SetupSharedPath -AllowEmpty
@@ -106,7 +107,69 @@ function Get-PimRightsCodeGraphSets {
     $u = Get-PimUpdaterGraphAppRoles
     $updater = [ordered]@{}; foreach ($k in @($u.Keys)) { $updater["$k"] = "$($u[$k])".ToLowerInvariant() }
     $downlink = [ordered]@{}; foreach ($k in @($engine.Keys)) { $downlink["$k"] = $engine[$k] }
-    return [ordered]@{ engine = $engine; web = $web; updater = $updater; downlink = $downlink }
+    # RIGHTS-IF-OPS-ROLES-1: the hybrid worker server's identity -- the Graph roles Grant-PimHybridWorkerAccess.ps1 grants
+    # 3.1.84 review A (blocking, framework PUB-6 point 2): tools\pim-hybrid-worker is PRO code, left out of the Community payload
+    # (solution.publish.json excludePaths). ABSENT = a Community install = no hybrid worker = an EMPTY set; a present but broken
+    # grant source still throws. Before this, every Community updater's web-identity trim stopped at 'approved-unread'.
+    $hybridAll = [ordered]@{}
+    if (Test-Path -LiteralPath $HybridGrantPath) { $hybridAll = (Get-PimRightsHybridWorkerGraphSet -Path $HybridGrantPath).all }
+    return [ordered]@{ engine = $engine; web = $web; updater = $updater; downlink = $downlink; 'hybrid-worker' = $hybridAll }
+}
+
+function Get-PimRightsGraphAppRoleIds {
+    <#
+      PURE. LITERAL. Microsoft Graph application-permission ids (Microsoft's well-known ids) for the roles a grant script names
+      by VALUE only (it resolves the id from Graph at run time): today the hybrid worker's four. A name the grant code uses that
+      is not here makes Get-PimRightsHybridWorkerGraphSet THROW -- the list never carries a role without its id.
+    #>
+    return [ordered]@{
+        'Group.Read.All'                                 = '5b567255-7703-4780-807c-7be8301ae99b'
+        'User.Read.All'                                  = 'df021288-bdef-4463-88db-98f22de89214'
+        'PrivilegedAssignmentSchedule.Read.AzureADGroup' = 'cd4161cb-f098-48f8-a884-1eda9a42434c'
+        'Mail.Send'                                      = 'b633e1c5-b582-4048-a93e-9f11b44c7e96'
+    }
+}
+
+function Get-PimRightsHybridWorkerGraphSet {
+    <#
+      PURE (reads a file). RIGHTS-IF-OPS-ROLES-1: the Graph application roles tools\pim-hybrid-worker\Grant-PimHybridWorkerAccess.ps1
+      grants the hybrid worker server's identity -- READ BY PARSING the script (never run): `$want = @('<role>', ...)` = always
+      granted, `$want += '<role>'` = only on the customer's switch (-GrantMailSend). Returns @{ all = <ordered name -> id>;
+      optional = @(<names>) }. Throws when the script or its `$want` list is missing, or a name has no known id.
+    #>
+    param([string]$Path = (Join-Path (Get-PimRightsListRoot) 'tools\pim-hybrid-worker\Grant-PimHybridWorkerAccess.ps1'))
+    if (-not (Test-Path -LiteralPath $Path)) { throw "the hybrid worker grant source is missing: $Path" }
+    $errs = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errs)
+    $asg = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($n.Left.Extent.Text)" -ieq '$want' }, $true))
+    $base = @($asg | Where-Object { "$($_.Operator)" -eq 'Equals' })
+    if (-not $base.Count) { throw "no `$want list in $Path" }
+    $strs = { param($node) @($node.Right.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { "$($_.Value)" } | Where-Object { $_ }) }
+    $always = @(& $strs $base[0])
+    $optional = @($asg | Where-Object { "$($_.Operator)" -eq 'PlusEquals' } | ForEach-Object { & $strs $_ })
+    if (-not $always.Count) { throw "the `$want list in $Path is empty" }
+    $ids = Get-PimRightsGraphAppRoleIds
+    $all = [ordered]@{}
+    foreach ($n in @($always + $optional)) {
+        if (-not $ids.Contains($n)) { throw "Get-PimRightsHybridWorkerGraphSet: '$n' (granted by $Path) has no known Graph app role id -- add it to Get-PimRightsGraphAppRoleIds" }
+        $all[$n] = $ids[$n]
+    }
+    return @{ all = $all; optional = $optional }
+}
+
+function Get-PimRightsGraphRowWhen {
+    <#
+      PURE. A Graph row whose when / featureKey differs from its identity's: the hybrid worker's Mail.Send is granted ONLY when the
+      customer passes -GrantMailSend (Grant-PimHybridWorkerAccess.ps1) -- a feature row on the declared key 'hybrid-mail-send'.
+      $null = the identity's own when.
+    #>
+    param([string]$Identity, [string]$Role)
+    if ($Identity -eq 'hybrid-worker') {
+        $opt = @(); try { $opt = @((Get-PimRightsHybridWorkerGraphSet).optional) } catch { $opt = @() }
+        # another optional role gets a key nobody declared, so tests\Test-PimRightsList.ps1 A5 fails until it is declared
+        if ($opt -contains $Role) { return @{ when = 'feature'; featureKey = $(if ($Role -eq 'Mail.Send') { 'hybrid-mail-send' } else { "hybrid-optional-$Role" }) } }
+    }
+    return $null
 }
 
 function Get-PimRightsGraphPurpose {
@@ -122,6 +185,11 @@ function Get-PimRightsGraphPurpose {
         'updater|Application.Read.All'                                = 'Reads the database job identity''s service principal memberships, and the web identity''s app roles and memberships for its trim (read only)'
         'updater|Application.ReadWrite.OwnedBy'                       = 'Changes only the PIM app registrations it owns'
         'updater|User.ReadBasic.All'                                  = 'Reads the SuperAdmins'' mail addresses for the alert recipients (basic profile only)'
+        # RIGHTS-IF-OPS-ROLES-1: the hybrid worker server's identity (tools\pim-hybrid-worker\Grant-PimHybridWorkerAccess.ps1)
+        'hybrid-worker|Group.Read.All'                                 = 'Hybrid AD: reads which Entra groups map to Active Directory groups (read only)'
+        'hybrid-worker|User.Read.All'                                  = 'Hybrid AD: reads the users to mirror into Active Directory (read only)'
+        'hybrid-worker|PrivilegedAssignmentSchedule.Read.AzureADGroup' = 'Hybrid AD: reads the active PIM-for-Groups members the just-in-time membership mirrors (read only)'
+        'hybrid-worker|Mail.Send'                                      = 'Hybrid AD: mails the initial password of a new AD admin account -- only when the customer grants it (-GrantMailSend)'
         # GRAPH-PICKER (2026-11-17): no 'web|...' entry -- the web identity holds no Graph permission (the pickers and the user /
         # group lookups read PIM's database, written by the engine; proven live on 3.1.40 / 3.1.41)
     }
@@ -181,6 +249,9 @@ function Get-PimRightsListExtraFeatureKeys {
         # SEC-10 (framework 4 "secrets in Key Vault only"; Invardia ruling 2026-11-11): on once the install's secrets were moved to
         # Key Vault references (tools\setup\Move-PimSecretsToKeyVault.ps1) -- before that no identity holds the right.
         'secrets-in-keyvault' = 'The install''s secrets were moved into its own Key Vault (Move-PimSecretsToKeyVault.ps1): the apps and jobs read them as Key Vault references with their own identity. Not a catalog gate -- the setup step keyvault-secrets-only reports it.'
+        # RIGHTS-IF-OPS-ROLES-1: the hybrid worker's Mail.Send is granted only on the customer's switch -GrantMailSend
+        # (tools\pim-hybrid-worker\Grant-PimHybridWorkerAccess.ps1); without it a new AD admin account is HELD and reported.
+        'hybrid-mail-send' = 'The customer granted the hybrid worker Mail.Send (Grant-PimHybridWorkerAccess.ps1 -GrantMailSend) so it can mail the initial password of a new AD admin account; not granted by default.'
         'azure-rbac' ='Azure resource role delegations (the workload connector id, engine\_shared\PIM-PermissionHealth.ps1 Get-PimWorkloadConnectorRequirements). Free and not a catalog gate: the engine needs User Access Administrator only where the store defines Azure scopes (engine\_shared\PIM-EngineAzureAccess.ps1, 95.2k)'
     }
 }
@@ -251,6 +322,20 @@ function Get-PimRightsAzureTable {
         # ---- docs (the installation documentation job's identity; internal role key 'asbuilt')
         (& $r 'docs' 'storage-blob-data-contributor@asbuilt-container' 'azure-rbac' 'Storage Blob Data Contributor' $sbdc 'resource' 'the asbuilt container only' 'always' '' 'Writes the installation documentation PDF' 'tools\setup\Deploy-PimAsBuiltJob.ps1 (step 4), tools\setup\Initialize-PimHostingAccess.ps1')
         (& $r 'docs' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'own-registry-pull' 'Pulls its own image' 'tools\setup\Deploy-PimAsBuiltJob.ps1 (step 2)')
+        # ---- RIGHTS-IF-OPS-ROLES-1 (framework SECURITY-BASELINE-1 point 4, 2026-12-07): PIM's two OPS jobs (internal\ops\jobs) run in
+        # Invardia's environment with PIM's own identities id-pim-image-patch / id-pim-events (PIM's build resource group). PIM grants
+        # them NOTHING: Invardia grants these rights. Each row = what the job's code uses. Their app role on Invardia's API
+        # (Invardia.Publisher.pim-manager / Invardia.Events.pim-manager) is not a kind of the invardia-rights/1 format (Graph /
+        # Defender app roles, Azure roles, directory roles) and is not listed; framework/naming-standard.json carries it.
+        (& $r 'image-patch' 'acrpull@build-registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'PIM''s own build registry (in PIM''s build resource group) only' 'always' '' 'Pulls the image-patch job''s own image' 'internal\ops\jobs\PIM-OpsJobs.ps1 (the job''s registries entry names its own identity); internal\ops\jobs\Deploy-PimOpsJobs.ps1 -AcrPullGranted (granted by Invardia)')
+        (& $r 'image-patch' 'storage-queue-data-message-processor@wake-queue' 'azure-rbac' 'Storage Queue Data Message Processor' '8a0f0c08-91a1-4084-bc3d-661d67233fed' 'resource' 'its own wake queue imgpatch-pim-manager in Invardia''s queue account only' 'always' '' 'Takes its wake messages off its own queue at the start of every run (GET + DELETE)' 'internal\ops\jobs\PIM-OpsJobs.ps1 Invoke-PimOpsWakeConsume / Get-PimOpsWakeQueue -Job image-patch (granted by Invardia)')
+        (& $r 'image-patch' 'storage-queue-data-reader@wake-queue' 'azure-rbac' 'Storage Queue Data Reader' '19e7f393-937e-4f77-808e-94535e297925' 'resource' 'its own wake queue imgpatch-pim-manager in Invardia''s queue account only' 'always' '' 'The platform counts its wake messages with the job''s own identity (Event trigger) to start it' 'internal\ops\jobs\PIM-OpsJobs.ps1 Get-PimOpsWakeTrigger -Job image-patch (the azure-queue rule''s identity; granted by Invardia)')
+        (& $r 'events' 'acrpull@build-registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'PIM''s own build registry (in PIM''s build resource group) only' 'always' '' 'Pulls the events job''s own image' 'internal\ops\jobs\PIM-OpsJobs.ps1 (the job''s registries entry names its own identity); internal\ops\jobs\Deploy-PimOpsJobs.ps1 -AcrPullGranted (granted by Invardia)')
+        (& $r 'events' 'storage-queue-data-message-processor@wake-queue' 'azure-rbac' 'Storage Queue Data Message Processor' '8a0f0c08-91a1-4084-bc3d-661d67233fed' 'resource' 'its own wake queue events-pim-manager in Invardia''s queue account only' 'always' '' 'Takes its wake messages off its own queue at the start of every run (GET + DELETE)' 'internal\ops\jobs\PIM-OpsJobs.ps1 Invoke-PimOpsWakeConsume / Get-PimOpsWakeQueue -Job events (granted by Invardia)')
+        (& $r 'events' 'storage-queue-data-reader@wake-queue' 'azure-rbac' 'Storage Queue Data Reader' '19e7f393-937e-4f77-808e-94535e297925' 'resource' 'its own wake queue events-pim-manager in Invardia''s queue account only' 'always' '' 'The platform counts its wake messages with the job''s own identity (Event trigger) to start it' 'internal\ops\jobs\PIM-OpsJobs.ps1 Get-PimOpsWakeTrigger -Job events (the azure-queue rule''s identity; granted by Invardia)')
+        # ---- hybrid-worker: NO Azure role (UPDATE-SIGNED-ONLY-1 removed the source-container Storage Blob Data Reader;
+        # Remove-PimHybridWorker.ps1 takes an old grant off). Its rights are Graph (Get-PimRightsHybridWorkerGraphSet) + SQL +
+        # Active Directory delegations, the last two outside the format.
     )
     # ---- SEC-10 (framework 4 "secrets in Key Vault only"; Invardia ruling 2026-11-11): Key Vault Secrets User at the install's
     # own vault (resource scope) for EXACTLY the identities that read a moved secret -- GENERATED from the mover's own reader
@@ -305,15 +390,25 @@ function Get-PimRightsIdentityCatalog {
     # internetFacing (SECURE-WEB-1 point 4): the identity of an app WITH INGRESS -- web = ca-pim-manager (the Manager; its
     # signin-front container is retired, 3.1.26), requests = the RFA broker app (public portal). In Container Apps every container of an app can
     # take every identity assigned to that app, so these identities may hold only their own data (Get-PimRightsNeverRules).
+    # placement (RIGHTS-IF-OPS-ROLES-1, framework SECURITY-BASELINE-1 point 4, 2026-12-07): 'install' = a user-assigned identity
+    # in the install's own resource group (the identity move's rights map, Get-PimIdentityMoveRoleNeeds, holds its Azure roles);
+    # 'invardia-build' = PIM's OWN ops-job identity in PIM's build resource group, its jobs run in Invardia's environment
+    # (internal\ops\jobs: caj-pim-image-patch, caj-pim-events -- Invardia grants their rights, PIM grants nothing); 'hybrid-server'
+    # = the hybrid worker server's SYSTEM-assigned identity (Azure VM / Arc; no PIM-named identity exists -- the list names it
+    # by its standard role word, id-pim-hybrid-worker, so Invardia carries its internetFacing flag and rights; a live read
+    # never finds an identity of that name, which Invardia's judge skips -- "never a rights gap"). All three: no ingress.
     return @(
-        [ordered]@{ role = 'engine';   codeRole = 'engine';   oldNames = @();                  graph = 'engine';   when = 'always';  featureKey = '';             internetFacing = $false }
-        [ordered]@{ role = 'web';      codeRole = 'web';      oldNames = @();                  graph = 'web';      when = 'always';  featureKey = '';             internetFacing = $true }
-        [ordered]@{ role = 'updater';  codeRole = 'updater';  oldNames = @();                  graph = 'updater';  when = 'always';  featureKey = '';             internetFacing = $false }
-        [ordered]@{ role = 'downlink'; codeRole = 'downlink'; oldNames = @();                  graph = 'downlink'; when = 'feature'; featureKey = 'msp.downlink'; internetFacing = $false }
-        [ordered]@{ role = 'publish';  codeRole = 'publish';  oldNames = @();                  graph = '';         when = 'feature'; featureKey = 'msp.downlink'; internetFacing = $false }
-        [ordered]@{ role = 'requests'; codeRole = 'requests'; oldNames = @();                  graph = '';         when = 'feature'; featureKey = 'rfa.portal';   internetFacing = $true }
-        [ordered]@{ role = 'dbinit';   codeRole = 'dbinit';   oldNames = @();                  graph = '';         when = 'always';  featureKey = '';             internetFacing = $false }
-        [ordered]@{ role = 'docs';     codeRole = 'asbuilt';  oldNames = @('id-pim-asbuilt');  graph = '';         when = 'always';  featureKey = '';             internetFacing = $false }
+        [ordered]@{ role = 'engine';   codeRole = 'engine';   oldNames = @();                  graph = 'engine';   when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install' }
+        [ordered]@{ role = 'web';      codeRole = 'web';      oldNames = @();                  graph = 'web';      when = 'always';  featureKey = '';             internetFacing = $true;  placement = 'install' }
+        [ordered]@{ role = 'updater';  codeRole = 'updater';  oldNames = @();                  graph = 'updater';  when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install' }
+        [ordered]@{ role = 'downlink'; codeRole = 'downlink'; oldNames = @();                  graph = 'downlink'; when = 'feature'; featureKey = 'msp.downlink'; internetFacing = $false; placement = 'install' }
+        [ordered]@{ role = 'publish';  codeRole = 'publish';  oldNames = @();                  graph = '';         when = 'feature'; featureKey = 'msp.downlink'; internetFacing = $false; placement = 'install' }
+        [ordered]@{ role = 'requests'; codeRole = 'requests'; oldNames = @();                  graph = '';         when = 'feature'; featureKey = 'rfa.portal';   internetFacing = $true;  placement = 'install' }
+        [ordered]@{ role = 'dbinit';   codeRole = 'dbinit';   oldNames = @();                  graph = '';         when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install' }
+        [ordered]@{ role = 'docs';     codeRole = 'asbuilt';  oldNames = @('id-pim-asbuilt');  graph = '';         when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install' }
+        [ordered]@{ role = 'image-patch';   codeRole = 'image-patch';   oldNames = @();        graph = '';              when = 'always';  featureKey = '';          internetFacing = $false; placement = 'invardia-build' }
+        [ordered]@{ role = 'events';        codeRole = 'events';        oldNames = @();        graph = '';              when = 'always';  featureKey = '';          internetFacing = $false; placement = 'invardia-build' }
+        [ordered]@{ role = 'hybrid-worker'; codeRole = 'hybrid-worker'; oldNames = @();        graph = 'hybrid-worker'; when = 'feature'; featureKey = 'hybrid.ad'; internetFacing = $false; placement = 'hybrid-server' }
     )
 }
 
@@ -435,8 +530,10 @@ function Get-PimApprovedRightsList {
             foreach ($name in @($set.Keys)) {
                 $rid = "$($id.role).graph.$name"
                 $o = [ordered]@{ id = $rid; kind = 'graph-app-role'; role = "$name"; roleId = "$($set[$name])"; resource = $gres.name; resourceAppId = $gres.appId; scope = 'tenant' }
-                $o['when'] = $id.when
-                if ($id.when -eq 'feature') { $o['featureKey'] = $id.featureKey }
+                $ov = Get-PimRightsGraphRowWhen -Identity $id.role -Role "$name"
+                $gw = $(if ($ov) { $ov.when } else { $id.when }); $gfk = $(if ($ov) { $ov.featureKey } else { $id.featureKey })
+                $o['when'] = $gw
+                if ($gw -eq 'feature') { $o['featureKey'] = $gfk }
                 $o['feature'] = (Get-PimRightsGraphPurpose -Role "$name" -Identity $id.role)
                 $rights[$rid] = $o
             }

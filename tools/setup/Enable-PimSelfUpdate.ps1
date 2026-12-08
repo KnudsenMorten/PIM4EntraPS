@@ -54,8 +54,8 @@ param(
     [string]$Cron        = '0 3 * * *',
     [string]$RegistryIdentityResourceId,
     # 2026-09-13 -- the update ring (see Deploy-PimUpdateJob). Forwarded ONLY when passed, so arming an
-    # existing environment keeps its ring; a new updater gets the default ring 2.
-    [ValidateRange(0,3)][int]$UpdateRing = 2,
+    # existing environment keeps its ring; a new updater gets ring 3 (framework INSTALL-1 point 4).
+    [ValidateRange(0,3)][int]$UpdateRing = 3,
     [switch]$NoRun,
     [int]$RunTimeoutSeconds = 900
 )

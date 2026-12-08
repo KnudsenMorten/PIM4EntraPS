@@ -204,6 +204,11 @@ Function Get-PimLicenseFromStore {
         elseif ((Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue) -and "$($global:PIM_SqlConnectionString)".Trim()) { $v = Get-PimSqlSetting -ConnectionString "$($global:PIM_SqlConnectionString)" -Name 'License' }
         # REQ-Y: the engine / jobs hold their store as $global:PIM_EngineSqlCs (the same store the feature gates read).
         elseif ((Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue) -and "$($global:PIM_EngineSqlCs)".Trim()) { $v = Get-PimSqlSetting -ConnectionString "$($global:PIM_EngineSqlCs)" -Name 'License' }
+        # STRAY-COMMUNITY-HB (Invardia back-office review 2026-12-06): a process that knows its store only as PIM_SqlServer /
+        # PIM_SqlDatabase (the updater, caj-pim-updater) read "no store wired" = Missing = Community, so its post-update
+        # heartbeat said Edition community on a Pro install. The same resolver the uplink job uses for its own store.
+        elseif ((Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue) -and (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) -and
+                "$(($lcs = Get-PimSqlSettingsConnectionString))".Trim()) { $v = Get-PimSqlSetting -ConnectionString "$lcs" -Name 'License' }
         else { return [pscustomobject]@{ ok = $true; text = ''; error = '' } }
     } catch { return [pscustomobject]@{ ok = $false; text = ''; error = "$($_.Exception.Message)" } }
     if ($null -eq $v) { return [pscustomobject]@{ ok = $true; text = ''; error = '' } }
@@ -226,9 +231,9 @@ Function Set-PimLicense {
     $bind = Test-PimLicenseTenantBinding -License $chk -TenantId $TenantId
     if (-not $bind.ok) { throw "licence NOT stored: $($bind.reason)" }
     if (-not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) { throw 'licence NOT stored: no SQL settings store (Set-PimSetting) is wired -- PIM v2 keeps the licence in SQL only' }
-    # BUG-277: was this environment Community until now? Then record the conversion. A Community install has no in-cloud
-    # updater by design; the ring gate reads this marker so the install keeps updating as before until the upgrade step
-    # (tools\setup\Upgrade-PimToPro.ps1) gives it the Pro updater and its ring.
+    # BUG-277: was this environment Community until now? Then record the conversion. The ring gate and the Licence page read
+    # this marker until the updater is moved to Invardia's Pro channel (UPGRADE-TO-PRO-PATH-1: the install again with
+    # -Edition Pro, or Deploy-PimUpdateJob.ps1 -UpdateSource Invardia -- Get-PimEditionUpgradeState names the command).
     $wasPro = $false
     try { $prev = Get-PimLicense -Refresh; $wasPro = [bool](Test-PimLicenseIsProForTenant -License $prev -TenantId $TenantId).pro } catch { $wasPro = $false }
     Set-PimSetting -Name 'License' -Value $LicenseText
@@ -236,21 +241,36 @@ Function Set-PimLicense {
     if (-not $wasPro) {
         try {
             Set-PimSetting -Name 'EditionUpgrade' -Value ([pscustomobject][ordered]@{ fromEdition = 'community'; toEdition = 'pro'; licensedUtc = [datetime]::UtcNow.ToString('o'); customer = "$($chk.Customer)"; licenseId = "$($chk.LicenseId)" }) | Out-Null
-        } catch { Write-Warning "[licence] the Community -> Pro conversion could not be recorded ($($_.Exception.Message)) -- run tools\setup\Upgrade-PimToPro.ps1 before the next update." }
+        } catch { Write-Warning "[licence] the Community -> Pro conversion could not be recorded ($($_.Exception.Message)) -- move the updater to the Pro channel yourself: $(Get-PimProUpgradeCommand)" }
     }
     return $chk
 }
 
+Function Get-PimProUpgradeCommand {
+    <#
+      PURE, LITERAL. UPGRADE-TO-PRO-PATH-1 (Invardia 2026-12-07): the step that moves a Community install's updater to
+      Invardia's Pro channel once its Pro licence is imported -- the Pro install in place: Invardia's Pro copy of the
+      installer, run with the same values the installation was made with (it keeps the install's ring and data; its updater
+      step deploys the updater with -UpdateSource Invardia). Two lines: line 1 downloads, line 2 runs. The retired
+      Community-to-Pro upgrade script (an unsigned update feed, the install left on the Community channel) is gone.
+    #>
+    return ("Invoke-WebRequest https://invardia.com/support/pim/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1`n" +
+            ".\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'")
+}
+
 Function Get-PimEditionUpgradeState {
     <#
-      PURE. BUG-277: is this environment a Community install that registered a Pro licence and has NOT been given the Pro
-      updater yet? -Marker = pim.Settings['EditionUpgrade'], -UpdateState = pim.Settings['UpdateState'] (written by the
-      in-cloud updater on every run). Pending while the marker exists and no updater run is recorded after it.
+      PURE. BUG-277: is this environment a Community install that registered a Pro licence and has NOT been moved to the Pro
+      update channel yet? -Marker = pim.Settings['EditionUpgrade'], -UpdateState = pim.Settings['UpdateState'] (written by
+      the in-cloud updater on every run). Pending while the marker exists and the updater does not take Invardia's Pro
+      channel (UpdateState source 'invardia'). UPGRADE-TO-PRO-PATH-1: an updater on the Community channel
+      (source 'invardia-community', every Community install has one) stays PENDING whatever the dates -- it never takes a Pro
+      release. A run of an updater with no source recorded (older) after the licence still ends it, as before.
       Returns @{ pending; since; reason; command }.
     #>
     param($Marker, $UpdateState)
     $m = $Marker; if ($m -is [string]) { try { $m = $m | ConvertFrom-Json } catch { $m = $null } }
-    $cmd = '.\tools\setup\Upgrade-PimToPro.ps1 -SourceUrlTemplate ''<the Pro update feed you received with your licence>'' -Apply'
+    $cmd = Get-PimProUpgradeCommand
     if (-not $m -or "$($m.toEdition)" -ne 'pro') { return [pscustomobject]@{ pending = $false; since = ''; reason = ''; command = $cmd } }
     $since = "$($m.licensedUtc)"
     $u = $UpdateState; if ($u -is [string]) { try { $u = $u | ConvertFrom-Json } catch { $u = $null } }
@@ -259,7 +279,10 @@ Function Get-PimEditionUpgradeState {
     $last = ''; foreach ($n in 'tsUtc', 'lastSuccessUtc', 'lastRunUtc', 'finishedUtc', 'startedUtc', 'updatedUtc', 'utc') { if ($u -and $u.PSObject.Properties[$n] -and "$($u.$n)") { $last = "$($u.$n)"; break } }
     $pending = $true
     # An install whose updater pulls from Invardia IS on the paid update feed -- never pending, whatever the dates say.
-    if ($u -and $u.PSObject.Properties['source'] -and "$($u.source)".Trim() -ieq 'invardia' -and $last) { $pending = $false }
+    $usrc = if ($u -and $u.PSObject.Properties['source']) { "$($u.source)".Trim() } else { '' }
+    if ($usrc -ieq 'invardia' -and $last) { $pending = $false }
+    # UPGRADE-TO-PRO-PATH-1: the Community channel's updater ran -- the install is still on the Community channel
+    elseif ($usrc -ieq 'invardia-community') { $pending = $true }
     elseif ($last -and $since) {
         try {
             $ls = [datetime]::Parse($last, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
@@ -268,7 +291,7 @@ Function Get-PimEditionUpgradeState {
         } catch { }
     }
     return [pscustomobject]@{ pending = $pending; since = $since
-        reason = $(if ($pending) { 'the Pro licence is registered; this install does not receive Pro releases automatically until the Pro updater is installed' } else { 'the Pro updater runs (it has reported since the licence was registered)' })
+        reason = $(if ($pending) { 'the Pro licence is registered; this install does not receive Pro releases until its updater is moved to the Pro update channel' } else { 'the Pro updater runs (it has reported since the licence was registered)' })
         command = $cmd }
 }
 

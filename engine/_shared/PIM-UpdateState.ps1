@@ -137,6 +137,10 @@ function New-PimUpdateStateRecord {
         # fault (New-PimUpdateBuildRetryInfo). Written on a FAILED run only and NEVER carried forward: the next record has none,
         # so a success (or any other outcome) clears it.
         [AllowNull()][object]$Retry = $null,
+        # RING-AUTHORITY-1 point 4(d) (framework, owner 2026-11-30): where THIS run's ring came from -- 'record' (the ring /head
+        # named: Invardia's record of the install) or 'own' (PIM_UPDATE_RING, on a fallback). '' / anything else = not asked
+        # (a Community install, an early exit): the key is then left out and the heartbeat sends no Update.ringSource.
+        [AllowEmptyString()][AllowNull()][string]$UpdateRingSource = '',
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $ts = $NowUtc.ToUniversalTime().ToString('o')
@@ -213,6 +217,8 @@ function New-PimUpdateStateRecord {
     if ($null -ne $setupF) { $rec['setupFacts'] = $setupF }
     if ($null -ne $bPool) { $rec['buildPool'] = $bPool }
     if ($null -ne $Retry -and $Outcome -eq 'failed') { $rec['retry'] = $Retry }
+    $urs = "$UpdateRingSource".Trim().ToLowerInvariant()
+    if ($urs -in @('record', 'own')) { $rec['updateRingSource'] = $urs }
     # SEC-LANE-1 / IMAGE-PRUNE point 5: written AFTER the outcome by the run that read them (read-modify-write of this record),
     # so every later record carries them on -- a 15-minute "nothing to do" run must not wipe what the heartbeat reports
     # (Update.runningImages / Update.imagePrune). Each says its own read time.
@@ -614,7 +620,11 @@ function Get-PimUpdateStateVerdict {
         $cfgLater  = $true
         if ($cfgUtc -and [datetime]::TryParse($cfgUtc, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$cfgParsed) -and
             $parsed -ne [datetime]::MinValue) { $cfgLater = ($cfgParsed -gt $parsed) }
-        if ($cfgLater -and (Get-PimUpdateRingLabel -Ring $cfgRing) -ne (Get-PimUpdateRingLabel -Ring $ring)) {
+        # RING-AUTHORITY-1 4(d) (review of 3.1.82, lupd round 3): a run record that says where its ring came from
+        # (updateRingSource record | own) holds the EFFECTIVE ring -- a deploy writes the OWN ring, which is not "the ring the
+        # next run uses" any more (Invardia's record is). So no "deployment" override then; the configured ring is still shown.
+        $runRs = "$(Get-PimUpdateStateField -Object $Record -Key 'updateRingSource')".Trim().ToLowerInvariant()
+        if ($runRs -notin @('record', 'own') -and $cfgLater -and (Get-PimUpdateRingLabel -Ring $cfgRing) -ne (Get-PimUpdateRingLabel -Ring $ring)) {
             $out.ringPending = $true
             $out.ring        = $cfgRing
             $out.ringLabel   = (Get-PimUpdateRingLabel -Ring $cfgRing)

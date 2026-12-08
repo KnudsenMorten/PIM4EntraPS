@@ -537,7 +537,7 @@ function Invoke-PimWebIdentityTrim {
         [string]$Mode = 'on', [string]$Version = '', [AllowNull()][object]$ApprovedList = $null,
         [string]$UpdaterObjectId = '', [AllowEmptyCollection()][string[]]$UpdaterGraphRoles = @(), [AllowNull()][object]$AiChat = $null,
         [scriptblock]$Store = $null, [scriptblock]$QueueMail = $null, [scriptblock]$FixRequest = $null,
-        [AllowEmptyCollection()][string[]]$Recipients = @(), [string]$WebName = 'id-pim-web', [string]$AcaApi = '2024-03-01',
+        [AllowEmptyCollection()][string[]]$Recipients = @(), [string]$WebName = 'id-pim-web', [string]$AcaApi = '2025-01-01',
         # the database half (step 7, REPORT ONLY): ONE scalar as the updater's own database user ($null = no database session),
         # the Support app id the consent step knows, and the database user names to look up (Get-PimWebTrimCandidateUsers)
         [scriptblock]$SqlScalar = $null, [string]$SupportAppId = '', [AllowEmptyCollection()][string[]]$CandidateUsers = @(),

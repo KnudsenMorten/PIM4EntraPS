@@ -245,6 +245,160 @@ function Get-PimNotApprovedText {
     return ("NOT APPROVED: ring {0} for {1} needs the owner's approval in Invardia's back office{2}. This refused call opens his approval mail (once per version). Do not retry -- release again when release.approved for {1} arrives." -f $Ring, $Version, $why)
 }
 
+function Get-PimRingHeldText {
+    <#
+      PURE. Invardia's 409 that HOLDS a ring call (never an owner question) in plain words for the publish tool, or '' when the
+      answer is not one: releaseNotesMissing (RELEASE-NOTES-BEFORE-ASK-1, owner 2026-12-06: no release notes PUT before the
+      rings 2/3 ask), nightlyRed (RELEASE-FLOW-2), ring0NotProven (RING0-PROOF-1). Invardia's message and taskId are shown;
+      the tool STOPS (no retry, no owner mail is opened by it).
+    #>
+    # + 503 tryAgain (Invardia 2026-12-06: the notes check FAILS CLOSED -- Invardia could not read the notes; nothing released,
+    #   no task, no decision): a hold too -- NOT asked, try again later; never an ask or an owner question.
+    param([int]$Status, [AllowNull()][string]$Content, [string]$Version = '', [int]$Ring = -1)
+    if ($Status -notin @(409, 503)) { return '' }
+    $j = $null; try { $j = "$Content" | ConvertFrom-Json } catch { $j = $null }
+    $err = if ($j -and $j.PSObject.Properties['error']) { "$($j.error)".Trim() } else { '' }
+    $known = if ($Status -eq 503) { @('tryAgain') } else { @('releaseNotesMissing', 'nightlyRed', 'ring0NotProven') }
+    if (-not $err) { foreach ($k in $known) { if ("$Content" -match "\b$k\b") { $err = $k; break } } }
+    if ($err -notin $known) { return '' }
+    # message + reason (Invardia: releaseNotesMissing carries both, like ring0NotProven); one when they say the same
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($k in 'message', 'reason') { if ($j -and $j.PSObject.Properties[$k] -and "$($j.$k)".Trim() -and -not $parts.Contains("$($j.$k)".Trim())) { $parts.Add("$($j.$k)".Trim()) } }
+    $msg = $parts -join ' -- '
+    $task = if ($j -and $j.PSObject.Properties['taskId'] -and "$($j.taskId)".Trim()) { "$($j.taskId)".Trim() } else { '' }
+    $next = switch ($err) {
+        'tryAgain'            { 'Invardia could not read the release notes (it fails closed: nothing released, no task) -- run ring2-request.ps1 again later' }
+        'releaseNotesMissing' { "PUT the release notes first (ring2-request.ps1 sends them; tools\setup\Publish-PimInvardiaReleaseNotes.ps1), then ask again" }
+        'nightlyRed'          { 'fix the red nightly suites; the next green nightly on the ring 0 gate commit lifts it' }
+        'ring0NotProven'      { "wait for a 'complete' ring 0 run of $Version on internal (RING0-PROOF-1), then ask again" }
+    }
+    return ("RING CALL HELD ({0}): ring {1} for {2}{3}{4}. Do not retry blindly -- {5}." -f $err, $Ring, $Version, $(if ($msg) { " -- Invardia: $msg" } else { '' }), $(if ($task) { "; task $task" } else { '' }), $next)
+}
+
+# RBG-RELEASE-TOOL-1 (framework RELEASE-BASE-GATE-1, owner 2026-12-07 "security + stability deviations is #1 prio"): the FIRST
+# ring 0 / 1 call of a code version (ring call, publish + ring, the /check dry run) is judged against Microsoft's newest base
+# image. Invardia's answers (apps/front/src/releasebasegate.ts, updates.ts; nothing written, no owner question):
+#   409 baseNotYetSeen { reason; baseImages|pending; retry: true; retryAfterSeconds: 900 } + Retry-After  -> wait, call again
+#   503 checkUnavailable { reason; retry: true; retryAfterSeconds: 900 } + Retry-After                  -> wait, call again
+#   409 baseImageOutdated { reason; baseImages[] } / 409 basePinsNotJudgeable { reason; relations }       -> STOP, never retried
+#   (a baseNotYetSeen with retry false, too); 422 { error: invalid; fields: [archive] }                     -> STOP, never retried
+#   /check: HTTP 200 with outcome 'unavailable' (a 503 note) or 'refused' with "base: ... (the real call answers 409 <error>)".
+# The wait is Retry-After (else the body's retryAfterSeconds, else 900), capped at 900 s; at most -MaxRetries waits and
+# -MaxTotalSeconds in all (4 x 900 s = 1 h: baseNotYetSeen turns final -- basePinsNotJudgeable -- two watch passes (30 min)
+# after the first refusal, so a bounded retry always ends with a real answer). The sleep is a seam: tests never sleep.
+function Get-PimBaseGateAnswer {
+    <#
+      PURE. What a release-base-gate answer means for the release tool: @{ action = '' | 'retry' | 'stop'; error; reason;
+      waitSeconds }. '' = not a base-gate answer (every other answer keeps its own handling). -CheckAnswer = the body is a
+      /check dry-run answer (HTTP 2xx): outcome 'unavailable' = retry; outcome 'refused' whose problems are ALL base problems
+      the real call answers 409 baseNotYetSeen = retry; a base problem naming baseImageOutdated / basePinsNotJudgeable = stop.
+    #>
+    param([int]$Status, [AllowNull()][string]$Content, [AllowNull()][object]$RetryAfter = $null, [switch]$CheckAnswer,
+          [int]$DefaultWaitSeconds = 900, [int]$MaxWaitSeconds = 900)
+    if ($MaxWaitSeconds -le 0) { $MaxWaitSeconds = 900 }
+    $none = @{ action = ''; error = ''; reason = ''; waitSeconds = 0 }
+    $j = $null; try { if ("$Content".Trim()) { $j = "$Content" | ConvertFrom-Json } } catch { $j = $null }
+    $prop = { param($n) if ($j -and $j.PSObject.Properties[$n]) { return $j.$n }; return $null }
+    $wait = -1
+    $ra = "$RetryAfter".Trim(); $n = 0
+    if ($ra -and [int]::TryParse($ra, [ref]$n) -and $n -gt 0) { $wait = $n }
+    if ($wait -lt 0) { $bs = "$(& $prop 'retryAfterSeconds')".Trim(); if ($bs -and [int]::TryParse($bs, [ref]$n) -and $n -gt 0) { $wait = $n } }
+    if ($wait -lt 0) { $wait = $DefaultWaitSeconds }
+    $wait = [Math]::Max(1, [Math]::Min($wait, $MaxWaitSeconds))
+    if ($CheckAnswer) {
+        if ($Status -lt 200 -or $Status -ge 300 -or -not $j) { return (Get-PimBaseGateAnswer -Status $Status -Content $Content -RetryAfter $RetryAfter -DefaultWaitSeconds $DefaultWaitSeconds -MaxWaitSeconds $MaxWaitSeconds) }
+        $outcome = "$(& $prop 'outcome')".Trim()
+        $problems = @(@(& $prop 'problems') | Where-Object { $null -ne $_ -and "$_".Trim() } | ForEach-Object { "$_" })
+        $base = @($problems | Where-Object { $_ -match '^\s*base:' })
+        if ($outcome -eq 'unavailable') {
+            $note = @(@(& $prop 'notes') | Where-Object { "$_" -match '^\s*base:' } | ForEach-Object { "$_" }) -join ' | '
+            return @{ action = 'retry'; error = 'checkUnavailable'; reason = $(if ($note) { $note } else { 'Invardia cannot read the release archive right now' }); waitSeconds = $wait }
+        }
+        if ($outcome -eq 'refused' -and $base.Count) {
+            $final = @($base | Where-Object { $_ -match '\b(baseImageOutdated|basePinsNotJudgeable)\b' })
+            if ($final.Count) {
+                $fe = if ($final[0] -match '\bbaseImageOutdated\b') { 'baseImageOutdated' } else { 'basePinsNotJudgeable' }
+                return @{ action = 'stop'; error = $fe; reason = ($final -join ' | '); waitSeconds = 0 }
+            }
+            if ($base.Count -eq $problems.Count -and -not @($base | Where-Object { $_ -notmatch '\bbaseNotYetSeen\b' }).Count) {
+                return @{ action = 'retry'; error = 'baseNotYetSeen'; reason = ($base -join ' | '); waitSeconds = $wait }
+            }
+        }
+        return $none
+    }
+    $err = "$(& $prop 'error')".Trim()
+    $reason = ("$(& $prop 'reason')" -replace '\s+', ' ').Trim()
+    if ($Status -eq 409 -and $err -eq 'baseNotYetSeen') {
+        $rt = & $prop 'retry'
+        if ($null -ne $rt -and -not [bool]$rt) { return @{ action = 'stop'; error = $err; reason = $reason; waitSeconds = 0 } }
+        return @{ action = 'retry'; error = $err; reason = $reason; waitSeconds = $wait }
+    }
+    if ($Status -eq 503 -and $err -eq 'checkUnavailable') { return @{ action = 'retry'; error = $err; reason = $reason; waitSeconds = $wait } }
+    if ($Status -eq 409 -and $err -in @('baseImageOutdated', 'basePinsNotJudgeable')) {
+        $parts = New-Object System.Collections.Generic.List[string]
+        if ($reason) { $parts.Add($reason) }
+        foreach ($bi in @(& $prop 'baseImages')) {
+            if ($null -eq $bi -or -not $bi.PSObject.Properties['image']) { continue }
+            $parts.Add(("{0}: pinned {1}, newest {2}{3}" -f "$($bi.image)", "$($bi.pinned)", "$($bi.newest)", $(if ("$($bi.newestVersion)".Trim()) { " ($($bi.newestVersion))" } else { '' })))
+        }
+        $rel = @(@(& $prop 'relations') | Where-Object { "$_".Trim() } | ForEach-Object { "$_" })
+        if ($rel.Count) { $parts.Add("relations: $($rel -join ', ')") }
+        return @{ action = 'stop'; error = $err; reason = ($parts -join ' -- '); waitSeconds = 0 }
+    }
+    if ($Status -eq 422 -and $err -eq 'invalid' -and @(@(& $prop 'fields') | Where-Object { "$_" -eq 'archive' }).Count) {
+        $note = ("$(& $prop 'note')" -replace '\s+', ' ').Trim()
+        return @{ action = 'stop'; error = 'archive'; reason = $(if ($note) { $note } else { 'Invardia cannot read the release archive as a zip' }); waitSeconds = 0 }
+    }
+    return $none
+}
+
+function Invoke-PimBaseGateRetry {
+    <#
+      The release-base-gate retry around ONE Invardia call. -Call returns @{ status; content; retryAfter } (Invoke-PimInvardiaCall);
+      -Sleep { param($seconds) } is the seam (the tool passes Start-Sleep; tests record). A retry answer (409 baseNotYetSeen with
+      retry true, 503 checkUnavailable, or a /check that says so with -CheckAnswer) -> one line, wait, the SAME call again; at
+      most -MaxRetries waits and -MaxTotalSeconds in all. Returns the LAST answer with baseGate (Get-PimBaseGateAnswer of it),
+      retries and waitedSeconds; a stop / other answer is returned at once (never retried here).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Call, [Parameter(Mandatory)][scriptblock]$Sleep, [string]$Label = 'call', [switch]$CheckAnswer,
+          [int]$MaxRetries = 4, [int]$MaxTotalSeconds = 3600)
+    if ($MaxRetries -lt 0) { $MaxRetries = 4 }
+    if ($MaxTotalSeconds -le 0) { $MaxTotalSeconds = 3600 }
+    $retries = 0; $waited = 0
+    while ($true) {
+        $r = & $Call
+        if ($r -isnot [hashtable]) { $h = @{}; if ($null -ne $r) { foreach ($k in 'status', 'content', 'retryAfter') { if ($r.PSObject.Properties[$k]) { $h[$k] = $r.$k } } }; $r = $h }
+        $a = Get-PimBaseGateAnswer -Status ([int]$r['status']) -Content "$($r['content'])" -RetryAfter $r['retryAfter'] -CheckAnswer:$CheckAnswer
+        $r['baseGate'] = $a; $r['retries'] = $retries; $r['waitedSeconds'] = $waited
+        if ($a.action -ne 'retry') { return $r }
+        if ($retries -ge $MaxRetries -or ($waited + $a.waitSeconds) -gt $MaxTotalSeconds) { return $r }
+        $retries++
+        Write-Host ("    {0}: Invardia answered {1} {2} (RELEASE-BASE-GATE-1, nothing written) -- waiting {3} s, then the same call again (retry {4} of {5}){6}" -f $Label, $(if ($CheckAnswer) { 'CHECK' } else { "HTTP $($r['status'])" }), $a.error, $a.waitSeconds, $retries, $MaxRetries, $(if ($a.reason) { ": $($a.reason.Substring(0, [Math]::Min(300, $a.reason.Length)))" } else { '' })) -ForegroundColor Yellow
+        & $Sleep $a.waitSeconds
+        $waited += $a.waitSeconds
+    }
+}
+
+function Get-PimBaseGateStopText {
+    <#
+      PURE. The release tool's STOP text for a release-base-gate answer, or '' when the answer is not one: a stop answer
+      (baseImageOutdated / basePinsNotJudgeable / a final baseNotYetSeen / 422 archive) with Invardia's reason -- never
+      retried; a retry answer still there after the bounded retries = a clear failure (nothing was written; run it again later).
+    #>
+    param([int]$Status, [AllowNull()][string]$Content, [AllowNull()][object]$RetryAfter = $null, [string]$Version = '', [int]$Ring = -1, [int]$Retries = 0, [int]$WaitedSeconds = 0, [switch]$CheckAnswer)
+    $a = Get-PimBaseGateAnswer -Status $Status -Content $Content -RetryAfter $RetryAfter -CheckAnswer:$CheckAnswer
+    if ($a.action -eq 'stop') {
+        $next = if ($a.error -eq 'archive') { 'the archive Invardia stores cannot be read as a zip -- build the release zip again from the tag' }
+                elseif ($a.error -eq 'baseImageOutdated') { 'rebuild on the newest Microsoft base (FROM mcr.microsoft.com/<image>:<watched tag>@sha256:<newest>) and release that version' }
+                else { 'pin every Microsoft base image as FROM mcr.microsoft.com/<image>:<watched tag>@sha256:... (or declare it) and release that version' }
+        return ("BASE GATE STOP ({0}): ring {1} for {2} -- Invardia: {3}. Nothing was written; not retried -- {4}. Do not ask the owner." -f $a.error, $Ring, $Version, $(if ($a.reason) { $a.reason } else { '(no reason given)' }), $next)
+    }
+    if ($a.action -eq 'retry') {
+        return ("BASE GATE RETRIES EXHAUSTED ({0}): ring {1} for {2} -- Invardia still answers {3} after {4} wait(s), {5} s in all{6}. Nothing was written; run the release step again later (a retry answer lasting 24 h becomes Invardia's own task). Do not ask the owner." -f $a.error, $Ring, $Version, $(if ($CheckAnswer) { 'CHECK' } else { "HTTP $Status" }), $Retries, $WaitedSeconds, $(if ($a.reason) { " -- Invardia: $($a.reason)" } else { '' }))
+    }
+    return ''
+}
+
 function ConvertTo-PimReleaseWaveRecord {
     <#
       PURE. What the updater records after a VERIFIED manifest (pim.Settings 'ReleaseWave'): the wave it was served -- read from
@@ -334,9 +488,9 @@ function Get-PimReleaseWaveHeader {
 function Get-PimScopeStabilityGoodDays { <# PURE. framework 12.11e item 3: Stable after 3 good daily runs. #> return 3 }
 
 function Test-PimScopeStabilityOn {
-    <# PURE. PIM_Telemetry_ScopeStability: OFF by default (Invardia has not confirmed the field); only 1/on/true/yes = on. #>
+    <# PURE. PIM_Telemetry_ScopeStability: ON BY DEFAULT (HEALTH-TELEMETRY-ON-1, owner 2026-12-08; Invardia accepts the field, heartbeatstate.ts:418); only 0 / off / false / no = off. #>
     param([AllowNull()][string]$Value)
-    return ("$Value".Trim().ToLowerInvariant() -in @('1', 'on', 'true', 'yes'))
+    return -not [bool]("$Value".Trim() -match '^(?i)(0|off|false|no)$')
 }
 
 function Get-PimScopeOfJobId {

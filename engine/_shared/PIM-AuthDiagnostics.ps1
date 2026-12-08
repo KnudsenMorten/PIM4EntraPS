@@ -44,6 +44,8 @@
 #>
 
 Set-StrictMode -Off
+# PRIVATE-NO-TLS-INSPECT-1: the connectivity check names a firewall that inspects or drops TLS (Get-PimConnectivityCheck)
+if (-not (Get-Command Test-PimTlsInspectionError -ErrorAction SilentlyContinue)) { $__pimTlsLib = Join-Path $PSScriptRoot 'PIM-TlsInspection.ps1'; if (Test-Path -LiteralPath $__pimTlsLib) { . $__pimTlsLib } }
 
 # ---------------------------------------------------------------------------
 # section 9  Missing-role hint  (don't hard-fail a 403 -- name the role to grant)
@@ -675,7 +677,9 @@ function Get-PimConnectivityCheck {
         [int]$StatusCode = 0,
         [string]$ErrorMessage = '',
         [bool]$Configured = $true,
-        [string]$ProbePath = ''
+        [string]$ProbePath = '',
+        # PRIVATE-NO-TLS-INSPECT-1: the subnet the probe left from ('' = "the Container Apps subnet")
+        [string]$SourceSubnet = ''
     )
     $label = switch ($Surface) { 'sql' { 'SQL store' } 'graph' { 'Microsoft Graph (engine SPN)' } 'arm' { 'Azure Resource Manager' } }
 
@@ -718,6 +722,16 @@ function Get-PimConnectivityCheck {
         'arm'   { 'Azure Resource Manager unreachable. Check outbound HTTPS to management.azure.com and the engine SPN token for the ARM audience.' }
     }
     if ("$ErrorMessage".Trim()) { $hint = "$hint (probe error: " + ("$ErrorMessage" -split "`n")[0] + ')' }
+    # PRIVATE-NO-TLS-INSPECT-1 (framework point 2): the Manager runs in the Container Apps subnet; a Graph / ARM probe that
+    # failed with an EOF / reset in the TLS handshake, or on a certificate not from a public authority, is said as a firewall
+    # that inspects or drops TLS -- with the source subnet (-SourceSubnet, '' = named by its role) and that subnet's hosts.
+    if ($Surface -ne 'sql' -and (Get-Command Test-PimTlsInspectionError -ErrorAction SilentlyContinue)) {
+        $tv = Test-PimTlsInspectionError -Text "$ErrorMessage"
+        if ($tv.tls) {
+            $th = if ("$($tv.host)".Trim()) { "$($tv.host)" } elseif ($Surface -eq 'graph') { 'graph.microsoft.com' } else { 'management.azure.com' }
+            $hint = (Get-PimTlsInspectionMessage -HostName $th -Subnet 'apps' -SubnetLabel $SourceSubnet) + ' (probe error: ' + ("$ErrorMessage" -split "`n")[0] + ')'
+        }
+    }
     return [pscustomobject]@{ surface = $Surface; label = $label; status = 'fail'; reachable = [bool]$Reachable
                               isPermissionFailure = $false; hint = $hint }
 }

@@ -1,0 +1,38 @@
+{
+  "version": "3.1.83",
+  "date": "2026-12-07",
+  "type": "feature",
+  "summary": "Alerts about failing jobs are calmer and clearer, the coverage mail explains each finding, and the hybrid worker and the installer always use your installation's own update ring.",
+  "new": [
+    {
+      "title": "Calmer job alerts",
+      "text": "You get an alert from the 3rd failed run in a row. Critical jobs, and jobs that run daily or less, alert at the first failure. A run that takes much longer than usual alerts once, after 60 minutes."
+    },
+    {
+      "title": "Clearer coverage mail",
+      "text": "The coverage mail now starts by saying whether anything is broken, then explains each finding: what it is, why it matters, what PIM Manager proposes, and what Stage and Ignore do."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The hybrid worker follows your update ring",
+      "text": "The hybrid worker now asks for updates on the same update ring as your installation, instead of the ring it was set up with. It no longer reports a ring your installation is not on."
+    },
+    {
+      "title": "The installer keeps your update ring",
+      "text": "Running the installer again keeps your installation's update ring and downloads that ring's package. A new installation starts on the ring Invardia records for it."
+    },
+    {
+      "title": "Admin access passes are sent sooner",
+      "text": "When you set a mail sender or change the temporary access pass options, PIM Manager plans the admin accounts that waited for it on its next run, instead of hours later."
+    },
+    {
+      "title": "Access reviews read every department owner",
+      "text": "Access reviews now find every owner of a department when the owners are separated by a vertical bar, as well as by a comma or semicolon."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Database auditing is set up without an empty filter, which Azure refused. A busy update check waits and tries again. A Pro installation is no longer reported as Community after an update."
+    }
+  ]
+}

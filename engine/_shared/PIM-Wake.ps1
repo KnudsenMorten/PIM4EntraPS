@@ -429,7 +429,7 @@ function Invoke-PimWakeConverge {
         $jobImage = "$($spec.image)"; $state = 'ok'
         # ---- 5. the rights on the wake queue ONLY ------------------------------------------------------------------------
         $ids = Get-PimWakeRoleIds
-        $mgr = & $get "$rg/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2024-03-01"
+        $mgr = & $get "$rg/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2025-01-01"
         $web = Get-PimWakeSignIn -Resource $mgr
         $need = @(
             @{ who = 'web'; oid = "$($web.principalId)"; role = 'Storage Queue Data Message Sender'; id = $ids.Sender; why = 'the Manager puts the wake message on it' }

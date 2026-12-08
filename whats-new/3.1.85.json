@@ -1,0 +1,13 @@
+{
+  "version": "3.1.85",
+  "date": "2026-12-08",
+  "type": "fix-only",
+  "summary": "A maintenance release with tightened internal checks. Nothing changes in how PIM Manager works for you.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Internal quality checks",
+      "text": "Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you."
+    }
+  ]
+}

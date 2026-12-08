@@ -788,7 +788,7 @@ function Get-PimSqlTierPlan {
 # returns the parsed ARM answer (the updater passes Invoke-PimArm); -Graph { param($Path) } returns a $count answer.
 # Both NEVER throw: they return @{ ok; changed; detail; log[] } so a sizing problem never turns a good roll red.
 # =====================================================================================================================
-$script:PimTenantSizingAcaApi = '2024-03-01'
+$script:PimTenantSizingAcaApi = '2025-01-01'
 $script:PimTenantSizingSqlApi = '2021-11-01'
 
 function Invoke-PimJobSizingUpdate {
@@ -946,7 +946,7 @@ function Invoke-PimManagerAppSizeUpdate {
           [int[]]$BusyWaits = @(20, 20, 20, 20, 20, 20), [scriptblock]$Sleep, [int]$ReadBackAttempts = 6, [int]$ReadBackDelaySec = 10)
     $log = New-Object System.Collections.Generic.List[string]
     $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$AppName"
-    $api = $script:PimTenantSizingAcaApi; if (-not $api) { $api = '2024-03-01' }
+    $api = $script:PimTenantSizingAcaApi; if (-not $api) { $api = '2025-01-01' }
     $pick = {
         param($a)
         $cs = @($a.properties.template.containers)

@@ -116,10 +116,15 @@ if ($Level -ne 'asbuilt' -and -not "$SqlServer".Trim() -and "$ResourceGroup".Tri
 if (-not $Graph) {
     $gTok = ''; try { $gTok = "$(Get-PimRestToken -Resource 'graph' -TenantId $TenantId)".Trim() } catch { $gTok = '' }
     if (-not $gTok) { throw "no Graph token for tenant $TenantId -- sign in to that tenant (a browser sign-in opens in a PowerShell window), or connect its Invardia Support app (Connect-InvardiaSupport.ps1 -Environment <handle>)" }
+    $gsaNextPath = ${function:ConvertTo-PimSupportSqlGraphNextPath}   # captured: the closure below cannot see script functions
     $Graph = {
         param([string]$Method, [string]$Path, $Body)
         $h = @{ Authorization = "Bearer $gTok"; ConsistencyLevel = 'eventual' }
-        $a = @{ Method = $Method; Uri = "$G$Path"; Headers = $h }
+        # review round 3 (3 / D3) + round 4 (B): EVERY path goes through ConvertTo-PimSupportSqlGraphNextPath -- an absolute URL
+        # only when it is https://graph.microsoft.com/v1.0/... (made relative), a relative '/path' without '..'; anything else
+        # THROWS and the token is never sent. The call is always "$G<relative path>" (pinned to /v1.0/).
+        $uri = "$G$(& $gsaNextPath -NextLink "$Path")"
+        $a = @{ Method = $Method; Uri = $uri; Headers = $h }
         if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 6 -Compress); $a['ContentType'] = 'application/json' }
         Invoke-RestMethod @a
     }.GetNewClosure()
@@ -158,10 +163,10 @@ function Find-One([string]$Kind, [string]$DisplayName, [string]$Id = '') {
     }
     return $null
 }
-function Get-Ids([string]$Path) { @((& $Graph 'GET' $Path $null).value | ForEach-Object { "$($_.id)" }) }
 
 # ---- the support app's service principal in THIS tenant
-$sp = @((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$([uri]::EscapeDataString("appId eq '$AppId'"))" $null).value) | Select-Object -First 1
+# review round 2 M8: -AppId is a GUID (ValidatePattern); the service principal is picked CLIENT-side by its appId
+$sp = @(@((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$([uri]::EscapeDataString("appId eq '$AppId'"))" $null).value) | Where-Object { $_ -and "$($_.appId)" -ieq "$AppId" }) | Select-Object -First 1
 if (-not $sp) { throw "the support app $AppId has no service principal in tenant $TenantId -- run Invardia's New-InvardiaSupportApp.ps1 (admin consent) first" }
 Write-Host "Invardia Support app: $($sp.displayName) ($AppId) -- $(if ($Remove) { 'REMOVE all access' } else { "grant '$Level'" })" -ForegroundColor Cyan
 
@@ -184,20 +189,52 @@ foreach ($o in $objects) {
     $obj = Find-One $o.kind $o.name $(if ($o.what -eq 'SQL admin group') { $script:gsaSqlAdminGroupId } else { '' })
     if (-not $obj) { Say "($($o.what) '$($o.name)' does not exist here -- nothing to do)" 'DarkGray'; continue }
     if ($Remove) {
-        $owners = Get-Ids "/$($o.kind)/$($obj.id)/owners?`$select=id"
-        $isOwner = $owners -contains "$($sp.id)"
-        if ($Remove -and $isOwner -and $PSCmdlet.ShouldProcess($o.name, 'remove owner')) {
-            try { [void](& $Graph 'DELETE' "/$($o.kind)/$($obj.id)/owners/$($sp.id)/`$ref" $null); Say "owner removed: $($o.what) '$($o.name)'" 'Green' } catch { $problems.Add("remove owner of '$($o.name)': $($_.Exception.Message)") }
+        # review round 2 B3 + M6: the owners are read on EVERY page, and "owner removed" is said only after a paged READ-BACK
+        $ownerIds = { @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/$($o.kind)/$($obj.id)/owners?`$select=id" | ForEach-Object { "$($_.id)".ToLowerInvariant() }) }
+        $isOwner = $null
+        try { $isOwner = (& $ownerIds) -contains "$($sp.id)".ToLowerInvariant() } catch { $problems.Add("the owners of '$($o.name)' could not be read: $((("$($_.Exception.Message)" -split "`n")[0]).Trim()) -- not proven absent") }
+        if ($Remove -and $isOwner -eq $true -and $PSCmdlet.ShouldProcess($o.name, 'remove owner')) {
+            try {
+                [void](& $Graph 'DELETE' "/$($o.kind)/$($obj.id)/owners/$($sp.id)/`$ref" $null)
+                if ((& $ownerIds) -contains "$($sp.id)".ToLowerInvariant()) { $problems.Add("remove owner of '$($o.name)': the Support app is STILL an owner after the removal (read back)") }
+                else { Say "owner removed: $($o.what) '$($o.name)' (read back)" 'Green' }
+            } catch { $problems.Add("remove owner of '$($o.name)': $($_.Exception.Message)") }
         }
     }
     if ($o.what -ne 'SQL admin group') { continue }
-    $members = Get-Ids "/groups/$($obj.id)/members?`$select=id"
-    $isMember = $members -contains "$($sp.id)"
-    if ($Remove -and $isMember -and $PSCmdlet.ShouldProcess($o.name, 'remove member')) {
-        try { [void](& $Graph 'DELETE' "/groups/$($obj.id)/members/$($sp.id)/`$ref" $null); Say "member removed: SQL admin group '$($o.name)'" 'Green' } catch { $problems.Add("remove member of '$($o.name)': $($_.Exception.Message) (a role-assignable group needs Privileged Role Administrator)") }
-    } elseif (-not $Remove -and $isMember) {
+    # ROLE-ASSIGNABLE-MEMBERS-READ-1 (framework SUPPORT-SQL-JIT-1 "from the member's side", 2026-12-04): the SQL admin group is
+    # role-assignable, and its /members list can read 0 entries to the caller while the Support app IS a member. Membership is
+    # read from the MEMBER's side (checkMemberObjects, a read-only POST); the list can only ADD a "member", a miss is no proof.
+    $isMember = $null
+    try { $cmo = & $Graph 'POST' "/servicePrincipals/$($sp.id)/checkMemberObjects" @{ ids = @("$($obj.id)") }; $isMember = [bool](@(@($cmo.value) | ForEach-Object { "$_".ToLowerInvariant() }) -contains "$($obj.id)".ToLowerInvariant()) } catch { $isMember = $null }
+    if ($isMember -ne $true) {
+        # review round 4 (C): the list on EVERY page (the page helper: Graph v1.0 only, a page cap); a failed read is "not proven"
+        try {
+            $members = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/groups/$($obj.id)/members?`$select=id" | ForEach-Object { "$($_.id)".ToLowerInvariant() })
+            if ($members -contains "$($sp.id)".ToLowerInvariant()) { $isMember = $true }
+        } catch { if ($null -eq $isMember) { $problems.Add("SQL admin group '$($o.name)': its member list could not be read either ($((("$($_.Exception.Message)" -split "`n")[0]).Trim())) -- not proven absent") } }
+    }
+    # SUPPORT-SQL-JIT-1 "How to check" (review D 3): a PIM-for-Groups assignment / eligibility does not show as a member --
+    # read it too (member AND owner)
+    $gsch = Get-PimSupportSqlGroupSchedules -Graph $Graph -GroupId "$($obj.id)" -SpObjectId "$($sp.id)"
+    $doClose = [bool]($Remove -and $PSCmdlet.ShouldProcess($o.name, 'remove the Support app''s membership, PIM-for-Groups assignments and ownership'))
+    # review round 2 M5: whenever the close does NOT run (a grant, or -Remove -WhatIf), an unread answer is still said
+    if (-not $doClose) {
+        if ($null -eq $isMember) { $problems.Add("SQL admin group '$($o.name)': the Support app's membership could not be read from its side (checkMemberObjects) -- not proven absent") }
+        if (-not $gsch.ok) { $problems.Add("SQL admin group '$($o.name)': the Support app's PIM-for-Groups assignments could not be read ($($gsch.error)) -- not proven absent") }
+    }
+    if ($Remove -and $doClose) {
+        # review D (2): ONE close path -- adminRemove, else members/$ref, then the schedules and the owner entry; "removed" is
+        # said only after the MEMBER side reads "not a member" and the schedules read back empty
+        $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $Graph -SupportAppId $AppId -GroupName "$($o.name)" -GroupId "$($obj.id)"
+        if ($gc.ok) { Say "SQL admin group '$($o.name)': $($gc.detail)" 'Green' }
+        else { $problems.Add("SQL admin group '$($o.name)': $($gc.detail)") }
+    } elseif (-not $Remove -and $isMember -eq $true) {
         $earlier.Add("a member of the SQL admin group '$($o.name)'")
-    } elseif (-not $Remove) { Say "SQL admin group '$($o.name)': the Support app is not a member (no standing administrator right)" 'DarkGray' }
+    } elseif (-not $Remove -and $isMember -eq $false -and $gsch.ok -and -not @($gsch.items).Count) { Say "SQL admin group '$($o.name)': the Support app is not a member (no standing administrator right)" 'DarkGray' }
+    if (-not $Remove) {
+        foreach ($it in @($gsch.items)) { $earlier.Add("a PIM-for-Groups $(if ($it.kind -eq 'eligibility') { 'eligible' } else { 'active' }) $($it.accessId)$(if ($it.standing) { ' (no end date)' }) of the SQL admin group '$($o.name)'") }
+    }
 }
 
 # ---- OPEN-01 (framework SECAUDIT-1a, Invardia audit item 3): the Support app's ONE standing database right -- its own

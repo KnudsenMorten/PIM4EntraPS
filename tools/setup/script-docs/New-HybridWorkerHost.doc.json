@@ -140,7 +140,7 @@
       "name": "SubnetPrefix",
       "required": false,
       "default": "10.221.16.0/27",
-      "help": "Azure VM: the worker subnet."
+      "help": "Azure VM: the worker subnet. With -ExistingVnetId: the free range of your VNet the new subnet gets (required there)."
     },
     {
       "name": "PeerVnetId",
@@ -159,6 +159,36 @@
       "required": false,
       "default": null,
       "help": "Existing subnet (HYBRID-WORKER-1): /subscriptions/<s>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<v>/subnets/<n> of YOUR network, in -SubscriptionId (a network interface must be in its VNet's subscription and region: a subnet in another subscription is refused). Only the VM, its network interface (never a public IP) with its own deny-all-inbound NSG, and its disk are created, plus the SQL VNet rule for that subnet when the database is public. No VNet, subnet, peering, DNS servers change, subnet NSG or NAT gateway; your network is never tagged. The subnet is read and reported, and the run refuses (writing nothing) when it has no outbound path (NAT gateway or a 0.0.0.0/0 route to a firewall / gateway -- or -Egress None), its VNet has no DNS servers (unless -DnsServers), a public database finds no Microsoft.Sql service endpoint on it (unless -AddSqlServiceEndpoint), or a private database finds the VNet not linked to the privatelink zone (unless -LinkPrivateDnsZoneToVnet) or linked to another zone of that name."
+    },
+    {
+      "name": "ExistingVnetId",
+      "required": false,
+      "default": null,
+      "help": "New subnet in YOUR VNet: /subscriptions/<s>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<v>, in -SubscriptionId. With -SubnetName, -SubnetPrefix and -NatGatewayId, ONE subnet is created there (the host's deny-all-inbound NSG, your existing NAT gateway, the Microsoft.Sql + Microsoft.Storage service endpoints, no default outbound access), then the VM joins it as with -ExistingSubnetId. Checked before any write: the range is inside the VNet's address space and overlaps no other subnet, the NAT gateway exists in the VNet's region; a subnet of that name is reused only when it already has that range, the host's NSG and that NAT gateway. The VNet, its other subnets, its DNS servers, peerings and the NAT gateway are never changed or tagged."
+    },
+    {
+      "name": "SubnetName",
+      "required": false,
+      "default": null,
+      "help": "With -ExistingVnetId: the name of the new subnet."
+    },
+    {
+      "name": "NatGatewayId",
+      "required": false,
+      "default": null,
+      "help": "With -ExistingVnetId: your EXISTING NAT gateway (resource id, same subscription and region as the VNet), attached to the new subnet for outbound; it is never created or changed here."
+    },
+    {
+      "name": "ClientId",
+      "required": false,
+      "default": null,
+      "help": "Sign in as an app with a certificate instead of the person at the keyboard: the app (client) id. Give -CertThumbprint with it."
+    },
+    {
+      "name": "CertThumbprint",
+      "required": false,
+      "default": null,
+      "help": "With -ClientId: the thumbprint of the app's certificate in CurrentUser\\My or LocalMachine\\My."
     },
     {
       "name": "AddSqlServiceEndpoint",

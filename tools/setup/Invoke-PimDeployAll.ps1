@@ -188,6 +188,9 @@ param(
     # right shape for a paying customer too."
     [ValidateSet('always-on','cron')][string]$WorkerMode = 'cron',
     [int]$ManagerMinReplicas = 0,             # 0 = scale-to-zero; GUI cold-starts on first request
+    # WEBAPP-ONDEMAND-1 point 2 (framework, owner 2026-11-29): the web app runs 24x7 (min replicas 1, tag invardia-webapp-alwayson
+    # = true) instead of on demand (the default). Passed to Setup-PimContainers; the updater keeps it (WEBAPP-ALWAYSON-APPLY-1).
+    [switch]$WebAppAlwaysOn,
     [string]$TickCron        = '*/5 * * * *', # UTC; the tick itself decides what is due
     # In cron mode this Job IS the workload -- the five worker apps do not exist. The infra
     # readiness probe therefore has to know its name (BUG-46), not just the Manager's.
@@ -491,12 +494,12 @@ param(
     # estate can set it once for the whole run rather than on every command line.
     [string]$UpdateSourceUrlTemplate = "$($env:PIM_UPDATE_SOURCE_URL)",
     # 2026-09-13 -- THE UPDATE RING the environment's updater follows (channel.json beside the source
-    # archives). DEFAULT 2 = the safe customer ring: nothing reaches it without the operator's approval.
-    # Internal and test environments pass -UpdateRing 1. Not passing it on a REDEPLOY keeps the ring
+    # archives). A NEW updater without -UpdateRing gets ring 3 (framework INSTALL-1 point 4, 2026-12-06).
+    # Internal and test environments pass -UpdateRing 0-2 explicitly. Not passing it on a REDEPLOY keeps the ring
     # the updater already has (never a silent promote/demote). A ring REQUIRES a source: without
     # -UpdateSourceUrlTemplate / $env:PIM_UPDATE_SOURCE_URL (or one already on the job) the updater
     # step REFUSES instead of installing an updater that would ignore its ring.
-    [ValidateRange(0,3)][int]$UpdateRing = 2,
+    [ValidateRange(0,3)][int]$UpdateRing = 3,
     # §95.4 (2026-10-06) -- WHERE PRO UPDATES COME FROM. 'Invardia' = signed manifests + archives from Invardia for this
     # environment's ring (the install key is claimed by the engine once the Pro licence is in). Forwarded to
     # Deploy-PimUpdateJob; empty keeps whatever the job already carries. UPDATE-SIGNED-ONLY-1 (owner 2026-11-24): the unsigned
@@ -1973,8 +1976,8 @@ function Get-PimDeployAllStepChanges {
         'easyauth'   { @("Entra ID: the Manager's sign-in app registration + a client secret held by the container app, delegated sign-in consent (openid, profile, email, User.Read) @ tenant",
                          "Entra ID: sign-in restricted (assignment required) to $(if (@($EasyAuthAllowedPrincipals).Count) { @($EasyAuthAllowedPrincipals) -join ', ' } elseif ($EasyAuthAllowAllTenantUsers) { 'a members-only dynamic group' } else { 'the principals already assigned' })") }
         'code'       { @("Azure: roll $ManagerApp (and the jobs) to image $(Get-EffectiveImageTag)") }
-        # the ring the step really writes: a Community install without an explicit ring goes on ring 3 (the step's own rule)
-        'updater'    { @("Azure: job $UpdateJobName ($UpdateCron, ring $(if (-not $script:PimDeployRingExplicit -and (Get-PimUpdaterStepDecision -Scenario "$Scenario" -SourceUrlTemplate "$UpdateSourceUrlTemplate" -SkipUpdater:$SkipUpdater -UpdateSource ("$UpdateSource".Trim())) -eq 'install-community') { '3' } else { $UpdateRing })) with Contributor -> its identity @ $rg (and the registry), AcrPull @ registry, membership of $SqlAdminGroupName") }
+        # the ring the step really writes (framework INSTALL-1 point 4): explicit = that ring; not given = the job's recorded ring, a new job 3
+        'updater'    { @("Azure: job $UpdateJobName ($UpdateCron, ring $(if ($script:PimDeployRingExplicit) { $UpdateRing } else { 'kept, or 3 on a new job' })) with Contributor -> its identity @ $rg (and the registry), AcrPull @ registry, membership of $SqlAdminGroupName") }
         'access'     { @("Azure SQL: pim.Settings ManagerAccess SuperAdmin: the person running this deploy, bound to their object id$(if ("$FirstSuperAdminUpn".Trim()) { " (an Invardia Support-app deploy: the named administrator $("$FirstSuperAdminUpn".Trim()), looked up in the directory -- a Member, enabled account -- and bound to ITS object id)" }) (only when no SuperAdmin exists$(if ("$ManagerSuperAdmins".Trim()) { "; named, NOT seeded here: $ManagerSuperAdmins" }))",
                          "Key Vault (private SQL): ONE secret pim-first-superadmin (48 h) + Key Vault Secrets Officer on that secret -> the database job's identity, both removed after the job used it") }
         'alerting'   { @("Azure SQL: pim.Settings Alerting recipients (only when the stored list is empty)") }
@@ -2532,7 +2535,7 @@ function Invoke-DefaultStepRunner {
                         @infraSubnet `
                         -EnvName $EnvName -AcrName $AcrName -ImageRepo $ImageRepo -ImageTag (Get-EffectiveImageTag) `
                         -SqlServerFqdn $SqlServerFqdn -SqlDatabase $SqlDatabase `
-                        -WorkerMode $WorkerMode -ManagerMinReplicas $ManagerMinReplicas -TickCron $TickCron `
+                        -WorkerMode $WorkerMode -ManagerMinReplicas $ManagerMinReplicas -WebAppAlwaysOn:([bool]$WebAppAlwaysOn) -TickCron $TickCron `
                         -TickJobName $TickJobName -MailSender $MailSender `
                         -EngineClientId $EngineClientId -EngineCertThumbprint $EngineCertThumbprint -EngineClientSecret $EngineClientSecret `
                         -Exposure $Exposure `
@@ -3074,11 +3077,11 @@ function Invoke-DefaultStepRunner {
                 # BUG-162: read the SCRIPT-scope answer. $PSBoundParameters here is this FUNCTION's, and
                 # it can never contain UpdateRing -- see the capture at the top of this file.
                 if ($script:PimDeployRingExplicit) { $upArgs['UpdateRing'] = $UpdateRing }
-                # COMMUNITY-INCLOUD-UPDATER: a Community install's updater reads Invardia's signed Community channel, ring 3
-                # unless one was given (the channel serves rings 2 and 3; ring 3 = the public release, as the mirror).
+                # COMMUNITY-INCLOUD-UPDATER: a Community install's updater reads Invardia's signed Community channel (rings 2
+                # and 3; ring 3 = the public release, as the mirror). No ring is forced here (framework INSTALL-1 point 4,
+                # 2026-12-06): not given = the updater deploy keeps a re-run's recorded ring and gives a NEW install ring 3.
                 if ($updDecision -eq 'install-community') {
                     $upArgs['UpdateSource'] = 'InvardiaCommunity'
-                    if (-not $script:PimDeployRingExplicit) { $upArgs['UpdateRing'] = '3' }
                 }
                 if ("$RegistryIdentityResourceId".Trim()) { $upArgs['RegistryIdentityResourceId'] = $RegistryIdentityResourceId }
                 # 2026-09-13 -- the updater copies the Manager's PIM_SqlServer / PIM_SqlDatabase, and its
@@ -3103,7 +3106,7 @@ function Invoke-DefaultStepRunner {
                 try { & $upj @upArgs | Out-Host }
                 catch { return @{ ok=$false; ran=$true; detail="nightly updater NOT installed: $($_.Exception.Message)" } }
                 $ok = (-not $LASTEXITCODE) -or ($LASTEXITCODE -eq 0)
-                $ringTxt = if ($script:PimDeployRingExplicit) { "ring $UpdateRing (as configured)" } else { 'ring kept (or the DEFAULT ring 2 on a new updater -- pass -UpdateRing to decide it)' }
+                $ringTxt = if ($script:PimDeployRingExplicit) { "ring $UpdateRing (as configured)" } else { 'ring kept (or ring 3 on a new updater, framework INSTALL-1 point 4 -- pass -UpdateRing to decide it)' }
                 # PIM 100.61 (framework 8.12): the as-built job caj-pim-asbuilt (manual trigger) + the PIM storage account's
                 # 'asbuilt' container with its 1-day lifecycle rule -- same image, installed with the updater. Best effort: a
                 # failure is REPORTED in this step's detail and never fails a working environment's deploy. Private SQL: this
@@ -3335,7 +3338,8 @@ function Invoke-PimCommunityVerify {
                 # HttpClient with redirects OFF: pwsh 7.6's Invoke-WebRequest -MaximumRedirection 0 THROWS on the very 302
                 # that proves the sign-in is there ("Operation is not valid due to the current state of the object").
                 $h = New-Object System.Net.Http.HttpClientHandler; $h.AllowAutoRedirect = $false
-                $hc = New-Object System.Net.Http.HttpClient($h); $hc.Timeout = [TimeSpan]::FromSeconds(60)
+                # WEBAPP-ONDEMAND-1 point 6: the FIRST call allows a cold start of at least 90 s (120 s here), then the loop retries
+                $hc = New-Object System.Net.Http.HttpClient($h); $hc.Timeout = [TimeSpan]::FromSeconds(120)
                 try {
                     for ($i = 0; $i -lt 12 -and -not $f.httpStatus; $i++) {
                         try {

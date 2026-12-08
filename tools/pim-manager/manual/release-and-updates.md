@@ -38,6 +38,13 @@ build -> offline tests -> signed release -> ring 0 -> ring 1 -> APPROVED -> ring
   signed manifest (RS256, RSA 4096, public key embedded in the product), checks the archive's hash and size, builds
   the product from source **inside your own registry**, applies the database schema and grants (see
   [Database access](sql-access)) and rolls the portal and jobs. No pre-built vendor image is pulled.
+- Every 15 minutes the updater of a Pro installation also asks whether a security update of the images has been
+  released to your ring. Such an update keeps the same code and database, so it is applied at once, without waiting
+  for the nightly run and without stopping running jobs. After each update only the images still in use are kept.
+- **Urgent update.** Invardia support can ask one installation to update at once. Its updater stops the running PIM
+  jobs and checks that they stopped, installs the version your ring approves and starts a full engine run. A hold does
+  not stop it. When **Pro updates from Invardia** or **Scheduled jobs** is off, or the updater job is disabled, nothing
+  updates and Invardia is told at once.
 - Replays are refused (each manifest carries a sequence number), and so are downgrades unless you allow them.
 - After an update that changed the engine, **Strict mode** halves the guard limits for 24 hours (see
   [Guards and Strict mode](guards)).
@@ -46,7 +53,7 @@ build -> offline tests -> signed release -> ring 0 -> ring 1 -> APPROVED -> ring
 
 | Control | Effect |
 |---|---|
-| Hold | `PIM_UPDATE_HOLD=1` freezes the installation at its version |
+| Hold | `PIM_UPDATE_HOLD=1` freezes the installation at its version (an urgent update by Invardia support goes past it) |
 | Schedule | Change the updater's schedule |
 | Manual only | Remove the update job; you update by hand |
 | Minimum-from version | Prevents skipping a required step |

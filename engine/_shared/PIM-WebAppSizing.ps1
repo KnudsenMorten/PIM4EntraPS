@@ -18,7 +18,8 @@
     2. THE HEARTBEAT (engine/_shared/PIM-Uplink.ps1) sends New-PimUplinkSizingField of that fact as Sizing -- the shared
        shape Invardia validates (packages/core/src/heartbeatstate.ts SIZING, TELEMETRY-SAME-1):
          { countedUtc; webAppAlwaysOn; items: [ { name; kind = 'app'; reservedCpu; reservedMemGi; minReplicas } ] }
-       webAppAlwaysOn = the tag when it says true / false; else minReplicas >= 1; unknown = left out. No fact = no Sizing.
+       webAppAlwaysOn = the stored setting 'WebAppAlwaysOn' when it says true / false (3.1.84, framework point 4: the setting);
+       else the tag when it says true / false; else minReplicas >= 1; unknown = left out. No fact = no Sizing.
        Only fields the validator accepts, within its limits (name ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$, cpu <= 64,
        memory <= 512 GiB, minReplicas int 0..30); a value outside them is left out, never sent.
   PURE except Save-PimWebAppSizingFact, whose store calls are seams. ASCII; PS 5.1 + 7; no modules.
@@ -194,12 +195,20 @@ function New-PimUplinkSizingField {
       PURE. The recorded fact (pim.Settings 'WebAppSizingFact', text or object) -> the heartbeat's Sizing value, or $null
       (no fact / unreadable = no Sizing; nothing is ever invented). Only the validator's fields, within its limits.
     #>
-    param([AllowNull()][object]$Fact)
+    # -Setting (3.1.84): pim.Settings 'WebAppAlwaysOn' as stored. Framework WEBAPP-ONDEMAND-1 point 4 reports THE SETTING as
+    # Sizing.webAppAlwaysOn, so a stored true / false wins (Invardia's webapp-ondemand-mismatch then compares the choice with
+    # the running minReplicas); not set / unusable = the tag, else minReplicas (an install that never chose: what it runs).
+    param([AllowNull()][object]$Fact, [AllowNull()][object]$Setting = $null)
     $f = ConvertFrom-PimWebAppSizingStored $Fact
     if ($null -eq $f) { return $null }
     $name = "$(Get-PimWebAppSizingProp $f 'name')".Trim()
     $minR = ConvertTo-PimWebAppSizingInt (Get-PimWebAppSizingProp $f 'minReplicas')
     $on = Get-PimWebAppAlwaysOn -Tag "$(Get-PimWebAppSizingProp $f 'alwaysOnTag')" -MinReplicas $minR
+    if ($Setting -is [bool]) { $on = [bool]$Setting }
+    elseif ($null -ne $Setting -and -not ($Setting -is [System.DBNull])) {
+        $sv = "$Setting".Trim().Trim('"').Trim()
+        if ($sv -match '^(?i)(true|1|yes|on)$') { $on = $true } elseif ($sv -match '^(?i)(false|0|no|off)$') { $on = $false }
+    }
     $item = $null
     if ($name -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$') {
         $item = [ordered]@{ name = $name; kind = 'app' }

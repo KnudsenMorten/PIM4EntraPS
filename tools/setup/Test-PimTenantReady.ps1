@@ -198,7 +198,7 @@ function Get-PimTickEngineIdentityVerdict {
 Invoke-Check -Name 'tick job carries the engine identity' -Body {
     if (-not $SubscriptionId -or -not $ResourceGroup) { return @{ ok = $false; detail = 'pass -SubscriptionId and -ResourceGroup to evaluate the tick job' } }
     $arm = Get-PimRestToken -Resource arm
-    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$TickJobName`?api-version=2024-03-01"
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$TickJobName`?api-version=2025-01-01"
     $job = Invoke-RestMethod -Headers @{ Authorization = "Bearer $arm" } -Uri $uri
     $count = $null
     $envNames = @(@($job.properties.template.containers) | ForEach-Object { @($_.env) } | ForEach-Object { "$($_.name)" })
@@ -332,7 +332,7 @@ Invoke-Check -Name 'engine holds NO tenant-wide Graph Mail.Send' -Required $fals
     }
     if ($SubscriptionId -and $ResourceGroup) {
         $arm = Get-PimRestToken -Resource arm
-        $job = Invoke-RestMethod -Headers @{ Authorization = "Bearer $arm" } -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$TickJobName`?api-version=2024-03-01"
+        $job = Invoke-RestMethod -Headers @{ Authorization = "Bearer $arm" } -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$TickJobName`?api-version=2025-01-01"
         $pick = Get-PimJobManagedIdentityPrincipalId -Job $job
         if ($pick.principalId) { $spIds.Add([pscustomobject]@{ label = "tick job '$TickJobName' managed identity"; spId = $pick.principalId }) }
     }

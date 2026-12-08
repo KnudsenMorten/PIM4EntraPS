@@ -47,6 +47,7 @@
     { "name": "UpdateRing", "required": false, "default": "3", "help": "Pro: the update ring, 2 (design partners) or 3 (broad, the default) (passed through)." },
     { "name": "KeyVaultName", "required": false, "default": "kv-pim-<token>", "help": "The installation's own Key Vault name (passed through)." },
     { "name": "EngineAzureRootUserAccessAdmin", "required": false, "default": false, "help": "Also give the PIM engine User Access Administrator at the tenant root (passed through)." },
+    { "name": "WebAppAlwaysOn", "required": false, "default": false, "help": "Run the PIM Manager website 24x7 instead of on demand (passed through)." },
     { "name": "InstallId", "required": false, "default": "derived from tenant, subscription and resource group", "help": "The installation id (passed through)." },
     { "name": "SupportAppId", "required": false, "default": null, "help": "The Invardia Support app's client id -- only when you want Invardia support to have access (passed through). The Support app is named by its id, never found by name; nothing is granted without it." },
     { "name": "SupportAccess", "required": false, "default": "troubleshoot", "help": "The Support app's level: troubleshoot, setup or asbuilt, used only with -SupportAppId (passed through)." },

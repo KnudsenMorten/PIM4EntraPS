@@ -28,6 +28,7 @@
 
 . (Join-Path $PSScriptRoot '../../engine/_shared/InvardiaUpdate.verify.ps1')
 . (Join-Path $PSScriptRoot '_PimLoopbackAnswer.ps1')
+. (Join-Path $PSScriptRoot '../../engine/_shared/PIM-InstallNames.ps1')   # 3.1.84: the updater job by every name it carries (pure; inlined)
 
 $script:PimInstallProBaseUrl = 'https://invardia.com'
 $script:PimInstallProProduct = 'pim-manager'
@@ -37,10 +38,72 @@ $script:PimInstallArmAudience = 'https://management.azure.com'
 $script:PimInstallSignInClientId = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
 $script:PimInstallGuidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 
+function Resolve-PimInstallPackageRing {
+    <#
+      PURE. INSTALL-1 point 4 + RING-AUTHORITY-1 (Invardia 2026-12-06): WHICH RING'S PACKAGE the Pro copy downloads.
+        -Given      the -UpdateRing the person typed ('' = not given)                          -> that ring, source 'given'
+        -RecordRing Invardia's recorded ring for this install (-1 = no answer / not available)   -> that ring, source 'record'
+        -Job        @{ ok; ring ('' = no updater job: a NEW install); reason } -- the install's ca-pim-update PIM_UPDATE_RING
+                    read through ARM with the same sign-in                                       -> that ring, source 'job'
+        nothing recorded and no updater job                                                      -> 3, source 'new'
+      A re-run is NEVER given ring 3's package by default: when the job could not be READ (403, 5xx, a value that is not a
+      ring) the answer is ok = $false with one calm line asking for -UpdateRing -- never a guess.
+      Returns @{ ok; ring; source; line; reason }.
+    #>
+    param([AllowEmptyString()][string]$Given = '', [int]$RecordRing = -1, [AllowNull()][object]$Job = $null)
+    $g = "$Given".Trim()
+    if ($g) {
+        if ($g -notmatch '^[0-3]$') { return @{ ok = $false; ring = -1; source = ''; line = ''; reason = "-UpdateRing '$g' is not a ring" } }
+        return @{ ok = $true; ring = [int]$g; source = 'given'; line = "Update ring $g (as given)"; reason = '' }
+    }
+    if ($RecordRing -ge 0 -and $RecordRing -le 3) { return @{ ok = $true; ring = $RecordRing; source = 'record'; line = "Update ring $RecordRing (this installation's ring, as Invardia records it)"; reason = '' } }
+    if ($null -eq $Job -or -not $Job.ok) {
+        $why = if ($null -ne $Job -and "$($Job.reason)".Trim()) { " ($("$($Job.reason)".Trim()))" } else { '' }
+        return @{ ok = $false; ring = -1; source = ''; line = ''; reason = "this installation's update ring could not be read$why -- run the command again with -UpdateRing <the ring of this installation>, or check your access to its resource group" }
+    }
+    $jr = "$($Job.ring)".Trim()
+    if (-not $jr) { return @{ ok = $true; ring = 3; source = 'new'; line = 'Update ring 3 (a new installation)'; reason = '' } }
+    if ($jr -notmatch '^(?i)(ring)?([0-3])$') { return @{ ok = $false; ring = -1; source = ''; line = ''; reason = "this installation's updater carries the ring '$jr', which is not a ring -- run the command again with -UpdateRing <the ring of this installation>" } }
+    $r = [int]$Matches[2]
+    return @{ ok = $true; ring = $r; source = 'job'; line = "Update ring $r (this installation's own ring, kept)"; reason = '' }
+}
+
+function Get-PimInstallJobRing {
+    <#
+      The install's updater ring, read through ARM with the person's (or the Support app's) ARM token: GET the ca-pim-update
+      job in the install's resource group and take PIM_UPDATE_RING from its container env. Seam -Http { param($Url, $Token) }
+      -> @{ status; body; error } (default Invoke-PimInstallProHttp, a plain GET). Returns @{ ok; ring; reason }:
+        200 with the value -> ring '<n>'; 200 without it, or 404 (no job / no resource group) -> ring '' (a NEW install);
+        anything else -> ok = $false (never read as "new" -- a re-run is never moved to ring 3 by a failed read).
+      -JobName '' (default) = EVERY name the updater carries at any install (Get-PimInstallNameCandidates -Role updater:
+      ca-pim-update, then caj-pim-updater after JOB-RENAME / at a new install), in order: a 404 asks the next name, the first
+      200 answers, any other status stops at once (ok = $false). Only when EVERY name is 404 is it a new install.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [string]$ResourceGroup = 'rg-pim', [AllowEmptyString()][string]$JobName = '',
+          [Parameter(Mandatory)][string]$Token, [scriptblock]$Http)
+    if (-not $Http) { $Http = { param($u, $k) Invoke-PimInstallProHttp -Url $u -Token $k } }
+    $rg = if ("$ResourceGroup".Trim()) { "$ResourceGroup".Trim() } else { 'rg-pim' }
+    $names = if ("$JobName".Trim()) { @("$JobName".Trim()) } else { @(Get-PimInstallNameCandidates -Role updater) }
+    foreach ($jn in $names) {
+        $url = "{0}/subscriptions/{1}/resourceGroups/{2}/providers/Microsoft.App/jobs/{3}?api-version=2025-01-01" -f $script:PimInstallArmAudience, "$SubscriptionId".Trim(), $rg, $jn
+        $a = $null
+        try { $a = & $Http $url $Token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
+        $st = [int]$a.status
+        if ($st -eq 404) { continue }
+        if ($st -ne 200) { return @{ ok = $false; ring = ''; reason = $(if ($st) { "Azure answered HTTP $st for the updater job $jn in $rg" } else { "Azure could not be reached ($("$($a.error)".Trim()))" }) } }
+        $val = ''
+        foreach ($c in @($a.body.properties.template.containers)) { foreach ($e in @($c.env)) { if ("$($e.name)" -eq 'PIM_UPDATE_RING') { $val = "$($e.value)".Trim() } } }
+        return @{ ok = $true; ring = $val; reason = '' }
+    }
+    return @{ ok = $true; ring = ''; reason = '' }
+}
+
 function Get-PimInstallProPackageUrl {
-    <# PURE. The package route for -Ring and -TenantId (lower-cased). #>
-    param([string]$BaseUrl = '', [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring, [Parameter(Mandatory)][string]$TenantId)
+    <# PURE. The package route for -Ring and -TenantId (lower-cased). -Ring -1 = NO ring: Invardia serves the install's
+       RECORDED ring (Invardia 1.0.1594, INSTALL-1 point 4 / RING-AUTHORITY-1) and names it in ring + ringSource. #>
+    param([string]$BaseUrl = '', [Parameter(Mandatory)][ValidateRange(-1, 3)][int]$Ring, [Parameter(Mandatory)][string]$TenantId)
     $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim().TrimEnd('/') } else { $script:PimInstallProBaseUrl }
+    if ($Ring -lt 0) { return ("{0}/api/install/{1}/package?tenantId={2}" -f $base, $script:PimInstallProProduct, "$TenantId".Trim().ToLowerInvariant()) }
     return ("{0}/api/install/{1}/package?ring={2}&tenantId={3}" -f $base, $script:PimInstallProProduct, $Ring, "$TenantId".Trim().ToLowerInvariant())
 }
 
@@ -67,7 +130,10 @@ function ConvertFrom-PimInstallProPackageAnswer {
             $o = $Body
             if (-not "$(& $g $o 'manifestB64')".Trim() -and $null -ne (& $g $o 'package')) { $o = & $g $o 'package' }
             if (-not "$(& $g $o 'manifestB64')".Trim()) { return @{ ok = $false; refused = $false; response = $null; reason = 'Invardia answered, but without a signed package manifest' } }
-            return @{ ok = $true; refused = $false; response = [pscustomobject]@{ manifestB64 = "$(& $g $o 'manifestB64')"; signature = "$(& $g $o 'signature')"; keyId = "$(& $g $o 'keyId')"; downloadUrl = "$(& $g $o 'downloadUrl')" }; reason = '' }
+            # Invardia 1.0.1594: ring = the ring served, ringSource = asked | record | new (-1 / '' when an older answer lacks them)
+            $aRing = -1; $rv = "$(& $g $o 'ring')".Trim(); if (-not $rv) { $rv = "$(& $g $Body 'ring')".Trim() }; if ($rv -match '^[0-3]$') { $aRing = [int]$rv }
+            $aSrc = "$(& $g $o 'ringSource')".Trim(); if (-not $aSrc) { $aSrc = "$(& $g $Body 'ringSource')".Trim() }
+            return @{ ok = $true; refused = $false; response = [pscustomobject]@{ manifestB64 = "$(& $g $o 'manifestB64')"; signature = "$(& $g $o 'signature')"; keyId = "$(& $g $o 'keyId')"; downloadUrl = "$(& $g $o 'downloadUrl')" }; reason = ''; ring = $aRing; ringSource = $aSrc }
         }
         204 { return @{ ok = $false; refused = $true; response = $null; reason = "Invardia has no PIM Manager release for ring $Ring yet" } }
         401 { return @{ ok = $false; refused = $true; response = $null; reason = "Invardia refused the sign-in$whyTxt -- sign in with an administrator account of the tenant you install into" } }
@@ -223,8 +289,11 @@ function Get-PimInstallProPackage {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$TenantId, [ValidateRange(0, 3)][int]$Ring = 3, [string]$Version = '',
           [scriptblock]$GetToken, [scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$Download,
           [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys, [string]$BaseUrl = '', [string]$TempRoot = ([IO.Path]::GetTempPath()),
-          [hashtable]$ResumeFrom)
-    $res = @{ ok = $false; reused = $false; line = ''; reason = ''; dir = ''; zip = ''; version = ''; sha256 = ''; size = 0; token = ''; expiresOn = 0 }
+          [hashtable]$ResumeFrom,
+          # INSTALL-1 point 4: { param($Token) } -> Resolve-PimInstallPackageRing's answer, asked AFTER the one sign-in and
+          # BEFORE Invardia is asked; its ring replaces -Ring (none = -Ring as given)
+          [scriptblock]$ResolveRing)
+    $res = @{ ok = $false; reused = $false; line = ''; reason = ''; dir = ''; zip = ''; version = ''; sha256 = ''; size = 0; token = ''; expiresOn = 0; ring = $Ring; ringSource = '' }
     $tid = "$TenantId".Trim().ToLowerInvariant()
     if ($tid -notmatch $script:PimInstallGuidRx) { $res.reason = 'PIM Manager Pro is downloaded for a tenant: give -TenantId (the tenant id, a GUID)'; return $res }
     if (-not $GetToken) { $GetToken = { param($t) Get-PimInstallSignInToken -TenantId $t } }
@@ -235,10 +304,31 @@ function Get-PimInstallProPackage {
     $token = if ($tk -is [string]) { $tk } else { "$($tk.token)" }
     if (-not $token.Trim()) { $res.reason = 'the sign-in for the download did not complete (no token)'; return $res }
     $res.token = $token; $res.expiresOn = $(if ($tk -isnot [string]) { [long]"$($tk.expiresOn)" } else { 0 })
-    # 2. ask Invardia
-    $a = $null
-    try { $a = & $Http (Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring $Ring -TenantId $tid) $token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
-    $p = ConvertFrom-PimInstallProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring $Ring
+    # 2. ask Invardia. INSTALL-1 point 4 / RING-AUTHORITY-1 (-ResolveRing = no -UpdateRing given): FIRST without a ring --
+    #    Invardia serves the install's RECORDED ring (ring 0 included) and names it (ring + ringSource, 1.0.1594). Only when
+    #    that route cannot answer (unreachable, 5xx, an answer without a ring) is the install's own ring read (-ResolveRing:
+    #    its updater job through ARM; a new install = 3; an unreadable ring stops -- never ring 3 by default) and the
+    #    package asked for that ring. A refusal (401 / 403 / 404 ...) is a refusal, never a fallback.
+    $a = $null; $p = $null
+    if ($ResolveRing) {
+        try { $a = & $Http (Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring -1 -TenantId $tid) $token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
+        $p = ConvertFrom-PimInstallProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring 3
+        if ($p.ok -and [int]$p.ring -ge 0) {
+            $Ring = [int]$p.ring; $res.ring = $Ring; $res.ringSource = $(if ("$($p.ringSource)".Trim()) { "$($p.ringSource)".Trim() } else { 'record' })
+            Write-Host $(if ($res.ringSource -eq 'new') { "Update ring $Ring (a new installation)" } else { "Update ring $Ring (this installation's ring, as Invardia records it)" })
+        } elseif ($p.ok -or [int]$a.status -eq 0 -or [int]$a.status -ge 500) {
+            $rr = $null
+            try { $rr = & $ResolveRing $token } catch { $rr = @{ ok = $false; reason = "this installation's update ring could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+            if (-not $rr -or -not $rr.ok) { $res.reason = "$($rr.reason)"; return $res }
+            $Ring = [int]$rr.ring; $res.ring = $Ring; $res.ringSource = "$($rr.source)"
+            if ("$($rr.line)".Trim()) { Write-Host "$($rr.line)" }
+            $p = $null
+        } else { $res.reason = $p.reason; return $res }
+    }
+    if (-not $p) {
+        try { $a = & $Http (Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring $Ring -TenantId $tid) $token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
+        $p = ConvertFrom-PimInstallProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring $Ring
+    }
     if (-not $p.ok) { $res.reason = $p.reason; return $res }
     # 3. verify the signed manifest exactly as the updater does (this ring, kind code)
     $v = Test-InvardiaManifest -Response $p.response -TrustedKeys $TrustedKeys -Kind 'code' -Product $script:PimInstallProProduct -Ring $Ring

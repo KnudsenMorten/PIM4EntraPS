@@ -42,7 +42,7 @@ if (-not (Get-Command Get-PimSchemaQuiesceDecision -ErrorAction SilentlyContinue
 }
 
 # ---------------------------------------------------------------------------------------------------- constants (literals)
-function Get-PimSkvApi { <# PURE. LITERAL. The api-versions. #> return @{ aca = '2024-03-01'; kv = '2023-07-01'; auth = '2022-04-01'; kvData = '7.4' } }
+function Get-PimSkvApi { <# PURE. LITERAL. The api-versions. #> return @{ aca = '2025-01-01'; kv = '2023-07-01'; auth = '2022-04-01'; kvData = '7.4' } }
 function Get-PimSkvRoleId { <# PURE. LITERAL. Key Vault Secrets User (built-in role definition id). #> return '4633458b-17de-408a-b874-0445c86b69e6' }
 function Get-PimSkvRoleName { <# PURE. LITERAL. #> return 'Key Vault Secrets User' }
 function Get-PimSkvFeatureKey { <# PURE. LITERAL. The rights list's featureKey of the right this mover grants. #> return 'secrets-in-keyvault' }

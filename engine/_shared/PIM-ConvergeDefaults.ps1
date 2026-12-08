@@ -359,8 +359,8 @@ function Invoke-PimUpdateConvergeDefaults {
     # the identity each SIGNS IN AS (NAM-03, 2026-11-08): reading only identity.principalId after the identity move reported
     # the OLD system identity -- whose rights the move removed, correctly -- as "jobs-operator missing" (internal / ring 1)
     $mgrOid = ''; $tickOid = ''; $mgrRes = $null
-    try { $m = & $Arm 'GET' "$rgScope/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2024-03-01" $null; $mgrRes = $m; $mgrOid = Resolve-PimConvergeSignInOid -Resource $m } catch { }
-    try { $t = & $Arm 'GET' "$tickScope`?api-version=2024-03-01" $null; $tickOid = Resolve-PimConvergeSignInOid -Resource $t } catch { }
+    try { $m = & $Arm 'GET' "$rgScope/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2025-01-01" $null; $mgrRes = $m; $mgrOid = Resolve-PimConvergeSignInOid -Resource $m } catch { }
+    try { $t = & $Arm 'GET' "$tickScope`?api-version=2025-01-01" $null; $tickOid = Resolve-PimConvergeSignInOid -Resource $t } catch { }
     $readAssignments = {
         param($scope, $oid)
         if (-not $oid) { return @{ list = $null; error = 'the identity could not be read' } }
@@ -385,7 +385,7 @@ function Invoke-PimUpdateConvergeDefaults {
     $dSw = Get-PimWebNeverRightDecision -Assignments $mgrNever.list -ReadError $mgrNever.error -ManagerApp $ManagerApp
     # SECURE-WEB-1 (3.1.26): an identity of the Manager ALSO attached to a job of the install = a SECURITY line (report only)
     $swJobs = $null; $swErr = ''
-    try { $jr = & $Arm 'GET' "$rgScope/providers/Microsoft.App/jobs?api-version=2024-03-01" $null; $swJobs = @(if ($jr -and $jr.PSObject.Properties['value']) { @($jr.value) } else { @($jr) }) | Where-Object { $_ } }
+    try { $jr = & $Arm 'GET' "$rgScope/providers/Microsoft.App/jobs?api-version=2025-01-01" $null; $swJobs = @(if ($jr -and $jr.PSObject.Properties['value']) { @($jr.value) } else { @($jr) }) | Where-Object { $_ } }
     catch { $swErr = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() }
     if ($null -eq $swJobs -and -not $swErr) { $swJobs = @() }
     $dSi = Get-PimWebSharedIdentityDecision -Manager $mgrRes -Jobs $swJobs -ReadError $swErr -ManagerApp $ManagerApp

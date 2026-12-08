@@ -245,9 +245,24 @@ function Invoke-PimLicenceRequestCycle {
           [Parameter(Mandatory)][scriptblock]$StoreLicence, [Parameter(Mandatory)][string]$Version, [string]$TenantId = '',
           [bool]$Enabled = $false, [datetime]$NowUtc = [datetime]::UtcNow, [string]$BaseUrl = '', [string]$PublicCertB64 = '',
           # INV-S16: { param($Name, $Value) } an insert that never replaces a value (Add-PimSqlSettingIfAbsent); $null = -SetSetting
-          [scriptblock]$CreateSetting = $null)
+          [scriptblock]$CreateSetting = $null,
+          # UPDATE-RETRY-AFTER-1 (framework scope 2026-12-04: the licence knock and its pull too): a 503 / 429 waits Retry-After
+          # (30 s when missing), 3 attempts, > 120 s = given up for this run (Invoke-PimInvardiaRetry, PIM-InvardiaUpdate.ps1;
+          # when that library is not loaded the call is made once, as before). -Sleep { param($Seconds) } is the test seam.
+          [bool]$Retry = $true, [scriptblock]$Sleep)
     $NowUtc = $NowUtc.ToUniversalTime()
     $base = if ("$BaseUrl".Trim()) { "$BaseUrl".TrimEnd('/') } else { $script:PimLicenceRequestDefaultBase }
+    $__licCall = {
+        param($m, $u, $b, $hd)
+        $one = { try { & $Http $m $u $b $hd } catch { @{ status = 0; body = $null; error = $_.Exception.Message } } }
+        # review of 3.1.82, lupd round 3: the answer carries 'busy' = this call met a 503 / 429 (Invoke-PimInvardiaRetry's
+        # verdict) -- so a 503 followed by NO answer is still busy, and the caller sets no 24 h pause on it
+        $a = $null; $bz = $false
+        if (Get-Command Invoke-PimInvardiaRetry -ErrorAction SilentlyContinue) { $rr = Invoke-PimInvardiaRetry -Retry $Retry -Sleep $Sleep -What 'the licence request' -Call $one; $a = $rr.answer; $bz = [bool]$rr.busy }
+        else { $a = & $one; $bz = ("$(if ($null -ne $a) { $a.status })" -in '503', '429') }
+        if ($a -is [System.Collections.IDictionary]) { $a['busy'] = $bz } elseif ($null -ne $a) { try { $a | Add-Member -NotePropertyName busy -NotePropertyValue $bz -Force } catch { } }
+        $a
+    }
     $tid = Resolve-PimLicenseTenantId -TenantId $TenantId
     $state = & $GetSetting 'LicenceRequestState'
     $token = "$(& $GetSetting 'LicenceRequestToken')".Trim()
@@ -286,10 +301,16 @@ function Invoke-PimLicenceRequestCycle {
         $cBodyId = if ($cId) { $cId } else { [guid]::NewGuid().ToString() }
         $cBody = New-PimLicenceKnockBody -Version $Version -TenantId $tid -InstallId $cBodyId -Edition 'community'
         $cKey = if (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue) { Resolve-PimInvardiaInstallKey -GetSetting $GetSetting } else { '' }
-        $cr = $null; try { $cr = & $Http 'POST' "$base/api/licence-requests" $cBody (New-PimLicenceKnockHeaders -InstallKey $cKey -InstallId $cId) } catch { $cr = @{ status = 0; body = $null; error = $_.Exception.Message } }
+        $cr = & $__licCall 'POST' "$base/api/licence-requests" $cBody (New-PimLicenceKnockHeaders -InstallKey $cKey -InstallId $cId)
         if ("$($cr.status)" -in '200', '201', '202' -and "$($cr.body.status)" -eq 'Community') {
             $st = & $save 'Community' 'Community edition -- Invardia confirmed it (no licence is needed)' ([ordered]@{ nextPollUtc = '' })
             return @{ action = 'community'; ok = $true; state = $st; message = $st.message }
+        }
+        # UPDATE-RETRY-AFTER-1: Invardia was BUSY (503 / 429, after its waits) -- not a refusal: no 24 h pause, the next scheduled
+        # check (30 minutes) asks again
+        if ($cr -and $cr.busy) {
+            $st = & $save 'CommunityError' "Invardia was busy (503 / 429$(if ("$($cr.status)" -notin '503', '429') { ", then HTTP $($cr.status)" })) -- asked again at the next check" ([ordered]@{ nextPollUtc = '' })
+            return @{ action = 'community'; ok = $false; state = $st; message = $st.message }
         }
         $st = & $save 'CommunityError' "Invardia did not confirm the Community edition ($($cr.status)$(if ("$($cr.error)") { " $((("$($cr.error)") -split "`n")[0])" })) -- asked again in 24 hours" ([ordered]@{ nextPollUtc = $NowUtc.AddHours(24).ToString('o') })
         return @{ action = 'community'; ok = $false; state = $st; message = $st.message }
@@ -309,7 +330,17 @@ function Invoke-PimLicenceRequestCycle {
         $body = New-PimLicenceKnockBody -Version $Version -TenantId $tid -InstallId $installId -CurrentLicenceId "$(if ($lic) { $lic.LicenseId })" -CurrentValidTo $(if ($lic) { $lic.ValidTo }) `
                     -CurrentLicenceSha256 (Get-PimLicenceFileSha256 -LicenceText $licText)
         $ikey = if (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue) { Resolve-PimInvardiaInstallKey -GetSetting $GetSetting } else { '' }
-        $r = $null; try { $r = & $Http 'POST' "$base/api/licence-requests" $body (New-PimLicenceKnockHeaders -InstallKey $ikey -InstallId $lastingId) } catch { $r = @{ status = 0; body = $null; error = $_.Exception.Message } }
+        $r = & $__licCall 'POST' "$base/api/licence-requests" $body (New-PimLicenceKnockHeaders -InstallKey $ikey -InstallId $lastingId)
+        # Invardia 1.0.1661 (2026-12-07): a proven knock whose held licence is already the newest valid one answers
+        # 200 { status:'current', licenceId } with NO pull token = nothing to do. Never an Error; the hint that caused the
+        # knock is cleared (Invardia says nothing newer exists; a still-set hint on the next heartbeat knocks at most daily).
+        if ("$($r.status)" -eq '200' -and "$($r.body.status)" -eq 'current') {
+            & $SetSetting 'LicenceRequestToken' ''
+            if ($hint) { & $SetSetting 'LicenceSupersededBy' '' }
+            $held = "$(if ($lic) { $lic.LicenseId })"; $said = "$($r.body.licenceId)"
+            $st = & $save 'Installed' "the installed licence is the newest (checked with Invardia $($NowUtc.ToString('yyyy-MM-dd'))$(if ($said -and $held -and $said -ne $held) { "; Invardia named $said" }))" ([ordered]@{ nextPollUtc = '' })
+            return @{ action = 'knock'; ok = $true; state = $st; message = $st.message }
+        }
         if ("$($r.status)" -notin '200', '201', '202' -or -not "$($r.body.pullToken)") {
             $st = & $save 'Error' "the licence request could not be sent ($($r.status) $($r.error))" $null
             return @{ action = 'knock'; ok = $false; state = $st; message = $st.message }
@@ -323,7 +354,7 @@ function Invoke-PimLicenceRequestCycle {
 
     # pull
     # an EMPTY JSON object, not no body: with a JSON content type and no body the endpoint answers 400 (live, 2026-10-04)
-    $p = $null; try { $p = & $Http 'POST' "$base/api/licence-requests/pull" ([ordered]@{}) @{ 'X-Invardia-Pull-Token' = $token } } catch { $p = @{ status = 0; error = $_.Exception.Message } }
+    $p = & $__licCall 'POST' "$base/api/licence-requests/pull" ([ordered]@{}) @{ 'X-Invardia-Pull-Token' = $token }
     if ("$($p.status)" -eq '401' -or "$($p.status)" -eq '410') {
         & $SetSetting 'LicenceRequestToken' ''
         $st = & $save 'Expired' 'the request expired at Invardia -- a new one is sent on the next run' $null
@@ -367,7 +398,10 @@ function Invoke-PimLicenceHttp {
     } catch {
         $resp = $_.Exception.Response
         $code = 0; if ($resp) { try { $code = [int]$resp.StatusCode } catch { } }
-        return @{ status = $code; body = $null; error = "$($_.Exception.Message)" }
+        # UPDATE-RETRY-AFTER-1: the Retry-After of a 503 / 429, as text ('' = none) -- the Invardia update calls wait it
+        $ra = ''
+        if ($resp -and (Get-Command Get-PimInvardiaRetryAfterHeader -ErrorAction SilentlyContinue)) { try { $ra = Get-PimInvardiaRetryAfterHeader -Response $resp } catch { $ra = '' } }
+        return @{ status = $code; body = $null; error = "$($_.Exception.Message)"; retryAfter = $ra }
     }
 }
 

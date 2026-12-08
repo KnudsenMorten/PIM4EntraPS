@@ -339,3 +339,74 @@ function New-PimInstallNamesRecord {
     $out['recordedUtc'] = $NowUtc.ToUniversalTime().ToString('o')
     return @{ record = $out; changed = $changed }
 }
+
+# ---- MOVE-IDENTITIES-INSTALLNAMES-1 (2026-12-07, found at a test install) -----------------------------------------------
+# The identity mover switched the docs job to its standard identity id-pim-docs but left the install record naming
+# id-pim-asbuilt, so the updater's as-built converge put the old identity back and checked the old one's write right. The
+# mover now writes the moved role's identity name into the record THROUGH THE DATABASE JOB (PIM_DBINIT_INSTALL_NAMES, the
+# same job and identity that already makes its database user -- no new right) and the job reads it back. ONLY the identity
+# names of the record are accepted here, and only standard id-pim-<word> values.
+function Get-PimInstallNamesIdentityKeys {
+    # PURE. LITERAL. The record keys that hold an IDENTITY name, by the mover's role word.
+    return [ordered]@{ asbuilt = @('asbuiltIdentity'); dbinit = @('dbinitIdentity') }
+}
+
+function Get-PimInstallNamesDbInitSettingName { return 'PIM_DBINIT_INSTALL_NAMES' }
+
+function ConvertTo-PimInstallNamesIdentityAsk {
+    <#
+      PURE. The database job's PIM_DBINIT_INSTALL_NAMES (JSON object: record key -> identity name) -> @{ ok; names; reason }.
+      REFUSED: not JSON / not an object / empty / a key that is not an identity key of the record / a value that is not a
+      standard id-pim-<word> name. Nothing else of the record can be changed through it.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    $t = "$Value".Trim()
+    if (-not $t) { return @{ ok = $false; names = @{}; reason = "$(Get-PimInstallNamesDbInitSettingName) is empty" } }
+    $o = $null
+    try { $o = $t | ConvertFrom-Json -ErrorAction Stop } catch { return @{ ok = $false; names = @{}; reason = "$(Get-PimInstallNamesDbInitSettingName) is not valid JSON: $($_.Exception.Message)" } }
+    if ($null -eq $o -or $o -is [string] -or $o -is [array] -or $o -is [ValueType]) { return @{ ok = $false; names = @{}; reason = "$(Get-PimInstallNamesDbInitSettingName) is not a JSON object" } }
+    $allowed = @((Get-PimInstallNamesIdentityKeys).Values | ForEach-Object { $_ })
+    $names = @{}
+    foreach ($p in @($o.PSObject.Properties)) {
+        $k = "$($p.Name)".Trim(); $v = "$($p.Value)".Trim()
+        $hit = @($allowed | Where-Object { $_ -ceq $k })
+        if (-not $hit.Count) { return @{ ok = $false; names = @{}; reason = "'$k' is not an identity name of the install record (allowed: $($allowed -join ', '))" } }
+        if ($v -cnotmatch '^id-pim-[a-z0-9]+$') { return @{ ok = $false; names = @{}; reason = "'$v' ($k) is not a standard id-pim-<role> identity name" } }
+        $names[$k] = $v
+    }
+    if (-not $names.Count) { return @{ ok = $false; names = @{}; reason = "$(Get-PimInstallNamesDbInitSettingName) names no identity" } }
+    return @{ ok = $true; names = $names; reason = '' }
+}
+
+function Invoke-PimInstallNamesIdentityStep {
+    <#
+      The database job's 'install-names' step: -Read { <the stored record or $null> } (a read that THROWS fails the step --
+      never read as "nothing stored"), New-PimInstallNamesRecord merges -Names over it (every other key kept), -Write
+      { param($record) } only when it changed, then -Read again and every asked name must be there. Never throws:
+      @{ ok; changed; record; lines }.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Names, [Parameter(Mandatory)][scriptblock]$Read, [Parameter(Mandatory)][scriptblock]$Write)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $want = (@($Names.Keys | Sort-Object) | ForEach-Object { "$_=$($Names[$_])" }) -join ', '
+    $cur = $null
+    try { $cur = & $Read } catch { $lines.Add("install names NOT written: the stored record could not be read ($($_.Exception.Message)) -- refusing to overwrite an unread record"); return @{ ok = $false; changed = $false; record = $null; lines = @($lines.ToArray()) } }
+    if ($cur -is [string] -and "$cur".Trim()) { $lines.Add('install names NOT written: the stored InstallNames is not a JSON object -- refusing to overwrite it'); return @{ ok = $false; changed = $false; record = $null; lines = @($lines.ToArray()) } }
+    $m = New-PimInstallNamesRecord -Names $Names -Current $cur
+    if ($m.changed) {
+        try { & $Write ([pscustomobject]$m.record) } catch { $lines.Add("install names NOT written ($want): $($_.Exception.Message)"); return @{ ok = $false; changed = $false; record = $null; lines = @($lines.ToArray()) } }
+    }
+    $back = $null
+    try { $back = & $Read } catch { $lines.Add("install names written but NOT read back: $($_.Exception.Message)"); return @{ ok = $false; changed = $m.changed; record = $null; lines = @($lines.ToArray()) } }
+    $bad = @()
+    foreach ($k in @($Names.Keys)) {
+        $v = ''
+        if ($null -ne $back) {
+            if ($back -is [System.Collections.IDictionary]) { if ($back.Contains($k)) { $v = "$($back[$k])".Trim() } }
+            elseif ($back.PSObject.Properties[$k]) { $v = "$($back.$k)".Trim() }
+        }
+        if ($v -cne "$($Names[$k])") { $bad += "$k reads back '$v', not '$($Names[$k])'" }
+    }
+    if ($bad.Count) { $lines.Add("install names did NOT land: $($bad -join '; ')"); return @{ ok = $false; changed = $m.changed; record = $back; lines = @($lines.ToArray()) } }
+    $lines.Add("install names verified: $want$(if ($m.changed) { ' (written)' } else { ' (already recorded)' })")
+    return @{ ok = $true; changed = $m.changed; record = $back; lines = @($lines.ToArray()) }
+}

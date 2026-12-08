@@ -1,0 +1,42 @@
+{
+  "version": "3.1.84",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "PIM Manager can start on demand to save cost, your installation gets Microsoft's security patches on the version it runs, and a page tells you when a setting it needs is switched off.",
+  "new": [
+    {
+      "title": "PIM Manager on demand or always on",
+      "text": "In Settings, choose whether the web app runs all the time or starts when someone opens it. On demand is the default and costs less; the first page after a quiet period opens a little slower. Updates keep your choice."
+    },
+    {
+      "title": "Security patches for the version you run",
+      "text": "When Microsoft publishes a security fix for the image PIM Manager runs on, your installation receives it on the version it already runs. You no longer need to move to a newer version to get the fix."
+    },
+    {
+      "title": "Pages show when a needed setting is off",
+      "text": "When a page depends on a setting that is switched off, a bar at the top says so and links to that setting."
+    },
+    {
+      "title": "Private installations: firewall advice",
+      "text": "For a private installation, the setup prints the addresses that must pass your firewall without TLS inspection. When a secure connection breaks inside your network, the message names TLS inspection as the likely cause."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Support access ends on time",
+      "text": "Time-limited support access is closed by the updater within about 15 minutes of its end, also while the web app is not running."
+    },
+    {
+      "title": "Licence checks",
+      "text": "An installation that already holds its current licence no longer asks for a new one. An installation waiting for its licence, or holding one it cannot read, now says so."
+    },
+    {
+      "title": "Upgrading from Community to Pro",
+      "text": "The Licence page now explains the upgrade from Community to Pro through the installer, which keeps your data and your update ring. The separate upgrade script is retired."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "After an update, the installation reports its full status again instead of a partial one. Image builds wait while Azure recreates the build pool. Older snapshots of active assignments are cleaned up while the newest trusted ones are kept."
+    }
+  ]
+}

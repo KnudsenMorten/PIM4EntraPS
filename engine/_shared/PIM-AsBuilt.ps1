@@ -201,6 +201,33 @@ function Get-PimAsBuiltJobIdentity {
     return $out
 }
 
+function Get-PimAsBuiltStandardIdentityName {
+    # PURE. The docs job's STANDARD identity (owner 2026-11-09: id-pim-docs; framework naming-standard.json, docs role).
+    if (Get-Command Get-PimInstallNameNewDefaults -ErrorAction SilentlyContinue) { $n = "$((Get-PimInstallNameNewDefaults)['asbuiltIdentity'])".Trim(); if ($n) { return $n } }
+    return 'id-pim-docs'
+}
+
+function Resolve-PimAsBuiltConvergeIdentityName {
+    <#
+      PURE. MOVE-IDENTITIES-INSTALLNAMES-1 (c): the identity the as-built converge keeps the docs job on. The install record's
+      name (-RecordName, Get-PimAsBuiltIdentityName) -- EXCEPT when the job already RUNS AS its standard identity (id-pim-docs
+      attached as a user-assigned identity AND the job's PIM_ManagedIdentityClientId is that identity's client id) and the
+      record still names another one: then the standard identity is kept (a job the identity mover moved is never put back
+      on a legacy name). A job that is not on the standard identity follows the record, exactly as before (an install never
+      moved keeps its legacy names). Returns @{ name; kept; reason }.
+    #>
+    param($Job, [AllowEmptyString()][string]$RecordName = '')
+    $std = Get-PimAsBuiltStandardIdentityName
+    $rn = "$RecordName".Trim(); if (-not $rn) { $rn = 'id-pim-asbuilt' }
+    if ($rn -ieq $std -or -not $Job) { return @{ name = $rn; kept = $false; reason = '' } }
+    $on = Get-PimAsBuiltJobIdentity -Job $Job -Name $std
+    if ($on.kind -ne 'user' -or -not $on.clientId) { return @{ name = $rn; kept = $false; reason = '' } }
+    $cid = ''
+    foreach ($c in @($Job.properties.template.containers)) { foreach ($e in @($c.env)) { if ($e -and "$($e.name)" -eq 'PIM_ManagedIdentityClientId' -and "$($e.value)".Trim()) { $cid = "$($e.value)".Trim() } } }
+    if ($cid -ine $on.clientId) { return @{ name = $rn; kept = $false; reason = '' } }
+    return @{ name = $std; kept = $true; reason = "the job runs as its standard identity $std (the install record still names $rn) -- kept, never moved back" }
+}
+
 function Get-PimAsBuiltField {
     # PURE. A property of a PSCustomObject or a dictionary, $null when absent.
     param([AllowNull()][object]$Object, [string]$Name)
@@ -561,7 +588,10 @@ function Read-PimAsBuiltFacts {
     # operations
     $us = & $rd 'UpdateState'
     $ring = $null
-    foreach ($c in @("$EnvRing", "$(Get-PimAsBuiltField $us 'configuredRing')", "$(Get-PimAsBuiltField $us 'ring')")) {
+    # RING-AUTHORITY-1 4(d): a run record with updateRingSource (record | own) holds the EFFECTIVE ring -- it wins (as Resolve-PimUplinkRing)
+    $rcands = @("$EnvRing", "$(Get-PimAsBuiltField $us 'configuredRing')", "$(Get-PimAsBuiltField $us 'ring')")
+    if ("$(Get-PimAsBuiltField $us 'updateRingSource')".Trim().ToLowerInvariant() -in @('record', 'own')) { $rcands = @("$(Get-PimAsBuiltField $us 'ring')") + $rcands }
+    foreach ($c in $rcands) {
         $n = ("$c".Trim() -replace '^(?i)ring[\s_-]*', ''); $r = 0
         if ($n -and [int]::TryParse($n, [ref]$r) -and $r -ge 0 -and $r -le 3) { $ring = $r; break }
     }
@@ -1346,7 +1376,7 @@ function Invoke-PimAsBuiltConverge {
     }
     $jobImage = ''; $idOut = @{ kind = 'none'; principalId = ''; clientId = ''; resourceId = '' }
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
-    $aca = 'api-version=2024-03-01'; $st = 'api-version=2023-01-01'; $az = 'api-version=2022-04-01'
+    $aca = 'api-version=2025-01-01'; $st = 'api-version=2023-01-01'; $az = 'api-version=2022-04-01'
     $ownerFix = "run tools/setup/Initialize-PimHostingAccess.ps1 -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup (an Owner / User Access Administrator of the resource group) -- or Deploy-PimAsBuiltJob.ps1"
     try {
         $mgr = & $get "$rg/providers/Microsoft.App/containerApps/$ManagerApp`?$aca"
@@ -1447,6 +1477,9 @@ function Invoke-PimAsBuiltConverge {
 
         # ---- the job's user-assigned identity id-pim-asbuilt (clientId = app id, principalId = object id; both over ARM) ----
         $uamiName = Get-PimAsBuiltIdentityName
+        # MOVE-IDENTITIES-INSTALLNAMES-1 (c): a job already on its standard id-pim-docs stays there, whatever the record says
+        $idKeep = Resolve-PimAsBuiltConvergeIdentityName -Job $job -RecordName $uamiName
+        if ($idKeep.kept) { $uamiName = $idKeep.name; & $add 'asbuilt-identity' 'info' "as-built: $($idKeep.reason)" }
         $uamiId = Get-PimAsBuiltIdentityResourceId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $uamiName
         $uami = & $get "$uamiId`?$($script:PimAsBuiltMsiApi)"
         if (-not $uami -and $location) {

@@ -46,7 +46,7 @@ Set-StrictMode -Off
 function Get-PimBuiltinAuthStandard {
     <# PURE. LITERAL (child-scope safe). The fixed values of the standard. #>
     return @{
-        authApi = '2024-10-02-preview'; appApi = '2024-03-01'; msiApi = '2023-01-31'; storageApi = '2023-01-01'; raApi = '2022-04-01'
+        authApi = '2024-10-02-preview'; appApi = '2025-01-01'; msiApi = '2023-01-31'; storageApi = '2023-01-01'; raApi = '2022-04-01'
         secretName = 'override-use-mi-fic-assertion-client-id'
         tokenContainer = 'pim-auth-tokens'
         blobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -336,7 +336,7 @@ function Get-PimBuiltinAuthSecretCleanupPlan {
 function Test-PimBuiltinAuthStandard {
     <#
       PURE. Is the Manager app on the standard? Field by field, the same comparison as the operations consistency check.
-        -App            the container app (ARM, api 2024-03-01: identity, template, configuration.secrets NAMES, ingress)
+        -App            the container app (ARM, api 2025-01-01: identity, template, configuration.secrets NAMES, ingress)
         -AuthConfig     authConfigs/current (ARM resource or its properties, api 2024-10-02-preview); $null = none (= OFF)
         -RoleAssignments the web identity's role assignments ($null = not read)
         -AppReg         the app registration (id, web) ($null = not read); -Fics its federated credentials ($null = not read)

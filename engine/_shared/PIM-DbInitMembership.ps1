@@ -303,7 +303,7 @@ function Get-PimDbInitJobRunProof {
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobPath, [string]$PrincipalId = '')
     try {
-        $ex = & $Arm 'GET' "$("$JobPath".TrimEnd('/'))/executions?api-version=2024-03-01" $null
+        $ex = & $Arm 'GET' "$("$JobPath".TrimEnd('/'))/executions?api-version=2025-01-01" $null
         $last = @(@((Get-PimDbInitObjField $ex 'value')) | Where-Object { $_ } | Sort-Object { "$(Get-PimDbInitObjField (Get-PimDbInitObjField $_ 'properties') 'startTime')" } -Descending)[0]
         if (-not $last) { return $null }
         $p = Get-PimDbInitObjField $last 'properties'
@@ -717,7 +717,7 @@ function Invoke-PimDbInitMembershipGate {
     $rgId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
     try {
         $job = $null
-        try { $job = & $Arm 'GET' "$rgId/providers/Microsoft.App/jobs/$JobName`?api-version=2024-03-01" $null }
+        try { $job = & $Arm 'GET' "$rgId/providers/Microsoft.App/jobs/$JobName`?api-version=2025-01-01" $null }
         catch {
             if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|ResourceNotFound|NotFound') { $o.absent = $true; $o.reason = "no job '$JobName'"; return $o }
             $o.reason = "the database job could not be read ($(Get-PimDbInitGraphError $_)) -- the job is not started"; return $o

@@ -121,7 +121,7 @@ function Invoke-PimInstallKeyVault {
         & $say $step 'started' "the install's own Key Vault $KeyVaultName (the place PIM keeps its secrets)"
         $sqlServer = ''
         if ($PrivateNetwork) {
-            $app = & $Io.Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$ManagerApp" $null '2024-03-01'
+            $app = & $Io.Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$ManagerApp" $null '2025-01-01'
             foreach ($c in @($app.properties.template.containers)) { foreach ($e in @($c.env)) { if ($e -and "$($e.name)" -eq 'PIM_SqlServer' -and "$($e.value)".Trim()) { $sqlServer = "$($e.value)".Trim() } } }
         }
         $core = Invoke-PimInstallVaultCore -SubscriptionId $SubscriptionId -TenantId $TenantId -Location $Location -VaultPath $vaultPath -KeyVaultName $KeyVaultName `

@@ -365,7 +365,7 @@ function Invoke-PimDbInitJobConverge {
         }
     }
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
-    $aca = 'api-version=2024-03-01'; $msi = 'api-version=2023-01-31'
+    $aca = 'api-version=2025-01-01'; $msi = 'api-version=2023-01-31'
     try {
         # ---- the Manager app (as the as-built converge reads it) -------------------------------------------------------
         $mgr = & $get "$rg/providers/Microsoft.App/containerApps/$ManagerApp`?$aca"

@@ -1168,6 +1168,20 @@ function Test-PimWebNoGraphRefusal {
   }
   return ''
 }
+function Get-PimAcaWriteMinApi { return '2025-01-01' }   # LITERAL (child-scope safe). Framework ACA-WRITE-API-1.
+function Test-PimAcaWriteApiRefusal {
+  # PURE. Framework ACA-WRITE-API-1 (owner 2026-12-06): a PUT / PATCH of a Microsoft.App job or container app below api-version
+  # 2025-01-01 silently drops a KEDA scale rule's identity (the queue trigger stops, no error anywhere). The refusal text for
+  # such a call, '' for anything else (reads, POST actions such as start / stop, child resources, other providers).
+  param([string]$Method = 'GET', [string]$Url = '')
+  if ("$Method".ToUpperInvariant() -notin @('PUT', 'PATCH')) { return '' }
+  if ("$Url" -notmatch '(?i)/providers/Microsoft\.App/(jobs|containerApps)/[^/?]+(\?|$)') { return '' }
+  $min = Get-PimAcaWriteMinApi
+  $v = if ("$Url" -match '(?i)[?&]api-version=([0-9]{4}-[0-9]{2}-[0-9]{2})') { $Matches[1] } else { '' }
+  if ($v -and [string]::CompareOrdinal($v, $min) -ge 0) { return '' }
+  $what = ("$Url" -replace '^.*/providers/', '') -replace '\?.*$', ''
+  return "REFUSED (ACA-WRITE-API-1): $("$Method".ToUpperInvariant()) $what at api-version '$v' -- a write of a Container Apps job or app needs api-version $min or newer (an older version drops the scale rule's identity, so the job stops starting)"
+}
 function Invoke-PimRest {
   [CmdletBinding()]
   param(
@@ -1186,6 +1200,8 @@ function Invoke-PimRest {
   # Graph call -- refused BEFORE a token is minted. The engine (the flag is never set there) is unchanged.
   $__ng = Test-PimWebNoGraphRefusal -Url $Url -Resource $Resource
   if ($__ng) { throw $__ng }
+  $__aw = Test-PimAcaWriteApiRefusal -Method $Method -Url $Url   # ACA-WRITE-API-1: refused BEFORE a token is minted
+  if ($__aw) { throw $__aw }
   # Keep a scheduler lease alive through a long live read (minutes of paged calls). No-op outside
   # a leased tick; time-gated in Invoke-PimSchedulerLeaseHeartbeat (PIM-Scheduler.ps1).
   if ($global:PIM_LeaseHeartbeat -and (Get-Command Invoke-PimSchedulerLeaseHeartbeat -ErrorAction SilentlyContinue)) { [void](Invoke-PimSchedulerLeaseHeartbeat) }

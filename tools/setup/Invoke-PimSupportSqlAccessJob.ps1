@@ -201,7 +201,7 @@ $whatIfOnly = -not $PSCmdlet.ShouldProcess("resource group $ResourceGroup", $wha
 if (-not $PSBoundParameters.ContainsKey('TemplateJobName')) {
     foreach ($tn in @('ca-pim-dbinit', 'caj-pim-dbinit')) {
         $tFound = $null
-        try { $tFound = & $Arm 'GET' "/subscriptions/$sub/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${tn}?api-version=2024-03-01" $null } catch { $tFound = $null }
+        try { $tFound = & $Arm 'GET' "/subscriptions/$sub/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${tn}?api-version=2025-01-01" $null } catch { $tFound = $null }
         if ($tFound) { $TemplateJobName = $tn; break }
     }
     if ($JobName -ieq $TemplateJobName) { throw "Invoke-PimSupportSqlAccessJob: -JobName and -TemplateJobName are the same ('$JobName') -- the one-time job is created and removed, the installation's own job is only read. Nothing was touched." }

@@ -28,7 +28,7 @@
 Set-StrictMode -Off
 
 function Get-PimSecUpdateJobName      { return 'caj-pim-secupdate' }
-function Get-PimSecUpdateAcaApiVersion { return '2024-03-01' }
+function Get-PimSecUpdateAcaApiVersion { return '2025-01-01' }
 function Get-PimSecUpdateBaseImage {
     <# PURE. LITERAL. The ONE base PIM pins (tools/pim-manager/Dockerfile, four FROM lines since NET10-PS76). #>
     return [ordered]@{ registry = 'mcr.microsoft.com'; repository = 'dotnet/sdk'; tag = '10.0-noble'; from = 'mcr.microsoft.com/dotnet/sdk:10.0-noble' }

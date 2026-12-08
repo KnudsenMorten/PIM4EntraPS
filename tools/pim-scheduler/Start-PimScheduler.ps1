@@ -772,6 +772,7 @@ Register-PimJobHandler -Type 'verify-convergence' -Handler {
     # 2. Verify the ones that need it; carry the rest from cache.
     $unconverged = New-Object System.Collections.Generic.List[string]
     $unverifiable = New-Object System.Collections.Generic.List[string]
+    $plainFound = New-Object System.Collections.Generic.List[string]   # CONVERGE-PLAIN-MEMBER-1
     $checked = 0; $fromCache = 0
     foreach ($p in $plan) {
         $hash = @($sig | Where-Object { $_.scope -eq $p.scope })[0].desiredHash
@@ -782,6 +783,10 @@ Register-PimJobHandler -Type 'verify-convergence' -Handler {
             # and is ONLY correct because of that rule. If the skip condition is ever widened,
             # this must start carrying the scope's findings forward like the failure path below.
             $fromCache++
+            # CONVERGE-PLAIN-MEMBER-1 (review C 6): a cached (skipped) scope still reports the plain members its last check found,
+            # so apply and verify say the same thing on every run
+            $cPm = $null; try { $cPm = (ConvertTo-PimPlainMap $cache[$p.scope]).plainMembers } catch { $cPm = $null }
+            foreach ($pk in @($cPm | Where-Object { "$_".Trim() })) { $plainFound.Add("$pk") }
             continue
         }
         $checked++
@@ -793,9 +798,13 @@ Register-PimJobHandler -Type 'verify-convergence' -Handler {
                 $n += [int]$x.create
                 foreach ($pl in @($x.plan)) { if ("$($pl.op)" -eq 'Create') { $unconverged.Add("$($p.scope)|$($pl.key)") } }
             }
-            $cache[$p.scope] = @{ desiredHash = "$hash"; checkedUtc = $now.ToUniversalTime().ToString('o'); unconverged = $n }
+            $scopePlain = @(if ($p.scope -eq 'GroupMembers' -and (Get-Command Get-PimGroupMembersPlainKeys -ErrorAction SilentlyContinue)) { @(Get-PimGroupMembersPlainKeys) | ForEach-Object { "$($p.scope)|$_" } })
+            $cache[$p.scope] = @{ desiredHash = "$hash"; checkedUtc = $now.ToUniversalTime().ToString('o'); unconverged = $n; plainMembers = $scopePlain }
             $col = if ($n) { 'Yellow' } else { 'DarkGray' }
             Write-Host ("[verify] {0,-16} unconverged={1}  ({2})" -f $p.scope, $n, $p.reason) -ForegroundColor $col
+            # CONVERGE-PLAIN-MEMBER-1: the SAME rule as apply (the provider's live read, Add-PimGroupMembersPlainRows) -- a plain
+            # (non-PIM) membership where the row wants active is its own state: never "unapplied", never silently converged.
+            foreach ($pk in $scopePlain) { $plainFound.Add("$pk") }
         } catch {
             # 🔴 A VERIFICATION THAT FAILED PROVES NOTHING -- and must not be recorded as either
             # outcome. Two separate mistakes are avoided here:
@@ -813,12 +822,16 @@ Register-PimJobHandler -Type 'verify-convergence' -Handler {
         }
     }
 
+    # CONVERGE-PLAIN-MEMBER-1: said once per run, checked or cached
+    if ($plainFound.Count) { Write-Warning ("[verify] GroupMembers: $($plainFound.Count) $(Get-PimPlainMemberText) -- " + ((@($plainFound) | Select-Object -First 10) -join '; ')) }
+
     # 3. Age the findings. New != broken; persistent == broken.
     $verdict = Get-PimConvergenceVerdict -Unconverged @($unconverged.ToArray()) -Previous $seen -NowUtc $now `
                    -Unverifiable @($unverifiable.ToArray())
     [void](Save-PimConvergenceState -Cache $cache -FirstSeen $verdict.state)
 
     $detail = "verify scopes checked=$checked cached=$fromCache unconverged=$($verdict.total) (new=$($verdict.new) persistent=$($verdict.persistent))"
+    if ($plainFound.Count) { $detail += " plainMembers=$($plainFound.Count) ($(Get-PimPlainMemberText))" }
     if (-not $verdict.ok) {
         $top = @($verdict.items | Where-Object { [int]$_.ageMinutes -ge 60 } | Select-Object -First 10 |
                  ForEach-Object { "$($_.key) (unapplied $($_.ageMinutes)m)" })
@@ -849,7 +862,7 @@ Register-PimJobHandler -Type 'verify-convergence' -Handler {
                "The desired state is NOT deployed: " + ($top -join '; ') +
                ". Run tools/setup/Repair-PimJobBindingBacklog.ps1 to quantify and clear the backlog.")
     }
-    [pscustomobject]@{ ran=$true; detail=$detail; unconverged=$verdict.total; whatIf=[bool]$whatIf }
+    [pscustomobject]@{ ran=$true; detail=$detail; unconverged=$verdict.total; whatIf=[bool]$whatIf; plainMembers=@($plainFound.ToArray()) }
 }
 Write-PimStartupLine -Message "[scheduler] convergence verification wired (scopes: $(($convScopes | ForEach-Object { $_.scope }) -join ', '))" -ForegroundColor Cyan
 Write-PimStartupLine -Message "[scheduler] REST engine wired (scopes: $((Get-PimEngineScopes) -join ', '))" -ForegroundColor Cyan

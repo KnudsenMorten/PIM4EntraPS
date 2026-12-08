@@ -670,12 +670,23 @@ function Get-PimMonitorEnsurePlan {
 # version name is the proof. On such a roll the updater swaps images only: NO schema step and NO SCHEMA-QUIESCE wait, so a
 # running PIM job never holds a security patch back (a running execution keeps its image; the next one takes the new one).
 # Anything else -- a 3-part target, a different base, an unreadable running version, a target not newer -- is a full update.
+# COMMUNITY-IMAGE-PATCH-1 (b) (3.1.84): the SAME rule for Pro and Community (one call in the update job, after either pull).
+# -Manifest = the VERIFIED signed manifest of this pull ($null when the source has none): a manifest that says the release is NOT
+# image-only (imageOnly = false -- code changed) is a full update even under a 4-part name. No such field = the name decides.
 function Get-PimImageOnlyUpdateDecision {
-    param([AllowEmptyString()][string]$RunningVersion = '', [AllowEmptyString()][string]$TargetVersion = '')
+    param([AllowEmptyString()][string]$RunningVersion = '', [AllowEmptyString()][string]$TargetVersion = '', $Manifest = $null)
     $r = "$RunningVersion".Trim(); $t = "$TargetVersion".Trim()
     $full = { param($why) [pscustomobject]@{ imageOnly = $false; base = ''; reason = $why } }
     $tm = [regex]::Match($t, '^(\d+\.\d+\.\d+)\.(\d+)$')
     if (-not $tm.Success) { return (& $full "a full update: the target '$t' is not an image-only version (<release>.N)") }
+    if ($null -ne $Manifest) {
+        $mio = $null
+        if ($Manifest -is [System.Collections.IDictionary]) { if ($Manifest.Contains('imageOnly')) { $mio = $Manifest['imageOnly'] } }
+        elseif ($Manifest.PSObject.Properties['imageOnly']) { $mio = $Manifest.imageOnly }
+        if ($null -ne $mio -and -not ($mio -eq $true -or "$mio".Trim() -eq 'true')) {
+            return (& $full "a full update: the signed manifest of $t says it is NOT image-only (imageOnly = $mio -- code changed)")
+        }
+    }
     $rm = [regex]::Match($r, '^(\d+\.\d+\.\d+)(?:\.(\d+))?$')
     if (-not $rm.Success) { return (& $full "a full update: the running version '$r' is not readable") }
     $tBase = $tm.Groups[1].Value; $rBase = $rm.Groups[1].Value

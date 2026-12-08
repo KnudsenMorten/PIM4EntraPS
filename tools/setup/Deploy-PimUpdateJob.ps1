@@ -70,10 +70,10 @@ param(
     # carries PIM_UPDATE_SOURCE=pim-src / blob is REFUSED on a redeploy until -UpdateSource names a signed source.
     [ValidateSet('Invardia', 'InvardiaCommunity')][string]$UpdateSource,
     # 2026-09-13 -- THE UPDATE RING (operator: "nothing releases to ring 2 without my approve").
-    # Every updater this installs ends with PIM_UPDATE_RING set. DEFAULT 2 = the safe customer ring;
-    # internal and test environments pass 1 explicitly. NOT passing it on a redeploy KEEPS the ring the
+    # Every updater this installs ends with PIM_UPDATE_RING set. A NEW updater without -UpdateRing gets ring 3
+    # (framework INSTALL-1 point 4, 2026-12-06); internal and test environments pass 0-2 explicitly. NOT passing it on a redeploy KEEPS the ring the
     # job already has -- a redeploy never promotes or demotes an environment (_PimUpdateRing.ps1).
-    [ValidateRange(0,3)][int]$UpdateRing = 2,
+    [ValidateRange(0,3)][int]$UpdateRing = 3,
     # The version this environment already runs, so its first nightly run ROLLS instead of rebuilding
     # it. Omitted => the job's existing PIM_UPDATE_LAST_BUILT is kept.
     [string]$LastBuiltVersion,
@@ -317,13 +317,11 @@ if ($UpdateSource) {
     # lower-casing ('invardiacommunity' would be no source at all).
     $srcValue = $(if ($UpdateSource -eq 'InvardiaCommunity') { 'invardia-community' } else { $UpdateSource.ToLowerInvariant() })
     $envVars += "PIM_UPDATE_SOURCE=$srcValue"
-    if ($UpdateSource -eq 'Invardia' -and -not "$SourceUrlTemplate".Trim() -and -not "$($env:PIM_UPDATE_SOURCE_URL)".Trim() -and -not "$($existingEnv['PIM_UPDATE_SOURCE_URL'])".Trim()) {
-        $SourceUrlTemplate = 'https://invardia.com/api/updates/pim-manager/code/{version}/archive'
-    }
-    # informational for the ring plan (which refuses a ring without a template); update-job-entry reads the channel itself
-    if ($UpdateSource -eq 'InvardiaCommunity' -and -not "$SourceUrlTemplate".Trim() -and -not "$($env:PIM_UPDATE_SOURCE_URL)".Trim() -and -not "$($existingEnv['PIM_UPDATE_SOURCE_URL'])".Trim()) {
-        $SourceUrlTemplate = 'https://invardia.com/api/updates/pim-manager/community/{version}'
-    }
+    # informational for the ring plan (which refuses a ring without a template); update-job-entry reads the channel itself.
+    # UPGRADE-TO-PRO-PATH-1: a job moved from the Community channel to Invardia's Pro channel (or back) gets the new channel's
+    # address too -- never the old channel's address beside the new source (Get-PimUpdateSourceChannelTemplate, pure).
+    $chTpl = Get-PimUpdateSourceChannelTemplate -UpdateSource $UpdateSource -GivenTemplate ("$SourceUrlTemplate".Trim() + "$($env:PIM_UPDATE_SOURCE_URL)".Trim()) -ExistingTemplate "$($existingEnv['PIM_UPDATE_SOURCE_URL'])"
+    if ($chTpl) { $SourceUrlTemplate = $chTpl }
     Note "update source: $UpdateSource"
 }
 # framework 8.18 UPDATE-NOW: -Cron is the NIGHTLY time. The job keeps it as PIM_UPDATE_NIGHTLY_UTC ('HH:mm'), so the updater

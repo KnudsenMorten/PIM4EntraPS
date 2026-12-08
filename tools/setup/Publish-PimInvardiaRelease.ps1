@@ -321,18 +321,33 @@ function Invoke-PimInvardiaCall {
     # One HTTP call, PS 5.1 + 7: a non-2xx answer is read from the exception's response. @{ status; content }.
     # -ExtraHeaders: more request headers (the publish call's X-Release-Notes); Authorization is never replaced by them.
     param([string]$Method, [string]$Url, [string]$Token, $Body, [string]$ContentType, [int]$TimeoutSec = 120, [hashtable]$ExtraHeaders = @{})
+    # RBG-RELEASE-TOOL-1: retryAfter = the Retry-After header in seconds ('' when none / not readable; never fails the call).
+    # PS 7 (HttpResponseMessage: Headers.RetryAfter.Delta) and PS 5.1 (WebResponse / the result: Headers['Retry-After']).
+    $retryAfterOf = {
+        param($Response)
+        try {
+            if ($null -eq $Response -or $null -eq $Response.Headers) { return '' }
+            $hd = $Response.Headers
+            if ($hd.PSObject.Properties['RetryAfter'] -and $null -ne $hd.RetryAfter -and $null -ne $hd.RetryAfter.Delta) { return "$([int]$hd.RetryAfter.Delta.TotalSeconds)" }
+            $v = $hd['Retry-After']
+            if ($null -ne $v) { return "$(@($v)[0])".Trim() }
+        } catch { }
+        return ''
+    }
     try {
         $h = @{ Authorization = "Bearer $Token" }
         if ($ExtraHeaders) { foreach ($k in @($ExtraHeaders.Keys)) { if ("$k" -ne 'Authorization') { $h["$k"] = "$($ExtraHeaders[$k])" } } }
         $r = Invoke-WebRequest -Method $Method -Uri $Url -Headers $h -Body $Body -ContentType $ContentType -TimeoutSec $TimeoutSec -UseBasicParsing
-        return @{ status = [int]$r.StatusCode; content = "$($r.Content)" }
+        return @{ status = [int]$r.StatusCode; content = "$($r.Content)"; retryAfter = (& $retryAfterOf $r) }
     } catch {
         $resp = $_.Exception.Response
         if (-not $resp) { throw "the request failed: $($_.Exception.Message)" }
         $c = "$($_.ErrorDetails.Message)"; if (-not $c) { $c = "$($_.Exception.Message)" }
-        return @{ status = [int]$resp.StatusCode; content = $c }
+        return @{ status = [int]$resp.StatusCode; content = $c; retryAfter = (& $retryAfterOf $resp) }
     }
 }
+# RBG-RELEASE-TOOL-1: the wait between base-gate retries (a seam: the retry helper takes it; tests pass their own)
+$script:PimBaseGateSleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds }
 
 # Framework §12.22 WRITE-CALLS 3(c) (owner approved 2026-10-14, PIM 100.154): a 5xx on a call that CHANGES something is
 # "unknown", never "failed" and never "done" -- the state is READ BACK first:
@@ -451,7 +466,10 @@ if ($Promote) {
     # STOP, nothing sent (an owner-asked outcome would open his approval mail; a refused one is a wasted round).
     $ckUrl = "$purl/check"
     Step "CHECK $ckUrl"
-    $ck = Invoke-PimInvardiaCall -Method POST -Url $ckUrl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json'
+    # RBG-RELEASE-TOOL-1: a check Invardia answers 'unavailable' (503 checkUnavailable) or refuses ONLY for 409 baseNotYetSeen is
+    # asked again after the wait (bounded); a final base refusal stays a refusal (stops below, with Invardia's reason)
+    $ck = Invoke-PimBaseGateRetry -Label "base gate, the check of ring $Ring for $Version" -CheckAnswer -Sleep $script:PimBaseGateSleep -Call { Invoke-PimInvardiaCall -Method POST -Url $ckUrl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json' }
+    $ckBase = Get-PimBaseGateStopText -CheckAnswer -Status ([int]$ck.status) -Content "$($ck.content)" -RetryAfter $ck.retryAfter -Version $Version -Ring $Ring -Retries ([int]$ck.retries) -WaitedSeconds ([int]$ck.waitedSeconds)
     $ckBody = $null; try { $ckBody = "$($ck.content)" | ConvertFrom-Json } catch { $ckBody = $null }
     $ckOutcome = "$(if ($ckBody) { $ckBody.outcome })"
     $ckProblems = @(if ($ckBody) { @($ckBody.problems) | Where-Object { $_ } | ForEach-Object { if ($_ -is [string]) { $_ } else { $_ | ConvertTo-Json -Compress -Depth 4 } } })
@@ -474,10 +492,16 @@ if ($Promote) {
         $ckOk = $false; $ckProblems = @($ckProblems) + @("Invardia would DROP: $ckDrop")
         Write-Host ("    CHECK ring {0} {1}: outcome=list-dropped; {2}" -f $Ring, $Version, $ckDrop) -ForegroundColor Red
     }
+    if ($ckBase) { $ckOk = $false; $ckProblems = @($ckProblems) + @($ckBase); Write-Host "    $ckBase" -ForegroundColor Red }
     if ($CheckOnly) { return [pscustomobject]@{ promoted = $false; checked = $true; ok = $ckOk; outcome = $ckOutcome; problems = @($ckProblems); version = $Version; ring = $Ring; url = $ckUrl } }
     if (-not $ckOk) { throw "CHECK refused the ring $Ring call for ${Version}: outcome '$ckOutcome' (HTTP $($ck.status))$(if ($ckProblems.Count) { " -- $($ckProblems -join ' | ')" }) -- nothing was sent" }
     Step "POST $purl"
-    $pr = Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json'
+    # RBG-RELEASE-TOOL-1 (framework RELEASE-BASE-GATE-1): every ring POST goes through the bounded base-gate retry -- 409
+    # baseNotYetSeen (retry true) / 503 checkUnavailable = one line, wait Retry-After, the same call again; any other answer is
+    # returned at once and handled below exactly as before (a base STOP answer is never retried)
+    $pr = Invoke-PimBaseGateRetry -Label "base gate, ring $Ring for $Version" -Sleep $script:PimBaseGateSleep -Call {
+        Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json'
+    }
     if ($ImageOnly -and [int]$pr.status -eq 422 -and "$($pr.content)" -match '(?i)imageOnly|imageDiff') {
         # 3.1.71 J1: only a call that still carries two PASS reviews may go again without the claim; an exempt one is REFUSED here
         $fb = Test-PimClaimFallbackAllowed -TestGate $pBody['testGate'] -NoClaimFallback:$NoClaimFallback
@@ -485,20 +509,31 @@ if ($Promote) {
         # framework IMAGE-PATCH-1 point 8 / 12.22 3b: a claim Invardia does not accept -> once more WITHOUT it (a normal ring call)
         Write-Host ("    Invardia did not accept the image-only claim (HTTP 422: {0}) -- sent once more as a normal ring call" -f ("$($pr.content)" -replace '\s+', ' ').Substring(0, [Math]::Min(200, ("$($pr.content)").Length))) -ForegroundColor Yellow
         $pBody.Remove('imageOnly'); $pBody.Remove('imageDiff'); $pBody.Remove('provenBy')
-        $pr = Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json'
+        $pr = Invoke-PimBaseGateRetry -Label "base gate, ring $Ring for $Version" -Sleep $script:PimBaseGateSleep -Call {
+            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json'
+        }
     }
     if ($pBody.Contains('changedScopes') -and (Test-PimChangedScopesRefusal -Status $pr.status -Content $pr.content)) {
         # Invardia refused the FIELD: once more without it, and the field is held for 24 h
         Write-Host ("    Invardia refused changedScopes (HTTP {0}) -- sent once more without it; held for 24 h" -f $pr.status) -ForegroundColor Yellow
         Set-PimScopesMark $scopesMark
         $pBody.Remove('changedScopes')
-        $pr = Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress) -ContentType 'application/json'
+        $pr = Invoke-PimBaseGateRetry -Label "base gate, ring $Ring for $Version" -Sleep $script:PimBaseGateSleep -Call {
+            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress) -ContentType 'application/json'
+        }
     }
     $status = [int]$pr.status; $content = "$($pr.content)"
     $ok = ($status -in 200, 201, 202)
     Write-Host ("    HTTP {0} {1}" -f $status, $content.Substring(0, [Math]::Min(400, $content.Length))) -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
+    # RELEASE-NOTES-BEFORE-ASK-1 / RELEASE-FLOW-2 / RING0-PROOF-1: a 409 that HOLDS the call -- stop and show Invardia's message + task
+    $held = Get-PimRingHeldText -Status $status -Content $content -Version $Version -Ring $Ring
+    if ($held) { throw $held }
     $na = Get-PimNotApprovedText -Status $status -Content $content -Version $Version -Ring $Ring -ImageOnly:([bool]$ImageOnly)
     if ($na) { throw $na }
+    # RBG-RELEASE-TOOL-1: a base-gate STOP answer (baseImageOutdated / basePinsNotJudgeable / 422 archive) or a retry answer still
+    # there after the bounded retries -> STOP with Invardia's reason (never the 5xx read-back: nothing was written)
+    $baseStop = Get-PimBaseGateStopText -Status $status -Content $content -RetryAfter $pr.retryAfter -Version $Version -Ring $Ring -Retries ([int]$pr.retries) -WaitedSeconds ([int]$pr.waitedSeconds)
+    if ($baseStop) { throw $baseStop }
     # REVIEWS-DROPPED-1: the ring call's answer says a list was dropped -- even on 201 the release is NOT proven: STOP (the
     # release tool goes red, no ring-2/3 ask is sent); the ring itself may already be released (the line says so)
     $prBody = $null; try { $prBody = $content | ConvertFrom-Json } catch { $prBody = $null }
@@ -618,19 +653,27 @@ if (-not "$token".Trim()) { throw 'no token for the Invardia Back Office audienc
 Step "POST $url"
 # Windows PowerShell 5.1 as well as 7 (HOST-1: scripts in tools\setup must run on both): a non-2xx answer is read from the
 # exception's response instead of -SkipHttpErrorCheck (PS 7 only).
-$pub = Invoke-PimInvardiaCall -Method POST -Url $url -Token $token -Body $bytes -ContentType 'application/zip' -TimeoutSec 600 -ExtraHeaders $notesHeaders
+# RBG-RELEASE-TOOL-1: the publish call through the same bounded base-gate retry (publish + ring answers the base gate; a plain
+# publish can still answer 422 archive -- a STOP with Invardia's reason, never retried)
+$pub = Invoke-PimBaseGateRetry -Label "base gate, publish of $Version" -Sleep $script:PimBaseGateSleep -Call {
+    Invoke-PimInvardiaCall -Method POST -Url $url -Token $token -Body $bytes -ContentType 'application/zip' -TimeoutSec 600 -ExtraHeaders $notesHeaders
+}
 if ($scopesQuery -and (Test-PimChangedScopesRefusal -Status $pub.status -Content $pub.content)) {
     # PIM 100.158: Invardia refused the FIELD -- once more without it, and it is held for 24 h
     Write-Host ("    Invardia refused changedScopes (HTTP {0}) -- sent once more without it; held for 24 h" -f $pub.status) -ForegroundColor Yellow
     Set-PimScopesMark $scopesMark
     $url = $urlNoScopes; $scopes = @()
-    $pub = Invoke-PimInvardiaCall -Method POST -Url $url -Token $token -Body $bytes -ContentType 'application/zip' -TimeoutSec 600 -ExtraHeaders $notesHeaders
+    $pub = Invoke-PimBaseGateRetry -Label "base gate, publish of $Version" -Sleep $script:PimBaseGateSleep -Call {
+        Invoke-PimInvardiaCall -Method POST -Url $url -Token $token -Body $bytes -ContentType 'application/zip' -TimeoutSec 600 -ExtraHeaders $notesHeaders
+    }
 }
 $status = [int]$pub.status; $content = "$($pub.content)"
 $ok = ($status -in 200, 201, 202)
 Write-Host ("    HTTP {0} {1}" -f $status, $content.Substring(0, [Math]::Min(400, $content.Length))) -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
 $naP = Get-PimNotApprovedText -Status $status -Content $content -Version $Version -Ring $Ring
 if ($naP) { throw $naP }
+$baseStopP = Get-PimBaseGateStopText -Status $status -Content $content -RetryAfter $pub.retryAfter -Version $Version -Ring $Ring -Retries ([int]$pub.retries) -WaitedSeconds ([int]$pub.waitedSeconds)
+if ($baseStopP) { throw $baseStopP }
 if (-not $ok -and $status -ge 500) {
     # §12.22 3(c): a 5xx is "unknown" -- read the version back before any retry or failure report
     $rb = Get-PimInvardiaReadBackVerdict -State (Invoke-PimInvardiaReadBack -Endpoint $Endpoint -Token $token -Kind $Kind -Version $Version) -Call publish -Version $Version -Sha256 $hash

@@ -37,7 +37,7 @@ Set-StrictMode -Off
 function Get-PimDbAdminReleaseStepId { <# PURE. LITERAL. The step a refused removal is named by. #> return 'sql-admin-release' }
 function Get-PimDbAdminJobRoutedSteps { <# PURE. LITERAL. The deploy steps that do NOT connect as the person on an existing install (D1 + D2). #> return @('features', 'access', 'updater', 'alerting', 'verify-install', 'schema', 'code') }
 function Get-PimDbAdminWindowSteps { <# PURE. LITERAL. The deploy steps that still connect as the person (D2 open) -- the window is used only when one RUNS. #> return @('infra', 'licence') }
-function Get-PimDbAdminJobApi { <# PURE. LITERAL. #> return '2024-03-01' }
+function Get-PimDbAdminJobApi { <# PURE. LITERAL. #> return '2025-01-01' }
 function Get-PimDbAdminSettingsPage {
     <# PURE. LITERAL. Where a setting the deploy no longer writes on an existing install is changed (decision A). #>
     param([Parameter(Mandatory)][ValidateSet('features', 'access')][string]$Kind)

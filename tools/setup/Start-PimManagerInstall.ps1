@@ -31,7 +31,7 @@
   -TenantId and -SubscriptionId are needed. The edition comes with the file, never with a parameter: the copy of the
   public GitHub release installs PIM Manager Community (free); the copy Invardia gives Pro and trial customers installs
   PIM Manager Pro, without a licence -- the installation asks Invardia for its licence by itself right after the
-  install. Updates follow ring 3 (broad) unless -UpdateRing 2 is given. The Invardia Support app is named by its id with
+  install. A new install follows update ring 3 (broad) unless -UpdateRing 2 is given; running it again keeps the install's ring. The Invardia Support app is named by its id with
   -SupportAppId, never found by name: it then gets 'troubleshoot' access unless -SupportAccess names another level;
   without -SupportAppId nothing is granted. -ViaSupportApp runs the install as the Invardia Support app: it needs a
   Connect-InvardiaSupport session for the same tenant in this PowerShell window. Several tenants (MSP) are set up with
@@ -119,9 +119,13 @@ param(
     # INSTALL-1 ALIGN: not documented any more (the copy decides the edition, $script:PimInstallChannel below). Accepted for
     # ONE release so the 3.0.17 command lines keep working; when given it wins. Drop it in the next release.
     [ValidateSet('', 'Community', 'Trial', 'Pro')][string]$Edition = '',
-    [ValidateSet('', '2', '3')][string]$UpdateRing = '3',
+    # framework INSTALL-1 point 4: NO literal default -- not given = a new install gets ring 3, a re-run keeps its ring
+    [ValidateSet('', '2', '3')][string]$UpdateRing = '',
     [string]$KeyVaultName = '',
     [switch]$EngineAzureRootUserAccessAdmin,
+    # WEBAPP-ONDEMAND-1 point 2: run the PIM Manager website 24x7 (one replica always). Not given = on demand (the default):
+    # the first page after a quiet period takes a few seconds. Changeable later in PIM Manager > Settings > Features & edition.
+    [switch]$WebAppAlwaysOn,
     [string]$InstallId = '',
     [string]$SupportAppId = '',
     [ValidateSet('', 'troubleshoot', 'setup', 'asbuilt')][string]$SupportAccess = '',
@@ -149,7 +153,9 @@ param(
     [string]$TestSelfVersion = '',
     # --- the Pro copy's seams (PRO-PACKAGE-FROM-INVARDIA): the sign-in { param($TenantId) } and Invardia's answer { param($Url, $Token) }
     [scriptblock]$GetInstallToken,
-    [scriptblock]$InvardiaHttp
+    [scriptblock]$InvardiaHttp,
+    # INSTALL-1 point 4 seam: the ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
+    [scriptblock]$ArmHttp
 )
 $ErrorActionPreference = 'Stop'
 # INSTALL-1 ALIGN (owner 2026-11-02: "trial and pro are th same functionality. license is different in time (backend)"):
@@ -258,14 +264,24 @@ try {
         # PRO-PACKAGE-FROM-INVARDIA (framework INSTALL-1: "github should be for community only"): the Pro copy downloads the
         # Pro package from Invardia after a browser sign-in -- the SAME signed manifest + zip its ring serves the updater,
         # verified the same way. NO GitHub fallback: a failure is one calm line and exit 3.
+        # INSTALL-1 point 4 (Invardia 2026-12-06): the package of THIS installation's ring -- given -> as given; not given ->
+        # the install's own ring (its updater job, read through ARM with the same sign-in; Invardia's record once its package
+        # route offers it) -> 3 only for a NEW install. A re-run is never handed ring 3's package by default.
         $proRing = if ("$UpdateRing".Trim()) { [int]"$UpdateRing".Trim() } else { 3 }
+        $proRingResolve = $null
+        if (-not "$UpdateRing".Trim()) {
+            $prSub = "$SubscriptionId"; $prRg = "$ResourceGroup"; $prHttp = $ArmHttp
+            # no GetNewClosure: a closure's module scope would not see this script's functions; called from
+            # Get-PimInstallProPackage, the block reads $prSub / $prRg / $prHttp from this (the calling) scope
+            $proRingResolve = { param($tok) Resolve-PimInstallPackageRing -Given '' -Job (Get-PimInstallJobRing -SubscriptionId $prSub -ResourceGroup $prRg -Token $tok -Http $prHttp) }
+        }
         if (-not $GetInstallToken) {
             $GetInstallToken = if ($ViaSupportApp -and (Get-Command Get-InvardiaSupportToken -ErrorAction SilentlyContinue)) { { param($t) Get-InvardiaSupportToken -Resource 'https://management.azure.com' } }
                                else { { param($t) Get-PimInstallSignInToken -TenantId $t } }
         }
         # -Resume (rule 12): the ring is asked which version it serves now; the package of the first run is reused only when
         # it is that version (one sign-in either way, handed to the installer below)
-        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Download $Download -TempRoot $tempRoot -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
+        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
         if (-not $pro.ok) { Write-Host "PIM Manager Pro could not be downloaded from Invardia: $($pro.reason). Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
         if ($pro.reused) {
             $tree = $resumeChoice.tree
@@ -336,16 +352,16 @@ try {
 
     # ---------------------------------------------------------------- 2. run the installer from the release, same parameters
     $pass = @{}
-    foreach ($k in @('TenantId', 'SubscriptionId', 'Location', 'ResourceGroup', 'SuperAdmins', 'AlertRecipients', 'MailSender', 'PortalUsers', 'AllowAllMembers', 'VnetAddressPrefix', 'SubnetAddressPrefix', 'Exposure', 'Edition', 'UpdateRing', 'KeyVaultName', 'EngineAzureRootUserAccessAdmin', 'InstallId', 'SupportAppId', 'SupportAccess', 'FirstSuperAdminUpn', 'Reporter', 'StatePath', 'Resume', 'PreflightOnly', 'ViaSupportApp', 'ConnectToInvardia', 'NoConnectToInvardia')) {
+    foreach ($k in @('TenantId', 'SubscriptionId', 'Location', 'ResourceGroup', 'SuperAdmins', 'AlertRecipients', 'MailSender', 'PortalUsers', 'AllowAllMembers', 'VnetAddressPrefix', 'SubnetAddressPrefix', 'Exposure', 'Edition', 'UpdateRing', 'KeyVaultName', 'EngineAzureRootUserAccessAdmin', 'WebAppAlwaysOn', 'InstallId', 'SupportAppId', 'SupportAccess', 'FirstSuperAdminUpn', 'Reporter', 'StatePath', 'Resume', 'PreflightOnly', 'ViaSupportApp', 'ConnectToInvardia', 'NoConnectToInvardia')) {
         if ($PSBoundParameters.ContainsKey($k)) { $pass[$k] = $PSBoundParameters[$k] }
     }
     # PRIVATE NETWORK (INSTALL-1 item 5): the network parameters, passed through unchanged
     foreach ($k in @('PrivateNetwork', 'VnetId', 'VnetName', 'AppsSubnetName', 'AppsSubnetPrefix', 'EndpointsSubnetName', 'EndpointsSubnetPrefix', 'PrivateDnsZonesResourceGroupId', 'HubVnetId', 'LinkZonesToHub', 'PeerToHub', 'InternalRanges', 'FirewallIp', 'WebAppAccess')) {
         if ($PSBoundParameters.ContainsKey($k)) { $pass[$k] = $PSBoundParameters[$k] }
     }
-    # INSTALL-1 ALIGN: the edition comes from this copy (a given -Edition still wins for one release); the ring defaults to 3
+    # INSTALL-1 ALIGN: the edition comes from this copy (a given -Edition still wins for one release). The ring is passed
+    # only when given (INSTALL-1 point 4): the copy loop above already carries a bound -UpdateRing, nothing else is added.
     if (-not "$($pass['Edition'])".Trim()) { $pass['Edition'] = $(if ("$script:PimInstallChannel" -eq 'pro') { 'Pro' } else { 'Community' }) }
-    if (-not "$($pass['UpdateRing'])".Trim()) { $pass['UpdateRing'] = $UpdateRing }
     if ($WhatIfPreference) { $pass['WhatIf'] = $true }
     $installer = Join-Path $tree 'tools/setup/Install-PimManager.ps1'
     if ($proHandoff -and -not "$env:PIM_HANDOFF_TOKENS".Trim()) { $env:PIM_HANDOFF_TOKENS = $proHandoff }

@@ -149,6 +149,7 @@
     { "name": "SkipAzureRbac", "required": false, "default": false, "help": "Grant no Azure roles to the engine identity." },
     { "name": "RequireAzureRbac", "required": false, "default": false, "help": "Fail when the Azure roles cannot be granted." },
     { "name": "EngineAzureRootUserAccessAdmin", "required": false, "default": false, "help": "Also User Access Administrator at the tenant root for the engine (opt-in)." },
+    { "name": "WebAppAlwaysOn", "required": false, "default": false, "help": "The Manager web app runs 24x7 (min replicas 1, tag invardia-webapp-alwayson = true) instead of on demand." },
     { "name": "SkipEngineAzureRootAccess", "required": false, "default": false, "help": "No Reader at the tenant root." },
     { "name": "FirstSuperAdminUpn", "required": false, "default": null, "help": "Only for a deploy the Invardia Support app runs: the sign-in name of the administrator the customer named. It is looked up in the directory -- a member account that is enabled -- and that account's object id becomes the first SuperAdmin through the same one-time hand-over. Not found, a guest or disabled = nobody is seeded (said)." },
     { "name": "ManagerSuperAdmins", "required": false, "default": "$env:PIM_MANAGER_SUPERADMINS", "help": "Other people who should be SuperAdmin (comma-separated). The first SuperAdmin is always the person running the install, read from their own sign-in; the people named here are added by that person in Settings > Manager access & roles." },

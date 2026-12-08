@@ -4106,6 +4106,88 @@ function Get-PimGroupMembersKey {
     "$member|$container|$type"
 }
 
+# ---------------------------------------------------------------------------
+# CONVERGE-PLAIN-MEMBER-1 (a customer install, 2026-12-04): ONE rule for apply AND verify-convergence. A GroupMembers row that
+# wants ACTIVE, where the tenant has a PLAIN (non-PIM) membership of the member group in the container group and no PIM
+# schedule: before, apply POSTed adminAssign, Entra answered "already exists" and the engine said "exists -- validated,
+# skipped", while verify (PIM schedules only) counted it missing and alarmed every 30 min. Now the live read finds it
+# from the MEMBER's side (ROLE-ASSIGNABLE-MEMBERS-READ-1: never a container /members list) and both paths report it as
+# its own state: "plain member, not managed by PIM" -- never created over, never silently satisfied, never "missing".
+# ---------------------------------------------------------------------------
+function Get-PimPlainMemberText { <# PURE. The state's words (a literal). #> return 'plain member, not managed by PIM' }
+
+function Get-PimPlainMembershipState {
+    <#
+      PURE. The ONE rule. -PimLive: a PIM schedule (eligible or active) for member|container is in the live read.
+      -DirectMember: the member's own direct memberOf names the container ($true / $false; $null = could not be read).
+      -> 'pim' (PIM manages it) | 'plain' (member, no PIM schedule) | 'missing' (not a member) | 'unknown' (unread).
+    #>
+    param([bool]$PimLive, [AllowNull()][object]$DirectMember)
+    if ($PimLive) { return 'pim' }
+    if ($DirectMember -is [bool]) { if ($DirectMember) { return 'plain' } else { return 'missing' } }
+    return 'unknown'
+}
+
+function Test-PimGroupDirectMemberOf {
+    <#
+      Is group -MemberId a DIRECT member of -ContainerId? Read from the MEMBER's side (GET /groups/<member>/memberOf, every
+      page) -- on a role-assignable container a /members list can read short (framework SUPPORT-SQL-JIT-1 "from the member's
+      side"). $true / $false; $null when the read failed (never "not a member" on a failed read). Cached per member per run
+      (-Cache). -Graph { param($path) } is the seam (default Invoke-PimGraph -All).
+    #>
+    param([Parameter(Mandatory)][string]$MemberId, [Parameter(Mandatory)][string]$ContainerId, [hashtable]$Cache, [scriptblock]$Graph)
+    if (-not $Graph) { $Graph = { param($p) Invoke-PimGraph -All -Path $p } }
+    $m = "$MemberId".Trim().ToLowerInvariant(); $c = "$ContainerId".Trim().ToLowerInvariant()
+    if (-not $m -or -not $c) { return $null }
+    $ids = $null
+    if ($Cache -and $Cache.ContainsKey($m)) { $ids = $Cache[$m] }
+    else {
+        try {
+            $ids = @(@(& $Graph "/groups/$m/memberOf/microsoft.graph.group?`$select=id") | Where-Object { $_ } | ForEach-Object { "$($_.id)".ToLowerInvariant() })
+        } catch { Write-Warning "  [GroupMembers] the memberships of group $m could not be read from its side ($($_.Exception.Message)) -- its plain membership stays unknown"; return $null }
+        if ($Cache) { $Cache[$m] = $ids }
+    }
+    return [bool](@($ids) -contains $c)
+}
+
+function Add-PimGroupMembersPlainRows {
+    <#
+      CONVERGE-PLAIN-MEMBER-1: for every desired ACTIVE row whose member|container has NO PIM schedule in -Live, ask the
+      member's side; a PLAIN membership becomes a live row (plainMember = $true, same key as the desired row), so apply sees
+      it as an Update the provider REPORTS (never a create Entra refuses as "already exists") and verify sees no create
+      (never "missing"). Returns the keys found plain (also kept for verify: Get-PimGroupMembersPlainKeys). Never throws.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Live, [object[]]$Desired = @(),
+          [hashtable]$TagToGid = @{}, [scriptblock]$Graph)
+    $keys = New-Object System.Collections.Generic.List[string]
+    try {
+        $have = @{}
+        foreach ($l in $Live) { if ($l) { $have[("$($l.principalId)|$((Get-PimRowProp -Row $l -Names @('GroupTag')).ToLowerInvariant())").ToLowerInvariant()] = $true } }
+        $cache = @{}
+        foreach ($d in @($Desired | Where-Object { $_ })) {
+            if ("$(Get-PimRowProp -Row $d -Names @('AssignmentType'))".Trim() -ine 'Active') { continue }
+            $mid = if ($d.PSObject.Properties['principalId']) { "$($d.principalId)".Trim() } else { '' }
+            if (-not $mid) { continue }   # the member group is not live yet: a create, nothing to ask
+            $src = (Get-PimRowProp -Row $d -Names @('SourceGroupTag')).ToLowerInvariant()
+            if ($have.ContainsKey(("$mid|$src").ToLowerInvariant())) { continue }   # PIM manages it (any type): not this rule
+            $cid = "$($TagToGid[$src])".Trim()
+            if (-not $cid) { continue }
+            $st = Get-PimPlainMembershipState -PimLive $false -DirectMember (Test-PimGroupDirectMemberOf -MemberId $mid -ContainerId $cid -Cache $cache -Graph $Graph)
+            if ($st -ne 'plain') { continue }
+            $row = [pscustomobject]@{ principalId = $mid; accessId = 'member'; GroupTag = $src; AssignmentType = 'Active'; groupId = $cid
+                graphAssignmentType = 'plain'; plainMember = $true; scheduleKnown = $false; startDateTime = $null; endDateTime = $null; expirationType = '' }
+            $Live.Add($row); $have[("$mid|$src").ToLowerInvariant()] = $true
+            $keys.Add((Get-PimGroupMembersKey -Row $row))
+        }
+    } catch { Write-Warning "  [GroupMembers] the plain-membership check could not run: $($_.Exception.Message)" }
+    $script:PimGroupMembersPlainKeys = $keys.ToArray()
+    return $keys.ToArray()
+}
+
+function Get-PimGroupMembersPlainKeys { <# The keys the last GroupMembers live read found as plain members (verify reads them). #> return @($script:PimGroupMembersPlainKeys | Where-Object { $_ }) }
+
+function Test-PimGroupMembersLiveIsPlain { <# PURE. Is a live GroupMembers row a plain (non-PIM) membership? #> param([object]$Live) return [bool]($Live -and $Live.PSObject.Properties['plainMember'] -and $Live.plainMember) }
+
 function New-PimGroupMembersProvider {
     @{
         scope = 'GroupMembers'; entity = 'PIM-Assignments-Groups'; order = 55; refreshBefore = $true
@@ -4152,6 +4234,7 @@ function New-PimGroupMembersProvider {
                 if (Test-PimRowIsRemove $d) { $rmRows.Add($row) } else { $out.Add($row) }
             }
             $ctx['removeRows:GroupMembers'] = $rmRows.ToArray()
+            $ctx['desired:GroupMembers'] = $out.ToArray()   # CONVERGE-PLAIN-MEMBER-1: GetLive asks the member's side for these
             # PERF: no prune possible -> GetLive reads only the MEMBER (TARGET) groups these rows and the Remove
             # rows resolved to. An unresolved target keys as unresolved (a create) and needs no live read.
             [void]$ctx.Remove('livePrincipals:GroupMembers'); [void]$ctx.Remove('liveConfirm:GroupMembers')
@@ -4189,6 +4272,7 @@ function New-PimGroupMembersProvider {
             # what made a deleted desired row invisible to prune.
             $owned = Get-PimSolutionOwnedGroups
             $live = New-Object System.Collections.Generic.List[object]
+            $script:PimGroupMembersPlainKeys = @()   # CONVERGE-PLAIN-MEMBER-1: never a previous run's answer
             # PERF: no prune possible -> read only the target groups GetDesired named (Get-PimLiveGroupMembershipsByPrincipal),
             # then the SAME filters as the full read below.
             # 🔴 §70.21 -- measured live on internal 2026-09-13 22:50Z (2.4.353, principal read only): live=171 where the
@@ -4207,6 +4291,7 @@ function New-PimGroupMembersProvider {
                     # §70.21: confirm what the principal read did not answer (see AdminMembers) by a per-group read.
                     [void](Add-PimConfirmedGroupMemberships -Live $live -Pairs @($ctx['liveConfirm:GroupMembers']) -Owned $owned -Keep $__keepM -Scope 'GroupMembers')
                     $ctx['__pimLiveNarrowed'] = $true   # SEC-80: a partial read -- the ledger keeps what it did not see
+                    [void](Add-PimGroupMembersPlainRows -Live $live -Desired @($ctx['desired:GroupMembers']) -TagToGid $ctx['grpTagToGid'])
                     return $live.ToArray()
                 }
             }
@@ -4235,13 +4320,23 @@ function New-PimGroupMembersProvider {
             # committed Action=Remove row look already-gone, which completes and DELETES it. NOT CHECKED.
             $__ge = Get-PimGroupScheduleReadError
             if ($__ge) { $ctx['__pimLiveReadError'] = "the live group membership read was INCOMPLETE ($__ge)"; return @() }
+            [void](Add-PimGroupMembersPlainRows -Live $live -Desired @($ctx['desired:GroupMembers']) -TagToGid $ctx['grpTagToGid'])
             $live.ToArray()
         }
         KeyOf = { param($r) Get-PimGroupMembersKey -Row $r }
         TypeKeyOf = { param($r) Get-PimTypeNeutralKey -Key (Get-PimGroupMembersKey -Row $r) }
-        # 68.6 rows 25-26 (was `$true`: AutoExtend / UpdateExisting ignored).
-        Equal = { param($d, $l) (Get-PimAssignmentMaintenance -Desired $d -Live $l).action -eq 'none' }
-        ApplyUpdate = { param($item, $ctx) Invoke-PimAssignmentMaintenanceApply -Kind GroupMember -Item $item }
+        # 68.6 rows 25-26 (was `$true`: AutoExtend / UpdateExisting ignored). CONVERGE-PLAIN-MEMBER-1: a PLAIN membership is
+        # never "equal" (PIM does not manage it) -- it goes to ApplyUpdate, which reports it and writes nothing.
+        Equal = { param($d, $l) if (Test-PimGroupMembersLiveIsPlain -Live $l) { return $false }; (Get-PimAssignmentMaintenance -Desired $d -Live $l).action -eq 'none' }
+        ApplyUpdate = {
+            param($item, $ctx)
+            if (Test-PimGroupMembersLiveIsPlain -Live $item.live) {
+                $why = "$(Get-PimPlainMemberText) -- the tenant has this membership outside PIM; convert it to a PIM assignment of the desired type or keep it as it is (nothing was written)"
+                Write-Host ("    [p] {0} ({1})" -f $item.key, $why) -ForegroundColor DarkYellow
+                return [pscustomobject]@{ pimApplied = $false; plainMember = $true; reason = $why }
+            }
+            Invoke-PimAssignmentMaintenanceApply -Kind GroupMember -Item $item
+        }
         ApplyRemove = { param($item, $ctx) Remove-PimGroupScheduleAssignment -Live $item.live -What "$($item.key)" }
         ApplyCreate = {
             param($item, $ctx)

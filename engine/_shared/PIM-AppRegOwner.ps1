@@ -148,7 +148,7 @@ function Resolve-PimAppRegOwnerInstallFacts {
     $why = New-Object System.Collections.Generic.List[string]
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App"
     $get = { param($p) try { & $Arm 'GET' $p $null } catch { [void]$why.Add(((("$($_.Exception.Message)") -split "`n")[0]).Trim()); $null } }
-    $upd = & $get "$rg/jobs/$UpdateJob`?api-version=2024-03-01"
+    $upd = & $get "$rg/jobs/$UpdateJob`?api-version=2025-01-01"
     $oid = "$(Get-PimAppRegOwnerField (Get-PimAppRegOwnerField $upd 'identity') 'principalId')".Trim()
     # NAM-03 identity move (2026-11-08): an updater that signs in as its own user-assigned id-pim-updater (PIM_ManagedIdentityClientId
     # names it) IS that identity -- its system-assigned one stays enabled but is no longer the updater
@@ -164,9 +164,9 @@ function Resolve-PimAppRegOwnerInstallFacts {
         foreach ($v in $pairs) { if ("$(Get-PimAppRegOwnerField $v 'clientId')" -ieq $updCid -and (Test-PimAppRegOwnerGuid "$(Get-PimAppRegOwnerField $v 'principalId')")) { $oid = "$(Get-PimAppRegOwnerField $v 'principalId')".Trim() } }
     }
     if (Test-PimAppRegOwnerGuid $oid) { $o.updaterObjectId = ([guid]$oid).ToString() } else { [void]$why.Add($(if ($updCid) { "the update job $UpdateJob signs in with client id $updCid, but no attached identity has it" } else { "the update job $UpdateJob has no system identity readable" })) }
-    $mgr = & $get "$rg/containerApps/$ManagerApp`?api-version=2024-03-01"
-    $auth = $null; if ($mgr) { $auth = & $get "$rg/containerApps/$ManagerApp/authConfigs/current?api-version=2024-03-01" }
-    $tick = & $get "$rg/jobs/$TickJob`?api-version=2024-03-01"
+    $mgr = & $get "$rg/containerApps/$ManagerApp`?api-version=2025-01-01"
+    $auth = $null; if ($mgr) { $auth = & $get "$rg/containerApps/$ManagerApp/authConfigs/current?api-version=2025-01-01" }
+    $tick = & $get "$rg/jobs/$TickJob`?api-version=2025-01-01"
     $o.recorded = Get-PimAppRegOwnerRecordedAppIds -ManagerApp $mgr -ManagerAuth $auth -TickJob $tick
     $o.reasons = @($why.ToArray())
     return $o

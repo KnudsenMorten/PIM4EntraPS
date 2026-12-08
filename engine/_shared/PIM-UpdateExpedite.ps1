@@ -264,7 +264,7 @@ function Test-PimUpdateJobRunning {
         else {
             if (-not "$SubscriptionId".Trim() -or -not "$ResourceGroup".Trim() -or -not (Get-Command Invoke-PimArm -ErrorAction SilentlyContinue)) { return $null }
             $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName/executions"
-            $resp = Invoke-PimArm -Method GET -Path $path -ApiVersion '2024-03-01'
+            $resp = Invoke-PimArm -Method GET -Path $path -ApiVersion '2025-01-01'
             if ($null -eq $resp) { return $false }
             $items = @(if ($resp.PSObject.Properties['value']) { $resp.value } else { $resp })
         }

@@ -252,7 +252,7 @@ function Get-PimRegistryPruneResources {
       ( { param($path) } -> the listed objects ). A revision list that cannot be read THROWS -- the caller then deletes nothing.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [scriptblock]$Arm = $null,
-          [string]$ApiVersion = '2024-03-01')
+          [string]$ApiVersion = '2025-01-01')
     if (-not $Arm) { $Arm = { param($p) @(Invoke-PimArm -Method GET -Path $p -ApiVersion $ApiVersion -All) } }
     $base = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App"
     $apps = @(& $Arm "$base/containerApps" | Where-Object { $_ })

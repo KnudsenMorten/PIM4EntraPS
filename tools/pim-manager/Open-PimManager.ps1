@@ -239,7 +239,8 @@ if (Test-Path -LiteralPath $_sqlLib) { . $_sqlLib }
 # and the names stored on a queued action at enqueue time.
 $_queueDisplayLib = Join-Path $solutionRoot 'engine\_shared\PIM-QueueDisplay.ps1'
 if (Test-Path -LiteralPath $_queueDisplayLib) { . $_queueDisplayLib }
-# SEC-92 ALIGN (framework SECAUDIT-1a): the hosted Manager sweeps ended time-limited support grants (Invoke-PimManagerSupportJitSweep).
+# SEC-92 ALIGN (framework SECAUDIT-1a): the support-access library (functions only). Since 3.1.84 (WEBAPP-ONDEMAND-1 point 3)
+# the web app no longer SWEEPS ended grants -- the grant job (at the grant's end) and the hourly uplink job (every run) do.
 $_supportJitLib = Join-Path $solutionRoot 'engine\_shared\PIM-SupportJit.ps1'
 if (Test-Path -LiteralPath $_supportJitLib) { . $_supportJitLib }
 # REQ-REV-DOWN-1 / REQ-REN-1 (2026-09-22): the authorised withdrawals + renames the managing tenant records
@@ -1939,41 +1940,12 @@ function Write-PimManagerAuditEvent {
 }
 
 # ---------------------------------------------------------------------------
-# SEC-92 ALIGN (framework SECAUDIT-1a, the marker / sweep model shared with SecurityInsight): the hosted Manager runs
-# regularly, so it SWEEPS ended time-limited support grants -- the same Invoke-PimSupportJitSweep the grant job and the
-# heartbeat run (engine/_shared/PIM-SupportJit.ps1): the SIGNED revoke procedure (the web app needs EXECUTE only, never
-# db_owner) closes every marker past its end -- only roles the grant added; the read-only access and the user never. At most once per Get-PimManagerSupportJitSweepMinutes,
-# between requests; idempotent (nothing ended = one read); every revoke audited (pim.AuditEvents); a revoke this
-# identity cannot make is LOUD (a warning line, each time it is tried) -- never silent. Never throws.
+# WEBAPP-ONDEMAND-1 point 3 (3.1.84): the web app no longer SWEEPS ended time-limited support grants (it was
+# Invoke-PimManagerSupportJitSweep, every 15 min between requests). A web app scaled to zero runs nothing while nobody
+# visits; the same Invoke-PimSupportJitSweep (engine/_shared/PIM-SupportJit.ps1, signed procedure, audited) is run by
+# the grant job at the grant's own end (tools/setup/_PimSupportSqlJob.ps1, hold-until-end then sweep) and by EVERY run of
+# the hourly uplink job (engine/_shared/PIM-Uplink.ps1 Invoke-PimUplinkJob; schedule PIM-Scheduler.ps1 uplink 60 min).
 # ---------------------------------------------------------------------------
-function Get-PimManagerSupportJitSweepMinutes { <# PURE. How often the hosted Manager sweeps (a literal). #> return 15 }
-function Invoke-PimManagerSupportJitSweep {
-    param([datetime]$NowUtc = [datetime]::UtcNow, [switch]$Force)
-    try {
-        if (-not (Get-Command Invoke-PimSupportJitSweep -ErrorAction SilentlyContinue)) { return $null }
-        $cs = "$($script:PimSqlCs)".Trim()
-        if (-not $cs -or -not (Get-Command Invoke-PimSqlScalar -ErrorAction SilentlyContinue)) { return $null }
-        $last = $script:PimSupportJitSweepAt
-        if (-not $Force -and $last -is [datetime] -and ($NowUtc - $last).TotalMinutes -lt (Get-PimManagerSupportJitSweepMinutes)) { return $null }
-        $script:PimSupportJitSweepAt = $NowUtc
-        # a PLAIN scriptblock (never a bound closure: that runs in its own module scope and may not see this script's functions)
-        $q = { param($x) Invoke-PimSqlScalar -ConnectionString "$($script:PimSqlCs)" -Sql $x }
-        $aud = { param($a) Write-PimManagerAuditEvent -Action "$($a.action)" -Target "$($a.target)" -After $a -Result "$($a.result)" }
-        $r = Invoke-PimSupportJitSweep -Sql $q -Source 'manager' -Audit $aud -Quiet
-        $script:PimSupportJitSweepLast = $r
-        if ($r -and $r.installed -eq $false) {
-            # not set up on this install: a plain state, said once per process -- never a warning
-            if (-not $script:PimSupportJitNotSetUpSaid) { Write-Host "  [support-access] $(Get-PimSupportJitNotSetUpText)" -ForegroundColor DarkGray; $script:PimSupportJitNotSetUpSaid = $true }
-            return $r
-        }
-        foreach ($m in @($r.problems)) { Write-Host "  [support-access] $m" -ForegroundColor Yellow }
-        foreach ($v in @($r.revoked)) { Write-Host "  [support-access] closed by the Manager: $($v.role) of database user [$($v.userName)] (ended $($v.expiresUtc))$(if ($v.preExisting) { ' -- held before the grant, kept' } else { ' -- taken back' })" -ForegroundColor Green }
-        return $r
-    } catch {
-        Write-Host "  [support-access] the Manager's sweep stopped: $((("$($_.Exception.Message)" -split "`n")[0]).Trim())" -ForegroundColor Yellow
-        return $null
-    }
-}
 
 # ---------------------------------------------------------------------------
 # Validate-tab "Overrule / Acknowledge" writer (REQUIREMENTS §11). The GUI
@@ -3111,8 +3083,13 @@ function Initialize-PimManagerStore {
         if (-not $__has) { throw }
         Write-Host ("  [store] schema step not applied by the Manager ({0}) -- the updater applies the schema before every roll; the store's tables are in place" -f $(if ($__se.Length -gt 160) { $__se.Substring(0, 160) + '...' } else { $__se })) -ForegroundColor DarkYellow
     } }
-    if ($global:PIM_NamingConventions -is [hashtable]) { [void](Import-PimSettingsSeed -ConnectionString $cs -Seed $global:PIM_NamingConventions) }
-    Initialize-PimManagerPolicyTemplates -ConnectionString $cs
+    # WEBAPP-ONDEMAND-1 (PIM's PROOF 2026-12-04, steps E + F): HOSTED, the settings seed and the policy-template upgrade are the
+    # UPDATER's (engine/_shared/PIM-ManagerStartSteps.ps1, run + read back on its next run), so a cold start of a web app
+    # scaled to zero only serves pages. A local / developer store keeps them here.
+    if (-not $script:PimManagerSchemaByUpdater) {
+        if ($global:PIM_NamingConventions -is [hashtable]) { [void](Import-PimSettingsSeed -ConnectionString $cs -Seed $global:PIM_NamingConventions) }
+        Initialize-PimManagerPolicyTemplates -ConnectionString $cs
+    } else { Write-Host '  [store] settings seed + policy templates: kept current by the updater -- not run at start' -ForegroundColor DarkGray }
     Initialize-PimManagerMailTemplates -ConnectionString $cs
     # §12.23 run 2: hosted, the updater's schema step refreshed the view (Initialize-PimSqlStore) -- no DDL from the web app
     if (-not $script:PimManagerSchemaByUpdater) { Initialize-PimManagerPublishJobViews -ConnectionString $cs }
@@ -4867,7 +4844,7 @@ function Start-PimManagerTickNow {
         return [pscustomobject]@{ started = $false; reason = 'no-arm'; detail = "runs on $nextCron" }
     }
     try {
-        $r = Invoke-PimArm -Method POST -Path "$id/start" -ApiVersion '2024-03-01' -Body @{}
+        $r = Invoke-PimArm -Method POST -Path "$id/start" -ApiVersion '2025-01-01' -Body @{}
         $script:PimTickKickAt = $now
         $exec = if ($r -and $r.PSObject.Properties['name']) { "$($r.name)" } else { '' }
         Write-Host "[manager] started the engine tick now ($Reason)$(if ($exec) { " execution $exec" })" -ForegroundColor Cyan
@@ -5306,12 +5283,14 @@ function Get-PimManagerSetting {
 
 function Set-PimManagerSetting {
     # Persist a single named setting to the store (SQL pim.Settings).
-    param([Parameter(Mandatory)][string]$Name, [object]$Value)
+    # -NoLiveApply (reviewer F, 2026-12-04): write the store ONLY -- no mirror, no live apply. A caller that reads back (the
+    # email controls save) applies the mirror itself from what the store holds, and only after a read-back that worked.
+    param([Parameter(Mandatory)][string]$Name, [object]$Value, [switch]$NoLiveApply)
     if (-not $script:PimSqlCs -or -not (Get-Command Set-PimSqlSetting -ErrorAction SilentlyContinue)) {
         throw "Set-PimManagerSetting '$Name': the SQL store is not initialised (the Manager is SQL-only)."
     }
     Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name $Name -Value $Value
-    Update-PimManagerSettingMirror -Name $Name -Value $Value
+    if (-not $NoLiveApply) { Update-PimManagerSettingMirror -Name $Name -Value $Value }
 }
 
 function ConvertTo-PimAdminAssignmentUpnRows {
@@ -5727,6 +5706,40 @@ function Add-PimManagerRecipientReaders {
     return $out
 }
 
+function Get-PimManagerEmailControlsStored {
+    # GET /api/settings/email-controls AND the answer of its PUT (NO-SILENT-ACTION-1 pt 3: a save answers the value as stored,
+    # read back from the store -- never the values that were sent). { killSwitch; redirectAllTo; allowlist }.
+    # 100.40 (f): the kill switch = the product default unless a person set it (an old whole row by the migration rule).
+    # SETTINGS-PAGE-1 (1), SI's meaning: killSwitchStored = a person SET the kill switch (it is in the person-set part of the
+    # row, framework 12.16), killSwitchDefault = the product default it follows when it is not set.
+    # reviewer F (2026-12-04): a store that cannot be read is said (readFailed), NEVER answered with the defaults -- the PUT
+    # sets the live mail globals from this read, and the defaults would switch a kill switch off in the running process.
+    $raw = $null
+    try { $raw = Get-PimManagerSetting -Name 'EmailControls' } catch { return [ordered]@{ readFailed = $true; error = "$($_.Exception.Message)" } }
+    $kill = $false; $redirect = ''; $allow = @(); $killStored = $false; $killDefault = $false
+    if (Get-Command Get-PimSettingDefaultTree -ErrorAction SilentlyContinue) { try { $killDefault = [bool](Get-PimSettingDefaultTree -Name 'EmailControls')['killSwitch'] } catch { } }
+    $kill = $killDefault
+    if (Get-Command Get-PimSettingEffective -ErrorAction SilentlyContinue) { try { $kill = [bool](Get-PimSettingEffective -Name 'EmailControls' -Stored $raw)['killSwitch'] } catch { } }
+    if (Get-Command Resolve-PimSettingPersonSet -ErrorAction SilentlyContinue) {
+        try { $ps = Resolve-PimSettingPersonSet -Name 'EmailControls' -Stored $raw; $killStored = [bool]($ps -is [System.Collections.IDictionary] -and $ps.Contains('killSwitch')) } catch { $killStored = $false }
+    }
+    if ($raw) {
+        $k = Get-PimFeatureCatalogValue -Object $raw -Key 'killSwitch'; if ($null -ne $k) { $kill = [bool]$k }
+        $rd = Get-PimFeatureCatalogValue -Object $raw -Key 'redirectAllTo'; if ($null -ne $rd) { $redirect = "$rd".Trim() }
+        $al = Get-PimFeatureCatalogValue -Object $raw -Key 'allowlist'; if ($null -ne $al) { $allow = @($al | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+    }
+    return [ordered]@{ readFailed = $false; killSwitch = $kill; redirectAllTo = $redirect; allowlist = @($allow); killSwitchStored = $killStored; killSwitchDefault = $killDefault; raw = $raw }
+}
+
+function Get-PimManagerDepartmentOwnersGetReaderState {
+    # reviewer F (2026-12-04): the stored value AND whether the store could be read -- the save's read-back uses this, so a
+    # store that cannot be read is 'read-back-failed', never the ON default read as 'saved'. { enabled; readFailed }
+    $v = $null
+    try { $v = Get-PimManagerSettingObject -Name 'DepartmentOwnersGetReader' } catch { return [ordered]@{ enabled = $null; readFailed = $true } }
+    if ($v -and $v.PSObject.Properties['enabled']) { return [ordered]@{ enabled = [bool]$v.enabled; readFailed = $false } }
+    return [ordered]@{ enabled = $true; readFailed = $false }
+}
+
 function Get-PimManagerDepartmentOwnersGetReader {
     # PIM 100.24: the default of the "Give PIM Manager Reader access (their normal account)" tick -- pim.Settings
     # 'DepartmentOwnersGetReader' { enabled; by; atUtc }. ABSENT = ON (the owner's default). An unreadable store = ON as
@@ -5756,7 +5769,9 @@ function Invoke-PimManagerDepartmentOwnerReaders {
     try {
         $grant = $null
         if ($Body -and $Body.PSObject.Properties['grantReaderToOwners']) { $grant = ("$($Body.grantReaderToOwners)" -match '(?i)^(true|1|yes|on)$') }
-        if ($null -eq $grant) { $grant = [bool](Get-PimManagerDepartmentOwnersGetReader) }
+        # reviewer F: the default is read through the state reader -- a store that cannot be read grants NOTHING (fail closed);
+        # only a request that says grantReaderToOwners grants then
+        if ($null -eq $grant) { $grSt = Get-PimManagerDepartmentOwnersGetReaderState; $grant = if ($grSt.readFailed) { $false } else { [bool]$grSt.enabled }; if ($grSt.readFailed) { $out['error'] = 'The Reader default could not be read, so no Reader access was given (say grantReaderToOwners to give it).' } }
         $only = $null
         if ($Body -and $Body.PSObject.Properties['readerOwners'] -and $null -ne $Body.readerOwners) { $only = [string[]]@(@($Body.readerOwners) | Where-Object { $null -ne $_ } | ForEach-Object { "$_" }) }
         $plan = Get-PimDepartmentOwnerReaderPlan -Before $Before -After $After -Grant $grant -Only $only
@@ -6453,7 +6468,7 @@ function Get-PimManagerMailIdentities {
                 # Manager holds Reader on its resource group); the old lookup by the JOB's name found the system identity only.
                 if ($tj -and (Get-Command Invoke-PimArm -ErrorAction SilentlyContinue)) {
                     try {
-                        $tjObj = Invoke-PimArm -Path $tj -ApiVersion '2024-03-01'
+                        $tjObj = Invoke-PimArm -Path $tj -ApiVersion '2025-01-01'
                         $o.tickObjectId = Resolve-PimManagerJobSignInObjectId -Job $tjObj
                         $o.tickIdentityName = Resolve-PimManagerJobSignInName -Job $tjObj
                     } catch { }
@@ -6757,8 +6772,11 @@ function Invoke-PimManagerRelayPasswordSeal {
         try { $sub = Invoke-PimShoSubmit -GetSetting $GetSetting -SetSetting $SetSetting -Kind 'smtp-relay-password' -VaultName $vault -SecretName $secret -Value $pw -Reader $Reader -By $by }
         catch { $sub = @{ ok = $false; reason = "not stored: $(Protect-PimShoText -Text "$($_.Exception.Message)" -Values @($pw))"; keyId = '' } }
         $pw = $null
-        $after = [ordered]@{ vault = $vault; secret = $secret; keyId = "$($sub.keyId)"; replaced = [bool]$sub.replaced; sealed = [bool]$sub.written }
-        try { & $Audit 'settings.mail.relay-password.sealed' (Get-PimShoPendingSetting) $after $(if ($sub.ok) { 'ok' } else { 'refused' }) } catch { }
+        # framework SECRETS-WRITE: setting a secret value is audited as 'secret.value.set' (until 3.1.83 this row was
+        # 'settings.mail.relay-password.sealed' -- history rows keep that name). Which secret: the target names the
+        # setting, the detail the kind, the vault + secret name and the store the sealed copy went to. Never the value.
+        $after = [ordered]@{ kind = 'smtp-relay-password'; setting = 'SmtpRelay'; store = (Get-PimShoPendingSetting); vault = $vault; secret = $secret; keyId = "$($sub.keyId)"; replaced = [bool]$sub.replaced; sealed = [bool]$sub.written }
+        try { & $Audit 'secret.value.set' 'settings:SmtpRelay.password' $after $(if ($sub.ok) { 'ok' } else { 'refused' }) } catch { }
         if (-not $sub.ok) { return @{ status = 409; body = [ordered]@{ ok = $false; error = "Not handed over: $($sub.reason)" } } }
         $state = $null; try { $state = Get-PimManagerRelayPasswordState -GetSetting $GetSetting } catch { $state = $null }
         return @{ status = 200; body = [ordered]@{ ok = $true; keyId = "$($sub.keyId)"; vault = $vault; secret = $secret; relayPassword = $state
@@ -13341,7 +13359,7 @@ function Get-PimManagerPermissionHealthBody {
             if ($tjP -and (Get-Command Invoke-PimArm -ErrorAction SilentlyContinue)) {
                 try {
                     # the engine job is in THIS resource group (the web app's Reader there) -- the one Azure read this check makes
-                    $tjObj = Invoke-PimArm -Path $tjP -ApiVersion '2024-03-01'
+                    $tjObj = Invoke-PimArm -Path $tjP -ApiVersion '2025-01-01'
                     $sinOid = Resolve-PimManagerJobSignInObjectId -Job $tjObj
                     if ($sinOid) {
                         $eng = $null; try { $eng = Invoke-PimEngineRecordedGraph -Path ("/servicePrincipals/{0}?`$select=id,displayName,servicePrincipalType,alternativeNames" -f $sinOid) } catch { $eng = $null }
@@ -13718,27 +13736,8 @@ function Get-PimManagerSelfIdentity {
     return $id
 }
 
-function Save-PimManagerRuntimeIdentityRecord {
-    <# WEB-GRAPH-MIN-1 (3.0.69): tell the ENGINE who the web app is and what its panels ask about, so the engine's
-       tenant-cache job records those answers (pim.Settings 'ManagerRuntimeIdentity'): the web app's own app id / object id
-       / resource id (from its own token), the product app ids this install configured, the SQL admin group, the PIM
-       Activator app names and the break-glass account names. No secret, no Graph call. Hosted + SQL only; never throws. #>
-    if (-not $script:PimHosted -or -not "$($script:PimSqlCs)".Trim() -or -not (Get-Command Set-PimSqlSetting -ErrorAction SilentlyContinue)) { return $false }
-    try {
-        $me = Get-PimManagerSelfIdentity
-        $prod = @(@($global:PIM_ClientId, $global:PIM_EngineClientId, $global:PIM_ManagedIdentityClientId, $global:PIM_ManagerMiAppId,
-                    $global:PIM_SqlClientId, $global:PIM_SqlAdminIdentityClientId, $env:AZURE_CLIENT_ID) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Select-Object -Unique)
-        $actNames = @(); if (Get-Command Get-PimActivatorChannel -ErrorAction SilentlyContinue) { try { $actNames = @('Released', 'Test' | ForEach-Object { "$((Get-PimActivatorChannel -Channel $_).appName)" } | Where-Object { $_.Trim() } | Select-Object -Unique) } catch { } }
-        $bg = @(); try { $bg = @(Get-PimBreakGlassIdentifiers | Where-Object { "$_" -match '@' -and "$_" -notmatch '^<' }) } catch { }
-        $grpName = if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { Get-PimInstallName -Role sqlAdminGroup } elseif ("$($env:PIM_SQL_ADMIN_GROUP)".Trim()) { "$($env:PIM_SQL_ADMIN_GROUP)".Trim() } else { 'grp-pim-sql-admins' }
-        $grpId = "$(if ("$($env:PIM_SQL_ADMIN_GROUP_ID)".Trim()) { $env:PIM_SQL_ADMIN_GROUP_ID } else { $global:PIM_SqlAdminGroupId })".Trim()
-        $rec = [ordered]@{ appId = "$($me.appId)"; objectId = "$($me.objectId)"; resourceId = "$($me.resourceId)"; name = "$($me.name)"
-                           containerAppName = "$($env:CONTAINER_APP_NAME)".Trim(); productAppIds = @($prod); sqlAdminGroupName = "$grpName"; sqlAdminGroupId = $grpId
-                           activatorAppNames = @($actNames); breakGlassAccounts = @($bg | Select-Object -First 25); recordedUtc = (Get-Date).ToUniversalTime().ToString('o') }
-        Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name (Get-PimManagerRuntimeIdentitySettingName) -ValueJson ($rec | ConvertTo-Json -Depth 4 -Compress) | Out-Null
-        return $true
-    } catch { Write-Verbose "  [identity] the web app's identity record was not saved: $($_.Exception.Message)"; return $false }
-}
+# WEBAPP-ONDEMAND-1 (step I): Save-PimManagerRuntimeIdentityRecord (3.0.69) is GONE from the web app -- the updater records
+# pim.Settings 'ManagerRuntimeIdentity' (New-PimManagerRuntimeIdentityRecord, engine/_shared/PIM-ManagerStartSteps.ps1).
 
 function Get-PimManagerReviewOwnPrincipals {
     param([string[]]$ServicePrincipalIds = @())
@@ -14644,9 +14643,10 @@ function Invoke-Server {
     # bound + listening, so a slow/failed Graph call only delays the first cache,
     # never the server. (Local emergency edition skips this -- the operator can
     # refresh from the UI.)
-    # WEB-GRAPH-MIN-1 (3.0.69): first tell the engine who this web app is (its own token's claims) so the engine's next
-    # tenant-cache run records the answers its panels read; then a stale / missing cache QUEUES the engine job.
-    if ($script:PimHosted) { try { [void](Save-PimManagerRuntimeIdentityRecord) } catch { } }
+    # WEB-GRAPH-MIN-1 (3.0.69): the engine learns who this web app is from pim.Settings 'ManagerRuntimeIdentity'. Since
+    # WEBAPP-ONDEMAND-1 (PIM's PROOF 2026-12-04, step I) the UPDATER records it from the app as ARM returns it, run + read
+    # back on its next run (engine/_shared/PIM-ManagerStartSteps.ps1) -- a cold start only serves pages. A stale / missing
+    # tenant cache still QUEUES the engine job (the engine's own 720-min cadence covers it too).
     if ($script:PimHosted -and (Get-Command Initialize-PimManagerTenantCache -ErrorAction SilentlyContinue)) {
         try { [void](Initialize-PimManagerTenantCache) } catch { Write-Host ("  [tenant-cache] startup check skipped: {0}" -f $_.Exception.Message) -ForegroundColor DarkYellow }
     }
@@ -14721,9 +14721,8 @@ function Invoke-Server {
             $script:lastHeartbeat = Get-Date
         }
 
-        # SEC-92 ALIGN (framework SECAUDIT-1a): the hosted Manager runs regularly, so it SWEEPS too -- at most once per
-        # Get-PimManagerSupportJitSweepMinutes, between requests, never throwing.
-        if ($script:PimHosted) { Invoke-PimManagerSupportJitSweep }
+        # WEBAPP-ONDEMAND-1 point 3 (3.1.84): nothing runs here between requests on a hosted Manager -- the support-access
+        # sweep is the grant job's and the hourly uplink job's (see the note where Invoke-PimManagerSupportJitSweep was).
 
         # Heartbeat self-exit -- LOCAL/emergency only. Hosted runs 24/7 (never self-exits).
         if (-not $script:PimHosted) {
@@ -15927,6 +15926,19 @@ function Invoke-PimManagerPostRouteJobsRun {
             $eff = @(Get-PimManagerEffectiveSchedule)
             $job = @($eff | Where-Object { "$($_.name)" -eq $name }) | Select-Object -First 1
             if (-not $job) { Write-JsonResponse -Response $resp -Status 404 -Body @{ error = "unknown job '$name'" }; return 404 }
+            # 🔒 NO-SILENT-ACTION-1 pt 1 (framework §12.4a, owner 2026-12-04: "nothing happens when i click ..."): a job whose
+            # feature is switched off (or not licensed) is REFUSED here, with the reason and where to switch it on -- it used to
+            # be queued (202 "queued") and then skipped by the engine without a word on the page. The same gates, in the same
+            # order, as the engine's dispatcher (Get-PimJobRunRefusal); a gate that cannot be read never refuses.
+            $refusal = $null
+            if (Get-Command Get-PimJobRunRefusal -ErrorAction SilentlyContinue) { try { $refusal = Get-PimJobRunRefusal -Job $job } catch { $refusal = $null } }
+            if ($refusal) {
+                Write-PimManagerAuditEvent -Action 'schedule.job.run.refused' -Target "job:$name" -After @{ type = "$($job.type)"; code = "$($refusal.code)"; feature = "$($refusal.feature)" } -Result 'denied'
+                Write-JsonResponse -Response $resp -Status 409 -Body ([ordered]@{
+                    ok = $false; name = $name; status = 'refused'; code = "$($refusal.code)"; feature = "$($refusal.feature)"
+                    error = "$($refusal.text)"; reason = "$($refusal.reason)"; where = "$($refusal.where)" })
+                return 409
+            }
 
             # 🔴 BUG-114 (second half, 2026-08-31). "Run now" dispatches through the handlers
             # registered in THIS process, and the Manager registers NONE for the engine job
@@ -15967,6 +15979,7 @@ function Invoke-PimManagerPostRouteJobsRun {
             if ("$($job.type)" -in $_engineTypes) {
                 $jobScope = if ($job.PSObject.Properties['scope'] -and "$($job.scope)".Trim()) { "$($job.scope)" } else { 'All' }
                 $queued = $false; $qErr = ''
+                $runNowQueuedUtc = [datetime]::UtcNow.AddSeconds(-2).ToString('o')   # a little before the trigger, against clock skew
                 if (Get-Command Add-PimJobTrigger -ErrorAction SilentlyContinue) {
                     # (who pressed it is on the audit event below; the trigger only needs the job)
                     # BUG-235: -JobName, so the run is recorded on THIS job's row, not as 'trigger:<type>:<scope>'
@@ -15993,6 +16006,7 @@ function Invoke-PimManagerPostRouteJobsRun {
                     name   = $name
                     runId  = ''
                     status = 'queued'
+                    queuedUtc = $runNowQueuedUtc   # reviewer E: the page counts only a run that started AFTER this (never an older one)
                     started = [bool]$kick.started
                     waitingFor  = $waitFor
                     waitingArea = $(if ($waitFor) { "$($lane.conflict.area)" } else { '' })
@@ -16626,8 +16640,15 @@ function Handle-Request {
             if ($sfm -notin @('auto', 'approve')) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = "mode must be 'auto' or 'approve'" }; return 400 }
             $sfmOld = Get-PimManagerSupportFixMode
             Set-PimManagerSetting -Name 'SupportFixMode' -Value $sfm
+            # NO-SILENT-ACTION-1 pt 3: the answer is the mode AS STORED (read back); a save that did not land is an error.
+            $sfmBack = "$(Get-PimManagerSupportFixMode)"
+            if ($sfmBack -ne $sfm) {
+                Write-PimManagerAuditEvent -Action 'settings.support-fix-mode.save' -Target 'settings:SupportFixMode' -Before @{ mode = $sfmOld } -After @{ mode = $sfm; readBack = $sfmBack } -Result 'error'
+                Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-back-differs'; mode = $sfmBack; error = "The setting was written but reads back as '$sfmBack'. Treat it as NOT saved." })
+                return 500
+            }
             Write-PimManagerAuditEvent -Action 'settings.support-fix-mode.save' -Target 'settings:SupportFixMode' -Before @{ mode = $sfmOld } -After @{ mode = $sfm } -Result 'ok'
-            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; mode = (Get-PimManagerSupportFixMode) })
+            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; mode = $sfmBack; readBack = $true })
             return 200
         }
         if ($path -eq '/api/support/fix' -and $method -eq 'POST') { return (Invoke-PimManagerSupportRoute -Mode 'fix' -Request $req -Response $resp) }
@@ -18176,8 +18197,11 @@ function Handle-Request {
         # (SuperAdmin), audited. Absent = ON.
         if ($path -eq '/api/settings/department-owners-reader' -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
+            # reviewer F: a store that cannot be read is 500 read-failed -- never 200 enabled=true (the documented default)
+            $drSt = Get-PimManagerDepartmentOwnersGetReaderState
+            if ($drSt.readFailed) { Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-failed'; error = 'The department-owner Reader setting could not be read from the store.' }); return 500 }
             $dr = $null; try { $dr = Get-PimManagerSettingObject -Name 'DepartmentOwnersGetReader' } catch { $dr = $null }
-            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ enabled = [bool](Get-PimManagerDepartmentOwnersGetReader); by = "$(if ($dr) { $dr.by })"; atUtc = "$(if ($dr) { $dr.atUtc })"; canWrite = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin') })
+            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ enabled = [bool]$drSt.enabled; by = "$(if ($dr) { $dr.by })"; atUtc = "$(if ($dr) { $dr.atUtc })"; canWrite = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin') })
             return 200
         }
         if ($path -eq '/api/settings/department-owners-reader' -and $method -eq 'PUT') {
@@ -18187,11 +18211,30 @@ function Handle-Request {
             if ($null -eq $body -or -not $body.PSObject.Properties['enabled']) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'enabled (true / false) is required' }; return 400 }
             try {
                 $on = [bool]$body.enabled
-                $before = $null; try { $before = Get-PimManagerSettingObject -Name 'DepartmentOwnersGetReader' } catch { $before = $null }
+                # reviewer F (SI's SettingsSaver): the value before could not be read = NOTHING is written (E-9: no audit with a
+                # null 'before' then -- there is no write)
+                $before = $null
+                try { $before = Get-PimManagerSettingObject -Name 'DepartmentOwnersGetReader' } catch { Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-failed'; error = 'The setting could not be read before the save. Nothing was saved.' }); return 500 }
                 $val = [ordered]@{ enabled = $on; by = "$((Get-PimManagerRole).identity)"; atUtc = [datetime]::UtcNow.ToString('o') }
                 Set-PimManagerSettingObject -Name 'DepartmentOwnersGetReader' -Value $val
+                # NO-SILENT-ACTION-1 pt 3: answer the value AS STORED (read back); a save that did not land is an error, never "Saved".
+                # NOTE (reviewer E pt 11): Get-PimManagerDepartmentOwnersGetReader (the engine-side default) reads ON when the store cannot be read (its
+                # documented default) -- so this read-back uses Get-PimManagerDepartmentOwnersGetReaderState instead, which says a
+                # failed read (reviewer F): a save that cannot be read back is 500 read-back-failed, never 'saved'.
+                $drState = Get-PimManagerDepartmentOwnersGetReaderState
+                if ($drState.readFailed) {
+                    Write-PimManagerAuditEvent -Action 'settings.department-owners-reader' -Target 'DepartmentOwnersGetReader' -Before $before -After $val -Result 'error'
+                    Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-back-failed'; error = 'The setting was written, but could not be read back. Treat it as NOT saved, and look again in a moment.' })
+                    return 500
+                }
+                $drBack = [bool]$drState.enabled
+                if ($drBack -ne $on) {
+                    Write-PimManagerAuditEvent -Action 'settings.department-owners-reader' -Target 'DepartmentOwnersGetReader' -Before $before -After $val -Result 'error'
+                    Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-back-differs'; enabled = $drBack; error = "The setting was written but reads back as $(if ($drBack) { 'on' } else { 'off' }). Treat it as NOT saved." })
+                    return 500
+                }
                 Write-PimManagerAuditEvent -Action 'settings.department-owners-reader' -Target 'DepartmentOwnersGetReader' -Before $before -After $val -Result 'ok'
-                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; enabled = $on; note = $(if ($on) { 'A new department owner gets PIM Manager Reader access (their normal account) by default.' } else { 'A new department owner gets no PIM Manager access by default; tick it per owner when you need it.' }) })
+                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; enabled = $drBack; readBack = $true; note = $(if ($on) { 'A new department owner gets PIM Manager Reader access (their normal account) by default.' } else { 'A new department owner gets no PIM Manager access by default; tick it per owner when you need it.' }) })
                 return 200
             } catch {
                 Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "$($_.Exception.Message)" }
@@ -20640,17 +20683,10 @@ function Handle-Request {
         if ($path -eq '/api/settings/email-controls' -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
             try {
-                $raw = $null; try { $raw = Get-PimManagerSetting -Name 'EmailControls' } catch {}
-                $kill = $false; $redirect = ''; $allow = @()
-                # 100.40 (f): the kill switch = the product default unless a person set it (an old whole row by the migration rule)
-                if (Get-Command Get-PimSettingEffective -ErrorAction SilentlyContinue) { try { $kill = [bool](Get-PimSettingEffective -Name 'EmailControls' -Stored $raw)['killSwitch'] } catch { } }
-                if ($raw) {
-                    $kv = if ($raw -is [System.Collections.IDictionary]) { $raw } else { $raw }
-                    $k = Get-PimFeatureCatalogValue -Object $kv -Key 'killSwitch'; if ($null -ne $k) { $kill = [bool]$k }
-                    $rd = Get-PimFeatureCatalogValue -Object $kv -Key 'redirectAllTo'; if ($null -ne $rd) { $redirect = "$rd".Trim() }
-                    $al = Get-PimFeatureCatalogValue -Object $kv -Key 'allowlist'; if ($null -ne $al) { $allow = @($al | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
-                }
-                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ killSwitch=$kill; redirectAllTo=$redirect; allowlist=@($allow) })
+                $ecGet = Get-PimManagerEmailControlsStored
+                if ($ecGet.readFailed) { Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-failed'; error = "The email controls could not be read from the store: $($ecGet.error)" }); return 500 }
+                if ($ecGet.Contains('raw')) { $ecGet.Remove('raw') }   # the stored row is the server's business
+                Write-JsonResponse -Response $resp -Status 200 -Body $ecGet
                 return 200
             } catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "$($_.Exception.Message)" }; return 500 }
         }
@@ -20673,18 +20709,54 @@ function Handle-Request {
                 # default, or was switched by a person before); redirect + allowlist are the person's data and always stored.
                 $ecStore = $val
                 if (Get-Command ConvertTo-PimSettingStoredValue -ErrorAction SilentlyContinue) {
-                    $ecPrior = $null; try { $ecPrior = Get-PimManagerSetting -Name 'EmailControls' } catch { $ecPrior = $null }
+                    # reviewer F (cross-product, SI's SettingsSaver): the row before the save could not be read = NOTHING is written
+                    # (the person-set kill switch would be lost from a row built without it)
+                    $ecPrior = $null
+                    try { $ecPrior = Get-PimManagerSetting -Name 'EmailControls' } catch { Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-failed'; error = 'The email controls could not be read before the save. Nothing was saved.' }); return 500 }
                     $ecStore = ConvertTo-PimSettingStoredValue -Name 'EmailControls' -Value $val -Stored $ecPrior
                 }
-                Set-PimManagerSetting -Name 'EmailControls' -Value $ecStore
-                # Mirror to the globals the notify path reads live.
-                $global:PIM_MailKillSwitch = $kill
-                $global:PIM_MailAllowlist = @($allow)
-                # 🔴 MAIL-2 (owner-approved 2026-10-09): a CLEARED redirect is applied too -- it used to be set only, so the
-                # running Manager kept redirecting every mail until a restart. (Set-PimManagerSetting's mirror applies it as well.)
-                $global:PIM_MailRedirectAllTo = $redirect
-                Write-PimManagerAuditEvent -Action 'settings.email-controls.save' -Target 'settings:email-controls' -After ([ordered]@{ killSwitch=$kill; redirect=$redirect; allowlistCount=$allow.Count }) -Result 'ok'
-                Write-JsonResponse -Response $resp -Status 200 -Body $val
+                # SETTINGS-PAGE-1 (1), SI's meaning (reviewer F 2026-12-04): reset: ['killSwitch'] CLEARS the kill switch a person set -- it
+                # is removed from the stored row, so the setting is "not set" again and follows the product default (killSwitchDefault).
+                # Only that key; SuperAdmin (above), audited and read back (below) like every save of this card.
+                $ecReset = @(); if ($body -and $body.PSObject.Properties['reset']) { $ecReset = @(@($body.reset) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+                if (@($ecReset | Where-Object { $_ -ne 'killSwitch' }).Count) { Write-JsonResponse -Response $resp -Status 400 -Body @{ ok = $false; error = "reset can only clear killSwitch. Nothing was saved." }; return 400 }
+                $ecClear = ($ecReset -contains 'killSwitch'); $ecRemoved = $false
+                if ($ecClear) {
+                    # reviewer F: a reset that comes with a kill switch value other than the default is refused -- the sent value is
+                    # never dropped without a word (the person changed the box after pressing Reset)
+                    $ecDef = $false; if (Get-Command Get-PimSettingDefaultTree -ErrorAction SilentlyContinue) { try { $ecDef = [bool](Get-PimSettingDefaultTree -Name 'EmailControls')['killSwitch'] } catch { } }
+                    if ($kill -ne $ecDef) { Write-JsonResponse -Response $resp -Status 400 -Body ([ordered]@{ ok = $false; error = "Reset to default sends the default kill switch ('$(if ($ecDef) { 'on' } else { 'off' })'), but the box says '$(if ($kill) { 'on' } else { 'off' })'. Nothing was saved."; errors = [ordered]@{ 'EmailControls.KillSwitch' = 'Reset to default clears the kill switch -- set the box to the default or save without Reset. Nothing was saved.' } }); return 400 }
+                    if ($ecStore -is [System.Collections.IDictionary]) { if ($ecStore.Contains('killSwitch')) { $ecStore.Remove('killSwitch'); $ecRemoved = $true } }   # reviewer E: the audit says whether a stored value was really removed
+                    $kill = $false; if (Get-Command Get-PimSettingDefaultTree -ErrorAction SilentlyContinue) { try { $kill = [bool](Get-PimSettingDefaultTree -Name 'EmailControls')['killSwitch'] } catch { } }
+                }
+                Set-PimManagerSetting -Name 'EmailControls' -Value $ecStore -NoLiveApply   # reviewer F: no live apply before the read-back
+                # 🔒 NO-SILENT-ACTION-1 pt 3 (framework §12.4a, owner 2026-12-04: "i chg a setting and click ok, then it sets back
+                # to previous setting"): the answer is the value AS STORED, read back from the store -- it used to echo the values
+                # that were sent, so a save that did not land still read as saved. A read-back that differs is an error.
+                $ecBack = Get-PimManagerEmailControlsStored
+                if ($ecBack.readFailed) {
+                    # reviewer F: written but not read back -- treat as NOT saved, invent no stored values, leave the live mail
+                    # globals as they are (only a successful read-back sets them; PIM-Notify's fail-safe stays intact)
+                    Write-PimManagerAuditEvent -Action 'settings.email-controls.save' -Target 'settings:email-controls' -After ([ordered]@{ killSwitch=$kill; redirect=$redirect; allowlistCount=$allow.Count; readBack='failed'; readBackError="$($ecBack.error)" }) -Result 'error'
+                    Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-back-failed'; error = 'The email controls were written, but could not be read back. Treat them as NOT saved, and look again in a moment.' })
+                    return 500
+                }
+                $ecSame = ([bool]$ecBack.killSwitch -eq $kill) -and ("$($ecBack.redirectAllTo)" -eq $redirect) -and ((@($ecBack.allowlist) -join "`n") -eq (@($allow) -join "`n"))
+                if ($ecClear) { $ecSame = $ecSame -and -not [bool]$ecBack.killSwitchStored }
+                # The mirror ($global:PIM_NamingConventions) and the globals the notify path reads live -- FROM THE READ-BACK only
+                # (reviewers E + F, 2026-12-04: never the values that were sent; the write above applied nothing live), in both the
+                # saved and the differs branch. MAIL-2 (owner-approved 2026-10-09): a CLEARED redirect is applied too.
+                Update-PimManagerSettingMirror -Name 'EmailControls' -Value $ecBack.raw
+                $global:PIM_MailKillSwitch = [bool]$ecBack.killSwitch
+                $global:PIM_MailAllowlist = @($ecBack.allowlist)
+                $global:PIM_MailRedirectAllTo = "$($ecBack.redirectAllTo)"
+                if (-not $ecSame) {
+                    Write-PimManagerAuditEvent -Action 'settings.email-controls.save' -Target 'settings:email-controls' -After ([ordered]@{ killSwitch=$kill; redirect=$redirect; allowlistCount=$allow.Count; readBack='differs'; storedKillSwitch=[bool]$ecBack.killSwitch; storedRedirect="$($ecBack.redirectAllTo)"; storedAllowlistCount=@($ecBack.allowlist).Count }) -Result 'error'
+                    Write-JsonResponse -Response $resp -Status 500 -Body ([ordered]@{ ok = $false; code = 'read-back-differs'; error = 'The email controls were written but do not read back as saved. Treat them as NOT saved; the values below are what is stored.'; stored = [ordered]@{ killSwitch = [bool]$ecBack.killSwitch; redirectAllTo = "$($ecBack.redirectAllTo)"; allowlist = @($ecBack.allowlist); killSwitchStored = [bool]$ecBack.killSwitchStored; killSwitchDefault = [bool]$ecBack.killSwitchDefault } })
+                    return 500
+                }
+                Write-PimManagerAuditEvent -Action 'settings.email-controls.save' -Target 'settings:email-controls' -After ([ordered]@{ killSwitch=$kill; redirect=$redirect; allowlistCount=$allow.Count; killSwitchCleared=[bool]$ecRemoved; resetAsked=[bool]$ecClear }) -Result 'ok'
+                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; killSwitch = [bool]$ecBack.killSwitch; redirectAllTo = "$($ecBack.redirectAllTo)"; allowlist = @($ecBack.allowlist); killSwitchStored = [bool]$ecBack.killSwitchStored; killSwitchDefault = [bool]$ecBack.killSwitchDefault; readBack = $true })
                 return 200
             } catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok=$false; error = "$($_.Exception.Message)" }; return 500 }
         }

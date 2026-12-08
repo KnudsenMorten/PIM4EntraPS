@@ -370,7 +370,7 @@ function Read-PimIdentityNamesFact {
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [AllowNull()][scriptblock]$Graph = $null,
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [string]$ApiVersion = '2024-03-01', [string]$MsiApiVersion = '2023-01-31', [string]$AuthApiVersion = '2022-04-01')
+          [string]$ApiVersion = '2025-01-01', [string]$MsiApiVersion = '2023-01-31', [string]$AuthApiVersion = '2022-04-01')
     $sub = "/subscriptions/$SubscriptionId"; $rg = "$sub/resourceGroups/$ResourceGroup"
     try {
         $apps = @(Get-PimIdentityNamesList -Seam $Arm -Path "$rg/providers/Microsoft.App/containerApps?api-version=$ApiVersion")

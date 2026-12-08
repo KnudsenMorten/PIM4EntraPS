@@ -267,7 +267,9 @@ function Get-PimFeatureCatalogValue {
 # unless a persisted override or a different catalog default says otherwise.
 # ---------------------------------------------------------------------------
 function Resolve-PimFeatureGate {
-    param([object]$Raw)
+    # -ReadFailed: the store could not be read, so these gates are the DEFAULTS, not what is persisted (NO-SILENT-ACTION-1:
+    # a caller that refuses something on a gate -- Run now -- treats that as doubt and refuses nothing). Carried as readFailed.
+    param([object]$Raw, [switch]$ReadFailed)
 
     $warnings = New-Object System.Collections.Generic.List[string]
     $raw = $Raw
@@ -328,7 +330,7 @@ function Resolve-PimFeatureGate {
             enabled        = $enabled
         }
     }
-    return @{ gates = $gates; effective = $effective; warnings = @($warnings.ToArray()); explicit = $explicit }
+    return @{ gates = $gates; effective = $effective; warnings = @($warnings.ToArray()); explicit = $explicit; readFailed = [bool]$ReadFailed }
 }
 
 function ConvertTo-PimFeatureGateOverrides {
@@ -366,6 +368,7 @@ function Get-PimFeatureStoreValue {
     # state then no longer equals actual behaviour with no trace of why.
     param([Parameter(Mandatory)][string]$Name)
     $chainErr = $null
+    $script:PimFeatureStoreLastReadFailed = $false   # NO-SILENT-ACTION-1: set below when every channel failed (the caller gets defaults)
     # 1) In-process hydrated naming/conventions bag (Manager mirrors settings here).
     if ($global:PIM_NamingConventions -is [System.Collections.IDictionary] -and $global:PIM_NamingConventions.Contains($Name)) {
         return $global:PIM_NamingConventions[$Name]
@@ -385,23 +388,25 @@ function Get-PimFeatureStoreValue {
         Write-PimSwallowed -Scope 'feature-store-read' -ErrorRecord $chainErr `
             -Consequence ("could not read setting '{0}' from any channel -- falling back to built-in defaults, so a persisted toggle/edition is NOT in effect this run" -f $Name)
     }
+    if ($chainErr) { $script:PimFeatureStoreLastReadFailed = $true; $global:PIM_FeatureStoreReadFailures = 1 + [int]$global:PIM_FeatureStoreReadFailures }   # counted: a caller can tell a failure DURING its own checks
     return $null
 }
 
 function Get-PimFeatureGateState {
     # The resolved gate map (defaults + persisted overrides). Cheap to call; reads
     # the store each time so a toggle takes effect on the next engine/job run.
-    $raw = $null
+    $raw = $null; $readFailed = $false
     # IMP-03: the reader below already reports a chain that failed outright; this
     # catch is the belt-and-braces one (it must never throw into a gate check).
-    try { $raw = Get-PimFeatureStoreValue -Name $script:PimFeatureGateSettingKey }
+    try { $raw = Get-PimFeatureStoreValue -Name $script:PimFeatureGateSettingKey; $readFailed = [bool]$script:PimFeatureStoreLastReadFailed }
     catch {
+        $readFailed = $true; $global:PIM_FeatureStoreReadFailures = 1 + [int]$global:PIM_FeatureStoreReadFailures
         if (Get-Command Write-PimSwallowed -ErrorAction SilentlyContinue) {
             Write-PimSwallowed -Scope 'feature-gate-read' -ErrorRecord $_ `
                 -Consequence 'gate map resolved from DEFAULTS -- advanced features stay off regardless of what is persisted'
         }
     }
-    return (Resolve-PimFeatureGate -Raw $raw)
+    return (Resolve-PimFeatureGate -Raw $raw -ReadFailed:$readFailed)
 }
 
 # ---------------------------------------------------------------------------
@@ -535,6 +540,7 @@ function Test-PimFeatureDataPresent {
                 Write-PimSwallowed -Scope 'feature-data-presence' -ErrorRecord $_ `
                     -Consequence ("could not check whether {0} hold rows -- the features they switch on stay OFF this run" -f ($ents -join ', '))
             }
+            $global:PIM_FeatureStoreReadFailures = 1 + [int]$global:PIM_FeatureStoreReadFailures   # reviewer E: counted -- a caller that refuses on a gate treats it as doubt
             return $false
         }
     }

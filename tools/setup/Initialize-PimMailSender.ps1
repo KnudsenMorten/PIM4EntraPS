@@ -616,7 +616,7 @@ if ("$SubscriptionId".Trim() -and "$ResourceGroup".Trim() -and "$TickJobName".Tr
     try {
         $armTok = Get-PimMailAdminToken -Resource 'arm'
         $job = Invoke-RestMethod -Headers @{ Authorization = "Bearer $armTok" } `
-            -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$TickJobName`?api-version=2024-03-01"
+            -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$TickJobName`?api-version=2025-01-01"
     } catch { Fail "could not read tick job '$TickJobName' to resolve its managed identity: $($_.Exception.Message)" }
     $pick = Get-PimJobManagedIdentityPrincipalId -Job $job
     if ($pick.reason) { Fail "tick job '$TickJobName': $($pick.reason)" }
@@ -636,7 +636,7 @@ if ("$SubscriptionId".Trim() -and "$ResourceGroup".Trim() -and "$RfaAppName".Tri
     try {
         $armTok = Get-PimMailAdminToken -Resource 'arm'
         $rfaApp = Invoke-RestMethod -Headers @{ Authorization = "Bearer $armTok" } `
-            -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$RfaAppName`?api-version=2024-03-01"
+            -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$RfaAppName`?api-version=2025-01-01"
     } catch { $rfaApp = $null; $rfaErr = "$($_.Exception.Message) $($_.ErrorDetails.Message)" }
     $rfaPick = Resolve-PimRfaBrokerSendIdentity -App $rfaApp -ErrorText $rfaErr -AppName $RfaAppName
     $result.rfaBroker = [ordered]@{ app = "$RfaAppName"; deployed = $rfaPick.deployed; objectId = "$($rfaPick.principalId)"; detail = "$($rfaPick.reason)" }
@@ -664,7 +664,7 @@ if ("$ManagerAppName".Trim()) {
         try {
             $armTok = Get-PimMailAdminToken -Resource 'arm'
             $webApp = Invoke-RestMethod -Headers @{ Authorization = "Bearer $armTok" } `
-                -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$ManagerAppName`?api-version=2024-03-01"
+                -Uri "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$ManagerAppName`?api-version=2025-01-01"
         } catch { Note "the Manager app '$ManagerAppName' could not be read, so the identities given are not checked against it: $(($_.Exception.Message -split "`n")[0])" 'DarkYellow' }
         if ($webApp) {
             $webSel = Select-PimMailNonWebIdentityIds -ObjectIds $miOids -WebObjectIds (Get-PimAppManagedIdentityObjectIds -App $webApp) -EngineObjectIds @($tickOid)

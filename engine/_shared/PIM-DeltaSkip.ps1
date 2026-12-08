@@ -187,15 +187,34 @@ function Get-PimDeltaSkipScopeEntities {
     return [pscustomobject]@{ all = [bool]$all; entities = @($ents.ToArray()); unmapped = @($unmapped); mappedEntities = @($wanted.Keys) }
 }
 
+function Get-PimDeltaSkipSettingNames {
+    <#
+      PURE. TAP-CADENCE-SETTINGS-1 (2026-12-06, a customer install: 6 TAPs waited ~4 h after the mail sender was set, until a hand
+      stamp of their rows): the pim.Settings a scope's work DEPENDS ON besides its rows. A change to one of them can unblock
+      or change that work without touching a row, so it is part of the desired-state signature. Admin scopes: the mail
+      sender (no sender = no TAP is issued), the TAP issue-once record, and the TAP options; other scopes: none yet.
+    #>
+    param([string[]]$ScopeKeys = @())
+    $keys = @(@($ScopeKeys) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    if (-not @($keys | Where-Object { (Get-PimDeltaSkipAdminScopes) -contains $_ }).Count) { return @() }
+    return @('AdminTapIssuance', 'MailMode', 'MailNotifications', 'MailSender', 'TapCreateLeadHours', 'TapDeliveryChannels', 'TapReissueUntilOnboarded')
+}
+
 function Get-PimDeltaSkipSignature {
     <#
       PURE. The desired-state signature of a job's scopes: SHA-256 over the running version, the scope keys and the
       per-entity signatures (COUNT + MAX(UpdatedUtc), Get-PimSqlEntitySignatures) of the entities that feed them.
       '' when -EntitySignatures is $null (unreadable): the caller MUST treat '' as "unknown, so run" -- never "unchanged".
       An entity appearing or disappearing changes the signature too.
+      TAP-CADENCE-SETTINGS-1: plus the SETTINGS the scopes depend on (Get-PimDeltaSkipSettingNames) -- -SettingValues
+      @{ name = '<its stored value as text>' } ('' = not set); a needed setting missing from -SettingValues (unreadable)
+      makes the signature '' (unknown, so run).
     #>
-    param([string[]]$ScopeKeys = @(), [AllowNull()][object]$EntitySignatures, [AllowNull()][object]$EntityScopeMap, [string]$Version = '')
+    param([string[]]$ScopeKeys = @(), [AllowNull()][object]$EntitySignatures, [AllowNull()][object]$EntityScopeMap, [string]$Version = '',
+          [AllowNull()][System.Collections.IDictionary]$SettingValues = $null)
     if ($null -eq $EntitySignatures) { return [pscustomobject]@{ signature = ''; all = $true; entities = @() } }
+    $setNames = @(Get-PimDeltaSkipSettingNames -ScopeKeys $ScopeKeys)
+    if ($setNames.Count -and ($null -eq $SettingValues -or @($setNames | Where-Object { -not $SettingValues.Contains($_) }).Count)) { return [pscustomobject]@{ signature = ''; all = $true; entities = @() } }
     $map = @{}
     if ($EntitySignatures -is [System.Collections.IDictionary]) { foreach ($k in @($EntitySignatures.Keys)) { $map["$k"] = "$($EntitySignatures[$k])" } }
     else { foreach ($p in @($EntitySignatures.PSObject.Properties)) { $map["$($p.Name)"] = "$($p.Value)" } }
@@ -204,6 +223,12 @@ function Get-PimDeltaSkipSignature {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append("v=$Version|s=$($keys -join ',')|all=$([int]$sel.all)")
     foreach ($e in @($sel.entities | Sort-Object)) { [void]$sb.Append("|$e=$($map[$e])") }
+    # TAP-CADENCE-SETTINGS-1: each dependent setting by a hash of its value (a token-sized value never sits in the text)
+    foreach ($n in @($setNames | Sort-Object)) {
+        $h = [System.Security.Cryptography.SHA256]::Create()
+        try { $vb = $h.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$($SettingValues[$n])")) } finally { $h.Dispose() }
+        [void]$sb.Append("|set:$n=" + (-join @($vb[0..7] | ForEach-Object { $_.ToString('x2') })))
+    }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sb.ToString())) } finally { $sha.Dispose() }
     $hex = -join @($bytes | ForEach-Object { $_.ToString('x2') })
@@ -403,7 +428,13 @@ function Get-PimDeltaSkipVerdict {
         $sigs = $null
         if ($cs -and (Get-Command Get-PimSqlEntitySignatures -ErrorAction SilentlyContinue)) { try { $sigs = Get-PimSqlEntitySignatures -ConnectionString $cs } catch { $sigs = $null } }
         $emap = $null; if (Get-Command Get-PimEntityScopeMap -ErrorAction SilentlyContinue) { try { $emap = Get-PimEntityScopeMap } catch { $emap = $null } }
-        $sg = Get-PimDeltaSkipSignature -ScopeKeys $keys -EntitySignatures $sigs -EntityScopeMap $emap -Version $ver
+        # TAP-CADENCE-SETTINGS-1: the settings the scopes depend on, as stored text; an unreadable one is left out (= run)
+        $setVals = @{}
+        foreach ($sn in @(Get-PimDeltaSkipSettingNames -ScopeKeys $keys)) {
+            if (-not (Get-Command Get-PimSetting -ErrorAction SilentlyContinue)) { break }
+            try { $sv = Get-PimSetting -Name $sn; $setVals[$sn] = $(if ($null -eq $sv) { '' } elseif ($sv -is [string]) { $sv } else { $sv | ConvertTo-Json -Depth 10 -Compress }) } catch { }
+        }
+        $sg = Get-PimDeltaSkipSignature -ScopeKeys $keys -EntitySignatures $sigs -EntityScopeMap $emap -Version $ver -SettingValues $setVals
         $out.signature = "$($sg.signature)"
         $state = Get-PimDeltaSkipState -JobName "$($Job.name)"
         $failing = @()

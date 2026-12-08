@@ -447,6 +447,12 @@ function Invoke-PimJobRunAlert {
     try {
         $d = Get-PimJobFailureAlert -Run $Run
         if (-not $d.fire) { return 'none' }
+        # ALERT-QUIET-1: a failure below the line (1-2 in a row, a job that runs more often than daily) is recorded, not mailed
+        $bq = Test-PimAlertBelowFailureThreshold -Run $Run
+        if ($bq.quiet) {
+            Write-Host ("[alert] '{0}': {1}" -f (Get-PimJobAlertField -Item $Run -Name 'name'), $bq.reason) -ForegroundColor DarkGray
+            return 'below-threshold'
+        }
         # SETTLING: a failure during a commit's rollout is held, not mailed (a HOLD is never delayed).
         # §100.45: nor is a THROTTLED streak's one "stuck" mail (it is decided on the crossing run only; held = lost).
         # PIM 100.75: nor a WARNING (telemetry not delivered has nothing to do with a commit's rollout; its debounce is a day).
@@ -714,4 +720,55 @@ function Get-PimThrottleStreak {
         stuck    = [bool]$stuck
         alert    = [bool]($stuck -and -not $prevStuck)
     }
+}
+
+# ---------------------------------------------------------------------------
+# ALERT-QUIET-1 (framework ALERT-MAIL-1 point 2, agreed 2026-12-06; owner: "I only want to have mail with 3-5 recurring
+# failed events"): a FAILED job mails only from its 3rd failed run in a row; a job that runs daily or rarer mails on the first;
+# a critical job mails at once. Below the line the run is still RECORDED (run history, Jobs page, uplink run report) -- only
+# the mail is held. Literals as functions (a $script: value read from another script scope is $null).
+# ---------------------------------------------------------------------------
+function Get-PimAlertFailRunsInRow       { <# PURE. LITERAL. A failing job mails from this many failed runs in a row. #> return 3 }
+function Get-PimAlertDailyJobMinutes     { <# PURE. LITERAL. A job whose interval is at least this many minutes mails on the first failure. #> return 1440 }
+function Get-PimAlertCriticalJobTypes    { <# PURE. LITERAL. Job types whose failure always mails at once. #> return @('emergency-override', 'break-glass') }
+
+function Get-PimFailureStreak {
+    <#
+      PURE. The failure streak a FAILED run belongs to. -Previous = the job's previous finished run that says something about
+      its health (the caller steps over running / skipped / unimplemented / interrupted / cancelled), or $null.
+      -> @{ count; sinceUtc }: failed runs in a row, this one included; when the streak started. A completed / warning / held /
+      throttled previous run ends the streak (a throttled run is Microsoft's, it has its own streak).
+    #>
+    param([AllowNull()][object]$Previous, [Parameter(Mandatory)][object]$Run)
+    $count = 1; $since = "$(Get-PimJobAlertField -Item $Run -Name 'startedUtc')"
+    if ($Previous -and "$(Get-PimJobAlertField -Item $Previous -Name 'status')".Trim().ToLowerInvariant() -eq 'failed') {
+        $pc = 0; try { $pc = [int](Get-PimJobAlertField -Item $Previous -Name 'failCount') } catch { $pc = 0 }
+        $count = [Math]::Max(1, $pc) + 1
+        $ps = "$(Get-PimJobAlertField -Item $Previous -Name 'failSinceUtc')".Trim()
+        if (-not $ps) { $ps = "$(Get-PimJobAlertField -Item $Previous -Name 'startedUtc')".Trim() }
+        if ($ps) { $since = $ps }
+    }
+    return [pscustomobject]@{ count = [int]$count; sinceUtc = "$since" }
+}
+
+function Test-PimAlertBelowFailureThreshold {
+    <#
+      PURE. ALERT-QUIET-1: is this run's mail HELD because the failure is below the line? -> @{ quiet; reason }.
+      Only a 'failed' run is ever held. Never held: a daily-or-rarer job (intervalMinutes >= 1440), a critical job type, a
+      record without a streak (failCount missing = an older writer: mailed as before), or the streak at / over the line.
+    #>
+    param([Parameter(Mandatory)][object]$Run)
+    $out = [ordered]@{ quiet = $false; reason = '' }
+    if ("$(Get-PimJobAlertField -Item $Run -Name 'status')".Trim().ToLowerInvariant() -ne 'failed') { return [pscustomobject]$out }
+    if ("$(Get-PimJobAlertField -Item $Run -Name 'type')".Trim().ToLowerInvariant() -in @(Get-PimAlertCriticalJobTypes)) { return [pscustomobject]$out }
+    $iv = 0; try { $iv = [int](Get-PimJobAlertField -Item $Run -Name 'intervalMinutes') } catch { $iv = 0 }
+    if ($iv -ge (Get-PimAlertDailyJobMinutes)) { return [pscustomobject]$out }
+    $fc = Get-PimJobAlertField -Item $Run -Name 'failCount'
+    if ($null -eq $fc -or "$fc".Trim() -eq '') { return [pscustomobject]$out }
+    $n = 0; try { $n = [int]$fc } catch { return [pscustomobject]$out }
+    $line = Get-PimAlertFailRunsInRow
+    if ($n -ge $line) { return [pscustomobject]$out }
+    $out.quiet = $true
+    $out.reason = "failed $n time(s) in a row -- recorded, mailed from the ${line}rd failed run in a row (ALERT-QUIET-1)"
+    return [pscustomobject]$out
 }

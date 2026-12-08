@@ -186,6 +186,10 @@ function New-PimErrorsCatalogue {
             opensTicket = [bool]("$($row.whoActs)" -in @('support', 'product')); action = "$($info.action)"
             fixedIn = $fixedIn; waitForFix = [bool]($info.action -eq 'fixed-in'); steps = @($steps.ToArray()); lesson = $null
             since = $(if ("$($row.since)".Trim()) { "$($row.since)".Trim() } else { "$Version" })
+            # ERROR-GENERIC-FLAG (framework 8.16 UPLINK-CAUSES, 2026-12-05): a GENERIC code (pim-gen-*: the catch-all
+            # UNCLASSIFIED and the one per cause class) says so, so Invardia splits its fix requests by job + step +
+            # normalised text instead of grouping unrelated failures under one code. Every own code: false.
+            generic = [bool]("$($row.code)" -like 'pim-gen-*')
         })
     }
     return @($out.ToArray())

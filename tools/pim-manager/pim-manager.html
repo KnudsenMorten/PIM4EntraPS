@@ -254,6 +254,16 @@
   .tab-panel.active:has(> .tab-guide + [id$="Body"]:last-child) { flex-direction:column; }
   .tab-panel.active:has(> .tab-guide + [id$="Body"]:last-child) > .tab-guide { flex:0 0 auto; }
   .tab-panel.active:has(> .tab-guide + [id$="Body"]:last-child) > [id$="Body"] { min-height:0; }
+  /* SETTING-OFF-BAR-1: the "switched off" bar on top of a page; while it shows, the page stacks below it. */
+  .tab-panel.active:has(> .pim-offbar-slot > .pim-offbar) { flex-direction:column; }
+  .tab-panel.active:has(> .pim-offbar-slot > .pim-offbar) > [id$="Body"] { min-height:0; }
+  .pim-offbar-slot { flex:0 0 auto; }
+  .pim-offbar-slot:empty { display:none; }
+  .pim-offbar { margin:10px 18px 0; padding:8px 12px; border:1px solid #d4a72c; border-left:4px solid #bf8700; border-radius:8px; background:#fff8c5; color:#24292f; font-size:12.5px; }
+  .pim-offbar-head { font-weight:600; }
+  .pim-offbar ul { margin:4px 0 0; padding-left:18px; }
+  .pim-offbar li { margin:2px 0; }
+  .pim-offbar a { color:#0969da; }
   /* REQ-Y: pages that carry a licence banner above their scrolling body stack them vertically. */
   #homeTab.active, #accesspackagesTab.active, #jobscheduleTab.active, #downlinkTab.active, #msptenantsTab.active, #replicationTab.active, #coverageTab.active, #accessreviewTab.active, #manageraccessTab.active, #approvalsTab.active, #reportsTab.active, #auditTab.active { flex-direction:column; }
 
@@ -2276,7 +2286,7 @@
       <select id="wlWorkload" style="min-width:220px;"><option value="">(pick workload)</option></select>
       <select id="wlRole" style="min-width:220px;" disabled><option value="">(role -- pick workload first)</option></select>
       <select id="wlGroup" style="min-width:240px;"><option value="">(PIM group)</option></select>
-      <button id="wlStage" class="primary" disabled>Stage assignment</button>
+      <button id="wlStage" class="primary" disabled title="Pick a workload, a role and a group first">Stage assignment</button>
       <span id="wlStatus" style="font-size:11.5px; color:#57606a;"></span>
     </div>
     <div id="revTopBar">
@@ -2350,7 +2360,7 @@
            written on every outcome (busy / staged N / refused N / named error) and is never left
            blank after a click. -->
       <span class="rev-status" id="revActionStatus" role="status" aria-live="polite"></span>
-      <button id="revBtnRevoke" class="rev-danger" disabled>Revoke selected</button>
+      <button id="revBtnRevoke" class="rev-danger" disabled title="Tick the assignments to revoke first">Revoke selected</button>
       <button id="revBtnClear">Clear</button>
     </div>
     <!-- §100.47 (a) (owner 2026-10-10): the page starts LOADING -- it reads the stored snapshot the moment it opens.
@@ -3008,6 +3018,146 @@
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'featureoffTab'));
   }
+
+  // ===== SETTING-OFF-BAR-1 begin =====
+  // Framework SETTING-OFF-BAR-1 (owner 2026-12-07: "it is important that all pages show if a setting is off"; EPS since
+  // 2.1.99). ONE shared bar at the top of every page that depends on a setting that is OFF: the setting in the Settings
+  // page's own words, what it means on THIS page, and a link that opens that setting. Not the FLAGS-1 whole-page switch
+  // (showFeatureOffPage) -- a page switched off there never reaches this bar.
+  //  * The WORDS of a setting come from ONE place: the settings catalog (GET /api/settings/info-catalog, the same entries
+  //    the Settings page's More info panels and confirmations read). This block holds NO label of its own -- only the key.
+  //  * The VALUE is read from the store on EVERY page load (switchTab): the setting's own GET, never a cached page state,
+  //    so the bar is gone on the next load after the setting is turned on.
+  // PIM_OFFBAR_SETTINGS: settingKey -> { read: the GET, off(answer): true when off, anchor: the Settings section id,
+  //   row: a selector inside it (the exact row) }. Each grounded in code: Mail.Mode = GET /api/settings/mail mode 'none'
+  //   (MAIL-OFF-1); EmailControls.KillSwitch = GET /api/settings/email-controls killSwitch; ReconcileRemovalMode =
+  //   GET /api/settings/reconcile-removal effective 'report'; FeatureGates.<k> = GET /api/settings/feature-gates
+  //   effective[k] off exactly as the Feature customization card shows "Disabled" (not core, not on by its data, not
+  //   "Not used on a single tenant").
+  const PIM_OFFBAR_SETTINGS = {
+    'Mail.Mode':                        { read: '/api/settings/mail', off: d => !!d && d.mode === 'none', anchor: 'setMailTransportCard' },
+    'EmailControls.KillSwitch':         { read: '/api/settings/email-controls', off: d => !!d && d.killSwitch === true, anchor: 'setEmailControlsCard' },
+    'ReconcileRemovalMode':             { read: '/api/settings/reconcile-removal', off: d => !!d && d.effective === 'report', anchor: 'setReconcileRemoval' },
+    'FeatureGates.alerting.email':      { gate: 'alerting.email' },
+    'FeatureGates.alerting.webhook':    { gate: 'alerting.webhook' },
+    'FeatureGates.connectors.workload': { gate: 'connectors.workload' },
+    'FeatureGates.connectors.powerbi':  { gate: 'connectors.powerbi' },
+    'FeatureGates.rfa.portal':          { gate: 'rfa.portal' },
+    'FeatureGates.hybrid.ad':           { gate: 'hybrid.ad' },
+    'FeatureGates.scheduler.jobs':      { gate: 'scheduler.jobs' }
+  };
+  // PURE: is a Feature customization gate off, as the card shows it ("Disabled").
+  function pimFeatureGateIsOff(f) {
+    if (!f || typeof f !== 'object') return false;   // not in the answer (an older server): never claim off
+    if (f.tier === 'core' || f.notApplicable === true || f.autoEnabled === true) return false;
+    return !f.enabled;
+  }
+  function pimOffBarSpec(key) {
+    const s = Object.prototype.hasOwnProperty.call(PIM_OFFBAR_SETTINGS, key) ? PIM_OFFBAR_SETTINGS[key] : null;
+    if (!s) return null;
+    if (s.gate) return { read: '/api/settings/feature-gates', off: d => pimFeatureGateIsOff(d && d.effective && d.effective[s.gate]), anchor: 'setFeatureGatesCard', row: 'tr[data-feat="' + s.gate + '"]' };
+    return s;
+  }
+  // PIM_OFFBAR_PAGES: page (data-tab) -> [settingKey, what it means on this page]. Only pages whose work depends on the
+  // setting; the Settings page itself has no bar (it is where the setting is changed).
+  const PIM_OFFBAR_PAGES = {
+    home:              [['Mail.Mode', 'No mail is sent: no Temporary Access Pass codes, approvals or alerts.'],
+                        ['EmailControls.KillSwitch', 'No mail is sent.'],
+                        ['FeatureGates.scheduler.jobs', 'No scheduled job runs.']],
+    accounts:          [['Mail.Mode', 'Temporary Access Pass codes are not mailed.'],
+                        ['EmailControls.KillSwitch', 'Temporary Access Pass codes are not mailed.'],
+                        ['FeatureGates.hybrid.ad', 'Admin accounts in on-premises AD are not created or changed.']],
+    onboarding:        [['Mail.Mode', 'The new admin gets no mail with a Temporary Access Pass code.'],
+                        ['EmailControls.KillSwitch', 'The new admin gets no mail with a Temporary Access Pass code.']],
+    approvals:         [['Mail.Mode', 'Approvers get no mail.'],
+                        ['EmailControls.KillSwitch', 'Approvers get no mail.']],
+    accessreview:      [['Mail.Mode', 'Reviewers get no mail and no reminders.'],
+                        ['EmailControls.KillSwitch', 'Reviewers get no mail and no reminders.']],
+    accessrequests:    [['FeatureGates.rfa.portal', 'Admins cannot ask for access in the request portal, so no new requests arrive.'],
+                        ['Mail.Mode', 'No mail is sent about requests.']],
+    mailtemplates:     [['Mail.Mode', 'No mail is sent, so these texts are not used.'],
+                        ['EmailControls.KillSwitch', 'No mail is sent, so these texts are not used.']],
+    emergency:         [['FeatureGates.alerting.email', 'Break-glass alerts are not mailed.'],
+                        ['Mail.Mode', 'Break-glass alerts are not mailed.']],
+    workloadtemplates: [['FeatureGates.connectors.workload', 'Intune and Defender XDR roles are not read or changed.'],
+                        ['FeatureGates.connectors.powerbi', 'Power BI workspaces are not read.']],
+    coverage:          [['FeatureGates.connectors.workload', 'Intune and Defender XDR roles are not read, so they are not listed here.'],
+                        ['FeatureGates.connectors.powerbi', 'Power BI workspaces are not read, so they are not listed here.']],
+    drift:             [['FeatureGates.connectors.workload', 'Intune and Defender XDR roles are not compared.'],
+                        ['ReconcileRemovalMode', 'The daily check removes nothing; it only reports what it would remove.'],
+                        ['FeatureGates.alerting.email', 'Drift is not mailed.']],
+    save:              [['ReconcileRemovalMode', 'Access of a definition you delete is not removed; the daily check only reports it.']],
+    jobs:              [['FeatureGates.scheduler.jobs', 'No scheduled job runs. Run now still works.'],
+                        ['FeatureGates.hybrid.ad', 'The hybrid worker jobs do not run.'],
+                        ['ReconcileRemovalMode', 'The daily check removes nothing; it only reports what it would remove.']],
+    jobschedule:       [['FeatureGates.scheduler.jobs', 'No scheduled job runs.']],
+    enginelogs:        [['FeatureGates.alerting.email', 'A failed run is not mailed.'],
+                        ['FeatureGates.alerting.webhook', 'A failed run is not posted to Teams or the webhook.']]
+  };
+  // The words of a setting: the settings catalog entry (label + where); never a copy kept here.
+  function pimOffBarWords(key) {
+    const s = pimSettingInfoEntry(key);
+    const where = String((s && s.where) || 'Settings').replace(/\s*\([^)]*\)\s*$/, '').trim();
+    return { label: String((s && s.label) || key), where: where || 'Settings' };
+  }
+  const PIM_OFFBAR_SEQ = {};
+  // Called by switchTab for every page: reads each setting the page depends on (fresh), then draws the bar or nothing.
+  async function pimOffBarRender(name) {
+    const panel = document.getElementById(name + 'Tab');
+    if (!panel) return;
+    let slot = panel.querySelector(':scope > .pim-offbar-slot');
+    const deps = Object.prototype.hasOwnProperty.call(PIM_OFFBAR_PAGES, name) ? PIM_OFFBAR_PAGES[name] : null;
+    if (!deps || !(typeof isServer !== 'undefined' && isServer)) { if (slot) slot.innerHTML = ''; return; }
+    if (!slot) { slot = document.createElement('div'); slot.className = 'pim-offbar-slot'; }
+    if (panel.firstElementChild !== slot) panel.insertBefore(slot, panel.firstChild);   // always the first thing on the page
+    const seq = (PIM_OFFBAR_SEQ[name] = (PIM_OFFBAR_SEQ[name] || 0) + 1);
+    // one GET per route this page needs (several settings may share one answer), all at once
+    const reads = {};
+    deps.forEach(d => { const sp = pimOffBarSpec(d[0]); if (sp && !reads[sp.read]) reads[sp.read] = api('GET', sp.read).catch(() => null); });
+    try { await pimSettingInfoLoad(); } catch (_) { }   // the words; a failed load leaves the key (never a made-up label)
+    const answers = {};
+    for (const r of Object.keys(reads)) answers[r] = await reads[r];
+    if (seq !== PIM_OFFBAR_SEQ[name]) return;   // a newer load of this page drew already
+    const off = deps.filter(d => { const sp = pimOffBarSpec(d[0]); try { return !!(sp && sp.off(answers[sp.read])); } catch (_) { return false; } });
+    if (!off.length) { slot.innerHTML = ''; return; }
+    const esc = escapeHtml;
+    let h = '<div class="pim-offbar" role="note" aria-label="Switched off"><div class="pim-offbar-head">' +
+      (off.length === 1 ? 'Switched off -- this can be why something here does not work:' : off.length + ' settings are switched off -- this can be why something here does not work:') + '</div><ul>';
+    off.forEach(d => {
+      const w = pimOffBarWords(d[0]);
+      h += '<li class="pim-offbar-item" data-setting-key="' + esc(d[0]) + '"><b class="pim-offbar-label">' + esc(w.label) + '</b> -- ' +
+        '<span class="pim-offbar-means">' + esc(d[1]) + '</span> ' +
+        '<a href="?tab=settings&amp;setting=' + encodeURIComponent(d[0]) + '" class="pim-offbar-link" data-pim-offbar-setting="' + esc(d[0]) + '">Change it in ' + esc(w.where) + '</a></li>';
+    });
+    slot.innerHTML = h + '</ul></div>';
+  }
+  // The link: Settings, the category that holds the setting, then the setting itself (scrolled to and outlined).
+  function pimOffBarOpenSetting(key) {
+    const sp = pimOffBarSpec(key);
+    if (!sp) return false;
+    const setPanel = document.getElementById('settingsTab');
+    if (!(setPanel && setPanel.classList.contains('active'))) switchTab('settings');
+    let n = 80;   // Settings draws its sections asynchronously: look for the setting for up to ~8 s
+    const tick = function () {
+      const sec = document.getElementById(sp.anchor);
+      const row = (sec && sp.row) ? sec.querySelector(sp.row) : null;
+      const ready = sec && (!sp.row || row) && (sec.closest('.set-cat') || n < 10);
+      if (!ready) { if (--n > 0) setTimeout(tick, 100); return; }
+      try { showSettingsSection(sp.anchor); } catch (_) { }
+      const t = row || sec;
+      try { t.scrollIntoView({ block: 'center' }); } catch (_) { }
+      try { const prev = t.style.boxShadow; t.style.boxShadow = '0 0 0 3px #0969da'; setTimeout(() => { t.style.boxShadow = prev; }, 2400); } catch (_) { }
+    };
+    setTimeout(tick, 0);
+    return true;
+  }
+  document.addEventListener('click', function (ev) {
+    const a = ev.target && ev.target.closest ? ev.target.closest('[data-pim-offbar-setting]') : null;
+    if (!a) return;
+    ev.preventDefault();
+    try { pimOffBarOpenSetting(a.getAttribute('data-pim-offbar-setting')); } catch (_) { }
+  });
+  // ===== SETTING-OFF-BAR-1 end =====
 
   // Hide the flat-strip tabs for any disabled feature so a disabled view cannot
   // be reached via the (hidden) flat strip, deep-link, or keyboard either (FLAGS-1: switchTab
@@ -3776,6 +3926,7 @@
     document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === name + 'Tab'));
     injectTabGuidance(name);
+    try { pimOffBarRender(name).catch(() => { }); } catch (_) { }   // SETTING-OFF-BAR-1: a setting this page depends on is off -> the bar on top
     syncNavGroups(name);
     try { pimExportRefresh(); pimApplyNameMask(name); } catch (_) { }   // 100.67: the Export menu + hidden names follow the page
     if (name === 'home') renderHome();
@@ -7499,7 +7650,7 @@
         <b style="font-size:13px;" title="Deploy = roll the approved template forward to this tenant, closing its Gaps and bringing it up to date.">Deploy (roll the updates forward)</b>
         <div style="color:#57606a;font-size:11.5px;margin:4px 0 8px;">Approved templates only. Rolls forward each entry the tenant's ring puts in scope; active exemptions are skipped; always dry-run first, then stamps the tenant's local version.</div>
         <button id="confDry" class="btn">Dry-run (WhatIf)</button>
-        <button id="confLive" class="btn" disabled>Deploy live</button>
+        <button id="confLive" class="btn" disabled title="Run the preview first">Deploy live</button>
         <span id="confDeployHint" style="color:#57606a;font-size:12px;margin-left:8px;"></span>
         <pre id="confLog" style="white-space:pre-wrap;font-size:11.5px;margin-top:8px;max-height:220px;overflow:auto;"></pre>
       </div>`;
@@ -8287,12 +8438,15 @@
     if (d.customer || d.validTo) h += row('Bound tenant', '<span id="licTenant">' + (d.boundTenant ? esc(d.boundTenant) : 'none -- not valid: a licence must name the tenant it is for') + '</span>');
     if (d.tenantId) h += row('This tenant', '<code>' + esc(d.tenantId) + '</code>');
     h += '</table>';
-    // BUG-277: a Community install that registered its Pro licence -- the Pro features are on, and one step gives it the Pro updater.
+    // BUG-277: a Community install that registered its Pro licence -- the Pro features are on, and one step moves its updater to
+    // the Pro update channel. UPGRADE-TO-PRO-PATH-1 (Invardia 2026-12-07): the step is Invardia's Pro installer run with the same
+    // values (the command comes from the server, Get-PimProUpgradeCommand) -- never the retired upgrade script.
     if (d.upgrade && d.upgrade.pending) {
       h += '<div id="licUpgrade" style="margin-top:8px;font-size:12px;background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;padding:6px 10px;">' +
-        '<b>Switch on automatic Pro updates.</b> The Pro features are on. This installation does not receive Pro releases automatically yet. ' +
-        'To receive Pro releases automatically, run this once on the machine you deploy from, with the Pro update feed you received with your licence:' +
-        '<div><code class="lic-cmd" style="font-size:11px;overflow-wrap:anywhere;">' + esc(d.upgrade.command || '') + '</code></div></div>';
+        '<b>Switch on automatic Pro updates.</b> The Pro features are on. This installation still takes its updates from the Community channel. ' +
+        'To move it to the Pro update channel, run the Pro installer once with the same values you installed with (add the same extra parameters, for example -ResourceGroup or -PrivateNetwork, if you used them). ' +
+        'It is built to keep your data and your update ring; nothing is removed:' +
+        '<div><code class="lic-cmd" style="font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap;">' + esc(d.upgrade.command || '') + '</code></div></div>';
     }
     // §95.2: the licence request client (feature 'licence.autoRequest') -- what it last did, in its own words.
     if (d.licenceRequest && (d.licenceRequest.enabled || d.licenceRequest.status)) {
@@ -8920,7 +9074,7 @@
           `<td${cellDim}><b title="${esc('Setting key: FeatureGates.' + f.key)}">${esc(f.label)}</b>` + (isCore ? '' : settingInfoBtn('FeatureGates.' + f.key)) +
           ((f.dependsOn && f.dependsOn.length) ? `<div style="font-size:10.5px;color:#57606a;">needs: ${f.dependsOn.map(k => esc((eff[k] && eff[k].label) || k)).join(', ')}</div>` : '') +
           `</td>` +
-          `<td style="text-align:center;"><input type="checkbox" class="featGateToggle"${isCore ? '' : ' data-setting-key="FeatureGates.' + esc(f.key) + '"'} data-key="${esc(f.key)}"${checked}${toggleDis}></td>` +
+          `<td style="text-align:center;"><input type="checkbox" class="featGateToggle"${isCore ? '' : ' data-setting-key="FeatureGates.' + esc(f.key) + '" data-setting-stored="' + (f.explicit === true ? '1' : '0') + '" data-setting-default="' + (f.defaultEnabled ? 'true' : 'false') + '"'} data-key="${esc(f.key)}"${checked}${toggleDis}></td>` +
           `<td class="featStatus"${cellDim}>${status}</td>` +
           `</tr>`;
       });
@@ -9022,6 +9176,23 @@
   // Email controls card (REQUIREMENTS s29). Global kill switch + redirect + allowlist.
   // Loads via GET /api/settings/email-controls, saves via PUT. SuperAdmin to edit.
   // ===================================================================
+  // NO-SILENT-ACTION-1 pt 3: put the STORED email controls (the save's answer) into the card's controls.
+  function pimEmailControlsApply(s) {
+    if (!s || typeof s !== 'object' || !('killSwitch' in s)) return null;
+    const st = { killSwitch: !!s.killSwitch, redirectAllTo: String(s.redirectAllTo || ''), allowlist: (Array.isArray(s.allowlist) ? s.allowlist : []).map(x => String(x)) };
+    const k = document.getElementById('emKill'), rd = document.getElementById('emRedir'), al = document.getElementById('emAllow');
+    if (k) {
+      k.checked = st.killSwitch;
+      // SETTINGS-PAGE-1 (1): the dot follows what the STORE holds (reviewer E pt 8: repaint after setting the box in code)
+      if ('killSwitchStored' in s) k.setAttribute('data-setting-stored', s.killSwitchStored ? '1' : '0');
+      if ('killSwitchDefault' in s) k.setAttribute('data-setting-default', s.killSwitchDefault ? 'true' : 'false');
+      k.removeAttribute('data-setting-reset');
+      try { pimSettingDefaultsPaint(k); } catch (_) { }
+    }
+    if (rd) rd.value = st.redirectAllTo;
+    if (al) al.value = st.allowlist.join('\n');
+    return st;
+  }
   async function renderEmailControlsCard(canEdit) {
     const host = document.getElementById('setEmailControlsBody');
     if (!host) return;
@@ -9031,7 +9202,7 @@
     catch (ex) { host.innerHTML = '<div style="color:#cf222e">Failed to load email controls: ' + esc(ex.message) + '</div>'; return; }
     const dis = canEdit ? '' : ' disabled';
     let h = '';
-    h += `<label style="font-size:12.5px;"><input type="checkbox" id="emKill" data-setting-key="EmailControls.KillSwitch"${c.killSwitch?' checked':''}${dis}> <b>Email kill switch</b> &mdash; turn ALL outbound email off</label>${settingInfoBtn('EmailControls.KillSwitch')}`;
+    h += `<label style="font-size:12.5px;"><input type="checkbox" id="emKill" data-setting-key="EmailControls.KillSwitch" data-setting-stored="${c.killSwitchStored?'1':'0'}" data-setting-default="${c.killSwitchDefault?'true':'false'}"${c.killSwitch?' checked':''}${dis}> <b>Email kill switch</b> &mdash; turn ALL outbound email off</label>${settingInfoBtn('EmailControls.KillSwitch')}`;
     h += `<div style="margin-top:10px;"><label style="font-size:12px;color:#57606a;">Redirect all email to <input id="emRedir" type="text" value="${esc(c.redirectAllTo||'')}" placeholder="(none)"${dis} style="width:280px;margin-left:6px;"></label>${settingInfoBtn('EmailControls.RedirectAllTo')}</div>`;
     h += `<div style="margin-top:10px;"><div style="font-size:12px;color:#57606a;margin-bottom:4px;">Allowlist (one address per line; empty = no restriction)${settingInfoBtn('EmailControls.Allowlist')}</div>` +
          `<textarea id="emAllow" aria-label="Email allowlist, one address per line" rows="3"${dis} style="width:340px;">${esc((c.allowlist||[]).join('\n'))}</textarea></div>`;
@@ -9049,8 +9220,25 @@
       // §12.9: setting a redirect (from none) sends every mail to one address -- ask with the catalog's consequence text.
       if (value.redirectAllTo && !String(c.redirectAllTo || '').trim() && !(await pimSettingInfoConfirm('EmailControls.RedirectAllTo', true))) { msg.textContent = 'Not saved.'; return; }
       if (allowlist.length && !(c.allowlist || []).length && !(await pimSettingInfoConfirm('EmailControls.Allowlist', true))) { msg.textContent = 'Not saved.'; return; }
-      try { await api('PUT', '/api/settings/email-controls', { value }); msg.textContent = 'Saved ✓'; msg.style.color = '#116329'; }
-      catch (ex) { msg.textContent = 'Failed: ' + ex.message; msg.style.color = '#cf222e'; }
+      // NO-SILENT-ACTION-1 pt 3: the page shows the value AS STORED (the server reads it back and answers it); a save that
+      // did not land is an error with what IS stored -- never the old value without a message.
+      try {
+        // SETTINGS-PAGE-1 (1): Reset to default CLEARS the stored kill switch (reset: ['killSwitch']) -- never stores the default
+        const kEl = document.getElementById('emKill');
+        const clearKill = !!(kEl && kEl.getAttribute('data-setting-reset') === '1');
+        const r = await api('PUT', '/api/settings/email-controls', clearKill ? { value, reset: ['killSwitch'] } : { value }, { fieldErrorsIn: host });
+        const st = pimEmailControlsApply(r);
+        const same = st && (!clearKill || r.killSwitchStored === false) && st.killSwitch === value.killSwitch && st.redirectAllTo === value.redirectAllTo && st.allowlist.join('\n') === value.allowlist.join('\n');
+        c = Object.assign({}, c, st || {});
+        msg.textContent = same ? 'Saved ✓ (read back from the store)' : 'Not saved as sent: the store holds the values now shown.';
+        msg.style.color = same ? '#116329' : '#cf222e';
+      }
+      catch (ex) {
+        const st = ex && ex.body && ex.body.stored ? pimEmailControlsApply(ex.body.stored) : null;
+        if (st) c = Object.assign({}, c, st);
+        msg.textContent = 'Not saved: ' + ((ex && ex.body && ex.body.error) || ex.message) + (ex && ex.body && ex.body.code ? ' [' + ex.body.code + ']' : '');
+        msg.style.color = '#cf222e';
+      }
     };
   }
 
@@ -9102,6 +9290,25 @@
     }
     host.innerHTML = h;
     if (!canEditWex) return;
+    // WIZARD-1 (owner 2026-12-04: "where is the dropdown"): workload, role and group tag are type-to-search lists from what
+    // the page already has -- /api/workloads, the roles in use for workloads + the role catalog, the group tags defined.
+    try {
+      const wlIn = document.getElementById('wexWorkload');
+      if (wlIn) { pimAttachCombo(wlIn, () => (wlCatalog.items || []).map(i => Object.assign({}, i))); if (!wlCatalog.items) loadWorkloadCatalog(() => { }); }
+      const roleIn = document.getElementById('wexRole');
+      if (roleIn) pimAttachCombo(roleIn, () => {
+        const seen = {}, out = [];
+        const add = (v, type) => { const s = String(v || '').trim(); if (!s || seen[s.toLowerCase()]) return; seen[s.toLowerCase()] = true; out.push({ value: s, label: s, type: type, sub: '' }); };
+        const wl = String(((document.getElementById('wexWorkload') || {}).value) || '').trim().toLowerCase();
+        const cw = wl ? pimCustomWorkloadOf(wl) : null;
+        if (cw) (cw.roles || []).forEach(r => add(r && r.name, 'workload role'));
+        pimKnownValues('PIM-Assignments-Workloads', 'RoleName', null).forEach(i => add(i.value, 'in use'));
+        rlRoleCatalog().forEach(i => add(i.value, i.type));
+        return out;
+      });
+      const tagIn = document.getElementById('wexGroupTag');
+      if (tagIn) pimAttachCombo(tagIn, () => collectKnownGroupTags().map(t => ({ value: t, label: t, type: 'group tag', sub: '' })));
+    } catch (_) { }
     const strip = (x) => ({ workload: x.workload || '', role: x.role || '', groupTag: x.groupTag || '', scope: x.scope || '', reason: x.reason || '', createdBy: x.createdBy || '', expiresOn: x.expiresOn || '', noExpiry: !!x.noExpiry });
     const save = async (next, okText) => {
       const msg = document.getElementById('wexMsg');
@@ -9561,7 +9768,7 @@
   // A section no rule claims lands in "Other", so nothing can disappear. The last category is remembered per browser.
   const SETTINGS_CATEGORIES = [
     { key: 'naming',    label: 'Naming & accounts',      match: ['setEnvNameHost', 'setAdminDomainHost', 'setGroupNamingCard', /admin name prefixes/i, /naming conventions/i, /naming words/i, /^filters/i] },
-    { key: 'features',  label: 'Features & edition',     match: ['setFeaturesCard', 'setDemoModeHost', 'setAiChatHost','setGovPreviewCard', 'setLicenceCard', 'setEditionCard', 'setScenarioCard', 'setFeatureGatesCard'] },
+    { key: 'features',  label: 'Features & edition',     match: ['setFeaturesCard', 'setDemoModeHost', 'setAiChatHost','setGovPreviewCard', 'setLicenceCard', 'setEditionCard', 'setScenarioCard', 'setFeatureGatesCard', 'setWebAppAlwaysOnHost'] },   // WEBAPP-ONDEMAND-1: PIM Manager website 24x7 / on demand
     { key: 'approvals', label: 'Approvals & policy',     match: ['setSelfApproveHost', 'setGroupRetirementHost', 'setOpPolicyCard'] },   // PIM 100.117: Group deletion
     { key: 'automation', label: 'Automation',            match: ['setAutomationHost'] },   // §100.49: auto-extend policy
     { key: 'rings',     label: 'Deployment rings',       match: ['setRingsHost'] },
@@ -9770,6 +9977,7 @@
     h += `<div id="setSelfApproveHost"></div>`;   // single-administrator tenants: allow self-approval (SuperAdmin)
     h += `<div id="setGroupRetirementHost"></div>`;   // PIM 100.117: the group-deletion switch the engine reads (SuperAdmin)
     h += `<div id="setProtectSwitchesHost"></div><div id="setPolicySettingsHost"></div><div id="setAutomationSettingsHost"></div>`;   // PIM 100.121 (lane settings): filled by renderLaneSettingsSections
+    h += `<div id="setWebAppAlwaysOnHost"></div>`;   // WEBAPP-ONDEMAND-1 point 2: the website 24x7 / on demand (SuperAdmin; the updater applies it)
     h += `<div id="setAutomationHost"></div>`;   // §100.49: the global auto-extend policy (moved here from My people)
     // §91.2 (operator 2026-10-02): the deployment rings are also defined HERE (managing tenant only; the card removes itself elsewhere)
     h += `<div id="setRingsHost" class="set-card" style="font-size:12.5px;"></div>`;
@@ -11467,7 +11675,7 @@
     if (!(s.departments || []).length) h += `<div style="color:#9a6700;font-size:12px;margin-top:6px;">No departments are defined yet &mdash; import them from Entra or add them here.</div>`;
     if (canEdit) h += `<div style="margin-top:6px;"><button class="btn-sec" id="setDeptsAdd">+ Add department</button> <button class="btn" id="setDeptsSave">Save departments</button> <span class="setMsg" id="setDeptsMsg"></span></div>`;
     // PIM 100.24 DEPT-OWNER-ACCESS: the default of the per-owner Reader tick (setting DepartmentOwnersGetReader, default ON).
-    const ownerReaderDefault = s.departmentOwnersGetReader !== false;
+    let ownerReaderDefault = s.departmentOwnersGetReader !== false;
     h += `<div style="margin-top:8px;font-size:12px;color:#57606a;"><label><input type="checkbox" id="deptOwnerReaderDefault"${ownerReaderDefault ? ' checked' : ''}${ro}> ` +
          `New owners get PIM Manager Reader access (their normal account) by default</label> ${settingInfoBtn('DepartmentOwnersGetReader')} <span class="setMsg" id="deptOwnerReaderDefaultMsg"></span></div>`;
     h += `</div>`;
@@ -11487,7 +11695,7 @@
            `— optional 4th column <code>NewName</code> <b>renames</b> the department. A header row (<code>Department;...</code>) is optional. ` +
            `The file is authoritative for the departments it names (their owners are replaced); departments you do not list are left untouched.</div>`;
       h += `<input type="file" id="setApprCsvFile" aria-label="Department owners CSV file" accept=".csv,text/csv" style="font-size:12px;"> `;
-      h += `<button class="btn" id="setApprCsvImport" disabled>Import department owners/approvers from CSV</button> <span class="setMsg" id="setApprCsvMsg"></span>`;
+      h += `<button class="btn" id="setApprCsvImport" disabled title="Choose a CSV file first">Import department owners/approvers from CSV</button> <span class="setMsg" id="setApprCsvMsg"></span>`;
       h += `</div>`;
     }
     body.innerHTML = h;
@@ -11529,8 +11737,19 @@
     const defTick = document.getElementById('deptOwnerReaderDefault');
     if (defTick) defTick.onchange = async () => {
       const m = document.getElementById('deptOwnerReaderDefaultMsg');
-      try { await api('PUT', '/api/settings/department-owners-reader', { enabled: !!defTick.checked }); if (m) { m.textContent = 'Saved ✓'; m.style.color = '#116329'; } }
-      catch (e) { defTick.checked = !defTick.checked; if (m) { m.textContent = 'Not saved: ' + ((e && e.body && e.body.error) || e.message); m.style.color = '#cf222e'; } }
+      // NO-SILENT-ACTION-1 pt 3: the tick shows the value AS STORED (the server's read-back), never the click alone
+      const want = !!defTick.checked;
+      try {
+        const r = await api('PUT', '/api/settings/department-owners-reader', { enabled: want });
+        const stored = (r && typeof r.enabled === 'boolean') ? r.enabled : null;
+        if (stored !== null) { defTick.checked = stored; ownerReaderDefault = stored; }
+        if (m) { const ok = stored === want; m.textContent = ok ? 'Saved ✓ (read back from the store)' : 'Not saved as chosen: the store holds ' + (stored === null ? 'an unknown value' : (stored ? 'on' : 'off')) + '.'; m.style.color = ok ? '#116329' : '#cf222e'; }
+      }
+      catch (e) {
+        const b = (e && e.body) || {};
+        defTick.checked = (typeof b.enabled === 'boolean') ? b.enabled : !want;
+        if (m) { m.textContent = 'Not saved: ' + (b.error || e.message) + (b.code ? ' [' + b.code + ']' : ''); m.style.color = '#cf222e'; }
+      }
     };
     // The per-owner choices at save time: who gets Reader, and who wants an admin account (with their department).
     const ownerChoices = () => {
@@ -11706,11 +11925,36 @@
       try {
         const r = await api('POST', '/api/engine/policy-approve-all', {});
         const jobs = Array.from(new Set((r.approved || []).map(a => POLICY_HOLD_JOBS[a.provider]).filter(Boolean)));
-        const started = [];
-        for (const j of jobs) { try { await api('POST', '/api/jobs/run', { name: j }); started.push(j); } catch (_) { } }
-        msg.textContent = 'Approved ' + (r.approved || []).length + ' change set(s).' + (started.length ? ' Started: ' + started.join(', ') + ' -- the changes are made within a few minutes (see Jobs).' : ' Use Run now in Jobs to make them straight away.') +
+        const started = [], notStarted = [];
+        // reviewer E (2026-12-04): each job starts through pimStartJob -- its row read RIGHT BEFORE its start (so it is followed to
+        // ITS run, never an older one), and a 200 that says ok:false is not a start
+        const beforeRows = {};
+        // NO-SILENT-ACTION-1 pt 2 (owner 2026-12-04): a job that could not be started is SAID (with the server's reason) --
+        // it used to be dropped without a word, so "Approved" read as "being applied" while nothing ran.
+        for (const j of jobs) {
+          const s = await pimStartJob(j);
+          if (s.started) { started.push(j); beforeRows[j] = s.before ? Object.assign({}, s.before, { __queuedUtc: (s.r && s.r.queuedUtc) || '' }) : null; }
+          else notStarted.push(j + ' (' + String(s.text || '').replace(/^Not (run|started): /, '') + ')');
+        }
+        msg.textContent = 'Approved ' + (r.approved || []).length + ' change set(s).' + (started.length ? ' Started: ' + started.join(', ') + ' -- the changes are made within a few minutes (see Jobs).' : (notStarted.length ? '' : ' Use Run now in Jobs to make them straight away.')) +
+          (notStarted.length ? ' NOT started: ' + notStarted.join('; ') + ' -- the approval is kept; the change is made at the job\'s next run, or use Run now in Jobs.' : '') +
           ((r.failed || []).length ? ' NOT approved: ' + r.failed.map(f => f.provider + ' (' + f.error + ')').join('; ') : '');
-        msg.style.color = (r.failed || []).length ? '#cf222e' : '#1a7f37';
+        msg.style.color = ((r.failed || []).length || notStarted.length) ? '#cf222e' : '#1a7f37';
+        msg.setAttribute('data-not-started', String(notStarted.length));
+        // each started job is FOLLOWED to its outcome: one line per job under the message (red when it failed or was not
+        // run); the final outcome is also a toast, so it is seen after the card has moved on (POLICY-FLOW-1 repaint).
+        started.forEach(j => {
+          const lineOf = () => { const mm = document.getElementById('apprAllMsg'); if (!mm || !mm.parentNode) return null;
+            let el = mm.parentNode.querySelector('.apprAllFollow[data-job="' + j + '"]');
+            if (!el) { el = document.createElement('div'); el.className = 'apprAllFollow'; el.setAttribute('data-job', j); el.style.cssText = 'font-size:12px;width:100%;'; mm.parentNode.appendChild(el); }
+            return el; };
+          if (!beforeRows[j]) { const el0 = lineOf(); if (el0) { el0.textContent = j + ': started -- ' + PIM_RUN_UNTOLD; el0.setAttribute('data-state', 'untold'); } return; }   // never followed against {}
+          pimFollowJobRun(j, beforeRows[j], (o) => {
+            const el = lineOf();
+            if (el) { el.textContent = j + ': ' + o.text; el.setAttribute('data-state', o.state); el.style.color = o.bad ? '#cf222e' : '#57606a'; }
+            if (o.final) { try { sharedToast(j + ': ' + o.text); } catch (_) { } }
+          });
+        });
         try { document.dispatchEvent(new CustomEvent('pim-policy-approved')); } catch (_) { }   // POLICY-FLOW-1: the status card + header repaint
       } catch (e) {
         btn.disabled = false; msg.textContent = 'Not approved: ' + ((e && e.body && e.body.error) || (e && e.message) || String(e)); msg.style.color = '#cf222e';
@@ -11768,10 +12012,22 @@
       '<option value="auto"' + (mode === 'auto' ? ' selected' : '') + '>Apply automatically</option></select></label>' +
       ' <span id="setSupportFixMsg" style="font-size:12px;"></span></div>';
     const sel = document.getElementById('setSupportFixMode');
+    let current = mode;   // the mode as last read from the store (render, then every read-back)
     if (sel && d && d.canWrite) sel.onchange = async () => {
       const m = document.getElementById('setSupportFixMsg');
-      try { await api('PUT', '/api/settings/support-fix-mode', { mode: sel.value }); if (m) { m.textContent = 'Saved.'; m.style.color = '#1a7f37'; } }
-      catch (e) { if (m) { m.textContent = 'Not saved: ' + e.message; m.style.color = '#cf222e'; } }
+      // NO-SILENT-ACTION-1 pt 3: the list shows the mode AS STORED (the server's read-back), never the click alone
+      const want = sel.value;
+      try {
+        const r = await api('PUT', '/api/settings/support-fix-mode', { mode: want });
+        const stored = (r && (r.mode === 'auto' || r.mode === 'approve')) ? r.mode : '';
+        if (stored) { sel.value = stored; current = stored; }   // the last value read back from the store
+        if (m) { const ok = stored === want; m.textContent = ok ? 'Saved (read back from the store).' : 'Not saved as chosen: the store holds ' + (stored || 'an unknown value') + '.'; m.style.color = ok ? '#1a7f37' : '#cf222e'; }
+      }
+      catch (e) {
+        const b = (e && e.body) || {};
+        sel.value = (b.mode === 'auto' || b.mode === 'approve') ? b.mode : current;   // reviewer E: the last read-back, never the render-time value
+        if (m) { m.textContent = 'Not saved: ' + (b.error || e.message) + (b.code ? ' [' + b.code + ']' : ''); m.style.color = '#cf222e'; }
+      }
     };
   }
 
@@ -12606,6 +12862,7 @@
       const ok = document.getElementById('rfaKeyNoticeOk');
       if (ok) ok.onclick = function () { try { localStorage.setItem(seenKey, String(n.retiredUtc || '')); } catch (_) { } box.style.display = 'none'; };
     })();
+    pimFilterableMultiSelect(document.getElementById('rfaSetAdHoc'), 'Type to find a group');   // WIZARD-1: the ad-hoc groups list is searchable
     const ss = document.getElementById('rfaSetSave');
     if (ss) ss.onclick = async function () {
       const apps = (document.getElementById('rfaSetApps').value || '').split(/[\s,;]+/).map(x => x.trim()).filter(Boolean);
@@ -12683,7 +12940,7 @@
         if (p.canExtend) {
           const busy = ownerState.busy === p.userName;
           act = '<input type="date" id="ownerDate' + i + '" value="' + escapeHtml(ownerAddDays(p.autoDisableDate, 90)) + '" style="font-size:12px;"> ' +
-            '<button class="btn" data-owner-ext="' + i + '"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Saving&hellip;' : 'Extend') + '</button> ' +
+            '<button class="btn" data-owner-ext="' + i + '"' + (busy ? ' disabled title="Saving -- wait for the answer"' : '') + '>' + (busy ? 'Saving&hellip;' : 'Extend') + '</button> ' +
             '<button class="btn" data-owner-quick="' + i + '" data-days="30" title="Set the new date to 30 days later">+30 days</button> ' +
             '<button class="btn" data-owner-quick="' + i + '" data-days="90" title="Set the new date to 90 days later">+90 days</button>';
         } else {
@@ -13241,6 +13498,12 @@
   // 'drift-snapshot' now runs the plan every 240 min (4 h) and stores it; this page reads the stored result the moment it opens.
   let DRIFT_POLL = null;
   const DRIFT_OPEN = new Set();          // scopes the reader expanded -- survives a re-render
+  // DRIFT-PAGE-TEXT-1 (2026-12-06): the cadence in words a reader uses -- 'every 4 hours', 'every 30 minutes', 'every hour'.
+  function driftCadenceWords(min) {
+    const m = Number(min) > 0 ? Math.round(Number(min)) : 240;
+    if (m % 60 === 0) { const h = m / 60; return h === 1 ? 'every hour' : 'every ' + h + ' hours'; }
+    return 'every ' + m + ' minutes';
+  }
   function driftFmtUtc(iso) { return fmtTime(iso); }   // BRAND-2.10: local time (name kept: the value it reads is UTC)
 
   async function renderDrift(opts) {
@@ -13268,7 +13531,7 @@
     h.push('<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">' +
       '<span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Drift &mdash; live vs desired</span>' +
       '<span id="driftAsOf" style="color:#57606a;font-size:12px;">' +
-        (d.snapshotMissing ? 'not checked yet' : ('as of ' + esc(driftFmtUtc(d.refreshedUtc)) + ' (checked every ' + esc(String(d.cadenceMinutes || 240)) + ' min)')) + '</span>' +
+        (d.snapshotMissing ? 'not checked yet' : ('as of ' + esc(driftFmtUtc(d.refreshedUtc)) + ' (checked ' + esc(driftCadenceWords(d.cadenceMinutes)) + ')')) + '</span>' +
       (d.stale ? '<span style="color:#9a6700;font-size:11.5px;">stale &mdash; check the drift-snapshot job on the Jobs page</span>' : '') +
       '<span style="flex:1 1 auto;"></span>' +
       (items.length ? (exportBarHtml('govDrift') + ' ') : '') +
@@ -14302,9 +14565,21 @@
         const blk = b.closest('.covNotReadBlock'); const m = blk ? blk.querySelector('.covNotReadMsg') : null;
         b.disabled = true;
         // The prerequisites are checked again (PIM's own daily check, started now), then the tenant is read again.
-        try { await api('POST', '/api/jobs/run', { name: (data && data.selfCheckJob) || 'workload-prereqs' }); _pimPrereqCache = null; }
-        catch (e) { if (m) m.textContent = 'The prerequisite check could not be started (' + ((e && e.body && e.body.error) || (e && e.message) || e) + '). '; }
-        if (m) m.textContent += 'A new read is started -- this page refreshes itself when the result is in (a few minutes).';
+        // NO-SILENT-ACTION-1 (reviewer E, 2026-12-04): a refused / failed start is said and NOTHING else is claimed -- no new
+        // read is started then; only a started check goes on to the new read, and the check is followed to its outcome.
+        const say = (t, bad) => { if (m) { m.textContent = t; m.style.color = bad ? '#cf222e' : '#57606a'; } };
+        let started = false;
+        const first = await new Promise(res => {
+          pimRunAndFollow((data && data.selfCheckJob) || 'workload-prereqs', (t, bad, fin) => {
+            if (!started) { started = true; res({ t: t, bad: bad, untold: !bad && !!fin }); return; }   // a FINAL first line that is not bad = started, outcome untold
+            say('Prerequisite check: ' + t + ' A new read is started -- this page refreshes itself when the result is in.', bad);
+          }, () => !!(blk && blk.isConnected), 'started').then(() => { if (!started) { started = true; res({ t: 'The prerequisite check could not be started.', bad: true }); } },
+            (e) => { if (!started) { started = true; res({ t: 'The prerequisite check could not be started: ' + String((e && e.message) || e), bad: true }); } });   // reviewer E: never a button left disabled
+        });
+        if (first.bad) { say((/^Not run: /.test(first.t) ? first.t : 'The prerequisite check could not be started: ' + first.t), true); b.disabled = false; return; }
+        _pimPrereqCache = null;
+        // reviewer E: an untold start keeps ITS sentence (the outcome cannot be told apart) -- never 'followed here'
+        say((first.untold ? 'The prerequisite check is ' + first.t : 'The prerequisite check is started and followed here.') + ' A new read is started -- this page refreshes itself when the result is in (a few minutes).', false);
         // COVERAGE-CATALOG-GATE-1: an Intune / Defender XDR block names its workload, so the server queues that role-catalog
         // job (discovery-intune / discovery-defender) BEFORE the coverage run -- not only the coverage run, which re-read
         // the same missing catalog ("nothing happens when i do a check again").
@@ -14780,7 +15055,8 @@
       ph.push('</tbody></table>');
       ph.push('<div style="margin-top:6px;"><button id="govAccAdd">+ Add entry</button> <button id="govAccSave">Save mapping</button> <span id="govAccMsg" style="color:#57606a;font-size:11.5px;"></span></div>');
       panel.innerHTML = ph.join('');
-      const wireDel = () => panel.querySelectorAll('.govAccDel').forEach(b => b.onclick = () => { const tr = b.closest('tr'); if (tr) tr.remove(); });
+      // WIZARD-1: each entry is ONE person -- found by name (PIM's own directory store); a sign-in name can still be typed
+      const wireDel = () => { panel.querySelectorAll('.govAccDel').forEach(b => b.onclick = () => { const tr = b.closest('tr'); if (tr) tr.remove(); }); panel.querySelectorAll('input.govAccId').forEach(el => { try { pimAttachPeopleCombo(el); } catch (_) { } }); };
       wireDel();
       (document.getElementById('govAccAdd') || {}).onclick = () => { const tb = panel.querySelector('#govAccTbl tbody'); const tr = document.createElement('tr'); tr.innerHTML = rowHtml('', 'Reader'); tb.appendChild(tr); wireDel(); };
       (document.getElementById('govAccSave') || {}).onclick = async () => {
@@ -15037,6 +15313,8 @@
     const rb = host.querySelector('#bgReject'); if (rb) rb.onclick = () => decide('reject');
     const cb = host.querySelector('#bgCancel'); if (cb) cb.onclick = () => decide('cancel');
     if (!canEdit) return;
+    // WIZARD-1: an account is found by name (as in Get Started); a sign-in name can still be typed
+    try { pimAttachPeopleCombo(host.querySelector('#bgAdd')); } catch (_) { }
     const msg = host.querySelector('#bgMsg');
     const say = (t, bad) => { msg.textContent = t; msg.style.color = bad ? '#cf222e' : '#1a7f37'; };
     host.querySelector('#bgAddBtn').onclick = () => {
@@ -15528,6 +15806,8 @@
          (d.canWrite ? '<button id="setDemoModeSave">Save</button>' : '<span style="font-size:11px;color:#57606a;">(SuperAdmin required to change)</span>') +
          '<span id="setDemoModeMsg" style="font-size:12px;"></span></div>';
     host.innerHTML = h + '</div>';
+    // WIZARD-1: the demo guest group is found by name (PIM's own directory store); a name or an object id can still be typed
+    if (d.canWrite) { try { pimAttachGroupCombo(document.getElementById('setDemoModeGroup'), 'name'); } catch (_) { } }
     const btn = document.getElementById('setDemoModeSave');
     if (btn) btn.onclick = async () => {
       const msg = document.getElementById('setDemoModeMsg');
@@ -15767,6 +16047,7 @@
                     (d.reason ? ' &mdash; ' + esc(String(d.reason)) : '') +
                     '. Grant the app <code>Domain.Read.All</code> or <code>Organization.Read.All</code>, then Re-read.</span>') + '</div>';
     host.innerHTML = h + '</div>';
+    pimSearchableSelect(document.getElementById('setAdminDomainSel'), { type: 'domain', label: 'Admin account domain' });   // WIZARD-1
     const rel = document.getElementById('setAdminDomainReload');
     if (rel) rel.onclick = async () => { rel.disabled = true; window.PIM_ADMIN_DOMAIN = null; await renderAdminDomainSection(host); };
     const btn = document.getElementById('setAdminDomainSave');
@@ -15834,7 +16115,15 @@
     h += '<table class="set-table" id="setHybridAdTbl"><tr><th>Setting</th><th>Value</th><th>Default</th></tr>';
     (d.settings || []).forEach(x => {
       h += '<tr><td style="white-space:nowrap;" title="' + esc(x.help || '') + '">' + esc(x.label || x.name) + settingInfoBtn(x.name) + '<div style="color:#57606a;font-size:10.5px;max-width:320px;white-space:normal;">' + esc(x.help || '') + '</div></td>' +
-           '<td><input class="setHybridAdIn" data-key="' + esc(x.name) + '" value="' + esc(x.value || '') + '"' + ro + ' style="width:320px" placeholder="' + esc(x.default || '(derived)') + '"></td>' +
+           // WIZARD-1: a setting with a known set of values (on / off) is a list, never free text
+           (String(x.name) === 'HybridAdEndTimeAsUtc'
+             ? '<td><select class="setHybridAdIn" data-key="' + esc(x.name) + '" data-pim-search="choice" aria-label="' + esc(x.label || x.name) + '"' + ro + ' style="width:320px">' +
+                 // reviewer E pt 10: the STORED spelling is the option's value (On / OFF ...), so saving the card unchanged writes no case change
+                 [['', 'Not set (' + (x.default || 'off') + ')'],
+                  [(/^on$/i.test(String(x.value || '')) ? String(x.value) : 'on'), 'on'],
+                  [(/^off$/i.test(String(x.value || '')) ? String(x.value) : 'off'), 'off']].concat((x.value && !/^(on|off)$/i.test(String(x.value))) ? [[String(x.value), String(x.value) + ' (not one of the choices)']] : [])
+                   .map(o => '<option value="' + esc(o[0]) + '"' + (String(x.value || '').toLowerCase() === o[0].toLowerCase() ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select></td>'
+             : '<td><input class="setHybridAdIn" data-key="' + esc(x.name) + '" value="' + esc(x.value || '') + '"' + ro + ' style="width:320px" placeholder="' + esc(x.default || '(derived)') + '"></td>') +
            '<td><code style="font-size:11px;">' + esc(x.default || '(derived)') + '</code></td></tr>';
     });
     h += '</table>';
@@ -15848,6 +16137,7 @@
     if (d.canWrite) h += '<div style="margin-top:8px;"><button id="setHybridAdSave">Save hybrid settings</button> <span id="setHybridAdMsg" style="font-size:12px;"></span></div>';
     else h += '<div style="font-size:11px;color:#57606a;margin-top:6px;">(SuperAdmin required to change)</div>';
     host.innerHTML = h + '</div>';
+    pimWireSearchables(host);   // WIZARD-1
     bindLive();
     // PIM 100.123 (lane adclean): what waits for a SuperAdmin + the server discovery settings, below this card
     if (typeof pimAdcleanAfterHybridSettings === 'function') pimAdcleanAfterHybridSettings(host).catch(() => { });
@@ -16429,7 +16719,7 @@
           ((!adds.length && !mods.length && !rems.length) ? '<div style="margin-top:10px;color:#57606a;font-size:12px;">No changes to apply.</div>' : '') +
           '<div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end;">' +
             '<button id="apvCancel">Cancel</button>' +
-            '<button id="apvOk" class="primary"' + ((!adds.length && !mods.length && !rems.length) ? ' disabled' : '') + '>' +
+            '<button id="apvOk" class="primary"' + ((!adds.length && !mods.length && !rems.length) ? ' disabled title="Nothing to apply: no row is added, changed or removed"' : '') + '>' +
               (destructive ? 'Confirm &amp; stage (destructive)' : 'Confirm &amp; stage') + '</button>' +
           '</div>' +
         '</div>';
@@ -16583,6 +16873,94 @@
     PIM_SETTING_INFO_BOUND = true;
     document.addEventListener('click', pimSettingInfoOnClick);
     document.addEventListener('change', pimSettingInfoOnChange, true);   // capture: before the card's own handler
+    pimSettingDefaultsWatch();   // SETTINGS-PAGE-1 (1): the changed-from-default marker + Reset on every catalog switch
+  }
+  // ===================================================================================================================
+  // SETTINGS-PAGE-1 (1) (framework §12.4c, owner 2026-12-04), with SI's MEANING (SI settings.js r.set + _SettingField.cshtml
+  // set-dot / "Reset to default"; reviewer F 2026-12-04): the dot = a person SET this value (it is STORED), whatever the value
+  // is; "Reset to default" CLEARS the stored value, so the setting is "not set" again and follows the product default.
+  // Contract, per switch: its card says what the STORE holds -- data-setting-stored="1|0" (from the route's read) and, when
+  // the catalog cannot say it, data-setting-default="true|false". Only a switch that carries data-setting-stored is marked;
+  // nothing is guessed from the box alone. Reset puts the default in the box, marks it data-setting-reset="1" and sends the
+  // change to the card's OWN save path, which clears the stored value (Features: a value equal to the default is not stored;
+  // Email controls: reset: ['killSwitch']); the dot stays until the card is redrawn from the store's read-back.
+  // The feature-setting rows have their own (laneSettingRowHtml: dot = stored, "Back to the default" = reset: true).
+  // ===================================================================================================================
+  function pimChangedDotHtml() {
+    return '<span class="set-dot" title="Changed from the default" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#bf8700;margin:0 4px;vertical-align:middle;"><span style="position:absolute;left:-9999px;"> (changed from the default)</span></span>';
+  }
+  // PURE: the default of a catalog BOOLEAN entry -- true / false, or null when the catalog does not say it plainly.
+  function pimCatalogBoolDefault(entry) {
+    if (!entry || String(entry.type || '') !== 'boolean') return null;
+    const t = String(entry.default || '').trim();
+    if (/^on\b/i.test(t)) return true;
+    if (/^off\b/i.test(t)) return false;
+    return null;
+  }
+  // The default a switch goes back to: the card's data-setting-default, else the catalog's (null = unknown: no Reset).
+  function pimSettingSwitchDefault(cb) {
+    const a = cb && cb.getAttribute('data-setting-default');
+    if (a === 'true' || a === 'false') return a === 'true';
+    return pimCatalogBoolDefault(pimSettingInfoEntry(cb && cb.getAttribute('data-setting-key')));
+  }
+  // Repaint ONE switch's dot + Reset from what its card says the store holds (call it after setting the box in code).
+  function pimSettingDefaultsPaint(cb) {
+    const m = cb && cb._pimDefMark; if (!m) return;
+    const stored = cb.getAttribute('data-setting-stored') === '1';
+    const pending = cb.getAttribute('data-setting-reset') === '1';
+    const def = pimSettingSwitchDefault(cb);
+    const dot = m.querySelector('.set-dot'); if (dot) dot.style.display = stored ? '' : 'none';
+    m.setAttribute('data-changed', stored ? 'true' : 'false');
+    const a = m.querySelector('.pimSetReset'); if (a) a.style.display = (stored && !pending && !cb.disabled && def !== null) ? '' : 'none';
+    const note = m.querySelector('.pimSetResetNote'); if (note && !pending) note.textContent = '';
+    m.style.display = stored || pending ? '' : 'none';
+  }
+  function pimSettingDefaultsDecorate(root) {
+    let n = 0;
+    (root || document).querySelectorAll('input[type="checkbox"][data-setting-key][data-setting-stored]:not([data-def-wired])').forEach(cb => {
+      cb.setAttribute('data-def-wired', '1');
+      if (cb.classList.contains('laneSetBool')) return;
+      const key = cb.getAttribute('data-setting-key');
+      const mark = document.createElement('span');
+      mark.className = 'pim-set-default'; mark.setAttribute('data-for', key);
+      mark.innerHTML = pimChangedDotHtml() + '<a href="#" class="pimSetReset" title="Clear the value set here -- the default then applies" style="font-size:11px;margin-right:6px;">Reset to default</a><span class="pimSetResetNote" style="font-size:11px;color:#57606a;"></span>';
+      const anchor = (cb.closest && cb.closest('label')) || cb;
+      anchor.parentNode.insertBefore(mark, anchor.nextSibling);
+      cb._pimDefMark = mark;
+      mark.querySelector('.pimSetReset').addEventListener('click', (ev) => {
+        ev.preventDefault();
+        const def = pimSettingSwitchDefault(cb);
+        if (cb.disabled || def === null || cb.getAttribute('data-setting-stored') !== '1') return;
+        cb.setAttribute('data-setting-reset', '1');   // the card's save CLEARS the stored value (never stores the default)
+        const flip = !!cb.checked !== def;
+        cb.checked = def;
+        cb._pimResetFiring = true;   // the change Reset fires itself keeps the reset; a person's own change cancels it (below)
+        try { if (flip) cb.dispatchEvent(new Event('change', { bubbles: true })); } finally { cb._pimResetFiring = false; }
+        const card = cb.closest && cb.closest('.set-card');
+        const saveBtn = card ? Array.from(card.querySelectorAll('button')).find(b => /^\s*Save\b/i.test(b.textContent || '')) : null;
+        const note = mark.querySelector('.pimSetResetNote');
+        if (note) note.textContent = saveBtn ? 'Press ' + String(saveBtn.textContent || 'Save').trim() + ' to clear it -- the default (' + (def ? 'on' : 'off') + ') then applies.' : 'Clearing it...';
+        if (!saveBtn && !flip) { cb._pimResetFiring = true; try { cb.dispatchEvent(new Event('change', { bubbles: true })); } finally { cb._pimResetFiring = false; } }   // an auto-saving card: send the clear
+        pimSettingDefaultsPaint(cb);
+      });
+      // reviewer F: a change the PERSON makes after Reset cancels the pending reset (the box now says what they want saved)
+      cb.addEventListener('change', () => { if (!cb._pimResetFiring && cb.getAttribute('data-setting-reset') === '1') { cb.removeAttribute('data-setting-reset'); const nt = mark.querySelector('.pimSetResetNote'); if (nt) nt.textContent = ''; } pimSettingDefaultsPaint(cb); });
+      pimSettingDefaultsPaint(cb);
+      n++;
+    });
+    return n;
+  }
+  var PIM_SETTING_DEFAULTS_T = null;
+  function pimSettingDefaultsWatch() {
+    if (typeof MutationObserver === 'undefined' || !document.body) return;
+    const run = () => {
+      PIM_SETTING_DEFAULTS_T = null;
+      if (!document.querySelector('input[type="checkbox"][data-setting-key][data-setting-stored]:not([data-def-wired])')) return;
+      // the catalog gives the default where the card does not; a switch is marked even when the catalog cannot be read
+      pimSettingInfoLoad().catch(() => { }).then(() => pimSettingDefaultsDecorate(document));
+    };
+    new MutationObserver(() => { if (!PIM_SETTING_DEFAULTS_T) PIM_SETTING_DEFAULTS_T = setTimeout(run, 60); }).observe(document.body, { childList: true, subtree: true });
+    run();
   }
   function pimSettingInfoOnClick(ev) {
     const btn = ev.target && ev.target.closest ? ev.target.closest('.pim-info-btn') : null;
@@ -17637,7 +18015,7 @@
     if (doms.length) {
       const opts = doms.map(x => { const id = String(x.id || ''); return '<option value="' + val(id) + '"' + (id.toLowerCase() === dom.toLowerCase() ? ' selected' : '') + '>' + val(id) + (x.isDefault ? ' (default)' : '') + (x.isInitial ? ' (initial)' : '') + '</option>'; });
       if (dom && !doms.some(x => String(x.id || '').toLowerCase() === dom.toLowerCase())) opts.push('<option value="' + val(dom) + '" selected>' + val(dom) + ' -- not a verified domain of this tenant</option>');
-      domField = '<select id="' + p + 'MbxDomain" name="mbxDomain">' + opts.join('') + '</select>';
+      domField = '<select id="' + p + 'MbxDomain" name="mbxDomain" data-pim-search="domain">' + opts.join('') + '</select>';   // WIZARD-1: searchable
     } else domField = '<input type="text" id="' + p + 'MbxDomain" name="mbxDomain" value="' + val(dom) + '" placeholder="yourtenant.onmicrosoft.com">';
     const ex = !!mb.existing;
     const radio = (v, on, label) => '<label style="display:block;margin:2px 0;"><input type="radio" name="mbxExisting" value="' + v + '"' + (on ? ' checked' : '') + '> ' + label + '</label>';
@@ -17744,6 +18122,7 @@
     root.querySelectorAll('input[name="mailMode"]').forEach(r => r.addEventListener('change', show));
     show();
     mailRelayPwWire(root);   // SECRETS-WRITE: the SuperAdmin's Set relay password
+    pimWireSearchables(root);   // WIZARD-1: the mailbox domain is a type-to-search list (Settings AND Get Started)
     // MAIL-NAMING: the command is rebuilt from step 1's fields as they are typed, and shown once a name is filled in
     const live = () => {
       const mb = mailboxCollect(root);
@@ -18026,7 +18405,7 @@
         input = '<select' + attrs + '>' + opts.map(o => opt(o, o, o.toLowerCase() === v.toLowerCase())).join('') + ((v && !known) ? opt(v, v + ' (not defined above -- kept)', true) : '') + '</select>';
       } else if (doms.length) {
         const known = doms.some(o => o.toLowerCase() === v.toLowerCase());
-        input = '<select' + attrs + '>' + opt('', 'the tenant default domain' + (st.domain.defaultDomain ? ' (' + st.domain.defaultDomain + ')' : ''), !v) +
+        input = '<select' + attrs + ' data-pim-search="domain">' + opt('', 'the tenant default domain' + (st.domain.defaultDomain ? ' (' + st.domain.defaultDomain + ')' : ''), !v) +
           doms.map(o => opt(o, o, !!v && o.toLowerCase() === v.toLowerCase())).join('') + ((v && !known) ? opt(v, v + ' (not a verified domain -- kept)', true) : '') + '</select>';
       } else {
         const ph = (it.store === 'hybrid-ad' && it.default) ? ' placeholder="' + escapeHtml('blank = ' + it.default) + '"' : '';
@@ -18300,7 +18679,7 @@
     });
     let add = '';
     if (canAdd) {
-      add = '<div class="pcOvrAddRow"><select class="pcOvrObj" aria-label="The ' + esc(unit) + '"><option value="">Choose a single ' + esc(unit) + '&hellip;</option>' +
+      add = '<div class="pcOvrAddRow"><select class="pcOvrObj" data-pim-search="choose" aria-label="The ' + esc(unit) + '"><option value="">Choose a single ' + esc(unit) + '&hellip;</option>' +
         t.objects.map(o => '<option value="' + esc(String(o.key)) + '">' + esc(String(o.name || o.key)) + '</option>').join('') + '</select> ' +
         '<select class="pcOvrChoice" aria-label="The choice for it">' + PC_CHOICES.map(c => { const b = pcButton(t, f, c); return '<option value="' + c + '"' + (b.disabled ? ' disabled' : '') + (c === 'keep' ? ' selected' : '') + '>' + esc(PC_LABEL[c]) + '</option>'; }).join('') + '</select> ' +
         '<button type="button" class="btn-sec pcOvrAdd" data-pc-type="' + esc(t.id) + '" data-pc-field="' + esc(f.id) + '">Add exception</button> <span class="pcOvrMsg"></span></div>';
@@ -18352,8 +18731,8 @@
     h += '<div class="pcBarText">' + (n ? head + ' -- ' + esc(pcImpactText(im)) + '.' : (S.mode === 'gs' ? 'Nothing to save on this step.' : 'No setting changed on this page.')) +
       (n ? ' <span class="pcStatusSub">Nothing is sent until you save, and saving changes nothing in your tenant: the change waits for a SuperAdmin&rsquo;s approval.</span>' : '') + '</div>' + (n ? pcImpactListHtml(im) : '');
     if (S.mode !== 'gs') {
-      h += '<div class="pcBarBtns"><button type="button" class="primary pcSave"' + ((n && S.canWrite && !S.busy) ? '' : ' disabled') + '>Save choices</button> ' +
-        '<button type="button" class="btn-sec pcDiscard"' + ((n && !S.busy) ? '' : ' disabled') + '>Discard</button></div>';
+      h += '<div class="pcBarBtns"><button type="button" class="primary pcSave"' + ((n && S.canWrite && !S.busy) ? '' : (' disabled title="' + (S.busy ? 'Saving -- wait for the answer' : (!S.canWrite ? 'Only a SuperAdmin can save policy choices' : 'No choice waits to be saved')) + '"')) + '>Save choices</button> ' +
+        '<button type="button" class="btn-sec pcDiscard"' + ((n && !S.busy) ? '' : (' disabled title="' + (S.busy ? 'Saving -- wait for the answer' : 'Nothing to discard') + '"')) + '>Discard</button></div>';
     }
     if (S.err) h += '<div class="pcErr" role="alert">' + esc(S.err) + '</div>';
     if (S.saved) h += '<div class="pcSaved" role="status">' + esc(S.saved.text) + ' <span>Approve on ' + pcApprovalsLink() + '.</span></div>';
@@ -18363,13 +18742,13 @@
     const esc = escapeHtml, v = S.view;
     let h = pcHoldsHtml(S);
     if (!S.canWrite) h += '<div class="pcReadOnly">You see every setting read-only. Only a SuperAdmin can choose.</div>';
-    h += '<div class="pcQuick"><span class="pcQuickL">Quick selection:</span> ' + PC_QUICK.map(q => '<button type="button" class="btn-sec pcQuickBtn" data-pc-choice="' + q[0] + '"' + (S.canWrite ? '' : ' disabled') + '>' + esc(q[1]) + '</button>').join(' ') +
+    h += '<div class="pcQuick"><span class="pcQuickL">Quick selection:</span> ' + PC_QUICK.map(q => '<button type="button" class="btn-sec pcQuickBtn" data-pc-choice="' + q[0] + '"' + (S.canWrite ? '' : ' disabled title="Only a SuperAdmin can change policy choices"') + '>' + esc(q[1]) + '</button>').join(' ') +
       '<div class="pcStatusSub">Sets every setting at once. You confirm a second time by typing the word confirm; the result still waits for a SuperAdmin&rsquo;s approval.</div></div>';
     h += pcTableHtml(S);
     if (v.liveSource) h += '<div class="pcStatusSub pcLiveSource">' + esc(String(v.liveSource)) + '</div>';
     return h + pcBarHtml(S);
   }
-  function pcPaint(root) { const S = root.__pcS; if (!S || !S.view) return; root.innerHTML = pcHostHtml(S); }
+  function pcPaint(root) { const S = root.__pcS; if (!S || !S.view) return; root.innerHTML = pcHostHtml(S); try { pimWireSearchables(root); } catch (_) { } }   // WIZARD-1: the exception's group / role is a type-to-search list
   async function pcSend(S, items) {
     const r = await api('PUT', '/api/policy-choices', { choices: items });
     S.saved = { text: String((r && r.approval && r.approval.text) || 'Saved. A change that comes from these choices waits for a SuperAdmin to approve it.'), needed: !!(r && r.approval && r.approval.needed) };
@@ -18865,13 +19244,13 @@
         // the endpoint Discovery & gaps' Check again uses: Run now on the prerequisite self-check job
         recheck: async (x) => {
           x.say('Queueing a check...');
-          try {
-            const p = (x.c && x.c.prereqs) || {};
-            const r = await api('POST', '/api/jobs/run', { name: p.selfCheckJob || 'workload-prereqs' });
-            try { _pimPrereqCache = null; } catch (_) { }
-            GET_STARTED_LAST = null;
-            x.say('Check queued -- ' + ((r && r.detail) || 'the result appears here within a few minutes') + '.');
-          } catch (e) { x.say('Could not queue a check: ' + gsErrText(e), true); }
+          const p = (x.c && x.c.prereqs) || {};
+          const card = x.card;
+          // NO-SILENT-ACTION-1: a refusal is said (and nothing claimed); a started check is followed to its outcome
+          pimRunAndFollow(p.selfCheckJob || 'workload-prereqs', (t, bad) => {
+            if (!bad) { try { _pimPrereqCache = null; } catch (_) { } GET_STARTED_LAST = null; }
+            x.say(t, bad);
+          }, () => !!(card && card.isConnected), 'Check queued -- followed here until it has finished (a few minutes).');
         }
       }
     },
@@ -18930,7 +19309,7 @@
       body: (c, m) => {
         const k = m && m.checks; const later = c.confirm && c.confirm['mail-later'];
         return mailCheckLinesHtml(k, false) + mailSetupFieldsHtml(m, 'gsMail') +
-          ((k && !k.complete) ? '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="later"' + (later ? ' disabled' : '') + '>Skip for now</button> <span class="gsActMsg"></span></div>' +
+          ((k && !k.complete) ? '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="later"' + (later ? ' disabled title="Already skipped -- you are reminded later"' : '') + '>Skip for now</button> <span class="gsActMsg"></span></div>' +
             '<div class="gs-hint">' + (later ? 'Skipped for now by ' + escapeHtml(String(later.by || '')) + '. ' : '') + 'Mail is optional: skipped, this step does not count as open -- but Admins are reminded when they sign in until every line above is green. Without mail, TAP codes, approvals and alerts are not delivered.</div>' : '');
       },
       wire: (card, c, m) => mailSetupWire(card, m),
@@ -19101,12 +19480,12 @@
           // ADMIN-CREATE-LINKS (owner 2026-10-21): a consultant's external company (shown for a consultant only) and, for
           // every admin, the internal department that sponsors it -- the same columns as the New admin wizard.
           '<div class="gsAdmCoRow"' + (/^internal/i.test(def) ? ' style="display:none;"' : '') + '><label class="gs-l" for="gsAdmCompany">Company (the consultant&rsquo;s external company)</label>' +
-            (cos.length ? '<select id="gsAdmCompany" name="adminCompany"><option value="">(choose the company)</option>' + cos.map(o => '<option value="' + escapeHtml(o.value) + '">' + escapeHtml(o.label) + '</option>').join('') + '</select>'
+            (cos.length ? '<select id="gsAdmCompany" name="adminCompany" data-pim-search="company"><option value="">(choose the company)</option>' + cos.map(o => '<option value="' + escapeHtml(o.value) + '">' + escapeHtml(o.label) + '</option>').join('') + '</select>'
                         : '<div class="gs-hint" id="gsAdmCompanyNone">No external company is defined yet (Reviews &amp; controls &rsaquo; External Companies (Consultants)) -- link it later on Admin accounts.</div>') + '</div>' +
           '<label class="gs-l" for="gsAdmDept">Department (internal) -- its owners approve for this admin and receive its mail</label>' +
-            (dos.length ? '<select id="gsAdmDept" name="adminDepartment"><option value="">(choose the department)</option>' + dos.map(o => '<option value="' + escapeHtml(o.value) + '">' + escapeHtml(o.label) + '</option>').join('') + '</select>'
+            (dos.length ? '<select id="gsAdmDept" name="adminDepartment" data-pim-search="department"><option value="">(choose the department)</option>' + dos.map(o => '<option value="' + escapeHtml(o.value) + '">' + escapeHtml(o.label) + '</option>').join('') + '</select>'
                         : '<div class="gs-hint" id="gsAdmDeptNone">No department is defined yet (step Departments &amp; owners) -- link it later on Admin accounts.</div>') +
-          '<label class="gs-l" for="gsAdmRole">May activate (optional)</label><select id="gsAdmRole" name="adminRole"><option value="">-- no ' + dimNoun() + ' yet --</option>' +
+          '<label class="gs-l" for="gsAdmRole">May activate (optional)</label><select id="gsAdmRole" name="adminRole" data-pim-search="role"><option value="">-- no ' + dimNoun() + ' yet --</option>' +
             roles.map(r => '<option value="' + escapeHtml(r.tag) + '">' + escapeHtml(r.name) + '</option>').join('') + '</select>' + gsErr('adminRole') +
           '<label class="gs-l" for="gsAdmAssign">How</label><select id="gsAdmAssign" name="adminAssign"><option value="Eligible">Eligible -- activates when needed (recommended)</option><option value="Active">Active -- always on</option></select>' +
           '<div class="gs-hint">The account name follows your naming convention. Saved here as a change to commit; PIM creates the account after it is committed.</div>';
@@ -19120,7 +19499,7 @@
         if (typeSel && coRow) typeSel.addEventListener('change', () => {
           const internal = /^internal/i.test(String(typeSel.value || ''));
           coRow.style.display = internal ? 'none' : '';
-          const co = coRow.querySelector('[name="adminCompany"]'); if (internal && co) co.value = '';
+          const co = coRow.querySelector('[name="adminCompany"]'); if (internal && co) { co.value = ''; co.dispatchEvent(new Event('change')); }
         });
         const syncIni = () => { if (iniAuto && ini) ini.value = ((String(first.value || '').trim()[0] || '') + (String(last.value || '').trim()[0] || '')).toUpperCase(); };
         if (ini) ini.addEventListener('input', () => { iniAuto = !String(ini.value || '').trim(); });
@@ -19246,7 +19625,7 @@
           '<label class="gs-l" for="gsBgAdd">Add accounts (search by name)' + settingInfoBtn('BreakGlassAccounts') + '</label><input type="text" id="gsBgAdd" name="bgAdd">' + gsErr('bgAdd') +
           '<label class="gs-l" for="gsBgWhy">Why (kept with the request)</label><input type="text" id="gsBgWhy" name="bgWhy" placeholder="the two cloud-only emergency accounts">' + gsErr('bgWhy') +
           '<div class="gs-hint">These accounts are exempt from every disable, revoke and offboard. The change is a request: ' + (b.selfApprove ? 'a SuperAdmin approves it before the list changes (self-approval is on, so you may approve your own).' : 'another SuperAdmin approves it before the list changes.') + '</div>' +
-          (eff.length ? '' : '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="later"' + ((c.confirm && c.confirm['breakglass-later']) ? ' disabled' : '') + '>Skip for now</button> <span class="gsActMsg"></span></div>' +
+          (eff.length ? '' : '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="later"' + ((c.confirm && c.confirm['breakglass-later']) ? ' disabled title="Already skipped -- you are reminded later"' : '') + '>Skip for now</button> <span class="gsActMsg"></span></div>' +
             '<div class="gs-hint">' + ((c.confirm && c.confirm['breakglass-later']) ? 'Skipped for now by ' + escapeHtml(String(c.confirm['breakglass-later'].by || '')) + '. ' : '') + 'Skipped, this step does not count as open -- but every SuperAdmin is reminded when they sign in until a break-glass account is protected.</div>');
       },
       actions: {
@@ -19307,11 +19686,12 @@
       actions: {
         run: async (x) => {
           const j = x.c.fullJob; if (!j) return;
+          // NO-SILENT-ACTION-1: refused at the click when its feature is off; otherwise followed here to done / refused / failed
+          if (j.runRefusal) { x.say('Not run: ' + String(j.runRefusal.text || ''), true); return; }
           x.say('Starting...');
-          try {
-            const r = await api('POST', '/api/jobs/run', { name: j.name });
-            x.say((r && r.status === 'queued') ? ((r.started ? 'Started' : 'Queued') + ' -- ' + (r.detail || 'it runs within a few minutes') + ' This step turns done when the run has finished.') : ((r && (r.note || r.detail)) || 'Started.'), !!(r && r.ok === false));
-          } catch (e) { x.say('Not started: ' + gsErrText(e), true); }
+          const card = x.card;
+          // followed while the step is on screen (the Jobs page keeps the outcome after the person moved on)
+          pimRunAndFollow(j.name, (t, bad) => x.say(t + ((!bad && /^Done/.test(t)) ? ' This step turns done when you check again.' : ''), bad), () => !!(card && card.isConnected));
         },
         recheck: async (x) => { GET_STARTED_LAST = null; await x.rerender(); }
       }
@@ -19485,6 +19865,7 @@
       try { await fn(ctx); } catch (e) { ctx.say(gsErrText(e), true); } finally { if (b.isConnected) setBusy(false); }
     });
     if (!blocked && !loadErr && f.wire) { try { f.wire(card, c, st); } catch (_) { } }
+    try { pimWireSearchables(card); } catch (_) { }   // WIZARD-1: every known-value select of the step is a type-to-search list
     if (!blocked && !loadErr && f.mount) { try { await f.mount(card.querySelector('.gsExtra'), c, st); } catch (_) { } }
   }
 
@@ -19748,7 +20129,7 @@
       // Owner 2026-10-08: "only support scripts or hand in Intune. make the download the two files next to the create by scripts.
       // it must expand by default" -- the by-hand route, open, next to the command. A download only: nothing is sent to Intune.
       '<details id="actHand" class="act-hand" open><summary class="act-h2">Or by hand in Intune</summary>' +
-      '<div class="act-row"><button type="button" id="actHandDl" class="btn-sec" disabled>Download the two files</button> <span id="actHandMsg" class="act-dim"></span></div>' +
+      '<div class="act-row"><button type="button" id="actHandDl" class="btn-sec" disabled title="Wait until the files are ready">Download the two files</button> <span id="actHandMsg" class="act-dim"></span></div>' +
       '<div class="act-dim">Intune admin center &rsaquo; Devices &rsaquo; Scripts and remediations &rsaquo; Create: <i>Detect-PimActivator.ps1</i> as the detection script, <i>Remediate-PimActivator.ps1</i> as the remediation script; run as SYSTEM, 64-bit PowerShell, no signature check. Assign it to the group above (' + escapeHtml(actLabel(ch)) + ') -- never all users / all devices.</div></details>';
     const show = async () => {
       const out = document.getElementById('actPubCmd'); if (!out) return;
@@ -20216,6 +20597,8 @@
     }
     function pick(n) {
       if (n < 0 || n >= shown.length) return;
+      // WIZARD-1 (reviewers E + F): a caller that keeps its own value (a select behind the box) takes the picked ITEM
+      if (typeof O.pick === 'function') { close(); O.pick(shown[n]); return; }
       input.value = shown[n].value;
       close();
       input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -20283,6 +20666,139 @@
   }
   function pimAttachPeopleCombo(input) {
     pimAttachCombo(input, pimPeopleSource, { async: true, minChars: 2, itemLabel: 'person', hint: 'name, surname or UPN' });
+  }
+  // ===== WIZARD-1 known-value fields (owner 2026-12-04: "where is the dropdown") =====================================
+  // Every field whose values the page ALREADY knows is a type-to-search list (the one combo above), in Settings and in
+  // Get Started. No new read and no new right: the lists come from what the page already loads (verified domains, the
+  // directory search in PIM's own store, group tags, /api/workloads, roles, departments, companies, the catalog choices).
+  // (1) a <select>: pimSearchableSelect keeps the SELECT as the one source of truth (every save path reads it unchanged)
+  //     and puts a search box in front of it; typing narrows the options, picking one sets the select (and fires its
+  //     change). Text that is no option puts the shown choice back -- a select never takes a value it does not offer.
+  function pimSearchableSelect(sel, opts) {
+    if (!sel || sel.tagName !== 'SELECT' || sel.multiple || sel.dataset.searchWired === '1' || !sel.parentNode) return null;
+    sel.dataset.searchWired = '1';
+    const O = opts || {};
+    const labelOf = (o) => String((o && o.textContent) || '').replace(/\s+/g, ' ').trim();
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'pim-sel-search';
+    if (sel.id) inp.id = sel.id + '_search';
+    inp.setAttribute('data-search-for', sel.id || sel.getAttribute('name') || '');
+    inp.setAttribute('aria-label', (sel.getAttribute('aria-label') || O.label || 'Choose') + ' (type to search)');
+    inp.disabled = !!sel.disabled;
+    if (sel.disabled && sel.title) inp.title = sel.title;
+    inp.style.minWidth = sel.style.minWidth || '220px';
+    if (sel.style.width) inp.style.width = sel.style.width;
+    const show = () => {
+      const o = sel.options[sel.selectedIndex];
+      const blank = Array.from(sel.options).find(x => x.value === '');
+      inp.value = (o && o.value !== '') ? labelOf(o) : '';
+      inp.placeholder = (blank ? labelOf(blank) : '') || O.placeholder || 'Type to search';
+    };
+    // reviewers E + F (2026-12-04): a pick sets the option by its INDEX (two options may share a label -- two groups with one
+    // name are two objects); typed text sets an option only when exactly ONE matches it, by value or label; the shown choice
+    // is kept when the text is still its label (a blur never moves a duplicate to the first of its name).
+    const setIndex = (i) => { if (i < 0 || i >= sel.options.length) return; if (sel.selectedIndex !== i) { sel.selectedIndex = i; sel.dispatchEvent(new Event('change', { bubbles: true })); } show(); };
+    const apply = () => {
+      const t = String(inp.value || '').trim().toLowerCase();
+      const cur = sel.options[sel.selectedIndex];
+      if (cur && labelOf(cur).toLowerCase() === t) { show(); return; }
+      const opts = Array.from(sel.options);
+      let hits = opts.filter(o => !o.disabled && String(o.value).toLowerCase() === t && t !== '');
+      if (!hits.length) hits = opts.filter(o => !o.disabled && labelOf(o).toLowerCase() === t);
+      if (!hits.length && t === '') hits = opts.filter(o => o.value === '');
+      if (hits.length === 1) { setIndex(hits[0].index); return; }
+      show();
+    };
+    sel.parentNode.insertBefore(inp, sel);
+    sel.style.display = 'none';
+    sel.setAttribute('data-search-wired', '1');
+    pimAttachCombo(inp, () => {
+      const opts = Array.from(sel.options).filter(o => !o.disabled);
+      const seen = {}; opts.forEach(o => { const l = labelOf(o).toLowerCase(); seen[l] = (seen[l] || 0) + 1; });
+      // a label shared by two options shows each option's VALUE under it (the object id of a directory name), and is found by it
+      return opts.map(o => { const dup = seen[labelOf(o).toLowerCase()] > 1;
+        return { value: dup ? labelOf(o) + ' ' + o.value : labelOf(o), label: labelOf(o), sub: dup ? String(o.value) : '', desc: dup ? String(o.value) : '', type: O.type || '', idx: o.index }; });
+    }, { pick: (it) => setIndex(it.idx) });
+    inp.addEventListener('change', apply);
+    inp.addEventListener('blur', () => setTimeout(apply, 150));
+    sel.addEventListener('change', show);
+    show();
+    return inp;
+  }
+  // (1b) a MULTI select (several picks, e.g. RFA ad-hoc groups): a search box above it shows only the options that match;
+  //      what is picked stays picked (a hidden option keeps its selection) and the count of picks is said.
+  function pimFilterableMultiSelect(sel, placeholder) {
+    if (!sel || sel.tagName !== 'SELECT' || !sel.multiple || sel.dataset.searchWired === '1' || !sel.parentNode) return null;
+    sel.dataset.searchWired = '1';
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.className = 'pim-sel-filter';
+    if (sel.id) inp.id = sel.id + '_search';
+    inp.placeholder = placeholder || 'Type to find';
+    inp.setAttribute('aria-label', inp.placeholder);
+    inp.disabled = !!sel.disabled;
+    inp.style.cssText = 'display:block;width:100%;max-width:360px;margin-bottom:4px;';
+    const note = document.createElement('div');
+    note.className = 'pim-sel-filter-note'; note.style.cssText = 'font-size:11px;color:#57606a;';
+    const paint = () => {
+      const t = String(inp.value || '').trim().toLowerCase();
+      let shownN = 0;
+      Array.from(sel.options).forEach(o => { const hit = !t || String(o.textContent || '').toLowerCase().indexOf(t) >= 0 || o.selected; o.hidden = !hit; o.style.display = hit ? '' : 'none'; if (hit) shownN++; });
+      const picked = Array.from(sel.options).filter(o => o.selected).length;
+      note.textContent = picked + ' picked' + (t ? ' -- ' + shownN + ' shown for "' + inp.value.trim() + '"' : '');
+    };
+    const box = document.createElement('div');   // one cell in a label | control grid
+    box.className = 'pim-sel-filter-box';
+    sel.parentNode.insertBefore(box, sel);
+    box.appendChild(inp); box.appendChild(sel); box.appendChild(note);
+    inp.addEventListener('input', paint);
+    sel.addEventListener('change', paint);
+    paint();
+    return inp;
+  }
+  // (2) every select marked data-pim-search under root (Get Started cards, Settings sections) -- idempotent.
+  function pimWireSearchables(root) {
+    if (!root || !root.querySelectorAll) return 0;
+    let n = 0;
+    root.querySelectorAll('select[data-pim-search]').forEach(s => { if (pimSearchableSelect(s, { type: s.getAttribute('data-pim-search') || '' })) n++; });
+    return n;
+  }
+  // (3) groups by name from PIM's own directory store (GET /api/directory/groups -- the web makes no Graph call, PEOPLE-SEARCH-1).
+  //     -ValueOf: 'name' stores the group's display name (fields that hold a name), 'id' its object id.
+  function pimDirGroupSourceFor(valueOf) {
+    return async function (q) {
+      if (!isServer) return { items: [], error: 'static mode -- the directory needs the server' };
+      let r = null;
+      try {
+        const call = () => api('GET', '/api/directory/groups?q=' + encodeURIComponent(q) + '&top=25', undefined, { timeoutMs: 20000 });
+        r = await call();
+        if (r && r.lookupPending && !((r.groups || []).length)) r = await pimLookupRetry(call, null, 5);
+      } catch (e) { return { items: [], error: String(e && e.message ? e.message : e) }; }
+      const gs = (r && r.groups) || [];
+      return { items: gs.map(g => ({ value: valueOf === 'id' ? String(g.id || '') : String(g.displayName || g.id || ''), label: g.displayName || g.id, sub: valueOf === 'id' ? (g.displayName || '') : String(g.id || ''), type: 'group' })),
+        note: (r && r.truncated) ? 'more groups match -- keep typing to narrow' : ((r && r.lookupPending) ? (gs.length ? 'PIM is looking up more groups -- type again in a moment' : PIM_LOOKUP_STILL) : '') };
+    };
+  }
+  function pimAttachGroupCombo(input, valueOf) {
+    pimAttachCombo(input, pimDirGroupSourceFor(valueOf || 'name'), { async: true, minChars: 2, itemLabel: 'group', hint: 'the group name' });
+  }
+  // (4) the sign-in methods Microsoft Entra ID names (RequiredAuthMethods): a fixed set, weak methods left out on purpose.
+  const PIM_STRONG_AUTH_METHODS = [
+    { value: 'microsoftAuthenticator', label: 'microsoftAuthenticator', desc: 'the Microsoft Authenticator app' },
+    { value: 'passkey', label: 'passkey', desc: 'a passkey' },
+    { value: 'fido2', label: 'fido2', desc: 'a FIDO2 security key' },
+    { value: 'windowsHelloForBusiness', label: 'windowsHelloForBusiness', desc: 'Windows Hello for Business' },
+    { value: 'certificate', label: 'certificate', desc: 'a certificate (certificate-based authentication)' },
+    { value: 'softwareOath', label: 'softwareOath', desc: 'an authenticator app code (OATH)' },
+    { value: 'hardwareOath', label: 'hardwareOath', desc: 'a hardware token (OATH)' },
+    { value: 'platformCredential', label: 'platformCredential', desc: 'Platform Credential for macOS' }
+  ];
+  // (5) a comma-separated LIST from a known set (RequiredAuthMethods): chips + the combo, the hidden input stays the source.
+  function pimAttachKnownListChips(input, items) {
+    pimAttachChips(input, (entry) => pimAttachCombo(entry, () => items.map(i => Object.assign({ type: '' }, i))));
+    const wrap = input.parentNode;
+    const entry = wrap && wrap.querySelector('.pim-chip-entry');
+    if (entry) entry.placeholder = input.disabled || input.hasAttribute('readonly') ? '' : 'add a method…';
   }
 
   // A MULTI-value chip control. Departments -> Owners is a pipe/semicolon/comma-separated LIST
@@ -21849,6 +22365,7 @@
     const canCancel = !!data.canCancel;      // PIM 100.166 b: SuperAdmin -> "Cancel run" on a running job
     const histCount = (data.historyCount != null) ? data.historyCount : null;
     window._jobsCanRun = canRun;
+    JOBS_BY_NAME = {}; jobs.forEach(j => { if (j && j.name) JOBS_BY_NAME[j.name] = j; });   // NO-SILENT-ACTION-1: Run now's "before"
     // menu badges (PIM 100.94): the number of RUNNING jobs is a fact -- it stays on this page and is no longer a number in
     // the menu. Jobs and Engine logs both carry the count of jobs that FAILED (an error), set in one place.
     setEngineErrBadge(jobs.filter(jobNeedsAttention).length);   // PIM 100.48: failing or genuinely stuck, never "late"
@@ -21941,8 +22458,15 @@
           : (j.runningRunId
             ? ('<button class="ghost jobLogBtn" data-runid="' + esc0(j.runningRunId) + '" data-name="' + esc0(j.name) + '" data-running="1" style="font-size:11px;">Logs</button>')
             : '<span style="color:#8c959f;font-size:11px;">no run yet</span>');
+        // NO-SILENT-ACTION-1 pt 1 (framework §12.4a, owner 2026-12-04): a job whose feature is off (or not licensed) says so
+        // ON the button (title) and AT the click (the reason + where to switch it on) -- it never queues a run the engine skips.
+        // A run that was pressed here is followed until it is done / refused / failed (jobFollowHtml, pimFollowJobRun).
         const runBtn = canRun
-          ? ('<button class="primary jobRunBtn" data-name="' + esc0(j.name) + '" style="font-size:11px;padding:2px 8px;"' + (j.inProgress ? ' disabled title="already running"' : '') + '>Run now</button>')
+          ? ('<button class="primary jobRunBtn" data-name="' + esc0(j.name) + '"' +
+             (j.runRefusal ? ' data-refused="' + esc0(j.runRefusal.text || '') + '"' : '') +
+             ' style="font-size:11px;padding:2px 8px;' + (j.runRefusal ? 'opacity:.6;' : '') + '"' +
+             (j.inProgress ? ' disabled title="Already running -- it can be run again when this run has finished."'
+              : (j.runRefusal ? ' title="' + esc0('Not available: ' + (j.runRefusal.text || '')) + '"' : '')) + '>Run now</button>' + jobFollowHtml(j.name))
           : '';
         // PIM 100.166 b (owner 2026-10-15; "a person for stop"): a SuperAdmin can stop a run in progress. The run is then
         // recorded as cancelled -- final, not retried, not a failure -- and the job runs again on its next normal turn.
@@ -22182,35 +22706,207 @@
       await renderJobs();
     } catch (e) { jobsActionMsg('Save failed for ' + name + ': ' + (e.message || e), true); }
   }
-  // Force-start a job. The run records to history (running -> completed); we refresh
-  // so the operator sees it move, then open its log.
+  // ===================================================================================================================
+  // NO-SILENT-ACTION-1 (framework §12.4a, owner 2026-12-04 at a customer: "nothing happens when i click read the policy
+  // list" -- the run was refused because the feature was off and the page said "requested"). A Run now is (1) refused at
+  // the click when its feature is off, with the reason and where to switch it on, and (2) FOLLOWED on the page until the
+  // run is done, refused or failed -- "queued" is never the last word. The follower reads GET /api/jobs (the same rows the
+  // Jobs page shows) and compares the job's last run with the one before the press, like the commit watcher does.
+  // ===================================================================================================================
+  var JOBS_BY_NAME = {};          // the job rows the Jobs page drew last (Run now's "before")
+  var JOBS_RUN_FOLLOW = {};       // name -> { state, text, bad } of a run pressed on this page (shown on its row)
+  var PIM_RUN_FOLLOW_MS = 10000;  // poll interval of the ONE shared poller (EPS: 10 s; tests set it short)
+  var PIM_RUN_FOLLOW_MAX_MS = 20 * 60 * 1000;   // a follow ends after 20 minutes (EPS's cap); the row + History keep the outcome
+  // name -> { before, started, listeners: [{ fn, alive }], promise, resolve }: ONE follower per job name (a later press of
+  // the same job joins it), and ONE GET /api/jobs per tick for all of them (reviewers E + F, 2026-12-04).
+  var PIM_RUN_FOLLOWERS = {};
+  var PIM_RUN_FOLLOW_TIMER = null;
+  // PURE: one job row (after the press) against the row before it -> { state, final, bad, text }.
+  function pimJobRunOutcome(j, before) {
+    const b = before || {};
+    if (!j) return { state: 'unknown', final: true, bad: true, text: 'The job is no longer listed, so its outcome cannot be shown here.' };
+    if (j.runRefusal) return { state: 'refused', final: true, bad: true, text: 'Not run: ' + String(j.runRefusal.text || 'its feature is switched off.') };
+    // reviewer E (2026-12-04): a run already going when the button was pressed (or a scheduled one that slipped in between the
+    // read and the start) is NOT this press's run -- only a run that started after the press was queued (b.__queuedUtc, the
+    // server's answer) counts; while the earlier run is still going, this press waits.
+    const sameRunning = !!(b.inProgress && j.inProgress && String(j.runningRunId || '') && String(j.runningRunId || '') === String(b.runningRunId || ''));
+    if (sameRunning) return { state: 'queued', final: false, bad: false, text: 'Queued -- a run that was already going finishes first.' };
+    if (j.inProgress || j.status === 'running') return { state: 'running', final: false, bad: false, text: 'Running now.' };
+    const qAt = b.__queuedUtc ? Date.parse(b.__queuedUtc) : NaN;
+    const after = isNaN(qAt) || (j.lastRunUtc && Date.parse(j.lastRunUtc) >= qAt);
+    const moved = after && ((String(j.lastRunId || '') !== String(b.lastRunId || '')) || (String(j.lastRunUtc || '') !== String(b.lastRunUtc || '')));
+    if (!moved) {
+      return { state: 'queued', final: false, bad: false,
+        text: j.waitingFor ? ('Queued -- starts when ' + j.waitingFor + ' has finished.') : 'Queued -- waiting for the engine to start it (about a minute).' };
+    }
+    const res = String(j.lastResult || '').trim();
+    if (j.featureOff || String(j.lastStatus || '') === 'skipped' || /disabled -- skipped|switched off under Features|^skipped -- /i.test(res)) {
+      return { state: 'refused', final: true, bad: true, text: 'Not run: ' + (res || 'it was skipped.') };
+    }
+    if (j.status === 'cancelled') return { state: 'cancelled', final: true, bad: false, text: 'Cancelled.' + (res ? ' ' + res : '') };
+    if (j.status === 'held') return { state: 'held', final: true, bad: false, text: 'Held -- it needs an approval before it changes anything (see Approvals).' };
+    if (j.lastOk === false || String(j.lastStatus || '') === 'failed') return { state: 'failed', final: true, bad: true, text: 'Failed: ' + (res || 'see Logs.') };
+    return { state: 'done', final: true, bad: false, text: 'Done' + (res ? ': ' + res : '.') };
+  }
+  // Follow one pressed run. onState(outcome) is called after every read; resolves with the final outcome (or state 'stopped'
+  // when nobody is left to show it / the session ended). opts.alive(): false = this listener is gone (its card closed).
+  // A second press of the same job joins the follower already running (its "before" stays the first press's).
+  function pimFollowJobRun(name, before, onState, opts) {
+    const alive = (opts && typeof opts.alive === 'function') ? opts.alive : () => true;
+    let f = PIM_RUN_FOLLOWERS[name];
+    if (!f) {
+      f = { before: Object.assign({}, before || {}), started: Date.now(), listeners: [], resolve: null, promise: null };
+      f.promise = new Promise(res => { f.resolve = res; });
+      PIM_RUN_FOLLOWERS[name] = f;
+    }
+    f.listeners.push({ fn: onState, alive: alive, onDrop: opts && opts.onDrop });
+    pimRunFollowArm();
+    return f.promise;
+  }
+  function pimRunFollowEnd(name, o) {
+    const f = PIM_RUN_FOLLOWERS[name]; if (!f) return;
+    delete PIM_RUN_FOLLOWERS[name];
+    if (o.state === 'stopped') f.listeners.forEach(l => { try { if (l.onDrop) l.onDrop(); } catch (_) { } });
+    f.resolve(o);
+  }
+  function pimRunFollowArm() {
+    if (PIM_RUN_FOLLOW_TIMER || !Object.keys(PIM_RUN_FOLLOWERS).length) return;
+    PIM_RUN_FOLLOW_TIMER = setTimeout(pimRunFollowTick, PIM_RUN_FOLLOW_MS);
+  }
+  var PIM_RUN_FOLLOW_INFLIGHT = false;   // reviewer F: a hung GET never overlaps a second tick (one read at a time)
+  async function pimRunFollowTick() {
+    PIM_RUN_FOLLOW_TIMER = null;
+    if (PIM_RUN_FOLLOW_INFLIGHT) { pimRunFollowArm(); return; }
+    const names = Object.keys(PIM_RUN_FOLLOWERS);
+    // the session ended: stop every follower (no call leaves this page until the person signs in again)
+    if (typeof pimAuthHalted !== 'undefined' && pimAuthHalted) { names.forEach(n => pimRunFollowEnd(n, { state: 'stopped', final: true, bad: false, text: '' })); return; }
+    // a listener whose card is gone is dropped; a follower nobody listens to any more stops
+    names.forEach(n => {
+      const f = PIM_RUN_FOLLOWERS[n];
+      f.listeners = f.listeners.filter(l => { let ok = false; try { ok = !!l.alive(); } catch (_) { ok = false; } if (!ok && l.onDrop) { try { l.onDrop(); } catch (_) { } } return ok; });
+      if (!f.listeners.length) pimRunFollowEnd(n, { state: 'stopped', final: true, bad: false, text: '' });
+    });
+    if (!Object.keys(PIM_RUN_FOLLOWERS).length) return;
+    // a hidden page asks nothing (the next poll after it is shown again does)
+    if (typeof document !== 'undefined' && document.hidden) { pimRunFollowArm(); return; }
+    let d = null, err = '';
+    PIM_RUN_FOLLOW_INFLIGHT = true;
+    try { d = await api('GET', '/api/jobs'); } catch (e) { err = String((e && e.message) || e); } finally { PIM_RUN_FOLLOW_INFLIGHT = false; }
+    Object.keys(PIM_RUN_FOLLOWERS).forEach(n => {
+      const f = PIM_RUN_FOLLOWERS[n];
+      let o = d ? pimJobRunOutcome((d.jobs || []).find(x => x && x.name === n), f.before)
+                : { state: 'unknown', final: false, bad: true, text: 'The outcome cannot be read right now (' + err + ') -- trying again.' };
+      if (!o.final && Date.now() - f.started > PIM_RUN_FOLLOW_MAX_MS) o = { state: 'timeout', final: true, bad: true, text: 'Not finished after 20 minutes -- its outcome will show in the Jobs list and under History.' };
+      f.listeners.forEach(l => { try { if (l.fn) l.fn(o); } catch (_) { } });
+      if (o.final) pimRunFollowEnd(n, o);
+    });
+    pimRunFollowArm();
+  }
+  // Start ONE job (POST /api/jobs/run) with the job's row read RIGHT BEFORE the start (reviewer E, 2026-12-04: never a stale
+  // row from an earlier render, never {} -- an older run would then read as this run's outcome). Answers
+  // { started, before, state, bad, text, r }: before = null when that row could not be read (or the job was not listed), so
+  // the outcome of THIS start cannot be told apart from an older run -- the caller says so and does not follow it.
+  async function pimStartJob(name) {
+    let before = null;
+    try {
+      const d0 = await api('GET', '/api/jobs');
+      const row = ((d0 && d0.jobs) || []).find(x => x && x.name === name);
+      before = row ? Object.assign({}, row) : null;
+    } catch (_) { before = null; }
+    let r;
+    try { r = await api('POST', '/api/jobs/run', { name: name }); }
+    catch (e) {
+      const refused = !!(e && (e.status === 409 || (e.body && e.body.status === 'refused')));
+      return { started: false, before: before, state: refused ? 'refused' : 'failed', final: true, bad: true,
+        text: refused ? 'Not run: ' + pimRunRefusedText(e) : 'Not started: ' + String((e && e.body && e.body.error) || (e && e.message) || e) };
+    }
+    // reviewer E: a 200 that says ok:false is NOT a start
+    if (r && r.ok === false) return { started: false, before: before, state: 'failed', final: true, bad: true, text: 'Not started: ' + String(r.note || r.detail || r.error || 'the server did not start it') };
+    return { started: true, before: before, r: r };
+  }
+  var PIM_RUN_UNTOLD = 'its outcome cannot be told apart here (the job list could not be read just before the start) -- see Jobs for this run.';
+  // Start a job and follow it, for every place that is not the Jobs page (Get Started, Discovery & gaps, Approve all):
+  // a refusal (409) or an error is said and NOTHING is claimed to have started; a start is followed to its outcome.
+  // say(text, bad) shows one line; alive() = the place is still on screen. Resolves with the final outcome (or the refusal).
+  async function pimRunAndFollow(name, say, alive, startText) {
+    const s = await pimStartJob(name);
+    if (!s.started) { say(s.text, true, true); return s; }
+    const first = startText || (((s.r && s.r.started) ? 'Started' : 'Queued') + ' -- followed here until it has finished.');
+    if (!s.before) { say(first.replace(/ -- followed here until it has finished.*$/, '') + ' -- ' + PIM_RUN_UNTOLD, false, true); return { state: 'untold', untold: true, final: true, bad: false, text: PIM_RUN_UNTOLD }; }
+    // every job is queued for the engine (GRAPH-PICKER): the start is said, then followed to its outcome
+    say(first, false);
+    return pimFollowJobRun(name, Object.assign({}, s.before, { __queuedUtc: (s.r && s.r.queuedUtc) || '' }), (o) => say(o.text, !!o.bad, !!o.final), { alive: alive });
+  }
+  // The refusal of a Run now press (409 from POST /api/jobs/run), in words: the reason and where to switch it on.
+  function pimRunRefusedText(e) {
+    const b = (e && e.body) || {};
+    return String(b.error || (e && e.message) || 'The run was refused.');
+  }
+  function jobFollowHtml(name) {
+    const f = JOBS_RUN_FOLLOW[name];
+    return '<div class="jobFollow" data-job="' + escapeHtml(String(name || '')) + '" data-state="' + escapeHtml(f ? f.state : '') + '" style="font-size:11px;margin-top:3px;max-width:260px;text-align:right;color:' + (f && f.bad ? '#cf222e' : '#57606a') + ';">' + (f ? escapeHtml(f.text) : '') + '</div>';
+  }
+  function jobFollowPaint(name) {
+    const f = JOBS_RUN_FOLLOW[name];
+    document.querySelectorAll('.jobFollow').forEach(el => {
+      if (el.getAttribute('data-job') !== name || !f) return;
+      el.textContent = f.text; el.setAttribute('data-state', f.state); el.style.color = f.bad ? '#cf222e' : '#57606a';
+    });
+  }
+  // Force-start a job: refused at the click when its feature is off; otherwise queued for the engine and FOLLOWED here.
   async function runJobNow(name, btn) {
+    // pt 1: the row already knows the job would be refused -- say why and where, send nothing
+    if (btn && btn.dataset && btn.dataset.refused) {
+      JOBS_RUN_FOLLOW[name] = { state: 'refused', bad: true, text: 'Not run: ' + btn.dataset.refused };
+      jobFollowPaint(name);
+      jobsActionMsg('Not run: ' + name + ' -- ' + btn.dataset.refused, true);
+      return;
+    }
     if (btn) { btn.disabled = true; btn.textContent = 'Starting…'; }
     jobsActionMsg('Running ' + name + '…');
-    try {
-      const r = await api('POST', '/api/jobs/run', { name: name });
-      // §70.19: an engine job is QUEUED for the scheduler (the Manager never runs the engine) -- say so,
-      // instead of "Ran ... completed" for a run that has not happened yet.
-      if (r.status === 'queued' && r.waitingFor) {
-        // §95.2o: another run is working on the same area -- the press is queued, never lost, and says what it waits for.
-        await renderJobs();
-        jobsActionMsg('Queued ' + name + ' -- starts when ' + r.waitingFor + ' has finished (both work on ' + (r.waitingArea || 'the same area') + '). It stays in the list as "queued" until then.');
-        return;
-      }
-      if (r.status === 'queued') {
-        // §70.21: the Manager now also STARTS the tick job (r.started), so the run begins in about a minute.
-        jobsActionMsg((r.started ? 'Started the engine for ' : 'Queued ') + name + ' — ' + (r.detail || 'it runs on the next scheduled run') + ' Watch Jobs / Engine runs for trigger:' + name + '.');
-        if (btn) { btn.disabled = false; btn.textContent = 'Run now'; }
-        await renderJobs();
-        return;
-      }
-      jobsActionMsg('Ran ' + name + ' — ' + (r.status || 'done') + (r.detail ? (': ' + r.detail) : ''), !r.ok);
-      await renderJobs();
-      if (r.runId) openJobLog(r.runId, name, false);
-    } catch (e) {
-      jobsActionMsg('Run failed for ' + name + ': ' + (e.message || e), true);
+    // reviewer E (2026-12-04): the job's row is read RIGHT BEFORE the start (never the row of an earlier render, never {}),
+    // so the follow reports THIS run; a read that fails = the outcome cannot be told apart (said, not followed)
+    let before = null;
+    try { const d0 = await api('GET', '/api/jobs'); const row = ((d0 && d0.jobs) || []).find(x => x && x.name === name); before = row ? Object.assign({}, row) : null; } catch (_) { before = null; }
+    let r;
+    try { r = await api('POST', '/api/jobs/run', { name: name }); }
+    catch (e) {
+      // pt 1 (server): the feature is off -- 409 with the reason and where to switch it on
+      const refused = !!(e && (e.status === 409 || (e.body && e.body.status === 'refused')));
+      const text = refused ? ('Not run: ' + pimRunRefusedText(e)) : ('Not started: ' + ((e && e.message) || e));
+      JOBS_RUN_FOLLOW[name] = { state: refused ? 'refused' : 'failed', bad: true, text: text };
+      jobsActionMsg(name + ' -- ' + text, true);
       if (btn) { btn.disabled = false; btn.textContent = 'Run now'; }
+      jobFollowPaint(name);
+      return;
     }
+    if (r && r.status === 'queued') {
+      // §70.19 / §95.2o: queued for the engine (the Manager never runs the engine); pt 2: followed until it has an outcome
+      const first = r.waitingFor
+        ? ('Queued ' + name + ' -- starts when ' + r.waitingFor + ' has finished (both work on ' + (r.waitingArea || 'the same area') + '). It is followed here until it has finished.')
+        : ((r.started ? 'Started ' : 'Queued ') + name + ' -- it is followed here until it has finished.');
+      JOBS_RUN_FOLLOW[name] = { state: 'queued', bad: false, text: r.waitingFor ? ('Queued -- starts when ' + r.waitingFor + ' has finished.') : 'Queued -- waiting for the engine to start it.' };
+      if (!before) {
+        JOBS_RUN_FOLLOW[name] = { state: 'untold', bad: false, text: 'Started -- ' + PIM_RUN_UNTOLD };
+        await renderJobs();
+        jobsActionMsg((r.started ? 'Started ' : 'Queued ') + name + ' -- ' + PIM_RUN_UNTOLD);
+        return;
+      }
+      await renderJobs();
+      jobsActionMsg(first);
+      before.__queuedUtc = (r && r.queuedUtc) || '';   // reviewer E: only a run that started after this press counts
+      const jobsShown = () => { const t = document.getElementById('jobsTab'); return !!(t && t.classList.contains('active')); };
+      const o = await pimFollowJobRun(name, before, (o) => {
+        JOBS_RUN_FOLLOW[name] = { state: o.state, bad: !!o.bad, text: o.text };
+        jobFollowPaint(name);
+        if (o.final) jobsActionMsg(name + ': ' + o.text, !!o.bad);
+      }, { alive: jobsShown, onDrop: () => { delete JOBS_RUN_FOLLOW[name]; } });   // left the page: the row's own status says the rest
+      if (o.state !== 'stopped' && document.getElementById('jobsBody') && jobsShown()) { await renderJobs(); jobsActionMsg(name + ': ' + o.text, !!o.bad); }
+      return;
+    }
+    jobsActionMsg('Ran ' + name + ' — ' + ((r && r.status) || 'done') + (r && r.detail ? (': ' + r.detail) : ''), !(r && r.ok));
+    await renderJobs();
+    if (r && r.runId) openJobLog(r.runId, name, false);
   }
 
   // PIM 100.166 b (owner 2026-10-15): stop the running run of a job. One calm line, the details behind More info. The
@@ -23142,6 +23838,10 @@
     // 120s covers the slowest legit endpoint (active-assignments on a big
     // tenant); everything else answers in <1s.
     const timeoutMs = (opts2 && opts2.timeoutMs) || 120000;
+    // SETTINGS-PAGE-1 (2): a new save clears the field lines of the save before (never the heartbeat / background posts)
+    // reviewer E pt 9: only the SENDING card's save clears its lines (opts2.fieldErrorsIn = that card); no other call touches them
+    const fieldRoot = (opts2 && opts2.fieldErrorsIn && opts2.fieldErrorsIn.querySelectorAll) ? opts2.fieldErrorsIn : null;
+    if (fieldRoot && method !== 'GET') { try { pimClearFieldErrors(fieldRoot); } catch (_) { } }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const opts = { method, headers: { 'X-PIM-Token': PIM_TOKEN }, signal: ctrl.signal };
@@ -23207,10 +23907,49 @@
       // and there is nowhere else to get it. Additive: every existing caller reads .message.
       err.status = r.status;
       err.body = data;
+      // SETTINGS-PAGE-1 (2): a save's answer that names the FIELD it refuses (errors: { field: reason }) puts the reason on a
+      // line under that field, as SI does -- the card's own one-line message still says it was not saved.
+      if (fieldRoot && method !== 'GET' && data && data.errors && typeof data.errors === 'object' && !Array.isArray(data.errors)) { try { pimShowFieldErrors(data.errors, fieldRoot); } catch (_) { } }
       throw err;
     }
     return data;
   }
+  // SETTINGS-PAGE-1 (2) (framework §12.4c; SI: _SettingField.cshtml [data-field-error] + settings.js res.errors): the line
+  // under one setting that a save refused. The field is found by its setting key -- the control's data-setting-key, its
+  // More info button, its name / data-key, or the feature-setting row -- never inside a Get Started step (the wizard
+  // shows its own line under the field, gsErr). A new save clears the lines of the save before.
+  function pimFieldErrorAnchor(key, root) {
+    const k = String(key || '');
+    if (!k || k === '_') return null;
+    const scope = (root && root.querySelectorAll) ? root : null;   // reviewer E pt 9: only inside the sending card
+    if (!scope) return null;
+    const sel = (s) => { try { return Array.from(scope.querySelectorAll(s)); } catch (_) { return []; } };
+    const cands = [].concat(
+      sel('#laneSet_' + k.replace(/[^A-Za-z0-9_-]/g, '_')),
+      sel('[data-setting-key="' + k.replace(/"/g, '') + '"]'),
+      sel('.pim-info-btn[data-info-key="' + k.replace(/"/g, '') + '"]'),
+      sel('[data-key="' + k.replace(/"/g, '') + '"]'),
+      sel('[name="' + k.replace(/"/g, '') + '"]'));
+    const el = cands.find(x => x && x.isConnected && !(x.closest && x.closest('.gsStep')));
+    if (!el) return null;
+    return (el.closest && (el.closest('.laneSetRow') || el.closest('tr') || el.closest('label'))) || el;
+  }
+  function pimShowFieldErrors(errors, root) {
+    let n = 0;
+    Object.keys(errors || {}).forEach(k => {
+      const text = String(errors[k] == null ? '' : errors[k]).trim();
+      const a = text ? pimFieldErrorAnchor(k, root) : null;
+      if (!a || !a.parentNode) return;
+      const line = document.createElement(a.tagName === 'TR' ? 'tr' : 'div');
+      line.className = 'pim-field-err'; line.setAttribute('data-field', k); line.setAttribute('role', 'alert');
+      if (a.tagName === 'TR') line.innerHTML = '<td colspan="' + Math.max(1, a.children.length) + '" style="color:#cf222e;font-size:12px;">' + escapeHtml(text) + '</td>';
+      else { line.style.cssText = 'color:#cf222e;font-size:12px;margin-top:2px;'; line.textContent = text; }
+      if (a.classList && a.classList.contains('laneSetRow')) a.appendChild(line); else a.parentNode.insertBefore(line, a.nextSibling);
+      n++;
+    });
+    return n;
+  }
+  function pimClearFieldErrors(root) { if (root && root.querySelectorAll) root.querySelectorAll('.pim-field-err').forEach(x => x.remove()); }
 
   async function loadCsv(base, force) {
     if (!force && csvCache[base]) return csvCache[base];
@@ -24953,7 +25692,7 @@
     if (d && d.canEdit) {
       // More info + the switch-on question come from the settings catalog (framework 12.9 SETTING-INFO-1): data-setting-key
       // makes the capture-phase listener ask before the box is ticked.
-      h.push('<label style="font-size:12.5px;"><input type="checkbox" id="mgmtMonthlyOn" data-setting-key="ManagementReport.Monthly"' + (mo.enabled ? ' checked' : '') + (locked && !mo.enabled ? ' disabled' : '') + '> Send the monthly management report</label>' + settingInfoBtn('ManagementReport.Monthly') +
+      h.push('<label style="font-size:12.5px;"><input type="checkbox" id="mgmtMonthlyOn" data-setting-key="ManagementReport.Monthly"' + (mo.enabled ? ' checked' : '') + (locked && !mo.enabled ? ' disabled title="Needs a Pro licence (Settings &gt; Licence)"' : '') + '> Send the monthly management report</label>' + settingInfoBtn('ManagementReport.Monthly') +
         '<div style="margin-top:6px;font-size:12px;color:#57606a;">Recipients, one per line' + settingInfoBtn('ManagementReport.Recipients') + '</div>' +
         '<div style="margin-top:4px;"><textarea id="mgmtRecips" rows="2" style="width:420px;font-size:12px;font-family:inherit;" placeholder="board@example.com">' + esc((mo.recipients || []).join('\n')) + '</textarea></div>' +
         '<div style="margin-top:6px;"><button id="mgmtSave" class="btn-sec">Save</button> <span id="mgmtSaveMsg" style="margin-left:6px;font-size:12px;"></span></div>');
@@ -24963,7 +25702,7 @@
     }
     h.push('<div id="mgmtLatestLine" style="margin-top:10px;font-size:12.5px;">' +
       (latest ? 'Latest: <b>' + esc(latest.periodLabel) + '</b>, built ' + esc((function () { try { return fmtTime(new Date(latest.generatedUtc), { zone: true }); } catch (_) { return latest.generatedUtc; } })()) +
-         ' <button id="mgmtLatest" class="ghost" style="font-size:12px;"' + (locked ? ' disabled' : '') + '>Download</button> <span id="mgmtLatestMsg" style="font-size:12px;"></span>'
+         ' <button id="mgmtLatest" class="ghost" style="font-size:12px;"' + (locked ? ' disabled title="Needs a Pro licence (Settings &gt; Licence)"' : '') + '>Download</button> <span id="mgmtLatestMsg" style="font-size:12px;"></span>'
         : '<span style="color:#57606a;">' + (d && d.latestError ? 'The stored report could not be read: ' + esc(d.latestError) : 'No monthly report is stored yet.') + '</span>') + '</div></div>');
     host.innerHTML = h.join('');
     wireLicenceLinks(host);
@@ -32137,7 +32876,7 @@
           '<td style="font-size:11.5px;">' + (w.roles || []).map(r => escapeHtml(r.name) + ' <span style="color:#57606a;">(T' + escapeHtml(String(r.tier)) + ')</span>').join('<br>') + '</td>' +
           '<td style="font-size:11.5px;">' + escapeHtml((w.scopeLevels || []).join(', ') || '--') + '</td>' +
           '<td>' + (n == null ? '<span style="color:#9a6700;" title="' + escapeHtml(v.usageError || '') + '">not checked</span>' : (n + ' row(s)')) + '</td>' +
-          '<td style="white-space:nowrap;"><button class="btn cw-edit" data-id="' + escapeHtml(w.id) + '"' + (v.canEdit ? '' : ' disabled') + '>Edit</button> ' +
+          '<td style="white-space:nowrap;"><button class="btn cw-edit" data-id="' + escapeHtml(w.id) + '"' + (v.canEdit ? '' : ' disabled title="Your role cannot change custom workloads"') + '>Edit</button> ' +
           '<button class="btn cw-export" data-id="' + escapeHtml(w.id) + '">Export template</button> ' +
           '<button class="btn cw-delete" data-id="' + escapeHtml(w.id) + '"' + ((v.canEdit && n === 0) ? '' : ' disabled') +
             ' title="' + (n ? 'Used by ' + n + ' row(s) -- remove those delegations first' : (n == null ? 'Usage could not be checked' : 'Delete this workload')) + '">Delete</button></td></tr>';
@@ -38298,6 +39037,12 @@
     dgvRenderDetail({ node: id });
     // REQ 100.96: the panel has just changed height, so the scroll area above it did too -- keep the clicked box in view.
     if (!rerendered) { const s = document.querySelector('#dgvBoard .map-item.sel'); if (s && s.scrollIntoView) s.scrollIntoView({ block: 'nearest' }); }
+    // ...and once more when the layout is final (NIGHTLY-RED-1205, measured in headless Chromium 153 at 1366x768: right
+    // after the click the panel was 245 px, the scroll area had not moved and the selected box sat 42 px under its edge
+    // -- no box on screen; the same call one frame later brings it in). The wires already redraw on that frame.
+    if (!rerendered && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => { if (DGV.sel !== id) return; const s = document.querySelector('#dgvBoard .map-item.sel'); if (s && s.scrollIntoView) s.scrollIntoView({ block: 'nearest' }); });
+    }
   }
   function dgvSelectEdge(key, rerendered) {
     const m = DGV.model; const e = m && m.edgeByKey[key]; if (!e) return;
@@ -38696,14 +39441,12 @@
     const msgOf = (el) => { const c = el && el.closest ? el.closest('.prereq-chip') : null; return c ? c.querySelector('.prereq-msg') : null; };
     hostEl.querySelectorAll('.prereq-recheck').forEach(b => b.onclick = async () => {
       const m = msgOf(b); b.disabled = true;
-      try {
-        const r = await api('POST', '/api/jobs/run', { name: data.selfCheckJob || 'workload-prereqs' });
-        _pimPrereqCache = null;
-        if (m) m.textContent = 'Check queued -- ' + ((r && r.detail) || 'the result appears here within a few minutes') + '.';
-      } catch (e) {
-        if (m) m.textContent = 'Could not queue a check: ' + ((e && e.body && e.body.error) || (e && e.message) || e);
-        b.disabled = false;
-      }
+      // NO-SILENT-ACTION-1: a refusal is said (nothing claimed); a started check is followed here to its outcome
+      pimRunAndFollow(data.selfCheckJob || 'workload-prereqs', (t, bad, fin) => {
+        if (!bad) _pimPrereqCache = null;
+        if (bad || fin) b.disabled = false;   // reviewer E: any FINAL outcome (done, failed, refused, untold) gives the button back
+        if (m) { m.textContent = t; m.style.color = bad ? '#cf222e' : ''; }
+      }, () => !!(m && m.isConnected), 'Check queued -- followed here until it has finished (a few minutes).');
     });
     hostEl.querySelectorAll('.prereq-act').forEach(b => b.onclick = async () => {
       const m = msgOf(b); b.disabled = true;
@@ -42417,7 +43160,7 @@
     if (st.mode === 'like') {
       body.innerHTML = '<div><b>Make ' + me + ' like</b> <select id="mapMkPick" aria-label="The person to copy direct groups from">' + opts + '</select> ' +
         '<label><input type="checkbox" id="mapMkAlsoRm"' + (st.alsoRm ? ' checked' : '') + '> also remove what ' + me + ' has that they do not</label> ' +
-        '<button type="button" class="primary" id="mapMkGo"' + (st.other ? '' : ' disabled') + '>Stage&hellip;</button></div><div class="map-mk-prev" style="color:#57606a;margin-top:4px;"></div>';
+        '<button type="button" class="primary" id="mapMkGo"' + (st.other ? '' : ' disabled title="Pick a person first"') + '>Stage&hellip;</button></div><div class="map-mk-prev" style="color:#57606a;margin-top:4px;"></div>';
       const prev = body.querySelector('.map-mk-prev');
       const paint = () => {
         if (!st.other) { prev.textContent = 'Copies the direct groups (second column) of the person you pick. One question first; staged under Pending changes.'; return; }
@@ -42694,7 +43437,11 @@
     if (want === 'discovery') switchTab('coverage');
     else if (want && /^[a-z0-9-]+$/.test(want) && document.getElementById(want + 'Tab')) switchTab(want);
     if (want === 'settings' && params.get('section') === 'licence') { try { navScrollToAnchor('setLicenceCard'); } catch (_) { } }
+    // SETTING-OFF-BAR-1: the bar's link (?tab=settings&setting=<key>) opens that setting -- only a key the bar knows
+    if (want === 'settings' && params.get('setting')) { const sk = String(params.get('setting')); if (/^[A-Za-z0-9.]{1,80}$/.test(sk)) { try { pimOffBarOpenSetting(sk); } catch (_) { } } }
     if (deepSel) pimDeepFocus(deepSel);
+    // SETTING-OFF-BAR-1: the page opened without switchTab (Home at boot) gets its bar too
+    if (!want && isServer) { const act = document.querySelector('.tab-panel.active'); if (act && act.id) pimOffBarRender(act.id.replace(/Tab$/, '')).catch(() => { }); }
   } catch (e) { }
   if (isServer) { try { renderEnvironmentName(); } catch (e) { } }
   try { initExportMenu(); if (isServer) pimApplyNameMask(); pimLoadDemoMark(); } catch (e) { }   // 100.67: header Export menu (100.124: the names are always shown)   // operator 2026-10-04: the environment name, left of Mode
@@ -42857,18 +43604,22 @@
     const n = String(s.name), id = 'laneSet_' + n;
     const off = (canWrite && s.stored !== 'unknown') ? '' : ' disabled';
     const state = s.stored === 'set' ? 'set here' : (s.stored === 'unknown' ? 'not known' : 'not set -- the default applies');
+    // SETTINGS-PAGE-1 (1), SI's meaning (settings.js r.set, reviewer F 2026-12-04): the dot = a person SET this value (it is
+    // stored), even when it equals the default; "Back to the default" CLEARS it (reset: true) so the default applies again.
+    const changed = s.stored === 'set';
+    const dot = changed ? pimChangedDotHtml() : '';
     let ctl = '';
     if (s.type === 'bool') {
-      ctl = '<label style="font-weight:normal;"><input type="checkbox" class="laneSetBool" id="' + id + '" data-name="' + esc(n) + '"' + (s.value ? ' checked' : '') + off + '> ' + esc(s.label) + '</label>' + laneSettingInfoBtn(n);
+      ctl = '<label style="font-weight:normal;"><input type="checkbox" class="laneSetBool" id="' + id + '" data-name="' + esc(n) + '"' + (s.value ? ' checked' : '') + off + '> ' + esc(s.label) + '</label>' + dot + laneSettingInfoBtn(n);
     } else {
       const val = s.type === 'list' ? (Array.isArray(s.value) ? s.value : (s.value == null ? [] : [s.value])).join(', ') : (s.value == null ? '' : String(s.value));
       const input = s.type === 'int'
         ? '<input type="number" step="1" id="' + id + '" aria-label="' + esc(s.label) + '" value="' + esc(val) + '"' + (s.min != null ? ' min="' + esc(String(s.min)) + '"' : '') + (s.max != null ? ' max="' + esc(String(s.max)) + '"' : '') + off + ' style="width:90px;">' + (s.unit ? ' ' + esc(s.unit) : '')
         : '<input type="text" id="' + id + '" aria-label="' + esc(s.label) + '" value="' + esc(val) + '"' + off + ' style="width:min(520px,90%);">';
-      ctl = '<div style="font-size:12.5px;">' + esc(s.label) + laneSettingInfoBtn(n) + '</div><div style="margin-top:3px;">' + input +
+      ctl = '<div style="font-size:12.5px;">' + esc(s.label) + dot + laneSettingInfoBtn(n) + '</div><div style="margin-top:3px;">' + input +
         (canWrite && s.stored !== 'unknown' ? ' <button type="button" class="btn laneSetSave" data-name="' + esc(n) + '">Save</button>' : '') + '</div>';
     }
-    return '<div class="laneSetRow" data-name="' + esc(n) + '" data-type="' + esc(String(s.type)) + '" data-stored="' + esc(String(s.stored)) + '" style="margin:0 0 12px;">' + ctl +
+    return '<div class="laneSetRow" data-name="' + esc(n) + '" data-type="' + esc(String(s.type)) + '" data-stored="' + esc(String(s.stored)) + '" data-changed="' + (changed ? 'true' : 'false') + '" style="margin:0 0 12px;">' + ctl +
       (s.help ? '<div style="color:#57606a;font-size:11.5px;margin-top:2px;">' + esc(s.help) + '</div>' : '') +
       '<div class="laneSetState" style="color:#57606a;font-size:11.5px;margin-top:2px;">Now: <b>' + esc(laneSettingValueText(s, s.value)) + '</b> (' + esc(state) + '). Default: ' + esc(laneSettingValueText(s, s.default)) + '. ' + esc(laneSettingRangeText(s)) +
       (canWrite && s.stored === 'set' ? ' <a href="#" class="laneSetReset" data-name="' + esc(n) + '">Back to the default</a>' : '') + '</div>' +
@@ -42889,18 +43640,25 @@
   var LANE_SETTINGS_STATE = null;
   async function laneSettingWrite(name, body) {
     const msgId = 'laneSet_' + name + '_msg';
+    // the card this row is on (drawn again after the save: looked up fresh each time)
+    const cardOf = () => { const row = document.querySelector('.laneSetRow[data-name="' + String(name).replace(/[^A-Za-z0-9_.-]/g, '') + '"]'); return (row && row.closest('.laneSetCard')) || null; };
     try {
-      const r = await api('PUT', '/api/settings/feature-settings', body);
+      const r = await api('PUT', '/api/settings/feature-settings', body, { fieldErrorsIn: cardOf() });
       await renderFeatureSettingsCards();
       laneSettingSay(msgId, (r && r.note) || 'Saved.', false);
     } catch (e) {
       await renderFeatureSettingsCards();
       laneSettingSay(msgId, laneSettingErr(e), true);
+      // SETTINGS-PAGE-1 (2): the redrawn row carries the server's per-field line again
+      if (e && e.body && e.body.errors && typeof e.body.errors === 'object') { try { pimShowFieldErrors(e.body.errors, cardOf()); } catch (_) { } }
     }
   }
   function laneSettingBind(root) {
     if (!root || !LANE_SETTINGS_STATE) return;
     const byName = {}; (LANE_SETTINGS_STATE.settings || []).forEach(function (s) { byName[s.name] = s; });
+    // WIZARD-1: the sign-in methods are picked from the names Microsoft Entra ID uses (chips + type-to-search), not typed
+    const ram = root.querySelector('#laneSet_RequiredAuthMethods');
+    if (ram && !ram.disabled) { try { pimAttachKnownListChips(ram, PIM_STRONG_AUTH_METHODS); } catch (_) { } }
     root.querySelectorAll('.laneSetBool').forEach(function (cb) {
       cb.onchange = async function () {
         const name = cb.getAttribute('data-name'), want = !!cb.checked;
@@ -43072,8 +43830,50 @@
       } catch (e) { laneSettingSay('discoveryPolicyMsg', laneSettingErr(e), true); }
     };
   }
+  // ----- Settings: the PIM Manager website 24x7 or on demand (WEBAPP-ONDEMAND-1 point 2; SuperAdmin) ------------------------
+  // The page only STORES the choice (PUT /api/settings/webapp-alwayson); the updater applies it on its next run and the card
+  // shows what the updater last read from the app (never guessed).
+  async function renderWebAppAlwaysOnSection(host) {
+    if (!host || !isServer) return;
+    const esc = escapeHtml;
+    let st = null; try { st = await api('GET', '/api/settings/webapp-alwayson'); } catch (e) { st = null; }
+    const head = '<div class="set-card" id="setWebAppAlwaysOn"><h3 style="margin:0 0 4px;font-size:14px;">PIM Manager website: on demand or 24x7</h3>' +
+      '<div style="color:#57606a;font-size:12px;margin-bottom:6px;">On demand (the default) costs nothing while nobody uses PIM Manager; the first page after a quiet period takes a few seconds while the website starts. ' +
+      '24x7 keeps one copy running all the time, which costs more.</div>';
+    if (!st || st.stored === 'unknown') {
+      host.innerHTML = head + '<div id="webAppAlwaysOnState" style="color:#cf222e;font-size:12px;">The choice could not be read, so it is not shown and cannot be changed from here right now.</div>' + settingInfoBtn('WebAppAlwaysOn') + '</div>';
+      return;
+    }
+    const canFlip = !!st.canWrite;
+    const radio = function (val, label) {
+      return '<label style="font-weight:normal;display:block;margin-top:2px;"><input type="radio" name="webAppAlwaysOnPick" class="webAppAlwaysOnPick" value="' + val + '"' + ((st.chosen ? 'on' : 'off') === val ? ' checked' : '') + (canFlip ? '' : ' disabled') + '> ' + label + '</label>';
+    };
+    const applied = st.applied === 'unknown' ? 'not read yet' : (st.applied === 'on' ? '24x7' : 'on demand');
+    host.innerHTML = head + radio('off', 'On demand (recommended)') + radio('on', '24x7') + settingInfoBtn('WebAppAlwaysOn') +
+      '<div id="webAppAlwaysOnState" data-applied="' + esc(String(st.applied)) + '" data-pending="' + (st.pending ? '1' : '0') + '" style="font-size:12px;margin-top:4px;">Running now: <b>' + esc(applied) + '</b>' +
+      (st.appliedUtc ? ' (read ' + esc(fmtTime(st.appliedUtc)) + ')' : '') +
+      (st.pending ? ' &mdash; the updater applies your choice on its next run (within 15 minutes).' : '') + '</div>' +
+      (st.note ? '<div style="color:#9a6700;font-size:11.5px;margin-top:2px;">' + esc(String(st.note)) + '</div>' : '') +
+      (canFlip && st.stored !== 'unset' ? '<div style="font-size:11.5px;margin-top:2px;"><a href="#" id="webAppAlwaysOnReset">Back to the default</a></div>' : '') +
+      (st.canWrite ? '' : '<div style="color:#8c959f;font-size:11px;margin-top:4px;">Only a SuperAdmin can change this.</div>') +
+      '<div id="webAppAlwaysOnMsg" style="font-size:12px;margin-top:4px;"></div></div>';
+    if (!canFlip) return;
+    const write = async function (body) {
+      try {
+        const r = await api('PUT', '/api/settings/webapp-alwayson', body);
+        await renderWebAppAlwaysOnSection(host);
+        laneSettingSay('webAppAlwaysOnMsg', (r && r.note) || 'Saved.', false);
+      } catch (e) { await renderWebAppAlwaysOnSection(host); laneSettingSay('webAppAlwaysOnMsg', laneSettingErr(e), true); }
+    };
+    host.querySelectorAll('.webAppAlwaysOnPick').forEach(function (rb) {
+      rb.onchange = async function () { if (rb.checked) await write({ alwaysOn: String(rb.value) === 'on' }); };
+    });
+    const rs = document.getElementById('webAppAlwaysOnReset');
+    if (rs) rs.onclick = async function (ev) { ev.preventDefault(); await write({ reset: true }); };
+  }
   // Called once where the Settings page renders its sections.
   function renderLaneSettingsSections() {
+    renderWebAppAlwaysOnSection(document.getElementById('setWebAppAlwaysOnHost'));
     const p = document.getElementById('setProtectSwitchesHost');
     if (p) {
       p.innerHTML = '<div id="setAutoOffboardingBox"></div><div id="setReconcileRemovalBox"></div>';
@@ -44693,7 +45493,7 @@
     h += '<div id="setAdcleanWaiting" data-count="' + wn + '" style="margin:0 0 6px;">' +
          (werr ? '<span style="color:#cf222e;">The waiting groups could not be read: ' + esc(werr) + '</span>'
                : '<b>' + wn + '</b> AD group' + (wn === 1 ? '' : 's') + ' where the membership sync waits for a decision' + (wn ? ' (' + wOpen + ' without a decision)' : '') +
-                 ' <button id="setAdcleanWaitingOpen"' + (wn ? '' : ' disabled') + '>Review</button>') + '</div>';
+                 ' <button id="setAdcleanWaitingOpen"' + (wn ? '' : ' disabled title="Nothing waits for review"') + '>Review</button>') + '</div>';
     const cn = c && Array.isArray(c.candidates) ? c.candidates.length : 0;
     const rep = (c && c.report) || {};
     h += '<div id="setAdcleanCleanup" data-count="' + cn + '" style="margin:0 0 10px;">' +
@@ -44708,7 +45508,7 @@
     h += '<div id="setAdcleanServerGroups" data-count="' + sgn + '" style="margin:0 0 10px;' + (sgn ? 'padding:8px 10px;background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;' : '') + '">' +
          (sgerr ? '<span style="color:#cf222e;">The waiting list of new servers could not be read: ' + esc(sgerr) + '</span>'
                 : '<b>' + sgn + '</b> new server' + (sgn === 1 ? '' : 's') + ' wait' + (sgn === 1 ? 's' : '') + ' for a SuperAdmin\'s approval &mdash; no server group is created without it. ' +
-                  pimAdcleanServerProgressText(sga) + ' <button id="setAdcleanServerGroupsOpen"' + ((sgn || sga) ? '' : ' disabled') + '>Review</button>') + '</div>';
+                  pimAdcleanServerProgressText(sga) + ' <button id="setAdcleanServerGroupsOpen"' + ((sgn || sga) ? '' : ' disabled title="Nothing waits for review"') + '>Review</button>') + '</div>';
     h += '<h3 style="margin:10px 0 4px;font-size:14px;">Server discovery and clean-up scope</h3>';
     h += '<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">How the hybrid worker finds Windows servers, where a new server gets its local-administrator group automatically, and where old PIM groups are looked for. ' +
          'A server is always: enabled, a Windows Server, not a domain controller. A server that falls out of the filter keeps its group and its access; it only stops being listed and proposed.</div>';

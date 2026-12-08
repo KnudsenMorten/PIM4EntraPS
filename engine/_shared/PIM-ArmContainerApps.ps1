@@ -32,7 +32,7 @@ Set-StrictMode -Off
 
 # Container Apps control plane. Pinned deliberately: a floating api-version turns a silent
 # platform change into a broken updater in ~100 tenants at 03:00.
-$script:PimAcaApi = '2024-03-01'
+$script:PimAcaApi = '2025-01-01'
 
 function Get-PimAcaAppId {
     param(

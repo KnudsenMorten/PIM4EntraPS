@@ -17,6 +17,9 @@
   3. THE REMOVAL MODE OF THE DAILY RECONCILE (GET / PUT /api/settings/reconcile-removal) -- pim.Settings
      'ReconcileRemovalMode', read by the engine's own Get-PimReconcileRemovalMode. Not set = enforce (unchanged).
 
+  4. THE WEB APP 24x7 OR ON DEMAND (GET / PUT /api/settings/webapp-alwayson; WEBAPP-ONDEMAND-1 point 2) -- pim.Settings
+     'WebAppAlwaysOn'. Stored only: the UPDATER applies it (WEBAPP-ALWAYSON-APPLY-1); not set = on demand.
+
   2 and 3 are PROTECTION SWITCHES: a SuperAdmin only (an Admin is refused with the reason, on the server), every change
   needs the confirmation that says what switching does, and every change is audited. Nothing here changes what the engine
   removes while nobody changes the setting: this file never writes on a read, never writes a blank value to the removal
@@ -31,9 +34,13 @@
   guard). ASCII only. Windows PowerShell 5.1 and pwsh 7.
 #>
 
-if (-not (Get-Command Get-PimFeatureSetting -ErrorAction SilentlyContinue)) {
-    $__pimFeatSetLib = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-FeatureSettings.ps1'
-    if (Test-Path -LiteralPath $__pimFeatSetLib) { . $__pimFeatSetLib }
+# ONE load statement (nothing else runs at load): the feature-settings reader, and for 4. (WEBAPP-ONDEMAND-1 point 2) the
+# 24x7 / on-demand libraries -- each only when it is not loaded yet. The Manager stores the choice; the UPDATER applies it.
+foreach ($__pimSetLib in @(@('Get-PimFeatureSetting', 'PIM-FeatureSettings.ps1'), @('Get-PimWebAppSizingSettingName', 'PIM-WebAppSizing.ps1'), @('Get-PimWebAppAlwaysOnState', 'PIM-WebAppAlwaysOn.ps1'))) {
+    if (-not (Get-Command $__pimSetLib[0] -ErrorAction SilentlyContinue)) {
+        $__pimSetPath = Join-Path (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine') (Join-Path '_shared' $__pimSetLib[1])
+        if (Test-Path -LiteralPath $__pimSetPath) { . $__pimSetPath }
+    }
 }
 
 # ---- shared small helpers ---------------------------------------------------------------------------------------------
@@ -252,7 +259,8 @@ function Invoke-PimManagerFeatureSettingChange {
         }
         $v = Get-PimManagerSettingsBodyValue -Body $Body -Name 'value'
         $c = ConvertTo-PimFeatureSettingValue -Definition $d -Value $v -ForWrite
-        if (-not $c.valid) { return @{ status = 400; body = [ordered]@{ ok = $false; error = "$name`: $($c.error). Nothing was saved." } } }
+        # SETTINGS-PAGE-1 (2): the refusal names its field (errors.<name>), so the page puts the reason under that setting
+        if (-not $c.valid) { return @{ status = 400; body = [ordered]@{ ok = $false; error = "$name`: $($c.error). Nothing was saved."; errors = [ordered]@{ $name = "$($c.error). Nothing was saved." } } } }
         if (-not $c.set) { $reset = $true }   # an empty list / empty text IS "not set": the default applies
         else { $typed = $c.value; $json = ConvertTo-PimManagerFeatureSettingJson -Definition $d -Value $c.value }
     }
@@ -573,11 +581,67 @@ function Invoke-PimManagerReconcileRemovalChange {
 }
 
 # =======================================================================================================================
+# 4. THE WEB APP: 24x7 OR ON DEMAND (WEBAPP-ONDEMAND-1 point 2; WEBAPP-ALWAYSON-APPLY-1)
+# =======================================================================================================================
+# The Manager STORES the choice (pim.Settings 'WebAppAlwaysOn', JSON true / false; reset = null = not set). It never patches
+# its own app -- the internet-facing web identity holds no right on it: the UPDATER applies min replicas 0 / 1 and the tag
+# invardia-webapp-alwayson on its next run (at most 15 minutes) and reads it back. The card shows what the updater last read
+# (pim.Settings 'WebAppSizingFact') -- never an ARM call from here.
+function Get-PimManagerWebAppAlwaysOnPlace { 'Settings > Features & edition > PIM Manager website' }
+function Get-PimManagerWebAppAlwaysOnState {
+    <# GET /api/settings/webapp-alwayson. Reads only. stored 'unknown' when the store could not be read. Seam: -ReadSetting { param($name) }. #>
+    param([scriptblock]$ReadSetting)
+    $name = Get-PimWebAppAlwaysOnSettingName
+    try {
+        $raw = Read-PimManagerSettingsRaw -Name $name -ReadSetting $ReadSetting
+        $fact = $null; try { $fact = Read-PimManagerSettingsRaw -Name 'WebAppSizingFact' -ReadSetting $ReadSetting } catch { $fact = $null }
+        $s = Get-PimWebAppAlwaysOnState -SettingRaw $raw -Fact $fact
+    } catch {
+        $s = [ordered]@{ setting = $name; tag = (Get-PimWebAppAlwaysOnTag); stored = 'unknown'; storedError = "$($_.Exception.Message)"; chosen = $null; source = 'unknown'
+                         default = [bool](Get-PimWebAppAlwaysOnDefault); applied = 'unknown'; appliedMinReplicas = $null; appliedUtc = ''; pending = $false; note = '' }
+    }
+    $s['place'] = Get-PimManagerWebAppAlwaysOnPlace
+    $s['appliedBy'] = 'the updater, on its next run (within 15 minutes)'
+    return $s
+}
+function Invoke-PimManagerWebAppAlwaysOnChange {
+    <#
+      PUT /api/settings/webapp-alwayson { alwaysOn: true|false }  or  { reset: true } (back to the product default, on demand).
+      Returns @{ status; body }. SuperAdmin only (403, before anything is read). alwaysOn must be a real JSON boolean (400: the
+      text "false" would read as true). Written as JSON, read back, audited ('settings.webapp-alwayson'). NO ARM call: the
+      updater applies it (the response says so).
+    #>
+    param([AllowNull()][object]$Body, [scriptblock]$ReadSetting, [scriptblock]$WriteSetting)
+    $name = Get-PimWebAppAlwaysOnSettingName
+    if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) {
+        return @{ status = 403; body = [ordered]@{ ok = $false; error = 'SuperAdmin role required to choose whether the PIM Manager website runs 24x7. Nothing was saved.' } }
+    }
+    $reset = ((Get-PimManagerSettingsBodyValue -Body $Body -Name 'reset') -is [bool]) -and [bool](Get-PimManagerSettingsBodyValue -Body $Body -Name 'reset')
+    $want = Get-PimManagerSettingsBodyValue -Body $Body -Name 'alwaysOn'
+    if (-not $reset -and -not ($want -is [bool])) { return @{ status = 400; body = [ordered]@{ ok = $false; error = 'alwaysOn (true / false, a JSON boolean) is required, or reset: true. Nothing was saved.' } } }
+    $before = Get-PimManagerWebAppAlwaysOnState -ReadSetting $ReadSetting
+    if ("$($before.stored)" -eq 'unknown') { return @{ status = 500; body = [ordered]@{ ok = $false; error = "the setting could not be read, so it was NOT changed: $($before.storedError)" } } }
+    $json = $(if ($reset) { 'null' } elseif ($want) { 'true' } else { 'false' })
+    try { Write-PimManagerSettingsJson -Name $name -Json $json -MirrorValue $(if ($reset) { $null } else { [bool]$want }) -WriteSetting $WriteSetting }
+    catch { return @{ status = 500; body = [ordered]@{ ok = $false; error = "the setting was NOT saved: $($_.Exception.Message)" } } }
+    $after = Get-PimManagerWebAppAlwaysOnState -ReadSetting $ReadSetting
+    $okBack = $(if ($reset) { "$($after.stored)" -eq 'unset' } else { "$($after.stored)" -eq $(if ($want) { 'on' } else { 'off' }) })
+    if (-not $okBack) { return @{ status = 500; body = [ordered]@{ ok = $false; error = "the setting was written but reads back as '$($after.stored)'. Treat it as NOT saved." } } }
+    Write-PimManagerAuditEvent -Action 'settings.webapp-alwayson' -Target $name `
+        -Before ([ordered]@{ stored = "$($before.stored)"; chosen = $before.chosen; applied = "$($before.applied)" }) `
+        -After ([ordered]@{ stored = "$($after.stored)"; chosen = $after.chosen; applied = "$($after.applied)" }) -Result 'ok'
+    $what = $(if ($after.chosen) { '24x7 (one replica always)' } else { 'on demand (the first page after a quiet period takes a few seconds)' })
+    $note = "Saved: the PIM Manager website runs $what. The updater applies it on its next run (within 15 minutes)."
+    if ($reset) { $note = "Back to the default: $note" }
+    return @{ status = 200; body = [ordered]@{ ok = $true; note = $note; state = $after } }
+}
+
+# =======================================================================================================================
 # THE ROUTES (called from the one route block in Open-PimManager.ps1)
 # =======================================================================================================================
 function Get-PimManagerSettingsRoutePaths {
-    <# PURE. The three paths this file serves (GET and PUT each). #>
-    @('/api/settings/feature-settings', '/api/settings/auto-offboarding', '/api/settings/reconcile-removal')
+    <# PURE. The four paths this file serves (GET and PUT each). #>
+    @('/api/settings/feature-settings', '/api/settings/auto-offboarding', '/api/settings/reconcile-removal', '/api/settings/webapp-alwayson')
 }
 function Invoke-PimManagerSettingsRoute {
     <#
@@ -601,6 +665,10 @@ function Invoke-PimManagerSettingsRoute {
             '/api/settings/reconcile-removal' {
                 if ($m -eq 'GET') { $s = Get-PimManagerReconcileRemovalState; $s['canWrite'] = $canWrite; return @{ status = 200; body = $s } }
                 if ($m -eq 'PUT') { return (Invoke-PimManagerReconcileRemovalChange -Body $Body) }
+            }
+            '/api/settings/webapp-alwayson' {
+                if ($m -eq 'GET') { $s = Get-PimManagerWebAppAlwaysOnState; $s['canWrite'] = $canWrite; return @{ status = 200; body = $s } }
+                if ($m -eq 'PUT') { return (Invoke-PimManagerWebAppAlwaysOnChange -Body $Body) }
             }
         }
     } catch {

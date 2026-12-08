@@ -38,6 +38,8 @@
 Set-StrictMode -Off
 # SEC-10: keyvault-secrets-only takes WHO fixes it from the updater's move (Get-PimSkvSetupStepState) -- loaded when present.
 if (-not (Get-Command Get-PimSkvSetupStepState -ErrorAction SilentlyContinue)) { $__pimSkvLib = Join-Path $PSScriptRoot 'PIM-SecretsToKeyVault.ps1'; if (Test-Path -LiteralPath $__pimSkvLib) { . $__pimSkvLib } }
+# PRIVATE-NO-TLS-INSPECT-1: the default-route check of 'private-no-tls-inspection' (Get-PimTlsApplianceDefaultRoute)
+if (-not (Get-Command Get-PimTlsApplianceDefaultRoute -ErrorAction SilentlyContinue)) { $__pimTlsLib = Join-Path $PSScriptRoot 'PIM-TlsInspection.ps1'; if (Test-Path -LiteralPath $__pimTlsLib) { . $__pimTlsLib } }
 
 # ---------------------------------------------------------------------------------------------------------------------
 # THE STEP LIST (install-steps S1-S16). Literal-returning function: child-scope safe ($script: defaults are $null there).
@@ -47,6 +49,9 @@ function Get-PimSetupStepCatalog {
     return @(
         [ordered]@{ key = 'mail-sender';              title = 'Mail sender set up';                                  since = '2.4.0';   how = 'customer' }
         [ordered]@{ key = 'private-network';          title = 'Private network (opt-in)';                            since = '3.0.19';  how = 'support-app' }
+        # PRIVATE-NO-TLS-INSPECT-1 (framework, owner 2026-12-07): a private install whose subnets send 0.0.0.0/0 to a firewall
+        # appliance -- the customer confirms the firewall does not inspect TLS to PIM's hosts; unknown until the pool is Succeeded.
+        [ordered]@{ key = 'private-no-tls-inspection'; title = 'No TLS inspection on the firewall (private network)';  since = '3.1.84';  how = 'customer' }
         [ordered]@{ key = 'support-arm';              title = 'Support app: subscription rights';                    since = '2.4.649'; how = 'customer' }
         [ordered]@{ key = 'support-sql';              title = 'Support app: database access';                        since = '2.4.649'; how = 'support-app' }
         [ordered]@{ key = 'asbuilt-storage';          title = 'As-built storage, identity and job';                  since = '2.4.581'; how = 'updater' }
@@ -81,6 +86,10 @@ function Get-PimSetupStepCatalog {
         # store, account picker, 8-hour session, no front container, the web identity without a Key Vault role). The updater only
         # REPORTS it (engine/_shared/PIM-BuiltinAuth.ps1 Invoke-PimBuiltinAuthCheck); setup fixes it (Set-PimManagerEasyAuth.ps1).
         [ordered]@{ key = 'builtin-signin';           title = 'Microsoft built-in sign-in (the standard)';            since = '3.1.26';  how = 'support-app' }
+        # UPDATER-SWEEP-RIGHT-1 (Invardia 2026-12-08; framework RIGHTS-1.8 key live-rights-<role>): the updater's own rights, read
+        # live. 3.1.84 reads ONE of them -- EXECUTE on the support-grant sweep procedure; held = unknown (partly read, never ok)
+        # until the full RIGHTS-1.8 read of the updater's rights is built; missing = missing, granted by the Support app.
+        [ordered]@{ key = 'live-rights-updater';      title = 'Updater: its own rights (live read)';                  since = '3.1.84';  how = 'support-app' }
     )
 }
 function Get-PimSetupStepMax { return 50 }
@@ -503,6 +512,16 @@ function New-PimSetupSteps {
     elseif ($pn -eq $false) { & $set 'private-network' 'n/a' 'public environment (a private network is opt-in)' $upAt }
     else { & $set 'private-network' 'unknown' 'not read: the Container Apps environment could not be read' $upAt }
 
+    # ---- PRIVATE-NO-TLS-INSPECT-1 private-no-tls-inspection (updater: the PIM subnets' default route + the build pool) ----
+    $tr = & $ub 'tlsApplianceRoute'
+    $tp = "$(& $uf 'tlsPoolState')".Trim()
+    if ($null -eq $up) { & $set 'private-no-tls-inspection' 'unknown' $noUp $null }
+    elseif ($pn -eq $false) { & $set 'private-no-tls-inspection' 'n/a' 'public environment: no firewall exemption is needed' $upAt }
+    elseif ($pn -ne $true -or $null -eq $tr) { & $set 'private-no-tls-inspection' 'unknown' 'not read: the routes of the PIM subnets could not be read' $upAt }
+    elseif ($tr -eq $false) { & $set 'private-no-tls-inspection' 'n/a' 'no default route through a firewall appliance on the PIM subnets' $upAt }
+    elseif ($tp -eq 'Succeeded') { & $set 'private-no-tls-inspection' 'ok' 'outbound goes through a firewall appliance, and the build pool reached Succeeded through it' $upAt }
+    else { & $set 'private-no-tls-inspection' 'unknown' 'not determined: outbound goes through a firewall appliance -- confirm it does not inspect TLS to the PIM hosts; checked again when the build pool reaches Succeeded' $upAt }
+
     # ---- S3a support-arm (Invardia's own app; PIM has no read of it) -----------------------------------------------
     & $set 'support-arm' 'unknown' 'not checked by PIM: Invardia reads its own Support app''s rights' $null
 
@@ -591,7 +610,7 @@ function New-PimSetupSteps {
         $bad = @($items.Keys | Where-Object { $items[$_] -eq $false }); $unk = @($items.Keys | Where-Object { $null -eq $items[$_] })
         if ($bad.Count) { & $set 'cr8-hardening' 'missing' ("not done: $($bad -join ', ')$(if ($unk.Count) { "; not read: $($unk -join ', ')" })") $upAt }
         elseif ($unk.Count) { & $set 'cr8-hardening' 'unknown' ("not read: $($unk -join ', ')") $upAt }
-        else { & $set 'cr8-hardening' 'ok' 'registry admin user off, Key Vault purge protection on, no SAS in the update source, SQL auditing on' $upAt }
+        else { & $set 'cr8-hardening' 'ok' ("registry admin user off, Key Vault purge protection on, no SAS in the update source, SQL auditing on" + $(if ("$(& $uf 'sqlAuditKept')".Trim()) { " (the customer's own audit target is kept, PIM changed nothing: $("$(& $uf 'sqlAuditKept')".Trim()))" } else { '' })) $upAt }
     }
 
     # ---- S7/S8 sql-least-privilege, S9 updater-not-sql-admin (UpdateState.sqlAccess) --------------------------------
@@ -789,6 +808,20 @@ function New-PimSetupSteps {
         }
     }
 
+    # ---- UPDATER-SWEEP-RIGHT-1 live-rights-updater (updater: Read-PimUpdaterSupportSweepRightFact, one SQL SELECT) ------
+    # missing = the updater's database user may NOT run the support-grant sweep (named, granted by the Support app); held =
+    # unknown "partly read" -- only this one right is read yet, so never ok; the procedure not installed = n/a; not read = unknown.
+    if ($null -eq $up) { & $set 'live-rights-updater' 'unknown' $noUp $null }
+    else {
+        $lru = "$(& $uf 'updaterSweepRight')".Trim().ToLowerInvariant(); $lrd = "$(& $uf 'updaterSweepRightDetail')".Trim()
+        switch ($lru) {
+            'missing' { & $set 'live-rights-updater' 'missing' $(if ($lrd) { $lrd } else { 'missing (Invardia support grants it): EXECUTE on the support-grant sweep procedure' }) $upAt }
+            'ok'      { & $set 'live-rights-updater' 'unknown' ("not determined (partly read): $(if ($lrd) { $lrd } else { 'it may run the support-grant sweep' }); its other rights are not read yet") $upAt }
+            'n/a'     { & $set 'live-rights-updater' 'unknown' ("not determined (partly read): $(if ($lrd) { $lrd } else { 'no support-session procedures here' }); its other rights are not read yet") $upAt }
+            default   { & $set 'live-rights-updater' 'unknown' $(if ($lrd) { "not determined: $lrd" } else { 'not checked by this version' }) $upAt }
+        }
+    }
+
     # ---- assemble, in the catalog's order; validate; cap -------------------------------------------------------------
     # WAITING-CUSTOMER (framework, Invardia 2026-11-08): a step that is still MISSING and has a customer ticket recorded
     # (pim.Settings 'SetupStepTickets' { "<key>": "SUP-yyyy-nnnnn" }) reports 'waiting-customer' + ticket -- counted apart from
@@ -845,6 +878,44 @@ function Add-PimUplinkSetupStepsField {
 # ---------------------------------------------------------------------------------------------------------------------
 # THE UPDATER SIDE (I/O through seams; READ ONLY; never throws)
 # ---------------------------------------------------------------------------------------------------------------------
+function Get-PimSetupStepTlsFacts {
+    <#
+      READ ONLY. PRIVATE-NO-TLS-INSPECT-1: the facts of 'private-no-tls-inspection'. -Arm { param($method, $path, $body) }
+      (GET only). The apps subnet (-AppsSubnetId) and every agent pool's subnet of the registries in -ResourceGroupPath:
+      applianceRoute = $true when one of them sends 0.0.0.0/0 to a VirtualAppliance (Get-PimTlsApplianceDefaultRoute),
+      $false when every one was read and none does, $null when a read failed and none was found; poolState = the first
+      pool's provisioningState ('' = no pool, $null = not read).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ResourceGroupPath, [string]$AppsSubnetId = '')
+    $out = @{ applianceRoute = $null; poolState = $null }
+    if (-not (Get-Command Get-PimTlsApplianceDefaultRoute -ErrorAction SilentlyContinue)) { return $out }
+    $items = { param($a) if ($null -eq $a) { @() } elseif ($a.PSObject.Properties['value']) { @(@($a.value) | Where-Object { $_ }) } else { @($a) } }
+    $subnets = New-Object System.Collections.Generic.List[string]
+    $unread = $false
+    if ("$AppsSubnetId".Trim()) { $subnets.Add("$AppsSubnetId".Trim()) } else { $unread = $true }
+    try {
+        $pools = @()
+        foreach ($r in @(& $items (& $Arm 'GET' "$ResourceGroupPath/providers/Microsoft.ContainerRegistry/registries?api-version=2023-07-01" $null))) {
+            $pools += @(& $items (& $Arm 'GET' "$ResourceGroupPath/providers/Microsoft.ContainerRegistry/registries/$($r.name)/agentPools?api-version=2019-06-01-preview" $null))
+        }
+        $out.poolState = $(if ($pools.Count) { "$($pools[0].properties.provisioningState)".Trim() } else { '' })
+        foreach ($p in $pools) { $ps = "$($p.properties.virtualNetworkSubnetResourceId)".Trim(); if ($ps -and -not $subnets.Contains($ps)) { $subnets.Add($ps) } }
+    } catch { $unread = $true }
+    $found = $false
+    foreach ($sid in $subnets) {
+        try {
+            $sn = & $Arm 'GET' "$sid`?api-version=2023-09-01" $null
+            $rtId = "$($sn.properties.routeTable.id)".Trim()
+            if ($rtId) {
+                $rt = & $Arm 'GET' "$rtId`?api-version=2023-09-01" $null
+                if ((Get-PimTlsApplianceDefaultRoute -RouteTable $rt).appliance) { $found = $true }
+            }
+        } catch { $unread = $true }
+    }
+    $out.applianceRoute = $(if ($found) { $true } elseif ($unread) { $null } else { $false })
+    return $out
+}
+
 function Get-PimSetupStepUpdaterFacts {
     <#
       The updater's facts for setupSteps, gathered during its converge (update-job-entry step 2g) and stored in
@@ -866,7 +937,7 @@ function Get-PimSetupStepUpdaterFacts {
           [AllowNull()][string]$SourceUrl = $env:PIM_UPDATE_SOURCE_URL, [datetime]$NowUtc = [datetime]::UtcNow)
     $f = [ordered]@{ checkedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
                      privateNetwork = $null; jobsOperator = $null; webNeverRightsClear = $null; tickJobIdSet = $null
-                     acrAdminOff = $null; kvPurgeProtection = $null; sourceUrlNoSas = $null; sqlAudit = $null
+                     acrAdminOff = $null; kvPurgeProtection = $null; sourceUrlNoSas = $null; sqlAudit = $null; sqlAuditKept = ''
                      frontKey = $null; frontSqlSchema = $null; frontKvPrivate = $null; jobSelfReader = $null
                      asBuiltStorage = 'unknown'; asBuiltRights = 'unknown'; asBuiltDetail = ''
                      dbJob = 'unknown'; dbJobDetail = ''
@@ -874,25 +945,35 @@ function Get-PimSetupStepUpdaterFacts {
                      kvVaultCount = $null; kvNoPurgeCount = $null; kvSoftDelete = $null
                      secretsScanned = $null; plainSecretValues = $null; plainSecretEnv = $null
                      # BUILT-IN-AUTH-1: set by the updater from Invoke-PimBuiltinAuthCheck (ok | missing | n/a | unknown); $null = not checked
-                     builtinSignin = $null; builtinSigninDetail = '' }
+                     builtinSignin = $null; builtinSigninDetail = ''
+                     # PRIVATE-NO-TLS-INSPECT-1: a default route to a firewall appliance on the apps / pool subnet; the pool's state
+                     tlsApplianceRoute = $null; tlsPoolState = $null }
     try { $dj = Get-PimSetupStepDbJobFacts -DbInitResult $DbInit; $f.dbJob = $dj.dbJob; $f.dbJobDetail = (ConvertTo-PimSetupStepDetail -Text $dj.dbJobDetail) } catch { }
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
     $items = { param($a) if ($null -eq $a) { @() } elseif ($a.PSObject.Properties['value']) { @(@($a.value) | Where-Object { $_ }) } else { @($a) } }
     try { $cl = ConvertFrom-PimSetupConvergeLines -Lines $ConvergeLines; $f.jobsOperator = $cl.jobsOperator; $f.webNeverRightsClear = $cl.webNeverRightsClear; $f.tickJobIdSet = $cl.tickJobIdSet } catch { }
     try { $f.jobSelfReader = ConvertFrom-PimSetupJobSelfIdResult -Result $JobSelfId } catch { }
     try { $f.sqlAudit = ConvertFrom-PimSetupSqlAuditResult -Result $SqlAudit } catch { }
+    # 3.1.82 review C (2): the customer's OWN audit target was kept (nothing written) -- said in plain words on the step
+    try { if ($SqlAudit -and $SqlAudit.PSObject.Properties['foreignTarget'] -and "$($SqlAudit.foreignTarget)".Trim()) { $f.sqlAuditKept = (ConvertTo-PimSetupStepDetail -Text "$($SqlAudit.foreignTarget)") } } catch { }
     try { $f.sourceUrlNoSas = [bool](Test-PimUpdateSourceUrlNoSas -Url $SourceUrl) } catch { }
     try { $ab = Get-PimSetupStepAsBuiltFacts -AsBuiltResult $AsBuilt; $f.asBuiltStorage = $ab.asBuiltStorage; $f.asBuiltRights = $ab.asBuiltRights; $f.asBuiltDetail = (ConvertTo-PimSetupStepDetail -Text $ab.asBuiltDetail) } catch { }
     # private network: the Manager app -> its environment -> vnetConfiguration.internal
     try {
-        $app = & $Arm 'GET' "$rg/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2024-03-01" $null
+        $app = & $Arm 'GET' "$rg/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2025-01-01" $null
         $envId = "$($app.properties.managedEnvironmentId)".Trim(); if (-not $envId) { $envId = "$($app.properties.environmentId)".Trim() }
         if ($envId) {
-            $env1 = & $Arm 'GET' "$envId`?api-version=2024-03-01" $null
+            $env1 = & $Arm 'GET' "$envId`?api-version=2025-01-01" $null
             $int = ConvertTo-PimSetupStepBool $env1.properties.vnetConfiguration.internal
             $f.privateNetwork = $(if ($int -eq $true) { $true } else { $false })
+            $tlsAppsSn = "$($env1.properties.vnetConfiguration.infrastructureSubnetId)".Trim()
         }
     } catch { }
+    # PRIVATE-NO-TLS-INSPECT-1: the apps subnet and every build pool's subnet -- a 0.0.0.0/0 route to a VirtualAppliance on
+    # either = a firewall that sees all outbound traffic; the pool's provisioning state says whether it got through. READ only.
+    if ($f.privateNetwork -eq $true) {
+        try { $tf = Get-PimSetupStepTlsFacts -Arm $Arm -ResourceGroupPath $rg -AppsSubnetId "$tlsAppsSn"; $f.tlsApplianceRoute = $tf.applianceRoute; $f.tlsPoolState = $tf.poolState } catch { }
+    }
     # CR8: the registries in the resource group -- every one with the admin user off
     try {
         $regs = @(& $items (& $Arm 'GET' "$rg/providers/Microsoft.ContainerRegistry/registries?api-version=2023-07-01" $null))
@@ -922,8 +1003,8 @@ function Get-PimSetupStepUpdaterFacts {
     # SEC-10 keyvault-secrets-only: the container apps AND jobs of the resource group (ARM GET of the two lists; ARM returns a
     # secret's name and Key Vault reference, never its value). Both lists read = counts; either refused = not read ($null).
     try {
-        $apps = @(& $items (& $Arm 'GET' "$rg/providers/Microsoft.App/containerApps?api-version=2024-03-01" $null))
-        $jobs = @(& $items (& $Arm 'GET' "$rg/providers/Microsoft.App/jobs?api-version=2024-03-01" $null))
+        $apps = @(& $items (& $Arm 'GET' "$rg/providers/Microsoft.App/containerApps?api-version=2025-01-01" $null))
+        $jobs = @(& $items (& $Arm 'GET' "$rg/providers/Microsoft.App/jobs?api-version=2025-01-01" $null))
         $pc = Get-PimSetupSecretPlainCount -Resources (@($apps) + @($jobs))
         $f.secretsScanned = $pc.scanned; $f.plainSecretValues = $pc.values; $f.plainSecretEnv = $pc.env
     } catch { }

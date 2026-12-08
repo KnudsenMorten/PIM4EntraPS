@@ -550,7 +550,7 @@ function ConvertFrom-PimUpdateNowHead {
     #>
     param([AllowNull()][object]$Body)
     $b = ConvertFrom-PimUpdateNowStored $Body
-    $res = @{ ok = $false; version = ''; sequence = [int64]0; wave = ''; apply = ''; until = $null; reason = ''; force = $false }
+    $res = @{ ok = $false; version = ''; sequence = [int64]0; wave = ''; apply = ''; until = $null; reason = ''; force = $false; imagePatch = $null }
     if ($null -eq $b -or $b -is [string] -or $b -is [ValueType]) { return $res }
     $res.ok = $true
     $v = "$(Get-PimUpdateNowField $b 'version')".Trim(); if ($v -match '^\d+(\.\d+){1,5}$') { $res.version = $v }
@@ -568,6 +568,71 @@ function ConvertFrom-PimUpdateNowHead {
         $fv = Get-PimUpdateNowField $x 'force'
         $res.force = [bool]($fv -is [bool] -and $fv -and $res.apply -eq 'now')
     }
+    # IPRC-HEAD-FAST-1 (framework IMAGE-PATCH-FOR-RUNNING-CODE-1 point 4, Invardia apps/front/src/updates.ts /head): beside the
+    # ring's answer, imagePatch { version; sequence; patchOf } = Invardia has a signed image-only patch of the version this install
+    # named as running. UNSIGNED here -- only a reason to look: the signed patch manifest is verified by the install's own check
+    # (Get-PimInvardiaImagePatchChoice) before anything moves. A malformed one = none.
+    $ip = Get-PimUpdateNowField $b 'imagePatch'
+    if ($null -ne $ip -and -not ($ip -is [string]) -and -not ($ip -is [ValueType])) {
+        $iv = "$(Get-PimUpdateNowField $ip 'version')".Trim(); $io = "$(Get-PimUpdateNowField $ip 'patchOf')".Trim()
+        $isq = [int64]0; [void][int64]::TryParse("$(Get-PimUpdateNowField $ip 'sequence')".Trim(), [ref]$isq)
+        if ($iv -match '^\d+\.\d+\.\d+\.\d+$' -and $io -match '^\d+\.\d+\.\d+(\.\d+)?$' -and $isq -gt 0) { $res.imagePatch = @{ version = $iv; sequence = $isq; patchOf = $io } }
+    }
+    return $res
+}
+
+function Test-PimUpdateNowHeadPatch {
+    <#
+      PURE. IPRC-HEAD-FAST-1: may the 15-minute check START an update for the /head answer's imagePatch? Only when its patchOf
+      is EXACTLY the version this install runs and its version is a newer image-only build of it (Test-PimUpdateNowImageOnly).
+      This is the trigger only -- the update itself takes the patch only after the install's own check of the SIGNED patch
+      (Get-PimUpdateNowPatchDecision -> Get-PimInvardiaImagePatchChoice + Select-PimInvardiaRingOrPatch). @{ ok; reason }.
+    #>
+    param([AllowNull()][hashtable]$Patch, [AllowEmptyString()][string]$RunningVersion = '')
+    if ($null -eq $Patch -or -not "$($Patch.version)") { return @{ ok = $false; reason = 'no image patch offered' } }
+    $run = "$RunningVersion".Trim()
+    if ("$($Patch.patchOf)" -cne $run) { return @{ ok = $false; reason = "the offered image patch $($Patch.version) patches $($Patch.patchOf), but this install runs '$run' -- not taken" } }
+    if (-not (Test-PimUpdateNowImageOnly -Running $run -Target "$($Patch.version)")) { return @{ ok = $false; reason = "the offered $($Patch.version) is not a newer image-only build of the running $run -- not taken (a code release waits for the ring)" } }
+    return @{ ok = $true; reason = "image-only patch $($Patch.version) of the running $run (IMAGE-PATCH-FOR-RUNNING-CODE-1)" }
+}
+
+function Get-PimUpdateNowPatchDecision {
+    <#
+      IPRC-HEAD-FAST-1: the 15-minute check's approval of an image patch -- the SAME install-side check the nightly run uses
+      (Get-PimInvardiaUpdateTarget / Get-PimInvardiaCommunityTarget): the ring's manifest verified (Test-PimInvardiaManifest),
+      the offered patch checked by Get-PimInvardiaImagePatchChoice, and Select-PimInvardiaRingOrPatch decides. ok ONLY when it
+      decides 'patch' and the patch is a newer image-only build of the running version: a code release is never started here
+      (the ring's version that may be taken waits for the nightly run). Needs PIM-InvardiaUpdate.ps1. Never throws.
+      -Status / -Body = the manifest pull's answer (Pro POST /manifest or the Community channel, both with runningVersion).
+      Returns @{ ok; version; sequence; line }.
+    #>
+    param([int]$Status, [AllowNull()][object]$Body, [AllowEmptyString()][string]$PullReason = '', [AllowEmptyString()][string]$RunningVersion = '',
+          [int]$AppliedSequence = 0, [int]$Ring = -1, [ValidateSet('code', 'community')][string]$Kind = 'code', [AllowEmptyString()][string]$HighestKnownVersion = '',
+          [object[]]$TrustedKeys, [switch]$AllowDowngrade, [switch]$AllowMajor)
+    $res = @{ ok = $false; version = ''; sequence = 0; line = '' }
+    $pre = "update now: the image-only patch of the running $RunningVersion"
+    try {
+        if ($Status -eq 204) { $res.line = "$pre -- Invardia releases nothing for ring $Ring (204), so no patch either; not started"; return $res }
+        if ($Status -ne 200) { $res.line = "$pre -- the manifest could not be read ($PullReason); not started (the next slot asks again)"; return $res }
+        $run = ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion
+        if (-not $run) { $res.line = "$pre -- the running version is not known; not started"; return $res }
+        $tk = @{}; if ($PSBoundParameters.ContainsKey('TrustedKeys')) { $tk['TrustedKeys'] = $TrustedKeys }
+        $v = Test-PimInvardiaManifest -Response $Body @tk -Kind $Kind -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Ring $Ring
+        if (-not $v.ok) { $res.line = "$pre -- the ring's manifest was refused ($($v.reason)); not started"; return $res }
+        $ipx = Get-PimInvardiaAnswerField $Body 'imagePatch'
+        if ($null -eq $ipx) { $res.line = "$pre -- the manifest answer carries no imagePatch; not started"; return $res }
+        $patch = Get-PimInvardiaImagePatchChoice -ImagePatch $ipx -RunningVersion $run -AppliedSequence $AppliedSequence @tk -Kind $Kind -Ring $Ring
+        $sel = Select-PimInvardiaRingOrPatch -Verified $v -Patch $patch -RunningVersion $RunningVersion -HighestKnownVersion $HighestKnownVersion -AppliedSequence $AppliedSequence `
+                   -AllowDowngrade:$AllowDowngrade -AllowMajor:$AllowMajor -RingLabel $(if ($Kind -eq 'community') { 'the Community ring' } else { 'the ring' })
+        if ($sel.outcome -ne 'patch') {
+            if ($sel.outcome -eq 'ring') { $res.line = "$pre -- ring $Ring's $($v.version) may be taken here, and a code release is never started by the 15-minute check: the nightly run takes it$(if ($patch -and -not $patch.ok) { " ($($patch.reason))" })"; return $res }
+            $res.line = "$pre -- not taken: $($sel.reason)"; return $res
+        }
+        $pv = "$($sel.v.version)"
+        if (-not (Test-PimUpdateNowImageOnly -Running $run -Target $pv)) { $res.line = "$pre -- $pv is not a newer image-only build of $run; not started"; return $res }
+        $res.ok = $true; $res.version = $pv; $res.sequence = [int]$sel.v.sequence
+        $res.line = "update now: ring $Ring -- the verified image-only patch $pv of the running $run is rolled at once (IMAGE-PATCH-FOR-RUNNING-CODE-1: signed, patchOf $run, sequence $($sel.v.sequence); image-only path, no schema step)"
+    } catch { $res.ok = $false; $res.line = "$pre -- the check failed ($((("$($_.Exception.Message)") -split "`n")[0])); not started" }
     return $res
 }
 
@@ -618,7 +683,7 @@ function Stop-PimUpdateNowForceRuns {
       Returns @{ ok; stopped[]; failed[]; stillRunning[]; line }.
     #>
     param([string[]]$JobIds = @(), [Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
-          [int]$MaxWaitSeconds = 180, [int]$PollSeconds = 15, [string]$ApiVersion = '2024-03-01')
+          [int]$MaxWaitSeconds = 180, [int]$PollSeconds = 15, [string]$ApiVersion = '2025-01-01')
     $out = @{ ok = $false; stopped = @(); failed = @(); stillRunning = @(); line = '' }
     $live = { param($jid)
         $l = @(& $Arm 'GET' "$jid/executions?api-version=$ApiVersion")
@@ -720,7 +785,7 @@ function ConvertTo-PimUpdateNowHeadSignal {
 
 function Get-PimUpdateNowRefusalLine {
     <#
-      PURE. The ONE line for a refused /head (401 / 403 / 422). The code comes from the answer's 'error' (else a one-word
+      PURE. The ONE line for a refused /head (401 / 403 / 404 / 422). The code comes from the answer's 'error' (else a one-word
       'reason'); a 403 licence is said as a licence refusal -- never as "no route". Never echoes the key or the licence.
     #>
     param([int]$Status, [AllowNull()][object]$Body)
@@ -742,6 +807,7 @@ function Get-PimUpdateNowRefusalLine {
             if ($code) { return "update now: Invardia refused the quick check (403 $code) $tail" }
             return "update now: Invardia refused the quick check (403: the licence, the install key's binding or the ring) $tail"
         }
+        404 { return "update now: Invardia refused the quick check (404$(if ($code) { " $code" })) -- a refusal: nothing else is asked $tail" }
         422 { return "update now: Invardia refused the quick check as invalid (422$(if ($code) { " $code" })) $tail" }
     }
     return "update now: Invardia answered HTTP $Status $tail"
@@ -765,7 +831,7 @@ function Invoke-PimUpdateNowQuickCheck {
       Seams: -Head { } -> @{ status; body; error }  (UPDATE-NOW-HEAD: POST /head; the seam holds the key + licence, this
                                                        function never sees the licence)
              -Signal { param($ETag) } -> @{ status; body; etag }   (the old GET /signal: only when -Head is not given, or
-                                                       /head answered 404 -- an older Invardia; once per run)
+                                                       /head named a FORCE; a /head 404 is a refusal, never a fallback)
              -GetState { } -> the stored state   -SetState { param($o) }   -IsRunning { } -> $true | $false | $null
       -UpdateWindow (PIM_UPDATE_WINDOW) / -NightlyUtc: the window an apply='window' expedite waits for (Get-PimUpdateWindowState).
       No retry inside one execution: the next 15-minute slot is the retry.
@@ -779,7 +845,10 @@ function Invoke-PimUpdateNowQuickCheck {
           # read ONLY when a force arrives: -> @{ updates = bool; jobs = bool; updaterDisabled = bool } (overrides the three above)
           [scriptblock]$Switches)
     $res = @{ run = $false; line = ''; signal = $null; stateSaved = $false; source = ''; imageOnly = $false; securityOnly = $false
-              force = $false; forceReason = ''; forceRefused = $false; forceReport = $false; overriddenHold = $false; forceFailed = $false }
+              force = $false; forceReason = ''; forceRefused = $false; forceReport = $false; overriddenHold = $false; forceFailed = $false
+              # IPRC-HEAD-FAST-1: the run was let through by the /head answer's imagePatch (the caller approves it with
+              # Get-PimUpdateNowPatchDecision and rolls ONLY that verified patch, image-only)
+              imagePatch = $false; patchOf = ''; patchNote = '' }
     try {
         $now = $NowUtc.ToUniversalTime()
         $ringN = -1; [void][int]::TryParse("$Ring".Trim(), [ref]$ringN)
@@ -822,13 +891,13 @@ function Invoke-PimUpdateNowQuickCheck {
             if ($a -ne $b -and $SetState) { try { & $SetState ([pscustomobject]$o); $res.stateSaved = $true } catch { } }
         }
 
-        # ---- UPDATE-NOW-HEAD: POST /head first; only a 404 (an older Invardia) falls back to GET /signal, once ----------
+        # ---- UPDATE-NOW-HEAD: POST /head. RING-AUTHORITY-1 4(c): a 401 / 403 / 404 / 422 is a REFUSAL -- never a reason to
+        # ask anything else (the old "404 = an older Invardia -> GET /signal" fallback is gone: review of 3.1.82, lupd round 3).
+        # GET /signal is read only for a FORCE that /head named, or when no -Head seam is given at all (the old callers).
         $useSignal = (-not $Head)
         if ($Head) {
             $hAns = $null; try { $hAns = & $Head } catch { $hAns = $null }
             $hCode = 0; try { $hCode = [int](Get-PimUpdateNowField $hAns 'status') } catch { $hCode = 0 }
-            if ($hCode -eq 404) { $useSignal = $true; $res.source = 'signal-fallback' }
-            else {
                 $res.source = 'head'
                 if ($hCode -eq 200 -or $hCode -eq 204) {
                     $hp = $(if ($hCode -eq 200) { ConvertFrom-PimUpdateNowHead -Body (Get-PimUpdateNowField $hAns 'body') } else { @{ ok = $true; version = ''; sequence = [int64]0; wave = ''; apply = ''; until = $null; reason = '' } })
@@ -838,6 +907,19 @@ function Invoke-PimUpdateNowQuickCheck {
                     # UPDATE NOW off (security only): an image-only release is applied now even when Invardia marked it 'window'.
                     if ($hp.ok -and (-not $hp.apply -or -not $Enabled) -and (Test-PimUpdateNowImageOnly -Running $RunningVersion -Target "$($hp.version)")) {
                         $hp.apply = 'now'; $hp.reason = 'image-only security release (IMAGE-30MIN-1)'; $res.imageOnly = $true
+                    }
+                    # IPRC-HEAD-FAST-1 (framework IMAGE-PATCH-FOR-RUNNING-CODE-1 "served from the next 15-minute call"): the ring
+                    # serves another version, and /head names an image-only patch of EXACTLY the running version beside it ->
+                    # this slot starts the update for THAT patch (once per patch version: key version#sequence#now). The caller
+                    # takes it only after the install's own check of the signed patch (Get-PimUpdateNowPatchDecision) and rolls
+                    # nothing else -- never the ring's code release. Same conditions as IMAGE-30MIN-1 (no expedite, or UPDATE NOW off).
+                    if ($hp.ok -and -not $res.imageOnly -and (-not $hp.apply -or -not $Enabled) -and $null -ne $hp.imagePatch) {
+                        $hpp = Test-PimUpdateNowHeadPatch -Patch $hp.imagePatch -RunningVersion $RunningVersion
+                        if ($hpp.ok) {
+                            $hp.version = "$($hp.imagePatch.version)"; $hp.sequence = [int64]$hp.imagePatch.sequence; $hp.apply = 'now'; $hp.until = $null
+                            $hp.reason = 'image-only patch of the running code (IMAGE-PATCH-FOR-RUNNING-CODE-1)'; $hp.force = $false
+                            $res.imageOnly = $true; $res.imagePatch = $true; $res.patchOf = "$($hp.imagePatch.patchOf)"
+                        } else { $res.patchNote = $hpp.reason }
                     }
                     if ($hp.ok) { $sig = ConvertTo-PimUpdateNowHeadSignal -Head $hp -Previous $prevSig -NowUtc $now }
                     else { $sigNote = 'the quick-check answer could not be read' }
@@ -852,7 +934,7 @@ function Invoke-PimUpdateNowQuickCheck {
                             if ($fp.ok -and $fp.force -and $fp.updateNow) { $fp.source = 'signal-force'; $sig = $fp; $newEtag = "$(Get-PimUpdateNowField $fAns 'etag')".Trim() }
                         }
                     }
-                } elseif ($hCode -in @(401, 403, 422)) {
+                } elseif ($hCode -in @(401, 403, 404, 422)) {
                     & $save (Get-PimUpdateNowRefusalLine -Status $hCode -Body (Get-PimUpdateNowField $hAns 'body')); return $res
                 } else {
                     $hErr = "$(Get-PimUpdateNowField $hAns 'error')".Trim()
@@ -861,7 +943,6 @@ function Invoke-PimUpdateNowQuickCheck {
                                  elseif ($hCode -eq 429) { 'Invardia asked to wait (429)' }
                                  else { "Invardia answered HTTP $hCode" })
                 }
-            }
         }
         if ($useSignal) {
             if (-not $res.source) { $res.source = 'signal' }
@@ -883,7 +964,8 @@ function Invoke-PimUpdateNowQuickCheck {
         if (-not $sig.updateNow) {
             if ($isHead) {
                 $hv = "$($sig.version)"
-                & $save $(if ($hv) { "update now: Invardia's head for ring $ringN is $hv with no expedite -- nothing to do (the nightly run covers it)" } else { "update now: Invardia's head for ring $ringN names no version -- nothing to do" })
+                $pn = $(if ($res.patchNote) { " ($($res.patchNote))" } else { '' })
+                & $save $(if ($hv) { "update now: Invardia's head for ring $ringN is $hv with no expedite -- nothing to do (the nightly run covers it)$pn" } else { "update now: Invardia's head for ring $ringN names no version -- nothing to do$pn" })
             } else { & $save 'update now: no update-now signal for this environment -- nothing to do' }
             return $res
         }
@@ -958,7 +1040,7 @@ function Invoke-PimUpdateNowQuickCheck {
         if ($null -ne $handled -and $handled -eq $raised) {
             & $save ("update now: this signal (raised {0:u}) was acted on at {1} -- not again (a failed update is retried by the nightly run)" -f $raised, "$(Get-PimUpdateNowField $st 'startedUtc')"); return $res
         }
-        $who = $(if ($isHead -and $res.imageOnly) { "ring $ringN (image-only security release, applied at once)" } elseif ($isHead) { "ring $ringN (expedite $($sig.apply))" } elseif ($sig.scope -eq 'environment') { 'this environment' } else { "ring $ringN" })
+        $who = $(if ($isHead -and $res.imagePatch) { "ring $ringN (image-only patch of the running $($res.patchOf), applied at once)" } elseif ($isHead -and $res.imageOnly) { "ring $ringN (image-only security release, applied at once)" } elseif ($isHead) { "ring $ringN (expedite $($sig.apply))" } elseif ($sig.scope -eq 'environment') { 'this environment' } else { "ring $ringN" })
         $cmp = Compare-PimUpdateNowVersion -A $sig.version -B $RunningVersion
         if ($null -eq $cmp) { & $save "update now: signal for $who, but the version ('$($sig.version)') or the installed version ('$RunningVersion') cannot be read -- not started"; return $res }
         if ($cmp -le 0) { & $save "update now: signal for $who names $($sig.version); this environment already runs $RunningVersion -- nothing to do"; return $res }
@@ -979,7 +1061,7 @@ function Invoke-PimUpdateNowQuickCheck {
         # L-F14 (3.1.76 release review A): the quick check leaves 'not-started' -- 'starting' is written only by the handled
         # mark (Set-PimUpdateNowHandled -ForceStarting), i.e. after the ring approved the version AND the running runs were stopped
         $fTag =$(if ($res.force) { " -- FORCED ($(if ($res.forceReason) { "by the owner: $($res.forceReason)" } else { 'by the owner' }))$(if ($res.overriddenHold) { ', past the update hold' })" } else { '' })
-        & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion$fTag -- checking the ring's approval" -f $raised)
+        & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion$fTag -- $(if ($res.imagePatch) { 'checking the signed patch (the install''s own check)' } else { 'checking the ring''s approval' })" -f $raised)
         return $res
     } catch {
         $res.run = $false; $res.line = "update now: the check failed quietly ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing started"
@@ -1248,7 +1330,7 @@ function Invoke-PimUpdateNowSelfCronUpdate {
       -Arm { param($Method, $Path, $Body) }   (the path carries its api-version)
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$JobName,
-          [Parameter(Mandatory)][scriptblock]$Arm, [bool]$Enabled = $false, [string]$ApiVersion = '2024-03-01',
+          [Parameter(Mandatory)][scriptblock]$Arm, [bool]$Enabled = $false, [string]$ApiVersion = '2025-01-01',
           [int[]]$BusyWaits = @(20, 20, 20), [scriptblock]$Sleep)
     $res = @{ ok = $true; changed = $false; action = 'none'; detail = '' }
     $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName`?api-version=$ApiVersion"

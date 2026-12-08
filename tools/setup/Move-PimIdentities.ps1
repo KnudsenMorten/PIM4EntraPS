@@ -15,9 +15,10 @@
     identity -> Graph app roles + PIM groups + directory roles -> Azure role assignments -> Key Vault access policies ->
     database user (the in-network database job) -> attach + switch the settings on each app / job -> PROOF (the web app's
     new revision healthy and signing in as the new identity; the engine: one tick run Succeeded; another job: its next run
-    after the switch) -> only then the old identity's copied rights are removed (a system-assigned identity stays enabled
-    with its rights stripped; a shared user-assigned identity is detached from the app, and its rights go only when nothing
-    in the group still uses it).
+    after the switch) -> the install record names the new identity (the docs and database jobs: written by one run of the
+    database job and read back) -> only then the old identity's copied rights are removed (a system-assigned identity stays
+    enabled with its rights stripped; a shared user-assigned identity is detached from the app, and its rights go only when
+    nothing in the group still uses it). While the install record still names the old identity nothing old is removed.
   A failure at any step stops the run and writes a rollback record (everything done, in order, with the exact undo command).
   A right at the tenant root where the Support app has no root User Access Administrator is a CUSTOMER step (the exact
   command is printed); the role does not switch until it reads back. -WhatIf writes nothing.
@@ -46,10 +47,6 @@
   The roles whose job the script starts once for the proof. Default: engine (one tick).
 .PARAMETER NoCleanup
   Stop after the proof; the old rights stay (a later run without it removes them).
-.PARAMETER RootLater
-  When a right at the tenant root cannot be granted here (only the customer can grant it), the move still goes ahead
-  with every other right. The root right stays an open customer step, printed with its command. Without this switch
-  the move stops before anything is switched.
 .PARAMETER NeedOnly
   From a SHARED identity (user-assigned, worn by several apps / jobs) copy only the rights the role needs (the product's
   rights map per role); every right left behind is listed as "not copied". The SQL admin group is never copied to a role
@@ -86,8 +83,6 @@ param(
     [string[]]$PimGroupNames = @(),
     [string[]]$StartJobRoles = @('engine'),
     [switch]$NoCleanup,
-    # a right at the tenant root the customer has not granted yet: move anyway; it stays an OPEN customer step
-    [switch]$RootLater,
     [string]$LogDir = '',
     # framework 12.11c x 4.3 (Invardia 2026-11-08): from a SHARED identity copy only what the role needs; the rest is listed
     [switch]$NeedOnly,
@@ -96,7 +91,9 @@ param(
     [scriptblock]$Graph,
     [scriptblock]$DbInit, [scriptblock]$Http,
     [scriptblock]$Prove,
-    [scriptblock]$Sleep
+    [scriptblock]$Sleep,
+    # MOVE-IDENTITIES-INSTALLNAMES-1 test seam: the install-record write (default: the database job)
+    [scriptblock]$InstallNames
 )
 $ErrorActionPreference = 'Stop'
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -159,9 +156,9 @@ try {
         # item 21 (c): the WEB proof checks the hosted front itself (/ -> the sign-in, /api -> 401) -- the library takes it as a seam
         # one GET, redirects NOT followed (Invoke-WebRequest -MaximumRedirection 0 threw "Operation is not valid due to the
         # current state of the object" on the front's 302, internal 2026-11-08): .NET HttpClient, status + Location back
-        $mvHttp = if ($Http) { $Http } else { { param($url) $hh = [System.Net.Http.HttpClientHandler]::new(); $hh.AllowAutoRedirect = $false; $hc = [System.Net.Http.HttpClient]::new($hh); $hc.Timeout = [TimeSpan]::FromSeconds(30)
+        $mvHttp = if ($Http) { $Http } else { { param($url) $hh = [System.Net.Http.HttpClientHandler]::new(); $hh.AllowAutoRedirect = $false; $hc = [System.Net.Http.HttpClient]::new($hh); $hc.Timeout = [TimeSpan]::FromSeconds(120)
                 try { $rsp = $hc.GetAsync($url).GetAwaiter().GetResult(); @{ status = [int]$rsp.StatusCode; location = "$($rsp.Headers.Location)"; error = '' } } catch { @{ status = 0; location = ''; error = "$($_.Exception.Message)" } } finally { $hc.Dispose() } } }
-        $mvRec = Invoke-PimIdentityMoveRole -Plan $plan -Role $ro -Arm $Arm -Graph $Graph -DbInit $DbInit -Prove $Prove -Sleep $Sleep -StartJobRoles $StartJobRoles -DryRun:$dry -NoCleanup:$NoCleanup -RootLater:$RootLater -Http $mvHttp
+        $mvRec = Invoke-PimIdentityMoveRole -Plan $plan -Role $ro -Arm $Arm -Graph $Graph -DbInit $DbInit -Prove $Prove -Sleep $Sleep -StartJobRoles $StartJobRoles -DryRun:$dry -NoCleanup:$NoCleanup -Http $mvHttp -InstallNames $InstallNames
         $records.Add($mvRec)
         foreach ($mvStep in @($mvRec.steps.ToArray())) {
             $mvLine = '  [' + [string]$mvStep.step + '] ' + [string]$mvStep.what

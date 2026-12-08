@@ -37,7 +37,7 @@
 # script scope, where a pin set here would be $null.
 function Get-PimReturnRouteApi {
     param([ValidateSet('net', 'rg', 'aca')][string]$Kind)
-    switch ($Kind) { 'net' { 'api-version=2023-09-01' } 'rg' { 'api-version=2021-04-01' } default { 'api-version=2024-03-01' } }
+    switch ($Kind) { 'net' { 'api-version=2023-09-01' } 'rg' { 'api-version=2021-04-01' } default { 'api-version=2025-01-01' } }
 }
 function Get-PimReturnRouteTableName { return 'rt-pim' }   # literal-returning: child-scope safe
 function Get-PimReturnRouteTagNames { return @{ ranges = 'pim-return-ranges'; firewall = 'pim-return-firewall' } }

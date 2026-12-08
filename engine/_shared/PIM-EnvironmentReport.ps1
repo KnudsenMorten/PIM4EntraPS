@@ -414,7 +414,7 @@ function Get-PimEnvironmentReport {
         $acrN = ("$(Get-PimEnvReportField $c 'registry')".Trim() -replace '(?i)\.azurecr\.io.*$', ''); if ($acrN) { $cands.Add([pscustomobject]@{ id = "$rgId/providers/Microsoft.ContainerRegistry/registries/$acrN"; name = $acrN; type = 'Microsoft.ContainerRegistry/registries'; location = ''; createdTime = ''; source = 'configuration' }) }
     }
     $apiFor = @{
-        'microsoft.app/containerapps' = '2024-03-01'; 'microsoft.app/jobs' = '2024-03-01'; 'microsoft.app/managedenvironments' = '2024-03-01'
+        'microsoft.app/containerapps' = '2025-01-01'; 'microsoft.app/jobs' = '2025-01-01'; 'microsoft.app/managedenvironments' = '2025-01-01'
         'microsoft.sql/servers' = '2021-11-01'; 'microsoft.keyvault/vaults' = '2023-07-01'; 'microsoft.containerregistry/registries' = '2023-07-01'
         'microsoft.storage/storageaccounts' = '2023-01-01'; 'microsoft.network/natgateways' = '2023-09-01'; 'microsoft.network/privateendpoints' = '2023-09-01'
         'microsoft.network/virtualnetworks' = '2023-09-01'; 'microsoft.network/publicipaddresses' = '2023-09-01'

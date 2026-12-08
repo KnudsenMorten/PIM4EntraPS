@@ -25,8 +25,8 @@ levels:
 ## When you want help
 
 1. Run Invardia's setup script for the Support app (published at https://invardia.com/support/) and choose a level.
-2. For database work, a Global Administrator or Privileged Role Administrator adds the Support app to the SQL admin
-   group. That is an Entra change; nobody needs to be inside the database first.
+2. Give it access to this installation with `Grant-PimSupportAccess.ps1`. The app gets its own read-only user in the PIM
+   database. It is never made a member of the database admin group.
 3. Invardia works on your case. When it is done, switch the app off or remove it.
 
 ## Levels
@@ -36,6 +36,29 @@ levels:
 | As-built | Start the one as-built job and read the PDF it writes (the installation's configuration, without people, user names or secrets). The PDF is deleted after 24 hours. |
 | Troubleshoot | Read-only Graph and Azure on the scopes you name; read the PIM database |
 | Setup | Install and repair on your behalf. Tier-0 equivalent: grant it for an install or repair, then lower it |
+
+## Your consent in the database
+
+How far support may go in the PIM database is your consent, set in the Invardia customer portal. Only you change it.
+
+| Consent | Database access |
+|---|---|
+| None | No Support database user; PIM Manager removes it |
+| Read only | The read-only database user. Never admin rights, in or out of a support session |
+| Troubleshoot | The read-only database user. No admin rights |
+| Setup | The read-only database user, and the database owner role only inside an open support session with a ticket, for at most 8 hours; it ends by itself |
+
+## Fixes by Invardia support
+
+Under **Settings > Manager access & roles > Support access**, a SuperAdmin chooses how a fix that Invardia support
+makes on a ticket is applied:
+
+- **Wait for approval by your admins (default):** the fix waits on the Approvals page until an Admin or SuperAdmin
+  approves or rejects it. Your admins get a mail that it is waiting.
+- **Apply automatically:** the fix is applied at once. Your admins get a mail for it.
+
+Either way, every fix carries the ticket number, goes through the same checks as your own changes and is written to the
+audit trail.
 
 ## How Invardia works through it
 
@@ -51,7 +74,8 @@ levels:
 ## The credential
 
 The Support app is the only identity in the product allowed a client secret, and only for setup and support, never
-for the runtime. For customers it expires after 90 days. Invardia keeps it in its support Key Vault. An optional
+for the runtime. You choose how long it lives (1 to 730 days, 90 if you do not choose). Invardia keeps it in its
+support Key Vault. An optional
 Conditional Access policy can restrict the app to Invardia's support address.
 
 ## How you end it

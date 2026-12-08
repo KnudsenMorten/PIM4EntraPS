@@ -190,6 +190,7 @@ if (-not $sqlTierChosen) { $SqlServiceObjective = $sqlTierDefault }
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-Rest.ps1')
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ArmSetup.ps1')
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ReturnRoute.ps1')   # rule 11d: the return route
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-TlsInspection.ps1') # PRIVATE-NO-TLS-INSPECT-1: a failed pool behind a firewall appliance names TLS inspection
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 . (Join-Path $PSScriptRoot '_PimRegions.ps1')            # BUG-300: the SQL region check after Microsoft.Sql is registered
 $null = Start-PimScriptRun -Script 'New-PimHostingPrerequisites'
@@ -630,13 +631,19 @@ if ("$AcrAgentPoolName".Trim()) {
     Write-Host "[5c] acr agent pool $AcrAgentPoolName ..." -ForegroundColor Yellow
     if ($AcrSku -ne 'Premium') { throw "-AcrAgentPoolName needs a Premium registry (this one is $AcrSku): agent pools are a Premium feature." }
     $poolState = "$((Get-PimArmAcrAgentPool -SubscriptionId $SubscriptionId -ResourceGroup $rg -Registry $acr -Name $AcrAgentPoolName -ErrorAsNull).properties.provisioningState)"
+    if (-not (Get-Command Remove-PimAcrBuildPoolForRecreate -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-AcrBuild.ps1') }
+    # every pool call below goes through the installer's own ARM helper (Invoke-PimSetupArm); a GET 404 reads as $null
+    $poolArmNew = { param($m, $p, $b, $api) if ($null -ne $b) { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion $api } else { Invoke-PimSetupArm -Method $m -Path $p -ApiVersion $api -NotFoundOk } }
     # framework installer rule 15 (2026-11-04): a pool whose create ended Failed / Canceled is NOT an existing pool -- it is
     # removed and made again on this run (a resume), never printed as if it were there
     if ("$poolState".Trim() -in 'Failed', 'Canceled') {
         Write-Warning "    the build pool '$AcrAgentPoolName' is '$poolState' from an earlier run -- removing it and creating it again"
         $poolPath = Get-PimArmResourceId $SubscriptionId $rg 'Microsoft.ContainerRegistry/registries' $acr "agentPools/$AcrAgentPoolName"
-        try { [void](Invoke-PimSetupArm -Method DELETE -Path $poolPath -ApiVersion (Get-PimSetupApiVersion acrPool)) } catch { Write-PrereqRestNote $_.Exception.Message }
-        for ($pw = 0; $pw -lt 60 -and "$((Get-PimArmAcrAgentPool -SubscriptionId $SubscriptionId -ResourceGroup $rg -Registry $acr -Name $AcrAgentPoolName -ErrorAsNull).properties.provisioningState)".Trim(); $pw++) { Start-Sleep -Seconds 10 }
+        # POOL-RECREATE-WAIT-1: DELETE, wait for 404, then a fixed pause (>= 180 s) -- Azure is still removing the old
+        # pool's storage queue when the GET first reads 404, and a create in that window fails "409 QueueBeingDeleted"
+        Write-Host "    waiting for the old pool to go, then $(Get-PimAcrPoolRecreatePauseSeconds) s while Azure removes its queue ..."
+        $poolRm = Remove-PimAcrBuildPoolForRecreate -PoolPath $poolPath -Arm $poolArmNew
+        if (-not $poolRm.ok) { throw "the build pool '$AcrAgentPoolName' is still being deleted ($($poolRm.reason)) -- run the install again in a few minutes; it is not created over a pool that is going." }
         $poolState = ''
     }
     if (-not "$poolState".Trim()) {
@@ -656,15 +663,20 @@ if ("$AcrAgentPoolName".Trim()) {
         # BUILDPOOL-11G-RECREATE (2026-11-05): Azure REFUSES to create a pool with count 0 (400 AgentPoolInvalidCount); a
         # PATCH of an existing pool to 0 is accepted. New-PimAcrBuildPoolIdle creates it with 1 instance, waits for
         # Succeeded (up to 30 minutes), then sets it to -AcrAgentPoolCount and reads tier / count / subnet back.
-        if (-not (Get-Command New-PimAcrBuildPoolIdle -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-AcrBuild.ps1') }
-        $poolArmNew = { param($m, $p, $b, $api) if ($null -ne $b) { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion $api } else { Invoke-PimSetupArm -Method $m -Path $p -ApiVersion $api -NotFoundOk } }
         $poolNewPath = Get-PimArmResourceId $SubscriptionId $rg 'Microsoft.ContainerRegistry/registries' $acr "agentPools/$AcrAgentPoolName"
-        $poolMk = New-PimAcrBuildPoolIdle -PoolPath $poolNewPath -Location $poolLoc -Tier $AcrAgentPoolTier -Count $AcrAgentPoolCount -SubnetId $poolSubnetId -Arm $poolArmNew
+        # POOL-RECREATE-WAIT-1: a create that fails "QueueBeingDeleted" waits and is made once more; any other failure is
+        # not retried and carries Azure's own statusMessage (activity log) in $poolMk.reason / .detail
+        $poolMk = New-PimAcrBuildPoolAfterDelete -PoolPath $poolNewPath -Location $poolLoc -Tier $AcrAgentPoolTier -Count $AcrAgentPoolCount -SubnetId $poolSubnetId -Arm $poolArmNew
+        if ($poolMk.retried) { Write-Host "    the first create met Azure still removing the old pool's queue (QueueBeingDeleted) -- waited and created once more" }
         if (-not $poolMk.ok -and $poolMk.stage -in 'put', 'provision') { Write-PrereqRestNote $poolMk.reason }
         $poolState = "$((Get-PimArmAcrAgentPool -SubscriptionId $SubscriptionId -ResourceGroup $rg -Registry $acr -Name $AcrAgentPoolName -ErrorAsNull).properties.provisioningState)"
-        if (-not "$poolState".Trim()) { throw "the ACR agent pool '$AcrAgentPoolName' was NOT created -- see the failure above. Without it 'az acr build' cannot reach a private registry." }
+        $poolWhy = $(if ("$($poolMk.detail)".Trim()) { " Azure says: $($poolMk.detail)" } elseif (-not $poolMk.ok) { " ($($poolMk.reason))" } else { '' })
+        if (-not "$poolState".Trim()) { throw "the ACR agent pool '$AcrAgentPoolName' was NOT created.$poolWhy Without it 'az acr build' cannot reach a private registry." }
         # rule 15: awaited to Succeeded (New-PimAcrBuildPoolIdle waits up to 1800 s); anything else is said, and the next run makes it again
-        if ("$poolState".Trim() -ne 'Succeeded') { throw "the ACR agent pool '$AcrAgentPoolName' ended '$poolState', not Succeeded (waited up to 30 minutes) -- run the install again: a Failed pool is removed and made again." }
+        # PRIVATE-NO-TLS-INSPECT-1 point 3 of the item: behind a firewall appliance (0.0.0.0/0 -> VirtualAppliance) the first thing
+        # to check is TLS inspection -- the pool's build agents fail inside Microsoft's deployment with no reason given
+        $poolTls = $(if ("$($ob.how)" -match 'VirtualAppliance') { ' First check TLS inspection: ' + (Get-PimTlsInspectionMessage -HostName 'the build pool''s hosts' -Subnet 'pool' -SubnetLabel "$PrivateEndpointSubnetName") + '.' } else { '' })
+        if ("$poolState".Trim() -ne 'Succeeded') { throw "the ACR agent pool '$AcrAgentPoolName' ended '$poolState', not Succeeded (waited up to 30 minutes).$poolWhy$poolTls Run the install again: a Failed pool is removed and made again." }
         # the pool is there and usable; one that could not be set back to its idle count (or reads back otherwise) is ONE
         # warning -- it is billed while it runs, and the updater's converge sets it to 0 on its next run
         if (-not $poolMk.ok -and $poolMk.stage -eq 'scale') { Write-Warning "    $(Get-PimAcrBuildPoolScaleUpLine -PoolName $AcrAgentPoolName -Reason $poolMk.reason)" }

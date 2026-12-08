@@ -33,7 +33,7 @@
       Invoke-PimJobRename            APPLY one role: create (Manual) -> copy rights -> prove one run -> switch -> disable old
       ConvertTo-PimJobRenameReport   the plain per-install plan text for Invardia's approval
 
-    Container Apps job API shapes assumed (api-version 2024-03-01, the version the rest of PIM uses):
+    Container Apps job API shapes assumed (api-version 2025-01-01, the version the rest of PIM uses):
       properties.configuration.triggerType  'Schedule' | 'Manual' | 'Event'
       properties.configuration.scheduleTriggerConfig  { cronExpression; parallelism; replicaCompletionCount }
       properties.configuration.manualTriggerConfig    { parallelism; replicaCompletionCount }
@@ -53,7 +53,7 @@ if (-not (Get-Command New-PimInstallNamesRecord -ErrorAction SilentlyContinue)) 
     if (Test-Path -LiteralPath $__pimJrNames) { . $__pimJrNames }
 }
 
-function Get-PimJobRenameApi { <# PURE. The ARM api-versions (a literal: child-scope safe). #> return @{ aca = '2024-03-01'; auth = '2022-04-01'; rg = '2021-04-01' } }
+function Get-PimJobRenameApi { <# PURE. The ARM api-versions (a literal: child-scope safe). #> return @{ aca = '2025-01-01'; auth = '2022-04-01'; rg = '2021-04-01' } }
 
 function Get-PimJobRenameMap {
     <#

@@ -96,7 +96,7 @@ function Resolve-PimPrereqEngineIdentity {
         if ((Get-Command Test-PimInstallNameIsRole -ErrorAction SilentlyContinue) -and (Test-PimInstallNameIsRole -Role engine -Name $TickJobName)) { $jobNames = @(Get-PimInstallNameCandidates -Role engine -Preferred $TickJobName) }
         $job = $null
         for ($ji = 0; $ji -lt $jobNames.Count; $ji++) {
-            try { $job = Invoke-PimArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($jobNames[$ji])" -ApiVersion '2024-03-01'; $TickJobName = $jobNames[$ji]; break }
+            try { $job = Invoke-PimArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($jobNames[$ji])" -ApiVersion '2025-01-01'; $TickJobName = $jobNames[$ji]; break }
             catch { if ($ji -lt ($jobNames.Count - 1) -and "$($_.Exception.Message)" -match '(?i)\b404\b|NotFound|was not found') { continue }; throw }
         }
         $pick = Select-PimPrereqTickJobIdentity -Job $job -JobName $TickJobName

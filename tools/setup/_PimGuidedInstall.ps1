@@ -21,6 +21,8 @@ $script:PimInstallGuid = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-InstallNames.ps1')
 # framework installer rule 11d (2026-11-04): the return route's checks and its hand-off line -- pure, no side effects.
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-ReturnRoute.ps1')
+# PRIVATE-NO-TLS-INSPECT-1 (framework, owner 2026-12-07): the no-TLS-inspection host list per subnet -- pure, no side effects.
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-TlsInspection.ps1')
 
 # The stable step ids (the status page and support tickets refer to them) and their titles in customer language.
 # Order = run order. DeployAll's 'appreg' step is never shown: a guided install runs on managed identities only.
@@ -111,11 +113,97 @@ function New-PimInstallEvent {
 }
 
 function Get-PimInstallToken {
-    <# PURE. A short, stable, lower-case name token from the install id (6 hex chars of its SHA-256). #>
-    param([Parameter(Mandatory)][string]$InstallId)
+    <#
+      PURE. A stable, lower-case name token from the install id: the first -Length hex characters of its SHA-256.
+      GLOBAL-NAME-TOKEN-1 (framework 12.11d, owner 2026-12-04; PIM 3.1.82): 12 hex (48 bits) for every NEW install -- a 6-hex
+      token (24 bits) gives about 3 % odds of a clash somewhere in a 1,000-install fleet. -Length 6 = the token installs made
+      before 3.1.82 carry (the first 6 of the same 12): Resolve-PimInstallNameToken keeps it for them (Azure cannot rename).
+    #>
+    param([Parameter(Mandatory)][string]$InstallId, [ValidateSet(6, 12)][int]$Length = 12)
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$InstallId".Trim().ToLowerInvariant())) } finally { $sha.Dispose() }
-    return (-join ($h[0..2] | ForEach-Object { $_.ToString('x2') }))
+    return (-join ($h[0..(($Length / 2) - 1)] | ForEach-Object { $_.ToString('x2') }))
+}
+
+function Test-PimInstallTokenShape {
+    <# PURE. A name token PIM accepts: 6 hex (installs before 3.1.82) or 12 hex (GLOBAL-NAME-TOKEN-1), lower case. #>
+    param([AllowEmptyString()][AllowNull()][string]$Token)
+    return ("$Token" -cmatch '^(?:[0-9a-f]{6}|[0-9a-f]{12})$')
+}
+
+function Resolve-PimInstallNameToken {
+    <#
+      GLOBAL-NAME-TOKEN-1 (framework 12.11d, owner 2026-12-04): WHICH token this install's globally unique names carry.
+        * -Pinned (the answers' installToken, a recorded token) of a valid shape (6 or 12 hex) -> kept as it is ('recorded');
+        * an EXISTING or half-done install: its database server or registry is found IN ITS OWN resource group under the
+          12-hex name -> 12 ('existing'), else under the 6-hex name of the SAME install id -> 6 ('existing', kept: Azure
+          cannot rename, and a resumed install never gets a second set of names);
+        * nothing found (a NEW install: the resource group is not there, or holds none of these names) -> 12 hex ('new').
+        * a read that FAILED (401 / 403 / 429 / 5xx / network -- anything but a plain "not found") -> STOP (stop = $true): the
+          12-hex names are NEVER used then, nothing is created; the reason says what to grant and that a resume asks again
+          (review B 3.1.82: a rerun of a pre-3.1.82 install must never get a second database / registry / vault).
+      -Exists { param($Kind, $Name) } -> $true / $false for a resource of that kind ('sql' | 'acr' | 'kv') and name in the
+      install's resource group (a read; never a create); it THROWS when the read failed. Probed: sql-pim-, acrpim, kv-pim-
+      with 12 hex AND with 6 hex -- BOTH sets, always (review of 3.1.82, lupd round 3, as SI Select-SISetupExistingName):
+      names of BOTH tokens in the group = STOP in plain words (setup cannot tell which set is this install's; it never makes
+      a third). Returns @{ token; length; source; reason; stop }. The token is never re-derived for an existing install from
+      anything but its own resources, the answers' installToken (-Pinned), or the token ITS state file recorded (-Recorded).
+      -ReadError: the caller's ONE read of the resource group FAILED (framework GLOBAL-NAME-TOKEN-1, precise 2026-12-04: "a
+      FAILED read of the existing resources (any error but a clear 'not found') STOPS the install") -- STOP whatever else is
+      known, a pinned / recorded token included (review of 3.1.82, lupd round 3: a pinned token skipped the read check, and a
+      later step then called the install's own vault "taken" and advised a new -InstallId = a second set of names).
+      -Recorded (the state file's token) is accepted only when it IS this install id's token (Get-PimInstallToken -Length 12
+      or 6); a token of another install id is ignored and the group is probed (review of 3.1.82, lupd round 3).
+    #>
+    param([Parameter(Mandatory)][string]$InstallId, [scriptblock]$Exists, [AllowEmptyString()][AllowNull()][string]$Pinned = '',
+          [AllowEmptyString()][AllowNull()][string]$Recorded = '', [AllowEmptyString()][AllowNull()][string]$ReadError = '')
+    $new = Get-PimInstallToken -InstallId $InstallId -Length 12
+    $old = Get-PimInstallToken -InstallId $InstallId -Length 6
+    $readStop = {
+        param($why)
+        @{ token = ''; length = 0; source = 'unknown'; stop = $true
+           reason = "the resource group could not be read to find this install's names ($why) -- nothing was created. Give the signed-in account Reader (or more) on the resource group, then run the same command again with -Resume; the names are decided only from a read that worked" }
+    }
+    if ("$ReadError".Trim()) { return (& $readStop ((("$ReadError".Trim()) -split "`n")[0])) }
+    $p = "$Pinned".Trim().ToLowerInvariant()
+    if (Test-PimInstallTokenShape -Token $p) { return @{ token = $p; length = $p.Length; source = 'recorded'; reason = "the install's recorded name token ($($p.Length) hex) is kept"; stop = $false } }
+    $r = "$Recorded".Trim().ToLowerInvariant()
+    $note = ''
+    if (Test-PimInstallTokenShape -Token $r) {
+        if ($r -ceq $new -or $r -ceq $old) { return @{ token = $r; length = $r.Length; source = 'recorded'; reason = "the install's recorded name token ($($r.Length) hex) is kept"; stop = $false } }
+        $note = ' (a recorded token that is not this install id''s was ignored)'
+    }
+    if ($Exists) {
+        $found = @{ 12 = @(); 6 = @() }
+        foreach ($set in @(@{ t = $new; len = 12 }, @{ t = $old; len = 6 })) {
+            foreach ($c in @(@('sql', "sql-pim-$($set.t)"), @('acr', "acrpim$($set.t)"), @('kv', "kv-pim-$($set.t)"))) {
+                $hit = $false
+                try { $hit = [bool](& $Exists $c[0] $c[1]) }
+                catch { return (& $readStop ((("$($_.Exception.Message)") -split "`n")[0])) }
+                if ($hit) { $found[$set.len] += $c[1] }
+            }
+        }
+        if ($found[12].Count -and $found[6].Count) {
+            return @{ token = ''; length = 0; source = 'ambiguous'; stop = $true
+                      reason = "the resource group holds names of BOTH of this install's tokens ($((@($found[12]) + @($found[6])) -join ', ')), and setup cannot tell which set belongs to this install. Setup stops here and creates nothing, so no further set is made beside them. Remove (or move to another resource group) the set that is not in use, then run the same command again with -Resume" }
+        }
+        if ($found[12].Count) { return @{ token = $new; length = 12; source = 'existing'; reason = "this install already has '$($found[12][0])' (12-hex names) -- kept$note"; stop = $false } }
+        if ($found[6].Count) { return @{ token = $old; length = 6; source = 'existing'; reason = "this install already has '$($found[6][0])' (made before 12-hex names) -- its 6-hex names are kept (Azure cannot rename)$note"; stop = $false } }
+    }
+    return @{ token = $new; length = 12; source = 'new'; reason = "a new install: its globally unique names carry a 12-hex token$note"; stop = $false }
+}
+
+function Get-PimInstallNameTakenMessage {
+    <#
+      PURE. GLOBAL-NAME-TOKEN-1 point 3: a globally unique name that another subscription or tenant holds, in plain words with
+      the way out -- never a raw 409. -Kind sql | acr | kv; -Name the name; -Held $true = a deleted Key Vault still holds it.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('sql', 'acr', 'kv')][string]$Kind, [Parameter(Mandatory)][string]$Name, [bool]$Held = $false)
+    $what = switch ($Kind) { 'sql' { 'database server' } 'acr' { 'container registry' } 'kv' { 'Key Vault' } }
+    if ($Held) {
+        return "the $what name '$Name' is still held by a deleted Key Vault (Azure keeps it for up to 90 days) -- purge that vault in the Azure portal (Key Vaults > Manage deleted vaults), or run the command again with another -InstallId (a new installation id gives new names). Nothing was created."
+    }
+    return "the $what name '$Name' is already taken in Azure by another subscription or tenant ($what names are unique across all of Azure) -- run the command again with another -InstallId (a new installation id gives new names). Nothing was created."
 }
 
 function Test-PimInstallConfig {
@@ -169,6 +257,8 @@ function Test-PimInstallConfig {
     $c.allowAllMembers = [bool](& $get 'allowAllMembers')
     # §97 (owner 2026-10-08): opt-in only -- Reader at the tenant root is always granted, User Access Administrator only on request.
     $c.engineAzureRootUserAccessAdmin = [bool](& $get 'engineAzureRootUserAccessAdmin')
+    # WEBAPP-ONDEMAND-1 point 2 (framework, owner 2026-11-29): 24x7 only on request -- not given = on demand (the default)
+    $c.webAppAlwaysOn = [bool](& $get 'webAppAlwaysOn')
     $ms = "$(& $get 'mailSender')".Trim()
     if ($ms -and $ms -notmatch $upn) { $err.Add("mailSender '$ms' is not an e-mail address") }
     $c.mailSender = $ms
@@ -192,8 +282,10 @@ function Test-PimInstallConfig {
     $c.supportAccess = $lvl
     # §95.4 (2026-10-06): the update ring a PRO install follows -- 2 = design partners, 3 = broad (default). Ring 0/1 are
     # Invardia's own and never a customer's. Install-PimManager -UpdateRing.
-    $ur = "$(& $get 'updateRing')".Trim(); if (-not $ur) { $ur = '3' }
-    if ($ur -notin '2', '3') { $err.Add("updateRing must be 2 (design partners) or 3 (broad) (got '$ur')") }
+    # framework INSTALL-1 point 4 (2026-12-06): NO default filled in here -- '' = not given, so a re-run keeps the
+    # install's recorded ring and a new install gets 3 (the updater deploy decides, _PimUpdateRing.ps1).
+    $ur = "$(& $get 'updateRing')".Trim()
+    if ($ur -and $ur -notin '2', '3') { $err.Add("updateRing must be 2 (design partners) or 3 (broad) (got '$ur')") }
     $c.updateRing = $ur
     # CR5 step 2 (PIM 100.149): optional, NOT an install parameter -- an operator sets $env:PIM_Setup_NewInstallNames instead;
     # carried only when given, so an install without it is exactly as before.
@@ -270,7 +362,8 @@ function Get-PimInstallResourceGroupTags {
         if ($Existing -is [System.Collections.IDictionary]) { foreach ($k in @($Existing.Keys)) { $t["$k"] = "$($Existing[$k])" } }
         else { foreach ($p in @($Existing.PSObject.Properties)) { $t["$($p.Name)"] = "$($p.Value)" } }
     }
-    $ring = "$($Config.updateRing)".Trim(); if (-not $ring) { $ring = '3' }
+    # INSTALL-1 point 4: not given = the group's recorded ring tag stays (a re-run), else 3 (a new install)
+    $ring = "$($Config.updateRing)".Trim(); if (-not $ring) { $ring = $(if ("$($t['ring'])".Trim() -match '^r?([0-3])$') { $Matches[1] } else { '3' }) }
     $ed = "$($Config.edition)".Trim().ToLowerInvariant(); if (-not $ed) { $ed = 'community' }
     $t['product'] = 'pim'
     $t['ring'] = "r$ring"
@@ -361,7 +454,7 @@ function Get-PimInstallLineArgs {
     # the Invardia Support app: its level only with the app, and only when it is not troubleshoot
     & $one 'SupportAppId' $supportApp
     $lvl = & $str 'SupportAccess'; if ($supportApp -and $lvl -and -not (& $isDef 'SupportAccess' $lvl)) { & $one 'SupportAccess' $lvl }
-    foreach ($n in 'AllowAllMembers', 'EngineAzureRootUserAccessAdmin', 'ViaSupportApp', 'ConnectToInvardia', 'NoConnectToInvardia') { if (& $on $n) { & $sw $n } }
+    foreach ($n in 'AllowAllMembers', 'EngineAzureRootUserAccessAdmin', 'WebAppAlwaysOn', 'ViaSupportApp', 'ConnectToInvardia', 'NoConnectToInvardia') { if (& $on $n) { & $sw $n } }
     # PRIVATE NETWORK: only the values of a private install that differ from their defaults
     if ($private) { & $one 'VnetId' $vnetId }
     if (-not $vnetId) { $v = & $str 'VnetName'; if ($v -and -not (& $isDef 'VnetName' $v)) { & $one 'VnetName' $v } }
@@ -399,7 +492,10 @@ function Get-PimInstallDefaultStatePath {
 function Get-PimInstallNames {
     <# PURE. The resource names of a guided install (framework §5.5: purpose words; globally unique names carry the token). #>
     param([Parameter(Mandatory)][object]$Config)
-    $t = Get-PimInstallToken -InstallId $Config.installId
+    # GLOBAL-NAME-TOKEN-1: the token Resolve-PimInstallNameToken decided (config installToken: 12 hex for a new install, the
+    # existing 6 hex for an install made before 3.1.82); none recorded = 12 hex of the install id.
+    $pin = if ($Config.PSObject.Properties['installToken']) { "$($Config.installToken)".Trim().ToLowerInvariant() } else { '' }
+    $t = if (Test-PimInstallTokenShape -Token $pin) { $pin } else { Get-PimInstallToken -InstallId $Config.installId }
     $n = [pscustomobject]@{
         token = $t; resourceGroup = $Config.resourceGroup; vnet = 'vnet-pim'; environment = 'cae-pim'; logAnalytics = 'log-pim'
         acr = "acrpim$t"; sqlServer = "sql-pim-$t"; sqlFqdn = "sql-pim-$t.database.windows.net"; sqlDatabase = 'PimPlatform'; managerApp = 'ca-pim-manager'
@@ -449,6 +545,7 @@ function ConvertTo-PimInstallDeployArgs {
     if (@($portal).Count) { $a['EasyAuthAllowedPrincipals'] = @($portal) }
     if ($Config.allowAllMembers) { $a['EasyAuthAllowAllTenantUsers'] = $true }
     if ($Config.engineAzureRootUserAccessAdmin) { $a['EngineAzureRootUserAccessAdmin'] = $true }   # §97 opt-in
+    if ($Config.PSObject.Properties['webAppAlwaysOn'] -and $Config.webAppAlwaysOn) { $a['WebAppAlwaysOn'] = $true }   # WEBAPP-ONDEMAND-1 point 2: 24x7 on request
     if ("$($Config.mailSender)".Trim()) { $a['MailSender'] = "$($Config.mailSender)".Trim() }
     if ($Config.skipMailSender) { $a['SkipMailSender'] = $true }   # MAIL-SKIP: no Exchange role for the installing identity
     # INSTALL-HARDEN-1: the alert recipients (else the SuperAdmins' mailboxes); the deploy's own end-of-install verify is
@@ -465,7 +562,9 @@ function ConvertTo-PimInstallDeployArgs {
     # administrator adds it in PIM Manager > Settings > Licence; until then the updater waits (never a failed run).
     if ("$($Config.edition)" -in 'pro', 'trial') {
         $a['UpdateSource'] = 'Invardia'
-        $a['UpdateRing'] = [int]$(if ("$($Config.updateRing)".Trim()) { "$($Config.updateRing)".Trim() } else { '3' })
+        # framework INSTALL-1 point 4 (2026-12-06): a ring is passed ONLY when the person gave one. Not given: the updater
+        # deploy keeps the install's recorded ring on a re-run and gives a NEW install ring 3 (_PimUpdateRing.ps1).
+        if ("$($Config.updateRing)".Trim()) { $a['UpdateRing'] = [int]"$($Config.updateRing)".Trim() }
     } elseif ("$($Config.edition)" -eq 'community') {
         # INSTALL-SAMPLES (owner 2026-10-29): the COMMUNITY edition. Scenario S2 = the Core feature set (the scenario's
         # activeEdition, PIM-ScenarioProfile.ps1); the updater is the deploy's own Community path (COMMUNITY-INCLOUD-UPDATER:
@@ -852,7 +951,47 @@ function Get-PimInstallNetworkHandoff {
     if ($central) { $l.Add("DNS for the database and the registry: $($Names.sqlFqdn) and $($Names.acr).azurecr.io are registered by their private endpoints in your zones privatelink.database.windows.net and privatelink.azurecr.io ($central); those zones must answer inside $($Config.vnetName) (a link to it, or your DNS servers). The installation created and changed nothing in that resource group. The as-built report's storage is made private by the updater later, with its private endpoint registered in your zone privatelink.blob.core.windows.net there too (used, never created).") }
     else { $l.Add("DNS for the database and the registry: the zones privatelink.database.windows.net and privatelink.azurecr.io in resource group $rg answer inside $($Config.vnetName); outside it $($Names.sqlFqdn) resolves to the private address only through your DNS. Both have NO public access -- the database and the registry are reached only through their private endpoints.") }
     $l.Add('Run later PIM Manager setup scripts that reach the database (and a -Resume of this installation) from a machine inside that network or one peered to it.')
+    # PRIVATE-NO-TLS-INSPECT-1 point 1: the same no-TLS-inspection list the install printed first, per source subnet
+    foreach ($tl in @(Get-PimInstallNoTlsInspectionLines -Config $Config)) { $l.Add($tl) }
     return @($l)
+}
+
+function Get-PimInstallNoTlsInspectionLines {
+    <#
+      PURE. PRIVATE-NO-TLS-INSPECT-1 point 1: the hosts that must be allowed outbound and exempt from TLS inspection, per
+      source subnet, named with the install's own subnets (the build pool runs in the private endpoints subnet). @() for a
+      public install (its build runs on Azure's shared build service, outside the customer's network).
+    #>
+    param([Parameter(Mandatory)][object]$Config)
+    if (-not [bool]$Config.privateNetwork) { return @() }
+    $lbl = { param($n, $p) if ("$p".Trim()) { "$n ($("$p".Trim()))" } else { "$n" } }
+    $apps = & $lbl $(if ("$($Config.appsSubnetName)".Trim()) { "$($Config.appsSubnetName)".Trim() } else { 'snet-pim-aca' }) "$($Config.appsSubnetPrefix)"
+    $pool = & $lbl $(if ("$($Config.endpointsSubnetName)".Trim()) { "$($Config.endpointsSubnetName)".Trim() } else { 'pim-endpoints' }) "$($Config.endpointsSubnetPrefix)"
+    return @(Get-PimNoTlsInspectionLines -PoolSubnet $pool -AppsSubnet $apps)
+}
+
+function Get-PimInstallTlsApplianceAsk {
+    <#
+      PRIVATE-NO-TLS-INSPECT-1: the ask when a subnet the install uses in -Vnet (the customer's network, -VnetId) has a route
+      table that sends 0.0.0.0/0 to a firewall appliance -- that firewall sees every outbound call, so the customer confirms
+      it does not inspect TLS to the listed hosts. '' when no such route (or no -VnetId: the installation's own network has
+      no default route). -GetRouteTable { param($Id) } -> the route table ($null = not readable: no ask, never a guess).
+    #>
+    param([Parameter(Mandatory)][object]$Config, [AllowNull()][object]$Vnet, [scriptblock]$GetRouteTable)
+    if (-not [bool]$Config.privateNetwork -or $null -eq $Vnet -or -not $GetRouteTable) { return '' }
+    $names = @($(if ("$($Config.appsSubnetName)".Trim()) { "$($Config.appsSubnetName)".Trim() } else { 'snet-pim-aca' }), $(if ("$($Config.endpointsSubnetName)".Trim()) { "$($Config.endpointsSubnetName)".Trim() } else { 'pim-endpoints' }))
+    $hits = New-Object System.Collections.Generic.List[string]
+    foreach ($sub in @(@($Vnet.properties.subnets) | Where-Object { $_ -and $names -contains "$($_.name)" })) {
+        $rtId = "$($sub.properties.routeTable.id)".Trim()
+        if (-not $rtId) { continue }
+        $rt = $null; try { $rt = & $GetRouteTable $rtId } catch { $rt = $null }
+        $d = Get-PimTlsApplianceDefaultRoute -RouteTable $rt
+        if ($d.appliance) { $hits.Add("$($sub.name) -> $(if ($d.nextHop) { $d.nextHop } else { 'a firewall appliance' })") }
+    }
+    if (-not $hits.Count) { return '' }
+    return ("Your firewall sees all outbound traffic of PIM Manager (0.0.0.0/0 to a firewall appliance: $($hits -join ', ')). " +
+            'Before the build pool is created, confirm with your network team that this firewall allows the hosts above and does NOT inspect (decrypt) their TLS -- ' +
+            'otherwise the build pool fails after about 20 minutes with no reason given.')
 }
 
 function Set-PimInstallEditionSetting {
@@ -1100,19 +1239,24 @@ function Read-PimInstallState {
                 $hr = [ordered]@{ name = "$($s.setupHostRule.name)"; server = "$($s.setupHostRule.server)"; resourceGroup = "$($s.setupHostRule.resourceGroup)"
                                   subscriptionId = "$($s.setupHostRule.subscriptionId)"; openedUtc = $at }
             }
+            # GLOBAL-NAME-TOKEN-1: the name token this install chose (6 or 12 hex) -- a resume reads it back as the pinned token
+            $itk = ''; if ($s.PSObject.Properties['installToken']) { $itk = "$($s.installToken)".Trim().ToLowerInvariant() }
+            if (-not (Test-PimInstallTokenShape -Token $itk)) { $itk = '' }
             return [pscustomobject]@{ installId = "$($s.installId)"; completed = @($s.completed | Where-Object { $_ }); updatedUtc = "$($s.updatedUtc)"
-                                      setupHostRule = $hr }
+                                      setupHostRule = $hr; installToken = $itk }
         } catch { }
     }
-    return [pscustomobject]@{ installId = ''; completed = @(); updatedUtc = ''; setupHostRule = $null }
+    return [pscustomobject]@{ installId = ''; completed = @(); updatedUtc = ''; setupHostRule = $null; installToken = '' }
 }
 
 function Save-PimInstallState {
     # Never a licence, a key or a token -- nothing secret is written to this file.
     param([Parameter(Mandatory)][string]$StatePath, [Parameter(Mandatory)][string]$InstallId, [string[]]$Completed = @(),
-          [System.Collections.IDictionary]$SetupHostRule)
+          [System.Collections.IDictionary]$SetupHostRule, [AllowEmptyString()][AllowNull()][string]$InstallToken = '')
     if (-not (Test-Path -LiteralPath $StatePath)) { New-Item -ItemType Directory -Force -Path $StatePath | Out-Null }
     $doc = [ordered]@{ schema = 1; installId = $InstallId; completed = @($Completed | Select-Object -Unique); updatedUtc = [datetime]::UtcNow.ToString('o') }
+    # GLOBAL-NAME-TOKEN-1 point 2: the chosen name token, so a resume never derives the names again (not a secret)
+    if (Test-PimInstallTokenShape -Token "$InstallToken".Trim().ToLowerInvariant()) { $doc['installToken'] = "$InstallToken".Trim().ToLowerInvariant() }
     if ($SetupHostRule) {
         $doc['setupHostRule'] = [ordered]@{ name = "$($SetupHostRule['name'])"; server = "$($SetupHostRule['server'])"; resourceGroup = "$($SetupHostRule['resourceGroup'])"
                                             subscriptionId = "$($SetupHostRule['subscriptionId'])"; openedUtc = "$($SetupHostRule['openedUtc'])" }

@@ -226,7 +226,7 @@ function Get-PimSupportSqlLegacyText {
     }
     if ($Member) { $parts.Add("a member of the SQL admin group '$GroupName'") }
     if (-not $parts.Count) { return '' }
-    return "from an earlier grant the Invardia Support app is still $($parts -join ', ') -- this run did not add it and left it as found. Removing it is a separate step the owner approves."
+    return "from an earlier grant the Invardia Support app is still $($parts -join ', ') -- this run did not add it and left it as found. The next support session close or Grant-PimSupportAccess.ps1 -Remove takes it back."
 }
 
 function Get-PimSupportSqlAdminGroupMember {
@@ -247,17 +247,29 @@ function Get-PimSupportSqlAdminGroupMember {
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$SupportAppId, [string]$GroupName = 'grp-pim-sql-admins', [string]$GroupId = '')
     $o = [ordered]@{ state = ''; detail = ''; spObjectId = ''; spName = ''; groupId = '' }
     try {
-        $f = [uri]::EscapeDataString("appId eq '$("$SupportAppId".Trim())'")
-        $sp = @((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$f" $null).value | Where-Object { $_ }) | Select-Object -First 1
+        # review round 2 M8: the app id must be a GUID, and the service principal is picked CLIENT-side by its appId (never the
+        # first row of whatever the filter answered)
+        $aidIn = "$SupportAppId".Trim()
+        if ($aidIn -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $o.state = 'refused'; $o.detail = "'$aidIn' is not an application id"; return [pscustomobject]$o }
+        $f = [uri]::EscapeDataString("appId eq '$aidIn'")
+        $sp = @((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$f" $null).value | Where-Object { $_ -and "$($_.appId)" -ieq $aidIn }) | Select-Object -First 1
         if (-not $sp -or -not "$($sp.id)".Trim()) { $o.state = 'no-sp'; $o.detail = "the application $SupportAppId has no service principal in this tenant"; return [pscustomobject]$o }
         $o.spObjectId = "$($sp.id)".Trim(); $o.spName = "$($sp.displayName)".Trim()
         $gid = ''
-        # 33.0 item 5 (2026-10-20): by id first -- the name is configurable and may be renamed; the id never changes
+        # 33.0 item 5 (2026-10-20): by id first -- the name is configurable and may be renamed; the id never changes.
+        # 3.1.81 review (2): WITH a GroupId the group is read by id ONLY. A failed read is 'refused' (unread) -- never a
+        # fallback to the name, where a RENAMED group reads 'no-group' and a close would call that "nothing to take back".
+        # Only Graph's own "not found" for that id is an answer: the group is gone (no-group).
         if ("$GroupId".Trim()) {
             try {
                 $gById = & $Graph 'GET' "/groups/$([uri]::EscapeDataString("$GroupId".Trim()))?`$select=id,displayName" $null
                 if ($gById -and "$($gById.id)".Trim()) { $gid = "$($gById.id)".Trim(); if ("$($gById.displayName)".Trim()) { $GroupName = "$($gById.displayName)".Trim() } }
-            } catch { $gid = '' }
+                else { $o.state = 'refused'; $o.detail = "the SQL admin group $("$GroupId".Trim()) could not be read (an empty answer)"; return [pscustomobject]$o }
+            } catch {
+                $em = "$($_.Exception.Message)"
+                if ($em -match '(?i)HTTP 404\b|Request_ResourceNotFound') { $o.state = 'no-group'; $o.detail = "the SQL admin group $("$GroupId".Trim()) does not exist in this tenant (not found by its id)"; return [pscustomobject]$o }
+                $o.state = 'refused'; $o.detail = "the SQL admin group $("$GroupId".Trim()) could not be read: $((($em -split "`n")[0]).Trim())"; return [pscustomobject]$o
+            }
         }
         if (-not $gid) {
             $gf = [uri]::EscapeDataString("displayName eq '$($GroupName.Replace("'", "''"))'")
@@ -268,22 +280,203 @@ function Get-PimSupportSqlAdminGroupMember {
         }
         $o.groupId = $gid
         # 2.4.649 (live 2026-10-18): GET /groups/{id}/members LEAVES OUT service principals the caller cannot read -- at 16
-        # installs the Support app was a member while the list showed 0-1 members. Asked from the MEMBER's side first
-        # (checkMemberObjects is a POST that reads, it changes nothing); the list below stays as the fallback.
+        # installs the Support app was a member while the list showed 0-1 members. ROLE-ASSIGNABLE-MEMBERS-READ-1 (framework
+        # SUPPORT-SQL-JIT-1 "from the member's side", 2026-12-04, a test install): the MEMBER's side is the proof, both ways
+        # (POST /servicePrincipals/{id}/checkMemberObjects reads, it changes nothing). The group's /members list can only ADD
+        # a "member" -- a miss there is NEVER "not a member": when the member side cannot be read, the answer is 'refused'.
+        # checkMemberObjects is TRANSITIVE (a membership through a nested group counts) -- right for SQL admin rights, which
+        # are transitive too; on a close it means a nested membership reads back "still-member", never a false "removed".
+        $sideErr = ''
         try {
             $cmo = & $Graph 'POST' "/servicePrincipals/$($o.spObjectId)/checkMemberObjects" @{ ids = @($gid) }
-            if (@($cmo.value) -contains $gid) { $o.state = 'member'; $o.detail = "already a member of '$GroupName'"; return [pscustomobject]$o }
-        } catch { }
-        $ids = New-Object System.Collections.Generic.List[string]
-        $next = "/groups/$gid/members?`$select=id&`$top=999"
-        while ($next) {
-            $page = & $Graph 'GET' $next $null
-            foreach ($m in @($page.value)) { if ($m -and "$($m.id)".Trim()) { $ids.Add("$($m.id)".Trim().ToLowerInvariant()) } }
-            $next = "$($page.'@odata.nextLink')".Trim()
-        }
-        if ($ids.Contains($o.spObjectId.ToLowerInvariant())) { $o.state = 'member'; $o.detail = "already a member of '$GroupName'"; return [pscustomobject]$o }
-        $o.state = 'not-member'; $o.detail = "not a member of '$GroupName'"
+            $hit = @(@($cmo.value) | ForEach-Object { "$_".ToLowerInvariant() }) -contains $gid.ToLowerInvariant()
+            if ($hit) { $o.state = 'member'; $o.detail = "already a member of '$GroupName' (read from the member's side)"; return [pscustomobject]$o }
+            $o.state = 'not-member'; $o.detail = "not a member of '$GroupName' (read from the member's side)"; return [pscustomobject]$o
+        } catch { $sideErr = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
+        # review round 3 D5: the list fallback goes through the ONE page helper (the page cap, Graph v1.0 only, a page without
+        # a list = a failed read)
+        $ids = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/groups/$gid/members?`$select=id&`$top=999" | ForEach-Object { "$($_.id)".Trim().ToLowerInvariant() })
+        if ($ids -contains $o.spObjectId.ToLowerInvariant()) { $o.state = 'member'; $o.detail = "already a member of '$GroupName'"; return [pscustomobject]$o }
+        # review round 3 D7 (as SI): a refusal for lack of rights says WHO can read it
+        $needStep = if ($sideErr -match '(?i)\b403\b|Authorization_RequestDenied|Insufficient privileges') { ' -- this identity may not read it: the Support-app step is needed' } else { '' }
+        $o.state = 'refused'; $o.detail = "the membership could not be read from the member's side ($sideErr) and the group's member list is no proof of 'not a member'$needStep"
     } catch { $o.state = 'refused'; $o.detail = "the group membership could not be read: $((("$($_.Exception.Message)" -split "`n")[0]).Trim())" }
+    return [pscustomobject]$o
+}
+
+function Get-PimSupportSqlGraphAll {
+    <#
+      review round 2 B3 (SI and EPS page every list): GET -Path and every @odata.nextLink -> all the items. THROWS on a page it
+      cannot read, and on an answer WITHOUT a 'value' (a null / a 204): a list read that is not complete is never "empty".
+      -Graph { param($Method, $Path, $Body) } takes a path RELATIVE to https://graph.microsoft.com/v1.0.
+      review round 3 (as EPS EPS-Graph SEC-AUDIT-1 S10 / SI Get-SIBaselineArmList): a nextLink is followed ONLY when it is
+      https://graph.microsoft.com/v1.0/... -- any other host, scheme or version THROWS and nothing is sent there (the seams add
+      the bearer token); it is then passed on as the relative path (the seams build "<base><path>"; Graph's own nextLink is
+      ABSOLUTE). Returns the items WITHOUT the unary comma: a caller always wraps it in @(...) and pipes item by item.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$Path, [int]$MaxPages = 100)
+    $out = New-Object System.Collections.Generic.List[object]
+    $next = $Path; $n = 0
+    while ($next) {
+        $n++; if ($n -gt $MaxPages) { throw "more than $MaxPages pages at $Path -- not read to the end" }
+        $page = & $Graph 'GET' $next $null
+        $has = if ($null -eq $page) { $false } elseif ($page -is [System.Collections.IDictionary]) { $page.Contains('value') } else { [bool]$page.PSObject.Properties['value'] }
+        if (-not $has) { throw "no list in the answer of $(("$next" -split '\?')[0]) -- not read" }
+        foreach ($x in @($page.value)) { if ($null -ne $x) { $out.Add($x) } }
+        $nl = if ($page -is [System.Collections.IDictionary]) { "$($page['@odata.nextLink'])" } else { "$($page.'@odata.nextLink')" }
+        $next = ConvertTo-PimSupportSqlGraphNextPath -NextLink $nl.Trim()
+    }
+    return $out.ToArray()
+}
+
+function ConvertTo-PimSupportSqlGraphNextPath {
+    <# PURE. Graph's @odata.nextLink -> the path relative to v1.0; '' = no next page. Accepted: https://graph.microsoft.com/v1.0/...
+       (Graph's own, absolute) or a path that starts with '/' (already relative). Anything else THROWS -- another host, http://,
+       another port, another API version: a bearer token is never sent anywhere but Graph v1.0. #>
+    param([AllowNull()][string]$NextLink)
+    $nl = "$NextLink".Trim()
+    if (-not $nl) { return '' }
+    # review round 4 (B): no path traversal out of /v1.0 -- '/..' or its encoded form '%2e%2e' (any case) is refused
+    if ($nl -match '(?i)/\.\.|%2e%2e') { throw "a Graph path with '..' ('$nl') -- not followed" }
+    if ($nl.StartsWith('/') -and -not $nl.StartsWith('//')) { return $nl }
+    $u = $null
+    if (-not [uri]::TryCreate($nl, [UriKind]::Absolute, [ref]$u)) { throw "a nextLink that is not an absolute Graph URL ('$nl') -- not followed" }
+    if ($u.Scheme -ne 'https' -or $u.Host -ine 'graph.microsoft.com' -or -not $u.IsDefaultPort) { throw "a nextLink to another host ('$($u.Scheme)://$($u.Authority)') -- not followed, nothing sent there" }
+    if ($u.AbsolutePath -notmatch '^/v1\.0/') { throw "a nextLink outside Graph v1.0 ('$($u.AbsolutePath)') -- not followed" }
+    return ($u.PathAndQuery.Substring(5))   # strip '/v1.0'
+}
+
+function Get-PimSupportSqlGroupSchedules {
+    <#
+      SUPPORT-SQL-JIT-1 "How to check" (framework 2026-12-04): a group's plain /members list does NOT show a PIM-for-Groups
+      assignment, so the Support app's PIM-for-Groups state on the SQL admin group is READ: assignmentSchedules +
+      assignmentScheduleInstances (active, member AND owner) and eligibilitySchedules, filtered on the group and the Support
+      app's service principal. READ only, never throws. Returns @{ ok; items = @({ kind = assignment | eligibility; accessId;
+      standing (no end date) }); error }. ok = $false when any of the three reads failed (then nothing is proven).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$SpObjectId)
+    $o = [ordered]@{ ok = $true; items = @(); error = '' }
+    $f = [uri]::EscapeDataString("groupId eq '$GroupId' and principalId eq '$SpObjectId'")
+    $seen = @{}; $items = New-Object System.Collections.Generic.List[object]
+    foreach ($ep in @(@{ ep = 'assignmentSchedules'; kind = 'assignment' }, @{ ep = 'assignmentScheduleInstances'; kind = 'assignment' }, @{ ep = 'eligibilitySchedules'; kind = 'eligibility' })) {
+        try {
+            $all = Get-PimSupportSqlGraphAll -Graph $Graph -Path "/identityGovernance/privilegedAccess/group/$($ep.ep)?`$filter=$f"   # every page (B3)
+            foreach ($s in @(@($all) | Where-Object { $_ -and "$($_.principalId)" -ieq $SpObjectId -and "$($_.groupId)" -ieq $GroupId })) {
+                $acc = "$($s.accessId)".Trim().ToLowerInvariant(); if (-not $acc) { $acc = 'member' }
+                $end = "$($s.endDateTime)".Trim(); if (-not $end -and $s.scheduleInfo -and $s.scheduleInfo.expiration) { $end = "$($s.scheduleInfo.expiration.endDateTime)".Trim() }
+                $noEnd = (-not $end) -or ($s.scheduleInfo -and "$($s.scheduleInfo.expiration.type)" -ieq 'noExpiration')
+                $k = "$($ep.kind)|$acc"
+                if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $items.Add([pscustomobject]@{ kind = $ep.kind; accessId = $acc; standing = [bool]$noEnd }) }
+                elseif ($noEnd) { @($items | Where-Object { "$($_.kind)|$($_.accessId)" -eq $k })[0].standing = $true }
+            }
+        } catch { $o.ok = $false; $o.error = "$($ep.ep): $((("$($_.Exception.Message)" -split "`n")[0]).Trim())" }
+    }
+    $o.items = @($items.ToArray())
+    return [pscustomobject]$o
+}
+
+function Remove-PimSupportSqlGroupSchedules {
+    <#
+      SECAUDIT-1a + SUPPORT-SQL-JIT-1 (review D 3): take back EVERY PIM-for-Groups assignment / eligibility the Support app holds on
+      the SQL admin group (member AND owner -- an owner could add itself back), then READ BACK. An assignment: adminRemove; when
+      that is refused, selfDeactivate (Graph allows it for a service principal -- it works when the caller IS the Support app,
+      proven live 2026-12-04). An eligibility: adminRemove. Never throws. Returns @{ ok; removed (count); left (items still
+      there); detail }. ok only when the read-back shows nothing left.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$SpObjectId,
+          [int]$ReadBackTries = 6, [int]$PollSeconds = 10, [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds })
+    $o = [ordered]@{ ok = $false; removed = 0; left = @(); detail = ''; readBack = $false }; $lastErr = ''
+    $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
+    $now = Get-PimSupportSqlGroupSchedules -Graph $Graph -GroupId $GroupId -SpObjectId $SpObjectId
+    if (-not $now.ok) { $o.detail = "the Support app's PIM-for-Groups assignments could not be read ($($now.error)) -- NOT proven closed"; return [pscustomobject]$o }
+    if (-not @($now.items).Count) { $o.ok = $true; $o.detail = 'no PIM-for-Groups assignment or eligibility of the Support app (read)'; return [pscustomobject]$o }
+    $errs = New-Object System.Collections.Generic.List[string]
+    foreach ($it in @($now.items)) {
+        $why = 'PIM: the support session closed -- the Invardia Support app leaves the SQL admin group (SECAUDIT-1a: no standing access)'
+        if ($it.kind -eq 'eligibility') {
+            try { [void](& $Graph 'POST' '/identityGovernance/privilegedAccess/group/eligibilityScheduleRequests' @{ accessId = $it.accessId; principalId = $SpObjectId; groupId = $GroupId; action = 'adminRemove'; justification = $why }); $o.removed++ }
+            catch { $errs.Add("eligible $($it.accessId) adminRemove: $(& $first $_)") }
+            continue
+        }
+        $done = $false
+        try { [void](& $Graph 'POST' '/identityGovernance/privilegedAccess/group/assignmentScheduleRequests' @{ accessId = $it.accessId; principalId = $SpObjectId; groupId = $GroupId; action = 'adminRemove'; justification = $why }); $done = $true }
+        catch { $errs.Add("$($it.accessId) adminRemove: $(& $first $_)") }
+        if (-not $done) {
+            try { [void](& $Graph 'POST' '/identityGovernance/privilegedAccess/group/assignmentScheduleRequests' @{ accessId = $it.accessId; principalId = $SpObjectId; groupId = $GroupId; action = 'selfDeactivate'; justification = $why }); $done = $true }
+            catch { $errs.Add("$($it.accessId) selfDeactivate: $(& $first $_)") }
+        }
+        if ($done) { $o.removed++ }
+    }
+    for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
+        $back = Get-PimSupportSqlGroupSchedules -Graph $Graph -GroupId $GroupId -SpObjectId $SpObjectId
+        if ($back.ok -and -not @($back.items).Count) { $o.ok = $true; $o.detail = "$($o.removed) PIM-for-Groups assignment(s) / eligibilit(y/ies) of the Support app taken back (read back)"; return [pscustomobject]$o }
+        if ($back.ok) { $o.left = @($back.items); $o.readBack = $true } else { $lastErr = "$($back.error)" }
+        if ($i -lt [Math]::Max(1, $ReadBackTries) - 1) { & $Sleep $PollSeconds }
+    }
+    # review round 2 M7: no read-back worked = NOT "still holds" -- it could not be read back
+    if (-not $o.readBack) { $o.detail = "the Support app's PIM-for-Groups assignments could not be read back after the removal ($lastErr)$(if ($errs.Count) { " ($($errs -join '; '))" }) -- NOT proven closed"; return [pscustomobject]$o }
+    $o.detail = "the Support app STILL holds $(@($o.left | ForEach-Object { "$($_.kind) $($_.accessId)" }) -join ', ') on the SQL admin group$(if ($errs.Count) { " ($($errs -join '; '))" })"
+    return [pscustomobject]$o
+}
+
+function Get-PimSupportSqlGivingActions { <# PURE. Request actions that GIVE access -- only these are cancelled (never a pending removal) (literals). #> @('adminassign', 'selfactivate', 'adminextend', 'selfextend', 'adminrenew', 'selfrenew', 'adminupdate') }
+
+function Test-PimSupportSqlRequestPending {
+    <# PURE. Is a PIM-for-Groups request still able to GIVE access later? Pending (approval / provisioning / scheduled) or
+       Granted with a start still in the future -- and its action gives access (a pending REMOVAL is never cancelled). #>
+    param([AllowNull()]$Request, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Request) { return $false }
+    if (@(Get-PimSupportSqlGivingActions) -notcontains "$($Request.action)".Trim().ToLowerInvariant()) { return $false }
+    $st = "$($Request.status)".Trim()
+    if ($st -match '(?i)^(PendingApproval|PendingProvisioning|PendingScheduleCreation|PendingAdminDecision|Scheduled|PendingApprovalProvisioning)$') { return $true }
+    if ($st -ieq 'Granted') {
+        $s = $null; try { $s = [datetimeoffset]::Parse("$($Request.scheduleInfo.startDateTime)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch { $s = $null }
+        return [bool]($s -and $s -gt $NowUtc)
+    }
+    return $false
+}
+
+function Stop-PimSupportSqlGroupRequests {
+    <#
+      review round 4 (D): the Support app's PENDING PIM-for-Groups requests on the SQL admin group (assignmentScheduleRequests +
+      eligibilityScheduleRequests, every page): a request that would GIVE it access later (pending approval / provisioning,
+      scheduled, granted but not started) is CANCELLED (POST .../{id}/cancel) and READ BACK. A pending removal is never touched.
+      A read refused for lack of rights says the Support-app step is needed -- never "closed". Never throws.
+      Returns @{ ok; cancelled; detail }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$SpObjectId,
+          [datetime]$NowUtc = [datetime]::UtcNow)
+    $o = [ordered]@{ ok = $false; cancelled = 0; detail = '' }
+    $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
+    $f = [uri]::EscapeDataString("groupId eq '$GroupId' and principalId eq '$SpObjectId'")
+    $eps = @('assignmentScheduleRequests', 'eligibilityScheduleRequests')
+    $readPending = {
+        $out = New-Object System.Collections.Generic.List[object]
+        foreach ($ep in $eps) {
+            foreach ($r in @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/identityGovernance/privilegedAccess/group/$ep`?`$filter=$f")) {
+                if ($r -and "$($r.principalId)" -ieq $SpObjectId -and "$($r.groupId)" -ieq $GroupId -and (Test-PimSupportSqlRequestPending -Request $r -NowUtc $NowUtc)) { $out.Add([pscustomobject]@{ ep = $ep; id = "$($r.id)" }) }
+            }
+        }
+        return $out.ToArray()
+    }
+    $pend = $null
+    try { $pend = @(& $readPending) }
+    catch {
+        $m = & $first $_
+        $o.detail = "the Support app's pending PIM-for-Groups requests could not be read ($m)$(if ($m -match '(?i)\b403\b|Authorization_RequestDenied|Insufficient privileges|PermissionScopeNotGranted') { ' -- this identity may not read them: the Support-app step is needed' }) -- NOT proven closed"
+        return [pscustomobject]$o
+    }
+    if (-not $pend.Count) { $o.ok = $true; $o.detail = 'no pending PIM-for-Groups request of the Support app (read)'; return [pscustomobject]$o }
+    $errs = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $pend) {
+        if ("$($p.id)" -notmatch '^[0-9A-Za-z-]{1,64}$') { $errs.Add("a request id that is not an id ('$($p.id)')"); continue }
+        try { [void](& $Graph 'POST' "/identityGovernance/privilegedAccess/group/$($p.ep)/$($p.id)/cancel" $null); $o.cancelled++ }
+        catch { $errs.Add("$($p.ep) $($p.id) cancel: $(& $first $_)") }
+    }
+    $left = $null
+    try { $left = @(& $readPending) } catch { $o.detail = "the pending requests could not be read back after the cancel ($(& $first $_)) -- NOT proven closed"; return [pscustomobject]$o }
+    if (-not $left.Count) { $o.ok = $true; $o.detail = "$($o.cancelled) pending PIM-for-Groups request(s) of the Support app cancelled (read back)"; return [pscustomobject]$o }
+    $o.detail = "$($left.Count) pending PIM-for-Groups request(s) of the Support app are STILL pending after the cancel$(if ($errs.Count) { " ($($errs -join '; '))" })"
     return [pscustomobject]$o
 }
 
@@ -297,20 +490,31 @@ function Invoke-PimSupportSqlAdminGroupClose {
       support session (Invoke-PimSupportSqlJobGrant: mode close, or consent close-admin / remove-user).
       Removal: on a ROLE-ASSIGNABLE group the membership is a PIM-for-Groups assignment (adminRemove); otherwise, or when that
       is refused, members/$ref. Never throws.
-      Returns { ok; state = not-member | removed | still-member | no-group | no-sp | unread; spObjectId; groupId; detail }.
-        ok = $true only when the Support app is proven NOT a member now (not-member, removed, no-group, no-sp).
+      3.1.82 review D (3): the close ALSO reads the Support app's PIM-for-Groups assignments (assignmentSchedules +
+      assignmentScheduleInstances, member AND owner) and eligibilities on the group and takes every one back
+      (Remove-PimSupportSqlGroupSchedules: adminRemove, else selfDeactivate; read back), and a plain OWNER entry (owners/$ref,
+      read back) -- an owner could add itself back. Review C (7): 'no-group' found only by the default NAME (the server's
+      administrator not read) = unread.
+      Returns { ok; state = not-member | removed | still-member | no-group | no-sp | unread; spObjectId; groupId; detail;
+        schedules; owner }. ok = $true only when the Support app is proven to hold NO membership, assignment, eligibility or
+        ownership of the group now (not-member, removed, no-group, no-sp).
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$SupportAppId, [string]$GroupName = 'grp-pim-sql-admins',
           [string]$GroupId = '', [int]$ReadBackTries = 6, [int]$PollSeconds = 10, [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds },
           # optional: the SQL server, READ only (its Entra administrator's sid IS the group's id when it is a group); without
           # it, or when the read fails, the group is found by -GroupName
-          [scriptblock]$Arm, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [string]$SqlServerName = '')
-    $o = [ordered]@{ ok = $false; state = 'unread'; spObjectId = ''; groupId = ''; detail = '' }
+          [scriptblock]$Arm, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [string]$SqlServerName = '',
+          [string]$SqlResourceGroup = '')   # review round 2 M10: the SQL server's own resource group when it is not -ResourceGroup
+    $o = [ordered]@{ ok = $false; state = 'unread'; spObjectId = ''; groupId = ''; detail = ''; schedules = $null; pending = $null; owner = '' }
     $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
-    if (-not "$GroupId".Trim() -and $Arm -and "$SubscriptionId".Trim() -and "$ResourceGroup".Trim() -and "$SqlServerName".Trim()) {
+    # review C (7): was the group found through the SQL server's administrator (or a given id)? A 'no-group' found ONLY by the
+    # default NAME (no administrator read) is not proof that there is no SQL admin group -- it may have been renamed.
+    $adminRead = [bool]"$GroupId".Trim()
+    if (-not "$GroupId".Trim() -and $Arm -and "$SubscriptionId".Trim() -and ("$ResourceGroup".Trim() -or "$SqlResourceGroup".Trim()) -and "$SqlServerName".Trim()) {
         try {
             $srv = ("$SqlServerName".Trim() -replace '^tcp:', '' -replace ',\d+$', '').Split('.')[0].ToLowerInvariant()
-            $sv = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Sql/servers/$srv`?api-version=$(Get-PimSupportSqlArmApi)" $null
+            $sv = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$(if ("$SqlResourceGroup".Trim()) { "$SqlResourceGroup".Trim() } else { $ResourceGroup })/providers/Microsoft.Sql/servers/$srv`?api-version=$(Get-PimSupportSqlArmApi)" $null
+            if ($sv) { $adminRead = $true }
             $ad = Get-PimSupportSqlAdminSnapshot -Server $sv
             if ($ad -and "$($ad['principalType'])" -ieq 'Group' -and "$($ad['sid'])".Trim()) { $GroupId = "$($ad['sid'])".Trim() }
         } catch { $GroupId = '' }   # the server may sit in another resource group: the group is then found by its name
@@ -319,40 +523,88 @@ function Invoke-PimSupportSqlAdminGroupClose {
         $g = Get-PimSupportSqlAdminGroupMember -Graph $Graph -SupportAppId $SupportAppId -GroupName $GroupName -GroupId $GroupId
         $o.spObjectId = "$($g.spObjectId)"; $o.groupId = "$($g.groupId)"
         switch ("$($g.state)") {
-            'not-member' { $o.ok = $true; $o.state = 'not-member'; $o.detail = "the Invardia Support app is not a member of the SQL admin group (read)"; return [pscustomobject]$o }
-            'no-group'   { $o.ok = $true; $o.state = 'no-group'; $o.detail = "$($g.detail) -- no SQL admin group membership to take back"; return [pscustomobject]$o }
-            'no-sp'      { $o.ok = $true; $o.state = 'no-sp'; $o.detail = "$($g.detail) -- no SQL admin group membership to take back"; return [pscustomobject]$o }
+            'not-member' { }
             'member'     { }
+            'no-sp'      { $o.ok = $true; $o.state = 'no-sp'; $o.detail = "$($g.detail) -- no SQL admin group access to take back"; return [pscustomobject]$o }
+            'no-group'   {
+                if (-not $adminRead) { $o.state = 'unread'; $o.detail = "no group named '$GroupName' was found and the SQL server's administrator was not read -- a renamed SQL admin group cannot be ruled out: NOT proven closed. Give the group's object id (-GroupId), or the SQL server (-SqlServerName with its resource group) so its administrator can be read"; return [pscustomobject]$o }
+                $o.ok = $true; $o.state = 'no-group'; $o.detail = "$($g.detail) -- no SQL admin group access to take back"; return [pscustomobject]$o
+            }
             default      { $o.state = 'unread'; $o.detail = "the Support app's SQL admin group membership could not be read ($($g.detail)) -- NOT proven closed"; return [pscustomobject]$o }
         }
         $sp = "$($g.spObjectId)".Trim(); $gid = "$($g.groupId)".Trim()
         if ($sp -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -or $gid -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
             $o.state = 'unread'; $o.detail = 'the Support app or the SQL admin group has no readable object id -- NOT proven closed'; return [pscustomobject]$o
         }
-        $assignable = $false
-        try { $gr = & $Graph 'GET' "/groups/$gid`?`$select=id,isAssignableToRole" $null; $assignable = [bool]($gr -and $gr.isAssignableToRole -eq $true) } catch { $assignable = $false }
-        $how = ''; $errs = New-Object System.Collections.Generic.List[string]
-        if ($assignable) {
-            try {
-                [void](& $Graph 'POST' '/identityGovernance/privilegedAccess/group/assignmentScheduleRequests' @{ accessId = 'member'; principalId = $sp; groupId = $gid; action = 'adminRemove'; justification = 'PIM: the support session closed -- the Invardia Support app leaves the SQL admin group (SECAUDIT-1a, just-in-time only)' })
-                $how = 'PIM-for-Groups adminRemove'
-            } catch { $errs.Add("adminRemove: $(& $first $_)") }
-        }
-        if (-not $how) {
-            try { [void](& $Graph 'DELETE' "/groups/$gid/members/$sp/`$ref" $null); $how = 'members/$ref' }
-            catch {
-                if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|Request_ResourceNotFound|does not exist') { $how = 'members/$ref (already gone)' }
-                else { $errs.Add('member removal: ' + (& $first $_)) }
+        $parts = New-Object System.Collections.Generic.List[string]; $removedAny = $false; $memberOk = $true
+        # ---- (a) the membership (read from the member side; checkMemberObjects is TRANSITIVE: a membership through a nested
+        # group also reads "member" -- the removal below takes only the DIRECT one, so such a case reads back "still-member",
+        # never a false "removed")
+        if ("$($g.state)" -eq 'member') {
+            $assignable = $false
+            try { $gr = & $Graph 'GET' "/groups/$gid`?`$select=id,isAssignableToRole" $null; $assignable = [bool]($gr -and $gr.isAssignableToRole -eq $true) } catch { $assignable = $false }
+            $how = ''; $errs = New-Object System.Collections.Generic.List[string]
+            if ($assignable) {
+                try {
+                    [void](& $Graph 'POST' '/identityGovernance/privilegedAccess/group/assignmentScheduleRequests' @{ accessId = 'member'; principalId = $sp; groupId = $gid; action = 'adminRemove'; justification = 'PIM: the support session closed -- the Invardia Support app leaves the SQL admin group (SECAUDIT-1a, just-in-time only)' })
+                    $how = 'PIM-for-Groups adminRemove'
+                } catch { $errs.Add("adminRemove: $(& $first $_)") }
             }
+            if (-not $how) {
+                try { [void](& $Graph 'DELETE' "/groups/$gid/members/$sp/`$ref" $null); $how = 'members/$ref' }
+                catch {
+                    if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|Request_ResourceNotFound|does not exist') { $how = 'members/$ref (already gone)' }
+                    else { $errs.Add('member removal: ' + (& $first $_)) }
+                }
+            }
+            # READ BACK from the member side: never "removed" from a request alone
+            $gone = $false
+            for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
+                $r = Get-PimSupportSqlAdminGroupMember -Graph $Graph -SupportAppId $SupportAppId -GroupName $GroupName -GroupId $gid
+                if ("$($r.state)" -eq 'not-member') { $gone = $true; break }
+                if ($i -lt [Math]::Max(1, $ReadBackTries) - 1) { & $Sleep $PollSeconds }
+            }
+            if ($gone) { $removedAny = $true; $parts.Add("the Invardia Support app LEFT the SQL admin group (via $how; read back)") }
+            else {
+                $memberOk = $false
+                $o.state = 'still-member'
+                $o.detail = "the Invardia Support app is STILL a member of the SQL admin group after the close$(if ($errs.Count) { " ($($errs -join '; '))" }) -- a Privileged Role Administrator removes it: Grant-PimSupportAccess.ps1 -Remove, or Entra admin center > Groups > $GroupName > Members"
+            }
+        } else { $parts.Add('the Invardia Support app is not a member of the SQL admin group (read)') }
+        # ---- (b) review D (3), SUPPORT-SQL-JIT-1 "How to check": PIM-for-Groups assignments + eligibilities, member AND owner --
+        $sc = Remove-PimSupportSqlGroupSchedules -Graph $Graph -GroupId $gid -SpObjectId $sp -ReadBackTries $ReadBackTries -PollSeconds $PollSeconds -Sleep $Sleep
+        $o.schedules = $sc
+        if ($sc.ok -and [int]$sc.removed -gt 0) { $removedAny = $true }
+        if ($sc.ok) { $parts.Add($sc.detail) }
+        # ---- (b2) review round 4 (D): PENDING requests that would give access later -- cancelled, read back
+        $pq = Stop-PimSupportSqlGroupRequests -Graph $Graph -GroupId $gid -SpObjectId $sp
+        $o.pending = $pq
+        if ($pq.ok -and [int]$pq.cancelled -gt 0) { $removedAny = $true }
+        if ($pq.ok) { $parts.Add($pq.detail) }
+        # ---- (c) a plain OWNER of the group can add itself back: taken away too, read back
+        $ownOk = $true
+        try {
+            # review round 2 B3 + M9: the group's /owners (EVERY page) AND the Support app's own ownedObjects (every page) -- an
+            # owner list read from one side only is never the proof (the member list taught us that a role-assignable group's
+            # list can read short)
+            $isOwner = {
+                $l1 = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/groups/$gid/owners?`$select=id" | ForEach-Object { "$($_.id)".ToLowerInvariant() })
+                $l2 = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/servicePrincipals/$sp/ownedObjects?`$select=id" | ForEach-Object { "$($_.id)".ToLowerInvariant() })
+                return [bool](($l1 -contains $sp.ToLowerInvariant()) -or ($l2 -contains $gid.ToLowerInvariant()))
+            }
+            if (& $isOwner) {
+                try { [void](& $Graph 'DELETE' "/groups/$gid/owners/$sp/`$ref" $null) } catch { $o.owner = "owner removal: $(& $first $_)" }
+                if (& $isOwner) { $ownOk = $false; if (-not $o.owner) { $o.owner = 'still an owner after the removal' } }
+                else { $removedAny = $true; $parts.Add('the Invardia Support app is no longer an OWNER of the SQL admin group (read back)') }
+            }
+        } catch { $ownOk = $false; $o.owner = "the owners could not be read: $(& $first $_)" }
+        if (-not $memberOk) { if (-not $sc.ok) { $o.detail += "; $($sc.detail)" }; if (-not $pq.ok) { $o.detail += "; $($pq.detail)" }; return [pscustomobject]$o }
+        if (-not $sc.ok -or -not $ownOk -or -not $pq.ok) {
+            $o.state = $(if (@($sc.left).Count -or ($o.owner -match 'still an owner') -or "$($pq.detail)" -match 'STILL pending') { 'still-member' } else { 'unread' })
+            $o.detail = "the close did not prove the Support app has no SQL admin group access: $(@(@($(if (-not $sc.ok) { $sc.detail }), $(if (-not $pq.ok) { $pq.detail }), $o.owner) | Where-Object { "$_" }) -join '; ') -- a Privileged Role Administrator removes it: Grant-PimSupportAccess.ps1 -Remove"
+            return [pscustomobject]$o
         }
-        # READ BACK from the member side (checkMemberObjects, then the list): never "removed" from a request alone
-        for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
-            $r = Get-PimSupportSqlAdminGroupMember -Graph $Graph -SupportAppId $SupportAppId -GroupName $GroupName -GroupId $gid
-            if ("$($r.state)" -eq 'not-member') { $o.ok = $true; $o.state = 'removed'; $o.detail = "the Invardia Support app LEFT the SQL admin group (via $how; read back)"; return [pscustomobject]$o }
-            if ($i -lt [Math]::Max(1, $ReadBackTries) - 1) { & $Sleep $PollSeconds }
-        }
-        $o.state = 'still-member'
-        $o.detail = "the Invardia Support app is STILL a member of the SQL admin group after the close$(if ($errs.Count) { " ($($errs -join '; '))" }) -- a Privileged Role Administrator removes it: Grant-PimSupportAccess.ps1 -Remove, or Entra admin center > Groups > $GroupName > Members"
+        $o.ok = $true; $o.state = $(if ($removedAny) { 'removed' } else { 'not-member' }); $o.detail = ($parts -join '; ')
     } catch { $o.state = 'unread'; $o.detail = "the SQL admin group close stopped: $(& $first $_) -- NOT proven closed" }
     return [pscustomobject]$o
 }

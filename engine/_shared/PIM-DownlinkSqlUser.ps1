@@ -245,7 +245,7 @@ function Invoke-PimDownlinkSqlUserConverge {
     $jobs = New-Object System.Collections.Generic.List[object]
     $o = [ordered]@{ lines = $null; changed = 0; warnings = 0; state = 'unknown'; inAdminGroup = 'unknown'; detail = ''; jobs = $null }
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
-    $aca = 'api-version=2024-03-01'
+    $aca = 'api-version=2025-01-01'
     try {
         $list = & $Arm 'GET' "$rg/providers/Microsoft.App/jobs?$aca" $null
         $pat = Get-PimDownlinkSqlUserJobPattern

@@ -1625,7 +1625,7 @@
             [
               "Deploy-PimHybridWorker.ps1",
               "PIM for Active Directory: deploy the hybrid worker end to end (Azure VM or Azure Arc-enabled server), step by step, and continue later with -Resume",
-              "Contributor (or Owner) for the worker's Azure resources; User Access Administrator on the source container; Privileged Role Administrator for the worker identity's Graph read roles; the Microsoft Entra admin of the PIM SQL server. The Active Directory step is printed for the AD administrator",
+              "Contributor (or Owner) for the worker's Azure resources; Privileged Role Administrator for the worker identity's Graph read roles; the Microsoft Entra admin of the PIM SQL server. The Active Directory step is printed for the AD administrator",
               "The worker's network and VM (Azure) or nothing in Azure (Arc); the worker identity's Graph read roles and its database user; the install on the worker through run-command; a state file without secrets. One file: the worker's other scripts travel inside it, each checked against its SHA-256 before anything runs, and run from a private temp folder that is removed afterwards",
               "Plan first (without -Apply nothing is changed)"
             ],
@@ -1713,10 +1713,10 @@
               "-WhatIf (honoured)"
             ],
             [
-              "Set-PimManagerMcpAuth.ps1, Set-PimRfaBrokerApiAuth.ps1, Upgrade-PimToPro.ps1",
-              "MCP sign-in, access-request API sign-in, edition upgrade",
+              "Set-PimManagerMcpAuth.ps1, Set-PimRfaBrokerApiAuth.ps1",
+              "MCP sign-in, access-request API sign-in",
               "Application Administrator; Owner on the app",
-              "App registration settings; edition",
+              "App registration settings",
               "-Apply switch (plan otherwise)"
             ],
             [

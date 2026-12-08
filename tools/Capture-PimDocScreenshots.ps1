@@ -42,6 +42,14 @@
 .PARAMETER Only
     Capture only these files (e.g. -Only manager-drift.png,manager-home.png). Default: all.
 
+.PARAMETER ImageSet
+    docs (default): the public-doc set, 1366x900, written to docs/img.
+    blog (BLOG-RENDERS-1): the community-post set -- a 1600x900 PNG (CSS viewport 1200x675 at 4/3 scale, so 11-12 px UI
+    text lands at 14.7-16 px), light theme, Community UI only (no version badge, no update-ring header, no Pro menu entries,
+    no Tier impact button) and none of the notes that exist only because the capture runs with no tenant. Surfaces:
+    delegation-list, access-map, role-lookup, pending-changes, drift, standing-access, reports, admin-accounts,
+    policy-templates. Give -OutDir (e.g. results/screenshots on the runner); docs/img is never written by this profile.
+
 .PARAMETER KeepServer
     Leave the Manager running and the database in place afterwards (prints both). Default off.
     Note the Manager self-exits after ~45 s without a browser heartbeat; the database stays until dropped.
@@ -58,6 +66,7 @@
 param(
     [string]$OutDir,
     [string[]]$Only = @(),
+    [ValidateSet('docs', 'blog')][string]$ImageSet = 'docs',
     [switch]$KeepServer,
     [switch]$SkipInstall
 )
@@ -67,7 +76,10 @@ $here   = Split-Path -Parent $MyInvocation.MyCommand.Path          # ...\tools
 $solDir = Split-Path -Parent $here                                 # ...\PIM4EntraPS
 $pwDir  = Join-Path $solDir 'tests\playwright'
 $seeder = Join-Path $solDir 'tests\gui-headless\Seed-PimDocScreenshotData.ps1'
-if (-not $OutDir) { $OutDir = Join-Path $solDir 'docs\img' }
+if (-not $OutDir) {
+    if ($ImageSet -eq 'blog') { throw '-ImageSet blog needs -OutDir (the blog set never goes to docs/img)' }
+    $OutDir = Join-Path $solDir 'docs\img'
+}
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 
@@ -86,7 +98,9 @@ try {
     Ok "  $($store.Database)"
 
     Info "Seeding synthetic screenshot data ..."
-    $seedOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$seeder" -ConnectionString $store.ConnectionString 2>&1
+    # the seeder runs in the SAME PowerShell as this script (pwsh on the Linux runner, powershell.exe on Windows)
+    $psExe = (Get-Process -Id $PID).Path
+    $seedOut = & $psExe -NoProfile -ExecutionPolicy Bypass -File "$seeder" -ConnectionString $store.ConnectionString 2>&1
     $seedExit = $LASTEXITCODE
     @($seedOut) | ForEach-Object { Write-Host "    $_" }
     if ($seedExit -ne 0) { throw "Seed-PimDocScreenshotData.ps1 failed (exit $seedExit)" }
@@ -128,12 +142,13 @@ try {
         $env:PIM_DOC_ONLY         = (@($Only | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ',')
         $env:PIM_DOC_MASK_IDENTITY = (Get-PimTestIdentity)
         $env:PIM_DOC_MASK_DATABASE = "$($store.Database)"
-        Info "Capturing screenshots (headless chromium, 1366x900) -> $OutDir"
+        $env:PIM_DOC_PROFILE       = $ImageSet
+        Info "Capturing screenshots (headless chromium, set $ImageSet, $(if ($ImageSet -eq 'blog') { '1600x900' } else { '1366x900' })) -> $OutDir"
         & npx playwright test doc-screenshots --grep '@docshots' --project desktop --reporter=list
         $exit = $LASTEXITCODE
     } finally {
         Pop-Location
-        foreach ($v in 'PIM_MGR_URL', 'PIM_MGR_COOKIE_NAME', 'PIM_MGR_COOKIE_VALUE', 'PIM_DOC_IMG_DIR', 'PIM_DOC_ONLY', 'PIM_DOC_MASK_IDENTITY', 'PIM_DOC_MASK_DATABASE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+        foreach ($v in 'PIM_MGR_URL', 'PIM_MGR_COOKIE_NAME', 'PIM_MGR_COOKIE_VALUE', 'PIM_DOC_IMG_DIR', 'PIM_DOC_ONLY', 'PIM_DOC_MASK_IDENTITY', 'PIM_DOC_MASK_DATABASE', 'PIM_DOC_PROFILE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
     }
     if ($exit -eq 0) { Ok "`nDOC SCREENSHOTS: captured." } else { Warn "`nDOC SCREENSHOTS: the capture reported a failure (exit $exit) -- see the list above." }
 }

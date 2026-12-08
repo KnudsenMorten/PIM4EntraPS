@@ -42,7 +42,7 @@
 
 function Get-PimSupportSqlJobDefaultName { return 'caj-pim-supportsql' }
 function Get-PimSupportSqlJobTemplateName { return 'ca-pim-dbinit' }
-function Get-PimSupportSqlJobAcaApi { return '2024-03-01' }
+function Get-PimSupportSqlJobAcaApi { return '2025-01-01' }
 function Get-PimSupportSqlJobTagName { return 'pim-one-time-job' }
 function Get-PimSupportSqlJobTagValue { return 'support-sql-access' }
 function Get-PimSupportSqlJobScriptName { return 'Invoke-PimSupportSqlAccessJob' }
@@ -613,6 +613,10 @@ function Invoke-PimSupportSqlJobGrant {
     # procedure) AND any SQL admin group membership of the Support app (Invoke-PimSupportSqlAdminGroupClose, read back)
     $closing = ($Mode -eq 'close' -or ($Mode -eq 'consent' -and "$ConsentAction".Trim().ToLowerInvariant() -in @('close-admin', 'remove-user')))
     $groupGraph = if ($AdminGroupGraph) { $AdminGroupGraph } else { $Graph }
+    # review C (9) / D (8): on a CLOSE an early return still runs the SQL admin group close ($finish) -- "nothing was changed"
+    # then means the database part only, and says so
+    # review round 2 M4: the close runs only with a Graph session -- without one the text says the group was NOT checked
+    $ncTail = if (-not $closing -or $WhatIfOnly) { '' } elseif ($groupGraph) { ' in the database (the SQL admin group close ran: see below)' } else { ' in the database (the SQL admin group was not checked: no Microsoft Graph session)' }
     $jit = ($Mode -eq 'grant')
     $role = Get-PimSupportJitAdminRole          # the role a time-limited setup session adds (and takes back)
     $readRole = Get-PimSupportSqlRoleName       # OPEN-01: the Support app's only standing role
@@ -632,7 +636,28 @@ function Invoke-PimSupportSqlJobGrant {
         try { return (& $Arm 'GET' "${P}?api-version=$api" $null) }
         catch { if ("$($_.Exception.Message)" -match $notFound) { return $null }; throw }
     }
+    # ---- 7. SECAUDIT-1a CLOSE: the Support app's SQL admin group membership (what a session may have given beside the
+    # database role) is taken back and READ BACK. 3.1.81 review (3): on EVERY close path -- the early returns too (no
+    # database job, a foreign job of the one-time name, a failed read), not only after the job ran: the group close does not
+    # depend on the database step. Only on a close (never on an open), never on -WhatIfOnly, at most once per call.
+    $gcState = @{ done = $false }
+    $groupClose = {
+        if (-not $closing -or $WhatIfOnly -or $gcState.done) { return }
+        $gcState.done = $true
+        if ($groupGraph) {
+            # the group is the SQL server's Entra admin: found by the server's admin sid (READ only, in the helper), else by name
+            $srvName = if ($res.plan -and "$($res.plan.sqlServer)".Trim()) { "$($res.plan.sqlServer)" } else { '' }
+            $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $groupGraph -SupportAppId $SupportAppId -GroupName $SqlAdminGroupName -Sleep $Sleep `
+                      -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName $srvName
+            $res.sqlAdminGroup = $gc
+            if ($gc.ok) { & $say "SQL admin group: $($gc.detail)" $(if ("$($gc.state)" -eq 'removed') { 'Yellow' } else { 'Green' }) }
+            else { $problems.Add("the close did NOT remove all admin access: $($gc.detail)") }
+        } else {
+            $warnings.Add('SQL admin group: the Support app''s membership was not checked at the close (no Microsoft Graph session in this run)')
+        }
+    }
     $finish = {
+        try { & $groupClose } catch { $problems.Add("the SQL admin group close stopped: $((("$($_.Exception.Message)" -split "`n")[0]).Trim())") }
         $res.warnings = @($warnings.ToArray()); $res.problems = @($problems.ToArray())
         $res.exit = if ($problems.Count) { 1 } else { 0 }
         $res.ok = ($res.exit -eq 0)
@@ -657,16 +682,16 @@ function Invoke-PimSupportSqlJobGrant {
     # ---- 1. the installation's own database setup job, and the plan --------------------------------------------------
     $tpl = $null
     try { $tpl = & $get $tplPath }
-    catch { $problems.Add("the job '$TemplateJobName' could not be read in resource group '$ResourceGroup': $(& $first $_) -- nothing was changed"); return (& $finish) }
+    catch { $problems.Add("the job '$TemplateJobName' could not be read in resource group '$ResourceGroup': $(& $first $_) -- nothing was changed$ncTail"); return (& $finish) }
     if (-not $tpl) {
-        $problems.Add("this installation has no job '$TemplateJobName' in resource group '$ResourceGroup' (subscription $SubscriptionId). That job is where an installation with a private database keeps the identity that may create a database user from inside; without it this script has no identity it may use, and it gives no identity a new right. Nothing was changed.`n  $options")
+        $problems.Add("this installation has no job '$TemplateJobName' in resource group '$ResourceGroup' (subscription $SubscriptionId). That job is where an installation with a private database keeps the identity that may create a database user from inside; without it this script has no identity it may use, and it gives no identity a new right. Nothing was changed$ncTail.`n  $options")
         return (& $finish)
     }
     $plan = Get-PimSupportSqlJobPlan -Template $tpl -TemplateJobName $TemplateJobName -JobName $JobName -SupportAppId $SupportAppId -DbUserName $DbUserName -SqlIdentityClientId $SqlIdentityClientId `
                 -Mode $Mode -SupportHours $SupportHours -Level $Level -ConsentLevel $ConsentLevel -Reason $Reason -TicketNumber $TicketNumber -OpenedBy $OpenedBy -NowUtc $NowUtc `
                 -ConsentAction $ConsentAction -UntilUtc $UntilUtc
     $res.plan = $plan
-    if (-not $plan.ok) { $problems.Add("$($plan.problem). Nothing was changed.`n  $options"); return (& $finish) }
+    if (-not $plan.ok) { $problems.Add("$($plan.problem). Nothing was changed$ncTail.`n  $options"); return (& $finish) }
     $sid = ConvertTo-PimSupportSqlSid -AppId $SupportAppId
     & $say "database: $($plan.sqlServer) / $($plan.sqlDatabase) (read from the job $TemplateJobName)"
     & $say "identity: $($plan.identityName) (client id $($plan.identityClientId)) -- $($plan.identitySource). It is used as it is: no role, no group membership and no permission is given to any identity."
@@ -679,29 +704,29 @@ function Invoke-PimSupportSqlJobGrant {
         if ($old) {
             $tags = ConvertTo-PimSupportSqlJobMap $old.tags
             if ("$($tags[$tagName])" -ne $tagValue) {
-                $problems.Add("a job named '$JobName' is already in resource group '$ResourceGroup' and was not made by this script (it does not carry the tag $tagName = $tagValue) -- it is not touched. Run again with -JobName <another name>. Nothing was changed.")
+                $problems.Add("a job named '$JobName' is already in resource group '$ResourceGroup' and was not made by this script (it does not carry the tag $tagName = $tagValue) -- it is not touched. Run again with -JobName <another name>. Nothing was changed$ncTail.")
                 return (& $finish)
             }
             # a leftover that still holds a time-limited access is the job that takes it back: only a time-limited run may
             # replace it (its job takes over the later end); a standing run leaves it as it is and stops
             $oldUntil = ConvertFrom-PimSupportJitUtc -Value "$($tags[(Get-PimSupportSqlJobUntilTagName)])"
             if ($oldUntil -and $oldUntil -gt $NowUtc.ToUniversalTime() -and -not $jit) {
-                $problems.Add("the job '$JobName' is running a time-limited support access that ends at $(Format-PimSupportJitUtc -Utc $oldUntil) and takes it back then -- it is not touched. Run again after that time. Nothing was changed.")
+                $problems.Add("the job '$JobName' is running a time-limited support access that ends at $(Format-PimSupportJitUtc -Utc $oldUntil) and takes it back then -- it is not touched. Run again after that time. Nothing was changed$ncTail.")
                 return (& $finish)
             }
             $res.leftover = $true
         }
-    } catch { $problems.Add("could not read whether a job '$JobName' is already there: $(& $first $_) -- nothing was changed"); return (& $finish) }
+    } catch { $problems.Add("could not read whether a job '$JobName' is already there: $(& $first $_) -- nothing was changed$ncTail"); return (& $finish) }
     if ($Graph) {
         try {
             $f = [uri]::EscapeDataString("appId eq '$("$SupportAppId".Trim())'")
             $sp = @((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$f" $null).value | Where-Object { $_ }) | Select-Object -First 1
             if (-not $sp -or -not "$($sp.id)".Trim()) {
-                $problems.Add("the application $SupportAppId has no service principal in this tenant -- create the Invardia Support app in this tenant first, or check the id. Nothing was changed.")
+                $problems.Add("the application $SupportAppId has no service principal in this tenant -- create the Invardia Support app in this tenant first, or check the id. Nothing was changed$ncTail.")
                 return (& $finish)
             }
             & $say "Invardia Support app: '$($sp.displayName)' ($SupportAppId) exists in this tenant"
-        } catch { $problems.Add("the Invardia Support app could not be looked up in this tenant (Microsoft Graph): $(& $first $_) -- a database owner is not created for an id that could not be checked. Nothing was changed."); return (& $finish) }
+        } catch { $problems.Add("the Invardia Support app could not be looked up in this tenant (Microsoft Graph): $(& $first $_) -- a database owner is not created for an id that could not be checked. Nothing was changed$ncTail."); return (& $finish) }
     }
 
     if ($WhatIfOnly) {
@@ -736,7 +761,7 @@ function Invoke-PimSupportSqlJobGrant {
     # ---- a leftover of a killed run goes first (its tag says it is this script's) --------------------------------------
     if ($res.leftover) {
         $left = & $remove
-        if ($left) { $problems.Add("the job '$JobName' a killed run left behind could not be removed ($left) -- nothing else was changed. Remove it: Azure portal > resource group $ResourceGroup > $JobName > Delete, then run this script again."); return (& $finish) }
+        if ($left) { $problems.Add("the job '$JobName' a killed run left behind could not be removed ($left) -- nothing else was changed$ncTail. Remove it: Azure portal > resource group $ResourceGroup > $JobName > Delete, then run this script again."); return (& $finish) }
         & $say "removed: the job '$JobName' a killed run of this script left behind (read back)" 'Yellow'
     }
 
@@ -855,20 +880,9 @@ function Invoke-PimSupportSqlJobGrant {
             if (-not $left) { $res.jobRemoved = $true; & $say "removed: the one-time job '$JobName' (read back: it is gone)" 'Green' }
             else { $problems.Add("the one-time job '$JobName' is STILL in resource group $ResourceGroup ($left). It carries the SQL admin identity and does nothing until it is started; remove it: Azure portal > resource group $ResourceGroup > $JobName > Delete -- or run this script again, which removes it first.") }
         }
-        # ---- 7. SECAUDIT-1a CLOSE: the Support app's SQL admin group membership (what a session may have given beside the
-        # database role) is taken back and READ BACK -- also when the SQL close failed. Only on a close; never on an open.
-        if ($closing) {
-            if ($groupGraph) {
-                # the group is the SQL server's Entra admin: found by the server's admin sid (READ only, in the helper), else by name
-                $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $groupGraph -SupportAppId $SupportAppId -GroupName $SqlAdminGroupName -Sleep $Sleep `
-                          -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName "$($plan.sqlServer)"
-                $res.sqlAdminGroup = $gc
-                if ($gc.ok) { & $say "SQL admin group: $($gc.detail)" $(if ("$($gc.state)" -eq 'removed') { 'Yellow' } else { 'Green' }) }
-                else { $problems.Add("the close did NOT remove all admin access: $($gc.detail)") }
-            } else {
-                $warnings.Add('SQL admin group: the Support app''s membership was not checked at the close (no Microsoft Graph session in this run)')
-            }
-        }
+        # ---- 7. the SECAUDIT-1a group close ($groupClose above) -- also when the SQL close failed; $finish runs it on the
+        # early returns, and runs it only once.
+        try { & $groupClose } catch { $problems.Add("the SQL admin group close stopped: $((("$($_.Exception.Message)" -split "`n")[0]).Trim())") }
     }
     return (& $finish)
 }

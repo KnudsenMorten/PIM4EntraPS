@@ -5,8 +5,9 @@
   updates are controlled now".
 
   WHAT THIS FILE GUARANTEES
-    1. Every ca-pim-update job a deploy touches ends with PIM_UPDATE_RING set. The default is 2 (the
-       safe customer ring); internal and test environments pass -UpdateRing 1 explicitly.
+    1. Every ca-pim-update job a deploy touches ends with PIM_UPDATE_RING set. A NEW updater without a ring gets
+       ring 3 (framework INSTALL-1 point 4, 2026-12-06: no literal default; given = that ring, a new install = 3, a re-run
+       keeps the recorded ring); internal and test environments pass -UpdateRing 0-2 explicitly.
     2. A redeploy never promotes or demotes an environment: an existing ring is kept unless
        -UpdateRing is passed explicitly.
     3. A ring always has a source (PIM_UPDATE_SOURCE_URL). Without one the in-cloud updater cannot
@@ -132,11 +133,11 @@ function Resolve-PimUpdateRingSetting {
       PURE. Which ring a deploy leaves on the updater.
         explicit -UpdateRing   -> that ring (a change from an existing ring is stated)
         no -UpdateRing, ring   -> KEEP the existing ring (a redeploy never promotes or demotes)
-        no -UpdateRing, none   -> the default ring (2, the safe customer ring)
+        no -UpdateRing, none   -> a NEW install: ring 3 (framework INSTALL-1 point 4)
       An existing value that is not a ring is REFUSED unless -UpdateRing is explicit: guessing a
       ring for an environment is exactly the decision this exists to take away from a script.
     #>
-    param([int]$Requested = 2, [switch]$Explicit, [AllowEmptyString()][string]$Existing)
+    param([int]$Requested = 3, [switch]$Explicit, [AllowEmptyString()][string]$Existing)
     if ($Requested -lt 0 -or $Requested -gt $script:PimUpdateRingMax) { throw "Resolve-PimUpdateRingSetting: ring $Requested is outside 0-$($script:PimUpdateRingMax)." }
     $e = "$Existing".Trim()
     $eInt = ConvertTo-PimUpdateRingNumber $e
@@ -155,7 +156,7 @@ function Resolve-PimUpdateRingSetting {
                'REFUSING to guess one -- pass -UpdateRing explicitly.')
     }
     return [pscustomobject]@{ ring = $Requested; source = 'default'; changed = $true
-        message = "no ring on this updater -- applying the default ring $Requested (the safe customer ring; internal and test environments pass -UpdateRing 1)" }
+        message = "no ring on this updater -- a new install gets ring $Requested (framework INSTALL-1 point 4; internal and test environments pass -UpdateRing 0-2)" }
 }
 
 function Resolve-PimUpdateRingSourceTemplate {
@@ -194,7 +195,7 @@ function Get-PimUpdateJobRingPlan {
     #>
     param(
         [System.Collections.IDictionary]$ExistingEnv = @{},
-        [int]$UpdateRing = 2,
+        [int]$UpdateRing = 3,
         [switch]$RingExplicit,
         [AllowEmptyString()][string]$SourceUrlTemplate,
         [AllowEmptyString()][string]$EnvSourceUrl,
@@ -493,8 +494,11 @@ function Test-PimRollRingGate {
         # BUG-277: a Community install that registered a Pro licence keeps updating as before (audited) until the upgrade
         # step installs the Pro updater -- from then on its ring governs (this branch is only reached with NO ring).
         if ($EnvironmentEdition -eq 'upgrade-pending' -and $PendingRing -lt 0) {
+            # UPGRADE-TO-PRO-PATH-1 (Invardia 2026-12-07): the step named is the real one -- the updater on Invardia's Pro channel
+            # (the Pro install in place, or Deploy-PimUpdateJob.ps1 -UpdateSource Invardia); the retired upgrade script is gone
             $cv = & $r $true $false $null '' ('a Community install that registered a Pro licence and has no in-cloud updater yet -- not gated, and audited. ' +
-                'To receive Pro updates through the customer ring, run: .\tools\setup\Upgrade-PimToPro.ps1 -SourceUrlTemplate <the Pro update feed you received with your licence> -Apply')
+                'To receive Pro updates, move its updater to the Pro update channel: run Invardia''s Pro installer with the same values the installation was made with ' +
+                '(https://invardia.com/support/pim/Start-PimManagerInstall.ps1), or .\tools\setup\Deploy-PimUpdateJob.ps1 ... -UpdateSource Invardia')
             $cv | Add-Member -NotePropertyName community -NotePropertyValue $true
             $cv | Add-Member -NotePropertyName upgradePending -NotePropertyValue $true
             return $cv
@@ -1054,6 +1058,26 @@ function Get-PimUpdateStateSeedSource {
     if ("$SourceUrl".Trim() -match '^https://([a-z0-9-]+\.)*invardia\.com/api/updates/[^/]+/community/') { return 'invardia-community' }
     if (Test-PimInvardiaUpdateSource -Source '' -SourceUrl $SourceUrl) { return 'invardia' }
     return 'pim-src'
+}
+
+function Get-PimUpdateSourceChannelTemplate {
+    <#
+      PURE. UPGRADE-TO-PRO-PATH-1 (Invardia 2026-12-07): the informational source address Deploy-PimUpdateJob writes for
+      -UpdateSource. '' = keep what is there. A template the caller GAVE always wins. Otherwise: no address at all -> the
+      channel's own address; an address of the OTHER channel (a Community install moved to Pro with -UpdateSource Invardia,
+      or back) -> this channel's address, so the job never keeps the old channel's address beside its new source.
+    #>
+    param([AllowEmptyString()][string]$UpdateSource, [AllowEmptyString()][string]$GivenTemplate = '', [AllowEmptyString()][string]$ExistingTemplate = '')
+    if ("$GivenTemplate".Trim()) { return '' }
+    $pro = 'https://invardia.com/api/updates/pim-manager/code/{version}/archive'
+    $com = 'https://invardia.com/api/updates/pim-manager/community/{version}'
+    $ex = "$ExistingTemplate".Trim()
+    $exCom = ($ex -match '^https://([a-z0-9-]+\.)*invardia\.com/api/updates/[^/]+/community/')
+    switch ("$UpdateSource".Trim()) {
+        'Invardia'          { if (-not $ex -or $exCom) { return $pro } }
+        'InvardiaCommunity' { if (-not $ex -or ((Test-PimInvardiaUpdateSource -Source '' -SourceUrl $ex) -and -not $exCom)) { return $com } }
+    }
+    return ''
 }
 
 function Merge-PimDbInitPrincipals {

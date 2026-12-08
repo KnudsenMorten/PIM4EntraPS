@@ -123,9 +123,9 @@ $script:PimSetupPermissionSnapshotSetting = 'PermissionSnapshot'
 # PURE helpers
 # ---------------------------------------------------------------------------------------------------------------------
 function Test-PimUplinkSetupExtended {
-    <# PURE. PIM_UPLINK_SETUP_EXTENDED (off by default): 1 / true / yes / on adds PIM's own ids (steps, findings, extras). #>
+    <# PURE. PIM_UPLINK_SETUP_EXTENDED: ON BY DEFAULT (HEALTH-TELEMETRY-ON-1, owner 2026-12-08 "health telemetry must be on"; Invardia imported the catalogue, 1.0.1674): PIM's own ids (steps, findings, extras) go on every setup report; only 0 / false / off / no turns them off. #>
     param([AllowNull()][string]$Value = $env:PIM_UPLINK_SETUP_EXTENDED)
-    return ("$Value".Trim().ToLowerInvariant() -in @('1', 'true', 'yes', 'on'))
+    return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
 function Get-PimSetupControlCatalog {
@@ -163,7 +163,14 @@ function Resolve-PimUplinkRing {
       then ring = what the last update run used). 'ring2' / 'Ring 2' / '2' are one ring. 0..3, else $null.
     #>
     param([AllowNull()][string]$EnvRing, [AllowNull()][object]$UpdateState)
+    # RING-AUTHORITY-1 point 4(d) (framework, owner 2026-11-30): Ring = the EFFECTIVE ring the install last updated from. A run
+    # record that says where its ring came from (updateRingSource record | own) is that ring -- it wins over PIM_UPDATE_RING
+    # (the OWN ring, set on the update job; the post-update heartbeat runs there) and over configuredRing (a redeploy writes the
+    # own ring). Without updateRingSource (a Community install, a record from before 3.1.82) the order stays as before.
     $cands = @("$EnvRing", "$(Get-PimSetupField $UpdateState 'configuredRing')", "$(Get-PimSetupField $UpdateState 'ring')")
+    if ("$(Get-PimSetupField $UpdateState 'updateRingSource')".Trim().ToLowerInvariant() -in @('record', 'own')) {
+        $cands = @("$(Get-PimSetupField $UpdateState 'ring')") + $cands
+    }
     foreach ($c in $cands) {
         $n = ("$c".Trim() -replace '^(?i)ring[\s_-]*', '')
         $r = 0

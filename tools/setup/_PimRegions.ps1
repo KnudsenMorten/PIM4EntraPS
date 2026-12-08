@@ -314,7 +314,7 @@ function Get-PimRegionProbeResources {
     if ($PrivateNetwork) { $st['publicNetworkAccess'] = 'Disabled' }
     $res.Add([ordered]@{ type = 'Microsoft.Storage/storageAccounts'; apiVersion = '2023-01-01'; name = ("stpim$tok" -replace '[^a-z0-9]', '').ToLowerInvariant(); location = $Region; kind = 'StorageV2'; sku = [ordered]@{ name = 'Standard_LRS' }; properties = $st }); $covered.Add('Azure Storage accounts')
     $res.Add([ordered]@{ type = 'Microsoft.OperationalInsights/workspaces'; apiVersion = '2022-10-01'; name = "$($Names.logAnalytics)"; location = $Region; properties = [ordered]@{ sku = [ordered]@{ name = 'PerGB2018' } } }); $covered.Add('Log Analytics workspaces')
-    $res.Add([ordered]@{ type = 'Microsoft.App/managedEnvironments'; apiVersion = '2024-03-01'; name = "$($Names.environment)"; location = $Region; properties = [ordered]@{} }); $covered.Add('Azure Container Apps environments')
+    $res.Add([ordered]@{ type = 'Microsoft.App/managedEnvironments'; apiVersion = '2025-01-01'; name = "$($Names.environment)"; location = $Region; properties = [ordered]@{} }); $covered.Add('Azure Container Apps environments')
     $acr = [ordered]@{ adminUserEnabled = $false }; if ($PrivateNetwork) { $acr['publicNetworkAccess'] = 'Disabled' }
     $res.Add([ordered]@{ type = 'Microsoft.ContainerRegistry/registries'; apiVersion = '2023-07-01'; name = "$($Names.acr)"; location = $Region; sku = [ordered]@{ name = $(if ($PrivateNetwork) { 'Premium' } else { 'Basic' }) }; properties = $acr }); $covered.Add('Azure Container Registry')
     if ($TenantId) {

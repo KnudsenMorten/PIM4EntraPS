@@ -524,9 +524,65 @@ function Get-PimUplinkEdition {
 }
 
 function Get-PimUplinkLicenceState {
-    <# PURE. valid | grace | expired | none (Invardia's closed list). #>
-    param([AllowNull()][object]$License)
-    switch ("$($License.Status)") { 'Valid' { 'valid' } 'Grace' { 'grace' } 'Expired' { 'expired' } default { 'none' } }
+    <#
+      PURE. valid | grace | expired | none | waiting | unreadable (Invardia's closed list, framework HEARTBEAT-FIELDS).
+      HB-LICENCESTATE-2 (framework HEARTBEAT-FIELDS changed 2026-12-07): 'waiting' = the install waits for its licence (not
+      activated / not delivered yet): the licence starts later (Get-PimLicense NotYetValid), or NO licence is stored while a
+      licence request is in flight at Invardia (pim.Settings 'LicenceRequestState' status Pending / Approved -- the job pulls
+      it). 'unreadable' = it holds a licence it cannot read: Get-PimLicense Invalid (the store could not be read, the
+      signature failed, another product's licence, a licence that cannot be parsed). Everything else that is not valid /
+      grace / expired = none (no licence and nothing asked; a Rejected / Error / Community request state).
+    #>
+    param([AllowNull()][object]$License, [AllowNull()][object]$LicenceRequestState = $null)
+    $rq = ''
+    if ($LicenceRequestState -is [System.Collections.IDictionary]) { if ($LicenceRequestState.Contains('status')) { $rq = "$($LicenceRequestState['status'])".Trim() } }
+    elseif ($LicenceRequestState -and $LicenceRequestState.PSObject.Properties['status']) { $rq = "$($LicenceRequestState.status)".Trim() }
+    switch ("$($License.Status)") {
+        'Valid'       { return 'valid' }
+        'Grace'       { return 'grace' }
+        'Expired'     { return 'expired' }
+        'Invalid'     { return 'unreadable' }
+        'NotYetValid' { return 'waiting' }
+        default       { if ($rq -in @('Pending', 'Approved')) { return 'waiting' }; return 'none' }
+    }
+}
+
+function Get-PimUplinkGraceUntil {
+    <#
+      PURE. HB-LICENCESTATE-2 (framework HEARTBEAT-FIELDS 2026-12-07, SOFT top-level GraceUntil): the last day of the
+      install's own grace period as yyyy-MM-dd -- ONLY when the heartbeat's LicenceState is 'grace' AND the licence read is
+      in its grace (Get-PimLicense Grace, GraceUntil = ValidTo + graceDays). '' otherwise: a valid / expired / waiting
+      licence never sends it, and a carried 'grace' (a partial heartbeat) with no licence read sends no invented date.
+    #>
+    param([AllowNull()][object]$License, [AllowNull()][string]$LicenceState)
+    if ("$LicenceState" -ne 'grace' -or "$($License.Status)" -ne 'Grace' -or -not $License.PSObject.Properties['GraceUntil'] -or $null -eq $License.GraceUntil) { return '' }
+    try { return ([datetime]$License.GraceUntil).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) } catch { return '' }
+}
+
+function Resolve-PimUplinkHeartbeatEdition {
+    <#
+      PURE. POSTUPDATE-HB-PARTIAL-1 (2026-12-07; same family as STRAY-COMMUNITY-HB): the edition + licence state a heartbeat
+      sends. A FULL heartbeat (the tick's own job) sends its own verdict (Get-PimUplinkEdition / Get-PimUplinkLicenceState),
+      exactly as before. A PARTIAL one (-Partial: the updater's post-update heartbeat, which runs in another process with
+      fewer facts) never sends a WEAKER edition than the last full heartbeat that landed: its verdict 'community' while
+      UplinkState.lastFullEdition says pro / trial = the stored edition + licence state are carried (the next full heartbeat,
+      within the hour, says the truth again). No stored full value = its own verdict (never invented).
+      Returns @{ edition; licenceState; carried }.
+    #>
+    param([AllowNull()][object]$License, [bool]$ProHere, [AllowNull()][object]$State, [bool]$Partial = $false,
+          # HB-LICENCESTATE-2: pim.Settings 'LicenceRequestState' (a request in flight + no licence = 'waiting'); $null = none
+          [AllowNull()][object]$LicenceRequestState = $null)
+    $ed = Get-PimUplinkEdition -License $License -ProHere $ProHere
+    $ls = Get-PimUplinkLicenceState -License $License -LicenceRequestState $LicenceRequestState
+    if ($Partial -and $ed -eq 'community') {
+        $lastEd = (Get-PimUplinkStateValue -State $State -Name 'lastFullEdition').ToLowerInvariant()
+        if ($lastEd -in @('pro', 'trial')) {
+            $lastLs = (Get-PimUplinkStateValue -State $State -Name 'lastFullLicenceState').ToLowerInvariant()
+            if ($lastLs -notin @('valid', 'grace', 'expired', 'none', 'waiting', 'unreadable')) { $lastLs = $ls }
+            return @{ edition = $lastEd; licenceState = $lastLs; carried = $true }
+        }
+    }
+    return @{ edition = $ed; licenceState = $ls; carried = $false }
 }
 
 function Get-PimUplinkErrorClass {
@@ -2668,7 +2724,8 @@ function New-PimUplinkCollectionsField {
 
 # ---- LastRun + Published (TELEMETRY-SAME-1, Invardia 2026-11-26: the contract is LIVE) ---------------------------------
 # Every product sends the same core blocks. The EXACT keys (Invardia heartbeatstate.ts, SI's LastRun):
-#   LastRun   { runId (<= 80, [A-Za-z0-9._:-]); kind full|manual|scheduled|resume; startedUtc; endedUtc; totalSec (int);
+#   LastRun   { runId (<= 80, [A-Za-z0-9._:-]); kind full|manual|scheduled|resume; version (the run's own, else null --
+#               LASTRUN-VERSION-1); firstOfModel (soft bool); startedUtc; endedUtc; totalSec (int);
 #               result complete|cancelled|failed|partial; collectionUtc (ISO); steps [{ step (slug <= 60); startedUtc; sec (int);
 #               result ok|failed|skipped|cancelled }] at most 20 }
 #   Published { collectionId (int, required); collectionUtc (ISO, required); publishedUtc (ISO, required); copiedUtc;
@@ -2715,6 +2772,69 @@ function ConvertTo-PimUplinkLastRunResult {
     return $null
 }
 
+function Get-PimUplinkFinishedEngineRunEnd {
+    <#
+      PURE. A FINISHED engine run (engine-delta / engine-full / msp-pull) of the run history -> its end time (UTC), else $null:
+      a run that did nothing -- running / skipped / held / queued / unimplemented / out of scope / disabled -- is not "a run
+      that ended" (Get-PimPipelineLastEnded's rule). The one test both LastRun and its firstOfModel use.
+    #>
+    param([AllowNull()][object]$Run)
+    if ($null -eq $Run) { return $null }
+    if ("$($Run.type)".Trim() -notin @('engine-delta', 'engine-full', 'msp-pull')) { return $null }
+    $st = "$($Run.status)".Trim().ToLowerInvariant()
+    if ($st -in @('', 'running', 'skipped', 'held', 'queued', 'unimplemented', 'outofscope', 'disabled')) { return $null }
+    if ($Run.PSObject.Properties['held'] -and [bool]$Run.held) { return $null }
+    return (ConvertTo-PimUplinkUtc $Run.finishedUtc)
+}
+
+function Get-PimUplinkRunVersion {
+    <#
+      PURE. LASTRUN-VERSION-1: LastRun.version = the version on the run's OWN record (written when the run started), when it
+      fits Invardia's version shape ([0-9A-Za-z.+-]{1,50}); else $null. NEVER the installed version: a record from a build
+      before the field (or with a value that does not fit) cannot be compared by version, and says so with null.
+    #>
+    param([AllowNull()][object]$Run)
+    if ($null -eq $Run -or -not $Run.PSObject.Properties['version']) { return $null }
+    $v = "$($Run.version)".Trim()
+    if ($v -cmatch '^[0-9A-Za-z.+-]{1,50}$') { return $v }
+    return $null
+}
+
+function Get-PimUplinkFirstOfModel {
+    <#
+      PURE. LASTRUN-VERSION-1 / PERF-REGRESS-1 point 1: is -Run the FIRST finished engine run on a new data model?
+      Each engine run record carries 'modelMark' (Get-PimDataModelMark: the store's column fingerprint, read when the run
+      STARTED). The run is compared with the PREVIOUS finished engine run of the history (the newest one that ended before it):
+        $true   both marks known and different -- a schema step changed the model between the two runs
+        $false  both marks known and the same
+        $null   unknown (no key is sent): -Run ended OK without doing work (ran = false), -Run or the previous run has no mark (a build before
+                the field, a mark that could not be read), or there is no previous finished engine run
+      Never a guessed true.
+    #>
+    param([AllowNull()][object]$Run, [AllowNull()][object[]]$Runs)
+    # a run that ended OK but did no work (ran = false: a cadence skip, a scope another run already covered) is no run on
+    # the model; a FAILED run did run on it (its handler threw before it could say ran)
+    $didNothing = { param($x) ($x.PSObject.Properties['ran'] -and $null -ne $x.ran -and -not [bool]$x.ran -and -not ($x.PSObject.Properties['ok'] -and $null -ne $x.ok -and -not [bool]$x.ok)) }
+    if ($null -eq $Run) { return $null }
+    if (& $didNothing $Run) { return $null }
+    $end = Get-PimUplinkFinishedEngineRunEnd -Run $Run; if ($null -eq $end) { return $null }
+    $mine = if ($Run.PSObject.Properties['modelMark']) { "$($Run.modelMark)".Trim() } else { '' }
+    if (-not $mine) { return $null }
+    $prev = $null; $prevEnd = $null
+    foreach ($r in @($Runs)) {
+        if ($null -eq $r -or [object]::ReferenceEquals($r, $Run)) { continue }
+        if ("$($r.runId)".Trim() -and "$($r.runId)" -eq "$($Run.runId)") { continue }
+        if (& $didNothing $r) { continue }
+        $e = Get-PimUplinkFinishedEngineRunEnd -Run $r
+        if ($null -eq $e -or $e -ge $end) { continue }
+        if ($null -eq $prevEnd -or $e -gt $prevEnd) { $prev = $r; $prevEnd = $e }
+    }
+    if ($null -eq $prev) { return $null }
+    $theirs = if ($prev.PSObject.Properties['modelMark']) { "$($prev.modelMark)".Trim() } else { '' }
+    if (-not $theirs) { return $null }
+    return ($mine -ne $theirs)
+}
+
 function New-PimUplinkLastRunField {
     <#
       PURE. LastRun = the LAST FINISHED engine run (engine-delta / engine-full / msp-pull) of the run history -- the same run
@@ -2729,19 +2849,17 @@ function New-PimUplinkLastRunField {
                     at most 20; a step whose values do not fit Invardia's shape is left out; none recorded = no 'steps' key
         collectionUtc  NOT sent: an engine run reads Entra live while it applies, it does not work from one stored
                     collection, and a key is never invented
+        version     LASTRUN-VERSION-1 (framework PERF-REGRESS-1 point 1, RUN-HISTORY-1): the PIM version THAT run started under
+                    (its record's 'version', Get-PimUplinkRunVersion) -- ALWAYS sent; a record without one (an older build)
+                    sends null, NEVER the installed version
+        firstOfModel  soft (Get-PimUplinkFirstOfModel): true only on the first finished engine run on a new data model, false
+                    when known not to be; unknown = no key (Invardia: not sent = not a first run) -- never a guessed true
       No finished engine run, or a run id / time / result that does not fit = $null (LastRun left out).
     #>
     param([AllowNull()][object[]]$Runs)
-    $types = @('engine-delta', 'engine-full', 'msp-pull')
     $best = $null; $bestEnd = $null
     foreach ($r in @($Runs)) {
-        if ($null -eq $r) { continue }
-        $ty = "$($r.type)".Trim(); if ($ty -and $ty -notin $types) { continue }
-        if (-not $ty) { continue }
-        $st = "$($r.status)".Trim().ToLowerInvariant()
-        if ($st -in @('', 'running', 'skipped', 'held', 'queued', 'unimplemented', 'outofscope', 'disabled')) { continue }
-        if ($r.PSObject.Properties['held'] -and [bool]$r.held) { continue }
-        $e = ConvertTo-PimUplinkUtc $r.finishedUtc
+        $e = Get-PimUplinkFinishedEngineRunEnd -Run $r
         if ($null -eq $e) { continue }
         if ($null -eq $bestEnd -or $e -gt $bestEnd) { $best = $r; $bestEnd = $e }
     }
@@ -2759,7 +2877,10 @@ function New-PimUplinkLastRunField {
     if ($best.PSObject.Properties['durationMs']) { $dm = ConvertTo-PimUplinkCount $best.durationMs; if ($null -ne $dm) { $tot = [long][Math]::Round($dm / 1000.0) } }
     if ($null -eq $tot) { $tot = [long][Math]::Round(($bestEnd - $s).TotalSeconds) }
     if ($tot -lt 0 -or $tot -gt [int]::MaxValue) { return $null }
-    $o = [ordered]@{ runId = $rid; kind = $kind; startedUtc = (ConvertTo-PimUplinkIsoSecond $s); endedUtc = (ConvertTo-PimUplinkIsoSecond $bestEnd); totalSec = [int]$tot; result = $res }
+    $o = [ordered]@{ runId = $rid; kind = $kind; version = (Get-PimUplinkRunVersion -Run $best) }
+    $fom = Get-PimUplinkFirstOfModel -Run $best -Runs $Runs
+    if ($null -ne $fom) { $o['firstOfModel'] = [bool]$fom }
+    $o['startedUtc'] = (ConvertTo-PimUplinkIsoSecond $s); $o['endedUtc'] = (ConvertTo-PimUplinkIsoSecond $bestEnd); $o['totalSec'] = [int]$tot; $o['result'] = $res
     $steps = New-Object System.Collections.Generic.List[object]
     if ($best.PSObject.Properties['stepTimes']) {
         foreach ($x in @($best.stepTimes)) {
@@ -3103,6 +3224,14 @@ function New-PimUplinkUpdateField {
     if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_REVISIONS'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
         $rv = ConvertTo-PimUplinkRevisions -Value (Get-PimUplinkField $us 'revisions')
         if ($null -ne $rv) { $o['revisions'] = $rv }
+    }
+    # RING-AUTHORITY-1 point 4(d) (framework, owner 2026-11-30): Update.ringSource -- 'record' when the last update run's ring
+    # came from /head (it follows Invardia's record), 'own' when it used PIM_UPDATE_RING on a fallback. It is how Invardia
+    # knows PIM's updater has switched (UPD-09 ring-mismatch). CLOSED values: anything else (a Community install, a run that
+    # never asked) = left out. PIM_UPLINK_RINGSOURCE=0/off leaves it out (rollback switch).
+    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_RINGSOURCE'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+        $rsv = "$(Get-PimUplinkField $us 'updateRingSource')".Trim().ToLowerInvariant()
+        if ($rsv -in @('record', 'own')) { $o['ringSource'] = $rsv }
     }
     return [pscustomobject]$o
 }
@@ -4006,7 +4135,14 @@ function Invoke-PimUplinkCycle {
           # 3.1.72 K2 (framework UPLINK-SLOT-1 "the post-update heartbeat must not wait for its slot"): the heartbeat goes in
           # THIS cycle whatever the cadence says -- set ONLY by Send-PimUplinkPostUpdateHeartbeat (the updater's / the security
           # image job's last step after a roll). $false = the cadence + the version rule, exactly as before.
-          [bool]$ForceHeartbeat = $false)
+          [bool]$ForceHeartbeat = $false,
+          # POSTUPDATE-HB-PARTIAL-1 (2026-12-07): this cycle runs with PARTIAL facts (set ONLY by Invoke-PimUplinkJob -PostUpdate:
+          # the updater's process reads no supportSqlAccess, no permission snapshot, no licence probe). Such a heartbeat never
+          # sends a weaker fact than the last full one: setupSteps is LEFT OUT (Invardia apps/front/src/uplink.ts: "the
+          # heartbeat's setupSteps replace the stored list (not sent = kept)" -- a list with support-sql 'not read' would
+          # replace the full one), and the edition never drops below the last full heartbeat's (Resolve-PimUplinkHeartbeatEdition).
+          # $false = every field exactly as before.
+          [bool]$PartialFacts = $false)
     $NowUtc = $NowUtc.ToUniversalTime()
     $envNameRead = $null
     $endpoint = "$(& $GetSetting 'UplinkEndpoint')".Trim()
@@ -4033,6 +4169,12 @@ function Invoke-PimUplinkCycle {
     if ($iid -notmatch '^[0-9a-fA-F-]{36}$') { $iid = [guid]::NewGuid().ToString(); & $SetSetting 'TelemetryInstallId' $iid }
     $state = & $GetSetting 'UplinkState'
     $lastHb = if ($state -and $state.PSObject.Properties['lastHeartbeatUtc']) { $state.lastHeartbeatUtc } else { $null }
+    # POSTUPDATE-HB-PARTIAL-1: the edition this cycle's heartbeat + setup report send; a partial cycle never drops below the
+    # last full heartbeat's. $fullEdOut = what a landed FULL identified heartbeat records (else the stored value is carried).
+    # HB-LICENCESTATE-2: the licence request state ('waiting' = no licence yet, a request in flight); a failed read = none
+    $lrState = $null; try { $lrState = & $GetSetting 'LicenceRequestState' } catch { $lrState = $null }
+    $edRes = Resolve-PimUplinkHeartbeatEdition -License $License -ProHere $ProHere -State $state -Partial $PartialFacts -LicenceRequestState $lrState
+    $fullEdOut = $null
     # UPLINK-SLOT-1 (c): a heartbeat on a new version goes at once (whatever the hourly cadence); the version it reports is
     # recorded when it lands (lastHeartbeatVersion), the version of every cycle in lastCycleVersion.
     $hbVerChanged = Test-PimUplinkHeartbeatVersionChanged -State $state -Version $Version
@@ -4260,13 +4402,20 @@ function Invoke-PimUplinkCycle {
         # §33.0 MORE TELEMETRY: the 40-key ceiling, enforced HERE (a record above it is refused WHOLE by Invardia) -- the
         # lowest-priority keys are dropped, deterministically, with one warning (Limit-PimUplinkCounts).
         $hbCounts = Limit-PimUplinkCounts -Counts $hbCounts
-        $hb = New-AitUplinkReport -Kind heartbeat @common -Edition (Get-PimUplinkEdition -License $License -ProHere $ProHere) -Hosting 'container' `
-                -RuntimeIdentity $RuntimeIdentity -LicenceState (Get-PimUplinkLicenceState -License $License) -Counts $hbCounts
+        $hb = New-AitUplinkReport -Kind heartbeat @common -Edition $edRes.edition -Hosting 'container' `
+                -RuntimeIdentity $RuntimeIdentity -LicenceState $edRes.licenceState -Counts $hbCounts
         # §100.39 / framework §12.6b: the IDENTIFIED heartbeat names the installed licence (Invardia 1.0.230: optional `LicenceId`,
         # a GUID; a bad value refuses the whole report) so Invardia can answer `supersededBy`. Anonymous never carries it.
         $lid = if ($License) { "$($License.LicenseId)".Trim().ToLowerInvariant() } else { '' }
         if ($hb -and $sender.Mode -eq 'identified' -and $lid -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
             $hb | Add-Member -NotePropertyName 'LicenceId' -NotePropertyValue $lid -Force
+        }
+        # HB-LICENCESTATE-2 (framework HEARTBEAT-FIELDS 2026-12-07): the SOFT top-level GraceUntil (yyyy-MM-dd) goes WITH
+        # LicenceState 'grace' only, on the IDENTIFIED heartbeat (Invardia keeps it for identified heartbeats only; a bad value
+        # is dropped alone there, never the heartbeat). A valid / expired / waiting licence never sends it.
+        if ($hb -and $sender.Mode -eq 'identified') {
+            $gu = Get-PimUplinkGraceUntil -License $License -LicenceState "$($edRes.licenceState)"
+            if ($gu) { $hb | Add-Member -NotePropertyName 'GraceUntil' -NotePropertyValue $gu -Force }
         }
         if ($hb -and $sender.Mode -eq 'identified' -and $eps.Count) { $hb | Add-Member -NotePropertyName 'Endpoints' -NotePropertyValue ([object[]]$eps) -Force }
         # DOCS-FRESH (framework ALIGN-AUTO-ALL item 3; Invardia's PIM contract: top-level docsVersion, type version): the version the
@@ -4362,7 +4511,8 @@ function Invoke-PimUplinkCycle {
             try {
                 if (-not (Get-Command New-PimUplinkSizingField -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-WebAppSizing.ps1') }
                 if (Test-PimUplinkSizingOn) {
-                    $szHb = New-PimUplinkSizingField -Fact (& $GetSetting (Get-PimWebAppSizingSettingName))
+                    $szSet = $null; try { $szSet = & $GetSetting 'WebAppAlwaysOn' } catch { $szSet = $null }   # the setting (point 4); unreadable = the tag / minReplicas
+                    $szHb = New-PimUplinkSizingField -Fact (& $GetSetting (Get-PimWebAppSizingSettingName)) -Setting $szSet
                     if ($null -ne $szHb) {
                         $hb | Add-Member -NotePropertyName 'Sizing' -NotePropertyValue $szHb -Force
                         $szText = ''; try { $szText = "$($hb | ConvertTo-Json -Depth 6 -Compress)" } catch { $szText = '' }
@@ -4414,7 +4564,8 @@ function Invoke-PimUplinkCycle {
             # updater's facts (UpdateState.setupFacts / sqlAccess / signIn / enginePermissions) + this heartbeat's own reads
             # (Controls, supportSqlAccess). ON by default (PIM_UPLINK_SETUPSTEPS=0 = off); additive (a refusal naming it holds
             # just it 24 h); PROVEN as a JSON array before it leaves (Add-PimUplinkSetupStepsField).
-            if ($null -ne $SetupFacts -and (Get-Command New-PimSetupSteps -ErrorAction SilentlyContinue) -and (Test-PimUplinkSetupStepsOn)) {
+            # POSTUPDATE-HB-PARTIAL-1: NOT on a partial (post-update) heartbeat -- Invardia keeps the stored list when none is sent.
+            if ($null -ne $SetupFacts -and -not $PartialFacts -and (Get-Command New-PimSetupSteps -ErrorAction SilentlyContinue) -and (Test-PimUplinkSetupStepsOn)) {
                 try {
                     $stCtl = @(); try { $stCtl = @(Get-PimSetupControlStates -Facts $SetupFacts) } catch { $stCtl = @() }
                     $stUs = ConvertFrom-PimUplinkStoredValue (Get-PimUplinkField $SetupFacts 'UpdateState')
@@ -4514,6 +4665,8 @@ function Invoke-PimUplinkCycle {
         }
         $r = & $postRc $hb $hbAdd @{} $hbCause $hbRc
         if ("$($r.Status)" -eq 'ok') { $sent++; $hbSent = $true; $lastHb = $NowUtc.ToString('o'); if ("$Version".Trim()) { $hbVerOut = "$Version".Trim() } } else { $failed++; $stopped = $true; $why += "heartbeat: $($r.Reason)" }
+        # POSTUPDATE-HB-PARTIAL-1: a landed FULL identified heartbeat records the edition it sent (a partial one never does)
+        if ("$($r.Status)" -eq 'ok' -and $isId -and -not $PartialFacts) { $fullEdOut = @{ edition = "$($edRes.edition)"; licenceState = "$($edRes.licenceState)" } }
         if ("$($r.Status)" -eq 'ok' -and $agOnHb) {
             foreach ($a in $activeNow) { if (-not $reported.ContainsKey("$($a.id)")) { $reported["$($a.id)"] = @{ sinceUtc = $NowUtc.ToString('o'); hold = $false } } }
         }
@@ -4555,7 +4708,7 @@ function Invoke-PimUplinkCycle {
         $sst = $null; try { $sst = & $GetSetting 'UplinkSetupState' } catch { $sst = $null }
         if ($sst -is [string]) { try { $sst = $sst | ConvertFrom-Json } catch { $sst = $null } }
         $prevSince = $null; if ($sst -and $sst.PSObject.Properties['since']) { $prevSince = $sst.since }
-        $edition = Get-PimUplinkEdition -License $License -ProHere $ProHere
+        $edition = "$($edRes.edition)"   # POSTUPDATE-HB-PARTIAL-1: the heartbeat's edition (a partial cycle never weaker)
         $rep = New-PimSetupReport -Facts $SetupFacts -Product $script:PimUplinkProduct -Version $Version -Ring $Ring -Edition $edition -Extended:$SetupExtended -PreviousSince $prevSince -NowUtc $NowUtc
         if (Get-PimSetupReportDue -State $sst -Fingerprint $rep.fingerprint -NowUtc $NowUtc) {
             $r = & $post $rep.record
@@ -4798,6 +4951,11 @@ function Invoke-PimUplinkCycle {
     # UPLINK-SLOT-1 (c): the version of the last LANDED heartbeat, and of this cycle (so the scheduler makes the job due at
     # once only ONCE per version). Left out while there is none (the state stays as before).
     if ($hbVerOut) { $newState['lastHeartbeatVersion'] = $hbVerOut }
+    # POSTUPDATE-HB-PARTIAL-1: the edition + licence state of the last landed FULL identified heartbeat (carried otherwise;
+    # left out while there is none -- a partial heartbeat then sends its own verdict, never an invented one)
+    $lfEd = if ($fullEdOut) { $fullEdOut.edition } else { Get-PimUplinkStateValue -State $state -Name 'lastFullEdition' }
+    $lfLs = if ($fullEdOut) { $fullEdOut.licenceState } else { Get-PimUplinkStateValue -State $state -Name 'lastFullLicenceState' }
+    if ($lfEd) { $newState['lastFullEdition'] = $lfEd; if ($lfLs) { $newState['lastFullLicenceState'] = $lfLs } }
     $cycVer = "$Version".Trim(); if (-not $cycVer) { $cycVer = Get-PimUplinkStateValue -State $state -Name 'lastCycleVersion' }
     if ($cycVer) { $newState['lastCycleVersion'] = $cycVer }
     # PIM 100.102: the reported set. Left out while it was never started AND the state could not be read (so the first
@@ -4993,6 +5151,13 @@ function Invoke-PimUplinkJob {
     }
     $tid = ''; if (Get-Command Resolve-PimLicenseTenantId -ErrorAction SilentlyContinue) { try { $tid = "$(Resolve-PimLicenseTenantId)" } catch { } }
     $lic = $null; try { $lic = Get-PimLicense } catch { $lic = $null }
+    # STRAY-COMMUNITY-HB (Invardia back-office review 2026-12-06; PIM 3.1.80-3.1.82 Pro installs sent a daily heartbeat marked
+    # Community): the licence is verified from THIS job's own store ($cs above) when the process-wide reader found none --
+    # the updater's post-update heartbeat read "Missing" because its process has no PIM_SqlConnectionString / PIM_EngineSqlCs.
+    if ((-not $lic -or "$($lic.Status)" -in @('Missing', 'Invalid')) -and (Get-Command Get-PimLicense -ErrorAction SilentlyContinue)) {
+        try { $ownLic = & $get 'License'; if ($ownLic -and -not ($ownLic -is [string])) { $ownLic = ConvertTo-Json -InputObject $ownLic -Depth 6 -Compress }
+              if ("$ownLic".Trim()) { $lic = Get-PimLicense -LicenseText "$ownLic" } } catch { }
+    }
     $proHere = $false; if ($lic -and (Get-Command Test-PimLicenseIsProForTenant -ErrorAction SilentlyContinue)) { try { $proHere = [bool](Test-PimLicenseIsProForTenant -License $lic -TenantId $tid).pro } catch { } }
     if (-not (Get-Command Resolve-PimUplinkRing -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-UplinkSetup.ps1') }
     # 100.10 (Invardia 2026-10-09: "update level unknown" for every PIM install -- Reports.Ring empty): PIM_UPDATE_RING is set on
@@ -5106,6 +5271,9 @@ function Invoke-PimUplinkJob {
     $cyc = @{}
     if ($MaxPerCycle -gt 0) { $cyc['MaxPerCycle'] = $MaxPerCycle }
     if ($PostUpdate) { $cyc['ForceHeartbeat'] = $true }   # 3.1.72 K2: the post-update heartbeat never waits for its slot
+    # POSTUPDATE-HB-PARTIAL-1 (2026-12-07): ...and it carries partial facts -- no setupSteps (Invardia keeps the stored list),
+    # never an edition below the last full heartbeat's (Invoke-PimUplinkCycle -PartialFacts)
+    if ($PostUpdate) { $cyc['PartialFacts'] = $true }
     # UPLINK-ROUNDS-84: the scheduled job sends in rounds (up to 5 x 20 POSTs, 65 s apart: at most ~9 min, inside the 15-minute
     # release-window cadence and the tick's 7-day run limit). A FLUSH before an alert mail (-MaxPerCycle) and -WhatIf: one round.
     if ($MaxPerCycle -le 0 -and -not $WhatIf) { $cyc['MaxRounds'] = (Get-PimUplinkMaxRounds); $cyc['RoundWaitSec'] = (Get-PimUplinkRoundWaitSeconds) }

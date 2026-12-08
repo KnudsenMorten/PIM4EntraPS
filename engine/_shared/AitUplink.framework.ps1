@@ -266,7 +266,7 @@ $script:AitUplinkOutcomes  = @('ok', 'warning', 'failed')
 $script:AitUplinkEditions  = @('community', 'pro', 'trial')
 $script:AitUplinkHosting   = @('container', 'vm', 'arc')
 $script:AitUplinkRuntime   = @('mi-container', 'mi-vm', 'mi-arc', 'spn-certificate', 'spn-secret')
-$script:AitUplinkLicence   = @('valid', 'grace', 'expired', 'none')
+$script:AitUplinkLicence   = @('valid', 'grace', 'expired', 'none', 'waiting', 'unreadable')   # HEARTBEAT-FIELDS 2026-12-07: + waiting / unreadable (live on Invardia 1.0.1661; PIM's copy only)
 
 function ConvertTo-AitUplinkRedacted {
     <# PURE. Removes secrets from free text before it can leave the install (same rules as Invardia's redact()). #>

@@ -76,8 +76,9 @@ function ConvertFrom-PimSupportConsentAnswer {
       PURE. Invardia's answer body -> { ok; consent; appId; session = { state; open; level; maxUntil ([datetime] UTC);
       reason; ticketNumber; openedBy }; environmentId; unknownLevel; problem }. ok = $false + problem on ANY doubt: no object,
       no supportConsent, an appId that is not an id, a session state that is not open / closed, or an OPEN session without a
-      readable maxUntil. A doubtful answer changes nothing (the caller acts only on ok). A consent LEVEL this version does not
-      know is not doubt: SUPPORT-ACCESS-1 "Unknown level values = 'none'" -- consent none, the word kept in unknownLevel.
+      readable maxUntil, or a MISSING / EMPTY consent level. A doubtful answer changes nothing (the caller acts only on ok).
+      A consent level WORD this version does not know is not doubt: SUPPORT-ACCESS-1 "Unknown level values = 'none'" --
+      consent none, the word kept in unknownLevel.
     #>
     param([AllowNull()]$Body)
     $o = [ordered]@{ ok = $false; consent = ''; unknownLevel = ''; appId = ''; environmentId = ''; session = [ordered]@{ state = ''; open = $false; level = ''; maxUntil = $null; reason = ''; ticketNumber = ''; openedBy = '' }; problem = '' }
@@ -86,8 +87,11 @@ function ConvertFrom-PimSupportConsentAnswer {
         $sc = $Body.supportConsent
         if ($null -eq $sc) { $o.problem = 'the answer carries no supportConsent'; return [pscustomobject]$o }
         $lv = "$($sc.level)".Trim().ToLowerInvariant()
-        # SUPPORT-ACCESS-1 pt 2 (2026-12-04): "Unknown level values = 'none'" -- a level PIM does not know takes access AWAY
-        # (no Support user), never keeps or widens it. Said in unknownLevel so the run's line names it.
+        # SUPPORT-ACCESS-1 (framework 2026-12-04, PIM 3.1.81 review, agreed with Invardia): a MISSING or EMPTY level is DOUBT --
+        # nothing changes (one malformed answer must never strip read access fleet-wide). Only an unrecognised WORD is none.
+        if (-not $lv) { $o.problem = 'the answer carries no consent level'; return [pscustomobject]$o }
+        # SUPPORT-ACCESS-1 pt 2 (2026-12-04): "Unknown level values = 'none'" -- a level WORD PIM does not know takes access
+        # AWAY (no Support user), never keeps or widens it. Said in unknownLevel so the run's line names it.
         $o.unknownLevel = ''
         if ($lv -notin @(Get-PimSupportConsentLevels)) { $o.unknownLevel = $lv; $lv = 'none' }
         $o.consent = $lv
@@ -473,7 +477,7 @@ function Invoke-PimSupportConsentJob {
     try {
         if (-not (Get-Command Invoke-PimSupportSqlJobGrant -ErrorAction SilentlyContinue)) { return @{ ok = $false; skipped = $false; reason = ''; status = ''; problems = @('the support SQL job builder is not loaded') } }
         $old = $null
-        try { $old = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${jn}?api-version=2024-03-01" $null }
+        try { $old = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${jn}?api-version=2025-01-01" $null }
         catch { if ("$($_.Exception.Message)" -notmatch '(?i)HTTP 404\b|ResourceNotFound|NotFound') { return @{ ok = $false; skipped = $false; reason = ''; status = ''; problems = @("could not read whether the job $jn is there: $((("$($_.Exception.Message)") -split "`n")[0])") } } }
         if ($old) {
             $made = $null; try { $made = ConvertFrom-PimSupportConsentUtc $old.systemData.createdAt } catch { $made = $null }
@@ -486,7 +490,7 @@ function Invoke-PimSupportConsentJob {
         # there YET: NOT READY -- nothing started, skipped (never 'failed', so no retry pause); the next run applies it. Only a
         # confirmed 404 is 'not ready'; any other read error goes on to the builder, which reports it as before.
         $tplMissing = $false
-        try { [void](& $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${TemplateJobName}?api-version=2024-03-01" $null) }
+        try { [void](& $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${TemplateJobName}?api-version=2025-01-01" $null) }
         catch { if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|ResourceNotFound|NotFound') { $tplMissing = $true } }
         if ($tplMissing) {
             return @{ ok = $true; skipped = $true; notReady = $true; reason = "not ready yet: this installation has no job '$TemplateJobName' yet -- the updater's full run creates it (OPEN-06), and the next run after that applies the consent"; status = ''; problems = @() }
