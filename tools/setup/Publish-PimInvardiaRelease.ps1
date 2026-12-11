@@ -468,7 +468,7 @@ if ($Promote) {
     Step "CHECK $ckUrl"
     # RBG-RELEASE-TOOL-1: a check Invardia answers 'unavailable' (503 checkUnavailable) or refuses ONLY for 409 baseNotYetSeen is
     # asked again after the wait (bounded); a final base refusal stays a refusal (stops below, with Invardia's reason)
-    $ck = Invoke-PimBaseGateRetry -Label "base gate, the check of ring $Ring for $Version" -CheckAnswer -Sleep $script:PimBaseGateSleep -Call { Invoke-PimInvardiaCall -Method POST -Url $ckUrl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json' }
+    $ck = Invoke-PimBaseGateRetry -Label "base gate, the check of ring $Ring for $Version" -CheckAnswer -Sleep $script:PimBaseGateSleep -Call { Invoke-PimInvardiaCall -Method POST -Url $ckUrl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json; charset=utf-8' }
     $ckBase = Get-PimBaseGateStopText -CheckAnswer -Status ([int]$ck.status) -Content "$($ck.content)" -RetryAfter $ck.retryAfter -Version $Version -Ring $Ring -Retries ([int]$ck.retries) -WaitedSeconds ([int]$ck.waitedSeconds)
     $ckBody = $null; try { $ckBody = "$($ck.content)" | ConvertFrom-Json } catch { $ckBody = $null }
     $ckOutcome = "$(if ($ckBody) { $ckBody.outcome })"
@@ -500,7 +500,7 @@ if ($Promote) {
     # baseNotYetSeen (retry true) / 503 checkUnavailable = one line, wait Retry-After, the same call again; any other answer is
     # returned at once and handled below exactly as before (a base STOP answer is never retried)
     $pr = Invoke-PimBaseGateRetry -Label "base gate, ring $Ring for $Version" -Sleep $script:PimBaseGateSleep -Call {
-        Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json'
+        Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json; charset=utf-8'
     }
     if ($ImageOnly -and [int]$pr.status -eq 422 -and "$($pr.content)" -match '(?i)imageOnly|imageDiff') {
         # 3.1.71 J1: only a call that still carries two PASS reviews may go again without the claim; an exempt one is REFUSED here
@@ -510,7 +510,7 @@ if ($Promote) {
         Write-Host ("    Invardia did not accept the image-only claim (HTTP 422: {0}) -- sent once more as a normal ring call" -f ("$($pr.content)" -replace '\s+', ' ').Substring(0, [Math]::Min(200, ("$($pr.content)").Length))) -ForegroundColor Yellow
         $pBody.Remove('imageOnly'); $pBody.Remove('imageDiff'); $pBody.Remove('provenBy')
         $pr = Invoke-PimBaseGateRetry -Label "base gate, ring $Ring for $Version" -Sleep $script:PimBaseGateSleep -Call {
-            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json'
+            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json; charset=utf-8'
         }
     }
     if ($pBody.Contains('changedScopes') -and (Test-PimChangedScopesRefusal -Status $pr.status -Content $pr.content)) {
@@ -519,7 +519,7 @@ if ($Promote) {
         Set-PimScopesMark $scopesMark
         $pBody.Remove('changedScopes')
         $pr = Invoke-PimBaseGateRetry -Label "base gate, ring $Ring for $Version" -Sleep $script:PimBaseGateSleep -Call {
-            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress) -ContentType 'application/json'
+            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress) -ContentType 'application/json; charset=utf-8'
         }
     }
     $status = [int]$pr.status; $content = "$($pr.content)"

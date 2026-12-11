@@ -150,17 +150,9 @@ function Get-PimEngineFingerprintSettingName { 'EngineFingerprint' }
 function Get-PimGuardStrictHours { 24 }
 
 function Get-PimGuardStrictGuardIds {
-    # PURE. LITERAL. The guards with a number that Strict halves (the hybrid server batch is halved by its own reader,
-    # Get-PimHybridAdServerDiscoverySettings; the policy breaker holds every change set already; the MSP central delete is 1).
+    # PURE. LITERAL. The guards with a number whose limit line carries the Strict WARNING while Strict is active (GUARD-STRICT
+    # v2: the number itself is never changed). ⛔ SUPERSEDED (CR4): "the guards with a number that Strict halves".
     return @('manager.commit-removal', 'engine.remove-budget', 'engine.disable-guard', 'manager.bulk-revoke', 'engine.admin-delete')
-}
-
-function Get-PimGuardStrictHalf {
-    # PURE. The strict number of a configured limit: max(1, floor(configured x 0.5)). A limit of 1 stays 1; 0 stays 0 (a
-    # server setting that stops everything is never raised).
-    param([int]$Configured)
-    if ($Configured -le 0) { return 0 }
-    return [int][Math]::Max(1, [Math]::Floor($Configured * 0.5))
 }
 
 function ConvertFrom-PimGuardStrictText {
@@ -236,11 +228,12 @@ function Get-PimGuardStrictState {
 }
 
 function Get-PimGuardStrictNote {
-    # PURE. The calm words for a strict limit: "Strict after the update to 2.4.630 until 2026-10-15 17:33 UTC: half of the
-    # configured 5".
-    param([int]$Configured, [int]$Effective, [string]$Version = '', [string]$UntilUtc = '')
+    # PURE. GUARD-STRICT v2: the plain WARNING line while Strict is active -- the limit is unchanged, and what to check:
+    # "Strict (warnings only) for 24 hours after the update to 3.1.88, until 2026-12-11 17:33 UTC: the limit is unchanged;
+    # check that what PIM changes now matches what you expect". ⛔ SUPERSEDED: "<half> instead of the configured <n>".
+    param([string]$Version = '', [string]$UntilUtc = '')
     $u = ''; try { if ("$UntilUtc".Trim()) { $u = ([datetimeoffset]::Parse("$UntilUtc", [Globalization.CultureInfo]::InvariantCulture)).UtcDateTime.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } } catch { $u = '' }
-    return ("Strict for 24 hours after the update{0}{1}: {2} instead of the configured {3}" -f $(if ($Version) { " to $Version" } else { '' }), $(if ($u) { ", until $u" } else { '' }), $Effective, $Configured)
+    return ("Strict (warnings only) for 24 hours after the update{0}{1}: the limit is unchanged; check that what PIM changes now matches what you expect" -f $(if ($Version) { " to $Version" } else { '' }), $(if ($u) { ", until $u" } else { '' }))
 }
 
 function Get-PimEngineCodeFingerprint {
@@ -313,7 +306,7 @@ function Update-PimGuardStrictFromEngine {
         [void](Set-PimGuardSettingText -Name $sName -Json ($rec | ConvertTo-Json -Compress) -Expected $sPrev)
         $global:PIM_GuardStrictCache = $null
         if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { try { Write-PimAuditEvent -Action 'guard.strict.start' -Target 'guards' -After $rec -Result 'ok' } catch { } }
-        return @{ action = 'strict'; reason = "the engine code changed -- every guard with a number uses half its limit until $($rec.untilUtc)" }
+        return @{ action = 'strict'; reason = "the engine code changed -- Strict (warnings only, every limit unchanged) until $($rec.untilUtc)" }
     } catch { return @{ action = 'none'; reason = "the guard mode was not checked: $($_.Exception.Message)" } }
 }
 
@@ -342,9 +335,10 @@ function Stop-PimGuardStrict {
 
 function Add-PimGuardStrictToEffective {
     <#
-      The last step of Get-PimGuardEffectiveLimit: while Strict is active, a guard in Get-PimGuardStrictGuardIds uses half
-      its CONFIGURED value (stored), or less when a server setting already lowered it further (the smaller wins -- Strict
-      never raises). Adds strict / strictUntilUtc / strictVersion / configured; the note says it in calm words. NEVER throws.
+      The last step of Get-PimGuardEffectiveLimit. GUARD-STRICT v2 (framework §12.11b, owner 2026-12-09 "kill guards that
+      block business"): Strict only WARNS -- it NEVER changes 'effective' (no halving, no hold). While Strict is active it
+      adds strict = $true / strictUntilUtc / strictVersion and a warning line to the note (what to check), nothing else.
+      ⛔ SUPERSEDED (CR4 2026-10-14): "while Strict is active a guard uses half its configured value". NEVER throws.
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Effective)
     $Effective['strict'] = $false; $Effective['strictUntilUtc'] = ''; $Effective['strictVersion'] = ''
@@ -352,13 +346,9 @@ function Add-PimGuardStrictToEffective {
         if ((Get-PimGuardStrictGuardIds) -contains "$($Effective['guardId'])".ToLowerInvariant()) {
             $s = Get-PimGuardStrictState
             if ($s.active) {
-                $half = Get-PimGuardStrictHalf -Configured ([int]$Effective['stored'])
-                if ($half -lt [int]$Effective['effective']) {
-                    $Effective['effective'] = $half; $Effective['lowered'] = $true
-                    $Effective['strict'] = $true; $Effective['strictUntilUtc'] = "$($s.untilUtc)"; $Effective['strictVersion'] = "$($s.version)"
-                    $n = Get-PimGuardStrictNote -Configured ([int]$Effective['stored']) -Effective $half -Version "$($s.version)" -UntilUtc "$($s.untilUtc)"
-                    $Effective['note'] = $(if ("$($Effective['note'])".Trim()) { "$n; $($Effective['note'])" } else { $n })
-                }
+                $Effective['strict'] = $true; $Effective['strictUntilUtc'] = "$($s.untilUtc)"; $Effective['strictVersion'] = "$($s.version)"
+                $n = Get-PimGuardStrictNote -Version "$($s.version)" -UntilUtc "$($s.untilUtc)"
+                $Effective['note'] = $(if ("$($Effective['note'])".Trim()) { "$n; $($Effective['note'])" } else { $n })
             }
         }
     } catch { }
@@ -375,9 +365,11 @@ function Get-PimGuardStrictTripText {
     $out = @{ text = ''; strict = $false; configured = 0; effective = 0 }
     try {
         $e = Get-PimGuardEffectiveLimit -GuardId $GuardId
+        # GUARD-STRICT v2: Strict never lowers a limit, so it never causes a trip -- no sentence is added to a trip mail; the
+        # record still says Strict was on (strict / configured / effective, configured = effective).
+        # ⛔ SUPERSEDED (CR4): "for 24 hours this limit is <half> instead of your configured <n>".
         if ($e -and $e.PSObject.Properties['strict'] -and $e.strict) {
             $out.strict = $true; $out.configured = [int]$e.stored; $out.effective = [int]$e.effective
-            $out.text = ("Strict mode is on after a recent update: for 24 hours this limit is {0} instead of your configured {1}, so a larger change waits for a SuperAdmin or for Strict mode to end." -f $out.effective, $out.configured)
         }
     } catch { }
     return $out

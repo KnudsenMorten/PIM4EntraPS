@@ -105,6 +105,7 @@ if (Test-Path -LiteralPath $aiChatLib) { . $aiChatLib }
 . (Join-Path $solRoot 'engine\_shared\PIM-RunningImages.ps1')    # SEC-LANE-1: the images the install runs NOW (digest + .NET) -> heartbeat Update.runningImages
 . (Join-Path $solRoot 'engine\_shared\PIM-RevisionMode.ps1')     # SEC-PATCH-PIPELINE-1 pt 6: nothing old answers after a swap (the LAST step, Save-PimUpdaterRevisions)
 . (Join-Path $solRoot 'engine\_shared\PIM-WebAppSizing.ps1')     # WEBAPP-ONDEMAND-1 pt 4: the Manager's on-demand state -> pim.Settings WebAppSizingFact (reporting only)
+. (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrust.ps1')    # CUSTOMER-TRUST-LAYER-1: the customer CA layer's fact -> pim.Settings CustomerTrustState (reporting only, step 2-ct)
 . (Join-Path $solRoot 'engine\_shared\PIM-WebAppAlwaysOn.ps1')   # WEBAPP-ONDEMAND-1 pts 2+5 / WEBAPP-ALWAYSON-APPLY-1: the updater applies 24x7 / on demand (step 2-ao)
 . (Join-Path $solRoot 'engine\_shared\PIM-PolicyTemplateStore.ps1') # WEBAPP-ONDEMAND-1 (F): the policy-template upgrade, moved out of the Manager's start (step 2-ms)
 . (Join-Path $solRoot 'engine\_shared\PIM-ManagerStartSteps.ps1') # WEBAPP-ONDEMAND-1 (E)(F)(I): the Manager's three start steps, run + read back by the updater (step 2-ms)
@@ -543,7 +544,9 @@ function Invoke-PimUpdaterConvergeStep {
     try {
         if (Get-Command Invoke-PimWakeConverge -ErrorAction SilentlyContinue) {
             $wkAb = ''; try { $wkAb = Get-PimInstallName -Role asbuilt } catch { $wkAb = 'caj-pim-asbuilt' }
-            $wk = Invoke-PimWakeConverge -SubscriptionId $sub -ResourceGroup $rg -EngineJob $tickJob -ManagerApp $managerApp -AsBuiltJob $wkAb -Arm $armSeam -Store $storeSeam
+            # CUSTOMER-TRUST-LAYER-1 fix round 1: a customer CA layer the wake job carries rides into its rewrite (or it is not written)
+            $wkCarry = $(if (Get-Command Add-PimCtLayerToResource -ErrorAction SilentlyContinue) { { param($n, $r) Add-PimCtLayerToResource -Arm $armSeam -SubscriptionId $sub -ResourceGroup $rg -Name $n -Resource $r -VaultName "$($env:PIM_KeyVaultName)".Trim() } } else { $null })
+            $wk = Invoke-PimWakeConverge -SubscriptionId $sub -ResourceGroup $rg -EngineJob $tickJob -ManagerApp $managerApp -AsBuiltJob $wkAb -Arm $armSeam -Store $storeSeam -BeforeWrite $wkCarry
             foreach ($l in @($wk.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
             $fixByHand += [int]$wk.warnings
             Say ("wake ($When): job $($wk.state), rights on the queue $($wk.rights)$(if ($wk.state -ne 'ok' -or $wk.rights -ne 'ok') { ' -- Commit / Run now wait for the next scheduled start until it is ok' })") $(if ($wk.state -eq 'ok' -and $wk.rights -eq 'ok') { 'DarkGray' } else { 'Yellow' })
@@ -1112,7 +1115,9 @@ function Send-PimUpdateOutcome {
             $tlsPool = "$($env:PIM_ACR_AGENT_POOL)".Trim()
             $tlsReg = ''; try { if ($loginServer) { $tlsReg = "$((Split-PimImageReference -Image "$loginServer/x:y").registryName)" } } catch { $tlsReg = '' }
             $tlsArm = { param($p) Invoke-PimArm -Method GET -Path $p }
-            $tlsNote = Get-PimTlsInspectionNote -Text $ErrorText -HasPool:([bool]$tlsPool) `
+            # CUSTOMER-TRUST-LAYER-1 point 8: the customer CA layer ON (the recorded fact) = the short no-decrypt list in the note
+            $tlsCt = $false; try { $tlsCt = [bool](ConvertTo-PimCustomerTrustFact -Fact (Get-PimSqlSettingRaw -ConnectionString (Get-PimUpdaterStoreCsHealed) -Name (Get-PimCustomerTrustStateSettingName))).enabled } catch { $tlsCt = $false }
+            $tlsNote = Get-PimTlsInspectionNote -Text $ErrorText -HasPool:([bool]$tlsPool) -CustomerTrust $tlsCt `
                            -ResolveSubnet { param($sn) Resolve-PimTlsSourceSubnetLabel -Arm $tlsArm -Subnet $sn -SubscriptionId "$sub" -ResourceGroup "$rg" -ManagerApp "$managerApp" -RegistryName $tlsReg -PoolName $tlsPool } `
                            -LineOfSight { param($sn) Invoke-PimTlsLineOfSight -Subnet $sn }
             if ($tlsNote) { Say $tlsNote 'Yellow'; $ErrorText = "$ErrorText -- $tlsNote" }
@@ -1514,6 +1519,18 @@ function Invoke-PimUpdaterForceStop {
     $fsArm = { param($m, $p) if ($m -eq 'GET') { @(Invoke-PimArm -Method GET -Path $p -All) } else { Invoke-PimArm -Method $m -Path $p -Body @{} } }
     $r = Stop-PimUpdateNowForceRuns -JobIds $fsIds -Arm $fsArm -ApiVersion $script:PimAcaApi
     Say "$($r.line) [$($fsIds.Count) job(s)]" $(if ($r.ok) { 'Cyan' } else { 'Yellow' })
+    # UPLINK-CAUSES / UPDATE-NOW point 7: the runs this force stopped are reported as force-cancelled warnings (never failures):
+    # the scheduler closes their records with that cause from this list (PIM-JobLanes.ps1 Merge-PimForceCancelledRecord).
+    $fcStopped = @(@($r.stopped) | Where-Object { "$_".Trim() -and "$_" -notmatch '\(already ended\)$' })
+    if ($fcStopped.Count -and "$Cs".Trim()) {
+        try {
+            $fcPrev = $null; $fcRaw = Get-PimSqlSettingRaw -ConnectionString $Cs -Name (Get-PimForceCancelledSettingName)
+            if ("$fcRaw".Trim()) { try { $fcPrev = "$fcRaw" | ConvertFrom-Json } catch { $fcPrev = $null } }
+            $fcRec = Merge-PimForceCancelledRecord -Previous $fcPrev -Stopped $fcStopped
+            Set-PimSqlSetting -ConnectionString $Cs -Name (Get-PimForceCancelledSettingName) -ValueJson (ConvertTo-Json -InputObject $fcRec -Depth 4 -Compress)
+            Say "force: $($fcStopped.Count) stopped run(s) recorded as force-cancelled (reported as a warning, never a failure)" 'DarkGray'
+        } catch { Say "force: the stopped runs were not recorded as force-cancelled ($((("$($_.Exception.Message)") -split "`n")[0])) -- they close as interrupted by the update" 'DarkGray' }
+    }
     return $r
 }
 
@@ -1905,6 +1922,48 @@ try {
     }
 } catch { Say "  support access: the updater's sweep did not run ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
 
+# ---- 2-ct. CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09) -- REPORTING ONLY ---------------------------------------------------------
+# Is the customer CA layer set (the install vault's secret 'customer-trust-ca', read by ARM), which certificates (subject, SHA-256
+# thumbprint, expiry) and is it mounted on every PIM app / job -> pim.Settings 'CustomerTrustState' (Invardia's shared helper
+# Get-CustomerTrustHeartbeat; NEVER the PEM), written when it changed or is 6 h old. The heartbeat (TrustLayer), the Manager's
+# read-only card and the 'trust-check' expiry warnings read it. The PEM: this job's OWN vault read (its one-secret read right);
+# used in memory only. Fix round 1 (both reviews + Invardia): a failed / denied read NEVER changes the layer anywhere -- the fact
+# is recorded as UNREADABLE with the reason; the layer comes off only when ARM says the secret is ABSENT. Never fails the update.
+try {
+    $ctCs = $(if (Get-Command Save-PimCustomerTrustFact -ErrorAction SilentlyContinue) { Get-PimUpdaterStoreCsHealed } else { '' })   # loaded at the top; absent only in a test harness
+    if ("$sub".Trim() -and "$rg".Trim() -and "$ctCs".Trim()) {
+        $ctArm = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
+        $ctInst = Read-PimCtInstall -Arm $ctArm -SubscriptionId $sub -ResourceGroup $rg
+        $ctVault = Get-PimCtVaultChoice -Vaults @($ctInst.vaults) -VaultName "$($env:PIM_KeyVaultName)".Trim()
+        if ($ctVault.ok) {
+            # the ARM read of the secret: ONLY "the secret itself is not there" is absent; any other error (a wrong subscription, a
+            # missing resource group, no right) = NOT absent -- nothing is stripped, the fact is recorded UNREADABLE with the reason
+            $ctExistErr = ''
+            $ctPres = Get-PimCtSecretPresence -Arm $ctArm -VaultId $ctVault.id; $ctSet = $ctPres.exists; $ctExistErr = $ctPres.error
+            $script:PimCtVaultUri = "$($ctVault.uri)".TrimEnd('/')
+            # the vault bundle through the Key Vault API only (never the mounted file: that is the value this run may refresh)
+            $script:PimCtPem = ''; $ctErr = $ctExistErr
+            if ($ctSet -and -not $ctErr) {
+                try { $script:PimCtPem = "$((Invoke-PimRest -Method GET -Url "$($script:PimCtVaultUri)/secrets/$(Get-PimCustomerTrustSecretName)?api-version=7.4" -Resource 'https://vault.azure.net' -MaxRetry 1).value)" }
+                catch { $script:PimCtPem = ''; $ctErr = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
+                if (-not $script:PimCtPem.Trim() -and -not $ctErr) { $ctErr = 'the vault returned no value' }
+            }
+            # the VALUE route (the Manager, the request app, this updater job): kept / refreshed from the vault bundle (a renewed
+            # certificate = a new value on all of them), taken off only when the secret is ABSENT; written only on a change. Fix round 2:
+            # the secret ABSENT while a PIM app / job still references it (deleted outside setup) = the layer comes off EVERY such app /
+            # job (the Key Vault-route jobs would not start), recorded as "deleted outside setup" with its own warning
+            $ctSync = Sync-PimCustomerTrustValueRoute -Arm $ctArm -Install $ctInst -SecretExists $ctSet -Pem $script:PimCtPem -VaultName $ctVault.name -VaultId $ctVault.id -ReadError $ctErr
+            foreach ($l in @($ctSync.lines)) { Say "  $l" $(if ($l -match 'NOT|not checked') { 'Yellow' } else { 'DarkGray' }) }
+            if (@($ctSync.lines).Count) { $ctInst = Read-PimCtInstall -Arm $ctArm -SubscriptionId $sub -ResourceGroup $rg }
+            $ctRes = @(@($ctInst.apps) + @($ctInst.jobs) | Where-Object { $_ -and (Get-PimCtResourceIdentity -Resource $_).role })
+            $ctOut = Save-PimCustomerTrustFact -SecretExists $ctSet -ReadPem { $script:PimCtPem } -Resources $ctRes -ValueMounted @($ctSync.mounted) -ReadError $ctErr -RemovedOutside @($ctSync.removedOutside) -RemovalMarker "$($ctVault.removedMarker)" `
+                         -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $ctCs -Name $n } -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $ctCs -Name $n -ValueJson $j }
+            $script:PimCtPem = $null
+            if ($ctOut.written -or "$($ctOut.reason)" -match '^not recorded') { Say "  customer CA layer: $($ctOut.reason)" $(if ("$($ctOut.reason)" -match 'UNREADABLE|DELETED OUTSIDE') { 'Yellow' } else { 'DarkGray' }) }
+        }   # no single install vault: nothing recorded (the setup script names the vault)
+    }
+} catch { Say "  customer CA layer: not recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'DarkGray' }   # never silent (Test-PimCodeAudit SWALLOWED-MUTATION)
+
 # ---- WEBAPP-ONDEMAND-1 point 4 (owner 2026-12-04 via Invardia: "make sure all solutions report it daily") -- REPORTING ONLY --
 # The Manager app as THIS run already read it ($app above: no extra ARM call) -> pim.Settings 'WebAppSizingFact' { readUtc; name;
 # minReplicas; maxReplicas; cpu; memoryGi; alwaysOnTag }, written when it changed or is 6 h old; the heartbeat sends it as Sizing
@@ -1979,15 +2038,17 @@ if ($updSource -eq 'invardia') {
         $raCs = Get-PimUpdaterStoreCsHealed
         $raGet = $(if ("$raCs".Trim()) { { param($n) Get-PimSqlSetting -ConnectionString $raCs -Name $n } } else { $null })
         $raKey = Resolve-PimInvardiaInstallKey -GetSetting $raGet
-        $raLic = ''; $raIid = ''; $raBase = ''
+        $raLic = ''; $raIid = ''; $raBase = ''; $raLicErr = ''
         if ($raGet) {
-            try { $raLic = ConvertTo-PimInvardiaLicenceText -Value (& $raGet 'License') } catch { $raLic = '' }
+            # REVIEW-3182-MINORS A1 (RING-AUTHORITY-1 4(c), 3.1.88): a FAILED read is not "no licence" -- it is handed to the ring
+            # check, which then changes nothing this run (no own-ring pull)
+            try { $raLic = ConvertTo-PimInvardiaLicenceText -Value (& $raGet 'License') } catch { $raLic = ''; $raLicErr = "$($_.Exception.Message)"; if (-not $raLicErr.Trim()) { $raLicErr = 'the store read failed' } }
             if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { try { $raIid = Resolve-PimInvardiaInstallId -GetSetting $raGet } catch { $raIid = '' } }
             try { $raBase = "$(& $raGet 'LicenceRequestBaseUrl')".Trim() } catch { $raBase = '' }
         }
         # IMAGE-PATCH-FOR-RUNNING-CODE-1: the head call names the code version this install RUNS (its Manager image's tag; not a
         # release version = left out) -- Invardia's first ask starts making the image-only patch of exactly that version
-        $script:PimRingAuth = Resolve-PimInvardiaRingAuthority -BaseUrl $raBase -InstallKey $raKey -LicenceText $raLic -InstallId $raIid -OwnRing $script:PimOwnRing -Retry $script:PimInvardiaRetryOn -RunningVersion "$($script:PimRunningVersion)"
+        $script:PimRingAuth = Resolve-PimInvardiaRingAuthority -BaseUrl $raBase -InstallKey $raKey -LicenceText $raLic -InstallId $raIid -OwnRing $script:PimOwnRing -Retry $script:PimInvardiaRetryOn -RunningVersion "$($script:PimRunningVersion)" -LicenceReadError $raLicErr
         $script:PimRingSource = "$($script:PimRingAuth.ringSource)"
         $script:PimInvardiaBusy = [bool]$script:PimRingAuth.busy
         if ("$($script:PimRingAuth.ring)" -and "$($script:PimRingAuth.ring)" -ne $ring) {
@@ -2036,7 +2097,10 @@ if ($unKind.kind -eq 'quick') {
     $unHeadKind = Get-PimUpdateNowHeadKind -UpdateSource $updSource
     # RING-AUTHORITY-1: a Pro install's /head was asked ONCE above, ring-less (Resolve-PimInvardiaRingAuthority) -- that answer
     # IS the quick check's answer ($unRingN is already the ring it named). A Community install asks with its own channel ring.
-    $unHead = { if ($unHeadKind -eq 'code' -and $script:PimRingAuth -and $null -ne $script:PimRingAuth.head) { $script:PimRingAuth.head }
+    # REVIEW-3182-MINORS B4 (3.1.88): a malformed ring check (or a licence that could not be read) gives the quick check NO
+    # answer -- never the doubtful 200 body (Get-PimUpdateNowHeadAnswer)
+    $unHeadSel = Get-PimUpdateNowHeadAnswer -RingAuth $script:PimRingAuth -HeadKind $unHeadKind
+    $unHead = { if ($unHeadSel.use -ne 'ask') { $unHeadSel.answer }
                 elseif ($unRingN -lt 0 -or $unRingN -gt 3) { @{ status = 0 } }
                 else { $unHh = Invoke-PimInvardiaUpdateHead -BaseUrl $unBase -InstallKey $unKey -LicenceText $unLic -Ring $unRingN -InstallId $unIid -Kind $unHeadKind -RunningVersion "$($script:PimRunningVersion)"; if ($unHh.busy) { $script:PimInvardiaBusy = $true }; $unHh } }
     $unQ = Invoke-PimUpdateNowQuickCheck -Enabled $unEnabled -InstallKey $unKey -Ring $ring -RunningVersion "$($script:PimRunningVersion)" `
@@ -2742,6 +2806,13 @@ try {
         $script:PimSchemaDeferred = $null
         Say 'applying schema updates BEFORE rolling any container (additive-only)'
         Initialize-PimSqlStore -ConnectionString $csUpd
+        # SEC-100 interim (Invardia 2026-12-10): stored raw tokens -> claims + SHA-256 in place (no row deleted; enforce skipped)
+        # 3.1.88 review A (blocker): the ONE audit row per install is written here, in the same audit table every updater write
+        # uses (Write-PimSqlAuditEvent) -- the migration no longer relies on a writer the updater does not load
+        if (Get-Command Invoke-PimSignedRequestTokenMigration -ErrorAction SilentlyContinue) {
+            $srMig = Invoke-PimSignedRequestTokenMigration -ConnectionString $csUpd -Audit { param($e) Write-PimSqlAuditEvent -ConnectionString $csUpd -Actor $selfJob -ActorSource 'update' -Action 'signedrequests.token-migration' -Target 'pim.SignedRequests' -After $e }
+            Say "  $($srMig.line)" $(if ($srMig.ok) { 'DarkGray' } else { 'Yellow' })
+        }
         $locked  = Get-PimLockedSqlSchema
         # 🔴 2026-09-15 -- THE SHIPPED SCHEMA FILES RUN ON EVERY STORE, NOT ONLY WHEN A TABLE IS ABSENT.
         # They were gated on a LOCKED table being absent. pim.CentralAdmins is not locked, so 2.4.360's

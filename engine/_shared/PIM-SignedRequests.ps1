@@ -117,6 +117,81 @@ function Initialize-PimSignedRequestStore {
     }
 }
 
+function Invoke-PimSignedRequestTokenMigration {
+    <#
+      SEC-100 interim (Invardia decided 2026-12-10): EVERY stored raw token in pim.SignedRequests is replaced IN PLACE by its
+      claims + SHA-256 (ConvertTo-PimSignedRequestInterimToken -- the shape new captures write). NO ROW IS DELETED: every request
+      stays recorded. Runs on every install from the updater's schema step (after its quiesce; the updater is db_owner): the
+      append-only trigger is disabled for this one UPDATE inside ONE transaction and enabled again before the commit. ONE audit
+      event per install when anything was replaced (signedrequests.token-migration, the count). An install in ENFORCE is
+      SKIPPED and said (its engine still verifies the raw token; nothing stops in silence). Nothing to replace = a no-op.
+      Never throws. Seams: -Query { param($sql, $params) rows }, -Apply { param($pairs) replaced count }, -Mode, -Audit.
+      Returns @{ ok; replaced; skipped; line }.
+    #>
+    param([string]$ConnectionString = '', [scriptblock]$Query = $null, [scriptblock]$Apply = $null, [AllowNull()][object]$Mode = $null,
+          [scriptblock]$Audit = $null)
+    $pfx = Get-PimSignedRequestInterimPrefix
+    try {
+        if (-not $Query) {
+            if (-not "$ConnectionString".Trim()) { return @{ ok = $false; replaced = 0; skipped = $false; line = 'signed requests: no store -- the token migration did not run' } }
+            $csQ = "$ConnectionString"
+            $Query = { param($sql, $params) @(Invoke-PimSqlQuery -ConnectionString $csQ -Sql $sql -Parameters $params) }
+        }
+        $modeVal = $Mode
+        if ($null -eq $modeVal) {
+            $mr = @(& $Query "IF OBJECT_ID('pim.Settings') IS NOT NULL SELECT ValueJson FROM pim.Settings WHERE Name = N'SignedRequests'" @{})
+            $modeVal = if ($mr.Count) { "$($mr[0].ValueJson)" } else { $null }
+        }
+        $mode = (Get-PimSignedRequestConfig -Value $modeVal).mode
+        $rows = @(& $Query "IF OBJECT_ID('pim.SignedRequests') IS NOT NULL SELECT Id, Token FROM pim.SignedRequests WHERE Token NOT LIKE @p" @{ p = "$pfx%" })
+        $raw = @($rows | Where-Object { $_ -and "$($_.Token)".Trim() -and -not (Test-PimSignedRequestInterim -Token "$($_.Token)") })
+        if (-not $raw.Count) { return @{ ok = $true; replaced = 0; skipped = $false; line = 'signed requests: no raw token stored -- nothing to replace' } }
+        if ($mode -eq 'enforce') {
+            return @{ ok = $true; replaced = 0; skipped = $true
+                      line = "signed requests: this install is in ENFORCE -- its $($raw.Count) stored raw token(s) are KEPT (the engine verifies them) until verifiable evidence is stored; reported, not replaced" }
+        }
+        $pairs = @($raw | ForEach-Object { [pscustomobject]@{ Id = [long]"$($_.Id)"; Token = (ConvertTo-PimSignedRequestInterimToken -Token "$($_.Token)") } })
+        if (-not $Apply) {
+            $csA = "$ConnectionString"
+            $Apply = {
+                param($list)
+                $c = New-PimSqlConnection -ConnectionString $csA; $c.Open(); $tx = $null; $n = 0
+                try {
+                    $tx = $c.BeginTransaction()
+                    $run = { param($sql) $cmd = $c.CreateCommand(); $cmd.Transaction = $tx; $cmd.CommandText = $sql; [void]$cmd.ExecuteNonQuery() }
+                    & $run 'DISABLE TRIGGER pim.TR_SignedRequests_AppendOnly ON pim.SignedRequests'
+                    foreach ($x in @($list)) {
+                        $cmd = $c.CreateCommand(); $cmd.Transaction = $tx
+                        $cmd.CommandText = 'UPDATE pim.SignedRequests SET Token = @t WHERE Id = @i AND Token NOT LIKE @p'
+                        [void]$cmd.Parameters.AddWithValue('@t', "$($x.Token)"); [void]$cmd.Parameters.AddWithValue('@i', [long]$x.Id); [void]$cmd.Parameters.AddWithValue('@p', "$pfx%")
+                        $n += [int]$cmd.ExecuteNonQuery()
+                    }
+                    & $run 'ENABLE TRIGGER pim.TR_SignedRequests_AppendOnly ON pim.SignedRequests'
+                    $tx.Commit(); $tx = $null
+                    return $n
+                } finally {
+                    if ($null -ne $tx) { try { $tx.Rollback() } catch { } }   # a rollback also undoes the DISABLE TRIGGER
+                    try { $c.Close(); $c.Dispose() } catch { }
+                }
+            }
+        }
+        $done = [int](& $Apply $pairs)
+        $evt = [ordered]@{ replaced = $done; found = $raw.Count; mode = $mode; note = 'raw tokens replaced in place by claims + SHA-256; no row deleted' }
+        # 3.1.88 review A (blocker): the ONE audit row is REQUIRED (Invardia 2026-12-10) -- "audited" is said only when it was
+        # written; a missing / failed audit writer is said and the result is not ok (the rewrite itself is done and not redone)
+        $audited = $false; $audErr = ''
+        if ($Audit) { try { & $Audit $evt; $audited = $true } catch { $audErr = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+        elseif (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { try { Write-PimAuditEvent -Action 'signedrequests.token-migration' -Target 'pim.SignedRequests' -After $evt -Actor 'updater'; $audited = $true } catch { $audErr = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+        else { $audErr = 'no audit writer is loaded' }
+        if (-not $audited) {
+            return @{ ok = $false; replaced = $done; skipped = $false; line = "signed requests: $done stored raw token(s) replaced in place by claims + SHA-256 (no row deleted) -- the audit row was NOT written ($audErr)" }
+        }
+        return @{ ok = $true; replaced = $done; skipped = $false; line = "signed requests: $done stored raw token(s) replaced in place by claims + SHA-256 (no row deleted; audited)" }
+    } catch {
+        return @{ ok = $false; replaced = 0; skipped = $false; line = "signed requests: the token migration did NOT run ($((("$($_.Exception.Message)") -split "`n")[0])) -- tried again on the next update run" }
+    }
+}
+
 # =====================================================================================================================
 # THE MODE
 # =====================================================================================================================
@@ -156,10 +231,13 @@ function New-PimSignedRequestSettingValue {
       client id, the MCP API); empty keeps the stored ones. Returns @{ ok; status; error; value }.
     #>
     param([AllowNull()][object]$Previous, [string]$Mode = '', [string[]]$Audiences = @(), [string]$TenantId = '', [string]$By = '',
-          [string]$Reason = '', [bool]$ConfirmEnforce = $false, [datetime]$NowUtc = ([datetime]::UtcNow))
+          [string]$Reason = '', [bool]$ConfirmEnforce = $false, [datetime]$NowUtc = ([datetime]::UtcNow), [bool]$EnforceAvailable = $false)
     $m = "$Mode".Trim().ToLowerInvariant()
     if ($m -notin @('off', 'observe', 'enforce')) { return @{ ok = $false; status = 400; error = "mode must be off, observe or enforce (got '$Mode')"; value = $null } }
     if ("$Reason".Trim().Length -lt 10) { return @{ ok = $false; status = 400; error = 'a reason of at least 10 characters is required'; value = $null } }
+    # SEC-100 interim (Invardia 2026-12-10): enforce needs verifiable evidence -- refused until the sign-in front forwards the ID
+    # token (-EnforceAvailable is set by the build that stores that token)
+    if ($m -eq 'enforce' -and -not $EnforceAvailable) { return @{ ok = $false; status = 409; error = 'enforce needs verifiable signed-request evidence, which a coming PIM Manager update adds: until then a signed request keeps the token''s claims + SHA-256 only, which cannot be verified -- observe stays available'; value = $null } }
     if ($m -eq 'enforce' -and -not $ConfirmEnforce) { return @{ ok = $false; status = 400; error = 'enforce holds every change whose signed request does not verify -- send confirmEnforce: true to switch it on'; value = $null } }
     $prev = Get-PimSignedRequestConfig -Value $Previous
     $aud = @(@($Audiences) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
@@ -197,18 +275,68 @@ function Get-PimSignedRequestTokenKid {
     return "$($j.header.kid)".Trim()
 }
 
+# ---- SEC-100 interim (Invardia decisions 2026-12-10): no token the API accepts as a bearer is stored -------------------------
+# Until the shared sign-in front forwards the person's ID token (X-Signin-Front-Id-Token), a capture keeps the token's claims +
+# its SHA-256 only ('pim-interim-v1:' + JSON). Such a row cannot be re-verified: observe reports it as 'not verifiable
+# (interim)' (its own count, never 'would refuse'); enforce cannot be switched on (New-PimSignedRequestSettingValue); an install
+# already in enforce keeps the raw token (-KeepRawToken) and the migration skips it, so it never stops applying changes in silence.
+function Get-PimSignedRequestInterimPrefix { <# PURE. LITERAL. #> return 'pim-interim-v1:' }
+
+function Test-PimSignedRequestInterim {
+    <# PURE. Is a stored token value the SEC-100 interim form (claims + SHA-256, no raw token)? #>
+    param([AllowNull()][string]$Token)
+    return "$Token".Trim().StartsWith((Get-PimSignedRequestInterimPrefix), [StringComparison]::Ordinal)
+}
+
+function ConvertTo-PimSignedRequestInterimToken {
+    <#
+      PURE. A raw token -> 'pim-interim-v1:' + JSON { sha256 (hex, lower, of the token's UTF-8 bytes); claims { iss, aud, tid, oid,
+      sub, preferred_username, upn, unique_name, email, iat, nbf, exp, scp, azp, appid, ver, kid, alg } } -- the claims that prove
+      who asked and when, never the signature part. An interim value is returned unchanged; '' stays ''; a value that is not a JWT
+      keeps its SHA-256 with no claims.
+    #>
+    param([AllowNull()][string]$Token)
+    $t = "$Token".Trim()
+    if (-not $t) { return '' }
+    if (Test-PimSignedRequestInterim -Token $t) { return $t }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hex = (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+    $claims = [ordered]@{}
+    $j = $null; if (Get-Command Get-PimJwtParts -ErrorAction SilentlyContinue) { try { $j = Get-PimJwtParts -Token $t } catch { $j = $null } }
+    if ($null -ne $j) {
+        $pl = $j.payload
+        $get = { param($n) if ($null -eq $pl) { $null } elseif ($pl -is [System.Collections.IDictionary]) { $pl[$n] } elseif ($pl.PSObject.Properties[$n]) { $pl.$n } else { $null } }
+        foreach ($n in @('iss', 'aud', 'tid', 'oid', 'sub', 'preferred_username', 'upn', 'unique_name', 'email', 'iat', 'nbf', 'exp', 'scp', 'azp', 'appid', 'ver')) {
+            $v = & $get $n; if ($null -ne $v -and "$v".Trim()) { $claims[$n] = $v }
+        }
+        if ("$($j.header.kid)".Trim()) { $claims['kid'] = "$($j.header.kid)".Trim() }
+        if ("$($j.header.alg)".Trim()) { $claims['alg'] = "$($j.header.alg)".Trim() }
+    }
+    return ((Get-PimSignedRequestInterimPrefix) + (ConvertTo-Json -InputObject ([ordered]@{ sha256 = $hex; claims = $claims }) -Compress -Depth 4))
+}
+
+function ConvertFrom-PimSignedRequestInterimToken {
+    <# PURE. An interim value -> @{ sha256; claims } ($null when it is not one or cannot be read). #>
+    param([AllowNull()][string]$Token)
+    if (-not (Test-PimSignedRequestInterim -Token $Token)) { return $null }
+    try { return ("$Token".Trim().Substring((Get-PimSignedRequestInterimPrefix).Length) | ConvertFrom-Json) } catch { return $null }
+}
+
 function New-PimSignedRequestCapture {
     <#
       PURE. One captured signature: @{ role; identity; tokenKind (id | access); token; kid; capturedUtc; managerCheck; route }.
       $null when there is no token (nothing to keep -- the engine reports the change as unsigned).
+      SEC-100 interim: .token is the claims + SHA-256 form (ConvertTo-PimSignedRequestInterimToken), never the raw token --
+      except with -KeepRawToken (an install already in ENFORCE, where the engine must still verify).
     #>
     param([string]$Token = '', [string]$Identity = '', [string]$Role = '', [ValidateSet('id', 'access')][string]$TokenKind = 'id',
-          [string]$Route = '', [string]$ManagerCheck = '', [datetime]$NowUtc = ([datetime]::UtcNow))
+          [string]$Route = '', [string]$ManagerCheck = '', [datetime]$NowUtc = ([datetime]::UtcNow), [switch]$KeepRawToken)
     $t = "$Token".Trim()
     if (-not $t) { return $null }
     $cut = { param($s, $n) $x = "$s".Trim(); if ($x.Length -gt $n) { $x.Substring(0, $n) } else { $x } }
+    $kept = if ($KeepRawToken) { $t } else { ConvertTo-PimSignedRequestInterimToken -Token $t }
     return [pscustomobject]@{
-        role = (& $cut $Role 20); identity = (& $cut $Identity 200); tokenKind = $TokenKind; token = $t
+        role = (& $cut $Role 20); identity = (& $cut $Identity 200); tokenKind = $TokenKind; token = $kept
         kid = (& $cut (Get-PimSignedRequestTokenKid -Token $t) 200)
         capturedUtc = [datetime]::SpecifyKind($NowUtc.ToUniversalTime(), [DateTimeKind]::Utc)
         managerCheck = (& $cut $ManagerCheck 400); route = (& $cut $Route 200)
@@ -485,6 +613,15 @@ function Test-PimSignedRequestToken {
           [string]$ExpectedUser = '', [string[]]$AllowedRoles = @('Admin', 'SuperAdmin'), [hashtable]$RoleMap = @{}, [int]$ClockSkewSeconds = 300)
     $no = { param($r, $u = '', $k = '') return @{ ok = $false; reason = $r; user = $u; kid = $k; role = '' } }
     if ($null -eq $Signature -or -not "$($Signature.Token)".Trim()) { return (& $no 'no signed token was captured') }
+    # SEC-100 interim: claims + SHA-256 only -- not verifiable until the sign-in front forwards the ID token (own count in observe)
+    if (Test-PimSignedRequestInterim -Token "$($Signature.Token)") {
+        $ic = ConvertFrom-PimSignedRequestInterimToken -Token "$($Signature.Token)"
+        $iu = ''; $ik = ''
+        if ($null -ne $ic -and $null -ne $ic.claims) { $iu = Get-PimSignedRequestTokenUser -Payload $ic.claims; if ($ic.claims.PSObject.Properties['kid']) { $ik = "$($ic.claims.kid)" } }
+        $r = & $no 'not verifiable (interim): the stored signature keeps the token''s claims + SHA-256 only until a coming update stores verifiable evidence' "$iu" $ik
+        $r['interim'] = $true
+        return $r
+    }
     $jwt = Get-PimJwtParts -Token "$($Signature.Token)"
     if ($null -eq $jwt) { return (& $no 'the captured token is not a well-formed JWT') }
     $kid = "$($jwt.header.kid)".Trim()
@@ -1156,6 +1293,8 @@ function Get-PimSignedRequestReasonClass {
     if ($r -match 'no person is named') { return 'no-person' }
     if ($r -match 'no commit names this change') { return 'no-commit' }
     if ($r -match 'could not run') { return 'check-error' }
+    # SEC-100 interim: LAST -- any real failure named beside it wins (a genuinely unsigned change is still 'would refuse')
+    if ($r -match 'not verifiable \(interim\)') { return 'interim-unverifiable' }
     return 'other'
 }
 
@@ -1184,6 +1323,14 @@ function Add-PimSignedRequestObservation {
     }
     $cls = Get-PimSignedRequestReasonClass -Reason "$($Verdict.reason)"
     $State.reasons[$cls] = 1 + [int]$State.reasons[$cls]
+    # SEC-100 interim (Invardia 2026-12-10): a row kept as claims + SHA-256 only is 'not verifiable (interim)' -- its own count,
+    # never 'would refuse' (observe keeps working without noise); enforce cannot be switched on while rows are interim
+    if ($cls -eq 'interim-unverifiable' -and -not $Verdict.refuse) {
+        & $bump 'notVerifiable'
+        $nvl = ("signed request not verifiable (interim -- applied as today): {0} {1} {2}{3}" -f $Scope, $Op, $Key, $(if ("$($Verdict.commitId)") { " (commit $($Verdict.commitId))" } else { '' }))
+        if ($State.lines.Count -lt 200) { $State.lines.Add($nvl) }
+        return $nvl
+    }
     # the change's STATE in plain words (SIGNED-REQ-STUCK-1): applied or held, and that it is judged once per commit
     $once = if ("$($Verdict.commitId)") { '; judged once for this commit' } else { '' }
     if ($Verdict.refuse) { & $bump 'refused'; $word = "REFUSED (not applied) -- the change is HELD until a new signed commit asks for it$once" }
@@ -1201,7 +1348,8 @@ function Get-PimSignedRequestRunLogLines {
     if ([int]$c.checked -eq 0 -and $st.lines.Count -eq 0) { return @() }
     $out = @(("signed requests ({0}): {1} change(s) checked, {2} verified ({3} by the adoption), {4} would have been refused, {5} refused{6}{7}" -f $st.mode, [int]$c.checked, [int]$c.verified, [int]$c.adopted, [int]$c.wouldRefuse, [int]$c.refused,
                 $(if ([int]$c.remembered -gt 0) { ", $([int]$c.remembered) judged on an earlier run (not checked again$(if ($st.mode -eq 'enforce') { '; still held' } else { '' }))" } else { '' }),
-                $(if ([int]$c.derived -gt 0) { ", $([int]$c.derived) verified through the signed row it comes from" } else { '' })))
+                $(if ([int]$c.derived -gt 0) { ", $([int]$c.derived) verified through the signed row it comes from" } else { '' }) +
+                $(if ([int]$c.notVerifiable -gt 0) { ", $([int]$c.notVerifiable) not verifiable (interim: claims + SHA-256 kept)" } else { '' })))
     $out += @($st.lines.ToArray())
     $st.lines.Clear()
     foreach ($k in @($c.Keys)) { $c[$k] = 0 }
@@ -1223,9 +1371,9 @@ function Merge-PimSignedRequestStats {
     $c = $State.counts
     return [ordered]@{
         mode = "$($State.mode)"; sinceUtc = $since; updatedUtc = $NowUtc.ToString('o')
-        lastRun = [ordered]@{ run = "$($State.run)"; checked = [int]$c.checked; verified = [int]$c.verified; adopted = [int]$c.adopted; wouldRefuse = [int]$c.wouldRefuse; refused = [int]$c.refused; derived = [int]$c.derived }
+        lastRun = [ordered]@{ run = "$($State.run)"; checked = [int]$c.checked; verified = [int]$c.verified; adopted = [int]$c.adopted; wouldRefuse = [int]$c.wouldRefuse; refused = [int]$c.refused; derived = [int]$c.derived; notVerifiable = [int]$c.notVerifiable }
         totals = [ordered]@{ checked = (& $num $pt 'checked') + [int]$c.checked; verified = (& $num $pt 'verified') + [int]$c.verified; wouldRefuse = (& $num $pt 'wouldRefuse') + [int]$c.wouldRefuse; refused = (& $num $pt 'refused') + [int]$c.refused
-                             derived = (& $num $pt 'derived') + [int]$c.derived }
+                             derived = (& $num $pt 'derived') + [int]$c.derived; notVerifiable = (& $num $pt 'notVerifiable') + [int]$c.notVerifiable }
         reasons = $reasons
     }
 }

@@ -939,6 +939,7 @@ function Invoke-PimUpdateNowQuickCheck {
                 } else {
                     $hErr = "$(Get-PimUpdateNowField $hAns 'error')".Trim()
                     $sigNote = $(if ($hCode -eq 0 -and $hErr -eq 'no licence') { 'no licence in the store -- the quick check needs it, so it was not asked' }
+                                 elseif ($hCode -eq 0 -and $hErr -like 'ring check: *') { $hErr }   # RING-AUTHORITY-1 4(c) B4: a doubtful ring check is not used
                                  elseif ($hCode -eq 0) { 'Invardia could not be reached' }
                                  elseif ($hCode -eq 429) { 'Invardia asked to wait (429)' }
                                  else { "Invardia answered HTTP $hCode" })

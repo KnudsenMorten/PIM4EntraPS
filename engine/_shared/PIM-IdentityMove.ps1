@@ -427,6 +427,10 @@ function Get-PimIdentityMoveRoleNeeds {
     # role at all -- not at a vault, not on the one secret PIM-EmergencyPasscode (the 2026-11-14 F1 b exception is gone: the
     # break-glass check reads a verifier in the PIM database). azureSecretOnly stays as an (empty) map for its callers.
     $n['azureSecretOnly'] = @{}
+    # CUSTOMER-TRUST-LAYER-1 (Invardia ruling 2026-12-09; a NEW RIGHT, owner-approved 1b081f4f, 2026-12-09): the job identities that
+    # are no SEC-10 vault reader take Key Vault Secrets User ONLY on the one secret customer-trust-ca (never the vault) -- the
+    # rights list rows engine\_shared\PIM-RightsList.ps1 'key-vault-secrets-user@customer-trust-secret'. Never web / requests.
+    if ("$Role".ToLowerInvariant() -in @('publish', 'dbinit') -and @($n.azure) -notcontains $kvsu) { $n.azure = @(@($n.azure) + $kvsu); $n['azureSecretOnly'] = @{ $kvsu = 'customer-trust-ca' } }
     # ...and its one data role (the built-in sign-in's token store) is taken over ONLY at that blob container, never at the
     # storage account, the resource group or wider
     $n['azureContainerOnly'] = @{}

@@ -13,12 +13,28 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.88 -- 2026-12-11
+
+Type: Feature update
+
+- New: The bar at the top of a page now also names automatic offboarding, reminders, group deletion and, on a Community installation, the connection to Invardia, with a link to each setting.
+- New: On a private installation, Get Started shows the addresses that must pass your firewall without TLS inspection, and whether the last update check found a problem there. The same list is in the documentation inside PIM Manager.
+- Fix: The image no longer contains Microsoft's .NET developer tools, which carried a High security finding in a Microsoft component. PIM Manager never used them.
+- Fix: Invardia support can change your installation through its support connection only with a request signed by Invardia. Until then, such a change is refused and recorded in your audit log.
+- Fix: When the check of the shared mailbox's send right has failed, PIM Manager holds the mail instead of sending it, and Get Started shows the fix.
+- Fix: Update checks wait when Invardia is busy. After an engine update, strict mode now only warns; it no longer lowers a limit. Support access is taken back from every assignment it made. Special characters now arrive correctly in mail.
+
+## 3.1.87 -- 2026-12-09
+
+Type: Feature update
+
+- New: If your firewall inspects encrypted traffic, Invardia support can add its CA certificate to your installation, kept in your own key vault. PIM Manager trusts it. See it under Support > About; admins get a mail before it expires.
+
 ## 3.1.86 -- 2026-12-08
 
 Type: Security update
 
-- Fix: Your installation now runs on a Microsoft security update of the base image: dotnet/sdk:10.0-noble (sha256:aff8e56307cc). Nothing else changes.
-- Fix: Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you.
+- Fix: Your installation now runs Microsoft's newest .NET security update (.NET 10.0.16). Nothing else changes.
 
 ## 3.1.85 -- 2026-12-08
 

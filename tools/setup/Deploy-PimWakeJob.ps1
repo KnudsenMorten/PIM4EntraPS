@@ -50,6 +50,13 @@ function Warn($m) { Write-Host "    $m" -ForegroundColor Yellow }
 
 $S = "$SubscriptionId".Trim()
 if (-not "$($global:PIM_SetupRestMode)".Trim()) { [void](Connect-PimSetupRest -SubscriptionId $S) }
+# CUSTOMER-TRUST-LAYER-1 fix round 1 (both reviews): this script writes a job with a FULL body. On PowerShell 7 the customer CA
+# layer the job carries rides into that write (Add-PimCtLayerToResource); on Windows PowerShell 5.1 (it cannot carry it) the run
+# is REFUSED here, before any write, when the layer is on any PIM app / job (Assert-PimCtSetupCanKeep).
+. (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrustState.ps1')
+if ($PSVersionTable.PSVersion.Major -ge 7) { try { . (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrust.ps1') } catch { Write-Verbose "customer CA library: $($_.Exception.Message)" } }
+$ctArm = { param($m, $p, $b) if ("$m" -eq 'GET') { Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' } else { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01' } }
+[void](Assert-PimCtSetupCanKeep -Arm $ctArm -SubscriptionId $S -ResourceGroup $ResourceGroup)
 $rgId = "/subscriptions/$S/resourceGroups/$ResourceGroup"
 # the engine job and the web app by the names this install runs with (new-name installs: caj-pim-engine / ca-pim-web)
 if (-not "$TickJobName".Trim()) {
@@ -103,6 +110,8 @@ if ("$StorageAccount".Trim()) { $cvArgs['StorageAccount'] = "$StorageAccount".Tr
 if ($abJob) { $cvArgs['AsBuiltJob'] = $abJob }
 if ($grant) { $cvArgs['Grant'] = $grant }
 if ($store) { $cvArgs['Store'] = $store }
+# the customer CA layer the wake job carries rides into its rewrite (a REFUSED throw = the job is not written, reported)
+$cvArgs['BeforeWrite'] = { param($n, $res) Add-PimCtLayerToResource -Arm $ctArm -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $n -Resource $res }
 Step 'converge: queue, job, rights on the queue, the Manager''s setting'
 $r = Invoke-PimWakeConverge @cvArgs
 foreach ($l in @($r.lines)) { if ($l.level -eq 'warn') { Warn $l.text } else { Note $l.text } }

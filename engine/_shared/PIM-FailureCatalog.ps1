@@ -855,7 +855,8 @@ function Get-PimFailureFixKind {
 # never change or reuse one; add new causes with the next free number of their area.
 #   causeClass  framework 8.16 list + PIM's additions: customer-config, target-missing, replication-delay, throttled,
 #               upstream-error, held-for-approval (NOT a failure, never an alert), not-converged, permission,
-#               platform-timeout, too-large, missing-licence, no-data-source, settings-unreachable; 'unclassified' only
+#               platform-timeout, too-large, missing-licence, no-data-source, settings-unreachable, force-cancelled (a run a
+#               forced update stopped, 2026-11-30), platform-5xx (a platform 5xx answer, 2026-12-09); 'unclassified' only
 #               for the generic code of a failure nobody has classified yet (itself a PIM defect, framework 8.16).
 #   whoActs     customer | support | product | nobody -- 'nobody' means NO follow-up (no ticket, Action none), whatever the
 #               cause class says by default (pim-def-0106: not-converged + nobody = report-only drift).
@@ -964,6 +965,9 @@ function Get-PimFailureCodeTable {
         # 3.1.74 STUCK-RUN-TELEMETRY-1 (owner 2026-11-28): the updater's 15-minute run stopped ONE run the platform never started
         # (scheduled onto a node, no container created / started for 10 min; a pulled image alone is not a start). Register-PimNeverStartedReport; never a mail.
         ,@('UPDATE-RUN-NEVER-STARTED',         'pim-upd-0109',   'platform-timeout',  'support',  '',      '3.1.74')
+        # 3.1.88 UPLINK-CAUSES / UPDATE-NOW point 7 (framework 2026-11-30): a run a FORCED update stopped -- a warning, never a
+        # failure, alert, ticket or fix request (whoActs nobody). Only the scheduler's close of a force-stopped execution sends it.
+        ,@('FORCE-CANCELLED',                  'pim-upd-0110',   'force-cancelled',   'nobody',   '',      '3.1.88')
         # the generic code of each CauseClass (framework 8.16: "an unknown failure gets the generic code of its CauseClass")
         ,@('UNCLASSIFIED',                     'pim-gen-0001',   'unclassified',      'product',  '',      '2.4.638')
         ,@('GENERIC:customer-config',          'pim-gen-0002',   'customer-config',   'customer', '',      '2.4.638')
@@ -979,6 +983,8 @@ function Get-PimFailureCodeTable {
         ,@('GENERIC:missing-licence',          'pim-gen-0012',   'missing-licence',   'nobody',   '',      '2.4.638')
         ,@('GENERIC:no-data-source',           'pim-gen-0013',   'no-data-source',    'nobody',   '',      '2.4.638')
         ,@('GENERIC:settings-unreachable',     'pim-gen-0014',   'settings-unreachable', 'support', '',    '2.4.638')
+        ,@('GENERIC:force-cancelled',          'pim-gen-0015',   'force-cancelled',   'nobody',   '',      '3.1.88')
+        ,@('GENERIC:platform-5xx',             'pim-gen-0016',   'platform-5xx',      'nobody',   '',      '3.1.88')
     )
     foreach ($r in $rows) { [pscustomobject][ordered]@{ class = $r[0]; code = $r[1]; causeClass = $r[2]; whoActs = $r[3]; fixedIn = $r[4]; since = $r[5] } }
 }
@@ -1019,6 +1025,8 @@ function Get-PimErrorDefaultText {
         'too-large'            { return @('The engine job needs more resources for this tenant, so part of its work is not done yet.', 'Nothing to do when updates are on: the next update gives the job more resources. Invardia support can do it with you now.') }
         'settings-unreachable' { return @("PIM Manager could not save the result of one run in its own database. $next", $(if ($WhoActs -eq 'nobody') { 'Nothing to do.' } else { 'Nothing to do for you: Invardia support looks at it.' })) }
         'platform-timeout'     { return @("The run was stopped before it finished. $next", 'Nothing to do.') }
+        'force-cancelled'      { return @("The run was stopped before it finished. $next", 'Nothing to do.') }
+        'platform-5xx'         { return @("A Microsoft service answered with an error, so this step was not done. $next", 'Nothing to do.') }
         'permission'           { return @('PIM Manager is not allowed to do this step in your tenant.', 'Open Get Started > Engine permissions in PIM Manager and run the shown command as a Global Administrator.') }
         'target-missing'       { return @('A row names something that does not exist in your tenant (any more), so that row is not applied. Everything else is applied.', 'Open Jobs > Engine logs & errors in PIM Manager; the item shows what to correct or remove, then commit in Pending changes.') }
         'customer-config'      { return @('A row or setting cannot be applied as it is written. Everything else is applied.', 'Open Jobs > Engine logs & errors in PIM Manager; the item shows what to change, then commit in Pending changes.') }

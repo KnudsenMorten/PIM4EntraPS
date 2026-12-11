@@ -68,10 +68,45 @@ function Get-PimNoTlsInspectionHosts {
     )
 }
 
+function Get-PimNoDecryptHosts {
+    <#
+      PURE, LITERAL. CUSTOMER-TRUST-LAYER-1 point 8 (framework v1): with the customer CA layer ON, PIM's own calls trust the
+      customer's CA, so only Azure platform traffic stays on the short NO-DECRYPT list: the image pulls (mcr + its data
+      endpoints, the install's registry + its regional data endpoint), the registry build (api.nuget.org), the build pool's
+      documented service tags (AzureKeyVault / Storage / EventHub / AzureActiveDirectory / AzureMonitor on 443, AzureMonitor on
+      12000) and Entra sign-in (login.*). Same shape as Get-PimNoTlsInspectionHosts.
+    #>
+    return @(
+        [ordered]@{ subnet = 'pool'; host = 'login.microsoftonline.com';            port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'login.windows.net';                    port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'mcr.microsoft.com';                    port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = '*.data.mcr.microsoft.com';             port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = '<registry>.azurecr.io';                port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = '<registry>.<region>.data.azurecr.io';  port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'api.nuget.org';                        port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'AzureKeyVault service tag';            port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'Storage service tag';                  port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'EventHub service tag';                 port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'AzureActiveDirectory service tag';     port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'AzureMonitor service tag';             port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'pool'; host = 'AzureMonitor service tag';             port = '12000'; when = ''; probe = $false }
+        [ordered]@{ subnet = 'apps'; host = 'login.microsoftonline.com';            port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'apps'; host = 'login.windows.net';                    port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'apps'; host = 'mcr.microsoft.com';                    port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'apps'; host = '*.data.mcr.microsoft.com';             port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'apps'; host = '<registry>.azurecr.io';                port = '443';   when = ''; probe = $false }
+        [ordered]@{ subnet = 'apps'; host = '<registry>.<region>.data.azurecr.io';  port = '443';   when = ''; probe = $false }
+    )
+}
+
 function Get-PimNoTlsInspectionSubnetText {
-    <# PURE. One subnet's hosts as one plain line part: "a, b, c (port 80), d (only with the mail sender)". #>
-    param([Parameter(Mandatory)][ValidateSet('pool', 'apps')][string]$Subnet)
-    $parts = foreach ($h in @(Get-PimNoTlsInspectionHosts | Where-Object { $_.subnet -eq $Subnet })) {
+    <#
+      PURE. One subnet's hosts as one plain line part: "a, b, c (port 80), d (only with the mail sender)". -CustomerTrust (the
+      customer CA layer is ON, CUSTOMER-TRUST-LAYER-1 point 8): the short no-decrypt list instead of the full one.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('pool', 'apps')][string]$Subnet, [bool]$CustomerTrust = $false)
+    $list = if ($CustomerTrust) { @(Get-PimNoDecryptHosts) } else { @(Get-PimNoTlsInspectionHosts) }
+    $parts = foreach ($h in @($list | Where-Object { $_.subnet -eq $Subnet })) {
         $t = "$($h.host)"
         if ("$($h.port)" -ne '443') { $t += " (port $($h.port))" }
         if ("$($h.when)".Trim()) { $t += " (only with $($h.when))" }
@@ -86,15 +121,53 @@ function Get-PimNoTlsInspectionLines {
       anything is created, the network hand-off, the docs). -PoolSubnet / -AppsSubnet = the subnet's label, e.g.
       "pim-endpoints (10.220.2.0/26)".
     #>
-    param([AllowEmptyString()][string]$PoolSubnet = '', [AllowEmptyString()][string]$AppsSubnet = '')
+    param([AllowEmptyString()][string]$PoolSubnet = '', [AllowEmptyString()][string]$AppsSubnet = '', [bool]$CustomerTrust = $false)
     $pl = if ("$PoolSubnet".Trim()) { "the build pool subnet $("$PoolSubnet".Trim())" } else { 'the build pool subnet (the private endpoints subnet)' }
     $al = if ("$AppsSubnet".Trim()) { "the Container Apps subnet $("$AppsSubnet".Trim())" } else { 'the Container Apps subnet' }
+    if ($CustomerTrust) {
+        # CUSTOMER-TRUST-LAYER-1 point 8: the layer is ON -- PIM's own calls trust the customer's CA; only Azure platform traffic stays exempt
+        return @(
+            'Your company''s CA certificate is set up in PIM Manager, so your firewall may inspect PIM''s own traffic. These hosts must still be allowed outbound and must NOT be decrypted (inspected): Azure platform traffic (image pulls and builds) and Microsoft sign-in.'
+            "From $($pl): $(Get-PimNoTlsInspectionSubnetText -Subnet pool -CustomerTrust $true)."
+            "From $($al): $(Get-PimNoTlsInspectionSubnetText -Subnet apps -CustomerTrust $true)."
+            "Every other PIM host must still be allowed outbound (it may be inspected): from $($pl): $(Get-PimNoTlsInspectionSubnetText -Subnet pool); from $($al): $(Get-PimNoTlsInspectionSubnetText -Subnet apps)."
+            'DNS: both subnets must resolve these names (Azure DNS 168.63.129.16, or your DNS servers forwarding to it).'
+        )
+    }
     return @(
         'No TLS inspection: your firewall must allow these hosts outbound and must NOT decrypt (inspect) their TLS traffic -- with TLS inspection on, the image build and the updates fail without a clear reason.'
         "From $($pl): $(Get-PimNoTlsInspectionSubnetText -Subnet pool)."
         "From $($al): $(Get-PimNoTlsInspectionSubnetText -Subnet apps)."
         'DNS: both subnets must resolve these names (Azure DNS 168.63.129.16, or your DNS servers forwarding to it).'
     )
+}
+
+function Get-PimNoTlsStepView {
+    <#
+      PURE. PRIVATE-NO-TLS-HOSTLIST-SURFACES (3.1.88, Invardia audit 86eb2aef; design + text approved by Invardia 2026-12-11):
+      the Get Started step "No TLS inspection on the firewall (private network)" from the updater's STORED facts
+      (pim.Settings 'UpdateState'.setupFacts: privateNetwork, tlsApplianceRoute, tlsPoolState, checkedUtc) -- the same rule as
+      the setupSteps step 'private-no-tls-inspection' (PIM-SetupSteps.ps1). Returns @{ shown; state; note; lines; checkedUtc }:
+        shown  = $true ONLY on a private install (privateNetwork = true); a public or unknown install never shows the step
+        state  = 'done' (the build pool reached Succeeded through the appliance, or no default route through an appliance)
+                 | 'attention' (an appliance route, the pool not Succeeded yet) | 'unknown' (not checked yet: grey, never green)
+        lines  = the installer's own host lines (Get-PimNoTlsInspectionLines), the generic subnet labels (the Manager does not
+                 know the subnet names), the short list when the customer CA layer is on (-CustomerTrust)
+    #>
+    param([AllowNull()][object]$SetupFacts, [bool]$CustomerTrust = $false)
+    $get = { param($n) if ($null -eq $SetupFacts) { return $null }; if ($SetupFacts -is [System.Collections.IDictionary]) { if ($SetupFacts.Contains($n)) { return $SetupFacts[$n] }; return $null }; $p = $SetupFacts.PSObject.Properties[$n]; if ($p) { return $p.Value }; return $null }
+    $bool = { param($v) if ($v -is [bool]) { return $v }; $s = "$v".Trim().ToLowerInvariant(); if ($s -eq 'true') { return $true }; if ($s -eq 'false') { return $false }; return $null }
+    $pn = & $bool (& $get 'privateNetwork')
+    $res = @{ shown = ($pn -eq $true); state = 'unknown'; note = ''; lines = @(); checkedUtc = "$(& $get 'checkedUtc')" }
+    if ($pn -ne $true) { return $res }
+    $res.lines = @(Get-PimNoTlsInspectionLines -CustomerTrust $CustomerTrust)
+    $tr = & $bool (& $get 'tlsApplianceRoute')
+    $tp = "$(& $get 'tlsPoolState')".Trim()
+    if ($tr -eq $false) { $res.state = 'done'; $res.note = 'no outbound route goes through a firewall appliance' }
+    elseif ($tr -eq $true -and $tp -eq 'Succeeded') { $res.state = 'done'; $res.note = 'outbound goes through a firewall appliance, and the image build succeeded through it' }
+    elseif ($tr -eq $true) { $res.state = 'attention'; $res.note = 'An outbound route goes through a firewall appliance and the image build has not succeeded through it yet - check that the appliance does not decrypt TLS to the hosts below.' }
+    else { $res.state = 'unknown'; $res.note = 'not checked yet' }
+    return $res
 }
 
 function Get-PimTlsInspectionHostFromText {
@@ -137,10 +210,16 @@ function Get-PimTlsInspectionMessage {
       source subnet + that subnet's hosts. -Subnet pool | apps; -SubnetLabel e.g. "pim-endpoints (10.220.2.0/26)" ('' =
       named by its role only).
     #>
-    param([AllowEmptyString()][string]$HostName = '', [Parameter(Mandatory)][ValidateSet('pool', 'apps')][string]$Subnet, [AllowEmptyString()][string]$SubnetLabel = '')
+    param([AllowEmptyString()][string]$HostName = '', [Parameter(Mandatory)][ValidateSet('pool', 'apps')][string]$Subnet, [AllowEmptyString()][string]$SubnetLabel = '',
+          # CUSTOMER-TRUST-LAYER-1 point 8: the customer CA layer is ON -- still TLS inspection named as the cause, the CA check
+          # named first, and the short no-decrypt list
+          [bool]$CustomerTrust = $false)
     $hn = if ("$HostName".Trim()) { "$HostName".Trim() } else { 'an Azure host' }
     $role = if ($Subnet -eq 'pool') { 'the build pool subnet' } else { 'the Container Apps subnet' }
     $src = if ("$SubnetLabel".Trim()) { "$role $("$SubnetLabel".Trim())" } else { $role }
+    if ($CustomerTrust) {
+        return "your firewall inspects or drops TLS to $hn - check that the CA certificate PIM Manager trusts (Support > About) is the one your firewall signs with, and exempt these hosts from TLS inspection for traffic from $($src): $(Get-PimNoTlsInspectionSubnetText -Subnet $Subnet -CustomerTrust $true)"
+    }
     return "your firewall inspects or drops TLS to $hn - exempt these hosts from TLS inspection for traffic from $($src): $(Get-PimNoTlsInspectionSubnetText -Subnet $Subnet)"
 }
 
@@ -277,7 +356,7 @@ function Get-PimTlsInspectionNote {
       Never throws.
     #>
     param([AllowEmptyString()][AllowNull()][string]$Text, [AllowEmptyString()][string]$Subnet = '', [switch]$HasPool,
-          [scriptblock]$ResolveSubnet, [scriptblock]$LineOfSight)
+          [scriptblock]$ResolveSubnet, [scriptblock]$LineOfSight, [bool]$CustomerTrust = $false)
     $v = Test-PimTlsInspectionError -Text $Text
     if (-not $v.tls) { return '' }
     try {
@@ -293,8 +372,8 @@ function Get-PimTlsInspectionNote {
             try { $found = @(@(& $LineOfSight $sn) | Where-Object { $_ -and -not $_.ok -and $_.kind -ne 'blocked' } | ForEach-Object { "$($_.host)" }) } catch { $found = @() }
         }
         if ($found.Count) { $hostName = (@($found) -join ', ') }
-        return (Get-PimTlsInspectionMessage -HostName $hostName -Subnet $sn -SubnetLabel $lbl)
-    } catch { return (Get-PimTlsInspectionMessage -HostName $v.host -Subnet 'apps') }
+        return (Get-PimTlsInspectionMessage -HostName $hostName -Subnet $sn -SubnetLabel $lbl -CustomerTrust $CustomerTrust)
+    } catch { return (Get-PimTlsInspectionMessage -HostName $v.host -Subnet 'apps' -CustomerTrust $CustomerTrust) }
 }
 
 function Get-PimTlsApplianceDefaultRoute {

@@ -287,6 +287,8 @@ try {
             $tree = $resumeChoice.tree
             Write-Host $pro.line
         } else {
+            # SUPPORT-DL-1 launcher exception: say what was downloaded and from where (never the short-lived link itself)
+            Write-Host "PIM Manager Pro $($pro.version) -- downloaded from Invardia (invardia.com) into $($pro.dir)"
             Write-Host "SHA-256 $($pro.sha256) -- matches the SHA-256 Invardia signed"
             $unpack = Join-Path $pro.dir 'release'
             if (-not ('System.IO.Compression.ZipFile' -as [type])) { Add-Type -AssemblyName System.IO.Compression.FileSystem }

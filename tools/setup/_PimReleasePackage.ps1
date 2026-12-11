@@ -165,11 +165,15 @@ function Read-PimReleaseDenylist {
         $Text = [IO.File]::ReadAllText($Path)
     }
     $out = New-Object System.Collections.Generic.List[object]
-    $in = $false; $n = 0
+    $in = $false; $n = 0; $inCmt = $false
     foreach ($line in ("$Text" -split "`r?`n")) {
         if ($line -match '^##\s*DENYLIST-BEGIN') { $in = $true; continue }
         if ($line -match '^##\s*DENYLIST-END') { $in = $false; continue }
-        if (-not $in -or $line -match '^\s*<!--') { continue }
+        if (-not $in) { continue }
+        # an HTML comment is skipped WHOLE, also over several lines: the block's format help ("value: <literal>  # what it is")
+        # sits inside one and was read as a real entry, so the pre-check refused any file holding the text <literal> (3.1.88 gate)
+        if ($inCmt) { if ($line -match '-->') { $inCmt = $false }; continue }
+        if ($line -match '^\s*<!--') { if ($line -notmatch '-->') { $inCmt = $true }; continue }
         $w = [regex]::Match($line, '^\s*(?<k>word|case):\s*(?<v>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:#.*)?$')
         if ($w.Success) {
             $v = $w.Groups['v'].Value.Trim().Trim('"', "'")

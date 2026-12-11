@@ -79,7 +79,7 @@ $script:PimScriptDocScripts = @(
     @{ Path = 'setup/Set-PimLicense.ps1';                          Standalone = $true }
     @{ Path = 'pim-activator/Deploy-PimActivatorHybrid.ps1';       Standalone = $false }
     @{ Path = 'setup/Update-PimCommunity.ps1';                     Standalone = $false }
-    @{ Path = 'setup/Grant-PimSupportAccess.ps1';                  Standalone = $false }
+    @{ Path = 'setup/Grant-PimSupportAccess.ps1';                  Standalone = $true }    # SITE-PARITY-1 row 12: the security pack tells the customer to run it (-Remove)
     @{ Path = 'setup/Confirm-PimInstall.ps1';                      Standalone = $false }
     @{ Path = 'setup/Set-PimManagerCustomHost.ps1';                Standalone = $false }
     @{ Path = 'setup/Deploy-PimRfaBroker.ps1';                     Standalone = $false }
@@ -106,6 +106,8 @@ $script:PimScriptDocScripts = @(
     @{ Path = 'setup/Start-PimManagerInstall.ps1';                 Standalone = $true }
     # V1-IMPORT-PUBLISHED (Invardia per 0.1 B, 2026-11-03): import a PIM version 1 data folder (check + preview by default)
     @{ Path = 'setup/Import-PimV1Data.ps1';                        Standalone = $true }
+    # CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09, name OK'd): the customer CA certificate, set up only with Invardia support
+    @{ Path = 'setup/Set-PimCustomerTrustCa.ps1';                  Standalone = $true }
 )
 
 function Get-PimScriptDocName {

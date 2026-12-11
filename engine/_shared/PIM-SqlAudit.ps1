@@ -310,8 +310,13 @@ function Invoke-PimSqlAuditConverge {
         # ---- 3. 90 days in the workspace (raise only) -----------------------------------------------------------------------------
         $days = Get-PimSqlAuditRetentionDays
         $tPath = "$wsId/tables/SQLSecurityAuditEvents`?$lawApi"
-        $t = & $get $tPath
-        if (-not $t) {
+        # REVIEW-3182-MINORS B1: through $read -- only a 404 means "the table is not there yet"; a 403 / 5xx / no answer is a
+        # WARNING that names the error (it was swallowed as "not there yet" through $get)
+        $tR = & $read $tPath
+        $t = $tR.value
+        if (-not $tR.ok) {
+            & $add 'sql-audit-retention' 'warn' "SQL auditing: the audit table's retention could not be read ($($tR.error)) -- not checked this run; the next update tries again"
+        } elseif (-not $t) {
             & $add 'sql-audit-retention' 'info' "SQL auditing: the audit table is not in the workspace yet (it appears with the first event) -- the next update sets $days days"
         } elseif ([int]"$($t.properties.retentionInDays)" -lt $days) {
             try {

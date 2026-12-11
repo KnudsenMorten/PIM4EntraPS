@@ -470,6 +470,23 @@ function Add-PimManagerDefenderRoleCreateAction {
     } catch { return [pscustomobject]@{ ok = $false; id = ''; reason = "$(("$($_.Exception.Message)" -split "`n")[0])" } }
 }
 
+function Test-PimSupportChangeSignedRequest {
+    <#
+      PURE. SUPPORT-CHANGE-SIGNED-1 (owner decision 500b88c4, 2026-12-10) + SECURE-WEB-1 point 2: an APPLICATION caller's
+      change runs only on an Invardia-signed request PIM verifies itself; until the signer is live and PIM pins the
+      support-change key (shared helper 1.0.1, vendored byte for byte), EVERY such call is refused with a reason and nothing is
+      queued -- in every signed-request mode (there is no observe for app callers). -> @{ ok; code (the fixed code the caller
+      gets); reason (the full reason: the audit row only) }. The verifier replaces the second branch (3.1.90).
+    #>
+    param([AllowNull()]$Request, [string]$Mode = '')
+    $hdr = ''
+    try { if ($null -ne $Request -and $null -ne $Request.Headers) { $hdr = "$($Request.Headers['X-Invardia-Signed-Request'])".Trim() } } catch { $hdr = '' }
+    if (-not $hdr) {
+        return @{ ok = $false; code = 'signed-request-required'; reason = "support $Mode refused: no X-Invardia-Signed-Request -- an application change runs only on an Invardia-signed request (SUPPORT-CHANGE-SIGNED-1); nothing was queued" }
+    }
+    return @{ ok = $false; code = 'signed-request-unverifiable'; reason = "support $Mode refused: PIM does not pin Invardia's support-change key yet, so the signed request cannot be verified (SUPPORT-CHANGE-SIGNED-1, fails closed); nothing was queued" }
+}
+
 function Invoke-PimManagerSupportRoute {
     <#
       POST /api/support/fix    { failureId | itemKey, fixId, reason }   SUPPORT-FIX-API-1 (12.30): a fix the failure catalog
@@ -481,6 +498,13 @@ function Invoke-PimManagerSupportRoute {
     param([Parameter(Mandatory)][ValidateSet('fix', 'change')][string]$Mode, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)]$Response)
     $a = $script:CurrentRequestApp
     if (-not $a -or "$($a.role)" -cne 'Support') { Write-JsonResponse -Response $Response -Status 403 -Body @{ ok = $false; error = 'This route is for the support application only.' }; return 403 }
+    # SUPPORT-CHANGE-SIGNED-1: the signed request first -- before the body is read, so a refused call queues and changes nothing.
+    # The caller gets the fixed code only (framework 12.32); the full reason goes to the audit the customer sees.
+    $sg = Test-PimSupportChangeSignedRequest -Request $Request -Mode $Mode
+    if (-not $sg.ok) {
+        try { Write-PimManagerAuditEvent -Action "support.$Mode" -Target 'support-change-signed' -After ([ordered]@{ app = (Get-PimManagerAppActor); code = "$($sg.code)"; reason = "$($sg.reason)" }) -Result 'denied' } catch { }
+        Write-JsonResponse -Response $Response -Status 403 -Body ([ordered]@{ ok = $false; code = "$($sg.code)"; error = 'Refused: a support change needs a request signed by Invardia. Nothing was changed.' }); return 403
+    }
     $script:lastHeartbeat = Get-Date
     $body = $null; try { $body = Read-RequestJson -Request $Request } catch { Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = 'the request is not JSON' }; return 400 }
     # framework 12.32 T30: a strict schema -- an unknown field is refused, never ignored

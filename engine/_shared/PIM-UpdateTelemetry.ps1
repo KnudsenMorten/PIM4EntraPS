@@ -189,7 +189,7 @@ function Send-PimUpdateTelemetry {
                 param($u, $b)
                 # x-ms-blob-type is what makes this a block-blob PUT; without it storage 400s.
                 Invoke-WebRequest -Method PUT -Uri $u -Body $b -TimeoutSec 20 -UseBasicParsing `
-                    -ContentType 'application/json' `
+                    -ContentType 'application/json; charset=utf-8' `
                     -Headers @{ 'x-ms-blob-type' = 'BlockBlob' } | Out-Null
             }
         }

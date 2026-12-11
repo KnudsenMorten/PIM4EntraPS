@@ -371,6 +371,13 @@ $solRoot = Split-Path -Parent (Split-Path -Parent $here)   # ...\PIM4EntraPS
 . "$solRoot\engine\_shared\PIM-DbInitMembership.ps1" # framework 4.5 point 5: the job identity in the SQL admin group + read back before the first start (same as the updater)
 . "$solRoot\engine\_shared\PIM-FirstAdminSeed.ps1"   # FIRST-SUPERADMIN-1: the first SuperAdmin through ONE Key Vault secret (never on the job)
 . "$here\_PimInstallKeyVault.ps1"                    # FIRST-SUPERADMIN-1: the install's own vault, made before the job's first run
+# CUSTOMER-TRUST-LAYER-1: a re-run KEEPS the customer CA layer when the install vault has the secret 'customer-trust-ca', and
+# never adds it when it does not (engine\_shared\PIM-CustomerTrust.ps1 + Invardia's shared helper; PowerShell 7 only -- on
+# Windows PowerShell 5.1 the keep step says it did not run).
+. "$solRoot\engine\_shared\PIM-CustomerTrustState.ps1"   # 5.1-safe: the layer check that needs no helper (Get-PimCtSetupGuard)
+$script:PimCtLoaded = $false
+if ($PSVersionTable.PSVersion.Major -ge 7) { try { . "$solRoot\engine\_shared\PIM-CustomerTrust.ps1"; $script:PimCtLoaded = $true } catch { $script:PimCtLoaded = $false } }
+$script:PimCtArm = { param($m, $p, $b) if ("$m" -eq 'GET') { Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' } else { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01' } }
 # §84 P1: the cron check is Test-PimJobCron (_PimSetupShared.ps1) -- this used to dot-source PIM-DownlinkJob.ps1, an MSP
 # (Pro) file, for one 5-field check, so a Community copy without the MSP code could not run setup.
 
@@ -467,6 +474,17 @@ if (-not $activeSub -or $activeSub -ne $SubscriptionId -or ($activeTid -and $act
            "Refusing to continue -- every subsequent call would fail.")
 }
 Note "sign-in OK ($($conn.mode)) -> subscription $activeSub (tenant $activeTid)"
+
+# ---- CUSTOMER-TRUST-LAYER-1 (framework point 5: a setup re-run keeps it): a run that CANNOT keep the layer (Windows PowerShell
+# 5.1 -- the helper needs PowerShell 7) would rewrite the engine job from code and strip it, and the engine then breaks behind
+# TLS inspection. So BEFORE any app / job write: an install whose apps or jobs carry it (a volume 'customer-trust' or a secret
+# 'customer-trust-ca', a plain read) is REFUSED here. Nothing is written. A list that cannot be read stops the run too.
+if (-not $script:PimCtLoaded) {
+    $ctRg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App"
+    $ctAll = @(@(Invoke-PimSetupArm -Path "$ctRg/containerApps" -ApiVersion '2025-01-01' -All -NotFoundOk) + @(Invoke-PimSetupArm -Path "$ctRg/jobs" -ApiVersion '2025-01-01' -All -NotFoundOk) | Where-Object { $_ })
+    $ctGuard = Get-PimCtSetupGuard -Resources $ctAll -CanKeep $false
+    if ($ctGuard.refuse) { throw "REFUSED: $($ctGuard.message)" }
+}
 
 # ---- Existing shape: the cron default must not silently reshape an ALWAYS-ON environment ----------
 # 'cron' became the default (§33.28, 2.4.373: v2 and Invoke-PimMspBuild run the tick Job; the v1-named scheduler
@@ -974,6 +992,11 @@ function Invoke-PimDbInitJob {
                   -RegistryIdentity $regIdent -Env $dbEnvMap -Exists:([bool]"$exists".Trim()) -IdentityResourceIds $uaIds -EntryPath $entry
     if (-not $dbSpec.ok) { throw "the bootstrap job '$DbInitJobName' definition was refused: $($dbSpec.reason)" }
     $dbResource = $dbSpec.resource
+    # CUSTOMER-TRUST-LAYER-1 fix round 2 (review B): an existing database job's customer CA layer rides into this write
+    # (Add-PimCtLayerToJobWrite); a carry that fails while the layer is set STOPS the run (REFUSED) -- never a write that drops it
+    if ("$exists".Trim() -and $script:PimCtLoaded -and -not $WhatIfPreference) {
+        $dbResource['properties'] = Add-PimCtLayerToJobWrite -Arm $script:PimCtArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -Properties $dbResource['properties'] -VaultName "$KeyVaultName"
+    }
     try {
         if ("$exists".Trim()) { [void](Set-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -Resource $dbResource) }
         else                  { [void](Set-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -Resource $dbResource -Create) }
@@ -1612,6 +1635,15 @@ if ($WorkerMode -eq 'cron') {
             Note "the engine job keeps the identity it signs in as (PIM_ManagedIdentityClientId $tickKeepCid)"
         }
     }
+    # CUSTOMER-TRUST-LAYER-1: this update writes the job's configuration + template from code -- the customer CA layer the
+    # job carries now goes into the SAME write (Add-PimCtLayerToJobWrite). Fix round 1 (both reviews): when the layer is set and
+    # it CANNOT be carried, the job is NOT written -- the run stops with the reason (REFUSED), it never drops the layer.
+    if ($jobExists -and $script:PimCtLoaded -and -not $WhatIfPreference) {
+        $ctBefore = ($jobResource.properties | ConvertTo-Json -Depth 30 -Compress)
+        $jobResource.properties = Add-PimCtLayerToJobWrite -Arm $script:PimCtArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $TickJobName -Properties $jobResource.properties -VaultName "$KeyVaultName"
+        if (($jobResource.properties | ConvertTo-Json -Depth 30 -Compress) -cne $ctBefore) { Note "customer CA layer: kept on $TickJobName in this write" }
+        $ctBefore = $null
+    }
     $jobAction = $(if ($jobExists) { 'update' } else { 'create' })
     Note "job definition: triggerType=Schedule cron='$TickCron' timeout=${TickReplicaTimeout}s parallelism=1"
     if ($PSCmdlet.ShouldProcess($TickJobName, "$jobAction scheduled job")) {
@@ -1744,6 +1776,20 @@ elseif (-not $WhatIfPreference -and @($script:PimSqlUsersGranted).Count) {
     # PIM 100.156 B -- the least-privilege model from day one (public SQL; the init job did it above on private SQL).
     $updU = @($script:PimSqlUsersGranted | Where-Object { @($_.roles) -contains 'pim_updater' }) | Select-Object -First 1
     Invoke-PimSqlAccessModelHere -UpdaterUserName $(if ($updU) { "$($updU.name)" } else { '' }) -UpdaterAppId $(if ($updU) { "$($updU.appId)" } else { '' })
+}
+
+# --- CUSTOMER-TRUST-LAYER-1: the customer CA layer survives a re-run -------------
+# OFF by default; put on only by Invardia support with Set-PimCustomerTrustCa.ps1. When the install vault HAS the secret
+# 'customer-trust-ca', every PIM job carries the layer again after this run (read back): a job whose identity cannot read the
+# secret yet is given Key Vault Secrets User on that ONE secret first (never the vault; the same right Set-PimCustomerTrustCa.ps1
+# gives -- a NEW RIGHT, owner-approved 1b081f4f, 2026-12-09). The internet-facing apps are left to the updater (value route).
+# When the secret does NOT exist, nothing is added and nothing is granted. Never removes.
+if ($script:PimCtLoaded) {
+    Step 'Customer CA certificate layer: keep it where it is set up'
+    $ctKeep = Invoke-PimCustomerTrustKeep -Arm $script:PimCtArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName "$KeyVaultName" -WhatIfOnly:$WhatIfPreference
+    foreach ($l in @($ctKeep.lines)) { if ("$l" -match 'NOT put back|not checked') { Warn $l } else { Note $l } }
+} else {
+    Warn 'customer CA layer: not checked (it needs PowerShell 7) -- if it is set up, run Set-PimCustomerTrustCa.ps1 again from PowerShell 7'
 }
 
 # --- Persistent SQL compute (REQUIREMENTS S5: no auto-pause / cold starts) -----

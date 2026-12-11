@@ -5,6 +5,7 @@
   { "page": "sql-access", "title": "Database access (least privilege)", "summary": "One database user and one role per component, the signed grant procedure, an admin group that stays empty, and no passwords anywhere." },
   { "page": "authenticate", "title": "How to authenticate", "summary": "Signing in from the browser, a script, an AI assistant (MCP) or an application: Microsoft signs you in, Microsoft's library checks the token, PIM Manager decides what you may do. No keys, no secrets." },
   { "page": "security", "title": "Security design", "summary": "Sign-in, the portal's security headers, data and encryption, network options, logging and audit, and where to find the full security review pack." },
+  { "page": "private-network", "title": "Private network install", "summary": "What a private install needs from your network: the hosts your firewall must allow without TLS inspection, and DNS.", "public": false },
   { "page": "guards", "title": "Guards and Strict mode", "summary": "Every safety limit, what happens when one trips, how a held change is approved, and the 24-hour Strict mode after an engine change." },
   { "page": "operations", "title": "Day-to-day operations", "summary": "Staging and committing, approvals, scheduled jobs, mail, backups and undo, and what to watch." },
   { "page": "release-and-updates", "title": "Releases, rings and updates", "summary": "How a version travels from build to your installation: rings, approval, waves, evidence, signed updates and your controls." },

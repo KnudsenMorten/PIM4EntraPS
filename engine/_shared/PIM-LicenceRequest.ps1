@@ -389,7 +389,7 @@ function Invoke-PimLicenceHttp {
       read from the exception, never thrown). JSON in, JSON out; 30 s timeout; a 429 is just a status (asked next run).
     #>
     param([string]$Method, [string]$Url, $Body, [hashtable]$Headers)
-    $a = @{ Method = $Method; Uri = $Url; Headers = $(if ($Headers) { $Headers } else { @{} }); ContentType = 'application/json'; TimeoutSec = 30; UseBasicParsing = $true }
+    $a = @{ Method = $Method; Uri = $Url; Headers = $(if ($Headers) { $Headers } else { @{} }); ContentType = 'application/json; charset=utf-8'; TimeoutSec = 30; UseBasicParsing = $true }
     if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 6 -Compress) }
     try {
         $r = Invoke-WebRequest @a -ErrorAction Stop

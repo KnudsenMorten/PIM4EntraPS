@@ -1,8 +1,36 @@
 # What's new in PIM Manager
 
+## 3.1.88 · 2026-12-11 · Feature update
+
+A fix for a High security finding, support changes that need a request signed by Invardia, and pages that say more clearly when a setting is off.
+
+### New features
+
+- **More pages say when a setting is off** - The bar at the top of a page now also names automatic offboarding, reminders, group deletion and, on a Community installation, the connection to Invardia, with a link to each setting.
+- **Private installations: firewall step in Get Started** - On a private installation, Get Started shows the addresses that must pass your firewall without TLS inspection, and whether the last update check found a problem there. The same list is in the documentation inside PIM Manager.
+
+### Fixes
+
+- **High security finding removed** - The image no longer contains Microsoft's .NET developer tools, which carried a High security finding in a Microsoft component. PIM Manager never used them.
+- **Support changes need a request signed by Invardia** - Invardia support can change your installation through its support connection only with a request signed by Invardia. Until then, such a change is refused and recorded in your audit log.
+- **Mail waits when the sender check failed** - When the check of the shared mailbox's send right has failed, PIM Manager holds the mail instead of sending it, and Get Started shows the fix.
+- **Smaller fixes** - Update checks wait when Invardia is busy. After an engine update, strict mode now only warns; it no longer lowers a limit. Support access is taken back from every assignment it made. Special characters now arrive correctly in mail.
+
+## 3.1.87 · 2026-12-09 · Feature update
+
+PIM Manager can now trust your firewall's own CA certificate, so it keeps working behind a firewall that inspects encrypted traffic.
+
+### New features
+
+- **Works behind firewalls that inspect encrypted traffic** - If your firewall inspects encrypted traffic, Invardia support can add its CA certificate to your installation, kept in your own key vault. PIM Manager trusts it. See it under Support > About; admins get a mail before it expires.
+
+### Fixes
+
+None in this version.
+
 ## 3.1.86 · 2026-12-08 · Security
 
-A maintenance release on Microsoft's newest security update of the base image, with tightened internal checks. Nothing else changes.
+A security update from Microsoft. Nothing else changes.
 
 ### New features
 
@@ -10,12 +38,11 @@ None in this version.
 
 ### Fixes
 
-- **Security update from Microsoft** - Your installation now runs on a Microsoft security update of the base image: dotnet/sdk:10.0-noble. Nothing else changes.
-- **Internal quality checks** - Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you.
+- **Security update from Microsoft** - Your installation now runs on Microsoft's .NET 10.0.16 base image, released by Microsoft on 2026-12-08. PIM Manager itself is unchanged.
 
 ## 3.1.85 · 2026-12-08 · Fix-only
 
-A maintenance release with tightened internal checks. Nothing changes in how PIM Manager works for you.
+A maintenance release. Nothing changes in how PIM Manager works for you.
 
 ### New features
 
@@ -23,7 +50,7 @@ None in this version.
 
 ### Fixes
 
-- **Internal quality checks** - Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you.
+None in this version.
 
 ## 3.1.84 · 2026-12-08 · Feature update
 

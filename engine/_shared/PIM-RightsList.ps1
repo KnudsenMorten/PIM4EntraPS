@@ -251,7 +251,10 @@ function Get-PimRightsListExtraFeatureKeys {
         'secrets-in-keyvault' = 'The install''s secrets were moved into its own Key Vault (Move-PimSecretsToKeyVault.ps1): the apps and jobs read them as Key Vault references with their own identity. Not a catalog gate -- the setup step keyvault-secrets-only reports it.'
         # RIGHTS-IF-OPS-ROLES-1: the hybrid worker's Mail.Send is granted only on the customer's switch -GrantMailSend
         # (tools\pim-hybrid-worker\Grant-PimHybridWorkerAccess.ps1); without it a new AD admin account is HELD and reported.
-        'hybrid-mail-send' = 'The customer granted the hybrid worker Mail.Send (Grant-PimHybridWorkerAccess.ps1 -GrantMailSend) so it can mail the initial password of a new AD admin account; not granted by default.'
+        # CUSTOMER-TRUST-LAYER-1 (Invardia ruling 2026-12-09): on while Invardia support has set up the customer's CA certificate
+        # (Set-PimCustomerTrustCa.ps1); off by default, never self-service.
+        'customer-trust-layer' = 'Invardia support set up the customer''s CA certificate for a firewall that inspects TLS (Set-PimCustomerTrustCa.ps1): the jobs read the one Key Vault secret customer-trust-ca. Off by default; the heartbeat field TrustLayer reports it.'
+        'hybrid-mail-send' ='The customer granted the hybrid worker Mail.Send (Grant-PimHybridWorkerAccess.ps1 -GrantMailSend) so it can mail the initial password of a new AD admin account; not granted by default.'
         'azure-rbac' ='Azure resource role delegations (the workload connector id, engine\_shared\PIM-PermissionHealth.ps1 Get-PimWorkloadConnectorRequirements). Free and not a catalog gate: the engine needs User Access Administrator only where the store defines Azure scopes (engine\_shared\PIM-EngineAzureAccess.ps1, 95.2k)'
     }
 }
@@ -352,6 +355,13 @@ function Get-PimRightsAzureTable {
     $wr = @($cat | Where-Object { $_.codeRole -eq (Get-PimSkvWriterRole) })[0]
     if (-not $wr) { throw "Get-PimSkvWriterRole names '$(Get-PimSkvWriterRole)', which is no identity of the rights list" }
     $rows += (& $r $wr.role 'key-vault-secrets-officer@install-vault' 'azure-rbac' (Get-PimSkvOfficerRoleName) (Get-PimSkvOfficerRoleId) 'resource' 'the install''s own Key Vault' 'feature' (Get-PimSkvFeatureKey) 'Writes the install''s secrets into its own Key Vault and switches the apps and jobs to Key Vault references (the update run''s secrets step); granted once by the Support app' 'engine\_shared\PIM-SecretsToKeyVault.ps1 Invoke-PimSkvUpdaterStep (tools\pim-engine\update-job-entry.ps1 step 2f-ter); granted by tools\setup\Move-PimSecretsToKeyVault.ps1 -GrantOnly')
+    # CUSTOMER-TRUST-LAYER-1 (Invardia ruling 2026-12-09; a NEW RIGHT, owner-approved 1b081f4f, 2026-12-09): Key Vault
+    # Secrets User on the ONE vault item customer-trust-ca (never the vault) for each JOB identity that reads the customer CA
+    # layer's Key Vault reference -- only while the layer is set up (tools\setup\Set-PimCustomerTrustCa.ps1 gives it, -Remove takes
+    # it off). The internet-facing identities (web, requests) get NOTHING: their apps take the value route.
+    foreach ($ctRole in @('engine', 'updater', 'downlink', 'publish', 'dbinit', 'docs')) {
+        $rows += (& $r $ctRole 'key-vault-secrets-user@customer-trust-secret' 'azure-rbac' 'Key Vault Secrets User' '4633458b-17de-408a-b874-0445c86b69e6' 'resource' 'the ONE secret customer-trust-ca in the install''s own Key Vault (never the vault), only while the customer CA layer is set up' 'feature' 'customer-trust-layer' 'Reads the customer''s CA certificate(s) for a firewall that inspects TLS (the job''s Key Vault reference)' 'engine\_shared\PIM-CustomerTrust.ps1 Add-PimCtItemRead / Remove-PimCtItemReads (tools\setup\Set-PimCustomerTrustCa.ps1; the setup re-run keep step)')
+    }
     # SECURE-WEB-1 (3.1.26): no row for the web on the secret PIM-EmergencyPasscode any more -- the break-glass check reads the
     # verifier in the PIM database (engine\_shared\PIM-EmergencyVerifier.ps1); Set-PimEmergencyPassphrase.ps1 makes no grant.
     # ---- WAKE-1 (3.1.26, framework SECURE-WEB-1 point 1): the wake queue 'pim-wake' -- ONE queue in the install's own storage

@@ -574,6 +574,12 @@ if (Test-Path -LiteralPath $_guardLib) { . $_guardLib }
 # OPEN-17 / framework 8.19 ALERT: the break-glass switch records its uplink alert (pim.Settings 'UplinkAlerts'); the uplink job sends it.
 $_uplinkAlertLib = Join-Path $solutionRoot 'engine\_shared\PIM-UplinkAlert.ps1'
 if (Test-Path -LiteralPath $_uplinkAlertLib) { . $_uplinkAlertLib }
+# CUSTOMER-TRUST-LAYER-1: the READ-ONLY view of the customer CA layer (GET /api/customer-trust; no write route, no switch).
+$_ctStateLib = Join-Path $solutionRoot 'engine\_shared\PIM-CustomerTrustState.ps1'
+if (Test-Path -LiteralPath $_ctStateLib) { . $_ctStateLib }
+# PRIVATE-NO-TLS-HOSTLIST-SURFACES (3.1.88): the installer's host lines + the Get Started step view (GET /api/get-started/network)
+$_tlsInspLib = Join-Path $solutionRoot 'engine\_shared\PIM-TlsInspection.ps1'
+if (Test-Path -LiteralPath $_tlsInspLib) { . $_tlsInspLib }
 $_lastPrivLib = Join-Path $solutionRoot 'engine\_shared\PIM-LastPrivileged.ps1'
 if (Test-Path -LiteralPath $_lastPrivLib) { . $_lastPrivLib }
 # SEC-90: a ManagerAccess entry bound to an Entra object id matches that person only (Get-PimManagerRole). Loaded
@@ -1241,7 +1247,7 @@ function New-PimManagerSignedRequestCapture {
     # bearer -- or, on the fallback, the ID token), never with a header that was not the proof
     if ("$script:CurrentRequestToken".Trim() -and "$script:CurrentRequestTokenKind" -in @('access', 'id')) {
         return (New-PimSignedRequestCapture -Token "$script:CurrentRequestToken".Trim() -Identity "$Identity".Trim() -Role 'committer' -TokenKind "$script:CurrentRequestTokenKind" `
-                    -Route ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath) -ManagerCheck ("verified by the Manager on receipt ($script:CurrentRequestTokenPath: signature, issuer, audience, expiry" + $(if ("$script:CurrentRequestTokenKind" -eq 'access') { ', scope)' } else { ')' })))
+                    -Route ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath) -ManagerCheck ("verified by the Manager on receipt ($script:CurrentRequestTokenPath: signature, issuer, audience, expiry" + $(if ("$script:CurrentRequestTokenKind" -eq 'access') { ', scope)' } else { ')' })) -KeepRawToken:((Get-PimManagerSignedRequestMode) -eq 'enforce'))
     }
     $tok = "$($Request.Headers['X-MS-TOKEN-AAD-ID-TOKEN'])".Trim()
     if (-not $tok) {
@@ -1254,7 +1260,8 @@ function New-PimManagerSignedRequestCapture {
     $strict = $false
     try { $strict = ((Get-PimHostedAuthLayer) -eq 'signed-token') -or (Test-PimHostedSignedTokenRequired) } catch { $strict = $false }
     $check = if ($strict) { 'verified by the Manager on receipt (signed-token layer: signature, issuer, audience, expiry)' } else { 'received through the auth edge, not verified by the Manager (edge-consistency layer) -- the engine verifies it' }
-    return (New-PimSignedRequestCapture -Token $tok -Identity "$Identity".Trim() -Role 'committer' -TokenKind id -Route ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath) -ManagerCheck $check)
+    # SEC-100 interim: claims + SHA-256 only, unless this install is in ENFORCE (its engine must still verify the token)
+    return (New-PimSignedRequestCapture -Token $tok -Identity "$Identity".Trim() -Role 'committer' -TokenKind id -Route ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath) -ManagerCheck $check -KeepRawToken:((Get-PimManagerSignedRequestMode) -eq 'enforce'))
 }
 
 function Get-PimManagerCommitSignatures {
@@ -5397,6 +5404,8 @@ $script:PimAlertEventCatalog += 'coverage'
 $script:PimAlertEventCatalog += 'target-missing'
 # §79.2: staged changes / queued actions nobody committed (the scheduler's 'pending-check' job, PIM-PendingCheck.ps1).
 $script:PimAlertEventCatalog += 'pending-uncommitted'
+# CUSTOMER-TRUST-LAYER-1: the customer CA certificate expires in 30 / 14 / 7 days or has expired (the scheduler's 'trust-check' job).
+$script:PimAlertEventCatalog += 'customer-ca-cert'
 # 97.1 / WIZARD-1: the Get Started steps that are done by a CONFIRMATION (their work happens outside the product).
 # 2026-10-08 (owner): 'naming' = "these names are right" (step 1), 'policies' = the activation policies verified and
 # approved, 'breakglass-later' = the break-glass step skipped for now (a deferral: the step stays not-done and every
@@ -15149,6 +15158,32 @@ function Invoke-PimManagerGetRouteEnvironmentReport {
                 return 500
             }
 }
+function Invoke-PimManagerGetRouteCustomerTrust {
+    # CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09: "no gui option, but info and alerts should be shown in gui"): the body of GET
+    # /api/customer-trust -- the updater's recorded fact (pim.Settings CustomerTrustState) and the open expiry warnings
+    # (CustomerTrustAlerts) as ConvertTo-PimCustomerTrustView builds them. READ-ONLY; never the PEM; no edit action exists.
+    param($path, $req, $resp, $method = 'GET')
+    $script:lastHeartbeat = Get-Date
+    if (-not (Test-PimManagerRoleAtLeast -Minimum 'Reader')) {
+        Write-JsonResponse -Response $resp -Status 403 -Body @{ ok = $false; error = 'Sign in to PIM Manager to read the customer CA certificates.' }
+        return 403
+    }
+    if (-not (Get-Command ConvertTo-PimCustomerTrustView -ErrorAction SilentlyContinue)) {
+        Write-JsonResponse -Response $resp -Status 501 -Body @{ ok = $false; error = 'This build does not carry the customer CA certificate view.' }
+        return 501
+    }
+    try {
+        $ctFact = $null; $ctAl = $null
+        try { $ctFact = Get-PimManagerSetting -Name (Get-PimCustomerTrustStateSettingName) } catch { $ctFact = $null }
+        try { $ctAl = Get-PimManagerSetting -Name (Get-PimCustomerTrustAlertSettingName) } catch { $ctAl = $null }
+        Write-JsonResponse -Response $resp -Status 200 -Body (ConvertTo-PimCustomerTrustView -Fact $ctFact -Alerts $ctAl)
+        return 200
+    } catch {
+        Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = 'The customer CA certificates could not be read.' }
+        return 500
+    }
+}
+
 function Invoke-PimManagerGetRouteSecurityImageReleases {
     # SEC-IMAGE-OVERVIEW-1 (owner 2026-11-25 / Invardia 2026-11-26): the body of GET /api/security-image-releases?days=7|30|90|365
     # (default 90; ?refresh=1 reads again, otherwise kept 5 minutes). READ-ONLY, every signed-in role (as Jobs and the update
@@ -16400,7 +16435,7 @@ function Handle-Request {
             $global:PIM_SignedRequestCapture = $null
             if ($bv.ok -and "$ah" -match '^\s*Bearer\s+(\S+)\s*$' -and (Get-Command New-PimSignedRequestCapture -ErrorAction SilentlyContinue)) {
                 $__mcpTok = $Matches[1]
-                try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimSignedRequestCapture -Token $__mcpTok -Identity "$($bv.identity)" -Role 'committer' -TokenKind access -Route 'POST /mcp' -ManagerCheck 'verified by the Manager on receipt (MCP bearer: signature, issuer, audience, expiry, delegated scope)' } } catch { $global:PIM_SignedRequestCapture = $null }
+                try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimSignedRequestCapture -Token $__mcpTok -Identity "$($bv.identity)" -Role 'committer' -TokenKind access -Route 'POST /mcp' -ManagerCheck 'verified by the Manager on receipt (MCP bearer: signature, issuer, audience, expiry, delegated scope)' -KeepRawToken:((Get-PimManagerSignedRequestMode) -eq 'enforce') } } catch { $global:PIM_SignedRequestCapture = $null }
             }
             if (-not $bv.ok) {
                 if ($ah) { Write-Host ("  [mcp] REFUSED ({0}) -- {1}" -f $bv.status, $bv.reason) -ForegroundColor Red }
@@ -17363,6 +17398,21 @@ function Handle-Request {
         # rollout to the admins' browsers) is done by a CONFIRMATION, saved as a real setting -- pim.Settings
         # 'GetStartedConfirmations' = { <step>: { by, utc } }. Only the steps named here can be confirmed; "done" for every
         # other step is computed from its own data and can never be ticked.
+        # PRIVATE-NO-TLS-HOSTLIST-SURFACES (3.1.88, approved by Invardia 2026-12-11): GET /api/get-started/network -- the
+        # "No TLS inspection on the firewall" step from the updater's STORED facts (UpdateState.setupFacts) + the customer CA
+        # layer (CustomerTrustState). READ-ONLY, Reader; shown = false on a public install (the page then hides the step).
+        if ($path -eq '/api/get-started/network' -and $method -eq 'GET') {
+            $script:lastHeartbeat = Get-Date
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'Reader')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ ok = $false; error = 'A PIM Manager role (Reader or higher) is required.' }; return 403 }
+            if (-not (Get-Command Get-PimNoTlsStepView -ErrorAction SilentlyContinue)) { Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; shown = $false; state = 'unknown'; note = ''; lines = @() }); return 200 }
+            $nsFacts = $null
+            try { if ("$($script:PimSqlCs)".Trim() -and (Get-Command Read-PimUpdateState -ErrorAction SilentlyContinue)) { $nsRec = Read-PimUpdateState -ConnectionString $script:PimSqlCs; if ($nsRec) { $nsFacts = Get-PimUpdateStateField -Object $nsRec -Key 'setupFacts' } } } catch { $nsFacts = $null }
+            $nsCt = $false
+            try { if (Get-Command ConvertTo-PimCustomerTrustView -ErrorAction SilentlyContinue) { $nsCt = [bool](ConvertTo-PimCustomerTrustView -Fact (Get-PimManagerSetting -Name (Get-PimCustomerTrustStateSettingName)) -Alerts $null).set } } catch { $nsCt = $false }
+            $nsV = Get-PimNoTlsStepView -SetupFacts $nsFacts -CustomerTrust $nsCt
+            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; shown = [bool]$nsV.shown; state = "$($nsV.state)"; note = "$($nsV.note)"; lines = @($nsV.lines); checkedUtc = "$($nsV.checkedUtc)"; customerTrust = $nsCt })
+            return 200
+        }
         if ($path -eq '/api/get-started' -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
             try {
@@ -24354,6 +24404,16 @@ function Handle-Request {
         # SEC-IMAGE-OVERVIEW-1: GET /api/security-image-releases?days=7|30|90|365 -- Operations > Security image release
         # overview. Read-only, every signed-in role. The server asks Invardia with the install key (never in an answer).
         # -------------------------------------------------------------------
+        # -------------------------------------------------------------------
+        # CUSTOMER-TRUST-LAYER-1: GET /api/customer-trust -- Support > About, the customer CA certificate(s): on / off, subject,
+        # SHA-256 thumbprint, expiry, 'set but not mounted on <app/job>' and the open expiry warnings. READ-ONLY, every signed-in role.
+        # There is NO write route: the layer is set up only by Invardia support with the setup script (owner 2026-12-09).
+        # -------------------------------------------------------------------
+        if ($path -eq '/api/customer-trust' -and $method -eq 'GET') {
+            $__getSt = Invoke-PimManagerGetRouteCustomerTrust -path $path -req $req -resp $resp -method $method
+            if ($null -ne $__getSt) { return $__getSt }
+        }
+
         if ($path -eq '/api/security-image-releases' -and $method -eq 'GET') {
             $__getSt = Invoke-PimManagerGetRouteSecurityImageReleases -path $path -req $req -resp $resp -method $method
             if ($null -ne $__getSt) { return $__getSt }

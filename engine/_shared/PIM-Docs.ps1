@@ -39,6 +39,21 @@ function Get-PimDocsIndex {
     return [pscustomobject]@{ ok = $true; pages = @($pages.ToArray()); error = '' }
 }
 
+function Get-PimDocsNonPublicPages {
+    <#
+      PURE (reads index.json only). The manual pages that are for the customer's own portal ONLY: index.json entries with
+      "public": false (e.g. private-network, the firewall host list -- Invardia 2026-12-11: never on invardia.com pages that
+      do not already carry it). The docs-pack merge (internal/ops/scripts/handover-docs-merge.ps1) refuses a pack that
+      carries one of them. Returns the slugs; an unreadable index = @() (and the merge then says it could not check).
+    #>
+    [CmdletBinding()] param([Parameter(Mandatory)][string]$ManualDir)
+    $ix = Join-Path $ManualDir 'index.json'
+    # 3.1.88 review B: a MISSING index fails closed (throws -> the merge says NOT CHECKED and copies nothing), never "no page"
+    if (-not (Test-Path -LiteralPath $ix)) { throw "the manual index $ix is not there -- the portal-only pages cannot be known" }
+    $raw = @([IO.File]::ReadAllText($ix) | ConvertFrom-Json | ForEach-Object { $_ })
+    return @($raw | Where-Object { $_.PSObject.Properties['public'] -and $_.public -eq $false -and (Test-PimDocsSlug -Slug "$($_.page)") } | ForEach-Object { "$($_.page)" })
+}
+
 function ConvertTo-PimDocsSafeHtml {
     <#
       PURE. Removes everything that could execute or embed from rendered HTML: script / style / iframe / object / embed /

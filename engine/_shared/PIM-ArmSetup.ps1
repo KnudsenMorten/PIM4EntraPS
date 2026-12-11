@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     PIM4EntraPS -- what the SETUP / INSTALL scripts need from Azure, over ARM / Graph / data-plane REST.
-    No az CLI, no PowerShell module (REQUIREMENTS 100.41, framework DOCS/REQUIREMENTS.md 12.17 NO-AZ).
+    No Azure CLI, no PowerShell module (REQUIREMENTS 100.41, framework DOCS/REQUIREMENTS.md 12.17 NO-AZ).
 
 .DESCRIPTION
     🔒 ONE CONNECT PATH. Every call goes through Invoke-PimSetupRest -> Invoke-PimRest (PIM-Rest.ps1): the token comes
@@ -70,7 +70,7 @@ function Get-PimSetupApiVersion {
 
 function Get-PimPemCertificateThumbprint {
     <#
-      PURE. The SHA-1 thumbprint of the CERTIFICATE block in a PEM (key + cert, the file `az login --certificate` took).
+      PURE. The SHA-1 thumbprint of the CERTIFICATE block in a PEM (key + cert, the file the retired CLI certificate sign-in took).
       '' when the file holds no certificate. The private key is never read.
     #>
     param([Parameter(Mandatory)][string]$PemText)
@@ -404,7 +404,7 @@ function Get-PimArmIdPart {
 # ======================================================================================================================
 
 function Get-PimArmSubscription {
-    <# az account show --subscription X : { subscriptionId; tenantId; displayName; state } or $null. #>
+    <# the CLI's "account show --subscription X" equivalent: { subscriptionId; tenantId; displayName; state } or $null. #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [switch]$ErrorAsNull)
     Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId" -ApiVersion (Get-PimSetupApiVersion subscriptions) -NotFoundOk -ErrorAsNull:$ErrorAsNull
 }
@@ -1642,7 +1642,7 @@ function Write-PimGraphTokenRolesHint {
 
 function Get-PimSetupAccount {
     <#
-      az account show --subscription S : WHO the setup calls run as, in az's shape -- @{ id = <subscription>; tenantId;
+      the CLI's "account show --subscription S" equivalent: WHO the setup calls run as, in the CLI's shape -- @{ id = <subscription>; tenantId;
       user = @{ type = 'user' | 'servicePrincipal'; name = <upn> | <appId> } } -- read from the claims of the ARM token
       PIM-Rest presents (a person's token carries a upn; an application's carries only its appid). $null when no token can
       be had. Never prints or returns the token. Test seam: $global:PIM_SetupTokenStub (used when PIM_SetupRestStub is set).
@@ -1736,7 +1736,7 @@ function Remove-PimArmResource {
 }
 
 function Get-PimArmSubscriptions {
-    <# az account list --query "[].id" : every subscription id the signed-in identity can see. #>
+    <# the CLI's "account list" equivalent: every subscription id the signed-in identity can see. #>
     $r = Invoke-PimSetupArm -Path '/subscriptions' -ApiVersion (Get-PimSetupApiVersion subscriptions) -All -ErrorAsNull
     return @(@($r | Where-Object { $_ }) | ForEach-Object { "$($_.subscriptionId)".Trim() } | Where-Object { $_ })
 }
@@ -2004,7 +2004,7 @@ function Add-PimGraphAppCertificate {
 
 function Test-PimSignInAs {
     <#
-      az login --service-principal -u APP --tenant T --certificate PEM (+ az rest GET -GraphProbePath) in a throwaway profile:
+      the CLI's service-principal certificate sign-in (APP, tenant T, PEM; + a REST GET -GraphProbePath) in a throwaway profile:
       can THAT identity sign in -- and, with -GraphProbePath, read the directory -- right now? PIM-Rest mints the token for the
       named identity (certificate from the store by thumbprint, forced fresh: a cached token predates a grant); the caller's own
       session is untouched. Returns @{ signedIn; read; error }. Test seam: $global:PIM_SetupSignInStub = { param($TenantId, $ClientId, $Thumbprint, $GraphProbePath) @{...} }.

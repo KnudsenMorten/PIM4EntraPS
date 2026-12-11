@@ -1,0 +1,45 @@
+{
+  "script": "Set-PimCustomerTrustCa.ps1",
+  "product": "pim",
+  "title": "Set up or remove your company's CA certificate for a firewall that inspects TLS",
+  "purpose": "Sets up, or removes, your company's CA certificate for PIM Manager, for a firewall that inspects TLS. Only with Invardia support. -WhatIf shows the plan first.",
+  "whenToRun": "Only together with Invardia support, during setup, when your firewall inspects TLS and PIM Manager must trust your firewall's CA certificate. It is off by default and there is no switch for it in PIM Manager. Run it again with a renewed certificate before the old one expires (PIM Manager warns 30, 14 and 7 days before), or with -Remove to take it off.",
+  "standalone": true,
+  "sourcePath": "tools/setup/Set-PimCustomerTrustCa.ps1",
+  "runAs": [
+    { "kind": "azureRbac", "name": "Contributor", "scope": "the PIM resource group", "why": "Reads the installation's apps, jobs, Key Vault and who may read the vault, and updates the apps and jobs (the secret reference, the read-only certificate folder and two settings)." },
+    { "kind": "azureRbac", "name": "Key Vault Secrets Officer", "scope": "the installation's own Key Vault", "why": "Writes the checked certificates to the secret customer-trust-ca and reads them back; with -Remove deletes that secret." },
+    { "kind": "azureRbac", "name": "Role Based Access Control Administrator (or User Access Administrator / Owner)", "scope": "the installation's own Key Vault", "why": "Gives each PIM job identity that cannot read it yet Key Vault Secrets User on the one secret customer-trust-ca (never the vault), and with -Remove takes those rights off again." },
+    { "kind": "other", "name": "The Invardia Support app's session in this window, or your own browser sign-in", "scope": "the target tenant and subscription", "why": "A session of another tenant than -TenantId is refused. No Azure CLI, no PowerShell modules, no secret on the command line." }
+  ],
+  "changes": [
+    { "target": "The installation's Key Vault", "action": "create", "object": "the secret customer-trust-ca: the checked CA certificates only (public certificates, never a private key), written and read back", "scope": "the installation's own Key Vault only", "why": "The one place the customer's CA certificates are kept, outside the container image, so image updates keep them.", "undo": "Run this script with -Remove." },
+    { "target": "The PIM jobs' identities", "action": "grant", "object": "Azure role Key Vault Secrets User for each PIM job identity that cannot read the secret yet (never the web app's internet-facing identity), read back", "permission": "Key Vault Secrets User", "scope": "the ONE secret customer-trust-ca in the installation's own Key Vault (never the vault, never wider)", "why": "The jobs read the certificate as a Key Vault reference with their own identity. Given only while the setup is on.", "undo": "Run this script with -Remove (the rights are taken off and read back)." },
+    { "target": "The PIM jobs", "action": "update", "object": "on every PIM job: a Key Vault reference to customer-trust-ca, a read-only secret folder /mnt/customer-trust and the settings SSL_CERT_DIR and NODE_EXTRA_CA_CERTS; each read back", "scope": "the jobs of the PIM resource group", "why": "PIM's connections through a firewall that inspects TLS then trust the firewall's CA certificate, next to the public ones.", "undo": "Run this script with -Remove." },
+    { "target": "The PIM Manager web app", "action": "update", "object": "the checked certificates as a secret VALUE customer-trust-ca (its identity gets no Key Vault right), the same read-only folder and the two settings; read back by comparing the SHA-256 with the vault secret's. The nightly update keeps it in step with the vault", "scope": "the internet-facing PIM apps (the Manager; the request portal when installed)", "why": "Microsoft sign-in from the Manager goes through the firewall too.", "undo": "Run this script with -Remove." },
+    { "target": "The installation's Key Vault", "action": "remove", "object": "the secret customer-trust-ca (with -Remove only, and only after every app and job is clean), read back", "scope": "the installation's own Key Vault only", "why": "Takes the setup off completely.", "undo": "Run this script again with -PemPath." }
+  ],
+  "parameters": [
+    { "name": "TenantId", "required": true, "default": null, "help": "The tenant id. Every sign-in is pinned to it." },
+    { "name": "SubscriptionId", "required": true, "default": null, "help": "The subscription of the PIM installation." },
+    { "name": "ResourceGroup", "required": true, "default": null, "help": "The PIM resource group (its apps, jobs and Key Vault)." },
+    { "name": "PemPath", "required": false, "default": null, "help": "The CA certificate file (PEM, one or more certificates). Required unless -Remove." },
+    { "name": "KeyVaultName", "required": false, "default": "the one Key Vault of the resource group", "help": "The installation's own Key Vault." },
+    { "name": "Remove", "required": false, "default": "off", "help": "Take the certificate off every app and job, then delete the vault secret." }
+  ],
+  "readsOnly": [
+    "the certificate file (checked before anything is written; refused when it holds a private key, a certificate that is not a CA, or an expired one)",
+    "the PIM resource group's container apps, jobs and Key Vault",
+    "the role assignments on the Key Vault (which identities may read it)",
+    "whether the secret customer-trust-ca exists"
+  ],
+  "network": [
+    "login.microsoftonline.com (sign-in)",
+    "management.azure.com (Azure Resource Manager)",
+    "<vault>.vault.azure.net (the Key Vault)",
+    "localhost (the browser returns the sign-in to a local port on this computer)"
+  ],
+  "whatIf": "Signs in, checks the certificate file, reads the apps, jobs, Key Vault and who may read it, and prints the plan: the secret it would write, the one-secret read rights it would give, and how each app and job would get the certificate. Nothing is changed.",
+  "undo": "Run the script with -Remove: the certificate comes off every app and job, the one-secret read rights are taken off, then the vault secret is deleted.",
+  "docUrl": "https://invardia.com/docs/pim/scripts/Set-PimCustomerTrustCa/"
+}

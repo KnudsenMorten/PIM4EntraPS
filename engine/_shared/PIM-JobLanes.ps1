@@ -78,7 +78,7 @@ $script:PimJobGroupByType = @{
     'hybrid-ad-apply' = 'Engine'; 'hybrid-ad-groups' = 'Engine'; 'hybrid-ad-sync' = 'Engine'; 'hybrid-ad-changes' = 'Engine'
     'hybrid-ad-servers' = 'Engine'; 'hybrid-ad-sync-servers' = 'Engine'; 'rfa-sync' = 'Engine'
     'reminders' = 'Reports'; 'escalations' = 'Reports'; 'daily-summary' = 'Reports'; 'tier-report' = 'Reports'
-    'owner-review' = 'Reports'; 'autoextend-report' = 'Reports'; 'mgmt-report' = 'Reports'; 'coverage' = 'Reports'; 'target-check' = 'Reports'; 'pending-check' = 'Reports'; 'workload-prereqs' = 'Reports'; 'policy-defaults' = 'Reports'
+    'owner-review' = 'Reports'; 'autoextend-report' = 'Reports'; 'mgmt-report' = 'Reports'; 'coverage' = 'Reports'; 'target-check' = 'Reports'; 'pending-check' = 'Reports'; 'trust-check' = 'Reports'; 'workload-prereqs' = 'Reports'; 'policy-defaults' = 'Reports'
     'licence-request' = 'Updates'; 'licence-check' = 'Updates'; 'uplink' = 'Updates'; 'install-key' = 'Updates'; 'enrolled-tenants' = 'Updates'
 }
 
@@ -1133,6 +1133,56 @@ function Get-PimDataModelMark {
         }
         return (ConvertTo-PimDataModelMark -Rows @(& $q (Get-PimDataModelMarkSql)))
     } catch { Write-Verbose "[scheduler] data model mark not read: $($_.Exception.Message)"; return '' }
+}
+
+# ---- UPLINK-CAUSES / UPDATE-NOW point 7 (framework 2026-11-30): a run a FORCED update stopped -----------------------------
+# The updater (Invoke-PimUpdaterForceStop) records the executions it stopped in ONE pim.Settings value; the scheduler closes a
+# 'running' record of such an execution as interrupted, cause 'force-cancelled' (never 'update' / 'stopped', which are not
+# reported), and the uplink reports it as a WARNING with ErrorClass force-cancelled and a Reports[] item of that CauseClass
+# (FORCE-CANCELLED, pim-upd-0110) -- never a failure, alert, ticket or fix request. Kept 24 h: Invardia believes the class only
+# with a force order of the last 24 h.
+function Get-PimForceCancelledSettingName { <# PURE. LITERAL. #> return 'ForceCancelledRuns' }
+
+function Merge-PimForceCancelledRecord {
+    <# PURE. -Previous (the stored record or $null) + -Stopped (Stop-PimUpdateNowForceRuns' stopped[] names; " (already ended)"
+       entries are not runs this force stopped) -> @{ items = @(@{ execution; atUtc }) } of the last 24 h, newest first, at most 50. #>
+    param([AllowNull()][object]$Previous, [string[]]$Stopped = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $cut = $now.AddHours(-24)
+    $list = New-Object System.Collections.Generic.List[object]; $seen = @{}
+    foreach ($s in @($Stopped)) {
+        $n = "$s".Trim(); if (-not $n -or $n -match '\(already ended\)$' -or $seen.ContainsKey($n.ToLowerInvariant())) { continue }
+        $seen[$n.ToLowerInvariant()] = $true; $list.Add([ordered]@{ execution = $n; atUtc = $now.ToString('o') })
+    }
+    $prev = @(); if ($null -ne $Previous) { $prev = @(if ($Previous -is [System.Collections.IDictionary]) { $Previous['items'] } else { $Previous.items }) }
+    foreach ($p in @($prev | Where-Object { $_ })) {
+        $n = "$($p.execution)".Trim(); $at = $null; try { $at = ([datetimeoffset]::Parse("$($p.atUtc)")).UtcDateTime } catch { $at = $null }
+        if (-not $n -or $null -eq $at -or $at -lt $cut -or $seen.ContainsKey($n.ToLowerInvariant())) { continue }
+        $seen[$n.ToLowerInvariant()] = $true; $list.Add([ordered]@{ execution = $n; atUtc = $at.ToString('o') })
+    }
+    return @{ items = @($list | Select-Object -First 50) }
+}
+
+function Get-PimForceCancelledExecutions {
+    <# PURE. The stored record -> the execution names a forced update stopped in the last 24 h (lower case). #>
+    param([AllowNull()][object]$Record, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Record) { return @() }
+    $cut = $NowUtc.ToUniversalTime().AddHours(-24)
+    $items = @(if ($Record -is [System.Collections.IDictionary]) { $Record['items'] } else { $Record.items })
+    return @(foreach ($i in @($items | Where-Object { $_ })) {
+        $at = $null; try { $at = ([datetimeoffset]::Parse("$($i.atUtc)")).UtcDateTime } catch { $at = $null }
+        if ("$($i.execution)".Trim() -and $null -ne $at -and $at -ge $cut) { "$($i.execution)".Trim().ToLowerInvariant() }
+    })
+}
+
+function Get-PimForceCancelledVerdict {
+    <# PURE. A 'running' record whose execution a forced update stopped -> the verdict @{ status; cause; detail }, else $null. #>
+    param([Parameter(Mandatory)][object]$Run, [string]$Execution = '', [string[]]$ForceCancelled = @())
+    $exec = if ("$Execution".Trim()) { "$Execution".Trim() } elseif ($Run.PSObject.Properties['execution']) { "$($Run.execution)".Trim() } else { '' }
+    if (-not $exec -or @($ForceCancelled) -notcontains $exec.ToLowerInvariant()) { return $null }
+    $started = Get-PimUtcStamp $Run.startedUtc
+    $at = if ($null -ne $started) { $started.ToString('HH:mm') + ' UTC' } else { "$($Run.startedUtc)" }
+    return [pscustomobject]@{ status = 'interrupted'; cause = 'force-cancelled'
+        detail = "interrupted: a forced update stopped the execution '$exec' while this run (started $at) was in progress [FORCE-CANCELLED]; it runs again on the new version" }
 }
 
 function Get-PimInterruptedRunVerdict {

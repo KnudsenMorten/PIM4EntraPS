@@ -41,7 +41,7 @@ function Get-PimAlertEventDefaults {
     # the installer; a NEW event added here defaults to what this says on every install, saved page or not.
     [ordered]@{
         'engine-failure' = $true; 'drift' = $true; 'expiring-access' = $true; 'break-glass' = $true; 'sessions-revoked' = $true
-        'coverage' = $true; 'target-missing' = $true; 'pending-uncommitted' = $true
+        'coverage' = $true; 'target-missing' = $true; 'pending-uncommitted' = $true; 'customer-ca-cert' = $true
     }
 }
 
@@ -83,11 +83,11 @@ function Get-PimSettingLegacyBaseline {
     #>
     param([Parameter(Mandatory)][string]$Name, [string]$Part = '')
     $rep = @('daily-summary', 'tier-report', 'get-started', 'pending-approvals')
-    $alr = @('engine-failure', 'break-glass', 'drift', 'coverage', 'target-missing', 'sessions-revoked', 'expiring-access', 'pending-uncommitted')
+    $alr = @('engine-failure', 'break-glass', 'drift', 'coverage', 'target-missing', 'sessions-revoked', 'expiring-access', 'pending-uncommitted', 'customer-ca-cert')
     if ($Name -eq 'MailNotifications' -and $Part -eq 'recipient') { return (Get-PimMailRecipientDefaults -ReportTypes $rep -AlertTypes $alr) }
     switch ($Name) {
         'Alerting' {
-            $ev = [ordered]@{}; foreach ($e in @('engine-failure', 'drift', 'expiring-access', 'break-glass', 'sessions-revoked', 'coverage', 'target-missing', 'pending-uncommitted')) { $ev[$e] = $true }
+            $ev = [ordered]@{}; foreach ($e in @('engine-failure', 'drift', 'expiring-access', 'break-glass', 'sessions-revoked', 'coverage', 'target-missing', 'pending-uncommitted', 'customer-ca-cert')) { $ev[$e] = $true }
             return [ordered]@{ events = $ev }
         }
         'EmailControls' { return [ordered]@{ killSwitch = $false } }

@@ -2,16 +2,12 @@
   "version": "3.1.86",
   "date": "2026-12-08",
   "type": "security",
-  "summary": "A maintenance release on Microsoft's newest security update of the base image, with tightened internal checks. Nothing else changes.",
+  "summary": "A security update from Microsoft. Nothing else changes.",
   "new": [],
   "fixes": [
     {
       "title": "Security update from Microsoft",
-      "text": "Your installation now runs on a Microsoft security update of the base image: dotnet/sdk:10.0-noble. Nothing else changes."
-    },
-    {
-      "title": "Internal quality checks",
-      "text": "Internal tests and checks were tightened. Nothing changes in how PIM Manager works for you."
+      "text": "Your installation now runs on Microsoft's .NET 10.0.16 base image, released by Microsoft on 2026-12-08. PIM Manager itself is unchanged."
     }
   ]
 }

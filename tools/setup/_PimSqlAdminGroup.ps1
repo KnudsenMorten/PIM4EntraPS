@@ -1104,7 +1104,7 @@ function New-PimSqlAdminGroupInvokers {
             try {
                 if ($Method -eq 'GET' -or $Method -eq 'DELETE') { return (Invoke-RestMethod -Method $Method -Uri $uri -Headers $h -UseBasicParsing) }
                 $json = if ($null -eq $Body) { '{}' } else { $Body | ConvertTo-Json -Depth 20 -Compress }
-                return (Invoke-RestMethod -Method $Method -Uri $uri -Headers $h -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -UseBasicParsing)
+                return (Invoke-RestMethod -Method $Method -Uri $uri -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -UseBasicParsing)
             } catch {
                 $code = ''; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
                 $detail = "$($_.ErrorDetails.Message)"; if (-not $detail) { $detail = "$($_.Exception.Message)" }

@@ -1041,6 +1041,15 @@ if (-not $StepRunner -and ("$SubscriptionId".Trim() -or "$TenantId".Trim())) {
         $restArgs['TenantId'] = "$($restConn.tenantId)"
         $script:PimDeployRestArgs = $restArgs
         Info "fact probes + reads: REST as the $($restConn.mode) identity (tenant $($restConn.tenantId)) -- no az"
+        # CUSTOMER-TRUST-LAYER-1 fix round 1 (both reviews): the steps below rewrite PIM jobs with full bodies. On PowerShell 7 each
+        # job-deploy script carries the customer CA layer into its write; on Windows PowerShell 5.1 (it cannot) this run is REFUSED
+        # here, before any app / job write, when the layer is on any PIM app / job (Assert-PimCtSetupCanKeep).
+        if ("$SubscriptionId".Trim() -and "$ResourceGroup".Trim()) {
+            . (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrustState.ps1')
+            if ($PSVersionTable.PSVersion.Major -ge 7) { try { . (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrust.ps1') } catch { Warn "customer CA library not loaded: $($_.Exception.Message)" } }
+            $ctGuardArm = { param($m, $p, $b) Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' }
+            [void](Assert-PimCtSetupCanKeep -Arm $ctGuardArm -SubscriptionId "$SubscriptionId".Trim() -ResourceGroup "$ResourceGroup".Trim())
+        }
     }
 }
 
@@ -3146,6 +3155,20 @@ function Invoke-DefaultStepRunner {
                 # ⛔ SUPERSEDED 2026-11-27 (SEC-PATCH-PIPELINE-1 pt 8, owner via Invardia "and dont run except when needed"): "created by the updater in
                 # Azure on its first run" -- no separate job; the updater applies security image releases in its 15-minute check.
                 if ($ok) { $abDetail += "; security image releases: applied by the updater's 15-minute check (no separate job)" }
+                # CUSTOMER-TRUST-LAYER-1: when the install vault has the secret 'customer-trust-ca', every PIM job this step (re)wrote
+                # gets the layer back (a job already carrying it is kept); a job whose identity cannot read the secret yet is first
+                # given Key Vault Secrets User on that ONE secret -- only while the owner's decision allows it (the switch
+                # $script:PimCtItemReadApproved; until then it grants nothing and says so). Nothing is added when the secret is not
+                # set; never removes; never fails the step. On 5.1 this run was refused at the start when the layer is set.
+                if ($ok -and $PSVersionTable.PSVersion.Major -ge 7) {
+                    try {
+                        . (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrust.ps1')
+                        $ctArm = { param($m, $p, $b) if ("$m" -eq 'GET') { Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' } else { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01' } }
+                        $ctKeep = Invoke-PimCustomerTrustKeep -Arm $ctArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName "$KeyVaultName"
+                        foreach ($l in @($ctKeep.lines)) { Write-Host "    $l" -ForegroundColor $(if ("$l" -match 'NOT put back|not checked') { 'Yellow' } else { 'DarkGray' }) }
+                        if ($ctKeep.set) { $abDetail += '; customer CA layer kept' }
+                    } catch { $abDetail += "; customer CA layer not checked: $((("$($_.Exception.Message)") -split "`n")[0])" }
+                }
                 return @{ ok=$ok; ran=$true; detail="nightly updater '$UpdateJobName' installed ($UpdateCron UTC) -- builds its own images, $ringTxt$abDetail" }
             }
             return @{ ok=$true; ran=$false; detail='skipped by ShouldProcess' }

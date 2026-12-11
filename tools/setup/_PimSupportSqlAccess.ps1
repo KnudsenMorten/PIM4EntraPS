@@ -356,7 +356,8 @@ function Get-PimSupportSqlGroupSchedules {
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$SpObjectId)
     $o = [ordered]@{ ok = $true; items = @(); error = '' }
-    $f = [uri]::EscapeDataString("groupId eq '$GroupId' and principalId eq '$SpObjectId'")
+    # REVIEW-3182-MINORS A2: groupId ONLY -- Graph's principalId filter omits PIM-for-Groups schedules (measured 2026-09-14); the principal is matched in code below
+    $f = [uri]::EscapeDataString("groupId eq '$GroupId'")
     $seen = @{}; $items = New-Object System.Collections.Generic.List[object]
     foreach ($ep in @(@{ ep = 'assignmentSchedules'; kind = 'assignment' }, @{ ep = 'assignmentScheduleInstances'; kind = 'assignment' }, @{ ep = 'eligibilitySchedules'; kind = 'eligibility' })) {
         try {
@@ -448,7 +449,8 @@ function Stop-PimSupportSqlGroupRequests {
           [datetime]$NowUtc = [datetime]::UtcNow)
     $o = [ordered]@{ ok = $false; cancelled = 0; detail = '' }
     $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
-    $f = [uri]::EscapeDataString("groupId eq '$GroupId' and principalId eq '$SpObjectId'")
+    # REVIEW-3182-MINORS A2: groupId ONLY -- Graph's principalId filter omits PIM-for-Groups schedules (measured 2026-09-14); the principal is matched in code below
+    $f = [uri]::EscapeDataString("groupId eq '$GroupId'")
     $eps = @('assignmentScheduleRequests', 'eligibilityScheduleRequests')
     $readPending = {
         $out = New-Object System.Collections.Generic.List[object]

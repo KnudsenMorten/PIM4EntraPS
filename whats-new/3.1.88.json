@@ -1,0 +1,34 @@
+{
+  "version": "3.1.88",
+  "date": "2026-12-11",
+  "type": "feature",
+  "summary": "A fix for a High security finding, support changes that need a request signed by Invardia, and pages that say more clearly when a setting is off.",
+  "new": [
+    {
+      "title": "More pages say when a setting is off",
+      "text": "The bar at the top of a page now also names automatic offboarding, reminders, group deletion and, on a Community installation, the connection to Invardia, with a link to each setting."
+    },
+    {
+      "title": "Private installations: firewall step in Get Started",
+      "text": "On a private installation, Get Started shows the addresses that must pass your firewall without TLS inspection, and whether the last update check found a problem there. The same list is in the documentation inside PIM Manager."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "High security finding removed",
+      "text": "The image no longer contains Microsoft's .NET developer tools, which carried a High security finding in a Microsoft component. PIM Manager never used them."
+    },
+    {
+      "title": "Support changes need a request signed by Invardia",
+      "text": "Invardia support can change your installation through its support connection only with a request signed by Invardia. Until then, such a change is refused and recorded in your audit log."
+    },
+    {
+      "title": "Mail waits when the sender check failed",
+      "text": "When the check of the shared mailbox's send right has failed, PIM Manager holds the mail instead of sending it, and Get Started shows the fix."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Update checks wait when Invardia is busy. After an engine update, strict mode now only warns; it no longer lowers a limit. Support access is taken back from every assignment it made. Special characters now arrive correctly in mail."
+    }
+  ]
+}

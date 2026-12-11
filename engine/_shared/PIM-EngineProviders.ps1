@@ -8356,7 +8356,7 @@ function Send-PimAdminTapChatDelivery {
     if ($global:WhatIfMode) { return $res }
     $post = $Poster
     if (-not $post -and ($global:PIM_TapWebhookPoster -is [scriptblock])) { $post = $global:PIM_TapWebhookPoster }
-    if (-not $post) { $post = { param($Url, $Json) Invoke-RestMethod -Uri $Url -Method Post -ContentType 'application/json' -Body $Json -ErrorAction Stop | Out-Null } }
+    if (-not $post) { $post = { param($Url, $Json) Invoke-RestMethod -Uri $Url -Method Post -ContentType 'application/json; charset=utf-8' -Body $Json -ErrorAction Stop | Out-Null } }
     $code = "$($Tap.temporaryAccessPass)"; $start = "$($Tap.startDateTime)"; $mins = "$($Tap.lifetimeInMinutes)"
     $subject = "Your initial PIM admin TAP for $UserPrincipalName"
     $bt = [string][char]96

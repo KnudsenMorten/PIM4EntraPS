@@ -138,6 +138,17 @@ RUN export DEBIAN_FRONTEND=noninteractive \
  && echo "pwsh|runtime major: $v" \
  && case "$v" in 7.6.*"|10") ;; *) echo "expected PowerShell 7.6.x on .NET 10, found $v" >&2; exit 1 ;; esac
 
+# 🔒 SDK-DEVTOOLS-STRIP (CVE-2026-128145, High: Microsoft.Bcl.Cryptography 10.0.2, fixed in 10.0.16; Invardia 2026-12-10,
+# same fix as EPS). The SDK base carries the SDK's developer tools (dotnet-user-jwts, dotnet-user-secrets, dotnet-watch ...)
+# under /usr/share/dotnet/sdk/<v>/DotnetTools; dotnet-user-jwts ships the vulnerable DLL. Nothing in this image runs them
+# (no dotnet command runs in this stage; PowerShell is /usr/share/powershell, not a DotnetTools entry), and a newer MCR
+# base does not clear it. Removed here, and the build FAILS if the DLL is still anywhere in the image's file system.
+RUN rm -rf /usr/share/dotnet/sdk/*/DotnetTools \
+ && left="$(find / -xdev -name 'Microsoft.Bcl.Cryptography.dll' 2>/dev/null)" \
+ && if [ -n "$left" ]; then echo "Microsoft.Bcl.Cryptography.dll still in the image: $left" >&2; exit 1; fi \
+ && pwsh -NoLogo -NoProfile -NonInteractive -Command 'exit 0' \
+ && echo "sdk developer tools removed; no Microsoft.Bcl.Cryptography.dll left"
+
 # 🔒 PIM §100.52 (owner 2026-10-10) -- NO GALLERY / SDK POWERSHELL MODULE AND NO AZURE CLI IN THE IMAGE.
 # The base image has never carried the az CLI or Az / Microsoft.Graph / ExchangeOnlineManagement (and nothing here
 # installs them: framework §12.17). It DOES ship the gallery tooling -- PowerShellGet, PackageManagement,

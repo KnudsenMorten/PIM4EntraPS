@@ -54,6 +54,10 @@ $script:PimTickOnlyJobTypes += 'target-check'
 # §79.2 (operator 2026-09-25): 'pending-check' reports staged changes and queued actions nobody committed (PIM-PendingCheck.ps1).
 $script:PimJobTypes += 'pending-check'
 $script:PimTickOnlyJobTypes += 'pending-check'
+# CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09): 'trust-check' warns 30 / 14 / 7 days before the customer CA certificate expires and at
+# expiry, once per threshold, from the updater's recorded fact (PIM-CustomerTrustState.ps1). Reports only. Not set = nothing.
+$script:PimJobTypes += 'trust-check'
+$script:PimTickOnlyJobTypes += 'trust-check'
 # §95.2 (2026-10-04): 'licence-request' asks Invardia for this install's licence and installs the signed file (PIM-LicenceRequest.ps1).
 # Inert unless the feature 'licence.autoRequest' is ON (ON by default since the owner's decision 2026-10-05; switchable).
 $script:PimJobTypes += 'licence-request'
@@ -407,6 +411,8 @@ function Get-PimDefaultJobSchedule {
         # §79.2: daily -- staged changes / queued actions older than a day that nobody committed. On/off + cadence on the Jobs
         # page (SuperAdmin schedule); mail under Alerting > 'pending-uncommitted'.
         [pscustomobject]@{ name='pending-check'; type='pending-check'; intervalMinutes=1440; enabled=$true }
+        # CUSTOMER-TRUST-LAYER-1: every 6 h -- the customer CA certificate's expiry warnings (30 / 14 / 7 days, at expiry); inert when not set.
+        [pscustomobject]@{ name='trust-check'; type='trust-check'; intervalMinutes=360; enabled=$true }
         # §95.2: every 30 min (Invardia's poll interval); inert until 'licence.autoRequest' is ON. Does nothing while the licence is
         # valid for more than 30 days.
         [pscustomobject]@{ name='licence-request'; type='licence-request'; intervalMinutes=30; enabled=$true }
@@ -1745,6 +1751,13 @@ function Initialize-PimDefaultJobHandlers {
         # §79.2: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimPendingCheckJob).
         [pscustomobject]@{ ran=$false; unimplemented=$true
             detail='unimplemented:pending-check (wired by Start-PimScheduler)'
+            whatIf=[bool]$whatIf }
+    }
+    Register-PimJobHandler -Type 'trust-check' -Handler {
+        param($job,$now,$whatIf)
+        # CUSTOMER-TRUST-LAYER-1: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimCustomerTrustCheckJob).
+        [pscustomobject]@{ ran=$false; unimplemented=$true
+            detail='unimplemented:trust-check (wired by Start-PimScheduler)'
             whatIf=[bool]$whatIf }
     }
     Register-PimJobHandler -Type 'target-check' -Handler {
@@ -3854,9 +3867,22 @@ function Close-PimStaleRunningRecords {
     # 30-minute wait. Records without an owner (a Run now in the Manager, an older build) keep the age rule.
     param([datetime]$NowUtc = [datetime]::UtcNow, [int]$OlderThanMinutes = 30, [string]$Owner = '', [string]$Reason = '',
           [string]$PlatformStatus = '', [string]$Execution = '', [switch]$ByLocks, [string[]]$LiveOwners = @(),
-          [int]$LockGraceMinutes = $script:PimLockGraceMinutes, [string]$CurrentVersion = (Get-PimRunningVersion))
+          [int]$LockGraceMinutes = $script:PimLockGraceMinutes, [string]$CurrentVersion = (Get-PimRunningVersion),
+          # UPLINK-CAUSES force-cancelled: the executions a forced update stopped (lower case); $null = read the stored record
+          [AllowNull()][string[]]$ForceCancelled = $null)
     try {
         $now = $NowUtc.ToUniversalTime()
+        if ($null -eq $ForceCancelled) {
+            $ForceCancelled = @()
+            try {
+                $fcSt = Get-PimCasStore
+                if ($fcSt -and "$($fcSt.Cs)".Trim()) {
+                    $fcRaw = Get-PimSqlSettingRaw -ConnectionString $fcSt.Cs -Name (Get-PimForceCancelledSettingName)
+                    $fcJson = if ($fcRaw -and $fcRaw.PSObject.Properties['ValueJson']) { "$($fcRaw.ValueJson)" } elseif ($fcRaw -is [string]) { $fcRaw } else { '' }
+                    if ($fcJson.Trim()) { $ForceCancelled = @(Get-PimForceCancelledExecutions -Record ($fcJson | ConvertFrom-Json) -NowUtc $now) }
+                }
+            } catch { Write-Verbose "[scheduler] the force-cancelled record was not read: $($_.Exception.Message)"; $ForceCancelled = @() }
+        }
         $cut = $now.AddMinutes(-$OlderThanMinutes)
         $graceCut = $now.AddMinutes(-[Math]::Max(0, $LockGraceMinutes))
         $inst = Get-PimSchedulerInstance
@@ -3878,6 +3904,8 @@ function Close-PimStaleRunningRecords {
         $verdictOf = {
             param($r)
             $ex = if ("$Execution".Trim()) { "$Execution".Trim() } elseif ($r.PSObject.Properties['execution']) { "$($r.execution)".Trim() } else { '' }
+            $fv = Get-PimForceCancelledVerdict -Run $r -Execution $ex -ForceCancelled $ForceCancelled
+            if ($fv) { return $fv }
             $ps = if ("$PlatformStatus".Trim()) { "$PlatformStatus".Trim() } elseif ($ex) { Get-PimLockHolderStatus -Execution $ex } else { '' }
             Get-PimInterruptedRunVerdict -Run $r -CurrentVersion $CurrentVersion -PlatformStatus $ps -Execution $ex -NowUtc $now -TimeLimitSeconds $limit
         }

@@ -376,6 +376,9 @@ function Invoke-PimWakeConverge {
           [Parameter(Mandatory)][string]$EngineJob, [string]$ManagerApp = 'ca-pim-manager', [string]$StorageAccount = '',
           [string]$AsBuiltJob = '', [string]$Image = '',
           [Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Store = $null, [scriptblock]$Grant = $null,
+          # CUSTOMER-TRUST-LAYER-1 fix round 1: { param($name, $resource) -> resource } runs before the job PUT so a customer CA layer
+          # the job carries rides into the write (Add-PimCtLayerToResource); a throw = the job is NOT written (reported)
+          [scriptblock]$BeforeWrite = $null,
           [string]$FixHint = 'run tools/setup/Deploy-PimWakeJob.ps1 as an Owner / User Access Administrator of the resource group (or through the Invardia Support app)')
     $lines = New-Object System.Collections.Generic.List[object]
     $add = { param($id, $level, $text) $lines.Add([pscustomobject]@{ id = $id; level = $level; text = $text }) }
@@ -419,7 +422,12 @@ function Invoke-PimWakeConverge {
         $job = & $get "$rg/providers/Microsoft.App/jobs/$jn`?$aca"
         $why = if ($job) { @(Get-PimWakeJobDrift -Job $job -Spec $spec) } else { @() }
         if (-not $job -or $why.Count) {
-            try { [void](& $Arm 'PUT' "$rg/providers/Microsoft.App/jobs/$jn`?$aca" $spec.resource) }
+            $body = $spec.resource
+            if ($BeforeWrite -and $job) {
+                try { $body = & $BeforeWrite $jn $spec.resource }
+                catch { & $add 'wake-job' 'warn' "wake: job $jn not updated -- $((("$($_.Exception.Message)") -split "`n")[0])"; $state = 'missing'; return (& $finish) }
+            }
+            try { [void](& $Arm 'PUT' "$rg/providers/Microsoft.App/jobs/$jn`?$aca" $body) }
             catch { & $add 'wake-job' 'warn' "wake: job $jn not $(if ($job) { 'updated' } else { 'created' }): $((("$($_.Exception.Message)") -split "`n")[0]) -- the next run retries"; $state = 'missing'; return (& $finish) }
             $back = & $get "$rg/providers/Microsoft.App/jobs/$jn`?$aca"
             $left = if ($back) { @(Get-PimWakeJobDrift -Job $back -Spec $spec) } else { @('not readable') }

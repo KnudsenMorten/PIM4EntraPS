@@ -268,7 +268,7 @@ function New-PimSubscriptionArmInvoker {
         try {
             if ($Method -eq 'GET') { return (Invoke-RestMethod -Method GET -Uri $uri -Headers $h -UseBasicParsing) }
             $json = $Body | ConvertTo-Json -Depth 40 -Compress
-            return (Invoke-RestMethod -Method $Method -Uri $uri -Headers $h -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -UseBasicParsing)
+            return (Invoke-RestMethod -Method $Method -Uri $uri -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -UseBasicParsing)
         } catch {
             $code = ''; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
             $detail = "$($_.ErrorDetails.Message)"; if (-not $detail) { $detail = "$($_.Exception.Message)" }
@@ -897,7 +897,7 @@ function Update-PimRingChannelVersion {
                 $tok = "$(Get-PimRestToken -Resource 'https://storage.azure.com' -TenantId $tid)".Trim()
                 if (-not $tok) { return "no storage token for tenant $tid -- channel.json not written" }
                 $h = @{ Authorization = "Bearer $tok"; 'x-ms-version' = '2021-08-06'; 'x-ms-blob-type' = 'BlockBlob'; 'x-ms-blob-content-type' = 'application/json' }
-                Invoke-RestMethod -Method PUT -Uri "https://$account.blob.core.windows.net/$container/channel.json" -Headers $h -ContentType 'application/json' -Body ([IO.File]::ReadAllBytes($file)) -TimeoutSec 60 | Out-Null
+                Invoke-RestMethod -Method PUT -Uri "https://$account.blob.core.windows.net/$container/channel.json" -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([IO.File]::ReadAllBytes($file)) -TimeoutSec 60 | Out-Null
                 return ''
             } catch {
                 $txt = (Hide-PimSasText ("$($_.Exception.Message) $($_.ErrorDetails.Message)".Trim()))

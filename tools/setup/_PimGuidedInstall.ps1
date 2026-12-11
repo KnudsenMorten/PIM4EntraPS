@@ -967,7 +967,8 @@ function Get-PimInstallNoTlsInspectionLines {
     $lbl = { param($n, $p) if ("$p".Trim()) { "$n ($("$p".Trim()))" } else { "$n" } }
     $apps = & $lbl $(if ("$($Config.appsSubnetName)".Trim()) { "$($Config.appsSubnetName)".Trim() } else { 'snet-pim-aca' }) "$($Config.appsSubnetPrefix)"
     $pool = & $lbl $(if ("$($Config.endpointsSubnetName)".Trim()) { "$($Config.endpointsSubnetName)".Trim() } else { 'pim-endpoints' }) "$($Config.endpointsSubnetPrefix)"
-    return @(Get-PimNoTlsInspectionLines -PoolSubnet $pool -AppsSubnet $apps)
+    # CUSTOMER-TRUST-LAYER-1 point 8: with the customer CA layer ON (Config.customerTrust) the short no-decrypt list; OFF = the full list
+    return @(Get-PimNoTlsInspectionLines -PoolSubnet $pool -AppsSubnet $apps -CustomerTrust ([bool]$Config.customerTrust))
 }
 
 function Get-PimInstallTlsApplianceAsk {
@@ -1117,7 +1118,9 @@ function Invoke-PimInstallCommunityConnect {
             $iid = "$cur".Trim().ToLowerInvariant()
         } catch { $iid = '' }
         $base = $BaseUrl; if (-not "$base".Trim()) { try { $base = "$(& $io.get 'LicenceRequestBaseUrl')".Trim() } catch { $base = '' } }
-        $c = Invoke-PimCommunityInstallKeyClaim -Http $Http -GetSetting $io.get -SetSetting $io.set -TenantId $TenantId -InstallId $iid -BaseUrl $base -NowUtc $NowUtc
+        # UPDATE-RETRY-AFTER-1: a person is waiting here, so the installer's claim is ONE call, its answer final (as a person's
+        # Run now); the engine's install-key job asks again with the Retry-After waits
+        $c = Invoke-PimCommunityInstallKeyClaim -Http $Http -GetSetting $io.get -SetSetting $io.set -TenantId $TenantId -InstallId $iid -BaseUrl $base -NowUtc $NowUtc -Retry $false
         return @{ ok = ($c.action -ne 'failed'); recorded = $true; claim = $c; line = "yes -- recorded; $($c.message)" }
     } catch {
         return @{ ok = $false; recorded = $false; claim = $null; line = "not recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- set it in PIM Manager > Settings > Licence; the installation goes on" }

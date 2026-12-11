@@ -277,7 +277,7 @@ function Send-PimBacklogSnapshot {
             $Transport = {
                 param($m, $u, $h, $b)
                 try {
-                    $r = Invoke-WebRequest -Method $m -Uri $u -Headers $h -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($b)) -UseBasicParsing -TimeoutSec $to -ErrorAction Stop
+                    $r = Invoke-WebRequest -Method $m -Uri $u -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($b)) -UseBasicParsing -TimeoutSec $to -ErrorAction Stop
                     $c = $r.Content; if ($c -is [byte[]]) { $c = [Text.Encoding]::UTF8.GetString($c) }
                     [pscustomobject]@{ Status = [int]$r.StatusCode; Body = [string]$c }
                 } catch {

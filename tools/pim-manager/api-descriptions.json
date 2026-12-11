@@ -53,6 +53,7 @@
   "POST /api/conformance/promote": "Move a template version to the next ring.",
   "GET /api/conformance/ring-plan": "Where a template version would go next, ring by ring.",
   "GET /api/conformance/templates": "The templates and their versions.",
+  "GET /api/customer-trust": "Your company's CA certificate(s) for a firewall that inspects TLS, read-only: on or off, each certificate's subject, SHA-256 thumbprint and expiry, where it is not mounted, and the open expiry warnings.",
   "GET /api/coverage": "Privileged access in the tenant that PIM does not manage yet (the last coverage report).",
   "POST /api/coverage/check": "Build a new coverage report now.",
   "POST /api/coverage/ignore": "Ignore a coverage gap, or bring it back.",

@@ -121,6 +121,9 @@ function Get-PimUplinkRunOutcome {
     # a lost record ('unrecorded', RUN-NO-RESULT) and an unknown cause stay a warning.
     if ($st -eq 'interrupted') {
         $ic = ''; if ($Run.PSObject.Properties['interruptedCause']) { $ic = "$($Run.interruptedCause)".Trim().ToLowerInvariant() }
+        # UPLINK-CAUSES / UPDATE-NOW point 7 (framework 2026-11-30): a run a FORCED update stopped is reported -- a WARNING with
+        # ErrorClass force-cancelled (never failed, never an alert / ticket / fix request; Invardia checks the force order).
+        if ($ic -eq 'force-cancelled') { return 'warning' }
         if ($ic -in @('update', 'stopped', 'manager')) { return '' }
         return 'warning'
     }
@@ -142,14 +145,19 @@ function Get-PimUplinkRunPlan {
       ONE WATERMARK PER JOB, not one for all: a cycle may send only some reports (the rate limit), and a single watermark
       would then skip the jobs that were not sent. The 'uplink' job itself is left out (it would report itself forever).
     #>
-    param([object[]]$Runs = @(), [AllowNull()][object]$SinceUtc, [hashtable]$SinceByJob = @{})
+    param([object[]]$Runs = @(), [AllowNull()][object]$SinceUtc, [hashtable]$SinceByJob = @{},
+          # RUN-MONITOR-STALE-1 (framework, Invardia LIVE 2026-11-15): never a run that ended before this (the cycle passes now - 24 h);
+          # a full backlog drain waits for Invardia's confirmed suppression of old replayed runs
+          [AllowNull()][object]$NotBeforeUtc = $null)
     $since = $null; try { if ($SinceUtc) { $since = ([datetime]$SinceUtc).ToUniversalTime() } } catch { $since = $null }
+    $notBefore = $null; try { if ($NotBeforeUtc) { $notBefore = ([datetime]$NotBeforeUtc).ToUniversalTime() } } catch { $notBefore = $null }
     $byJob = [ordered]@{}
     $newest = $since
     # PIM 100.143 RUN-NO-RESULT: a run whose execution ended without its record (closed 'interrupted', cause 'unrecorded') is
     # a WARNING with that class -- never "failed, unclassified". TWO in a row of the same job (by name, the run before it of
     # that job, any watermark) are FAILED with that class: the rule the Jobs view applies (Get-PimJobsStatus).
     $isNoResult = { param($x) "$($x.status)".Trim().ToLowerInvariant() -eq 'interrupted' -and $x.PSObject.Properties['interruptedCause'] -and "$($x.interruptedCause)".Trim().ToLowerInvariant() -eq 'unrecorded' }
+    $isForce = { param($x) "$($x.status)".Trim().ToLowerInvariant() -eq 'interrupted' -and $x.PSObject.Properties['interruptedCause'] -and "$($x.interruptedCause)".Trim().ToLowerInvariant() -eq 'force-cancelled' }
     $noResultTwice = @{}
     $byName = @{}
     foreach ($x in @($Runs | Where-Object { $_ -and "$($_.finishedUtc)".Trim() -and "$($_.status)".Trim().ToLowerInvariant() -notin @('running', 'skipped', 'unimplemented', 'outofscope', 'disabled', '') })) {
@@ -167,11 +175,12 @@ function Get-PimUplinkRunPlan {
         $js = $since
         if ($SinceByJob -and $SinceByJob.ContainsKey($job)) { try { $js = ([datetime]"$($SinceByJob[$job])").ToUniversalTime() } catch { } }
         if ($js -and $fin -le $js) { continue }
+        if ($notBefore -and $fin -lt $notBefore) { continue }   # RUN-MONITOR-STALE-1: older than 24 h = history, never sent
         $out = Get-PimUplinkRunOutcome -Run $r
         if (-not $out) { continue }
         if ("$($r.runId)".Trim() -and $noResultTwice.ContainsKey("$($r.runId)")) { $out = 'failed' }   # 100.143: the second in a row
         if (-not $newest -or $fin -gt $newest) { $newest = $fin }
-        if (-not $byJob.Contains($job)) { $byJob[$job] = @{ job = $job; latest = $r; latestFin = $fin; failed = $null; held = $false; throttled = $null; noResult = $null; count = 0 } }
+        if (-not $byJob.Contains($job)) { $byJob[$job] = @{ job = $job; latest = $r; latestFin = $fin; failed = $null; held = $false; throttled = $null; noResult = $null; forceCancelled = $null; count = 0 } }
         $e = $byJob[$job]; $e.count++
         if ($fin -gt $e.latestFin) { $e.latest = $r; $e.latestFin = $fin }
         if ($out -eq 'failed' -and (-not $e.failed -or $fin -gt ([datetime]"$($e.failed.finishedUtc)").ToUniversalTime())) { $e.failed = $r }
@@ -185,6 +194,7 @@ function Get-PimUplinkRunPlan {
         }
         if ("$($r.status)".Trim().ToLowerInvariant() -eq 'throttled' -and (-not $e.throttled -or $fin -gt ([datetime]"$($e.throttled.finishedUtc)").ToUniversalTime())) { $e.throttled = $r }
         if ($out -eq 'warning' -and (& $isNoResult $r) -and (-not $e.noResult -or $fin -gt ([datetime]"$($e.noResult.finishedUtc)").ToUniversalTime())) { $e.noResult = $r }
+        if ($out -eq 'warning' -and (& $isForce $r) -and (-not $e.forceCancelled -or $fin -gt ([datetime]"$($e.forceCancelled.finishedUtc)").ToUniversalTime())) { $e.forceCancelled = $r }
     }
     $reports = New-Object System.Collections.Generic.List[object]
     # Failures first (they matter most when the rate limit leaves some for the next cycle), then the oldest first.
@@ -202,6 +212,8 @@ function Get-PimUplinkRunPlan {
         $cls = ''
         if ($outcome -eq 'warning' -and $e.throttled) { $cls = 'THROTTLED'; $txt = "$($e.throttled.detail)" }
         elseif ($outcome -eq 'warning' -and $e.noResult) { $cls = 'RUN-NO-RESULT'; $txt = "$($e.noResult.detail)" }
+        # UPLINK-CAUSES: a warning whose kind is a force-cancelled interruption -> ErrorClass force-cancelled
+        elseif ($outcome -eq 'warning' -and $e.forceCancelled -and $e.ContainsKey('kind') -and "$($e.kind)" -eq 'interrupted') { $cls = 'FORCE-CANCELLED'; $txt = "$($e.forceCancelled.detail)" }
         if ($outcome -eq 'failed' -and (& $isNoResult $src)) { $cls = 'RUN-NO-RESULT' }
         # PIM 100.99 (additive; the keys above are unchanged): kind = failed | held | warning | throttled | interrupted | '',
         # noteText = what that run said (a held run's detail, a declared warning's summary), warningKind, updateAction.
@@ -220,7 +232,9 @@ function Get-PimUplinkRunPlan {
         # StepsOk names it). Absent on runs recorded before 2.4.646 and on non-engine jobs: nothing is sent then.
         $sok = @(); if ($src.PSObject.Properties['stepsOk']) { $sok = @(@($src.stepsOk) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() }) }
         $fst = ''; if ($outcome -eq 'failed' -and $src.PSObject.Properties['failedSteps']) { $fst = "$(@(@($src.failedSteps) | Where-Object { "$_".Trim() })[0])".Trim() }
-        $rpt = @{ job = $e.job; outcome = $outcome; durationMs = $dur; errorText = $txt; errorClass = $cls; finishedUtc = $e.latestFin.ToString('o'); runCount = $e.count
+        # RUN-MONITOR-STALE-1: EndedUtc = the reported run's OWN end (the failing run's for a failure), never the send time
+        $endedUtc = $e.latestFin.ToString('o'); try { if ("$($src.finishedUtc)".Trim()) { $endedUtc = ([datetime]"$($src.finishedUtc)").ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } } catch { }
+        $rpt = @{ job = $e.job; outcome = $outcome; durationMs = $dur; errorText = $txt; errorClass = $cls; finishedUtc = $e.latestFin.ToString('o'); endedUtc = $endedUtc; runCount = $e.count
                   kind = $kind; noteText = $note; warningKind = $wkind; updateAction = $ua; stepsOk = $sok; failedStep = $fst }
         # BUILD-TRANSIENT-1: the failing run's TRANSIENT-RETRY-1 statement (the updater's run only), with the failure it explains
         if ($outcome -eq 'failed' -and $src.PSObject.Properties['retry'] -and $null -ne $src.retry) { $rpt['retry'] = $src.retry }
@@ -4522,6 +4536,24 @@ function Invoke-PimUplinkCycle {
                     }
                 }
             } catch { try { $hb.PSObject.Properties.Remove('Sizing') } catch { } }
+            # CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09; Invardia's uplink accepts it since back office 1.0.1726): TrustLayer
+            # { enabled; certs[<=10] { subject; thumbprint (SHA-256); notAfter }; notMounted[<=40]; invalidBlocks; readUtc } from the
+            # UPDATER's recorded fact (pim.Settings CustomerTrustState; the heartbeat reads no ARM, no vault). Not set = enabled
+            # false with empty lists; no fact yet = left out (never invented). NEVER the PEM (a fact carrying one is refused whole).
+            # ONE switch, ON by default: PIM_UPLINK_TRUSTLAYER=0 leaves it out. PROVEN as JSON (arrays) before it leaves.
+            try {
+                if (-not (Get-Command New-PimUplinkTrustLayerField -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-CustomerTrustState.ps1') }
+                if (Test-PimUplinkTrustLayerOn) {
+                    $tlHb = New-PimUplinkTrustLayerField -Fact (& $GetSetting (Get-PimCustomerTrustStateSettingName))
+                    if ($null -ne $tlHb) {
+                        $hb | Add-Member -NotePropertyName 'TrustLayer' -NotePropertyValue ([pscustomobject]$tlHb) -Force
+                        $tlText = ''; try { $tlText = "$($hb | ConvertTo-Json -Depth 6 -Compress)" } catch { $tlText = '' }
+                        $tlOk = $tlText.Contains('"TrustLayer":{') -and $tlText.Contains('"certs":[') -and $tlText.Contains('"notMounted":[') -and $tlText -notmatch '(?i)-----BEGIN|PRIVATE KEY'
+                        if ($tlOk) { $hbAdd += 'TrustLayer' }
+                        else { $hb.PSObject.Properties.Remove('TrustLayer'); Write-Warning '[uplink] TrustLayer could not be written as the agreed JSON -- the heartbeat goes without it.' }
+                    }
+                }
+            } catch { try { $hb.PSObject.Properties.Remove('TrustLayer') } catch { } }
             if ($SetupEnabled -and $null -ne $SetupFacts) {
                 $ctl = @(); try { $ctl = @(ConvertTo-PimUplinkHeartbeatControls -Facts $SetupFacts -Extended:$SetupExtended -NowUtc $NowUtc) } catch { $ctl = @() }
                 if ($ctl.Count) {
@@ -4721,7 +4753,7 @@ function Invoke-PimUplinkCycle {
     # PIM 100.103 (b): the updater's own run ("nothing to do" included) is one more run -- job 'pim-update', additive.
     $planRuns = @($Runs)
     if ($addState.on -and $null -ne $UpdateRun) { $planRuns = @($planRuns) + @($UpdateRun) }
-    $plan = Get-PimUplinkRunPlan -Runs $planRuns -SinceUtc $floor -SinceByJob $marks
+    $plan = Get-PimUplinkRunPlan -Runs $planRuns -SinceUtc $floor -SinceByJob $marks -NotBeforeUtc $NowUtc.AddHours(-24)
     $left = 0
     foreach ($p in @($plan.reports)) {
         # STOP at the first failure (a 429 says "wait") and when the last round is full: the rest keep their watermark.
@@ -4759,6 +4791,8 @@ function Invoke-PimUplinkCycle {
                     $rec | Add-Member -NotePropertyName 'Outcome' -NotePropertyValue "$($oa.outcome)" -Force; $addNames += 'Outcome'
                 }
                 $rec | Add-Member -NotePropertyName 'ActionBy' -NotePropertyValue "$($oa.actionBy)" -Force; $addNames += 'ActionBy'
+                # RUN-MONITOR-STALE-1: the run's own end (ISO 8601 Z) on every run record -- additive (a refusal strips it)
+                if ($p.ContainsKey('endedUtc') -and "$($p.endedUtc)" -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { $rec | Add-Member -NotePropertyName 'EndedUtc' -NotePropertyValue "$($p.endedUtc)" -Force; $addNames += 'EndedUtc' }
                 if ("$($p.updateAction)" -in @('none', 'built', 'rolled', 'schema', 'failed')) { $rec | Add-Member -NotePropertyName 'UpdateAction' -NotePropertyValue "$($p.updateAction)" -Force; $addNames += 'UpdateAction' }
                 $solCode = "$cls".Trim().ToUpperInvariant()
                 if (-not $solCode -and "$($p.kind)" -eq 'held') {

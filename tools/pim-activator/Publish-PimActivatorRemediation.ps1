@@ -176,7 +176,7 @@ function Get-PaGraphToken {
 $token = if ($AccessToken) { $AccessToken } else { Get-PaGraphToken -Tenant $TenantId }
 function Invoke-PaGraph([string]$Method, [string]$Uri, $Body) {
     $p = @{ Method = $Method; Uri = $Uri; Headers = @{ Authorization = "Bearer $token" } }
-    if ($null -ne $Body) { $p.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 8)); $p.ContentType = 'application/json' }
+    if ($null -ne $Body) { $p.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 8)); $p.ContentType = 'application/json; charset=utf-8' }
     Invoke-RestMethod @p
 }
 $base = 'https://graph.microsoft.com/beta/deviceManagement/deviceHealthScripts'

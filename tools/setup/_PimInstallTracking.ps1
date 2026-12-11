@@ -48,7 +48,7 @@ function New-PimInstallTracker {
     $url = "$EventsUrl".Trim(); if (-not $url) { $url = $script:PimInstallEventsDefaultUrl }
     $enabled = [bool]$tok
     if ($enabled -and $url -notmatch '^https://[^\s/?#]+(/[^\s?#]*)?$') { Write-Warning "install tracking OFF: the events address is not a plain https URL"; $enabled = $false }
-    if (-not $Http) { $Http = { param($m, $u, $h, $b) Invoke-RestMethod -Method $m -Uri $u -Headers $h -Body $b -ContentType 'application/json' -TimeoutSec 20 } }
+    if (-not $Http) { $Http = { param($m, $u, $h, $b) Invoke-RestMethod -Method $m -Uri $u -Headers $h -Body $b -ContentType 'application/json; charset=utf-8' -TimeoutSec 20 } }
     if (-not $Clock) { $Clock = { [datetime]::UtcNow } }
     return [pscustomobject]@{ enabled = $enabled; token = $tok; url = $url; seq = 0; http = $Http; clock = $Clock; stopped = $false; failures = 0; started = @{}; sent = 0 }
 }
@@ -170,7 +170,7 @@ function Open-PimInvardiaTrackedInstall {
     $base = "$BaseUrl".Trim().TrimEnd('/'); if (-not $base) { $base = 'https://invardia.com' }
     if ($base -notmatch '^https://[^\s/?#]+$') { return @{ ok = $false; reason = 'the Invardia address must be a plain https origin' } }
     if ("$EnvironmentId".Trim() -notmatch '^[A-Za-z0-9._-]{1,128}$') { return @{ ok = $false; reason = 'the environment id is not a plain id' } }
-    if (-not $Http) { $Http = { param($m, $u, $h, $b) Invoke-RestMethod -Method $m -Uri $u -Headers $h -Body $b -ContentType 'application/json' -TimeoutSec 30 } }
+    if (-not $Http) { $Http = { param($m, $u, $h, $b) Invoke-RestMethod -Method $m -Uri $u -Headers $h -Body $b -ContentType 'application/json; charset=utf-8' -TimeoutSec 30 } }
     $url = "$base/api/admin/support-environments/$([uri]::EscapeDataString("$EnvironmentId".Trim()))/installations"
     $body = [ordered]@{ productId = $ProductId; version = "$Version".Trim() } | ConvertTo-Json -Compress
     try { $r = & $Http 'POST' $url @{ Authorization = "Bearer $AccessToken" } $body }

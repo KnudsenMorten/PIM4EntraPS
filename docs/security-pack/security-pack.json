@@ -1574,6 +1574,13 @@
               "-WhatIf (honoured; asks for no passphrase)"
             ],
             [
+              "Set-PimCustomerTrustCa.ps1",
+              "Only with Invardia support, and off by default: set up (or with -Remove take off) your company's CA certificate for a firewall that inspects TLS. Public CA certificates only; a private key, a certificate that is not a CA or an expired one is refused before anything is written",
+              "Contributor on the PIM resource group; Key Vault Secrets Officer and Role Based Access Control Administrator (or User Access Administrator / Owner) on the installation's own Key Vault",
+              "The Key Vault secret customer-trust-ca (the checked certificates only); Key Vault Secrets User on that one secret for each PIM job identity that cannot read it yet (never the vault, never the web app's identity); on every PIM job a reference to it, a read-only folder and two settings; on the Manager web app the certificates as a value with the same folder and settings (its identity gets no Key Vault right). Every step read back; -Remove takes all of it off",
+              "-WhatIf (honoured)"
+            ],
+            [
               "Set-PimSqlTier.ps1",
               "Set the product SQL database to the product tier S3 (Standard, never Basic) with a 250 GB maximum size; a lower Standard tier only by your choice, kept with -Pin",
               "SQL DB Contributor (or Contributor) on the SQL server",
@@ -1738,6 +1745,6 @@
       ]
     }
   ],
-  "version": "3.1.63",
-  "date": "2026-11-24"
+  "version": "3.1.87",
+  "date": "2026-12-10"
 }

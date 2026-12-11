@@ -73,6 +73,10 @@ deployment is a supported choice) and no credentials lying around.
 - **Updates follow the ring Invardia keeps for your installation.** ✅ 2026-12-05 (3.1.82) Your installation asks Invardia which update ring it is on, instead of telling Invardia its own setting. When the answer is unclear, nothing is updated in that check.
 - **Update and licence checks wait when Invardia asks them to.** ✅ 2026-12-05 (3.1.82) When Invardia answers that it is busy, the update and licence checks wait the time it asks for and try again, instead of failing.
 
+- **The web app runs all the time or starts on demand.** ✅ 2026-12-08 (3.1.84) Settings has a new card where you choose whether the PIM Manager web app runs all the time or starts when someone opens it. On demand is the default and costs less: the first page after a quiet period takes a little longer to open. Your choice is kept on every update.
+- **Security fixes on the version you run.** ✅ 2026-12-08 (3.1.84) When Microsoft publishes a security fix for the image PIM Manager runs on, your installation receives it on the version it already runs. You no longer need to move to a newer version to get the fix.
+- **Your firewall's CA certificate.** ✅ 2026-12-09 (3.1.87) If your firewall inspects encrypted traffic, Invardia support can add its CA certificate to your installation, kept in your own key vault. PIM Manager trusts it. See it under Support > About; admins get a mail before it expires.
+
 ## 2. Containers
 - **One image, many roles.** A single configurable engine image runs as manager,
   scheduler, engine, connector, queue worker or discovery job — you simply tell each
@@ -356,6 +360,8 @@ deployment is a supported choice) and no credentials lying around.
   retention period ends.
 - **New installations get longer unique names.** ✅ 2026-12-05 (3.1.82) A new installation uses a longer name code for its database, registry and key vault, so a name is almost never taken. Existing installations keep their names, and a taken name is explained in plain words before anything is created.
 - **A new installation asks for its licence sooner.** ✅ 2026-12-04 (3.1.81) A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later.
+
+- **Firewall addresses for a private installation.** ✅ 2026-12-08 (3.1.84) For a private installation, the setup prints the addresses that must pass your firewall without TLS inspection. When a secure connection breaks inside your network, the message names TLS inspection as the likely cause.
 
 ## 4. MSP
 - **Support sees where your environment lives.** ✅ 2026-10-10 — With an install key, the heartbeat names the
@@ -1999,6 +2005,8 @@ deployment is a supported choice) and no credentials lying around.
 - **Adopted groups get the right type.** ✅ 2026-12-04 (3.1.81) Groups you adopt on the Desired vs Live page get their type from their name. A permission-group name becomes a permission group, and PIM Manager asks once if your choice differs from the name.
 - **Get Started counts what is left.** ✅ 2026-12-04 (3.1.81) The Get Started menu entry shows how many required steps are still open, and each step has its own address, so Back returns to the previous step.
 
+- **A bar says when a setting is switched off.** ✅ 2026-12-08 (3.1.84) When a page depends on a setting that is switched off, a bar at the top says so and links to that setting.
+
 ## 12. Notifications / Email
 - **Run PIM Manager without mail, on purpose.** ✅ 2026-11-17 (built, not released) — Settings > Mail & alerting (and Get Started > Mail sender) offers **Not set up (on purpose)**. PIM Manager then sends no mail (TAP codes, approvals and alerts are not sent) and says so once a day in its log. The Mail sender step counts as done, and nothing reports mail as a problem: no reminder, no warning, no support case. Choose a shared mailbox or an SMTP relay at any time to start sending.
 - **Every mail names the installation that sent it.** ✅ 2026-11-12 — The subject and the first line of every mail name the installation (for example "[PROD] example-prod: Warning: ..."), and the body names your tenant, so you always know which environment a mail is about.
@@ -2027,6 +2035,9 @@ deployment is a supported choice) and no credentials lying around.
   reminder while it lasts; a change is mailed at once. For 45 minutes after a change to your definitions (while groups
   are still being created and access is fanning out), failure and drift alerts are held; anything still wrong after
   that window is mailed. Test runs send their mail only to the environment's own sender mailbox.
+
+- **Calmer alerts about failing jobs.** ✅ 2026-12-07 (3.1.83) An alert comes from the 3rd failed run in a row; critical jobs and jobs that run daily or less alert at the first failure.
+- **The coverage mail starts with what is broken.** ✅ 2026-12-07 (3.1.83) The coverage mail starts by saying whether anything is broken, then explains each finding.
 
 ## 13. Lifecycle / Governance / Approvals
 - **Scheduled account creation and time-limited access pass.** ✅ 2026-06-14 — Admin

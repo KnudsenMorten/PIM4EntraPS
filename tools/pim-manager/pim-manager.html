@@ -3044,7 +3044,17 @@
     'FeatureGates.connectors.powerbi':  { gate: 'connectors.powerbi' },
     'FeatureGates.rfa.portal':          { gate: 'rfa.portal' },
     'FeatureGates.hybrid.ad':           { gate: 'hybrid.ad' },
-    'FeatureGates.scheduler.jobs':      { gate: 'scheduler.jobs' }
+    'FeatureGates.scheduler.jobs':      { gate: 'scheduler.jobs' },
+    // SETTING-OFF-BAR-COVERAGE (3.1.88, Invardia audit 62783008; lines approved by Invardia 2026-12-11). Each grounded in code:
+    //   EnableAutomaticOffboarding = GET /api/settings/auto-offboarding effective 'off' (_settings.ps1); PendingReminders =
+    //   GET /api/settings/pending-reminders enabled false; EnableGroupRetirement = GET /api/settings/group-retirement
+    //   effective 'off' (Get-PimManagerGroupRetirementState); InvardiaConnect = GET /api/license invardiaConnect shown
+    //   (a Community install) and connect false (Get-PimCommunityConnectView). Left out on purpose: auto-extend (no off
+    //   state) and demo mode (an ON state, demo environments only).
+    'EnableAutomaticOffboarding':       { read: '/api/settings/auto-offboarding', off: d => !!d && d.effective === 'off', anchor: 'setAutoOffboarding' },
+    'PendingReminders':                 { read: '/api/settings/pending-reminders', off: d => !!d && d.enabled === false, anchor: 'setPendingRemindersCard' },
+    'EnableGroupRetirement':            { read: '/api/settings/group-retirement', off: d => !!d && d.effective === 'off', anchor: 'setGroupRetirementHost' },
+    'InvardiaConnect':                  { read: '/api/license', off: d => !!d && !!d.invardiaConnect && d.invardiaConnect.shown === true && d.invardiaConnect.connect === false, anchor: 'setLicenceCard' }
   };
   // PURE: is a Feature customization gate off, as the card shows it ("Disabled").
   function pimFeatureGateIsOff(f) {
@@ -3063,14 +3073,18 @@
   const PIM_OFFBAR_PAGES = {
     home:              [['Mail.Mode', 'No mail is sent: no Temporary Access Pass codes, approvals or alerts.'],
                         ['EmailControls.KillSwitch', 'No mail is sent.'],
-                        ['FeatureGates.scheduler.jobs', 'No scheduled job runs.']],
+                        ['FeatureGates.scheduler.jobs', 'No scheduled job runs.'],
+                        ['InvardiaConnect', 'Nothing is sent to Invardia and Update now is off. New versions still arrive with the nightly update.']],
+    getstarted:        [['PendingReminders', 'No reminder is mailed about Get Started steps that wait.']],
     accounts:          [['Mail.Mode', 'Temporary Access Pass codes are not mailed.'],
                         ['EmailControls.KillSwitch', 'Temporary Access Pass codes are not mailed.'],
-                        ['FeatureGates.hybrid.ad', 'Admin accounts in on-premises AD are not created or changed.']],
+                        ['FeatureGates.hybrid.ad', 'Admin accounts in on-premises AD are not created or changed.'],
+                        ['EnableAutomaticOffboarding', 'Admin accounts that reach their end date are not offboarded automatically.']],
     onboarding:        [['Mail.Mode', 'The new admin gets no mail with a Temporary Access Pass code.'],
                         ['EmailControls.KillSwitch', 'The new admin gets no mail with a Temporary Access Pass code.']],
     approvals:         [['Mail.Mode', 'Approvers get no mail.'],
-                        ['EmailControls.KillSwitch', 'Approvers get no mail.']],
+                        ['EmailControls.KillSwitch', 'Approvers get no mail.'],
+                        ['PendingReminders', 'No reminder is mailed about approvals that wait.']],
     accessreview:      [['Mail.Mode', 'Reviewers get no mail and no reminders.'],
                         ['EmailControls.KillSwitch', 'Reviewers get no mail and no reminders.']],
     accessrequests:    [['FeatureGates.rfa.portal', 'Admins cannot ask for access in the request portal, so no new requests arrive.'],
@@ -3086,7 +3100,8 @@
     drift:             [['FeatureGates.connectors.workload', 'Intune and Defender XDR roles are not compared.'],
                         ['ReconcileRemovalMode', 'The daily check removes nothing; it only reports what it would remove.'],
                         ['FeatureGates.alerting.email', 'Drift is not mailed.']],
-    save:              [['ReconcileRemovalMode', 'Access of a definition you delete is not removed; the daily check only reports it.']],
+    save:              [['ReconcileRemovalMode', 'Access of a definition you delete is not removed; the daily check only reports it.'],
+                        ['EnableGroupRetirement', 'Groups marked for deletion are not deleted.']],
     jobs:              [['FeatureGates.scheduler.jobs', 'No scheduled job runs. Run now still works.'],
                         ['FeatureGates.hybrid.ad', 'The hybrid worker jobs do not run.'],
                         ['ReconcileRemovalMode', 'The daily check removes nothing; it only reports what it would remove.']],
@@ -6448,6 +6463,35 @@
   const pimSecurityPackLinkHtml = () => '<div class="secPackLink" style="font-size:12px;color:#57606a;margin:6px 0;">' +
     'For your CISO / security review: the <a href="' + PIM_SECURITY_PACK_URL + '" target="_blank" rel="noopener" style="color:#0969da;">PIM Manager Security pack</a>' +
     ' -- architecture, identities, every permission and why, data, vendor access, updates, scripts and threat model.</div>';
+  // CUSTOMER-TRUST-LAYER-1: Support > About -- the customer CA certificate(s), READ-ONLY. On / off, each certificate's subject,
+  // SHA-256 thumbprint and expiry, "set but not mounted on <app/job>" and the open expiry warnings. Text only: no switch, no
+  // button, no input (tests/Test-PimCustomerTrust.ps1 G-section holds it so).
+  async function renderSupportTrust() {
+    const host = document.getElementById('supportTrustBody');
+    if (!host) return;
+    const esc = escapeHtml;
+    let d;
+    try { d = await api('GET', '/api/customer-trust'); }
+    catch (e) { host.innerHTML = '<span style="color:#57606a;">Could not be read: ' + esc(e.message) + '</span>'; return; }
+    if (!d || !d.known) { host.innerHTML = '<span style="color:#57606a;">' + esc((d && d.note) || 'Not read yet.') + '</span>'; return; }
+    const parts = [];
+    parts.push('<div style="margin-bottom:6px;"><b>' + (d.set ? 'On' : 'Off') + '</b> &mdash; ' + esc(d.note || '') + '</div>');
+    if (d.set) {
+      const rows = (d.certs || []).map(c =>
+        '<tr>' +
+          '<td style="padding:3px 10px 3px 0; vertical-align:top;">' + esc(c.subject) + '</td>' +
+          '<td style="padding:3px 10px 3px 0; vertical-align:top; font-family:monospace; font-size:11px; word-break:break-all;">' + esc(c.thumbprint) + '</td>' +
+          '<td style="padding:3px 0; vertical-align:top; white-space:nowrap; color:' + (c.status === 'ok' ? '#1a7f37' : (c.status === 'expired' ? '#cf222e' : '#9a6700')) + ';">' +
+            esc(String(c.notAfter || '').substring(0, 10)) + (c.status === 'expired' ? ' (expired)' : ' (' + esc(String(c.daysLeft)) + ' days left)') + '</td>' +
+        '</tr>').join('');
+      parts.push('<table style="border-collapse:collapse; width:100%; font-size:12px;"><tr style="color:#57606a;"><td>Certificate</td><td>SHA-256 thumbprint</td><td>Expires</td></tr>' + rows + '</table>');
+      if ((d.notMounted || []).length) parts.push('<div style="margin-top:6px; color:#9a6700;">Set but not mounted on: ' + esc(d.notMounted.join(', ')) + '</div>');
+      if (d.invalidBlocks) parts.push('<div style="margin-top:6px; color:#cf222e;">' + esc(String(d.invalidBlocks)) + ' part(s) of the stored certificate file could not be used.</div>');
+    }
+    (d.alerts || []).forEach(a => parts.push('<div style="margin-top:6px; color:' + (a.threshold <= 0 ? '#cf222e' : '#9a6700') + ';">Warning: ' + esc(a.subject) + ' &mdash; ' + esc(a.text) + '</div>'));
+    parts.push('<div style="margin-top:8px; color:#57606a; font-size:11.5px;">' + esc(d.how || '') + (d.readUtc ? ' Read ' + esc(fmtTime(d.readUtc, { zone: true })) + '.' : '') + '</div>');
+    host.innerHTML = parts.join('');
+  }
   function renderSupport() {
     const body = document.getElementById('supportBody');
     if (!body) return;
@@ -6587,7 +6631,17 @@
             '</div>' + pimSecurityPackLinkHtml() +
           '</div>' +
         '</div>' +
+        // CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09: "no gui option, but info and alerts should be shown in gui"): the customer
+        // CA certificate(s) for a firewall that inspects TLS -- READ-ONLY (GET /api/customer-trust). No switch, no edit control:
+        // Invardia support sets it up with the customer (the setup script, run with Invardia support).
+        '<div id="supportTrustCard" style="border:1px solid #d0d7de; border-radius:8px; padding:16px; margin-top:18px; background:#fff;">' +
+          '<div style="font-size:13px; font-weight:600; margin-bottom:6px;">Customer CA certificate (firewall TLS inspection)</div>' +
+          '<div id="supportTrustBody" style="font-size:12.5px; color:#1a1a1a;">' +
+            (isServer ? '<span style="color:#57606a;">Reading&hellip;</span>' : '<span style="color:#57606a;">Shown by the running PIM Manager.</span>') +
+          '</div>' +
+        '</div>' +
       '</div>';
+    if (isServer) renderSupportTrust();
 
     // Wire the diagnostics buttons (server mode only).
     if (isServer) {
@@ -8837,8 +8891,8 @@
       let until = '';
       try { if (v.guardModeUntilUtc) until = fmtTime(v.guardModeUntilUtc); } catch (_) { until = ''; }   // BRAND-2.6/2.10: never the browser's US date
       gm.title = 'For 24 hours after the update' + (v.guardModeVersion ? ' to ' + v.guardModeVersion : '') +
-        ' every guard with a number uses half its limit' + (until ? ', until ' + until : '') + '.' +
-        '\nNothing else changes. Details, and ending it early, are on Operations > Guards.';
+        ' PIM shows warnings only' + (until ? ', until ' + until : '') + ': every limit stays as configured and no work is stopped.' +
+        '\nCheck that what PIM changes now matches what you expect. Details, and ending it early, are on Operations > Guards.';
       gm.style.display = '';
     } else if (gm) {
       gm.style.display = 'none';
@@ -9349,6 +9403,7 @@
     'coverage': 'New gaps, orphan groups or unmanaged privileged groups (Discovery & gaps)',
     'target-missing': 'Delegations whose Azure resource or role no longer exists (daily target check)',
     'pending-uncommitted': 'Changes staged or queued more than a day ago and never committed (daily pending check)',
+    'customer-ca-cert': "Your company's CA certificate for the firewall: expires in 30, 14 or 7 days, has expired, is not on every app and job, or cannot be read",
   };
   // 2026-10-07 (operator: "Configuration drift detected should be a biweekly report by default, controllable in the
   // settings"): the drift report cadence, under Alerting in Settings -- the same setting (and the same SuperAdmin-gated
@@ -14799,6 +14854,7 @@
     'coverage':                    'Lists every role, workspace and Azure scope PIM does not delegate yet, orphan groups and groups PIM does not manage (the Discovery & gaps page).',
     'owner-review':                'Asks each department\'s owners, by mail, to confirm who still needs privileged access: on My people they Keep, Extend or Remove each person (a removal is approved by a PIM administrator). Off until you turn it on; its interval is the review cycle.',
     'pending-check':               'Reports staged changes and queued actions that were started more than a day ago and never committed (Pending changes). Changes committed but not yet applied are checked every 30 minutes by verify-convergence.',
+    'trust-check':                 'Warns 30, 14 and 7 days before your company\'s CA certificate for the firewall expires, and when it has expired (only when Invardia support has set one up). Reports only.',
     'access-review-cycle':         'Starts the access review of each department whose review rule makes it due (Access reviews > Review rules): one review per group of the department, for the reviewers of the rule. Does nothing until a rule is switched on.',
     'workload-prereqs':            'Checks the workload prerequisites (Defender XDR, Intune, Power BI, Azure RBAC, Entra roles) as PIM\'s own identity and shows the result on the templates and Discovery & gaps; a held role assignment is made once they are green. Read-only: it never grants or creates anything.',
     'target-check':                'Checks that the Azure resources, Azure roles and Entra roles your delegations point at still exist, and reports the ones that are gone (Discovery & gaps). It never removes anything -- you decide.',
@@ -17546,6 +17602,13 @@
     { id: 'workloads', title: 'Workloads', required: false, need: 'Admin',
       what: 'Defender XDR, Intune and Power BI each need their own preparation before PIM can give their roles. See what each one still needs -- or mark the ones you do not use as Not used.',
       check: c => gsWorkloadsCheck(c) },
+    // PRIVATE-NO-TLS-HOSTLIST-SURFACES (3.1.88, framework PRIVATE-NO-TLS-INSPECT-1 point 1; design + text approved by Invardia
+    // 2026-12-11): OPTIONAL, shown ONLY on a private install (GET /api/get-started/network shown = true, from the updater's
+    // stored facts). Done / amber / grey "not checked yet" (never green without the facts). The lines are the installer's own.
+    { id: 'notls', title: 'No TLS inspection on the firewall (private network)', required: false, need: 'Admin',
+      what: 'Your firewall must allow these hosts outbound and must NOT decrypt (inspect) their TLS traffic -- with TLS inspection on, the image build and the updates fail without a clear reason.',
+      check: c => { const n = c.network || {}; if (n.shown !== true) return { hidden: true, done: false, note: '' };
+        return { done: n.state === 'done', attention: n.state === 'attention', note: String(n.note || 'not checked yet') }; } },
     { id: 'mail', title: 'Mail sender', required: true,
       what: 'How PIM sends its mail (TAP codes, approvals, alerts): a shared mailbox, its send right scoped to that one mailbox -- or your SMTP relay.',
       check: c => {
@@ -17627,6 +17690,7 @@
       safe(() => api('GET', '/api/alerting')), safe(() => api('GET', '/api/settings/breakglass-accounts')),
       safe(() => api('GET', '/api/get-started')), safe(() => api('GET', '/api/jobs')), safe(() => api('GET', '/api/settings/mail'))]);
     c.envName = await safe(() => api('GET', '/api/settings/environment-name'));
+    c.network = await safe(() => api('GET', '/api/get-started/network'));   // PRIVATE-NO-TLS-HOSTLIST-SURFACES: private install only
     // GS-AZURE-WORKLOADS: the workload prerequisite view (+ the Azure scopes and the delegations per workload) -- the SAME read
     // as Discovery & gaps > Workload prerequisites; a fresh read here, and the chips' short cache follows it.
     c.prereqs = await safe(() => pimWorkloadPrereqsLoad(!!force));
@@ -17807,7 +17871,8 @@
     const c = await gsFacts(force);
     // GS-AZURE-WORKLOADS: attention = an OPTIONAL step whose subject is in use and not ready -- amber like an open step, but
     // still optional (not counted as an open required step, no menu count).
-    const steps = GET_STARTED_STEPS.map(s => { let r = { done: false, note: '' }; try { r = s.check(c) || r; } catch (_) { } return Object.assign({}, s, { done: !!r.done, deferred: !r.done && !!r.deferred, attention: !r.done && !s.required && !!r.attention, note: r.note || '' }); });
+    // a step whose check answers hidden (the private-install step on a public install) is not on the page at all
+    const steps = GET_STARTED_STEPS.map(s => { let r = { done: false, note: '' }; try { r = s.check(c) || r; } catch (_) { } return Object.assign({}, s, { hidden: !!r.hidden, done: !!r.done, deferred: !r.done && !!r.deferred, attention: !r.done && !s.required && !!r.attention, note: r.note || '' }); }).filter(s => !s.hidden);
     GET_STARTED_LAST = steps; GS_FACTS = c; GS_CACHE_AT = Date.now();
     gsPaintBadge(steps);
     try { gsRecordStatus(steps); } catch (_) { }
@@ -19257,6 +19322,23 @@
     // GS-AZURE-WORKLOADS: per workload the SAME lines as Discovery & gaps > Workload prerequisites (renderWorkloadPrereqChips:
     // state, what is missing, the portal steps / command, Confirm, Check again) plus "Not used" for a workload this organisation
     // does not use (a Get Started confirmation; amber stays while delegations need the workload).
+    // PRIVATE-NO-TLS-HOSTLIST-SURFACES (3.1.88): the installer's host lines for this install (generic subnet labels), the
+    // state from the updater's stored facts, Copy, and Check again. Nothing is changed from here.
+    notls: {
+      body: (c) => {
+        const n = (c && c.network) || {};
+        const lines = Array.isArray(n.lines) ? n.lines.map(String) : [];
+        const st = n.state === 'done' ? '<span style="color:#1a7f37;">' + escapeHtml(String(n.note || '')) + '</span>'
+          : n.state === 'attention' ? '<span style="color:#9a6700;">' + escapeHtml(String(n.note || '')) + '</span>'
+          : '<span style="color:#57606a;">not checked yet</span>';
+        let h = '<div class="gs-facts gsNoTlsState">' + st + (n.checkedUtc ? ' <span style="color:#57606a;">(checked ' + escapeHtml(homeFmtWhen(n.checkedUtc)) + ')</span>' : '') + '</div>';
+        if (lines.length) h += gsCode('gsNoTlsList', lines.join('\n'));
+        h += '<div class="gs-hint">The update check reads the routes of the PIM subnets again on its next run. The same list is in the manual under Private network install.</div>' +
+          '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="recheck">Check again</button> <span class="gsActMsg"></span></div>';
+        return h;
+      },
+      actions: { recheck: async (x) => { GET_STARTED_LAST = null; await x.rerender(); } }
+    },
     workloads: {
       body: (c) => {
         const p = (c && c.prereqs) || {};
@@ -22175,7 +22257,7 @@
       let until = ''; try { until = st.untilUtc ? fmtTime(st.untilUtc) : ''; } catch (_) { until = ''; }   // BRAND-2.6/2.10: never the browser's US date
       strictHtml = '<div id="gpStrict" class="gp-strict" style="background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;padding:8px 10px;margin:0 0 10px;font-size:12.5px;">' +
         '<b>Guard mode: Strict</b> -- for ' + (Number(st.hours) || 24) + ' hours after the update' + (st.version ? ' to ' + escapeHtml(st.version) : '') +
-        ' every guard with a number uses half its limit' + (until ? ', until ' + escapeHtml(until) : '') + '. Nothing else changes; approvals you give still apply.' +
+        ' PIM shows warnings only' + (until ? ', until ' + escapeHtml(until) : '') + ': every limit stays as configured and no work is stopped. Check that what PIM changes now matches what you expect.' +
         (st.canEnd && roleAtLeast('SuperAdmin')
           ? '<div style="margin-top:6px;"><input id="gpStrictReason" type="text" maxlength="300" placeholder="Why end it early (recorded)" style="width:320px;max-width:100%;font-size:12px;padding:3px 6px;"> ' +
             '<button type="button" class="gp-strict-end btn">End Strict mode now</button></div>'
@@ -24836,7 +24918,7 @@
             'Convert-PimToPrivate', 'Set-PimSqlPublicAccess', 'Grant-PimSupportSqlAccess', 'Invoke-PimSupportSqlAccessJob',
             'Deploy-PimHybridWorker', 'New-PimHybridWorkerInfra', 'Set-PimHybridWorkerPeering', 'Set-PimHybridWorkerEgress',
             'Grant-PimHybridWorkerAccess', 'Invoke-PimHybridWorkerRunCommand', 'Remove-PimHybridWorker', 'Initialize-PimHybridWorkerAd', 'Install-PimHybridWorker',
-            'Start-PimManagerInstall', 'Import-PimV1Data'];
+            'Start-PimManagerInstall', 'Import-PimV1Data', 'Set-PimCustomerTrustCa'];
   }
   function pimScriptDocName(script) { return String(script || '').replace(/^.*[\\/]/, '').replace(/\.ps1$/i, ''); }
   function pimScriptDocUrl(script) { return pimScriptDocBase() + pimScriptDocName(script) + '/'; }

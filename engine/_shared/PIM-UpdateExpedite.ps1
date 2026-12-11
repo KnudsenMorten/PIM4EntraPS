@@ -242,7 +242,7 @@ function Invoke-PimUpdateExpediteHttp {
     param([string]$Method, [string]$Url, [AllowNull()][object]$Body, [hashtable]$Headers = @{})
     try {
         $json = if ($null -ne $Body) { ConvertTo-Json -InputObject $Body -Depth 5 -Compress } else { '{}' }
-        $r = Invoke-WebRequest -Uri $Url -Method $Method -Body $json -ContentType 'application/json' -Headers $Headers -TimeoutSec 15 -UseBasicParsing -ErrorAction Stop
+        $r = Invoke-WebRequest -Uri $Url -Method $Method -Body $json -ContentType 'application/json; charset=utf-8' -Headers $Headers -TimeoutSec 15 -UseBasicParsing -ErrorAction Stop
         return @{ status = [int]$r.StatusCode; body = "$($r.Content)" }
     } catch {
         $code = 0

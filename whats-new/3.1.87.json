@@ -1,0 +1,13 @@
+{
+  "version": "3.1.87",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "PIM Manager can now trust your firewall's own CA certificate, so it keeps working behind a firewall that inspects encrypted traffic.",
+  "new": [
+    {
+      "title": "Works behind firewalls that inspect encrypted traffic",
+      "text": "If your firewall inspects encrypted traffic, Invardia support can add its CA certificate to your installation, kept in your own key vault. PIM Manager trusts it. See it under Support > About; admins get a mail before it expires."
+    }
+  ],
+  "fixes": []
+}

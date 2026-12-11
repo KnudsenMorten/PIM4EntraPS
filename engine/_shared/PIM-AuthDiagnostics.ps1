@@ -729,7 +729,10 @@ function Get-PimConnectivityCheck {
         $tv = Test-PimTlsInspectionError -Text "$ErrorMessage"
         if ($tv.tls) {
             $th = if ("$($tv.host)".Trim()) { "$($tv.host)" } elseif ($Surface -eq 'graph') { 'graph.microsoft.com' } else { 'management.azure.com' }
-            $hint = (Get-PimTlsInspectionMessage -HostName $th -Subnet 'apps' -SubnetLabel $SourceSubnet) + ' (probe error: ' + ("$ErrorMessage" -split "`n")[0] + ')'
+            # CUSTOMER-TRUST-LAYER-1 point 8: the customer CA layer ON (the recorded fact) = the short no-decrypt list
+            $tlsCt = $false
+            if ((Get-Command ConvertTo-PimCustomerTrustFact -ErrorAction SilentlyContinue) -and (Get-Command Get-PimManagerSetting -ErrorAction SilentlyContinue)) { try { $tlsCt = [bool](ConvertTo-PimCustomerTrustFact -Fact (Get-PimManagerSetting -Name 'CustomerTrustState')).enabled } catch { $tlsCt = $false } }
+            $hint = (Get-PimTlsInspectionMessage -HostName $th -Subnet 'apps' -SubnetLabel $SourceSubnet -CustomerTrust $tlsCt) + ' (probe error: ' + ("$ErrorMessage" -split "`n")[0] + ')'
         }
     }
     return [pscustomobject]@{ surface = $Surface; label = $label; status = 'fail'; reachable = [bool]$Reachable

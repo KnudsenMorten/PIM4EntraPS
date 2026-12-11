@@ -404,7 +404,7 @@ function Invoke-PimInvardiaHeadHttp {
       from a 403 installKeyBound / ring. A non-2xx is a status, never a throw.
     #>
     param([string]$Method = 'POST', [Parameter(Mandatory)][string]$Url, $Body, [hashtable]$Headers = @{})
-    $a = @{ Method = $Method; Uri = $Url; Headers = $Headers; ContentType = 'application/json'; TimeoutSec = 15; UseBasicParsing = $true }
+    $a = @{ Method = $Method; Uri = $Url; Headers = $Headers; ContentType = 'application/json; charset=utf-8'; TimeoutSec = 15; UseBasicParsing = $true }
     if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 6 -Compress) }
     try {
         $r = Invoke-WebRequest @a -ErrorAction Stop
@@ -491,9 +491,18 @@ function Resolve-PimInvardiaRingAuthority {
           [AllowEmptyString()][AllowNull()][string]$InstallId = '', [AllowEmptyString()][AllowNull()][string]$OwnRing = '',
           [bool]$Retry = $false, [scriptblock]$Sleep,
           # IMAGE-PATCH-FOR-RUNNING-CODE-1: the running code version, sent on both head calls (Invoke-PimInvardiaUpdateHead)
-          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '')
+          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '',
+          # RING-AUTHORITY-1 4(c) (REVIEW-3182-MINORS A1, 3.1.88): the caller's licence READ failed (the store answered with an
+          # error -- not "no licence stored"). Doubt = nothing changes: no Invardia call, NO own ring, nothing pulled this run.
+          [AllowEmptyString()][AllowNull()][string]$LicenceReadError = '')
     $own = -1; if (-not [int]::TryParse("$OwnRing".Trim(), [ref]$own) -or $own -lt 0 -or $own -gt 3) { $own = -1 }
-    $res = @{ ring = ''; ringSource = ''; head = $null; refused = $false; malformed = $false; busy = $false; calls = 0; line = '' }
+    $res = @{ ring = ''; ringSource = ''; head = $null; refused = $false; malformed = $false; busy = $false; unread = $false; calls = 0; line = '' }
+    if ("$LicenceReadError".Trim()) {
+        $one = (("$LicenceReadError" -split "`n")[0]).Trim(); if ($one.Length -gt 160) { $one = $one.Substring(0, 160) }
+        $res.refused = $true; $res.unread = $true
+        $res.line = "update ring: the licence could not be read from the store ($one) -- nothing changes this run (no Invardia call, no fallback to the own ring, nothing pulled); asked again on the next run"
+        return $res
+    }
     $ownTxt = $(if ($own -ge 0) { "its own ring $own" } else { "its own ring (none set: PIM_UPDATE_RING '$OwnRing')" })
     $common = @{ Http = $Http; BaseUrl = $BaseUrl; InstallKey = $InstallKey; LicenceText = $LicenceText; InstallId = $InstallId; Kind = 'code'; Sleep = $Sleep; RunningVersion = $RunningVersion }
     $h = Invoke-PimInvardiaUpdateHead @common -Ring -1 -Retry $Retry
@@ -576,6 +585,28 @@ function Resolve-PimInvardiaRingAuthority {
         $res.line = "update ring: Invardia refused the head check with the own ring (HTTP $st2) -- nothing is pulled"
     }
     return $res
+}
+
+function Get-PimUpdateNowHeadAnswer {
+    <#
+      PURE (RING-AUTHORITY-1 4(c), REVIEW-3182-MINORS B4, 3.1.88). Which /head answer the 15-minute quick check uses.
+        a Pro ('code') install whose ring check already asked /head:
+          the check was malformed (a 200 without a usable ring) or could not read the licence -> 'none': NO answer (status 0
+                                     + the reason), never the doubtful body and never a second call
+          otherwise -> 'ring-check': that same answer, asked ONCE (a refusal stays its 4xx: the quick check says it as one)
+        anything else (Community, or no ring check this run)               -> 'ask': the caller asks with its channel ring
+      Returns @{ use; answer }.
+    #>
+    param([AllowNull()][object]$RingAuth, [AllowEmptyString()][string]$HeadKind = '')
+    if ("$HeadKind" -eq 'code' -and $null -ne $RingAuth) {
+        $f = { param($n) if ($RingAuth -is [System.Collections.IDictionary]) { $RingAuth[$n] } elseif ($RingAuth.PSObject.Properties[$n]) { $RingAuth.$n } else { $null } }
+        if ([bool](& $f 'malformed') -or [bool](& $f 'unread')) {
+            $why = $(if ([bool](& $f 'unread')) { 'the licence could not be read' } else { 'Invardia''s head answer was malformed' })
+            return @{ use = 'none'; answer = @{ status = 0; error = "ring check: $why -- not used this run" } }
+        }
+        if ($null -ne (& $f 'head')) { return @{ use = 'ring-check'; answer = (& $f 'head') } }
+    }
+    return @{ use = 'ask'; answer = $null }
 }
 
 function Save-PimInvardiaArchive {
@@ -745,7 +776,7 @@ function Resolve-PimCommunityConnectAnswer {
 function Invoke-PimCommunityConnectHttp {
     <# The real seam: one JSON POST, 30 s, @{ status; body; error }. A non-2xx is a status (its JSON body read), never a throw. #>
     param([string]$Method = 'POST', [Parameter(Mandatory)][string]$Url, $Body, [hashtable]$Headers = @{})
-    $a = @{ Method = $Method; Uri = $Url; Headers = $(if ($Headers) { $Headers } else { @{} }); ContentType = 'application/json'; TimeoutSec = 30; UseBasicParsing = $true }
+    $a = @{ Method = $Method; Uri = $Url; Headers = $(if ($Headers) { $Headers } else { @{} }); ContentType = 'application/json; charset=utf-8'; TimeoutSec = 30; UseBasicParsing = $true }
     if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 6 -Compress) }
     try {
         $r = Invoke-WebRequest @a -ErrorAction Stop
@@ -754,7 +785,10 @@ function Invoke-PimCommunityConnectHttp {
     } catch {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
         $b = $null; try { $t = "$($_.ErrorDetails.Message)".Trim(); if ($t.StartsWith('{')) { $b = $t | ConvertFrom-Json } } catch { $b = $null }
-        return @{ status = $code; body = $b; error = ((("$($_.Exception.Message)") -split "`n")[0]) }
+        # 3.1.88 review A + B: the Retry-After header rides along (as every other Invardia seam), so UPDATE-RETRY-AFTER-1 can
+        # give up at once on a value over 120 s or an unreadable one -- without it every 503 / 429 read as "missing" (30 s)
+        $ra = ''; try { $ra = Get-PimInvardiaRetryAfterHeader -Response $_.Exception.Response } catch { $ra = '' }
+        return @{ status = $code; body = $b; error = ((("$($_.Exception.Message)") -split "`n")[0]); retryAfter = $ra }
     }
 }
 
@@ -781,7 +815,11 @@ function Invoke-PimCommunityInstallKeyClaim {
       The state for the admin: pim.Settings 'CommunityConnectState' { action; message; atUtc }. The key is never in it.
     #>
     param([Parameter(Mandatory)][scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$GetSetting, [Parameter(Mandatory)][scriptblock]$SetSetting,
-          [string]$TenantId = '', [AllowEmptyString()][AllowNull()][string]$InstallId = '', [string]$BaseUrl = '', [datetime]$NowUtc = [datetime]::UtcNow)
+          [string]$TenantId = '', [AllowEmptyString()][AllowNull()][string]$InstallId = '', [string]$BaseUrl = '', [datetime]$NowUtc = [datetime]::UtcNow,
+          # UPDATE-RETRY-AFTER-1 (framework scope 2026-12-04: the install-key claim too, Community as Pro): a 503 / 429 waits
+          # Retry-After (missing = 30 s, over the cap or unreadable = given up for this run), at most 3 attempts; a 429 that
+          # stays busy is still 'later' below
+          [bool]$Retry = $true, [scriptblock]$Sleep)
     try {
         $now = $NowUtc.ToUniversalTime()
         $save = { param($a, $m) try { & $SetSetting 'CommunityConnectState' ([pscustomobject][ordered]@{ action = $a; message = $m; atUtc = $now.ToString('o') }) } catch { }; @{ action = $a; message = $m } }
@@ -802,7 +840,8 @@ function Invoke-PimCommunityInstallKeyClaim {
         $h = @{}
         $iid = "$InstallId".Trim().ToLowerInvariant()
         if ($iid -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $h['X-Invardia-Install-Id'] = $iid }
-        $r = $null; try { $r = & $Http 'POST' "$base$(Get-PimCommunityClaimRoute)" $body $h } catch { $r = @{ status = 0; body = $null; error = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+        $ccRoute = "$base$(Get-PimCommunityClaimRoute)"
+        $r = (Invoke-PimInvardiaRetry -Retry $Retry -Sleep $Sleep -What 'the Community install-key claim' -Call { & $Http 'POST' $ccRoute $body $h }).answer
         $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
         if (($st -eq 201 -or $st -eq 200) -and "$($r.body.key)" -match '^inv-[A-Za-z0-9_-]{20,100}$') {
             & $SetSetting 'InvardiaInstallKey' "$($r.body.key)"

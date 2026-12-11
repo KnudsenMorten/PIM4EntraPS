@@ -197,6 +197,8 @@ if (Test-Path -LiteralPath "$shared\..\coverage\PIM-Coverage.ps1") { . "$shared\
 # §79.2: job 'pending-check' -- staged changes (the shared store, §79.13) and queued actions nobody committed.
 . "$shared\PIM-SharedPending.ps1"
 . "$shared\PIM-PendingCheck.ps1"
+# CUSTOMER-TRUST-LAYER-1: job 'trust-check' -- the customer CA certificate's expiry warnings (reports only).
+. "$shared\PIM-CustomerTrustState.ps1"
 # §95.2: job 'licence-request' -- ask Invardia for this install's licence (OFF unless 'licence.autoRequest').
 . "$shared\PIM-LicenceRequest.ps1"
 # §95.3: job 'uplink' -- status telemetry to Invardia (OFF unless 'telemetry.uplink'); the framework client is a pinned copy.
@@ -375,6 +377,12 @@ Register-PimJobHandler -Type 'target-check' -Handler {
     Invoke-PimTargetCheckJob -Job $job -NowUtc $now -WhatIf:$whatIf
 }
 Write-PimStartupLine -Message "[scheduler] target check wired (pim.TenantCache/target-check; missing Azure scopes / roles are reported, never removed)" -ForegroundColor Cyan
+# CUSTOMER-TRUST-LAYER-1: the REAL 'trust-check' handler -- warnings at 30 / 14 / 7 days and at expiry, once each; never a write to Azure.
+Register-PimJobHandler -Type 'trust-check' -Handler {
+    param($job, $now, $whatIf)
+    Invoke-PimCustomerTrustCheckJob -Job $job -NowUtc $now -WhatIf:$whatIf
+}
+Write-PimStartupLine -Message "[scheduler] customer CA certificate check wired (pim.Settings/CustomerTrustState; expiry warnings 30 / 14 / 7 days and at expiry)" -ForegroundColor Cyan
 # §95.2: the REAL 'licence-request' handler. A network failure is reported in the result (asked again next run), never thrown.
 # §95.3: the REAL 'uplink' handler. A failed send is reported in the result and sent again next run, never thrown.
 Register-PimJobHandler -Type 'uplink' -Handler {
@@ -958,7 +966,7 @@ $_ver0 = if (Test-Path -LiteralPath $_verFile0) { (Get-Content -LiteralPath $_ve
 [void](Complete-PimStartupLog -Summary ("[scheduler] started{0}{1}" -f $(if ($_ver0) { " v$_ver0" } else { '' }), $(if ("$Instance".Trim() -or "$env:PIM_SCHED_INSTANCE".Trim()) { " (instance $("$Instance$env:PIM_SCHED_INSTANCE".Trim()))" } else { '' })))
 
 # CR4 GUARD-STRICT (framework §12.11b): the ENGINE JOB compares its engine code with the fingerprint stored in pim.Settings;
-# a changed engine starts Strict (every guard with a number uses half its limit for 24 h). ONLY the container's engine job --
+# a changed engine starts Strict (GUARD-STRICT v2: 24 h of warnings only -- every limit unchanged, nothing stopped). ONLY the container's engine job --
 # never the hybrid worker (its code is updated on its own and would flip the record) nor a local run. An install with no
 # stored fingerprint only records it (no customer goes Strict because this arrives). Never stops the scheduler.
 try {

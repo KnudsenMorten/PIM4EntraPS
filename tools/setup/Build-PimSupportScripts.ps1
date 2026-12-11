@@ -86,6 +86,11 @@
                                           SECURE-WEB-1 3.1.26: no Key Vault, no role grant). The two lines Settings >
                                           Emergency access shows while no passphrase is set up. Built with NO dot-source left
                                           (BUILD-NO-OPTIONAL-LOADS); published for PowerShell 7 (BUILD-PUBLISH-REQUIRES-7).
+      Set-PimCustomerTrustCa.ps1       -- CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09): the customer's CA certificate for a firewall
+                                          that inspects TLS, set up (or -Remove) only by Invardia support with the customer:
+                                          checked, written to the install's own Key Vault secret customer-trust-ca and added to
+                                          every app / job that can read it, each step read back. Inlines Invardia's shared
+                                          helper (engine\_shared\vendor\customer-trust). Built with NO dot-source left.
 
     SCRIPT-DOC-1 (framework 12.7) + framework 12.10 item 11 ("scripts are big concern"), 2026-10-09:
       * every script in $script:PimScriptDocScripts (tools\setup\_PimScriptDoc.ps1) must have its manifest
@@ -106,7 +111,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutDir,
-    [string[]]$Scripts = @('Initialize-PimSqlAdminGroup.ps1', 'pim-activator/Deploy-PimActivatorBackend.ps1', 'pim-activator/Publish-PimActivatorRemediation.ps1', 'pim-activator/Deploy-PimActivatorClient.ps1', 'Grant-PimEnginePermissions.ps1', 'Initialize-PimWorkloadPrereqs.ps1', 'Initialize-PimMailSender.ps1', 'Set-PimSmtpRelayPassword.ps1', 'Set-PimSqlTier.ps1', 'New-PimHubPrepareScript.ps1', 'pim-hybrid-worker/Initialize-PimHybridWorkerAd.ps1', 'pim-hybrid-worker/Install-PimHybridWorker.ps1', 'pim-hybrid-worker/Deploy-PimHybridWorker.ps1', 'Set-PimLicense.ps1', 'Grant-PimSupportSqlAccess.ps1', 'Invoke-PimSupportSqlAccessJob.ps1', 'Start-PimManagerInstall.ps1', 'Import-PimV1Data.ps1', 'Set-PimEmergencyPassphrase.ps1'),
+    [string[]]$Scripts = @('Initialize-PimSqlAdminGroup.ps1', 'pim-activator/Deploy-PimActivatorBackend.ps1', 'pim-activator/Publish-PimActivatorRemediation.ps1', 'pim-activator/Deploy-PimActivatorClient.ps1', 'Grant-PimEnginePermissions.ps1', 'Initialize-PimWorkloadPrereqs.ps1', 'Initialize-PimMailSender.ps1', 'Set-PimSmtpRelayPassword.ps1', 'Set-PimSqlTier.ps1', 'New-PimHubPrepareScript.ps1', 'pim-hybrid-worker/Initialize-PimHybridWorkerAd.ps1', 'pim-hybrid-worker/Install-PimHybridWorker.ps1', 'pim-hybrid-worker/Deploy-PimHybridWorker.ps1', 'Set-PimLicense.ps1', 'Grant-PimSupportSqlAccess.ps1', 'Grant-PimSupportAccess.ps1', 'Invoke-PimSupportSqlAccessJob.ps1', 'Start-PimManagerInstall.ps1', 'Import-PimV1Data.ps1', 'Set-PimEmergencyPassphrase.ps1', 'Set-PimCustomerTrustCa.ps1'),
     # Also hand over the manifests of the in-scope package scripts (default: only when -Scripts is the default list).
     [switch]$IncludePackageManifests,
     # HYBRID-WORKER-1 (Invardia decision B, 2026-11-29): the SHARED hybrid worker host scripts, built the same way into the
@@ -827,6 +832,9 @@ Optional, for whoever verifies a download (never part of the shown command): its
 
 Scripts (name, documentation page, SHA256):
 $($lines -join "`r`n")
+
+Launchers (one file each that downloads a larger package, checks its SHA-256 and then runs it):
+$(if ($built -contains 'Start-PimManagerInstall.ps1') { '  Start-PimManagerInstall.ps1 -- installs PIM Manager from the full release package, which is too large to inline. It downloads the package of your update ring from invardia.com, checks its SHA-256 against Invardia''s release manifest for that version, prints what it downloaded and from where, and stops with nothing installed on a mismatch.' } else { '  (none in this build)' })
 
 Manifests: <Script>.doc.json next to each script (framework 12.7) -- the source of each documentation page.
 Checksums: SHA256SUMS.txt (every file of this folder). Rebuilt with every PIM release that changes them (tools/setup/Build-PimSupportScripts.ps1).

@@ -89,6 +89,8 @@ $script:PimSetupSteps = @(
     # GS-AZURE-WORKLOADS (owner 2026-11-10): two optional onboarding steps after the engine's rights.
     [ordered]@{ id = 'azure'; title = 'Azure resources'; required = $false; why = 'The Azure scopes PIM manages and the engine identity''s User Access Administrator on each of them.' }
     [ordered]@{ id = 'workloads'; title = 'Workloads'; required = $false; why = 'Defender XDR, Intune and Power BI: what each needs before PIM can delegate it, or Not used.' }
+    # PRIVATE-NO-TLS-HOSTLIST-SURFACES (3.1.88): shown on a PRIVATE install only (hidden elsewhere)
+    [ordered]@{ id = 'notls'; title = 'No TLS inspection on the firewall (private network)'; required = $false; why = 'A firewall that decrypts outbound TLS breaks the image build and the updates; the hosts must pass without inspection.' }
     [ordered]@{ id = 'mail'; title = 'Mail sender'; required = $true; why = 'TAP codes, approvals and alerts are sent by mail.' }
     [ordered]@{ id = 'departments'; title = 'Departments & owners'; required = $true; why = 'Departments sponsor access; their owners approve and receive the mail.' }
     [ordered]@{ id = 'roles'; title = 'Roles & templates'; required = $true; why = 'The roles people activate.' }

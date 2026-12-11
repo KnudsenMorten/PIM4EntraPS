@@ -56,6 +56,13 @@ function Warn($m) { Write-Host "    $m" -ForegroundColor Yellow }
 
 $S = "$SubscriptionId".Trim()
 if (-not "$($global:PIM_SetupRestMode)".Trim()) { [void](Connect-PimSetupRest -SubscriptionId $S) }
+# CUSTOMER-TRUST-LAYER-1 fix round 1 (both reviews): this script writes a job with a FULL body. On PowerShell 7 the customer CA
+# layer the job carries rides into that write (Add-PimCtLayerToResource); on Windows PowerShell 5.1 (it cannot carry it) the run
+# is REFUSED here, before any write, when the layer is on any PIM app / job (Assert-PimCtSetupCanKeep).
+. (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrustState.ps1')
+if ($PSVersionTable.PSVersion.Major -ge 7) { try { . (Join-Path $solRoot 'engine\_shared\PIM-CustomerTrust.ps1') } catch { Write-Verbose "customer CA library: $($_.Exception.Message)" } }
+$ctArm = { param($m, $p, $b) if ("$m" -eq 'GET') { Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' } else { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01' } }
+[void](Assert-PimCtSetupCanKeep -Arm $ctArm -SubscriptionId $S -ResourceGroup $ResourceGroup)
 if (-not "$ImageTag".Trim()) {
     $vf = Join-Path $solRoot 'VERSION'
     if (Test-Path -LiteralPath $vf) { $ImageTag = (Get-Content -LiteralPath $vf -Raw).Trim().TrimStart([char]0xFEFF) }
@@ -167,7 +174,10 @@ if ($pullWithUami -and $PSCmdlet.ShouldProcess($AcrName, "AcrPull for $uamiName"
 $action = if ($exists) { 'update' } else { 'create' }
 if ($PSCmdlet.ShouldProcess($JobName, "$action the as-built job (manual trigger)")) {
     Step "$action $JobName"
-    [void](Set-PimArmAcaJob -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $JobName -Resource $spec.resource -Create:(-not $exists))
+    # the customer CA layer this job carries now rides into the write (a REFUSED throw = nothing is written)
+    $abBody = $spec.resource
+    if ($exists) { $abBody = Add-PimCtLayerToResource -Arm $ctArm -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $JobName -Resource $spec.resource }
+    [void](Set-PimArmAcaJob -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $JobName -Resource $abBody -Create:(-not $exists))
 }
 if ($WhatIfPreference) { Note 'WhatIf: stopping before the read-back and the grants'; return }
 $jobObj = Get-PimArmAcaJob -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $JobName

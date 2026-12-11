@@ -841,6 +841,22 @@ function Send-PimNotifyMail {
     # ONE-SENDER-1 point D: before the FIRST send of this (hosted) process, the sender check runs when the stored one is due
     # (the daily job keeps it fresh) -- once per process, never fatal, never in -WhatIf (returned above)
     if ($env:IDENTITY_ENDPOINT -and (Get-Command Invoke-PimMailSenderProbeScheduled -ErrorAction SilentlyContinue)) { try { [void](Invoke-PimMailSenderProbeScheduled -BeforeFirstSend) } catch { } }
+    # MAIL-1 (framework 12.3, 3.1.88): the engine REFUSES a shared-mailbox send while the stored sender check says 'failed'
+    # (no send right, or a tenant-wide Mail.Send) or 'pending' -- checked again once first when the record is old. A check
+    # with no clear answer ('not-verified' / none yet) does not block: logged once per process, the heartbeat shows it.
+    if ($env:IDENTITY_ENDPOINT -and (Get-Command Resolve-PimMailScopeSendGate -ErrorAction SilentlyContinue) -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue) -and (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) {
+        $gcs = $null; try { $gcs = Get-PimSqlSettingsConnectionString } catch { $gcs = $null }
+        if ("$gcs".Trim()) {
+            $gate = Resolve-PimMailScopeSendGate -Sender $sender -Read { Get-PimSqlSetting -ConnectionString $gcs -Name (Get-PimMailSenderProbeSettingName) } -Recheck { Invoke-PimMailSenderProbeScheduled -Force }
+            if (-not $gate.allow) {
+                $why = "not sent: $($gate.reason) -- PIM Manager > Get Started > Mail sender shows the fix"
+                Write-Warning "  [Mail] $why ($Type -> $rcpt)"
+                Save-PimMailSendProof -Ok $false -Reason "$why" -Mode 'sharedMailbox' -Sender $sender
+                return @{ sent = $false; refused = $true; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = $why; sentAs = $sendAs.kind }
+            }
+            if ($gate.observe -and -not $script:PimMailScopeObserveLogged) { $script:PimMailScopeObserveLogged = $true; Write-Host "  [Mail] sending as $sender; the scope is not verified yet ($($gate.reason))" }
+        }
+    }
     # Splat the switch only when it is set: offline suites stub Invoke-PimGraph with a fixed
     # parameter list, and an unconditional -UseManagedIdentity would break every one of them.
     $graphArgs = @{ Method = 'POST'; Path = "/users/$sender/sendMail"; Body = $body }

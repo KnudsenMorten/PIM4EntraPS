@@ -1,4 +1,6 @@
 ﻿#Requires -Version 5.1
+# BUILD-PUBLISH-REQUIRES-7
+# (SITE-PARITY-1 row 12: the package keeps 5.1; the published copy on invardia.com/support/pim/ is for PowerShell 7)
 
 <#
 .SYNOPSIS
@@ -33,7 +35,7 @@
   Without -SqlServer no database user is made: said in one line (a problem at troubleshoot and setup).
 
   The support app's Azure roles and API permissions are granted by Invardia's New-InvardiaSupportApp.ps1, not here.
-  Runs as the signed-in account (PIM-Rest: the Invardia Support app's REST session, else the browser sign-in; no az CLI);
+  Runs as the signed-in account (PIM-Rest: the Invardia Support app's REST session, else the browser sign-in; no Azure CLI);
   never a stored secret. Every change is read back. The database part needs a database owner sign-in (a member of the
   SQL admin group or the server's Entra admin -- the installer during an installation). Removing a member from the
   role-assignable SQL admin group (-Remove) needs Privileged Role Administrator; without it that part is reported and the
@@ -42,6 +44,14 @@
 .EXAMPLE
   ./Grant-PimSupportAccess.ps1 -AppId 00000000-0000-0000-0000-000000000000 -Level setup -TenantId <t> -SubscriptionId <s> `
       -ResourceGroup rg-pim -SqlServer <sql-server>.database.windows.net
+
+.NOTES
+  Requirements:
+    PowerShell: 7.0 or later (pwsh) for the published copy.
+    Role: a database owner of the PIM database (a member of the SQL admin group or the server's Microsoft Entra
+          administrator); for the as-built part Owner or User Access Administrator on the PIM resource group; for -Remove
+          of a SQL admin group membership Privileged Role Administrator (without it that part is reported, exit 1).
+    Hosts: login.microsoftonline.com, management.azure.com, graph.microsoft.com, *.database.windows.net (port 1433)
 
 .LINK
   https://invardia.com/docs/pim/scripts/Grant-PimSupportAccess/
@@ -68,12 +78,20 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-. (Join-Path $here '_PimSetupShared.ps1')
+# SITE-PARITY-1 row 12 (published standalone): only the two helpers this script uses -- PIM-Rest's ONE token client and the
+# ARM / setup sign-in (PIM-ArmSetup: Connect-PimSetupRest, Invoke-PimSetupArm, Get-PimSetupApiVersion) -- not _PimSetupShared.ps1
+# (az-era install helpers). Loaded only when the caller has not loaded them: re-loading PIM-Rest would reset its identity.
+if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Rest.ps1')
+}
+if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-ArmSetup.ps1')
+}
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 . (Join-Path $PSScriptRoot '_PimSupportSqlAccess.ps1')   # 100.116: the Support app's database user, found by SID (the read)
 # OPEN-01 (framework SECAUDIT-1a): the time-limited support access module -- the read role pim_support_read, the consent, the
 # signed procedures (Invoke-PimSupportJitInstall). The Support app's ONLY standing database right is that read role.
-. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-SupportJit.ps1')
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SupportJit.ps1')
 $null = Start-PimScriptRun -Script 'Grant-PimSupportAccess'
 $script:grantRc = 0
 try {
@@ -82,8 +100,8 @@ $G = 'https://graph.microsoft.com/v1.0'
 # 100.41 (NO-AZ): every token comes from PIM-Rest's ONE token client, PINNED to -TenantId -- never a default context, which
 # on a machine holding several logins is another directory (code audit 2026-10-04). A caller that already set up PIM-Rest's
 # identity keeps it; otherwise sign in: the Invardia Support app's REST session for this tenant, else the person's browser.
-. (Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'engine\_shared\PIM-AsBuilt.ps1')   # 100.61: the as-built grants (pure)
-. (Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'engine\_shared\PIM-InstallNames.ps1')   # CR5: names + display-name forms
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-AsBuilt.ps1')   # 100.61: the as-built grants (pure)
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-InstallNames.ps1')   # CR5: names + display-name forms
 # 100.61 (framework 8.12): the as-built document access -- start the ONE job caj-pim-asbuilt + read its executions, and
 # Storage Blob Data Reader on the ONE container 'asbuilt'. Level asbuilt grants ONLY that; troubleshoot and setup include it
 # (it is less than either); -Remove takes it back. Needs the subscription + resource group (where the job is).
@@ -130,7 +148,7 @@ if (-not $Graph) {
     }.GetNewClosure()
 }
 if (-not $Sql -and "$SqlServer".Trim()) {
-    . (Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'engine\_shared\PIM-SqlStore.ps1')
+    . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SqlStore.ps1')
     $script:gsaSqlToken = ''; try { $script:gsaSqlToken = "$(Get-PimRestToken -Resource 'https://database.windows.net' -TenantId $TenantId)".Trim() } catch { $script:gsaSqlToken = '' }
     $script:gsaSqlConn = "Server=tcp:$SqlServer,1433;Database=$SqlDatabase;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30"
     # 100.116 (the defect found): this was a .GetNewClosure() block. A closure runs in its own module scope and cannot see

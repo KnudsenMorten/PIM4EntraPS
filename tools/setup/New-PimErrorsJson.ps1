@@ -130,7 +130,8 @@ function New-PimErrorsCatalogue {
                   'COVERAGE-RIGHT-MISSING' = 'The engine lacks a right to read part of the coverage view'
                   'UPDATE-RUN-HUNG-STOPPED' = 'A hung job run was stopped so the update could go ahead'
                   'UPDATE-RUN-HUNG-STOP-FAILED' = 'A hung job run could not be stopped; the update waits'
-                  'UPDATE-RUN-NEVER-STARTED' = 'A job run the platform never started was stopped' }
+                  'UPDATE-RUN-NEVER-STARTED' = 'A job run the platform never started was stopped'
+                  'FORCE-CANCELLED' = 'A forced update stopped a job run so the new version could start' }
     # 3.1.54: the internal note of the register-once run report's own classes (no engine rule carries a cause / remedy)
     $noteOf = @{
         'WEB-IDENTITY-EXCESS' = ' The updater''s least-privilege trim found a right of the internet-facing web identity outside its approved set that the updater may not remove itself. One fix request per item (FailedStep = the item); support removes it through the Support app; the update run lists it.'
@@ -144,13 +145,15 @@ function New-PimErrorsCatalogue {
         'COVERAGE-RIGHT-MISSING' = ' RIGHTS-LIVE-1 (round 6 F9): an APPROVED right of a coverage source was refused (HTTP 401 / 403) on a source never read before, its feature on (Power BI without Fabric Administrator; Azure Reader). ONE fix request per workload, no since-date.'
         'UPDATE-RUN-HUNG-STOPPED' = ' ROLL-HUNG-1: the updater''s schema quiesce found a job execution Running more than 10x its usual length AND at least 120 min with NO log line since its start; it stopped that one execution, read back Stopped and rolled. ONE fix request per execution (FailedStep = <job>.<execution>, since = its start); the run is recorded in UpdateState hungStops. Find out why the run hung.'
         'UPDATE-RUN-NEVER-STARTED' = ' STUCK-RUN-TELEMETRY-1 (3.1.74): the updater''s 15-minute run found a job execution Running at least 10 min whose Container Apps system log has its scheduling line (AssigningReplica) but no container created or started (a pulled image alone is not a start) and no console line -- the platform never started it, so no PIM code ran. The updater stopped that one execution and read back Stopped. ONE fix request per execution (FailedStep ends .notstarted); recorded in UpdateState hungStops (kind never-started). A platform fault, not PIM code: watch for a repeat on the same install.'
+        'FORCE-CANCELLED' = ' UPLINK-CAUSES / UPDATE-NOW point 7 (3.1.88): a FORCED update (update now with force) stopped this run so the new version could start. Reported as a warning with ErrorClass force-cancelled, never a failure: no alert, ticket or fix request. Invardia believes it only with a force order of the last 24 h (else force-cancelled-unproven). The updater records the stopped executions (pim.Settings ForceCancelledRuns, 24 h); the scheduler closes their run records with this cause.'
         'UPDATE-RUN-HUNG-STOP-FAILED' = ' ROLL-HUNG-1: the same hung execution, but the stop call failed or the read-back was not Stopped (e.g. a 403 on Microsoft.App/jobs/stop/action). Nothing rolled; the quiesce keeps holding and the 15-minute retry tries again. ONE fix request per execution (FailedStep ends .held); recorded in UpdateState hungStops. Stop it through the Support app (stop-job-execution) and check the updater''s rights.'
     }
     $genericTitle = @{ 'customer-config' = 'A row or setting cannot be applied as written'; 'target-missing' = 'A row names something that does not exist in the tenant'
         'replication-delay' = 'An object is not visible at Microsoft yet'; 'throttled' = 'Microsoft asked PIM Manager to slow down'; 'upstream-error' = 'A Microsoft service error'
         'held-for-approval' = 'A large change is held for approval'; 'not-converged' = 'A committed change is not in place in the tenant'; 'permission' = 'A permission is missing'
         'platform-timeout' = 'A run was stopped before it finished'; 'too-large' = 'The engine job needs more resources'; 'missing-licence' = 'The tenant lacks the Microsoft service a step needs'
-        'no-data-source' = 'The tenant lacks the data a step reads'; 'settings-unreachable' = 'A run result could not be saved in the store' }
+        'no-data-source' = 'The tenant lacks the data a step reads'; 'settings-unreachable' = 'A run result could not be saved in the store'
+        'force-cancelled' = 'A run was stopped before it finished'; 'platform-5xx' = 'A Microsoft service error' }
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($row in @(Get-PimFailureCodeTable)) {
         $info = if ("$($row.class)" -like 'GENERIC:*') { Get-PimFailureCodeInfo -Class '' -CauseClass "$($row.causeClass)" } else { Get-PimFailureCodeInfo -Class "$($row.class)" }

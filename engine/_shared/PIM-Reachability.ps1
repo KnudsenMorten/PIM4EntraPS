@@ -444,7 +444,7 @@ function Invoke-HubArm {
     while ($true) {
         $attempt++
         $p = @{ Method = $Method; Uri = ($Arm + $Path); Headers = @{ Authorization = "Bearer $HubToken" }; ErrorAction = 'Stop' }
-        if ($null -ne $Body) { $p.ContentType = 'application/json'; $p.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 10 -Compress)) }
+        if ($null -ne $Body) { $p.ContentType = 'application/json; charset=utf-8'; $p.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 10 -Compress)) }
         try { return [pscustomobject]@{ status = 200; code = ''; message = ''; body = (Invoke-RestMethod @p) } }
         catch {
             $f = Get-HubHttpFailure $_

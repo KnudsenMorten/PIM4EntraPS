@@ -260,6 +260,62 @@ function Invoke-PimMailSenderProbeRun {
     } catch { Write-Warning "  [Mail] the sender check did not run: $($_.Exception.Message)"; return $null }
 }
 
+function Get-PimMailScopeSendVerdict {
+    <#
+      PURE (MAIL-1, framework 12.3: "The solution refuses to send in sharedMailbox mode until the scope is verified"). Does
+      the stored sender check (pim.Settings 'MailSenderProbe') let the ENGINE send as -Sender now?
+        engine restriction 'verified'                 -> send (scoped to the one mailbox)
+        engine restriction 'failed' or 'pending'      -> REFUSE (no send right, a tenant-wide Mail.Send, or Exchange has not
+                                                          applied the right yet) -- a definite answer
+        no record, another sender, 'not-verified', no engine row -> send, observe = $true: the check gave no clear answer, so
+                                                          the send is not blocked on a guess (logged, the heartbeat shows it)
+      Returns @{ allow; observe; restriction; reason; atUtc }.
+    #>
+    param([AllowNull()][object]$Record, [string]$Sender)
+    $g = { param($o, $n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    if ($Record -is [string]) { try { $Record = $Record | ConvertFrom-Json } catch { $Record = $null } }
+    $s = "$Sender".Trim()
+    $unv = { param($why) @{ allow = $true; observe = $true; restriction = 'not-verified'; reason = $why; atUtc = $null } }
+    if ($null -eq $Record) { return (& $unv 'the sender check has not run yet') }
+    $rs = "$(& $g $Record 'sender')".Trim()
+    if ($s -and $rs -and $rs -ine $s) { return (& $unv 'the sender check was made for another mailbox') }
+    $eng = @(@(& $g $Record 'identities') | Where-Object { "$(& $g $_ 'role')" -eq 'engine' }) | Select-Object -First 1
+    if ($null -eq $eng) { return (& $unv 'the sender check has no answer for the engine') }
+    $st = "$(& $g $eng 'restriction')".Trim()
+    $at = ConvertTo-PimMailProbeUtc (& $g $eng 'at'); if (-not $at) { $at = ConvertTo-PimMailProbeUtc (& $g $Record 'at') }
+    $det = "$(& $g $eng 'detail')".Trim(); $det = ($det -split ' \[sender: ')[0]
+    switch ($st) {
+        'verified' { return @{ allow = $true; observe = $false; restriction = 'verified'; reason = ''; atUtc = $at } }
+        'failed'   { return @{ allow = $false; observe = $false; restriction = 'failed'; reason = "the mail sender check failed: $det"; atUtc = $at } }
+        'pending'  { return @{ allow = $false; observe = $false; restriction = 'pending'; reason = "the send right is not in effect yet: $det"; atUtc = $at } }
+    }
+    return @{ allow = $true; observe = $true; restriction = 'not-verified'; reason = $(if ($det) { $det } else { 'the sender check gave no clear answer' }); atUtc = $at }
+}
+
+function Resolve-PimMailScopeSendGate {
+    <#
+      MAIL-1 send gate for the ENGINE's shared-mailbox send. -Read param() -> the stored 'MailSenderProbe' record; -Recheck
+      param() -> a fresh record (a forced sender check) or $null. A refusal on a record older than -RecheckMinutes is checked
+      again ONCE first (at most every -RecheckMinutes per process), so a right fixed since the last daily check is not held
+      back for a day. Returns Get-PimMailScopeSendVerdict's answer (+ rechecked). Never throws: a read error = no record.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Read, [scriptblock]$Recheck, [string]$Sender, [datetime]$NowUtc = [datetime]::UtcNow, [int]$RecheckMinutes = 15)
+    # names no caller would use: -Read / -Recheck are the CALLER's scriptblocks and run with this scope as their parent
+    $__gateRec = $null; try { $__gateRec = & $Read } catch { $__gateRec = $null }
+    $v = Get-PimMailScopeSendVerdict -Record $__gateRec -Sender $Sender
+    $v['rechecked'] = $false
+    if ($v.allow -or -not $Recheck) { return $v }
+    $old = (-not $v.atUtc) -or (($NowUtc.ToUniversalTime() - $v.atUtc).TotalMinutes -ge $RecheckMinutes)
+    $last = $script:PimMailScopeLastRecheckUtc
+    $mayRecheck = (-not $last) -or (($NowUtc.ToUniversalTime() - $last).TotalMinutes -ge $RecheckMinutes)
+    if ($old -and $mayRecheck) {
+        $script:PimMailScopeLastRecheckUtc = $NowUtc.ToUniversalTime()
+        $__gateFresh = $null; try { $__gateFresh = & $Recheck } catch { $__gateFresh = $null }
+        if ($null -ne $__gateFresh) { $v = Get-PimMailScopeSendVerdict -Record $__gateFresh -Sender $Sender; $v['rechecked'] = $true }
+    }
+    return $v
+}
+
 function Invoke-PimMailSenderProbeScheduled {
     <#
       The engine's own wiring of Invoke-PimMailSenderProbeRun: the store (Get-PimSqlSetting / Set-PimSqlSetting on the

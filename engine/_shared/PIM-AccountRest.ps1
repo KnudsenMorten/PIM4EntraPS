@@ -348,5 +348,5 @@ function Send-PimRestBlob {
     'x-ms-version'   = '2021-08-06'
     'x-ms-date'      = ([DateTime]::UtcNow.ToString('R'))
   }
-  Invoke-RestMethod -Method PUT -Uri $url -Headers $headers -Body $bytes -ContentType 'application/json' | Out-Null
+  Invoke-RestMethod -Method PUT -Uri $url -Headers $headers -Body $bytes -ContentType 'application/json; charset=utf-8' | Out-Null
 }

@@ -122,7 +122,7 @@ function Invoke-PimUpdateTrackHttp {
     <# The real HTTP seam: param($Method, $Url, $Headers, $BodyJson) -> @{ status; body }. 15 s, no retry; a non-2xx is a status. #>
     param([string]$Method, [string]$Url, [hashtable]$Headers, [string]$BodyJson)
     try {
-        $r = Invoke-WebRequest -Method $Method -Uri $Url -Headers $Headers -Body $BodyJson -ContentType 'application/json' -TimeoutSec 15 -UseBasicParsing -ErrorAction Stop
+        $r = Invoke-WebRequest -Method $Method -Uri $Url -Headers $Headers -Body $BodyJson -ContentType 'application/json; charset=utf-8' -TimeoutSec 15 -UseBasicParsing -ErrorAction Stop
         $b = $null; if ("$($r.Content)".Trim()) { try { $b = "$($r.Content)" | ConvertFrom-Json } catch { } }
         return @{ status = [int]$r.StatusCode; body = $b }
     } catch {

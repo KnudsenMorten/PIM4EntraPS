@@ -122,6 +122,14 @@ if (-not ("$($global:PIM_SetupRestMode)".Trim() -and (-not "$TenantId".Trim() -o
     [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId)
 }
 
+# CUSTOMER-TRUST-LAYER-1 fix round 1 (both reviews): this script writes the updater job with a FULL body. On PowerShell 7 the
+# customer CA layer the job carries rides into that write (Add-PimCtLayerToResource); on Windows PowerShell 5.1 (it cannot
+# carry it) the run is REFUSED here, before any write, when the layer is on any PIM app / job (Assert-PimCtSetupCanKeep).
+. (Join-Path $solRootR 'engine\_shared\PIM-CustomerTrustState.ps1')
+if ($PSVersionTable.PSVersion.Major -ge 7) { try { . (Join-Path $solRootR 'engine\_shared\PIM-CustomerTrust.ps1') } catch { Write-Verbose "customer CA library: $($_.Exception.Message)" } }
+$ctArm = { param($m, $p, $b) if ("$m" -eq 'GET') { Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' } else { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01' } }
+[void](Assert-PimCtSetupCanKeep -Arm $ctArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup)
+
 $image = "$AcrName.azurecr.io/$ImageRepo" + ':' + $(if ("$ImageTag".Trim()) { "$ImageTag".Trim() } else { 'latest' })
 
 Write-Host "`n=== PIM nightly updater ($JobName) ===" -ForegroundColor Cyan
@@ -444,6 +452,8 @@ $jobResource = @{
     }
 }
 if (-not $exists) { $jobResource.identity = $jobIdentity }
+# the customer CA layer this job carries now rides into the write (a REFUSED throw = nothing is written)
+if ($exists) { $jobResource = Add-PimCtLayerToResource -Arm $ctArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $JobName -Resource $jobResource }
 
 # 🔴 AN ARM OPERATION ALREADY IN FLIGHT IS NOT A FAILURE -- IT IS A WAIT.
 # Measured on the second live install: the first attempt created the job and then errored on a

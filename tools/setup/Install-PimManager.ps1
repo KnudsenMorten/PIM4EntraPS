@@ -739,7 +739,7 @@ Pre 'preflight-sql-region' {
             if (-not "$($t.accessToken)") { return @{ StatusCode = 0; Content = 'no ARM token' } }
             # 5.1 and 7: a 4xx answer throws -- its status from the response, its body from ErrorDetails
             try {
-                $r = Invoke-WebRequest -Method POST -Uri $Url -Headers @{ Authorization = "Bearer $($t.accessToken)" } -ContentType 'application/json' -Body $Body -TimeoutSec 120 -UseBasicParsing
+                $r = Invoke-WebRequest -Method POST -Uri $Url -Headers @{ Authorization = "Bearer $($t.accessToken)" } -ContentType 'application/json; charset=utf-8' -Body $Body -TimeoutSec 120 -UseBasicParsing
                 @{ StatusCode = [int]$r.StatusCode; Content = "$($r.Content)" }
             } catch {
                 $resp = $_.Exception.Response
