@@ -98,7 +98,10 @@ function Get-PimJobRenameStandardIdentityNames {
     <# PURE. The standard per-role identities (never an orphan, never deleted by this step). #>
     # id-pim-asbuilt is NOT standard (owner 2026-11-09: the docs identity is id-pim-docs) -- once nothing attaches it, it is an
     # orphan like any old identity (record first, re-checked unattached at delete time)
-    return @('web', 'engine', 'updater', 'downlink', 'publish', 'requests', 'mcp', 'dbinit', 'docs') | ForEach-Object { "id-pim-$_" }
+    # NAMING-PROGRAMME-1 (2026-12-12): the install's image-pull identity id-pim-pull and private-SQL setup identity
+    # id-pim-sqlsetup are standard too -- the SQL setup identity is attached to nothing (it is the SQL server's admin / a
+    # member of its admin group), so without this it would read as an orphan and be deleted.
+    return @('web', 'engine', 'updater', 'downlink', 'publish', 'requests', 'mcp', 'dbinit', 'docs', 'pull', 'sqlsetup') | ForEach-Object { "id-pim-$_" }
 }
 
 function Get-PimJobRenameOrphanIdentities {

@@ -13,8 +13,9 @@
 .DESCRIPTION
     Makes a security group (default 'grp-pim-sql-admins') the SQL server's Microsoft Entra admin, with
     these members:
-      * the environment's user-assigned identity  (id-pim-<token>; found in the resource group, or named)
-      * the SQL identity id-pim-sql-<token>, when the environment has one (private SQL)
+      * the SQL setup identity id-pim-sqlsetup (an existing installation: id-pim-sql-<token>), when the environment has one (private SQL)
+      * NEVER the image-pull identity (id-pim-pull / id-pim-<token>): it holds AcrPull on the registry only. -EnvironmentIdentityName
+        still binds; the identity it names is NOT added and the run says so (a membership it already holds is reported, never removed)
       * the application a build runs as (-SetupIdentityAppId), for the length of that build
       * any -ExtraMemberObjectIds
       * the CURRENT admin, so converging never takes access away from whoever has it now

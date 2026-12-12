@@ -13,6 +13,13 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.90 -- 2026-12-12
+
+Type: Fix-only
+
+- Fix: On the hybrid worker server, only Windows and PIM Manager's own accounts can use the server's identity. Run each product on its own hybrid worker server.
+- Fix: New installations name the image pull identity id-pim-pull and the SQL setup identity id-pim-sqlsetup. Existing installations keep their current names and keep working.
+
 ## 3.1.89 -- 2026-12-12
 
 Type: Fix-only
@@ -109,7 +116,7 @@ Type: Feature update
 
 Type: Security update
 
-- Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
+- Fix: Your installation now runs on a Microsoft security update of the base image. Nothing else changes.
 
 ## 3.1.80 -- 2026-11-30
 
@@ -192,51 +199,82 @@ Type: Feature update
 
 ## 3.1.68 -- 2026-11-25
 
-- Access request e-mails now show the company name, the admin account to sign in with, the facts, the next steps and one button to the right page. Microsoft system roles that cannot be given to a group show as Not delegable, not as a gap.
+Type: Feature update
+
+- New: Every access request e-mail shows your company name, the admin account to sign in with, the facts, the next steps and one button to the right page.
+- New: Discovery and gaps shows Microsoft system roles that cannot be given to a group as Not delegable, not as a gap.
+- Fix: The approval e-mail links straight to the request in PIM Manager, and the PIN e-mail links to the access request portal.
 
 ## 3.1.67 -- 2026-11-25
 
-- Add to pending changes now stages a new admin at once. PIM checks the name when the change is applied, and never creates over or changes an existing account that PIM did not create.
-- With the RFA portal on, a disabled admin can ask to be enabled without any setting, and an owner of the admin's department approves. Off or Auto can still be chosen.
-- The RFA mode, the address the PIN is sent to and the hours an admin may ask for are now set in the Manager. A department with no owner is flagged.
+Type: Feature update
+
+- New: With the access request portal on, a disabled admin can ask to be enabled without any setting, and an owner of the admin's department approves. Off or Auto can still be chosen.
+- New: The access request mode, the address the PIN is sent to and the hours an admin may ask for are set in PIM Manager. A department with no owner is flagged.
+- Fix: Add to pending changes stages a new admin at once. PIM Manager checks the name when the change is applied, and never creates over or changes an existing account it did not create.
 
 ## 3.1.66 -- 2026-11-25
 
-- When PIM Manager looks up a name it has not seen yet, for example in New admin account, the engine now answers it at once, even while long jobs run. Before, the lookup could wait behind them, which in a large tenant could take a long time.
+Type: Fix-only
+
+- Fix: When PIM Manager looks up a name it has not seen yet, for example in New admin account, the engine answers at once, even while long jobs run. Before, the lookup could wait behind them.
 
 ## 3.1.65 -- 2026-11-25
 
-- On a single-tenant installation, Settings > Features & edition now shows MSP managed-tenant updates as off and locked, with the status "Not used on a single tenant". Managing and managed tenants are unchanged.
-- New admin account, an existing account and the other one-off directory checks now wait up to about two minutes for PIM's directory lookup, instead of stopping after 30 seconds with "PIM is still looking this up in the directory".
+Type: Fix-only
+
+- Fix: On a single-tenant installation, Settings > Features & edition shows MSP managed-tenant updates as off and locked, with the status "Not used on a single tenant". Managing and managed tenants are unchanged.
+- Fix: New admin account, an existing account and the other one-off directory checks wait up to about two minutes for the directory lookup, instead of stopping after 30 seconds.
 
 ## 3.1.64 -- 2026-11-24
 
-- **Signed updates only.** The unsigned storage-container update source has been removed (`-UpdateSource pim-src`, MSP `updater.source: pim-src`, hybrid worker `-UpdateSource Blob` / `-SourceContainerUrl`, and `-SourceContainerId` on `Deploy-PimHybridWorker` / `Grant-PimHybridWorkerAccess`). An updater or hybrid worker still configured for it refuses to update and says what to set. Use `-UpdateSource Invardia` (Pro) or `InvardiaCommunity` (Community). The hybrid worker no longer needs Storage Blob Data Reader.
-- **Support fixes wait for your approval by default.** Fixes by Invardia support now wait on the Approvals page until an Admin or SuperAdmin of your environment approves each one. An environment that never chose a mode moves to this default. An environment where a SuperAdmin chose "Apply automatically" keeps that choice.
+Type: Security update
+
+- Fix: Fixes by Invardia support wait on the Approvals page until an Admin or SuperAdmin of your environment approves each one. An environment that never chose a mode moves to this default; an environment where a SuperAdmin chose "Apply automatically" keeps that choice.
+- Fix: PIM Manager and the hybrid worker take updates only as signed releases from Invardia. The older unsigned storage-container update source is removed, and the hybrid worker no longer needs a storage right.
+
+**Upgrade note:** an installation or hybrid worker still set to the old storage-container update source does not update and says what to set. Set the update source to Invardia (Pro) or InvardiaCommunity (Community). The hybrid worker's deploy no longer takes a source container.
 
 ## 3.1.63 -- 2026-11-24
 
-- IMAGE-30MIN-1: the 15-minute update check applies a newer image-only (security) build of the running release at once, without waiting for the nightly update; a code release still waits; running jobs are never stopped.
+Type: Fix-only
+
+- Fix: When Invardia releases a security update of the Microsoft platform PIM Manager runs on, your installation applies it within 15 minutes instead of waiting for the nightly update. Running jobs are never stopped; a code release still waits for the nightly update.
 
 ## 3.1.62 -- 2026-11-23
 
-- DOC-RIGHTS-1: the System Documentation document prints only PIM Manager's own identities and the Invardia Support app, and only the rights they hold as declared, with the reason; a missing, extra or unreadable right goes to the permission health check, never into the document. The .NET sdk base image moves to its newest digest.
+Type: Fix-only
+
+- Fix: The System Documentation lists PIM Manager's own identities and the Invardia Support app, with each right they hold and why. Other accounts in your tenant are not listed; the permission health check still watches every right.
+- Fix: PIM Manager is built on the newest Microsoft .NET 10 base image.
 
 ## 3.1.61 -- 2026-11-23
 
-- SuperAdmins named in the Manager setting are bound once to their Entra object id before the Manager rolls, and only the bound id is granted SuperAdmin; a name alone no longer grants it. The heartbeat counts the setting's SuperAdmins, so an install with only setting SuperAdmins no longer reads first-admin pending. A secret hand-over accepts a key the Support app has pre-created.
+Type: Fix-only
+
+- Fix: Each SuperAdmin named in the PIM Manager app settings is matched once to that person's Microsoft Entra account, and only that account gets SuperAdmin rights. A name that matches no single account gets no rights.
+- Fix: An installation whose SuperAdmins come only from the app settings no longer shows the first admin as still waiting.
+- Fix: Handing a secret over to PIM Manager also works when Invardia support has prepared the key for it in advance.
 
 ## 3.1.60 -- 2026-11-20
 
-- A job run that stopped working (far past its usual length, nothing in its log since it started) no longer holds an update back: the updater stops that one run, reads it back, reports it and rolls; a logging run is never stopped. The update log no longer says already on a version while the previous one runs.
+Type: Fix-only
+
+- Fix: When a PIM Manager job run has gone on far longer than usual and written nothing since it started, the update stops that one run, tells Invardia support and goes ahead. A run that is still working is never stopped.
+- Fix: The update log no longer says an installation is already on a new version while it still runs the previous one.
 
 ## 3.1.59 -- 2026-11-20
 
-- Who needs what shows the mail send right on the engine identity only; the install command takes -Source hosted (the old value keeps working); the ActiveAssignmentsTable gate check judged on correctness and the median request; What's new entries in plain words
+Type: Fix-only
+
+- Fix: The Who needs what table on Engine permissions shows the mail send right only on the engine identity, the one that sends mail.
+- Fix: An advanced install option has a plainer name. Commands you already use keep working unchanged.
 
 ## 3.1.58 -- 2026-11-20
 
-- A Support-app install seeds the customer named administrator by Graph-resolved object id (member, enabled, audited), else nobody; the install check no longer repairs SuperAdmins by name; the heartbeat reports FirstAdminSeed.leftoverGrant
+Type: Security update
+
+- Fix: When Invardia support runs the install, the administrator you named becomes the first SuperAdmin, bound to their own account. If nobody was named, nobody is made SuperAdmin, and the install says so.
 
 ## 3.1.57 -- 2026-11-20
 

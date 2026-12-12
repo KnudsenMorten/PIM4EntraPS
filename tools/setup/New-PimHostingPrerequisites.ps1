@@ -191,6 +191,7 @@ if (-not $sqlTierChosen) { $SqlServiceObjective = $sqlTierDefault }
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ArmSetup.ps1')
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ReturnRoute.ps1')   # rule 11d: the return route
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-TlsInspection.ps1') # PRIVATE-NO-TLS-INSPECT-1: a failed pool behind a firewall appliance names TLS inspection
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-InstallNames.ps1')  # NAMING-PROGRAMME-1: id-pim-pull / id-pim-sqlsetup (old names as the fallback)
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 . (Join-Path $PSScriptRoot '_PimRegions.ps1')            # BUG-300: the SQL region check after Microsoft.Sql is registered
 $null = Start-PimScriptRun -Script 'New-PimHostingPrerequisites'
@@ -334,9 +335,9 @@ if ($WhatIfPreference) {
         "find or create Log Analytics workspace $law",
         "find or create container registry $acrPlan",
         $(if ($AcrPublicAccess -eq 'false' -or $SqlPrivateEndpoint) { "find or create private-endpoint subnet $PrivateEndpointSubnetName ($PrivateEndpointSubnetAddressPrefix) and the privatelink DNS zone(s)$(if ("$PrivateDnsZonesResourceGroupId".Trim()) { " -- your central zones in $PrivateDnsZonesResourceGroupId, used only (nothing created or written there)" } elseif ("$PrivateDnsResourceGroup".Trim()) { " in $PrivateDnsResourceGroup" })" }),
-        "find or create the image-pull identity id-pim-$Token with AcrPull on $acr",
+        "find (id-pim-pull, or an existing installation's id-pim-$Token) or create the image-pull identity id-pim-pull with AcrPull on $acr (its only right)",
         "find or create SQL server and database $sqlPlan",
-        $(if (-not $SkipSql -and $SqlPrivateEndpoint) { "find or create the SQL identity id-pim-sql-$Token (it administers the private database from inside the network)" }),
+        $(if (-not $SkipSql -and $SqlPrivateEndpoint) { "find (id-pim-sqlsetup, or an existing installation's id-pim-sql-$Token) or create the SQL setup identity id-pim-sqlsetup (it administers the private database from inside the network)" }),
         $(if (-not $SkipSql -and -not $SkipSqlAdminGroup) { "converge the SQL server's Entra admin on the group $SqlAdminGroupName (never with the Invardia Support app)" }),
         $(if (-not $SkipSql) { "switch on SQL auditing of $sqlSrv to $law (security events: sign-ins, schema and permission changes; kept 90 days)" }))) {
         if ("$w".Trim()) { Write-Host "What if: would $w" }
@@ -704,7 +705,13 @@ Write-Host "    $acr ($acrLogin)"
 # AcrPull up front, and it leaves NO standing registry credential behind (operator decision
 # 2026-08-09, chosen over enabling the ACR admin account). The apps still get their OWN
 # system-assigned identity for SQL + Graph -- this one is for the registry pull ONLY.
-$uami = "id-pim-$Token"
+# NAMING-PROGRAMME-1 (framework naming-standard.json role 'pull', 2026-12-12): a NEW install creates id-pim-pull. An EXISTING
+# install keeps its id-pim-<token> (found here first, so a re-run never creates a second pull identity next to it); the
+# programme's rename run moves it, never this script. Its ONLY right is AcrPull on this install's registry (below).
+$uami = Get-PimPullIdentityName
+foreach ($uamiCand in @(Get-PimInstallIdentityCandidates -Role pull -Token $Token)) {
+    if ("$((Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $uamiCand -ErrorAsNull).id)".Trim()) { $uami = $uamiCand; break }
+}
 Write-Host "[5b] pull identity ..." -ForegroundColor Yellow
 try { [void](New-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $uami -Location $Location) } catch { Write-PrereqRestNote $_.Exception.Message }
 $uamiObj      = Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $uami -ErrorAsNull
@@ -729,6 +736,9 @@ if ($raOut -and "$raOut" -notmatch 'already exists|RoleAssignmentExists') {
 }
 Write-Host "    $uami"
 Write-Host "    $uamiId"
+# published for the orchestrator (Invoke-PimDeployAll), like the SQL setup identity below: the name it then reads first
+$global:PIM_PullIdentityName       = $uami
+$global:PIM_PullIdentityResourceId = $uamiId
 
 # ---- 6. SQL server + database, Entra-only ----------------------------------
 # Skipped for hostingLocation=central-msp: an S5 managed tenant has NO store of its own, it
@@ -751,7 +761,7 @@ if ($SkipSql) {
     # principal is regenerated (measured 2026-09-11 -- that regeneration orphaned every contained
     # user and role assignment in a live environment).
     #
-    # 🔒 SEPARATE FROM THE PULL IDENTITY, deliberately. id-pim-<token> holds AcrPull and nothing
+    # 🔒 SEPARATE FROM THE PULL IDENTITY, deliberately. id-pim-pull (id-pim-<token>) holds AcrPull and nothing
     # else; this one administers a database. Collapsing them would mean anything that can pull an
     # image can also administer SQL -- the exact least-privilege split the operator asked for.
     # 🔴 INTERNAL AND EXTERNAL ARE DIFFERENT DESIGNS HERE, AND CONFLATING THEM BREAKS EXTERNAL.
@@ -828,13 +838,18 @@ if ($SkipSql) {
         }
         # The deploy identity stays able to administer the database through the group FOR THE LENGTH OF THE INSTALL -- it
         # is what creates the contained users and applies the schema from this host on public SQL; Invoke-PimDeployAll
-        # takes it out again at the end (PIM 100.156 B, framework 12.23 P5). The environment identity id-pim-<token> is
+        # takes it out again at the end (PIM 100.156 B, framework 12.23 P5). The pull identity id-pim-pull (id-pim-<token>) is
         # NOT a member any more: it only pulls the image.
         Invoke-PimPrereqSqlAdminGroup -ExtraMembers @(
             [pscustomobject]@{ objectId = "$spOid".Trim();         label = "deploy identity $deployWho" })
     } else {
 
-    $sqlUami = "id-pim-sql-$Token"
+    # NAMING-PROGRAMME-1 (role 'sqlsetup', 2026-12-12): a NEW private-SQL install creates id-pim-sqlsetup; an EXISTING one
+    # keeps its id-pim-sql-<token> (found first -- never a second setup identity next to it; the rename run moves it).
+    $sqlUami = Get-PimSqlSetupIdentityName
+    foreach ($sqlCand in @(Get-PimInstallIdentityCandidates -Role sqlsetup -Token $Token)) {
+        if ("$((Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlCand -ErrorAsNull).id)".Trim()) { $sqlUami = $sqlCand; break }
+    }
     Write-Host "    [6a] sql admin identity $sqlUami (private SQL -- the environment administers itself)" -ForegroundColor Yellow
     try { [void](New-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlUami -Location $Location) } catch { Write-PrereqRestNote $_.Exception.Message }
     $sqlUamiObj  = Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlUami -ErrorAsNull
@@ -863,7 +878,7 @@ if ($SkipSql) {
                                     "'RegionDoesNotAllowProvisioning' means the region refuses new SQL servers for this subscription: deploy with another -Location).") }
     }
     # The SQL identity MUST be a member: the in-cloud bootstrap job administers the database as it.
-    # PIM 100.156 B: the environment identity id-pim-<token> is NOT a member (it only pulls the image).
+    # PIM 100.156 B: the pull identity id-pim-pull (id-pim-<token>) is NOT a member (it only pulls the image).
     Invoke-PimPrereqSqlAdminGroup -ExtraMembers @(
         [pscustomobject]@{ objectId = "$sqlUamiOid".Trim();    label = "SQL identity $sqlUami" }
         [pscustomobject]@{ objectId = "$spOid".Trim();         label = "deploy identity $deployWho" })

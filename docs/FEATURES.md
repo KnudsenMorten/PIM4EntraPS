@@ -364,6 +364,7 @@ deployment is a supported choice) and no credentials lying around.
 - **A new installation asks for its licence sooner.** ✅ 2026-12-04 (3.1.81) A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later.
 
 - **Firewall addresses for a private installation.** ✅ 2026-12-08 (3.1.84) For a private installation, the setup prints the addresses that must pass your firewall without TLS inspection. When a secure connection breaks inside your network, the message names TLS inspection as the likely cause.
+- **A smaller network block for the app.** ✅ 2026-11-30 (3.1.79) The installer accepts a /27 or larger for the app's network block, instead of a /23, so a private installation fits in a /24 network your team provides.
 
 ## 4. MSP
 - **Support sees where your environment lives.** ✅ 2026-10-10 — With an install key, the heartbeat names the
@@ -1032,6 +1033,8 @@ deployment is a supported choice) and no credentials lying around.
 
 ## 11. GUI / Manager
 
+- **System Documentation: the architecture and security report of your installation.** ✅ 2026-11-26 (3.1.69) — **Operations > System Documentation** shows, read live, PIM Manager's own identities and the rights they hold with the reason (expected, missing, extra), the Azure resources and network exposure, the features, the data flows, the change history and the findings. Export it to PDF or JSON. Admin and SuperAdmin only. *(Changed 2026-11-26, 3.1.69: the page was called Environment report.)*
+- **Security image release overview.** ✅ 2026-11-26 (3.1.69) — **Operations > Security image release overview** lists PIM Manager's own security image releases: when each Microsoft update was detected, when work started, when it first reached each update ring, and the hours between. A time that was not recorded shows as "not recorded", never a guess. Pick the last 7, 30, 90 or 365 days. Read-only, for every signed-in role.
 - **Access packages.** ✅ 2026-11-12 — Create access packages from the Create menu, see them in a list with their state, pause and resume them, and find them in the access map. Each package gets new groups of its own (their names end in -AP); existing groups are never used or renamed. When anything is in doubt, the package pauses and says why.
 - **Saving policy settings shows the whole way to the result.** ✅ 2026-11-12 — After you save your policy choices, the page shows the change being planned, then waiting for your approval (with Approve all on the same page), then approved and applied. Every policy change still waits for a SuperAdmin's approval of the exact plan; you can approve your own change.
 - **The overview counts gaps the same way as Discovery & gaps.** ✅ 2026-11-12 — The overview's gap figures come from the coverage check and open the Discovery & gaps page. Policy settings you have not chosen yet show as information, not as something wrong.
@@ -2080,6 +2083,7 @@ deployment is a supported choice) and no credentials lying around.
     granted to that account's permission group, and no password or secret is stored on the server.
     *(Changed 2026-11-01, 3.0.11: the worker's daily update installs only a version the Invardia update service has
     signed and the worker has verified, on the worker's own release ring.)*
+    *(Changed 2026-11-30, 3.1.80: the Azure VM gets the name and the Active Directory OU you choose. Someone with AD rights joins it to the domain by hand in two steps, with their own sign-in: first they create the computer account, then the deploy finishes the join on the server. No tool holds an AD sign-in.)*
     ![Settings — Hybrid Active Directory: your own naming for PIM for AD](img/manager-settings-hybrid-ad.png)
   - **Workload roles** listed in your data (Defender, Intune, enterprise applications, Power BI, Power
     Platform, Dataverse, Business Central, Azure DevOps, Azure RBAC) are applied, with exemptions, and
@@ -2782,18 +2786,10 @@ finally the two app registrations (the Manager sign-in and the deploy identity).
   Administrator** in Microsoft Entra ID (Exchange Administrator only for the optional mail sender).
 - **Private network installs (`-PrivateNetwork`): no TLS inspection for PIM Manager's hosts.** When
   your firewall decrypts (inspects) outbound HTTPS, the image build and the updates fail without a clear reason. Your
-  firewall must allow these hosts outbound and must not inspect their TLS traffic; the installation prints the same list,
-  with your subnet names, before it creates anything, and again in the network hand-off:
-  - from the **build pool subnet** (the private endpoints subnet): login.microsoftonline.com, login.windows.net,
-    \*.identity.azure.net, \*.vault.azure.net, \*.blob.core.windows.net, \*.queue.core.windows.net,
-    \*.table.core.windows.net, \*.servicebus.windows.net, \*.monitor.azure.com, \*.ods.opinsights.azure.com,
-    \*.oms.opinsights.azure.com, AzureMonitor service tag (port 12000), mcr.microsoft.com, \*.data.mcr.microsoft.com,
-    \*.azurecr.io, api.nuget.org, archive.ubuntu.com and security.ubuntu.com (port 80);
-  - from the **Container Apps subnet**: login.microsoftonline.com, login.windows.net, management.azure.com,
-    graph.microsoft.com, \*.vault.azure.net, \*.blob.core.windows.net, invardia.com, and only when you use them:
-    outlook.office365.com (mail sender), api.securitycenter.microsoft.com (Microsoft Defender connector),
-    api.powerbi.com (Power BI connector);
-  - **DNS:** both subnets resolve these names (Azure DNS, or your DNS servers forwarding to it).
+  firewall must allow certain hosts outbound from the build pool subnet and the Container Apps subnet, and must not
+  inspect their TLS traffic: the hosts your firewall must allow are listed in your environment's page in the Invardia
+  portal. The installation prints the same list, with your subnet names, before it creates anything, and again in the
+  network hand-off. Both subnets must resolve these names (Azure DNS, or your DNS servers forwarding to it).
 
   When your network sends all outbound traffic (0.0.0.0/0) to a firewall appliance, the installation asks you to confirm
   the exemption, and the installation's setup status shows the step until the build pool has been created through it. If

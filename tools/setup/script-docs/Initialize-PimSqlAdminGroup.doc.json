@@ -23,7 +23,7 @@
       "kind": "azureRbac",
       "name": "Reader",
       "scope": "the environment's resource group",
-      "why": "Finds the environment's user-assigned identities (id-pim-*) and the updater job's identity."
+      "why": "Finds the SQL setup identity (id-pim-sqlsetup, or id-pim-sql-*) and the updater job's identity."
     },
     {
       "kind": "other",
@@ -45,7 +45,7 @@
     {
       "target": "Microsoft Graph",
       "action": "grant",
-      "object": "member of grp-pim-sql-admins: the environment identity (id-pim-<token>), the SQL identity (id-pim-sql-<token>, private SQL only), a build's own application (-SetupIdentityAppId) for the length of that build, every -ExtraMemberObjectIds, and the previous SQL admin (kept, so nobody loses access). The updater is not a member: it has its own database user, db_owner of the PIM database only. Never the Invardia Support app: named with -SupportAppId / -SupportObjectId it is not added, and the run says so (no standing membership; SQL admin only just-in-time inside an open support session).",
+      "object": "member of grp-pim-sql-admins: the SQL setup identity (id-pim-sqlsetup; an existing installation: id-pim-sql-<token>, private SQL only), a build's own application (-SetupIdentityAppId) for the length of that build, every -ExtraMemberObjectIds, and the previous SQL admin (kept, so nobody loses access). The updater is not a member: it has its own database user, db_owner of the PIM database only. Never the Invardia Support app: named with -SupportAppId / -SupportObjectId it is not added, and the run says so (no standing membership; SQL admin only just-in-time inside an open support session).",
       "permission": "group member of the SQL server's Microsoft Entra admin group = administrator of the SQL server and every database on it",
       "scope": "the environment's Azure SQL server",
       "why": "A setup or build administers the store while it runs.",
@@ -78,8 +78,8 @@
     { "name": "TenantId", "required": false, "default": "the subscription's tenant", "help": "The tenant id; every token is checked against it." },
     { "name": "GroupName", "required": false, "default": "grp-pim-sql-admins", "help": "The SQL admin group's name." },
     { "name": "GroupObjectId", "required": false, "default": null, "help": "Use this existing group (object id) instead of looking it up by name." },
-    { "name": "EnvironmentIdentityName", "required": false, "default": "the one id-pim-* identity in the resource group", "help": "The environment's user-assigned identity, when there is more than one candidate." },
-    { "name": "SqlAdminIdentityName", "required": false, "default": "the one id-pim-sql-* identity in the resource group", "help": "The in-network SQL identity (private SQL)." },
+    { "name": "EnvironmentIdentityName", "required": false, "default": null, "help": "Kept for existing command lines only: the image-pull identity is never made a member (it holds AcrPull on the registry only); the run says so." },
+    { "name": "SqlAdminIdentityName", "required": false, "default": "id-pim-sqlsetup, else the one id-pim-sql-* identity in the resource group", "help": "The in-network SQL setup identity (private SQL)." },
     { "name": "UpdateJobName", "required": false, "default": "ca-pim-update", "help": "The nightly updater job. Its identity is not made a member: it has its own database user, db_owner of the PIM database only." },
     { "name": "SupportAppId", "required": false, "default": null, "help": "The Invardia Support app's application id. It is not added as a member (no standing database administrator; SQL admin only just-in-time inside an open support session); the run says so. The old name -TroubleshootingAppId still works." },
     { "name": "SupportObjectId", "required": false, "default": null, "help": "The Invardia Support app's service principal object id, instead of -SupportAppId (also not added). The old name -TroubleshootingObjectId still works." },

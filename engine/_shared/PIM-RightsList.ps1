@@ -300,6 +300,8 @@ function Get-PimRightsListExtraFeatureKeys {
         # CUSTOMER-TRUST-LAYER-1 (Invardia ruling 2026-12-09): on while Invardia support has set up the customer's CA certificate
         # (Set-PimCustomerTrustCa.ps1); off by default, never self-service.
         'customer-trust-layer' = 'Invardia support set up the customer''s CA certificate for a firewall that inspects TLS (Set-PimCustomerTrustCa.ps1): the jobs read the one Key Vault secret customer-trust-ca. Off by default; the heartbeat field TrustLayer reports it.'
+        # NAMING-PROGRAMME-1: the private-SQL setup identity holds its rights only at an install made with -SqlPrivateEndpoint
+        'private-sql' = 'The install''s SQL server is private (New-PimHostingPrerequisites.ps1 -SqlPrivateEndpoint): the SQL setup identity administers the database from inside the network. Not a catalog gate -- an install choice.'
         'hybrid-mail-send' ='The customer granted the hybrid worker Mail.Send (Grant-PimHybridWorkerAccess.ps1 -GrantMailSend) so it can mail the initial password of a new AD admin account; not granted by default.'
         'azure-rbac' ='Azure resource role delegations (the workload connector id, engine\_shared\PIM-PermissionHealth.ps1 Get-PimWorkloadConnectorRequirements). Free and not a catalog gate: the engine needs User Access Administrator only where the store defines Azure scopes (engine\_shared\PIM-EngineAzureAccess.ps1, 95.2k)'
     }
@@ -382,6 +384,13 @@ function Get-PimRightsAzureTable {
         (& $r 'events' 'acrpull@build-registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'PIM''s own build registry (in PIM''s build resource group) only' 'always' '' 'Pulls the events job''s own image' 'internal\ops\jobs\PIM-OpsJobs.ps1 (the job''s registries entry names its own identity); internal\ops\jobs\Deploy-PimOpsJobs.ps1 -AcrPullGranted (granted by Invardia)')
         (& $r 'events' 'storage-queue-data-message-processor@wake-queue' 'azure-rbac' 'Storage Queue Data Message Processor' '8a0f0c08-91a1-4084-bc3d-661d67233fed' 'resource' 'its own wake queue events-pim-manager in Invardia''s queue account only' 'always' '' 'Takes its wake messages off its own queue at the start of every run (GET + DELETE)' 'internal\ops\jobs\PIM-OpsJobs.ps1 Invoke-PimOpsWakeConsume / Get-PimOpsWakeQueue -Job events (granted by Invardia)')
         (& $r 'events' 'storage-queue-data-reader@wake-queue' 'azure-rbac' 'Storage Queue Data Reader' '19e7f393-937e-4f77-808e-94535e297925' 'resource' 'its own wake queue events-pim-manager in Invardia''s queue account only' 'always' '' 'The platform counts its wake messages with the job''s own identity (Event trigger) to start it' 'internal\ops\jobs\PIM-OpsJobs.ps1 Get-PimOpsWakeTrigger -Job events (the azure-queue rule''s identity; granted by Invardia)')
+        # ---- pull (the install's image-pull identity id-pim-pull; id-pim-<token> at an existing install) -- NAMING-PROGRAMME-1:
+        # AcrPull on the install's own registry is its ONLY right (it is never a SQL admin group member, never Reader on a job,
+        # never a database user: Invardia-agreed 2026-12-12)
+        (& $r 'pull' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry acrpim<token> only' 'always' '' 'Pulls the image of every app / job that names it as its registry identity (the first pull happens before an app''s own identity exists)' 'tools\setup\New-PimHostingPrerequisites.ps1 step 5b (identity + grant, read back)')
+        # ---- sqlsetup (the private-SQL setup identity id-pim-sqlsetup; id-pim-sql-<token> at an existing install) -- private SQL
+        # only. Its SQL admin / group membership are outside the format: Get-PimRightsOutOfFormatRows.
+        (& $r 'sqlsetup' 'key-vault-secrets-officer@first-superadmin-secret' 'azure-rbac' 'Key Vault Secrets Officer' 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7' 'resource' 'the ONE secret pim-first-superadmin in the install''s own Key Vault (never the vault); TEMPORARY -- removed once the first SuperAdmin is seeded' 'feature' 'private-sql' 'Seeds the first SuperAdmin at a private-SQL install' 'engine\_shared\PIM-FirstAdminSeed.ps1 (grant + read back); tools\pim-engine\dbinit-job-entry.ps1 (removal), Invoke-PimFirstAdminGrantTrim')
         # ---- hybrid-worker: NO Azure role (UPDATE-SIGNED-ONLY-1 removed the source-container Storage Blob Data Reader;
         # Remove-PimHybridWorker.ps1 takes an old grant off). Its rights are Graph (Get-PimRightsHybridWorkerGraphSet) + SQL +
         # Active Directory delegations, the last two outside the format.
@@ -465,6 +474,35 @@ function Get-PimRightsIdentityCatalog {
         [ordered]@{ role = 'image-patch';   codeRole = 'image-patch';   oldNames = @();        graph = '';              when = 'always';  featureKey = '';          internetFacing = $false; placement = 'invardia-build' }
         [ordered]@{ role = 'events';        codeRole = 'events';        oldNames = @();        graph = '';              when = 'always';  featureKey = '';          internetFacing = $false; placement = 'invardia-build' }
         [ordered]@{ role = 'hybrid-worker'; codeRole = 'hybrid-worker'; oldNames = @();        graph = 'hybrid-worker'; when = 'feature'; featureKey = 'hybrid.ad'; internetFacing = $false; placement = 'hybrid-server' }
+        # NAMING-PROGRAMME-1 (framework naming-standard.json roles 'pull' / 'sqlsetup', Invardia 2026-12-12; PERMISSIONS-DECLARED-1):
+        # the install's two SHARED user-assigned identities, created by the hosting prerequisites (tools\setup\
+        # New-PimHostingPrerequisites.ps1), not by the identity move -- placement 'install-shared' (no role moves ONTO them, so
+        # the identity move's rights map does not hold them). Existing installs carry the old names id-pim-<token> /
+        # id-pim-sql-<token> until the programme's rename run (PIM-InstallNames.ps1 Select-PimInstallIdentity).
+        [ordered]@{ role = 'pull';     codeRole = 'pull';     oldNames = @();                  graph = '';         when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install-shared' }
+        [ordered]@{ role = 'sqlsetup'; codeRole = 'sqlsetup'; oldNames = @();                  graph = '';         when = 'feature'; featureKey = 'private-sql';  internetFacing = $false; placement = 'install-shared' }
+    )
+}
+
+function Get-PimRightsOutOfFormatRows {
+    <#
+      PURE. LITERAL. NAMING-PROGRAMME-1 / PERMISSIONS-DECLARED-1: rights PIM's code gives an identity that the invardia-rights/1
+      format has NO kind for (a SQL server's Entra admin, a group membership) -- declared HERE, next to the list, so every right
+      of the SQL setup identity is declared; never written into the list's JSON (its kinds are fixed: Get-PimRightsListAllowedValues).
+      Keys: identity (a role of Get-PimRightsIdentityCatalog), key, kind ('sql' | 'group-membership'), role, scope, when,
+      featureKey, feature, source.
+    #>
+    return @(
+        [ordered]@{ identity = 'sqlsetup'; key = 'entra-admin@sql-server'; kind = 'sql'; role = 'Entra admin of the SQL server'
+                    scope = 'the install''s SQL server sql-pim-<token> only; only when the server''s Entra admin is NOT the SQL admin group (single-principal design: no group rights, or -SkipSqlAdminGroup)'
+                    when = 'feature'; featureKey = 'private-sql'
+                    feature = 'The in-network database job administers a private SQL server the deploy host cannot reach (contained users, schema, access model)'
+                    source = 'tools\setup\New-PimHostingPrerequisites.ps1 step 6a (created as the admin / kept or moved back, read back)' }
+        [ordered]@{ identity = 'sqlsetup'; key = 'member@sql-admin-group'; kind = 'group-membership'; role = 'direct member of grp-pim-sql-admins'
+                    scope = 'the SQL admin group that is the Entra admin of the install''s SQL server sql-pim-<token>'
+                    when = 'feature'; featureKey = 'private-sql'
+                    feature = 'The database job creates the contained users, the schema and the access model as a member of the SQL admin group'
+                    source = 'tools\setup\New-PimHostingPrerequisites.ps1 step 6a (Invoke-PimSqlAdminGroupStep -ExtraMembers); engine\_shared\PIM-DbInitMembership.ps1' }
     )
 }
 

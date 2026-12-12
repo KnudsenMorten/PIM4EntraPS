@@ -244,6 +244,9 @@ function Get-PimIdentityMoveSources {
     if ($sysPid -and "$(Get-PimIdentityMoveField $ident 'type')" -match '(?i)SystemAssigned') {
         $src.Add(@{ kind = 'system'; name = "$(Get-PimIdentityMoveField $Resource 'name') (system-assigned)"; id = 'system'; principalId = $sysPid; clientId = '' })
     }
+    # NAMING-PROGRAMME-1 (2026-12-12): the install's SHARED identities -- the image-pull identity (id-pim-pull; id-pim-<token> at
+    # an existing install) and the private-SQL setup identity (id-pim-sqlsetup; id-pim-sql-<token>) -- are no role's target, so
+    # a role moves OFF them exactly as before (standard and old name alike); they are deliberately NOT in this list.
     $stdTargets = @('web', 'engine', 'updater', 'downlink', 'publish', 'requests', 'mcp', 'dbinit', 'asbuilt') | ForEach-Object { Get-PimIdentityMoveTargetName -Role $_ }
     foreach ($pair in @(Get-PimIdentityMoveMapPairs (Get-PimIdentityMoveField $ident 'userAssignedIdentities'))) {
         $id = "$($pair.key)"; $leaf = @($id -split '/' | Where-Object { $_ })[-1]

@@ -50,8 +50,8 @@ still carry.
 | The access-request broker (RFA option) | `ca-pim-rfa` | `ca-pim-requests` (some installations) | `id-pim-requests` |
 | The baseline-publish job (MSP managing tenant) | `caj-pim-publish` | `ca-pim-publish` | `id-pim-publish` |
 | The downlink job (MSP managed tenant) | `caj-pim-downlink` | `ca-pim-downlink-s6` | `id-pim-downlink` |
-| The image-pull identity (shared) | -- | -- | `id-pim-<token>` (the installation's short token), until each part pulls with its own identity |
-| The private-SQL setup identity (private SQL only) | -- | -- | `id-pim-sql-<token>` |
+| The image-pull identity (shared) | -- | -- | `id-pim-pull` (installations made earlier may still show `id-pim-<token>`, the installation's short token, until the rename run); it only pulls images, until each part pulls with its own identity |
+| The private-SQL setup identity (private SQL only) | -- | -- | `id-pim-sqlsetup` (installations made earlier may still show `id-pim-sql-<token>` until the rename run) |
 <!-- /naming-table -->
 
 Other names: the resource group is `rg-pim` (or a name you choose), the SQL admin group `grp-pim-sql-admins`; the SQL

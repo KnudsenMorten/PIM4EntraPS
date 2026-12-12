@@ -333,7 +333,7 @@ param(
     # rule above -- every S1..S6 scenario in the estate is a Container Apps deployment.
     [switch]$NotHosted,
     # The user-assigned identity that holds AcrPull, created by New-PimHostingPrerequisites as
-    # 'id-pim-<token>'. Setup-PimContainers refuses to create apps without it (the alternative is
+    # 'id-pim-pull' (NAMING-PROGRAMME-1, 2026-12-12; an installation made earlier: 'id-pim-<token>'). Setup-PimContainers refuses to create apps without it (the alternative is
     # enabling the ACR admin account, which this design deliberately does not do -- BUG-42 was apps
     # attached to a user identity but told to pull with the SYSTEM one). The orchestrator could not
     # pass it, so INFRA failed after creating the ACA environment: a half-built environment.
@@ -1366,6 +1366,30 @@ function Get-EffectiveImageTag {
     return 'latest'
 }
 
+function Get-PimDeployInstallToken {
+    # The installation token: -PrereqToken, else the one the registry name carries (acrpim<token>), else ''.
+    if ("$PrereqToken".Trim()) { return "$PrereqToken".Trim() }
+    if ("$AcrName".Trim() -match '^acrpim(?<t>[a-z0-9]+)$') { return $Matches['t'] }
+    return ''
+}
+
+function Resolve-PimDeployInstallIdentity {
+    <#
+      NAMING-PROGRAMME-1 (framework naming-standard.json roles 'pull' / 'sqlsetup', 2026-12-12): the install's image-pull or
+      private-SQL setup identity, READ from Azure in the one order every reader uses (engine\_shared\PIM-InstallNames.ps1
+      Get-PimInstallIdentityCandidates): -Preferred (a name the caller passed), the standard name (id-pim-pull /
+      id-pim-sqlsetup -- a NEW install), the old name from the token (id-pim-<token> / id-pim-sql-<token> -- an EXISTING install,
+      renamed only by the programme's rename run). Returns the ARM identity object, or $null when none exists / no read.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('pull', 'sqlsetup')][string]$Role, [string]$Preferred = '')
+    if (-not (Test-PimDeployRest) -or -not "$ResourceGroup".Trim() -or -not "$SubscriptionId".Trim()) { return $null }
+    foreach ($n in @(Get-PimInstallIdentityCandidates -Role $Role -Token (Get-PimDeployInstallToken) -Preferred $Preferred)) {
+        $o = Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $n -ErrorAsNull
+        if ("$($o.id)".Trim() -match '^/subscriptions/') { return $o }
+    }
+    return $null
+}
+
 function Test-HostingPrereqsPresent {
     <#
       BUG-68 -- the `prereq` fact. New-PimHostingPrerequisites creates, in order: resource group,
@@ -1425,15 +1449,30 @@ function Test-HostingPrereqsPresent {
                 # SPN looks identically "administered" to one whose admin is the identity, and only
                 # the second one can be reached from inside the VNet.
                 if ($SqlPrivateEndpoint) {
-                    $sqlUamiName = "id-pim-sql-$PrereqToken"
-                    $sqlUamiOid  = "$((Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $sqlUamiName -ErrorAsNull).properties.principalId)"
+                    # NAMING-PROGRAMME-1: id-pim-sqlsetup first (a new install), then the old id-pim-sql-<token> (an existing one)
+                    $sqlUamiObj  = Resolve-PimDeployInstallIdentity -Role sqlsetup
+                    $sqlUamiName = if ($sqlUamiObj) { "$($sqlUamiObj.name)" } else { (@(Get-PimInstallIdentityCandidates -Role sqlsetup -Token (Get-PimDeployInstallToken)) -join "' / '") }
+                    $sqlUamiOid  = "$($sqlUamiObj.properties.principalId)"
                     if (-not "$sqlUamiOid".Trim()) {
-                        Write-Host "  prereq: -SqlPrivateEndpoint is set but the SQL admin identity '$sqlUamiName' does NOT exist -- nothing inside the environment could create its database users; re-running PREREQ." -ForegroundColor Yellow
+                        Write-Host "  prereq: -SqlPrivateEndpoint is set but the SQL setup identity '$sqlUamiName' does NOT exist -- nothing inside the environment could create its database users; re-running PREREQ." -ForegroundColor Yellow
                         return $false
                     }
-                    $curAdmin = "$(@(Get-PimArmSqlAdmins -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Server $srv)[0].sid)"
-                    if ("$curAdmin".Trim() -ne "$sqlUamiOid".Trim()) {
-                        Write-Host "  prereq: the Entra admin on '$srv' is '$curAdmin', not '$sqlUamiName' -- the in-cloud bootstrap would authenticate as an identity with no rights; re-running PREREQ." -ForegroundColor Yellow
+                    # 🔴 FIXED 2026-12-12 (NAMING-PROGRAMME-1 rule 4): the probe compared the admin SID with the identity's object id
+                    # only, so a server administered by the SQL admin GROUP (the model since 2026-09-15) with the setup identity
+                    # as its member always read "not current" and re-ran prereq. Group admin + membership IS current.
+                    $admin0   = @(Get-PimArmSqlAdmins -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Server $srv)[0]
+                    $curAdmin = "$($admin0.sid)".Trim()
+                    $members  = $null
+                    if ($curAdmin -and $curAdmin -ine "$sqlUamiOid".Trim() -and "$($admin0.login)".Trim() -ieq "$SqlAdminGroupName".Trim()) {
+                        try { $members = @(@(Invoke-PimSetupGraph -Path "/groups/$curAdmin/members?`$select=id" -All) | Where-Object { $_ } | ForEach-Object { "$($_.id)" }) } catch { $members = $null }
+                    }
+                    $adminCur = Test-PimSqlSetupAdminCurrent -AdminSid $curAdmin -AdminLogin "$($admin0.login)" -SetupObjectId $sqlUamiOid -GroupName $SqlAdminGroupName -GroupMemberIds $members
+                    if ($null -eq $adminCur) {
+                        Write-Host "  prereq: the Entra admin on '$srv' is the group '$SqlAdminGroupName', but its members could not be read -- '$sqlUamiName' membership UNDETERMINED; re-running PREREQ." -ForegroundColor Yellow
+                        return $null
+                    }
+                    if (-not $adminCur) {
+                        Write-Host "  prereq: the Entra admin on '$srv' is '$curAdmin', neither '$sqlUamiName' nor the group '$SqlAdminGroupName' holding it -- the in-cloud bootstrap would authenticate as an identity with no rights; re-running PREREQ." -ForegroundColor Yellow
                         return $false
                     }
                     $pe = "$((Get-PimArmPrivateEndpoint -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name "pe-$srv" -ErrorAsNull).id)"
@@ -1699,7 +1738,12 @@ if (-not $ValidateOnly) {
         # (no resource group), and reading these first is what makes the plan legible.
         # $PrereqIdentityName defaults to the script's own convention so the probe tests the REAL
         # identity rather than an empty name that would always read "missing".
-        if (-not "$PrereqIdentityName".Trim() -and "$PrereqToken".Trim()) { $PrereqIdentityName = "id-pim-$PrereqToken" }
+        # NAMING-PROGRAMME-1: the EXISTING one, in order (id-pim-pull, then an existing install's id-pim-<token>); none = a new
+        # install, whose prereq creates id-pim-pull -- so the probe looks for that one.
+        if (-not "$PrereqIdentityName".Trim()) {
+            $pullObj0 = Resolve-PimDeployInstallIdentity -Role pull
+            $PrereqIdentityName = if ($pullObj0) { "$($pullObj0.name)" } else { Get-PimPullIdentityName }
+        }
         $prereqOk = Test-HostingPrereqsPresent
         $facts['prereq'] = if ($null -eq $prereqOk) { $true } else { -not $prereqOk }             # missing => needed
 
@@ -2391,21 +2435,27 @@ function Invoke-DefaultStepRunner {
             # 2026-10-10 (a customer's RESUME after a partial first run): the name was empty on the resume path, so nothing was
             # resolved and the refusal fired although id-pim-<token> existed. The name now falls back to the token, then to the
             # registry name (acrpim<token>), and last to the ONE 'id-pim-*' identity in the resource group (not id-pim-sql-*).
-            $pullName = "$PrereqIdentityName".Trim()
-            if (-not $pullName -and "$PrereqToken".Trim()) { $pullName = "id-pim-$("$PrereqToken".Trim())" }
-            if (-not $pullName -and "$AcrName".Trim() -match '^acrpim(?<t>[a-z0-9]+)$') { $pullName = "id-pim-$($Matches['t'])" }
+            # NAMING-PROGRAMME-1 (2026-12-12): ORDERED and EXPLICIT -- the name prereq published / the caller passed, the standard
+            # id-pim-pull (a new install), the old id-pim-<token> (token from -PrereqToken or acrpim<token>; an existing install),
+            # and last the ONE identity matching the OLD pattern (^id-pim-[a-z]*[0-9][a-z0-9]*$) -- which can never be a standard
+            # role identity (id-pim-web / -engine / -docs / -dbinit / -updater / -sqlsetup ...: refused by name, and no role
+            # word has a digit), nor the SQL setup identity id-pim-sql-*.
+            $pullPref = if ("$($global:PIM_PullIdentityName)".Trim()) { "$($global:PIM_PullIdentityName)".Trim() } else { "$PrereqIdentityName".Trim() }
+            $pullName = $pullPref
             if (-not "$RegistryIdentityResourceId".Trim() -and "$ResourceGroup".Trim() -and "$SubscriptionId".Trim() -and (Test-PimDeployRest)) {
                 $derivedPull = ''
-                if ($pullName) { $derivedPull = "$((Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $pullName -ErrorAsNull).id)" }
+                $pullObj = Resolve-PimDeployInstallIdentity -Role pull -Preferred $pullPref
+                if ($pullObj) { $derivedPull = "$($pullObj.id)"; $pullName = "$($pullObj.name)" }
                 if ("$derivedPull".Trim() -notmatch '^/subscriptions/') {
-                    $ids = @(Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities" -ApiVersion (Get-PimSetupApiVersion msi) -All -ErrorAsNull |
-                             Where-Object { $_ -and "$($_.name)" -match '^id-pim-' -and "$($_.name)" -notmatch '^id-pim-(sql-|asbuilt|web$|engine$|updater$|mcp$)' })   # never the as-built job's identity (a managed-tenant install), nor a CR5 per-role identity
-                    if ($ids.Count -eq 1) { $derivedPull = "$($ids[0].id)"; $pullName = "$($ids[0].name)" }
+                    $ids = @(Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities" -ApiVersion (Get-PimSetupApiVersion msi) -All -ErrorAsNull | Where-Object { $_ })
+                    $selPull = Select-PimInstallIdentity -Role pull -Identities $ids -Token (Get-PimDeployInstallToken)
+                    if ($selPull.identity) { $derivedPull = "$($selPull.identity.id)"; $pullName = "$($selPull.name)" }
+                    elseif ($selPull.note) { Write-Host "    pull identity: $($selPull.note)" -ForegroundColor Yellow }
                 }
                 if ("$derivedPull".Trim() -match '^/subscriptions/') {
                     $RegistryIdentityResourceId = "$derivedPull".Trim()
                     Write-Host "    pull identity: $pullName (resolved -- no -RegistryIdentityResourceId needed)" -ForegroundColor DarkGray
-                } else { Write-Host "    pull identity: NOT found in $ResourceGroup (looked for '$pullName' and any id-pim-*)" -ForegroundColor Yellow }
+                } else { Write-Host "    pull identity: NOT found in $ResourceGroup (looked for $(@(Get-PimInstallIdentityCandidates -Role pull -Token (Get-PimDeployInstallToken) -Preferred $pullPref) -join ', ') and one old id-pim-<token>)" -ForegroundColor Yellow }
             }
             $registryIdentity = @{}
             if ($RegistryIdentityResourceId) { $registryIdentity['RegistryIdentityResourceId'] = $RegistryIdentityResourceId }
@@ -2512,9 +2562,11 @@ function Invoke-DefaultStepRunner {
                         # id would be impossible anyway, but even the resource id must be READ: handing
                         # the bootstrap job a well-formed id for an identity that does not exist turns
                         # this clear refusal into a container that starts and cannot authenticate.
-                        if (-not $dbInit.ContainsKey('SqlAdminIdentityClientId') -and "$PrereqToken".Trim() -and "$ResourceGroup".Trim() -and "$SubscriptionId".Trim() -and (Test-PimDeployRest)) {
-                            $sqlIdName = "id-pim-sql-$PrereqToken"
-                            $sqlIdObj  = Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $sqlIdName -ErrorAsNull
+                        # NAMING-PROGRAMME-1: id-pim-sqlsetup (a new install) first, then the old id-pim-sql-<token> (an existing one)
+                        $sqlIdLooked = @(Get-PimInstallIdentityCandidates -Role sqlsetup -Token (Get-PimDeployInstallToken)) -join "' / '"
+                        if (-not $dbInit.ContainsKey('SqlAdminIdentityClientId') -and "$ResourceGroup".Trim() -and "$SubscriptionId".Trim() -and (Test-PimDeployRest)) {
+                            $sqlIdObj  = Resolve-PimDeployInstallIdentity -Role sqlsetup
+                            $sqlIdName = "$($sqlIdObj.name)"
                             $sqlIdRes  = "$($sqlIdObj.id)"
                             $sqlIdCid  = "$($sqlIdObj.properties.clientId)"
                             if ("$sqlIdRes".Trim() -match '^/subscriptions/' -and "$sqlIdCid".Trim()) {
@@ -2525,7 +2577,7 @@ function Invoke-DefaultStepRunner {
                         }
                         if (-not $dbInit.ContainsKey('SqlAdminIdentityClientId')) {
                             throw ('-SqlPrivateEndpoint is set, so the database users must be created from inside the ' +
-                                   "environment -- but the SQL admin identity 'id-pim-sql-$PrereqToken' could not be found " +
+                                   "environment -- but the SQL setup identity ('$sqlIdLooked') could not be found " +
                                    "in '$ResourceGroup', and prereq did not publish one. Run prereq in the same " +
                                    'invocation, or pass the identity explicitly. Refusing to create a bootstrap job ' +
                                    'that would authenticate as the wrong identity.')

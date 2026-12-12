@@ -20,6 +20,8 @@ Set-StrictMode -Off
 
 function Get-PimDbInitJobEntryPath { return '/app/PIM4EntraPS/tools/pim-engine/dbinit-job-entry.ps1' }
 function Get-PimDbInitIdentityNameDefault { if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { return (Get-PimInstallName -Role dbinitIdentity) }; return 'id-pim-dbinit' }
+# NAMING-PROGRAMME-1: the standard private-SQL setup identity (PIM-InstallNames.ps1 when loaded; the same literal otherwise)
+function Get-PimDbInitSqlSetupIdentityName { if (Get-Command Get-PimSqlSetupIdentityName -ErrorAction SilentlyContinue) { return (Get-PimSqlSetupIdentityName) }; return 'id-pim-sqlsetup' }
 function Get-PimDbInitEnvAllowList {
     # PURE. The only settings a database job definition may carry (a literal-returning function: child-scope safe).
     return @('PIM_SqlServer', 'PIM_SqlDatabase', 'PIM_DBINIT_PRINCIPALS', 'PIM_DBINIT_SCHEMA', 'PIM_DBINIT_SQL_ACCESS', 'PIM_DBINIT_MI_CLIENT_ID',
@@ -163,7 +165,8 @@ function Resolve-PimDbInitIdentity {
       PURE. Which identity the database job runs as:
         keep    the job EXISTS -> its identities are untouched (the one it signs in with: PIM_DBINIT_MI_CLIENT_ID among the
                 user-assigned identities it carries)
-        reuse   -DedicatedName (id-pim-dbinit) already in the resource group, or EXACTLY ONE ^id-pim-sql(-|$) identity there
+        reuse   -DedicatedName (id-pim-dbinit) already in the resource group, else the SQL setup identity id-pim-sqlsetup
+                (NAMING-PROGRAMME-1), else EXACTLY ONE old ^id-pim-sql(-|$) identity there
         create  -DedicatedName
         refuse  the dedicated identity exists but an app carries it -- nothing is chosen
       An identity the Manager app or ANY container app carries (-Carried: resource ids) is NEVER chosen (internal's shared
@@ -200,6 +203,14 @@ function Resolve-PimDbInitIdentity {
         }
         $out.action = 'reuse'; $out.dedicated = $true; & $pick $ded "the dedicated identity $DedicatedName already exists"
         return (& $fin)
+    }
+    # NAMING-PROGRAMME-1 (2026-12-12): the private-SQL setup identity is id-pim-sqlsetup at a NEW install (the standard name,
+    # PIM-InstallNames.ps1 Get-PimSqlSetupIdentityName) -- read FIRST; an existing install keeps its old id-pim-sql-<token>
+    # until the rename run, so the ONE old ^id-pim-sql(-|$) identity is the fallback (id-pim-sqlsetup never matches it).
+    $sqlStd = @($ids | Where-Object { (& $leaf (Get-PimDbInitObjField $_ 'id')) -ieq (Get-PimDbInitSqlSetupIdentityName) })[0]
+    if ($sqlStd) {
+        if (& $isCarried (Get-PimDbInitObjField $sqlStd 'id')) { [void]$notes.Add("$(Get-PimDbInitSqlSetupIdentityName) is carried by a container app -- not used") }
+        else { $out.action = 'reuse'; & $pick $sqlStd "the install's SQL setup identity $(Get-PimDbInitSqlSetupIdentityName) is reused"; return (& $fin) }
     }
     $sql = @($ids | Where-Object { (& $leaf (Get-PimDbInitObjField $_ 'id')) -match '^(?i)id-pim-sql(-|$)' })
     if ($sql.Count -eq 1) {

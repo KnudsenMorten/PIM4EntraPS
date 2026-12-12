@@ -2088,8 +2088,10 @@ A domain-joined **Azure VM** (Windows Server 2022 Azure Edition Core, system-ass
 (cutting the peering isolates it) — **or** the customer's own **on-premises Windows server that is Azure Arc-enabled**
 (see *The on-premises worker (Azure Arc)* below). It
 replaces the older "PIM for Active Directory" scripts and runs the same scheduler as the cloud engine, with its own
-scheduler instances, so its state and lease never collide with the main tick. SQL, Graph (read) and the source store are
-reached with the server's managed identity; Active Directory is written by **group managed service accounts** only — no
+scheduler instances, so its state and lease never collide with the main tick. SQL and Graph (read) are reached with the
+server's managed identity. Updates come only as the signed Invardia release of the worker's update ring: the worker asks
+Invardia for its ring's manifest, verifies the signature with the keys already installed, and checks the archive's hash
+before it installs (no storage container, no storage right). Active Directory is written by **group managed service accounts** only — no
 password, secret or certificate on the server. No gallery PowerShell module on the worker: only the in-box Windows
 ScheduledTasks and CimCmdlets modules (owner-approved 2026-10-10) for its scheduled tasks and the domain-join check.
 
@@ -2107,7 +2109,7 @@ verify. Arc: the same without infrastructure, peering, egress and join.
 **Network — never a public IP.** The worker can write Tier-0 groups, so it is a Tier-0 machine:
 - its NIC carries **no public IP**;
 - its subnet's NSG denies all inbound, and it is managed through Azure run-command only;
-- outbound traffic (Graph, SQL, the source store, Windows Update) leaves through a **NAT gateway** on its subnet, with
+- outbound traffic (Graph, SQL, Invardia for signed updates, Windows Update) leaves through a **NAT gateway** on its subnet, with
   Azure's implicit default outbound access switched off.
 
 `New-PimHybridWorkerInfra.ps1` builds it that way (`-Egress NatGateway`, the default; `-Egress None` when the network
@@ -2287,7 +2289,7 @@ server is reached differ:
   with the path of a one-time key file; the caller reads the file and asks again with its content. The shared token
   client recognises an Arc host (those variables without App Service's `IDENTITY_HEADER`, or the `himds` service), checks
   that the named file is a `.key` directly in the agent's token folder (at most 4 KB) before reading it, and bypasses any
-  system proxy for the local call. One path for every audience the worker uses (SQL, Graph, the source store). The
+  system proxy for the local call. One path for every audience the worker uses (SQL, Graph). The
   Azure VM (IMDS) and Container Apps paths are unchanged.
 - **Who may read the key file.** Only local Administrators and the local group **Hybrid agent extension applications**
   (created by the Arc agent). The worker's tasks run as the gMSAs, so Configure adds each worker gMSA to that group —
@@ -11484,7 +11486,7 @@ suite remains the gate of a feature release.
 | # | Who | Identity | Credential | Where it lives |
 |---|---|---|---|---|
 | 1 | Manager, tick, update, downlink → Graph, ARM, SQL, Log Analytics | **system-assigned managed identity** | **none** | nowhere |
-| 2 | Container image pull from ACR | **user-assigned MI** (`id-pim-<token>`) | **none** | nowhere |
+| 2 | Container image pull from ACR | **user-assigned MI** (`id-pim-pull`; installations made before 2026-12-12: `id-pim-<token>`), AcrPull on the registry is its only right | **none** | nowhere |
 | 3 | **Sign-in** (Container Apps built-in auth) | app registration | **client secret** | ACA secret, referenced by name |
 | 4 | **Invardia Support app** (support work) | SPN | **client secret** | the customer's Key Vault |
 | 5 | Deploy / onboarding | SPN | **client secret** | the customer's Key Vault |
@@ -11611,8 +11613,7 @@ environment whose admin cannot be used unattended can then never be fixed unatte
 | Member | Why |
 |---|---|
 | the nightly updater's managed identity (`ca-pim-update`) | applies additive schema changes before a roll |
-| the environment's user-assigned identity (`id-pim-<token>`) | the environment's own standing identity |
-| the in-network SQL identity (`id-pim-sql-<token>`), private SQL only | the in-cloud database bootstrap runs as it |
+| the in-network SQL setup identity (`id-pim-sqlsetup`; earlier installations: `id-pim-sql-<token>`), private SQL only | the in-cloud database bootstrap runs as it |
 | the deploy identity | creates contained users and applies the schema from the deploy host on public SQL |
 | the Invardia Support app, when given (`-SupportAppId` / `-SupportObjectId`; the old `-TroubleshootingAppId` / `-TroubleshootingObjectId` still work) | support access, used only when support works on the environment |
 | whoever was admin before converging | converging never takes access away |
@@ -12915,6 +12916,17 @@ each runs as its own user-assigned identity `id-pim-<role>`; the Installation do
 The web apps keep `ca-pim-manager` and `ca-pim-rfa`. Because the updater's as-built step creates the documentation
 identity named by the record and attaches the job to it on every update, the record's `asbuiltIdentity` is set to
 `id-pim-docs` in the same step that moves the job, and the product default is `id-pim-docs`, so no update moves it back.
+
+**The two shared identities (2026-12-12).** An installation has two user-assigned identities that no job owns. The
+image-pull identity `id-pim-pull` pulls the image for every app and job that names it as its registry identity (the first
+pull happens before an app's own identity exists); its only right is AcrPull on the installation's own registry -- it is
+never a member of the SQL admin group, never Reader on a job and never a database user. The private-SQL setup identity
+`id-pim-sqlsetup` exists only with a private SQL server: it is the server's Entra admin, or a member of the SQL admin
+group when the group is the admin, and holds the temporary Key Vault Secrets Officer on the one first-SuperAdmin secret
+until the first SuperAdmin is seeded. A new installation creates these names. An existing installation keeps its earlier
+names (`id-pim-<token>`, `id-pim-sql-<token>`) until the naming programme's rename run moves it; every lookup reads the
+standard name first, then the earlier name, and never takes another role's identity for one of them. A pull job deployed
+without its own identity uses the image-pull identity only to pull its image and signs in as its own system identity.
 
 **The job rename step** (`Rename-PimJobs.ps1`, library `PIM-JobRename.ps1`). Azure cannot rename a job, so each one is
 re-created: plan first (read-only), then per role: create the new job with the same specification and identity (manual

@@ -691,8 +691,9 @@ function Invoke-PimSqlAdminGroupStep {
     <#
       Resolve WHO belongs in the group for one environment, then Invoke-PimSqlAdminGroup. Used by the
       script and by both deploy scripts, so the member list cannot differ between them.
-        environment identity : ONLY when -EnvironmentIdentityName names it (PIM 100.156 B / framework 12.23 P5: not discovered)
-        SQL identity         : -SqlAdminIdentityName, else the one id-pim-sql-* in the group (private SQL)
+        environment identity : NEVER (PIM 100.156 B / framework 12.23 P5; NAMING-PROGRAMME-1 1b: the image-pull identity holds
+                               AcrPull only -- -EnvironmentIdentityName still binds and is refused with a note)
+        SQL identity         : -SqlAdminIdentityName, else id-pim-sqlsetup, else the one old id-pim-sql-<token> in the group (private SQL)
         updater identity     : -UpdateJobName's system-assigned identity, when the job exists AND
                                Get-PimSqlAdminGroupKeepsUpdater (the one switch) says so
         Invardia Support app : -SupportAppId / -SupportObjectId (old names -TroubleshootingAppId / -TroubleshootingObjectId still bind)
@@ -751,11 +752,20 @@ function Invoke-PimSqlAdminGroupStep {
             if (-not $pid0) { [void]$resolveProblems.Add("$What '$($hit[0].name)' has no principalId"); return }
             [void]$members.Add([pscustomobject]@{ objectId = $pid0; label = "$What $($hit[0].name)" })
         }
-        # PIM 100.156 B (framework 12.23 P5): the environment identity id-pim-<token> only pulls the image -- it is no
-        # longer discovered (re-adding it would undo the cut-over that took it out). Named explicitly, it is still added.
-        if ("$EnvironmentIdentityName".Trim()) { & $pick $EnvironmentIdentityName '^(?i)id-pim-' '^(?i)id-pim-sql-' 'environment identity' }
-        else { [void]$resolveNotes.Add('the environment identity id-pim-<token> is not a member (it only pulls the image; framework 12.23 P5)') }
-        & $pick $SqlAdminIdentityName '^(?i)id-pim-sql-' '' 'SQL identity'
+        # PIM 100.156 B (framework 12.23 P5): the environment identity only pulls the image -- it is not discovered.
+        # NAMING-PROGRAMME-1 (Invardia-agreed 2026-12-12, point 1b): it is NEVER added either, also not when named: the image-pull
+        # identity (id-pim-pull; id-pim-<token> at an existing install) holds AcrPull on the registry and nothing else. A
+        # membership it already holds is NOT removed here (RIGHTS-1 point 4: report, never remove) -- the note says so.
+        if ("$EnvironmentIdentityName".Trim()) { [void]$resolveNotes.Add("-EnvironmentIdentityName '$("$EnvironmentIdentityName".Trim())' is NOT added: the image-pull identity only pulls the image (AcrPull on the registry, its only right; NAMING-PROGRAMME-1). A membership it already holds is reported, never removed here.") }
+        else { [void]$resolveNotes.Add('the image-pull identity (id-pim-pull / id-pim-<token>) is not a member (it only pulls the image; framework 12.23 P5)') }
+        # The SQL setup identity: -SqlAdminIdentityName when named; else the standard id-pim-sqlsetup (a new install) FIRST, then
+        # the ONE old id-pim-sql-<token> (an existing install, renamed only by the programme's rename run).
+        if ("$SqlAdminIdentityName".Trim()) { & $pick $SqlAdminIdentityName '' '' 'SQL identity' }
+        else {
+            $sqlStdName = if (Get-Command Get-PimSqlSetupIdentityName -ErrorAction SilentlyContinue) { Get-PimSqlSetupIdentityName } else { 'id-pim-sqlsetup' }
+            if (@($uamis | Where-Object { "$($_.name)" -ieq $sqlStdName }).Count) { & $pick $sqlStdName '' '' 'SQL identity' }
+            else { & $pick '' '^(?i)id-pim-sql-[a-z0-9]+$' '' 'SQL identity' }
+        }
     }
     if ("$UpdateJobName".Trim() -and -not (Get-PimSqlAdminGroupKeepsUpdater)) {
         [void]$resolveNotes.Add("$("$UpdateJobName".Trim()) is not a member: the updater reaches the store as its own contained user (db_owner on PIM's database only; owner decision d4a324be)")

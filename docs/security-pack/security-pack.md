@@ -72,8 +72,8 @@ Every identity the product creates or uses, with its purpose and lifetime. Runti
 | The access-request broker (RFA option) | ca-pim-rfa | ca-pim-requests (some installations) | id-pim-requests |
 | The baseline-publish job (MSP managing tenant) | caj-pim-publish | ca-pim-publish | id-pim-publish |
 | The downlink job (MSP managed tenant) | caj-pim-downlink | ca-pim-downlink-s6 | id-pim-downlink |
-| The image-pull identity (shared) | -- | -- | id-pim-<token> (the installation's short token), until each part pulls with its own identity |
-| The private-SQL setup identity (private SQL only) | -- | -- | id-pim-sql-<token> |
+| The image-pull identity (shared) | -- | -- | id-pim-pull (installations made earlier may still show id-pim-<token>, the installation's short token, until the rename run); it only pulls images, until each part pulls with its own identity |
+| The private-SQL setup identity (private SQL only) | -- | -- | id-pim-sqlsetup (installations made earlier may still show id-pim-sql-<token> until the rename run) |
 <!-- /naming-table -->
 
 **Identities created or used**
@@ -83,7 +83,7 @@ Every identity the product creates or uses, with its purpose and lifetime. Runti
 | The engine | Managed identity of the engine job (its own user-assigned identity after the identity move; before it, the job's system-assigned identity) | Reads the tenant and applies the desired state | None (managed identity) | Lives as long as the job |
 | The Manager (web app) | Managed identity of the Manager app (its own user-assigned identity after the identity move; before it, the app's system-assigned identity) | Reads and stages changes in SQL; puts a wake message on the wake queue on Commit / Run now; holds no Microsoft Graph permission and no right on any job | None (managed identity) | Lives as long as the app |
 | The updater | Managed identity of the update job (its own user-assigned identity after the identity move; before it, the job's system-assigned identity) | Builds the new version in your registry and rolls the apps; applies schema; reads and reports the database job identity's membership of the SQL admin group (it adds no member) | None (managed identity) | Lives as long as the job |
-| The image-pull identity | User-assigned managed identity | Pulls images from your registry; attached to the Manager and jobs. No database access | None (managed identity) | Kept until the resource group is removed |
+| The image-pull identity | User-assigned managed identity | Pulls images from your registry; attached to the Manager and jobs. Its only right is AcrPull on your registry: no database access, no SQL admin group membership, no right on any job | None (managed identity) | Kept until the resource group is removed |
 | The private-SQL setup identity | User-assigned managed identity (private SQL only) | SQL administrator for the in-cloud schema bootstrap job | None (managed identity) | Kept until removed |
 | Downlink / baseline-publish / RFA broker jobs | System-assigned managed identities (MSP and access-request options only) | Pull or publish the MSP bundle; serve access requests | None (managed identity) | Lives as long as the job/app |
 | Manager sign-in app registration | App registration (built-in sign-in) | Entra sign-in to the Manager (OpenID Connect code flow + PKCE, 8 h fixed session); app assignment required | None -- the web app's managed identity is a federated credential on the registration (no secret, no certificate) | Until the Manager is removed |

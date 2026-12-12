@@ -410,3 +410,149 @@ function Invoke-PimInstallNamesIdentityStep {
     $lines.Add("install names verified: $want$(if ($m.changed) { ' (written)' } else { ' (already recorded)' })")
     return @{ ok = $true; changed = $m.changed; record = $back; lines = @($lines.ToArray()) }
 }
+
+# ---- NAMING-PROGRAMME-1 (framework naming-standard.json roles 'pull' + 'sqlsetup', Invardia 2026-12-12) -------------------
+# Two user-assigned identities of an install carry the installation token in their name today:
+#   the image-pull identity       id-pim-<token>      -> standard id-pim-pull      (its ONLY right: AcrPull on acrpim<token>)
+#   the private-SQL setup identity id-pim-sql-<token> -> standard id-pim-sqlsetup  (private SQL only: Entra admin of the SQL
+#                                                        server / member of grp-pim-sql-admins, the temporary Key Vault
+#                                                        Secrets Officer on the one secret pim-first-superadmin)
+# A NEW install creates the standard names. An EXISTING install keeps its old names until the programme's rename run moves
+# it -- never a code change. So every lookup below is ORDERED and EXPLICIT: (1) a name the caller already knows, (2) the
+# standard name, (3) the old name built from the token, (4) the ONE identity that matches the old name's pattern (never a
+# guess between several). The old-pattern step can never pick a standard role identity (id-pim-web, id-pim-docs, ...):
+# every standard name is refused by name first, and the pull pattern needs a digit (no standard role word has one).
+function Get-PimPullIdentityName { return 'id-pim-pull' }
+function Get-PimSqlSetupIdentityName { return 'id-pim-sqlsetup' }
+
+function Get-PimStandardIdentityNames {
+    <#
+      PURE. LITERAL. Every standard id-pim-<role> identity name PIM knows (framework naming-standard.json, pim-manager block),
+      plus the names PIM itself uses for a role today (id-pim-mcp, the docs role's earlier id-pim-asbuilt) -- none of these is
+      ever an install's pull or SQL setup identity by pattern.
+    #>
+    return @('id-pim-engine', 'id-pim-web', 'id-pim-updater', 'id-pim-mcp', 'id-pim-dbinit', 'id-pim-docs', 'id-pim-asbuilt',
+             'id-pim-publish', 'id-pim-downlink', 'id-pim-requests', 'id-pim-events', 'id-pim-image-patch', 'id-pim-hybrid-worker',
+             'id-pim-pull', 'id-pim-sqlsetup')
+}
+
+function Test-PimStandardIdentityName {
+    # PURE. Is -Name one of the standard / role identity names (case-insensitive)?
+    param([AllowEmptyString()][string]$Name)
+    $n = "$Name".Trim(); if (-not $n) { return $false }
+    return [bool](@(Get-PimStandardIdentityNames | Where-Object { $_ -ieq $n }).Count)
+}
+
+function Test-PimOldPullIdentityName {
+    <#
+      PURE. The OLD image-pull identity name id-pim-<token> (naming-standard.json oldNames pattern ^id-pim-[a-z]*[0-9][a-z0-9]*$).
+      Never a standard / role identity, never the SQL setup identity id-pim-sql-*. With -Token only id-pim-<token> itself.
+    #>
+    param([AllowEmptyString()][string]$Name, [AllowEmptyString()][string]$Token = '')
+    $n = "$Name".Trim().ToLowerInvariant()
+    if (-not $n -or (Test-PimStandardIdentityName $n) -or $n -like 'id-pim-sql*') { return $false }
+    $t = "$Token".Trim().ToLowerInvariant()
+    if ($t) { return ($n -ceq "id-pim-$t") }
+    return ($n -cmatch '^id-pim-[a-z]*[0-9][a-z0-9]*$')
+}
+
+function Test-PimOldSqlSetupIdentityName {
+    <#
+      PURE. The OLD private-SQL setup identity name id-pim-sql-<token> (naming-standard.json oldNames pattern
+      ^id-pim-sql-[a-z0-9]+$). Never a standard name. With -Token only id-pim-sql-<token> itself.
+    #>
+    param([AllowEmptyString()][string]$Name, [AllowEmptyString()][string]$Token = '')
+    $n = "$Name".Trim().ToLowerInvariant()
+    if (-not $n -or (Test-PimStandardIdentityName $n)) { return $false }
+    $t = "$Token".Trim().ToLowerInvariant()
+    if ($t) { return ($n -ceq "id-pim-sql-$t") }
+    return ($n -cmatch '^id-pim-sql-[a-z0-9]+$')
+}
+
+function Test-PimPullIdentityName {
+    # PURE. Is -Name an install's image-pull identity -- the standard id-pim-pull or an old id-pim-<token>?
+    param([AllowEmptyString()][string]$Name)
+    return ("$Name".Trim() -ieq (Get-PimPullIdentityName)) -or (Test-PimOldPullIdentityName -Name $Name)
+}
+
+function Test-PimSqlSetupIdentityName {
+    # PURE. Is -Name an install's private-SQL setup identity -- the standard id-pim-sqlsetup or an old id-pim-sql-<token>?
+    param([AllowEmptyString()][string]$Name)
+    return ("$Name".Trim() -ieq (Get-PimSqlSetupIdentityName)) -or (Test-PimOldSqlSetupIdentityName -Name $Name)
+}
+
+function Get-PimInstallIdentityCandidates {
+    <#
+      PURE. The names to look up, IN ORDER, for -Role pull | sqlsetup: -Preferred (a name the caller already knows), the
+      standard name, then the old name from -Token (id-pim-<token> / id-pim-sql-<token>; only when it is a valid old name --
+      a token that would spell a standard role name is never used).
+    #>
+    param([Parameter(Mandatory)][ValidateSet('pull', 'sqlsetup')][string]$Role, [AllowEmptyString()][string]$Token = '', [AllowEmptyString()][string]$Preferred = '')
+    $t = "$Token".Trim().ToLowerInvariant()
+    $out = New-Object System.Collections.Generic.List[string]
+    $add = { param($x) $x = "$x".Trim(); if ($x -and -not @($out | Where-Object { $_ -ieq $x }).Count) { [void]$out.Add($x) } }
+    & $add $Preferred
+    if ($Role -eq 'pull') {
+        & $add (Get-PimPullIdentityName)
+        if ($t -and (Test-PimOldPullIdentityName -Name "id-pim-$t" -Token $t)) { & $add "id-pim-$t" }
+    } else {
+        & $add (Get-PimSqlSetupIdentityName)
+        if ($t -and (Test-PimOldSqlSetupIdentityName -Name "id-pim-sql-$t" -Token $t)) { & $add "id-pim-sql-$t" }
+    }
+    return @($out.ToArray())
+}
+
+function Select-PimInstallIdentity {
+    <#
+      PURE. Pick the install's -Role pull | sqlsetup identity from -Identities (the resource group's user-assigned identities:
+      objects with name, or only id). Order: each Get-PimInstallIdentityCandidates name (exact, case-insensitive), then the
+      ONE identity matching the old pattern (more than one = none, with a note). -Exclude: names never chosen (e.g. an
+      identity a container app carries). Returns @{ identity; name; source = preferred|standard|old-name|old-pattern|'';
+      note }.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('pull', 'sqlsetup')][string]$Role, [AllowEmptyCollection()][object[]]$Identities = @(),
+          [AllowEmptyString()][string]$Token = '', [AllowEmptyString()][string]$Preferred = '', [AllowEmptyCollection()][string[]]$Exclude = @())
+    $nameOf = { param($o) $n = ''
+        if ($o -is [string]) { $n = $o } elseif ($o -is [System.Collections.IDictionary]) { $n = "$($o['name'])"; if (-not $n) { $n = "$($o['id'])" } }
+        elseif ($null -ne $o) { $n = "$($o.name)"; if (-not $n) { $n = "$($o.id)" } }
+        return (@("$n" -split '/' | Where-Object { $_ })[-1]) }
+    $ex = @($Exclude | Where-Object { "$_".Trim() } | ForEach-Object { (@("$_" -split '/' | Where-Object { $_ })[-1]).ToLowerInvariant() })
+    $ids = @(@($Identities) | Where-Object { $null -ne $_ -and "$(& $nameOf $_)".Trim() -and $ex -notcontains "$(& $nameOf $_)".ToLowerInvariant() })
+    $std = if ($Role -eq 'pull') { Get-PimPullIdentityName } else { Get-PimSqlSetupIdentityName }
+    $res = @{ identity = $null; name = ''; source = ''; note = '' }
+    foreach ($c in @(Get-PimInstallIdentityCandidates -Role $Role -Token $Token -Preferred $Preferred)) {
+        $hit = @($ids | Where-Object { "$(& $nameOf $_)" -ieq $c })[0]
+        if ($null -ne $hit) {
+            $res.identity = $hit; $res.name = "$(& $nameOf $hit)"
+            $res.source = if ("$Preferred".Trim() -and $c -ieq "$Preferred".Trim()) { 'preferred' } elseif ($c -ieq $std) { 'standard' } else { 'old-name' }
+            return $res
+        }
+    }
+    $pat = @($ids | Where-Object { $n = "$(& $nameOf $_)"; if ($Role -eq 'pull') { Test-PimOldPullIdentityName -Name $n } else { Test-PimOldSqlSetupIdentityName -Name $n } })
+    if ($pat.Count -eq 1) { $res.identity = $pat[0]; $res.name = "$(& $nameOf $pat[0])"; $res.source = 'old-pattern'; return $res }
+    $what = if ($Role -eq 'pull') { 'image-pull' } else { 'private-SQL setup' }
+    if ($pat.Count -gt 1) { $res.note = "$($pat.Count) old $what identities ($(@($pat | ForEach-Object { & $nameOf $_ }) -join ', ')) -- none is guessed; name it explicitly" }
+    else { $res.note = "no $what identity ($std or its old name) in the resource group" }
+    return $res
+}
+
+function Test-PimSqlSetupAdminCurrent {
+    <#
+      PURE. The deploy's freshness probe for a PRIVATE-SQL install (Invoke-PimDeployAll Test-HostingPrereqsPresent): is the
+      SQL server administered by the install's SQL setup identity? CURRENT when
+        (a) the server's Entra admin IS the setup identity (single-principal design), or
+        (b) the server's Entra admin is the SQL admin GROUP (by login = -GroupName, or the admin SID = -GroupObjectId) AND the
+            setup identity is a member of it (-GroupMemberIds: the group's member object ids, $null = not readable).
+      Returns $true (current), $false (not current) or $null (the group's members could not be read: undetermined).
+    #>
+    param([AllowEmptyString()][string]$AdminSid, [AllowEmptyString()][string]$AdminLogin, [AllowEmptyString()][string]$SetupObjectId,
+          [AllowEmptyString()][string]$GroupName = 'grp-pim-sql-admins', [AllowEmptyString()][string]$GroupObjectId = '',
+          [AllowNull()][object[]]$GroupMemberIds = $null)
+    $sid = "$AdminSid".Trim().ToLowerInvariant(); $oid = "$SetupObjectId".Trim().ToLowerInvariant()
+    if (-not $oid -or -not $sid) { return $false }
+    if ($sid -eq $oid) { return $true }
+    $isGroup = ("$GroupName".Trim() -and "$AdminLogin".Trim() -ieq "$GroupName".Trim()) -or ("$GroupObjectId".Trim() -and $sid -eq "$GroupObjectId".Trim().ToLowerInvariant())
+    if (-not $isGroup) { return $false }
+    if ($null -eq $GroupMemberIds) { return $null }
+    return [bool](@(@($GroupMemberIds) | Where-Object { "$_".Trim().ToLowerInvariant() -eq $oid }).Count)
+}

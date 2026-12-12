@@ -1,5 +1,18 @@
 # What's new in PIM Manager
 
+## 3.1.90 · 2026-12-12 · Fix-only
+
+A security fix for the hybrid worker server, and clearer names for two installation identities.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Hybrid worker server: tighter identity access** - On the hybrid worker server, only Windows and PIM Manager's own accounts can use the server's identity. Run each product on its own hybrid worker server.
+- **Clearer identity names for new installations** - New installations name the image pull identity id-pim-pull and the SQL setup identity id-pim-sqlsetup. Existing installations keep their current names and keep working.
+
 ## 3.1.89 · 2026-12-12 · Fix-only
 
 Fewer rights by default, secrets kept to PIM Manager's own names, your as-built document stays with you, and clearer alert mails.
@@ -267,7 +280,7 @@ The 15-minute security update check starts at your installation's first nightly 
 
 ### New features
 
-- **Security updates within 15 minutes** - From its first nightly update on this version, PIM Manager checks every 15 minutes for a security image update released to its ring and applies it at once. Afterwards only the images still in use are kept.
+- **Security check starts with the nightly update** - From its first nightly update on this version, PIM Manager checks every 15 minutes for a security image update released to its ring and applies it at once. Afterwards only the images still in use are kept.
 
 ### Fixes
 

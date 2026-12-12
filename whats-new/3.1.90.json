@@ -1,0 +1,17 @@
+{
+  "version": "3.1.90",
+  "date": "2026-12-12",
+  "type": "fix-only",
+  "summary": "A security fix for the hybrid worker server, and clearer names for two installation identities.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Hybrid worker server: tighter identity access",
+      "text": "On the hybrid worker server, only Windows and PIM Manager's own accounts can use the server's identity. Run each product on its own hybrid worker server."
+    },
+    {
+      "title": "Clearer identity names for new installations",
+      "text": "New installations name the image pull identity id-pim-pull and the SQL setup identity id-pim-sqlsetup. Existing installations keep their current names and keep working."
+    }
+  ]
+}
