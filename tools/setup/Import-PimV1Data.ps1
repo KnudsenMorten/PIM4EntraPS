@@ -364,7 +364,7 @@ if (-not $Arm) {
         $tok = "$(Get-PimRestToken -Resource 'https://management.azure.com' -TenantId $script:v1Tenant)".Trim()
         if (-not $tok) { throw "no Azure token for tenant $($script:v1Tenant)" }
         $a = @{ Method = $Method; Uri = $(if ($Path -match '^https://') { $Path } else { "https://management.azure.com$Path" }); Headers = @{ Authorization = "Bearer $tok" } }
-        if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 8 -Compress); $a['ContentType'] = 'application/json' }
+        if ($null -ne $Body) { $a['Body'] = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 8 -Compress)); $a['ContentType'] = 'application/json; charset=utf-8' }
         try { return (Invoke-RestMethod @a) }
         catch {
             $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }

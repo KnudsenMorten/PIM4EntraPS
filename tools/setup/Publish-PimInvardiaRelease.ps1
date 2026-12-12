@@ -62,6 +62,10 @@ param(
     # "testGate": { commit (the full 40-hex commit), run (runner run id or lane), result green|red, at (ISO UTC) }. Given as JSON text;
     # a malformed one is refused HERE (nothing sent) -- Invardia would answer 422. Not given = not sent (flagged by Invardia).
     [string]$TestGateJson = '',
+    # CONFORMANCE-SELF-CHECK-1 point 3 (framework 2026-12-11): a JSON FILE with the release gate's self-check results, sent as
+    # testGate.conformance [{ rule, version, check, pass }] (soft; at most 400). A file, not text: the list does not fit on a command
+    # line. The release tool decides red / green before it calls; here it is only shaped (ConvertTo-PimConformanceBody) and sent.
+    [string]$TestGateConformanceFile = '',
     # IMAGE-ONLY-SEND (owner 2026-11-11, framework IMAGE-PATCH-1 point 8 / IMAGE-ONLY-AUTO-1): the ring call claims
     # "imageOnly": true with "imageDiff" { fromVersion = the version that ring runs now; files[{ path, removed, added }] }.
     # Refused HERE (nothing sent) when a changed file is product code; Invardia answering 422 imageOnly/imageDiff = the call is
@@ -153,6 +157,24 @@ function ConvertTo-PimTestGateBody {
         $out['findings'] = $fo
     }
     return $out
+}
+function ConvertTo-PimConformanceBody {
+    <# PURE (CONFORMANCE-SELF-CHECK-1 point 3; Invardia contract 2026-12-12, live since invardia.com 1.0.1795). -Items (the
+       release tool's conformance.json) -> testGate.conformance: at most 400 items [ordered]@{ rule; version ('vN'; a bare
+       number N -> 'vN'; none -> 'v1'); check (1-200 characters); pass (true / false) }. Only these four keys go on the wire. An
+       item with pass null (Invardia DROPS it -- the rule shows as missing), without a rule or without a check is left out. #>
+    param([object[]]$Items = @())
+    $out = New-Object System.Collections.ArrayList
+    foreach ($it in @($Items | Where-Object { $null -ne $_ })) {
+        if ($out.Count -ge 400) { break }
+        $gv = { param($k) if ($it -is [System.Collections.IDictionary]) { $it[$k] } else { $it.$k } }
+        $pv = & $gv 'pass'; if ($pv -isnot [bool]) { continue }
+        $rule = "$(& $gv 'rule')".Trim(); if (-not $rule) { continue }
+        $ver = "$(& $gv 'version')".Trim(); if ($ver -match '^\d+$') { $ver = "v$ver" } elseif ($ver -notmatch '^v\d+$') { $ver = 'v1' }
+        $chk = "$(& $gv 'check')".Trim(); if (-not $chk) { continue }; if ($chk.Length -gt 200) { $chk = $chk.Substring(0, 200) }
+        [void]$out.Add([ordered]@{ rule = $rule; version = $ver; check = $chk; pass = $pv })
+    }
+    return @($out)
 }
 function Get-PimDroppedListText {
     <#
@@ -417,6 +439,13 @@ if ($Promote) {
     if ("$TestGateJson".Trim()) {
         $pBody['testGate'] = ConvertTo-PimTestGateBody -Json $TestGateJson
         Write-Host ("    testGate: commit {0} run {1} result {2} at {3}" -f $pBody.testGate.commit, $pBody.testGate.run, $pBody.testGate.result, $pBody.testGate.at)
+        # CONFORMANCE-SELF-CHECK-1 point 3: testGate.conformance from the release tool's file (unreadable = nothing sent)
+        if ("$TestGateConformanceFile".Trim()) {
+            $cfIn = $null
+            try { $cfIn = Get-Content -LiteralPath $TestGateConformanceFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { throw "-TestGateConformanceFile $TestGateConformanceFile is not readable JSON ($($_.Exception.Message)); nothing was sent" }
+            $pBody['testGate']['conformance'] = @(ConvertTo-PimConformanceBody -Items @($cfIn))
+            Write-Host ("    testGate.conformance: {0} sent ({1} pass, {2} fail), {3} left out (not in this gate)" -f @($pBody.testGate.conformance).Count, @($pBody.testGate.conformance | Where-Object { $_.pass -eq $true }).Count, @($pBody.testGate.conformance | Where-Object { $_.pass -is [bool] -and -not $_.pass }).Count, (@($cfIn).Count - @($pBody.testGate.conformance).Count))
+        }
     }
     # -CheckOnly passes the plan return to reach the dry-run check, and returns right after it (before any ring POST -- W5)
     if (-not $Apply) { if (-not $CheckOnly) { Write-Host "`nPLAN ONLY -- nothing was sent. With -Apply: POST $purl $($pBody | ConvertTo-Json -Compress). -CheckOnly asks Invardia's dry-run check with the exact body." -ForegroundColor Yellow; return [pscustomobject]@{ promoted = $false; version = $Version; ring = $Ring; url = $purl; changedScopes = @($pScopes) } } }
@@ -518,8 +547,9 @@ if ($Promote) {
         Write-Host ("    Invardia refused changedScopes (HTTP {0}) -- sent once more without it; held for 24 h" -f $pr.status) -ForegroundColor Yellow
         Set-PimScopesMark $scopesMark
         $pBody.Remove('changedScopes')
+        # -Depth 8 like every other ring-call body (the default depth 2 turned testGate.reviews / .conformance items into strings)
         $pr = Invoke-PimBaseGateRetry -Label "base gate, ring $Ring for $Version" -Sleep $script:PimBaseGateSleep -Call {
-            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress) -ContentType 'application/json; charset=utf-8'
+            Invoke-PimInvardiaCall -Method POST -Url $purl -Token $token -Body ($pBody | ConvertTo-Json -Compress -Depth 8) -ContentType 'application/json; charset=utf-8'
         }
     }
     $status = [int]$pr.status; $content = "$($pr.content)"

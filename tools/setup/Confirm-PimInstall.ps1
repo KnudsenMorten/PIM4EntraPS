@@ -316,11 +316,11 @@ function Get-CvFact([string]$Id) {
                 $tok = Get-CvToken 'https://outlook.office365.com'
                 if (-not $tok) { $f.exoError = 'no Exchange Online token for the installer'; return $f }
                 $exo = "https://outlook.office365.com/adminapi/beta/$TenantId/InvokeCommand"
-                $h = @{ Authorization = "Bearer $tok"; 'Content-Type' = 'application/json'; 'X-ResponseFormat' = 'json'; 'X-AnchorMailbox' = "UPN:$sender" }
+                $h = @{ Authorization = "Bearer $tok"; 'Content-Type' = 'application/json; charset=utf-8'; 'X-ResponseFormat' = 'json'; 'X-AnchorMailbox' = "UPN:$sender" }
                 foreach ($i in $ids) {
                     if (-not $i.appId) { $i.inScope = $false; continue }
                     $body = @{ CmdletInput = @{ CmdletName = 'Test-ServicePrincipalAuthorization'; Parameters = @{ Identity = $i.appId; Resource = $sender } } } | ConvertTo-Json -Depth 6
-                    try { $r = Invoke-RestMethod -Method POST -Uri $exo -Headers $h -Body $body -TimeoutSec 90 }
+                    try { $r = Invoke-RestMethod -Method POST -Uri $exo -Headers $h -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 90 }
                     catch {
                         $m = "$($_.Exception.Message)"
                         if ($m -match '\b(401|403)\b|Unauthorized|Forbidden') { $f.exoReachable = $false; $f.exoError = 'Exchange refused the installer (no Exchange role)'; return $f }
@@ -342,7 +342,11 @@ function Get-CvFact([string]$Id) {
                 if (-not $oid) { return @{ readable = $false; error = "the engine job '$TickJobName' has no managed identity" } }
                 $map = Get-PimGraphAppRoleMap -RoleSet Engine
                 $have = @(Invoke-CvGraph "servicePrincipals/$oid/appRoleAssignments" -All | ForEach-Object { "$($_.appRoleId)".ToLowerInvariant() })
-                $miss = @($map.Keys | Where-Object { "$($map[$_])".ToLowerInvariant() -notin $have } | Sort-Object)
+                # PERMISSIONS-FEATURE-GRANTS-1: a FEATURE right (Intune / Defender XDR -> connectors.workload) is granted only while
+                # its feature is on -- a fresh install holds none, so it is never "missing" here; the updater's permission check
+                # names one that is missing while its feature is on.
+                $featR = @{}; if (Get-Command Get-PimGraphFeatureRights -ErrorAction SilentlyContinue) { $featR = Get-PimGraphFeatureRights }
+                $miss = @($map.Keys | Where-Object { -not $featR.Contains("$_") -and "$($map[$_])".ToLowerInvariant() -notin $have } | Sort-Object)
                 # ADMIN-DISABLE-PROTECTED-1 (b): the engine's Entra directory role (Privileged Authentication Administrator).
                 # An unreadable read = $null = not checked (never "missing"); the line then reports the app roles only.
                 $dirMiss = $null
@@ -352,7 +356,7 @@ function Get-CvFact([string]$Id) {
                         $dirMiss = @(Get-PimEngineDirectoryRolePlan -Assignments $dra | Where-Object { $_.action -eq 'grant' } | ForEach-Object { "$($_.role)" })
                     } catch { $dirMiss = $null }
                 }
-                return @{ readable = $true; missing = $miss; required = $map.Count; objectId = $oid; dirRolesReadable = ($null -ne $dirMiss); dirRolesMissing = @($dirMiss | Where-Object { $_ }) }
+                return @{ readable = $true; missing = $miss; required = @($map.Keys | Where-Object { -not $featR.Contains("$_") }).Count; objectId = $oid; dirRolesReadable = ($null -ne $dirMiss); dirRolesMissing = @($dirMiss | Where-Object { $_ }) }
             }
             'engine-root-reader' {
                 # (Get-PimRootAzureHoldings is loaded at the top: PIM-PermissionHealth.ps1)

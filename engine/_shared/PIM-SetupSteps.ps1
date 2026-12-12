@@ -81,6 +81,11 @@ function Get-PimSetupStepCatalog {
         # in plain app settings / container env / job definitions (Get-PimSetupSecretPlainCount; the detail names counts only).
         [ordered]@{ key = 'keyvault-purge-protection'; title = 'Key Vault purge protection on';                      since = '3.1.1';   how = 'updater' }
         [ordered]@{ key = 'keyvault-secrets-only';    title = 'Secrets only in Key Vault';                          since = '3.1.1';   how = 'updater' }
+        # SECRETS-WRITE (key + states agreed by Invardia 2026-12-11): the 3.1.89 updater moves a custom-named SMTP relay secret
+        # ONCE to the declared name (Invoke-PimShoRelayNameMove). The fact relaySecretName = moved | not-needed | failed; the
+        # step's state stays in the closed list (moved / not-needed -> ok, failed -> missing) and its detail STARTS with that
+        # word, so Invardia can count the installs that moved. Never a secret name in the detail.
+        [ordered]@{ key = 'relay-secret-name';        title = 'Relay password under its declared secret name';       since = '3.1.89';  how = 'updater' }
         [ordered]@{ key = 'identity-names';           title = 'Identity names follow the standard (id-pim-<role>)';  since = '3.0.57';  how = 'support-app' }
         # BUILT-IN-AUTH-1 (owner 2026-11-14): the Manager on Microsoft's built-in sign-in, the ONE standard (no client secret, token
         # store, account picker, 8-hour session, no front container, the web identity without a Key Vault role). The updater only
@@ -791,6 +796,20 @@ function New-PimSetupSteps {
                     if ("$($skv.detail)".Trim()) { $res['keyvault-secrets-only'].detail = "$($res['keyvault-secrets-only'].detail); $($skv.detail)" }
                 }
             }
+        }
+    }
+
+    # ---- SECRETS-WRITE relay-secret-name (updater: Invoke-PimShoRelayNameMove, the one-time move of a custom relay name) ----
+    # moved / not-needed = ok, failed = missing; the detail starts with the fact's own word (moved / not-needed / failed) and
+    # never names a secret; an older updater (no fact) = unknown.
+    if ($null -eq $up) { & $set 'relay-secret-name' 'unknown' $noUp $null }
+    else {
+        $rsn = "$(& $uf 'relaySecretName')".Trim().ToLowerInvariant(); $rsd = "$(& $uf 'relaySecretNameDetail')".Trim()
+        switch ($rsn) {
+            'moved'      { & $set 'relay-secret-name' 'ok' ("moved: $(if ($rsd) { $rsd } else { 'the relay password was moved once to its declared secret name; the old secret is disabled, never deleted' })") $upAt }
+            'not-needed' { & $set 'relay-secret-name' 'ok' ("not-needed: $(if ($rsd) { $rsd } else { 'the relay password already uses its declared secret name' })") $upAt }
+            'failed'     { & $set 'relay-secret-name' 'missing' ("failed: $(if ($rsd) { $rsd } else { 'the one-time move did not finish; the old setting is kept and the next run tries again' })") $upAt }
+            default      { & $set 'relay-secret-name' 'unknown' 'not checked by this version' $upAt }
         }
     }
 

@@ -210,8 +210,13 @@ function New-PimPermissionSnapshot {
           [string]$EngineObjectId = '')
     $have = @{}; foreach ($g in @($Granted)) { if ("$g".Trim()) { $have["$g".Trim()] = $true } }
     $named = @{}
-    $mand = @($Required | Where-Object { $_ -and "$($_.tier)" -ne 'optional' })
-    foreach ($r in @($Required)) { if ("$($r.role)".Trim()) { $named["$($r.role)".Trim()] = $true }; if ("$($r.altRole)".Trim()) { $named["$($r.altRole)".Trim()] = $true } }
+    # PERMISSIONS-FEATURE-GRANTS-1: a feature right whose feature is off (tier 'not-needed', Get-PimRequiredGraphCapabilities) is
+    # not expected; HELD it counts as an EXTRA right (the setup report's Permissions.extra) and is named in featureOffHeld
+    # ("granted, feature off - not needed") -- reported, never removed.
+    $mand = @($Required | Where-Object { $_ -and "$($_.tier)" -ne 'optional' -and "$($_.tier)" -ne 'not-needed' })
+    $offHeld = @($Required | Where-Object { $_ -and "$($_.tier)" -eq 'not-needed' -and $have.ContainsKey("$($_.role)".Trim()) } |
+                 ForEach-Object { [ordered]@{ role = "$($_.role)".Trim(); featureKey = "$($_.featureKey)"; note = 'granted, feature off - not needed' } })
+    foreach ($r in @($Required | Where-Object { $_ -and "$($_.tier)" -ne 'not-needed' })) { if ("$($r.role)".Trim()) { $named["$($r.role)".Trim()] = $true }; if ("$($r.altRole)".Trim()) { $named["$($r.altRole)".Trim()] = $true } }
     $miss = @($mand | Where-Object { -not ($have.ContainsKey("$($_.role)".Trim()) -or ("$($_.altRole)".Trim() -and $have.ContainsKey("$($_.altRole)".Trim()))) } |
               ForEach-Object { "$($_.role)".Trim() } | Where-Object { $_ } | Sort-Object -Unique)
     $extra = @($have.Keys | Where-Object { -not $named.ContainsKey($_) })
@@ -220,6 +225,7 @@ function New-PimPermissionSnapshot {
         expected = $(if ($Readable) { $mand.Count } else { 0 }); missing = $(if ($Readable) { $miss.Count } else { 0 }); extra = $(if ($Readable) { $extra.Count } else { 0 })
         missingIds = $(if ($Readable) { @($miss) } else { @() }); rootReader = $rr
         granted = $(if ($Readable) { @($have.Keys | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' } | Sort-Object) } else { @() })
+        featureOffHeld = $(if ($Readable) { @($offHeld) } else { @() })
         engineObjectId = "$EngineObjectId".Trim() }
 }
 

@@ -469,12 +469,13 @@ Step $(if ($browserMode) { 'authenticate (browser sign-in: an Exchange or Global
 try {
     $graphTok = Get-PimMailAdminToken -Resource 'graph'
 } catch { Fail "could not acquire a Graph token as $adminLabel : $($_.Exception.Message)" }
-$GH = @{ Authorization = "Bearer $graphTok"; 'Content-Type' = 'application/json' }
+$GH = @{ Authorization = "Bearer $graphTok"; 'Content-Type' = 'application/json; charset=utf-8' }
 function Gr {
     param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, [object]$Body)
     $u = if ($Path -like 'http*') { $Path } else { "https://graph.microsoft.com/v1.0/$Path" }
     $a = @{ Method = $Method; Uri = $u; Headers = $GH }
-    if ($null -ne $Body) { $a.Body = ($Body | ConvertTo-Json -Depth 20) }
+    # MAIL-UTF8-1: the JSON body goes out as UTF-8 bytes (charset=utf-8 in $GH)
+    if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20)) }
     Invoke-RestMethod @a
 }
 # 🔴 A COLLECTION READ MUST FOLLOW THE PAGES. Graph returns at most 100 items per page, and the
@@ -533,8 +534,8 @@ function Invoke-PimGrant {
         if (-not $gaTok) { throw $deny }
         try {
             Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/$Path" `
-                -Headers @{ Authorization = "Bearer $gaTok"; 'Content-Type' = 'application/json' } `
-                -Body ($Body | ConvertTo-Json -Depth 20) | Out-Null
+                -Headers @{ Authorization = "Bearer $gaTok"; 'Content-Type' = 'application/json; charset=utf-8' } `
+                -Body ([Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20))) | Out-Null
         } catch {
             if (Test-PimAlreadyExistsError -Text "$($_.Exception.Message) $($_.ErrorDetails.Message)") { return 'already held (nothing granted)' }
             throw
@@ -795,7 +796,7 @@ elseif ($PSCmdlet.ShouldProcess($AdminAppId, 'grant RoleManagement.ReadWrite.Dir
         $t = Get-PimMailAdminToken -Resource 'graph'
         $p = "$t".Split('.')[1].Replace('-', '+').Replace('_', '/'); while ($p.Length % 4) { $p += '=' }
         $roles = @(([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json).roles)
-        if ($roles -contains 'RoleManagement.ReadWrite.Directory') { $script:GH = @{ Authorization = "Bearer $t"; 'Content-Type' = 'application/json' }; $true } else { $false }
+        if ($roles -contains 'RoleManagement.ReadWrite.Directory') { $script:GH = @{ Authorization = "Bearer $t"; 'Content-Type' = 'application/json; charset=utf-8' }; $true } else { $false }
     }
     if (-not $claimSeen) { Fail 'RoleManagement.ReadWrite.Directory was granted but no fresh token carried it within 10 minutes -- re-run this step; the grant itself is in place' }
 }
@@ -814,7 +815,7 @@ while ($true) {
         Note 'role read answered 403 -- retrying with a fresh token (a new permission takes effect on this path after the token carries it)' 'DarkYellow'
         Start-Sleep -Seconds 20
         $t = Get-PimMailAdminToken -Resource 'graph'
-        $script:GH = @{ Authorization = "Bearer $t"; 'Content-Type' = 'application/json' }
+        $script:GH = @{ Authorization = "Bearer $t"; 'Content-Type' = 'application/json; charset=utf-8' }
     }
 }
 if ($exchReadErr -and $WhatIfPreference) {
@@ -876,10 +877,10 @@ $anchor = if ($personSignedIn) { Get-PimMsExoAnchor -Mode 'browser' -Upn (Get-Pi
 function Invoke-Exo {
     param([Parameter(Mandatory)][string]$Cmdlet, [hashtable]$Parameters = @{})
     $tok = Get-PimMailAdminToken -Resource 'https://outlook.office365.com'
-    $h = @{ Authorization = "Bearer $tok"; 'Content-Type' = 'application/json'
+    $h = @{ Authorization = "Bearer $tok"; 'Content-Type' = 'application/json; charset=utf-8'
             'X-ResponseFormat' = 'json'; 'X-AnchorMailbox' = $anchor }
     $body = @{ CmdletInput = @{ CmdletName = $Cmdlet; Parameters = $Parameters } } | ConvertTo-Json -Depth 10
-    Invoke-RestMethod -Method POST -Uri $exoUri -Headers $h -Body $body
+    Invoke-RestMethod -Method POST -Uri $exoUri -Headers $h -Body ([Text.Encoding]::UTF8.GetBytes($body))
 }
 
 function Read-ExoWithRetry {
@@ -1511,8 +1512,8 @@ if (-not "$SqlServerFqdn".Trim()) {
         }
         $rn = New-PimSqlTempFirewallRuleName -Ip $ip
         $u = "https://management.azure.com$sid/firewallRules/$rn`?api-version=$armApi"
-        [void](Invoke-RestMethod -Method PUT -Uri $u -Headers @{ Authorization = "Bearer $(Get-PimMailAdminToken -Resource 'arm')"; 'Content-Type' = 'application/json' } `
-                   -Body (@{ properties = @{ startIpAddress = $ip; endIpAddress = $ip } } | ConvertTo-Json -Depth 4))
+        [void](Invoke-RestMethod -Method PUT -Uri $u -Headers @{ Authorization = "Bearer $(Get-PimMailAdminToken -Resource 'arm')"; 'Content-Type' = 'application/json; charset=utf-8' } `
+                   -Body ([Text.Encoding]::UTF8.GetBytes((@{ properties = @{ startIpAddress = $ip; endIpAddress = $ip } } | ConvertTo-Json -Depth 4))))
         Note "temporary SQL firewall rule '$rn' added for $ip (it is removed again right after the write)" 'DarkYellow'
         return $u
     }

@@ -174,13 +174,25 @@ function Select-PimInvardiaRingOrPatch {
     #>
     param([Parameter(Mandatory)][hashtable]$Verified, [AllowNull()][hashtable]$Patch, [AllowEmptyString()][string]$RunningVersion = '',
           [AllowEmptyString()][string]$HighestKnownVersion = '', [int]$AppliedSequence = 0, [switch]$AllowDowngrade, [switch]$AllowMajor,
-          [string]$RingLabel = 'the ring')
+          [string]$RingLabel = 'the ring',
+          # SEC-LANE-HOLD-1 (framework SEC-LANE-1 v2): this environment is HELD (PIM_UPDATE_HOLD=1) -- only an image-only patch of
+          # the running version may be taken (the ring's version when it is one, else an ok patch); anything else is 'hold' and
+          # NOTHING is fetched (feature releases stay held).
+          [switch]$SecurityOnly)
     $v = $Verified
     $pOk = [bool]($Patch -and $Patch.ok)
     $run = "$RunningVersion".Trim()
     $toPatch = { param($why) @{ outcome = 'patch'; v = $Patch.verified
         reason = "$why -- takes the image-only patch $($Patch.verified.version) of the running $($Patch.patchOf) instead (IMAGE-PATCH-FOR-RUNNING-CODE-1: signed, patchOf $($Patch.patchOf), the same code with new Microsoft base images; no schema step)" } }
     $withP = { param($r) if ($Patch -and $Patch.offered -and -not $Patch.ok) { "$r -- $($Patch.reason)" } else { $r } }
+    if ($SecurityOnly) {
+        $hpre = 'this environment is HELD (PIM_UPDATE_HOLD=1)'
+        if (-not $v.hold -and (Test-PimInvardiaPatchIsImageOnly -Running $run -Target $v.version)) {
+            return @{ outcome = 'ring'; v = $v; reason = "$($v.reason) -- $hpre -- the security patch $($v.version) is applied anyway (SEC-LANE-1); feature releases stay held" }
+        }
+        if ($pOk) { return (& $toPatch "$hpre -- $RingLabel's $($v.version) is a feature release and stays held (SEC-LANE-1)") }
+        return @{ outcome = 'hold'; v = $v; reason = (& $withP "$hpre -- $RingLabel's $($v.version) is not an image-only security patch of the running $(if ($run) { $run } else { '(unknown)' }); feature releases stay held, nothing moves") }
+    }
     if ($v.hold) {
         if ($pOk) { return (& $toPatch $v.reason) }
         return @{ outcome = 'hold'; v = $v; reason = (& $withP $v.reason) }
@@ -1177,7 +1189,9 @@ function Get-PimInvardiaCommunityTarget {
           [bool]$Retry = $true, [scriptblock]$Sleep,
           # IMAGE-PATCH-FOR-RUNNING-CODE-1: the code version the install RUNS (its running image; '' = unknown -> not sent, no
           # patch taken). Sent as ?runningVersion=; an offered `imagePatch` is taken only when the ring's version may not be.
-          [AllowEmptyString()][AllowNull()][string]$PatchRunningVersion = '')
+          [AllowEmptyString()][AllowNull()][string]$PatchRunningVersion = '',
+          # SEC-LANE-HOLD-1: the environment is HELD -- take only an image-only patch of the running version (Select-PimInvardiaRingOrPatch)
+          [switch]$SecurityOnly)
     $res = @{ ok = $false; version = ''; sequence = 0; hold = $false; reason = ''; contextPath = ''; ahead = $false; attention = $false; noKey = $false
               wave = ''; manifestVersion = ''; served = $false; busy = $false; imagePatch = $false; patchOf = ''; manifest = $null }
     $ringN = -1
@@ -1196,7 +1210,7 @@ function Get-PimInvardiaCommunityTarget {
     $patch = $null
     if ($pRun) { $ipx = Get-PimInvardiaAnswerField $p.body 'imagePatch'; if ($null -ne $ipx) { $patch = Get-PimInvardiaImagePatchChoice -ImagePatch $ipx -RunningVersion $pRun -AppliedSequence $AppliedSequence -TrustedKeys $TrustedKeys -Kind 'community' -Ring $ringN } }
     $sel = Select-PimInvardiaRingOrPatch -Verified $v -Patch $patch -RunningVersion $RunningVersion -HighestKnownVersion $HighestKnownVersion -AppliedSequence $AppliedSequence `
-               -AllowDowngrade:$AllowDowngrade -AllowMajor:$AllowMajor -RingLabel 'the Community ring'
+               -AllowDowngrade:$AllowDowngrade -AllowMajor:$AllowMajor -RingLabel 'the Community ring' -SecurityOnly:$SecurityOnly
     $res.reason = $sel.reason
     switch ($sel.outcome) {
         'hold'      { $res.ok = $true; $res.hold = $true; return $res }
@@ -1408,7 +1422,9 @@ function Get-PimInvardiaUpdateTarget {
           [bool]$Retry = $true, [scriptblock]$Sleep,
           # IMAGE-PATCH-FOR-RUNNING-CODE-1: the code version the install RUNS, read from its running image ('' = unknown -> the
           # field is left out and no patch is taken). The cloud updater passes it; the hybrid worker does not (it runs no image).
-          [AllowEmptyString()][AllowNull()][string]$PatchRunningVersion = '')
+          [AllowEmptyString()][AllowNull()][string]$PatchRunningVersion = '',
+          # SEC-LANE-HOLD-1: the environment is HELD -- take only an image-only patch of the running version (Select-PimInvardiaRingOrPatch)
+          [switch]$SecurityOnly)
     # PIM 100.158 / framework 12.11e CR3: wave = the wave name from the SIGNED manifest ('' = served outside any wave);
     # manifestVersion = the version that signed manifest names (also on a hold / ahead / already-built answer). served = a
     # manifest (or a 204 "nothing released") was VERIFIED this run -- only then is the wave recorded.
@@ -1452,7 +1468,7 @@ function Get-PimInvardiaUpdateTarget {
     $patch = $null
     if ($pRun) { $ipx = Get-PimInvardiaAnswerField $p.body 'imagePatch'; if ($null -ne $ipx) { $patch = Get-PimInvardiaImagePatchChoice -ImagePatch $ipx -RunningVersion $pRun -AppliedSequence $AppliedSequence -TrustedKeys $TrustedKeys -Kind 'code' -Ring $ringN } }
     $sel = Select-PimInvardiaRingOrPatch -Verified $v -Patch $patch -RunningVersion $RunningVersion -HighestKnownVersion $HighestKnownVersion -AppliedSequence $AppliedSequence `
-               -AllowDowngrade:$AllowDowngrade -AllowMajor:$AllowMajor -RingLabel 'the ring'
+               -AllowDowngrade:$AllowDowngrade -AllowMajor:$AllowMajor -RingLabel 'the ring' -SecurityOnly:$SecurityOnly
     $res.reason = $sel.reason
     switch ($sel.outcome) {
         'hold'      { $res.ok = $true; $res.hold = $true; return $res }

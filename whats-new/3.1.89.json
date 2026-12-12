@@ -1,0 +1,29 @@
+{
+  "version": "3.1.89",
+  "date": "2026-12-12",
+  "type": "fix-only",
+  "summary": "Fewer rights by default, secrets kept to PIM Manager's own names, your as-built document stays with you, and clearer alert mails.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Intune and Defender rights only when used",
+      "text": "PIM Manager now asks for the Intune and Defender role write rights only while that feature is on. Installations that already have them keep them for now, shown as not needed while the feature is off."
+    },
+    {
+      "title": "Secrets kept to PIM Manager's own names",
+      "text": "PIM Manager now writes secrets only to your installation's own key vault, under its own names. A relay password stored under another name moves once to the standard name; the old secret is switched off, never deleted."
+    },
+    {
+      "title": "Your as-built document stays in your environment",
+      "text": "The as-built document is no longer sent to Invardia. You download it in PIM Manager, or it is saved in your own storage."
+    },
+    {
+      "title": "Alert mails link to your environment's page",
+      "text": "An alert mail now ends with \"See details and history\" and a link to your environment's page in the Invardia portal. When that page is not known yet, the line is left out."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Security updates install even while feature updates are held. Old data snapshots are removed only after the decision is written to your audit log. Special characters (such as æ, ø, å) now arrive correctly in every request PIM Manager sends."
+    }
+  ]
+}

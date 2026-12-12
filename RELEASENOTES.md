@@ -13,6 +13,16 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.89 -- 2026-12-12
+
+Type: Fix-only
+
+- Fix: PIM Manager now asks for the write rights for Intune and Defender roles only while that feature is switched on. A new installation does not get them. An installation that already has them keeps them for now; PIM Manager shows them as not needed while the feature is off.
+- Fix: PIM Manager now writes a secret only to your installation's own key vault and only under the names it uses itself. A relay password stored under another name is moved once to the standard name; the old secret is switched off, never deleted.
+- Fix: The as-built document is no longer sent to Invardia. You download it in PIM Manager, or it is saved in your own storage.
+- Fix: An alert mail now ends with "See details and history" and a link to your environment's page in the Invardia portal. When that page is not known yet, the line is left out.
+- Fix: Security updates are installed even while feature updates are held. Before old data snapshots are removed, the decision is written to your audit log first. Special characters (such as æ, ø, å) now arrive correctly in every request PIM Manager sends.
+
 ## 3.1.88 -- 2026-12-11
 
 Type: Feature update

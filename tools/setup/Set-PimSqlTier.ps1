@@ -119,9 +119,9 @@ function Invoke-SqtArm([string]$Method = 'GET', [string]$Path, $Body) {
         $js = $null; if ($txt.Trim()) { try { $js = $txt | ConvertFrom-Json } catch { $js = $null } }
         return [pscustomobject]@{ status = [int]$r.StatusCode; json = $js; text = $txt }
     }
-    $h = @{ Authorization = "Bearer $(Get-SqtToken)"; 'Content-Type' = 'application/json' }
+    $h = @{ Authorization = "Bearer $(Get-SqtToken)"; 'Content-Type' = 'application/json; charset=utf-8' }
     try {
-        $a = @{ Method = $Method; Uri = "https://management.azure.com$Path"; Headers = $h }; if ($null -ne $payload) { $a.Body = $payload }
+        $a = @{ Method = $Method; Uri = "https://management.azure.com$Path"; Headers = $h }; if ($null -ne $payload) { $a.Body = [Text.Encoding]::UTF8.GetBytes($payload) }
         $js = Invoke-RestMethod @a
         return [pscustomobject]@{ status = 200; json = $js; text = '' }
     } catch {

@@ -187,11 +187,12 @@ if (-not $gtok) {
     Write-Host "  Global Administrator or Privileged Role Administrator -- or connect the Invardia Support app first" -ForegroundColor Yellow
     throw "sign-in required (the script uses the signed-in administrator's token for Graph + ARM REST)."
 }
-$GH = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json' }
+$GH = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json; charset=utf-8' }
 function Gr { param([string]$Method='GET',[string]$Path,[object]$Body)
     $u = if ($Path -like 'http*') { $Path } else { "https://graph.microsoft.com/v1.0/$Path" }
     $a = @{ Method=$Method; Uri=$u; Headers=$GH }
-    if ($null -ne $Body) { $a.Body = ($Body | ConvertTo-Json -Depth 20) }
+    # MAIL-UTF8-1: UTF-8 bytes, not a string Windows PowerShell 5.1 would encode as ISO-8859-1
+    if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20)) }
     Invoke-RestMethod @a
 }
 
@@ -498,13 +499,13 @@ if ($doRootUaa -and $sp) {
     try {
         $armTok = Get-PimAppRegSignedInToken -Url 'https://management.azure.com'
         if (-not $armTok) { throw "no ARM token" }
-        $aH = @{ Authorization = "Bearer $armTok"; 'Content-Type' = 'application/json' }
+        $aH = @{ Authorization = "Bearer $armTok"; 'Content-Type' = 'application/json; charset=utf-8' }
         $raId = [guid]::NewGuid().ToString()
         $uri = "https://management.azure.com$rootScope/providers/Microsoft.Authorization/roleAssignments/$raId`?api-version=2022-04-01"
         $b = @{ properties = @{ roleDefinitionId = "$rootScope/providers/Microsoft.Authorization/roleDefinitions/$uaaRoleId"; principalId = $targetOid; principalType = 'ServicePrincipal' } }
         if ($PSCmdlet.ShouldProcess($rootScope,'assign User Access Administrator')) {
             try {
-                Invoke-RestMethod -Method PUT -Uri $uri -Headers $aH -Body ($b | ConvertTo-Json -Depth 10) | Out-Null
+                Invoke-RestMethod -Method PUT -Uri $uri -Headers $aH -Body ([Text.Encoding]::UTF8.GetBytes(($b | ConvertTo-Json -Depth 10))) | Out-Null
                 Write-Host "  [ok] User Access Administrator at root MG -> $targetWhat" -ForegroundColor Green
                 if (-not "$RuntimeMiObjectId".Trim()) {
                     # 🪤 SAY IT WHERE IT WILL BE READ. A hosted deployment's runtime identity is the

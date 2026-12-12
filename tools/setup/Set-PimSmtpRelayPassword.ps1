@@ -34,7 +34,8 @@
   3.1.56 (it has published no hand-over key), or for a vault that is not the installation's own. Whoever runs it:
 
     1. finds the vault in -SubscriptionId (or, with -CreateVault + -ResourceGroup, creates it: Azure RBAC authorisation);
-    2. writes the secret (-SecretName, default PIM-SmtpRelayPassword). The person running it must ALREADY hold 'Key Vault
+    2. writes the secret (-SecretName, default PIM-SmtpRelayPassword -- the only name PIM declares for it; any other name,
+       an Invardia-issued one above all, is refused before anything is touched). The person running it must ALREADY hold 'Key Vault
        Secrets Officer' on that vault: the script never grants it (a refusal stops and names that step);
     3. grants -ManagedIdentityObjectId (the ENGINE job's identity) 'Key Vault Secrets User' on THAT SECRET only -- never
        the whole vault. With -ManagerAppName (+ -ResourceGroup) the web app's identities are read and REFUSED if given;
@@ -111,6 +112,10 @@ if ($authPlan.mode -notin @('browser', 'secret')) { throw 'Set-PimSmtpRelayPassw
 if ($authPlan.mode -eq 'browser' -and -not (Test-PimMsInteractiveHost)) { throw 'Set-PimSmtpRelayPassword: this run signs in in the BROWSER, and this session is not interactive -- run it in a PowerShell window, or pass -AdminAppId + -AdminSecret.' }
 if ($SecretName -notmatch '^[0-9A-Za-z-]{1,127}$') { throw "Set-PimSmtpRelayPassword: not a Key Vault secret name: $SecretName" }
 if ($VaultName -notmatch '^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$') { throw "Set-PimSmtpRelayPassword: not a Key Vault name: $VaultName" }
+# SECRETS-WRITE (framework 12.25): only PIM's declared relay password name, never an Invardia-issued one -- refused before
+# any sign-in (both paths); the direct path checks the vault it found again right before its write.
+$swName = Test-PimSecretWriteTarget -Purpose 'smtp-relay-password' -VaultName $VaultName -OwnVaultName $VaultName -SecretName $SecretName
+if (-not $swName.ok) { throw "Set-PimSmtpRelayPassword: $($swName.reason)" }
 $miIds = @(@($ManagedIdentityObjectId) | ForEach-Object { "$_" -split '[,;\s]+' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($m in $miIds) { if ($m -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { throw "Set-PimSmtpRelayPassword: -ManagedIdentityObjectId '$m' is not an object id" } }
 
@@ -134,13 +139,13 @@ function Get-Tok([string]$Resource) {
     return (Get-PimMsBrowserToken -Resource $Resource -TenantId $TenantId)
 }
 function Arm([string]$Method = 'GET', [string]$Path, $Body) {
-    $a = @{ Method = $Method; Uri = "https://management.azure.com$Path"; Headers = @{ Authorization = "Bearer $(Get-Tok 'arm')"; 'Content-Type' = 'application/json' } }
-    if ($null -ne $Body) { $a.Body = ($Body | ConvertTo-Json -Depth 10) }
+    $a = @{ Method = $Method; Uri = "https://management.azure.com$Path"; Headers = @{ Authorization = "Bearer $(Get-Tok 'arm')"; 'Content-Type' = 'application/json; charset=utf-8' } }
+    if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 10)) }
     Invoke-RestMethod @a
 }
 function Kv([string]$Method = 'GET', [string]$Name, $Body) {
-    $a = @{ Method = $Method; Uri = "https://$VaultName.vault.azure.net/secrets/$Name`?api-version=7.4"; Headers = @{ Authorization = "Bearer $(Get-Tok 'keyvault')"; 'Content-Type' = 'application/json' } }
-    if ($null -ne $Body) { $a.Body = ($Body | ConvertTo-Json -Depth 4) }
+    $a = @{ Method = $Method; Uri = "https://$VaultName.vault.azure.net/secrets/$Name`?api-version=7.4"; Headers = @{ Authorization = "Bearer $(Get-Tok 'keyvault')"; 'Content-Type' = 'application/json; charset=utf-8' } }
+    if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 4)) }
     Invoke-RestMethod @a
 }
 function ErrText($e) { ("$($e.Exception.Message) $($e.ErrorDetails.Message)" -replace '\s+', ' ').Trim() }
@@ -264,7 +269,10 @@ if ($WhatIfPreference) {
 
 # --- 2. the secret -------------------------------------------------------------------------------------------------------
 Step "[2] write secret $SecretName"
-$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
+# SECRETS-WRITE: the vault found in [1] must be the vault named, and the name PIM's declared one -- refused = no Key Vault call
+$swTarget = Test-PimSecretWriteTarget -Purpose 'smtp-relay-password' -VaultName $VaultName -OwnVaultName "$($vault.id)" -SecretName $SecretName
+if (-not $swTarget.ok) { Fail $swTarget.reason }
+$bstr =[Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
 try {
     $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
     $writeBody = @{ value = $plain; contentType = 'PIM Manager SMTP relay password' }

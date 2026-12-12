@@ -71,9 +71,19 @@ function ConvertTo-PimSupportConsentLevel {
     return ''
 }
 
+function ConvertTo-PimSupportSessionId {
+    <# PURE. SUPPORT-SESSIONID-1 (framework SUPPORT-ACCESS-1 pt 3, 2026-12-11): the back office's support session id as a
+       lowercase guid; anything else (missing, not a guid, the empty guid) = '' -- never a made-up one. #>
+    param([AllowNull()]$Id)
+    if ($null -eq $Id -or $Id -isnot [string]) { return '' }
+    $s = "$Id".Trim().ToLowerInvariant()
+    if ($s -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or $s -eq '00000000-0000-0000-0000-000000000000') { return '' }
+    return $s
+}
+
 function ConvertFrom-PimSupportConsentAnswer {
     <#
-      PURE. Invardia's answer body -> { ok; consent; appId; session = { state; open; level; maxUntil ([datetime] UTC);
+      PURE. Invardia's answer body -> { ok; consent; appId; sessionId (lowercase guid or ''); session = { state; open; level; maxUntil ([datetime] UTC);
       reason; ticketNumber; openedBy }; environmentId; unknownLevel; problem }. ok = $false + problem on ANY doubt: no object,
       no supportConsent, an appId that is not an id, a session state that is not open / closed, or an OPEN session without a
       readable maxUntil, or a MISSING / EMPTY consent level. A doubtful answer changes nothing (the caller acts only on ok).
@@ -81,7 +91,7 @@ function ConvertFrom-PimSupportConsentAnswer {
       consent none, the word kept in unknownLevel.
     #>
     param([AllowNull()]$Body)
-    $o = [ordered]@{ ok = $false; consent = ''; unknownLevel = ''; appId = ''; environmentId = ''; session = [ordered]@{ state = ''; open = $false; level = ''; maxUntil = $null; reason = ''; ticketNumber = ''; openedBy = '' }; problem = '' }
+    $o = [ordered]@{ ok = $false; consent = ''; unknownLevel = ''; appId = ''; sessionId = ''; environmentId = ''; session = [ordered]@{ state = ''; open = $false; level = ''; maxUntil = $null; reason = ''; ticketNumber = ''; openedBy = '' }; problem = '' }
     try {
         if ($null -eq $Body -or $Body -is [string] -or $Body -is [array]) { $o.problem = 'the answer is not an object'; return [pscustomobject]$o }
         $sc = $Body.supportConsent
@@ -100,6 +110,9 @@ function ConvertFrom-PimSupportConsentAnswer {
             if ($aid -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or $aid -eq '00000000-0000-0000-0000-000000000000') { $o.problem = 'the Support app id in the answer is not an application id'; return [pscustomobject]$o }
             $o.appId = $aid
         }
+        # SUPPORT-SESSIONID-1: the back office's session id (lowercase guid) while a session is open; additive -- a missing or
+        # malformed one is '' and never doubt (the answer stays ok)
+        $o.sessionId = ConvertTo-PimSupportSessionId $sc.sessionId
         $o.environmentId = "$($Body.environmentId)".Trim()
         $sp = $Body.support
         $st = if ($null -eq $sp) { 'closed' } else { "$($sp.state)".Trim().ToLowerInvariant() }
@@ -348,7 +361,8 @@ function Update-PimSupportSessionList {
     <#
       PURE. SUPPORT-ACCESS-1 pt 3: the list of support sessions this job opened, after this run -> @( { openedUtc; untilUtc;
       closedUtc ($null = still open or ended by itself); level ('setup': the only level that opens anything here); reason;
-      ticket; openedBy } ), newest first, at most Get-PimSupportSessionsMax. Only a SUCCESSFUL action changes it:
+      ticket; openedBy; sessionId? (SUPPORT-SESSIONID-1: the supportConsent.sessionId it was opened for, lowercase; absent
+      when the answer had none) } ), newest first, at most Get-PimSupportSessionsMax. Only a SUCCESSFUL action changes it:
         open-admin, nothing open before -> a new entry; open-admin on an open one (extended) -> the newest open entry's untilUtc
         close-admin / remove-user -> every entry still open gets closedUtc = now
     #>
@@ -359,8 +373,12 @@ function Update-PimSupportSessionList {
     elseif ($Previous -and $Previous -isnot [string] -and $Previous.PSObject.Properties['sessions']) { $prev = $Previous.sessions }
     foreach ($s in @($prev)) {
         if ($null -eq $s) { continue }
-        $list.Add([pscustomobject][ordered]@{ openedUtc = "$($s.openedUtc)"; untilUtc = "$($s.untilUtc)"; closedUtc = $(if ("$($s.closedUtc)") { "$($s.closedUtc)" } else { $null })
-                                              level = "$($s.level)"; reason = "$($s.reason)"; ticket = "$($s.ticket)"; openedBy = "$($s.openedBy)" })
+        $e = [pscustomobject][ordered]@{ openedUtc = "$($s.openedUtc)"; untilUtc = "$($s.untilUtc)"; closedUtc = $(if ("$($s.closedUtc)") { "$($s.closedUtc)" } else { $null })
+                                         level = "$($s.level)"; reason = "$($s.reason)"; ticket = "$($s.ticket)"; openedBy = "$($s.openedBy)" }
+        # SUPPORT-SESSIONID-1: the id the session was opened for is kept as it was recorded (lowercase guid); none / malformed = left out
+        $sidPrev = ''; if ($s -is [System.Collections.IDictionary]) { if ($s.Contains('sessionId')) { $sidPrev = ConvertTo-PimSupportSessionId $s['sessionId'] } } elseif ($s.PSObject.Properties['sessionId']) { $sidPrev = ConvertTo-PimSupportSessionId $s.sessionId }
+        if ($sidPrev) { $e | Add-Member -NotePropertyName 'sessionId' -NotePropertyValue $sidPrev -Force }
+        $list.Add($e)
     }
     $act = if ($Decision) { "$($Decision.action)" } else { '' }
     if ($Result -eq 'ok' -and $act -eq 'open-admin') {
@@ -368,8 +386,13 @@ function Update-PimSupportSessionList {
         if ($WasOpen -and $openNow) { $openNow.untilUtc = "$($Decision.untilUtc)" }
         else {
             $sess = if ($Answer) { $Answer.session } else { $null }
-            $list.Insert(0, [pscustomobject][ordered]@{ openedUtc = (Format-PimSupportConsentUtc $NowUtc); untilUtc = "$($Decision.untilUtc)"; closedUtc = $null; level = 'setup'
-                                                         reason = $(if ($sess) { "$($sess.reason)" } else { '' }); ticket = $(if ($sess) { "$($sess.ticketNumber)" } else { '' }); openedBy = $(if ($sess) { "$($sess.openedBy)" } else { '' }) })
+            $new = [pscustomobject][ordered]@{ openedUtc = (Format-PimSupportConsentUtc $NowUtc); untilUtc = "$($Decision.untilUtc)"; closedUtc = $null; level = 'setup'
+                                               reason = $(if ($sess) { "$($sess.reason)" } else { '' }); ticket = $(if ($sess) { "$($sess.ticketNumber)" } else { '' }); openedBy = $(if ($sess) { "$($sess.openedBy)" } else { '' }) }
+            # SUPPORT-SESSIONID-1 (framework SUPPORT-ACCESS-1 pt 3, 2026-12-11): the supportConsent.sessionId this session was
+            # opened for, lowercase; a missing / malformed id is LEFT OUT (never a made-up one)
+            $sidNew = if ($Answer -and $Answer.PSObject.Properties['sessionId']) { ConvertTo-PimSupportSessionId "$($Answer.sessionId)" } else { '' }
+            if ($sidNew) { $new | Add-Member -NotePropertyName 'sessionId' -NotePropertyValue $sidNew -Force }
+            $list.Insert(0, $new)
         }
     }
     # a close is recorded when the run succeeded OR the read-back shows the admin access closed (a later step, e.g. the SQL

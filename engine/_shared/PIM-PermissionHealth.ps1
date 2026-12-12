@@ -29,11 +29,33 @@ Set-StrictMode -Off
 # SCRIPT-DOC-1 (framework 12.7 + 12.10 item 11): every command this file builds for a person to run comes from the ONE
 # command form in tools\setup\_PimScriptDoc.ps1 -- line 1 download, line 2 run (owner 2026-10-11; doc page linked next to it).
 . (Join-Path $PSScriptRoot '..\..\tools\setup\_PimScriptDoc.ps1')
+# PERMISSIONS-FEATURE-GRANTS-1: which Graph rights belong to a feature (pure; one source with the grant code + the rights list)
+if (-not (Get-Command Get-PimGraphFeatureRights -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GraphFeatureRights.ps1') }
 
 # The Graph application permissions the engine's own code paths require, each mapped to the
 # capability it unlocks so the portal can say WHAT BREAKS, not just which GUID is absent.
 # Derived by enumerating every `Invoke-PimGraph -Path` in engine/ + tools/ (2026-09-12).
 function Get-PimRequiredGraphCapabilities {
+    # PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1): a FEATURE right (Get-PimGraphFeatureRights --
+    # Defender XDR + Intune -> connectors.workload) carries featureKey, and its tier follows its feature:
+    #   on -> 'mandatory' (missing = red, as before)   off -> 'not-needed' (never asked for; HELD = an extra right, reported
+    #   "granted, feature off - not needed", never removed)   not known -> 'optional' (amber at most, never a false red).
+    # -FeatureOn: catalog key -> $true/$false/$null; omitted = the feature gate of the process this runs in
+    # (Get-PimGraphRightFeatureStatesLive; the engine and the Manager), else not known.
+    param([AllowNull()][object]$FeatureOn = $null)
+    if ($null -eq $FeatureOn) { $FeatureOn = Get-PimGraphRightFeatureStatesLive }
+    $fr = Get-PimGraphFeatureRights
+    $rows = @(Get-PimDeclaredGraphCapabilities)
+    foreach ($r in $rows) {
+        if (-not $fr.Contains("$($r.role)")) { continue }
+        $k = "$($fr["$($r.role)"])"; $r['featureKey'] = $k
+        $st = $null; if ($FeatureOn -is [System.Collections.IDictionary] -and $FeatureOn.Contains($k)) { $st = $FeatureOn[$k] }
+        $r['tier'] = if ($null -eq $st) { 'optional' } elseif ([bool]$st) { 'mandatory' } else { 'not-needed' }
+    }
+    return $rows
+}
+
+function Get-PimDeclaredGraphCapabilities {
     # 🔑 MANDATORY vs OPTIONAL (operator, 2026-09-12: *"some permissions are optional (connector)
     # and rest are mandatory"*). The distinction decides SEVERITY, and getting it wrong in either
     # direction ruins the banner: grade a connector permission as fatal and every tenant that does
@@ -355,10 +377,15 @@ function Get-PimPermissionHealth {
         # ADMIN-DISABLE-PROTECTED-1 (b): the role template ids of the Entra directory roles the engine identity holds
         # (Get-PimHeldDirectoryRoleIds). $null (the default, and every caller that does not pass it) = NOT CHECKED: never
         # reported missing, never held. An empty list = checked, none held.
-        [AllowNull()][object]$DirectoryRoleIds = $null
+        [AllowNull()][object]$DirectoryRoleIds = $null,
+        # PERMISSIONS-FEATURE-GRANTS-1: catalog key -> on/off ($null = the process's own feature gate, else not known)
+        [AllowNull()][object]$FeatureOn = $null
     )
 
-    $required = @(Get-PimRequiredGraphCapabilities)
+    $requiredAll = @(Get-PimRequiredGraphCapabilities -FeatureOn $FeatureOn)
+    # a feature right whose feature is OFF is not asked for; held, it is an extra right (featureOffHeld) -- never removed
+    $notNeeded = @($requiredAll | Where-Object { "$($_.tier)" -eq 'not-needed' })
+    $required = @($requiredAll | Where-Object { "$($_.tier)" -ne 'not-needed' })
     if ($AccessPackageDefinedCount -gt 0 -and (Get-Command Get-PimAccessPackageRightDemand -ErrorAction SilentlyContinue)) { $required = @($required + @(Get-PimAccessPackageRightDemand -DefinedCount $AccessPackageDefinedCount)) }
     if (-not $GraphReadable) {
         return [pscustomobject]@{
@@ -505,7 +532,14 @@ function Get-PimPermissionHealth {
     }
 
     $shape = { param($x) [pscustomobject]@{ role = $x.role; capability = $x.capability; tier = "$($x.tier)"; connector = "$($x.connector)" } }
+    # PERMISSIONS-FEATURE-GRANTS-1: feature rights HELD while their feature is off -- reported, never removed
+    $featureOffHeld = @($notNeeded | Where-Object { $have.ContainsKey("$($_.role)") } | ForEach-Object {
+        [pscustomobject]@{ role = "$($_.role)"; featureKey = "$($_.featureKey)"; note = (Get-PimGraphFeatureOffHeldText) } })
+    if ($featureOffHeld.Count) {
+        $detail += "  Extra right(s) -- $(Get-PimGraphFeatureOffHeldText): " + (@($featureOffHeld | ForEach-Object { "$($_.role) (feature $($_.featureKey) off)" }) -join ', ') + ". PIM keeps them (rights are never removed here)."
+    }
     [pscustomobject]@{
+        featureOffHeld = @($featureOffHeld)
         ok = $ok; severity = $severity; indeterminate = $false
         identity = $IdentityName
         missingRequired = @($missingReq | ForEach-Object { & $shape $_ })

@@ -110,7 +110,8 @@ function Invoke-PimApp {
     if (-not $r.StartsWith('/')) { $r = '/' + $r }
     $uri = $Url.TrimEnd('/') + '/api/app' + $r
     $args2 = @{ Method = $M; Uri = $uri; Headers = @{ Authorization = "Bearer $Token" } }
-    if ($null -ne $B) { $args2['ContentType'] = 'application/json'; $args2['Body'] = $(if ($B -is [string]) { $B } else { ConvertTo-Json -InputObject $B -Depth 30 -Compress }) }
+    # MAIL-UTF8-1: the JSON goes out as UTF-8 bytes with charset=utf-8
+    if ($null -ne $B) { $args2['ContentType'] = 'application/json; charset=utf-8'; $args2['Body'] = [Text.Encoding]::UTF8.GetBytes($(if ($B -is [string]) { $B } else { ConvertTo-Json -InputObject $B -Depth 30 -Compress })) }
     try { $res = Invoke-RestMethod @args2; if ($Raw) { return @{ status = 200; body = $res } }; return $res }
     catch {
         $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }

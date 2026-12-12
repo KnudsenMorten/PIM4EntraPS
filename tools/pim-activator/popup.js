@@ -1823,7 +1823,7 @@ async function graph(token, method, url, body) {
       cache: 'no-store',   // never serve a stale cached GET -- the propagation poll must see live counts (else the bar sticks at 95% / count never updates)
       headers: {
         Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json; charset=utf-8'
       },
       body: body ? JSON.stringify(body) : undefined
     })
@@ -2233,7 +2233,7 @@ async function armPutWithRetry(url, armToken, body) {
   for (let attempt = 1; ; attempt++) {
     const resp = await fetchWithTimeout(url, {
       method: 'PUT',
-      headers: { Authorization: 'Bearer ' + armToken, 'Content-Type': 'application/json' },
+      headers: { Authorization: 'Bearer ' + armToken, 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(body)
     })
     const wait = resp.ok ? null : graphRetryDelayMs(resp.status, 'PUT', resp.headers && resp.headers.get ? resp.headers.get('Retry-After') : null, attempt)
@@ -2967,7 +2967,7 @@ async function bulkLoadAzureRolesForGroups(armToken, groupIds) {
   try {
     const res = await fetchWithTimeout('https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${armToken}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${armToken}`, 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify({ query, options: { resultFormat: 'objectArray' } })
     })
     if (!res.ok) {

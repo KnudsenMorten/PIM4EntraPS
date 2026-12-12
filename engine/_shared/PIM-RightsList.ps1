@@ -34,6 +34,9 @@
       Get-PimRightsListAllowedValues                                -> the format's allowed kind / scope / when values
       Get-PimRightsListNotListedRoles                               -> identity roles of the standard that hold no right
       Get-PimRightsListExtraFeatureKeys                             -> featureKeys that are not catalog keys, with the reason
+      Get-PimRightsUndeclaredWriteRoles -List <list>                -> Graph *.ReadWrite.* rows neither feature-gated nor core
+    PERMISSIONS-FEATURE-GRANTS-1: the engine / downlink rows of RoleManagement.ReadWrite.Defender and
+    DeviceManagementRBAC.ReadWrite.All are when=feature, featureKey connectors.workload (engine\_shared\PIM-GraphFeatureRights.ps1).
 #>
 Set-StrictMode -Off
 
@@ -41,6 +44,11 @@ $script:PimRightsListSolRoot = Split-Path -Parent (Split-Path -Parent $PSScriptR
 if (-not (Get-Command Get-PimUpdaterGraphAppRoles -ErrorAction SilentlyContinue)) {
     $__pimRlUgr = Join-Path $PSScriptRoot 'PIM-UpdaterGraphRoles.ps1'
     if (Test-Path -LiteralPath $__pimRlUgr) { . $__pimRlUgr }
+}
+# PERMISSIONS-FEATURE-GRANTS-1: the Graph rights granted only while a feature is on, and the core write rights with their reason
+if (-not (Get-Command Get-PimGraphFeatureRights -ErrorAction SilentlyContinue)) {
+    $__pimRlGfr = Join-Path $PSScriptRoot 'PIM-GraphFeatureRights.ps1'
+    if (Test-Path -LiteralPath $__pimRlGfr) { . $__pimRlGfr }
 }
 # SEC-10 mover: the identities that read a secret moved to Key Vault (Get-PimSkvReaderRoles) -- the rows below are built from it
 if (-not (Get-Command Get-PimSkvReaderRoles -ErrorAction SilentlyContinue)) {
@@ -164,12 +172,49 @@ function Get-PimRightsGraphRowWhen {
       $null = the identity's own when.
     #>
     param([string]$Identity, [string]$Role)
+    # PERMISSIONS-FEATURE-GRANTS-1: a feature right of the engine set (engine + the downlink, which gets the engine set) is granted
+    # only while its feature is on (engine\_shared\PIM-GraphFeatureRights.ps1 Get-PimGraphFeatureRights) -- a feature row on its key
+    if ($Identity -in @('engine', 'downlink') -and (Get-Command Get-PimGraphFeatureRights -ErrorAction SilentlyContinue)) {
+        $fr = Get-PimGraphFeatureRights
+        if ($fr.Contains($Role)) { return @{ when = 'feature'; featureKey = "$($fr[$Role])" } }
+    }
     if ($Identity -eq 'hybrid-worker') {
         $opt = @(); try { $opt = @((Get-PimRightsHybridWorkerGraphSet).optional) } catch { $opt = @() }
         # another optional role gets a key nobody declared, so tests\Test-PimRightsList.ps1 A5 fails until it is declared
         if ($opt -contains $Role) { return @{ when = 'feature'; featureKey = $(if ($Role -eq 'Mail.Send') { 'hybrid-mail-send' } else { "hybrid-optional-$Role" }) } }
     }
     return $null
+}
+
+function Get-PimRightsUndeclaredWriteRoles {
+    <#
+      PURE. PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1): every Microsoft Graph *.ReadWrite.* application
+      permission in the list must be DECLARED -- a feature right (Get-PimGraphFeatureRights) is when=feature with EXACTLY its
+      catalog key; any other must be a core right with its reason (Get-PimGraphCoreWriteRights, 20+ characters). Returns the
+      violations as '<right id>: <why>' (empty = every write role declared). -List: a rights list (Get-PimApprovedRightsList
+      or a crafted one); -FeatureRights / -CoreWrites / -CatalogKeys: test seams.
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$List,
+          [System.Collections.IDictionary]$FeatureRights = (Get-PimGraphFeatureRights),
+          [System.Collections.IDictionary]$CoreWrites = (Get-PimGraphCoreWriteRights),
+          [string[]]$CatalogKeys = @())
+    $bad = New-Object System.Collections.Generic.List[string]
+    foreach ($id in @($List.identities)) {
+        foreach ($rt in @($id.rights)) {
+            if ("$($rt.kind)" -ne 'graph-app-role' -or "$($rt.when)" -eq 'kept') { continue }
+            $role = "$($rt.role)"
+            if ($role -notmatch '(?i)\.ReadWrite\.') { continue }
+            $fk = if ($rt.Contains('featureKey')) { "$($rt.featureKey)" } else { '' }
+            if ($FeatureRights.Contains($role)) {
+                $want = "$($FeatureRights[$role])"
+                if ("$($rt.when)" -ne 'feature' -or $fk -ne $want) { $bad.Add("$($rt.id): a feature right of '$want' listed when=$($rt.when)$(if ($fk) { " featureKey=$fk" }) -- it must be when=feature with featureKey $want") }
+                elseif (@($CatalogKeys).Count -and $CatalogKeys -notcontains $want) { $bad.Add("$($rt.id): featureKey $want is not a feature catalog key") }
+                continue
+            }
+            if (-not $CoreWrites.Contains($role) -or "$($CoreWrites[$role])".Trim().Length -lt 20) { $bad.Add("$($rt.id): a Graph write role that is neither a feature right (when=feature + its catalog key) nor a declared core right with a reason") }
+        }
+    }
+    return @($bad.ToArray())
 }
 
 function Get-PimRightsGraphPurpose {
@@ -217,10 +262,11 @@ function Get-PimRightsGraphPurpose {
         'Policy.Read.All'                                      = 'Reads the Temporary Access Pass policy (one-time use, lifetime)'
         'AccessReview.Read.All'                                = 'Reads access reviews (the engine records them for the pages)'
         'AccessReview.ReadWrite.All'                           = 'Creates the group access reviews'
-        'AppRoleAssignment.ReadWrite.All'                      = 'Enterprise-application role delegations'
+        # PERMISSIONS-FEATURE-GRANTS-1 (Invardia ruling 2026-12-11): a CORE right, not gated on connectors.apps
+        'AppRoleAssignment.ReadWrite.All'                      = 'core: NEW-SUPERADMIN-SIGNIN (owner 2026-11-10) + access-request sync -- assigns each new SuperAdmin to the PIM Manager sign-in application and keeps the access request API assignments; also enterprise-application role delegations'
         'Application.Read.All'                                 = 'Reads the target application of an enterprise-application role'
-        'RoleManagement.ReadWrite.Defender'                    = 'Defender XDR role delegations'
-        'DeviceManagementRBAC.ReadWrite.All'                   = 'Intune role and scope-tag delegations'
+        'RoleManagement.ReadWrite.Defender'                    = 'Defender XDR role delegations (granted only while the workload connectors feature is on)'
+        'DeviceManagementRBAC.ReadWrite.All'                   = 'Intune role and scope-tag delegations (granted only while the workload connectors feature is on)'
     }
     if ($all.ContainsKey($Role)) { return $all[$Role] }
     return ''

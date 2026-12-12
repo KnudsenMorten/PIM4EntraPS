@@ -1646,7 +1646,9 @@ function Invoke-PimSqlActiveAssignmentSnapshotPrune {
       as it goes (-Log; default Write-Host), its rows in bounded deletes (DELETE TOP (5000) ... WHERE SnapshotId = @s, the
       clustered key) and then its record. When the trust of the stored generations CANNOT BE READ (the Trusted column is not
       there yet -- the schema step adds it -- or the read fails), NOTHING is deleted and that is said (Write-Warning): no
-      generation is ever deleted on a guess. A failed DELETE throws (the snapshot write then fails, as before).
+      generation is ever deleted on a guess. TRUST-1-REC: before the FIRST delete the decision (keep / delete ids + reasons,
+      the run, the time) is written to pim.AuditEvents ('trust.prune.decision'); a failed record = NOTHING deleted, said.
+      A failed DELETE throws (the snapshot write then fails, as before).
       Returns { pruned; reason; removedRows; removed = @({ id; reason; rows }); keep }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [long]$CurrentSnapshotId = 0, [Parameter(Mandatory)][long]$NewSnapshotId, [scriptblock]$Log = $null)
@@ -1666,6 +1668,33 @@ function Invoke-PimSqlActiveAssignmentSnapshotPrune {
         return [pscustomobject]@{ pruned = $false; reason = $why; removedRows = 0; removed = @(); keep = [long[]]@() }
     }
     $plan = Select-PimActiveAssignmentSnapshotPrune -Generations $gens -OrphanIds $orphans -CurrentSnapshotId $CurrentSnapshotId -NewSnapshotId $NewSnapshotId
+    # TRUST-1-REC (framework TRUST-1 point 5 = IMAGE-PRUNE's "a recorded decision before any delete"): the plan -- which
+    # generations stay, which go and why, the run, the time -- is written to the append-only audit trail (pim.AuditEvents,
+    # action 'trust.prune.decision') BEFORE the first delete. When that record cannot be written, NOTHING is deleted (fail
+    # closed) and that is said. A plan with nothing to delete writes no record (no audit noise every tick).
+    if (@($plan.delete).Count -gt 0) {
+        $decRun = if ("$($global:PIM_JobCorrelationId)".Trim()) { "$($global:PIM_JobCorrelationId)" } elseif ("$($global:PIM_AuditRunId)".Trim()) { "$($global:PIM_AuditRunId)" } else { [guid]::NewGuid().ToString('N') }
+        $decAfter = [ordered]@{
+            rule         = 'TRUST-1 point 5 (TRUST-1-KEEP-3)'
+            collection   = 'active-assignments'
+            decidedUtc   = [datetime]::UtcNow.ToString('o')
+            run          = $decRun
+            newSnapshot  = [long]$NewSnapshotId
+            headerSnapshot = [long]$CurrentSnapshotId
+            keepTrusted  = [int](Get-PimActiveAssignmentSnapshotsKeepTrusted)
+            keep         = @(@($plan.keep) | Sort-Object -Descending | ForEach-Object { [long]$_ })
+            delete       = @(@($plan.delete) | ForEach-Object { [ordered]@{ id = [long]$_.id; reason = "$($_.reason)" } })
+        }
+        try {
+            Write-PimSqlAuditEvent -ConnectionString $ConnectionString -Actor 'engine' -ActorSource 'engine' -Action 'trust.prune.decision' `
+                -Target 'pim.ActiveAssignmentSnapshots' -RunId $decRun -CorrelationId "aa-generation:$NewSnapshotId" -After $decAfter -Result 'ok'
+        } catch {
+            $why = "the prune decision could not be recorded: $((("$($_.Exception.Message)") -split "`n")[0])"
+            Write-Warning "  [active-assignments] TRUST-1: $why -- NOTHING deleted this run (no generation is deleted without a recorded decision)"
+            return [pscustomobject]@{ pruned = $false; reason = $why; removedRows = 0; removed = @(); keep = [long[]]@($plan.keep) }
+        }
+        & $Log ("  [active-assignments] TRUST-1: prune decision recorded (run {0}): delete {1} -- keep {2}" -f $decRun, ((@($plan.delete) | ForEach-Object { $_.id }) -join ', '), ((@($plan.keep) | Sort-Object -Descending) -join ', '))
+    }
     $removed = [System.Collections.Generic.List[object]]::new(); $total = 0
     foreach ($d in @($plan.delete)) {
         $n = 0

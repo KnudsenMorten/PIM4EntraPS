@@ -217,6 +217,9 @@ param(
     [string[]]$AzureRbacRoles           = @('Reader'),
     [string]$AzureRbacManagementGroupId = '',
     [switch]$SkipAzureRbac,
+    # PERMISSIONS-FEATURE-GRANTS-1: the feature catalog keys that are ON (a re-run on an install that switched a feature on);
+    # empty (a new install) = the engine's FEATURE Graph rights (connectors.workload) are not granted -- Grant-PimMiGraph [SKIP].
+    [string[]]$EnabledFeatures = @(),
     [switch]$RequireAzureRbac,          # make a failed role assignment fail the deploy
     # §97 (owner 2026-10-08): the tick (engine) identity ALSO gets Reader at the TENANT ROOT management group by default, so
     # Discovery can list management groups + subscriptions (a production managing tenant went red on that 403). User
@@ -1507,7 +1510,7 @@ foreach ($w in $Workers) {
     # read-only manager). Without these the engine 403s on directory reads/writes.
     # §65.4 -- the Manager gets the READ-ONLY Graph set; everything else gets the engine set.
     # Keyed off the workload ENTRY (CR5 step 2 -- it used to be the app name, which a new install no longer carries).
-    Grant-PimMiGraph -MiObjectId $oid -SubscriptionId $SubscriptionId -ExpectedTenantId $TenantId -RoleSet $(if ($isMgr) { 'Manager' } else { 'Engine' })
+    Grant-PimMiGraph -MiObjectId $oid -SubscriptionId $SubscriptionId -ExpectedTenantId $TenantId -RoleSet $(if ($isMgr) { 'Manager' } else { 'Engine' }) -EnabledFeatures $EnabledFeatures
     # BUG-51: the Graph grant above covers the DIRECTORY half only. Without an ARM role this
     # identity sees an empty Azure -- azure-scopes=0, and managementGroups list 403s -- while
     # every directory read works perfectly. Same lesson as framework §10.0b, read backwards.
@@ -1696,7 +1699,7 @@ if ($WorkerMode -eq 'cron') {
         # The Job then ran on schedule, every five minutes, reporting Succeeded and doing nothing.
         $jobAppId = Resolve-PimMiAppId -ObjectId $jobOid -What $TickJobName
         Grant-PimMiSqlHere -DbUserName $TickJobName -MiAppId $jobAppId
-        Grant-PimMiGraph -MiObjectId $jobOid -SubscriptionId $SubscriptionId -ExpectedTenantId $TenantId
+        Grant-PimMiGraph -MiObjectId $jobOid -SubscriptionId $SubscriptionId -ExpectedTenantId $TenantId -EnabledFeatures $EnabledFeatures
         # ADMIN-DISABLE-PROTECTED-1 (b): the Entra role Privileged Authentication Administrator (active, directory scope /), read
         # back; never fatal -- a refusal is a warning with the fix, and the install verify + the permission check report it
         [void](Grant-PimEngineDirectoryRoles -MiObjectId $jobOid -Name $TickJobName -SubscriptionId $SubscriptionId -ExpectedTenantId $TenantId)

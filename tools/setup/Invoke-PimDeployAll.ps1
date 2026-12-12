@@ -417,6 +417,9 @@ param(
     [string]$AzureRbacManagementGroupId,
     [switch]$SkipAzureRbac,
     [switch]$RequireAzureRbac,
+    # PERMISSIONS-FEATURE-GRANTS-1: the feature catalog keys that are ON (forwarded to Setup-PimContainers -EnabledFeatures);
+    # empty (default, a new install) = the engine's FEATURE Graph rights (connectors.workload) are not granted.
+    [string[]]$EnabledFeatures = @(),
     # §97 (owner 2026-10-08): the engine gets Reader at the tenant root by default (Setup-PimContainers); User Access
     # Administrator there is opt-in (SEC-34) -- this switch forwards that choice.
     [switch]$EngineAzureRootUserAccessAdmin,
@@ -2427,6 +2430,8 @@ function Invoke-DefaultStepRunner {
             if ($AzureRbacManagementGroupId) { $reach['AzureRbacManagementGroupId'] = $AzureRbacManagementGroupId }
             if ($SkipAzureRbac)              { $reach['SkipAzureRbac']              = $true }
             if ($RequireAzureRbac)           { $reach['RequireAzureRbac']           = $true }
+            # PERMISSIONS-FEATURE-GRANTS-1: absent unless set -- no feature right is granted for a feature nobody switched on
+            if (@($EnabledFeatures | Where-Object { "$_".Trim() }).Count) { $reach['EnabledFeatures'] = @($EnabledFeatures | Where-Object { "$_".Trim() }) }
             if ($EngineAzureRootUserAccessAdmin) { $reach['EngineAzureRootUserAccessAdmin'] = $true }   # §97 opt-in
             if ($SkipEngineAzureRootAccess)      { $reach['SkipEngineAzureRootAccess']      = $true }
             # 71.40 -- the Manager's baseline trust + document URL (absent unless set, so nothing changes for anyone else).

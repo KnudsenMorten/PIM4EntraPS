@@ -339,8 +339,8 @@ function Test-PimJobAlertCustomerQuiet {
 function Get-PimJobAlertPortalLink {
     <#
       The customer's page at Invardia: https://portal.invardia.com/#/environments/<id> when this environment knows its
-      Invardia id (pim.Settings 'InvardiaEnvironmentId', written from Invardia's answers), else the portal's front page
-      https://portal.invardia.com/ (Invardia does not send the id yet, 2026-10-15). -EnvironmentId: a test seam. Never throws.
+      Invardia id (pim.Settings 'InvardiaEnvironmentId', written from Invardia's answers), else '' -- no line at all
+      (UPLINK-CAUSES, Invardia 2026-12-11: never the portal's front page, as SI and ScheduleIT). -EnvironmentId: a test seam. Never throws.
     #>
     param([AllowNull()][string]$EnvironmentId = $null)
     $id = $EnvironmentId
@@ -353,7 +353,7 @@ function Get-PimJobAlertPortalLink {
     }
     $id = "$id".Trim().ToLowerInvariant()
     if ($id -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return "https://portal.invardia.com/#/environments/$id" }
-    return 'https://portal.invardia.com/'
+    return ''   # UPLINK-CAUSES (Invardia 2026-12-11, one way for all): no known environment id = no portal line, never the front page
 }
 
 function Add-PimJobAlertCodes {
@@ -362,7 +362,7 @@ function Add-PimJobAlertCodes {
       with one calm line per cause (the code, the catalogue's sentence, "About this error" -> Invardia's page per code); the
       action ends with the environment's page in the portal. Without causes the parts are returned unchanged.
     #>
-    param([Parameter(Mandatory)][object]$Mail, [object[]]$Causes = @(), [string]$PortalLink = 'https://portal.invardia.com/')
+    param([Parameter(Mandatory)][object]$Mail, [object[]]$Causes = @(), [string]$PortalLink = '')
     $cs = @(@($Causes) | Where-Object { $null -ne $_ -and "$($_.code)".Trim() })
     if (-not $cs.Count) { return $Mail }
     $enc = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }
@@ -374,7 +374,8 @@ function Add-PimJobAlertCodes {
     $Mail.detailHtml = ((@($lines) -join '<br>') + $(if ("$($Mail.detailHtml)".Trim()) { '<br><br>' + "$($Mail.detailHtml)" } else { '' }))
     $label = if ($codes.Count -eq 1) { 'error code' } else { 'error codes' }
     if ("$($Mail.problem)".Trim()) { $Mail.problem = "$($Mail.problem) ($label $($codes -join ', '))" }
-    $Mail.actionHtml = ("$($Mail.actionHtml)".Trim() + ' Your environment at Invardia: <a href="' + (& $enc $PortalLink) + '">' + (& $enc $PortalLink) + '</a>').Trim()
+    # UPLINK-CAUSES: the owner's own line (2026-10-16, the same in SI and ScheduleIT), the environment's page only; no link = no line
+    if ("$PortalLink".Trim()) { $Mail.actionHtml = ("$($Mail.actionHtml)".Trim() + ' See details and history: <a href="' + (& $enc $PortalLink) + '">' + (& $enc $PortalLink) + '</a>').Trim() }
     return $Mail
 }
 

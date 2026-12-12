@@ -1,5 +1,21 @@
 # What's new in PIM Manager
 
+## 3.1.89 · 2026-12-12 · Fix-only
+
+Fewer rights by default, secrets kept to PIM Manager's own names, your as-built document stays with you, and clearer alert mails.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Intune and Defender rights only when used** - PIM Manager now asks for the Intune and Defender role write rights only while that feature is on. Installations that already have them keep them for now, shown as not needed while the feature is off.
+- **Secrets kept to PIM Manager's own names** - PIM Manager now writes secrets only to your installation's own key vault, under its own names. A relay password stored under another name moves once to the standard name; the old secret is switched off, never deleted.
+- **Your as-built document stays in your environment** - The as-built document is no longer sent to Invardia. You download it in PIM Manager, or it is saved in your own storage.
+- **Alert mails link to your environment's page** - An alert mail now ends with "See details and history" and a link to your environment's page in the Invardia portal. When that page is not known yet, the line is left out.
+- **Smaller fixes** - Security updates install even while feature updates are held. Old data snapshots are removed only after the decision is written to your audit log. Special characters (such as æ, ø, å) now arrive correctly in every request PIM Manager sends.
+
 ## 3.1.88 · 2026-12-11 · Feature update
 
 A fix for a High security finding, support changes that need a request signed by Invardia, and pages that say more clearly when a setting is off.

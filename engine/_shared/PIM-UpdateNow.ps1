@@ -762,6 +762,46 @@ function Test-PimUpdateNowImageOnly {
     return ([int]$tm.Groups[2].Value -gt $rN)
 }
 
+function Get-PimHeldSecurityPatchDecision {
+    <#
+      PURE. SEC-LANE-HOLD-1 (framework SEC-LANE-1 v2, owner-approved: "the security update is its OWN channel ... it never waits
+      for, rides with or is held by a feature release ..."). PIM_UPDATE_HOLD=1 (PIM's own / staff freeze of one environment) holds
+      FEATURE / CODE releases only: an image-only patch of the RUNNING version (Test-PimUpdateNowImageOnly -- the one rule, never a
+      second) is applied even when held.
+        -Hold          PIM_UPDATE_HOLD=1
+        -RunningVersion the version this install runs
+        -HeadVersion   the ring's head version ('' = not known)
+        -PatchVersion  an image-only patch offered BESIDE the ring's head (/head imagePatch.version; '' = none)
+        -HeadRead      $false = the ring's head could not be read this run (FAIL SAFE: held, nothing moves)
+      Returns @{ held; apply; version; line }:
+        held  = -Hold;  apply = the hold lets THIS version through (only ever an image-only patch of the running version)
+        line  = '' without a hold; else the one plain line to say.
+    #>
+    param([bool]$Hold = $false, [AllowEmptyString()][string]$RunningVersion = '', [AllowEmptyString()][string]$HeadVersion = '',
+          [AllowEmptyString()][string]$PatchVersion = '', [bool]$HeadRead = $true)
+    $res = @{ held = [bool]$Hold; apply = $false; version = ''; line = '' }
+    if (-not $Hold) { return $res }
+    $pre = 'this environment is HELD (PIM_UPDATE_HOLD=1)'
+    $hv = "$HeadVersion".Trim(); $pv = "$PatchVersion".Trim(); $rv = "$RunningVersion".Trim()
+    $pick = ''
+    if ($HeadRead) {
+        if ($hv -and (Test-PimUpdateNowImageOnly -Running $rv -Target $hv)) { $pick = $hv }
+        elseif ($pv -and (Test-PimUpdateNowImageOnly -Running $rv -Target $pv)) { $pick = $pv }
+    }
+    if ($pick) {
+        $res.apply = $true; $res.version = $pick
+        $res.line = "$pre -- the security patch $pick is applied anyway (SEC-LANE-1); feature releases stay held"
+        return $res
+    }
+    if (-not $HeadRead -or (-not $hv -and -not $pv)) {
+        $res.line = "$pre -- the ring's head could not be read, so nothing moves (a security patch of the running version is applied once it can be read)"
+        return $res
+    }
+    $named = $(if ($hv) { $hv } else { $pv })
+    $res.line = "$pre -- $named is not an image-only security patch of the running $(if ($rv) { $rv } else { '(unknown)' }); feature releases stay held, nothing moves"
+    return $res
+}
+
 function ConvertTo-PimUpdateNowHeadSignal {
     <#
       PURE. A parsed /head answer as the quick check's signal (the shape ConvertFrom-PimUpdateNowSignal returns, source
@@ -848,7 +888,9 @@ function Invoke-PimUpdateNowQuickCheck {
               force = $false; forceReason = ''; forceRefused = $false; forceReport = $false; overriddenHold = $false; forceFailed = $false
               # IPRC-HEAD-FAST-1: the run was let through by the /head answer's imagePatch (the caller approves it with
               # Get-PimUpdateNowPatchDecision and rolls ONLY that verified patch, image-only)
-              imagePatch = $false; patchOf = ''; patchNote = '' }
+              imagePatch = $false; patchOf = ''; patchNote = ''
+              # SEC-LANE-HOLD-1: held (PIM_UPDATE_HOLD=1), but the signal is an image-only patch of the running version -> it runs
+              heldSecurityPatch = $false }
     try {
         $now = $NowUtc.ToUniversalTime()
         $ringN = -1; [void][int]::TryParse("$Ring".Trim(), [ref]$ringN)
@@ -1052,7 +1094,13 @@ function Invoke-PimUpdateNowQuickCheck {
                 & $save ("update now: signal for $who names $($sig.version), but {0:HH:mm} UTC is outside this install's update window $($ws.text) UTC ($($ws.source))$wn -- not started (checked again next slot)" -f $now); return $res
             }
         }
-        if ($Hold -and -not $res.force) { & $save "update now: signal for $who ($($sig.version)), but this environment is HELD (PIM_UPDATE_HOLD=1) -- not started"; return $res }
+        # SEC-LANE-HOLD-1: the hold stops feature / code releases only -- an image-only patch of the running version goes on
+        $hsTag = ''
+        if ($Hold -and -not $res.force) {
+            $hsd = Get-PimHeldSecurityPatchDecision -Hold $true -RunningVersion $RunningVersion -HeadVersion "$($sig.version)"
+            if (-not $hsd.apply) { & $save "update now: signal for $who ($($sig.version)), but this environment is HELD (PIM_UPDATE_HOLD=1) -- not started"; return $res }
+            $res.heldSecurityPatch = $true; $hsTag = " -- $($hsd.line)"
+        }
         # OWNER 2026-11-09: "we have no guards anywhere that blocks updates. strict mode lowers guards in the solution" --
         # -StrictActive is accepted for older callers and IGNORED: guard Strict mode never holds an update.
         $running = $null; if ($IsRunning) { try { $running = & $IsRunning } catch { $running = $null } }
@@ -1062,7 +1110,7 @@ function Invoke-PimUpdateNowQuickCheck {
         # L-F14 (3.1.76 release review A): the quick check leaves 'not-started' -- 'starting' is written only by the handled
         # mark (Set-PimUpdateNowHandled -ForceStarting), i.e. after the ring approved the version AND the running runs were stopped
         $fTag =$(if ($res.force) { " -- FORCED ($(if ($res.forceReason) { "by the owner: $($res.forceReason)" } else { 'by the owner' }))$(if ($res.overriddenHold) { ', past the update hold' })" } else { '' })
-        & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion$fTag -- $(if ($res.imagePatch) { 'checking the signed patch (the install''s own check)' } else { 'checking the ring''s approval' })" -f $raised)
+        & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion$fTag$hsTag -- $(if ($res.imagePatch) { 'checking the signed patch (the install''s own check)' } else { 'checking the ring''s approval' })" -f $raised)
         return $res
     } catch {
         $res.run = $false; $res.line = "update now: the check failed quietly ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing started"
@@ -1144,7 +1192,8 @@ function Get-PimUpdateRetryDecision {
         -RunningVersion the Manager version running now
         -HeadVersion    Invardia's head for this install's ring ('' = not known this run)
         -Expedite       an expedite / update-now signal is set (its own path decides; never a retry here)
-        -Hold           PIM_UPDATE_HOLD=1
+        -Hold           PIM_UPDATE_HOLD=1 (SEC-LANE-HOLD-1: holds feature releases only -- a head that is an image-only patch
+                        of the running version is retried anyway, Get-PimHeldSecurityPatchDecision)
         -OtherRunning   another updater execution is running: $true / $false / $null (not readable)
       Returns @{ retry; reason; line; heldUtc; headVersion; waitMinutes }:
         reason  expedite | not-held | stale | no-head | unreadable | not-ahead | major | hold | busy | unreadable-runs | retry
@@ -1182,11 +1231,14 @@ function Get-PimUpdateRetryDecision {
         if ("$RunningVersion".Trim().TrimStart('v', 'V') -match '^(\d+)\.') { $rm = [int]$Matches[1] }
         if ($hv.TrimStart('v', 'V') -match '^(\d+)\.') { $tm = [int]$Matches[1] }
         if ($rm -ge 0 -and $tm -gt $rm) { $res.reason = 'major'; $res.line = "$pre -- $RunningVersion -> $hv is a MAJOR jump; a retry never takes one (the nightly run decides)"; return $res }
-        if ($Hold) { $res.reason = 'hold'; $res.line = "$pre -- this environment is HELD (PIM_UPDATE_HOLD=1); not retried"; return $res }
+        # SEC-LANE-HOLD-1: a hold stops feature releases only; an image-only patch of the running version is retried anyway
+        $hsd = Get-PimHeldSecurityPatchDecision -Hold $Hold -RunningVersion $RunningVersion -HeadVersion $hv
+        if ($Hold -and -not $hsd.apply) { $res.reason = 'hold'; $res.line = "$pre -- this environment is HELD (PIM_UPDATE_HOLD=1); not retried"; return $res }
         if ($OtherRunning -is [bool] -and $OtherRunning) { $res.reason = 'busy'; $res.line = "$pre -- another updater execution is running; not retried now (never two at once)"; return $res }
         if (-not ($OtherRunning -is [bool])) { $res.reason = 'unreadable-runs'; $res.line = "$pre -- the updater's executions could not be read; not retried now (never two at once)"; return $res }
         $res.retry = $true; $res.reason = 'build-retry'; $res.attempt = [int]$bt.attempt + 1
         $res.line = "update retry: building again -- the build failed at $at on a passing registry fault ($($bt.cause)); this is attempt $($res.attempt) of $max (ring head $hv, running $RunningVersion; the running version stays as it is until a build succeeds)"
+        if ($hsd.apply) { $res.line = "$($res.line) -- $($hsd.line)" }
         return $res
     }
     if ("$(Get-PimUpdateNowField $st 'outcome')".Trim() -ne 'waiting' -or "$(Get-PimUpdateNowField $st 'action')".Trim() -ne 'schema') { return $res }
@@ -1212,7 +1264,9 @@ function Get-PimUpdateRetryDecision {
     if ("$RunningVersion".Trim().TrimStart('v', 'V') -match '^(\d+)\.') { $rm = [int]$Matches[1] }
     if ($hv.TrimStart('v', 'V') -match '^(\d+)\.') { $tm = [int]$Matches[1] }
     if ($rm -ge 0 -and $tm -gt $rm) { $res.reason = 'major'; $res.line = "$pre -- $RunningVersion -> $hv is a MAJOR jump; a retry never takes one (the nightly run decides)"; return $res }
-    if ($Hold) { $res.reason = 'hold'; $res.line = "$pre -- this environment is HELD (PIM_UPDATE_HOLD=1); not retried"; return $res }
+    # SEC-LANE-HOLD-1: a hold stops feature releases only; an image-only patch of the running version is retried anyway
+    $hsd = Get-PimHeldSecurityPatchDecision -Hold $Hold -RunningVersion $RunningVersion -HeadVersion $hv
+    if ($Hold -and -not $hsd.apply) { $res.reason = 'hold'; $res.line = "$pre -- this environment is HELD (PIM_UPDATE_HOLD=1); not retried"; return $res }
     if ($OtherRunning -is [bool] -and $OtherRunning) { $res.reason = 'busy'; $res.line = "$pre -- another updater execution is running; not retried now (never two at once)"; return $res }
     if (-not ($OtherRunning -is [bool])) { $res.reason = 'unreadable-runs'; $res.line = "$pre -- the updater's executions could not be read; not retried now (never two at once)"; return $res }
     $res.retry = $true
@@ -1223,6 +1277,7 @@ function Get-PimUpdateRetryDecision {
     }
     $res.reason = 'retry'
     $res.line = "update retry: retrying the roll held at $at by a running job -- ring head $hv, running $RunningVersion (the same quiesce rule: waits up to $($res.waitMinutes) min for no PIM job running, nothing is stopped)"
+    if ($hsd.apply) { $res.line = "$($res.line) -- $($hsd.line)" }
     return $res
 }
 

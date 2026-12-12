@@ -5554,7 +5554,7 @@
         method: 'POST',
         // Same defect as the admin-tap READ: a bare fetch with no session token is answered 401,
         // and the panel then blames TAP rather than the stale page.
-        headers: { 'Content-Type': 'application/json', 'X-PIM-Token': PIM_TOKEN },
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-PIM-Token': PIM_TOKEN },
         body: JSON.stringify({ userPrincipalName: upn })
       }));
       const d = await r.json();
@@ -23928,7 +23928,7 @@
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const opts = { method, headers: { 'X-PIM-Token': PIM_TOKEN }, signal: ctrl.signal };
     if (body !== undefined) {
-      opts.headers['Content-Type'] = 'application/json';
+      opts.headers['Content-Type'] = 'application/json; charset=utf-8';
       opts.body = JSON.stringify(body);
     }
     let r, text;
@@ -25246,7 +25246,7 @@
     const btn = document.getElementById('pimExportBtn');
     if (btn) { btn.disabled = true; btn.textContent = 'Exporting...'; }
     try {
-      const resp = await pimAuthRetry(() => fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PIM-Token': PIM_TOKEN }, body: JSON.stringify(payload) }));
+      const resp = await pimAuthRetry(() => fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-PIM-Token': PIM_TOKEN }, body: JSON.stringify(payload) }));
       if (!resp.ok) {
         let b = null; try { b = await resp.json(); } catch (_) { b = null; }
         throw new Error(resp.status === 401 ? http401Message(b) : ((b && b.error) || ('HTTP ' + resp.status)));

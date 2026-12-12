@@ -17,6 +17,9 @@
     AppRoleAssignment.ReadWrite.All, Application.Read.All, RoleManagement.ReadWrite.Defender,
     DeviceManagementRBAC.ReadWrite.All), and "Run now" could only wait for the next cron start.
 
+    PERMISSIONS-FEATURE-GRANTS-1: the engine's FEATURE rights (Intune / Defender XDR -> connectors.workload) are granted only
+    while their feature is on in this install's store -- re-running this script after a feature was switched on grants its
+    right (read back); a held one whose feature is off is reported "granted, feature off - not needed" and kept.
     Idempotent: Grant-PimMiGraph adds only what is missing (and refuses a token for the wrong tenant); the role assignment
     is created only when absent; the setting is written only when it differs, then READ BACK and audited.
     100.41 (NO-AZ): every Azure read and write is ARM REST (engine/_shared/PIM-ArmSetup.ps1) over PIM-Rest's ONE token
@@ -54,6 +57,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimSetupSql.ps1')
 . (Join-Path $PSScriptRoot '_PimSignInIdentity.ps1')   # IDENTITY-MOVE-1: the identity an app / job signs in as
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ConvergeDefaults.ps1')   # 100.40 Set-PimTickJobIdSetting
+# PERMISSIONS-FEATURE-GRANTS-1: the feature catalog (Resolve-PimFeatureGate), at FILE scope (71.32: a dot-source inside a function is lost)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-FeatureCatalog.ps1')
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Note($m) { Write-Host "    $m" -ForegroundColor DarkGray }
 # 100.41: PIM-Rest's identity -- kept when the caller (the MSP build's step launcher) already set one up; else the
@@ -77,9 +82,28 @@ if (-not "$mgrOid".Trim()) { throw "Manager app '$ManagerApp' not found in $Reso
 Note "engine job signs in as $($tickSi.name) ($tickOid); the Manager as $($mgrSi.name) ($mgrOid)"
 $tickId = "$tickId".Trim(); $tickOid = "$tickOid".Trim(); $mgrOid = "$mgrOid".Trim()
 
+$cs = $null
 if (-not $SkipGraph) {
+    # PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1): THE CONVERGE OF A FEATURE SWITCHED ON LATER. The
+    # engine's feature rights (engine\_shared\PIM-GraphFeatureRights.ps1) are granted only while their feature is on -- read from
+    # THIS install's store with the engine's own rule (stored value wins, else data present, else the catalog default). Not
+    # readable = no feature right is granted this run (said, never guessed); the updater's permission check then names a missing
+    # one while its feature is on, with the fix. Only ever ADDS: a held feature right with its feature off is reported, kept.
+    $featOn = @()
+    try {
+        $cs = Connect-PimSetupStore -SqlServerFqdn $SqlServerFqdn -SqlDatabase $SqlDatabase -TenantId $TenantId -ClientId $ClientId -CertThumbprint $CertThumbprint -UseSignedInAccount:$UseSignedInAccount
+        $csF = $cs
+        $fs = Resolve-PimGraphFeatureStates -GatesRaw (Get-PimSqlSettingRaw -ConnectionString $csF -Name 'FeatureGates') -DataPresent {
+            param([string[]]$Entities)
+            $p = @{}; $names = @(); for ($i = 0; $i -lt @($Entities).Count; $i++) { $p["e$i"] = "$(@($Entities)[$i])"; $names += "@e$i" }
+            ("$(Invoke-PimSqlScalar -ConnectionString $csF -Sql ('SELECT TOP 1 1 FROM pim.Rows WHERE Entity IN ({0})' -f ($names -join ',')) -Parameters $p)" -eq '1')
+        }
+        $featOn = @(ConvertTo-PimEnabledFeatureKeys -FeatureOn $fs)
+        $unk = @($fs.Keys | Where-Object { $null -eq $fs[$_] })
+        Note "features that carry Graph rights: $(@($fs.Keys | Sort-Object | ForEach-Object { "$_=$(if ($null -eq $fs[$_]) { 'not known' } elseif ($fs[$_]) { 'on' } else { 'off' })" }) -join ', ')$(if ($unk.Count) { ' -- a feature not known gets no right this run' })"
+    } catch { $featOn = @(); Note "feature states not readable ($($_.Exception.Message)) -- no feature right is granted this run (the updater's check names one that is missing while its feature is on)" }
     Step "Graph app roles: $TickJobName (Engine set)"
-    if ($PSCmdlet.ShouldProcess($tickOid, 'Grant-PimMiGraph Engine')) { Grant-PimMiGraph -MiObjectId $tickOid -SubscriptionId $SubscriptionId -ExpectedTenantId $TenantId -RoleSet Engine }
+    if ($PSCmdlet.ShouldProcess($tickOid, 'Grant-PimMiGraph Engine')) { Grant-PimMiGraph -MiObjectId $tickOid -SubscriptionId $SubscriptionId -ExpectedTenantId $TenantId -RoleSet Engine -EnabledFeatures $featOn }
     # ADMIN-DISABLE-PROTECTED-1 (b): the engine's Entra role Privileged Authentication Administrator (active, directory scope /)
     Step "Entra role: Privileged Authentication Administrator for $TickJobName"
     if ($PSCmdlet.ShouldProcess($tickOid, "assign the Entra role 'Privileged Authentication Administrator' (active, directory scope /)")) {
@@ -124,8 +148,8 @@ if (-not $SkipTickStart) {
     }
 
     Step "pim.Settings SchedulerTickJobId = $tickId"
-    $cs = Connect-PimSetupStore -SqlServerFqdn $SqlServerFqdn -SqlDatabase $SqlDatabase -TenantId $TenantId -ClientId $ClientId -CertThumbprint $CertThumbprint -UseSignedInAccount:$UseSignedInAccount
-    $cur = "$(Get-PimSqlSetting -ConnectionString $cs -Name 'SchedulerTickJobId')".Trim().Trim('"')
+    if (-not $cs) { $cs = Connect-PimSetupStore -SqlServerFqdn $SqlServerFqdn -SqlDatabase $SqlDatabase -TenantId $TenantId -ClientId $ClientId -CertThumbprint $CertThumbprint -UseSignedInAccount:$UseSignedInAccount }
+    $cur ="$(Get-PimSqlSetting -ConnectionString $cs -Name 'SchedulerTickJobId')".Trim().Trim('"')
     if ($cur -eq $tickId) { Note 'already set' }
     elseif ($PSCmdlet.ShouldProcess('SchedulerTickJobId', 'set')) {
         # 100.40: the ONE write of this setting (engine/_shared/PIM-ConvergeDefaults.ps1) -- the updater's step 2d uses the

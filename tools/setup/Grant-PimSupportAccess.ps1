@@ -143,7 +143,7 @@ if (-not $Graph) {
         # THROWS and the token is never sent. The call is always "$G<relative path>" (pinned to /v1.0/).
         $uri = "$G$(& $gsaNextPath -NextLink "$Path")"
         $a = @{ Method = $Method; Uri = $uri; Headers = $h }
-        if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 6 -Compress); $a['ContentType'] = 'application/json' }
+        if ($null -ne $Body) { $a['Body'] = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6 -Compress)); $a['ContentType'] = 'application/json; charset=utf-8' }
         Invoke-RestMethod @a
     }.GetNewClosure()
 }

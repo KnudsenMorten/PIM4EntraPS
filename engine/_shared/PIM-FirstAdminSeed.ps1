@@ -34,6 +34,8 @@
 #>
 Set-StrictMode -Off
 
+. (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')   # SECRETS-WRITE: the one guard before every secret write (own vault + declared names)
+
 function Get-PimFirstAdminSecretName { <# PURE. LITERAL. #> return 'pim-first-superadmin' }
 function Get-PimFirstAdminContentType { <# PURE. LITERAL. #> return 'pim-first-superadmin-v1' }
 function Get-PimFirstAdminSettingName { <# PURE. LITERAL. The pim.Settings row the job records its answer in. #> return 'FirstAdminSeed' }
@@ -519,6 +521,9 @@ function Invoke-PimFirstAdminSecretIssue {
     $sub = ($vid -split '/')[2]
     $kvApi = Get-PimFirstAdminKvArmApi; $azApi = Get-PimFirstAdminAuthzApi
     $name = Get-PimFirstAdminSecretName
+    # SECRETS-WRITE: the one declared name, into the install's own vault (the one setup resolved: -VaultId)
+    $sg = Test-PimSecretWriteTarget -Purpose 'first-superadmin' -VaultName $vid -OwnVaultName $vid -SecretName $name
+    if (-not $sg.ok) { $res.reason = $sg.reason; return $res }
     $secretPath = "$vid/secrets/$name"
     try {
         $val = New-PimFirstAdminSeedValue -Installer $Installer -NowUtc $NowUtc -Nonce $Nonce

@@ -230,10 +230,12 @@ deployment is a supported choice) and no credentials lying around.
   PIM database itself, for at most 8 hours, that ends by itself. The app is never made a member of the database admin
   group (*changed 2026-11-17, 3.1.42: until 3.1.41 it was a time-limited member of that group during a session*), and
   never an owner of PIM's own app registrations or groups (*changed 2026-11-05, 3.0.40*). The same command with a remove switch takes everything back. Nothing is granted twice, and every change is read back.
-- **Your as-built document reaches support directly, also from a private installation.** ✅ 2026-11-05 — When support
-  asks for the as-built document, the installation creates it and sends it straight to Invardia. It counts as delivered
-  only when Invardia's answer matches the document's size and SHA-256 checksum. Your storage stays closed to the
-  outside: no network opening or access key is needed. The copy in your own storage is kept for one day, as before.
+- **Your as-built document stays in your environment.** ✅ 2026-11-05 — When support asks for the as-built document,
+  the installation creates it and writes it to your own storage, where it is kept for one day; support reads it there
+  only with your consent. An admin can also download the same document in PIM Manager at any time. The document is
+  never sent to Invardia or anywhere else, also not from a private installation (*changed 2026-12-11: until then the
+  installation also sent a copy to Invardia; that sending is removed, nothing about your configuration leaves your
+  environment*).
 - **Support's database access is time-limited and needs your consent.** ✅ 2026-11-02 — You decide, once, how far
   Invardia support may go in the PIM database (none, Read only, Troubleshoot or Setup — *named read and owner before
   2026-11-04; Read only added 2026-12-04, 3.1.81*); only you can change that setting, in the Invardia customer portal.

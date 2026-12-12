@@ -148,6 +148,7 @@
     { "name": "AzureRbacManagementGroupId", "required": false, "default": null, "help": "Management group scope for those roles (else the subscription)." },
     { "name": "SkipAzureRbac", "required": false, "default": false, "help": "Grant no Azure roles to the engine identity." },
     { "name": "RequireAzureRbac", "required": false, "default": false, "help": "Fail when the Azure roles cannot be granted." },
+    { "name": "EnabledFeatures", "required": false, "default": [],"help": "The feature keys that are on. A Microsoft Graph permission that belongs to a feature (Intune and Defender XDR role delegation) is granted to the engine only while its feature is on; empty grants none of them." },
     { "name": "EngineAzureRootUserAccessAdmin", "required": false, "default": false, "help": "Also User Access Administrator at the tenant root for the engine (opt-in)." },
     { "name": "WebAppAlwaysOn", "required": false, "default": false, "help": "The Manager web app runs 24x7 (min replicas 1, tag invardia-webapp-alwayson = true) instead of on demand." },
     { "name": "SkipEngineAzureRootAccess", "required": false, "default": false, "help": "No Reader at the tenant root." },

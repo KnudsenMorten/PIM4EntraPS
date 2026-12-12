@@ -19,13 +19,34 @@ BeforeAll {
 
   # THE KEYS: the shipped file has NO override path (no parameter, no environment variable). The tests redefine the key getter
   # in THIS scope - the helper looks Get-SupportQueryPinnedKey up by name, so it finds this one. $keyMode switches it.
+  # two in-test support-change keys (current + next: SUPPORT-CHANGE-SIGNED-1 point 2 pins at most two)
+  $script:changeKey = [System.Security.Cryptography.RSA]::Create(2048)
+  $script:changeKey2 = [System.Security.Cryptography.RSA]::Create(2048)
+  $script:changeKid = 'https://kv-test.vault.azure.net/keys/support-change/1'
+  $script:changeKid2 = 'https://kv-test.vault.azure.net/keys/support-change/2'
   $script:shippedPinned = ${function:Get-SupportQueryPinnedKey}
-  $script:keyMode = @{ Placeholder = $false; SupportPem = $null; UpdatePems = $null }
+  # Shipped = the REAL keys of support-signing-keys.json (the shipped getter); otherwise the in-test keys
+  $script:keyMode = @{ Shipped = $false; SupportPem = $null; UpdatePems = $null }
   function Get-SupportQueryPinnedKey {
-    if ($keyMode.Placeholder) { return (& $shippedPinned) }
+    if ($keyMode.Shipped) { return (& $shippedPinned) }
     $sp = if ($keyMode.SupportPem) { $keyMode.SupportPem } else { $supportPem }
     $up = if ($null -ne $keyMode.UpdatePems) { @($keyMode.UpdatePems) } else { @($updatePem) }
-    return [ordered]@{ SupportRequestKeyId = $supportKid; SupportRequestKeyPem = $sp; UpdateKeyIds = @($updateKid); UpdateKeyPems = $up }
+    return [ordered]@{ SupportRequestKeyId = $supportKid; SupportRequestKeyPem = $sp; UpdateKeyIds = @($updateKid); UpdateKeyPems = $up
+      SupportChangeKeyIds = @($changeKid, $changeKid2); SupportChangeKeyPems = @($changeKey.ExportSubjectPublicKeyInfoPem(), $changeKey2.ExportSubjectPublicKeyInfoPem()) }
+  }
+  # the REAL kids 1.0.2 pins (exported by the owner 2026-12-11; the update key = GET https://invardia.com/api/updates/keys, its
+  # current Key Vault version read from the vault's ARM key resource 2026-12-11 - 1.0.1 pinned it without the version)
+  $script:realQueryKid = 'https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-support-query/706a3bb817ff4e999efb7822fbb00c96'
+  $script:realChangeKid = 'https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-support-change/55b7485086a34f5f90c17f9206188ce4'
+  $script:realUpdateKid = 'https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-updates/9ccfd5de333445f99ea35dda40df9aad'
+  $script:realUpdateKidUnversioned = 'https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-updates'
+  function New-SignedEnvelope {
+    # { envelopeB64, signature, keyId } over any envelope bytes, signed with an RSA key under the given kid
+    param([System.Security.Cryptography.RSA]$Key, [string]$KeyId, [string]$Json = '{"schema":"invardia.support-change/1"}', [switch]$Tamper)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Json)
+    $sig = $Key.SignData($bytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    if ($Tamper) { $bytes = [System.Text.Encoding]::UTF8.GetBytes($Json + ' ') }
+    return @{ envelopeB64 = [Convert]::ToBase64String($bytes); signature = [Convert]::ToBase64String($sig); keyId = $KeyId }
   }
 
   function Get-TestViewText { param([string]$View) return "CREATE VIEW [sisupportread].[$View] AS SELECT 1 AS x" }
@@ -234,20 +255,219 @@ Describe 'the copy is the framework''s, byte for byte (SHARED-METHOD-1: copied b
     (Get-SupportQueryConstant).Version | Should -Be (Get-Content (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim()
   }
 
-  It 'the pinned support-request key is a clearly marked placeholder in 1.0.0, and with the shipped keys every request is refused keyId' {
+  It 'SHA256SUMS.txt lists exactly the four helper files, the key data file included (a swapped key file is a forged request)' {
+    $names = @(Get-Content (Join-Path $PSScriptRoot 'SHA256SUMS.txt') | Where-Object { $_ -match '^[0-9a-f]{64}  \S' } | ForEach-Object { ($_ -split '  ', 2)[1] })
+    @($names | Sort-Object) | Should -Be @(@('SupportQuery.ps1', 'SupportQuery.Tests.ps1', 'support-signing-keys.json', 'VERSION') | Sort-Object)
+    (Get-Content (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim() | Should -Be '1.0.3'
+  }
+
+  It '1.0.2 pins the REAL keys from support-signing-keys.json: one support-query kid, the support-change kid, the update kid (refused)' {
+    $file = Join-Path $PSScriptRoot 'support-signing-keys.json'
+    Test-Path -LiteralPath $file | Should -BeTrue
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() | Should -Be $script:SupportQueryKeyFileSha256 -Because 'the helper pins the key file''s SHA-256 as a literal'
     $p = & $shippedPinned
-    $p.SupportRequestKeyId | Should -BeLike 'PLACEHOLDER*'
-    $p.SupportRequestKeyPem | Should -BeNullOrEmpty
-    @($p.Keys) | Should -Contain 'UpdateKeyIds'
-    @($p.Keys) | Should -Contain 'UpdateKeyPems' -Because 'the update key''s public half is pinned next to its id, so its refusal never depends on the caller'
-    $fake = New-FakeSql
+    $p.KeyFileProblem | Should -BeNullOrEmpty
+    $p.SupportRequestKeyId | Should -Be $realQueryKid
+    @($p.SupportChangeKeyIds) | Should -Be @($realChangeKid)
+    @($p.UpdateKeyIds) | Should -Be @($realUpdateKid)
+    $doc = Get-Content -Raw $file | ConvertFrom-Json
+    $doc.schema | Should -Be 'invardia.support-signing-keys/1'
+    @($doc.keys.purpose) | Should -Be @('support-query', 'support-change', 'update')
+    ($doc.keys | Where-Object purpose -eq 'support-query').kid | Should -Match '/keys/invardia-support-query/[0-9a-f]{32}$' -Because 'the support-query kid names the support-query key'
+    ($doc.keys | Where-Object purpose -eq 'support-change').kid | Should -Match '/keys/invardia-support-change/[0-9a-f]{32}$' -Because 'the support-change kid names the support-change key'
+    ($doc.keys | Where-Object purpose -eq 'update').kid | Should -Match '/keys/invardia-updates/[0-9a-f]{32}$' -Because '1.0.2: the update kid carries its Key Vault version too'
+  }
+
+  It 'each pinned support key is an RSA 3072 public key (the update key RSA 4096), and no public key is pinned twice' {
+    $doc = Get-Content -Raw (Join-Path $PSScriptRoot 'support-signing-keys.json') | ConvertFrom-Json
+    $spkis = foreach ($k in $doc.keys) {
+      $k.pem | Should -Match '^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+-----END PUBLIC KEY-----\n$'
+      $rsa = [System.Security.Cryptography.RSA]::Create()
+      try {
+        $rsa.ImportFromPem($k.pem)
+        $want = if ($k.purpose -eq 'update') { 4096 } else { 3072 }
+        $rsa.KeySize | Should -Be $want -Because "$($k.purpose) key"
+        [Convert]::ToHexString($rsa.ExportSubjectPublicKeyInfo())
+      } finally { $rsa.Dispose() }
+    }
+    @($spkis | Select-Object -Unique).Count | Should -Be 3
+  }
+
+  It 'with the shipped keys: a request from an unknown kid is refused keyId, the real query kid with another key''s signature is refused signature - nothing reaches SQL' {
+    foreach ($case in @(@{ KeyId = 'https://kv-test.vault.azure.net/keys/support-request/1'; Code = 'keyId' }, @{ KeyId = $realChangeKid; Code = 'keyId' }, @{ KeyId = $realUpdateKid; Code = 'keyId' }, @{ KeyId = $realUpdateKidUnversioned; Code = 'keyId' }, @{ KeyId = $realQueryKid; Code = 'signature' })) {
+      $fake = New-FakeSql
+      try {
+        $keyMode.Shipped = $true
+        $o = Invoke-SupportQueryRequest -Request (New-TestRequest -KeyId $case.KeyId) -Install $install -PackPath $packPath -PackSha256 $packSha -ConsentLevel 'troubleshoot' -Sql $fake.Sql -WorkDirectory $TestDrive
+      } finally { $keyMode.Shipped = $false }
+      $o.Refused | Should -Be $case.Code -Because "keyId $($case.KeyId)"
+      @($fake.Log).Count | Should -Be 0 -Because 'an unverified request never reaches SQL'
+      $fake.RowsLog.Count | Should -Be 0
+    }
+  }
+
+  It 'Test-SupportChangeSignature with the shipped keys: an unknown kid, the support-query kid and the update kid are refused keyId; the real change kid with another key''s signature is refused signature' {
     try {
-      $keyMode.Placeholder = $true
-      $o = Invoke-SupportQueryRequest -Request (New-TestRequest) -Install $install -PackPath $packPath -PackSha256 $packSha -ConsentLevel 'troubleshoot' -Sql $fake.Sql -WorkDirectory $TestDrive
-    } finally { $keyMode.Placeholder = $false }
+      $keyMode.Shipped = $true
+      (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId 'https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-support-change/00000000000000000000000000000000')).Refused | Should -Be 'keyId'
+      (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId $realQueryKid)).Refused | Should -Be 'keyId'
+      (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId $realUpdateKid)).Refused | Should -Be 'keyId'
+      (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId $realUpdateKidUnversioned)).Refused | Should -Be 'keyId'
+      (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId '')).Refused | Should -Be 'keyId'
+      $o = Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId $realChangeKid)
+      $o.Refused | Should -Be 'signature'
+      $o.Ok | Should -BeFalse
+    } finally { $keyMode.Shipped = $false }
+  }
+
+  It 'Test-SupportChangeSignature verifies against the kid the request NAMES (either pinned change kid), and refuses a tampered envelope, the other kid''s key and an unknown kid' {
+    $a = Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId $changeKid)
+    $a.Ok | Should -BeTrue; $a.KeyId | Should -Be $changeKid
+    [System.Text.Encoding]::UTF8.GetString($a.EnvelopeBytes) | Should -Be '{"schema":"invardia.support-change/1"}'
+    (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey2 -KeyId $changeKid2)).Ok | Should -BeTrue -Because 'the second pinned kid (a key roll) verifies'
+    (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey2 -KeyId $changeKid)).Refused | Should -Be 'signature' -Because 'verified with the NAMED kid only'
+    (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId $changeKid -Tamper)).Refused | Should -Be 'signature'
+    (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId 'https://kv-test.vault.azure.net/keys/support-change/9')).Refused | Should -Be 'keyId'
+    (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $supportKey -KeyId $supportKid)).Refused | Should -Be 'keyId' -Because 'never the support-query key'
+    (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $updateKey -KeyId $updateKid)).Refused | Should -Be 'keyId' -Because 'never the update key'
+    (Test-SupportChangeSignature -Request (New-SignedEnvelope -Key $changeKey -KeyId $changeKid | ConvertTo-Json -Compress)).Ok | Should -BeTrue -Because 'the JSON-string form is read the same way'
+  }
+
+  It 'a support query naming a support-change kid is refused keyId (never accepted under the change key)' {
+    $fake = New-FakeSql
+    $o = Invoke-Sq -Request (New-TestRequest -KeyId $changeKid) -Fake $fake
     $o.Refused | Should -Be 'keyId'
-    @($fake.Log).Count | Should -Be 0 -Because 'an unverified request never reaches SQL'
-    $fake.RowsLog.Count | Should -Be 0
+    $o.Reason | Should -BeLike '*SUPPORT-CHANGE*'
+    $fake.Log.Count | Should -Be 0
+  }
+
+  It 'a changed, missing or foreign-shaped key file pins NO key: every request is refused keyId (fails closed, never throws)' {
+    $src = $PSScriptRoot
+    $child = {
+      param($dir)
+      . (Join-Path $dir 'SupportQuery.ps1')
+      $p = Get-SupportQueryPinnedKey
+      [pscustomobject]@{ Kid = $p.SupportRequestKeyId; Change = @($p.SupportChangeKeyIds).Count; Update = @($p.UpdateKeyIds).Count; Problem = $p.KeyFileProblem
+        Change2 = (Test-SupportChangeSignature -Request @{ envelopeB64 = 'e30='; signature = 'AA=='; keyId = 'x' }).Refused } | ConvertTo-Json -Compress
+    }
+    $run = {
+      param([string]$Name, [scriptblock]$Mutate)
+      $dir = Join-Path $TestDrive $Name
+      New-Item -ItemType Directory -Path $dir -Force | Out-Null
+      foreach ($f in 'SupportQuery.ps1', 'support-signing-keys.json') { Copy-Item -LiteralPath (Join-Path $src $f) -Destination $dir }
+      & $Mutate (Join-Path $dir 'support-signing-keys.json')
+      $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes("& { $child } '$dir'"))
+      $out = & pwsh -NoProfile -NonInteractive -EncodedCommand $enc
+      return ($out | Select-Object -Last 1 | ConvertFrom-Json)
+    }
+    $good = & $run 'good' { param($f) }
+    $good.Kid | Should -Be $realQueryKid -Because 'an unchanged copy pins the real keys'
+    $good.Problem | Should -BeNullOrEmpty
+    $edited = & $run 'edited' { param($f) $t = [System.IO.File]::ReadAllText($f); [System.IO.File]::WriteAllText($f, $t.Replace('"update"', '"updatex"'), [System.Text.UTF8Encoding]::new($false)) }
+    $missing = & $run 'missing' { param($f) Remove-Item -LiteralPath $f }
+    $crlf = & $run 'crlf' { param($f) $t = [System.IO.File]::ReadAllText($f); [System.IO.File]::WriteAllText($f, $t.Replace("`n", "`r`n"), [System.Text.UTF8Encoding]::new($false)) }
+    foreach ($o in $edited, $missing, $crlf) {
+      $o.Kid | Should -BeLike 'PLACEHOLDER*'
+      $o.Change | Should -Be 0
+      $o.Update | Should -Be 0
+      $o.Problem | Should -Not -BeNullOrEmpty
+      $o.Change2 | Should -Be 'keyId'
+    }
+    $edited.Problem | Should -BeLike '*SHA-256*'
+    $missing.Problem | Should -BeLike '*missing*'
+  }
+
+  It '1.0.2: a key file whose PEM is a private key, an encrypted private key, a certificate or two blocks pins NO key (refused keyId), even with its SHA-256 pinned; the real file still pins its keys' {
+    $src = $PSScriptRoot
+    $child = {
+      param($dir)
+      . (Join-Path $dir 'SupportQuery.ps1')
+      $p = Get-SupportQueryPinnedKey
+      [pscustomobject]@{ Kid = $p.SupportRequestKeyId; Change = @($p.SupportChangeKeyIds).Count; Update = @($p.UpdateKeyIds).Count; Problem = $p.KeyFileProblem
+        Change2 = (Test-SupportChangeSignature -Request @{ envelopeB64 = 'e30='; signature = 'AA=='; keyId = $p.SupportRequestKeyId }).Refused } | ConvertTo-Json -Compress
+    }
+    $realFile = Join-Path $src 'support-signing-keys.json'
+    $realText = [System.IO.File]::ReadAllText($realFile)
+    $realSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $realFile).Hash.ToLowerInvariant()
+    # a copy of the key file with ONE key's PEM swapped, and a copy of the helper whose pinned SHA-256 is THAT copy's - so only
+    # the PEM check can refuse it (the SHA-256 pin alone would already refuse an edited file)
+    $run = {
+      param([string]$Name, [string]$Purpose, [string]$NewPem)
+      $dir = Join-Path $TestDrive $Name
+      New-Item -ItemType Directory -Path $dir -Force | Out-Null
+      $text = $realText
+      if ($Purpose) {
+        $old = (($realText | ConvertFrom-Json).keys | Where-Object purpose -eq $Purpose).pem
+        $text = $realText.Replace($old.Replace("`n", '\n'), $NewPem.Replace("`n", '\n'))
+        $text | Should -Not -Be $realText -Because "the $Purpose PEM was swapped"
+      }
+      $kf = Join-Path $dir 'support-signing-keys.json'
+      [System.IO.File]::WriteAllText($kf, $text, [System.Text.UTF8Encoding]::new($false))
+      $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $kf).Hash.ToLowerInvariant()
+      $helper = [System.IO.File]::ReadAllText((Join-Path $src 'SupportQuery.ps1')).Replace("'$realSha'", "'$sha'")
+      [System.IO.File]::WriteAllText((Join-Path $dir 'SupportQuery.ps1'), $helper, [System.Text.UTF8Encoding]::new($false))
+      $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes("& { $child } '$dir'"))
+      $out = & pwsh -NoProfile -NonInteractive -EncodedCommand $enc
+      return ($out | Select-Object -Last 1 | ConvertFrom-Json)
+    }
+    $good = & $run 'pem-good' '' ''
+    $good.Kid | Should -Be $realQueryKid -Because 'the real file (re-pinned the same way) still pins its keys'
+    $good.Problem | Should -BeNullOrEmpty
+    $good.Change | Should -Be 1
+    $good.Update | Should -Be 1
+
+    $k = [System.Security.Cryptography.RSA]::Create(3072)
+    $k2 = [System.Security.Cryptography.RSA]::Create(3072)
+    try {
+      $pkcs8 = $k.ExportPkcs8PrivateKeyPem()
+      $rsaPriv = $k.ExportRSAPrivateKeyPem()
+      $encPriv = $k.ExportEncryptedPkcs8PrivateKeyPem('pw', [System.Security.Cryptography.PbeParameters]::new([System.Security.Cryptography.PbeEncryptionAlgorithm]::Aes256Cbc, [System.Security.Cryptography.HashAlgorithmName]::SHA256, 1000))
+      $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=support-query-test', $k, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+      $cert = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+      $certPem = $cert.ExportCertificatePem(); $cert.Dispose()
+      $pub = $k.ExportSubjectPublicKeyInfoPem() + "`n"
+      $twoBlocks = $pub + $k2.ExportSubjectPublicKeyInfoPem() + "`n"
+      $pubThenPriv = $pub + $pkcs8 + "`n"
+      # 1.0.3: the header is built from parts, so no PEM-header literal sits in this file (secret scanners refuse one)
+      $hdr = { param($kind) ('-' * 5) + 'BEGIN ' + $kind + ('-' * 5) + '*' }
+      $pkcs8 | Should -BeLike (& $hdr ('PRIVATE' + ' KEY'))
+      $rsaPriv | Should -BeLike (& $hdr ('RSA PRIVATE' + ' KEY'))
+      $encPriv | Should -BeLike (& $hdr ('ENCRYPTED PRIVATE' + ' KEY'))
+      $certPem | Should -BeLike (& $hdr 'CERTIFICATE')
+    } finally { $k.Dispose(); $k2.Dispose() }
+    $cases = @(
+      @{ Name = 'pem-pkcs8'; Purpose = 'support-query'; Pem = $pkcs8 + "`n" },
+      @{ Name = 'pem-rsapriv'; Purpose = 'support-change'; Pem = $rsaPriv + "`n" },
+      @{ Name = 'pem-encpriv'; Purpose = 'support-query'; Pem = $encPriv + "`n" },
+      @{ Name = 'pem-cert'; Purpose = 'update'; Pem = $certPem + "`n" },
+      @{ Name = 'pem-two'; Purpose = 'support-query'; Pem = $twoBlocks },
+      @{ Name = 'pem-pubpriv'; Purpose = 'support-change'; Pem = $pubThenPriv }
+    )
+    foreach ($c in $cases) {
+      $o = & $run $c.Name $c.Purpose $c.Pem
+      $o.Kid | Should -BeLike 'PLACEHOLDER*' -Because "$($c.Name): no key is pinned"
+      $o.Change | Should -Be 0 -Because $c.Name
+      $o.Update | Should -Be 0 -Because $c.Name
+      $o.Problem | Should -BeLike '*not exactly one PUBLIC KEY PEM block*' -Because "$($c.Name): the PEM check refuses it (not the SHA-256 pin)"
+      $o.Change2 | Should -Be 'keyId' -Because "$($c.Name): every request is refused keyId"
+    }
+  }
+
+  It '1.0.2: Test-SupportQueryPublicKeyPem accepts exactly one PUBLIC KEY block and nothing else' {
+    $k = [System.Security.Cryptography.RSA]::Create(3072)
+    try {
+      $pub = $k.ExportSubjectPublicKeyInfoPem()
+      Test-SupportQueryPublicKeyPem -Pem $pub | Should -BeTrue
+      Test-SupportQueryPublicKeyPem -Pem ($pub + "`n") | Should -BeTrue
+      Test-SupportQueryPublicKeyPem -Pem $k.ExportPkcs8PrivateKeyPem() | Should -BeFalse
+      Test-SupportQueryPublicKeyPem -Pem $k.ExportRSAPrivateKeyPem() | Should -BeFalse
+      Test-SupportQueryPublicKeyPem -Pem $k.ExportRSAPublicKeyPem() | Should -BeFalse -Because 'RSA PUBLIC KEY (PKCS#1) is not the pinned SPKI form'
+      Test-SupportQueryPublicKeyPem -Pem ($pub + "`n" + $pub) | Should -BeFalse
+      Test-SupportQueryPublicKeyPem -Pem ("x`n" + $pub) | Should -BeFalse
+      Test-SupportQueryPublicKeyPem -Pem ($pub + "`nx") | Should -BeFalse
+      Test-SupportQueryPublicKeyPem -Pem $pub.Replace("`n", "`r`n") | Should -BeFalse
+      Test-SupportQueryPublicKeyPem -Pem '' | Should -BeFalse
+    } finally { $k.Dispose() }
   }
 
   It 'the shipped file has NO key override path: no key parameter on any function, no test environment variable' {

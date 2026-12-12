@@ -2387,6 +2387,27 @@ function Get-PimUplinkSupportLevels {
     return @('none', 'read', 'troubleshoot', 'setup')
 }
 
+function ConvertTo-PimUplinkSupportSessionItem {
+    <# PURE. SUPPORT-SESSIONID-1 (framework SUPPORT-ACCESS-1 pt 3, 2026-12-11): one heartbeat SupportSessions item from the
+       updater's stored session -- every field as stored, plus sessionId (the supportConsent.sessionId the session was opened
+       for) LOWERCASED; a missing / malformed id (not a guid, the empty guid) is LEFT OUT, never made up. A session reported
+       closed with its id closes Invardia's record. (The engine never loads the consent library: its own copy of the check.) #>
+    param([AllowNull()]$Session)
+    if ($null -eq $Session) { return $null }
+    $o = [ordered]@{}
+    $sid = $null
+    $props = if ($Session -is [System.Collections.IDictionary]) { @($Session.Keys | ForEach-Object { [pscustomobject]@{ Name = "$_"; Value = $Session[$_] } }) } else { @($Session.PSObject.Properties) }
+    foreach ($p in $props) {
+        if ($p.Name -eq 'sessionId') { $sid = $p.Value; continue }
+        $o[$p.Name] = $p.Value
+    }
+    if ($sid -is [string]) {
+        $s = $sid.Trim().ToLowerInvariant()
+        if ($s -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -and $s -ne '00000000-0000-0000-0000-000000000000') { $o['sessionId'] = $s }
+    }
+    return [pscustomobject]$o
+}
+
 function ConvertFrom-PimUplinkStoredValue {
     <# PURE. A pim.Settings value as an object: a JSON text (also a double-encoded one) is parsed; $null / unparsable = $null. #>
     param([AllowNull()][object]$Value)
@@ -4616,6 +4637,8 @@ function Invoke-PimUplinkCycle {
                 try {
                     $scRecHb = ConvertFrom-PimUplinkStoredValue (Get-PimUplinkField $SetupFacts 'SupportConsentState')
                     $ssList = @(); if ($scRecHb -and $scRecHb.PSObject.Properties['sessions']) { $ssList = @(@($scRecHb.sessions) | Where-Object { $null -ne $_ } | Select-Object -First 20) }
+                    # SUPPORT-SESSIONID-1: each item carries the session's sessionId, lowercase; a missing / malformed one is left out
+                    $ssList = @($ssList | ForEach-Object { ConvertTo-PimUplinkSupportSessionItem $_ } | Where-Object { $null -ne $_ })
                     # PROVEN as JSON arrays before they count (review 3.1.81: the 5.1 one-entry trap, as for Controls / Sizing)
                     $slProbe = ConvertTo-Json -InputObject ([pscustomobject]@{ SupportLevels = [object[]]@(Get-PimUplinkSupportLevels); SupportSessions = [object[]]$ssList }) -Depth 5 -Compress
                     if ($slProbe -match '"SupportLevels":\[' -and $slProbe -match '"SupportSessions":\[') {

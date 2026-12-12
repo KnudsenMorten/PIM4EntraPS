@@ -378,6 +378,9 @@ $script:PimGraphAppRoles = @{
     'Application.Read.All'                     = '9a5d68dd-52b0-4cc2-bd40-abcf44ac3a30'   # ...and reading the target servicePrincipal first
     'RoleManagement.ReadWrite.Defender'        = '8b7e8c0a-7e9d-4049-97ec-04b5e1bcaf05'   # DefenderXdrRoles provider -> /roleManagement/defender/*
     'DeviceManagementRBAC.ReadWrite.All'       = 'e330c4f0-4170-414e-a55a-2f022ec2b57b'   # IntuneRoles provider -> /deviceManagement/role*
+    # PERMISSIONS-FEATURE-GRANTS-1 (2026-12-11): the two above (Defender XDR, Intune) are FEATURE rights of connectors.workload --
+    # declared here, but Grant-PimMiGraph grants them only while that feature is on (-EnabledFeatures;
+    # engine\_shared\PIM-GraphFeatureRights.ps1). AppRoleAssignment.ReadWrite.All stays a core right (the sign-in assignment).
     # ⚠️ This WIDENS what every deploy grants the container identity. It is deliberate: each role
     # above is required by a provider that is otherwise inert, and the scheduler now runs those
     # providers (the workload jobs). AccessReview.ReadWrite.All is still deliberately NOT here --
@@ -499,6 +502,19 @@ if (-not (Get-Command Get-PimUpdaterGraphAppRoles -ErrorAction SilentlyContinue)
     if ($__pimUgrRoot) {
         $__pimUgr = Join-Path (Split-Path -Parent (Split-Path -Parent $__pimUgrRoot)) 'engine\_shared\PIM-UpdaterGraphRoles.ps1'
         if (Test-Path -LiteralPath $__pimUgr) { . $__pimUgr }
+    }
+}
+
+# PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1): the engine set above is the DECLARED set; its
+# feature rights (RoleManagement.ReadWrite.Defender, DeviceManagementRBAC.ReadWrite.All -> connectors.workload) are granted by
+# Grant-PimMiGraph only while their feature is on (-EnabledFeatures). ONE source: engine\_shared\PIM-GraphFeatureRights.ps1 (pure).
+# Same guarded load as the updater's roles above (this file is dot-sourced where $PSScriptRoot can be empty).
+if (-not (Get-Command Get-PimGraphRoleGrantPlan -ErrorAction SilentlyContinue)) {
+    $__pimGfrRoot = "$PSScriptRoot".Trim()
+    if (-not $__pimGfrRoot -and "$($MyInvocation.MyCommand.Path)".Trim()) { $__pimGfrRoot = Split-Path -Parent "$($MyInvocation.MyCommand.Path)" }
+    if ($__pimGfrRoot) {
+        $__pimGfr = Join-Path (Split-Path -Parent (Split-Path -Parent $__pimGfrRoot)) 'engine\_shared\PIM-GraphFeatureRights.ps1'
+        if (Test-Path -LiteralPath $__pimGfr) { . $__pimGfr }
     }
 }
 
@@ -727,6 +743,13 @@ function Grant-PimMiGraph {
 
       'Already exists' remains the ONE tolerated outcome, because re-running the deploy is
       normal and must stay idempotent. Everything else now throws and names the role.
+
+      PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1 "only what an enabled feature needs"): a
+      FEATURE right of the set (engine\_shared\PIM-GraphFeatureRights.ps1) is granted only when its feature key is in
+      -EnabledFeatures; else it is [SKIP] "feature <key> off" -- a new install (no feature on) never gets it. One line per role
+      in the declared list's words: [OK] held, [GRANTED] added and READ BACK, [FAIL] not added, [SKIP] feature off. A feature
+      right HELD while its feature is off is REPORTED ("granted, feature off - not needed") and NEVER removed: this function
+      only ever POSTs (RIGHTS-1 point 4, owner 2026-11-09). $script:PimMiGraphLastReport keeps the run's plan + lines.
     #>
     [CmdletBinding()] param(
         [Parameter(Mandatory)][string]$MiObjectId,
@@ -736,7 +759,10 @@ function Grant-PimMiGraph {
         [string]$ExpectedTenantId,
         # §65.4 -- WHICH SET this identity gets. Engine (default) = the full reconciling set; Manager =
         # the read-only set. Defaulting to Engine keeps every pre-§65 caller behaving exactly as before.
-        [ValidateSet('Engine','Manager','Updater')][string]$RoleSet = 'Engine'
+        [ValidateSet('Engine','Manager','Updater')][string]$RoleSet = 'Engine',
+        # PERMISSIONS-FEATURE-GRANTS-1: the feature catalog keys that are ON at this install. Empty (the default, and a new
+        # install) = no feature right is granted.
+        [string[]]$EnabledFeatures = @()
     )
     # 🔴 BUG-150 -- THIS MINTED A GRAPH TOKEN WITH NO TENANT PINNING, AND THEN GRANTED WITH IT.
     # `az account get-access-token` with no --subscription uses the CLI's DEFAULT context. On a host
@@ -762,7 +788,7 @@ function Grant-PimMiGraph {
                   "Pass -SubscriptionId for the target tenant, or sign in to it. (A grant issued against the wrong directory is not recoverable by re-running this.)"
         }
     }
-    $gh = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json' }
+    $gh = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json; charset=utf-8' }
     $graphSp = (Invoke-RestMethod -Headers $gh -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'").value[0]
     # 🪤 DO NOT go back to "POST everything and tolerate an 'already exists' error string". Graph
     # answers a duplicate assignment with **HTTP 400**, and the explanatory text ("Permission being
@@ -775,7 +801,8 @@ function Grant-PimMiGraph {
     $assignUri = "https://graph.microsoft.com/v1.0/servicePrincipals/$MiObjectId/appRoleAssignments"
     function Get-PimAssignedRoleIds {
         param($Headers, $Uri)
-        try { return @((Invoke-RestMethod -Headers $Headers -Uri $Uri).value | ForEach-Object { "$($_.appRoleId)" }) }
+        # PERMISSIONS-FEATURE-GRANTS-1: ', @(...)' -- an identity that holds NOTHING is an empty list, never $null ($null = not readable)
+        try { return , @((Invoke-RestMethod -Headers $Headers -Uri $Uri).value | ForEach-Object { "$($_.appRoleId)" }) }
         catch { return $null }   # cannot read => treat every role as missing (fail-safe)
     }
     $have = Get-PimAssignedRoleIds -Headers $gh -Uri $assignUri
@@ -783,8 +810,16 @@ function Grant-PimMiGraph {
 
     # §65.4 -- grant THIS identity's set, not "the" set. The Manager gets read-only roles; the
     # engine gets the full reconciling set. Resolved once here so every loop below agrees.
-    $roles = Get-PimGraphAppRoleMap -RoleSet $RoleSet
-    Write-Host "    role set: $RoleSet ($($roles.Count) app-role(s))" -ForegroundColor DarkGray
+    # PERMISSIONS-FEATURE-GRANTS-1: the plan decides per role -- present / grant / skip (feature off) / extra (held, feature
+    # off: reported, never removed). $roles = what this identity must hold now (present + grant); the loops below use it.
+    $declared = Get-PimGraphAppRoleMap -RoleSet $RoleSet
+    if (-not (Get-Command Get-PimGraphRoleGrantPlan -ErrorAction SilentlyContinue)) { throw 'Grant-PimMiGraph: engine\_shared\PIM-GraphFeatureRights.ps1 is not loaded -- refusing to grant without knowing which rights are feature rights.' }
+    $plan =@(Get-PimGraphRoleGrantPlan -Roles $declared -EnabledFeatures @($EnabledFeatures) -HeldIds @($have))
+    $roles = @{}; foreach ($p in @($plan | Where-Object { $_.action -in @('present', 'grant') })) { $roles[$p.role] = $p.id }
+    $script:PimMiGraphLastReport = [pscustomobject]@{ roleSet = $RoleSet; plan = $plan; lines = (New-Object System.Collections.Generic.List[string]) }
+    $say = { param($line, $color) $script:PimMiGraphLastReport.lines.Add($line); Write-Host "    $line" -ForegroundColor $color }
+    Write-Host "    role set: $RoleSet ($($declared.Count) app-role(s) declared, $($roles.Count) for this install; features on: $(if (@($EnabledFeatures | Where-Object { "$_".Trim() }).Count) { @($EnabledFeatures | Where-Object { "$_".Trim() }) -join ', ' } else { 'none' }))" -ForegroundColor DarkGray
+    foreach ($p in @($plan | Where-Object { $_.action -ne 'grant' })) { & $say $p.line $(if ($p.action -eq 'present') { 'DarkGray' } else { 'Yellow' }) }
 
     $failed = [System.Collections.Generic.List[string]]::new()
     $granted = 0
@@ -796,14 +831,16 @@ function Grant-PimMiGraph {
     # while Entra replicates its service principal -- 25 of 28 landed, 3 got 404, and the deploy stopped. 404 / 429 / 5xx are
     # retried with a growing wait (up to ~4 min in total); any other status fails at once, as before (BUG-45).
     $pimGrantWaits = @(10, 20, 30, 45, 60, 75)
+    $postedOk = New-Object System.Collections.Generic.List[string]
     foreach ($r in $roles.GetEnumerator()) {
         if ("$($r.Value)" -in $have) { continue }   # already assigned -- nothing to do
         $attempt = 0
         while ($true) {
             try {
                 Invoke-RestMethod -Method POST -Headers $gh -Uri $assignUri `
-                    -Body (@{ principalId = $MiObjectId; resourceId = $graphSp.id; appRoleId = $r.Value } | ConvertTo-Json) -ErrorAction Stop | Out-Null
+                    -Body ([Text.Encoding]::UTF8.GetBytes((@{ principalId = $MiObjectId; resourceId = $graphSp.id; appRoleId = $r.Value } | ConvertTo-Json))) -ErrorAction Stop | Out-Null
                 $granted++
+                $postedOk.Add("$($r.Key)")
                 break
             } catch {
                 $code = 0
@@ -817,6 +854,9 @@ function Grant-PimMiGraph {
                 $body = ''
                 try { $body = "$($_.ErrorDetails.Message)" } catch { }
                 $failed.Add("$($r.Key): $($_.Exception.Message)$(if ("$body".Trim()) { " -- $body" })")
+                $failMsg = "$($_.Exception.Message)"
+                $pItem = @($plan | Where-Object { $_.role -eq $r.Key })[0]
+                if ($pItem) { & $say (Format-PimGraphGrantLine -Item $pItem -Outcome fail -Reason $failMsg) 'Red' }
                 break
             }
         }
@@ -840,7 +880,26 @@ function Grant-PimMiGraph {
         throw ("Grant-PimMiGraph: $($failed.Count) Graph app-role assignment(s) failed for identity $MiObjectId " +
                "and the current assignments could not be read back to confirm. Errors: " + ($failed -join ' | '))
     }
-    if ($granted) { Write-Host "    granted $granted new Graph app-role(s)" -ForegroundColor DarkGray }
+    if ($granted) {
+        # PERMISSIONS-FEATURE-GRANTS-1: [GRANTED] only once READ BACK -- each role POSTed is looked for in the identity's
+        # assignments (a short, bounded wait for Graph to show a new assignment); one that never shows is [FAIL] and throws.
+        $back = $null
+        foreach ($w in @(0, 5, 10)) {
+            if ($w) { Start-Sleep -Seconds $w }
+            $back = Get-PimAssignedRoleIds -Headers $gh -Uri $assignUri
+            if ($null -ne $back -and -not @($postedOk | Where-Object { "$($roles[$_])" -notin $back }).Count) { break }
+        }
+        $notBack = @()
+        foreach ($n in @($postedOk)) {
+            $pItem = @($plan | Where-Object { $_.role -eq $n })[0]
+            if ($null -ne $back -and "$($roles[$n])" -in $back) { if ($pItem) { & $say (Format-PimGraphGrantLine -Item $pItem -Outcome granted) 'Green' } }
+            else { $notBack += $n; if ($pItem) { & $say (Format-PimGraphGrantLine -Item $pItem -Outcome fail -Reason $(if ($null -eq $back) { 'the assignments could not be read back' } else { 'not found on read-back' })) 'Red' } }
+        }
+        if ($notBack.Count) {
+            throw ("Grant-PimMiGraph: $($notBack.Count) Graph app-role(s) were POSTed but are not on identity $MiObjectId when read back: " + ($notBack -join ', ') + ".")
+        }
+        Write-Host "    granted $granted new Graph app-role(s), read back" -ForegroundColor DarkGray
+    }
 }
 
 # ADMIN-DISABLE-PROTECTED-1 (b) (OWNER DECISION 2026-11-25: "Yes - internal and customers" / "we must ensure the necessary
@@ -908,7 +967,7 @@ function Grant-PimEngineDirectoryRoles {
             return [pscustomobject]$res
         }
     }
-    $gh = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json' }
+    $gh = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json; charset=utf-8' }
     $readUri = "https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$MiObjectId'"
     $read = { try { @((Invoke-RestMethod -Headers $gh -Uri $readUri -ErrorAction Stop).value) } catch { $null } }
     $have = & $read
@@ -919,7 +978,7 @@ function Grant-PimEngineDirectoryRoles {
         $attempt = 0; $waits = @(10, 20, 30, 45)
         while ($true) {
             try {
-                Invoke-RestMethod -Method POST -Headers $gh -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments' -Body $body -ErrorAction Stop | Out-Null
+                Invoke-RestMethod -Method POST -Headers $gh -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ErrorAction Stop | Out-Null
                 break
             } catch {
                 $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }

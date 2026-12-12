@@ -34,6 +34,7 @@ Set-StrictMode -Off
 
 . (Join-Path $PSScriptRoot 'vendor\customer-trust\CustomerTrust.ps1')   # Invardia's shared helper (never edited here)
 . (Join-Path $PSScriptRoot 'PIM-CustomerTrustState.ps1')                 # the setting names, the fact shape, Get-PimCtField
+. (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')                   # SECRETS-WRITE: the one guard before every secret write (pure; no grant code)
 
 # ---------------------------------------------------------------------------------------------------- small reads (own copies)
 # Deliberately NOT PIM-SecretsToKeyVault.ps1 / PIM-IdentitySplit.ps1: the published setup script carries this file, and it
@@ -505,7 +506,10 @@ function Set-PimCustomerTrustSecret {
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId, [Parameter(Mandatory)][scriptblock]$Kv,
           [Parameter(Mandatory)][string]$VaultUri, [Parameter(Mandatory)][string]$Pem, [scriptblock]$Sleep)
     $A = Get-PimCtApi; $n = Get-PimCustomerTrustSecretName; $base = "$("$VaultUri".TrimEnd('/'))"
-    $path = "$("$VaultId".TrimEnd('/'))/secrets/${n}?api-version=$($A.kv)"
+    # SECRETS-WRITE: the one declared name, and the data-plane vault must be the same vault as the resource id (the install's own)
+    $sg = Test-PimSecretWriteTarget -Purpose 'customer-trust-ca' -VaultName $VaultUri -OwnVaultName $VaultId -SecretName $n
+    if (-not $sg.ok) { return @{ ok = $false; detail = $sg.reason } }
+    $path ="$("$VaultId".TrimEnd('/'))/secrets/${n}?api-version=$($A.kv)"
     $body = @{ tags = @{ purpose = 'customer-trust-layer' }; properties = @{ value = $Pem; contentType = 'application/x-pem-file' } }
     $err = $null
     try { [void](& $Arm 'PUT' $path $body) } catch { $err = "$($_.Exception.Message)" }

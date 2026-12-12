@@ -31,6 +31,8 @@
 #>
 Set-StrictMode -Off
 
+. (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')   # SECRETS-WRITE: the one guard before every secret write (own vault + declared names)
+
 # the identity standard (Get-PimIdentityRoleOf / Get-PimIdentityRoleWords) and the updater's quiesce rule
 if (-not (Get-Command Get-PimIdentityRoleOf -ErrorAction SilentlyContinue)) {
     $__pimSkvIdSplit = Join-Path $PSScriptRoot 'PIM-IdentitySplit.ps1'
@@ -548,14 +550,41 @@ function Get-PimSkvSecretValues {
     return $map
 }
 
+function Get-PimSkvUplinkKeyEnvName { <# PURE. LITERAL. The env the Invardia install key is read from (the guard's one move exception). #> return 'PIM_UPLINK_KEY' }
+
+function Get-PimSkvUplinkKeyAcaSecrets {
+    <#
+      PURE. The Container Apps secret name(s) the env PIM_UPLINK_KEY of -Resource reads (secretRef), across its containers and
+      init containers, exact env name (case-sensitive). @() when none. Only these values pass as the uplink key in the move.
+    #>
+    param([AllowNull()][object]$Resource)
+    $tpl = Get-PimSkvField (Get-PimSkvField $Resource 'properties') 'template'
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($c in @(@(Get-PimSkvField $tpl 'containers') + @(Get-PimSkvField $tpl 'initContainers'))) {
+        if ($null -eq $c) { continue }
+        foreach ($e in @(Get-PimSkvField $c 'env')) {
+            if ($null -eq $e -or "$(Get-PimSkvField $e 'name')" -cne (Get-PimSkvUplinkKeyEnvName)) { continue }
+            $r = "$(Get-PimSkvField $e 'secretRef')".Trim()
+            if ($r -and -not $out.Contains($r)) { $out.Add($r) }
+        }
+    }
+    return @($out.ToArray())
+}
+
 function Invoke-PimSkvVaultPut {
     <#
       The vault secret for one moved value: the current value read (GET) and compared by SHA-256 -- the same value is reused
       (no new version), otherwise PUT; then READ BACK and compared by SHA-256. Returns @{ vaultSecret; action = reused|written;
-      id }. THROWS (scrubbed) on any failure. The value is never returned.
+      id }. THROWS (scrubbed) on any failure. The value is never returned. SECRETS-WRITE: -OwnVaultName (the install's own
+      vault, Get-PimSkvVaultChoice) and the name '<resource>-<secret>' of -Resource are checked first (Test-PimSecretWriteTarget
+      -Purpose app-secret-move); refused = THROWS before any Key Vault call. The UplinkKey switch: THIS value is the one the app / job's
+      env PIM_UPLINK_KEY reads (Get-PimSkvUplinkKeyAcaSecrets) -- the guard's one exception for exactly that vault name.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Kv, [Parameter(Mandatory)][string]$VaultUri, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Value, [string]$Resource = '')
-    $u = "$("$VaultUri".TrimEnd('/'))/secrets/$Name`?api-version=$((Get-PimSkvApi).kvData)"
+    param([Parameter(Mandatory)][scriptblock]$Kv, [Parameter(Mandatory)][string]$VaultUri, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Value, [string]$Resource = '',
+          [string]$OwnVaultName = '', [switch]$UplinkKey)
+    $sg = Test-PimSecretWriteTarget -Purpose 'app-secret-move' -VaultName $VaultUri -OwnVaultName $OwnVaultName -SecretName $Name -Resource $Resource -UplinkKeyName $(if ($UplinkKey) { $Name } else { '' })
+    if (-not $sg.ok) { throw "vault secret $Name`: $($sg.reason)" }
+    $u ="$("$VaultUri".TrimEnd('/'))/secrets/$Name`?api-version=$((Get-PimSkvApi).kvData)"
     $want = Get-PimSkvSha256 -Text $Value
     $action = 'written'
     try {
@@ -736,7 +765,7 @@ function Invoke-PimSkvResourceApply {
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Kv, [Parameter(Mandatory)]$ResourcePlan, [Parameter(Mandatory)][string]$VaultUri,
           [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [switch]$DryRun, [switch]$WaitForIdleRuns, [int]$IdleWaitMinutes = (Get-PimSkvIdleWaitMinutes),
-          [int]$ReadBackTries = 12, [int]$ReadBackWaitSeconds = 10, [int]$SwitchTries = 4, [int]$SwitchWaitSeconds = 60)
+          [int]$ReadBackTries = 12, [int]$ReadBackWaitSeconds = 10, [int]$SwitchTries = 4, [int]$SwitchWaitSeconds = 60, [string]$OwnVaultName = '')
     $api = Get-PimSkvApi
     $rp = $ResourcePlan
     $rec = [ordered]@{ resource = $rp.name; kind = $rp.kind; state = 'started'; steps = ([System.Collections.Generic.List[object]]::new()); rollback = $null; error = '' }
@@ -758,11 +787,14 @@ function Invoke-PimSkvResourceApply {
         $vals = Get-PimSkvSecretValues -Arm $Arm -ResourceId $rp.id -Declared $declared
         $held = @(@($vals.Values | ForEach-Object { "$($_.value)" }) + @(foreach ($e in @($rp.envs)) { Get-PimSkvEnvValue -Resource $before -Container $e.container -Env $e.env }))
         # 2. the vault secrets
-        $toVault = @(foreach ($s in @($rp.secrets)) { @{ name = $s.vaultSecret; value = "$($vals[$s.acaSecret].value)"; from = "secret $($s.acaSecret)" } }) +
-                   @(foreach ($e in @($rp.envs)) { @{ name = $e.vaultSecret; value = (Get-PimSkvEnvValue -Resource $before -Container $e.container -Env $e.env); from = "env $($e.container)/$($e.env)" } })
+        # SECRETS-WRITE (Invardia 2026-12-11): the value the env PIM_UPLINK_KEY reads is the ONE Invardia-issued value the move
+        # carries (exactly its vault name; every other Invardia-issued name is refused by the guard)
+        $uplinkAca = @(Get-PimSkvUplinkKeyAcaSecrets -Resource $before)
+        $toVault = @(foreach ($s in @($rp.secrets)) { @{ name = $s.vaultSecret; value = "$($vals[$s.acaSecret].value)"; from = "secret $($s.acaSecret)"; uplink = ($uplinkAca -contains "$($s.acaSecret)") } }) +
+                   @(foreach ($e in @($rp.envs)) { @{ name = $e.vaultSecret; value = (Get-PimSkvEnvValue -Resource $before -Container $e.container -Env $e.env); from = "env $($e.container)/$($e.env)"; uplink = ("$($e.env)" -ceq (Get-PimSkvUplinkKeyEnvName)) } })
         foreach ($t in $toVault) {
             if (-not "$($t.value)".Length) { throw "$($t.from) of $($rp.name) has no value to move (listSecrets / the definition returned none) -- nothing was switched" }
-            $vr = Invoke-PimSkvVaultPut -Kv $Kv -VaultUri $VaultUri -Name $t.name -Value "$($t.value)" -Resource $rp.name
+            $vr = Invoke-PimSkvVaultPut -Kv $Kv -VaultUri $VaultUri -Name $t.name -Value "$($t.value)" -Resource $rp.name -OwnVaultName $OwnVaultName -UplinkKey:([bool]$t.uplink)
             & $step 'vault' "vault secret $($t.name) $($vr.action) from $($t.from)" 'same value (SHA-256)'
         }
         # 4. a job: between its runs
@@ -861,7 +893,7 @@ function Invoke-PimSkvApply {
     # a new role assignment takes a while to reach Container Apps
     if ($newGrant -and $RbacWaitSeconds -gt 0) { & $Sleep $RbacWaitSeconds }
     foreach ($r in $mv) {
-        $rr = Invoke-PimSkvResourceApply -Arm $Arm -Kv $Kv -ResourcePlan $r -VaultUri $Plan.vault.uri -Sleep $Sleep -DryRun:$DryRun -WaitForIdleRuns:$WaitForIdleRuns -IdleWaitMinutes $IdleWaitMinutes `
+        $rr = Invoke-PimSkvResourceApply -Arm $Arm -Kv $Kv -ResourcePlan $r -VaultUri $Plan.vault.uri -OwnVaultName "$($Plan.vault.name)" -Sleep $Sleep -DryRun:$DryRun -WaitForIdleRuns:$WaitForIdleRuns -IdleWaitMinutes $IdleWaitMinutes `
                 -ReadBackTries $ReadBackTries -ReadBackWaitSeconds $ReadBackWaitSeconds -SwitchTries $SwitchTries -SwitchWaitSeconds $SwitchWaitSeconds
         $out.resources.Add($rr)
         if ($rr.rollback) { $out.rollback.Add($rr.rollback) }
@@ -955,7 +987,7 @@ function Invoke-PimSkvUpdaterStep {
             $out.lines.Add([pscustomobject]@{ level = 'warn'; text = "$($r.name): not moved -- its identity $($r.identityName) has no $(Get-PimSkvRoleName) on $($plan.vault.name); the Support app grants it ($cmd)" })
             continue
         }
-        $rr = Invoke-PimSkvResourceApply -Arm $armNoGrant -Kv $Kv -ResourcePlan $r -VaultUri $plan.vault.uri -Sleep $Sleep -WaitForIdleRuns:($r.kind -eq 'job' -and $r.name -ine "$SelfJob".Trim()) `
+        $rr = Invoke-PimSkvResourceApply -Arm $armNoGrant -Kv $Kv -ResourcePlan $r -VaultUri $plan.vault.uri -OwnVaultName "$($plan.vault.name)" -Sleep $Sleep -WaitForIdleRuns:($r.kind -eq 'job' -and $r.name -ine "$SelfJob".Trim()) `
                   -IdleWaitMinutes $IdleWaitMinutes -ReadBackTries $ReadBackTries -ReadBackWaitSeconds $ReadBackWaitSeconds -SwitchTries $SwitchTries -SwitchWaitSeconds $SwitchWaitSeconds
         if ($rr.rollback) { $out.rollback.Add($rr.rollback) }
         foreach ($s in @($rr.steps)) { $out.lines.Add([pscustomobject]@{ level = $(if ($s.step -eq 'switch') { 'changed' } else { 'info' }); text = "$($r.name): $($s.what)" }) }

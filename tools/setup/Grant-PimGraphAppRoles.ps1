@@ -30,6 +30,11 @@ param(
     [Parameter(Mandatory)][string]$AdminClientId,
     [Parameter(Mandatory)][string]$AdminCertThumbprint,
     [Parameter(Mandatory)][string]$EngineAppId,
+    # PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1): the feature catalog keys that are ON. With no
+    # -Permissions, a FEATURE right of the engine set (engine\_shared\PIM-GraphFeatureRights.ps1, e.g. connectors.workload) is
+    # granted only when its key is here; else [SKIP] "feature <key> off". A held one with its feature off is reported
+    # ("granted, feature off - not needed") and NEVER removed -- this script only adds.
+    [string[]]$EnabledFeatures = @(),
     # 🔒 'Mail.Send' IS DELIBERATELY ABSENT (operator, 2026-08-12). Granting it here re-broke the
     # mail scoping every time this script ran. Measured in a test tenant, both directions, with a real
     # out-of-scope decoy mailbox:
@@ -83,19 +88,41 @@ Write-Host "Engine SPN: $($eng[0].displayName) ($spid) in tenant $TenantId" -For
 $existing = @(Invoke-PimGraph -All -Path "/servicePrincipals/$spid/appRoleAssignments?`$top=200")
 $haveIds  = @($existing | Where-Object { $_.resourceId -eq $graphSpId } | ForEach-Object { $_.appRoleId })
 
+# PERMISSIONS-FEATURE-GRANTS-1: the report words are the declared list's -- [OK] held, [GRANTED] added and read back, [FAIL] not
+# added, [SKIP] feature off. Only when the ENGINE set is granted (no -Permissions): an explicit -Permissions list is a named grant.
+$skipped = 0
+if (-not $PSBoundParameters.ContainsKey('Permissions') -or -not @($PSBoundParameters['Permissions']).Count) {
+    $plan = @(Get-PimGraphRoleGrantPlan -Roles $engineMap -EnabledFeatures @($EnabledFeatures) -HeldIds @($haveIds))
+    foreach ($s in @($plan | Where-Object { $_.action -in @('skip', 'extra') })) { Write-Host "  $($s.line)" -ForegroundColor Yellow; $skipped++ }
+    $Permissions = @($plan | Where-Object { $_.action -in @('present', 'grant') } | ForEach-Object { $_.role })
+}
 $granted = 0; $already = 0; $failed = 0; $invalid = 0
+$postedOk = @()
 foreach ($p in $Permissions) {
     $rid = $roleByValue[$p]
-    if (-not $rid)              { Write-Host "  ? $p (not a Graph application role)" -ForegroundColor Yellow; $invalid++; continue }
+    if (-not $rid)              { Write-Host "  [FAIL]    $p -- not a Graph application role" -ForegroundColor Yellow; $invalid++; continue }
     # SEC-18's lesson: the map id must BE the live id, or the map grants something else somewhere else. Refuse a mismatch.
-    if ($engineMap.ContainsKey($p) -and "$($engineMap[$p])" -ne "$rid") { Write-Host "  ! $p -- the engine map id $($engineMap[$p]) is not the live id $rid (fix _PimSetupShared.ps1); NOT granted" -ForegroundColor Red; $invalid++; continue }
-    if ($haveIds -contains $rid){ Write-Host "  = $p (already granted)" -ForegroundColor DarkGray; $already++; continue }
+    if ($engineMap.ContainsKey($p) -and "$($engineMap[$p])" -ne "$rid") { Write-Host "  [FAIL]    $p -- the engine map id $($engineMap[$p]) is not the live id $rid (fix _PimSetupShared.ps1); NOT granted" -ForegroundColor Red; $invalid++; continue }
+    if ($haveIds -contains $rid){ Write-Host "  [OK]      $p" -ForegroundColor DarkGray; $already++; continue }
     try {
         Invoke-PimGraph -Method POST -Path "/servicePrincipals/$spid/appRoleAssignments" -Body @{ principalId=$spid; resourceId=$graphSpId; appRoleId=$rid } | Out-Null
-        Write-Host "  + $p GRANTED" -ForegroundColor Green; $granted++
-    } catch { Write-Host "  x $p FAILED: $($_.Exception.Message)" -ForegroundColor Red; $failed++ }
+        $postedOk += [pscustomobject]@{ role = $p; id = $rid }
+    } catch { Write-Host "  [FAIL]    $p -- $($_.Exception.Message)" -ForegroundColor Red; $failed++ }
 }
-Write-Host ("Done. granted=$granted already=$already failed=$failed invalid=$invalid") -ForegroundColor $(if ($failed) {'Yellow'} else {'Green'})
+if ($postedOk.Count) {
+    # read back: [GRANTED] only for a role the engine SPN's assignments now show
+    $backIds = @()
+    foreach ($w in @(0, 5, 10)) {
+        if ($w) { Start-Sleep -Seconds $w }
+        try { $backIds = @(Invoke-PimGraph -All -Path "/servicePrincipals/$spid/appRoleAssignments?`$top=200" | Where-Object { $_.resourceId -eq $graphSpId } | ForEach-Object { "$($_.appRoleId)" }) } catch { $backIds = @() }
+        if (-not @($postedOk | Where-Object { $backIds -notcontains $_.id }).Count) { break }
+    }
+    foreach ($po in $postedOk) {
+        if ($backIds -contains $po.id) { Write-Host "  [GRANTED] $($po.role) (read back)" -ForegroundColor Green; $granted++ }
+        else { Write-Host "  [FAIL]    $($po.role) -- POSTed but not found on read-back" -ForegroundColor Red; $failed++ }
+    }
+}
+Write-Host ("Done. granted=$granted already=$already failed=$failed invalid=$invalid skipped=$skipped") -ForegroundColor $(if ($failed) {'Yellow'} else {'Green'})
 if ($granted) { Write-Host "Restart any long-running engine process (it caches perms at token-mint time); allow a minute for propagation." -ForegroundColor Yellow }
 # A role that could not even be resolved is not granted either -- the engine is short of it, so this run did not succeed.
 if ($failed -or $invalid)  { exit 1 }

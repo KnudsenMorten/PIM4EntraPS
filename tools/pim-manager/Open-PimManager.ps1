@@ -6775,6 +6775,15 @@ function Invoke-PimManagerRelayPasswordSeal {
         $vault = "$(if ($relay -and "$($relay.vaultName)".Trim()) { $relay.vaultName } elseif ($pubRec) { $pubRec.vault } else { '' })".Trim()
         $secret = "$(if ($relay -and "$($relay.secretName)".Trim()) { $relay.secretName } else { Get-PimSmtpRelayDefaultSecretName })".Trim()
         if (-not $vault) { return @{ status = 409; body = [ordered]@{ ok = $false; error = "This installation has not published its hand-over key yet: the updater does that on its next run (Update now starts it)." } } }
+        # SECRETS-WRITE (framework 12.25): the vault + secret name above come from the Admin-editable relay record, so they are
+        # checked against the installation's OWN vault (the updater's published record, never a setting) and PIM's declared
+        # names; an Invardia-issued name is refused. Refused = nothing sealed or stored, audited 'refused' (names only).
+        $sg = Test-PimSecretWriteTarget -Purpose 'smtp-relay-password' -VaultName $vault -OwnVaultName "$(if ($pubRec) { $pubRec.vault })" -SecretName $secret
+        if (-not $sg.ok) {
+            $pw = $null
+            try { & $Audit 'secret.value.set' 'settings:SmtpRelay.password' ([ordered]@{ kind = 'smtp-relay-password'; setting = 'SmtpRelay'; vault = $vault; secret = $secret; sealed = $false; refusal = $sg.reason }) 'refused' } catch { }
+            return @{ status = 409; body = [ordered]@{ ok = $false; error = "Not handed over: $($sg.reason). The relay record (Settings > Mail & alerting > SMTP relay) must name this installation's own Key Vault$(if ($pubRec) { " ($($pubRec.vault))" }) and the secret $(@((Get-PimSecretWriteAllowList)['smtp-relay-password']) -join ' / '), or leave both empty." } }
+        }
         if (-not "$Reader".Trim()) { try { $Reader = "$((Get-PimManagerMailState -NoChecks).setup.tickObjectId)".Trim() } catch { $Reader = '' } }
         $by = ''; try { $by = "$((Get-PimManagerRole).identity)".Trim() } catch { $by = '' }
         $sub = $null
@@ -13921,7 +13930,7 @@ function Get-PimQueueDisplayNameMap {
     $requests = New-Object System.Collections.Generic.List[object]
     if ($missObj.Count) {
         $requests.Add(@{ id = 'objects'; method = 'POST'; url = '/directoryObjects/getByIds'
-            headers = @{ 'Content-Type' = 'application/json' }
+            headers = @{ 'Content-Type' = 'application/json; charset=utf-8' }
             body = @{ ids = @($missObj | Select-Object -First 1000); types = @('user', 'group', 'servicePrincipal') } })
     }
     if ($missRole.Count) {

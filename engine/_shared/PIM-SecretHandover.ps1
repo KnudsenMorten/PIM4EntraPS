@@ -31,6 +31,8 @@
 #>
 Set-StrictMode -Off
 
+. (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')   # SECRETS-WRITE: the one guard before every secret write (own vault + declared names)
+
 # ---------------------------------------------------------------------------------------------------- constants (literals)
 function Get-PimShoVersion { <# PURE. LITERAL. The blob / key-record format version. #> return 1 }
 function Get-PimShoAlg { <# PURE. LITERAL. #> return 'RSA-OAEP-256+A256GCM' }
@@ -289,6 +291,11 @@ function Invoke-PimShoSubmit {
     $chk = Test-PimShoPublicRecord -Record $pub -VaultName $VaultName
     if (-not $chk.ok) { $out.reason = $chk.reason; return $out }
     $out.keyId = "$($pub.keyId)"
+    # SECRETS-WRITE: only a declared, customer-settable name in the installation's own vault (the published record's vault);
+    # an Invardia-issued name is refused whatever the relay setting says. Refused = nothing sealed, nothing stored.
+    if (@(Get-PimSecretWriteCustomerSettable) -notcontains "$Kind") { $out.reason = "REFUSED: '$Kind' is not a secret a person sets -- nothing was written"; return $out }
+    $sg = Test-PimSecretWriteTarget -Purpose $Kind -VaultName $VaultName -OwnVaultName "$($pub.vault)" -SecretName $SecretName
+    if (-not $sg.ok) { $out.reason = $sg.reason; return $out }
     $prev = & $GetSetting (Get-PimShoPendingSetting)
     $out.replaced = [bool]"$prev".Trim()
     if ($PlanOnly) { $out.ok = $true; return $out }
@@ -356,6 +363,9 @@ function Invoke-PimShoUpdaterStep {
         if ($cur -and -not $isPlaceholder -and "$(Get-PimShoField $cur 'value')".Trim()) {
             $priv = "$(Get-PimShoField $cur 'value')"
         } else {
+            # SECRETS-WRITE: the key goes only into this installation's own vault, under its one declared name
+            $kg = Test-PimSecretWriteTarget -Purpose 'handover-key' -VaultName $VaultUri -OwnVaultName $VaultName -SecretName (Get-PimShoKeySecretName)
+            if (-not $kg.ok) { $out.detail = "the hand-over key was not written: $($kg.reason)"; & $say 'warn' $out.detail; return $out }
             $kp = New-PimShoKeyPair
             [void](& $Kv 'PUT' $keyUrl @{ value = $kp.privateKey; contentType = (Get-PimShoKeyContentType); tags = @{ purpose = 'PIM Manager'; 'pim-handover' = 'key' } })
             $kb = & $Kv 'GET' $keyUrl $null
@@ -387,6 +397,11 @@ function Invoke-PimShoUpdaterStep {
             & $say 'warn' $out.detail; & $record 'refused' $why $null }
         if ($null -eq $blob) { & $refuse 'not a hand-over (not JSON)'; return $out }
         if ("$(Get-PimShoField $blob 'vault')" -ine $VaultName) { & $refuse "sealed for the vault '$(Get-PimShoField $blob 'vault')'; this installation's updater writes only into its own vault $VaultName"; return $out }
+        # SECRETS-WRITE: a declared, customer-settable name in the installation's own vault, never an Invardia-issued one --
+        # checked BEFORE the copy is opened; refused = removed, recorded, nothing written
+        if (@(Get-PimSecretWriteCustomerSettable) -notcontains $kind) { & $refuse "the kind '$kind' is not a secret a person sets"; return $out }
+        $sg = Test-PimSecretWriteTarget -Purpose $kind -VaultName $VaultUri -OwnVaultName $VaultName -SecretName $sec
+        if (-not $sg.ok) { & $refuse $sg.reason; return $out }
         $un = Unprotect-PimShoValue -PrivateKey $priv -Blob $blob
         if (-not $un.ok) { & $refuse $un.reason; return $out }
         $plain = "$($un.value)"; $un.value = $null
@@ -431,4 +446,169 @@ function Invoke-PimShoUpdaterStep {
         $out.state = 'unknown'; $out.detail = "the hand-over step stopped: $(Protect-PimShoText -Text "$($_.Exception.Message)" -Values @($plain, $oldVal, $priv))"
         & $say 'warn' $out.detail; return $out
     } finally { $priv = $null; $plain = $null; $oldVal = $null }
+}
+
+# ------------------------------------------------------------------------------------- the relay secret name, moved ONCE
+function Get-PimShoRelayMoveSetting { <# PURE. LITERAL. pim.Settings: the one-time relay secret name move (names only; never copied). #> return 'RelaySecretNameMove' }
+function Get-PimShoRelayDeclaredName { <# PURE. The ONE declared relay password name (the guard's allow-list). #> return "$(@((Get-PimSecretWriteAllowList)['smtp-relay-password'])[0])" }
+
+function Invoke-PimShoRelayNameMove {
+    <#
+      THE UPDATER'S ONE-TIME MOVE (SECRETS-WRITE, Invardia 2026-12-11, 3.1.89): an install whose pim.Settings 'SmtpRelay'
+      names a CUSTOM relay secret gets it moved ONCE to the declared name; after that the strict rule applies (the web app
+      and the updater only ever write the declared name). In this order -- a failed step changes NOTHING that follows and
+      keeps the old setting:
+        1. read: the relay record (no record / already the declared name = not-needed; the record of an earlier move =
+           moved, nothing to do; a move left 'disable-pending' = only step 6 again);
+        2. refuse: a record naming another vault, an Invardia-issued name, another purpose's declared name; the declared
+           name not writable here (the guard, Test-PimSecretWriteTarget) -- nothing changed;
+        3. the old secret is read from the install's OWN vault (absent = not-needed: nothing to move; a moved app / job
+           secret or another content type = refused, never copied);
+        4. the value is copied to the declared name and READ BACK (SHA-256); a failed read-back puts the previous declared
+           value back;
+        5. the engine identity must be able to read the declared name (-ReaderCheck; the updater never assigns a role); then
+           the relay record points at the declared name and is READ BACK (a mismatch puts the old record back);
+        6. the old secret is DISABLED (attributes.enabled = false on every version, read back) -- NEVER deleted;
+        7. pim.Settings 'RelaySecretNameMove' { state; oldSecret; vault; utc } and ONE audit row (-Audit, names only).
+      Returns @{ state = moved | not-needed | failed; detail (NO secret or vault name: it goes to Invardia); lines[] (the run
+      log; names, never a value) }. Never throws; the value is never printed, logged, returned or recorded. Seams: -Kv
+      { param($Method, $Url, $Body) } (GET / PUT / PATCH -- no DELETE), -GetSetting / -SetSetting (raw JSON), -ReaderCheck
+      { param($SecretName) $true | $false | $null }, -Audit { param($Action, $Target, $After, $Result) }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Kv, [Parameter(Mandatory)][scriptblock]$GetSetting, [Parameter(Mandatory)][scriptblock]$SetSetting,
+          [Parameter(Mandatory)][string]$VaultName, [Parameter(Mandatory)][string]$VaultUri, [Parameter(Mandatory)][scriptblock]$ReaderCheck,
+          [scriptblock]$Audit = $null, [string]$NowUtc = ([datetime]::UtcNow.ToString('o')), [int]$MaxPages = 10)
+    $out = [ordered]@{ state = 'failed'; detail = ''; lines = ([System.Collections.Generic.List[object]]::new()) }
+    $api = Get-PimShoKvApi; $base = "$VaultUri".TrimEnd('/'); $want = Get-PimShoRelayDeclaredName
+    $plain = $null; $prevDecl = $null
+    # the detail carries no name and no error text (it goes to Invardia); the run log line adds the error text, scrubbed
+    $end = { param($state, $detail, $lvl, $extra = '')
+        $out.state = $state; $out.detail = $detail
+        $x = if ("$extra".Trim()) { " ($(Protect-PimShoText -Text "$extra" -Values @($plain, $prevDecl)))" } else { '' }
+        $out.lines.Add([pscustomobject]@{ level = $lvl; text = "relay-secret-name: $state -- $detail$x" }) }
+    $readJson = { param($n) $r = & $GetSetting $n; if (-not "$r".Trim()) { return $null }; try { return ("$r" | ConvertFrom-Json) } catch { return 'unreadable' } }
+    $writeRec = { param($st, $old) try { & $SetSetting (Get-PimShoRelayMoveSetting) (ConvertTo-Json -Compress -InputObject ([ordered]@{ state = $st; oldSecret = $old; vault = $VaultName; utc = $NowUtc })); return $true } catch { return $false } }
+    $auditOnce = { param($old) if ($Audit) { try { & $Audit 'secret.name.moved' 'settings:SmtpRelay.secretName' ([ordered]@{ from = $old; to = $want; vault = $VaultName; oldSecret = 'disabled (kept, never deleted)' }) 'ok' } catch { } } }
+    # every version of the old secret DISABLED (PATCH attributes.enabled = false), then read back. '' = done, else the reason.
+    $disable = { param($old)
+        $pre = "$base/secrets/$old/"
+        $listAll = {
+            $items = [System.Collections.Generic.List[object]]::new(); $url = "$base/secrets/$old/versions?api-version=$api"; $n = 0
+            while ($url -and $n -lt $MaxPages) {
+                $n++; $pg = & $Kv 'GET' $url $null
+                foreach ($v in @(Get-PimShoField $pg 'value')) { if ($v) { $items.Add($v) } }
+                $nx = "$(Get-PimShoField $pg 'nextLink')".Trim()
+                $url = if ($nx -and $nx.StartsWith("$base/", [System.StringComparison]::OrdinalIgnoreCase)) { $nx } else { '' }
+            }
+            return , $items
+        }
+        $vs = & $listAll
+        if (-not @($vs).Count) { return 'no version of the old secret was listed' }
+        foreach ($v in @($vs)) {
+            $id = "$(Get-PimShoField $v 'id')".Trim()
+            if (-not $id.StartsWith($pre, [System.StringComparison]::OrdinalIgnoreCase)) { return 'a listed version is not the old secret''s own -- not touched' }
+            if ((Get-PimShoField (Get-PimShoField $v 'attributes') 'enabled') -eq $false) { continue }
+            [void](& $Kv 'PATCH' "$id`?api-version=$api" @{ attributes = @{ enabled = $false } })
+        }
+        # (assign first: '& $listAll' returns the list as ONE object, so @(& $listAll) would test the list itself, not its versions)
+        $after = & $listAll
+        $left = @(@($after) | Where-Object { (Get-PimShoField (Get-PimShoField $_ 'attributes') 'enabled') -ne $false })
+        if ($left.Count) { return "$($left.Count) version(s) of the old secret still read back enabled" }
+        return ''
+    }
+    try {
+        # ---- 1. read ------------------------------------------------------------------------------------------------
+        $rec = & $readJson (Get-PimShoRelayMoveSetting); if ($rec -eq 'unreadable') { $rec = $null }
+        $relay = & $readJson 'SmtpRelay'
+        if ($relay -eq 'unreadable') { & $end 'failed' 'the relay record could not be read -- nothing changed' 'warn'; return $out }
+        $cur = if ($relay) { "$(Get-PimShoField $relay 'secretName')".Trim() } else { '' }
+        if (-not $cur -or $cur -ieq $want) {
+            $rs = "$(Get-PimShoField $rec 'state')"; $ro = "$(Get-PimShoField $rec 'oldSecret')".Trim()
+            if ($rs -eq 'disable-pending' -and (Test-PimShoSecretName $ro) -and $ro -ine $want) {
+                $why = ''; $err = ''
+                try { $why = & $disable $ro } catch { $why = 'the old secret could not be disabled'; $err = "$($_.Exception.Message)" }
+                if ($why) { & $end 'failed' "moved to the declared name, but $why -- the next run tries again (the old secret is never deleted)" 'warn' $err; return $out }
+                [void](& $writeRec 'moved' $ro); & $auditOnce $ro
+                & $end 'moved' 'the relay password was moved to its declared secret name; the old secret is now disabled (kept, never deleted)' 'changed'; return $out
+            }
+            if ($rs -eq 'moved') { & $end 'moved' 'moved earlier; nothing to do' 'info'; return $out }
+            & $end 'not-needed' $(if ($relay) { 'the relay password already uses its declared secret name' } else { 'no SMTP relay is set up' }) 'info'; return $out
+        }
+        # ---- 2. refuse what is never copied -----------------------------------------------------------------------------
+        # ONCE: after the move the strict rule applies -- a record pointed at a custom name again is not moved a second time
+        if ("$(Get-PimShoField $rec 'state')" -eq 'moved') { & $end 'failed' 'the relay record names a custom secret again after the one-time move -- not moved again, nothing changed; point it back at the declared name (Settings > Mail & alerting > SMTP relay)' 'warn'; return $out }
+        $rv ="$(Get-PimShoField $relay 'vaultName')".Trim()
+        if ($rv -and (ConvertTo-PimSecretWriteVaultName $rv) -ne (ConvertTo-PimSecretWriteVaultName $VaultName)) { & $end 'failed' 'the relay record names a Key Vault other than this installation''s own -- nothing moved; set the relay password again (Settings > Mail & alerting > SMTP relay > Set relay password)' 'warn'; return $out }
+        if (-not (Test-PimShoSecretName $cur)) { & $end 'failed' 'the relay record''s secret name is not a Key Vault name -- nothing changed' 'warn'; return $out }
+        if (Test-PimSecretWriteInvardiaName -Name $cur) { & $end 'failed' 'the relay record names an Invardia-issued secret -- never copied, nothing changed; set the relay password again' 'warn'; return $out }
+        $al = Get-PimSecretWriteAllowList
+        foreach ($k in @($al.Keys)) { foreach ($n in @($al[$k])) { if ($cur -ieq "$n") { & $end 'failed' "the relay record names the secret PIM keeps for $k -- never copied, nothing changed" 'warn'; return $out } } }
+        $sg = Test-PimSecretWriteTarget -Purpose 'smtp-relay-password' -VaultName $VaultUri -OwnVaultName $VaultName -SecretName $want
+        if (-not $sg.ok) { & $end 'failed' 'the declared relay secret may not be written into this vault -- nothing changed' 'warn' $sg.reason; return $out }
+        # ---- 3. the old secret, from the own vault ---------------------------------------------------------------------
+        $oldUrl = "$base/secrets/$cur`?api-version=$api"; $newUrl = "$base/secrets/$want`?api-version=$api"
+        $old = $null
+        try { $old = Invoke-PimShoKvGet -Kv $Kv -Url $oldUrl }
+        catch {
+            $m = "$($_.Exception.Message)"
+            & $end 'failed' $(if ($m -match '(?i)\b403\b|Forbidden') { 'the updater may not read the secret the relay record names (Key Vault Secrets Officer at the vault is missing -- the Support app grants it once) -- nothing changed' } else { 'the secret the relay record names was not read -- nothing changed' }) 'warn' $m
+            return $out
+        }
+        if ($null -eq $old) { & $end 'not-needed' 'the secret the relay record names is not in this installation''s own vault -- nothing to move (a SuperAdmin sets the relay password with Set relay password)' 'info'; return $out }
+        $tgOld = Test-PimShoTarget -Kind 'smtp-relay-password' -SecretName $cur -Existing $old
+        if (-not $tgOld.ok) { $old = $null; & $end 'failed' 'the secret the relay record names is not a relay password (another content type, or a moved app / job secret) -- never copied, nothing changed' 'warn'; return $out }
+        $plain = "$(Get-PimShoField $old 'value')"; $old = $null
+        if (-not $plain) { & $end 'failed' 'the secret the relay record names holds no value -- nothing changed' 'warn'; return $out }
+        # ---- 4. copy to the declared name, read back ---------------------------------------------------------------------
+        $decl = $null
+        try { $decl = Invoke-PimShoKvGet -Kv $Kv -Url $newUrl } catch { & $end 'failed' 'the declared relay secret was not read -- nothing changed' 'warn' "$($_.Exception.Message)"; return $out }
+        $tgNew = Test-PimShoTarget -Kind 'smtp-relay-password' -SecretName $want -Existing $decl
+        if (-not $tgNew.ok) { $decl = $null; & $end 'failed' 'a different secret already has the declared relay name -- nothing changed' 'warn' $tgNew.reason; return $out }
+        if ($decl) { $prevDecl = "$(Get-PimShoField $decl 'value')" }; $decl = $null
+        $sha = Get-PimShoSha256 $plain
+        if ($null -eq $prevDecl -or (Get-PimShoSha256 $prevDecl) -ne $sha) {
+            try { [void](& $Kv 'PUT' $newUrl @{ value = $plain; contentType = "$((Get-PimShoKinds)['smtp-relay-password'])"; tags = @{ purpose = 'PIM Manager'; 'pim-handover' = 'relay-name-move' } }) }
+            catch { & $end 'failed' 'Key Vault refused the copy -- the relay record and the old secret are unchanged' 'warn' "$($_.Exception.Message)"; return $out }
+        }
+        $back = $null; try { $back = & $Kv 'GET' $newUrl $null } catch { $back = $null }
+        if ((Get-PimShoSha256 "$(Get-PimShoField $back 'value')") -ne $sha) {
+            $back = $null
+            if ($null -ne $prevDecl) { try { [void](& $Kv 'PUT' $newUrl @{ value = $prevDecl; contentType = "$((Get-PimShoKinds)['smtp-relay-password'])"; tags = @{ purpose = 'PIM Manager'; 'pim-handover' = 'put-back' } }) } catch { } }
+            & $end 'failed' 'the copy did not read back the same value (compared by SHA-256) -- the relay record and the old secret are unchanged' 'warn'; return $out
+        }
+        $back = $null
+        # ---- 5. the engine may read it; then the relay record points at it (read back) ------------------------------------
+        $canRead = $null; try { $canRead = & $ReaderCheck $want } catch { $canRead = $null }
+        if ($canRead -ne $true) { & $end 'failed' "copied, but the engine identity $(if ($canRead -eq $false) { 'may NOT read' } else { 'could not be confirmed to read' }) the declared relay secret -- the relay record and the old secret are unchanged; fix (Invardia support, over ARM with the Support app): grant role 'Key Vault Secrets User' (4633458b-17de-408a-b874-0445c86b69e6) to the engine job's identity on the declared relay secret in the install's own Key Vault (that secret only, never the vault); the next run finishes the move" 'warn'; return $out }
+        $raw = & $GetSetting 'SmtpRelay'
+        $newRelay = [ordered]@{}; foreach ($p in $relay.PSObject.Properties) { $newRelay[$p.Name] = $p.Value }
+        $newRelay['secretName'] = $want
+        $okSet = $false; $setErr = ''
+        try {
+            & $SetSetting 'SmtpRelay' (ConvertTo-Json -Compress -Depth 8 -InputObject $newRelay)
+            $rb = & $readJson 'SmtpRelay'
+            $okSet = ($rb -and $rb -ne 'unreadable' -and "$(Get-PimShoField $rb 'secretName')" -ieq $want -and "$(Get-PimShoField $rb 'host')" -ceq "$(Get-PimShoField $relay 'host')")
+        } catch { $okSet = $false; $setErr = "$($_.Exception.Message)" }
+        if (-not $okSet) {
+            try { & $SetSetting 'SmtpRelay' "$raw" } catch { }
+            & $end 'failed' 'the relay record did not read back pointing at the declared name -- the old record was put back, the old secret is unchanged' 'warn' $setErr; return $out
+        }
+        # ---- 6. the old secret disabled (never deleted); 7. recorded + audited -------------------------------------------
+        [void](& $writeRec 'disable-pending' $cur)
+        $why = ''; $err = ''
+        try { $why = & $disable $cur } catch { $why = 'the old secret could not be disabled'; $err = "$($_.Exception.Message)" }
+        if ($why) { & $end 'failed' "moved to the declared name, but $why -- the next run tries again (the old secret is never deleted)" 'warn' $err; return $out }
+        [void](& $writeRec 'moved' $cur); & $auditOnce $cur
+        & $end 'moved' 'the relay password was moved once to its declared secret name and read back; the relay setting points at it; the old secret is disabled (kept, never deleted)' 'changed'
+        return $out
+    } catch {
+        & $end 'failed' 'the move stopped -- nothing that follows was changed' 'warn' "$($_.Exception.Message)"; return $out
+    } finally { $plain = $null; $prevDecl = $null }
+}
+
+function Get-PimShoRelayMoveSetupFact {
+    <# PURE. The run record's facts (UpdateState.setupFacts): relaySecretName = moved | not-needed | failed | unknown + a detail with no secret name. #>
+    param([AllowNull()]$Result)
+    if ($null -eq $Result -or "$($Result.state)" -notin @('moved', 'not-needed', 'failed')) { return [ordered]@{ relaySecretName = 'unknown'; relaySecretNameDetail = 'not checked this run' } }
+    return [ordered]@{ relaySecretName = "$($Result.state)"; relaySecretNameDetail = "$($Result.detail)" }
 }

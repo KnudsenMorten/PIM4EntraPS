@@ -278,8 +278,22 @@ function Invoke-PimUpdaterConvergeStep {
         $epGraph = { param($p) Invoke-PimGraph -All -Path ('/' + "$p".TrimStart('/')) }
         $epStore = $null
         if ("$csSize".Trim()) { $epCs = "$csSize"; $epStore = { param($op, $name, $value) if ($op -eq 'get') { return (Get-PimSqlSetting -ConnectionString $epCs -Name $name) } } }
+        # PERMISSIONS-FEATURE-GRANTS-1: the features that carry Graph rights, read from THIS install's store with the engine's own
+        # rule (stored value wins, else rows present, else the catalog default). A failed read = not known (never "off").
+        $epFeat = @{}; foreach ($k in @(@((Get-PimGraphFeatureRights).Values) | Select-Object -Unique)) { $epFeat["$k"] = $null }
+        if ("$csSize".Trim()) {
+            try {
+                if (-not (Get-Command Resolve-PimFeatureGate -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-FeatureCatalog.ps1') }
+                $epFcs = "$csSize"
+                $epFeat = Resolve-PimGraphFeatureStates -GatesRaw (Get-PimSqlSettingRaw -ConnectionString $epFcs -Name 'FeatureGates') -DataPresent {
+                    param([string[]]$Entities)
+                    $p = @{}; $names = @(); for ($i = 0; $i -lt @($Entities).Count; $i++) { $p["e$i"] = "$(@($Entities)[$i])"; $names += "@e$i" }
+                    ("$(Invoke-PimSqlScalar -ConnectionString $epFcs -Sql ('SELECT TOP 1 1 FROM pim.Rows WHERE Entity IN ({0})' -f ($names -join ',')) -Parameters $p)" -eq '1')
+                }
+            } catch { Say "  engine permissions: the feature states could not be read ($($_.Exception.Message)) -- feature rights judged as not known" 'Yellow' }
+        }
         $ep = Invoke-PimUpdaterEnginePermissionCheck -SubscriptionId $sub -ResourceGroup $rg -TickJob $tickJob -TenantId ("$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()) `
-                  -Version $epVer -Arm $armSeam -Graph $epGraph -Store $epStore -AzureDelegationCount $epAzDefs -UpdaterName $selfJob
+                  -Version $epVer -Arm $armSeam -Graph $epGraph -Store $epStore -AzureDelegationCount $epAzDefs -UpdaterName $selfJob -FeatureOn $epFeat
         foreach ($l in @($ep.lines)) { Say ("  " + $l.text) $(if ($l.level -eq 'warn') { 'Yellow' } else { 'DarkGray' }) }
         if ("$($ep.fix)".Trim()) { foreach ($fl in @("$($ep.fix)" -split "`n")) { Say ("    " + $fl) 'Yellow' } }
         Say ("engine permissions ($When): $($ep.headline)") $(switch ($ep.state) { 'missing' { 'Yellow' } 'unknown' { 'Yellow' } default { 'DarkGray' } })
@@ -642,6 +656,8 @@ function Invoke-PimUpdaterConvergeStep {
     try {
         $skvKv = { param($m, $u, $b)
             if ("$m".ToUpperInvariant() -eq 'PUT') { Invoke-PimRest -Method PUT -Url $u -Body $b -Resource 'https://vault.azure.net' -MaxRetry 2 }
+            # SECRETS-WRITE relay name move (step 2f-ter-ter): PATCH = a secret version's attributes (disable); never a DELETE
+            elseif ("$m".ToUpperInvariant() -eq 'PATCH') { Invoke-PimRest -Method PATCH -Url $u -Body $b -Resource 'https://vault.azure.net' -MaxRetry 2 }
             else { Invoke-PimRest -Method GET -Url $u -Resource 'https://vault.azure.net' -MaxRetry 2 } }
         $script:PimSkvResult = Invoke-PimSkvUpdaterStep -Arm $armSeam -Kv $skvKv -SubscriptionId $sub -ResourceGroup $rg -SelfJob "$selfJob" `
                                    -TenantId ("$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()) -Switch "$($env:PIM_UPDATE_SECRETS_TO_KV)"
@@ -668,6 +684,19 @@ function Invoke-PimUpdaterConvergeStep {
                 $shoDel = { param($n, $raw) Invoke-PimSqlNonQuery -ConnectionString $shoCs -Sql 'DELETE FROM pim.Settings WHERE Name=@n AND CAST(ValueJson AS varbinary(max)) = CAST(@v AS varbinary(max))' -Parameters @{ n = $n; v = $raw } }
                 $shoVid = "$($shoVault.id)"
                 $shoRead = { param($oid, $secName) Test-PimShoReaderHolds -Assignments @(Read-PimSkvVaultAssignments -Arm $armSeam -Scope "$shoVid/secrets/$secName") -PrincipalId $oid }
+                # ---- 2f-ter-ter. SECRETS-WRITE (Invardia 2026-12-11, 3.1.89): a CUSTOM-named relay secret moved ONCE to the
+                # declared name (copy through the guard + read back, the engine's read right confirmed, the relay setting
+                # repointed + read back, the old secret DISABLED -- never deleted; one audit row, names only). Before the
+                # hand-over below, so a waiting hand-over lands on the declared name. Reported as setup step relay-secret-name.
+                $script:PimRelayMoveResult = $null
+                try {
+                    $rmEngine = @(@($shoInst.jobs) + @($shoInst.apps) | Where-Object { $_ } | ForEach-Object { Get-PimSkvResourceIdentity -Resource $_ } |
+                                  Where-Object { $_.role -eq 'engine' -and "$($_.principalId)".Trim() } | ForEach-Object { "$($_.principalId)".Trim().ToLowerInvariant() } | Select-Object -Unique)
+                    $rmReader = { param($secName) if (-not $rmEngine.Count) { return $null }; foreach ($oid in $rmEngine) { if (-not (& $shoRead $oid $secName)) { return $false } }; return $true }
+                    $rmAudit = { param($a, $t, $af, $r) Write-PimSqlAuditEvent -ConnectionString $shoCs -Actor $selfJob -ActorSource 'update' -Action $a -Target $t -After $af -Result $r }
+                    $script:PimRelayMoveResult = Invoke-PimShoRelayNameMove -Kv $skvKv -GetSetting $shoGet -SetSetting $shoSet -VaultName $shoVault.name -VaultUri $shoVault.uri -ReaderCheck $rmReader -Audit $rmAudit
+                    foreach ($l in @($script:PimRelayMoveResult.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
+                } catch { Say "  relay-secret-name: not checked ($($_.Exception.Message)) -- nothing changed" 'Yellow' }
                 $script:PimShoResult = Invoke-PimShoUpdaterStep -Kv $skvKv -GetSetting $shoGet -SetSetting $shoSet -RemoveSettingIf $shoDel -VaultName $shoVault.name -VaultUri $shoVault.uri -ReaderCheck $shoRead `
                                            -GrantCommand (Get-PimSkvGrantCommand -TenantId ("$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()) -SubscriptionId $sub -ResourceGroup $rg)
                 foreach ($l in @($script:PimShoResult.lines)) { Say ("secret hand-over: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
@@ -767,6 +796,9 @@ function Invoke-PimUpdaterConvergeStep {
         # SEC-10 (step 2f-ter): the move's own fact (secretsToKeyVault = ok | missing | n/a | unknown | off + how + detail) -- the
         # setup step keyvault-secrets-only takes WHO fixes it from here (Get-PimSkvSetupStepState: rights missing = support-app)
         try { $skF = Get-PimSkvSetupFact -Result $script:PimSkvResult; foreach ($k in @($skF.Keys)) { $ssF[$k] = $skF[$k] } } catch { }
+        # SECRETS-WRITE (step 2f-ter-ter, Invardia 2026-12-11): relaySecretName = moved | not-needed | failed (+ a detail with no
+        # secret name) -> setup step relay-secret-name, so Invardia counts the installs that moved
+        try { $rmF = Get-PimShoRelayMoveSetupFact -Result $script:PimRelayMoveResult; foreach ($k in @($rmF.Keys)) { $ssF[$k] = $rmF[$k] } } catch { }
         # BUILT-IN-AUTH-1 (step 2f-quater): the sign-in standard's fact (builtinSignin = ok | missing | n/a | unknown + detail) -> setup step builtin-signin
         if ($script:PimBuiltinAuthResult) { $ssF['builtinSignin'] = "$($script:PimBuiltinAuthResult.state)"; $ssF['builtinSigninDetail'] = ConvertTo-PimSetupStepDetail -Text "$($script:PimBuiltinAuthResult.detail)" }
         # D3 (3.1.73, step 2f-days): updaterCodeDays = ok | unreadable -> the heartbeat's setup control 'updater-schedule'
@@ -778,7 +810,7 @@ function Invoke-PimUpdaterConvergeStep {
             if ("$($ssF['updaterSweepRight'])" -eq 'missing') { Say "converge: the updater may NOT run the support-grant sweep ($($ssF['updaterSweepRightDetail'])) -- the grant job and the hourly job still sweep" 'Yellow' }
         }
         $script:PimSetupFacts = $ssF
-        $ssUnk = @(@($ssF.Keys) | Where-Object { $_ -notin @('checkedUtc', 'asBuiltDetail', 'dbJobDetail', 'appRegOwnerDetail', 'appRegOwnerProofUtc', 'appRegOwnerProofDetail', 'sqlTierDetail', 'sqlTierCurrent', 'downlinkDbUserDetail', 'identityNamesDetail', 'builtinSigninDetail', 'updaterSweepRightDetail') -and ($null -eq $ssF[$_] -or "$($ssF[$_])" -eq 'unknown') })
+        $ssUnk = @(@($ssF.Keys) | Where-Object { $_ -notin @('checkedUtc', 'asBuiltDetail', 'dbJobDetail', 'appRegOwnerDetail', 'appRegOwnerProofUtc', 'appRegOwnerProofDetail', 'sqlTierDetail', 'sqlTierCurrent', 'downlinkDbUserDetail', 'identityNamesDetail', 'builtinSigninDetail', 'updaterSweepRightDetail', 'relaySecretNameDetail') -and ($null -eq $ssF[$_] -or "$($ssF[$_])" -eq 'unknown') })
         Say ("setup steps: facts recorded for the heartbeat$(if ($ssUnk.Count) { " (not readable: $($ssUnk -join ', '))" })") 'DarkGray'
     } catch { Say "  setup steps not checked: $($_.Exception.Message)" 'Yellow' }
     # ---- 2g-bis. KV-POLICY-DENIED-PRIVATE / framework installer rule 11 -- A PRIVATE INSTALL'S KEY VAULT IS PRIVATE ------------
@@ -2320,8 +2352,33 @@ try {
 if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and $script:PimUpdateForce) {
     Say "PIM_UPDATE_HOLD=1 -- overridden by a FORCED update ($(if ($script:PimUpdateForce.reason) { "the owner: $($script:PimUpdateForce.reason)" } else { 'the owner' })); the ring channel is consulted." 'Yellow'
 }
+# SEC-LANE-HOLD-1 (framework SEC-LANE-1 v2, owner-approved: "the security update is its OWN channel ... it never waits for,
+# rides with or is held by a feature release ..."): the hold stops FEATURE / CODE releases only. A held Pro environment looks at
+# the ring's head this run already read (RING-AUTHORITY-1, $script:PimRingAuth -- no new call): when it names an image-only
+# patch of the RUNNING version (Get-PimHeldSecurityPatchDecision -> Test-PimUpdateNowImageOnly), the run goes on to the
+# Invardia branch with -SecurityOnly (only that patch is taken, on the image-only path). Anything else, or a head that could
+# not be read, = the frozen branch exactly as before (fail safe).
+$script:PimHeldSecPatch = $null
+$updFrozen = ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and -not $script:PimUpdateForce)
+if ($updFrozen) {
+    $hsHead = ''; $hsPatch = ''; $hsRead = $false
+    try {
+        $hsRa = $script:PimRingAuth
+        if ($updSource -eq 'invardia' -and $hsRa -and -not ($hsRa.refused -or $hsRa.malformed -or $hsRa.busy) -and -not $script:PimInvardiaBusy -and
+            $hsRa.head -and [int]$hsRa.head.status -eq 200) {
+            $hsH = ConvertFrom-PimUpdateNowHead -Body $hsRa.head.body
+            if ($hsH.ok) { $hsRead = $true; $hsHead = "$($hsH.version)"; if ($hsH.imagePatch) { $hsPatch = "$($hsH.imagePatch.version)" } }
+        } elseif ($updSource -eq 'invardia-community' -and $unKind.kind -eq 'quick' -and $unQ -and $unQ.heldSecurityPatch -and $unQ.signal) {
+            # Community: no ring-authority read; the 15-minute check's own /head answer of THIS run names the patch it let through
+            $hsRead = $true; $hsHead = "$($unQ.signal.version)"
+        }
+    } catch { $hsRead = $false }
+    $script:PimHeldSecPatch = Get-PimHeldSecurityPatchDecision -Hold $true -RunningVersion "$($script:PimRunningVersion)" -HeadVersion $hsHead -PatchVersion $hsPatch -HeadRead $hsRead
+    if ($script:PimHeldSecPatch.apply) { Say "$($script:PimHeldSecPatch.line)" 'Yellow'; $updFrozen = $false }
+    else { Say "$($script:PimHeldSecPatch.line)" 'DarkGray' }
+}
 # the chain below: a forced update never takes the frozen branch, it goes on to the ring channel (the Invardia branch)
-if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and -not $script:PimUpdateForce) {
+if ($updFrozen) {
     Say "PIM_UPDATE_HOLD=1 -- this environment is frozen; the ring channel is not consulted." 'Yellow'
     # §71.43 -- a held environment has NO approved version to show, and saying so is the point: the
     # Manager must not display the last version some earlier run happened to read as if it still applied.
@@ -2431,7 +2488,8 @@ if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and -not $script:PimUpdateForce) {
         $t = Get-PimInvardiaCommunityTarget -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
                 -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $lastBuilt -Ring $ring `
                 -HighestKnownVersion $highestKnown -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
-                -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)"
+                -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
+                -SecurityOnly:([bool]($script:PimHeldSecPatch -and $script:PimHeldSecPatch.apply))   # SEC-LANE-HOLD-1: held = the image-only patch only
     } else {
     # RING-AUTHORITY-1: $ring is the EFFECTIVE ring (the ring /head named; PIM_UPDATE_RING only on the fallbacks) -- the pull asks
     # for exactly that ring and the signed manifest must name it. UPDATE-RETRY-AFTER-1: the nightly run's pull + archive wait.
@@ -2440,7 +2498,8 @@ if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and -not $script:PimUpdateForce) {
             -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $lastBuilt -Ring $ring `
             -UnprovenLegacySequence ([int]$seqRes.unprovenLegacy) -HighestKnownVersion $highestKnown `
             -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
-            -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)"
+            -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
+            -SecurityOnly:([bool]($script:PimHeldSecPatch -and $script:PimHeldSecPatch.apply))   # SEC-LANE-HOLD-1: held = the image-only patch only
     }
     # IMAGE-PATCH-FOR-RUNNING-CODE-1: -PatchRunningVersion = the running image's version; a target with imagePatch is the verified
     # image-only <running>.N Invardia offered beside the ring's answer -- it rolls on the image-only path below

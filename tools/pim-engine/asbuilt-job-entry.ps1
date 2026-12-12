@@ -15,12 +15,11 @@
     it is named), which holds exactly:
       * SELECT on pim.vw_AsBuiltSettings -- the settings the document needs, with people and secrets REDUCED to counts in SQL
         (never pim.Settings itself);
-      * EXECUTE on pim.usp_AsBuiltUploadKey -- this install's install key, and nothing else (ASBUILT-UPLOAD);
       * Storage Blob Data Contributor on the container 'asbuilt' only.
-    ASBUILT-UPLOAD: with an install key the same PDF is also POSTed to Invardia (<base>/api/uplink/v1/asbuilt) and the answer's
-    byte count and SHA-256 are checked against the PDF. Exit 0 when the blob was written and read back (its size) OR the
-    upload was verified (a private install, whose storage support cannot reach); non-zero only when neither delivered, so the
-    execution status IS the result Invardia polls.
+    ASBUILT-NO-UPLOAD: the blob is the ONLY delivery -- the PDF is never sent to Invardia or anywhere else and the job never
+    reads the install key (a private install too: support reads the blob through the Support-app job, or an admin downloads
+    the PDF from the Manager). Exit 0 when the blob was written and read back (its size), non-zero otherwise, so the
+    execution status IS the result support polls.
 
 .NOTES
     Inputs (environment variables written by tools/setup/Deploy-PimAsBuiltJob.ps1): PIM_SqlServer, PIM_SqlDatabase,
@@ -77,7 +76,6 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 . (Join-Path $shared 'PIM-ScenarioProfile.ps1')   # Get-PimScenario (the scenario's role)
 . (Join-Path $shared 'PIM-Uplink.ps1')            # New-PimUplinkEndpoints (100.56)
 . (Join-Path $shared 'PIM-AccountRest.ps1')       # Send-PimRestBlob (Put Blob, bearer token)
-. (Join-Path $shared 'PIM-InvardiaUpdate.ps1')    # ASBUILT-UPLOAD: Resolve-PimInvardiaInstallKey + Invardia's default address
 . (Join-Path $shared 'PIM-AsBuilt.ps1')
 
 $cs = Get-PimSqlConnectionString -Server "$SqlServer".Trim() -Database "$SqlDatabase".Trim()
@@ -123,7 +121,6 @@ try { $bytes = ConvertTo-PimAsBuiltPdf -Model $model }
 catch { JobLog "the PDF could not be rendered: $($_.Exception.Message)" 'ERROR'; exit 5 }
 if (-not $bytes -or $bytes.Length -lt 500) { JobLog 'the PDF came out empty' 'ERROR'; exit 5 }
 
-$generatedUtc = [datetime]::UtcNow
 $blob = "$ExecutionName.pdf"
 $blobOk = $false
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("asbuilt-" + [guid]::NewGuid().ToString('N') + '.pdf')
@@ -147,20 +144,11 @@ if ($written) {
 }
 if ($blobOk) { JobLog ("as-built PDF written: https://{0}.blob.core.windows.net/{1}/{2} ({3} bytes; deleted automatically after 1 day)" -f $StorageAccount, $Container, $blob, $bytes.Length) }
 
-# ASBUILT-UPLOAD: the same bytes are also pushed to Invardia when this install has an install key (a private install's
-# storage cannot be reached from outside -- there the push IS the delivery). The key: the secret PIM_UPLINK_KEY, else the
-# job's ONE narrow procedure pim.usp_AsBuiltUploadKey (the view keeps it reduced to { present }). Never logged.
-$upload = $null
-$keyInfo = Resolve-PimAsBuiltUploadKey -ReadKey { Invoke-PimSqlScalar -ConnectionString $cs -Sql 'EXEC pim.usp_AsBuiltUploadKey' }
-if (-not $keyInfo.key) { JobLog "upload: $($keyInfo.note)" 'INFO' }
-else {
-    $upload = Send-PimAsBuiltUpload -Bytes $bytes -InstallKey $keyInfo.key -BaseUrl "$($env:PIM_INVARDIA_BASE_URL)".Trim() -GeneratedUtc $generatedUtc
-    $upLvl = if ($upload.verified) { 'INFO' } elseif ($blobOk) { 'WARN' } else { 'ERROR' }
-    JobLog ("upload: {0}{1}" -f $upload.reason, $(if (-not $upload.verified -and $blobOk) { ' -- the blob above is the delivery' } else { '' })) $upLvl
-}
-$keyInfo = $null
-
-$exitCode = Get-PimAsBuiltJobExitCode -BlobOk $blobOk -Upload $upload
-if ($exitCode -eq 0) { JobLog ("==== as-built PDF delivered ({0}) ====" -f ((@($(if ($blobOk) { 'blob' }), $(if ($upload -and $upload.verified) { 'Invardia upload' }) | Where-Object { $_ })) -join ' + ')) }
-else { JobLog '==== as-built PDF NOT delivered: neither the blob nor the upload to Invardia succeeded ====' 'ERROR' }
+# ASBUILT-NO-UPLOAD (framework ASBUILT, owner 2026-10-10: "nothing leaves the customer"): the blob above, in the customer's
+# own storage, is the ONLY delivery. The PDF is never sent to Invardia or anywhere else, and this job never reads the
+# install key. A private install is no exception: support reads the blob through the Support-app job, or an admin
+# downloads the same PDF from the Manager.
+$exitCode = Get-PimAsBuiltJobExitCode -BlobOk $blobOk
+if ($exitCode -eq 0) { JobLog '==== as-built PDF delivered (blob in the customer''s own storage) ====' }
+else { JobLog '==== as-built PDF NOT delivered: the blob was not written and read back ====' 'ERROR' }
 exit $exitCode

@@ -102,7 +102,7 @@ function Invoke-SctRest {
     $tok = "$(Get-PimRestToken -Resource $Resource -TenantId $script:sctTenant)".Trim()
     if (-not $tok) { throw "no token for $Resource in tenant $($script:sctTenant)" }
     $a = @{ Method = $Method; Uri = $Url; Headers = @{ Authorization = "Bearer $tok" } }
-    if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 64 -Compress); $a['ContentType'] = 'application/json' }
+    if ($null -ne $Body) { $a['Body'] = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 64 -Compress)); $a['ContentType'] = 'application/json; charset=utf-8' }
     try { return (Invoke-RestMethod @a) }
     catch {
         $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }

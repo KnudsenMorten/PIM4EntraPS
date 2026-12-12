@@ -61,8 +61,7 @@ function Get-PimSqlAccessCatalog {
             & $g @('EXECUTE') 'pim.usp_AccessFacts'               # SETUPSTEPS-TRUTH (a): UpdateState.sqlAccess run2
         )
         pim_asbuilt = @(
-            & $g @('SELECT') 'pim.vw_AsBuiltSettings'
-            & $g @('EXECUTE') 'pim.usp_AsBuiltUploadKey'          # ASBUILT-UPLOAD: the install key only, for the PDF push to Invardia
+            & $g @('SELECT') 'pim.vw_AsBuiltSettings'             # ASBUILT-NO-UPLOAD: the ONLY grant -- the job never reads the install key
         )
         pim_publish = @(
             & $g @('SELECT') 'pim.CentralAdmins'

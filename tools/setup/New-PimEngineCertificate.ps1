@@ -60,6 +60,7 @@ $ErrorActionPreference = 'Stop'
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)
 . (Join-Path $solRoot 'engine\_shared\PIM-Rest.ps1')
+. (Join-Path $solRoot 'engine\_shared\PIM-SecretWriteGuard.ps1')   # SECRETS-WRITE: the one guard before every secret write
 
 $result = [ordered]@{ ok=$false; engineAppId=''; thumbprint=''; keyId=''; method=''; existingKeys=0; reason='' }
 function Note($m,$c='Gray'){ Write-Host "    $m" -ForegroundColor $c }
@@ -76,10 +77,11 @@ if ("$AdminSecret".Trim())         { $tokArgs['ClientSecret']   = $AdminSecret }
 elseif ("$AdminCertThumbprint".Trim()) { $tokArgs['CertThumbprint'] = $AdminCertThumbprint }
 else { Fail 'supply -AdminSecret or -AdminCertThumbprint' }
 try { $tok = Get-PimRestToken @tokArgs } catch { Fail "could not authenticate as $AdminAppId : $($_.Exception.Message)" }
-$GH = @{ Authorization = "Bearer $tok"; 'Content-Type'='application/json' }
+$GH = @{ Authorization = "Bearer $tok"; 'Content-Type'='application/json; charset=utf-8' }
 function Gr { param([string]$Method='GET',[Parameter(Mandatory)][string]$Path,[object]$Body)
     $a=@{ Method=$Method; Uri="https://graph.microsoft.com/v1.0/$Path"; Headers=$GH }
-    if ($null -ne $Body) { $a.Body = ($Body|ConvertTo-Json -Depth 20) }
+    # MAIL-UTF8-1: UTF-8 bytes with charset=utf-8
+    if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body|ConvertTo-Json -Depth 20)) }
     Invoke-RestMethod @a }
 
 # --- resolve the engine app -----------------------------------------------------
@@ -208,11 +210,14 @@ function New-PimAddKeyProof {
 
 # --- publish the thumbprint so the deploy path can use it -------------------------
 if ($result.ok -and "$KeyVaultName".Trim() -and "$BootstrapAppId".Trim() -and "$BootstrapThumbprint".Trim()) {
-    if ($PSCmdlet.ShouldProcess($KeyVaultName,'write Modern-Thumbprint')) {
+    # SECRETS-WRITE: the one declared name in the vault named here; refused = no Key Vault call
+    $swT = Test-PimSecretWriteTarget -Purpose 'engine-thumbprint' -VaultName $KeyVaultName -OwnVaultName $KeyVaultName -SecretName 'Modern-Thumbprint'
+    if (-not $swT.ok) { Note "Modern-Thumbprint not written: $($swT.reason)" 'Yellow' }
+    elseif ($PSCmdlet.ShouldProcess($KeyVaultName,'write Modern-Thumbprint')) {
         try {
             $kvTok = Get-PimRestToken -Resource 'https://vault.azure.net' -TenantId $TenantId -ClientId $BootstrapAppId -CertThumbprint $BootstrapThumbprint -Force
             Invoke-RestMethod -Method PUT -Uri "https://$KeyVaultName.vault.azure.net/secrets/Modern-Thumbprint`?api-version=7.4" `
-                -Headers @{Authorization="Bearer $kvTok"; 'Content-Type'='application/json'} -Body (@{ value=$cert.Thumbprint }|ConvertTo-Json) | Out-Null
+                -Headers @{Authorization="Bearer $kvTok"; 'Content-Type'='application/json; charset=utf-8'} -Body ([Text.Encoding]::UTF8.GetBytes((@{ value=$cert.Thumbprint }|ConvertTo-Json))) | Out-Null
             Note "Modern-Thumbprint updated in $KeyVaultName -- host-side steps authenticating as the engine SPN use this certificate" 'Green'
         } catch { Note "could not write Modern-Thumbprint: $(($_.Exception.Message -split "`n")[0])" 'Yellow' }
     }

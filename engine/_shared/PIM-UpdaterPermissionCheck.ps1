@@ -131,18 +131,22 @@ function Get-PimUpdaterEnginePermissionVerdict {
         [string]$EngineObjectId = '',
         [string]$EngineName = 'the engine identity',
         [string]$Version = '',
-        [datetime]$NowUtc = [datetime]::UtcNow
+        [datetime]$NowUtc = [datetime]::UtcNow,
+        # PERMISSIONS-FEATURE-GRANTS-1: catalog key -> on/off ($null = not known). A feature right is MISSING only while its
+        # feature is on; held while off = reported as an extra right "granted, feature off - not needed" (never removed).
+        [AllowNull()][object]$FeatureOn = $null
     )
-    $allRoles = @(Get-PimRequiredGraphCapabilities | ForEach-Object { "$($_.role)" })
+    $allRoles = @(Get-PimRequiredGraphCapabilities -FeatureOn $FeatureOn | ForEach-Object { "$($_.role)" })
     $ver = "$Version".Trim()
     $forVer = if ($ver) { "version $ver" } else { 'this version' }
 
     # ---- Graph -------------------------------------------------------------------------------------------------------
-    $graphState = 'unknown'; $missingGraph = @(); $graphNote = ''
+    $graphState = 'unknown'; $missingGraph = @(); $graphNote = ''; $featureOffHeld = @()
     if ($GraphReadable) {
         $hg = Get-PimPermissionHealth -GrantedGraphRoles @($GrantedGraphRoles) -AzureRoleScopes @('/') -IdentityName $EngineName `
-                  -GraphReadable $true -MailSender 'not-checked-here' -MailSendOk $true -AzureDelegationCount 0
+                  -GraphReadable $true -MailSender 'not-checked-here' -MailSendOk $true -AzureDelegationCount 0 -FeatureOn $FeatureOn
         $missingGraph = @(@($hg.missingRequired) | Where-Object { $_ } | ForEach-Object { "$($_.role)" } | Where-Object { $_ } | Select-Object -Unique)
+        $featureOffHeld = @(@($hg.featureOffHeld) | Where-Object { $_ })
         $graphState = if ($missingGraph.Count) { 'missing' } else { 'ok' }
         if ("$GraphSource" -eq 'snapshot') { $graphNote = "from the PIM Manager's last check of the engine identity$(if ("$GraphCheckedUtc".Trim()) { " ($("$GraphCheckedUtc".Trim()))" })" }
     } else {
@@ -184,6 +188,8 @@ function Get-PimUpdaterEnginePermissionVerdict {
         'missing' { & $add 'warn' ("engine permissions: MISSING $($missingGraph.Count) Microsoft Graph permission(s) $forVer needs: $($missingGraph -join ', ')" + $(if ($graphNote) { " ($graphNote)" } else { '' }) + " -- the engine cannot do that work until they are granted") }
         default   { & $add 'warn' ("engine permissions: Microsoft Graph not checked ($(if ("$GraphReason".Trim()) { "$GraphReason".Trim() } else { 'the engine identity''s permissions could not be read' })) -- PIM Manager > Home > Verify permissions checks them") }
     }
+    # PERMISSIONS-FEATURE-GRANTS-1: an extra right held while its feature is off -- REPORTED (information), never removed
+    foreach ($fo in @($featureOffHeld)) { & $add 'info' ("engine permissions: extra right $($fo.role) -- $(Get-PimGraphFeatureOffHeldText) (feature $($fo.featureKey) off; kept, rights are never removed here)") }
     switch ($azureState) {
         'ok'      { & $add 'info' 'engine permissions: the Azure rights at the tenant root are as needed' }
         'missing' { & $add 'warn' ("engine permissions: MISSING Azure right(s): $($missingAzure -join '; ')") }
@@ -218,6 +224,7 @@ function Get-PimUpdaterEnginePermissionVerdict {
         objectId     = "$EngineObjectId"
         missingGraph = @($missingGraph)
         missingAzure = @($missingAzure)
+        featureOffHeld = @($featureOffHeld | ForEach-Object { [ordered]@{ role = "$($_.role)"; featureKey = "$($_.featureKey)"; note = "$($_.note)" } })
         headline     = $headline
         fix          = "$fix"
         reason       = (@(@("$GraphReason".Trim(), "$AzureReason".Trim()) | Where-Object { $_ }) -join '; ')
@@ -305,7 +312,9 @@ function Invoke-PimUpdaterEnginePermissionCheck {
           [Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Graph, [scriptblock]$Store,
           [int]$AzureDelegationCount = -1, [datetime]$NowUtc = [datetime]::UtcNow,
           # FLEET-ENGINE-PERM-CHECK: the identity this check runs as, named in the line when Graph refuses it
-          [string]$UpdaterName = 'ca-pim-update')
+          [string]$UpdaterName = 'ca-pim-update',
+          # PERMISSIONS-FEATURE-GRANTS-1: catalog key -> on/off from THIS install's store (Resolve-PimGraphFeatureStates); $null = not known
+          [AllowNull()][object]$FeatureOn = $null)
     try {
         $rgScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
         # ---- SETUPSTEPS-TRUTH (c): the tenant id. The updater job carries no PIM_TenantId, and without it the Azure half read
@@ -378,7 +387,7 @@ function Invoke-PimUpdaterEnginePermissionCheck {
         return (Get-PimUpdaterEnginePermissionVerdict -GraphReadable $graphOk -GrantedGraphRoles $granted -GraphSource $src -GraphCheckedUtc $at `
                     -SnapshotMissingIds $oldMissing -GraphReason $(if ($graphOk) { '' } else { $gWhy.TrimStart('; ') }) `
                     -AzureAssignments $azList -AzureReason $aWhy -AzureDelegationCount $AzureDelegationCount `
-                    -TenantId $TenantId -EngineObjectId $oid -EngineName (Get-PimUpdPermEngineLabel -Job $j) -Version $Version -NowUtc $NowUtc)
+                    -TenantId $TenantId -EngineObjectId $oid -EngineName (Get-PimUpdPermEngineLabel -Job $j) -Version $Version -NowUtc $NowUtc -FeatureOn $FeatureOn)
     } catch {
         $why = "the check itself failed: $(Get-PimUpdPermFirstLine $_.Exception.Message)"
         return (Get-PimUpdaterEnginePermissionVerdict -GraphReason $why -AzureReason $why -TenantId $TenantId -EngineName $TickJob -Version $Version -NowUtc $NowUtc)

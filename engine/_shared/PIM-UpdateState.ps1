@@ -415,6 +415,11 @@ function Test-PimUpdateStateUnsignedSource {
     param([AllowEmptyString()][AllowNull()][string]$Source)
     return ("$Source".Trim().ToLowerInvariant() -in @('pim-src', 'blob'))
 }
+function Get-PimUpdateStateHeldText {
+    # PURE. SEC-LANE-HOLD-1 (framework SEC-LANE-1 v2): the one sentence for a HELD environment. The hold stops feature releases
+    # only -- an image-only security patch of the running version is still applied, so the text never claims "does not move".
+    'This environment is HELD (PIM_UPDATE_HOLD=1): feature releases do not move it; an image-only security patch of the version it runs is still applied (SEC-LANE-1).'
+}
 function Get-PimUpdateStateUnsignedSourceText {
     # PURE. The one sentence every view of the update status carries for an unsigned source (plain words, no setting named).
     'Unsigned update source: this environment takes its updates from a storage container chosen for it, not from the signed release service -- what is installed is not checked against a signature.'
@@ -552,7 +557,7 @@ function Get-PimUpdateStateVerdict {
                    'so no approved version or update outcome is known here; its first scheduled run records them.')
         $out.unsignedSource = (Test-PimUpdateStateUnsignedSource -Source $out.source)
         if ($out.unsignedSource) { $dBits.Add((Get-PimUpdateStateUnsignedSourceText)) }
-        if ($out.held) { $dBits.Add('This environment is HELD (PIM_UPDATE_HOLD=1): its ring is not consulted and it does not move.') }
+        if ($out.held) { $dBits.Add((Get-PimUpdateStateHeldText)) }
         if ($out.stale) { $dBits.Add('The update job has not reported since this environment was deployed -- check its executions.') }
         $out.message = ($dBits -join ' ')
         return [pscustomobject]$out
@@ -672,7 +677,7 @@ function Get-PimUpdateStateVerdict {
                   'The values below are from that last run.')
     }
     if ($out.held) {
-        $bits.Add('This environment is HELD (PIM_UPDATE_HOLD=1): its ring is not consulted and it does not move.')
+        $bits.Add((Get-PimUpdateStateHeldText))
     }
     $runTxt = ("$($out.runningVersion)" -replace '^(?i)v', '')
     if ($out.behind) {

@@ -3231,11 +3231,22 @@ See §17.7 for the full template/approval mechanics.
     `RoleManagementPolicy.ReadWrite.Directory` + `RoleManagementPolicy.ReadWrite.AzureADGroup`
     (they also read the policies), `AdministrativeUnit.ReadWrite.All`,
     `UserAuthenticationMethod.ReadWrite.All`, `AccessReview.Read.All`, `AppRoleAssignment.ReadWrite.All`
-    + `Application.Read.All` (EntraAppRole), `RoleManagement.ReadWrite.Defender` (Defender XDR),
-    `DeviceManagementRBAC.ReadWrite.All` (Intune), `Domain.Read.All` (the downlink's default domain)
+    + `Application.Read.All` (EntraAppRole), `Domain.Read.All` (the downlink's default domain)
     and `Policy.Read.All` (the tenant TAP policy). **Azure RBAC**: the engine identity needs the Azure
     role(s) that allow PIM assignment and policy management on each ARM scope used by `AzRes` /
     `AzResPolicies`.
+  - **Feature rights — granted only while their feature is on.** `RoleManagement.ReadWrite.Defender`
+    (Defender XDR) and `DeviceManagementRBAC.ReadWrite.All` (Intune) belong to the workload connectors
+    feature (Intune + Defender XDR, off by default). A new install does not get them; the grant
+    report says `[SKIP] <permission> -- feature <key> off`. When the feature is switched on, the next
+    access converge of the installation grants them and reads them back (`[GRANTED] … (read back)`);
+    until then the engine's permission check names them as missing while the feature is on. Rights are
+    only ever **added**: an installation that already holds one while its feature is off keeps it, and
+    the permission check and the engine's permission record report it as an extra right —
+    "granted, feature off - not needed". Every other write permission of the engine set is a declared
+    core right with its reason, `AppRoleAssignment.ReadWrite.All` included (it also assigns a new
+    SuperAdmin to the Manager's sign-in application, which requires assignment at every install).
+    The grant report uses the same words everywhere: `[OK]`, `[GRANTED]`, `[FAIL]`, `[SKIP]`.
   - **Manager** (read-only, deliberately): directory, group, user, AU, application, access-review,
     role-management, policy and schedule **`.Read.`** roles only. Every Manager action that changes
     the tenant — revoke, TAP re-issue, session revoke — is **queued** and applied by the engine
@@ -12574,8 +12585,8 @@ given and they are told the web app's name. A tenant-wide Mail.Send still held b
 PIM Manager can describe its own installation as a plain, table-style A4 PDF -- the answer to each question of the PIM
 Manager design configurator (the questions' ids are a stable contract) plus the environment facts: version, update ring,
 edition, MSP role, network mode, region, the endpoints the heartbeat reports, the administration model, reviews and
-alerting. It is rendered **inside the customer's environment**; the support job sends the finished PDF to Invardia
-support only (see "Upload to Invardia" below).
+alerting. It is rendered **inside the customer's environment** and stays there (see "Nothing leaves the customer"
+below).
 
 **One generator, two callers.** `engine/_shared/PIM-AsBuilt.ps1` reads the facts, builds a model and renders the PDF.
 * **Admins** download it from Settings > Copy & tools > As-built document (`GET /api/asbuilt/pdf`; `GET /api/asbuilt`
@@ -12606,13 +12617,13 @@ that hold people or secrets in SQL (to a count, a kind or a yes/no), so they nev
 the same rows in PowerShell to the same shapes, so both callers produce the same document. The job's only Azure right is
 Storage Blob Data Contributor on the `asbuilt` container; the storage account allows no shared key and no anonymous access.
 
-**Upload to Invardia.** When the installation has an install key, the job also sends the same PDF to Invardia support
-over HTTPS (`POST /api/uplink/v1/asbuilt`, at most 20 MB), authenticated by that key. It counts the upload as delivered
-only when Invardia's answer gives back the same byte count and the same SHA-256 the job computed. The blob is still
-written as before. The job succeeds when either the blob or a confirmed upload delivered the document, so an installation
-whose storage is private still delivers it. The job reads the key through one stored procedure that returns the key and
-nothing else; only the job's database user may run it, and the view above still reduces the key to a yes/no. The key is
-never written to the job's log.
+**Nothing leaves the customer.** The job never sends the PDF to Invardia or anywhere else, and it never reads the
+install key. The document is delivered in exactly two ways, both inside the customer's environment: the blob in the
+customer's own storage (read by support through the support job, with the customer's consent) and the download in PIM
+Manager. This holds for a private installation too. The job succeeds only when the blob was written and its size read
+back; otherwise it fails, so the job's status is the result support sees. Earlier versions also sent a copy to Invardia
+and made a small stored procedure for the job to read the install key; that sending is removed (2026-12-11), and the
+next update removes the procedure, together with the job's right on it, from an existing installation.
 
 **Who can read the PDF the job writes.** On every installation, internal ones included, the storage account keeps a public
 endpoint that accepts only Entra tokens -- no shared key, no anonymous access. The blob is readable **only by the
