@@ -96,14 +96,16 @@ function Get-PimUpdateSourcePlan {
       PURE. Decide what an updater run should do about building, given what it is told and what it
       last built. Returns @{ action; version; image; reason }.
 
-        action = 'roll'   -- no source configured, or already built this version: just roll
+        action = 'roll'   -- already built this version here: just roll
                  'build'  -- fetch + build, then roll
-                 'none'   -- nothing approved
+                 'none'   -- nothing approved, OR no source configured
 
-      🔒 'roll' IS THE SAFE DEFAULT, AND DELIBERATELY SO. An environment with no source configured
-      behaves EXACTLY as it does today -- it rolls to whatever image someone else put in its
-      registry. That is what lets this ship without touching the three environments that already
-      work every night.
+      🔒 UPDATE-SIGNED-ONLY-1 (owner 2026-11-24; roll-only removed 2026-12-12): NO SOURCE = NOTHING MOVES.
+      This used to answer 'roll' with no source -- roll to whatever image the registry already held, at
+      the version the job's pin (PIM_UPDATE_TARGET_VERSION) named. That let a version come from somewhere
+      other than Invardia's signed manifest for the ring, so it is gone: a run with no source plans
+      'none' and says why. The signed path always has a source (invardia://..., set once the signed
+      manifest named the version).
 
       🪤 THE SHORT-CIRCUIT COMPARES WHAT WAS LAST BUILT, NOT WHAT IS DEPLOYED. A deployed container
       is usually pinned by DIGEST, so its image string never equals a tag and a "is it already
@@ -112,7 +114,7 @@ function Get-PimUpdateSourcePlan {
     #>
     param(
         [string]$TargetVersion,      # the approved version, e.g. '2.4.307'
-        [string]$SourceUrlTemplate,  # empty => roll-only (today's behaviour)
+        [string]$SourceUrlTemplate,  # empty => 'none' (UPDATE-SIGNED-ONLY-1: there is no roll-only mode)
         [string]$LastBuiltVersion,   # what this updater last built here
         [string]$LoginServer,        # e.g. acrx.azurecr.io
         [string]$Repository = 'pim-manager'
@@ -123,8 +125,8 @@ function Get-PimUpdateSourcePlan {
     $img = if ("$LoginServer".Trim()) { "$("$LoginServer".Trim())/$Repository" + ':' + $v } else { '' }
 
     if (-not "$SourceUrlTemplate".Trim()) {
-        return @{ action = 'roll'; version = $v; image = $img
-                  reason = 'no source configured -- rolling to an image the registry already holds' }
+        return @{ action = 'none'; version = ''; image = ''
+                  reason = "no update source -- '$v' was not named by Invardia's signed release for this ring, so nothing moves (UPDATE-SIGNED-ONLY-1: there is no roll-only mode)" }
     }
     if ("$LastBuiltVersion".Trim() -eq $v) {
         return @{ action = 'roll'; version = $v; image = $img
@@ -151,11 +153,12 @@ function Resolve-PimUpdateSourceMode {
       PIM_UPDATE_SOURCE and PIM_UPDATE_SOURCE_URL. Returns @{ mode; signed; unsigned; refused; reason; line }:
         mode 'invardia'            the signed Pro manifest (PIM_UPDATE_SOURCE=invardia, or no source + Invardia's address)
              'invardia-community'  the signed Community channel (same rule, the Community address)
-             'roll-only'           no source at all: nothing is fetched (the registry's own images are rolled, as before)
-             'refused'             a storage-container address with NO source named, the REMOVED unsigned storage-container
-                                   source (PIM_UPDATE_SOURCE=pim-src, or its alias 'blob' -- UPDATE-SIGNED-ONLY-1), or a
-                                   source this version does not know -- nothing is fetched, nothing moves, and the reason
-                                   says what to set.
+             'refused'             NO source at all, a storage-container address with NO source named, the REMOVED unsigned
+                                   storage-container source (PIM_UPDATE_SOURCE=pim-src, or its alias 'blob' --
+                                   UPDATE-SIGNED-ONLY-1), or a source this version does not know -- nothing is fetched,
+                                   nothing moves, and the reason says what to set.
+      🔒 UPDATE-SIGNED-ONLY-1 (2026-12-12): the 'roll-only' mode (no source: roll whatever image the registry held, at the
+      job's pin) is REMOVED -- it let a version come from outside Invardia's signed manifest. No source = refused.
       🔒 There is no fallback between them: a job set to Invardia never reads the container, and a container address is
       never used because Invardia could not be reached. Default = Invardia.
       🔒 UPDATE-SIGNED-ONLY-1 (owner 2026-11-24): the signed Invardia path is the ONLY update source. 'unsigned' is kept in
@@ -174,7 +177,10 @@ function Resolve-PimUpdateSourceMode {
             return (& $mk 'refused' $false (Get-PimUnsignedUpdateSourceRemovedReason) "update source: REFUSED -- the unsigned storage-container source ('$s') was removed")
         }
         '' {
-            if (-not $t) { return (& $mk 'roll-only' $false 'no update source -- only images already in the registry are rolled' 'update source: none (roll only)') }
+            if (-not $t) {
+                return (& $mk 'refused' $false ('this updater has no update source -- it takes updates only from the signed release service; nothing is fetched and nothing moves. ' +
+                                                'Re-run tools/setup/Deploy-PimUpdateJob.ps1 with -UpdateSource Invardia (Pro) or InvardiaCommunity (Community).') 'update source: REFUSED -- no update source (there is no roll-only mode)')
+            }
             if ($isInv -and $t -match '(?i)/api/updates/[^/]+/community/') { return (& $mk 'invardia-community' $true 'signed Community release (Invardia)' 'update source: Invardia Community channel -- signed releases') }
             if ($isInv) { return (& $mk 'invardia' $true 'signed Pro release (Invardia)' 'update source: Invardia -- signed releases') }
             return (& $mk 'refused' $false ('this updater has a storage-container address but no update source -- it takes updates only from the signed release service unless a storage container is chosen as its source; nothing is fetched. ' +
@@ -185,72 +191,10 @@ function Resolve-PimUpdateSourceMode {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# §60 -- RING RELEASE, PULLED RATHER THAN PUSHED.
-# The pin is the ring enforcement point and always has been: an environment moves only to the
-# version it is pinned to. What did not exist was a central place saying what each ring approves --
-# so "release to ring 2" meant editing the pin on every ring-2 environment, which is the same
-# 1000-customer problem the source credential had.
-# 🔑 Invert it: one small file next to the source archives, read by each environment with the
-# credential it ALREADY holds. Approving a ring becomes editing one file, exactly as extending
-# access became one policy change.
-#   { "ring0": { "version": "2.4.320" },
-#     "ring2": { "version": "2.4.314", "minFrom": "2.4.302" } }
-
-function Get-PimUpdateChannelUrl {
-    <#
-      The channel file lives beside the archives, so its URL is the source template with the blob
-      name swapped. Derived rather than configured: an operator who had to supply BOTH would
-      eventually supply one that points somewhere else, and a channel from the wrong feed is worse
-      than no channel at all.
-      🪤 The query string is the SAS -- keep it exactly, it is what authorises the read.
-    #>
-    param([string]$SourceTemplate, [string]$FileName = 'channel.json')
-    $t = "$SourceTemplate".Trim()
-    if (-not $t) { return '' }
-    $q = ''
-    $qi = $t.IndexOf('?')
-    if ($qi -ge 0) { $q = $t.Substring($qi); $t = $t.Substring(0, $qi) }
-    $si = $t.LastIndexOf('/')
-    if ($si -lt 0) { return '' }
-    $t.Substring(0, $si + 1) + $FileName + $q
-}
-
-function Get-PimRingVersion {
-    <#
-      PURE. Which version this ring is approved for. Returns @{ version; reason }.
-
-      🔒 AN UNKNOWN RING APPROVES NOTHING. Falling back to "newest", or to another ring's version,
-      would let a ring-2 customer take a build that was only ever tested in ring 0 -- the precise
-      thing rings exist to prevent. No entry means no approved version, which the updater reports
-      and then does nothing.
-      🪤 minFrom is a FLOOR, not a target: an environment further behind than the floor must not
-      jump the gap unattended, because the schema steps between are what it would be skipping.
-    #>
-    param([object]$Channel, [string]$Ring, [string]$CurrentVersion)
-    $r = "$Ring".Trim()
-    if (-not $r) { return @{ version = ''; reason = 'no ring configured for this environment' } }
-    if ($r -notmatch '^(?i)ring') { $r = "ring$r" }          # accept '2' or 'ring2'
-    if (-not $Channel) { return @{ version = ''; reason = 'no channel document' } }
-
-    $entry = $null
-    foreach ($p in $Channel.PSObject.Properties) {
-        if ("$($p.Name)".Trim().ToLowerInvariant() -eq $r.ToLowerInvariant()) { $entry = $p.Value; break }
-    }
-    if (-not $entry) { return @{ version = ''; reason = "the channel names no '$r' -- nothing approved for this ring" } }
-    $v = "$($entry.version)".Trim()
-    if (-not $v) { return @{ version = ''; reason = "'$r' has no version -- nothing approved" } }
-
-    $floor = "$($entry.minFrom)".Trim()
-    if ($floor -and "$CurrentVersion".Trim()) {
-        $cv = $null; $fv = $null
-        if ([version]::TryParse(($CurrentVersion -replace '^v',''), [ref]$cv) -and
-            [version]::TryParse(($floor -replace '^v',''), [ref]$fv) -and $cv -lt $fv) {
-            return @{ version = ''
-                      reason  = "this environment is on $CurrentVersion, below '$r' minFrom $floor -- refusing to jump the gap unattended" }
-        }
-    }
-    @{ version = $v; reason = "'$r' approves $v" }
-}
+# §60 -- WHAT A RING APPROVES comes ONLY from Invardia's signed manifest for that ring
+# (PIM-InvardiaUpdate.ps1). UPDATE-SIGNED-ONLY-1 (owner 2026-11-24; removed here 2026-12-12): the
+# unsigned ring channel file beside the source archives, and its reader + URL helper, are GONE --
+# a version named by an unsigned file in a storage container is never a ring's approval.
 
 # ---- 2026-09-17 (BUG-162) -- AN UPDATE NEVER GOES BACKWARD BY ITSELF -----------------------------
 # MEASURED on the rehearsal managing tenant dp998: built at 2.4.366, its own ca-pim-update ran once and
@@ -346,7 +290,7 @@ function Get-PimUpdateDowngradeDecision {
 
     $refuse = { param($dir, $head, $why)
         $lead = if ($dir -eq 'backward') { 'REFUSING TO ROLL BACKWARD' } else { 'REFUSING TO ROLL' }
-        $act = ("Fix the channel (channel.json) so $ringTxt approves $from or newer, or -- for a DELIBERATE rollback -- " +
+        $act = ("Have Invardia's signed release for $ringTxt name $from or newer, or -- for a DELIBERATE rollback -- " +
                 "set PIM_UPDATE_ALLOW_DOWNGRADE=1 on $UpdateJobName and run it again.")
         if ($AllowDowngrade) {
             return [pscustomobject]@{ allowed = $true; direction = $dir; from = $from; fromSource = $fromSrc; to = $toRaw

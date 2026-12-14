@@ -46,9 +46,9 @@ param(
     # default 'pim-tick' asked ARM for a job that does not exist, so check 4 could never pass by default.
     [string]$TickJobName = 'ca-pim-tick',
     # The engine identity used to read Graph + the store. Resolved from the ambient engine
-    # globals when omitted (the normal in-container case).
+    # globals when omitted (the normal in-container case). A certificate or the managed identity -- never a client
+    # secret (IDENTITY-TIERS-1 / SUPPORT-APP-1: -EngineClientSecret was removed in 3.1.91; the runtime refuses one).
     [string]$EngineClientId,
-    [string]$EngineClientSecret,
     [string]$EngineCertThumbprint,
     [string]$MailSenderExpected
 )
@@ -80,7 +80,6 @@ function Invoke-Check {
 # --- identity ------------------------------------------------------------------------
 if ($TenantId)             { $global:PIM_TenantId = $TenantId }
 if ($EngineClientId)       { $global:PIM_ClientId = $EngineClientId }
-if ($EngineClientSecret)   { $global:PIM_ClientSecret = $EngineClientSecret }
 if ($EngineCertThumbprint) { $global:PIM_CertThumbprint = $EngineCertThumbprint }
 
 $cs = $null

@@ -98,6 +98,11 @@ $script:PimLicenseWarned = @{}
 # Framework LICENCE-PRODUCT-SIGNED: PIM's licence code in Invardia's catalogue (case-sensitive), and whether a licence
 # WITHOUT a signed `product` is refused. $false during the transition; set to $true in the release after Invardia
 # confirms PIM's live licences were re-issued with the product inside the signature.
+# 3.1.92 (LICENCE-REQUIRE-PRODUCT-FLIP): the flip is built BEHIND the pull, not in the same release. The updater now pulls
+# the install's current licence by its install key before it rolls (Invoke-PimLicenceRequestCycle -CurrentPull, step 2-lic
+# of update-job-entry.ps1), but a release is rolled by the PREVIOUS version's updater -- the Manager and the tick of the
+# release that carries the pull start before that pull has ever run. So $true ships in the release AFTER the one with the
+# pull, and only after the fleet read-back shows every install holding a product-signed licence (ProductCheck 'ok').
 $script:PimLicenceProductCode     = 'PIM4EntraPS'
 $script:PimLicenceRequireProduct  = $false
 
@@ -221,26 +226,32 @@ Function Set-PimLicense {
       IMP-42: store an issued licence in pim.Settings['License'] -- ONLY after it verifies (a tampered or
       foreign document is refused, never stored). -LicenseText is the issued file's content. Returns the
       verified licence object. THROWS on a failed verify or a failed write.
+      LICENCE-PRODUCT-SIGNED (3.1.92): -SetSetting { param($Name, $Value) } is the store write for a process that has no
+      Set-PimSetting (the updater's current-licence pull, Invoke-PimLicenceRequestCycle -CurrentPull) -- the SAME verify ->
+      store path; -RequireProduct refuses a licence whose SIGNED payload names no product (a re-issue must carry it).
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$LicenseText, [string]$PublicCertB64, [string]$TenantId = $(if ("$($global:PIM_TenantId)".Trim()) { "$($global:PIM_TenantId)" } else { "$env:PIM_TenantId" }))
+    param([Parameter(Mandatory)][string]$LicenseText, [string]$PublicCertB64, [string]$TenantId = $(if ("$($global:PIM_TenantId)".Trim()) { "$($global:PIM_TenantId)" } else { "$env:PIM_TenantId" }),
+          [scriptblock]$SetSetting, [switch]$RequireProduct)
     $chk = if ($PublicCertB64) { Get-PimLicense -LicenseText $LicenseText -PublicCertB64 $PublicCertB64 } else { Get-PimLicense -LicenseText $LicenseText }
     if ($chk.Status -in @('Invalid','Missing')) { throw "licence NOT stored: $($chk.Reason)" }
+    if ($RequireProduct -and "$($chk.ProductCheck)" -ne 'ok') { throw 'licence NOT stored: it does not name its product in the signed part (LICENCE-PRODUCT-SIGNED)' }
     # BUG-278: a licence that can never make THIS environment Pro is refused at the door, not discovered later per feature.
     if ("$($chk.Sku)".Trim() -notmatch '^(?i)pro(-.+)?$') { throw "licence NOT stored: it is a '$("$($chk.Sku)".Trim())' licence, not Pro" }
     $bind = Test-PimLicenseTenantBinding -License $chk -TenantId $TenantId
     if (-not $bind.ok) { throw "licence NOT stored: $($bind.reason)" }
-    if (-not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) { throw 'licence NOT stored: no SQL settings store (Set-PimSetting) is wired -- PIM v2 keeps the licence in SQL only' }
+    $__setLic = if ($SetSetting) { $SetSetting } else { { param($n, $v) Set-PimSetting -Name $n -Value $v } }
+    if (-not $SetSetting -and -not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) { throw 'licence NOT stored: no SQL settings store (Set-PimSetting) is wired -- PIM v2 keeps the licence in SQL only' }
     # BUG-277: was this environment Community until now? Then record the conversion. The ring gate and the Licence page read
     # this marker until the updater is moved to Invardia's Pro channel (UPGRADE-TO-PRO-PATH-1: the install again with
     # -Edition Pro, or Deploy-PimUpdateJob.ps1 -UpdateSource Invardia -- Get-PimEditionUpgradeState names the command).
     $wasPro = $false
     try { $prev = Get-PimLicense -Refresh; $wasPro = [bool](Test-PimLicenseIsProForTenant -License $prev -TenantId $TenantId).pro } catch { $wasPro = $false }
-    Set-PimSetting -Name 'License' -Value $LicenseText
+    & $__setLic 'License' $LicenseText
     $script:PimLicenseCache = $null
     if (-not $wasPro) {
         try {
-            Set-PimSetting -Name 'EditionUpgrade' -Value ([pscustomobject][ordered]@{ fromEdition = 'community'; toEdition = 'pro'; licensedUtc = [datetime]::UtcNow.ToString('o'); customer = "$($chk.Customer)"; licenseId = "$($chk.LicenseId)" }) | Out-Null
+            & $__setLic 'EditionUpgrade' ([pscustomobject][ordered]@{ fromEdition = 'community'; toEdition = 'pro'; licensedUtc = [datetime]::UtcNow.ToString('o'); customer = "$($chk.Customer)"; licenseId = "$($chk.LicenseId)" }) | Out-Null
         } catch { Write-Warning "[licence] the Community -> Pro conversion could not be recorded ($($_.Exception.Message)) -- move the updater to the Pro channel yourself: $(Get-PimProUpgradeCommand)" }
     }
     return $chk
@@ -400,6 +411,8 @@ Function Get-PimLicense {
             $result.ProductCheck = 'noProduct'
             if ($script:PimLicenceRequireProduct) {
                 $result.Status = 'Invalid'
+                # the signature verified: the id is the issuer's -- the updater's current-licence pull sends it as currentLicenceId
+                $result.LicenseId = "$($p.licenseId)"
                 $result.Reason = 'this licence does not name its product (issued before the signed product field) -- ask Invardia for a re-issued licence'
                 if (-not $useOverride) { $script:PimLicenseCache = $result }; return $result
             }

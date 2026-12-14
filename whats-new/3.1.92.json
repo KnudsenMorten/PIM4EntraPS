@@ -1,0 +1,29 @@
+{
+  "version": "3.1.92",
+  "date": "2026-12-13",
+  "type": "fix-only",
+  "summary": "Security hardening for support access, changes and jobs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Support changes need a signed request",
+      "text": "A change made by Invardia support is carried out only when it comes with a signed request that PIM Manager checks first."
+    },
+    {
+      "title": "Read-only support access for private installations",
+      "text": "On a private installation, support can read diagnostic information through a separate read-only identity with only the rights it needs. Every read is recorded in your installation."
+    },
+    {
+      "title": "Jobs that hang are stopped",
+      "text": "A job run that makes no progress for a long time is stopped, so it never blocks the next run or an update. A new setup check shows that every job has its designed time limit."
+    },
+    {
+      "title": "Rollbacks only on a signed release",
+      "text": "PIM Manager returns to an earlier version only when Invardia's signed release for your installation marks the rollback."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "When signed requests are enforced, each change needs a fresh sign-in, which your session renews itself; a script reusing one is refused. Reading is unaffected. Read consent gives support read-only access. Job history shows the newest finished run per version."
+    }
+  ]
+}

@@ -1016,8 +1016,8 @@ switch ($seedPlan.action) {
     default { Note $seedPlan.message }
 }
 
-# INSTALL-FIX (100.25 item 2): an Invardia-fed updater has no channel.json -- it is never read for one (the 404 read
-# printed "this environment will NOT update" on an install that updates fine); the source decides, as the seed above records it.
+# INSTALL-FIX (100.25 item 2) + UPDATE-SIGNED-ONLY-1: no ring channel file is ever read (the unsigned reader is removed);
+# the source decides, as the seed above records it -- Invardia = ok, anything else = the removed unsigned path (error).
 $chRep = Get-PimUpdateSourceReport -Source (Get-PimUpdateStateSeedSource -UpdateSource "$UpdateSource" -ExistingEnv $existingEnv -SourceUrl "$($ringPlan.sourceUrl)") `
              -SourceUrlTemplate $ringPlan.sourceUrl -Ring $ringPlan.ring -CurrentVersion $curVer
 switch ($chRep.level) {
@@ -1033,19 +1033,13 @@ if ($sqlGrantProblem -or $storePlan.level -eq 'error') {
 # d4a324be: a membership kept on purpose (db_owner not proven, or the removal refused) is REPORTED, never a failed deploy --
 # the updater keeps working through the group until a later run (or a Privileged Role Administrator) finishes the move.
 if ($updExitKept) { Write-Host "==> SQL ADMIN GROUP: $updExitKept" -ForegroundColor Yellow }
-# 🔴 BUG-173 -- A BACKWARD RING IS A FAILED DEPLOY, NOT A YELLOW LINE ABOVE "installed".
-# The BUG-162 shape: a new ring-1 environment deployed without -UpdateRing 1 comes up on ring 2, whose
-# channel entry is OLDER than what the environment runs. This used to print the BACKWARD warning in
-# yellow and then "Nightly updater installed" and exit 0 -- so the deploy (and Invoke-PimDeployAll above
-# it) reported success on an environment whose updater points it at a version it has already passed.
-# The job IS deployed at this point (it is read back above); what fails is the claim that it is right.
-if ($chRep.backward) {
-    Write-Host "==> FAILED: '$JobName' is deployed, but ring $($ringPlan.ring) would move this environment BACKWARD." -ForegroundColor Red
+# BUG-173's "backward ring" failure read the unsigned ring channel (channel.json); UPDATE-SIGNED-ONLY-1 removed that reader
+# (2026-12-12). A ring's version now comes only from Invardia's signed manifest, and the updater itself refuses to move
+# backward (Get-PimUpdateDowngradeDecision) -- so there is no host-side channel to compare against here.
+# A source report at level error is the removed unsigned path: the job is deployed, but it will never update -- a FAILED deploy.
+if ($chRep.level -eq 'error') {
+    Write-Host "==> FAILED: '$JobName' is deployed, but its update source is not a signed release -- it will NOT update." -ForegroundColor Red
     Write-Host "    $($chRep.message)" -ForegroundColor Red
-    Write-Host '    Fix ONE of these before its next scheduled run, then re-run this script:' -ForegroundColor Red
-    Write-Host "      - the ring is wrong: re-run with -UpdateRing <the ring this environment belongs to> (internal/test = 1)" -ForegroundColor Red
-    Write-Host "      - the channel is behind: raise ring$($ringPlan.ring).version in channel.json (forward-only; ring 2 only with the operator's approval)" -ForegroundColor Red
-    Write-Host '    (The updater itself refuses to move backward, so nothing rolls meanwhile -- but this environment does not update either.)' -ForegroundColor DarkGray
     exit 1
 }
 Write-Host "==> Nightly updater installed on ring $($ringPlan.ring). It runs $Cron (UTC)$(if ($jobCron -ne "$Cron") { " and checks for an update-now signal on '$jobCron'" })." -ForegroundColor Green

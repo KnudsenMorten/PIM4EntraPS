@@ -4,7 +4,7 @@
 
 <#
 .SYNOPSIS
-  Gives (or with -Remove takes back) the customer's Invardia Support app its access to this PIM Manager installation: its own read-only database user (the read role pim_support_read) and the time-limited support access module with the level as the consent (troubleshoot = read only; setup = admin rights only inside an open support session, at most 8 hours); asbuilt = start the as-built job (caj-pim-asbuilt) and read the PDFs it writes (troubleshoot and setup include it). The Support app is never made a member of the SQL admin group, never a database owner and never an owner of PIM's app registrations or groups. Every change is read back.
+  Gives (or with -Remove takes back) the customer's Invardia Support app its access to this PIM Manager installation: its own read-only database user (the read role pim_support_read) and the time-limited support access module with the level as the consent ('asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open setup support session (at most 8 hours)); asbuilt = start the as-built job (caj-pim-asbuilt) and read the PDFs it writes (troubleshoot and setup include it). The Support app is never made a member of the SQL admin group, never a database owner and never an owner of PIM's app registrations or groups. Every change is read back.
 
 .DESCRIPTION
   §95.2 / GUIDED-INSTALL §4.6; framework SECAUDIT-1a / OPEN-01 (the Support app's standing access is read-only).
@@ -15,8 +15,8 @@
   id as a SID (never FROM EXTERNAL PROVIDER), found by that id whatever its name -- in the read role pim_support_read
   (SELECT on the product schemas pim and platform, nothing else). It is made by the time-limited support access module,
   installed in the same run (the consent table, the read role, the signed procedures), with this level as the consent:
-  troubleshoot  the read-only user, and nothing more.
-  setup         the read-only user; admin rights (db_owner) exist only inside an open support session (at most 8 hours),
+  troubleshoot  the read-only user, and nothing more -- never admin rights, in or out of a support session.
+  setup         the read-only user; admin rights (db_owner) only inside an open setup support session (at most 8 hours),
                 opened and closed by the installation's own support job -- never a standing right.
   asbuilt       (PIM 100.61, framework 8.12) the read-only user (with -SqlServer; consent troubleshoot), and the as-built
                 document: the custom role 'PIM Manager as-built runner (<rg>)' (Microsoft.App/jobs/start/action +
@@ -258,8 +258,9 @@ foreach ($o in $objects) {
 # ---- OPEN-01 (framework SECAUDIT-1a, Invardia audit item 3): the Support app's ONE standing database right -- its own
 # database user, looked up BY ITS ID (the client id as a SID, never by name, never FROM EXTERNAL PROVIDER), in the read
 # role pim_support_read. Made by the time-limited support access module (Invoke-PimSupportJitInstall), installed in this
-# run with the level as the consent: troubleshoot and asbuilt = read only; setup = admin rights ONLY inside an open support
-# session (at most 8 h). No db_owner, no db_datareader, no VIEW DEFINITION from here.
+# run with the level as the consent: 'asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open
+# setup support session (at most 8 hours) -- framework SHARED-METHOD-1 pick 6 (2026-12-08): troubleshoot never db_owner.
+# No db_owner, no db_datareader, no VIEW DEFINITION from here.
 if (-not $Remove) {
     $readRole = Get-PimSupportJitReadOnlyRole
     $consent = if ($Level -eq 'setup') { 'setup' } else { 'troubleshoot' }
@@ -275,7 +276,7 @@ if (-not $Remove) {
             $ji = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel $consent -UserName $DbUserName -SetBy 'Grant-PimSupportAccess (installation)'
             $st = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role $readRole -ReadOnly
             if ($ji.ok -and $st.ok) {
-                Say "read-only database access: database user [$($st.userName)] ($(if ($pre.userName) { 'already there' } else { 'created from the client id' })) is in $readRole only (read back); support access consent '$consent'$(if ($consent -eq 'setup') { ' -- admin rights only inside an open support session, at most 8 hours' }). It ends when the Support app is switched off in Microsoft Entra ID, or with -Remove." 'Green'
+                Say "read-only database access: database user [$($st.userName)] ($(if ($pre.userName) { 'already there' } else { 'created from the client id' })) is in $readRole only (read back); support access consent '$consent'$(if ($consent -eq 'setup') { ' -- admin rights only inside an open setup support session, for at most 8 hours' }). It ends when the Support app is switched off in Microsoft Entra ID, or with -Remove." 'Green'
                 # what an EARLIER version of this script gave is said, never added again and never widened
                 foreach ($legacyRole in @('db_owner', (Get-PimSupportJitLegacyReadOnlyRole))) {
                     $lr = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role $legacyRole -ReadOnly
@@ -361,6 +362,40 @@ if ($abWanted -and -not $abScoped) {
     } catch { & $abProblem "$($_.Exception.Message) (assigning Azure roles needs Owner, User Access Administrator or Role Based Access Control Administrator on the PIM resource group; creating the custom role needs Owner or User Access Administrator)" }
 }
 foreach ($n in $abNotes) { Write-Host "  as-built access NOT given: $n (the rest of the access stands)" -ForegroundColor Yellow }
+
+# ---- PRIVATE-SUPPORT-READ-1 v4 point 1: the Support app's Storage Queue Data Message Sender on the ONE queue pim-support-query
+# (the queue the event-triggered job caj-pim-support-query reads -- the job's scale rule names its storage account). Given at
+# EVERY level (each is at least the read / metadata level), removed by -Remove (level off), read back. NEVER a job right, never
+# another queue, never the account. No support-query job deployed yet = said in one line, never a problem: the rest stands.
+$sqQueue = 'pim-support-query'; $sqJob = 'caj-pim-support-query'; $sqSender = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a'
+if ($abScoped -and $Arm) {
+    $sub = "$SubscriptionId".Trim(); $rg = "$ResourceGroup".Trim()
+    $apiAuth = Get-PimSetupApiVersion authorization; $apiAca = Get-PimSetupApiVersion aca
+    try {
+        $sqj = $null; try { $sqj = & $Arm 'GET' "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$sqJob" $null $apiAca } catch { $sqj = $null }
+        $sqAcct = ''
+        foreach ($rule in @($sqj.properties.configuration.eventTriggerConfig.scale.rules)) { if ($rule -and "$($rule.metadata.queueName)" -eq $sqQueue) { $sqAcct = "$($rule.metadata.accountName)".Trim() } }
+        if (-not $sqj) { Write-Host "  support query: the job '$sqJob' is not deployed in $rg (tools/setup/Deploy-PimSupportQueryJob.ps1 installs it) -- no queue right given" -ForegroundColor DarkGray }
+        elseif ($sqAcct -notmatch '^[a-z0-9]{3,24}$') { Write-Host "  support query: the job '$sqJob' names no storage account for its queue -- no queue right given" -ForegroundColor Yellow }
+        else {
+            $sqScope = "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.Storage/storageAccounts/$sqAcct/queueServices/default/queues/$sqQueue"
+            $f = [uri]::EscapeDataString("principalId eq '$($sp.id)'")
+            $list = & $Arm 'GET' "$sqScope/providers/Microsoft.Authorization/roleAssignments?`$filter=$f" $null $apiAuth
+            $mine = @(@($list.value) | Where-Object { $_ -and "$($_.properties.principalId)" -eq "$($sp.id)" -and "$($_.properties.scope)".TrimEnd('/') -ieq $sqScope -and (("$($_.properties.roleDefinitionId)" -split '/')[-1]).ToLowerInvariant() -eq $sqSender })
+            if ($Remove) {
+                foreach ($a in $mine) { if ($PSCmdlet.ShouldProcess($sqScope, 'remove: Storage Queue Data Message Sender (support query)')) { [void](& $Arm 'DELETE' "$($a.id)" $null $apiAuth); Say "removed: Storage Queue Data Message Sender on $sqAcct/$sqQueue" 'Green' } }
+            } elseif ($mine.Count) { Say "(already) Storage Queue Data Message Sender on $sqAcct/$sqQueue (signed support reads)" }
+            elseif ($PSCmdlet.ShouldProcess($sqScope, 'grant: Storage Queue Data Message Sender (support query)')) {
+                $body = @{ properties = @{ roleDefinitionId = "/subscriptions/$sub/providers/Microsoft.Authorization/roleDefinitions/$sqSender"; principalId = "$($sp.id)"; principalType = 'ServicePrincipal' } }
+                try { [void](& $Arm 'PUT' "$sqScope/providers/Microsoft.Authorization/roleAssignments/$([guid]::NewGuid().ToString())" $body $apiAuth) }
+                catch { if ("$($_.Exception.Message)" -notmatch '(?i)RoleAssignmentExists|already exists') { throw } }
+                $back = & $Arm 'GET' "$sqScope/providers/Microsoft.Authorization/roleAssignments?`$filter=$f" $null $apiAuth
+                $ok = @(@($back.value) | Where-Object { $_ -and "$($_.properties.principalId)" -eq "$($sp.id)" -and (("$($_.properties.roleDefinitionId)" -split '/')[-1]).ToLowerInvariant() -eq $sqSender }).Count -gt 0
+                if ($ok) { Say "granted (read back): Storage Queue Data Message Sender on $sqAcct/$sqQueue only (signed support reads)" 'Green' } else { $problems.Add("support query: not read back: Storage Queue Data Message Sender on $sqScope") }
+            }
+        }
+    } catch { $problems.Add("support query: $($_.Exception.Message) (assigning an Azure role needs Owner, User Access Administrator or Role Based Access Control Administrator on the PIM resource group)") }
+}
 
 if ($problems.Count) {
     Write-Host 'NOT everything was done:' -ForegroundColor Yellow

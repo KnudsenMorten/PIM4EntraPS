@@ -102,6 +102,79 @@ END
 "@
 }
 
+function Get-PimSignedTokenUseDdl {
+    <#
+      PURE. SECURITY-BASELINE-1 v4 point 2 (3.1.92 release review): ONE token backs ONE request.
+        * pim.SignedTokenUse -- the CLAIM store: the SHA-256 of every token a non-GET request (or a support-change nonce /
+          requestId) used, its PRIMARY KEY = the one atomic claim (Request-PimSignedTokenClaim); ExpiresUtc = the token's own
+          end (a claim past it + the skew is pruned: an expired token is refused by its validation anyway).
+        * pim.SignedRequests.TokenSha256 -- a PERSISTED hash of the stored token + its index, so the engine's ReusedFrom depth
+          check matches a hash, never an NVARCHAR(MAX) scan (the ASCII bytes of a JWT = its UTF-8 bytes).
+      Additive and idempotent (the updater's schema step). The DDL that names the new column runs through EXEC, so the batch
+      compiles on a store without it.
+    #>
+    @"
+IF OBJECT_ID('pim.SignedTokenUse') IS NULL
+CREATE TABLE pim.SignedTokenUse (
+    TokenSha256     BINARY(32)    NOT NULL CONSTRAINT PK_pim_SignedTokenUse PRIMARY KEY,
+    Kind            NVARCHAR(20)  NOT NULL,
+    FirstRequestId  NVARCHAR(200) NULL,
+    AtUtc           DATETIME2     NOT NULL CONSTRAINT DF_SignedTokenUse_At DEFAULT SYSUTCDATETIME(),
+    ExpiresUtc      DATETIME2     NOT NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_SignedTokenUse_Expires')
+CREATE INDEX IX_pim_SignedTokenUse_Expires ON pim.SignedTokenUse (ExpiresUtc);
+IF OBJECT_ID('pim.SignedRequests') IS NOT NULL AND COL_LENGTH(N'pim.SignedRequests', N'TokenSha256') IS NULL
+EXEC(N'ALTER TABLE pim.SignedRequests ADD TokenSha256 AS CONVERT(BINARY(32), HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(MAX), Token))) PERSISTED;');
+IF OBJECT_ID('pim.SignedRequests') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_SignedRequests_TokenSha')
+EXEC(N'CREATE INDEX IX_pim_SignedRequests_TokenSha ON pim.SignedRequests (TokenSha256) INCLUDE (TokenKind, CommitId);');
+"@
+}
+
+function Get-PimSignedTokenReadDenySql {
+    <# PURE. Fix round 2 (review B): the read role's DENY SELECT on pim's token tables, applied by the UPDATER's schema step
+       (db_owner) right after the claim store exists -- independent of the support consent step. Only when the role
+       pim_support_read exists (no role = nothing to deny); idempotent (a DENY already there is not repeated); then ONE row read
+       back: role (0 | 1), tables (the token tables that exist), denies (the role's DENY SELECT on them). #>
+    $t = "N'SignedRequests', N'SignedTokenUse'"
+    @"
+SET NOCOUNT ON;
+IF DATABASE_PRINCIPAL_ID(N'pim_support_read') IS NOT NULL
+BEGIN
+    IF OBJECT_ID(N'pim.SignedRequests') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'pim.SignedRequests') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_support_read') AND permission_name = N'SELECT' AND state = 'D')
+        DENY SELECT ON OBJECT::[pim].[SignedRequests] TO [pim_support_read];
+    IF OBJECT_ID(N'pim.SignedTokenUse') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'pim.SignedTokenUse') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_support_read') AND permission_name = N'SELECT' AND state = 'D')
+        DENY SELECT ON OBJECT::[pim].[SignedTokenUse] TO [pim_support_read];
+END
+SELECT CASE WHEN DATABASE_PRINCIPAL_ID(N'pim_support_read') IS NULL THEN 0 ELSE 1 END AS role,
+       (SELECT COUNT(*) FROM sys.objects WHERE schema_id = SCHEMA_ID(N'pim') AND type = 'U' AND name IN ($t)) AS tables,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_support_read') AND class = 1 AND permission_name = N'SELECT' AND state = 'D' AND OBJECT_SCHEMA_NAME(major_id) = N'pim' AND OBJECT_NAME(major_id) IN ($t)) AS denies;
+"@
+}
+
+function Set-PimSignedTokenReadDeny {
+    <# Fix round 2 (review B): runs Get-PimSignedTokenReadDenySql and judges its read-back. -> @{ ok; role; tables; denies; line }.
+       ok only when the role is absent (nothing to deny) or every token table that exists carries its DENY; a failed run or
+       read-back is NOT ok and said (never "ok"). Never throws. Seam: -Query { param($sql) -> rows }. #>
+    param([string]$ConnectionString = '', [scriptblock]$Query = $null)
+    try {
+        if (-not $Query) {
+            if (-not "$ConnectionString".Trim()) { return @{ ok = $false; role = $null; tables = 0; denies = 0; line = 'signed requests: no store -- the read role''s token-table DENY was not checked' } }
+            $csD = "$ConnectionString"
+            $Query = { param($sql) @(Invoke-PimSqlQuery -ConnectionString $csD -Sql $sql) }
+        }
+        $rows = @(& $Query (Get-PimSignedTokenReadDenySql))
+        if (-not $rows.Count -or $null -eq $rows[0]) { return @{ ok = $false; role = $null; tables = 0; denies = 0; line = 'signed requests: the read role''s token-table DENY read back NOTHING -- not confirmed' } }
+        $ro = 0; $tb = 0; $dn = 0
+        [void][int]::TryParse("$($rows[0].role)", [ref]$ro); [void][int]::TryParse("$($rows[0].tables)", [ref]$tb); [void][int]::TryParse("$($rows[0].denies)", [ref]$dn)
+        if ($ro -ne 1) { return @{ ok = $true; role = $false; tables = $tb; denies = 0; line = 'signed requests: no read role pim_support_read here -- nothing to deny' } }
+        if ($dn -lt $tb) { return @{ ok = $false; role = $true; tables = $tb; denies = $dn; line = "signed requests: the read role pim_support_read is NOT denied SELECT on every token table ($dn of $tb read back) -- tried again on the next update run" } }
+        return @{ ok = $true; role = $true; tables = $tb; denies = $dn; line = "signed requests: the read role pim_support_read is denied SELECT on pim's token tables ($dn of $tb, read back)" }
+    } catch {
+        return @{ ok = $false; role = $null; tables = 0; denies = 0; line = "signed requests: the read role's token-table DENY could not be applied / read back ($((("$($_.Exception.Message)") -split "`n")[0])) -- tried again on the next update run" }
+    }
+}
+
 function Initialize-PimSignedRequestStore {
     <# The schema step (Initialize-PimSqlStore, run by the updater / setup) only. Never throws: a store without the table
        still opens; the Manager then captures nothing and the engine reports every change as unsigned (observe) or holds
@@ -110,7 +183,9 @@ function Initialize-PimSignedRequestStore {
     try {
         [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimSignedRequestDdl))
         [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimSignedRequestTriggerSql))
-        return [pscustomobject]@{ ok = $true; detail = 'signed-request store + append-only trigger in place' }
+        # 3.1.92 (SECURITY-BASELINE-1 v4 point 2): the token claim store + the stored token's hash column
+        [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimSignedTokenUseDdl))
+        return [pscustomobject]@{ ok = $true; detail = 'signed-request store + append-only trigger + token claim store in place' }
     } catch {
         Write-Warning "[signed-requests] pim.SignedRequests could not be created -- no signature is captured until it exists: $($_.Exception.Message)"
         return [pscustomobject]@{ ok = $false; detail = "signed-request store NOT in place: $($_.Exception.Message)" }
@@ -123,8 +198,9 @@ function Invoke-PimSignedRequestTokenMigration {
       claims + SHA-256 (ConvertTo-PimSignedRequestInterimToken -- the shape new captures write). NO ROW IS DELETED: every request
       stays recorded. Runs on every install from the updater's schema step (after its quiesce; the updater is db_owner): the
       append-only trigger is disabled for this one UPDATE inside ONE transaction and enabled again before the commit. ONE audit
-      event per install when anything was replaced (signedrequests.token-migration, the count). An install in ENFORCE is
-      SKIPPED and said (its engine still verifies the raw token; nothing stops in silence). Nothing to replace = a no-op.
+      event per install when anything was replaced (signedrequests.token-migration, the count). 3.1.92: a raw ID token (TokenKind
+      id, no scope) is the verifiable evidence and is KEPT; a raw access token is replaced in every mode, enforce included (a
+      change signed only by it is then refused in enforce with its reason, never in silence). Nothing to replace = a no-op.
       Never throws. Seams: -Query { param($sql, $params) rows }, -Apply { param($pairs) replaced count }, -Mode, -Audit.
       Returns @{ ok; replaced; skipped; line }.
     #>
@@ -143,13 +219,13 @@ function Invoke-PimSignedRequestTokenMigration {
             $modeVal = if ($mr.Count) { "$($mr[0].ValueJson)" } else { $null }
         }
         $mode = (Get-PimSignedRequestConfig -Value $modeVal).mode
-        $rows = @(& $Query "IF OBJECT_ID('pim.SignedRequests') IS NOT NULL SELECT Id, Token FROM pim.SignedRequests WHERE Token NOT LIKE @p" @{ p = "$pfx%" })
-        $raw = @($rows | Where-Object { $_ -and "$($_.Token)".Trim() -and -not (Test-PimSignedRequestInterim -Token "$($_.Token)") })
-        if (-not $raw.Count) { return @{ ok = $true; replaced = 0; skipped = $false; line = 'signed requests: no raw token stored -- nothing to replace' } }
-        if ($mode -eq 'enforce') {
-            return @{ ok = $true; replaced = 0; skipped = $true
-                      line = "signed requests: this install is in ENFORCE -- its $($raw.Count) stored raw token(s) are KEPT (the engine verifies them) until verifiable evidence is stored; reported, not replaced" }
-        }
+        $rows = @(& $Query "IF OBJECT_ID('pim.SignedRequests') IS NOT NULL SELECT Id, TokenKind, Token FROM pim.SignedRequests WHERE Token NOT LIKE @p" @{ p = "$pfx%" })
+        # 3.1.92 (OWNER-ANSWERS-1 point 2): a raw ID TOKEN (TokenKind id, no scope) is the verifiable evidence and stays -- never
+        # a bearer here. Every other raw token (an access token: a bearer the API accepts) is replaced, IN EVERY MODE (framework
+        # §12.11f item 2: "an access token already stored is purged"; enforce now verifies the ID token instead).
+        $isEvidence = { param($r) if ("$($r.TokenKind)".Trim().ToLowerInvariant() -ne 'id') { return $false }; $jp = Get-PimJwtParts -Token "$($r.Token)"; return ($null -ne $jp -and -not "$($jp.payload.scp)".Trim()) }
+        $raw = @($rows | Where-Object { $_ -and "$($_.Token)".Trim() -and -not (Test-PimSignedRequestInterim -Token "$($_.Token)") -and -not (& $isEvidence $_) })
+        if (-not $raw.Count) { return @{ ok = $true; replaced = 0; skipped = $false; line = 'signed requests: no raw access token stored -- nothing to replace' } }
         $pairs = @($raw | ForEach-Object { [pscustomobject]@{ Id = [long]"$($_.Id)"; Token = (ConvertTo-PimSignedRequestInterimToken -Token "$($_.Token)") } })
         if (-not $Apply) {
             $csA = "$ConnectionString"
@@ -223,6 +299,19 @@ function Get-PimSignedRequestConfig {
     return @{ mode = $m.mode; unknown = $m.unknown; raw = $m.raw; audiences = @($aud.ToArray()); tenantId = "$(& $get 'tenantId')".Trim() }
 }
 
+function Get-PimSignedRequestText {
+    <# PURE. LITERAL. The customer-visible signed-request texts, EXACTLY as Invardia approved them (2026-12-12, lane K ruling).
+       Change one only with a new approval. 'write-refused' = the first sentence of 'enforce-unavailable' + 'reload'. #>
+    param([ValidateSet('enforce-unavailable', 'interim', 'reload', 'write-refused', 'token-reused')][string]$Name)
+    switch ($Name) {
+        'token-reused'        { return 'This sign-in was already used for another change. It was recorded, not run.' }
+        'enforce-unavailable' { return 'Enforce needs a sign-in that can be verified. Switch it on from PIM Manager in the browser. A change made from a script or MCP cannot be verified. Observe stays available.' }
+        'interim'             { return 'Not verifiable (interim): this request did not carry a verified browser sign-in (script or MCP caller). It was recorded, not run.' }
+        'reload'              { return 'Reload the page and try again.' }
+        'write-refused'       { return 'Enforce needs a sign-in that can be verified. Reload the page and try again.' }
+    }
+}
+
 function New-PimSignedRequestSettingValue {
     <#
       PURE. The new pim.Settings 'SignedRequests' record a SuperAdmin asked for: -Mode off | observe | enforce (nothing else is
@@ -235,9 +324,10 @@ function New-PimSignedRequestSettingValue {
     $m = "$Mode".Trim().ToLowerInvariant()
     if ($m -notin @('off', 'observe', 'enforce')) { return @{ ok = $false; status = 400; error = "mode must be off, observe or enforce (got '$Mode')"; value = $null } }
     if ("$Reason".Trim().Length -lt 10) { return @{ ok = $false; status = 400; error = 'a reason of at least 10 characters is required'; value = $null } }
-    # SEC-100 interim (Invardia 2026-12-10): enforce needs verifiable evidence -- refused until the sign-in front forwards the ID
-    # token (-EnforceAvailable is set by the build that stores that token)
-    if ($m -eq 'enforce' -and -not $EnforceAvailable) { return @{ ok = $false; status = 409; error = 'enforce needs verifiable signed-request evidence, which a coming PIM Manager update adds: until then a signed request keeps the token''s claims + SHA-256 only, which cannot be verified -- observe stays available'; value = $null } }
+    # OWNER-ANSWERS-1 point 2 (3.1.92; SEC-100 / SECURITY-BASELINE-1 point 2): enforce needs VERIFIABLE evidence. The Manager
+    # sets -EnforceAvailable only when the request that switches enforce on itself carries the browser sign-in's ID token and
+    # that token verifies (Test-PimSignedRequestIdTokenEvidence) -- proof that this install stores verifiable evidence.
+    if ($m -eq 'enforce' -and -not $EnforceAvailable) { return @{ ok = $false; status = 409; error = (Get-PimSignedRequestText -Name 'enforce-unavailable'); value = $null } }
     if ($m -eq 'enforce' -and -not $ConfirmEnforce) { return @{ ok = $false; status = 400; error = 'enforce holds every change whose signed request does not verify -- send confirmEnforce: true to switch it on'; value = $null } }
     $prev = Get-PimSignedRequestConfig -Value $Previous
     $aud = @(@($Audiences) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
@@ -276,10 +366,11 @@ function Get-PimSignedRequestTokenKid {
 }
 
 # ---- SEC-100 interim (Invardia decisions 2026-12-10): no token the API accepts as a bearer is stored -------------------------
-# Until the shared sign-in front forwards the person's ID token (X-Signin-Front-Id-Token), a capture keeps the token's claims +
-# its SHA-256 only ('pim-interim-v1:' + JSON). Such a row cannot be re-verified: observe reports it as 'not verifiable
-# (interim)' (its own count, never 'would refuse'); enforce cannot be switched on (New-PimSignedRequestSettingValue); an install
-# already in enforce keeps the raw token (-KeepRawToken) and the migration skips it, so it never stops applying changes in silence.
+# A bearer (access token: a script's, MCP's, or the browser's) is kept as its claims + SHA-256 only ('pim-interim-v1:' + JSON).
+# Such a row cannot be re-verified: observe reports it as 'not verifiable (interim)' (its own count, never 'would refuse');
+# enforce refuses it with that reason. 3.1.92 (OWNER-ANSWERS-1 point 2): a browser request also keeps the sign-in's ID token RAW
+# once the Manager verified it for the caller (Test-PimSignedRequestIdTokenEvidence) -- the evidence the engine verifies, and
+# what makes enforce available (New-PimSignedRequestSettingValue -EnforceAvailable).
 function Get-PimSignedRequestInterimPrefix { <# PURE. LITERAL. #> return 'pim-interim-v1:' }
 
 function Test-PimSignedRequestInterim {
@@ -326,21 +417,58 @@ function New-PimSignedRequestCapture {
     <#
       PURE. One captured signature: @{ role; identity; tokenKind (id | access); token; kid; capturedUtc; managerCheck; route }.
       $null when there is no token (nothing to keep -- the engine reports the change as unsigned).
-      SEC-100 interim: .token is the claims + SHA-256 form (ConvertTo-PimSignedRequestInterimToken), never the raw token --
-      except with -KeepRawToken (an install already in ENFORCE, where the engine must still verify).
+      SEC-100: .token is the claims + SHA-256 form (ConvertTo-PimSignedRequestInterimToken), never the raw token -- except with
+      -KeepRawToken for an ID TOKEN (the verifiable evidence: the Manager passes it only for the sign-in's ID token it verified,
+      Test-PimSignedRequestIdTokenEvidence). An ACCESS token (a bearer the API accepts) is NEVER kept raw, -KeepRawToken or
+      not (framework §12.11f item 2 / SECURITY-BASELINE-1 point 2: never a token the API accepts as a bearer).
     #>
     param([string]$Token = '', [string]$Identity = '', [string]$Role = '', [ValidateSet('id', 'access')][string]$TokenKind = 'id',
           [string]$Route = '', [string]$ManagerCheck = '', [datetime]$NowUtc = ([datetime]::UtcNow), [switch]$KeepRawToken)
     $t = "$Token".Trim()
     if (-not $t) { return $null }
     $cut = { param($s, $n) $x = "$s".Trim(); if ($x.Length -gt $n) { $x.Substring(0, $n) } else { $x } }
-    $kept = if ($KeepRawToken) { $t } else { ConvertTo-PimSignedRequestInterimToken -Token $t }
+    $kept = if ($KeepRawToken -and $TokenKind -eq 'id') { $t } else { ConvertTo-PimSignedRequestInterimToken -Token $t }
     return [pscustomobject]@{
         role = (& $cut $Role 20); identity = (& $cut $Identity 200); tokenKind = $TokenKind; token = $kept
         kid = (& $cut (Get-PimSignedRequestTokenKid -Token $t) 200)
         capturedUtc = [datetime]::SpecifyKind($NowUtc.ToUniversalTime(), [DateTimeKind]::Utc)
         managerCheck = (& $cut $ManagerCheck 400); route = (& $cut $Route 200)
     }
+}
+
+function Test-PimSignedRequestIdTokenEvidence {
+    <#
+      PURE given -Jwks. OWNER-ANSWERS-1 point 2 / SECURITY-BASELINE-1 point 2 (3.1.92): is THIS request's sign-in ID token (the
+      Container Apps token store's X-MS-TOKEN-AAD-ID-TOKEN -- the platform sets it, a client-sent copy never reaches the app)
+      verifiable evidence for the caller the Manager already verified? Checks, the first failure is the reason:
+        a token; a JWT; an ID token (no scp, not an application's: idtyp app / no user); signature RS256 + issuer (this tenant) +
+        audience (the app's BARE client id: allowedAudiences' api://<id> stripped) by Microsoft.IdentityModel; not expired at
+        -NowUtc (300 s skew; iat not in the future); tid = this tenant; oid = -CallerOid (the verified caller of THIS request,
+        required -- a token of another person is never kept).
+      Only an ok result is kept RAW (New-PimSignedRequestCapture -KeepRawToken): an ID token is never accepted as a bearer here
+      (an Authorization bearer needs the API's scp), so a SQL reader cannot replay it. Returns @{ ok; reason; user }.
+    #>
+    param([string]$Token = '', [AllowNull()][object]$Jwks = $null, [string[]]$ExpectedIssuers = @(), [string[]]$ExpectedAudiences = @(),
+          [string]$CallerOid = '', [string]$TenantId = '', [datetime]$NowUtc = ([datetime]::UtcNow), [int]$ClockSkewSeconds = 300)
+    $no = { param($r) return @{ ok = $false; reason = "$r"; user = '' } }
+    $t = "$Token".Trim()
+    if (-not $t) { return (& $no 'the request carries no sign-in ID token (X-MS-TOKEN-AAD-ID-TOKEN)') }
+    $j = Get-PimJwtParts -Token $t
+    if ($null -eq $j) { return (& $no 'the sign-in ID token is not a well-formed JWT') }
+    if ("$($j.payload.scp)".Trim()) { return (& $no 'the token carries a scope (an access token is never kept as evidence)') }
+    if (-not "$CallerOid".Trim()) { return (& $no 'the caller of this request has no verified object id -- nothing to match the ID token to') }
+    $aud = @(@($ExpectedAudiences | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | ForEach-Object { if ($_ -match '^api://(.+)$') { $Matches[1] } else { $_ } }) | Select-Object -Unique)
+    if (-not (Get-Command Invoke-PimTokenValidation -ErrorAction SilentlyContinue)) { return (& $no 'the token library is not loaded (fail closed)') }
+    $vv = Invoke-PimTokenValidation -Token $t -Jwks $Jwks -ExpectedIssuers $ExpectedIssuers -ExpectedAudiences $aud -NoLifetime
+    if (-not $vv.valid) { return (& $no "the sign-in ID token does not verify: $($vv.reason)") }
+    $pl = $vv.payload
+    $now = [datetime]::SpecifyKind($NowUtc.ToUniversalTime(), [DateTimeKind]::Utc)
+    if ("$($pl.exp)".Trim() -notmatch '^\d+$' -or ([datetimeoffset]::FromUnixTimeSeconds([int64]"$($pl.exp)")).UtcDateTime.AddSeconds($ClockSkewSeconds) -lt $now) { return (& $no 'the sign-in ID token has expired (the page renews it)') }
+    if ("$($pl.iat)".Trim() -notmatch '^\d+$' -or ([datetimeoffset]::FromUnixTimeSeconds([int64]"$($pl.iat)")).UtcDateTime.AddSeconds(-$ClockSkewSeconds) -gt $now) { return (& $no 'the sign-in ID token carries no issued-at, or one in the future') }
+    if (Get-Command Get-PimJwtAppOnlyReason -ErrorAction SilentlyContinue) { $ao = Get-PimJwtAppOnlyReason -Payload $pl; if ($ao) { return (& $no $ao) } }
+    if ("$TenantId".Trim() -and "$($pl.tid)".Trim() -ine "$TenantId".Trim()) { return (& $no "the ID token's tid '$($pl.tid)' is not this tenant") }
+    if ("$($pl.oid)".Trim().ToLowerInvariant() -ne "$CallerOid".Trim().ToLowerInvariant()) { return (& $no "the ID token's object id is not the verified caller's") }
+    return @{ ok = $true; reason = 'verified'; user = (Get-PimSignedRequestTokenUser -Payload $pl) }
 }
 
 function Copy-PimSignedRequestCapture {
@@ -482,6 +610,189 @@ function Save-PimSignedRequestForQueue {
     return (Save-PimSignedRequestRows -ConnectionString $ConnectionString -CommitId $cid -Signatures @(Copy-PimSignedRequestCapture -Capture $amb -Role $Role))
 }
 
+function Test-PimSignedRequestHolderCommit {
+    <# PURE. A staging ('stage:<entity>') or approval ('approval:<id>') row only HOLDS a capture until a commit carries a copy of
+       it under its own id -- it never owns a token (ONE-TOKEN-ONE-ROW). #>
+    param([string]$CommitId)
+    return ("$CommitId" -like 'stage:*' -or "$CommitId" -like 'approval:*')
+}
+
+function Get-PimSignedRequestReuseOwner {
+    <#
+      PURE. ONE-TOKEN-ONE-ROW (Invardia 2026-12-12, framework §12.11f item 2: "one ID token backs ONE request row"): the commit id
+      of the EARLIER request (lower Id, ANOTHER commit id, not a staging / approval holder) whose row carries the same raw ID
+      token as -Row -- '' when none (the first use, a copy inside the same commit, or an interim / access row). The SQL read in
+      Get-PimSignedRequestRows computes the same in the store.
+    #>
+    param([Parameter(Mandatory)][object]$Row, [object[]]$AllRows = @())
+    $t = "$($Row.Token)".Trim()
+    if ("$($Row.TokenKind)".Trim() -ne 'id' -or -not $t -or (Test-PimSignedRequestInterim -Token $t)) { return '' }
+    $myId = 0L; [void][long]::TryParse("$($Row.Id)", [ref]$myId)
+    $bestId = [long]::MaxValue; $best = ''
+    foreach ($p in @($AllRows)) {
+        if ($null -eq $p) { continue }
+        $rid = 0L; if (-not [long]::TryParse("$($p.Id)", [ref]$rid)) { continue }
+        if ($rid -ge $myId -or $rid -ge $bestId) { continue }
+        if ("$($p.TokenKind)".Trim() -ne 'id' -or "$($p.Token)".Trim() -ne $t) { continue }
+        if ("$($p.CommitId)" -eq "$($Row.CommitId)" -or (Test-PimSignedRequestHolderCommit -CommitId "$($p.CommitId)")) { continue }
+        $bestId = $rid; $best = "$($p.CommitId)"
+    }
+    return $best
+}
+
+function Get-PimSignedRequestTokenUse {
+    <#
+      ONE-TOKEN-ONE-ROW, the Manager's side: the commit id of a stored request row (not a staging / approval holder) that already
+      carries this raw ID token -- '' when none, or when the store cannot be read (the engine still refuses a reuse; this check
+      only answers the person at once). Test seam: $global:PIM_SignedRequestStore.
+    #>
+    param([string]$ConnectionString = '', [string]$Token = '')
+    $t = "$Token".Trim()
+    if (-not $t -or (Test-PimSignedRequestInterim -Token $t)) { return '' }
+    if ($global:PIM_SignedRequestStore -is [System.Collections.Generic.List[object]]) {
+        # .ToArray(), never @($list): wrapping the List[object] seam threw "Argument types do not match" on the runner
+        foreach ($p in $global:PIM_SignedRequestStore.ToArray()) { if ("$($p.TokenKind)" -eq 'id' -and "$($p.Token)".Trim() -eq $t -and -not (Test-PimSignedRequestHolderCommit -CommitId "$($p.CommitId)")) { return "$($p.CommitId)" } }
+        return ''
+    }
+    if (-not "$ConnectionString".Trim() -or -not (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) { return '' }
+    try {
+        # 3.1.92: matched on the persisted TokenSha256 (indexed), never an NVARCHAR(MAX) scan
+        $r = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Parameters @{ t = $t } -Sql @"
+IF OBJECT_ID('pim.SignedRequests') IS NOT NULL
+SELECT TOP 1 CommitId FROM pim.SignedRequests WHERE TokenKind = N'id' AND TokenSha256 = CONVERT(BINARY(32), HASHBYTES('SHA2_256', CONVERT(VARCHAR(MAX), @t))) AND CommitId NOT LIKE N'stage:%' AND CommitId NOT LIKE N'approval:%' ORDER BY Id
+"@)
+        if ($r.Count -and $r[0]) { return "$($r[0].CommitId)" }
+    } catch { Write-Warning "[signed-requests] the token-use check could not read the store: $($_.Exception.Message)" }
+    return ''
+}
+
+function Get-PimSignedRequestWriteGate {
+    <#
+      PURE. ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): may this browser WRITE go on? The page asks the platform for a fresh sign-in
+      token (/.auth/refresh, no prompt) before each write; -RefreshFailed = it said that failed (X-PIM-Signin-Refresh: failed);
+      -UsedBy = a stored request already carries this request's ID token. ENFORCE: either one refuses the write (409, the
+      approved text + "Reload the page and try again."). OBSERVE / OFF: never refused here -- the engine records it as today.
+      Returns @{ refuse; status; error; why }.
+    #>
+    param([string]$Mode = 'off', [bool]$RefreshFailed = $false, [string]$UsedBy = '')
+    $why = if ($RefreshFailed) { 'the sign-in refresh before this write failed' } elseif ("$UsedBy".Trim()) { "the sign-in token already backs commit $("$UsedBy".Trim())" } else { '' }
+    if ("$Mode" -eq 'enforce' -and $why) { return @{ refuse = $true; status = 409; error = (Get-PimSignedRequestText -Name 'write-refused'); why = $why } }
+    return @{ refuse = $false; status = 200; error = ''; why = $why }
+}
+
+# ---- SECURITY-BASELINE-1 v4 point 2 (3.1.92 release review): ONE token backs ONE request -- the atomic claim --------------------
+function Get-PimSignedTokenSha256Hex {
+    <# PURE. 64 lower-case hex: the SHA-256 of a raw token's UTF-8 bytes; for a stored interim value ('pim-interim-v1:') the
+       SHA-256 it carries (the same value: the interim form keeps the raw token's hash). '' when there is nothing to hash. #>
+    param([AllowNull()][string]$Token)
+    $t = "$Token".Trim()
+    if (-not $t) { return '' }
+    if (Test-PimSignedRequestInterim -Token $t) {
+        $ic = ConvertFrom-PimSignedRequestInterimToken -Token $t
+        $h = if ($null -ne $ic) { "$($ic.sha256)".Trim().ToLowerInvariant() } else { '' }
+        if ($h -cmatch '^[0-9a-f]{64}$') { return $h }
+        return ''
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+}
+
+function Get-PimSignedTokenExpiryUtc {
+    <# PURE. The token's own end (its exp claim -- raw JWT or interim claims), UTC; $null when it carries none. #>
+    param([AllowNull()][string]$Token)
+    $t = "$Token".Trim(); if (-not $t) { return $null }
+    $exp = $null
+    if (Test-PimSignedRequestInterim -Token $t) { $ic = ConvertFrom-PimSignedRequestInterimToken -Token $t; if ($ic -and $ic.claims -and $ic.claims.PSObject.Properties['exp']) { $exp = "$($ic.claims.exp)" } }
+    elseif (Get-Command Get-PimJwtParts -ErrorAction SilentlyContinue) { $j = $null; try { $j = Get-PimJwtParts -Token $t } catch { $j = $null }; if ($j -and $j.payload) { $exp = "$($j.payload.exp)" } }
+    if ("$exp".Trim() -notmatch '^\d{1,12}$') { return $null }
+    return ([datetimeoffset]::FromUnixTimeSeconds([int64]"$exp".Trim())).UtcDateTime
+}
+
+# ONE statement claims the token: the INSERT reads the key under UPDLOCK + HOLDLOCK (a second request with the same token waits,
+# then finds it), and the PRIMARY KEY is the backstop (a duplicate key, 2627 / 2601, is a claim lost -- never an error). Expired
+# claims (past the token's end + 10 min) are pruned first, a bounded batch. Answers ONE row: claimed 1 | 0, firstRequest.
+$script:PimSignedTokenClaimSql = @"
+SET NOCOUNT ON;
+DECLARE @n INT = 0, @first NVARCHAR(200) = NULL;
+DELETE TOP (200) FROM pim.SignedTokenUse WHERE ExpiresUtc < DATEADD(MINUTE, -10, SYSUTCDATETIME());
+BEGIN TRY
+    INSERT INTO pim.SignedTokenUse (TokenSha256, Kind, FirstRequestId, ExpiresUtc)
+    SELECT CONVERT(BINARY(32), @h, 2), @k, @r, @e
+    WHERE NOT EXISTS (SELECT 1 FROM pim.SignedTokenUse WITH (UPDLOCK, HOLDLOCK) WHERE TokenSha256 = CONVERT(BINARY(32), @h, 2));
+    SET @n = @@ROWCOUNT;
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() NOT IN (2627, 2601) THROW;
+    SET @n = 0;
+END CATCH
+IF @n = 0 SELECT @first = FirstRequestId FROM pim.SignedTokenUse WHERE TokenSha256 = CONVERT(BINARY(32), @h, 2);
+SELECT @n AS claimed, @first AS firstRequest;
+"@
+
+function Request-PimSignedTokenClaim {
+    <#
+      SECURITY-BASELINE-1 v4 point 2 (3.1.92 release review): claims ONE token (or a support-change nonce / requestId) atomically
+      -- its SHA-256 recorded ONCE in pim.SignedTokenUse ($script:PimSignedTokenClaimSql: one INSERT ... WHERE NOT EXISTS
+      WITH (UPDLOCK, HOLDLOCK), the primary key as the backstop). -Kind request | support-change. -RequestRef: what used it
+      first (the route, or the support requestId). -ExpiresUtc: the token's own end (default: its exp claim, else now + 24 h).
+      -> @{ ok (the store answered); claimed (this request is the FIRST use); firstRequest; error }. NEVER throws: a store that
+      cannot be written answers ok $false (the caller's mode decides -- enforce refuses, fail closed).
+      Seams: -Query { param($sql, $params) -> rows } ; $global:PIM_SignedTokenUseStore (a hashtable: hash -> request) for tests.
+    #>
+    param([string]$ConnectionString = '', [string]$Token = '', [string]$Sha256Hex = '', [ValidateSet('request', 'support-change')][string]$Kind = 'request',
+          [string]$RequestRef = '', [AllowNull()][object]$ExpiresUtc = $null, [scriptblock]$Query = $null)
+    $h = "$Sha256Hex".Trim().ToLowerInvariant(); if (-not $h) { $h = Get-PimSignedTokenSha256Hex -Token $Token }
+    if ($h -cnotmatch '^[0-9a-f]{64}$') { return @{ ok = $false; claimed = $false; firstRequest = ''; error = 'nothing to claim (no token)' } }
+    $exp = if ($ExpiresUtc -is [datetime]) { $ExpiresUtc.ToUniversalTime() } else { Get-PimSignedTokenExpiryUtc -Token $Token }
+    if ($null -eq $exp) { $exp = [datetime]::UtcNow.AddHours(24) }
+    $ref = "$RequestRef"; if ($ref.Length -gt 200) { $ref = $ref.Substring(0, 200) }
+    if ($global:PIM_SignedTokenUseStore -is [hashtable] -and -not $Query) {
+        if ($global:PIM_SignedTokenUseStore.ContainsKey($h)) { return @{ ok = $true; claimed = $false; firstRequest = "$($global:PIM_SignedTokenUseStore[$h])"; error = '' } }
+        $global:PIM_SignedTokenUseStore[$h] = $ref
+        return @{ ok = $true; claimed = $true; firstRequest = ''; error = '' }
+    }
+    try {
+        if (-not $Query) {
+            if (-not "$ConnectionString".Trim() -or -not (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) { return @{ ok = $false; claimed = $false; firstRequest = ''; error = 'no SQL store to claim the token in' } }
+            $csC = "$ConnectionString"
+            $Query = { param($sql, $params) @(Invoke-PimSqlQuery -ConnectionString $csC -Sql $sql -Parameters $params) }
+        }
+        $rows = @(& $Query $script:PimSignedTokenClaimSql @{ h = $h; k = $Kind; r = $ref; e = [datetime]::SpecifyKind($exp, [DateTimeKind]::Utc) })
+        if (-not $rows.Count -or $null -eq $rows[0]) { return @{ ok = $false; claimed = $false; firstRequest = ''; error = 'the claim store gave no answer' } }
+        $c = 0; [void][int]::TryParse("$($rows[0].claimed)", [ref]$c)
+        return @{ ok = $true; claimed = ($c -eq 1); firstRequest = "$($rows[0].firstRequest)"; error = '' }
+    } catch {
+        return @{ ok = $false; claimed = $false; firstRequest = ''; error = ((("$($_.Exception.Message)") -split "`n")[0]) }
+    }
+}
+
+function Get-PimSignedTokenClaimGate {
+    <#
+      PURE. What a non-GET request does with its claim (Request-PimSignedTokenClaim's answer), by the signed-request mode:
+        off      never asked (nothing claimed, nothing refused) -- as before;
+        observe  a replay or a claim the store could not take is RECORDED (record = the audit action), never refused;
+        enforce  a replay = 401 'token-reused', a claim the store could not take = 503 'token-claim-unavailable' (fail
+                 closed) -- nothing of the request is done; the text is the approved 'write-refused' ("... Reload the page
+                 and try again.").
+      -> @{ refuse; status; code; error; record (audit action or ''); why }.
+    #>
+    param([string]$Mode = 'off', [AllowNull()][object]$Claim = $null)
+    $m = "$Mode".Trim().ToLowerInvariant()
+    $ok = @{ refuse = $false; status = 200; code = ''; error = ''; record = ''; why = '' }
+    if ($m -eq 'off' -or $null -eq $Claim) { return $ok }
+    if ($Claim.ok -and $Claim.claimed) { return $ok }
+    if ($Claim.ok) {
+        $why = "the token was already used$(if ("$($Claim.firstRequest)".Trim()) { " by $("$($Claim.firstRequest)".Trim())" })"
+        # the customer-visible text is Invardia's approved 'write-refused' (no new wording); the page renews its sign-in and
+        # sends the write ONCE more on code 'token-reused'
+        if ($m -eq 'enforce') { return @{ refuse = $true; status = 401; code = 'token-reused'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-reused'; why = $why } }
+        return @{ refuse = $false; status = 200; code = 'token-reused'; error = ''; record = 'signedrequests.token-reused'; why = "$why (observe: recorded, not refused)" }
+    }
+    $why = "the token claim could not be recorded ($("$($Claim.error)".Trim()))"
+    if ($m -eq 'enforce') { return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = $why } }
+    return @{ refuse = $false; status = 200; code = 'token-claim-unavailable'; error = ''; record = 'signedrequests.token-claim-failed'; why = "$why (observe: recorded, not refused)" }
+}
+
 function Get-PimSignedRequestRows {
     <#
       The stored signatures of the given commit ids: 'commitId' -> rows (oldest first). Test seam: $global:PIM_SignedRequestStore.
@@ -493,15 +804,39 @@ function Get-PimSignedRequestRows {
     if (-not $want.Count) { return $out }
     $rows = @()
     if ($global:PIM_SignedRequestStore -is [System.Collections.Generic.List[object]]) {
-        $rows = @($global:PIM_SignedRequestStore | Where-Object { $want.ContainsKey("$($_.CommitId)") })
+        # plain loops + an ordered table per copy (Add-Member on a copied row failed with "Argument types do not match")
+        $all = @($global:PIM_SignedRequestStore.ToArray())
+        $copies = New-Object System.Collections.Generic.List[object]
+        foreach ($r0 in $all) {
+            if ($null -eq $r0 -or -not $want.ContainsKey("$($r0.CommitId)")) { continue }
+            $h = [ordered]@{}
+            foreach ($pp in $r0.PSObject.Properties) { $h[$pp.Name] = $pp.Value }
+            $h['ReusedFrom'] = [string](Get-PimSignedRequestReuseOwner -Row $r0 -AllRows $all)
+            $copies.Add([pscustomobject]$h)
+        }
+        $rows = @($copies.ToArray())
     } else {
         if (-not "$ConnectionString".Trim()) { throw 'no SQL store to read the signatures from' }
         $json = ConvertTo-Json -InputObject @($want.Keys) -Compress
-        $rows = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Parameters @{ j = $json } -Sql @"
+        # ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): ReusedFrom = the earlier request (another commit; a staging / approval holder
+        # never owns) whose row already carries this raw ID token -- the same rule as Get-PimSignedRequestReuseOwner.
+        # 3.1.92 (release review): matched on the persisted, indexed TokenSha256 -- never an NVARCHAR(MAX) scan; a store whose
+        # schema step has not added the column yet is read with the token comparison once (the next updater run adds it)
+        $rsql = { param($match) @"
 IF OBJECT_ID('pim.SignedRequests') IS NOT NULL
-SELECT Id, CommitId, Role, [Identity], TokenKind, Token, Kid, CapturedUtc, ManagerCheck, Route, Reason FROM pim.SignedRequests
-WHERE CommitId IN (SELECT [value] FROM OPENJSON(@j)) ORDER BY Id
-"@)
+SELECT s.Id, s.CommitId, s.Role, s.[Identity], s.TokenKind, s.Token, s.Kid, s.CapturedUtc, s.ManagerCheck, s.Route, s.Reason,
+       (SELECT TOP 1 p.CommitId FROM pim.SignedRequests p
+         WHERE s.TokenKind = N'id' AND p.TokenKind = N'id' AND s.Token NOT LIKE N'pim-interim-v1:%' AND $match
+           AND p.Id < s.Id AND p.CommitId <> s.CommitId AND p.CommitId NOT LIKE N'stage:%' AND p.CommitId NOT LIKE N'approval:%'
+         ORDER BY p.Id) AS ReusedFrom
+FROM pim.SignedRequests s
+WHERE s.CommitId IN (SELECT [value] FROM OPENJSON(@j)) ORDER BY s.Id
+"@ }
+        try { $rows = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Parameters @{ j = $json } -Sql (& $rsql 'p.TokenSha256 = s.TokenSha256')) }
+        catch {
+            if ("$($_.Exception.Message)" -notmatch 'TokenSha256') { throw }
+            $rows = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Parameters @{ j = $json } -Sql (& $rsql 'p.Token = s.Token'))
+        }
     }
     foreach ($r in $rows) {
         $k = "$($r.CommitId)"
@@ -618,9 +953,17 @@ function Test-PimSignedRequestToken {
         $ic = ConvertFrom-PimSignedRequestInterimToken -Token "$($Signature.Token)"
         $iu = ''; $ik = ''
         if ($null -ne $ic -and $null -ne $ic.claims) { $iu = Get-PimSignedRequestTokenUser -Payload $ic.claims; if ($ic.claims.PSObject.Properties['kid']) { $ik = "$($ic.claims.kid)" } }
-        $r = & $no 'not verifiable (interim): the stored signature keeps the token''s claims + SHA-256 only until a coming update stores verifiable evidence' "$iu" $ik
+        $r = & $no (Get-PimSignedRequestText -Name 'interim') "$iu" $ik
         $r['interim'] = $true
         return $r
+    }
+    # ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): an ID token already backing an EARLIER request (another commit) is never proof
+    # for a second one -- refused in enforce, recorded (would refuse) in observe. ReusedFrom comes from Get-PimSignedRequestRows.
+    # The text is Invardia's EXACT approved sentence; the earlier commit goes in its own field (reusedFrom), never in the sentence.
+    if ($Signature.PSObject.Properties['ReusedFrom'] -and "$($Signature.ReusedFrom)".Trim()) {
+        $ru = & $no (Get-PimSignedRequestText -Name 'token-reused')
+        $ru['reusedFrom'] = "$($Signature.ReusedFrom)".Trim()
+        return $ru
     }
     $jwt = Get-PimJwtParts -Token "$($Signature.Token)"
     if ($null -eq $jwt) { return (& $no 'the captured token is not a well-formed JWT') }
@@ -637,6 +980,8 @@ function Test-PimSignedRequestToken {
     # bearer, MCP); a v1 access token names the app as api://<id>. An ID token carries no scp.
     $kind = "$($Signature.TokenKind)".Trim().ToLowerInvariant()
     if ($kind -eq 'access') { $aud = @(@($aud) + @($aud | Where-Object { $_ -notmatch '^api://' } | ForEach-Object { "api://$_" }) + @($aud | Where-Object { $_ -match '^api://' } | ForEach-Object { $_.Substring(6) }) | Select-Object -Unique) }
+    # 3.1.92: an ID token's audience is the app's BARE client id (allowedAudiences holds api://<id> only) -- the bare form too
+    else { $aud = @(@($aud) + @($aud | Where-Object { $_ -match '^api://' } | ForEach-Object { $_.Substring(6) }) | Select-Object -Unique) }
     # the signature (RS256), issuer and audience by Microsoft.IdentityModel (framework decision c5704c10); the LIFETIME is judged
     # below at the CAPTURE time (the engine acts later than the person asked), not at the engine's own clock
     if (-not (Get-Command Invoke-PimTokenValidation -ErrorAction SilentlyContinue)) { return (& $no 'the token library is not loaded -- nothing can be verified (fail closed)' '' $kid) }
@@ -731,6 +1076,8 @@ function Get-PimSignedRequestCommitVerdict {
             if ($null -eq $first) { $first = $v }
         }
         if ($null -eq $okOne) {
+            # ONE-TOKEN-ONE-ROW: a reuse is said in Invardia's EXACT sentence; the earlier commit rides in reusedFrom (own field)
+            if ($first -and "$($first.reusedFrom)".Trim()) { return @{ ok = $false; reason = "$($first.reason)"; reusedFrom = "$($first.reusedFrom)".Trim(); signedBy = @($signed.ToArray()) } }
             $why = if ($first) { "$($first.reason)" } else { 'no signed token' }
             if (-not $mine.Count) { $why = "no signed token was captured for the $($n.position) $($n.user)" + $(if ($first) { " (the token kept: $($first.reason))" } else { '' }) }
             return @{ ok = $false; reason = "$($n.position) $($n.user): $why"; signedBy = @($signed.ToArray()) }
@@ -1176,7 +1523,7 @@ function Test-PimEngineSignedRequest {
     param([AllowNull()][object]$Commit, [object[]]$Refs = @(), [string]$Op = '', [hashtable]$State = $null, [string]$Scope = '', [string]$Key = '', [object[]]$Origins = @())
     if ($null -eq $State) { $State = Initialize-PimSignedRequestRun }
     if ($State.mode -eq 'off') { return @{ mode = 'off'; ok = $true; refuse = $false; reason = ''; commitId = ''; via = ''; remembered = $false; judgedUtc = ''; derivedFrom = @() } }
-    $ok = $false; $reason = ''; $cid = ''; $via = ''
+    $ok = $false; $reason = ''; $cid = ''; $via = ''; $reusedFrom = ''
     $derivedFrom = @()
     $jk = ''
     try {
@@ -1211,7 +1558,7 @@ function Test-PimEngineSignedRequest {
             if ($State.verdicts.ContainsKey($vk)) { $cv = $State.verdicts[$vk] }
             else { $cv = Get-PimSignedRequestCommitVerdict -Commit $Commit -Signatures @(Get-PimSignedRequestRunSignatures -State $State -CommitId $cid) -Verify $verify; $State.verdicts[$vk] = $cv }
             if ($cv.ok) { $ok = $true; $via = 'signed commit'; $reason = "signed by $(@($cv.signedBy) -join ', ')" }
-            else { $reason = "$($cv.reason)" }
+            else { $reason = "$($cv.reason)"; if ($cv -is [hashtable] -and "$($cv['reusedFrom'])".Trim()) { $reusedFrom = "$($cv['reusedFrom'])".Trim() } }
         } elseif ($orig.Count) {
             if ($State.rowHashesFailed) { throw "the stored rows' hashes could not be read this run" }
             if ($null -eq $State.rowHashes) { $State.rowHashes = Get-PimSignedRequestRowHashes -ConnectionString (Get-PimSignedRequestStoreCs) }
@@ -1265,7 +1612,8 @@ function Test-PimEngineSignedRequest {
             $State.judgedDirty = $true
         } catch { }
     }
-    return @{ mode = $State.mode; ok = $ok; refuse = ($State.mode -eq 'enforce' -and -not $ok); reason = $reason; commitId = $cid; via = $via; remembered = $false; judgedUtc = ''; derivedFrom = @($derivedFrom) }
+    return @{ mode = $State.mode; ok = $ok; refuse = ($State.mode -eq 'enforce' -and -not $ok); reason = $reason; commitId = $cid; via = $via; remembered = $false; judgedUtc = ''; derivedFrom = @($derivedFrom)
+              reusedFrom = $(if ($ok) { '' } else { $reusedFrom }) }
 }
 
 function Get-PimSignedRequestReasonClass {
@@ -1276,6 +1624,8 @@ function Get-PimSignedRequestReasonClass {
     if ($r -match 'the row changed after its signed commit') { return 'origin-changed' }
     if ($r -match 'is not in the store') { return 'origin-missing' }
     if ($r -match 'no signed commit made this row') { return 'origin-no-commit' }
+    # ONE-TOKEN-ONE-ROW (2026-12-12): a token already backing another request
+    if ($r -match 'already used for another change') { return 'token-reused' }
     # "nothing captured for this person" first: its text may quote why ANOTHER person's token did not fit
     if ($r -match 'no signed token was captured') { return 'not-captured' }
     if ($r -match 'not \(any longer\) published') { return 'key-not-published' }

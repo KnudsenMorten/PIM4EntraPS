@@ -48,7 +48,8 @@ function New-PimSetupCatalogDoc {
         [ordered]@{ id = $s.id; title = $s.title; why = $s.why; fix = "Open PIM Manager > Get Started > $($s.title) and complete the step."; docUrl = (Get-PimGetStartedDocUrl -StepId $s.id); required = [bool]$s.required } })
     $findings = @(foreach ($f in $script:PimSetupFindings) {
         [ordered]@{ id = $f.id; title = $f.title; why = $f.why; fix = $f.fix; productDefect = [bool]$f.productDefect } })
-    $controls = @(foreach ($c in @(Get-PimSetupControlCatalog -Extended)) {
+    # -Local: the LOCAL controls (run-limits) are handed over too, so Invardia can import them before the uplink sends them
+    $controls = @(foreach ($c in @(Get-PimSetupControlCatalog -Extended -Local)) {
         $o = [ordered]@{ id = $c.id; title = $c.title; why = $c.why; fix = $c.fix }
         if ($c.Contains('enum')) { $o['enum'] = @($c.enum) }
         if ($c.Contains('critical')) { $o['critical'] = [bool]$c.critical }

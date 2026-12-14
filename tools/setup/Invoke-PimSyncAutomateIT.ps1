@@ -7,8 +7,8 @@
 .DESCRIPTION
     The container-side of the "sync-automateit" mechanism. One controlled path that:
 
-      1. Resolves the version THIS ENVIRONMENT'S RING APPROVES -- the ringN entry of channel.json,
-         read through the environment's own updater (PIM_UPDATE_RING + PIM_UPDATE_SOURCE_URL) --
+      1. Resolves the version THIS ENVIRONMENT'S RING APPROVES -- named only by Invardia's signed release
+         for the ring (UPDATE-SIGNED-ONLY-1; the Community release is verified here, never channel.json) --
          or honours an explicit -PinnedTag (a deliberate target, still ring-gated by the roller).
          🔴 BUG-172: this used to take the NEWEST semver tag in the ACR, i.e. whatever had been
          built, and relied on the roller's ring gate to stop it. A version nobody approved was the
@@ -104,7 +104,7 @@ $solRoot = Split-Path -Parent (Split-Path -Parent $here)        # SOLUTIONS/PIM4
 if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-Rest.ps1') }
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmSetup.ps1') }
 . (Join-Path $solRoot 'engine\_shared\PIM-SyncAutomateIT.ps1')
-. "$here\_PimUpdateRing.ps1"    # the environment's ring + what channel.json approves for it (BUG-172)
+. "$here\_PimUpdateRing.ps1"    # the environment's ring + what its SIGNED release approves (BUG-172, UPDATE-SIGNED-ONLY-1)
 # Every roller call gets the subscription too, so the roll, its gate and its rollback read the SAME one.
 $rollSub = @{}; if ("$SubscriptionId".Trim()) { $rollSub['SubscriptionId'] = "$SubscriptionId".Trim() }
 
@@ -124,10 +124,9 @@ if (-not $acct) { Warn "subscription $S is not readable by this identity$(if ($g
 Info ("REST session: {0} / sub {1} ({2}, explicit)" -f "$($global:PIM_SetupRestMode)", "$($acct.subscriptionId)", "$($acct.displayName)")
 
 # ---- 1. the version this environment's RING approves ----------------------
-# 🔴 BUG-172: NOT the newest tag in the registry. What was BUILT is not what was APPROVED; the ring
-# entry in channel.json is the approval (ring 2 moves only when the operator edits it). Read through
-# the environment's OWN updater, exactly as its in-cloud job reads it. No ring / unreadable / nothing
-# approved => NO candidate: fail closed and say why, never fall back to "newest".
+# 🔴 BUG-172: NOT the newest tag in the registry. What was BUILT is not what was APPROVED; the ring's
+# signed release at Invardia is the approval (UPDATE-SIGNED-ONLY-1). No ring / unreadable / nothing
+# provably approved => NO candidate: fail closed and say why, never fall back to "newest".
 Step "Resolve the version this environment's ring approves ($UpdateJobName in $ResourceGroup)"
 $latestTag = ''
 $ringNote = ''
@@ -142,7 +141,9 @@ if (-not $upd.ok) {
     $ringNote = "PIM_UPDATE_RING='$ringRaw' is not a ring"
 } else {
     $srcTpl = if ($upd.env.Contains('PIM_UPDATE_SOURCE_URL')) { "$($upd.env['PIM_UPDATE_SOURCE_URL'])".Trim() } else { '' }
-    $rep = Get-PimUpdateRingChannelReport -SourceUrlTemplate $srcTpl -Ring $ringNum -CurrentVersion ''
+    $srcKind = if ($upd.env.Contains('PIM_UPDATE_SOURCE')) { "$($upd.env['PIM_UPDATE_SOURCE'])".Trim() } else { '' }
+    # UPDATE-SIGNED-ONLY-1 (2026-12-12): only Invardia's signed release names the ring's version -- never channel.json.
+    $rep = Get-PimRingApprovedVersion -Source $srcKind -SourceUrlTemplate $srcTpl -Ring $ringNum
     if ($rep.ok -and "$($rep.approved)".Trim()) { $latestTag = "$($rep.approved)".Trim(); Info "ring $ringNum approves $latestTag" }
     else { $ringNote = "ring $ringNum`: $($rep.message)" }
 }
@@ -150,7 +151,7 @@ if ("$PinnedTag".Trim()) {
     Info "pinned target requested: $PinnedTag (the roller's ring gate still decides whether it may be rolled)"
 } elseif (-not $latestTag) {
     Warn "NO approved version: $ringNote."
-    Warn 'Nothing is rolled. Give the environment a ring (Deploy-PimUpdateJob.ps1 -UpdateRing <n>) or fix channel.json;'
+    Warn 'Nothing is rolled. Give the environment a ring and a signed update source (Deploy-PimUpdateJob.ps1 -UpdateRing <n> -UpdateSource Invardia|InvardiaCommunity);'
     Warn 'a deliberate one-off roll is -PinnedTag <version> -OverrideRingGate -Reason ''<why>'' (audited).'
     throw "sync-automateit: no version is approved for this environment ($ringNote) -- nothing rolled."
 }

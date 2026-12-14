@@ -1,0 +1,3 @@
+# PRIVATE-SUPPORT-READ-1: the query pack is signed inside the image by its SHA-256 (a build-time literal in
+# tools/pim-engine/support-query-job-entry.ps1) -- never convert line ends, or the job refuses its own pack
+* -text

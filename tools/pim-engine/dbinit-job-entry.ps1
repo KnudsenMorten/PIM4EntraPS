@@ -65,6 +65,12 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 # FIRST-SUPERADMIN-1 (Invardia 2026-11-20): the first SuperAdmin of a private first install comes from ONE Key Vault secret in
 # the install's own vault (PIM_KeyVaultId names the vault -- nothing about a person rides the definition or the start).
 . (Join-Path $solRoot 'engine/_shared/PIM-FirstAdminSeed.ps1')
+# PRIVATE-SUPPORT-READ-1 (owner decision 15f4b90b): the support read schema (pimsupportread), the shared helper's journal VERBATIM,
+# the 15 views and the read identity id-pim-support-read with exactly its approved rights -- step support-read, asked by
+# PIM_DBINIT_SUPPORT_READ ({ clientId }). The helper (vendored byte for byte) renders the journal and reads it back.
+. (Join-Path $solRoot 'engine/_shared/vendor/support-query/SupportQuery.ps1')
+. (Join-Path $solRoot 'engine/_shared/PIM-SupportQuery.ps1')
+. (Join-Path $solRoot 'engine/_shared/PIM-SupportQueryDeploy.ps1')   # the admin deploy (CREATE USER / GRANT / DENY): this job only
 
 # PIM_DBINIT_STEPS (per execution): unset / 'all' = every step, as before; 'grants' = ONLY the part that may run BESIDE a running
 # PIM job (users, role membership, the access roles + grants; a re-sign of the access procedure only while no Support session is
@@ -107,7 +113,7 @@ if (@($plan.problems).Count) {
 # OPEN-06: the updater writes this job on EVERY install with PIM_DBINIT_PRINCIPALS = [] (no user to create). An EMPTY list
 # skips only the user step; the schema, the access model, the feature gates, the Manager access and the update record still
 # run when they are asked for. Nothing at all asked for = exit 0. (An UNSET list is still a configuration error, exit 2.)
-$otherWork = @('PIM_DBINIT_SCHEMA', 'PIM_DBINIT_SCHEMA_UPGRADE', 'PIM_DBINIT_DROP_USERS', 'PIM_DBINIT_SQL_ACCESS', 'PIM_DBINIT_FEATURE_GATES', 'PIM_DBINIT_FEATURE_DISABLE', 'PIM_DBINIT_MANAGER_ACCESS', 'PIM_DBINIT_UPDATE_SEED', 'PIM_DBINIT_SUPPORT_LEGACY_OWNER', (Get-PimFirstAdminVaultEnvName), (Get-PimInstallNamesDbInitSettingName)) |
+$otherWork = @('PIM_DBINIT_SCHEMA', 'PIM_DBINIT_SCHEMA_UPGRADE', 'PIM_DBINIT_DROP_USERS', 'PIM_DBINIT_SQL_ACCESS', 'PIM_DBINIT_FEATURE_GATES', 'PIM_DBINIT_FEATURE_DISABLE', 'PIM_DBINIT_MANAGER_ACCESS', 'PIM_DBINIT_UPDATE_SEED', 'PIM_DBINIT_SUPPORT_LEGACY_OWNER', (Get-PimSupportQueryNames).dbinitEnv, (Get-PimFirstAdminVaultEnvName), (Get-PimInstallNamesDbInitSettingName)) |
              Where-Object { $v = "$([Environment]::GetEnvironmentVariable($_))".Trim(); $v -and ($_ -ne 'PIM_DBINIT_SCHEMA' -or $v -in @('1', 'true', 'yes', 'TRUE', 'Yes')) }
 if (-not @($plan.users).Count) {
     if (-not @($otherWork).Count) { Say 'no principals to create and nothing else asked for.' 'Yellow'; exit 0 }
@@ -144,6 +150,10 @@ if ("$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim()) { [void]$askedSteps.Add('manager
 if ("$($env:PIM_DBINIT_UPDATE_SEED)".Trim()) { [void]$askedSteps.Add('update-seed'); [void]$explicitSteps.Add('update-seed') }
 # MOVE-IDENTITIES-INSTALLNAMES-1: the identity mover's record write -- data, asked on purpose (refused beside a run under 'grants')
 if ("$([Environment]::GetEnvironmentVariable((Get-PimInstallNamesDbInitSettingName)))".Trim()) { [void]$askedSteps.Add('install-names'); [void]$explicitSteps.Add('install-names') }
+# PRIVATE-SUPPORT-READ-1: the setting stays on the job definition once setup / the updater set it -- a DEFAULT step of the
+# definition (class schema: views + the journal procedure + grants), held with one line beside a run, never a refusal
+$sqAsk = ConvertTo-PimSupportQueryDbInitAsk -Value "$([Environment]::GetEnvironmentVariable((Get-PimSupportQueryNames).dbinitEnv))"
+if ($sqAsk.asked) { [void]$askedSteps.Add((Get-PimSupportQueryNames).dbinitStep) }
 # SECAUDIT-1a 4a: the setting stays on the job definition once the updater set it, so it is a DEFAULT step of the definition
 # (held, one line, under 'grants' -- never a refusal of a grants-only run); it runs only in a full run (after the quiesce)
 $slAsk = ConvertTo-PimSupportLegacyOwnerAsk -Value "$([Environment]::GetEnvironmentVariable((Get-PimSupportLegacyOwnerEnvName)))"
@@ -689,6 +699,27 @@ try {
                 if (-not $inStep.ok) { $failed++ }
             }
         } catch { Say "FAILED install names: $($_.Exception.Message)" 'Red'; $failed++ }
+    }
+    # ---- SUPPORT-READ (framework PRIVATE-SUPPORT-READ-1 point 3 / 9 / 10, owner decision 15f4b90b) ---------------------------
+    # The read path of a PRIVATE install, deployed from INSIDE (this job reaches SQL over the private endpoint as the SQL admin):
+    # the shared helper's journal SQL VERBATIM (pimsupportread owned by pim's owner, two append-only ledger tables, the journal
+    # procedure, the customer-facing audit view), PIM's 15 views, the read identity's database user and EXACTLY its rights
+    # (SELECT on the views, EXECUTE on the journal + the read-only state procedure, VIEW DEFINITION, DENY on PIM's base schemas).
+    # Then ALL of it is read back (Invoke-PimSupportQueryDeploy). Nothing here touches the server's network settings.
+    if (-not $failed -and $sqAsk.asked -and (& $runStep (Get-PimSupportQueryNames).dbinitStep)) {
+        Step 'support-read'
+        if (-not $sqAsk.ok) { Say "support-read REFUSED: $($sqAsk.reason)" 'Red'; $failed++ }
+        else {
+            try {
+                $sqSeam = New-SupportQuerySqlSession -Connection $conn
+                $sqExec = { param($sqlText) $c8 = $conn.CreateCommand(); $c8.CommandText = $sqlText; $c8.CommandTimeout = 120; [void]$c8.ExecuteNonQuery() }
+                $sqRows = { param($text, $params) $x = & $sqSeam @{ Op = 'Rows'; Kind = 'Deploy'; Text = $text; Parameters = @($params); TimeoutSeconds = 60 }; return , @($x | Where-Object { $null -ne $_ }) }
+                $sqPack = $null; try { $sqPack = ConvertFrom-SupportQueryJsonBytes -Bytes ([IO.File]::ReadAllBytes((Get-PimSupportQueryPackPath))) } catch { $sqPack = $null }
+                $sq = Invoke-PimSupportQueryDeploy -ReaderClientId $sqAsk.clientId -Exec $sqExec -Rows $sqRows -Pack $sqPack
+                foreach ($l in @($sq.lines)) { Say $l $(if ($sq.ok) { 'Green' } else { 'Red' }) }
+                if (-not $sq.ok) { $failed++ }
+            } catch { Say "FAILED support-read: $($_.Exception.Message)" 'Red'; $failed++ }
+        }
     }
     # ---- SUPPORT-LEGACY-OWNER (framework SECAUDIT-1a 4a, REQUIREMENTS 104.8) -- THE SWITCH'S LAST STEP -------------------
     # The Invardia Support app's LEGACY standing db_owner (one no support grant marker added, so the JIT revoke never takes it)

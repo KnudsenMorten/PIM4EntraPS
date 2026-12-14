@@ -46,7 +46,98 @@ function Get-PimManagerAppSupportBodyKeys {
     param([string]$Path = '')
     if ($Path -eq '/api/support/fix') { return @('failureId', 'itemKey', 'fixId', 'reason') }
     if ($Path -eq '/api/support/change') { return @('entity', 'rows', 'baseRowsHash', 'reason') }
+    if ($Path -eq '/api/support/change:setting') { return @('setting', 'value', 'reason') }   # SUPPORT-SETTABLE-1: the setting form
     return @()
+}
+
+function Get-PimManagerAppSupportSettableList {
+    <#
+      PURE. LITERAL. SUPPORT-SETTABLE-1 (framework; owner decision 371072cf-d9f2-f111-b1a0-00224884baf1, 2026-12-08: "A) Approve
+      the lists, WITHOUT items 1-3"): the ONLY person-only settings the Invardia Support app may change -- through the SIGNED
+      change route (SUPPORT-CHANGE-SIGNED-1), with the customer's support level at troubleshoot or above, inside an open support
+      session, ticket + reason, audited + mailed. Every other setting is refused, even when signed. Code, never a setting.
+        AdminDomain               any verified domain of this tenant, or '' (the tenant's default domain)
+        PendingSecondApprover     tightening only: off -> sensitive -> all (never back)
+        ApprovalSelfApprove       OFF only
+        GuardReleaseSecondPerson  ON only
+        DiscoveryAutoCreate       OFF only (every type back to 'flag')
+        DemoMode                  OFF only
+      Scenario (install type) and ManagerAccess ADD were DROPPED by the owner -- they are on the NEVER list.
+    #>
+    return [ordered]@{
+        AdminDomain              = @{ rule = 'verified-domain' }
+        PendingSecondApprover    = @{ rule = 'rank'; rank = @('off', 'sensitive', 'all') }
+        ApprovalSelfApprove      = @{ rule = 'only'; value = 'off' }
+        GuardReleaseSecondPerson = @{ rule = 'only'; value = 'on' }
+        DiscoveryAutoCreate      = @{ rule = 'only'; value = 'off' }
+        DemoMode                 = @{ rule = 'only'; value = 'off' }
+    }
+}
+
+function Get-PimManagerAppSupportNeverSettable {
+    <# PURE. LITERAL. SUPPORT-SETTABLE-1: settings that may NEVER be on the support-settable list (a test enforces it):
+       anything that widens the Support app's own reach, changes who signs in, or the owner dropped. #>
+    return @('InvardiaConnect', 'SupportFixMode', 'ManagerApiApps', 'ManagerApiAppsChange', 'ManagerAccess', 'Scenario', 'BreakGlassAccounts', 'Approvers',
+             'Departments', 'DepartmentOwnersGetReader', 'FeatureGates', 'HybridAd', 'RfaSettings', 'Edition', 'License', 'SmtpRelayPassword', 'SupportConsentState', 'SupportChangeNonces')
+}
+
+function Test-PimManagerAppSupportSettable {
+    <#
+      PURE. SUPPORT-SETTABLE-1: may Support set -Name to -Value (given -Current)? -> @{ ok; status; reason; value (normalised) }.
+      Not on the list = 403; a value outside its rule (a loosening, an unknown word) = 409 held; AdminDomain's domain check is
+      the caller's (it needs the tenant's verified domains).
+    #>
+    param([string]$Name = '', [AllowNull()][object]$Value, [AllowNull()][object]$Current)
+    $list = Get-PimManagerAppSupportSettableList
+    if (-not $Name -or -not $list.Contains($Name) -or (Get-PimManagerAppSupportNeverSettable) -contains $Name) {
+        return @{ ok = $false; status = 403; reason = "'$Name' is not a setting support may change (SUPPORT-SETTABLE-1) -- a person of this install changes it"; value = $null }
+    }
+    $r = $list[$Name]
+    $txt = if ($Value -is [bool]) { if ($Value) { 'on' } else { 'off' } } else { "$Value".Trim().ToLowerInvariant() }
+    if ($txt -in @('true', 'enabled')) { $txt = 'on' } elseif ($txt -in @('false', 'disabled')) { $txt = 'off' }
+    switch ("$($r.rule)") {
+        'verified-domain' {
+            $d = "$Value".Trim().TrimStart('@')
+            if ($d -and $d -notmatch '^[A-Za-z0-9]([A-Za-z0-9\-]{0,62}\.)+[A-Za-z]{2,63}$') { return @{ ok = $false; status = 400; reason = "'$d' is not a domain name"; value = $null } }
+            return @{ ok = $true; status = 200; reason = ''; value = $d }
+        }
+        'only' {
+            if ($txt -ne "$($r.value)") { return @{ ok = $false; status = 409; reason = "support may only switch $Name $($r.value) (tightening only) -- a person of this install makes any other change"; value = $null } }
+            return @{ ok = $true; status = 200; reason = ''; value = $txt }
+        }
+        'rank' {
+            $rk = @($r.rank); $i = [array]::IndexOf($rk, $txt)
+            # 3.1.92 release review (fails CLOSED): a current value never set ('') is the setting's documented default, the first
+            # rank; a stored value that is NOT on the rank (unknown) is never read as the loosest -- support cannot know which way
+            # is stricter, so the change is held for a person (409)
+            $curTxt = "$Current".Trim().ToLowerInvariant()
+            $ci = if (-not $curTxt) { 0 } else { [array]::IndexOf($rk, $curTxt) }
+            if ($i -lt 0) { return @{ ok = $false; status = 400; reason = "$Name must be one of $($rk -join ', ')"; value = $null } }
+            if ($ci -lt 0) { return @{ ok = $false; status = 409; reason = "the stored $Name ('$curTxt') is not one of $($rk -join ', ') -- support cannot tell which way is stricter; a person of this install changes it"; value = $null } }
+            if ($i -lt $ci) { return @{ ok = $false; status = 409; reason = "support may only make $Name stricter ($($rk -join ' -> ')) -- a person of this install loosens it"; value = $null } }
+            return @{ ok = $true; status = 200; reason = ''; value = $txt }
+        }
+    }
+    return @{ ok = $false; status = 403; reason = "'$Name' has no rule -- refused"; value = $null }
+}
+
+function Test-PimManagerAppSupportSessionOpen {
+    <#
+      PURE. SUPPORT-SETTABLE-1: is a support session open NOW, per the updater's record (pim.Settings SupportConsentState: its
+      'session' is "open until <ISO UTC> ..." or 'closed'; written by the updater only, from Invardia's answer)? Missing,
+      unreadable, closed or ended = $false (fails closed). -> @{ open; untilUtc; reason }.
+    #>
+    param([AllowNull()][object]$Record, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $rec = $Record
+    if ($rec -is [string]) { try { $rec = $rec | ConvertFrom-Json } catch { $rec = $null } }
+    $s = ''
+    if ($null -ne $rec) { if ($rec -is [System.Collections.IDictionary]) { $s = "$($rec['session'])" } elseif ($rec.PSObject.Properties['session']) { $s = "$($rec.session)" } }
+    $m = [regex]::Match($s, '^open until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z)')
+    if (-not $m.Success) { return @{ open = $false; untilUtc = ''; reason = 'no support session is open on this install' } }
+    $u = [DateTimeOffset]::MinValue
+    if (-not [DateTimeOffset]::TryParse($m.Groups[1].Value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$u)) { return @{ open = $false; untilUtc = ''; reason = 'the support session end cannot be read' } }
+    if ($u.UtcDateTime -le $NowUtc.ToUniversalTime()) { return @{ open = $false; untilUtc = $m.Groups[1].Value; reason = "the support session ended at $($m.Groups[1].Value)" } }
+    return @{ open = $true; untilUtc = $m.Groups[1].Value; reason = '' }
 }       # the application role a calling app must hold (Entra app role)
 function Get-PimManagerApiAppRoles { @('Reader', 'Admin', 'Support') }   # never SuperAdmin. Support = SUPPORT-FIX-API-1 (framework 12.30): the tag-discovered support app only
 

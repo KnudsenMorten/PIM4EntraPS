@@ -275,7 +275,72 @@ function Get-PimManagedIdentityToken {
   Set-PimManagedIdentityHomeTenant -Token "$($r.access_token)"; return [pscustomobject]@{ token = $r.access_token; expiresUtc = (ConvertTo-PimTokenExpiry $r.expires_on) }
 }
 
-# ---- SPN client secret ----------------------------------------------------
+# ---- IDENTITY-TIERS-1 + SUPPORT-APP-1: a client secret is a SETUP credential only -------------------------------------
+# Framework 4.1 / 4.1a: the runtime identity (engine, web, updater, job entries, the SQL store they open) is a managed
+# identity or an SPN with a CERTIFICATE -- never a client secret, and never the setup / provisioning identity. The ONE
+# exception is the Invardia Support app's setup sign-in (Connect-PimSetupRest mode 'supportApp' / 'secret', or a setup
+# tool's admin app that marks the session with $global:PIM_SetupSecretSession). Everything else REFUSES a secret.
+# The two setup modes are written inline ('supportApp', 'secret') -- never a $script: list, which is $null in a scope
+# that dot-sourced this file from inside a function.
+
+function Test-PimClientSecretAllowed {
+  <# PURE (every fact can be passed). May a client secret be used for a token in this process?
+     -Source        where the secret came from: 'parameter' / 'global' (a setup tool or Connect-PimSetupRest put it there)
+                    or 'environment' ($env:AZURE_CLIENT_SECRET -- the runtime-container wiring; NEVER accepted).
+     -SetupMode     $global:PIM_SetupRestMode;  -SetupSecretSession  $global:PIM_SetupSecretSession;
+     -RuntimeRole   $global:PIM_RuntimeRole (set by Assert-PimRuntimeIdentity);  -Hosted  $env:PIM_HOSTED -eq '1'.
+     Returns @{ ok; reason }. #>
+  param([ValidateSet('parameter', 'global', 'environment')][string]$Source = 'global',
+        [string]$SetupMode, [object]$SetupSecretSession, [string]$RuntimeRole, [object]$Hosted)
+  if (-not $PSBoundParameters.ContainsKey('SetupMode'))          { $SetupMode = "$($global:PIM_SetupRestMode)" }
+  if (-not $PSBoundParameters.ContainsKey('SetupSecretSession')) { $SetupSecretSession = $global:PIM_SetupSecretSession }
+  if (-not $PSBoundParameters.ContainsKey('RuntimeRole'))        { $RuntimeRole = "$($global:PIM_RuntimeRole)" }
+  if (-not $PSBoundParameters.ContainsKey('Hosted'))             { $Hosted = ("$($env:PIM_HOSTED)".Trim() -eq '1') }
+  $tail = ' A client secret is accepted ONLY by the Invardia Support app''s setup sign-in (Connect-PimSetupRest); the PIM runtime runs as its managed identity or an SPN with a certificate (framework IDENTITY-TIERS-1 / SUPPORT-APP-1).'
+  if ($Source -eq 'environment') { return @{ ok = $false; reason = ('a client secret in the process environment (AZURE_CLIENT_SECRET) is a runtime-container credential.' + $tail) } }
+  if ("$RuntimeRole".Trim())     { return @{ ok = $false; reason = ("this process is the PIM $("$RuntimeRole".Trim()) (a runtime path)." + $tail) } }
+  if ([bool]$Hosted)             { return @{ ok = $false; reason = ('this process is a hosted PIM container (PIM_HOSTED=1, a runtime path).' + $tail) } }
+  if ((@('supportApp', 'secret') -contains "$SetupMode".Trim()) -or ($SetupSecretSession -eq $true)) { return @{ ok = $true; reason = "setup sign-in ($(if ("$SetupMode".Trim()) { "$SetupMode".Trim() } else { 'setup admin app' }))" } }
+  return @{ ok = $false; reason = ('no setup sign-in is open in this process.' + $tail) }
+}
+
+function Get-PimRuntimeIdentityProblem {
+  <# PURE. The reasons a RUNTIME process (-Role engine | web | updater | job) must not start with the identity it holds.
+     -Facts: @{ globalSecret; sqlSecret; envSecretNames = @(...); setupMode; setupSecretSession; ownIdentityGiven }
+     IDENTITY-TIERS-1 4.1: "an engine run that authenticates as the provisioning identity is a test failure" -- for the
+     engine, a setup session in the process (its deploy identity in the PIM_* globals) without the engine's OWN identity
+     given is refused too. Returns a string[] (empty = fine). #>
+  param([Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)][hashtable]$Facts)
+  $p = New-Object System.Collections.Generic.List[string]
+  if ("$($Facts.globalSecret)".Trim()) { $p.Add('a client secret is set for this process ($global:PIM_ClientSecret)') }
+  if ("$($Facts.sqlSecret)".Trim())    { $p.Add('a client secret is set for the SQL store ($global:PIM_SqlClientSecret)') }
+  foreach ($n in @($Facts.envSecretNames | Where-Object { "$_".Trim() })) { $p.Add("a client secret is in the environment ($n)") }
+  $mode = "$($Facts.setupMode)".Trim()
+  if ((@('supportApp', 'secret') -contains $mode) -or ($Facts.setupSecretSession -eq $true)) {
+    $p.Add("a setup sign-in is open in this process (mode '$(if ($mode) { $mode } else { 'setup admin app' })' -- the Support app / a deploy identity)")
+  } elseif ($Role -eq 'engine' -and $mode -in @('certificate', 'signedIn') -and -not $Facts.ownIdentityGiven) {
+    $p.Add("a setup session (mode '$mode') holds the deploy / provisioning identity and the engine was given no identity of its own (-ClientId + -CertThumbprint, or its managed identity)")
+  }
+  return [string[]]@($p)
+}
+
+function Assert-PimRuntimeIdentity {
+  <# A runtime entry point calls this once, before its first token. It REFUSES (throws) when the process holds a client
+     secret or a setup / deploy identity, then marks the process as runtime ($global:PIM_RuntimeRole) so Get-PimRestToken
+     refuses any secret afterwards as well. #>
+  param([Parameter(Mandatory)][ValidateSet('engine', 'web', 'updater', 'job')][string]$Role, [switch]$OwnIdentityGiven)
+  $envNames = @('AZURE_CLIENT_SECRET', 'PIM_ClientSecret', 'PIM_SqlClientSecret' | Where-Object { "$([Environment]::GetEnvironmentVariable($_))".Trim() })
+  $facts = @{ globalSecret = "$($global:PIM_ClientSecret)"; sqlSecret = "$($global:PIM_SqlClientSecret)"; envSecretNames = $envNames
+              setupMode = "$($global:PIM_SetupRestMode)"; setupSecretSession = $global:PIM_SetupSecretSession; ownIdentityGiven = [bool]$OwnIdentityGiven }
+  $problems = @(Get-PimRuntimeIdentityProblem -Role $Role -Facts $facts)
+  if ($problems.Count) {
+    throw ("REFUSED (IDENTITY-TIERS-1 / SUPPORT-APP-1): the PIM $Role runs as its own identity -- its managed identity or an SPN with a certificate -- never a client secret and never the setup / deploy identity. Found: " +
+           ($problems -join '; ') + '. Remove the secret (and the AZURE_CLIENT_SECRET / PIM_ClientSecret setting) and run it as the managed identity or with a certificate.')
+  }
+  $global:PIM_RuntimeRole = $Role
+}
+
+# ---- SPN client secret (setup only -- see Test-PimClientSecretAllowed) ------------------------------------------------
 function Get-PimClientSecretToken {
   param([Parameter(Mandatory)][string]$TenantId,[Parameter(Mandatory)][string]$ClientId,[Parameter(Mandatory)][string]$ClientSecret,[Parameter(Mandatory)][string]$Audience)
   $body = @{ grant_type='client_credentials'; client_id=$ClientId; client_secret=$ClientSecret; scope="$Audience/.default" }
@@ -375,35 +440,83 @@ function Get-PimInteractiveClientId {
   return '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
 }
 
-# REQ 100.76 (2026-10-11, a new customer's hosting step: "Login failed for user '<token-identified principal>'"): a signed-in
-# build hands its step processes the person's REFRESH token(s) for the target tenant in $env:PIM_HANDOFF_REFRESH
-# ({ "<tenant>|<public client id>": "<refresh token>" }, that process's environment only), instead of a pre-minted Azure SQL
-# ACCESS token. The step creates the SQL server, sets its Entra admin and adds the person to the SQL admin group AFTER the
-# build minted, so only a token minted at connect time carries that right. Entries for another tenant are never taken.
-function Import-PimHandoffRefresh {
-  param([string]$TenantId, [string]$Json = "$env:PIM_HANDOFF_REFRESH")
-  if (-not "$Json".Trim()) { return 0 }
-  if (-not ($global:PimInteractiveRefresh -is [hashtable])) { $global:PimInteractiveRefresh = @{} }
-  $want = "$TenantId".Trim().ToLowerInvariant(); $n = 0
-  try { $o = "$Json" | ConvertFrom-Json } catch { Write-Verbose "PIM_HANDOFF_REFRESH unreadable: $($_.Exception.Message)"; return 0 }
-  foreach ($p in @($o.PSObject.Properties)) {
-    $k = "$($p.Name)".Trim().ToLowerInvariant(); $v = "$($p.Value)".Trim()
-    if (-not $v -or $k -notmatch '^[^|]+\|[^|]+$') { continue }
-    if ($want -and $k.Split('|')[0] -ne $want) { continue }
-    if (-not $global:PimInteractiveRefresh.ContainsKey($k)) { $global:PimInteractiveRefresh[$k] = $v; $n++ }
-  }
-  return $n
+# ---- framework 8.13 INSTALL-HANDOFF "child processes": ACCESS tokens only (3.1.91; replaces REQ 100.76's refresh hand-off) ----
+# REQ 100.76 (2026-10-11, a new customer's hosting step: "Login failed for user '<token-identified principal>'"): the hosting
+# step creates the SQL server, sets its Entra admin and adds the person to the SQL admin group AFTER the build starts it, so an
+# Azure SQL ACCESS token minted before the step carries none of that -- SQL must be minted when the step connects. Up to 3.1.90
+# the build therefore put the person's REFRESH token in the step's environment (PIM_HANDOFF_REFRESH). INSTALL-HANDOFF forbids
+# that: a child gets only short-lived ACCESS tokens, never a refresh token (Invardia's ruling 2026-12-12: no token-minting
+# service either). Now the step gets the build's ACCESS tokens and NEVER a person's SQL token; the hosting step's SQL connect
+# (Connect-PimSignedInSql) signs the person in for SQL in the standard Microsoft browser sign-in (Get-PimInteractiveToken,
+# auth code + PKCE, never device code) at that moment -- ONE extra sign-in prompt in a signed-in MSP build. The variable is
+# removed in the build's finally after the step. A Support-app session's own APPLICATION token for SQL still crosses (unchanged).
+function Get-PimStepHandoffSupportAppId {
+  <#
+    The Invardia Support app's client id for THIS run, lowercase, or '' when none is known. Read where PIM knows it: the open
+    Invardia Support session in this shell ($global:InvardiaSupportState.AppId, set by Connect-InvardiaSupport.ps1 -- the
+    session whose token the build hands over); in a step process (no session of its own) the id the build recorded next to
+    the tokens (PIM_HANDOFF_SUPPORT_APPID, set and removed by Start-/Stop-PimStepHandoff with PIM_HANDOFF_TOKENS).
+  #>
+  $g = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  $s = $global:InvardiaSupportState
+  if ($s -is [System.Collections.IDictionary] -and "$($s.AppId)".Trim().ToLowerInvariant() -match $g) { return "$($s.AppId)".Trim().ToLowerInvariant() }
+  $e = "$env:PIM_HANDOFF_SUPPORT_APPID".Trim().ToLowerInvariant()
+  if ($e -match $g) { return $e }
+  return ''
 }
 
-# REQ 100.76: the refresh tokens a signed-in build hands a step for -TenantId, as the JSON for $env:PIM_HANDOFF_REFRESH
-# ('' when there are none). Pure over -Map (default: this process's in-memory refresh map).
-function Get-PimHandoffRefreshJson {
-  param([Parameter(Mandatory)][string]$TenantId, [object]$Map = $global:PimInteractiveRefresh)
-  if (-not ($Map -is [hashtable]) -or -not $Map.Count) { return '' }
-  $want = "$TenantId".Trim().ToLowerInvariant(); $out = [ordered]@{}
-  foreach ($k in @($Map.Keys)) { $kl = "$k".ToLowerInvariant(); if ($kl.Split('|')[0] -eq $want -and "$($Map[$k])".Trim()) { $out[$kl] = "$($Map[$k])" } }
-  if (-not $out.Count) { return '' }
-  return ($out | ConvertTo-Json -Compress)
+function Test-PimStepHandoffSqlAllowed {
+  <#
+    PURE given -SupportAppId. May this Azure SQL token cross into a step process? ONLY an APPLICATION token of the Invardia
+    Support app itself (client credentials -- the Support-app session path): its appid / azp claim must EQUAL -SupportAppId
+    (default: Get-PimStepHandoffSupportAppId). Another app's token, or any app token when no Support app id is known, is
+    refused (review A 3.1.91). A signed-in PERSON's SQL token never crosses (it predates the admin assignment the hosting
+    step makes -- REQ 100.76).
+  #>
+  param([string]$Token, [AllowNull()][string]$SupportAppId = $null)
+  $c = ConvertFrom-PimHandoffJwt -Token $Token
+  if (-not $c) { return $false }
+  # a person's claims anywhere (a delegated scp, idtyp user, a user name) = a person's token, never handed over
+  if ("$($c.idtyp)".Trim().ToLowerInvariant() -eq 'user' -or "$($c.scp)".Trim() -or "$($c.upn)$($c.unique_name)$($c.preferred_username)".Trim()) { return $false }
+  if (-not $PSBoundParameters.ContainsKey('SupportAppId')) { $SupportAppId = Get-PimStepHandoffSupportAppId }
+  $want = "$SupportAppId".Trim().ToLowerInvariant()
+  $tokApp = "$(if ("$($c.appid)".Trim()) { $c.appid } else { $c.azp })".Trim().ToLowerInvariant()
+  if (-not $want -or -not $tokApp -or $tokApp -ne $want) { return $false }
+  return $true
+}
+
+function Start-PimStepHandoff {
+  <#
+    The build, just before it starts ONE step process: PIM_HANDOFF_TOKENS = the short-lived ACCESS tokens (-Tokens, audience ->
+    token) in THIS process's environment (the child inherits it; Stop-PimStepHandoff removes it after the step). Never a refresh
+    token, and never a person's Azure SQL token (Test-PimStepHandoffSqlAllowed): the hosting step signs the person in for SQL
+    itself, in the standard Microsoft browser sign-in, at the moment it connects -- after it made them the server's admin.
+  #>
+  # -SupportAppId: the Invardia Support app's client id (default: the open Support session's, Get-PimStepHandoffSupportAppId);
+  # an application SQL token crosses ONLY when it is that app's. The id goes to the step beside the tokens
+  # (PIM_HANDOFF_SUPPORT_APPID) so the step applies the same check when it reads them.
+  param([System.Collections.IDictionary]$Tokens, [string]$SupportAppId = (Get-PimStepHandoffSupportAppId))
+  $sid = "$SupportAppId".Trim().ToLowerInvariant()
+  if ($sid -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $sid = '' }
+  $out = [ordered]@{}
+  if ($Tokens) {
+    foreach ($k in @($Tokens.Keys)) {
+      $v = "$($Tokens[$k])".Trim()
+      if (-not $v) { continue }
+      # only an ACCESS token (a JWT) for an https audience ever crosses -- a refresh token is opaque (no JWT) and never does
+      if ("$k" -notmatch '^(?i)https://' -or -not (ConvertFrom-PimHandoffJwt -Token $v)) { continue }
+      if ("$k" -match '(?i)database\.windows\.net' -and -not (Test-PimStepHandoffSqlAllowed -Token $v -SupportAppId $sid)) { continue }
+      $out["$k"] = $v
+    }
+  }
+  $env:PIM_HANDOFF_TOKENS = ($out | ConvertTo-Json -Compress)
+  $env:PIM_HANDOFF_SUPPORT_APPID = $(if ($sid) { $sid } else { $null })
+}
+
+function Stop-PimStepHandoff {
+  # The build, in the finally after the step process ended: the variables are REMOVED from the environment.
+  $env:PIM_HANDOFF_TOKENS = $null
+  $env:PIM_HANDOFF_SUPPORT_APPID = $null
 }
 
 function New-PimLoopbackListeners {
@@ -444,7 +557,6 @@ function Get-PimInteractiveToken {
   # no second window. Falls through to the browser only when there is none or the exchange is refused.
   if (-not $global:PimInteractiveRefresh) { $global:PimInteractiveRefresh = @{} }
   $rtKey = "$tenant|$cid".ToLowerInvariant()
-  if (-not $global:PimInteractiveRefresh.ContainsKey($rtKey)) { [void](Import-PimHandoffRefresh -TenantId $tenant) }
   if ($global:PimInteractiveRefresh.ContainsKey($rtKey) -and -not $ForceFreshAccount) {
     try {
       $rr = Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$tenant/oauth2/v2.0/token" -ContentType 'application/x-www-form-urlencoded' -Body @{
@@ -714,12 +826,27 @@ function Get-PimRestToken {
   # above these lines.
   $tenant = Get-PimTenantId -TenantId $TenantId
   $cid    = if ($ClientId) { $ClientId } elseif ($global:PIM_ClientId) { $global:PIM_ClientId } elseif ($env:AZURE_CLIENT_ID) { $env:AZURE_CLIENT_ID } else { $null }
-  $sec    = if ($ClientSecret) { $ClientSecret } elseif ($global:PIM_ClientSecret) { $global:PIM_ClientSecret } elseif ($env:AZURE_CLIENT_SECRET) { $env:AZURE_CLIENT_SECRET } else { $null }
+  # IDENTITY-TIERS-1 / SUPPORT-APP-1: a secret is read ONLY from the caller or a setup sign-in's global -- never from
+  # $env:AZURE_CLIENT_SECRET (the old runtime-container wiring) -- and is checked below before anything is minted.
+  $secSource = if ($ClientSecret) { 'parameter' } elseif ($global:PIM_ClientSecret) { 'global' } else { '' }
+  $sec    = if ($ClientSecret) { $ClientSecret } elseif ($global:PIM_ClientSecret) { $global:PIM_ClientSecret } else { $null }
   # Cert thumbprint: explicit -CertThumbprint, else the engine SPN global / env. This is
   # the engine's real app-only auth (SPN + certificate, no secret) -- e.g. the
   # PIM4EntraPS-Engine cert in LocalMachine\My / CurrentUser\My.
   $thumb  = if ($CertThumbprint) { $CertThumbprint } elseif ($global:PIM_CertThumbprint) { $global:PIM_CertThumbprint } elseif ($env:PIM_CERT_THUMBPRINT) { $env:PIM_CERT_THUMBPRINT } else { $null }
   $cert   = if ($Certificate) { $Certificate } else { Resolve-PimCertificate -Thumbprint $thumb }
+
+  # 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1 -- the runtime REFUSES a client secret. Only the Invardia Support app's setup
+  # sign-in may use one (Test-PimClientSecretAllowed). Refused before the cache, so a token a setup session cached
+  # earlier is never served to a process that has since become a runtime one.
+  if ("$sec".Trim()) {
+    $secOk = Test-PimClientSecretAllowed -Source $secSource
+    if (-not $secOk.ok) { throw "Get-PimRestToken REFUSED a client secret for ${Resource}: $($secOk.reason)" }
+  } elseif ("$($env:AZURE_CLIENT_SECRET)".Trim() -and "$cid".Trim() -and -not $cert -and -not "$thumb".Trim() -and
+            -not ($Interactive -or $global:PIM_Interactive -or $UseManagedIdentity -or $global:PIM_UseManagedIdentity)) {
+    # this used to be the credential for this call; it is never one any more -- say so instead of a vague auth failure
+    throw "Get-PimRestToken REFUSED a client secret for ${Resource}: $((Test-PimClientSecretAllowed -Source environment).reason)"
+  }
 
   # 🔴 SEC-12 -- WHAT THE CALLER ASKED FOR, which is NOT the same as what resolution produced.
   # Deliberately keyed on $thumb (the thumbprint that was REQUESTED), never on $cert (the object
@@ -843,21 +970,19 @@ function Get-PimRestToken {
       $ho = "$env:PIM_HANDOFF_TOKENS" | ConvertFrom-Json
       foreach ($pp in $ho.PSObject.Properties) {
         if ("$($pp.Name)".TrimEnd('/').ToLowerInvariant() -eq "$aud".TrimEnd('/').ToLowerInvariant()) {
-          # REQ 100.76: with a handed-over refresh token, Azure SQL is never answered from a pre-minted access token.
-          if ("$aud" -match '(?i)database\.windows\.net' -and "$env:PIM_HANDOFF_REFRESH".Trim()) { continue }
           $hv = if ($pp.Value -is [string]) { "$($pp.Value)" } elseif ($pp.Value -and $pp.Value.PSObject.Properties['access_token']) { "$($pp.Value.access_token)" } else { '' }
           if (-not "$hv".Trim()) { continue }
+          # REQ 100.76 / INSTALL-HANDOFF (3.1.91): a person's pre-minted Azure SQL token is never used here (it predates the
+          # admin assignment) -- SQL then comes from this process's own sign-in below; the Support app's app token still does.
+          # REVIEW-3191-FOLLOWUPS (1): the STEP side binds to the id the BUILD recorded next to the tokens
+          # (PIM_HANDOFF_SUPPORT_APPID), passed explicitly -- never to a Support session this step process might hold itself.
+          if ("$aud" -match '(?i)database\.windows\.net' -and -not (Test-PimStepHandoffSqlAllowed -Token $hv -SupportAppId "$env:PIM_HANDOFF_SUPPORT_APPID")) { continue }
           $hvTid = Get-PimTokenTenantId -Token $hv
           if ("$tenant".Trim() -and $hvTid -and $hvTid -ne "$tenant".Trim().ToLowerInvariant()) { Write-Verbose "PIM_HANDOFF_TOKENS: the token for $aud is for another tenant -- not used"; continue }
           return $hv
         }
       }
     } catch { Write-Verbose "PIM_HANDOFF_TOKENS unreadable: $($_.Exception.Message)" }
-  }
-  # REQ 100.76: a step's child process with no token source of its own mints from the handed-over refresh token -- silently,
-  # at the moment it is asked (never a browser window from here).
-  if (-not $res -and "$env:PIM_HANDOFF_REFRESH".Trim() -and -not $explicitIdentity -and -not ($global:PIM_TokenProvider -is [scriptblock])) {
-    try { $res = Get-PimInteractiveToken -Audience $aud -TenantId $tenant -RefreshOnly } catch { Write-Verbose "PIM_HANDOFF_REFRESH exchange for ${Resource} failed: $($_.Exception.Message)" }
   }
   if (-not $res -and ($global:PIM_TokenProvider -is [scriptblock])) {
     $pt = $null

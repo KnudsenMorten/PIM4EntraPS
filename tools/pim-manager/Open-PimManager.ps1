@@ -484,6 +484,11 @@ $_writeGuardLib = Join-Path $solutionRoot 'engine\_shared\PIM-ManagerWriteGuards
 . $_writeGuardLib
 . (Join-Path $PSScriptRoot '_revaudit.ps1')   # lane revaudit (100.122 F4): who may revoke what -- POST /api/revoke and POST /api/queue/commit call it; a missing file stops the Manager (fail closed)
 . (Join-Path $PSScriptRoot '_appapi.ps1')     # SETTINGS-API-1 / PEOPLE-API-APPROVAL-1 / SUPPORT-FIX-API-1 (framework 12.30 / 12.31): what an API application does beyond the page handlers; a missing file stops the Manager (fail closed)
+# SUPPORT-CHANGE-SIGNED-1: the verifier of a signed Support-app change + the shared helper that pins the support-change key
+# (vendored byte for byte). The helper needs PowerShell 7.2 (the hosted Manager); elsewhere it is not loaded and every Support
+# change is refused (Test-PimSupportChangeRequest fails closed without Test-SupportChangeSignature).
+. (Join-Path $solutionRoot 'engine\_shared\PIM-SupportChangeSigned.ps1')
+if ($PSVersionTable.PSVersion -ge [version]'7.2') { . (Join-Path $solutionRoot 'engine\_shared\vendor\support-query\SupportQuery.ps1') }
 . (Join-Path $PSScriptRoot '_approvers.ps1')  # CODE REVIEW 2 (owner decision 58): who may APPROVE an offboarding / account delete / bulk revoke -- Test-PimApprovalApproverAllowed; a missing file stops the Manager (fail closed)
 
 # Alert FEED + recorded-send proof (engine/_shared/PIM-AlertFeed.ps1, REQUIREMENTS
@@ -1152,6 +1157,7 @@ function Invoke-PimManagerAppSignIn {
     # 1 MB (a declared length is required; more = 413), and it must be JSON (else 400). Fixed answers, nothing echoed back.
     # The handler's Read-RequestJson then parses this same text (Get-PimManagerAppBodyText).
     $script:CurrentRequestAppBodyText = $null
+    $script:CurrentRequestAppBodyBytes = $null   # SUPPORT-CHANGE-SIGNED-1: the EXACT bytes received (bodySha256)
     if ($Request.HasEntityBody) {
         $cap = Get-PimManagerAppBodyLimit
         if ($Request.ContentLength64 -lt 0) { return (& $refuse 411 'no content length') }
@@ -1161,6 +1167,7 @@ function Invoke-PimManagerAppSignIn {
             $buf = New-Object byte[] ([int]$Request.ContentLength64); $off = 0
             while ($off -lt $buf.Length) { $n = $Request.InputStream.Read($buf, $off, $buf.Length - $off); if ($n -le 0) { break }; $off += $n }
             $bt = $Request.ContentEncoding.GetString($buf, 0, $off)
+            $bb = New-Object byte[] $off; [Array]::Copy($buf, $bb, $off); $script:CurrentRequestAppBodyBytes = $bb
         } catch { return (& $refuse 400 'body unreadable') }
         if ("$bt".Trim()) {
             $okJson = $true
@@ -1239,15 +1246,132 @@ function Get-PimManagerSignedRequestMode {
     return $mode
 }
 
+function Get-PimManagerIdTokenEvidence {
+    <# OWNER-ANSWERS-1 point 2 (3.1.92): THIS browser request's sign-in ID token (X-MS-TOKEN-AAD-ID-TOKEN, set by the platform's
+       token store), verified for the caller this request was already verified as (Test-PimSignedRequestIdTokenEvidence).
+       A script / MCP call (its own Authorization bearer) never qualifies. @{ ok; reason; token }. #>
+    param([Parameter(Mandatory)][System.Net.HttpListenerRequest]$Request)
+    $no = { param($r) return @{ ok = $false; reason = "$r"; token = '' } }
+    if (-not $script:PimHosted) { return (& $no 'not hosted') }
+    if (-not (Get-Command Test-PimSignedRequestIdTokenEvidence -ErrorAction SilentlyContinue)) { return (& $no 'the signed-request library is not loaded') }
+    if ("$script:CurrentRequestTokenPath" -eq 'bearer' -or "$($Request.Headers['Authorization'])".Trim()) { return (& $no 'a script or MCP call (bearer) carries no sign-in ID token') }
+    $tok = "$($Request.Headers['X-MS-TOKEN-AAD-ID-TOKEN'])".Trim()
+    if (-not $tok) { return (& $no 'the request carries no sign-in ID token (X-MS-TOKEN-AAD-ID-TOKEN: the token store is off)') }
+    $tid = "$env:PIM_HOSTED_AUTH_TENANT".Trim(); if (-not $tid) { $tid = "$($global:PIM_TenantId)".Trim() }
+    $iss = @("$env:PIM_HOSTED_AUTH_ISSUERS" -split '[,;]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $iss.Count -and (Get-Command Get-PimHostedDefaultIssuers -ErrorAction SilentlyContinue)) { $iss = @(Get-PimHostedDefaultIssuers -TenantId $tid) }
+    $aud = @("$env:PIM_HOSTED_EASYAUTH_AUD" -split '[,;]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $jwks = $null; try { $jwks = Get-PimEntraJwks } catch { $jwks = $null }
+    $v = Test-PimSignedRequestIdTokenEvidence -Token $tok -Jwks $jwks -ExpectedIssuers $iss -ExpectedAudiences $aud -CallerOid "$script:CurrentRequestOid" -TenantId $tid
+    if (-not $v.ok) { return (& $no "$($v.reason)") }
+    return @{ ok = $true; reason = 'verified'; token = $tok }
+}
+
+function Test-PimSignedRequestModeHeaderAllowed {
+    <# PURE. Invardia 2026-12-12: X-PIM-Signed-Requests goes ONLY on an authenticated answer -- a signed-in PERSON (not an
+       application, not anonymous), and never on a 401 or a redirect (3xx). #>
+    param([string]$Principal = '', [int]$Status = 200)
+    $p = "$Principal".Trim()
+    if (-not $p -or $p -like 'app:*') { return $false }
+    if ($Status -eq 401 -or ($Status -ge 300 -and $Status -lt 400)) { return $false }
+    return $true
+}
+
+function Remove-PimSignedRequestModeHeader {
+    # Takes X-PIM-Signed-Requests off a response that is about to be sent as a 401 / redirect. Never throws.
+    param([AllowNull()][object]$Response)
+    try { if ($null -ne $Response -and $null -ne $Response.Headers) { [void]$Response.Headers.Remove('X-PIM-Signed-Requests') } } catch { }
+}
+
+function Test-PimManagerSignInFreshForWrite {
+    <# ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): the gate for THIS browser write (Get-PimSignedRequestWriteGate) -- the page's
+       "X-PIM-Signin-Refresh: failed". The header is the CLIENT's word: it can only make the answer STRICTER ('failed' refuses
+       in enforce); any other value, or none, loosens nothing. 3.1.92 release review: whether this request's token was used
+       before is no longer a read here (a SELECT then an INSERT races) -- the ATOMIC claim (Invoke-PimManagerSignedTokenClaim)
+       decides it, for every non-GET request, before any side effect. #>
+    param([Parameter(Mandatory)][object]$Request)
+    if (-not (Get-Command Get-PimSignedRequestWriteGate -ErrorAction SilentlyContinue)) { return $null }
+    $mode = Get-PimManagerSignedRequestMode
+    $failed = ("$($Request.Headers['X-PIM-Signin-Refresh'])".Trim() -eq 'failed')
+    return (Get-PimSignedRequestWriteGate -Mode $mode -RefreshFailed $failed -UsedBy '')
+}
+
+function Invoke-PimManagerSignedTokenClaim {
+    <#
+      SECURITY-BASELINE-1 v4 point 2 (3.1.92 release review): THIS non-GET request claims its own token ATOMICALLY (its SHA-256
+      once in pim.SignedTokenUse, Request-PimSignedTokenClaim) -- called at request entry, BEFORE Handle-Request / any side
+      effect, for every request that carries a captured token: the browser's ID token, a script's or MCP's bearer (claims +
+      SHA-256 capture: the hash it carries is the raw token's) -- writes, staging ('stage:'), approvals ('approval:') and
+      settings alike. Never for: mode off, no capture, an APPLICATION caller (app:*: its change is bound by its own signed,
+      one-use support-change nonce). -> $null (nothing claimed) or Get-PimSignedTokenClaimGate's answer. Enforce: a replay = 401,
+      a store that cannot take the claim = 503 (fail closed); observe: recorded only. Never throws (a failure in enforce
+      refuses).
+    #>
+    param([string]$Route = '')
+    $mode = 'off'
+    try {
+        # application callers stay OUTSIDE the claim (Invardia ruling 2026-12-13: bound by token life + app role)
+        if ("$script:CurrentRequestPrincipal".Trim() -like 'app:*') { return $null }
+        $mode = Get-PimManagerSignedRequestMode
+        if ($mode -eq 'off') { return $null }
+        $cap = $global:PIM_SignedRequestCapture
+        if ($null -eq $cap -or -not "$($cap.token)".Trim()) {
+            # fix round 2: a PERSON's non-GET request with NO capture never fails open -- in enforce it is refused (503, nothing
+            # runs); observe goes on as before (the engine reports the change as unsigned)
+            if ($mode -eq 'enforce') { return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = 'no sign-in token was captured for this write'; tokenSha = '' } }
+            return $null
+        }
+        if (-not (Get-Command Request-PimSignedTokenClaim -ErrorAction SilentlyContinue)) { throw 'the claim store library is not loaded' }
+        $claim = Request-PimSignedTokenClaim -ConnectionString "$script:PimSqlCs" -Token "$($cap.token)" -Kind 'request' -RequestRef $Route
+        $g = Get-PimSignedTokenClaimGate -Mode $mode -Claim $claim
+        $g['tokenSha'] = (Get-PimSignedTokenSha256Hex -Token "$($cap.token)")   # item 7: one observe audit row per token
+        return $g
+    } catch {
+        $err = ((("$($_.Exception.Message)") -split "`n")[0])
+        if ($mode -eq 'enforce') { return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = "the token claim failed ($err)" } }
+        return @{ refuse = $false; status = 200; code = 'token-claim-unavailable'; error = ''; record = 'signedrequests.token-claim-failed'; why = "the token claim failed ($err) (observe: recorded, not refused)" }
+    }
+}
+
+function Invoke-PimManagerSignedTokenClaimAnswer {
+    <# Audits a claim that was not a clean first use (gate.record) and, when the gate refuses, answers the request (401 / 503,
+       code + the approved text) -- the caller then runs NOTHING. Returns the status written, or 0 (go on). Never throws. #>
+    param([AllowNull()][object]$Gate, [Parameter(Mandatory)][object]$Response, [string]$Route = '')
+    if ($null -eq $Gate) { return 0 }
+    # fix round 2 (item 7): in OBSERVE a reused token is audited ONCE (its first reuse), not on every call -- per token hash,
+    # this process; a refusal (enforce) is always audited
+    $auditIt = $true
+    if (-not $Gate.refuse -and "$($Gate.record)" -eq 'signedrequests.token-reused' -and "$($Gate.tokenSha)".Trim()) {
+        if ($null -eq $script:PimSignedTokenReuseAudited -or $script:PimSignedTokenReuseAudited.Count -gt 5000) { $script:PimSignedTokenReuseAudited = @{} }
+        if ($script:PimSignedTokenReuseAudited.ContainsKey("$($Gate.tokenSha)")) { $auditIt = $false } else { $script:PimSignedTokenReuseAudited["$($Gate.tokenSha)"] = $true }
+    }
+    if ($auditIt -and "$($Gate.record)".Trim()) { try { Write-PimManagerAuditEvent -Action "$($Gate.record)" -Target $Route -Result $(if ($Gate.refuse) { 'refused' } else { 'recorded' }) -After ([ordered]@{ why = "$($Gate.why)"; code = "$($Gate.code)" }) } catch { } }
+    if (-not $Gate.refuse) { return 0 }
+    try { Write-JsonResponse -Response $Response -Status ([int]$Gate.status) -Body ([ordered]@{ ok = $false; code = "$($Gate.code)"; error = "$($Gate.error)"; reloadPage = $true }) } catch { }
+    return [int]$Gate.status
+}
+
 function New-PimManagerSignedRequestCapture {
-    # The capture of THIS hosted request's signed ID token (role 'committer'), or $null (not hosted, no principal, no token).
+    # The capture of THIS hosted request's signature (role 'committer'), or $null (not hosted, no principal, no token).
     param([Parameter(Mandatory)][System.Net.HttpListenerRequest]$Request, [string]$Identity = '')
     if (-not $script:PimHosted -or -not "$Identity".Trim() -or -not (Get-Command New-PimSignedRequestCapture -ErrorAction SilentlyContinue)) { return $null }
-    # AUTH-MODERN-1: sign with the token that was VERIFIED for this request (the access token -- the browser's or a script's
-    # bearer -- or, on the fallback, the ID token), never with a header that was not the proof
+    $route = ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath)
+    # OWNER-ANSWERS-1 point 2 (3.1.92): a browser request keeps the sign-in's ID token RAW once verified for this caller -- the
+    # evidence the engine re-verifies (an ID token is never accepted as a bearer here, so a SQL reader cannot replay it)
+    $ev = Get-PimManagerIdTokenEvidence -Request $Request
+    if ($ev.ok) {
+        # 3.1.92 release review B: the RAW ID token is kept ONLY in ENFORCE, where the engine's judgement needs it; OBSERVE keeps
+        # claims + SHA-256 (as 3.1.91) -- a raw sign-in token is never stored where nothing needs it (Container Apps' built-in
+        # auth could take an unexpired ID token for a session)
+        $keepRaw = ((Get-PimManagerSignedRequestMode) -eq 'enforce')
+        return (New-PimSignedRequestCapture -Token "$($ev.token)" -Identity "$Identity".Trim() -Role 'committer' -TokenKind id -Route $route `
+                    -ManagerCheck ('verified by the Manager on receipt (the sign-in''s ID token: signature, issuer, audience, expiry, the caller''s object id)' + $(if (-not $keepRaw) { '; observe: claims + SHA-256 kept' } else { '' })) -KeepRawToken:$keepRaw)
+    }
+    # AUTH-MODERN-1: else the token that was VERIFIED for this request (the access token -- the browser's or a script's
+    # bearer -- or, on the fallback, the ID token): claims + SHA-256 only (a bearer is never kept raw; not verifiable later)
     if ("$script:CurrentRequestToken".Trim() -and "$script:CurrentRequestTokenKind" -in @('access', 'id')) {
         return (New-PimSignedRequestCapture -Token "$script:CurrentRequestToken".Trim() -Identity "$Identity".Trim() -Role 'committer' -TokenKind "$script:CurrentRequestTokenKind" `
-                    -Route ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath) -ManagerCheck ("verified by the Manager on receipt ($script:CurrentRequestTokenPath: signature, issuer, audience, expiry" + $(if ("$script:CurrentRequestTokenKind" -eq 'access') { ', scope)' } else { ')' })) -KeepRawToken:((Get-PimManagerSignedRequestMode) -eq 'enforce'))
+                    -Route $route -ManagerCheck ("verified by the Manager on receipt ($script:CurrentRequestTokenPath: signature, issuer, audience, expiry" + $(if ("$script:CurrentRequestTokenKind" -eq 'access') { ', scope)' } else { ')' }) + "; claims + SHA-256 kept: $($ev.reason)"))
     }
     $tok = "$($Request.Headers['X-MS-TOKEN-AAD-ID-TOKEN'])".Trim()
     if (-not $tok) {
@@ -1260,8 +1384,8 @@ function New-PimManagerSignedRequestCapture {
     $strict = $false
     try { $strict = ((Get-PimHostedAuthLayer) -eq 'signed-token') -or (Test-PimHostedSignedTokenRequired) } catch { $strict = $false }
     $check = if ($strict) { 'verified by the Manager on receipt (signed-token layer: signature, issuer, audience, expiry)' } else { 'received through the auth edge, not verified by the Manager (edge-consistency layer) -- the engine verifies it' }
-    # SEC-100 interim: claims + SHA-256 only, unless this install is in ENFORCE (its engine must still verify the token)
-    return (New-PimSignedRequestCapture -Token $tok -Identity "$Identity".Trim() -Role 'committer' -TokenKind id -Route ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath) -ManagerCheck $check -KeepRawToken:((Get-PimManagerSignedRequestMode) -eq 'enforce'))
+    # SEC-100: claims + SHA-256 only -- this token was not verified for the caller (Get-PimManagerIdTokenEvidence said why)
+    return (New-PimSignedRequestCapture -Token $tok -Identity "$Identity".Trim() -Role 'committer' -TokenKind id -Route $route -ManagerCheck "$check; claims + SHA-256 kept: $($ev.reason)")
 }
 
 function Get-PimManagerCommitSignatures {
@@ -3253,7 +3377,10 @@ function Set-PimManagerCfgFromEnv {
 Set-PimManagerCfgFromEnv 'PIM_ClientId'       'PIM_ClientId'
 Set-PimManagerCfgFromEnv 'PIM_CertThumbprint' 'PIM_CertThumbprint'
 Set-PimManagerCfgFromEnv 'PIM_TenantId'       'PIM_TenantId'
-Set-PimManagerCfgFromEnv 'PIM_ClientSecret'   'PIM_ClientSecret'
+# 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1 (3.1.91): PIM_ClientSecret is NO LONGER read from the environment. The Manager is a
+# runtime path: its managed identity or an SPN with a certificate, never a client secret -- a secret anywhere in this
+# process (global or env) is REFUSED at start-up with the reason, and Get-PimRestToken refuses one afterwards too.
+if (Get-Command Assert-PimRuntimeIdentity -ErrorAction SilentlyContinue) { Assert-PimRuntimeIdentity -Role web }
 # REQ-F (2026-09-19) / SECURE-WEB-1 (3.1.26): the key vault an EARLIER version kept the emergency passphrase in. The
 # Manager NEVER reads it any more (no Key Vault right) -- the name only lets the Settings card say that the passphrase
 # moves into the PIM database once (Get-PimEmergencyPassphraseStatus legacyVault; the updater's converge does the move).
@@ -3275,12 +3402,10 @@ if ($script:PimHosted -or $script:PimRestOnly -or $global:PIM_ClientId -or $scri
     if ($global:AzureTenantID -and -not $global:PIM_TenantId) { $global:PIM_TenantId = "$($global:AzureTenantID)" }
     if ($global:PIM_ClientId -and -not $global:HighPriv_Modern_ApplicationID_Azure) { $global:HighPriv_Modern_ApplicationID_Azure = "$($global:PIM_ClientId)" }
     if ($global:PIM_CertThumbprint -and -not $global:HighPriv_Modern_CertificateThumbprint_Azure) { $global:HighPriv_Modern_CertificateThumbprint_Azure = "$($global:PIM_CertThumbprint)" }
-    if ($global:PIM_ClientSecret -and -not $global:HighPriv_Modern_Secret_Azure) { $global:HighPriv_Modern_Secret_Azure = "$($global:PIM_ClientSecret)" }
     if ($script:PimHasManagedIdentity) { $global:PIM_UseManagedIdentity = $true }
     $script:PimTenantAuthLabel =
         if ($script:PimHasManagedIdentity -and -not $global:PIM_ClientId) { 'managed identity' }
         elseif ($global:PIM_ClientId -and $global:PIM_CertThumbprint)     { "SPN $($global:PIM_ClientId) (cert)" }
-        elseif ($global:PIM_ClientId -and $global:PIM_ClientSecret)       { "SPN $($global:PIM_ClientId) (secret)" }
         elseif ($global:HighPriv_Modern_ApplicationID_Azure)             { "SPN $($global:HighPriv_Modern_ApplicationID_Azure)" }
         else { 'none (tenant reads will fail until configured)' }
     Write-Host ("  [tenant-auth] rest-only={0} mi={1} tenant={2} auth={3}" -f $script:PimRestOnly, $script:PimHasManagedIdentity, "$($global:PIM_TenantId)", $script:PimTenantAuthLabel) -ForegroundColor DarkCyan
@@ -7846,6 +7971,8 @@ function Copy-PimManagerCapturedResponse {
     param([Parameter(Mandatory)]$Response, [int]$Status, [string]$BodyText = '')
     $bytes = [System.Text.Encoding]::UTF8.GetBytes("$BodyText")
     try {
+        # Invardia 2026-12-12: a 401 / redirect never carries the signed-request mode (self-contained: suites load this writer alone)
+        if ($Status -eq 401 -or ($Status -ge 300 -and $Status -lt 400)) { try { if ($null -ne $Response.Headers) { [void]$Response.Headers.Remove('X-PIM-Signed-Requests') } } catch { } }
         $Response.StatusCode = $Status
         $Response.ContentType = 'application/json; charset=utf-8'
         $Response.ContentLength64 = $bytes.LongLength
@@ -10964,13 +11091,14 @@ function Get-PimManagerSetupControlNotices {
         $msp = ''; try { $msp = "$(Get-PimManagerMspLicenseRole)" } catch { $msp = '' }
         $down = $null; try { if ($msp -eq 'Slave' -and (Get-Command Test-PimFeatureEnabled -ErrorAction SilentlyContinue)) { $down = [bool](Test-PimFeatureEnabled -Key 'msp.downlink') } } catch { $down = $null }
         $facts = Get-PimSetupFacts -GetSetting $get -Runs $runs -License $lic -ProHere $pro -InstallKey $key -MspRole $msp -DownlinkOn $down
-        $cat = @{}; foreach ($c in @(Get-PimSetupControlCatalog -Extended)) { $cat[$c.id] = $c }
+        # -Local: the LOCAL controls too (run-limits, JOB-RUN-LIMIT) -- Home shows them; the uplink sends them once Invardia lists them
+        $cat = @{}; foreach ($c in @(Get-PimSetupControlCatalog -Extended -Local)) { $cat[$c.id] = $c }
         $skip = @('identity-permissions'); if (-not $pro) { $skip += @('uplink-key', 'licence-valid') }
-        foreach ($c in @(Get-PimSetupControlStates -Facts $facts -Extended)) {
+        foreach ($c in @(Get-PimSetupControlStates -Facts $facts -Extended -Local)) {
             $d = $cat["$($c.id)"]; if (-not $d -or ($d.Contains('critical') -and -not [bool]$d.critical)) { continue }
             if ("$($c.id)" -in $skip -or "$($c.state)" -notin @('missing', 'wrong')) { continue }
-            $notices.Add([ordered]@{ id = "control-$($c.id)"; sev = 'amber'; tab = $(if ("$($c.id)" -match '^(last-run-24h|backup-configured|updater-schedule)$') { 'jobs' } else { 'settings' })
-                text = "$($d.title): $($c.state)$(if ($c.Contains('value')) { " ($($c.value))" }) -- $($d.fix)" })
+            $notices.Add([ordered]@{ id = "control-$($c.id)"; sev = 'amber'; tab = $(if ("$($c.id)" -match '^(last-run-24h|backup-configured|updater-schedule|run-limits)$') { 'jobs' } else { 'settings' })
+                text = "$($d.title): $($c.state)$(if ($c.Contains('value')) { " ($($c.value))" })$(if ($c.Contains('detail')) { " ($($c.detail))" }) -- $($d.fix)" })
         }
     } catch { }
     $script:PimSetupNoticeCache = @{ at = (Get-Date); notices = @($notices.ToArray()) }
@@ -12067,6 +12195,8 @@ function Write-JsonResponse {
     # ('This operation cannot be performed after the response has been
     # submitted').
     try {
+        # Invardia 2026-12-12: a 401 / redirect never carries the signed-request mode (self-contained: suites load this writer alone)
+        if ($Status -eq 401 -or ($Status -ge 300 -and $Status -lt 400)) { try { if ($null -ne $Response.Headers) { [void]$Response.Headers.Remove('X-PIM-Signed-Requests') } } catch { } }
         $Response.StatusCode = $Status
         $Response.ContentType = 'application/json; charset=utf-8'
         $Response.ContentLength64 = $bytes.LongLength
@@ -12904,6 +13034,8 @@ function Write-PimJsonBytesResponse {
     # Write-JsonResponse for an answer that is already serialised (same status / content type / length / abort tolerance).
     param([Parameter(Mandatory)][object]$Response, [Parameter(Mandatory)][int]$Status, [Parameter(Mandatory)][byte[]]$Bytes)
     try {
+        # Invardia 2026-12-12: a 401 / redirect never carries the signed-request mode (self-contained: suites load this writer alone)
+        if ($Status -eq 401 -or ($Status -ge 300 -and $Status -lt 400)) { try { if ($null -ne $Response.Headers) { [void]$Response.Headers.Remove('X-PIM-Signed-Requests') } } catch { } }
         $Response.StatusCode = $Status
         $Response.ContentType = 'application/json; charset=utf-8'
         $Response.ContentLength64 = $Bytes.LongLength
@@ -14698,14 +14830,41 @@ function Invoke-Server {
             # framework §12.11f CR8 item 3 (PIM 100.152): security headers on EVERY response, set once here before any route
             # writes its body (Get-PimManagerSecurityHeaders). Never stops a request.
             try { $__sh = Get-PimManagerSecurityHeaders; foreach ($__hk in @($__sh.Keys)) { $ctx.Response.Headers[$__hk] = "$($__sh[$__hk])" } } catch { }
+            # ONE-TOKEN-ONE-ROW: the page refreshes its sign-in before a write only while signed requests are on (mode cached 30 s)
+            # Invardia 2026-12-12: only on an authenticated answer (a signed-in person); a 401 / redirect takes it off again
+            # (Write-JsonResponse, the local 401 / 303 pages); the platform's own sign-in redirect never reaches this code
+            if ($script:PimHosted -and (Test-PimSignedRequestModeHeaderAllowed -Principal "$script:CurrentRequestPrincipal" -Status 200)) { try { $ctx.Response.Headers['X-PIM-Signed-Requests'] = "$(Get-PimManagerSignedRequestMode)" } catch { } }
             # framework §12.11f item 2 / PIM 100.144a: THIS write request's signed token, kept with whatever change it asks for
             # (journal context, change queue, staging, approval). Writes only; mode off = $null (nothing captured).
             $global:PIM_SignedRequestCapture = $null
             if ($script:PimHosted -and "$script:CurrentRequestPrincipal".Trim() -and "$($ctx.Request.HttpMethod)" -in @('POST', 'PUT', 'DELETE', 'PATCH')) {
                 try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimManagerSignedRequestCapture -Request $ctx.Request -Identity "$script:CurrentRequestPrincipal" } } catch { $global:PIM_SignedRequestCapture = $null }
             }
+            # ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): in ENFORCE a browser write whose sign-in refresh failed, or whose ID token
+            # already backs a stored request, is refused at once (409, "Reload the page and try again.") -- never the heartbeat
+            $__fresh = $null
+            if ($global:PIM_SignedRequestCapture -and "$($ctx.Request.Url.AbsolutePath)" -ne '/api/heartbeat') {
+                try { $__fresh = Test-PimManagerSignInFreshForWrite -Request $ctx.Request } catch { $__fresh = $null }
+            }
+            # SECURITY-BASELINE-1 v4 point 2 (3.1.92 release review): every non-GET request claims its OWN token ATOMICALLY here,
+            # BEFORE Handle-Request (any side effect) -- never the heartbeat (the page sends it without a fresh sign-in) and never
+            # /mcp here (its handler claims a tools/call itself; the MCP handshake / list carry no side effect)
+            $__claimGate = $null; $__claimRoute = ("{0} {1}" -f $ctx.Request.HttpMethod, $ctx.Request.Url.AbsolutePath)
+            # fix round 2: also a hosted PERSON's non-GET request WITHOUT a capture is asked (enforce refuses it: never fails open)
+            if ($script:PimHosted -and "$script:CurrentRequestPrincipal".Trim() -and "$($ctx.Request.HttpMethod)" -in @('POST', 'PUT', 'DELETE', 'PATCH') -and
+                "$($ctx.Request.Url.AbsolutePath)" -notin @('/api/heartbeat', '/mcp') -and -not ($__fresh -and $__fresh.refuse)) {
+                $__claimGate = Invoke-PimManagerSignedTokenClaim -Route $__claimRoute
+            }
             try {
-                $status = Handle-Request -Context $ctx -ExpectedToken $token
+                if ($__fresh -and $__fresh.refuse) {
+                    try { Write-PimManagerAuditEvent -Action 'signedrequests.write-refused' -Target ("{0} {1}" -f $ctx.Request.HttpMethod, $ctx.Request.Url.AbsolutePath) -Result 'refused' -After ([ordered]@{ why = "$($__fresh.why)" }) } catch { }
+                    Write-JsonResponse -Response $ctx.Response -Status 409 -Body ([ordered]@{ ok = $false; error = "$($__fresh.error)"; reloadPage = $true })
+                    $status = 409
+                } elseif (($__claimStatus = Invoke-PimManagerSignedTokenClaimAnswer -Gate $__claimGate -Response $ctx.Response -Route $__claimRoute) -gt 0) {
+                    $status = $__claimStatus   # refused: NOTHING of this request ran
+                } else {
+                    $status = Handle-Request -Context $ctx -ExpectedToken $token
+                }
             } catch {
                 Write-Host ("  ERROR: {0}" -f $_.Exception.Message) -ForegroundColor Red
                 try {
@@ -16210,6 +16369,7 @@ function Handle-Request {
                     -LaunchToken "$($req.QueryString['launch'])" -Secure ([bool]$req.IsSecureConnection)
             if ($la.action -eq 'redirect') {
                 try {
+                    Remove-PimSignedRequestModeHeader -Response $resp
                     $resp.StatusCode = 303
                     $resp.Headers['Cache-Control'] = 'no-store'
                     if ($la.setCookie) {
@@ -16230,6 +16390,7 @@ function Handle-Request {
                                '<h2>PIM Manager</h2><p>This link has already been used, has expired, or is not the link the PIM Manager gave when it started.</p>' +
                                '<p>Start the PIM Manager again to open it. Each link opens the Manager once, in one browser.</p></body></html>'
                     $hb = [System.Text.Encoding]::UTF8.GetBytes($msgHtml)
+                    Remove-PimSignedRequestModeHeader -Response $resp
                     $resp.StatusCode = 401
                     $resp.ContentType = 'text/html; charset=utf-8'
                     $resp.Headers['Cache-Control'] = 'no-store'
@@ -16444,7 +16605,7 @@ function Handle-Request {
             $global:PIM_SignedRequestCapture = $null
             if ($bv.ok -and "$ah" -match '^\s*Bearer\s+(\S+)\s*$' -and (Get-Command New-PimSignedRequestCapture -ErrorAction SilentlyContinue)) {
                 $__mcpTok = $Matches[1]
-                try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimSignedRequestCapture -Token $__mcpTok -Identity "$($bv.identity)" -Role 'committer' -TokenKind access -Route 'POST /mcp' -ManagerCheck 'verified by the Manager on receipt (MCP bearer: signature, issuer, audience, expiry, delegated scope)' -KeepRawToken:((Get-PimManagerSignedRequestMode) -eq 'enforce') } } catch { $global:PIM_SignedRequestCapture = $null }
+                try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimSignedRequestCapture -Token $__mcpTok -Identity "$($bv.identity)" -Role 'committer' -TokenKind access -Route 'POST /mcp' -ManagerCheck 'verified by the Manager on receipt (MCP bearer: signature, issuer, audience, expiry, delegated scope; claims + SHA-256 kept -- a bearer is never stored)' } } catch { $global:PIM_SignedRequestCapture = $null }
             }
             if (-not $bv.ok) {
                 if ($ah) { Write-Host ("  [mcp] REFUSED ({0}) -- {1}" -f $bv.status, $bv.reason) -ForegroundColor Red }
@@ -16480,9 +16641,21 @@ function Handle-Request {
         }
         $msg = $null
         try { $msg = Read-RequestJson -Request $req } catch { Write-JsonResponse -Response $resp -Status 400 -Body ([ordered]@{ jsonrpc = '2.0'; id = $null; error = [ordered]@{ code = -32700; message = 'parse error' } }); return 400 }
+        # SECURITY-BASELINE-1 v4 point 2 (3.1.92 release review): a tools/call claims its bearer ATOMICALLY before the tool runs
+        # (a replay = 401 in enforce, recorded in observe); the handshake (initialize, notifications, ping, tools/list) has no
+        # side effect and is not claimed
+        # scope stated 2026-12-13 (Invardia option a): a tools/call of a tool the code MARKS read-only is a read (no claim); an
+        # unmarked tool, any other method, is claimed (Test-PimMcpMessageNeedsClaim, engine/mcp/PIM-Mcp.ps1)
+        $mcpTools = @(Get-PimManagerMcpTools)
+        $mcpNeedsClaim = $true; try { $mcpNeedsClaim = [bool](Test-PimMcpMessageNeedsClaim -Message $msg -Tools $mcpTools) } catch { $mcpNeedsClaim = $true }
+        if ($mcpNeedsClaim) {
+            $mcpClaim = Invoke-PimManagerSignedTokenClaim -Route 'POST /mcp tools/call'
+            $mcpClaimStatus = Invoke-PimManagerSignedTokenClaimAnswer -Gate $mcpClaim -Response $resp -Route 'POST /mcp tools/call'
+            if ($mcpClaimStatus -gt 0) { return $mcpClaimStatus }
+        }
         $mr = Get-PimManagerRole
         $ctxM = @{ identity = "$($mr.identity)"; role = "$($mr.role)"; version = (Get-PimSolutionVersion) }
-        $r = Invoke-PimMcpMessage -Message $msg -Role "$($mr.role)" -Tools (Get-PimManagerMcpTools) -Context $ctxM -ServerVersion ((Get-PimSolutionVersion) -replace '^v', '')
+        $r = Invoke-PimMcpMessage -Message $msg -Role "$($mr.role)" -Tools $mcpTools -Context $ctxM -ServerVersion ((Get-PimSolutionVersion) -replace '^v', '')
         if ($r.audit) {
             # every tool call is in the audit trail -- reads too: an assistant reading who-has-what is worth knowing about
             try { Write-PimManagerAuditEvent -Action "mcp.$($r.audit.kind)" -Target "$($r.audit.tool)" -Result $(if ($r.audit.ok) { 'ok' } else { 'failed' }) -After ([ordered]@{ tool = "$($r.audit.tool)"; via = 'mcp'; detail = "$($r.audit.detail)" }) } catch { Write-Warning "[mcp] audit not written: $($_.Exception.Message)" }
@@ -18449,9 +18622,12 @@ function Handle-Request {
             $smTid = "$env:PIM_HOSTED_AUTH_TENANT".Trim(); if (-not $smTid) { $smTid = "$($global:PIM_TenantId)".Trim() }
             try {
                 $smPrev = Get-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequests'
-                $smRes = New-PimSignedRequestSettingValue -Previous $smPrev -Mode "$(& $smGet 'mode')" -Audiences $smAud -TenantId $smTid -By "$($smRole.identity)" -Reason "$(& $smGet 'reason')" -ConfirmEnforce ([bool]((& $smGet 'confirmEnforce') -eq $true))
+                # OWNER-ANSWERS-1 point 2 (3.1.92): enforce is available only when THIS request carries the SuperAdmin's verified
+                # sign-in ID token -- proof that the install stores verifiable evidence (a script / MCP call never switches it on)
+                $smEv = Get-PimManagerIdTokenEvidence -Request $req
+                $smRes = New-PimSignedRequestSettingValue -Previous $smPrev -Mode "$(& $smGet 'mode')" -Audiences $smAud -TenantId $smTid -By "$($smRole.identity)" -Reason "$(& $smGet 'reason')" -ConfirmEnforce ([bool]((& $smGet 'confirmEnforce') -eq $true)) -EnforceAvailable ([bool]$smEv.ok)
                 if (-not $smRes.ok) {
-                    Write-PimManagerAuditEvent -Action 'signedrequests.mode' -Target 'signed-requests' -Result 'refused' -After ([ordered]@{ asked = "$(& $smGet 'mode')"; error = "$($smRes.error)" })
+                    Write-PimManagerAuditEvent -Action 'signedrequests.mode' -Target 'signed-requests' -Result 'refused' -After ([ordered]@{ asked = "$(& $smGet 'mode')"; error = "$($smRes.error)"; idTokenEvidence = "$($smEv.reason)" })
                     Write-JsonResponse -Response $resp -Status ([int]$smRes.status) -Body @{ ok = $false; error = "$($smRes.error)" }; return [int]$smRes.status
                 }
                 Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequests' -Value $smRes.value

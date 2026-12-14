@@ -13,6 +13,25 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.92 -- 2026-12-13
+
+Type: Fix-only
+
+- Fix: A change made by Invardia support is carried out only when it comes with a signed request that PIM Manager checks first.
+- Fix: On a private installation, support can read diagnostic information through a separate read-only identity with only the rights it needs. Every read is recorded in your installation.
+- Fix: A job run that makes no progress for a long time is stopped, so it never blocks the next run or an update. A new setup check shows that every job has its designed time limit.
+- Fix: PIM Manager returns to an earlier version only when Invardia's signed release for your installation marks the rollback.
+- Fix: When signed requests are enforced, each change needs a fresh sign-in, which your session renews itself; a script reusing one is refused. Reading is unaffected. Read consent gives support read-only access. Job history shows the newest finished run per version.
+
+## 3.1.91 -- 2026-12-12
+
+Type: Fix-only
+
+- Fix: A security update lets a running job finish on its current version. The next run uses the update.
+- Fix: Every part of PIM Manager, including the hybrid worker, takes its update channel and version from Invardia's signed release for your installation.
+- Fix: PIM Manager's services sign in with certificates or managed identities, never with stored client secrets.
+- Fix: The edition always follows your signed licence. When you install for managed tenants, the database step asks you to sign in once more with Microsoft's standard sign-in.
+
 ## 3.1.90 -- 2026-12-12
 
 Type: Fix-only

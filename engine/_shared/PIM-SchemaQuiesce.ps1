@@ -404,11 +404,18 @@ function Invoke-PimNeverStartedScan {
       -> @{ scheduled; started; console } (a throw = unreadable); -StopExecution { param($job, $execution) } -> the status read
       back ('Stopped' = stopped; a throw = the stop failed); -ReportRun { param($entry) } -> Register-PimNeverStartedReport's result.
       The system log is read ONLY for a run past -Minutes (nothing else reads it), so a quiet install costs one ARM read per job.
-      Returns @{ checked; found; stopped; stopFailed; reports; lines }. NEVER throws.
+      JOB-RUN-LIMIT-FIX-1 (3.1.92, framework JOB-RUN-LIMIT: "a hung run occupies its job (and bills) up to 7 days, so a hang must
+      be detected and stopped by the product, not by the timeout"): with -ReadLog { param($job, $execution, $startUtc) } ->
+      @{ lines } (the ROLL-HUNG-1 log seam) a run that DID start is also judged by ROLL-HUNG-1's exact rule (Get-PimRollHungVerdict:
+      past 10x its usual length AND at least 120 min AND no console line since its start) on EVERY scan -- not only while an
+      update waits -- and stopped the same way (entry kind 'hung'). The console log is read only for such a candidate. A run that
+      logs is never stopped (the owner's long-run rule); an unreadable log = not stopped. Without -ReadLog: exactly as before.
+      Returns @{ checked; found; hung; stopped; stopFailed; reports; lines }. NEVER throws.
     #>
     param([AllowNull()][string[]]$Jobs, [Parameter(Mandatory)][scriptblock]$ReadExecutions, [Parameter(Mandatory)][scriptblock]$ReadStart,
-          [Parameter(Mandatory)][scriptblock]$StopExecution, [scriptblock]$ReportRun = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = (Get-PimNeverStartedMinutes))
-    $res = [ordered]@{ checked = 0; found = 0; stopped = @(); stopFailed = @(); reports = @(); lines = @() }
+          [Parameter(Mandatory)][scriptblock]$StopExecution, [scriptblock]$ReportRun = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = (Get-PimNeverStartedMinutes),
+          [AllowNull()][scriptblock]$ReadLog = $null)
+    $res = [ordered]@{ checked = 0; found = 0; hung = 0; stopped = @(); stopFailed = @(); reports = @(); lines = @() }
     $stopped = New-Object System.Collections.Generic.List[object]; $failed = New-Object System.Collections.Generic.List[object]
     $reports = New-Object System.Collections.Generic.List[object]; $lines = New-Object System.Collections.Generic.List[string]
     foreach ($j in @($Jobs | Where-Object { "$_".Trim() })) {
@@ -423,18 +430,32 @@ function Invoke-PimNeverStartedScan {
             $ans = $null; try { $ans = & $ReadStart "$j" "$($e.name)" } catch { $ans = [pscustomobject]@{ readable = $false; error = "$($_.Exception.Message)" } }
             $v = Get-PimNeverStartedVerdict -Run $run -Log (ConvertTo-PimNeverStartedLog $ans) -NowUtc $NowUtc -Minutes $Minutes
             if ($v.line) { [void]$lines.Add($v.line) }
-            if (-not $v.neverStarted) { continue }
-            $res.found++
-            $entry = [ordered]@{ kind = 'never-started'; job = "$j"; execution = "$($e.name)"; startUtc = "$(ConvertTo-PimSchemaQuiesceUtc $e.startUtc | ForEach-Object { $_.ToString('o') })"
-                                 ranMinutes = $v.ranMinutes; usualMinutes = $null; stoppedUtc = ''; readBack = ''; ok = $false; error = '' }
+            $kind = 'never-started'; $usualMin = $null
+            if (-not $v.neverStarted) {
+                # JOB-RUN-LIMIT-FIX-1: a run that started -> ROLL-HUNG-1's exact rule (only with -ReadLog; the log only for a candidate)
+                if (-not $ReadLog) { continue }
+                $hr = [pscustomobject]@{ job = "$j"; execution = "$($e.name)"; startUtc = (ConvertTo-PimSchemaQuiesceUtc $e.startUtc) }
+                $us = Get-PimSchemaQuiesceUsualSeconds -Executions @($execs)
+                if (-not (Test-PimRollHungCandidate -Run $hr -UsualSeconds $us -NowUtc $NowUtc).candidate) { continue }
+                $lg = $null
+                try { $lg = ConvertTo-PimRollHungLog (& $ReadLog "$j" "$($e.name)" $hr.startUtc) }
+                catch { $lg = [pscustomobject]@{ readable = $false; lines = $null; error = (("$($_.Exception.Message)" -split "`n")[0]).Trim() } }
+                $hv = Get-PimRollHungVerdict -Run $hr -UsualSeconds $us -Log $lg -NowUtc $NowUtc
+                if ($hv.line) { [void]$lines.Add(("hung-run check: " + ("$($hv.line)" -replace '^schema quiesce: ', ''))) }
+                if (-not $hv.hung) { continue }
+                $res.hung++; $kind = 'hung'; $usualMin = $hv.usualMinutes
+            } else { $res.found++ }
+            $entry = [ordered]@{ kind = $kind; job = "$j"; execution = "$($e.name)"; startUtc = "$(ConvertTo-PimSchemaQuiesceUtc $e.startUtc | ForEach-Object { $_.ToString('o') })"
+                                 ranMinutes = $v.ranMinutes; usualMinutes = $usualMin; stoppedUtc = ''; readBack = ''; ok = $false; error = '' }
             try {
                 $rb = "$(& $StopExecution "$j" "$($e.name)")".Trim()
                 $entry.readBack = $rb; $entry.stoppedUtc = $NowUtc.ToUniversalTime().ToString('o'); $entry.ok = ($rb -ieq 'Stopped')
                 if (-not $entry.ok) { $entry.error = "read back '$rb', not Stopped" }
             } catch { $entry.error = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() }
             $eo = [pscustomobject]$entry
-            if ($eo.ok) { [void]$stopped.Add($eo); [void]$lines.Add("never-started check: $j ($($e.name)) stopped and read back Stopped") }
-            else { [void]$failed.Add($eo); [void]$lines.Add("never-started check: $j ($($e.name)) could NOT be stopped ($($eo.error)) -- reported") }
+            $chk = $(if ($kind -eq 'hung') { 'hung-run check' } else { 'never-started check' })
+            if ($eo.ok) { [void]$stopped.Add($eo); [void]$lines.Add("${chk}: $j ($($e.name)) stopped and read back Stopped") }
+            else { [void]$failed.Add($eo); [void]$lines.Add("${chk}: $j ($($e.name)) could NOT be stopped ($($eo.error)) -- reported") }
             if ($ReportRun) { try { [void]$reports.Add((& $ReportRun $eo)) } catch { [void]$reports.Add([pscustomobject]@{ registered = $false; id = ''; reason = "$($_.Exception.Message)" }) } }
         }
     }
@@ -451,6 +472,8 @@ function Register-PimNeverStartedReport {
     param([Parameter(Mandatory)]$Entry, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [datetime]$NowUtc = [datetime]::UtcNow)
     try {
         if (-not (Get-Command Register-PimTrustStaleReport -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ registered = $false; id = ''; reason = 'the run report is not loaded in this process' } }
+        # JOB-RUN-LIMIT-FIX-1: a 'hung' entry of the same scan is ROLL-HUNG-1's report (UPDATE-RUN-HUNG-STOPPED / ...-STOP-FAILED)
+        if ("$($Entry.kind)" -eq 'hung') { return (Register-PimRollHungReport -Entry $Entry -GetSetting $GetSetting -SetSetting $SetSetting -NowUtc $NowUtc) }
         $seams = @{}; if ($GetSetting) { $seams['GetSetting'] = $GetSetting }; if ($SetSetting) { $seams['SetSetting'] = $SetSetting }
         if ([bool]$Entry.ok) {
             $part = ConvertTo-PimRollHungPart -Job "$($Entry.job)" -Execution "$($Entry.execution)" -Suffix 'notstarted'
@@ -646,7 +669,7 @@ function Invoke-PimSchemaQuiesce {
 function Get-PimDbInitStepsSettingName { <# PURE. LITERAL. The per-execution setting of the step filter. #> return 'PIM_DBINIT_STEPS' }
 function Get-PimDbInitStepIds {
     <# PURE. LITERAL. Every step of the database job, in the order the job runs them. #>
-    return @('users', 'schema', 'schema-upgrade', 'statistics', 'access-prerequisites', 'access', 'access-facts', 'access-run2', 'policy-templates', 'mail-templates', 'feature-gates', 'manager-access', 'update-seed', 'install-names', 'drop-old-users', 'support-legacy-owner')
+    return @('users', 'schema', 'schema-upgrade', 'statistics', 'access-prerequisites', 'access', 'access-facts', 'access-run2', 'policy-templates', 'mail-templates', 'feature-gates', 'manager-access', 'update-seed', 'install-names', 'support-read', 'drop-old-users', 'support-legacy-owner')
 }
 function Get-PimDbInitStepClass {
     <#
@@ -673,6 +696,7 @@ function Get-PimDbInitStepClass {
         'manager-access'       { return 'data' }
         'update-seed'          { return 'data' }
         'install-names'        { return 'data' }      # MOVE-IDENTITIES-INSTALLNAMES-1: the identity mover's record write (pim.Settings InstallNames)
+        'support-read'         { return 'schema' }    # PRIVATE-SUPPORT-READ-1: views, the journal tables + procedure, the reader's grants -- waits for the run end
         default               { return 'schema' }
     }
 }

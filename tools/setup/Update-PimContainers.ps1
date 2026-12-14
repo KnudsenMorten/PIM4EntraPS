@@ -124,8 +124,8 @@ param(
 
     # --- 2026-09-13: THE RING GATE (operator: "nothing releases to ring 2 without my approve") ------
     # Before anything is built or rolled, the environment's in-cloud updater is read. On ring >= 2 this
-    # REFUSES to roll to any version channel.json does not approve for that ring (and refuses when the
-    # channel cannot be read). Ring 0/1 roll exactly as before. BUG-170: a deployed environment with NO
+    # REFUSES to roll to any version the ring's SIGNED release (Invardia) does not name (and refuses when
+    # that cannot be proven -- UPDATE-SIGNED-ONLY-1: no channel.json is read). Ring 0/1 roll exactly as before. BUG-170: a deployed environment with NO
     # ring (or no updater) is REFUSED too -- it predates the ring. The way past is -OverrideRingGate with
     # -Reason (printed and audited), or -PendingUpdateRing when this same deploy run installs the ring.
     [string]$UpdateJobName = 'ca-pim-update',
@@ -781,7 +781,7 @@ if ($Rollback -or "$RollbackImage".Trim()) {   # §53.6: EITHER anchor puts us i
 
 # ---- 2026-09-13: THE RING GATE, before anything is built or rolled -----------------------------
 # A rollback (above) returns an environment to what it was already running and is not a release, so
-# it is not gated. A ROLL is. On ring >= 2 the target must be exactly what channel.json approves.
+# it is not gated. A ROLL is. On ring >= 2 the target must be exactly what the ring's signed release names.
 Step "Ring gate: may $ResourceGroup take $ImageTag?"
 [void](Assert-PimRollRingGate -ResourceGroup $ResourceGroup -SubscriptionArgs $subArgs -TargetVersion $ImageTag `
           -UpdateJobName $UpdateJobName -OverrideRingGate:$OverrideRingGate -Reason $Reason -Caller 'Update-PimContainers' `

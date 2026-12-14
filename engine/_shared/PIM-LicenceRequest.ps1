@@ -50,11 +50,41 @@ function Get-PimLicenceRequestDecision {
           [bool]$ProIntended = $true,
           # COMMUNITY-CLAIM-ON-YES: the user said yes to 'Connect this install to Invardia' (pim.Settings 'InvardiaConnect').
           # Only then does a Community install ask -- once, with edition 'community' (action 'community').
-          [bool]$CommunityConnected = $false)
+          [bool]$CommunityConnected = $false,
+          # LICENCE-PRODUCT-SIGNED (3.1.92): the UPDATER's current-licence pull. It acts ONLY for a Pro install with an install
+          # key (-HasKey: the proof of possession) whose held licence VERIFIED but names no product in its signed part
+          # (ProductCheck 'noProduct' -- set only after the signature check, so it holds before AND after the flip). Then it
+          # knocks with the held licence's id + SHA-256 + the key: Invardia answers 'current' or delivers the re-issue (the
+          # superseded path, auto-approved). It NEVER asks for a missing / expired / other licence -- that is this job's own
+          # rule above, untouched -- and a Rejected request stays rejected.
+          [bool]$CurrentPull = $false, [bool]$HasKey = $false)
     $NowUtc = $NowUtc.ToUniversalTime()   # .NET compares DateTimes WITHOUT their kind -- everything here is UTC
     $hint = "$SupersededBy".Trim()
     $curId = if ($License) { "$($License.LicenseId)".Trim() } else { '' }
     $clear = [bool]($hint -and $curId -and $hint -ieq $curId)
+    if ($CurrentPull) {
+        $cst = "$($State.status)"
+        # 3.1.92 release review (data loss): the updater pulls ONLY a request it opened itself (state.origin 'current-pull').
+        # A Pending request the licence request job opened (a renewal / upgrade / trial, no origin or origin 'licence-job')
+        # is that job's: left alone -- no pull, no knock (a knock would replace its token), never its token cleared.
+        if ($cst -eq 'Pending' -and $HasToken -and "$($State.origin)" -cne 'current-pull') {
+            return @{ action = 'none'; reason = 'current licence: a licence request opened by the licence request job is pending -- left to that job'; clearHint = $clear }
+        }
+        if ($cst -eq 'Pending' -and $HasToken) {
+            $cnext = $null; try { if ("$($State.nextPollUtc)") { $cnext = ([datetime]"$($State.nextPollUtc)").ToUniversalTime() } } catch { }
+            if ($cnext -and $NowUtc.AddSeconds(60) -lt $cnext) { return @{ action = 'none'; reason = "current licence: a request is pending at Invardia (next check $($cnext.ToString('u')))"; clearHint = $clear } }
+            return @{ action = 'pull'; reason = 'current licence: a request is pending at Invardia'; clearHint = $clear }
+        }
+        if (-not $ProIntended) { return @{ action = 'none'; reason = 'current licence: not a Pro install -- nothing asked'; clearHint = $clear } }
+        if (-not $HasKey) { return @{ action = 'none'; reason = 'current licence: no install key (the proof of possession) -- nothing asked'; clearHint = $clear } }
+        if (-not $License -or "$($License.Status)" -eq 'Missing') { return @{ action = 'none'; reason = 'current licence: no licence is held -- nothing asked (the licence request job asks for one)'; clearHint = $clear } }
+        if ("$($License.ProductCheck)" -ne 'noProduct') {
+            $why = switch ("$($License.ProductCheck)") { 'ok' { 'the held licence names its product in the signed part' } 'wrongProduct' { 'the held licence is for another product' } default { "the held licence did not verify ($($License.Reason))" } }
+            return @{ action = 'none'; reason = "current licence: $why -- nothing asked"; clearHint = $clear }
+        }
+        if ($cst -eq 'Rejected') { return @{ action = 'none'; reason = "current licence: Invardia rejected the last request$(if ("$($State.reason)") { ": $($State.reason)" }) -- contact Invardia"; clearHint = $clear } }
+        return @{ action = 'knock'; reason = 'current licence: the held licence names no product in its signed part -- asking Invardia for its current licence'; clearHint = $clear }
+    }
     if (-not $Enabled) { return @{ action = 'none'; reason = "the licence request client is off (feature 'licence.autoRequest')"; clearHint = $clear } }
     $st = "$($State.status)"
     if ($st -eq 'Pending' -and $HasToken) {
@@ -236,6 +266,42 @@ function Test-PimLicenceDelivery {
     return @{ ok = $true; reason = ''; text = $text; licence = $lic }
 }
 
+# LICENCE-PRODUCT-SIGNED (Invardia 2026-12-12, condition 3): the exact audit text of a stored format-only re-issue.
+$script:PimLicenceReissueAuditText = 'format-only re-issue (product added)'
+
+function Compare-PimLicenceReissueTerms {
+    <#
+      PURE. LICENCE-PRODUCT-SIGNED, Invardia's condition 2 (2026-12-12) for the updater's format-only re-issue: the delivered
+      licence is accepted ONLY when every term of the SIGNED payload is unchanged against the held licence -- tenant(s),
+      edition (sku), features, caps (limits), validFrom / validTo (expiry), graceDays, customer, and ANY other field the
+      payload carries -- and the only difference is the added `product` (and the issuer's new `licenseId`). Both documents
+      must already have been signature-verified by the caller (Get-PimLicense / Test-PimLicenceDelivery); this reads their
+      payloadB64 only. A string array is compared as a set (order, and the case of a tenant id, are not terms); everything
+      else exactly. Returns @{ ok; changed = @(<field>...); reason }.
+    #>
+    param([AllowNull()][string]$HeldText, [AllowNull()][string]$NewText)
+    $read = { param($t)
+        try { $d = "$t".TrimStart([char]0xFEFF) | ConvertFrom-Json; [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("$($d.payloadB64)")) | ConvertFrom-Json } catch { $null } }
+    $h = & $read $HeldText; $n = & $read $NewText
+    if (-not $h -or -not $n) { return @{ ok = $false; changed = @(); reason = 'the held or the delivered licence could not be read for the terms check' } }
+    $norm = { param($name, $v)
+        if ($null -eq $v) { return 'null' }
+        if ($v -is [System.Array]) {
+            $items = @($v | ForEach-Object { if ($_ -is [string]) { $(if ($name -eq 'tenantids') { $_.Trim().ToLowerInvariant() } else { $_.Trim() }) } else { ConvertTo-Json -InputObject $_ -Depth 8 -Compress } } | Sort-Object -CaseSensitive)
+            return (ConvertTo-Json -InputObject @($items) -Depth 8 -Compress)
+        }
+        return (ConvertTo-Json -InputObject $v -Depth 8 -Compress) }
+    $names = @(@($h.PSObject.Properties.Name) + @($n.PSObject.Properties.Name) | Where-Object { $_ -notin @('product', 'licenseId') } | Sort-Object -Unique)
+    $changed = @()
+    foreach ($k in $names) {
+        $hv = if ($h.PSObject.Properties.Name -contains $k) { & $norm $k.ToLowerInvariant() $h.$k } else { '<absent>' }
+        $nv = if ($n.PSObject.Properties.Name -contains $k) { & $norm $k.ToLowerInvariant() $n.$k } else { '<absent>' }
+        if ($hv -cne $nv) { $changed += $k }
+    }
+    if ($changed.Count) { return @{ ok = $false; changed = $changed; reason = "the re-issue changes the licence terms ($($changed -join ', ')) -- only the product may be added" } }
+    return @{ ok = $true; changed = @(); reason = '' }
+}
+
 function Invoke-PimLicenceRequestCycle {
     <#
       One run of the job. Seams: -Http { param($Method, $Url, $Body, $Headers) -> @{ status; body } }, -GetSetting / -SetSetting
@@ -249,7 +315,14 @@ function Invoke-PimLicenceRequestCycle {
           # UPDATE-RETRY-AFTER-1 (framework scope 2026-12-04: the licence knock and its pull too): a 503 / 429 waits Retry-After
           # (30 s when missing), 3 attempts, > 120 s = given up for this run (Invoke-PimInvardiaRetry, PIM-InvardiaUpdate.ps1;
           # when that library is not loaded the call is made once, as before). -Sleep { param($Seconds) } is the test seam.
-          [bool]$Retry = $true, [scriptblock]$Sleep)
+          [bool]$Retry = $true, [scriptblock]$Sleep,
+          # LICENCE-PRODUCT-SIGNED (3.1.92): the updater's current-licence pull (Get-PimLicenceRequestDecision -CurrentPull).
+          # The same knock / pull / offline verify as the job; in addition a delivery that names no product in its signed part
+          # is never stored, and -StoreLicence is Set-PimLicense's verify -> store path (a refusal there stores nothing).
+          [switch]$CurrentPull,
+          # Invardia's condition 3: { param($Record) } writes ONE audit row for a stored format-only re-issue (After.reason =
+          # exactly 'format-only re-issue (product added)'). Condition 4: this path sends NO mail -- there is no mail seam.
+          [scriptblock]$Audit)
     $NowUtc = $NowUtc.ToUniversalTime()
     $base = if ("$BaseUrl".Trim()) { "$BaseUrl".TrimEnd('/') } else { $script:PimLicenceRequestDefaultBase }
     $__licCall = {
@@ -266,7 +339,13 @@ function Invoke-PimLicenceRequestCycle {
     $tid = Resolve-PimLicenseTenantId -TenantId $TenantId
     $state = & $GetSetting 'LicenceRequestState'
     $token = "$(& $GetSetting 'LicenceRequestToken')".Trim()
-    $lic = if ($PublicCertB64) { $null } else { try { Get-PimLicense -Refresh } catch { $null } }
+    $lic = if ($PublicCertB64 -or $CurrentPull) { $null } else { try { Get-PimLicense -Refresh } catch { $null } }
+    # the updater has no Get-PimSetting: its current-licence pull verifies the held text read through -GetSetting (uncached)
+    if ($CurrentPull -and -not $PublicCertB64) {
+        $ct = $null; try { $ct = & $GetSetting 'License' } catch { $ct = $null }
+        $ctx = if ($null -eq $ct) { '' } elseif ($ct -is [string]) { $ct } else { ConvertTo-Json -InputObject $ct -Depth 6 -Compress }
+        if ("$ctx".Trim()) { try { $lic = Get-PimLicense -LicenseText "$ctx" } catch { $lic = $null } }
+    }
     if ($PublicCertB64) { $t = & $GetSetting 'License'; if ($t) { $lic = Get-PimLicense -LicenseText "$t" -PublicCertB64 $PublicCertB64 } }
     $proHere = [bool]($lic -and (Test-PimLicenseIsProForTenant -License $lic -TenantId $tid).pro)
     # §100.39: the superseded hint the heartbeat stored (PIM-Uplink.ps1). A plain string id; anything else is ignored.
@@ -285,10 +364,10 @@ function Invoke-PimLicenceRequestCycle {
     $ccChoice = ''; if (Get-Command Get-PimCommunityConnectChoice -ErrorAction SilentlyContinue) { $ccChoice = Get-PimCommunityConnectChoice -GetSetting $GetSetting }
     $proIntended = [bool]($hasLicFile -or ($hasKey -and -not $ccChoice) -or $hint -or ($instEd -in @('trial', 'pro')))
     $d = Get-PimLicenceRequestDecision -Enabled $Enabled -License $lic -ProHere $proHere -State $state -HasToken ([bool]$token) -NowUtc $NowUtc -SupersededBy $hint -ProIntended $proIntended `
-            -CommunityConnected ($ccChoice -eq 'yes')
+            -CommunityConnected ($ccChoice -eq 'yes') -CurrentPull ([bool]$CurrentPull) -HasKey $hasKey
     if ($d.clearHint) { & $SetSetting 'LicenceSupersededBy' ''; $hint = '' }   # the successor IS installed
     $save = { param($Status, $Msg, $Extra) $o = [ordered]@{ status = $Status; message = $Msg; updatedUtc = $NowUtc.ToString('o') }
-              if ($state) { foreach ($k in 'requestId', 'requestedUtc', 'nextPollUtc') { if ($state.PSObject.Properties[$k] -and -not ($Extra -and $Extra.Contains($k))) { $o[$k] = $state.$k } } }
+              if ($state) { foreach ($k in 'requestId', 'requestedUtc', 'nextPollUtc', 'origin') { if ($state.PSObject.Properties[$k] -and -not ($Extra -and $Extra.Contains($k))) { $o[$k] = $state.$k } } }
               if ($Extra) { foreach ($k in $Extra.Keys) { $o[$k] = $Extra[$k] } }
               & $SetSetting 'LicenceRequestState' ([pscustomobject]$o); [pscustomobject]$o }
     if ($d.action -eq 'none') { return @{ action = 'none'; ok = $true; state = $state; message = $d.reason } }
@@ -338,6 +417,12 @@ function Invoke-PimLicenceRequestCycle {
             & $SetSetting 'LicenceRequestToken' ''
             if ($hint) { & $SetSetting 'LicenceSupersededBy' '' }
             $held = "$(if ($lic) { $lic.LicenseId })"; $said = "$($r.body.licenceId)"
+            # LICENCE-PRODUCT-SIGNED: Invardia calls a held licence WITHOUT a signed product current -- said as such (the fleet
+            # read-back needs it); the next updater run asks again
+            if ($CurrentPull) {
+                $st = & $save 'Installed' "current licence: Invardia says the held licence is the newest ($($NowUtc.ToString('yyyy-MM-dd'))$(if ($said) { "; Invardia named $said" })), but it names no product in its signed part -- Invardia must re-issue it" ([ordered]@{ nextPollUtc = '' })
+                return @{ action = 'knock'; ok = $false; state = $st; message = $st.message }
+            }
             $st = & $save 'Installed' "the installed licence is the newest (checked with Invardia $($NowUtc.ToString('yyyy-MM-dd'))$(if ($said -and $held -and $said -ne $held) { "; Invardia named $said" }))" ([ordered]@{ nextPollUtc = '' })
             return @{ action = 'knock'; ok = $true; state = $st; message = $st.message }
         }
@@ -347,7 +432,9 @@ function Invoke-PimLicenceRequestCycle {
         }
         & $SetSetting 'LicenceRequestToken' "$($r.body.pullToken)"
         $wait = [Math]::Max(60, [int]"0$($r.body.pollAfterSeconds)")
-        $st = & $save 'Pending' "licence requested $($NowUtc.ToString('yyyy-MM-dd')), waiting for Invardia$(if ($d.reason -match '^Invardia re-issued') { " ($($d.reason))" })" ([ordered]@{ requestId = "$($r.body.requestId)"; requestedUtc = $NowUtc.ToString('o'); nextPollUtc = $NowUtc.AddSeconds($wait).ToString('o') })
+        $st = & $save 'Pending' "licence requested $($NowUtc.ToString('yyyy-MM-dd')), waiting for Invardia$(if ($d.reason -match '^Invardia re-issued') { " ($($d.reason))" })" ([ordered]@{ requestId = "$($r.body.requestId)"; requestedUtc = $NowUtc.ToString('o'); nextPollUtc = $NowUtc.AddSeconds($wait).ToString('o')
+                    # 3.1.92 release review: WHO opened the request -- the updater's current-licence pull pulls only its own
+                    origin = $(if ($CurrentPull) { 'current-pull' } else { 'licence-job' }) })
         if ("$($r.body.status)" -ne 'Approved') { return @{ action = 'knock'; ok = $true; state = $st; message = $st.message } }
         $token = "$($r.body.pullToken)"   # automatic renewal: Approved on the first knock -> pull at once
     }
@@ -367,12 +454,42 @@ function Invoke-PimLicenceRequestCycle {
             if (-not $p.body.licence) { $st = & $save 'Pending' 'approved -- the licence is being signed' $null; return @{ action = 'pull'; ok = $true; state = $st; message = $st.message } }
             $v = Test-PimLicenceDelivery -Delivery $p.body.licence -TenantId $tid -PublicCertB64 $PublicCertB64
             if (-not $v.ok) { $st = & $save 'Error' "NOT installed: $($v.reason)" $null; return @{ action = 'pull'; ok = $false; state = $st; message = $st.message } }
-            & $StoreLicence $v.text
+            # LICENCE-PRODUCT-SIGNED: the updater's pull replaces the held licence ONLY with one whose SIGNED part names PIM
+            if ($CurrentPull -and "$($v.licence.ProductCheck)" -ne 'ok') {
+                & $SetSetting 'LicenceRequestToken' ''
+                $st = & $save 'Error' 'NOT installed: the delivered licence does not name its product in the signed part -- the held licence is kept' $null
+                return @{ action = 'pull'; ok = $false; state = $st; message = $st.message }
+            }
+            # Invardia's condition 2 (2026-12-12): a FORMAT-ONLY re-issue -- every term of the held licence unchanged, only the
+            # product added; anything else is refused, the held licence kept, and the reason (the changed fields) said
+            $cpHeldText = ''
+            if ($CurrentPull) {
+                try { $hv0 = & $GetSetting 'License'; $cpHeldText = if ($null -eq $hv0) { '' } elseif ($hv0 -is [string]) { $hv0 } else { ConvertTo-Json -InputObject $hv0 -Depth 6 -Compress } } catch { $cpHeldText = '' }
+                $tc = Compare-PimLicenceReissueTerms -HeldText $cpHeldText -NewText $v.text
+                if (-not $tc.ok) {
+                    & $SetSetting 'LicenceRequestToken' ''
+                    $st = & $save 'Error' "NOT installed: $($tc.reason) -- the held licence is kept" $null
+                    return @{ action = 'pull'; ok = $false; state = $st; message = $st.message }
+                }
+            }
+            # a refusal by the store path (Set-PimLicense re-verifies) or a failed write stores nothing; the token is kept, so the
+            # next run pulls the same delivery again -- never a throw out of the job
+            try { & $StoreLicence $v.text }
+            catch { $st = & $save 'Pending' "NOT installed yet: $((("$($_.Exception.Message)") -split "`n")[0]) -- pulled again on the next run" $null; return @{ action = 'pull'; ok = $false; state = $st; message = $st.message } }
             & $SetSetting 'LicenceRequestToken' ''
             # §100.39: the hint was about the licence that is now replaced -- cleared after ANY install. If the new one is
             # still superseded, the next heartbeat says so again (at most one knock a day, never a loop on a mismatched id).
             if ($hint) { & $SetSetting 'LicenceSupersededBy' '' }
-            $st = & $save 'Installed' "installed, valid to $(([datetime]$v.licence.ValidTo).ToString('yyyy-MM-dd'))" ([ordered]@{ nextPollUtc = '' })
+            # Invardia's condition 3: ONE audit row for the stored format-only re-issue, with exactly that text. A failed audit
+            # write is said, never undoes the (verified) licence. Condition 4: no mail is sent on this path.
+            $auNote = ''
+            if ($CurrentPull -and $Audit) {
+                $fromId = "$(if ($lic) { $lic.LicenseId })"   # the held licence read at the start of this run
+                $auRec = [pscustomobject][ordered]@{ action = 'licence.reissue'; target = "$($v.licence.LicenseId)"; result = 'ok'
+                                                     reason = $script:PimLicenceReissueAuditText; fromLicenceId = $fromId; toLicenceId = "$($v.licence.LicenseId)" }
+                try { & $Audit $auRec } catch { $auNote = " (the audit row could not be written: $((("$($_.Exception.Message)") -split "`n")[0]))" }
+            }
+            $st = & $save 'Installed' "$(if ($CurrentPull) { "$($script:PimLicenceReissueAuditText): " })installed, valid to $(([datetime]$v.licence.ValidTo).ToString('yyyy-MM-dd'))$auNote" ([ordered]@{ nextPollUtc = '' })
             return @{ action = 'pull'; ok = $true; state = $st; message = $st.message }
         }
         default {

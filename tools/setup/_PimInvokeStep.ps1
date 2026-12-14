@@ -40,7 +40,9 @@ if ($spec.signedIn) {
     # falls back to the signed-in provider above.
     if ("$env:PIM_HANDOFF_TOKENS".Trim()) {
         try { $script:PimHandoff = "$env:PIM_HANDOFF_TOKENS" | ConvertFrom-Json } catch { $script:PimHandoff = $null }
-        # kept in this process's environment on purpose: processes this step starts inherit it (the build clears it afterwards)
+        # kept in this process's environment on purpose: processes this step starts inherit it (the build clears it afterwards).
+        # INSTALL-HANDOFF (3.1.91): access tokens only, never a refresh token and never a person's Azure SQL token -- the
+        # hosting step's SQL connect signs the person in for SQL itself (the fallback below: the browser sign-in).
         if ($script:PimHandoff) {
             $script:PimHandoffFallback = $global:PIM_TokenProvider
             $global:PIM_TokenProvider = {

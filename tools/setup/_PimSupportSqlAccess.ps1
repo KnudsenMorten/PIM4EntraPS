@@ -189,7 +189,8 @@ function Invoke-PimSupportSqlReadOnlyUser {
         $consent = "$ConsentLevel".Trim().ToLowerInvariant()
         if (-not $consent) {
             $cur = ConvertTo-PimSupportJitLevel "$($st.consented)"
-            $consent = if ($st.read -and $cur -in @('troubleshoot', 'setup')) { $cur } else { 'troubleshoot' }
+            # SUPPORT-CONSENT-READ-SPLIT-1: a recorded read (Read only) is kept as read -- a re-run never moves it up to troubleshoot
+            $consent = if ($st.read -and $cur -in @('read', 'troubleshoot', 'setup')) { $cur } else { 'troubleshoot' }
         }
         $o.consented = $consent
         if (-not $ReadOnly) {
@@ -836,7 +837,7 @@ function Invoke-PimSupportSqlAccessGrant {
                 if (-not $problems.Count) {
                     $u = Invoke-PimSupportSqlReadOnlyUser -Sql $Sql -AppId $SupportAppId -DbUserName $DbUserName -ConsentLevel $ConsentLevel -SetBy 'Grant-PimSupportSqlAccess (existing installation)'
                     $res.user = $u
-                    if ($u.ok) { & $say "database user [$($u.userName)] (the Support app's client id, SID $sid): $(if ($u.created) { 'created' } elseif ($u.existed) { 'was already there' } else { 'in place' }), in $role only (read back); support access consent '$($u.consented)'$(if ($u.consented -eq 'setup') { ' -- admin rights only inside an open support session, at most 8 hours' })" 'Green' }
+                    if ($u.ok) { & $say "database user [$($u.userName)] (the Support app's client id, SID $sid): $(if ($u.created) { 'created' } elseif ($u.existed) { 'was already there' } else { 'in place' }), in $role only (read back); support access consent '$($u.consented)'$(if ("$($u.consented)" -eq 'setup') { ' -- admin rights only inside an open setup support session, for at most 8 hours' })" 'Green' }
                     else { $problems.Add("the database user was not put in place: $($u.problem)") }
                     $lt = Get-PimSupportSqlLegacyText -Legacy @($u.legacy) -SessionOpen ([bool]$u.sessionOpen)
                     if ($lt) { $warnings.Add($lt) }

@@ -228,6 +228,7 @@ function Open-PimSetupAdminSqlConnection {
         $global:PIM_SqlAccessToken = Get-PimRestToken -Resource 'https://database.windows.net' -ClientId $SqlAdminClientId -CertThumbprint $SqlAdminCertThumbprint -Force
     } else {
         $global:PIM_ClientSecret   = $SqlAdminClientSecret
+        $global:PIM_SetupSecretSession = $true   # SUPPORT-APP-1: a setup admin app's secret (refused in any runtime process)
         $global:PIM_SqlAccessToken = Get-PimRestToken -Resource 'https://database.windows.net' -ClientId $SqlAdminClientId -ClientSecret $SqlAdminClientSecret -Force
     }
     }

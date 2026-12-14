@@ -305,8 +305,10 @@ function Get-PimWakeJobSpec {
         elseif ($ri -match '(?i)/userAssignedIdentities/') { $uaIds[$ri] = @{} }
         $regs.Add([ordered]@{ server = "$(Get-PimWakeField $rg0 'server')"; identity = $ri })
     }
-    $timeout = 0; try { $timeout = [int](Get-PimWakeField $cfg 'replicaTimeout') } catch { $timeout = 0 }
-    if ($timeout -le 0) { $timeout = 3600 }
+    # JOB-RUN-LIMIT-FIX-1 (3.1.92, framework JOB-RUN-LIMIT): the wake job runs the ENGINE (customer data), so it is no timer
+    # job: always Azure's maximum 604,800 s -- never copied from the engine job (a short engine limit is no cap either).
+    # SUPERSEDED: "the engine job's replicaTimeout, 3600 when it has none".
+    $timeout = 604800
     $res0 = Get-PimWakeField $c0 'resources'
     $resources = [ordered]@{ cpu = 0.5; memory = '1Gi' }
     if ($res0 -and "$(Get-PimWakeField $res0 'memory')".Trim()) { $resources = [ordered]@{ cpu = [double](Get-PimWakeField $res0 'cpu'); memory = "$(Get-PimWakeField $res0 'memory')" } }

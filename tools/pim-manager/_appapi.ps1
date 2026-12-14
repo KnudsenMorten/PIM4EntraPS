@@ -472,19 +472,112 @@ function Add-PimManagerDefenderRoleCreateAction {
 
 function Test-PimSupportChangeSignedRequest {
     <#
-      PURE. SUPPORT-CHANGE-SIGNED-1 (owner decision 500b88c4, 2026-12-10) + SECURE-WEB-1 point 2: an APPLICATION caller's
-      change runs only on an Invardia-signed request PIM verifies itself; until the signer is live and PIM pins the
-      support-change key (shared helper 1.0.1, vendored byte for byte), EVERY such call is refused with a reason and nothing is
-      queued -- in every signed-request mode (there is no observe for app callers). -> @{ ok; code (the fixed code the caller
-      gets); reason (the full reason: the audit row only) }. The verifier replaces the second branch (3.1.90).
+      SUPPORT-CHANGE-SIGNED-1 (owner decision 500b88c4, 2026-12-10) + SECURE-WEB-1 point 2: an APPLICATION caller's change runs
+      only on an Invardia-signed request PIM verifies itself -- in every signed-request mode (there is no observe for app
+      callers). Gathers this install's facts and calls the verifier (engine/_shared/PIM-SupportChangeSigned.ps1,
+      Test-PimSupportChangeRequest): the header, the EXACT body bytes the gate read, this install's product / environment /
+      install ids (pim.Settings InvardiaEnvironmentId + InstallId), the recorded support level (pim.Settings
+      SupportConsentState, written by the updater only; 3.1.92: only while fresh, 48 h) and the nonce store (3.1.92:
+      pim.SignedTokenUse, one atomic claim per nonce / requestId -- Request-PimSupportChangeNonceClaim).
+      -> @{ ok; code (the fixed code the caller gets); reason (the full reason: the audit row only); requestId; requestedBy;
+      ticket; keyId }. Fails closed: no verifier loaded = refused.
     #>
-    param([AllowNull()]$Request, [string]$Mode = '')
+    param([AllowNull()]$Request, [string]$Mode = '', [string]$Action = '', [AllowNull()][System.Collections.IDictionary]$Target = @{}, [string]$BodyTicket = '',
+          [switch]$HeaderOnly)   # -HeaderOnly: only "is a signed request present" (the route asks it before the body is read)
     $hdr = ''
     try { if ($null -ne $Request -and $null -ne $Request.Headers) { $hdr = "$($Request.Headers['X-Invardia-Signed-Request'])".Trim() } } catch { $hdr = '' }
     if (-not $hdr) {
         return @{ ok = $false; code = 'signed-request-required'; reason = "support $Mode refused: no X-Invardia-Signed-Request -- an application change runs only on an Invardia-signed request (SUPPORT-CHANGE-SIGNED-1); nothing was queued" }
     }
-    return @{ ok = $false; code = 'signed-request-unverifiable'; reason = "support $Mode refused: PIM does not pin Invardia's support-change key yet, so the signed request cannot be verified (SUPPORT-CHANGE-SIGNED-1, fails closed); nothing was queued" }
+    if ($HeaderOnly) { return @{ ok = $true; code = ''; reason = '' } }
+    if (-not (Get-Command Test-PimSupportChangeRequest -ErrorAction SilentlyContinue)) {
+        return @{ ok = $false; code = 'signed-request-unverifiable'; reason = "support $Mode refused: the signed-request verifier is not loaded (SUPPORT-CHANGE-SIGNED-1, fails closed); nothing was queued" }
+    }
+    $sv = { param($n) $v = $null; try { $v = Get-PimManagerSetting -Name $n } catch { $v = $null }; $v }
+    # 3.1.92 release review: the updater's record (Get-PimSupportConsentStateSetting, never the engine's) counts only while it is
+    # FRESH -- the same 48 h rule as the support read; stale / no time = the level is not known = refused 'consent'
+    $lvl = Get-PimSupportChangeRecordedLevel -Record (& $sv 'SupportConsentState')
+    $inst = @{ product = (Get-PimSupportChangeProduct); environmentId = "$(& $sv 'InvardiaEnvironmentId')".Trim(); installId = "$(& $sv 'InstallId')".Trim() }
+    $bytes = if ($script:CurrentRequestAppBodyBytes -is [byte[]]) { [byte[]]$script:CurrentRequestAppBodyBytes } else { [byte[]]@() }
+    # 3.1.92 release review: the nonce + requestId are claimed in ONE SQL statement each (pim.SignedTokenUse, primary key) --
+    # never a read-modify-write of a pim.Settings list (two replicas could both have "claimed" it). A store that cannot take
+    # it throws -> the verifier refuses 'replay' (fails closed).
+    $claim = {
+        param($nonce, $requestId, $expiresAtUtc)
+        return [bool](Request-PimSupportChangeNonceClaim -ConnectionString "$script:PimSqlCs" -Nonce $nonce -RequestId $requestId -ExpiresAtUtc $expiresAtUtc)
+    }
+    $v = Test-PimSupportChangeRequest -Header $hdr -BodyBytes $bytes -Action $Action -Target $Target -Install $inst -ConsentLevel $lvl -BodyTicket $BodyTicket -ClaimNonce $claim
+    return $v
+}
+
+function Invoke-PimManagerSupportSetting {
+    <#
+      SUPPORT-SETTABLE-1 (owner decision 371072cf, 2026-12-08). Called by the Support route AFTER the signed request verified
+      (SUPPORT-CHANGE-SIGNED-1: action setting, target name = -Name; the customer's level troubleshoot or above). Then, in order
+      (the first failure answers, nothing is written):
+        1. -Name on the closed code-literal list (Get-PimManagerAppSupportSettableList) -- anything else 403, even when signed;
+        2. a support session open NOW (the updater's record) -- else 403;
+        3. SupportFixMode = auto -- 'approve' (the default) holds it for a person (409; settings have no proposal queue);
+        4. the value inside the setting's rule (tightening only; AdminDomain a verified domain of this tenant);
+      then the same stored shape the person's route writes, audited (support.setting, tier 3, the session, requestId,
+      requestedBy) and mailed to the alert recipients.
+    #>
+    param([Parameter(Mandatory)][string]$Name, [AllowNull()][object]$Value, [Parameter(Mandatory)][string]$Ticket, [string]$Reason = '',
+          [AllowNull()][object]$Signed, [Parameter(Mandatory)]$Response)
+    $actor = Get-PimManagerAppActor
+    $deny = {
+        param([int]$st, [string]$why, [string]$gate)
+        try { $null = Write-PimManagerAuditEvent -Action 'support.setting' -Target $Name -After ([ordered]@{ app = $actor; ticket = $Ticket; reason = $why; gate = $gate; requestId = "$(if ($Signed) { $Signed.requestId })" }) -Result $(if ($st -eq 409) { 'held' } else { 'denied' }) } catch { }
+        $null = Write-JsonResponse -Response $Response -Status $st -Body ([ordered]@{ ok = $false; gate = $gate; error = "$why. Nothing was changed." })
+        return $st
+    }
+    $list = Get-PimManagerAppSupportSettableList
+    if (-not $list.Contains($Name)) { return (& $deny 403 "'$Name' is not a setting support may change -- a person of this install changes it" 'not-settable') }
+    $sess = Test-PimManagerAppSupportSessionOpen -Record (Get-PimManagerSetting -Name 'SupportConsentState')
+    if (-not $sess.open) { return (& $deny 403 "Support may change this setting only inside an open support session ($($sess.reason))" 'support-session') }
+    if ((Get-PimManagerSupportFixMode) -ne 'auto') { return (& $deny 409 "This install has Invardia support changes approved by a person (SupportFixMode approve) -- an Admin or SuperAdmin makes this setting change in PIM Manager" 'support-fix-mode') }
+    $cur = $null
+    if ($Name -eq 'PendingSecondApprover') { $cur = "$(Get-PimManagerSetting -Name 'PendingSecondApprover')".Trim() }
+    $chk = Test-PimManagerAppSupportSettable -Name $Name -Value $Value -Current $cur
+    if (-not $chk.ok) { return (& $deny ([int]$chk.status) "$($chk.reason)" 'support-settable') }
+    $by = "app:$($actor.appId) (Invardia support, ticket $Ticket)"
+    $now = [datetime]::UtcNow.ToString('o')
+    $before = $null; $after = $null
+    try {
+        switch ($Name) {
+            'AdminDomain' {
+                $want = "$($chk.value)"
+                if ($want) {
+                    $doms = Get-PimManagerTenantDomains
+                    if (-not $doms.known) { return (& $deny 409 "This tenant's verified domains could not be read, so '$want' cannot be checked" 'admin-domain') }
+                    if (-not (@($doms.domains) | Where-Object { "$($_.id)" -ieq $want })) { return (& $deny 400 "'$want' is not a verified domain of this tenant" 'admin-domain') }
+                }
+                $ns = Get-PimManagerNamingSettings; $h = $ns.value
+                $before = "$($h['AdminAccountUpnSuffix'])".Trim()
+                $h['AdminAccountUpnSuffix'] = $(if ($want) { '@' + $want } else { $null })
+                $prevDom = $before.TrimStart('@')
+                if (-not $prevDom) { try { $prevDom = "$(Get-PimTenantDefaultDomain -Domains @((Get-PimManagerTenantDomains).domains))".Trim() } catch { $prevDom = '' } }
+                [void](Update-PimManagerAdminDomainHistory -Previous $prevDom -New $want)   # ACC-1, as the person's route
+                Set-PimManagerSetting -Name 'NamingConventions' -Value $h
+                if ($global:PIM_NamingConventions -is [System.Collections.IDictionary]) { $global:PIM_NamingConventions['AdminAccountUpnSuffix'] = $h['AdminAccountUpnSuffix'] }
+                $after = "$($h['AdminAccountUpnSuffix'])"
+            }
+            'PendingSecondApprover' { $before = $cur; $after = "$($chk.value)"; Set-PimManagerSettingObject -Name 'PendingSecondApprover' -Value $after }
+            'ApprovalSelfApprove' { $before = Get-PimManagerSetting -Name 'ApprovalSelfApprove'; $after = [ordered]@{ enabled = $false; by = $by; atUtc = $now }; Set-PimManagerSettingObject -Name 'ApprovalSelfApprove' -Value $after }
+            'GuardReleaseSecondPerson' { $before = Get-PimManagerSetting -Name 'GuardReleaseSecondPerson'; $after = [ordered]@{ enabled = $true; by = $by; atUtc = $now }; Set-PimManagerSettingObject -Name 'GuardReleaseSecondPerson' -Value $after }
+            'DiscoveryAutoCreate' { $before = Get-PimManagerSetting -Name 'DiscoveryAutoCreate'; $after = @{}; Set-PimManagerSetting -Name 'DiscoveryAutoCreate' -Value $after; $global:PIM_DiscoveryAutoCreate = $after }
+            'DemoMode' { $before = Get-PimManagerSetting -Name 'DemoMode'; $after = 'false'; Set-PimManagerSettingObject -Name 'DemoMode' -Value 'false'; $script:PimDemoConfigCache = $null; $script:PimDemoGroupCache = $null }
+        }
+    } catch {
+        try { Write-PimManagerAuditEvent -Action 'support.setting' -Target $Name -After ([ordered]@{ app = $actor; ticket = $Ticket; error = "$((("$($_.Exception.Message)") -split "`n")[0])" }) -Result 'error' } catch { }
+        Write-JsonResponse -Response $Response -Status 500 -Body @{ ok = $false; error = 'the setting was NOT saved' }; return 500
+    }
+    $line = "support set $Name to '$(if ($after -is [string]) { $after } else { $chk.value })'"
+    $mail = Send-PimManagerSupportChangeMail -Base "setting $Name" -Ticket $Ticket -Lines @($line) -Count 1 -Mode 'setting'
+    Write-PimManagerAuditEvent -Action 'support.setting' -Target $Name -Before $before -After ([ordered]@{ app = $actor; ticket = $Ticket; reason = $Reason; value = $after; tier = 3; settable = 'SUPPORT-SETTABLE-1'
+        session = "open until $($sess.untilUtc)"; requestId = "$(if ($Signed) { $Signed.requestId })"; requestedBy = "$(if ($Signed) { $Signed.requestedBy })"; mailQueued = [bool]$mail.queued }) -Result 'ok'
+    Write-JsonResponse -Response $Response -Status 200 -Body ([ordered]@{ ok = $true; setting = $Name; value = $chk.value; ticket = $Ticket; adminMail = $mail })
+    return 200
 }
 
 function Invoke-PimManagerSupportRoute {
@@ -492,29 +585,42 @@ function Invoke-PimManagerSupportRoute {
       POST /api/support/fix    { failureId | itemKey, fixId, reason }   SUPPORT-FIX-API-1 (12.30): a fix the failure catalog
                                                                        offers for THAT failure (Get-PimManagerAppSupportFixCatalog)
       POST /api/support/change { entity, rows, baseRowsHash, reason }  SUPPORT-DIRECT-GRANT-1: a tier-1 / tier-2 change
+      POST /api/support/change { setting, value, reason }               SUPPORT-SETTABLE-1: a setting on the closed list only
+      Every call carries X-Invardia-Signed-Request (SUPPORT-CHANGE-SIGNED-1), verified against THIS call before anything is read.
       The Support role only (the tag-discovered support app, enrolled by the updater). reason carries SUP-YYYY-NNNNN, else 400.
       SupportFixMode = approve: every call becomes a proposal a person of the install approves.
     #>
     param([Parameter(Mandatory)][ValidateSet('fix', 'change')][string]$Mode, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)]$Response)
     $a = $script:CurrentRequestApp
     if (-not $a -or "$($a.role)" -cne 'Support') { Write-JsonResponse -Response $Response -Status 403 -Body @{ ok = $false; error = 'This route is for the support application only.' }; return 403 }
-    # SUPPORT-CHANGE-SIGNED-1: the signed request first -- before the body is read, so a refused call queues and changes nothing.
-    # The caller gets the fixed code only (framework 12.32); the full reason goes to the audit the customer sees.
-    $sg = Test-PimSupportChangeSignedRequest -Request $Request -Mode $Mode
-    if (-not $sg.ok) {
-        try { Write-PimManagerAuditEvent -Action "support.$Mode" -Target 'support-change-signed' -After ([ordered]@{ app = (Get-PimManagerAppActor); code = "$($sg.code)"; reason = "$($sg.reason)" }) -Result 'denied' } catch { }
-        Write-JsonResponse -Response $Response -Status 403 -Body ([ordered]@{ ok = $false; code = "$($sg.code)"; error = 'Refused: a support change needs a request signed by Invardia. Nothing was changed.' }); return 403
+    # SUPPORT-CHANGE-SIGNED-1: no signed request = refused before the body is read (nothing queued, nothing changed).
+    $refuseSigned = {
+        param($sg)
+        try { Write-PimManagerAuditEvent -Action "support.$Mode" -Target 'support-change-signed' -After ([ordered]@{ app = (Get-PimManagerAppActor); code = "$($sg.code)"; reason = "$($sg.reason)"; requestId = "$($sg.requestId)"; requestedBy = "$($sg.requestedBy)"; ticket = "$($sg.ticket)" }) -Result 'denied' } catch { }
+        Write-JsonResponse -Response $Response -Status 403 -Body ([ordered]@{ ok = $false; code = "$($sg.code)"; error = 'Refused: a support change needs a request signed by Invardia. Nothing was changed.' })
     }
+    $sg0 = Test-PimSupportChangeSignedRequest -Request $Request -Mode $Mode -HeaderOnly
+    if (-not $sg0.ok) { & $refuseSigned $sg0; return 403 }
     $script:lastHeartbeat = Get-Date
     $body = $null; try { $body = Read-RequestJson -Request $Request } catch { Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = 'the request is not JSON' }; return 400 }
     # framework 12.32 T30: a strict schema -- an unknown field is refused, never ignored
-    $allowedKeys = @(Get-PimManagerAppSupportBodyKeys -Path ("/api/support/" + $Mode))
     $bodyKeys = @(Get-PimManagerAppDictEntries $body | ForEach-Object { $_.Name })
+    $isSetting = ($Mode -eq 'change' -and $bodyKeys -ccontains 'setting')   # SUPPORT-SETTABLE-1: { setting, value, reason }
+    $allowedKeys = @(Get-PimManagerAppSupportBodyKeys -Path ("/api/support/" + $Mode + $(if ($isSetting) { ':setting' } else { '' })))
     if ($null -eq $body -or $body -is [string] -or $body -is [array] -or @($bodyKeys | Where-Object { $_ -cnotin $allowedKeys }).Count) {
         Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = "the body may carry only: $($allowedKeys -join ', '). Nothing was changed." }; return 400
     }
     $reason = "$(Get-PimManagerAppBodyProp $body 'reason')".Trim()
     $ticket = Test-PimManagerAppSupportTicket -Reason $reason
+    # SUPPORT-CHANGE-SIGNED-1 point 5: verify the signed request against THIS call (action + target from the body, the body's
+    # bytes, its ticket) BEFORE anything is read or changed. The caller gets the fixed code only (framework 12.32); the full
+    # reason goes to the audit the customer sees. A verified request is audited with requestId + requestedBy (point 7).
+    $sgAction = 'fix'; $sgTarget = [ordered]@{}
+    if ($Mode -eq 'fix') { $sgTarget = [ordered]@{ fixId = "$(Get-PimManagerAppBodyProp $body 'fixId')".Trim(); failureId = "$(Get-PimManagerAppBodyProp $body 'failureId')".Trim(); itemKey = "$(Get-PimManagerAppBodyProp $body 'itemKey')".Trim() } }
+    else { $sgAction = 'setting'; $sgTarget = [ordered]@{ name = "$(Get-PimManagerAppBodyProp $body $(if ($isSetting) { 'setting' } else { 'entity' }))".Trim() } }
+    $sg = Test-PimSupportChangeSignedRequest -Request $Request -Mode $Mode -Action $sgAction -Target $sgTarget -BodyTicket "$ticket"
+    if (-not $sg.ok) { & $refuseSigned $sg; return 403 }
+    try { Write-PimManagerAuditEvent -Action "support.$Mode.signed" -Target 'support-change-signed' -After ([ordered]@{ app = (Get-PimManagerAppActor); requestId = "$($sg.requestId)"; requestedBy = "$($sg.requestedBy)"; ticket = "$($sg.ticket)"; keyId = "$($sg.keyId)"; action = $sgAction; target = $sgTarget }) -Result 'ok' } catch { }
     if (-not $ticket) { Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = 'reason must carry the support ticket id (SUP-YYYY-NNNNN). Nothing was changed.' }; return 400 }
     if (-not $script:PimSqlCs) { Write-JsonResponse -Response $Response -Status 409 -Body @{ ok = $false; error = 'no SQL store' }; return 409 }
     if ($Mode -eq 'fix') {
@@ -548,6 +654,10 @@ function Invoke-PimManagerSupportRoute {
             return [int]$fx.status
         }
         return (Invoke-PimManagerSupportCommit -Base $base -AfterRows @($fx.afterRows) -Current $cur -Ticket $ticket -Reason $reason -Mode "fix $fixId ($($item.code))" -FixId $fixId -IdemKey $idem -Response $Response)
+    }
+    # /api/support/change { setting, value, reason } -- SUPPORT-SETTABLE-1 (only a setting on the owner's closed list)
+    if ($isSetting) {
+        return (Invoke-PimManagerSupportSetting -Name "$($sgTarget['name'])" -Value (Get-PimManagerAppBodyProp $body 'value') -Ticket $ticket -Reason $reason -Signed $sg -Response $Response)
     }
     # /api/support/change
     $base = "$(Get-PimManagerAppBodyProp $body 'entity')".Trim()

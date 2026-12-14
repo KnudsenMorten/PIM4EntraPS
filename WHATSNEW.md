@@ -1,5 +1,36 @@
 # What's new in PIM Manager
 
+## 3.1.92 · 2026-12-13 · Fix-only
+
+Security hardening for support access, changes and jobs.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Support changes need a signed request** - A change made by Invardia support is carried out only when it comes with a signed request that PIM Manager checks first.
+- **Read-only support access for private installations** - On a private installation, support can read diagnostic information through a separate read-only identity with only the rights it needs. Every read is recorded in your installation.
+- **Jobs that hang are stopped** - A job run that makes no progress for a long time is stopped, so it never blocks the next run or an update. A new setup check shows that every job has its designed time limit.
+- **Rollbacks only on a signed release** - PIM Manager returns to an earlier version only when Invardia's signed release for your installation marks the rollback.
+- **Smaller fixes** - When signed requests are enforced, each change needs a fresh sign-in, which your session renews itself; a script reusing one is refused. Reading is unaffected. Read consent gives support read-only access. Job history shows the newest finished run per version.
+
+## 3.1.91 · 2026-12-12 · Fix-only
+
+Security hardening for updates, sign-ins and licences.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security updates never stop a running job** - A security update lets a running job finish on its current version. The next run uses the update.
+- **Updates come from Invardia's signed release** - Every part of PIM Manager, including the hybrid worker, takes its update channel and version from Invardia's signed release for your installation.
+- **Services sign in with certificates or managed identities** - PIM Manager's services sign in with certificates or managed identities, never with stored client secrets.
+- **Smaller fixes** - The edition always follows your signed licence. When you install for managed tenants, the database step asks you to sign in once more with Microsoft's standard sign-in.
+
 ## 3.1.90 · 2026-12-12 · Fix-only
 
 A security fix for the hybrid worker server, and clearer names for two installation identities.
@@ -280,7 +311,7 @@ The 15-minute security update check starts at your installation's first nightly 
 
 ### New features
 
-- **Security check starts with the nightly update** - From its first nightly update on this version, PIM Manager checks every 15 minutes for a security image update released to its ring and applies it at once. Afterwards only the images still in use are kept.
+- **Security check starts with the nightly update** - From its first nightly update on this version, PIM Manager checks every 15 minutes for a released security image update and applies it at once. Afterwards only the images still in use are kept.
 
 ### Fixes
 
@@ -292,7 +323,7 @@ PIM Manager checks every 15 minutes for a security update of its images and appl
 
 ### New features
 
-- **Security updates within 15 minutes** - PIM Manager now checks every 15 minutes for a security image update released to its ring and applies it at once, separately from normal updates. After each update only the images still in use are kept.
+- **Security updates within 15 minutes** - PIM Manager now checks every 15 minutes for a released security image update and applies it at once, separately from normal updates. After each update only the images still in use are kept.
 
 ### Fixes
 

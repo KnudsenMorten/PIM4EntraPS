@@ -135,6 +135,13 @@ function New-PimSqlConnection {
             $sqlCid = if ($global:PIM_SqlClientId)     { $global:PIM_SqlClientId }     else { $global:PIM_ClientId }
             $sqlSec = if ($global:PIM_SqlClientSecret) { $global:PIM_SqlClientSecret } else { $global:PIM_ClientSecret }
             $sqlThumb = if ($global:PIM_SqlCertThumbprint) { $global:PIM_SqlCertThumbprint } else { $global:PIM_CertThumbprint }
+            # 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1: the store is opened by the runtime too, and the runtime never signs in
+            # with a client secret. A secret is used here ONLY inside a setup sign-in (the Invardia Support app / a setup
+            # admin app) -- anything else is REFUSED with the reason, never quietly turned into another identity.
+            if ("$sqlSec".Trim() -and (Get-Command Test-PimClientSecretAllowed -ErrorAction SilentlyContinue)) {
+                $sqlSecOk = Test-PimClientSecretAllowed -Source global
+                if (-not $sqlSecOk.ok) { throw "PIM store auth REFUSED a client secret for SQL: $($sqlSecOk.reason)" }
+            }
             $explicitSpn = [bool]("$sqlCid".Trim()) -and ([bool]("$sqlSec".Trim()) -or [bool]("$sqlThumb".Trim()))
 
             # 🔴 §52.18 -- REUSE THE TOKEN, OR EVERY CONNECTION GETS ITS OWN POOL.
@@ -169,7 +176,7 @@ function New-PimSqlConnection {
                 $miIdLabel = if ($global:PIM_ManagedIdentityClientId) { "user-assigned $($global:PIM_ManagedIdentityClientId)" }
                              elseif ($env:PIM_ManagedIdentityClientId) { "user-assigned $($env:PIM_ManagedIdentityClientId)" } else { 'default (system, or the only one attached)' }
                 $credKind = if ("$sqlSec".Trim()) { 'secret' } elseif ("$sqlThumb".Trim()) { "cert $sqlThumb" }
-                            elseif ($env:AZURE_CLIENT_SECRET) { 'secret via $env:AZURE_CLIENT_SECRET (NOT counted by $explicitSpn)' } else { 'none' }
+                            elseif ($env:AZURE_CLIENT_SECRET) { '$env:AZURE_CLIENT_SECRET is set and REFUSED (never a runtime credential, IDENTITY-TIERS-1)' } else { 'none' }
                 $__sap = ("  [sql] auth plan: explicitSpn={0} sqlClientId='{1}' credential={2} | MI available={3} identity={4}" -f `
                                 $explicitSpn, "$sqlCid", $credKind, $miAvail, $miIdLabel)
                 # §100.46: in the tick a start-up diagnostic (printed on change / first of the day / PIM_LOG_VERBOSE=1)
@@ -228,7 +235,7 @@ function New-PimSqlConnection {
                 # itself. That is exactly how a container ends up presenting the ENGINE SPN to SQL
                 # while every log line suggests managed identity -- so it names the source too.
                 try { $tok = Get-PimRestToken -Resource 'https://database.windows.net' -ClientId $sqlCid -ClientSecret $sqlSec -CertThumbprint $sqlThumb
-                      if ($tok -and -not $script:PimSqlSourceLogged) { $script:PimSqlSourceLogged = $true; Write-Host -ForegroundColor DarkGray "  [sql] token source: FALLBACK SPN $sqlCid (credential resolved inside Get-PimRestToken, e.g. \$env:AZURE_CLIENT_SECRET)" } }
+                      if ($tok -and -not $script:PimSqlSourceLogged) { $script:PimSqlSourceLogged = $true; Write-Host -ForegroundColor DarkGray "  [sql] token source: FALLBACK SPN $sqlCid (credential resolved inside Get-PimRestToken -- a certificate; a secret is refused)" } }
                 catch { Write-Warning "  [sql] SPN token failed: $($_.Exception.Message)" }
             }
             if (-not $tok) { Write-Warning '  [sql] NO TOKEN was obtained by any branch -- the connection will present no credential.' }

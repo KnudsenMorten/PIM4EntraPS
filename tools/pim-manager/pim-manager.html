@@ -5550,13 +5550,14 @@
     accountsState.busy = upn;
     renderAccounts();
     try {
-      const r = await pimAuthRetry(() => fetch('/api/admin-tap/reset', {
+      // 3.1.92: a write -- its own fresh sign-in token, one write at a time (pimWriteGate)
+      const r = await pimAuthRetry(async () => { const wg = await pimWriteGate('POST', '/api/admin-tap/reset'); try { return await fetch('/api/admin-tap/reset', {
         method: 'POST',
         // Same defect as the admin-tap READ: a bare fetch with no session token is answered 401,
         // and the panel then blames TAP rather than the stale page.
-        headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-PIM-Token': PIM_TOKEN },
+        headers: Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'X-PIM-Token': PIM_TOKEN }, wg.headers),
         body: JSON.stringify({ userPrincipalName: upn })
-      }));
+      }); } finally { wg.release(); } });
       const d = await r.json();
       try { refreshQueueBadge(); } catch (_) {}
       accountsState.busy = '';
@@ -23782,6 +23783,48 @@
       .then(ok => { _pimRefreshing = null; if (!ok) pimHaltForSignIn(); return ok; });
     return _pimRefreshing;
   }
+  // ONE-TOKEN-ONE-ROW (Invardia 2026-12-12; framework 12.11f item 2: one ID token backs ONE request row). Before each write
+  // (never the heartbeat) the page asks the built-in sign-in for a fresh token in the background, with NO prompt
+  // (/.auth/refresh, offline_access at sign-in), so the write carries a NEW X-MS-TOKEN-AAD-ID-TOKEN. Only while signed requests
+  // are on (the server names the mode in X-PIM-Signed-Requests). A failed refresh never halts the page here: it is SAID to the
+  // server (X-PIM-Signin-Refresh: failed) -- in enforce the server refuses the write ("Reload the page and try again."), in
+  // observe it records it as today. A batch committed in ONE click is one write: one row, one token.
+  // 'var', never 'let': api() can run before this line is reached (see pimAuthHalted).
+  var pimSignedRequestMode = '';
+  function pimNeedsFreshSignIn(method, path) {
+    return method !== 'GET' && path !== '/api/heartbeat' && pimAuthMode === 'builtin' && !!pimSignedRequestMode && pimSignedRequestMode !== 'off';
+  }
+  // 3.1.92 fix round 2: the write lock is held across this renewal, so it never waits longer than 15 s -- a renewal that
+  // hangs is aborted, counted as failed (X-PIM-Signin-Refresh: failed) and the lock is released
+  var PIM_WRITE_REFRESH_TIMEOUT_MS = 15000;
+  function pimFreshSignInForWrite() {
+    if (_pimRefreshing) return _pimRefreshing;   // a renewal already under way gives the new token too
+    const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+    const tmr = ctl ? setTimeout(() => { try { ctl.abort(); } catch (_) { } }, PIM_WRITE_REFRESH_TIMEOUT_MS) : null;
+    const opt = { method: 'GET', credentials: 'same-origin', headers: { 'Accept': 'application/json' } };
+    if (ctl) opt.signal = ctl.signal;
+    return fetch('/.auth/refresh', opt)
+      .then(r => r.ok, () => false)
+      .then(ok => { if (tmr) clearTimeout(tmr); return ok; });
+  }
+  // SECURITY-BASELINE-1 v4 point 2 (3.1.92): the server CLAIMS each write's token once (a second use = 401 'token-reused' in
+  // enforce). Writes therefore go ONE AT A TIME while signed requests are on: each takes its own fresh sign-in, then sends,
+  // and only then may the next write renew -- two writes started together (a stage + an approval, a save + a setting) never
+  // share one token. pimWriteGate(method, path) -> { headers, release }; release() runs when the write has its answer.
+  var _pimWriteLock = Promise.resolve();
+  async function pimWriteGate(method, path) {
+    const g = { headers: {}, release: function () { } };
+    if (!pimNeedsFreshSignIn(method, path)) return g;
+    const prev = _pimWriteLock;
+    let rel = null;
+    _pimWriteLock = new Promise(res => { rel = res; });
+    g.release = function () { if (rel) { const r0 = rel; rel = null; r0(); } };
+    try { await prev; } catch (_) { }
+    let freshOk = false;
+    try { freshOk = await pimFreshSignInForWrite(); } catch (_) { freshOk = false; }
+    if (!freshOk) g.headers['X-PIM-Signin-Refresh'] = 'failed';
+    return g;
+  }
   // SIGNIN-RENEW-2 (a): the end of the ACCESS token the platform sends to the Manager, read from its own 'exp' claim
   // (base64url JWT payload; read only, never validated here -- the server validates it). /.auth/me's expires_on is the
   // sign-in session's end, not the access token's, so it is the fallback only when no access token is present.
@@ -23931,17 +23974,32 @@
       opts.headers['Content-Type'] = 'application/json; charset=utf-8';
       opts.body = JSON.stringify(body);
     }
+    // ONE-TOKEN-ONE-ROW: a fresh sign-in token before this write (no prompt); a failed refresh is said to the server.
+    // 3.1.92: writes go one at a time (pimWriteGate) so each carries its OWN token; the lock is released once it has its answer
+    let wg = { headers: {}, release: function () { } };
+    try { wg = await pimWriteGate(method, path); } catch (_) { }
+    for (const hk in wg.headers) opts.headers[hk] = wg.headers[hk];
     let r, text;
     try {
       r = await fetch(path, opts);
+      try { const srm = r.headers && r.headers.get && r.headers.get('X-PIM-Signed-Requests'); if (srm) pimSignedRequestMode = String(srm); } catch (_) { }
       text = await r.text();
     } catch (e) {
       throw new Error('API ' + method + ' ' + path + ' failed: ' + (e.name === 'AbortError' ? 'timed out after ' + Math.round(timeoutMs / 1000) + 's (server busy or connection lost -- retry)' : e.message));
     } finally {
       clearTimeout(timer);
+      wg.release();
     }
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch (_) { data = { raw: text }; }
+    // SECURITY-BASELINE-1 v4 point 2 (3.1.92): the server refused a token that was already used (enforce, 401 'token-reused':
+    // nothing ran) -- renew the sign-in and send the write ONCE more with its own new token; never the stale-page banner
+    if (r.status === 401 && data && data.code === 'token-reused') {
+      if (!(opts2 && opts2._tokenRetried)) return api(method, path, body, Object.assign({}, opts2 || {}, { _tokenRetried: true }));
+      const eT = new Error(String(data.error || 'Reload the page and try again.'));
+      eT.status = 401; eT.data = data; eT.reloadPage = true;
+      throw eT;
+    }
     if (!r.ok) {
       // 🔴 A 401 IS A STALE PAGE, NOT A BROKEN FEATURE -- and every panel was reporting it as one.
       // The session token is `[Guid]::NewGuid()` minted ONCE PER MANAGER PROCESS and baked into the
@@ -25246,7 +25304,8 @@
     const btn = document.getElementById('pimExportBtn');
     if (btn) { btn.disabled = true; btn.textContent = 'Exporting...'; }
     try {
-      const resp = await pimAuthRetry(() => fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-PIM-Token': PIM_TOKEN }, body: JSON.stringify(payload) }));
+      // 3.1.92: a POST -- its own fresh sign-in token, one write at a time (pimWriteGate)
+      const resp = await pimAuthRetry(async () => { const wg = await pimWriteGate('POST', '/api/export'); try { return await fetch('/api/export', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'X-PIM-Token': PIM_TOKEN }, wg.headers), body: JSON.stringify(payload) }); } finally { wg.release(); } });
       if (!resp.ok) {
         let b = null; try { b = await resp.json(); } catch (_) { b = null; }
         throw new Error(resp.status === 401 ? http401Message(b) : ((b && b.error) || ('HTTP ' + resp.status)));

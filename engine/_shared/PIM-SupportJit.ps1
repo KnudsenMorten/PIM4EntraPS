@@ -2,12 +2,14 @@
 #
 # THE MODEL (4c, SI's #1021 design -- one text for every product):
 #   * CONSENT, write-protected: [pimsupport].[Consent] holds the Support app's id (its SID is derived from it) and the level
-#     the customer consented to (none | troubleshoot | setup -- OPEN-01 v2, from Invardia's consent channel; v1's read /
+#     the customer consented to (none | read | troubleshoot | setup -- OPEN-01 v2; v5 read is its own level, from Invardia's consent channel; v1's read /
 #     owner are mapped to troubleshoot / setup, never widened). Only an owner-level principal writes it: the schema is dbo's,
 #     no product role has DML on it, ALTER on the schema is DENIED to public. Never from the request, never from a table the
 #     engine identity can update. The level granted = the LOWER of the requested and the consented level.
-#     troubleshoot / setup = the STANDING read-only user in pim_support_read (SELECT on the schemas pim + platform only);
+#     read / troubleshoot / setup = the STANDING read-only user in pim_support_read (SELECT on the schemas pim + platform only);
 #     setup also = db_owner while a support session is open (at most 8 h); none = no Support database user at all.
+#     v4 (framework SHARED-METHOD-1 pick 6, 2026-12-08): troubleshoot = READ-ONLY, never db_owner -- db_owner ONLY for
+#     consent setup AND a setup support session (at most 8 h); a troubleshoot session or a session above the consent never.
 #     WHO DECIDES (framework "SUPPORT ACCESS" point 2): the UPDATER, from Invardia's consent channel, and the in-network
 #     database job applies it -- never the engine (it only sweeps an ended grant).
 #   * MARKERS: [pimsupport].[GrantMarker], ONE row per database per ROLE ADDED, written in the SAME transaction as the role
@@ -40,7 +42,15 @@ Set-StrictMode -Off
 function Get-PimSupportJitSchemaName { <# PURE. The schema of the support-access objects (a literal). #> return 'pimsupport' }
 # v2 (OPEN-01, Invardia consent channel 2026-11-04): levels none | troubleshoot | setup, the read-only role pim_support_read,
 # at most 8 hours, an exact end (@UntilUtc). A new mark re-creates (and re-signs) every procedure of an install on v1.
-function Get-PimSupportJitVersionMark { <# PURE. The version line every procedure carries (a literal). #> return 'pim-support-jit v2' }
+# v3 -- SUPERSEDED by v4 (kept as history only; the v3 rule is NOT in force): usp_SupportGrant took @SessionLevel and, under
+# consent troubleshoot OR setup, a support session at or BELOW the consent opened db_owner. v4 withdrew that for troubleshoot.
+# v4 (framework SHARED-METHOD-1 pick 6, settled 2026-12-08: "Troubleshoot = READ-ONLY (PIM), never db_owner"): @SessionLevel
+# stays, but db_owner ONLY for consent setup AND a setup session; a troubleshoot session / consent is read only.
+# v5 (SUPPORT-CONSENT-READ-SPLIT-1, 3.1.92): the consent table also holds 'read' (Read only; the CHECK grows through the
+# migration in Get-PimSupportJitTableSql), and usp_SupportGrant refuses the admin access for consent read in TWO places (the
+# level decision and the admin block) -- defence in depth beside the updater. The new mark re-creates + re-signs the
+# procedures on every install still on v4 (the consent job's install step runs on every consent action).
+function Get-PimSupportJitVersionMark { <# PURE. The version line every procedure carries (a literal). #> return 'pim-support-jit v5' }
 function Get-PimSupportJitSignerPrefix { <# PURE. The name prefix of the signing certificate (a literal). #> return 'pimsupport_signer' }
 function Get-PimSupportJitProcedureNames { <# PURE. The three signed procedures (literals). #> return @('usp_SupportGrant', 'usp_SupportRevoke', 'usp_SupportState') }
 function Get-PimSupportJitAdminRole { <# PURE. The role a setup-level grant adds inside an open support session (a literal). #> return 'db_owner' }
@@ -51,28 +61,39 @@ function Get-PimSupportJitLegacyReadOnlyRole { <# PURE. The read-only role of v1
 function Get-PimSupportJitDefaultHours { <# PURE. The default length of a grant (a literal). #> return 8 }
 function Get-PimSupportJitMaxHours { <# PURE. The longest a grant may run: 8 h from its open (framework point 1, a literal). #> return 8 }
 function Get-PimSupportJitNotSetUpText { <# PURE. The plain state of an install without the support-session step (a literal). #> return 'time-limited support access is not set up on this install' }
-function Get-PimSupportJitLevels { <# PURE. The consent / request levels, lowest first (literals; Invardia's consent channel). #> return @('none', 'troubleshoot', 'setup') }
+function Get-PimSupportJitLevels { <# PURE. The consent levels, lowest first (literals; Invardia's consent channel; v5 + read). #> return @('none', 'read', 'troubleshoot', 'setup') }
 
 function ConvertTo-PimSupportJitLevel {
     <#
-      PURE. A level as this module uses it: none | troubleshoot | setup. The v1 words are MAPPED, never widened:
-      read -> troubleshoot (read-only), owner -> setup (admin only inside an open support session). Anything else -> ''.
+      PURE. A level as this module uses it: none | read | troubleshoot | setup. v5 (SUPPORT-CONSENT-READ-SPLIT-1): read is
+      its own level (Read only = the standing read-only user, never admin) -- no longer folded into troubleshoot. The v1 word
+      owner is MAPPED, never widened: owner -> setup (admin only inside an open setup session). Anything else -> ''.
     #>
     param([AllowNull()][string]$Level)
     $l = "$Level".Trim().ToLowerInvariant()
-    switch ($l) { 'read' { return 'troubleshoot' } 'owner' { return 'setup' } }
+    switch ($l) { 'owner' { return 'setup' } }
     if ($l -in @(Get-PimSupportJitLevels)) { return $l }
     return ''
 }
 
 function Get-PimSupportJitLowerLevel {
-    # PURE. The LOWER of two levels (none < troubleshoot < setup; v1 words mapped); anything unknown counts as none. The
+    # PURE. The LOWER of two levels (none < read < troubleshoot < setup; v1 owner mapped); anything unknown counts as none. The
     # procedure decides the same.
     param([AllowNull()][string]$Requested, [AllowNull()][string]$Consented)
     $lv = @(Get-PimSupportJitLevels)
     $a = [Array]::IndexOf($lv, (ConvertTo-PimSupportJitLevel $Requested)); $b = [Array]::IndexOf($lv, (ConvertTo-PimSupportJitLevel $Consented))
     if ($a -lt 0 -or $b -lt 0) { return 'none' }
     return $lv[[Math]::Min($a, $b)]
+}
+
+function Test-PimSupportJitSessionWithinConsent {
+    # PURE. May a support session at -Session open the admin access (db_owner) under the consent -Consent? Framework
+    # SHARED-METHOD-1 pick 6 (settled 2026-12-08): "Troubleshoot = READ-ONLY (PIM), never db_owner (least privilege)" --
+    # ONLY consent setup AND session setup. A troubleshoot session or consent, a session above the consent, none, read, an
+    # unknown word, empty = $false. usp_SupportGrant (v4) decides the same.
+    param([AllowNull()][string]$Session, [AllowNull()][string]$Consent)
+    $s = "$Session".Trim().ToLowerInvariant(); $c = "$Consent".Trim().ToLowerInvariant()
+    return ($s -eq 'setup' -and $c -eq 'setup')
 }
 
 function Test-PimSupportJitUserName {
@@ -125,7 +146,7 @@ IF OBJECT_ID(N'[$s].[Consent]') IS NULL
         Id           TINYINT          NOT NULL CONSTRAINT PK_PimSupportConsent PRIMARY KEY CONSTRAINT CK_PimSupportConsent_One CHECK (Id = 1),
         SupportAppId UNIQUEIDENTIFIER NOT NULL,
         UserName     SYSNAME          NOT NULL,
-        ConsentLevel NVARCHAR(20)     NOT NULL CONSTRAINT CK_PimSupportConsent_Level CHECK (ConsentLevel IN (N'none', N'troubleshoot', N'setup')),
+        ConsentLevel NVARCHAR(20)     NOT NULL CONSTRAINT CK_PimSupportConsent_Level CHECK (ConsentLevel IN (N'none', N'read', N'troubleshoot', N'setup')),
         SetUtc       DATETIME2(0)     NOT NULL,
         SetBy        NVARCHAR(120)    NOT NULL);
 IF OBJECT_ID(N'[$s].[GrantMarker]') IS NULL
@@ -156,7 +177,22 @@ BEGIN
     EXEC(N'UPDATE [$s].[Consent] SET ConsentLevel = CASE ConsentLevel WHEN N''read'' THEN N''troubleshoot'' WHEN N''owner'' THEN N''setup'' WHEN N''troubleshoot'' THEN N''troubleshoot'' WHEN N''setup'' THEN N''setup'' ELSE N''none'' END;');
     EXEC(N'ALTER TABLE [$s].[Consent] ADD CONSTRAINT [CK_PimSupportConsent_Level] CHECK (ConsentLevel IN (N''none'', N''troubleshoot'', N''setup''));');
 END
+-- MIGRATION v2 -> v5 (SUPPORT-CONSENT-READ-SPLIT-1): the CHECK also allows 'read' (Read only), so the database records it as
+-- itself instead of troubleshoot. Only the allowed words grow; no row changes. Idempotent: skipped once the CHECK names 'read'.
+IF OBJECT_ID(N'[$s].[Consent]') IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'[$s].[Consent]') AND name = N'CK_PimSupportConsent_Level' AND definition LIKE N'%''read''%')
+BEGIN
+    IF OBJECT_ID(N'[$s].[CK_PimSupportConsent_Level]', N'C') IS NOT NULL EXEC(N'ALTER TABLE [$s].[Consent] DROP CONSTRAINT [CK_PimSupportConsent_Level];');
+    EXEC(N'ALTER TABLE [$s].[Consent] ADD CONSTRAINT [CK_PimSupportConsent_Level] CHECK (ConsentLevel IN (N''none'', N''read'', N''troubleshoot'', N''setup''));');
+END
 "@
+}
+
+function Get-PimSupportJitTokenTables {
+    <# PURE. LITERAL. 3.1.92 release review (SECURITY-BASELINE-1 point 2 / PRIVATE-SUPPORT-READ-1 3e): the tables that hold a
+       sign-in token, a token's hash or a signed-request nonce -- the standing read role holds an explicit DENY SELECT on each
+       (its schema SELECT on pim never reaches them). #>
+    return @('SignedRequests', 'SignedTokenUse')
 }
 
 function Get-PimSupportJitReadRoleSql {
@@ -164,6 +200,9 @@ function Get-PimSupportJitReadRoleSql {
       PURE. The standing read role (framework "SUPPORT ACCESS" point 1): pim_support_read, owned by dbo, SELECT on the
       product schemas pim + platform and NOTHING else (a right it holds on anything else is taken back). Idempotent; run
       only by the support-session step (an owner-level sign-in) -- never by the engine or the updater.
+      3.1.92 release review: plus an explicit DENY SELECT on pim's token tables (Get-PimSupportJitTokenTables: the raw sign-in
+      tokens of pim.SignedRequests, the claims of pim.SignedTokenUse) -- a DENY beats the schema GRANT; the take-back keeps
+      exactly those DENYs and nothing else.
     #>
     $r = Get-PimSupportJitReadOnlyRole
     $l = New-Object System.Collections.Generic.List[string]
@@ -172,15 +211,18 @@ function Get-PimSupportJitReadRoleSql {
         $l.Add("IF SCHEMA_ID(N'$sc') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 3 AND major_id = SCHEMA_ID(N'$sc') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND permission_name = N'SELECT' AND state = 'G') EXEC(N'GRANT SELECT ON SCHEMA::[$sc] TO [$r];');")
     }
     $in = (@(Get-PimSupportJitReadSchemas) | ForEach-Object { "N'$_'" }) -join ', '
+    $tin = (@(Get-PimSupportJitTokenTables) | ForEach-Object { "N'$_'" }) -join ', '
     $l.Add(@"
--- nothing else: any other right the role holds is taken back (class 0 database, 1 object, 3 schema)
+-- nothing else: any other right the role holds is taken back (class 0 database, 1 object, 3 schema) -- except the DENY SELECT on
+-- pim's token tables (3.1.92), set again just below
 DECLARE @x NVARCHAR(400), @t NVARCHAR(400);
 DECLARE p CURSOR LOCAL FAST_FORWARD FOR
     SELECT CASE dp.class WHEN 0 THEN N'' WHEN 1 THEN N' ON OBJECT::' + QUOTENAME(OBJECT_SCHEMA_NAME(dp.major_id)) + N'.' + QUOTENAME(OBJECT_NAME(dp.major_id))
                          WHEN 3 THEN N' ON SCHEMA::' + QUOTENAME(SCHEMA_NAME(dp.major_id)) END, dp.permission_name
       FROM sys.database_permissions dp
      WHERE dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND dp.class IN (0, 1, 3) AND dp.permission_name <> N'CONNECT'
-       AND NOT (dp.class = 3 AND dp.permission_name = N'SELECT' AND dp.state = 'G' AND SCHEMA_NAME(dp.major_id) IN ($in));
+       AND NOT (dp.class = 3 AND dp.permission_name = N'SELECT' AND dp.state = 'G' AND SCHEMA_NAME(dp.major_id) IN ($in))
+       AND NOT (dp.class = 1 AND dp.permission_name = N'SELECT' AND dp.state = 'D' AND OBJECT_SCHEMA_NAME(dp.major_id) = N'pim' AND OBJECT_NAME(dp.major_id) IN ($tin));
 OPEN p; FETCH NEXT FROM p INTO @t, @x;
 WHILE @@FETCH_STATUS = 0
 BEGIN
@@ -189,6 +231,9 @@ BEGIN
 END
 CLOSE p; DEALLOCATE p;
 "@)
+    foreach ($tt in @(Get-PimSupportJitTokenTables)) {
+        $l.Add("IF OBJECT_ID(N'pim.$tt') IS NOT NULL EXEC(N'DENY SELECT ON OBJECT::[pim].[$tt] TO [$r];');")
+    }
     return ($l -join "`n")
 }
 
@@ -207,25 +252,37 @@ CREATE OR ALTER PROCEDURE [$s].[usp_SupportGrant]
     @Reason   NVARCHAR(120) = NULL,
     @Ticket   NVARCHAR(40)  = NULL,
     @OpenedBy NVARCHAR(120) = NULL,
-    @UntilUtc DATETIME2(0)  = NULL
+    @UntilUtc DATETIME2(0)  = NULL,
+    @SessionLevel NVARCHAR(20) = NULL
 AS
 BEGIN
     -- $m -- framework SECAUDIT-1a 4c + "SUPPORT ACCESS" points 1-2. NO principal parameter: the Support app and its
     -- consented level come from [$s].[Consent] (written only by the support-session step, from Invardia's answer).
-    -- troubleshoot = the STANDING read-only user (pim_support_read) only; setup = that + db_owner until the end, at most
-    -- 8 h after the open -- never longer, also when an open grant is extended.
+    -- @Level troubleshoot = the STANDING read-only user (pim_support_read) only; @Level setup = that + db_owner until the
+    -- end, at most 8 h after the open -- never longer, also when an open grant is extended. WHEN db_owner is given:
+    --   @SessionLevel NULL (a manual grant): only under consent setup (as v2).
+    --   @SessionLevel troubleshoot | setup (the support session's level; v4, framework SHARED-METHOD-1 pick 6 2026-12-08:
+    --   troubleshoot = READ-ONLY, never db_owner): ONLY consent setup AND session setup; a troubleshoot session, or a
+    --   session above the consent, gets the read-only user only.
+    --   v5 (SUPPORT-CONSENT-READ-SPLIT-1): consent read (Read only) = the read-only user only, whatever is asked and whatever
+    --   session is open -- refused in the level decision AND again at the admin block (defence in depth beside the updater).
     SET NOCOUNT ON; SET XACT_ABORT ON;
     DECLARE @app UNIQUEIDENTIFIER, @user SYSNAME, @consent NVARCHAR(20), @sid VARBINARY(16), @granted NVARCHAR(20),
             @now DATETIME2(0) = SYSUTCDATETIME(), @until DATETIME2(0), @grant UNIQUEIDENTIFIER = NEWID(), @s NVARCHAR(400),
             @pre BIT, @added INT = 0, @extended INT = 0;
     SELECT @app = SupportAppId, @user = UserName, @consent = ConsentLevel FROM [$s].[Consent] WHERE Id = 1;
-    IF @app IS NULL OR @consent IS NULL OR @consent NOT IN (N'troubleshoot', N'setup')
+    IF @app IS NULL OR @consent IS NULL OR @consent NOT IN (N'read', N'troubleshoot', N'setup')
         THROW 51101, N'usp_SupportGrant: no consent to support access is recorded in this database.', 1;
     IF @Level IS NULL OR @Level NOT IN (N'troubleshoot', N'setup') THROW 51102, N'usp_SupportGrant: the level must be troubleshoot or setup.', 1;
     IF @Hours IS NULL OR @Hours < 1 OR @Hours > 8 THROW 51103, N'usp_SupportGrant: the hours must be 1 to 8.', 1;
     IF DATABASE_PRINCIPAL_ID(N'pim_support_read') IS NULL THROW 51105, N'usp_SupportGrant: the read role pim_support_read is missing -- run the support-session step.', 1;
-    -- the LOWER of the requested and the consented level
-    SET @granted = CASE WHEN @Level = N'setup' AND @consent = N'setup' THEN N'setup' ELSE N'troubleshoot' END;
+    IF @SessionLevel IS NOT NULL AND @SessionLevel NOT IN (N'troubleshoot', N'setup') THROW 51107, N'usp_SupportGrant: the session level must be troubleshoot or setup.', 1;
+    -- the admin access only when asked (@Level setup) AND consent setup AND (no session level, or a setup session);
+    -- troubleshoot is read only, never db_owner (least privilege); v5: consent read is read only FIRST, before any other branch
+    SET @granted = CASE WHEN @consent = N'read' THEN N'read'
+                        WHEN @Level = N'setup' AND @SessionLevel IS NULL AND @consent = N'setup' THEN N'setup'
+                        WHEN @Level = N'setup' AND @SessionLevel = N'setup' AND @consent = N'setup' THEN N'setup'
+                        ELSE N'troubleshoot' END;
     SET @until = DATEADD(HOUR, @Hours, @now);
     IF @UntilUtc IS NOT NULL
     BEGIN
@@ -244,7 +301,8 @@ BEGIN
     SELECT @user = name FROM sys.database_principals WHERE sid = @sid;
     IF ISNULL(IS_ROLEMEMBER(N'pim_support_read', @user), 0) = 0
     BEGIN SET @s = N'ALTER ROLE [pim_support_read] ADD MEMBER ' + QUOTENAME(@user) + N';'; EXEC sys.sp_executesql @s; END
-    IF @granted = N'setup'
+    -- v5 defence in depth: the admin block runs ONLY under consent setup, checked again here (never under read / troubleshoot)
+    IF @granted = N'setup' AND @consent = N'setup'
     BEGIN
         -- ONE marker per role added, in the SAME transaction as the role add; a new open extends the open marker -- to at
         -- most 8 h after that marker was opened
@@ -270,7 +328,7 @@ BEGIN
         END
         COMMIT TRANSACTION;
     END
-    SELECT (SELECT CASE WHEN @granted = N'setup' THEN @grant END AS grantId, @granted AS level, @Level AS requested, @consent AS consented,
+    SELECT (SELECT CASE WHEN @granted = N'setup' THEN @grant END AS grantId, @granted AS level, @Level AS requested, @consent AS consented, @SessionLevel AS sessionLevel,
                    @user AS userName, @added AS rolesAdded, @extended AS extended, ISNULL(@pre, 0) AS preExisting,
                    CONVERT(NVARCHAR(20), (SELECT MAX(ExpiresUtc) FROM [$s].[GrantMarker] WHERE UserSid = @sid AND RevokedUtc IS NULL), 126) + N'Z' AS untilUtc,
                    CASE WHEN IS_ROLEMEMBER(N'pim_support_read', @user) = 1 THEN 1 ELSE 0 END AS readOnly,
@@ -566,11 +624,14 @@ function Get-PimSupportJitInstallFactsSql {
     })
     $r = Get-PimSupportJitReadOnlyRole
     $in = (@(Get-PimSupportJitReadSchemas) | ForEach-Object { "N'$_'" }) -join ', '
+    $tin = (@(Get-PimSupportJitTokenTables) | ForEach-Object { "N'$_'" }) -join ', '
     $sidOf = "(SELECT TOP 1 CAST(SupportAppId AS VARBINARY(16)) FROM [$s].[Consent] WHERE Id = 1)"
     return ("SELECT (SELECT ISNULL((SELECT ConsentLevel FROM [$s].[Consent] WHERE Id = 1), N'none') AS consented," +
             " CASE WHEN DATABASE_PRINCIPAL_ID(N'$r') IS NULL THEN 0 ELSE 1 END AS readRole," +
             " (SELECT COUNT(*) FROM sys.database_permissions dp WHERE dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND dp.class = 3 AND dp.permission_name = N'SELECT' AND dp.state = 'G' AND SCHEMA_NAME(dp.major_id) IN ($in)) AS readRoleSchemas," +
-            " (SELECT COUNT(*) FROM sys.database_permissions dp WHERE dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND NOT (dp.class = 3 AND dp.permission_name = N'SELECT' AND dp.state = 'G' AND SCHEMA_NAME(dp.major_id) IN ($in))) AS readRoleOther," +
+            " (SELECT COUNT(*) FROM sys.database_permissions dp WHERE dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND NOT (dp.class = 3 AND dp.permission_name = N'SELECT' AND dp.state = 'G' AND SCHEMA_NAME(dp.major_id) IN ($in)) AND NOT (dp.class = 1 AND dp.permission_name = N'SELECT' AND dp.state = 'D' AND OBJECT_SCHEMA_NAME(dp.major_id) = N'pim' AND OBJECT_NAME(dp.major_id) IN ($tin))) AS readRoleOther," +
+            " (SELECT COUNT(*) FROM sys.database_permissions dp WHERE dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$r') AND dp.class = 1 AND dp.permission_name = N'SELECT' AND dp.state = 'D' AND OBJECT_SCHEMA_NAME(dp.major_id) = N'pim' AND OBJECT_NAME(dp.major_id) IN ($tin)) AS readRoleTokenDenies," +
+            " (SELECT COUNT(*) FROM sys.objects o WHERE o.schema_id = SCHEMA_ID(N'pim') AND o.type = 'U' AND o.name IN ($tin)) AS tokenTables," +
             " (SELECT COUNT(*) FROM sys.schemas WHERE name IN ($in)) AS productSchemas," +
             " CASE WHEN EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $sidOf) THEN 1 ELSE 0 END AS userExists," +
             " CASE WHEN EXISTS (SELECT 1 FROM sys.database_principals p WHERE p.sid = $sidOf AND IS_ROLEMEMBER(N'$r', p.name) = 1) THEN 1 ELSE 0 END AS readOnly," +
@@ -603,10 +664,17 @@ function Invoke-PimSupportJitGrant {
       owner are mapped), -Hours 1-8; -UntilUtc: an exact end (the earlier of it and -Hours wins, inside the procedure too).
       Returns { ok; level; requested; consented; grantId; untilUtc; rolesAdded; extended; preExisting; readOnly; inOwner;
       installed; problem }. The procedure decides the level (the LOWER of requested and consented); nothing here can widen it.
+      -SessionLevel troubleshoot | setup (v3/v4): the support session's level -- the procedure (v4, SHARED-METHOD-1 pick 6)
+      opens db_owner only for a setup session under consent setup; troubleshoot is read only; '' = not sent (a manual
+      grant: consent setup only, as v2).
     #>
     param([Parameter(Mandatory)][scriptblock]$Sql, [ValidateSet('troubleshoot', 'setup', 'read', 'owner')][string]$Level = 'setup', [int]$Hours = (Get-PimSupportJitDefaultHours),
-          [string]$Reason = '', [string]$Ticket = '', [string]$OpenedBy = '', [AllowNull()][object]$UntilUtc = $null)
+          [string]$Reason = '', [string]$Ticket = '', [string]$OpenedBy = '', [AllowNull()][object]$UntilUtc = $null,
+          [ValidateSet('', 'troubleshoot', 'setup')][string]$SessionLevel = '')
     $Level = ConvertTo-PimSupportJitLevel $Level
+    # a REQUEST for read asks the read-only user only -- the procedure's request word for that is troubleshoot (never admin)
+    if ($Level -eq 'read') { $Level = 'troubleshoot' }
+    $SessionLevel = "$SessionLevel".Trim().ToLowerInvariant()
     $o = [ordered]@{ ok = $false; level = ''; requested = $Level; consented = ''; grantId = ''; untilUtc = ''; rolesAdded = 0; extended = $false; preExisting = $false
                      readOnly = $false; inOwner = $false; installed = $true; problem = '' }
     try {
@@ -618,7 +686,7 @@ function Invoke-PimSupportJitGrant {
             $untilSql = "'" + $uu.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + "'"
         }
         $s = Get-PimSupportJitSchemaName
-        $q = "EXEC [$s].[usp_SupportGrant] @Level = N'$Level', @Hours = $([int]$Hours), @Reason = $(ConvertTo-PimSupportJitSqlText (ConvertTo-PimSupportJitText $Reason 120)), @Ticket = $(ConvertTo-PimSupportJitSqlText (ConvertTo-PimSupportJitText $Ticket 40)), @OpenedBy = $(ConvertTo-PimSupportJitSqlText (ConvertTo-PimSupportJitText $OpenedBy 120)), @UntilUtc = $untilSql;"
+        $q = "EXEC [$s].[usp_SupportGrant] @Level = N'$Level', @Hours = $([int]$Hours), @Reason = $(ConvertTo-PimSupportJitSqlText (ConvertTo-PimSupportJitText $Reason 120)), @Ticket = $(ConvertTo-PimSupportJitSqlText (ConvertTo-PimSupportJitText $Ticket 40)), @OpenedBy = $(ConvertTo-PimSupportJitSqlText (ConvertTo-PimSupportJitText $OpenedBy 120)), @UntilUtc = $untilSql$(if ($SessionLevel) { ", @SessionLevel = N'$SessionLevel'" });"
         $a = ConvertFrom-PimSupportJitAnswer (& $Sql $q)
         $o.level = "$($a.level)"; $o.consented = "$($a.consented)"; $o.grantId = "$($a.grantId)"
         $u = ConvertFrom-PimSupportJitUtc $a.untilUtc; $o.untilUtc = if ($u) { Format-PimSupportJitUtc -Utc $u } else { '' }
@@ -771,7 +839,7 @@ function Invoke-PimSupportJitInstall {
     #>
     param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string]$SupportAppId, [Parameter(Mandatory)][ValidateSet('none', 'troubleshoot', 'setup', 'read', 'owner')][string]$ConsentLevel,
           [string]$UserName = 'invardia-support', [string]$SetBy = '')
-    $ConsentLevel = ConvertTo-PimSupportJitLevel $ConsentLevel     # v1 words mapped (read -> troubleshoot, owner -> setup), never widened
+    $ConsentLevel = ConvertTo-PimSupportJitLevel $ConsentLevel     # v1 owner -> setup, never widened; v5: read recorded as read
     $problems = New-Object System.Collections.Generic.List[string]
     $o = [ordered]@{ ok = $false; consented = ''; procedures = @(); readOnly = $false; userExists = $false; problems = @() }
     try {
@@ -800,6 +868,9 @@ function Invoke-PimSupportJitInstall {
             if ([int]$f.readRole -ne 1) { $problems.Add("the read role $ro is not there") }
             elseif ([int]$f.readRoleSchemas -ne [int]$f.productSchemas) { $problems.Add("the read role $ro does not hold SELECT on every product schema ($([int]$f.readRoleSchemas) of $([int]$f.productSchemas))") }
             if ([int]$f.readRoleOther -gt 0) { $problems.Add("the read role $ro holds $([int]$f.readRoleOther) right(s) beyond SELECT on the product schemas") }
+            # 3.1.92 release review: every token table that exists carries the read role's DENY SELECT (a fact an older read-back
+            # does not return is not judged here)
+            if ($f.PSObject.Properties['tokenTables'] -and [int]$f.readRoleTokenDenies -lt [int]$f.tokenTables) { $problems.Add("the read role $ro is not denied SELECT on pim's token tables ($([int]$f.readRoleTokenDenies) of $([int]$f.tokenTables): $((Get-PimSupportJitTokenTables) -join ', '))") }
             if ([int]$f.engineMayOpen -eq 1) { $problems.Add('the engine may still open the support access (EXECUTE on usp_SupportGrant)') }
             if ($ConsentLevel -eq 'none' -and $o.userExists) { $problems.Add('consent none, but the Support app''s database user is still there') }
             if ($ConsentLevel -ne 'none' -and -not $o.readOnly) { $problems.Add("the Support app's database user is not in $ro") }

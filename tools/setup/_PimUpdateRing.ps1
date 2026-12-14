@@ -10,8 +10,8 @@
        keeps the recorded ring); internal and test environments pass -UpdateRing 0-2 explicitly.
     2. A redeploy never promotes or demotes an environment: an existing ring is kept unless
        -UpdateRing is passed explicitly.
-    3. A ring always has a source (PIM_UPDATE_SOURCE_URL). Without one the in-cloud updater cannot
-       read channel.json and would ignore its ring, so the deploy REFUSES.
+    3. A ring always has a source (PIM_UPDATE_SOURCE_URL). Without one the in-cloud updater has no
+       signed release to read for its ring, so the deploy REFUSES.
     4. Ring, source and last-built are written over ARM REST (Set-PimAcaJobEnvValue), never through
        `az --set-env-vars`: az is az.cmd and cmd.exe cuts a SAS at its first '&' without error (B9).
        Writes wait for the job to be idle (a PATCH right after a PATCH returns HTTP 409
@@ -30,8 +30,10 @@
        give it a ring (Deploy-PimUpdateJob -UpdateRing <n>), declare the ring the SAME deploy run is
        installing (-PendingUpdateRing), or -OverrideRingGate -Reason for this one explicit version.
        Only a resource group with nothing PIM in it yet (a first install) is not a roll and passes.
-    7. After a verified ring-0/1 build, Invoke-PimUpdate advances THAT ring in channel.json, forward
-       only, read back. Ring 2 and above are never written by any script.
+    7. UPDATE-SIGNED-ONLY-1 (2026-12-12): a ring's version comes ONLY from Invardia's signed manifest for
+       that ring. The unsigned ring channel file (channel.json beside the pim-src archives) is neither
+       read nor written by anything here any more: its reader, its ring-0/1 writer and their callers are
+       removed. A host-side roll on ring >= 2 is allowed only to a version a signed release names.
     8. The updater carries the Manager's PIM_SqlServer / PIM_SqlDatabase and its identity gets a
        contained database user (the tick's grant path), so its schema step can verify a release.
 
@@ -43,7 +45,7 @@ Set-StrictMode -Off
 
 $script:PimUpdateRingHere = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $script:PimUpdateRingShared = Join-Path (Split-Path -Parent (Split-Path -Parent $script:PimUpdateRingHere)) 'engine\_shared'
-. (Join-Path $script:PimUpdateRingShared 'PIM-UpdateSource.ps1')        # Get-PimUpdateChannelUrl / Get-PimRingVersion
+. (Join-Path $script:PimUpdateRingShared 'PIM-UpdateSource.ps1')        # Get-PimUnsignedUpdateSourceRemovedReason (UPDATE-SIGNED-ONLY-1)
 . (Join-Path $script:PimUpdateRingShared 'PIM-ArmContainerApps.ps1')    # Set-PimAcaJobEnvValue (ARM read-modify-write)
 # BUG-297 (REQUIREMENTS 100.25 / 100.38, 2026-10-09): the licence functions -- loaded HERE, AT FILE SCOPE, ALWAYS. Get-PimEnvironmentEdition
 # loaded PIM-License.ps1 only "if Get-PimLicense is not loaded yet", INSIDE the function. When a PARENT script had already
@@ -161,7 +163,7 @@ function Resolve-PimUpdateRingSetting {
 
 function Resolve-PimUpdateRingSourceTemplate {
     <#
-      PURE. The source template a ring-gated updater reads channel.json through.
+      PURE. The source address a ring-gated updater carries (Deploy-PimUpdateJob writes Invardia's signed address).
       Order: explicit parameter -> $env:PIM_UPDATE_SOURCE_URL -> the value the job already carries.
       None of them => REFUSE. A ring without a source is a ring the updater silently ignores.
     #>
@@ -171,12 +173,9 @@ function Resolve-PimUpdateRingSourceTemplate {
     elseif ("$EnvValue".Trim()) { $url = "$EnvValue".Trim(); $origin = 'env:PIM_UPDATE_SOURCE_URL' }
     elseif ("$Existing".Trim()) { $url = "$Existing".Trim(); $origin = 'kept from the existing updater' }
     if (-not $url) {
-        throw ("REFUSING to deploy an updater with a ring but NO SOURCE. The in-cloud updater reads channel.json " +
-               "through PIM_UPDATE_SOURCE_URL; without it the ring is skipped and nothing controls what this " +
-               "environment takes. Pass -UpdateSourceUrlTemplate (Invoke-PimDeployAll) / -SourceUrlTemplate " +
-               "(Deploy-PimUpdateJob, Enable-PimSelfUpdate), or set `$env:PIM_UPDATE_SOURCE_URL, to the fleet " +
-               "read-only template that tools/setup/Publish-PimSourceArchive.ps1 -PassThru returns (container stored access " +
-               "policy 'srcread'): https://<store>.blob.core.windows.net/pim-src/pim-src-{version}.tar.gz?<sas>")
+        throw ("REFUSING to deploy an updater with a ring but NO SOURCE. The in-cloud updater takes its ring's version only " +
+               "from Invardia's signed release (UPDATE-SIGNED-ONLY-1); without a source nothing controls what this environment " +
+               "takes. Re-run tools/setup/Deploy-PimUpdateJob.ps1 with -UpdateSource Invardia (Pro) or InvardiaCommunity (Community).")
     }
     if ($url -notmatch '^https://') { throw "Resolve-PimUpdateRingSourceTemplate: the source template must be https:// ($origin)." }
     if ($url -notmatch '\{version\}') { throw "Resolve-PimUpdateRingSourceTemplate: the source template has no {version} placeholder ($origin)." }
@@ -349,69 +348,59 @@ function Invoke-PimUpdateJobEnvWrites {
     return [pscustomobject]@{ written = @($written.ToArray()); skipped = @($skipped.ToArray()) }
 }
 
-function Get-PimUpdateRingChannelReport {
+function Get-PimRingApprovedVersion {
     <#
-      What the environment's ring approves, read through ITS OWN source template, and what that means
-      for it. level = ok | warn | error. Never silent: a missing channel or an unapproved ring is an
-      error-level report (the environment will not update), and a move the environment would make on
-      its next run is a warn-level report naming both versions.
-      backward = $true when the ring approves a version BELOW the one the environment is on (BUG-173):
-      a caller that installs an updater must FAIL on that, not print it in yellow and report success.
+      UPDATE-SIGNED-ONLY-1 (2026-12-12). What the environment's ring approves, as far as a HOST can prove it -- and ONLY
+      from Invardia's signed release. Replaces the unsigned ring channel reader (channel.json beside the pim-src
+      archives), which is removed. Returns @{ ok; approved; source; message }. Never throws, never reads a storage
+      container.
+        Community source (PIM_UPDATE_SOURCE=invardia-community, or the Community address)
+            -> the version Invardia's signed Community release names for the ring, VERIFIED (Get-PimCommunityRingApproval).
+        Pro Invardia source
+            -> ok=$false: the signed Pro manifest is read only by the environment's own update job, with its install key;
+               a host cannot prove it, so it does not guess.
+        any other source (none, a storage container, pim-src / blob)
+            -> ok=$false, the removed-source reason (Get-PimUnsignedUpdateSourceRemovedReason). Nothing is fetched.
+      -CommunityFetch: test seam { param($Ring) } -> @{ ok; approved; reason } (default Get-PimCommunityRingApproval).
     #>
-    param([AllowEmptyString()][string]$SourceUrlTemplate, [int]$Ring, [AllowEmptyString()][string]$CurrentVersion, [scriptblock]$Fetch)
-    if (-not $Fetch) { $Fetch = { param($u) (Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 60).Content } }
-    $mk = { param($lvl, $appr, $msg, $back = $false) [pscustomobject]@{ ok = ($lvl -ne 'error'); level = $lvl; approved = $appr; message = $msg; backward = [bool]$back } }
-    $url = Get-PimUpdateChannelUrl -SourceTemplate $SourceUrlTemplate
-    if (-not $url) { return (& $mk 'error' '' "ring $Ring approves NOTHING: no channel URL can be derived (no source template) -- this environment will NOT update.") }
-    $raw = $null
-    try { $raw = & $Fetch $url } catch {
-        return (& $mk 'error' '' ("channel.json could NOT be read (" + (Hide-PimSasText "$($_.Exception.Message)") + ") -- ring $Ring approves NOTHING until it can be; this environment will NOT update."))
+    param([AllowEmptyString()][string]$Source, [AllowEmptyString()][string]$SourceUrlTemplate, [int]$Ring, [scriptblock]$CommunityFetch)
+    $mk = { param($ok, $appr, $src, $msg) [pscustomobject]@{ ok = [bool]$ok; approved = "$appr"; source = $src; message = $msg } }
+    if ("$Source".Trim() -in @('invardia-community', 'InvardiaCommunity') -or "$SourceUrlTemplate" -match '(?i)^https://([a-z0-9-]+\.)*invardia\.com/api/updates/[^/]+/community/') {
+        $c = $null
+        try { $c = if ($CommunityFetch) { & $CommunityFetch $Ring } else { Get-PimCommunityRingApproval -Ring $Ring } } catch { $c = @{ ok = $false; approved = ''; reason = "$($_.Exception.Message)" } }
+        if (-not $c -or -not $c.ok -or -not "$($c.approved)".Trim()) {
+            return (& $mk $false '' 'invardia-community' "what Invardia's signed Community release approves for ring $Ring could not be verified -- $($c.reason)")
+        }
+        return (& $mk $true "$($c.approved)".Trim() 'invardia-community' "ring $Ring approves $("$($c.approved)".Trim()) (Invardia's signed Community release, verified)")
     }
-    # An application/octet-stream blob arrives as byte[] (see Update-PimRingChannelVersion): decode it, or every
-    # report said "approves NOTHING" and the drift check, the sync and Deploy-PimUpdateJob all did nothing.
-    # A byte[] returned from a scriptblock is UNROLLED by the pipeline into object[] of [byte], so test both shapes.
-    if ($raw -is [array] -and -not ($raw -is [byte[]]) -and $raw.Count -gt 0 -and $raw[0] -is [byte]) { $raw = [byte[]]@($raw) }
-    if ($raw -is [byte[]]) { $raw = [Text.Encoding]::UTF8.GetString($raw).TrimStart([char]0xFEFF) }
-    $ch = $null
-    try { $ch = ("$raw" | ConvertFrom-Json) } catch { return (& $mk 'error' '' "channel.json is not valid JSON -- ring $Ring approves NOTHING; this environment will NOT update.") }
-    $rv = Get-PimRingVersion -Channel $ch -Ring "$Ring" -CurrentVersion $CurrentVersion
-    $appr = "$($rv.version)".Trim()
-    if (-not $appr) { return (& $mk 'error' '' "ring $Ring approves NOTHING ($($rv.reason)) -- this environment will NOT update until a version is approved for ring $Ring.") }
-    $cur = ("$CurrentVersion".Trim() -replace '^v', '')
-    $cv = $null; $av = $null
-    $haveCur = [bool]$cur -and [version]::TryParse($cur, [ref]$cv)
-    $haveAppr = [version]::TryParse(($appr -replace '^v', ''), [ref]$av)
-    if (-not $cur) { return (& $mk 'ok' $appr "ring $Ring approves $appr (this environment's current version is not known here).") }
-    if ($haveCur -and $haveAppr -and $av -lt $cv) {
-        return (& $mk 'warn' $appr "BACKWARD: ring $Ring approves $appr but this environment is on $cur -- its next run would try to move it BACKWARD. Fix channel.json (forward-only) or pass the right -UpdateRing." $true)
+    if (Test-PimInvardiaUpdateSource -Source $Source -SourceUrl $SourceUrlTemplate) {
+        return (& $mk $false '' 'invardia' ("ring $Ring is updated through Invardia: its approved version is a signed manifest only the environment's own update job reads " +
+                                            "(with its install key) -- a host cannot prove it and does not guess."))
     }
-    if ($appr -ne $cur) {
-        return (& $mk 'warn' $appr "ring $Ring approves $appr; this environment is on $cur -- its next scheduled run WILL move it to $appr.")
-    }
-    return (& $mk 'ok' $appr "ring $Ring approves $appr -- the version this environment is on (no move).")
+    return (& $mk $false '' 'refused' (Get-PimUnsignedUpdateSourceRemovedReason))
 }
 
 function Get-PimUpdateSourceReport {
     <#
       INSTALL-FIX (REQUIREMENTS 100.25 item 2, 2026-10-09): what the updater install prints about the version source.
-      An updater fed by INVARDIA (PIM_UPDATE_SOURCE=invardia, or Invardia's archive address -- Test-PimInvardiaUpdateSource)
-      has NO channel.json: Invardia's signed manifest per ring decides. Reading one anyway printed "ring 2: channel.json could
-      NOT be read (404) -- ring 2 approves NOTHING ... this environment will NOT update" in red on a production install that
-      updates fine. So: Invardia -> no read at all (-Fetch is never called), line "update source: Invardia (ring N)", level
-      ok; any other source -> Get-PimUpdateRingChannelReport, line "ring N: <its message>".
-      Returns the channel report's shape (ok, level, approved, message, backward) plus source + line.
+      An updater fed by INVARDIA (PIM_UPDATE_SOURCE=invardia / invardia-community, or Invardia's address --
+      Test-PimInvardiaUpdateSource): Invardia's signed manifest per ring decides; line "update source: Invardia (ring N)",
+      level ok.
+      UPDATE-SIGNED-ONLY-1 (2026-12-12): ANY other source is the removed unsigned path -- level error, the removed-source
+      reason, and NOTHING is read (the unsigned ring channel reader is gone). -Fetch is accepted for old callers and is
+      NEVER called.
+      Returns ok, level, approved, message, backward, source, line.
     #>
     param([AllowEmptyString()][string]$Source, [AllowEmptyString()][string]$SourceUrlTemplate, [int]$Ring, [AllowEmptyString()][string]$CurrentVersion, [scriptblock]$Fetch)
     if (Test-PimInvardiaUpdateSource -Source $Source -SourceUrl $SourceUrlTemplate) {
         return [pscustomobject]@{ ok = $true; level = 'ok'; approved = ''; backward = $false; source = 'invardia'
-                                  message = "Invardia's signed manifest for ring $Ring decides which version this environment takes (no channel.json is read)."
+                                  message = "Invardia's signed manifest for ring $Ring decides which version this environment takes."
                                   line = "update source: Invardia (ring $Ring)" }
     }
-    $a = @{ SourceUrlTemplate = $SourceUrlTemplate; Ring = $Ring; CurrentVersion = $CurrentVersion }
-    if ($Fetch) { $a['Fetch'] = $Fetch }
-    $rep = Get-PimUpdateRingChannelReport @a
-    return [pscustomobject]@{ ok = $rep.ok; level = $rep.level; approved = $rep.approved; backward = [bool]$rep.backward; source = 'pim-src'
-                              message = $rep.message; line = "ring ${Ring}: $($rep.message)" }
+    $why = Get-PimUnsignedUpdateSourceRemovedReason
+    return [pscustomobject]@{ ok = $false; level = 'error'; approved = ''; backward = $false; source = 'refused'
+                              message = "ring $Ring approves NOTHING through this source -- $why"
+                              line = "update source: REFUSED (ring $Ring) -- $why" }
 }
 
 function Get-PimCommunityRingApproval {
@@ -444,14 +433,12 @@ function Test-PimRollRingGate {
                                        deploy run installs, which is then gated exactly like a real one
         updater unreadable          -> REFUSED (a roll that cannot prove it is approved does not happen)
         ring 0 or 1                 -> allowed: those rings get EVERY build by design (dev / internal +
-                                       the operator's test estate). The build-host Invoke-PimUpdate tasks
-                                       build, roll, verify and then advance ringN in channel.json
-                                       (Update-PimRingChannelVersion) so the cloud job does not roll
-                                       them back the next night.
-        ring >= 2, no source        -> REFUSED (the ring's channel cannot be read)
-        ring >= 2, channel unreadable/no entry -> REFUSED
-        ring >= 2, target != approved -> REFUSED -- ring 2 moves ONLY when the operator edits channel.json
-        ring >= 2, target == approved -> allowed
+                                       the operator's test estate).
+        ring >= 2, Community source -> allowed ONLY to the version Invardia's signed Community release names
+        ring >= 2, Pro Invardia     -> REFUSED (the signed Pro manifest is read only by the environment's own job)
+        ring >= 2, any other source -> REFUSED: UPDATE-SIGNED-ONLY-1 (2026-12-12) removed the unsigned ring
+                                       channel (channel.json); nothing is fetched. -Fetch is accepted for old
+                                       callers and is NEVER called.
     #>
     param(
         [AllowEmptyString()][string]$TargetVersion,
@@ -530,7 +517,7 @@ function Test-PimRollRingGate {
     $ring = ConvertTo-PimUpdateRingNumber $ringRaw
     if ($null -eq $ring) { return (& $r $false $true $ringRaw '' "the updater carries PIM_UPDATE_RING='$ringRaw', which is not a ring (0-$($script:PimUpdateRingMax)) -- REFUSING to roll.") }
     if ($ring -lt 2) {
-        return (& $r $true $false $ring '' "ring $ring$how gets every build by design -- a host-side roll is allowed (Invoke-PimUpdate advances ring$ring in channel.json after it verifies the roll).")
+        return (& $r $true $false $ring '' "ring $ring$how gets every build by design -- a host-side roll is allowed.")
     }
     $srcKind = if ($haveEnv -and $UpdaterEnv.Contains('PIM_UPDATE_SOURCE')) { "$($UpdaterEnv['PIM_UPDATE_SOURCE'])" } else { '' }
     # 2026-10-11 (a managed-tenant install, live): a RESUMED install. The first run already created the Invardia updater (so a ring exists),
@@ -559,13 +546,10 @@ function Test-PimRollRingGate {
         return (& $r $false $true $ring '' ("ring $ring$how is updated through Invardia: its approved version is a signed manifest the in-cloud updater reads with this install's key, not something a host-side roll can prove -- REFUSING. " +
                 "Let the environment update itself: in the Azure portal open the Container Apps job 'ca-pim-update' in this resource group and choose 'Run now' (or pass -OverrideRingGate -Reason '<why>' with an explicit version)."))
     }
-    if (-not $src) { return (& $r $false $true $ring '' "ring $ring$how is configured but the updater has NO PIM_UPDATE_SOURCE_URL, so what ring $ring approves cannot be read -- REFUSING to roll.") }
-    $rep =Get-PimUpdateRingChannelReport -SourceUrlTemplate $src -Ring $ring -CurrentVersion '' -Fetch $Fetch
-    if (-not $rep.ok) { return (& $r $false $true $ring '' ("REFUSING to roll: " + $rep.message)) }
-    if ($t -ne $rep.approved) {
-        return (& $r $false $true $ring $rep.approved ("ring $ring$how approves $($rep.approved); this roll targets '$t' -- REFUSED. Nothing is released to ring $ring without the operator's approval: raise ring$ring.version in channel.json after approval, or pass -OverrideRingGate -Reason '<why>'."))
-    }
-    return (& $r $true $true $ring $rep.approved "ring $ring$how approves $($rep.approved) -- the roll target; allowed.")
+    # UPDATE-SIGNED-ONLY-1 (2026-12-12): no other source can approve a version -- the unsigned ring channel (channel.json
+    # beside the pim-src archives) and its reader are removed. Nothing is fetched; the reason says what to set.
+    return (& $r $false $true $ring '' ("ring $ring$how has no signed update source, so nothing approves a version for it -- REFUSING to roll. " +
+            (Get-PimUnsignedUpdateSourceRemovedReason) + " (or pass -OverrideRingGate -Reason '<why>' with an explicit version)."))
 }
 
 function Assert-PimRollRingGate {
@@ -779,162 +763,9 @@ function Get-PimEnvironmentUpdaterEnv {
     return [pscustomobject]@{ ok = $true; found = $true; deployed = $true; env = $envMap; reason = '' }
 }
 
-function Get-PimRingChannelAdvancePlan {
-    <#
-      PURE. The channel.json an automatic advance of ring 0 / ring 1 would write. Forward-only: an
-      entry already at or above the verified version is left alone. Every other ring is carried over
-      unchanged.
-      RING 2 AND ABOVE ARE NEVER ADVANCED AUTOMATICALLY (operator, 2026-09-13: "nothing releases to
-      ring 2 without my approve"). Asking for it THROWS -- not a skip, because a caller that asks has a
-      bug that must not be quiet.
-    #>
-    param(
-        [AllowEmptyString()][string]$ChannelJson,
-        [Parameter(Mandatory)][int]$Ring,
-        [Parameter(Mandatory)][string]$VerifiedVersion,
-        [string]$By = 'Invoke-PimUpdate (verified build + roll)',
-        [datetime]$NowUtc = [datetime]::UtcNow
-    )
-    if ($Ring -ge 2) { throw "Get-PimRingChannelAdvancePlan: ring $Ring is NEVER advanced automatically -- only the operator moves ring 2 and above, by editing channel.json after approval." }
-    if ($Ring -lt 0) { throw "Get-PimRingChannelAdvancePlan: ring $Ring is not a ring." }
-    $v = "$VerifiedVersion".Trim() -replace '^v', ''
-    $vv = $null
-    if (-not [version]::TryParse($v, [ref]$vv)) { throw "Get-PimRingChannelAdvancePlan: '$VerifiedVersion' is not a version -- a channel entry must name one." }
-    $doc = $null
-    if ("$ChannelJson".Trim()) {
-        try { $doc = ("$ChannelJson" | ConvertFrom-Json) } catch { throw 'Get-PimRingChannelAdvancePlan: the current channel.json is not valid JSON -- refusing to overwrite it.' }
-    }
-    if ($null -eq $doc) { $doc = New-Object psobject }
-    $key = "ring$Ring"
-    $prop = @($doc.PSObject.Properties | Where-Object { "$($_.Name)".ToLowerInvariant() -eq $key }) | Select-Object -First 1
-    $cur = if ($prop -and $prop.Value) { "$($prop.Value.version)".Trim() } else { '' }
-    $cv = $null
-    if ($cur -and [version]::TryParse(($cur -replace '^v', ''), [ref]$cv) -and $cv -ge $vv) {
-        return [pscustomobject]@{ action = 'skip'; key = $key; from = $cur; to = $cur; json = ''
-                                  reason = "$key already approves $cur (>= $v) -- forward-only, not lowered" }
-    }
-    $entry = if ($prop -and $prop.Value) { $prop.Value } else { New-Object psobject }
-    $entry | Add-Member -NotePropertyName version -NotePropertyValue $v -Force
-    $entry | Add-Member -NotePropertyName approvedBy -NotePropertyValue $By -Force
-    $entry | Add-Member -NotePropertyName approvedUtc -NotePropertyValue ($NowUtc.ToUniversalTime().ToString('o')) -Force
-    $keyName = if ($prop) { "$($prop.Name)" } else { $key }
-    $doc | Add-Member -NotePropertyName $keyName -NotePropertyValue $entry -Force
-    $why = if ($cur) { "$key $cur -> $v" } else { "$key created at $v" }
-    return [pscustomobject]@{ action = 'write'; key = $keyName; from = $cur; to = $v; json = ($doc | ConvertTo-Json -Depth 10); reason = $why }
-}
-
-function Get-PimChannelRingVersions {
-    # PURE. ringN -> version for every ring entry in a channel document (for the before/after check).
-    param([AllowEmptyString()][string]$ChannelJson)
-    $map = @{}
-    if (-not "$ChannelJson".Trim()) { return $map }
-    $doc = $null; try { $doc = ("$ChannelJson" | ConvertFrom-Json) } catch { return $map }
-    foreach ($p in @($doc.PSObject.Properties)) {
-        if ("$($p.Name)" -match '^(?i)ring(\d+)$') { $map["ring$($Matches[1])"] = "$($p.Value.version)".Trim() }
-    }
-    return $map
-}
-
-function Update-PimRingChannelVersion {
-    <#
-      Advance ring 0 / ring 1 in channel.json to a version that was just BUILT, ROLLED and VERIFIED, so
-      the in-cloud updater (whose ring wins over its pin) does not roll the environment back the next
-      night. Forward-only, read back, never fatal: returns @{ ok; action; reason } and the caller warns
-      on ok=$false.
-      Write = Entra ID (--auth-mode login, IMP-36; the pattern New-PimBaselineStorage uses), scoped to
-      -SubscriptionId, optionally in an isolated az profile (-AzureConfigDir): the host running an estate
-      update is often signed in to the ENVIRONMENT's tenant, not to the one that owns the source store.
-      No account key is read: the writing identity needs 'Storage Blob Data Contributor' on the source
-      container, and without it the advance is SKIPPED with that reason (never fatal, never a key).
-      Ring 2 and above: refused, always. After the write every ring >= 2 entry is compared with what
-      was there before; any difference is reported loudly.
-    #>
-    param(
-        [Parameter(Mandatory)][string]$SourceUrlTemplate,
-        [Parameter(Mandatory)][int]$Ring,
-        [Parameter(Mandatory)][string]$VerifiedVersion,
-        [string]$SubscriptionId,
-        [string]$AzureConfigDir,
-        [scriptblock]$Fetch,
-        [scriptblock]$Upload
-    )
-    $res = { param($ok, $action, $reason) [pscustomobject]@{ ok = [bool]$ok; action = $action; reason = $reason } }
-    if ($Ring -ge 2) { return (& $res $false 'refused' "ring $Ring is never advanced automatically -- only the operator moves it.") }
-    $url = Get-PimUpdateChannelUrl -SourceTemplate $SourceUrlTemplate
-    if ($url -notmatch '^https://(?<acct>[a-z0-9]+)\.blob\.core\.windows\.net/(?<ctr>[^/?]+)/channel\.json') {
-        return (& $res $false 'skipped' 'the source template does not name a blob container -- channel.json location unknown.')
-    }
-    $acct = $Matches['acct']; $ctr = $Matches['ctr']
-    if (-not $Fetch) {
-        $Fetch = { param($u)
-            # 🪤 A blob served as application/octet-stream (how channel.json was uploaded before this tool set a
-            # content type) comes back from Invoke-WebRequest as byte[], not text, and the planner then refused
-            # it as "not valid JSON" -- so the ring advance was skipped on every run (measured 2026-09-18).
-            try {
-                $c = (Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 60).Content
-                if ($c -is [byte[]]) { $c = [Text.Encoding]::UTF8.GetString($c).TrimStart([char]0xFEFF) }
-                [pscustomobject]@{ found = $true; content = "$c" }
-            }
-            catch {
-                $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
-                if ($code -eq 404) { [pscustomobject]@{ found = $false; content = '' } } else { throw }
-            }
-        }
-    }
-    if (-not $Upload) {
-        $Upload = { param($account, $container, $file)
-            # IMP-36: Entra ID, not the storage ACCOUNT KEY. A key is the whole account's master
-            # credential; the ring advance needs one blob in one container.
-            # 100.41 NO-AZ: a Blob REST PUT (x-ms-blob-type: BlockBlob) with a storage token from PIM-Rest's ONE client,
-            # pinned to the channel subscription's tenant (resolved without a token) -- no az profile, so -AzureConfigDir is
-            # no longer used. The writing identity needs 'Storage Blob Data Contributor' on the source container.
-            $shared = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared'
-            if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $shared 'PIM-Rest.ps1'))) { . (Join-Path $shared 'PIM-Rest.ps1') }
-            if (-not (Get-Command Resolve-PimArmSubscriptionTenant -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $shared 'PIM-ArmSetup.ps1'))) { . (Join-Path $shared 'PIM-ArmSetup.ps1') }
-            try {
-                $tid = "$(Resolve-PimArmSubscriptionTenant -SubscriptionId $SubscriptionId)".Trim()
-                if (-not $tid) { return "the tenant of subscription $SubscriptionId could not be resolved -- channel.json not written" }
-                $tok = "$(Get-PimRestToken -Resource 'https://storage.azure.com' -TenantId $tid)".Trim()
-                if (-not $tok) { return "no storage token for tenant $tid -- channel.json not written" }
-                $h = @{ Authorization = "Bearer $tok"; 'x-ms-version' = '2021-08-06'; 'x-ms-blob-type' = 'BlockBlob'; 'x-ms-blob-content-type' = 'application/json' }
-                Invoke-RestMethod -Method PUT -Uri "https://$account.blob.core.windows.net/$container/channel.json" -Headers $h -ContentType 'application/json; charset=utf-8' -Body ([IO.File]::ReadAllBytes($file)) -TimeoutSec 60 | Out-Null
-                return ''
-            } catch {
-                $txt = (Hide-PimSasText ("$($_.Exception.Message) $($_.ErrorDetails.Message)".Trim()))
-                if ($txt.Length -gt 300) { $txt = $txt.Substring(0, 300) + '...' }
-                return ("blob PUT of channel.json (Entra ID) failed -- the signed-in identity needs 'Storage Blob Data Contributor' on $account/$container. $txt").Trim()
-            }
-        }
-    }
-    $before = $null
-    try { $before = & $Fetch $url } catch { return (& $res $false 'skipped' ('channel.json could not be read: ' + (Hide-PimSasText "$($_.Exception.Message)"))) }
-    $beforeJson = if ($before -and $before.found) { "$($before.content)" } else { '' }
-    $plan = $null
-    try { $plan = Get-PimRingChannelAdvancePlan -ChannelJson $beforeJson -Ring $Ring -VerifiedVersion $VerifiedVersion } catch { return (& $res $false 'skipped' "$($_.Exception.Message)") }
-    if ($plan.action -eq 'skip') { return (& $res $true 'skip' $plan.reason) }
-    if (-not "$SubscriptionId".Trim()) { return (& $res $false 'skipped' "no -ChannelSubscriptionId: cannot write channel.json ($($plan.reason) NOT applied)") }
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("pim-channel-{0}.json" -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    try {
-        [IO.File]::WriteAllText($tmp, $plan.json, (New-Object System.Text.UTF8Encoding($false)))
-        $err = & $Upload $acct $ctr $tmp
-        if ("$err".Trim()) { return (& $res $false 'skipped' ("write failed: $err ($($plan.reason) NOT applied)")) }
-    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-    $after = $null
-    try { $after = & $Fetch $url } catch { return (& $res $false 'written-unverified' ('written but could not be read back: ' + (Hide-PimSasText "$($_.Exception.Message)"))) }
-    $was = Get-PimChannelRingVersions -ChannelJson $beforeJson
-    $now = Get-PimChannelRingVersions -ChannelJson "$($after.content)"
-    $k0 = "$($plan.key)".ToLowerInvariant()
-    if ("$($now[$k0])" -ne $plan.to) {
-        return (& $res $false 'written-unverified' "read back $($plan.key)='$($now[$k0])', expected '$($plan.to)'")
-    }
-    foreach ($k in @($was.Keys)) {
-        if ($k -eq $k0) { continue }
-        if ($k -match '^ring(\d+)$' -and [int]$Matches[1] -ge 2 -and "$($now[$k])" -ne "$($was[$k])") {
-            return (& $res $false 'written-unverified' "$k CHANGED ('$($was[$k])' -> '$($now[$k])') during an automatic ring advance -- it must never move without the operator. Check channel.json NOW.")
-        }
-    }
-    return (& $res $true 'written' "$($plan.reason) (read back)")
-}
+# UPDATE-SIGNED-ONLY-1 (2026-12-12): the ring-0/1 channel.json writer (Get-PimRingChannelAdvancePlan,
+# Get-PimChannelRingVersions, Update-PimRingChannelVersion) is REMOVED with the unsigned ring channel it wrote.
+# A ring's version is named only by Invardia's signed release for that ring.
 
 # ---- the updater's STORE (2026-09-13) -----------------------------------------------------------
 # ca-pim-update carried no PIM_SqlServer / PIM_SqlDatabase on four live environments, so its schema step

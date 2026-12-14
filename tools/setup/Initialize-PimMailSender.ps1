@@ -325,6 +325,7 @@ function Get-PimMailAdminToken {
         if (-not $tok) { throw "Initialize-PimMailSender: the signed-in session gave no token for $Resource in tenant $TenantId -- connect with the Invardia Support app (Connect-InvardiaSupport.ps1 -Environment <handle>), or run it in a PowerShell window and sign in in the browser." }
         return $tok
     }
+    if ("$AdminSecret".Trim()) { $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: the setup admin app's secret (setup only)
     return (Get-PimRestToken -Resource $Resource -TenantId $TenantId -ClientId $AdminAppId -ClientSecret $AdminSecret -CertThumbprint $AdminCertThumbprint -Force)
 }
 
@@ -1417,6 +1418,7 @@ if (-not "$SqlServerFqdn".Trim()) {
     # same two lines, as Grant-PimMiSql.
     $global:PIM_ClientSecret   = $AdminSecret
     $global:PIM_CertThumbprint = $AdminCertThumbprint
+    if ("$AdminSecret".Trim()) { $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: a setup admin app's secret only
     }
     $global:PIM_SqlServer    = $SqlServerFqdn
     $global:PIM_SqlDatabase  = $SqlDatabase

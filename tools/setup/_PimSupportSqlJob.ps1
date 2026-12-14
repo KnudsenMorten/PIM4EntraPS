@@ -56,8 +56,8 @@ function Get-PimSupportSqlJobFunctionNames {
     return @('Get-PimSupportSqlUserDefaultName', 'Get-PimSupportSqlRoleName', 'Get-PimSupportSqlLegacyRoleNames', 'ConvertTo-PimSupportSqlSid', 'Test-PimSupportSqlNames',
              'Get-PimSupportSqlUserSql', 'Get-PimSupportSqlUserReadSql', 'ConvertFrom-PimSupportSqlUserRead', 'Invoke-PimSupportSqlUser', 'Invoke-PimSupportSqlReadOnlyUser',
              'Get-PimSupportJitSchemaName', 'Get-PimSupportJitVersionMark', 'Get-PimSupportJitSignerPrefix', 'Get-PimSupportJitProcedureNames',
-             'Get-PimSupportJitAdminRole', 'Get-PimSupportJitReadOnlyRole', 'Get-PimSupportJitReadSchemas', 'Get-PimSupportJitLegacyReadOnlyRole', 'Get-PimSupportJitDefaultHours', 'Get-PimSupportJitMaxHours',
-             'Get-PimSupportJitNotSetUpText', 'Get-PimSupportJitLevels', 'ConvertTo-PimSupportJitLevel', 'Get-PimSupportJitLowerLevel', 'Test-PimSupportJitUserName', 'ConvertTo-PimSupportJitText',
+             'Get-PimSupportJitAdminRole', 'Get-PimSupportJitReadOnlyRole', 'Get-PimSupportJitReadSchemas', 'Get-PimSupportJitTokenTables', 'Get-PimSupportJitLegacyReadOnlyRole', 'Get-PimSupportJitDefaultHours', 'Get-PimSupportJitMaxHours',
+             'Get-PimSupportJitNotSetUpText', 'Get-PimSupportJitLevels', 'ConvertTo-PimSupportJitLevel', 'Get-PimSupportJitLowerLevel', 'Test-PimSupportJitSessionWithinConsent', 'Test-PimSupportJitUserName', 'ConvertTo-PimSupportJitText',
              'Format-PimSupportJitUtc', 'ConvertFrom-PimSupportJitUtc', 'ConvertTo-PimSupportJitSqlText', 'Get-PimSupportJitTableSql', 'Get-PimSupportJitReadRoleSql',
              'Get-PimSupportJitProcedureText', 'Get-PimSupportJitInstallBatches', 'Get-PimSupportJitInstallFactsSql', 'ConvertFrom-PimSupportJitAnswer',
              'Get-PimSupportJitFirstLine', 'Test-PimSupportJitNotInstalled', 'Invoke-PimSupportJitGrant', 'Invoke-PimSupportJitRevoke',
@@ -93,7 +93,9 @@ function Get-PimSupportSqlJobScript {
         close               support closed: every open marker closed now (only roles the grant added), sessions ended
         consent             OPEN-01: ONE action the UPDATER decided from Invardia's consent channel
                             (PIM_SUPPORTSQL_CONSENT_ACTION ensure-read-user | remove-user | open-admin | close-admin,
-                            PIM_SUPPORTSQL_CONSENT_LEVEL troubleshoot | setup | none, PIM_SUPPORTSQL_JIT_UNTIL for open-admin).
+                            PIM_SUPPORTSQL_CONSENT_LEVEL troubleshoot | setup | none, PIM_SUPPORTSQL_JIT_UNTIL for open-admin,
+                            PIM_SUPPORTSQL_JIT_SESSION_LEVEL troubleshoot | setup: the support session's level, '' = setup;
+                            SHARED-METHOD-1 pick 6: open-admin only for consent setup + a setup session; troubleshoot = read only).
                             The support-session step with Invardia's consent first (idempotent: objects current + signed,
                             the read role, the consent row, the read user -- or for none every grant closed and the user
                             removed), then the open / close, then the state READ BACK. Exit 0 only when it reads back as asked.
@@ -180,7 +182,9 @@ try {
         if ($action -notin @('ensure-read-user', 'remove-user', 'open-admin', 'close-admin')) { throw "PIM_SUPPORTSQL_CONSENT_ACTION '$action' is not ensure-read-user, remove-user, open-admin or close-admin -- nothing was changed" }
         if (-not $consent) { throw "PIM_SUPPORTSQL_CONSENT_LEVEL '$($env:PIM_SUPPORTSQL_CONSENT_LEVEL)' is not troubleshoot, setup or none -- nothing was changed" }
         if ($action -eq 'remove-user') { $consent = 'none' }
-        if ($action -eq 'open-admin' -and $consent -ne 'setup') { throw "open-admin needs the consent level setup (Invardia says '$consent') -- nothing was given" }
+        # framework SHARED-METHOD-1 pick 6 (2026-12-08): open-admin ONLY under consent setup for a setup session; troubleshoot = read only
+        $sessLevel = "$($env:PIM_SUPPORTSQL_JIT_SESSION_LEVEL)".Trim().ToLowerInvariant(); if (-not $sessLevel) { $sessLevel = 'setup' }
+        if ($action -eq 'open-admin' -and -not (Test-PimSupportJitSessionWithinConsent -Session $sessLevel -Consent $consent)) { throw "open-admin needs consent setup and a setup support session; troubleshoot is read only (session '$sessLevel', Invardia's consent '$consent') -- nothing was given" }
         $cp = New-Object System.Collections.Generic.List[string]
         # 1. the support-session step with Invardia's consent (idempotent; for none: every grant closed, the user removed)
         $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
@@ -188,9 +192,9 @@ try {
         $g = $null; $cl = $null
         # 2. the open (setup inside an open support session) or the close
         if ($action -eq 'open-admin' -and $i.ok) {
-            $g = Invoke-PimSupportJitGrant -Sql $sql -Level 'setup' -Hours (Get-PimSupportJitMaxHours) -UntilUtc "$($env:PIM_SUPPORTSQL_JIT_UNTIL)" -Reason "$($env:PIM_SUPPORTSQL_JIT_REASON)" -Ticket "$($env:PIM_SUPPORTSQL_JIT_TICKET)" -OpenedBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
+            $g = Invoke-PimSupportJitGrant -Sql $sql -Level 'setup' -SessionLevel $sessLevel -Hours (Get-PimSupportJitMaxHours) -UntilUtc "$($env:PIM_SUPPORTSQL_JIT_UNTIL)" -Reason "$($env:PIM_SUPPORTSQL_JIT_REASON)" -Ticket "$($env:PIM_SUPPORTSQL_JIT_TICKET)" -OpenedBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
             if (-not $g.ok) { $cp.Add("the open: $($g.problem)") }
-            try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.open'; target = 'the Support app''s database user'; source = 'job:consent'; level = "$($g.level)"; requested = 'setup'; consented = "$($g.consented)"
+            try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.open'; target = 'the Support app''s database user'; source = 'job:consent'; level = "$($g.level)"; requested = 'setup'; sessionLevel = $sessLevel; consented = "$($g.consented)"
                                                              grantId = "$($g.grantId)"; untilUtc = "$($g.untilUtc)"; result = $(if ($g.ok) { 'ok' } else { 'failed' }); detail = "$($g.problem)" }) }
             catch { Write-SupportSqlLine ('WARNING the audit record of the open could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         } elseif ($action -eq 'close-admin') {
@@ -227,7 +231,8 @@ try {
         # ---- 4b: the grant through the SIGNED procedure (the level = the LOWER of requested and consented), read back
         $hours = 0; [void][int]::TryParse("$($env:PIM_SUPPORTSQL_JIT_HOURS)".Trim(), [ref]$hours)
         $level = "$($env:PIM_SUPPORTSQL_JIT_LEVEL)".Trim().ToLowerInvariant(); if (-not $level) { $level = 'setup' }
-        $level = ConvertTo-PimSupportJitLevel $level     # v1 read / owner -> troubleshoot / setup (never widened)
+        $level = ConvertTo-PimSupportJitLevel $level     # v1 owner -> setup (never widened)
+        if ($level -eq 'read') { $level = 'troubleshoot' }   # a request for read = the read-only user only (the request word troubleshoot)
         if ($level -notin @('troubleshoot', 'setup')) { throw "PIM_SUPPORTSQL_JIT_LEVEL '$($env:PIM_SUPPORTSQL_JIT_LEVEL)' is not troubleshoot or setup -- nothing was given" }
         $g = Invoke-PimSupportJitGrant -Sql $sql -Level $level -Hours $hours -Reason "$($env:PIM_SUPPORTSQL_JIT_REASON)" -Ticket "$($env:PIM_SUPPORTSQL_JIT_TICKET)" -OpenedBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
         try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.open'; target = 'the Support app''s database user'; source = 'job'; level = "$($g.level)"; requested = "$($g.requested)"; consented = "$($g.consented)"
@@ -389,15 +394,19 @@ function Get-PimSupportSqlJobPlan {
         # mode consent: ensure-read-user | remove-user | open-admin | close-admin; -UntilUtc the end of an open-admin
         [string]$ConsentAction = '',
         [string]$UntilUtc = '',
-        [datetime]$NowUtc = [datetime]::UtcNow
+        [datetime]$NowUtc = [datetime]::UtcNow,
+        # mode consent, open-admin: the support session's level (SUPPORT-ACCESS-1 pt 1); '' = setup (as before)
+        [string]$SessionLevel = ''
     )
     $p = [ordered]@{ ok = $false; problem = ''; identityResourceId = ''; identityName = ''; identityClientId = ''; identitySource = ''; pullIdentities = @()
                      sqlServer = ''; sqlDatabase = ''; image = ''; environmentId = ''; location = ''; appRoot = ''; script = ''; resource = $null; untilUtc = '' }
     try {
         if ($Mode -eq 'grant') {
             if ($SupportHours -lt 1 -or $SupportHours -gt (Get-PimSupportJitMaxHours)) { $p.problem = "the support access may last 1 to $(Get-PimSupportJitMaxHours) hours (asked: $SupportHours)"; return [pscustomobject]$p }
-            if ((ConvertTo-PimSupportJitLevel "$Level") -notin @('troubleshoot', 'setup')) { $p.problem = "the level '$Level' is not troubleshoot or setup"; return [pscustomobject]$p }
-            $Level = ConvertTo-PimSupportJitLevel "$Level"
+            # a request for read asks the read-only user only = the request word troubleshoot (SUPPORT-CONSENT-READ-SPLIT-1)
+            $lq = ConvertTo-PimSupportJitLevel "$Level"; if ($lq -eq 'read') { $lq = 'troubleshoot' }
+            if ($lq -notin @('troubleshoot', 'setup')) { $p.problem = "the level '$Level' is not troubleshoot or setup"; return [pscustomobject]$p }
+            $Level = $lq
             $p.untilUtc = Format-PimSupportJitUtc -Utc $NowUtc.ToUniversalTime().AddHours($SupportHours)
         }
         if ($Mode -eq 'install' -and -not (ConvertTo-PimSupportJitLevel "$ConsentLevel")) { $p.problem = "the consent level '$ConsentLevel' is not none, troubleshoot or setup"; return [pscustomobject]$p }
@@ -412,8 +421,12 @@ function Get-PimSupportSqlJobPlan {
             $ConsentLevel = ConvertTo-PimSupportJitLevel "$ConsentLevel"
             if (-not $ConsentLevel) { $p.problem = 'the consent level is not none, troubleshoot or setup'; return [pscustomobject]$p }
             if ($ConsentAction -eq 'open-admin') {
-                # the admin access only with consent setup, and only until an end that lies ahead -- at most 8 h (the procedure checks it again)
-                if ($ConsentLevel -ne 'setup') { $p.problem = "an admin access needs the consent level setup (it is '$ConsentLevel')"; return [pscustomobject]$p }
+                # framework SHARED-METHOD-1 pick 6 (2026-12-08): troubleshoot = READ-ONLY, never db_owner -- the admin access ONLY
+                # under consent setup AND for a setup support session, and only until an end that lies ahead -- at most 8 h (the
+                # procedure checks both again)
+                $sl = "$SessionLevel".Trim().ToLowerInvariant(); if (-not $sl) { $sl = 'setup' }
+                if (-not (Test-PimSupportJitSessionWithinConsent -Session $sl -Consent $ConsentLevel)) { $p.problem = "an admin access needs consent setup and a setup support session; troubleshoot is read only (session '$sl', consent '$ConsentLevel')"; return [pscustomobject]$p }
+                $SessionLevel = $sl
                 $uu = ConvertFrom-PimSupportJitUtc "$UntilUtc"
                 if (-not $uu -or $uu -le $NowUtc.ToUniversalTime()) { $p.problem = "the end of the admin access ('$UntilUtc') is not a UTC time ahead"; return [pscustomobject]$p }
                 $cap = $NowUtc.ToUniversalTime().AddHours((Get-PimSupportJitMaxHours))
@@ -522,7 +535,10 @@ function Get-PimSupportSqlJobPlan {
                 @{ name = 'PIM_SUPPORTSQL_JIT_REASON'; value = (ConvertTo-PimSupportJitText -Text $Reason -Max 120) }
                 @{ name = 'PIM_SUPPORTSQL_JIT_TICKET'; value = (ConvertTo-PimSupportJitText -Text $TicketNumber -Max 40) }
             )
-            $timeout = 1800
+            if ($ConsentAction -eq 'open-admin') { $envList += @(@{ name = 'PIM_SUPPORTSQL_JIT_SESSION_LEVEL'; value = "$SessionLevel" }) }
+            # JOB-RUN-LIMIT-FIX-1 (3.1.92, framework JOB-RUN-LIMIT): the consent run keeps 604,800 s like every job -- it is
+            # not a timer job and not window-bound; Invoke-PimSupportSqlJobGrant removes the one-time job (read back) when its
+            # bounded wait ends, which also ends a stuck run. SUPERSEDED: "$timeout = 1800".
         }
         if ($Mode -eq 'grant') {
             # the job holds until the end and then takes the access back; the platform ends it at the latest an hour after
@@ -532,6 +548,8 @@ function Get-PimSupportSqlJobPlan {
                 @{ name = 'PIM_SUPPORTSQL_JIT_REASON'; value = (ConvertTo-PimSupportJitText -Text $Reason -Max 120) }
                 @{ name = 'PIM_SUPPORTSQL_JIT_TICKET'; value = (ConvertTo-PimSupportJitText -Text $TicketNumber -Max 40) }
             )
+            # JOB-RUN-LIMIT-FIX-1: a DECLARED run-limit exception (engine\_shared\PIM-TenantSizing.ps1 $script:PimJobRunLimitExceptions,
+            # caj-pim-supportsql / grant / support-window, max 8 h + 1 h = 32,400 s): bounded by its own window
             $timeout = ([int]$SupportHours * 3600) + 3600
         }
         $cfg = [ordered]@{ triggerType = 'Manual'; replicaTimeout = $timeout; replicaRetryLimit = 0; manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 } }
@@ -602,6 +620,8 @@ function Invoke-PimSupportSqlJobGrant {
         [string]$ConsentAction = '',
         [string]$UntilUtc = '',
         [datetime]$NowUtc = [datetime]::UtcNow,
+        # mode consent, open-admin: the support session's level (SUPPORT-ACCESS-1 pt 1); '' = setup (as before)
+        [string]$SessionLevel = '',
         # SECAUDIT-1a CLOSE (owner 2026-12-04): Microsoft Graph for the close's SQL admin group check ONLY (default -Graph).
         # The updater hands in its own Graph here (its -Graph stays $null, so the Support-app lookup of step 2 is unchanged).
         [scriptblock]$AdminGroupGraph,
@@ -689,7 +709,7 @@ function Invoke-PimSupportSqlJobGrant {
     }
     $plan = Get-PimSupportSqlJobPlan -Template $tpl -TemplateJobName $TemplateJobName -JobName $JobName -SupportAppId $SupportAppId -DbUserName $DbUserName -SqlIdentityClientId $SqlIdentityClientId `
                 -Mode $Mode -SupportHours $SupportHours -Level $Level -ConsentLevel $ConsentLevel -Reason $Reason -TicketNumber $TicketNumber -OpenedBy $OpenedBy -NowUtc $NowUtc `
-                -ConsentAction $ConsentAction -UntilUtc $UntilUtc
+                -ConsentAction $ConsentAction -UntilUtc $UntilUtc -SessionLevel $SessionLevel
     $res.plan = $plan
     if (-not $plan.ok) { $problems.Add("$($plan.problem). Nothing was changed$ncTail.`n  $options"); return (& $finish) }
     $sid = ConvertTo-PimSupportSqlSid -AppId $SupportAppId

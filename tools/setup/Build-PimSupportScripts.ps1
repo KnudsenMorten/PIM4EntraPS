@@ -644,7 +644,11 @@ function Invoke-PimSupportScriptBuild {
     # published copy of a "# BUILD-PUBLISH-REQUIRES-7" script gets '#Requires -Version 7.0' as line 1 (PS7-REQ)
     $solDir = Split-Path $tools -Parent
     $srcRelDir = ([IO.Path]::GetFullPath((Split-Path $src -Parent))).Substring(([IO.Path]::GetFullPath($solDir)).TrimEnd('\').Length).Trim('\').Replace('\', '/')
-    $body = Add-PimSupportScriptCarriedFiles -Text $body -SourceText $srcText -SourceRelDir $srcRelDir -SolutionRoot $solDir -Version $version -Name $name
+    # HOST-PACKAGE-VERSION-1 (3.1.91, Invardia ruling: Release Publishing compares RAW bytes, DLV-03): a hybrid worker host
+    # script carries ONLY the host's own version (tools\hybrid-worker-host\VERSION), never PIM's release version -- so an
+    # unchanged host package builds byte-identical in every PIM release. $stampVersion is the one version stamped into it.
+    $stampVersion = if ($Product -eq 'hybrid-worker') { $hostVersion } else { $version }
+    $body = Add-PimSupportScriptCarriedFiles -Text $body -SourceText $srcText -SourceRelDir $srcRelDir -SolutionRoot $solDir -Version $stampVersion -Name $name
     $carriedPaths = @(Get-PimSupportScriptCarriedPaths -Text $body)
     $body = Set-PimSupportScriptPublishRequires -Text $body
     # the blank line after the header matters: a line comment directly above the help block makes PowerShell treat them
@@ -660,8 +664,9 @@ function Invoke-PimSupportScriptBuild {
     # 100.52: the header names the version for a reader; the banner ("<Script> version <x.y.z> - documentation: <page>")
     # reads it from the inlined _PimScriptDoc.ps1, whose BUILD-VERSION line is stamped here (no repository, no VERSION
     # file next to a downloaded script). An in-scope script whose standalone carries no stamp fails the build.
-    $body = Set-PimScriptBuildVersion -Text $body -Version $version
-    if ($manifest -and -not (Test-PimScriptBuildVersionStamped -Text $body -Version $version)) { throw "$name`: the inlined _PimScriptDoc.ps1 has no stamped version (BUILD-VERSION line) -- its banner would not name the version" }
+    # HOST-PACKAGE-VERSION-1: a host script's BUILD-VERSION line takes the HOST version too (no PIM version in a host file)
+    $body = Set-PimScriptBuildVersion -Text $body -Version $stampVersion
+    if ($manifest -and -not (Test-PimScriptBuildVersionStamped -Text $body -Version $stampVersion)) { throw "$name`: the inlined _PimScriptDoc.ps1 has no stamped version (BUILD-VERSION line) -- its banner would not name the version" }
     # HYBRID-WORKER-1: the host's OWN version (tools\hybrid-worker-host\VERSION) -- a host script's banner names it
     if ($Product -eq 'hybrid-worker' -and $hostVersion) { $body = Set-HybridWorkerHostBuildVersion -Text $body -Version $hostVersion }
     if ($Product -eq 'hybrid-worker' -and $body -notmatch ("(?m)^[ \t]*\`$script:HybridWorkerHostScriptVersion = '" + [regex]::Escape($hostVersion) + "'[ \t]*# BUILD-HOST-VERSION stamped")) { throw "$name`: the inlined _PimScriptDoc.ps1 has no stamped host version (BUILD-HOST-VERSION line) -- its banner would not name the host version" }

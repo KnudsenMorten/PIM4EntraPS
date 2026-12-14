@@ -139,6 +139,10 @@ if ($global:PIM_ActiveScenario) {
 
 # --- load the engine (identical chain to the scheduler) ------------------------
 . "$shared\PIM-Rest.ps1"
+# 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1: the engine runs as ITS OWN identity (managed identity or SPN + certificate) --
+# never a client secret, never the setup / deploy identity a setup session left in this process. Refused here, before
+# the first token, with the reason; from here on Get-PimRestToken refuses any secret in this process too.
+Assert-PimRuntimeIdentity -Role engine -OwnIdentityGiven:([bool]"$ClientId".Trim())
 . "$shared\PIM-SqlStore.ps1"
 . "$shared\PIM-AuditEvent.ps1"        # REQ 100.42 / BUG: Write-PimAuditEvent, the engine's audit writer -- it lived only in the deleted PIM-Functions.psm1, which this entry point never loaded, so every guarded engine audit call (account.create, tap.create, approval.*, license.blocked, rfa.*) was a silent no-op
 . "$shared\PIM-ChangeQueue.ps1"

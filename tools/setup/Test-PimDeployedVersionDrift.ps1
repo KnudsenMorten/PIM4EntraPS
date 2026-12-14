@@ -3,13 +3,13 @@
 .SYNOPSIS
     TEST-09 -- does what is RUNNING match what this environment is APPROVED to run? Reports
     version drift between the deployed container images and the version the environment's
-    update RING approves in channel.json.
+    update RING approves in Invardia's signed release (UPDATE-SIGNED-ONLY-1: never channel.json).
 
     🔴 BUG-171 (2026-09-18): the expectation used to be the repo VERSION file. That contradicts
     the ring design: a ring-2 customer held at 2.4.324 by the operator ALWAYS read DRIFT, and the
     printed remedy was to roll it to the repo version -- exactly the release to ring 2 that only
-    the operator may make. The expectation is now the environment's ring entry (Get-PimRingVersion,
-    read through its own updater, the same way the in-cloud job reads it); the remedy only ever
+    the operator may make. The expectation is now what the environment's ring approves (Get-PimRingApprovedVersion,
+    signed releases only); the remedy only ever
     names that approved version; and an environment with NO ring cannot be checked (exit 2) unless
     the caller names the version with -ExpectedVersion. The defaults are v2: the resource group is
     REQUIRED (it used to default to a v1 group), and the apps and jobs are DISCOVERED (they used to
@@ -189,20 +189,22 @@ function Get-PimVersionDriftReport {
     }
 }
 
-# The ring helpers (ConvertTo-PimUpdateRingNumber, Get-PimUpdateRingChannelReport ->
-# Get-PimRingVersion, Get-PimEnvironmentUpdaterEnv) and the rollers' same-repository job rule
+# The ring helpers (ConvertTo-PimUpdateRingNumber, Get-PimRingApprovedVersion (signed releases only),
+# Get-PimEnvironmentUpdaterEnv) and the rollers' same-repository job rule
 # (Get-PimAcaJobRollPlan). Loaded, not copied: "what the ring approves" must be decided by the same
 # code the in-cloud updater and the roll gate use. Side-effect free when loaded.
 . (Join-Path $here '_PimUpdateRing.ps1')
 
 function Resolve-PimDriftExpectedVersion {
     <#
-      BUG-171. PURE (apart from the -Fetch seam). WHICH version this environment should be running.
+      BUG-171. PURE (apart from the -CommunityFetch seam). WHICH version this environment should be running.
         -ExpectedVersion given        -> that (the caller named it)
         updater unreadable            -> CANNOT CHECK (an unknown ring is not "no ring")
-        ring on the updater           -> ringN.version from channel.json, read through the updater's
-                                         own PIM_UPDATE_SOURCE_URL (a channel that cannot be read, or
-                                         approves nothing for the ring, is CANNOT CHECK -- never a guess)
+        ring on the updater           -> what Invardia's SIGNED release names for the ring (Get-PimRingApprovedVersion:
+                                         the Community release is verified here; the Pro manifest is read only by
+                                         the environment's own job, and any other source is the removed unsigned
+                                         path -- both CANNOT CHECK, never a guess). UPDATE-SIGNED-ONLY-1: no
+                                         channel.json is read.
         no ring / no updater          -> CANNOT CHECK: nothing approves a version for it. Never the repo
                                          VERSION -- that is what the build tree says, not what the
                                          environment was approved for.
@@ -211,7 +213,7 @@ function Resolve-PimDriftExpectedVersion {
     param(
         [AllowEmptyString()][string]$ExpectedVersion,
         [object]$Updater,             # Get-PimEnvironmentUpdaterEnv result
-        [scriptblock]$Fetch
+        [scriptblock]$CommunityFetch  # test seam for Get-PimRingApprovedVersion (signed Community release)
     )
     $mk = { param($ok, $exp, $ring, $src, $why) [pscustomobject]@{ ok = [bool]$ok; expected = "$exp"; ring = $ring; source = "$src"; reason = "$why" } }
     $ev = ("$ExpectedVersion".Trim() -replace '^v', '')
@@ -230,9 +232,13 @@ function Resolve-PimDriftExpectedVersion {
     $ring = ConvertTo-PimUpdateRingNumber $ringRaw
     if ($null -eq $ring) { return (& $mk $false '' $ringRaw '' "PIM_UPDATE_RING='$ringRaw' is not a ring") }
     $src = if ($uEnv.Contains('PIM_UPDATE_SOURCE_URL')) { "$($uEnv['PIM_UPDATE_SOURCE_URL'])".Trim() } else { '' }
-    $rep = Get-PimUpdateRingChannelReport -SourceUrlTemplate $src -Ring $ring -CurrentVersion '' -Fetch $Fetch
-    if (-not $rep.ok -or -not "$($rep.approved)".Trim()) { return (& $mk $false '' $ring '' $rep.message) }
-    return (& $mk $true "$($rep.approved)".Trim() $ring "ring$ring in channel.json" '')
+    $kind = if ($uEnv.Contains('PIM_UPDATE_SOURCE')) { "$($uEnv['PIM_UPDATE_SOURCE'])".Trim() } else { '' }
+    # UPDATE-SIGNED-ONLY-1 (2026-12-12): ONLY Invardia's signed release names a ring's version -- never channel.json.
+    $rep = Get-PimRingApprovedVersion -Source $kind -SourceUrlTemplate $src -Ring $ring -CommunityFetch $CommunityFetch
+    if (-not $rep.ok) {
+        return (& $mk $false '' $ring '' ("$($rep.message) -- pass -ExpectedVersion <version> to check against a version you name"))
+    }
+    return (& $mk $true "$($rep.approved)".Trim() $ring "ring$ring in Invardia's signed release" '')
 }
 
 function Get-PimDriftRemedy {
@@ -261,10 +267,10 @@ function Get-PimDriftRemedy {
         [void]$lines.Add(("{0} is AHEAD of what {1} approves ({2}): {3}." -f $(if ($ahead.Count -eq 1) { '1 target' } else { "$($ahead.Count) targets" }), $ringTxt, $Expected, (@($ahead | ForEach-Object { "$($_.app)=$($_.tag)" }) -join ', ')))
         if ($null -ne $Ring -and "$Ring" -ne '' -and [int]$Ring -ge 2) {
             [void]$lines.Add("  This environment runs a version its ring has NOT approved. Do not roll anything from here: the operator decides whether")
-            [void]$lines.Add("  to approve that version for ring $Ring in channel.json, or to roll it back to $Expected deliberately.")
+            [void]$lines.Add("  to release that version to ring $Ring (Invardia's signed release), or to roll it back to $Expected deliberately.")
         } else {
-            [void]$lines.Add("  The channel entry is behind the build this environment verified. Advance it forward-only (Invoke-PimUpdate does this")
-            [void]$lines.Add("  after a verified roll); until then its updater will refuse to move it backward.")
+            [void]$lines.Add("  The ring's signed release is behind the build this environment verified; its updater refuses to move it")
+            [void]$lines.Add("  backward until a release for ring $Ring names this version or newer.")
         }
     }
     return @($lines.ToArray())
@@ -327,8 +333,8 @@ if (-not $PSBoundParameters.ContainsKey('UpdateJobName') -and -not (Get-PimArmAc
 }
 
 # --- WHAT this environment is approved to run (BUG-171) ------------------------------------------
-# The ring entry in channel.json, read through the environment's OWN updater -- never the repo
-# VERSION file. No ring, an unreadable updater or a channel that approves nothing => CANNOT CHECK.
+# What the ring's SIGNED release names (UPDATE-SIGNED-ONLY-1), for the environment's OWN updater -- never the repo
+# VERSION file, never channel.json. No ring, an unreadable updater or no provable signed version => CANNOT CHECK.
 $updater = Get-PimEnvironmentUpdaterEnv -ResourceGroup $ResourceGroup -SubscriptionArgs $subArgs -UpdateJobName $UpdateJobName
 $exp = Resolve-PimDriftExpectedVersion -ExpectedVersion $ExpectedVersion -Updater $updater
 if (-not $exp.ok) {

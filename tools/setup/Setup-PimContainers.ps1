@@ -113,12 +113,12 @@ param(
     # which exists for SQL and holds ZERO Graph app-roles. Measured in a test tenant: engine SPN 100
     # app-roles, pim-tick and pim-manager 0, every hosted Graph call 403
     # Authorization_RequestDenied. MI remains the identity for SQL only.
-    # CREDENTIAL ORDER (operator, 2026-08-12): CERTIFICATE preferred, client secret as fallback.
-    # A container has no cert store, so the estate uses the secret path in practice -- the cert
-    # path is what a VM/mgmt-box deployment uses.
+    # 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1 (3.1.91): the runtime identity is the container's MANAGED IDENTITY (the default)
+    # or, on a VM / build host, an SPN with a CERTIFICATE -- never a client secret. -EngineClientSecret was REMOVED: the
+    # runtime refuses a secret (Get-PimRestToken / Assert-PimRuntimeIdentity), so wiring one in would only stop the engine.
+    # A client secret stays ONLY on the setup sign-in (-AdminAppId + -AdminSecret, the Invardia Support app).
     [string]$EngineClientId,
     [string]$EngineCertThumbprint,
-    [string]$EngineClientSecret,
 
     # --- Mail sender (IMP-06a) -----------------------------------------------
     # UPN of the shared sender mailbox the notify path sends AS. Optional, and deliberately so:
@@ -1196,7 +1196,7 @@ if ("$MailSender".Trim()) {
 # The secret is NEVER written as a plain env var. It goes in as an ACA *secret* and is referenced
 # by name, so it does not sit in the container spec (or in `az containerapp show`) as clear text.
 $engineSecretName = 'pim-engine-client-secret'
-$useEngineSecret  = $false
+$useEngineSecret  = $false   # IDENTITY-TIERS-1 / SUPPORT-APP-1: never set any more -- no runtime secret is ever wired in
 if ("$EngineClientId".Trim()) {
     # 🔴 BUG-74 -- THE CERTIFICATE BRANCH CANNOT WORK IN A CONTAINER, AND IT USED TO BE PREFERRED.
     # This block said "certificate preferred, client secret as fallback", and the comment three
@@ -1210,30 +1210,18 @@ if ("$EngineClientId".Trim()) {
     # Get-PimRestToken takes the Managed Identity branch only when IDENTITY_ENDPOINT is set AND
     # there is NO client id. So a cert-only container gets neither SPN auth (no cert store) nor MI
     # (suppressed by the client id) -- it authenticates as nothing at all, and still deploys green.
-    # THIS SCRIPT ONLY EVER DEPLOYS CONTAINERS, so the secret is not a fallback here: it is the
-    # only credential that can work. The cert stays correct for build-host/VM runs (Setup-PimVM).
-    if ("$EngineClientSecret".Trim()) {
-        $commonEnv += "PIM_ClientId=$("$EngineClientId".Trim())"
-        $useEngineSecret = $true
-        # Get-PimRestToken already reads $env:AZURE_CLIENT_SECRET, so no new config mapping is
-        # needed -- Invoke-PimEngineCore's Use-Cfg deliberately has no PIM_ClientSecret entry.
-        # Kept for environments that genuinely need the engine to act as a NAMED SPN -- notably an
-        # S5 master acting into a managed tenant, which a managed identity cannot do (an MI exists
-        # in one directory and cannot cross tenants). It is no longer "the only credential a
-        # container can use": MI is, and is the default.
-        Warn "engine identity: SPN $EngineClientId via CLIENT SECRET (stored as an ACA secret, not an env var)."
-        Warn "  This puts a STANDING CREDENTIAL in the environment, and it EXPIRES -- an unattended run will"
-        Warn "  start failing on its own one day. Omit -EngineClientSecret to use the managed identity instead,"
-        Warn "  unless this environment must act as a named SPN across tenants."
-        if ("$EngineCertThumbprint".Trim()) { Note "  (-EngineCertThumbprint ignored for containers: no cert store in the image)" }
-    } elseif ("$EngineCertThumbprint".Trim()) {
+    # The cert stays correct for build-host/VM runs (Setup-PimVM).
+    # 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1 (3.1.91): the client-secret branch that used to sit here (AZURE_CLIENT_SECRET =
+    # secretref:pim-engine-client-secret on the Manager and the tick job) is GONE -- the runtime refuses a secret, and the
+    # fleet sweep of 2026-12-05 found 0 of 140 apps / jobs carrying one. The container runs as its managed identity.
+    if ("$EngineCertThumbprint".Trim()) {
         # A certificate thumbprint names a Windows cert store the Linux image does not have, so it
         # cannot work here (BUG-74). Emit NEITHER PIM_ClientId NOR PIM_CertThumbprint so the
         # container uses its MANAGED IDENTITY -- which this script grants the Graph app-roles to.
         Note "engine identity: MANAGED IDENTITY (-EngineCertThumbprint ignored -- a container has no certificate store)."
         Note "  The app-roles are granted to that identity by this deploy; nothing else is needed."
     } else {
-        Note "engine identity: MANAGED IDENTITY (-EngineClientId given without a secret, so it is not emitted -- a client id with no usable credential would SUPPRESS the MI branch and authenticate as nothing)."
+        Note "engine identity: MANAGED IDENTITY (-EngineClientId is not emitted -- a client id with no usable credential would SUPPRESS the MI branch and authenticate as nothing; a client secret is never a runtime credential)."
     }
 } else {
     # THE DEFAULT, AND THE RECOMMENDED SHAPE. No credential exists anywhere in the environment:
@@ -1343,7 +1331,7 @@ foreach ($w in $Workers) {
         # centrally rather than per-branch: `configuration` carries ONE `secrets` array, and each branch writing its own is
         # how one silently overwrites the other.
         $wSecrets = Get-PimContainerSecretList -WithAcrPwd (-not $useRegistryIdentity) -AcrPwd $acrP `
-                        -WithEngineSecret $useEngineSecret -SecretName $engineSecretName -SecretValue $EngineClientSecret
+                        -WithEngineSecret $useEngineSecret -SecretName $engineSecretName -SecretValue ''
         $wEnv = Get-PimContainerEnvList -Pairs $envVars -WithEngineSecret $useEngineSecret -SecretName $engineSecretName
         $wConfig = @{ activeRevisionsMode = 'Single'; registries = $ir.registries }
         if (@($wSecrets).Count) { $wConfig.secrets = @($wSecrets) }
@@ -1567,7 +1555,7 @@ if ($WorkerMode -eq 'cron') {
     # THIS is the process that runs the engine, so the engine SPN identity matters most here.
     $jobEnvList = Get-PimContainerEnvList -Pairs $commonEnv -WithEngineSecret $useEngineSecret -SecretName $engineSecretName
     $jobSecrets = Get-PimContainerSecretList -WithAcrPwd (-not $useRegistryIdentity) -AcrPwd $acrP `
-                    -WithEngineSecret $useEngineSecret -SecretName $engineSecretName -SecretValue $EngineClientSecret
+                    -WithEngineSecret $useEngineSecret -SecretName $engineSecretName -SecretValue ''
     $jobIr = Get-PimContainerIdentityAndRegistry
     $envIdForJob = "$((Get-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -ErrorAsNull).id)".Trim()
 

@@ -448,9 +448,11 @@ param(
     # goes (forwarded to Setup-PimContainers; blank = kv-pim-<token>). The first SuperAdmin is the person who RUNS this deploy
     # (the oid of its own sign-in token); -ManagerSuperAdmins names others, who are added by that person in Manager > Settings.
     [string]$KeyVaultName = '',
+    # The runtime (engine) identity: the containers' managed identity, or an SPN with a CERTIFICATE. 🔒 IDENTITY-TIERS-1 /
+    # SUPPORT-APP-1 (3.1.91): -EngineClientSecret was REMOVED -- the runtime refuses a client secret; a secret stays only on
+    # the setup sign-in (-AdminAppId + -AdminSecret, the Invardia Support app).
     [string]$EngineClientId,
     [string]$EngineCertThumbprint,
-    [string]$EngineClientSecret,
     # ---- what the post-deploy GUI gate needs in order to actually SEE anything -------------
     # Not infrastructure values (DEPLOY-2 §4): these are inputs to the VERIFICATION, and without
     # them the gate self-skips its two most important layers and still exits 0. Defaulted from the
@@ -2603,7 +2605,7 @@ function Invoke-DefaultStepRunner {
                         -SqlServerFqdn $SqlServerFqdn -SqlDatabase $SqlDatabase `
                         -WorkerMode $WorkerMode -ManagerMinReplicas $ManagerMinReplicas -WebAppAlwaysOn:([bool]$WebAppAlwaysOn) -TickCron $TickCron `
                         -TickJobName $TickJobName -MailSender $MailSender `
-                        -EngineClientId $EngineClientId -EngineCertThumbprint $EngineCertThumbprint -EngineClientSecret $EngineClientSecret `
+                        -EngineClientId $EngineClientId -EngineCertThumbprint $EngineCertThumbprint `
                         -Exposure $Exposure `
                         @dbInit @ringGateArgs @pendingRingArgs -UpdateJobName $UpdateJobName `
                         -SqlAdminClientId $SqlAdminClientId @sqlAdminCred @registryIdentity @reach | Out-Host
@@ -3202,6 +3204,22 @@ function Invoke-DefaultStepRunner {
                     $global:LASTEXITCODE = 0
                     try { & $wkj @wkArgs | Out-Host; $abDetail += '; wake queue + wake job caj-pim-wake installed (Commit / Run now start the engine within a minute)' }
                     catch { $abDetail += "; wake job NOT installed: $($_.Exception.Message) (Commit / Run now wait for the next scheduled start; re-run tools/setup/Deploy-PimWakeJob.ps1)" }
+                    $global:LASTEXITCODE = 0
+                }
+                # PRIVATE-SUPPORT-READ-1 v4 (owner decision 15f4b90b): the support read path -- the queue pim-support-query, the read
+                # identity id-pim-support-read, the event-triggered job caj-pim-support-query, their rights (queue + AcrPull only), the
+                # read schema through the install's own database job, and the identity's registration with Invardia. Best effort
+                # like the wake job: REPORTED, never fails the deploy (the in-cloud updater converges it again on its next run).
+                $sqj = Join-Path $here 'Deploy-PimSupportQueryJob.ps1'
+                if ($ok -and (Test-Path -LiteralPath $sqj)) {
+                    $sqArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; TickJobName = $TickJobName }
+                    if ("$SqlServerFqdn".Trim() -and "$TenantId".Trim() -and -not $SqlPrivateEndpoint -and -not $updViaJob) {
+                        $sqArgs['SqlServerFqdn'] = "$SqlServerFqdn".Trim(); $sqArgs['SqlDatabase'] = $SqlDatabase; $sqArgs['TenantId'] = $TenantId
+                        if ($UseSignedInAccount) { $sqArgs['UseSignedInAccount'] = $true }
+                    }
+                    $global:LASTEXITCODE = 0
+                    try { & $sqj @sqArgs | Out-Host; $abDetail += '; support read path caj-pim-support-query installed (signed Invardia support reads, inside the install)' }
+                    catch { $abDetail += "; support read path NOT installed: $($_.Exception.Message) (re-run tools/setup/Deploy-PimSupportQueryJob.ps1; the updater converges it again)" }
                     $global:LASTEXITCODE = 0
                 }
                 # SEC-PATCH-PIPELINE-1 (3.1.70) / 3.1.72 K5 (owner 2026-11-27: "it must run in azure" / "no local scripts or jobs"):

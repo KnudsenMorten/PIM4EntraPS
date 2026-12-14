@@ -6,8 +6,13 @@
 
 .DESCRIPTION
   Every 15 minutes the installation asks Invardia whether the head of ITS ring carries an "expedite" mark:
-      POST <base>/api/updates/pim-manager/head   { kind: 'code'; ring: <n> }   header X-Invardia-Install-Key
-      -> { version; sequence; expedite?: { apply: 'now' | 'window'; until; reason } }
+      POST <base>/api/updates/pim-manager/head   { kind: 'code'; licence }   header X-Invardia-Install-Key (+ X-Invardia-Install-Id)
+      -> { version; sequence; ring; ringSource: 'record'; expedite?: { apply: 'now' | 'window'; until; reason } }
+  RING-AUTHORITY-1 (framework, owner 2026-11-30; 3.1.91): the question is asked EXACTLY as the main updater asks it -- the
+  same function, Resolve-PimInvardiaRingAuthority (PIM-InvardiaUpdate.ps1): ring-less, with the licence, Invardia answers
+  for the install's RECORDED ring. The install's own ring (PIM_UPDATE_RING, else the deployment's configuredRing) is used
+  only on that function's 4(c) fallbacks (409 noRingOnRecord / 422 from an older Invardia); a refusal, a malformed answer
+  (a 200 without a usable ring), a licence that could not be read or a 429 = nothing is started.
   On expedite.apply = 'now' for a version NEWER than the installed one, it starts the updater job (ca-pim-update) ONCE --
   the same ARM start the updater's own follow-up run uses (Start-PimAcaJobExecution) -- and records why. Everything else
   is left to the nightly run.
@@ -21,7 +26,8 @@
     * never while an update run is already running; when that cannot be read, it does NOT start (and warns once).
     * a local veto: pim.Settings 'UpdateExpediteAllowed' = false / 0 / off / no (default: allowed) -- the check still runs
       and records "vetoed", it starts nothing.
-    * off with the telemetry switch (feature 'telemetry.uplink'), without an install key, without a known ring or version.
+    * off with the telemetry switch (feature 'telemetry.uplink'), without an install key, without a licence (a Pro head
+      check carries it), without a known version, or without the update client (Resolve-PimInvardiaRingAuthority).
   State: pim.Settings 'UpdateExpediteState' { lastCheckUtc; lastStatus; lastResult; started: { <version>: <utc> };
   warning; warningUtc; noRouteLogUtc }. REST only, no modules; Windows PowerShell 5.1 + PowerShell 7; ASCII only.
   Seams (tests): -GetSetting / -SetSetting / -Http / -StartJob / -IsRunning / -Warn / -Log / -NowUtc.
@@ -122,21 +128,30 @@ function Invoke-PimUpdateExpediteCheck {
         -StartJob  { } -> @{ ok; execution; reason }           -IsRunning { } -> $true | $false | $null (cannot be read)
         -Warn      { param($Message) }   (the caller dedupes nothing: this function decides when a warning is due)
         -Log       { param($Message) }   (quiet lines: the once-a-day "no route" line, the start)
+      RING-AUTHORITY-1 (3.1.91): the head is asked through Resolve-PimInvardiaRingAuthority (PIM-InvardiaUpdate.ps1) -- ring-less,
+      with -LicenceText / -InstallId, exactly as the main updater asks. -Ring is the install's OWN ring: used ONLY on that
+      function's 4(c) fallbacks (409 noRingOnRecord / 422 from an older Invardia), never sent first. -LicenceReadError: the
+      store could not be read for the licence -> no call, nothing started (doubt = nothing changes).
     #>
     param([Parameter(Mandatory)][scriptblock]$GetSetting, [Parameter(Mandatory)][scriptblock]$SetSetting, [Parameter(Mandatory)][scriptblock]$Http,
           [Parameter(Mandatory)][scriptblock]$StartJob, [scriptblock]$IsRunning = $null, [scriptblock]$Warn = $null, [scriptblock]$Log = $null,
           [bool]$Enabled = $false, [string]$InstallKey = '', [string]$InstalledVersion = '', [AllowNull()][object]$Ring = $null,
-          [string]$Product = 'pim-manager', [string]$BaseUrl = 'https://invardia.com', [datetime]$NowUtc = [datetime]::UtcNow)
-    $res = [ordered]@{ checked = $false; due = $false; status = 0; started = $false; version = ''; action = 'none'; detail = ''; warning = '' }
+          [string]$Product = 'pim-manager', [string]$BaseUrl = 'https://invardia.com', [datetime]$NowUtc = [datetime]::UtcNow,
+          [AllowEmptyString()][AllowNull()][string]$LicenceText = '', [AllowEmptyString()][AllowNull()][string]$LicenceReadError = '',
+          [AllowEmptyString()][AllowNull()][string]$InstallId = '')
+    $res = [ordered]@{ checked = $false; due = $false; status = 0; started = $false; version = ''; action = 'none'; detail = ''; warning = ''; ring = ''; ringSource = '' }
     try {
         $NowUtc = $NowUtc.ToUniversalTime()
         if (-not $Enabled) { $res.detail = 'off (telemetry is switched off)'; return [pscustomobject]$res }
-        $ringNo = 0
-        if ($null -eq $Ring -or "$Ring" -eq '' -or -not [int]::TryParse("$Ring", [ref]$ringNo) -or $ringNo -lt 0 -or $ringNo -gt 10) { $res.detail = 'off (the update ring of this environment is not known)'; return [pscustomobject]$res }
+        # the OWN ring (0-3) -- only for Resolve-PimInvardiaRingAuthority's fallbacks; unknown = '' (then no fallback ring)
+        $ownRing = ''; $ringNo = -1
+        if ($null -ne $Ring -and [int]::TryParse(("$Ring".Trim() -replace '^(?i)ring[\s_-]*', ''), [ref]$ringNo) -and $ringNo -ge 0 -and $ringNo -le 3) { $ownRing = "$ringNo" }
         if ($null -eq (Compare-PimExpediteVersion -A $InstalledVersion -B $InstalledVersion)) { $res.detail = 'off (the installed version is not known)'; return [pscustomobject]$res }
         if (-not "$InstallKey".Trim()) { $res.detail = 'off (no install key: updates do not come from Invardia here)'; return [pscustomobject]$res }
         $base = "$BaseUrl".Trim().TrimEnd('/')
         if ($base -notmatch '^(?i)https://') { $res.detail = 'off (the update address is not https)'; return [pscustomobject]$res }
+        if (-not (Get-Command Resolve-PimInvardiaRingAuthority -ErrorAction SilentlyContinue)) { $res.detail = 'off (the update client PIM-InvardiaUpdate.ps1 is not loaded: the head is asked only the way the updater asks it)'; return [pscustomobject]$res }
+        if (-not "$LicenceText".Trim() -and -not "$LicenceReadError".Trim()) { $res.detail = 'off (no licence: a Pro head check carries the licence -- RING-AUTHORITY-1)'; return [pscustomobject]$res }
 
         $st = $null; try { $st = & $GetSetting 'UpdateExpediteState' } catch { $st = $null }
         for ($i = 0; $i -lt 2 -and $st -is [string]; $i++) { $t0 = "$st".Trim(); if ($t0.StartsWith('{')) { try { $st = $t0 | ConvertFrom-Json } catch { $st = $null } } else { $st = $null } }
@@ -173,9 +188,32 @@ function Invoke-PimUpdateExpediteCheck {
         }
 
         $res.checked = $true
-        $url = "$base/api/updates/$("$Product".Trim().ToLowerInvariant())/head"
-        $ans = $null; $httpErr = ''
-        try { $ans = & $Http 'POST' $url ([ordered]@{ kind = 'code'; ring = $ringNo }) @{ 'X-Invardia-Install-Key' = "$InstallKey" } } catch { $httpErr = (("$($_.Exception.Message)") -split "`n")[0] }
+        # RING-AUTHORITY-1 4(a)-(c): the SAME question as the main updater (Resolve-PimInvardiaRingAuthority) -- ring-less, the
+        # licence + install key (+ install id); ONE call (-Retry $false: the next 15-minute slot is the retry). The -Http seam
+        # is adapted to that function's shape: a JSON-text body is parsed, a throw is a status 0 with its first line.
+        # (a distinct variable name: the adapter runs inside functions that have their own $Http)
+        $__pimUxCallerHttp = $Http
+        $__pimUxHttp = {
+            param($m, $u, $b, $h)
+            $a = $null
+            try { $a = & $__pimUxCallerHttp $m $u $b $h } catch { return @{ status = 0; body = $null; error = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+            $bd = Get-PimUpdateExpediteField $a 'body'
+            if ($bd -is [string]) { $t0 = "$bd".Trim(); $bd = $null; if ($t0.StartsWith('{')) { try { $bd = $t0 | ConvertFrom-Json -ErrorAction Stop } catch { $bd = $null } } }
+            $sc = 0; try { $sc = [int](Get-PimUpdateExpediteField $a 'status') } catch { $sc = 0 }
+            return @{ status = $sc; body = $bd; error = "$(Get-PimUpdateExpediteField $a 'error')"; retryAfter = "$(Get-PimUpdateExpediteField $a 'retryAfter')" }
+        }
+        $ra = Resolve-PimInvardiaRingAuthority -Http $__pimUxHttp -BaseUrl $base -InstallKey "$InstallKey".Trim() -LicenceText "$LicenceText" -InstallId "$InstallId" `
+                -OwnRing $ownRing -Retry $false -LicenceReadError "$LicenceReadError"
+        $res.ring = "$($ra.ring)"; $res.ringSource = "$($ra.ringSource)"
+        if ($ra.unread -or $ra.malformed) {
+            # doubt = nothing changes (4(c)): the licence could not be read, or a 200 named no usable ring -- never the own ring,
+            # never the doubtful body; said once
+            $res.status = 0; try { $res.status = [int](Get-PimUpdateExpediteField $ra.head 'status') } catch { $res.status = 0 }
+            $res.detail = "the expedite check started nothing: $($ra.line)"
+            & $warnOnce $res.detail
+            [void](& $save); return [pscustomobject]$res
+        }
+        $ans = $ra.head; $httpErr = "$(Get-PimUpdateExpediteField $ans 'error')".Trim()
         $code = 0; try { $code = [int](Get-PimUpdateExpediteField $ans 'status') } catch { $code = 0 }
         $res.status = $code
         if ($code -eq 404) {
@@ -185,7 +223,9 @@ function Invoke-PimUpdateExpediteCheck {
             [void](& $save); return [pscustomobject]$res
         }
         if ($code -ne 200) {
-            $res.detail = $(if ($httpErr) { "the expedite check could not reach Invardia: $httpErr" } else { "the expedite check was answered HTTP $code" })
+            $res.detail = $(if ($code -eq 0) { "the expedite check could not reach Invardia: $(if ($httpErr) { $httpErr } else { 'no answer' })" } else { "the expedite check was answered HTTP $code" })
+            # a refusal (also of the repeat with the own ring) or a 409 without an own ring: the ring check's line says why
+            if ($code -ne 0 -and ($ra.refused -or "$($ra.ring)" -eq '')) { $res.detail = "$($res.detail) -- $($ra.line)" }
             & $warnOnce $res.detail
             [void](& $save); return [pscustomobject]$res
         }
@@ -282,8 +322,9 @@ function Invoke-PimUpdateExpediteTickStep {
     <#
       The scheduler's per-tick call (main instance, not -WhatIf). Cheap: when the check is not due it reads ONE setting and
       returns. Returns a tick result ONLY when an update was started (a real event); $null otherwise. Never throws.
-      Bound to the environment here: the settings store, the installed VERSION, the ring (PIM_UPDATE_RING, else the
-      environment's own UpdateState), the install key, feature 'telemetry.uplink', the update job (PIM_SubscriptionId /
+      Bound to the environment here: the settings store, the installed VERSION, the licence + install id + install key (as
+      the updater reads them; RING-AUTHORITY-1 -- the ring comes from Invardia's record; the own ring PIM_UPDATE_RING, else
+      UpdateState.configuredRing, only for the fallbacks), feature 'telemetry.uplink', the update job (PIM_SubscriptionId /
       PIM_ResourceGroup / PIM_UpdateJobName). -Check { } is the test seam.
     #>
     param([datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Check = $null)
@@ -302,9 +343,17 @@ function Invoke-PimUpdateExpediteTickStep {
             $set = { param($n, $v) Set-PimSetting -Name $n -Value (ConvertTo-Json -InputObject $v -Depth 6 -Compress) }
             $key = ''
             if (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue) { try { $key = "$(Resolve-PimInvardiaInstallKey -GetSetting $get)" } catch { $key = '' } } else { $key = "$env:PIM_UPLINK_KEY" }
+            # RING-AUTHORITY-1 (3.1.91): the head is asked as the main updater asks it -- needs the update client loaded
+            if (-not (Get-Command Resolve-PimInvardiaRingAuthority -ErrorAction SilentlyContinue)) { return $null }
             $us = $null; try { $us = & $get 'UpdateState'; if ($us -is [string] -and "$us".Trim()) { $us = $us | ConvertFrom-Json } } catch { $us = $null }
-            $ring = $null
-            if (Get-Command Resolve-PimUplinkRing -ErrorAction SilentlyContinue) { $ring = Resolve-PimUplinkRing -EnvRing "$env:PIM_UPDATE_RING" -UpdateState $us }
+            # the OWN ring, for the 4(c) fallbacks only: PIM_UPDATE_RING (set on the update job), else what the deployment set
+            # (UpdateState.configuredRing) -- never the ring a run recorded from Invardia
+            $ring = "$($env:PIM_UPDATE_RING)".Trim()
+            if (-not $ring -and $us) { $ring = "$(Get-PimUpdateExpediteField $us 'configuredRing')".Trim() }
+            # the licence exactly as the updater reads it; a FAILED read is not "no licence" (the ring check then changes nothing)
+            $lic = ''; $licErr = ''
+            try { $lic = ConvertTo-PimInvardiaLicenceText -Value (& $get 'License') } catch { $lic = ''; $licErr = "$((("$($_.Exception.Message)") -split "`n")[0])"; if (-not $licErr.Trim()) { $licErr = 'the store read failed' } }
+            $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { try { $iid = "$(Resolve-PimInvardiaInstallId -GetSetting $get)" } catch { $iid = '' } }
             $ver = ''
             $verFile = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'
             if (Test-Path -LiteralPath $verFile) { $ver = "$(Get-Content -Raw -LiteralPath $verFile)".Trim() } elseif ($env:PIM_VERSION) { $ver = "$env:PIM_VERSION".Trim() }
@@ -312,7 +361,8 @@ function Invoke-PimUpdateExpediteTickStep {
             if (Get-Command Resolve-PimEnrollmentBaseUrl -ErrorAction SilentlyContinue) { try { $b0 = "$(Resolve-PimEnrollmentBaseUrl -BaseUrl '')".Trim(); if ($b0 -match '^(?i)https://') { $base = $b0 } } catch { } }
             $lo = { param($m) if (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue) { Write-PimLogOnce -Key 'sched.update-expedite' -Message $m -ForegroundColor DarkGray } else { Write-Host $m -ForegroundColor DarkGray } }
             $r = Invoke-PimUpdateExpediteCheck -GetSetting $get -SetSetting $set -Enabled $on -InstallKey $key -InstalledVersion $ver -Ring $ring -BaseUrl $base -NowUtc $NowUtc `
-                    -Http { param($m, $u, $b, $h) Invoke-PimUpdateExpediteHttp -Method $m -Url $u -Body $b -Headers $h } `
+                    -LicenceText $lic -LicenceReadError $licErr -InstallId $iid `
+                    -Http { param($m, $u, $b, $h) Invoke-PimInvardiaHeadHttp -Method $m -Url $u -Body $b -Headers $h } `
                     -StartJob { Start-PimAcaJobExecution -SubscriptionId $sub -ResourceGroup $rg -Name $job -Waits @(0) } `
                     -IsRunning { Test-PimUpdateJobRunning -SubscriptionId $sub -ResourceGroup $rg -JobName $job } `
                     -Warn { param($m) Write-Warning $m } -Log $lo

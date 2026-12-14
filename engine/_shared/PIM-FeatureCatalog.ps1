@@ -410,9 +410,9 @@ function Get-PimFeatureGateState {
 }
 
 # ---------------------------------------------------------------------------
-# Edition (license backend, s30). Persisted edition wins; falls back to the
-# offline signed-license edition (Get-PimEdition from PIM-License.ps1) when no
-# explicit edition is set; ultimate default is 'Core'.
+# Edition (license backend, s30). LIC-1 / LIC-3: the offline signed-license edition
+# (Get-PimEdition from PIM-License.ps1) wins; a persisted edition may only narrow it,
+# never widen it; no signed licence = 'Core'.
 # ---------------------------------------------------------------------------
 function Resolve-PimEdition {
     # Normalise a raw stored Edition value to one of $script:PimEditionNames.
@@ -435,26 +435,28 @@ function Resolve-PimEdition {
     return @{ edition = $resolved; grantBasis = $grant; note = $note }
 }
 
+$script:PimEditionWidenWarned = $false
 function Get-PimActiveEdition {
-    # The active edition for this tenant: persisted Edition setting wins; else the
-    # offline signed-license edition (Get-PimEdition, mapped Pro/Community); else Core.
+    # The active edition for this tenant. Framework LIC-1 / LIC-3: "the signed licence wins; the settings row may
+    # only NARROW, never widen". 1) The VERIFIED signed licence sets the ceiling (Get-PimEdition from PIM-License.ps1:
+    # 'Pro' for a valid / in-grace Pro licence for THIS tenant, else Community -> 'Core'). No signed licence, no
+    # verifier loaded, or an unreadable licence = 'Core'. 2) The unsigned pim.Settings 'Edition' row is then used only
+    # when it is NARROWER than or EQUAL to that ceiling (Pro-DesignPartner covers the same as Pro); a WIDER row (for
+    # example 'Pro' over a Community licence) is ignored and the licence edition is returned.
     $raw = $null
     try { $raw = Get-PimFeatureStoreValue -Name $script:PimEditionSettingKey }
     catch {
         if (Get-Command Write-PimSwallowed -ErrorAction SilentlyContinue) {
             Write-PimSwallowed -Scope 'edition-read' -ErrorRecord $_ `
-                -Consequence 'active edition falls back to the signed license, then Core -- a persisted Pro edition is NOT in effect this run'
+                -Consequence 'active edition falls back to the signed license, then Core -- a persisted narrower edition is NOT in effect this run'
         }
     }
-    if ($null -ne $raw -and "$raw".Trim() -ne '') {
-        $r = Resolve-PimEdition -Raw $raw
-        return $r.edition
-    }
-    # No explicit edition set -> honour the offline signed-license model if present.
+    # 1) The signed licence decides the ceiling.
+    $licensed = 'Core'
     if (Get-Command Get-PimEdition -ErrorAction SilentlyContinue) {
         try {
             $e = Get-PimEdition
-            if ("$e" -eq 'Pro') { return 'Pro' }
+            if ("$e" -eq 'Pro') { $licensed = 'Pro' }
         } catch {
             if (Get-Command Write-PimSwallowed -ErrorAction SilentlyContinue) {
                 Write-PimSwallowed -Scope 'edition-read' -ErrorRecord $_ `
@@ -462,7 +464,18 @@ function Get-PimActiveEdition {
             }
         }
     }
-    return 'Core'
+    # 2) The settings row may only narrow (or equal) the licence edition, never widen it.
+    if ($null -ne $raw -and "$raw".Trim() -ne '') {
+        $row = (Resolve-PimEdition -Raw $raw).edition
+        $rowRank = [int](Test-PimEditionCoversLicense -License 'pro' -Edition $row)
+        $licRank = [int](Test-PimEditionCoversLicense -License 'pro' -Edition $licensed)
+        if ($rowRank -le $licRank) { return $row }
+        if (-not $script:PimEditionWidenWarned) {
+            $script:PimEditionWidenWarned = $true
+            Write-Warning ("[licence] the stored edition '{0}' is wider than the signed licence edition '{1}' -- the licence edition is used (LIC-1: the settings row may only narrow)" -f $row, $licensed)
+        }
+    }
+    return $licensed
 }
 
 function Test-PimEditionCoversLicense {

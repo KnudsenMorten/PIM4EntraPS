@@ -96,6 +96,9 @@ if ($PSBoundParameters.ContainsKey('Verbose') -and $PSBoundParameters['Verbose']
 # A start that FAILS shows its whole start-up block (the lines it buffered are the diagnosis).
 trap { if (Get-Command Complete-PimStartupLog -ErrorAction SilentlyContinue) { try { [void](Complete-PimStartupLog -Force) } catch { } }; break }
 . "$shared\PIM-Rest.ps1"
+# 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1: the tick is the engine at runtime -- its own MI / SPN + certificate, never a client
+# secret, never a setup session's deploy identity. Refused before the first token, with the reason.
+Assert-PimRuntimeIdentity -Role engine -OwnIdentityGiven:([bool]("$ClientId".Trim() -or $UseManagedIdentity))
 . "$shared\PIM-InstallNames.ps1"      # CR5 step 1 (PIM 100.149): every resource name of this install from one resolver
 . "$shared\PIM-SchemaQuiesce.ps1"     # SCHEMA-QUIESCE-818: the tick skips while the updater holds it for a database update
 . "$shared\PIM-PortalAccess.ps1"      # Get-PimPolicySetting (config-driven schedule)

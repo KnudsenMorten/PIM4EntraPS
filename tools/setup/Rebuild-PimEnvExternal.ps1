@@ -354,7 +354,7 @@ function Get-SqlConn {
     # PIM-Rest's token client with the SQL admin identity named EXPLICITLY -- the run's own session (its globals) is left
     # alone, so the ARM calls after this still run as the identity that started the rebuild.
     $sqlTok = @{ Resource = 'https://database.windows.net/'; TenantId = $tid; ClientId = $SqlAdminClientId }
-    if ("$SqlAdminClientSecret".Trim()) { $sqlTok['ClientSecret'] = $SqlAdminClientSecret } else { $sqlTok['CertThumbprint'] = $SqlAdminCertThumbprint }
+    if ("$SqlAdminClientSecret".Trim()) { $sqlTok['ClientSecret'] = $SqlAdminClientSecret; $global:PIM_SetupSecretSession = $true } else { $sqlTok['CertThumbprint'] = $SqlAdminCertThumbprint }
     $tok = Get-PimRestToken @sqlTok
     if (-not "$tok".Trim()) { throw 'could not obtain a SQL access token for the identity repair.' }
     $c = New-Object System.Data.SqlClient.SqlConnection "Server=tcp:$SqlServer,1433;Database=$SqlDatabase;Encrypt=True;Connection Timeout=30;"

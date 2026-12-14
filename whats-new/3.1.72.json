@@ -6,7 +6,7 @@
   "new": [
     {
       "title": "Security updates within 15 minutes",
-      "text": "PIM Manager now checks every 15 minutes for a security image update released to its ring and applies it at once, separately from normal updates. After each update only the images still in use are kept."
+      "text": "PIM Manager now checks every 15 minutes for a released security image update and applies it at once, separately from normal updates. After each update only the images still in use are kept."
     }
   ],
   "fixes": []

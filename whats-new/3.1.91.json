@@ -1,0 +1,25 @@
+{
+  "version": "3.1.91",
+  "date": "2026-12-12",
+  "type": "fix-only",
+  "summary": "Security hardening for updates, sign-ins and licences.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Security updates never stop a running job",
+      "text": "A security update lets a running job finish on its current version. The next run uses the update."
+    },
+    {
+      "title": "Updates come from Invardia's signed release",
+      "text": "Every part of PIM Manager, including the hybrid worker, takes its update channel and version from Invardia's signed release for your installation."
+    },
+    {
+      "title": "Services sign in with certificates or managed identities",
+      "text": "PIM Manager's services sign in with certificates or managed identities, never with stored client secrets."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "The edition always follows your signed licence. When you install for managed tenants, the database step asks you to sign in once more with Microsoft's standard sign-in."
+    }
+  ]
+}

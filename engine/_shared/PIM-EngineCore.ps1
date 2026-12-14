@@ -1567,6 +1567,8 @@ function Invoke-PimEngineScope {
                     $__srRes = if ($__srV.refuse) { 'refused' } elseif ($__srV.ok) { 'verified through the row it comes from' } else { 'would have refused' }
                     $__srAud = [ordered]@{ mode = "$($__srV.mode)"; verified = [bool]$__srV.ok; result = $__srRes; reason = "$($__srV.reason)"; commitId = "$($__srV.commitId)" }
                     if (@($__srV.derivedFrom).Count) { $__srAud['derivedFrom'] = @($__srV.derivedFrom) }
+                    # ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): the earlier commit that already used this sign-in -- its own field
+                    if ($__srV -is [hashtable] -and "$($__srV['reusedFrom'])".Trim()) { $__srAud['reusedFromCommitId'] = "$($__srV['reusedFrom'])".Trim() }
                     try { $item | Add-Member -NotePropertyName pimSignedRequest -NotePropertyValue $__srAud -Force } catch { }
                 }
                 if ($__srV.refuse) {

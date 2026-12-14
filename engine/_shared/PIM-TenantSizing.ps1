@@ -55,6 +55,28 @@ Set-StrictMode -Off
 # framework 12.24 JOB-RUN-LIMIT (owner 2026-10-15): EVERY PIM Container Apps job runs with Azure's maximum run limit, 7 days.
 # No product-chosen cap -- the installer, every job definition and the updater (Invoke-PimJobRunLimitUpdate) use this one value.
 $script:PimJobRunLimitSeconds = 604800
+# JOB-RUN-LIMIT-FIX-1 (3.1.92; Invardia code audit 2026-12-12): THE DECLARED EXCEPTIONS -- the only PIM jobs whose definition
+# carries a run limit below $script:PimJobRunLimitSeconds, each with its framework exception and its reason. Nothing else may
+# (tests/Test-PimTenantSizing.ps1 L10-L14 EVALUATE every job definition's replicaTimeout expression against this list).
+#   kind support-window     a support job bounded by its OWN window (Invardia 2026-12-12: "a support grant job bounded by its
+#                           own window is a fair exception"); limit = the window + 1 h, never above maxSeconds
+#   kind image-build-timer  framework timer-job exception, the image-only security patch job (Invardia 2026-12-08): long
+#                           enough for the build, one execution at a time (maxExecutions 1), steps aside when one runs
+#   kind framework-hard-timeout  a hard job timeout the framework itself REQUIRES (PRIVATE-SUPPORT-READ-1 point 3: "a HARD job
+#                           timeout (the execution is stopped after it) of 120 s for an inline query, 15 min for an export")
+# SUPERSEDED (Invardia ruling 2026-12-12, 3.1.92 integration): "kind timer -- framework timer-job exception: a short-cadence job
+#   that processes no customer data" (caj-pim-events). caj-pim-events is NOT a timer exception: it runs with 604,800 s.
+# scope install = in a customer's resource group (the updater's Invoke-PimJobRunLimitUpdate leaves it as declared);
+# scope ops = Invardia's environment (Invardia applies the trigger; never in an install).
+$script:PimJobRunLimitExceptions = @(
+    # mode + modeEnv (3.1.92 release review F): the exception holds ONLY while the job's own env says this mode
+    [ordered]@{ job = 'caj-pim-supportsql'; mode = 'grant'; modeEnv = 'PIM_SUPPORTSQL_MODE'; kind = 'support-window'; scope = 'install'; limitSeconds = @(); maxSeconds = 32400
+        reason = 'time-limited support SQL access (Mode grant): the one-time job holds until the end of its window (1-8 h) and then takes the access back itself; its limit is the window + 1 h, so a stuck job ends soon after the window instead of holding (and billing) for 7 days. Every other mode of this job carries 604,800 s.' }
+    [ordered]@{ job = 'caj-pim-image-patch'; mode = ''; kind = 'image-build-timer'; scope = 'ops'; limitSeconds = @(7200); maxSeconds = 7200
+        reason = 'the image-only security patch job (SEC-PATCH-PIPELINE-1): woken every 15 min only while an image-patch task is open plus one safety start a day; maxExecutions 1 so an earlier run makes the next wake wait; 7,200 s covers a publish / promote step, never cuts one mid-build. Processes no customer data.' }
+    [ordered]@{ job = 'caj-pim-support-query'; mode = ''; kind = 'framework-hard-timeout'; scope = 'install'; limitSeconds = @(900); maxSeconds = 900
+        reason = 'PRIVATE-SUPPORT-READ-1 point 3: hard job timeout 120 s inline / 15 min export, the execution is stopped after it' }
+)
 $script:PimJobSizeDefaults = @{
     # OPEN-27 (owner 2026-11-04, framework section 0 SIZING): the tick starts at 2 CPU / 4 GiB at ANY tenant size (was 0.5 / 1).
     Tick = @{ Cpu = '2.0'; Memory = '4.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
@@ -879,12 +901,102 @@ function Invoke-PimJobSizingUpdate {
     }
 }
 
+function Get-PimJobRunLimitExceptions {
+    <# PURE. JOB-RUN-LIMIT-FIX-1: the declared run-limit exceptions ($script:PimJobRunLimitExceptions), -Scope install | ops | '' (all). #>
+    param([ValidateSet('', 'install', 'ops')][string]$Scope = '')
+    return @($script:PimJobRunLimitExceptions | Where-Object { -not $Scope -or "$($_.scope)" -eq $Scope })
+}
+
+function Test-PimJobRunLimitFits {
+    <#
+      PURE. JOB-RUN-LIMIT-FIX-1: does a run limit of -Seconds on job -Job fit framework JOB-RUN-LIMIT? @{ ok; declared; kind;
+      reason }. ok = 604,800 s, OR the job is a declared exception and -Seconds is one of its limits (or, with no fixed limit,
+      between 1 and its maxSeconds). An undeclared job below 604,800 s is NOT ok -- whatever its name.
+    #>
+    # -Mode: the job's mode as READ from its env (a live job: '' when it names none); not given ($null) = a definition site in
+    # code, whose mode the static checks cannot see
+    param([AllowEmptyString()][string]$Job, [long]$Seconds, [AllowNull()][object]$Mode = $null)
+    if ($Seconds -eq [long]$script:PimJobRunLimitSeconds) { return [pscustomobject]@{ ok = $true; declared = $false; kind = ''; reason = '' } }
+    $x = @($script:PimJobRunLimitExceptions | Where-Object { "$($_.job)" -ieq "$Job".Trim() })[0]
+    if (-not $x) { return [pscustomobject]@{ ok = $false; declared = $false; kind = ''; reason = "$Job is not a declared run-limit exception: its run limit must be $($script:PimJobRunLimitSeconds) s" } }
+    # 3.1.92 release review F: an exception declared for ONE mode (caj-pim-supportsql: grant) holds only for a job whose env says
+    # that mode -- any other mode (consent, install, revoke, sweep ...) or none read carries 604,800 s
+    if ($null -ne $Mode -and "$($x.mode)".Trim() -and "$Mode".Trim() -ine "$($x.mode)".Trim()) {
+        return [pscustomobject]@{ ok = $false; declared = $true; kind = "$($x.kind)"; reason = "$Job is a run-limit exception only in mode $($x.mode) (this job's mode: '$("$Mode".Trim())') -- its run limit must be $($script:PimJobRunLimitSeconds) s" }
+    }
+    $fixed = @($x.limitSeconds | Where-Object { $null -ne $_ } | ForEach-Object { [long]$_ })
+    $fits = $(if ($fixed.Count) { $fixed -contains $Seconds } else { $Seconds -ge 1 -and $Seconds -le [long]$x.maxSeconds })
+    return [pscustomobject]@{ ok = [bool]$fits; declared = $true; kind = "$($x.kind)"; reason = $(if ($fits) { "$($x.reason)" } else { "$Job ($($x.kind)) is declared with $(if ($fixed.Count) { $fixed -join ' / ' } else { "1-$($x.maxSeconds)" }) s, not $Seconds s" }) }
+}
+
+function Get-PimJobRunLimitJobMode {
+    <# PURE. 3.1.92 release review F: the mode a LIVE job runs in, read from its own env (the exception's modeEnv, e.g.
+       PIM_SUPPORTSQL_MODE in any container of the job's template) -> the value, '' when the job names none; $null when the job is
+       not a mode-bound exception (nothing to check). -Job = the ARM job object. #>
+    param([AllowNull()][object]$Job)
+    if ($null -eq $Job) { return $null }
+    $x = @($script:PimJobRunLimitExceptions | Where-Object { "$($_.job)" -ieq "$($Job.name)".Trim() -and "$($_.modeEnv)".Trim() })[0]
+    if (-not $x) { return $null }
+    foreach ($c in @($Job.properties.template.containers)) {
+        foreach ($e in @($c.env)) { if ($e -and "$($e.name)" -ceq "$($x.modeEnv)") { return "$($e.value)".Trim() } }
+    }
+    return ''
+}
+
+function Get-PimJobRunLimitVerdict {
+    <#
+      PURE. JOB-RUN-LIMIT setup control 'run-limits' (framework JOB-RUN-LIMIT: "a timer job is declared in the product's
+      exception list in code (kind + scope + reason) and counted ok by its run-limits setup control"). -Jobs = @(@{ name;
+      limitSeconds }) as read from the install's resource group (Read-PimJobRunLimitFact). A job passes when its limit is
+      604,800 s, or it is a DECLARED INSTALL exception (Get-PimJobRunLimitExceptions -Scope install) and the limit fits its
+      declared limit / max (Test-PimJobRunLimitFits). An ops exception name met in an install is NOT an exception there (the
+      updater raises it too). Only PIM's jobs (name carries 'pim', as Invoke-PimJobRunLimitUpdate). -Readable:$false = unknown.
+      Returns @{ state ok | wrong | unknown; bad = @('<job> (<n> s)'); detail }.
+    #>
+    param([AllowNull()][object[]]$Jobs, [bool]$Readable = $true)
+    if (-not $Readable) { return [pscustomobject]@{ state = 'unknown'; bad = @(); detail = 'the jobs could not be read' } }
+    $limit = [long]$script:PimJobRunLimitSeconds
+    $inst = @(Get-PimJobRunLimitExceptions -Scope install | ForEach-Object { "$($_.job)".ToLowerInvariant() })
+    $bad = New-Object System.Collections.Generic.List[string]
+    $n = 0
+    foreach ($j in @($Jobs | Where-Object { $_ -and "$($_.name)" -match '(?i)pim' })) {
+        $n++
+        $name = "$($j.name)"; $cur = 0L; [void][long]::TryParse("$($j.limitSeconds)", [ref]$cur)
+        if ($cur -eq $limit) { continue }
+        $jm = if ($j.PSObject.Properties['mode']) { $j.mode } else { $null }   # 3.1.92 review F: the live job's mode, when read
+        if ($inst -contains $name.ToLowerInvariant() -and $cur -gt 0 -and (Test-PimJobRunLimitFits -Job $name -Seconds $cur -Mode $jm).ok) { continue }
+        $bad.Add(("{0} ({1} s)" -f $name, $cur))
+    }
+    if ($bad.Count) { return [pscustomobject]@{ state = 'wrong'; bad = @($bad.ToArray()); detail = "not as designed: $($bad -join ', ')" } }
+    return [pscustomobject]@{ state = 'ok'; bad = @(); detail = "$n job(s) as designed" }
+}
+
+function Read-PimJobRunLimitFact {
+    <#
+      JOB-RUN-LIMIT setup control 'run-limits': READ ONLY -- ONE ARM GET of the install's own Container Apps jobs (the resource
+      group's list), then Get-PimJobRunLimitVerdict. A failed read = state unknown (never ok). Never throws.
+      Returns the setupFacts keys @{ runLimits = ok | wrong | unknown; runLimitsDetail }.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][scriptblock]$Arm)
+    $jobs = @(); $readable = $true
+    try {
+        $list = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs?api-version=$($script:PimTenantSizingAcaApi)" $null
+        if ($null -eq $list) { $readable = $false }
+        else { $jobs = @(@($list.value) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ name = "$($_.name)"; limitSeconds = $_.properties.configuration.replicaTimeout; mode = (Get-PimJobRunLimitJobMode -Job $_) } }) }
+    } catch { $readable = $false }
+    $v = Get-PimJobRunLimitVerdict -Jobs $jobs -Readable $readable
+    $d = "$($v.detail)"; if ($d.Length -gt 400) { $d = $d.Substring(0, 397) + '...' }
+    return [ordered]@{ runLimits = "$($v.state)"; runLimitsDetail = $d }
+}
+
 function Invoke-PimJobRunLimitUpdate {
     <#
       framework 12.24 JOB-RUN-LIMIT (owner 2026-10-15): EVERY PIM Container Apps job in this install's resource group gets
       Azure's maximum run limit ($script:PimJobRunLimitSeconds = 7 days) on every update -- the tick, the updater itself (its
       NEXT execution), pull / publish, db-init, support SQL, as-built. Raise only: a job already at the limit is not written.
       A job is PIM's when its name carries 'pim' (the install's own resource group; nothing else is touched).
+      JOB-RUN-LIMIT-FIX-1 (3.1.92): a DECLARED install exception (Get-PimJobRunLimitExceptions -Scope install, today the
+      time-limited support SQL job and the support read job caj-pim-support-query, 900 s) is left as its creator set it -- named in 'exempt', never written.
       One PATCH per job: its configuration WITHOUT secrets (a GET returns them without values; sending them back would blank
       them) + its template as read, replicaTimeout set. Busy (OperationInProgress) is waited out, then left for the next
       update. Never throws. Returns @{ ok; changed[]; unchanged[]; failed[]; detail; log[] }.
@@ -898,10 +1010,15 @@ function Invoke-PimJobRunLimitUpdate {
     try { $list = & $Arm 'GET' "$base`?api-version=$($script:PimTenantSizingAcaApi)" $null }
     catch { return [pscustomobject]@{ ok = $false; changed = @(); unchanged = @(); failed = @(); detail = "run limit: the jobs could not be listed ($((("$($_.Exception.Message)") -split "`n")[0]))"; log = @() } }
     $jobs = @(@($list.value) | Where-Object { $_ -and "$($_.name)" -match '(?i)pim' })
+    $exemptNames = @(Get-PimJobRunLimitExceptions -Scope install | ForEach-Object { "$($_.job)".ToLowerInvariant() })
+    $exempt = New-Object System.Collections.Generic.List[string]
     foreach ($j in $jobs) {
         $name = "$($j.name)"
         $cur = 0; [void][int]::TryParse("$($j.properties.configuration.replicaTimeout)", [ref]$cur)
         if ($cur -ge $limit) { $same.Add($name); continue }
+        # 3.1.92 release review F: exempt ONLY when the job is a declared install exception AND its live mode / limit fit it
+        # (caj-pim-supportsql in mode grant); any other mode is raised to 604,800 s like every job
+        if ($exemptNames -contains $name.ToLowerInvariant() -and $cur -gt 0 -and (Test-PimJobRunLimitFits -Job $name -Seconds $cur -Mode (Get-PimJobRunLimitJobMode -Job $j)).ok) { $exempt.Add($name); $log.Add(("{0}: replicaTimeout {1} s kept -- a declared run-limit exception (JOB-RUN-LIMIT-FIX-1)" -f $name, $cur)); continue }
         $path = "$base/$name`?api-version=$($script:PimTenantSizingAcaApi)"
         $body = {
             param($jo)
@@ -925,9 +1042,9 @@ function Invoke-PimJobRunLimitUpdate {
             $log.Add($(if ($m -match '(?i)OperationInProgress|active provisioning operation') { "${name}: busy -- raised on the next update" } else { "${name}: not raised ($m)" }))
         }
     }
-    $detail = ('run limit {0} s (7 days): {1} raised{2}, {3} already at it{4}' -f $limit, $changed.Count,
-        $(if ($changed.Count) { " ($($changed -join ', '))" } else { '' }), $same.Count, $(if ($failed.Count) { "; NOT raised: $($failed -join ', ')" } else { '' }))
-    return [pscustomobject]@{ ok = (-not $failed.Count); changed = @($changed.ToArray()); unchanged = @($same.ToArray()); failed = @($failed.ToArray()); detail = $detail; log = @($log.ToArray()) }
+    $detail = ('run limit {0} s (7 days): {1} raised{2}, {3} already at it{4}{5}' -f $limit, $changed.Count,
+        $(if ($changed.Count) { " ($($changed -join ', '))" } else { '' }), $same.Count, $(if ($exempt.Count) { ", $($exempt.Count) declared exception(s) kept ($($exempt -join ', '))" } else { '' }), $(if ($failed.Count) { "; NOT raised: $($failed -join ', ')" } else { '' }))
+    return [pscustomobject]@{ ok = (-not $failed.Count); changed = @($changed.ToArray()); unchanged = @($same.ToArray()); exempt = @($exempt.ToArray()); failed = @($failed.ToArray()); detail = $detail; log = @($log.ToArray()) }
 }
 
 function Invoke-PimManagerAppSizeUpdate {

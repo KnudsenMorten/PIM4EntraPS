@@ -77,7 +77,19 @@ $script:PimSetupControlsExtended = @(
     [ordered]@{ id = 'managing-link'; title = 'Managing tenant link'
         why = 'A managed tenant takes its baseline from its managing tenant; with the link off nothing is pulled.'
         fix = 'Switch MSP downlink on in Settings > Features & edition (managed tenants only).' }
+    #   run-limits  framework JOB-RUN-LIMIT ("a timer job is declared in the product's exception list in code (kind + scope +
+    #               reason) and counted ok by its run-limits setup control"); texts approved by Invardia 2026-12-12. MOVED here from
+    #               the local set in the 3.1.92 fix round: Invardia's catalogue carries it (invardia.com 1.0.1818, live), so the
+    #               uplink setup report and the heartbeat send it. States ok | wrong | unknown (unknown never ok).
+    [ordered]@{ id = 'run-limits'; title = 'Job run limits are as designed'
+        why = 'A job with a shorter time limit than designed can be stopped in the middle of its work. Every PIM job is set to Azure''s 7-day maximum, except a few that are designed with a shorter limit.'
+        fix = 'Run the PIM update. It sets every job back to its designed limit.' }
 )
+# LOCAL controls (3.1.92): evaluated with the others, shown on Home and handed over in setup-catalog.json, but NOT sent on
+# the uplink setup report or the heartbeat until Invardia's closed list (data/setup/pim-manager.json) carries the id -- an
+# unknown control id refuses the WHOLE setup report (Invardia packages/core/src/setup.ts). Move the entry to
+# $script:PimSetupControlsExtended once Invardia has imported it. Empty since run-limits moved (Invardia 1.0.1818).
+$script:PimSetupControlsLocal = @()
 
 # The Get Started steps (pim-manager.html GET_STARTED_STEPS decides them; this is their stable id list for Invardia).
 # Test-PimUplinkSetup pins that every step id on the page is here. Ids not listed are never sent.
@@ -131,10 +143,12 @@ function Test-PimUplinkSetupExtended {
 }
 
 function Get-PimSetupControlCatalog {
-    <# PURE. The declared controls: the framework minimum, plus PIM's extras with -Extended. #>
-    param([switch]$Extended)
+    <# PURE. The declared controls: the framework minimum, plus PIM's extras with -Extended, plus the LOCAL controls with -Local
+       (Home + the setup-catalog hand-over only; never the uplink report / heartbeat -- they call it without -Local). #>
+    param([switch]$Extended, [switch]$Local)
     $l = @($script:PimSetupControlsMinimum)
     if ($Extended) { $l += @($script:PimSetupControlsExtended) }
+    if ($Local) { $l += @($script:PimSetupControlsLocal) }
     return $l
 }
 
@@ -361,8 +375,10 @@ function Get-PimSetupControlStates {
       PURE. EVERY declared control, evaluated from -Facts (Get-PimSetupFacts). Returns @( [ordered]@{ id; state; value } ),
       state ok | missing | wrong | unknown; value only for the enum controls and only one of their declared values.
       A fact that could not be read is 'unknown' -- never 'ok', never left out.
+      -Local adds the LOCAL controls ($script:PimSetupControlsLocal; Home only); such an entry may carry 'detail' (what is
+      wrong, e.g. the jobs and their limits) -- New-PimSetupReport / the heartbeat never call it with -Local.
     #>
-    param([Parameter(Mandatory)][object]$Facts, [switch]$Extended)
+    param([Parameter(Mandatory)][object]$Facts, [switch]$Extended, [switch]$Local)
     $now = if ($Facts.NowUtc) { ([datetime]$Facts.NowUtc).ToUniversalTime() } else { [datetime]::UtcNow }
     $out = New-Object System.Collections.Generic.List[object]
     # PIM 100.103: every evaluation also says WHEN the fact was read (checkedUtc) and, for 'unknown', WHY (reason:
@@ -481,6 +497,21 @@ function Get-PimSetupControlStates {
         if ("$($Facts.MspRole)" -ne 'Slave') { & $add 'managing-link' 'ok' $null }
         elseif ($null -eq $Facts.DownlinkOn) { & $add 'managing-link' 'unknown' $null 'not-readable' }
         elseif ([bool]$Facts.DownlinkOn) { & $add 'managing-link' 'ok' $null } else { & $add 'managing-link' 'missing' $null }
+        # run-limits (framework JOB-RUN-LIMIT; an EXTENDED control since Invardia 1.0.1818): the updater's READ-ONLY read of every
+        # PIM job's replicaTimeout, recorded in UpdateState.setupFacts (runLimits = ok | wrong | unknown, runLimitsDetail = the
+        # jobs + limits that are not as designed; engine/_shared/PIM-TenantSizing.ps1 Read-PimJobRunLimitFact). No record / a
+        # record older than 48 h / unknown = unknown. The 'detail' rides only the Home view (-Local), never the report / heartbeat.
+        $sf = Get-PimSetupField $us 'setupFacts'
+        $rlState = "$(Get-PimSetupField $sf 'runLimits')".Trim().ToLowerInvariant()
+        $rlAt = ConvertTo-PimSetupUtc (Get-PimSetupField $sf 'checkedUtc'); if (-not $rlAt) { $rlAt = ConvertTo-PimSetupUtc (Get-PimSetupField $us 'tsUtc') }
+        if (-not $rlState) { & $add 'run-limits' 'unknown' $null $(if ($us -or $storeOk) { 'no-recent-check' } else { 'not-readable' }) $rlAt }
+        elseif ($rlAt -and ($now - $rlAt).TotalHours -gt 48) { & $add 'run-limits' 'unknown' $null 'no-recent-check' $rlAt }
+        elseif ($rlState -eq 'ok') { & $add 'run-limits' 'ok' $null $null $rlAt }
+        elseif ($rlState -eq 'wrong') {
+            & $add 'run-limits' 'wrong' $null $null $rlAt
+            $dt = "$(Get-PimSetupField $sf 'runLimitsDetail')".Trim(); if ($dt -and $Local) { $out[$out.Count - 1]['detail'] = $dt }
+        }
+        else { & $add 'run-limits' 'unknown' $null 'not-readable' $rlAt }
     }
     return @($out.ToArray())
 }

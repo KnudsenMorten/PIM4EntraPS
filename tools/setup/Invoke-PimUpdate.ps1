@@ -128,11 +128,9 @@ param(
     [switch]$SkipPinAdvance,                              # leave the updater pinned where it is
     # --- 2026-09-13: THE RING (operator: "nothing releases to ring 2 without my approve") ----------
     # The environment's updater carries PIM_UPDATE_RING. On ring >= 2 this script REFUSES to build-and-
-    # roll anything other than what channel.json approves for that ring (-OverrideRingGate -Reason is
+    # roll anything other than what the ring's SIGNED release names (-OverrideRingGate -Reason is
     # the audited way past). On ring 0/1 -- internal and the operator's test estate, which get every
-    # build BY DESIGN -- it rolls as before and, after a VERIFIED roll, step 4b advances ringN in
-    # channel.json so the cloud job (whose ring wins over its pin) does not roll it back next night.
-    # Ring 2 and above are NEVER written automatically.
+    # build BY DESIGN -- it rolls as before. UPDATE-SIGNED-ONLY-1: no ring approval is ever written here.
     [switch]$OverrideRingGate,
     [string]$Reason,
     # 🔴 BUG-228 (measured 2026-09-20 rolling internal to 2.4.382). Update-PimContainers carries the
@@ -150,15 +148,11 @@ param(
     # BUG-170: an environment with NO ring is refused (it predates the ring). When the SAME deploy run
     # installs the updater afterwards (Invoke-PimDeployAll with an explicit -UpdateRing), it passes that
     # ring here and the gate judges the roll by it -- ring 0/1 get every build, ring >= 2 only what
-    # channel.json approves. -1 = none. Forwarded to Update-PimContainers.
+    # its signed release names. -1 = none. Forwarded to Update-PimContainers.
     [ValidateRange(-1,3)][int]$PendingUpdateRing = -1,
     [string]$PendingUpdateSourceUrl = '',
-    # Where channel.json lives is derived from the updater's own PIM_UPDATE_SOURCE_URL. WRITING it needs
-    # that storage account's key, from its subscription -- often NOT the environment's (an estate host
-    # is signed in to the environment's tenant). Optional isolated az profile for that one call.
-    # Without -ChannelSubscriptionId the advance is SKIPPED with a warning, never failed.
-    [string]$ChannelSubscriptionId = "$($env:PIM_CHANNEL_SUBSCRIPTION_ID)",
-    [string]$ChannelAzureConfigDir = "$($env:PIM_CHANNEL_AZURE_CONFIG_DIR)",
+    # (-ChannelSubscriptionId / -ChannelAzureConfigDir, the unsigned channel.json writer's inputs, are removed:
+    # UPDATE-SIGNED-ONLY-1, 2026-12-12.)
     # 🪤 -SubscriptionId ALREADY EXISTS -- it is declared further down with the SQL-admin inputs
     # (BUG-102, "every az call must name its subscription"). Step 4b uses that one. A second
     # declaration here was a PARSE ERROR ("Duplicate parameter"), i.e. the script could not run at
@@ -259,7 +253,7 @@ function Have($cmd){ [bool](Get-Command $cmd -ErrorAction SilentlyContinue) }
 . (Join-Path $solRoot 'engine\_shared\PIM-ChangeQueue.ps1')           # Get-PimChangeQueueDdl -- Initialize-PimSqlStore CALLS it
 . (Join-Path $solRoot 'engine\_shared\PIM-SqlStore.ps1')              # Initialize-PimSqlStore (core tables)
 . (Join-Path $solRoot 'engine\_shared\PIM-UpdateSource.ps1')          # Get-PimSchemaFileApplyPlan -- the SAME guard update-job-entry uses
-. (Join-Path $here '_PimUpdateRing.ps1')                               # ring gate + channel advance (2026-09-13)
+. (Join-Path $here '_PimUpdateRing.ps1')                               # ring gate (2026-09-13; signed releases only)
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmSetup.ps1') }   # ARM REST (100.41)
 function Test-PimUpdateArm {
     # 100.41: replaces `Have 'az'`. ARM is addressed by subscription, so no -SubscriptionId = no Azure read/write (it used to
@@ -417,7 +411,7 @@ function Get-PimSqlAccessToken {
         $a = @{ Resource = $res; ClientId = $SqlAdminClientId }
         if ("$TenantId".Trim()) { $a['TenantId'] = $TenantId }
         if ("$SqlAdminCertThumbprint".Trim()) { $a['CertThumbprint'] = $SqlAdminCertThumbprint }
-        else                                  { $a['ClientSecret']   = $SqlAdminClientSecret }
+        else                                  { $a['ClientSecret']   = $SqlAdminClientSecret; $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: setup admin only
         try { $t = Get-PimRestToken @a; if ("$t".Trim()) { Info 'SQL token: the supplied SQL admin identity'; return $t } }
         catch { Warn "the supplied SQL admin identity could not mint a SQL token: $($_.Exception.Message)" }
     }
@@ -693,7 +687,7 @@ try {
     }
 
     # ---- 2026-09-13: THE RING GATE, before a build that could only be refused at the roll ------------
-    # Ring >= 2: the version about to be built must be exactly what channel.json approves for the ring,
+    # Ring >= 2: the version about to be built must be exactly what the ring's signed release names,
     # or this run stops HERE (outcome failure, notified) and nothing is built or rolled. Ring 0/1 and
     # environments with no ring pass. Checked again by the roller for callers that go there directly.
     # An override is audited to pim.AuditEvents when this run has the SQL connection.
@@ -813,7 +807,7 @@ try {
                 $global:PIM_ClientId = "$SqlAdminClientId".Trim()
                 if ("$TenantId".Trim()) { $global:PIM_TenantId = "$TenantId".Trim() }
                 if     ("$SqlAdminCertThumbprint".Trim()) { $global:PIM_CertThumbprint = "$SqlAdminCertThumbprint".Trim() }
-                elseif ("$SqlAdminClientSecret".Trim())   { $global:PIM_ClientSecret   = "$SqlAdminClientSecret".Trim() }
+                elseif ("$SqlAdminClientSecret".Trim())   { $global:PIM_ClientSecret   = "$SqlAdminClientSecret".Trim(); $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: setup admin only
             }
             Initialize-PimSqlStore -ConnectionString $SqlConnectionString
             Info 'store core tables present.'
@@ -1106,7 +1100,6 @@ if ($Apply -and $profile.isHosted -and $deployed -and $outcome -eq 'success' -an
     # 100.41: ARM is addressed BY subscription -- without one there is no job to address (az used to fall into the ambient
     # context here). Said loudly, because an un-advanced pin rolls this environment back at 03:00.
     $pinSubId = "$SubscriptionId".Trim()
-    $pinSub = $azSubArgs   # the ring env read below (_PimUpdateRing.ps1) still takes the az-shaped scope
     try {
         if (-not (Test-PimUpdateArm)) {
             throw "no -SubscriptionId / `$env:PIM_SUBSCRIPTION_ID (or no Azure REST session) -- the updater pin cannot be addressed"
@@ -1163,42 +1156,10 @@ if ($Apply -and $profile.isHosted -and $deployed -and $outcome -eq 'success' -an
         Warn "  '$UpdateJobName' may roll this environment back on its next scheduled run -- re-arm it by hand."
     }
 
-    # ---- 4b (ring). ADVANCE THE RING, FOR RINGS 0 AND 1 ONLY -------------------------------------
-    # 🔴 THE PIN IS NOT ENOUGH ANY MORE. An updater with PIM_UPDATE_RING takes its target from
-    # channel.json, NOT from the pin -- the ring wins (update-job-entry.ps1). both test tenants carry ring 1
-    # since 2026-09-13, so without this the cloud job would roll them BACK to ring1.version the night
-    # after this script built something newer: the exact oscillation 2.4.303 removed, reintroduced by
-    # the ring. Ring 0/1 get every build by design, so the builder that just VERIFIED a version is the
-    # party that approves it for that ring -- forward-only, read back.
-    # 🔒 RING 2 AND ABOVE ARE NEVER WRITTEN HERE, OR ANYWHERE AUTOMATIC. Only the operator moves them.
-    try {
-        $ringEnv = Get-PimEnvironmentUpdaterEnv -ResourceGroup $ResourceGroup -SubscriptionArgs $pinSub -UpdateJobName $UpdateJobName
-        $ringRaw = if ($ringEnv.ok -and $ringEnv.found -and $ringEnv.env.Contains('PIM_UPDATE_RING')) { "$($ringEnv.env['PIM_UPDATE_RING'])".Trim() } else { '' }
-        # IMP-36: the ONE ring parser (_PimUpdateRing.ps1), not a local copy of the range.
-        $ringNum = ConvertTo-PimUpdateRingNumber $ringRaw
-        if (-not $ringEnv.ok) { Warn "ring advance: could not read '$UpdateJobName' ($($ringEnv.reason)) -- channel.json NOT touched." }
-        elseif (-not $ringRaw) { Info 'ring advance: this environment follows no ring -- channel.json not touched.' }
-        elseif ($null -eq $ringNum) { Warn "ring advance: PIM_UPDATE_RING='$ringRaw' is not a ring -- channel.json NOT touched." }
-        elseif ($ringNum -ge 2) {
-            Info "ring advance: ring $ringNum -- channel.json is NOT touched. Only the operator moves ring 2 and above."
-        } else {
-            $ringN = $ringNum
-            $srcTpl = if ($ringEnv.env.Contains('PIM_UPDATE_SOURCE_URL')) { "$($ringEnv.env['PIM_UPDATE_SOURCE_URL'])".Trim() } else { '' }
-            if (-not $srcTpl) { Warn "ring advance: ring $ringN but no PIM_UPDATE_SOURCE_URL on '$UpdateJobName' -- channel.json location unknown, NOT advanced." }
-            elseif ($PSCmdlet.ShouldProcess("channel.json ring$ringN", "advance -> $($buildPlan.imageTag)")) {
-                $adv = Update-PimRingChannelVersion -SourceUrlTemplate $srcTpl -Ring $ringN -VerifiedVersion "$($buildPlan.imageTag)" `
-                           -SubscriptionId $ChannelSubscriptionId -AzureConfigDir $ChannelAzureConfigDir
-                if ($adv.ok) { Info "ring advance: $($adv.action) -- $($adv.reason)" }
-                else {
-                    Warn "ring advance NOT done ($($adv.action)): $($adv.reason)"
-                    Warn "  '$UpdateJobName' follows ring $ringN and will roll this environment to ring$ringN.version on its next run."
-                    Warn ("  Advance it: set ring{0}.version in pim-src/channel.json to {1} (the version this run verified)." -f $ringN, $buildPlan.imageTag)
-                }
-            }
-        }
-    } catch {
-        Warn "ring advance FAILED: $($_.Exception.Message)"
-    }
+    # ---- 4b (ring) -- REMOVED (UPDATE-SIGNED-ONLY-1, 2026-12-12) ------------------------------------
+    # This step used to advance ring 0/1 in the unsigned ring channel file (pim-src/channel.json) after a verified roll.
+    # A ring's version now comes ONLY from Invardia's signed manifest for that ring, so nothing here writes a ring
+    # approval; the in-cloud updater never moves an environment BACKWARD on its own (Get-PimUpdateDowngradeDecision).
 }
 elseif ($Apply -and $profile.isHosted -and $deployed -and $outcome -ne 'success') {
     Info "pin NOT advanced -- outcome '$outcome'. The updater keeps its previous target, deliberately:"

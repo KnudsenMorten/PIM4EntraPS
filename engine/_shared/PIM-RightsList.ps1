@@ -355,7 +355,7 @@ function Get-PimRightsAzureTable {
         (& $r 'web' 'storage-blob-data-contributor@token-store-container' 'azure-rbac' 'Storage Blob Data Contributor' $sbdc 'resource' 'the token-store container pim-auth-tokens in the install''s storage account only (not the account)' 'always' '' 'Microsoft''s built-in sign-in in front of the web app keeps its sign-in tokens there (the token store)' 'tools\setup\Set-PimManagerEasyAuth.ps1 (the token store: Storage Blob Data Contributor on the container pim-auth-tokens)')
         (& $r 'web' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'own-registry-pull' 'Pulls the web app image' 'tools\setup\Setup-PimContainers.ps1 (AcrPull per workload identity)')
         # ---- updater (the update job's identity)
-        (& $r 'updater' 'contributor@install-rg' 'azure-rbac' 'Contributor' $contrib 'install-rg' 'the PIM resource group only; also on the registry itself when it lives in another resource group' 'always' '' 'Rolls the web app and the jobs to the approved image and builds it in the registry; after a healthy update deletes the images older than the previous release from the install''s own registry (IMAGE-PRUNE); after the roll reads the web identity''s role assignments for its trim (WEB-TRIM-1) -- it removes none with this role (Contributor cannot delete a role assignment), they are reported; stops ONE job run that is hung (running far longer than usual with no log line since it started) so the update can go ahead' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
+        (& $r 'updater' 'contributor@install-rg' 'azure-rbac' 'Contributor' $contrib 'install-rg' 'the PIM resource group only; also on the registry itself when it lives in another resource group' 'always' '' 'Rolls the web app and the jobs to the approved image and builds it in the registry; after a healthy update deletes the images older than the previous release from the install''s own registry (IMAGE-PRUNE); after the roll reads the web identity''s role assignments for its trim (WEB-TRIM-1) -- it removes none with this role (Contributor cannot delete a role assignment), they are reported. Stops a job run that has hung (no progress for a long time) so it does not block the job; also before an update.' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
         (& $r 'updater' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'own-registry-pull' 'Pulls its own image' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
         # ---- downlink (the managed-tenant pull job's identity)
         (& $r 'downlink' 'reader@downlink-job' 'azure-rbac' 'Reader' $reader 'resource' 'the pull job itself' 'feature' 'msp.downlink' 'Reads the status of its own earlier runs (cadence gate)' 'tools\setup\Deploy-PimDownlinkJob.ps1 (framework 12.24 / PIM 100.166 a), engine\_shared\PIM-JobSelfId.ps1')
@@ -427,6 +427,17 @@ function Get-PimRightsAzureTable {
     $rows += (& $r 'web' 'storage-queue-data-message-sender@wake-queue' 'azure-rbac' 'Storage Queue Data Message Sender' 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a' 'resource' $wkScope 'always' '' 'Commit / Run now put one wake message (the job name only) on the wake queue, so the engine starts within a minute' $wkSrc)
     $rows += (& $r 'engine' 'storage-queue-data-message-processor@wake-queue' 'azure-rbac' 'Storage Queue Data Message Processor' '8a0f0c08-91a1-4084-bc3d-661d67233fed' 'resource' $wkScope 'always' '' 'The wake job (caj-pim-wake, as the engine identity) reads and deletes the wake message, checks its age and name, then runs the engine once' $wkSrc)
     $rows += (& $r 'engine' 'storage-queue-data-reader@wake-queue' 'azure-rbac' 'Storage Queue Data Reader' '19e7f393-937e-4f77-808e-94535e297925' 'resource' $wkScope 'always' '' 'The platform counts the wake messages (event trigger) to start the wake job' $wkSrc)
+    # ---- PRIVATE-SUPPORT-READ-1 v4 (3.1.92; owner decision 15f4b90b, registered with Invardia 2026-12-12): the support read job
+    # caj-pim-support-query runs as its OWN identity id-pim-support-read -- the queue pim-support-query (ONE queue in the install's
+    # own storage account, never the account) and its own image pull, nothing else in Azure. Its database rights are outside the
+    # format (Get-PimRightsOutOfFormatRows). Granted by setup (Deploy-PimSupportQueryJob.ps1); the updater only reports a missing one.
+    # The Invardia Support app's Storage Queue Data Message Sender on that queue is the SUPPORT APP's (not a PIM identity):
+    # tools\setup\Grant-PimSupportAccess.ps1 gives it and its script doc lists it.
+    $sqSrc = 'tools\setup\Deploy-PimSupportQueryJob.ps1 (engine\_shared\PIM-SupportQuery.ps1 Invoke-PimSupportQueryConverge -Grant, Get-PimSupportQueryRoleIds)'
+    $sqScope = 'the support query queue pim-support-query in the install''s own storage account only (not the account)'
+    $rows += (& $r 'support-read' 'storage-queue-data-message-processor@support-query-queue' 'azure-rbac' 'Storage Queue Data Message Processor' '8a0f0c08-91a1-4084-bc3d-661d67233fed' 'resource' $sqScope 'always' '' 'The support read job takes the ONE signed request off its queue and deletes it' $sqSrc)
+    $rows += (& $r 'support-read' 'storage-queue-data-reader@support-query-queue' 'azure-rbac' 'Storage Queue Data Reader' '19e7f393-937e-4f77-808e-94535e297925' 'resource' $sqScope 'always' '' 'The platform counts the support requests (event trigger) with the job''s own identity to start it' $sqSrc)
+    $rows += (& $r 'support-read' 'acrpull@registry' 'azure-rbac' 'AcrPull' '7f951dda-4ed3-4680-a7ca-43fe172d538d' 'resource' 'the install''s container registry' 'always' '' 'Pulls the support read job''s own image' $sqSrc)
     # ---- MANAGER-CHAT-1 (3.1.26): the chat in the Manager calls Azure OpenAI KEYLESSLY as the web identity. An outbound,
     # inference-only data role on ONE Azure OpenAI resource (the one named in Settings AiChat); no key, no management right.
     # Granted by the operator on that resource, never by PIM's code; Set-PimAiChat.ps1 / the chat readiness check only report it.
@@ -462,6 +473,8 @@ function Get-PimRightsIdentityCatalog {
     # = the hybrid worker server's SYSTEM-assigned identity (Azure VM / Arc; no PIM-named identity exists -- the list names it
     # by its standard role word, id-pim-hybrid-worker, so Invardia carries its internetFacing flag and rights; a live read
     # never finds an identity of that name, which Invardia's judge skips -- "never a rights gap"). All three: no ingress.
+    # 'install-own' = a user-assigned identity in the install's resource group that its OWN component's setup / converge makes
+    # (id-pim-support-read, PRIVATE-SUPPORT-READ-1) -- not a role of the identity move, so its rights map does not hold it.
     return @(
         [ordered]@{ role = 'engine';   codeRole = 'engine';   oldNames = @();                  graph = 'engine';   when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install' }
         [ordered]@{ role = 'web';      codeRole = 'web';      oldNames = @();                  graph = 'web';      when = 'always';  featureKey = '';             internetFacing = $true;  placement = 'install' }
@@ -481,6 +494,10 @@ function Get-PimRightsIdentityCatalog {
         # id-pim-sql-<token> until the programme's rename run (PIM-InstallNames.ps1 Select-PimInstallIdentity).
         [ordered]@{ role = 'pull';     codeRole = 'pull';     oldNames = @();                  graph = '';         when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install-shared' }
         [ordered]@{ role = 'sqlsetup'; codeRole = 'sqlsetup'; oldNames = @();                  graph = '';         when = 'feature'; featureKey = 'private-sql';  internetFacing = $false; placement = 'install-shared' }
+        # PRIVATE-SUPPORT-READ-1 (owner decision 15f4b90b; Invardia registered id-pim-support-read 2026-12-12): the support read job's
+        # OWN user-assigned identity, made by setup / the updater's converge (engine\_shared\PIM-SupportQuery.ps1), never by the
+        # identity move -- placement 'install-own'. No ingress (an event-triggered job).
+        [ordered]@{ role = 'support-read'; codeRole = 'support-read'; oldNames = @();          graph = '';         when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install-own' }
     )
 }
 
@@ -503,6 +520,23 @@ function Get-PimRightsOutOfFormatRows {
                     when = 'feature'; featureKey = 'private-sql'
                     feature = 'The database job creates the contained users, the schema and the access model as a member of the SQL admin group'
                     source = 'tools\setup\New-PimHostingPrerequisites.ps1 step 6a (Invoke-PimSqlAdminGroupStep -ExtraMembers); engine\_shared\PIM-DbInitMembership.ps1' }
+        # PRIVATE-SUPPORT-READ-1 point 3 (owner decision 15f4b90b): the read identity's database user id-pim-support-read and its
+        # EXACT rights (engine\_shared\PIM-SupportQueryDeploy.ps1 Get-PimSupportQueryReaderGrants, read back by the database job)
+        [ordered]@{ identity = 'support-read'; key = 'select-execute@pimsupportread'; kind = 'sql'; role = 'database user id-pim-support-read: SELECT on the pimsupportread views + EXECUTE on pimsupportread.usp_SupportQueryJournal'
+                    scope = 'the install''s PIM database, the read schema pimsupportread only (DENY on PIM''s base schemas)'
+                    when = 'always'; featureKey = ''
+                    feature = 'Runs ONE signed, read-only pack query and writes its audit row (nonce + outcome) through the journal procedure'
+                    source = 'engine\_shared\PIM-SupportQueryDeploy.ps1 Get-PimSupportQueryAdminBatches (tools\pim-engine\dbinit-job-entry.ps1 step support-read)' }
+        [ordered]@{ identity = 'support-read'; key = 'execute@support-state'; kind = 'sql'; role = 'database user id-pim-support-read: EXECUTE on pimsupport.usp_SupportState'
+                    scope = 'the ONE signed read-only state procedure (framework point 3: a product''s named, signed, read-only state procedure)'
+                    when = 'always'; featureKey = ''
+                    feature = 'Reads the Support app id (the result post''s token audience) from the install''s own stored state'
+                    source = 'engine\_shared\PIM-SupportQueryDeploy.ps1 Get-PimSupportQueryReaderGrants' }
+        [ordered]@{ identity = 'support-read'; key = 'view-definition@database'; kind = 'sql'; role = 'database user id-pim-support-read: VIEW DEFINITION on the database (metadata only, never a row)'
+                    scope = 'the install''s PIM database'
+                    when = 'always'; featureKey = ''
+                    feature = 'The job-start re-check reads the journal''s shape and permissions (framework point 3 v2; the shared helper refuses without it)'
+                    source = 'engine\_shared\PIM-SupportQueryDeploy.ps1 Get-PimSupportQueryReaderGrants' }
     )
 }
 

@@ -1,0 +1,419 @@
+{
+  "schema": "invardia.support-query-pack/1",
+  "product": "pim",
+  "packVersion": "2",
+  "viewSchema": "pimsupportread",
+  "queries": [
+    {
+      "name": "jobs.runHistory",
+      "view": "v_JobRunHistory",
+      "viewSha256": "78139a5f137095076d711b7444ea2ed5e70b80b9ceee8c5222055a3b171f4e8b",
+      "columns": [
+        "Name",
+        "RunId",
+        "JobName",
+        "JobType",
+        "JobScope",
+        "Status",
+        "Ok",
+        "Held",
+        "HeldCount",
+        "Warning",
+        "WarningKind",
+        "StartedUtc",
+        "FinishedUtc",
+        "DurationMs",
+        "Version",
+        "UpdatedUtc"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "StartedUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "scheduler.state",
+      "view": "v_SchedulerState",
+      "viewSha256": "061642792e3c442f45587ea76d18e5beddbe6dfd02a67b7f998177423404c2aa",
+      "columns": [
+        "Name",
+        "EntryKey",
+        "SubKey",
+        "ValueType",
+        "ValueLength",
+        "MetaValue",
+        "UpdatedUtc"
+      ],
+      "consent": "metadata",
+      "params": {
+        "name": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "[A-Za-z][A-Za-z0-9._:-]{0,199}"
+        }
+      },
+      "where": [
+        {
+          "column": "Name",
+          "op": "=",
+          "param": "name"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "Name"
+        }
+      ]
+    },
+    {
+      "name": "engine.itemFailures",
+      "view": "v_EngineItemFailures",
+      "viewSha256": "8129ab63fb2198d2ec39d116fc458281b9fa547a5be059e52818150813eb208c",
+      "columns": [
+        "Scope",
+        "Entity",
+        "Op",
+        "Code",
+        "Severity",
+        "Retryable",
+        "FirstSeenUtc",
+        "LastSeenUtc",
+        "Occurrences",
+        "UpdatedUtc"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "LastSeenUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "alerts.open",
+      "view": "v_OpenAlerts",
+      "viewSha256": "b40cc98ce38ba4a48875cd41f7696f0918dd86539106ba628578983a5aec14a8",
+      "columns": [
+        "AlertId",
+        "Ts",
+        "AlertEvent",
+        "SendState",
+        "Sent",
+        "Fired",
+        "WhatIf",
+        "UpdatedUtc"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "Ts",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "settings.safe",
+      "view": "v_SettingsSafe",
+      "viewSha256": "5b4ae4416244e5b7db01b0156bed653d4c17e58d4d4045bf11d4a6bbde70d6f2",
+      "columns": [
+        "Name",
+        "ValueJson",
+        "ValueCut",
+        "UpdatedUtc"
+      ],
+      "consent": "metadata",
+      "params": {
+        "name": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "[A-Za-z][A-Za-z0-9._:-]{0,199}"
+        }
+      },
+      "where": [
+        {
+          "column": "Name",
+          "op": "=",
+          "param": "name"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "Name"
+        }
+      ]
+    },
+    {
+      "name": "changes.pending",
+      "view": "v_PendingSummary",
+      "viewSha256": "fd04705182ecfa16d421dcaa82c16d2bc85aac0a14d42b0c8ea5d3e33490783e",
+      "columns": [
+        "Section",
+        "Entity",
+        "Op",
+        "Kind",
+        "Status",
+        "Items",
+        "OldestUtc",
+        "NewestUtc",
+        "CommitId",
+        "ChangeSource"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "Section"
+        },
+        {
+          "column": "NewestUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "schema.version",
+      "view": "v_SchemaVersion",
+      "viewSha256": "72c78e415e93d4b719c50f0c2663a3f534c068aeefc1a42bd4c8c1daa48f2656",
+      "columns": [
+        "SchemaName",
+        "TableName",
+        "CreatedUtc",
+        "ModifiedUtc",
+        "ColumnCount"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "SchemaName"
+        },
+        {
+          "column": "TableName"
+        }
+      ]
+    },
+    {
+      "name": "update.facts",
+      "view": "v_UpdateFacts",
+      "viewSha256": "12e6e8b615fbc398cf3c419a3ea6b891bb98fc73eb6408edf76d671546ab3373",
+      "columns": [
+        "Name",
+        "EntryKey",
+        "SubKey",
+        "ValueType",
+        "ValueLength",
+        "MetaValue",
+        "UpdatedUtc"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "Name"
+        }
+      ]
+    },
+    {
+      "name": "accessMap.counts",
+      "view": "v_AccessMapCounts",
+      "viewSha256": "3cc7cd761d70464f121841eaabc69846407005134d6f63a0982a4c45b34fee67",
+      "columns": [
+        "SnapshotId",
+        "CompletedUtc",
+        "Kind",
+        "PrincipalKind",
+        "State",
+        "Managed",
+        "Items"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "Kind"
+        },
+        {
+          "column": "PrincipalKind"
+        }
+      ]
+    },
+    {
+      "name": "definitions.counts",
+      "view": "v_DefinitionCounts",
+      "viewSha256": "921a9cae21783fdaa5e5c21057381e5c9d3a0e19e0571d87169eadca5a5adfca",
+      "columns": [
+        "Entity",
+        "Items",
+        "LastUpdatedUtc"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "Entity"
+        }
+      ]
+    },
+    {
+      "name": "audit.recent",
+      "view": "v_AuditRecent",
+      "viewSha256": "c4c6fb40fca9e7ba287d9c332f31729551c66004dee1644ab08a9f2b9e41c7ae",
+      "columns": [
+        "Id",
+        "Ts",
+        "RunId",
+        "CorrelationId",
+        "ActorSource",
+        "Action",
+        "Result",
+        "WhatIf"
+      ],
+      "consent": "metadata",
+      "params": {
+        "action": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[A-Za-z][A-Za-z0-9._:-]{0,99}"
+        }
+      },
+      "where": [
+        {
+          "column": "Action",
+          "op": "prefix",
+          "param": "action"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "Id",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "accessMap.rowsExport",
+      "view": "v_AccessMapRows_export",
+      "viewSha256": "b8806708d3a6645aced456e7db4fc1249323c229cdcbc2de10e2fe919e75b0d2",
+      "columns": [
+        "SnapshotId",
+        "Seq",
+        "Kind",
+        "PrincipalId",
+        "PrincipalKind",
+        "GroupId",
+        "Role",
+        "Scope",
+        "StartUtc",
+        "EndUtc",
+        "Managed",
+        "OwnKind",
+        "State"
+      ],
+      "consent": "troubleshoot",
+      "export": true,
+      "orderBy": [
+        {
+          "column": "Seq"
+        }
+      ]
+    },
+    {
+      "name": "audit.export",
+      "view": "v_Audit_export",
+      "viewSha256": "effe3b8b5c3a75f29c63baab7f75c99b98178afcb7dfe949a81abd367b9613b9",
+      "columns": [
+        "Id",
+        "Ts",
+        "RunId",
+        "CorrelationId",
+        "ActorSource",
+        "Action",
+        "Result",
+        "WhatIf"
+      ],
+      "consent": "troubleshoot",
+      "export": true,
+      "params": {
+        "fromUtc": {
+          "type": "datetime"
+        }
+      },
+      "where": [
+        {
+          "column": "Ts",
+          "op": ">=",
+          "param": "fromUtc"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "Id"
+        }
+      ]
+    },
+    {
+      "name": "jobs.runHistoryExport",
+      "view": "v_JobRunHistory_export",
+      "viewSha256": "556e51a0f92bf245bf7d7d2c45292e796465fd80f7a293140ce7bb1ca7b1669a",
+      "columns": [
+        "Name",
+        "RunId",
+        "JobName",
+        "JobType",
+        "JobScope",
+        "Status",
+        "Ok",
+        "Held",
+        "HeldCount",
+        "Warning",
+        "WarningKind",
+        "StartedUtc",
+        "FinishedUtc",
+        "DurationMs",
+        "Version",
+        "UpdatedUtc"
+      ],
+      "consent": "troubleshoot",
+      "export": true,
+      "orderBy": [
+        {
+          "column": "StartedUtc"
+        }
+      ]
+    },
+    {
+      "name": "changes.queueExport",
+      "view": "v_ChangeQueue_export",
+      "viewSha256": "43ce5fb853c8677cb7362e32606a62504cf7cb135afa39edaaf260017567d8ca",
+      "columns": [
+        "Id",
+        "Entity",
+        "Op",
+        "Kind",
+        "Origin",
+        "Status",
+        "EnqueuedUtc",
+        "CommittedUtc"
+      ],
+      "consent": "troubleshoot",
+      "export": true,
+      "params": {
+        "status": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "[a-z]{1,20}"
+        }
+      },
+      "where": [
+        {
+          "column": "Status",
+          "op": "=",
+          "param": "status"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "EnqueuedUtc"
+        }
+      ]
+    }
+  ]
+}

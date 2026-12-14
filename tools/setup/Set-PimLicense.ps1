@@ -233,6 +233,7 @@ if ("$ConnectionString".Trim()) {
             # inside Get-PimRestToken's chain (same two lines as Initialize-PimMailSender / Grant-PimMiSql).
             $global:PIM_CertThumbprint = $AdminCertThumbprint
             $global:PIM_ClientSecret   = $AdminSecret
+            if ("$AdminSecret".Trim()) { $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: a setup admin app's secret only
         }
     }
     try { $cs = Get-PimSqlConnectionString -Server $SqlServer -Database $Database }

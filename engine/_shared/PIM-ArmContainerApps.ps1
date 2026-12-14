@@ -409,9 +409,14 @@ function Stop-PimAcaJobOtherVersionExecutions {
       Kept: an execution on -KeepImage, and one whose image cannot be read (never stop what cannot be judged). Never throws.
       -Arm: param($Method, $Path) -> GET returns the list's items (all pages), POST the answer; a test seam.
       Returns @{ ok; stopped[]; kept[]; failed[]; detail }.
+      -ImageOnly (IMAGE-30MIN-1 point 3 / IMAGE-ONLY-NO-STOP-1, 3.1.91): an image-only update (same code, new base image) NEVER
+      stops a running execution -- it finishes on its old image and the next run starts on the new one. No ARM call at all.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name,
-          [Parameter(Mandatory)][string]$KeepImage, [scriptblock]$Arm)
+          [Parameter(Mandatory)][string]$KeepImage, [scriptblock]$Arm, [switch]$ImageOnly)
+    if ($ImageOnly) {
+        return [pscustomobject]@{ ok = $true; stopped = @(); kept = @(); failed = @(); detail = "image-only update: a running run of $Name is never stopped -- it finishes on its old image, the next run starts on the new one" }
+    }
     if (-not $Arm) { $Arm = { param($m, $p) if ($m -eq 'GET') { @(Invoke-PimArm -Method GET -Path $p -ApiVersion $script:PimAcaApi -All) } else { Invoke-PimArm -Method $m -Path $p -ApiVersion $script:PimAcaApi -Body @{} } } }
     $jobId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$Name"
     $stopped = New-Object System.Collections.Generic.List[string]; $kept = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]

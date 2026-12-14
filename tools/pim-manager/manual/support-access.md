@@ -45,8 +45,8 @@ How far support may go in the PIM database is your consent, set in the Invardia 
 |---|---|
 | None | No Support database user; PIM Manager removes it |
 | Read only | The read-only database user. Never admin rights, in or out of a support session |
-| Troubleshoot | The read-only database user. No admin rights |
-| Setup | The read-only database user, and the database owner role only inside an open support session with a ticket, for at most 8 hours; it ends by itself |
+| Troubleshoot | The read-only database user. Never admin rights, in or out of a support session |
+| Setup | The read-only database user, and the database owner role only inside an open setup support session with a ticket opened by a person, for at most 8 hours; it ends by itself. |
 
 ## Fixes by Invardia support
 

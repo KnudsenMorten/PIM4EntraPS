@@ -2890,13 +2890,20 @@ function New-PimUplinkLastRunField {
         firstOfModel  soft (Get-PimUplinkFirstOfModel): true only on the first finished engine run on a new data model, false
                     when known not to be; unknown = no key (Invardia: not sent = not a first run) -- never a guessed true
       No finished engine run, or a run id / time / result that does not fit = $null (LastRun left out).
+      -Run (LASTRUN-BY-VERSION-1): build the item for THAT run of -Runs instead of the newest one (firstOfModel still compares
+      it with -Runs); a -Run that is not a finished engine run = $null.
     #>
-    param([AllowNull()][object[]]$Runs)
+    param([AllowNull()][object[]]$Runs, [AllowNull()][object]$Run = $null)
     $best = $null; $bestEnd = $null
-    foreach ($r in @($Runs)) {
-        $e = Get-PimUplinkFinishedEngineRunEnd -Run $r
-        if ($null -eq $e) { continue }
-        if ($null -eq $bestEnd -or $e -gt $bestEnd) { $best = $r; $bestEnd = $e }
+    if ($null -ne $Run) {
+        $bestEnd = Get-PimUplinkFinishedEngineRunEnd -Run $Run
+        if ($null -ne $bestEnd) { $best = $Run }
+    } else {
+        foreach ($r in @($Runs)) {
+            $e = Get-PimUplinkFinishedEngineRunEnd -Run $r
+            if ($null -eq $e) { continue }
+            if ($null -eq $bestEnd -or $e -gt $bestEnd) { $best = $r; $bestEnd = $e }
+        }
     }
     if ($null -eq $best) { return $null }
     $rid = ''
@@ -2931,6 +2938,63 @@ function New-PimUplinkLastRunField {
     }
     if ($steps.Count) { $o['steps'] = [object[]]$steps.ToArray() }
     return [pscustomobject]$o
+}
+
+function Get-PimUplinkLastRunByVersionMax   { <# PURE. LITERAL. LastRunByVersion: at most 5 items (framework HEARTBEAT-FIELDS). #> return 5 }
+function Get-PimUplinkLastRunByVersionHours { <# PURE. LITERAL. Only runs that ENDED in the last 24 h (framework HEARTBEAT-FIELDS). #> return 24 }
+
+function New-PimUplinkLastRunByVersionField {
+    <#
+      PURE. LASTRUN-BY-VERSION-1 (framework HEARTBEAT-FIELDS v6 'LastRunByVersion', PERF-REGRESS-1, RELEASE-KPI-GATE-1):
+      per RECORDED version (the version the run STARTED under, Get-PimUplinkRunVersion) the newest FINISHED engine run, with ANY
+      result (complete / failed / cancelled / partial), that ended in the last 24 h -- so an install that took V and V+1 within
+      hours still shows how V's last run ended (LastRun holds only the newest run, which at a roll can be the old image's last
+      run). Invardia ruling 2026-12-12: the framework text, any result -- the gate counts a 'complete' item, a failed one is
+      reported as failed (EPS and ScheduleIT build it the same way). Each item EXACTLY LastRun's shape (New-PimUplinkLastRunField
+      -Run) WITHOUT 'steps' (the rule: the gate reads result + version only; 5 step lists could push the heartbeat over 48 KB).
+        counted       a finished engine run (Get-PimUplinkFinishedEngineRunEnd) whose result maps to LastRun's closed list, with a
+                      version on its own record, ended in the window; a FAILED run counts even when it says ran = false (its
+                      handler threw before it could say ran -- Get-PimUplinkFirstOfModel's rule)
+        not counted   a running / held / queued / skipped run (not finished), an OK run that did no work (ran = false: a cadence
+                      skip), a status that maps to no result, a run without a recorded version (never the installed version), a
+                      run that ended more than 24 h ago or in the future
+        order         newest version first (numeric x.y.z[.w]; a version that does not parse sorts last), then newest end first
+        limits        one item per version (ordinal), at most 5
+      None counted = $null (the field is left out).
+    #>
+    param([AllowNull()][object[]]$Runs, [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $since = $now.AddHours(-(Get-PimUplinkLastRunByVersionHours))
+    $pick = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    foreach ($r in @($Runs)) {
+        if ($null -eq $r) { continue }
+        $e = Get-PimUplinkFinishedEngineRunEnd -Run $r
+        if ($null -eq $e -or $e -lt $since -or $e -gt $now.AddMinutes(5)) { continue }
+        if ((ConvertTo-PimUplinkLastRunResult -Run $r) -notin (Get-PimUplinkLastRunResults)) { continue }
+        # an OK run that did no work proves nothing; a FAILED run did run (the same test as Get-PimUplinkFirstOfModel)
+        $lbFailed = ($r.PSObject.Properties['ok'] -and $null -ne $r.ok -and -not [bool]$r.ok)
+        if ($r.PSObject.Properties['ran'] -and $null -ne $r.ran -and -not [bool]$r.ran -and -not $lbFailed) { continue }
+        $v = Get-PimUplinkRunVersion -Run $r
+        if (-not $v) { continue }
+        if (-not $pick.ContainsKey($v) -or $e -gt $pick[$v].end) { $pick[$v] = [pscustomobject]@{ run = $r; end = $e } }
+    }
+    if ($pick.Count -eq 0) { return $null }
+    $rows = foreach ($k in @($pick.Keys)) {
+        $num = [version]'0.0'; $parsed = $false
+        $m = [regex]::Match($k, '^\d+(\.\d+){1,3}')
+        if ($m.Success) { try { $num = [version]$m.Value; $parsed = $true } catch { } }
+        [pscustomobject]@{ version = $k; parsed = $parsed; num = $num; end = $pick[$k].end; run = $pick[$k].run }
+    }
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($row in @($rows | Sort-Object -Property @{ Expression = { $_.parsed }; Descending = $true }, @{ Expression = { $_.num }; Descending = $true }, @{ Expression = { $_.end }; Descending = $true })) {
+        if ($items.Count -ge (Get-PimUplinkLastRunByVersionMax)) { break }
+        $full = New-PimUplinkLastRunField -Runs $Runs -Run $row.run
+        if ($null -eq $full -or "$($full.result)" -notin (Get-PimUplinkLastRunResults) -or "$($full.version)" -cne $row.version) { continue }
+        $o = [ordered]@{}
+        foreach ($p in $full.PSObject.Properties) { if ($p.Name -ne 'steps') { $o[$p.Name] = $p.Value } }
+        $items.Add([pscustomobject]$o)
+    }
+    if ($items.Count -eq 0) { return $null }
+    return ,([object[]]$items.ToArray())
 }
 
 function Get-PimUplinkPublishedSql {
@@ -2978,9 +3042,11 @@ function Get-PimUplinkPublished {
 function Test-PimUplinkCoreBlockJson {
     <#
       PURE. The block as it would leave (-Json: the heartbeat's JSON text) holds -Name as an OBJECT, and LastRun.steps (when
-      present) as a JSON ARRAY (the ActiveGuards lesson: PS 5.1 can write a list as {"value":[..]}).
+      present) as a JSON ARRAY (the ActiveGuards lesson: PS 5.1 can write a list as {"value":[..]}). LastRunByVersion
+      (LASTRUN-BY-VERSION-1) is the one ARRAY block: it must leave as a JSON array of objects, never a single object.
     #>
     param([Parameter(Mandatory)][string]$Json, [Parameter(Mandatory)][string]$Name, [AllowNull()][object]$Value)
+    if ($Name -eq 'LastRunByVersion') { return $Json.Contains('"LastRunByVersion":[{') }
     if (-not $Json.Contains("`"${Name}`":{")) { return $false }
     if ($Name -eq 'LastRun' -and $null -ne $Value -and $Value.PSObject.Properties['steps'] -and -not $Json.Contains('"steps":[')) { return $false }
     return $true
@@ -4139,6 +4205,10 @@ function Invoke-PimUplinkCycle {
           # { } -> Published (Get-PimUplinkPublished: the last complete directory read the Manager shows), on the IDENTIFIED
           # heartbeat, ADDITIVE (a refusal naming one holds just it for 24 h). $null / a throw = left out (soft).
           [AllowNull()][object]$LastRun = $null,
+          # LASTRUN-BY-VERSION-1 (framework HEARTBEAT-FIELDS 'LastRunByVersion'): New-PimUplinkLastRunByVersionField's items (the
+          # newest complete run per version, last 24 h); identified heartbeat only, soft: $null / empty / not 1..5 unique
+          # versions = left out, never the heartbeat.
+          [AllowNull()][object[]]$LastRunByVersion = $null,
           [AllowNull()][scriptblock]$Published = $null,
           # INV-S16: { param($Name, $Value) } an insert that never replaces a value (Add-PimSqlSettingIfAbsent), used ONCE to
           # create the install's lasting id; $null = -SetSetting. The id rides on every IDENTIFIED record (Add-PimUplinkInstallId).
@@ -4679,7 +4749,18 @@ function Invoke-PimUplinkCycle {
             }
             # TELEMETRY-SAME-1 (Invardia 2026-11-26, LIVE): LastRun + Published -- each PROVEN in the record's JSON text before it
             # leaves (an object; LastRun.steps an array), else that block alone is left out. Soft: unknown = no block.
-            $coreBlocks = [ordered]@{ LastRun = $LastRun; Published = $null }
+            # LASTRUN-BY-VERSION-1: LastRunByVersion rides the same proof (a JSON array of objects); more than 5 items or a
+            # repeated version drops the field alone (the rule), never the heartbeat.
+            $lrbvList = @(@($LastRunByVersion) | Where-Object { $null -ne $_ })
+            $lrbvOk = ($lrbvList.Count -ge 1 -and $lrbvList.Count -le (Get-PimUplinkLastRunByVersionMax))
+            $lrbvSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            foreach ($lrbvItem in $lrbvList) {
+                $lrbvV = "$(if ($lrbvItem.PSObject.Properties['version']) { $lrbvItem.version })"
+                if (-not $lrbvV -or -not $lrbvSeen.Add($lrbvV) -or $lrbvItem.PSObject.Properties['steps']) { $lrbvOk = $false }
+            }
+            if ($null -ne $LastRunByVersion -and @($LastRunByVersion).Count -and -not $lrbvOk) { Write-Warning '[uplink] LastRunByVersion does not fit the agreed shape (1..5 items, one per version, no steps) -- the heartbeat goes without it.' }
+            $coreBlocks = [ordered]@{ LastRun = $LastRun; LastRunByVersion = $null; Published = $null }
+            if ($lrbvOk) { $coreBlocks['LastRunByVersion'] = [object[]]$lrbvList }
             if ($Published) { try { $coreBlocks['Published'] = & $Published } catch { $coreBlocks['Published'] = $null; Write-Warning "[uplink] Published could not be built: $($_.Exception.Message)" } }
             foreach ($cbName in @($coreBlocks.Keys)) {
                 $cbVal = $coreBlocks[$cbName]
@@ -5479,9 +5560,12 @@ function Invoke-PimUplinkJob {
     # TELEMETRY-SAME-1 (Invardia 2026-11-26, LIVE): LastRun from the run history this job already read (not read = no block);
     # Published = a PLAIN scriptblock (dynamic scope: $pubJobCs, a name nothing in the cycle shadows), invoked by the cycle only
     # when the identified heartbeat is due. PIM_UPLINK_LASTRUN / PIM_UPLINK_PUBLISHED = 0/off switch one off. Identified only.
-    $lastRunField = $null; $publishedSb = $null
+    # LASTRUN-BY-VERSION-1: LastRunByVersion from the same run history (the newest complete run per version, last 24 h); its own
+    # off switch PIM_UPLINK_LASTRUNBYVERSION (ON by default, like LastRun).
+    $lastRunField = $null; $publishedSb = $null; $lastRunByVersionField = $null
     if ($on -and "$key".Trim()) {
         if ($runsRead -and (Test-PimUplinkCoreBlockOn -Value "$env:PIM_UPLINK_LASTRUN")) { try { $lastRunField = New-PimUplinkLastRunField -Runs $runs } catch { $lastRunField = $null; Write-Warning "[uplink] LastRun could not be built: $($_.Exception.Message)" } }
+        if ($runsRead -and (Test-PimUplinkCoreBlockOn -Value "$env:PIM_UPLINK_LASTRUNBYVERSION")) { try { $lastRunByVersionField = New-PimUplinkLastRunByVersionField -Runs $runs -NowUtc $NowUtc } catch { $lastRunByVersionField = $null; Write-Warning "[uplink] LastRunByVersion could not be built: $($_.Exception.Message)" } }
         if ((Test-PimUplinkCoreBlockOn -Value "$env:PIM_UPLINK_PUBLISHED") -and (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) {
             $pubJobCs = $cs
             $publishedSb = { Get-PimUplinkPublished -Query { param($sql) @(Invoke-PimSqlQuery -ConnectionString $pubJobCs -Sql $sql) } }
@@ -5491,7 +5575,7 @@ function Invoke-PimUplinkJob {
             -Runs $runs -License $lic -ProHere $proHere -TenantId $tid -RuntimeIdentity $rid -NowUtc $NowUtc -PauseMs $pause @cyc `
             -SetupEnabled $setupOn -SetupFacts $facts -SetupExtended (Test-PimUplinkSetupExtended) -SqlSpace $sqlSpace -AssetCounts $assets -Endpoints $endpoints -AdoptionCounts $adoption `
             -ScenarioRole $scRole -ManagingTenantId $mgTid -EngineFailures $engFails -UpdateRun $updRun -Causes $causesOn -LicenceProbe $licProbe -HybridAd $hyAd `
-            -ReleaseControl $rcOn -ReleaseControlFields $rcFields -ScopeStability $ssField -StateFields $stateSb -SupportSqlAccess $ssaSb -Pipeline $plField -CountsAsOf $countsAsOfSb -LastRun $lastRunField -Published $publishedSb `
+            -ReleaseControl $rcOn -ReleaseControlFields $rcFields -ScopeStability $ssField -StateFields $stateSb -SupportSqlAccess $ssaSb -Pipeline $plField -CountsAsOf $countsAsOfSb -LastRun $lastRunField -LastRunByVersion $lastRunByVersionField -Published $publishedSb `
             -EnvironmentName (Test-PimUplinkEnvironmentNameOn) -EnvironmentTransport $envNameXport -CountFailedCycle (($MaxPerCycle -le 0) -and -not $PostUpdate)
     # PIM 100.75: a failed send / an install that should be identified but is anonymous = a WARNING run (never a failure).
     $rawKey = ''; try { $rawKey = "$(& $get 'InvardiaInstallKey')".Trim() } catch { $rawKey = '' }

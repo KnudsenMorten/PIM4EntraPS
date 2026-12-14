@@ -162,6 +162,26 @@ function Get-PimInvardiaImagePatchChoice {
     return $res
 }
 
+function Test-PimInvardiaSignedRollback {
+    <#
+      PURE. ROLLBACK-MARKER-1 (framework RELEASE-CONTROL item 2, ROLLBACK-MARK-1, 2026-12-08; built in PIM's own update path,
+      Invardia confirmed 2026-12-12). May a manifest take this install to a LOWER version? Only when ALL hold:
+        * -Manifest is the object parsed from the VERIFIED signed bytes (Test-PimInvardiaManifest's .manifest; the verifier
+          never reads the answer's own 'manifest' object) and it carries "rollback": true -- a JSON boolean true, nothing else
+          ("true" as a string, 1, a missing field = not marked);
+        * a replay watermark exists for this ring (-AppliedSequence > 0: a first pull has no proof of what ran here);
+        * its -Sequence is HIGHER than the one applied (a marked manifest already applied never moves the install down again).
+      A higher sequence ALONE is never a rollback: the ring releases and the waves share one sequence count, so the ring's next
+      release after a wave has a higher sequence and a lower version (ROLLBACK-MARK-1) -- that install stays put and reports it.
+    #>
+    param([AllowNull()][object]$Manifest, [int]$Sequence = 0, [int]$AppliedSequence = 0)
+    if ($AppliedSequence -le 0 -or $Sequence -le $AppliedSequence) { return $false }
+    if ($null -eq $Manifest -or $Manifest -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $p = $Manifest.PSObject.Properties['rollback']
+    if (-not $p) { return $false }
+    return ($p.Value -is [bool] -and $p.Value -eq $true)
+}
+
 function Select-PimInvardiaRingOrPatch {
     <#
       PURE. IMAGE-PATCH-FOR-RUNNING-CODE-1 point 4: "the updater takes the ring's version when it may, else the patch". -Verified =
@@ -208,11 +228,13 @@ function Select-PimInvardiaRingOrPatch {
         return @{ outcome = 'ahead'; v = $v; reason = (& $withP $why) }
     }
     # 2026-10-09 (BUG-162 kept): an environment rolled AHEAD of its ring is not moved back and nothing is fetched for it.
-    # Only a SIGNED ROLLBACK (a higher sequence than this ring's applied one, which must exist) or the operator's
-    # PIM_UPDATE_ALLOW_DOWNGRADE may go down -- the same rule the update job applies after this.
-    $signedRollback = ($AppliedSequence -gt 0 -and $v.sequence -gt $AppliedSequence)
+    # Only a SIGNED ROLLBACK or the operator's PIM_UPDATE_ALLOW_DOWNGRADE may go down -- the same rule the update job applies
+    # after this. ROLLBACK-MARKER-1 (ROLLBACK-MARK-1): a signed rollback is "rollback": true INSIDE the verified signed bytes
+    # (Test-PimInvardiaSignedRollback) -- a higher sequence alone is NOT one (ring releases and waves share one sequence count).
+    $signedRollback = Test-PimInvardiaSignedRollback -Manifest $v.manifest -Sequence $v.sequence -AppliedSequence $AppliedSequence
     if ("$HighestKnownVersion".Trim() -and (Compare-PimReleaseVersion $v.version "$HighestKnownVersion".Trim()) -lt 0 -and -not $signedRollback -and -not $AllowDowngrade) {
         $why = "$($v.reason) -- this environment already runs $("$HighestKnownVersion".Trim()), newer than $RingLabel approves: nothing to fetch"
+        if ($AppliedSequence -gt 0 -and $v.sequence -gt $AppliedSequence) { $why = "$why (a higher sequence without the signed rollback mark is not a rollback -- ROLLBACK-MARK-1: it stays put)" }
         if ($pOk) { return (& $toPatch $why) }
         return @{ outcome = 'ahead'; v = $v; reason = (& $withP $why) }
     }
@@ -1254,10 +1276,17 @@ function Get-PimHybridWorkerUpdateTarget {
     $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { $iid = Resolve-PimInvardiaInstallId -GetSetting $GetSetting }
     $base = "$(& $read 'LicenceRequestBaseUrl')".Trim()
     # HYBRID-WORKER-RING-1 (3.1.83, RING-AUTHORITY-1; Invardia ring-drift tasks 82f42da3 / c81cfbdf): the worker pulls as the
-    # SAME install, so it asks for the install's EFFECTIVE ring -- the store's UpdateState, read the way the heartbeat reads it
-    # -- and its own worker.json ring only when the store gives none. The replay watermark is per effective ring.
+    # SAME install, so it asks for the install's EFFECTIVE ring -- the store's UpdateState, read the way the heartbeat reads it.
+    # The replay watermark is per effective ring.
+    # RING-AUTHORITY-1 4(c) (3.1.91): its own worker.json ring is NEVER used -- a store without a ring = no ring: nothing is
+    # asked, nothing is pulled, one clear status; asked again on the next daily run (the install's updater writes the ring).
     $us = & $read 'UpdateState'; if ($us -is [string]) { try { $us = $us | ConvertFrom-Json } catch { $us = $null } }
     $eff = Resolve-PimHybridWorkerRing -WorkerRing "$Ring" -UpdateState $us
+    if (-not "$($eff.ring)" -and "$key".Trim()) {
+        return @{ ok = $false; version = ''; sequence = 0; hold = $false; contextPath = ''; ahead = $false; attention = $true; noKey = $false; noRing = $true
+                  wave = ''; manifestVersion = ''; served = $false; busy = $false; imagePatch = $false; patchOf = ''; manifest = $null; ring = ''; ringSource = ''
+                  reason = "no update ring from Invardia yet: the PIM store holds no ring for this install (UpdateState, written by the install's updater from Invardia's record) -- the worker's own ring$(if ("$($eff.workerRing)") { " ($($eff.workerRing), worker.json)" }) is never used (RING-AUTHORITY-1); nothing is pulled, the running version stays; asked again on the next daily run" }
+    }
     $applied = 0
     if ($State -and "$($State.ring)".Trim() -eq "$($eff.ring)") { [void][int]::TryParse("$($State.sequence)", [ref]$applied) }
     $run = "$RunningVersion".Trim()
@@ -1274,19 +1303,22 @@ function Resolve-PimHybridWorkerRing {
     <#
       PURE. HYBRID-WORKER-RING-1: the ring the hybrid worker pulls with. The install's EFFECTIVE ring from its store's
       UpdateState, in the order the heartbeat reads it (Resolve-PimUplinkRing, without the update job's env): a run record that
-      says where its ring came from (updateRingSource record | own) -> its ring; else configuredRing; else ring. Only when the
-      store gives none (no UpdateState, unreadable, no ring) -> the worker's own worker.json ring. 'ring2' / 'Ring 2' / '2' are
-      one ring. Returns @{ ring ('' = none); source 'store' | 'worker' | '' }.
+      says where its ring came from (updateRingSource record | own) -> its ring; else configuredRing; else ring. 'ring2' /
+      'Ring 2' / '2' are one ring. Returns @{ ring ('' = none); source 'store' | ''; workerRing (worker.json's, for the
+      status line ONLY) }.
+      RING-AUTHORITY-1 4(c) (3.1.91): the worker's own worker.json ring is NEVER a fallback. The worker does not reach Invardia
+      for its ring -- the store carries the ring the install's updater took from Invardia's record (or its 4(c) own-ring
+      fallback). When the store gives none (no UpdateState, unreadable, no ring 0-3) there is NO ring: nothing is pulled
+      and the worker says so (Get-PimHybridWorkerUpdateTarget); it never invents one.
     #>
     param([AllowEmptyString()][AllowNull()][string]$WorkerRing, [AllowNull()][object]$UpdateState)
     $f = { param($n) if ($null -eq $UpdateState) { return '' }; if ($UpdateState -is [System.Collections.IDictionary]) { return "$($UpdateState[$n])" }; $p = $UpdateState.PSObject.Properties[$n]; if ($p) { "$($p.Value)" } else { '' } }
     $norm = { param($v) $n = ("$v".Trim() -replace '^(?i)ring[\s_-]*', ''); $r = 0; if ($n -and [int]::TryParse($n, [ref]$r) -and $r -ge 0 -and $r -le 3) { "$r" } else { '' } }
+    $w = & $norm $WorkerRing
     $cands = @((& $f 'configuredRing'), (& $f 'ring'))
     if ("$(& $f 'updateRingSource')".Trim().ToLowerInvariant() -in @('record', 'own')) { $cands = @((& $f 'ring')) + $cands }
-    foreach ($c in $cands) { $r = & $norm $c; if ($r) { return @{ ring = $r; source = 'store' } } }
-    $w = & $norm $WorkerRing
-    if ($w) { return @{ ring = $w; source = 'worker' } }
-    return @{ ring = ''; source = '' }
+    foreach ($c in $cands) { $r = & $norm $c; if ($r) { return @{ ring = $r; source = 'store'; workerRing = $w } } }
+    return @{ ring = ''; source = ''; workerRing = $w }
 }
 
 function Resolve-PimInvardiaAppliedSequence {

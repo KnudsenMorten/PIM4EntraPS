@@ -6,7 +6,7 @@
   "new": [
     {
       "title": "Security check starts with the nightly update",
-      "text": "From its first nightly update on this version, PIM Manager checks every 15 minutes for a security image update released to its ring and applies it at once. Afterwards only the images still in use are kept."
+      "text": "From its first nightly update on this version, PIM Manager checks every 15 minutes for a released security image update and applies it at once. Afterwards only the images still in use are kept."
     }
   ],
   "fixes": []

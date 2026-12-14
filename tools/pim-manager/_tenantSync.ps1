@@ -316,21 +316,21 @@ function Read-PimTenantListCache {
 function Test-PimRestTenantAuthAvailable {
     # True when PIM-Rest.ps1 can mint an app-only token with NO PowerShell module:
     #   * a managed identity is present (App Service / Functions / IMDS), OR
-    #   * the engine SPN client id + (cert thumbprint | secret) are configured.
+    #   * the engine SPN client id + cert thumbprint are configured (never a secret, IDENTITY-TIERS-1).
     # This is the hosted-container path (no Graph/Az SDK).
     if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { return $false }
     if ($env:IDENTITY_ENDPOINT -or $env:MSI_ENDPOINT -or $global:PIM_UseManagedIdentity) { return $true }
     $cid = if ($global:PIM_ClientId) { $global:PIM_ClientId } else { $global:HighPriv_Modern_ApplicationID_Azure }
     if (-not $cid) { return $false }
-    $hasCred = $global:PIM_CertThumbprint -or $global:PIM_ClientSecret -or
-               $global:HighPriv_Modern_CertificateThumbprint_Azure -or $global:HighPriv_Modern_Secret_Azure
+    # IDENTITY-TIERS-1 / SUPPORT-APP-1 (3.1.91): a certificate only -- the Manager never signs in with a client secret.
+    $hasCred = $global:PIM_CertThumbprint -or $global:HighPriv_Modern_CertificateThumbprint_Azure
     return [bool]$hasCred
 }
 
 function Assert-PimTenantConnectionContext {
     # Verify a usable tenant connection context. §100.42 (owner 2026-10-09: "modern single connect only"): the ONE
     # connect path is PIM-Rest.ps1's token client -- a managed identity, or the engine SPN client id + certificate
-    # (secret only where PIM-Rest itself still accepts one). No Graph/Az SDK context is consulted any more.
+    # (never a client secret: the runtime refuses one, IDENTITY-TIERS-1 / SUPPORT-APP-1). No Graph/Az SDK context is consulted any more.
     # Never falls back to interactive sign-in.
     $tenantId = $null
     if     ($global:AzureTenantID) { $tenantId = $global:AzureTenantID }
@@ -348,8 +348,8 @@ function Assert-PimTenantConnectionContext {
 
     $missing = New-Object System.Collections.ArrayList
     if (-not $global:HighPriv_Modern_ApplicationID_Azure) { [void]$missing.Add('$global:HighPriv_Modern_ApplicationID_Azure (or PIM_ClientId)') }
-    if (-not $global:HighPriv_Modern_CertificateThumbprint_Azure -and -not $global:HighPriv_Modern_Secret_Azure) {
-        [void]$missing.Add('$global:HighPriv_Modern_CertificateThumbprint_Azure (or PIM_CertThumbprint / a client secret / a managed identity)')
+    if (-not $global:HighPriv_Modern_CertificateThumbprint_Azure) {
+        [void]$missing.Add('$global:HighPriv_Modern_CertificateThumbprint_Azure (or PIM_CertThumbprint / a managed identity -- never a client secret)')
     }
     if (-not $tenantId) { [void]$missing.Add('$global:AzureTenantID (or PIM_TenantId)') }
     if ($missing.Count -gt 0) {

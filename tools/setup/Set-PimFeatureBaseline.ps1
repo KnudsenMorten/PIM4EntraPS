@@ -99,7 +99,7 @@ if ($UseSignedInAccount) {
 } else {
 $global:PIM_TenantId    = $TenantId
 $global:PIM_ClientId    = $AdminAppId
-if ("$AdminSecret".Trim())         { $global:PIM_ClientSecret   = $AdminSecret }
+if ("$AdminSecret".Trim())         { $global:PIM_ClientSecret   = $AdminSecret; $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: setup only
 if ("$AdminCertThumbprint".Trim()) { $global:PIM_CertThumbprint = $AdminCertThumbprint }
 if (-not "$AdminAppId".Trim()) {
     $result.reason = 'no -AdminAppId (and no -UseSignedInAccount)'

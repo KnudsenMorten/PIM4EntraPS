@@ -124,7 +124,8 @@
   model (one database role per component: pim_web, pim_engine, pim_updater + db_ddladmin; a signed access procedure),
   the installer leaving the SQL admin group again at the end; the Invardia Support app's access when named -- at
   every level its own READ-ONLY database user (the read role pim_support_read) and the time-limited support access
-  module (admin rights only inside an open support session, at most 8 hours, at level setup). The Support app is not
+  module ('asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open setup support session (at most
+  8 hours)). The Support app is not
   made a member of the SQL admin group, a database owner or an owner of PIM's app registrations or groups.
   Logs: a transcript of the run in the temp folder (pim-manager-logs); its path is printed.
 
@@ -818,7 +819,7 @@ if ($WhatIfPreference) {
     if ($community) { Write-Host "  What if: '$(Get-PimCommunityConnectQuestion)' -- $(if ($pimConnect -and $pimConnect.connect) { 'yes: the choice is recorded and the install key is claimed from Invardia' } else { 'no (or not answered): the choice is recorded, nothing is sent to Invardia' }) (asked for real without -WhatIf)" -ForegroundColor Yellow }
     else { Write-Host "  What if: no licence step -- the $($cfg.edition) installation is deployed without a licence (the Pro updater included); afterwards $licenceHint" -ForegroundColor Yellow }
     if ("$($cfg.supportAppId)".Trim()) {
-        Write-Host "  What if: give the Invardia Support app $($cfg.supportAppId) '$($cfg.supportAccess)' access (Grant-PimSupportAccess.ps1: at EVERY level its own read-only database user in the read role pim_support_read and the time-limited support access module, with the level as the consent; 'troubleshoot' and 'asbuilt' read only, 'setup' admin rights only inside an open support session of at most 8 hours; every level also lets it start the as-built job and read its PDF container. It is not made a member of the SQL admin group, a database owner or an owner of PIM's app registrations or groups)" -ForegroundColor Yellow
+        Write-Host "  What if: give the Invardia Support app $($cfg.supportAppId) '$($cfg.supportAccess)' access (Grant-PimSupportAccess.ps1: at EVERY level its own read-only database user in the read role pim_support_read and the time-limited support access module, with the level as the consent; 'asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open setup support session (at most 8 hours); every level also lets it start the as-built job and read its PDF container. It is not made a member of the SQL admin group, a database owner or an owner of PIM's app registrations or groups)" -ForegroundColor Yellow
     }
     if ($cfg.privateNetwork) { Write-Host '  What if: private network -- when this resource group already holds a PUBLIC PIM Manager, it is first converted to the private network (Convert-PimToPrivate.ps1 underneath, data kept); SQL and the registry get NO public access and no firewall rule; the network hand-off is printed at the end' -ForegroundColor Yellow }
     Write-Host '  What if: run the end-of-install check (Confirm-PimInstall.ps1). It REPAIRS what it can, so it is not run under -WhatIf -- run without -WhatIf to apply.' -ForegroundColor Yellow
@@ -988,7 +989,7 @@ else {
     if (-not $GrantSupport) { $GrantSupport = { param([hashtable]$A) & (Join-Path $here 'Grant-PimSupportAccess.ps1') @A | Out-Host; @{ ok = (-not $LASTEXITCODE) } } }
     $gr = $null
     try { $gr = & $GrantSupport @{ AppId = $cfg.supportAppId; Level = $cfg.supportAccess; TenantId = $cfg.tenantId; SubscriptionId = $cfg.subscriptionId; ResourceGroup = $names.resourceGroup; SqlServer = $names.sqlFqdn } } catch { $gr = $null }
-    if ($gr -and $gr.ok) { Emit 'support-app-access' 'ok' "the Invardia Support app has '$($cfg.supportAccess)' access: its own read-only database user$(if ("$($cfg.supportAccess)" -eq 'setup') { ', and admin rights only inside an open support session of at most 8 hours' }). It is not a member of the SQL admin group and not a database owner. You end it by switching the Invardia Support app off in Microsoft Entra ID"; Mark 'support-app-access' }
+    if ($gr -and $gr.ok) { Emit 'support-app-access' 'ok' "the Invardia Support app has '$($cfg.supportAccess)' access: its own read-only database user$(if ("$($cfg.supportAccess)" -eq 'setup') { ', and admin rights only inside an open setup support session, for at most 8 hours' }). It is not a member of the SQL admin group and not a database owner. You end it by switching the Invardia Support app off in Microsoft Entra ID"; Mark 'support-app-access' }
     else { Emit 'support-app-access' 'warning' 'the Invardia Support app could not be given its access with your rights' 'Ask a member of the SQL admin group (a database owner) to run, from the release folder:' $grantCmd }
 }
 

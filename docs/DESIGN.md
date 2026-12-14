@@ -5087,7 +5087,7 @@ is decided by its **release ring**, never by "newest available":
   versions, the ring that proposed the target and the two ways out. A deliberate rollback stays possible via
   `PIM_UPDATE_ALLOW_DOWNGRADE=1` on the update job — **off by default**, and reported loudly when used.
   Forward rolls and the same-version no-op are unchanged. The host-side rollers stay unguarded on purpose:
-  they are attended, and `Get-PimUpdateRingChannelReport` already prints `BACKWARD` there.
+  they are attended, and on ring 2 and above they roll only to the version a signed release names.
   *The direction note (3.1.60).* When the target was already built (`PIM_UPDATE_LAST_BUILT` = the target) but the
   running Manager image is older, the note no longer says "already on <version> -- moves nothing"; it names the
   running image and says the roll moves it.
@@ -5191,26 +5191,21 @@ is decided by its **release ring**, never by "newest available":
   this run builds". Every reader of `PIM_UPDATE_RING` parses it through one function,
   `ConvertTo-PimUpdateRingNumber` (range 0–3).
 - **Drift is measured against the ring**. `Test-PimDeployedVersionDrift.ps1` expects each
-  environment to run the version **its ring approves** (`Get-PimRingVersion`), not the repository's
+  environment to run the version **its ring approves** in Invardia's signed release (`Get-PimRingApprovedVersion`), not the repository's
   `VERSION`. It discovers the v2 apps and jobs in a required resource group, and its remedy names only the
   approved version. It never tells anyone to move an environment backward. Exit `0` = every component runs
   what its ring approves, `1` = drift, `2` = could not check (no ring, an app that could not be read, no
   resource group). `2` is never read as either answer.
 - **The host-side sync targets the ring's version.** `Invoke-PimSyncAutomateIT.ps1` reads the environment's own
-  updater and rolls to the version its ring approves in `channel.json`, never to the newest tag in the
-  registry. No ring, an unreadable channel or nothing approved is a refusal, not a fallback. An environment
+  updater and rolls to the version its ring's signed release approves, never to the newest tag in the
+  registry. No ring, a source that is not a signed release or nothing approved is a refusal, not a fallback. An environment
   whose running image is pinned by a digest with no resolvable version tag is refused too, because a roll
   that cannot prove it is forward does not happen.
-- **A backward ring fails the updater install**. When `Deploy-PimUpdateJob.ps1` installs the
-  updater and the channel report says the ring approves a version **below** the one the environment runs
-  (`Get-PimUpdateRingChannelReport`, `backward = $true`), the deploy exits `1` and says so. It used to print
-  the warning and report the updater as installed.
-- **`channel.json` is written with Entra ID, and read however it is served** (v2.4.370/371).
-  `Update-PimRingChannelVersion` uploads with `az storage blob upload --auth-mode login`; no storage account
-  key is read. The identity in the az profile needs **Storage Blob Data Contributor** on the source container.
-  A channel blob served as `application/octet-stream` arrives as bytes; the readers decode it as UTF-8
-  before parsing. Before v2.4.371 such a channel read as "not valid JSON", and the drift check, the sync and
-  the updater installer all reported "nothing approved".
+- **An updater without a signed source fails its install**. When `Deploy-PimUpdateJob.ps1` installs the
+  updater and its update source is not a signed Invardia release, the deploy exits `1` and says so.
+- **No ring channel file any more** (UPDATE-SIGNED-ONLY-1). The `channel.json` file beside the source archives,
+  its reader and its ring 0/1 writer are removed, and so is the updater's "roll only" mode (no source: roll
+  whatever the registry held). An updater with no source is refused: nothing is fetched and nothing moves.
 
 #### 11.6.1 The flow
 

@@ -157,7 +157,6 @@
     { "name": "KeyVaultName", "required": false, "default": "", "help": "The installation's own Key Vault (private SQL: holds the first-SuperAdmin secret for 48 hours). Blank = kv-pim-<token>." },
     { "name": "EngineClientId", "required": false, "default": null, "help": "Engine application id (certificate mode / deploy validation)." },
     { "name": "EngineCertThumbprint", "required": false, "default": null, "help": "Engine certificate thumbprint." },
-    { "name": "EngineClientSecret", "required": false, "default": null, "help": "Legacy: an engine client secret (use the certificate)." },
     { "name": "LogAnalyticsWorkspaceId", "required": false, "default": "$env:PIM_HOSTED_LA_WORKSPACE", "help": "Workspace the GUI check reads the boot log from." },
     { "name": "EasyAuthAudience", "required": false, "default": "$env:PIM_HOSTED_EASYAUTH_AUD", "help": "Sign-in audience for the GUI check." },
     { "name": "EasyAuthClientId", "required": false, "default": null, "help": "Use an existing app registration for sign-in." },

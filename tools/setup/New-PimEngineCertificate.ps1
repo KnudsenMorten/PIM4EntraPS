@@ -73,7 +73,7 @@ Write-Host ("=" * 78) -ForegroundColor Cyan
 
 # --- privileged Graph token -----------------------------------------------------
 $tokArgs = @{ Resource='graph'; TenantId=$TenantId; ClientId=$AdminAppId; Force=$true }
-if ("$AdminSecret".Trim())         { $tokArgs['ClientSecret']   = $AdminSecret }
+if ("$AdminSecret".Trim())         { $tokArgs['ClientSecret']   = $AdminSecret; $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: setup only
 elseif ("$AdminCertThumbprint".Trim()) { $tokArgs['CertThumbprint'] = $AdminCertThumbprint }
 else { Fail 'supply -AdminSecret or -AdminCertThumbprint' }
 try { $tok = Get-PimRestToken @tokArgs } catch { Fail "could not authenticate as $AdminAppId : $($_.Exception.Message)" }

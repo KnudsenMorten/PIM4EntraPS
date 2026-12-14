@@ -113,6 +113,7 @@ Write-Host "  db user    : $DbUserName"
 #     where a security fix goes missing.
 if ($AdminSecret -and $AdminCertThumbprint) { throw 'Initialize-PimTenantStore: pass EITHER -AdminSecret OR -AdminCertThumbprint, not both.' }
 if (-not $AdminSecret -and -not $AdminCertThumbprint) { throw 'Initialize-PimTenantStore: one of -AdminSecret / -AdminCertThumbprint is required.' }
+if ($AdminSecret) { $global:PIM_SetupSecretSession = $true }   # SUPPORT-APP-1: the onboarding (setup) app's secret only
 $adminTok = Get-PimRestToken -Resource 'https://database.windows.net' -TenantId $TenantId `
                 -ClientId $AdminAppId -ClientSecret $AdminSecret -CertThumbprint $AdminCertThumbprint -Force
 if (-not $adminTok) { throw 'could not obtain a SQL admin token for the onboarding SPN' }

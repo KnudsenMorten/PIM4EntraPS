@@ -364,6 +364,7 @@ deployment is a supported choice) and no credentials lying around.
 - **A new installation asks for its licence sooner.** ✅ 2026-12-04 (3.1.81) A new Pro installation asks Invardia for its licence within minutes of the install, instead of up to half an hour later.
 
 - **Firewall addresses for a private installation.** ✅ 2026-12-08 (3.1.84) For a private installation, the setup prints the addresses that must pass your firewall without TLS inspection. When a secure connection breaks inside your network, the message names TLS inspection as the likely cause.
+- **Private installations: firewall step in Get Started.** ✅ 2026-12-11 (3.1.88) On a private installation, Get Started shows the addresses that must pass your firewall without TLS inspection, and whether the last update check found a problem there. The same list is in the documentation inside PIM Manager.
 - **A smaller network block for the app.** ✅ 2026-11-30 (3.1.79) The installer accepts a /27 or larger for the app's network block, instead of a /23, so a private installation fits in a /24 network your team provides.
 
 ## 4. MSP
@@ -2011,8 +2012,10 @@ deployment is a supported choice) and no credentials lying around.
 - **Get Started counts what is left.** ✅ 2026-12-04 (3.1.81) The Get Started menu entry shows how many required steps are still open, and each step has its own address, so Back returns to the previous step.
 
 - **A bar says when a setting is switched off.** ✅ 2026-12-08 (3.1.84) When a page depends on a setting that is switched off, a bar at the top says so and links to that setting.
+- **More pages say when a setting is off.** ✅ 2026-12-11 (3.1.88) The bar at the top of a page also names automatic offboarding, reminders, group deletion and, on a Community installation, the connection to Invardia, with a link to each setting.
 
 ## 12. Notifications / Email
+- **No mail goes out while the sender check fails.** ✅ 2026-12-11 (3.1.88) When the check of the shared mailbox's send right has failed, PIM Manager does not send the mail, and Get Started shows the fix.
 - **Run PIM Manager without mail, on purpose.** ✅ 2026-11-17 (built, not released) — Settings > Mail & alerting (and Get Started > Mail sender) offers **Not set up (on purpose)**. PIM Manager then sends no mail (TAP codes, approvals and alerts are not sent) and says so once a day in its log. The Mail sender step counts as done, and nothing reports mail as a problem: no reminder, no warning, no support case. Choose a shared mailbox or an SMTP relay at any time to start sending.
 - **Every mail names the installation that sent it.** ✅ 2026-11-12 — The subject and the first line of every mail name the installation (for example "[PROD] example-prod: Warning: ..."), and the body names your tenant, so you always know which environment a mail is about.
 - **One reminder when something waits on you.** ✅ 2026-10-10 — PIM Manager mails your SuperAdmins a single reminder
@@ -2464,6 +2467,7 @@ deployment is a supported choice) and no credentials lying around.
   one that is not yet valid is reported as such rather than silently accepted.
 - **Read-only support access.** ✅ 2026-12-04 (3.1.81) In the Invardia customer portal you can give support Read only access: support can look at your installation, but never gets admin rights.
 - **Support access changes only on clear answers.** ✅ 2026-12-05 (3.1.82) Support access changes only when Invardia's answer is clear. An incomplete answer changes nothing, and closing support access also takes back what was scheduled for it.
+- **Support changes need a request signed by Invardia.** ✅ 2026-12-11 (3.1.88) Invardia support can change your installation through its support connection only with a request signed by Invardia. Any other such change is refused, changes nothing and is recorded in your audit log.
 - **Licences are checked for the right product.** ✅ 2026-12-04 (3.1.81) PIM Manager accepts only a licence issued for PIM Manager, and says which product another licence was issued for.
 
 ### Licensing — what is free and what is paid
