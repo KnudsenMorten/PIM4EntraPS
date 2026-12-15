@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM Manager (vendor) -- pushes PIM's backlog to Invardia's back office "Backlog" (framework BACKLOG-1). Dry run unless -Apply.
@@ -32,6 +31,7 @@ param(
     [string]$CertThumbprint = '',
     [string]$ApiResource = 'api://a5a57537-c847-482b-8878-9a229cbca61b'
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Pim-Backlog.ps1')
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

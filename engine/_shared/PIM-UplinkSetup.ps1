@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 100.10 -- PIM's half of framework DOCS/REQUIREMENTS.md 8.7 UPLINK-SETUP: the uplink report Kind=setup
@@ -22,6 +21,7 @@
   PURE functions first (every one testable offline), then the one fact reader (Get-PimSetupFacts, through -GetSetting).
   Windows PowerShell 5.1 + pwsh 7. ASCII only.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 # ---------------------------------------------------------------------------------------------------------------------

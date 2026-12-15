@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS -- BUILD a fresh Manager image FROM THE PULLED CODE (the gap the update-lifecycle
     fills). REQUIREMENTS.md sec.2 (Containers) + sec.1 (Hosting/Runtime).
@@ -80,6 +79,7 @@ param(
     [string]$AdminSecret,
     [string]$AdminCertPem
 )
+#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 
 # 🔴 SCOPE THE BUILD, DO NOT MUTATE THE MACHINE. -SubscriptionId was only ever applied inside the

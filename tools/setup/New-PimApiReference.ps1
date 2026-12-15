@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 <#
 .SYNOPSIS
   APIDOC-1 (owner 2026-10-31: "all apis and mcp must be fully documented in gui and on invardia.com") -- GENERATE the PIM
@@ -27,6 +26,7 @@
 #>
 [CmdletBinding()]
 param([string]$OutDir = '', [string]$FullOutDir = '', [string]$Version = '', [switch]$PassThru)
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 $sol = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $Version) { $Version = (Get-Content -LiteralPath (Join-Path $sol 'VERSION') -Raw).Trim() }

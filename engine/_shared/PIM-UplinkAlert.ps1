@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   OPEN-17 / framework DOCS/REQUIREMENTS.md 8.19 ALERT (owner 2026-11-04 to PIM: "Yes, these three"): a SECURITY FINDING
@@ -33,6 +32,8 @@
   cycle's other records; the entries stay due and go after the hold.
   ASCII only; PS 5.1-safe; no module, no network in this file.
 #>
+
+#Requires -Version 5.1
 
 function Get-PimUplinkAlertSettingName { <# PURE. The pim.Settings name of the alert state (a literal: child-scope safe). #> return 'UplinkAlerts' }
 

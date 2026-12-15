@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     REQ-U (prereqs) -- the LIVE half of Initialize-PimWorkloadPrereqs.ps1: gathers each prerequisite's facts from
@@ -30,6 +29,8 @@
     connecting a Sentinel workspace to the Defender portal / onboarding the Sentinel data lake.
 #>
 
+#Requires -Version 5.1
+
 function ConvertFrom-PimPrereqJwt {
     # PURE: a JWT's claims (never validates the signature -- only used to read what the CALLER may do).
     param([string]$Token)
@@ -40,11 +41,36 @@ function ConvertFrom-PimPrereqJwt {
     } catch { return $null }
 }
 
+function Test-PimPrereqBudgetError {
+    # WORKLOAD-PREREQS-BUDGET-1: the error a spent check budget throws (New-PimWorkloadPrereqBudget's check / wait, through
+    # Invoke-PimRest or Wait-PimPrereqDelay). PURE.
+    param([string]$Message)
+    return ("$Message" -match 'took too long \(budget')
+}
+
 function Invoke-PimPrereqProbe {
-    # Run one call; never throw. Returns @{ ok; code; value; error }.
+    # Run one call; never throw -- EXCEPT a spent budget (WORKLOAD-PREREQS-BUDGET-1): that ends the whole workload check at
+    # once instead of being read as "this call failed" and the next call being tried. Returns @{ ok; code; value; error }.
     param([Parameter(Mandatory)][scriptblock]$Call)
     try { $v = & $Call; return @{ ok = $true; code = 200; value = $v; error = '' } }
-    catch { $m = "$($_.Exception.Message)"; return @{ ok = $false; code = (Get-PimPrereqHttpCode -Message $m); value = $null; error = $m } }
+    catch {
+        $m = "$($_.Exception.Message)"
+        if (Test-PimPrereqBudgetError -Message $m) { throw }
+        return @{ ok = $false; code = (Get-PimPrereqHttpCode -Message $m); value = $null; error = $m }
+    }
+}
+
+function Wait-PimPrereqDelay {
+    <#
+      WORKLOAD-PREREQS-BUDGET-1: every wait inside a check (a read-back retry, a provider registration poll) goes through the
+      run's budget when one is set (Ctx.budget, from the engine's self-check): a wait that would pass it is NOT slept -- it
+      throws "took too long (budget)". No budget (a person's setup run) = Start-Sleep, exactly as before.
+    #>
+    param([hashtable]$Ctx, [int]$Seconds, [string]$What = 'a wait')
+    if ($Seconds -le 0) { return }
+    $b = $null; if ($Ctx -and $Ctx.ContainsKey('budget')) { $b = $Ctx.budget }
+    if ($b -is [hashtable] -and $b.ContainsKey('wait') -and $b.wait) { & $b.wait $b $Seconds $What; return }
+    Start-Sleep -Seconds $Seconds
 }
 
 function Test-PimPrereqShould {
@@ -242,7 +268,7 @@ function Enable-PimPrereqSentinel {
             $st = Invoke-PimPrereqProbe { Invoke-PimArm -Path "/subscriptions/$subId/providers/$rp" -ApiVersion '2021-04-01' }
             $state = if ($st.ok) { "$($st.value.registrationState)" } else { '' }
             if ($state -eq 'Registered') { break }
-            Start-Sleep -Seconds ([int]$Ctx.pollSeconds)
+            Wait-PimPrereqDelay -Ctx $Ctx -Seconds ([int]$Ctx.pollSeconds) -What "the $rp registration poll"
         }
         if ($state -ne 'Registered') { return (New-PimWorkloadPrereqCheck -Id 'defender.sentinelEnabled' -Status 'failed' -Detail "resource provider $rp is still '$state' after registering -- re-run in a few minutes$(if ($done.Count) { '; ' + ($done -join '; ') })") }
         $done.Add("registered resource provider $rp")
@@ -256,7 +282,7 @@ function Enable-PimPrereqSentinel {
     for ($i = 0; $i -lt 6; $i++) {
         $p = Invoke-PimPrereqProbe { Invoke-PimArm -Method PUT -Path $osPath -ApiVersion '2024-09-01' -Body @{ properties = @{} } }
         if ($p.ok -or $p.code -ne 401) { break }
-        Start-Sleep -Seconds ([int]$Ctx.pollSeconds * 2)
+        Wait-PimPrereqDelay -Ctx $Ctx -Seconds ([int]$Ctx.pollSeconds * 2) -What 'the Sentinel onboarding retry'
     }
     if (-not $p.ok) { return (New-PimWorkloadPrereqCheck -Id 'defender.sentinelEnabled' -Status 'failed' -Detail "could not enable Sentinel on '$name': $($p.error)$(if ($done.Count) { '; ' + ($done -join '; ') })") }
     $back = Invoke-PimPrereqProbe { Invoke-PimArm -Path $osPath -ApiVersion '2024-09-01' }
@@ -460,7 +486,7 @@ function Invoke-PimPrereqFabricAdmin {
         if ($back.ok -and @($back.value).Count) {
             return (New-PimWorkloadPrereqCheck -Id 'powerbi.fabricAdmin' -Status 'fixed' -Data @{ roleDefinitionId = $rid } -Detail "assigned the directory role '$rname' to $who (permanent, active, directory scope) and read it back. Power BI honours it after a short while (up to about 30 minutes).")
         }
-        if ($try -lt 6 -and $delay -gt 0) { Start-Sleep -Seconds $delay }
+        if ($try -lt 6 -and $delay -gt 0) { Wait-PimPrereqDelay -Ctx $Ctx -Seconds $delay -What 'a read-back retry' }
     }
     return (New-PimWorkloadPrereqCheck -Id 'powerbi.fabricAdmin' -Status 'notChecked' -Data @{ roleDefinitionId = $rid } -Detail "assigned the directory role '$rname' to $who, but the read-back does not show it yet (Entra can take a few minutes) -- press Check again in PIM Manager")
 }
@@ -501,7 +527,7 @@ function Invoke-PimPrereqPowerBI {
                             else { $byName = Invoke-PimPrereqProbe { @(Invoke-PimGraph -All -Path "/groups?`$filter=displayName eq '$($gname.Replace("'", "''"))'&`$select=id,securityEnabled") }
                                    if ($byName.ok -and @($byName.value).Count -eq 1) { [pscustomobject]@{ ok = $true; value = @($byName.value)[0] } } else { $byName } }
                     if ($back -and $back.ok -and "$(@($back.value)[0].id)") { $back = [pscustomobject]@{ ok = $true; value = @($back.value)[0] }; break }
-                    if ($try -lt 6 -and $delay -gt 0) { Start-Sleep -Seconds $delay }
+                    if ($try -lt 6 -and $delay -gt 0) { Wait-PimPrereqDelay -Ctx $Ctx -Seconds $delay -What 'a read-back retry' }
                 }
             }
             if ($back -and $back.ok -and [bool]$back.value.securityEnabled) { $gid = "$($back.value.id)"; $out.Add((New-PimWorkloadPrereqCheck -Id 'powerbi.group' -Status 'fixed' -Detail "created '$gname' ($gid) and read it back" -Data @{ groupName = $gname; groupId = $gid })) }
@@ -535,7 +561,7 @@ function Invoke-PimPrereqPowerBI {
                 for ($try = 1; $try -le 6 -and -not $seen; $try++) {
                     $m2 = Invoke-PimPrereqProbe $readMemberOf
                     if ($m2.ok -and @($m2.value) -contains $gid) { $seen = $true; break }
-                    if ($try -lt 6 -and $delay -gt 0) { Start-Sleep -Seconds $delay }
+                    if ($try -lt 6 -and $delay -gt 0) { Wait-PimPrereqDelay -Ctx $Ctx -Seconds $delay -What 'a read-back retry' }
                 }
             }
             if ($seen) { $out.Add((New-PimWorkloadPrereqCheck -Id 'powerbi.groupMember' -Status 'fixed' -Detail "added $who to '$gname' and read it back from the identity's own group list" -Data $mdata)) }
@@ -671,7 +697,7 @@ function Invoke-PimPrereqPowerBiWorkspaces {
         for ($try = 1; $try -le 6; $try++) {
             $back = Invoke-PimPrereqProbe { Get-PimPrereqPowerBiWorkspaceUsers -WorkspaceId $w }
             if ($back.ok) { $after = Find-PimPowerBiEngineWorkspaceAccess -Users @($back.value) -Engine $Ctx.engine; if ($after -ieq 'Admin') { break } }
-            if ($try -lt 6 -and $delay -gt 0) { Start-Sleep -Seconds $delay }
+            if ($try -lt 6 -and $delay -gt 0) { Wait-PimPrereqDelay -Ctx $Ctx -Seconds $delay -What 'a read-back retry' }
         }
         if ($after -ieq 'Admin') { $rows.Add((& $mk $w $bText 'Admin' 'added' "added $who as Admin and read it back")) }
         elseif ($before) { $rows.Add((& $mk $w $bText $(if ($after) { $after } else { $bText }) 'failed' "Power BI kept $who as $before -- change it to Admin in the workspace's Manage access (PIM Manager never removes or downgrades anyone)")) }

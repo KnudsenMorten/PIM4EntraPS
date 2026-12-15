@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   §52.1 / §52.10 -- grant THIS environment network access to its SQL server, and prove it.
 
@@ -64,6 +63,7 @@ param(
     [string]$SqlSubscriptionId,
     [string]$RuleName = 'pim-aca-subnet'
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 # 100.41 (framework 12.17 NO-AZ): ARM REST through PIM-Rest's one token client (engine/_shared/PIM-ArmSetup.ps1). A calling
 # deploy's REST session is used as it is; standalone, the Invardia Support app's session or the person signed in. No az.

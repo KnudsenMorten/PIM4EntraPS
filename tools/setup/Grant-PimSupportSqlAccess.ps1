@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Gives the Invardia Support app its read-only access to the database of an existing PIM Manager installation: its own database user (created from the application's client id) in the read role pim_support_read, and the support access step that gives admin rights only inside an open support session. Run once per installation; -WhatIf shows it first.
@@ -78,6 +76,8 @@ param(
     [scriptblock]$Sql,
     [scriptblock]$Sleep
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 # Published as ONE standalone file (https://invardia.com/support/pim/Grant-PimSupportSqlAccess.ps1): every helper is
 # dot-sourced by a literal path relative to this script's folder, so Build-PimSupportScripts.ps1 inlines it. The next line

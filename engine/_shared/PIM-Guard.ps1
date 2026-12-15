@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   GUARD-1 (framework DOCS/REQUIREMENTS.md, operator 2026-10-04): every protective guard that holds, refuses or skips
@@ -19,6 +18,7 @@
                right now on the heartbeat (ActiveGuards) -- PIM-Uplink.ps1, read-only over 'GuardHolds' / '<prefix>MassHold'.
   Severity follows the outcome: halted / refused = critical, held / skipped / warning = warning (GUARD-1.3).
 #>
+#Requires -Version 5.1
 
 $script:PimGuardSetting = 'GuardTrips'
 $script:PimGuardOutcomes = @('halted', 'refused', 'held', 'skipped', 'warning')

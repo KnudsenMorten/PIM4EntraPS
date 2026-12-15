@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Applies a settings document (written by Export-PimSettings.ps1, or kept in source control) to a named PIM Manager
@@ -75,6 +73,8 @@ param(
     [switch]$MergeKeys,
     [switch]$Apply
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path      # ...\tools\setup

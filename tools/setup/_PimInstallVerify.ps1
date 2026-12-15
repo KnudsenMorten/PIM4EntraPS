@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   INSTALL-HARDEN-1 (PIM REQUIREMENTS §99, owner 2026-10-08) -- the PURE parts of the END-OF-INSTALL VERIFY and of the
@@ -20,6 +19,7 @@
   'waiting' never blocks either -- something OUTSIDE this install finishes it by itself (PIM 100.74: an ENROLLED managed
   tenant waits for its managing tenant to allow its network; the pull job retries every 5 minutes) -- it is a follow-up.
 #>
+#Requires -Version 5.1
 
 # The stable line ids (support tickets and Invardia's status page refer to them), in table order, with the title shown.
 $script:PimInstallVerifyLines = [ordered]@{

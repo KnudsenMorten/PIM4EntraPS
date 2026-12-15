@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 100.68 (a) -- the impact counters on the Dashboard: what PIM Manager has done in this environment,
@@ -24,6 +23,7 @@
   activation selection (Select-PimImpactActivationRows). SQL: Get-PimImpactCounters / Update-PimImpactActivationLedger take
   an invoker so the suites run them over a fixture store.
 #>
+#Requires -Version 5.1
 
 $script:PimImpactCounterCatalog = @(
     [pscustomobject]@{ key = 'activations'; title = 'Activations handled'; unit = ''

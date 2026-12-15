@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS -- FULL update-lifecycle automation: after PIM code is pulled, one coherent flow
     of detect -> build -> deploy -> verify -> notify -> ensure health monitoring.
@@ -209,6 +208,7 @@ param(
     # rights. Refused together with -SqlConnectionString / -SchemaOnly / -InstallSqlAccessModel.
     [switch]$StoreViaDatabaseJob
 )
+#requires -Version 5.1
 if ($StoreViaDatabaseJob -and ("$SqlConnectionString".Trim() -or $SchemaOnly -or $InstallSqlAccessModel)) {
     throw 'Invoke-PimUpdate: -StoreViaDatabaseJob is a run WITHOUT a store connection -- it cannot be combined with -SqlConnectionString, -SchemaOnly or -InstallSqlAccessModel.'
 }
@@ -221,8 +221,7 @@ $solRoot = Split-Path -Parent (Split-Path -Parent $here)            # SOLUTIONS/
 # the az-shaped scope.
 $azSubArgs = @()
 if ("$SubscriptionId".Trim()) { $azSubArgs = @('--subscription', "$SubscriptionId".Trim()) }
-# The guarded `az` shadow, kept ONLY for that remainder (the channel publish in _PimUpdateRing.ps1); this file calls no az.
-. "$here\_PimAz.ps1"
+# NO-AZ-SHIPPED-SETUP-1 (3.1.93): the guarded az shadow (_PimAz.ps1) is gone -- no shipped file invokes az.
 function Step($m){ Write-Host "==> $m" -ForegroundColor Cyan }
 function Info($m){ Write-Host "    $m" -ForegroundColor DarkGray }
 function Warn($m){ Write-Host "    $m" -ForegroundColor Yellow }

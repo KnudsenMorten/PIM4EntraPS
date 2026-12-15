@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
   Moves the secrets of one PIM Manager install that are not Key Vault references -- Container Apps secrets stored as values and plain container settings that hold a secret -- into the install's own Key Vault, and switches each app and job to a Key Vault reference read with its own identity.
@@ -100,6 +98,8 @@ param(
     [scriptblock]$Kv,
     [scriptblock]$Sleep
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Rest.ps1')
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SecretsToKeyVault.ps1')

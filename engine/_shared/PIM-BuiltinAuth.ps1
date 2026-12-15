@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     BUILT-IN-AUTH-1 (owner 2026-11-14: Microsoft built-in sign-in is the standard for every PIM Manager) -- the ONE definition
@@ -41,6 +40,7 @@
         ACCEPTED-INERT (kept, never deleted, an OK state). A key with a role assignment, or a front still on the Manager, =
         NOTHING removed. A right it lacks is reported.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimBuiltinAuthStandard {

@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
   Renames each PIM Manager job of one install to its standard name caj-pim-<purpose> by creating the new job with the same spec, proving it, switching to it and disabling the old job -- the old job is deleted only with -DeleteOld, after the proof and the switch.
@@ -96,6 +94,8 @@ param(
     [scriptblock]$Sleep,
     [scriptblock]$SqlJobLogs
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)   # tools\setup -> tools -> <solution root>

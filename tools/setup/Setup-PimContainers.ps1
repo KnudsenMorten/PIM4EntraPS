@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS — hosted container deployment (Azure Container Apps), config-driven.
 
@@ -342,6 +341,7 @@ param(
         @{ name = 'ca-pim-discovery';  ingress = 'none';     entry = 'scheduler'; jobs = 'discovery-entra,discovery-azure,discovery-powerbi,discovery-defender,discovery-intune' }
     )
 )
+#requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 # 🔴 BUG-215 -- THE CALLER'S SHELL IS NEVER CHANGED. This script used to point the az profile directory at an

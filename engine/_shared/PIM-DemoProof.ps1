@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   REQUIREMENTS s98 (live demo environment) -- THE ONE PROOF that an environment is the internal demo one.
@@ -15,6 +14,7 @@
   PURE except Get-PimDemoEnvironmentProof, whose two reads have test seams (-ReadRing / -ReadLicence).
   Windows PowerShell 5.1 + pwsh 7. ASCII only.
 #>
+#Requires -Version 5.1
 
 $script:PimDemoAllowedCustomerPattern = '(?i)\b(internal|demo)\b'
 

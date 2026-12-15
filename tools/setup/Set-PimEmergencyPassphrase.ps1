@@ -1,6 +1,4 @@
-﻿#Requires -Version 5.1
-
-<#
+﻿<#
 .SYNOPSIS
   Sets up the emergency override (break-glass) passphrase of one PIM Manager environment: stores a check of it (a salted, slow PBKDF2-SHA256 hash, never the passphrase) in the environment's PIM database, where the Manager reads it at once; the Manager needs no Key Vault access.
 
@@ -81,6 +79,8 @@ param(
     [switch]$UseSignedInAccount,
     [string]$OutFile
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 # SETTINGS-CLARITY (2026-11-10): published as ONE file (Build-PimSupportScripts.ps1 inlines every helper loaded below,

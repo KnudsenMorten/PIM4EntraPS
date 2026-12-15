@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 95.2k -- "the engine's rights must follow its configuration, automatically" (owner 2026-10-07 at a
@@ -37,6 +36,7 @@
         and left in place -- removing a role assignment is a person's decision.
     PS 5.1 + 7, REST through a caller-supplied ARM seam, no modules, no az. ASCII.
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 # SCRIPT-DOC-1 (framework 12.7 + 12.10 item 11): the fix command comes from the ONE command form in

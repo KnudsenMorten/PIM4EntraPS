@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 <#
 .SYNOPSIS
   CUSTOMER-TRUST-LAYER-1 (framework; owner 2026-12-09: "this is an optional security option that must be opt-in with
@@ -17,8 +16,8 @@
     Get-PimCustomerTrustPlan          PURE: per PIM app / job -- add | kept | blocked | remove | none, with the reason
     Invoke-PimCustomerTrustInstall    the setup script's run: validate the PEM, write ONLY the normalised PEM to the vault
                                       secret (read back by SHA-256), add the layer to every app / job whose identity may
-                                      read the secret, read every one back; -Remove takes it all off, then deletes the
-                                      secret; -WhatIf prints the plan and writes nothing
+                                      read the secret, read every one back; -Remove takes it all off, then DISABLES the
+                                      secret (never deletes it), then the removal marker; -WhatIf prints the plan and writes nothing
     Invoke-PimCustomerTrustKeep       setup / deploy re-runs: when the vault HAS the secret, the layer is put back on the
                                       apps / jobs the run wrote; when it does NOT, nothing is ever added
     Add-PimCustomerTrustToBody        PURE: carry a resource's own layer into a full-body write the setup builds from code
@@ -30,6 +29,7 @@
   I/O only through seams: -Arm { param($Method, $Path, $Body) } (the path carries its api-version), -Kv { param($Method,
   $Url, $Body) }, -Sleep { param($Seconds) }. The PEM is never printed, logged or returned. ASCII only; PowerShell 7.
 #>
+#Requires -Version 7.0
 Set-StrictMode -Off
 
 . (Join-Path $PSScriptRoot 'vendor\customer-trust\CustomerTrust.ps1')   # Invardia's shared helper (never edited here)
@@ -159,7 +159,7 @@ function Get-PimCtVaultChoice {
 
 function Get-PimCustomerTrustPinnedVersion {
     <# PURE. LITERAL. THE ONE PIN: the shared helper version PIM is built on (tests/Test-PimCustomerTrust.ps1 checks VERSION). #>
-    return '1.0.4'
+    return '1.0.5'
 }
 function Get-PimCtApi { <# PURE. LITERAL. #> return @{ aca = '2025-01-01'; kv = '2023-07-01'; auth = '2022-04-01'; kvData = '7.4' } }
 function Get-PimCtReadRoleIds {
@@ -491,43 +491,50 @@ function Invoke-PimCustomerTrustResourceWrite {
 
 function Get-PimCtSha256 { param([AllowNull()][string]$Text) return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$Text"))).ToLowerInvariant() }
 
-function Get-PimCtInsideNetworkText { <# PURE. LITERAL. What to do when the vault's data plane does not answer (point 16). #> return "Run it from a machine inside the install's network, or ask Invardia support." }
+function Get-PimCtRecoverText {
+    <#
+      PURE. LITERAL. Framework shared text CT-SCRIPT-RECOVER (CUSTOMER-TRUST-LAYER-1, Invardia 2026-12-11), word for word with
+      {vault} filled in. CT-NO-RECOVER-1: setup NEVER recovers a soft-deleted secret -- it stops with this line.
+    #>
+    param([AllowEmptyString()][string]$VaultName = '')
+    return "NOT DONE: the secret customer-trust-ca was deleted earlier and is still in the vault's deleted secrets, which this script cannot recover. Ask an admin of your Azure subscription to recover it (Key Vault $VaultName > Secrets > Manage deleted secrets > customer-trust-ca > Recover), then run this command again. Nothing was written."
+}
+
+function Test-PimCtSoftDeletedError {
+    <# PURE. Does a write error say the secret is soft-deleted (ARM / data plane: ObjectIsDeletedButRecoverable, "deleted but recoverable")? #>
+    param([AllowEmptyString()][string]$Message)
+    return [bool]("$Message" -match '(?i)ObjectIsDeletedButRecoverable|deleted but recoverable|is currently in a deleted')
+}
 
 function Set-PimCustomerTrustSecret {
     <#
       Writes the NORMALISED PEM (and nothing else) to the vault secret over ARM (Microsoft.KeyVault/vaults/secrets PUT --
-      CUSTOMER-TRUST-LAYER-1 point 16: ARM reaches a private vault from outside its network) and reads it back over ARM
-      (present). The VALUE is then compared by SHA-256 over the data plane when the vault answers from here; a private
-      vault that does not = "value not compared from outside" (said, not a failure). Never printed.
-      A secret deleted earlier (soft delete, ObjectIsDeletedButRecoverable) is recovered first -- a DATA-PLANE call with no
-      ARM route, so the vault must answer: probed, and when it does not, NOTHING is written and the line says where to run
-      it. Returns @{ ok; detail }.
+      CUSTOMER-TRUST-LAYER-1 point 16: ARM reaches a private vault from outside its network), ENABLED (a secret -Remove
+      disabled gets a new, enabled version), and reads it back over ARM (present AND enabled). The VALUE is then compared by
+      SHA-256 over the data plane when the vault answers from here; a private vault that does not = "value not compared from
+      outside" (said, not a failure). Never printed.
+      CT-NO-RECOVER-1 (Invardia ruling 2026-12-11, framework change-log 2026-12-13): a secret found soft-deleted (ARM's
+      ObjectIsDeletedButRecoverable conflict -- also on a private install) is NEVER recovered: setup STOPS with the shared text
+      CT-SCRIPT-RECOVER and makes no recover call. Returns @{ ok; detail; code } (code 'CT-SCRIPT-RECOVER' on that stop).
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId, [Parameter(Mandatory)][scriptblock]$Kv,
           [Parameter(Mandatory)][string]$VaultUri, [Parameter(Mandatory)][string]$Pem, [scriptblock]$Sleep)
     $A = Get-PimCtApi; $n = Get-PimCustomerTrustSecretName; $base = "$("$VaultUri".TrimEnd('/'))"
     # SECRETS-WRITE: the one declared name, and the data-plane vault must be the same vault as the resource id (the install's own)
     $sg = Test-PimSecretWriteTarget -Purpose 'customer-trust-ca' -VaultName $VaultUri -OwnVaultName $VaultId -SecretName $n
-    if (-not $sg.ok) { return @{ ok = $false; detail = $sg.reason } }
+    if (-not $sg.ok) { return @{ ok = $false; detail = $sg.reason; code = '' } }
     $path ="$("$VaultId".TrimEnd('/'))/secrets/${n}?api-version=$($A.kv)"
-    $body = @{ tags = @{ purpose = 'customer-trust-layer' }; properties = @{ value = $Pem; contentType = 'application/x-pem-file' } }
+    $body = @{ tags = @{ purpose = 'customer-trust-layer' }; properties = @{ value = $Pem; contentType = 'application/x-pem-file'; attributes = @{ enabled = $true } } }
     $err = $null
     try { [void](& $Arm 'PUT' $path $body) } catch { $err = "$($_.Exception.Message)" }
-    if ($err -and $err -match '(?i)ObjectIsDeletedButRecoverable|deleted but recoverable|is currently in a deleted') {
-        $probe = Test-PimCtVaultReachable -Kv $Kv -VaultUri $VaultUri
-        if (-not $probe.ok) { $body = $null; return @{ ok = $false; detail = "the secret was deleted earlier and must be recovered first, which needs the vault's data plane -- it does not answer from this machine ($($probe.detail)). $(Get-PimCtInsideNetworkText) Nothing was written." } }
-        [void](& $Kv 'POST' "$base/deletedsecrets/$n/recover?api-version=$($A.kvData)" @{})
-        $err = $null
-        for ($i = 0; $i -lt 6; $i++) {
-            if ($Sleep) { & $Sleep 10 } else { Start-Sleep -Seconds 10 }
-            try { [void](& $Arm 'PUT' $path $body); $err = $null; break } catch { $err = "$($_.Exception.Message)" }
-        }
-    }
     $body = $null
-    if ($err) { return @{ ok = $false; detail = "the vault refused the write: $(($err -split "`n")[0])" } }
-    $present = $false
-    try { $present = ($null -ne (& $Arm 'GET' $path $null)) } catch { $present = $false }
-    if (-not $present) { return @{ ok = $false; detail = 'read back: the vault secret is not there after the write (ARM)' } }
+    if ($err -and (Test-PimCtSoftDeletedError $err)) {
+        return @{ ok = $false; code = 'CT-SCRIPT-RECOVER'; detail = (Get-PimCtRecoverText -VaultName ("$VaultId".TrimEnd('/') -split '/')[-1]) }
+    }
+    if ($err) { return @{ ok = $false; detail = "the vault refused the write: $(($err -split "`n")[0])"; code = '' } }
+    $st = 'absent'
+    try { $st = Get-PimCtSecretState -Arm $Arm -VaultId $VaultId } catch { $st = 'unreadable' }
+    if ($st -ne 'enabled') { return @{ ok = $false; detail = "read back: the vault secret is not there and enabled after the write (ARM: $st)"; code = '' } }
     $back = $null; $dpErr = $null
     try { $back = & $Kv 'GET' "$base/secrets/${n}?api-version=$($A.kvData)" $null } catch { $dpErr = "$($_.Exception.Message)" }
     if ($dpErr) { return @{ ok = $true; detail = "written to $n over ARM and read back (present); the value was not compared from this machine (the vault's data plane does not answer here)" } }
@@ -537,33 +544,23 @@ function Set-PimCustomerTrustSecret {
     return @{ ok = $true; detail = "written to $n over ARM and read back (compared by SHA-256)" }
 }
 
-function Test-PimCtVaultReachable {
+function Disable-PimCustomerTrustSecret {
     <#
-      CUSTOMER-TRUST-LAYER-1 point 16. One data-plane READ of the secret: an answer (the secret, or 404 / SecretNotFound) =
-      the vault's data plane is reachable from here; anything else (firewall / private endpoint 403, DNS, timeout) = not
-      reachable. Never prints the value. Returns @{ ok; detail }.
+      CT-NO-RECOVER-1 / CT-REMOVE-DISABLES-1 (framework CUSTOMER-TRUST-LAYER-1, Invardia 2026-12-11, "one way for all"):
+      -Remove DISABLES the vault secret, never deletes it -- ONE ARM PATCH of Microsoft.KeyVault/vaults/secrets/customer-trust-ca
+      with properties.attributes.enabled = false (control plane: reaches a private vault from outside, never reads the value),
+      then READ BACK over ARM (disabled). A deleted secret would land in the vault's soft delete, which ARM cannot recover.
+      Returns @{ ok; detail }.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Kv, [Parameter(Mandatory)][string]$VaultUri)
-    $v = (Get-PimCtApi).kvData; $base = "$("$VaultUri".TrimEnd('/'))"; $n = Get-PimCustomerTrustSecretName
-    try { $x = & $Kv 'GET' "$base/secrets/${n}?api-version=$v" $null; $x = $null; return @{ ok = $true; detail = 'the vault answers' } }
-    catch {
-        $m = "$($_.Exception.Message)"
-        if ($m -match '(?i)\b404\b|SecretNotFound') { return @{ ok = $true; detail = 'the vault answers' } }
-        return @{ ok = $false; detail = "$(($m -split "`n")[0])" }
-    }
-}
-
-function Remove-PimCustomerTrustSecret {
-    <# Deletes the vault secret and reads back that it is gone (404). Returns @{ ok; detail }. #>
-    param([Parameter(Mandatory)][scriptblock]$Kv, [Parameter(Mandatory)][string]$VaultUri)
-    $v = (Get-PimCtApi).kvData; $base = "$("$VaultUri".TrimEnd('/'))"; $n = Get-PimCustomerTrustSecretName
-    $err = $null
-    try { [void](& $Kv 'DELETE' "$base/secrets/${n}?api-version=$v" $null) } catch { $err = "$($_.Exception.Message)" }
-    if ($err -and $err -notmatch '(?i)\b404\b|SecretNotFound|NotFound') { return @{ ok = $false; detail = "the vault refused the delete: $(($err -split "`n")[0])" } }
-    $gone = $false
-    try { $x = & $Kv 'GET' "$base/secrets/${n}?api-version=$v" $null; $gone = ($null -eq $x); $x = $null } catch { $gone = ("$($_.Exception.Message)" -match '(?i)\b404\b|SecretNotFound|NotFound') }
-    if (-not $gone) { return @{ ok = $false; detail = 'read back: the vault secret is still there' } }
-    return @{ ok = $true; detail = "deleted $n and read back (gone)" }
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId)
+    $n = Get-PimCustomerTrustSecretName
+    $path = "$("$VaultId".TrimEnd('/'))/secrets/${n}?api-version=$((Get-PimCtApi).kv)"
+    try { [void](& $Arm 'PATCH' $path @{ properties = @{ attributes = @{ enabled = $false } } }) }
+    catch { return @{ ok = $false; detail = "the vault refused the disable: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+    $st = ''
+    try { $st = Get-PimCtSecretState -Arm $Arm -VaultId $VaultId } catch { $st = "unreadable ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    if ($st -ne 'disabled') { return @{ ok = $false; detail = "read back: the vault secret is not disabled (ARM: $st)" } }
+    return @{ ok = $true; detail = "disabled $n and read back (disabled; never deleted)" }
 }
 
 function Get-PimCtRemovedTagName { <# PURE. LITERAL. The vault tag -Remove leaves: its value = removed-<UTC yyyyMMddTHHmmssZ> of the audited removal. #> return 'pim-customer-trust-removed' }
@@ -607,11 +604,28 @@ function Get-PimCtSecretPresence {
     catch { return @{ exists = $true; error = ((("$($_.Exception.Message)" -split "`n")[0]) -replace '^(GET|PUT|POST|PATCH|DELETE) \S+ -> ', '').Trim() } }
 }
 
-function Test-PimCustomerTrustSecretExists {
-    <# READ (ARM control plane, no secret value): does the install vault hold the secret? $true / $false; throws when unreadable. #>
+function Get-PimCtSecretState {
+    <#
+      READ (ARM control plane, no secret value): 'enabled' | 'disabled' | 'absent'; throws when unreadable. 'disabled' =
+      properties.attributes.enabled is false (what -Remove leaves, CT-REMOVE-DISABLES-1; the shared helper 1.0.5 reads it the
+      same way: Get-CustomerTrustReadState 'disabled'). Only the flag is looked at -- never the value.
+    #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId)
     $r = Invoke-PimCtGet -Seam $Arm -Path "$VaultId/secrets/$(Get-PimCustomerTrustSecretName)?api-version=$((Get-PimCtApi).kv)"
-    return ($null -ne $r)
+    if ($null -eq $r) { return 'absent' }
+    $en = Get-PimCtField (Get-PimCtField (Get-PimCtField $r 'properties') 'attributes') 'enabled'
+    if ($null -ne $en -and "$en" -eq 'False') { return 'disabled' }
+    return 'enabled'
+}
+
+function Test-PimCustomerTrustSecretExists {
+    <#
+      READ (ARM control plane, no secret value): does the install vault hold the secret, ENABLED? $true / $false; throws when
+      unreadable. A DISABLED secret (-Remove, CT-REMOVE-DISABLES-1) = NOT set: never carried, never "set" (a Key Vault reference
+      to a disabled secret stops the app / job from starting).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId)
+    return ((Get-PimCtSecretState -Arm $Arm -VaultId $VaultId) -eq 'enabled')
 }
 
 function Read-PimCtAssignments {
@@ -629,12 +643,15 @@ function Invoke-PimCustomerTrustInstall {
       layer off. -WhatIf: everything is READ and the plan is printed; nothing is written.
       Add:    Test-CustomerTrustPem (any error = REFUSED, each error said, nothing written) -> the plan -> the NORMALISED PEM
               into the vault secret (read back) -> every 'add' app / job written and read back.
-      The secret is written over ARM; -Remove (and recovering a soft-deleted secret) needs the vault's data plane, probed
-      first: no answer = nothing changed (point 16).
-      Remove: every app / job that carries any part of it -> Remove, read back; ONLY when all of them are clean is the vault
-              secret deleted (a Key Vault reference to a deleted secret would stop the next revision) and read back.
+      The secret is written over ARM and disabled over ARM: no step needs the vault's data plane (point 16; 2026-12-13, EPS:
+      -Remove needs no data-plane probe any more). CT-NO-RECOVER-1: a secret found soft-deleted is NEVER recovered -- Add
+              stops with CT-SCRIPT-RECOVER before anything is written (no recover call).
+      Remove: every app / job that carries any part of it -> Remove, read back; ONLY when all of them are clean are PIM's
+              one-secret read rights taken off, then the vault secret DISABLED (never deleted) and read back, and only THEN
+              the removal marker written and read back (the one order for every product, framework 2026-12-13: a failed
+              disable leaves no marker -- never half a removal).
       Returns @{ ok; whatIf; exit (0 done / 1 not done); lines[ @{ level = info|plan|changed|warn|error; text } ]; rows;
-                 results; certs }.
+                 results; certs; stopCode ('' | 'CT-SCRIPT-RECOVER') }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Kv,
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [AllowEmptyString()][string]$VaultName = '',
@@ -661,20 +678,14 @@ function Invoke-PimCustomerTrustInstall {
     $vault = Get-PimCtVaultChoice -Vaults @($inst.vaults) -VaultName $VaultName
     if (-not $vault.ok) { & $say 'error' "NOT DONE: $($vault.reason). Nothing was written."; return $res }
     & $say 'info' "the install's own Key Vault: $($vault.name) (secret $($K.SecretName))"
-    $exists = Test-PimCustomerTrustSecretExists -Arm $Arm -VaultId $vault.id
-    & $say 'info' "the secret $($K.SecretName) is $(if ($exists) { 'set' } else { 'not set' }) now"
-    # CUSTOMER-TRUST-LAYER-1 point 16 (2026-12-10, from EPS's review; Invardia: "one way", same as EPS): Add writes the secret
-    # over ARM (reaches a private vault from outside its network). The secret DELETE has no ARM route: it is a Key Vault
-    # DATA-PLANE call, which a PRIVATE vault does not answer from outside. So -Remove probes it FIRST -- also under -WhatIf --
-    # and when it does not answer changes NOTHING (no app / job, no right, no tag), so -Remove never stops half-way.
-    if ($action -eq 'Remove') {
-        $probe = Test-PimCtVaultReachable -Kv $Kv -VaultUri $vault.uri
-        if (-not $probe.ok) {
-            & $say 'error' "NOT DONE: the vault $($vault.name) does not answer from this machine ($($probe.detail)). $(Get-PimCtInsideNetworkText) Nothing was changed."
-            return $res
-        }
-    }
-    $asg = @(Read-PimCtAssignments -Arm $Arm -VaultId $vault.id -SecretExists $exists)
+    $res['stopCode'] = ''
+    # 'enabled' | 'disabled' (an earlier -Remove) | 'absent'; only an ENABLED secret is "set" (CT-REMOVE-DISABLES-1)
+    $secretState = Get-PimCtSecretState -Arm $Arm -VaultId $vault.id
+    $exists = ($secretState -eq 'enabled')
+    & $say 'info' "the secret $($K.SecretName) is $(switch ($secretState) { 'enabled' { 'set' } 'disabled' { 'not set (disabled)' } default { 'not set' } }) now"
+    # CUSTOMER-TRUST-LAYER-1 point 16 + 2026-12-13 (EPS): Add writes the secret over ARM and -Remove DISABLES it over ARM -- both
+    # reach a private vault from outside its network, so no step probes the vault's data plane any more (CT-NO-RECOVER-1).
+    $asg = @(Read-PimCtAssignments -Arm $Arm -VaultId $vault.id -SecretExists ($secretState -ne 'absent'))
     $rows = @(Get-PimCustomerTrustPlan -Install $inst -Assignments $asg -Action $action -VaultName $vault.name)
     $res.rows = $rows
     foreach ($r in $rows) {
@@ -688,7 +699,8 @@ function Invoke-PimCustomerTrustInstall {
         foreach ($r in @($rows | Where-Object { $_.state -in @('add', 'grant-add', 'remove') })) { & $say 'plan' "What if: $(if ($action -eq 'Add') { 'add the secret reference, the volume /mnt/customer-trust and SSL_CERT_DIR / NODE_EXTRA_CA_CERTS to' } else { 'take the secret reference, the volume and the two settings off' }) $($r.kind) $($r.name), then read it back" }
         foreach ($r in @($rows | Where-Object { $_.state -eq 'add-value' })) { & $say 'plan' "What if: set the certificate as a value, the volume /mnt/customer-trust and SSL_CERT_DIR / NODE_EXTRA_CA_CERTS on $($r.kind) $($r.name), then read it back (SHA-256)" }
         if ($action -eq 'Remove') { & $say 'plan' "What if: remove the read rights PIM's identities hold on the one secret $($K.SecretName), then read it back" }
-        if ($action -eq 'Remove' -and $exists) { & $say 'plan' "What if: delete the secret $($K.SecretName) from $($vault.name) once every app and job is clean, then read it back" }
+        # framework shared text CT-SCRIPT-WHATIF-DELETE (2026-12-11), word for word
+        if ($action -eq 'Remove' -and $exists) { & $say 'plan' "What if: disable the secret $($K.SecretName) once every app and job is clean, then read it back" }
         if ($action -eq 'Remove') { & $say 'plan' "What if: record the removal on $($vault.name) (tag $(Get-PimCtRemovedTagName)) so PIM shows the layer as off, then read it back" }
         if ($action -eq 'Add' -and $vault.removedMarker) { & $say 'plan' "What if: take the earlier removal record ($(Get-PimCtRemovedTagName)) off $($vault.name), then read it back" }
         & $say 'info' 'Preview only: nothing was changed.'
@@ -709,7 +721,13 @@ function Invoke-PimCustomerTrustInstall {
             return $res
         }
         $w = Set-PimCustomerTrustSecret -Arm $Arm -VaultId $vault.id -Kv $Kv -VaultUri $vault.uri -Pem $norm -Sleep $Sleep
-        if (-not $w.ok) { $norm = $null; & $say 'error' "NOT DONE: the secret: $($w.detail)"; return $res }
+        if (-not $w.ok) {
+            $norm = $null
+            # CT-NO-RECOVER-1: a soft-deleted secret = the shared text CT-SCRIPT-RECOVER as it stands (no recover was made)
+            if ("$($w.code)" -eq 'CT-SCRIPT-RECOVER') { $res.stopCode = 'CT-SCRIPT-RECOVER'; & $say 'error' "$($w.detail)" }
+            else { & $say 'error' "NOT DONE: the secret: $($w.detail)" }
+            return $res
+        }
         & $say 'changed' "the secret: $($w.detail)"
         $granted = 0
         foreach ($r in $grantRows) {
@@ -753,7 +771,8 @@ function Invoke-PimCustomerTrustInstall {
             & $say $(if ($o.ok) { 'changed' } else { 'error' }) ("{0} {1}: {2}" -f $r.kind, $r.name, $o.detail)
         }
         if (@($results | Where-Object { -not $_.ok }).Count) {
-            & $say 'error' "NOT DONE: the secret $($K.SecretName) is kept, because an app or job still carries the layer (deleting it would stop that app's next start). Run -Remove again."
+            # framework shared text CT-SCRIPT-KEPT (2026-12-11), word for word
+            & $say 'error' "NOT DONE: the secret $($K.SecretName) is kept, because an app or job still carries the layer (disabling it would stop that app's next start). Run -Remove again."
             $res.results = @($results.ToArray()); return $res
         }
         # fix round 1 (reviews A + B): the one-secret read rights of PIM's OWN identities are removed ALWAYS -- also when the
@@ -763,13 +782,17 @@ function Invoke-PimCustomerTrustInstall {
         try { $ir = Remove-PimCtItemReads -Arm $Arm -VaultId $vault.id -PrincipalIds $pids } catch { $ir = @{ ok = $false; detail = "the read rights could not be removed: $((("$($_.Exception.Message)") -split "`n")[0])" } }
         & $say $(if ($ir.ok) { 'changed' } else { 'error' }) "the one-secret read rights: $($ir.detail)"
         if (-not $ir.ok) { $results.Add(@{ name = 'read rights'; ok = $false; detail = $ir.detail }); $res.results = @($results.ToArray()); return $res }
+        # CT-NO-RECOVER-1 / framework 2026-12-13, ONE order for every product: DISABLE the secret (never delete it) and read it
+        # back FIRST; only a disable read back as disabled lets the removal marker be written. A failed disable stops here: no
+        # marker (marker + an enabled secret would be no removal -- the updater would carry the layer again).
         if ($exists) {
-            $d = Remove-PimCustomerTrustSecret -Kv $Kv -VaultUri $vault.uri
+            $d = $null
+            try { $d = Disable-PimCustomerTrustSecret -Arm $Arm -VaultId $vault.id } catch { $d = @{ ok = $false; detail = "the disable failed: $((("$($_.Exception.Message)") -split "`n")[0])" } }
             & $say $(if ($d.ok) { 'changed' } else { 'error' }) "the secret: $($d.detail)"
-            if (-not $d.ok) { $res.results = @($results.ToArray()); return $res }
-        } else { & $say 'info' "the secret $($K.SecretName) was not set -- nothing to delete" }
+            if (-not $d.ok) { $results.Add(@{ name = 'secret'; ok = $false; detail = $d.detail }); $res.results = @($results.ToArray()); return $res }
+        } else { & $say 'info' "the secret $($K.SecretName) was not set$(if ($secretState -eq 'disabled') { ' (already disabled)' }) -- nothing to disable" }
         # advisory 3: the AUDITED removal record the updater reads -- the install's next fact is "off" (readable), the "deleted
-        # outside setup" record is cleared and its warning closes
+        # outside setup" record is cleared and its warning closes. Written only AFTER the disable was read back (above).
         $mk = $null
         try { $mk = Set-PimCtRemovedMarker -Arm $Arm -VaultId $vault.id -On $true -NowUtc $NowUtc } catch { $mk = @{ ok = $false; detail = "the removal could not be recorded: $((("$($_.Exception.Message)") -split "`n")[0])" } }
         & $say $(if ($mk.ok) { 'changed' } else { 'error' }) "the removal record: $($mk.detail)"
@@ -1013,7 +1036,7 @@ function Add-PimCtLayerToJobWrite {
     $inst = Read-PimCtInstall -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     $vault = Get-PimCtVaultChoice -Vaults @($inst.vaults) -VaultName $VaultName
     if (-not $vault.ok) { & $fail $vault.reason }
-    if (-not (Test-PimCustomerTrustSecretExists -Arm $Arm -VaultId $vault.id)) { & $fail "the vault secret $($K.SecretName) is gone -- run Set-PimCustomerTrustCa.ps1 -Remove first" }
+    if (-not (Test-PimCustomerTrustSecretExists -Arm $Arm -VaultId $vault.id)) { & $fail "the vault secret $($K.SecretName) is gone or disabled -- run Set-PimCustomerTrustCa.ps1 -Remove first" }
     $cp = ConvertTo-PimCtHashtable (Get-PimCtField $cur 'properties')
     $entry = @(@($cp['configuration'].secrets) | Where-Object { $_ -and "$($_['name'])" -eq $K.SecretName })[0]
     if ($entry -and -not "$($entry['keyVaultUrl'])".Trim()) {

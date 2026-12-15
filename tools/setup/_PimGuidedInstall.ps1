@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   §95.2 -- the PURE parts of the guided install (Install-PimManager.ps1), offline-tested in tests/Test-PimGuidedInstall.ps1.
 
@@ -12,6 +11,7 @@
   A step that needs a higher role than the installer holds ends as 'warning' with action.command for the right person;
   the install continues. Only what nothing can work around is 'failed'.
 #>
+#Requires -Version 5.1
 
 $script:PimInstallGuid = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
 # 100.62: the customer decides the region -- the config step checks only that it is a plausible region name (Test-PimSetupRegion);

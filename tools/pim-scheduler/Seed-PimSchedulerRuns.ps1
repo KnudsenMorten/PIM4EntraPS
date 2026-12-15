@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   Seed a realistic scheduler state + run-history dataset so the Manager's Jobs tab
@@ -37,6 +36,7 @@ param(
     [string]$ConnectionString,
     [datetime]$NowUtc = [datetime]::UtcNow
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $shared  = Resolve-Path "$here\..\..\engine\_shared"

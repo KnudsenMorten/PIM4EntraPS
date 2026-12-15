@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     71.18 -- set the deployment scenario (S1..S6) of a deployed environment: pim.Settings 'Scenario'.
@@ -23,6 +22,7 @@ param(
     [string]$CertThumbprint,
     [switch]$UseSignedInAccount
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot '_PimSetupSql.ps1')

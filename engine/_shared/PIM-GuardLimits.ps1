@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM 100.119 (owner 2026-10-13: "drop the percentage in the guards and focus alone on amounts like 5" / "Approved,
@@ -26,6 +25,7 @@
 
   Test seam: $global:PIM_GuardReleaseStore = @{} (setting name -> JSON text) replaces SQL, as in PIM-GuardRelease.ps1.
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 

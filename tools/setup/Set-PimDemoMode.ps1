@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 100.68 (b) -- put the synthetic DEMO DATASET on the internal demo environment (-Enable), or remove it
@@ -41,6 +40,7 @@ param(
     [int]$Seed = 1068,
     [int]$Months = 6
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ("$ConnectionString".Trim()) {

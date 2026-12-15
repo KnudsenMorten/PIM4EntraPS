@@ -1,6 +1,4 @@
-﻿#Requires -Version 5.1
-
-<#
+﻿<#
 .SYNOPSIS
     §33.0 B4 -- rebuild a PIM environment that was built INTERNAL-ONLY so it is EXTERNAL, without
     ever exposing the Manager unauthenticated. PLANS by default; changes nothing without -Apply.
@@ -144,6 +142,8 @@ param(
 
     [switch]$Apply
 )
+
+#Requires -Version 5.1
 $wantInternal = ($ToExposure -eq 'Internal')
 $fromWord = $(if ($wantInternal) { 'EXTERNAL' } else { 'INTERNAL-ONLY' }); $toWord = $(if ($wantInternal) { 'INTERNAL-ONLY' } else { 'EXTERNAL' })
 

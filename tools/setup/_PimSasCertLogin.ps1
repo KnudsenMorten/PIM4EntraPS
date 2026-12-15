@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     CERTIFICATE-ONLY sign-in (PIM-Rest, no az) with its PEM in a restricted, per-run directory. Dot-sourced by the one-shot MSP build
@@ -18,6 +17,8 @@
                                          no az profile), the PEM lands in that directory, and the subscription is read
                                          back over ARM. The caller removes the directory when the run ends.
 #>
+
+#Requires -Version 5.1
 
 function ConvertTo-PimCertificatePem {
     <#

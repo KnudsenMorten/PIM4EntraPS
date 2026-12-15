@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     DBINIT-MEMBERSHIP (framework 4.5 point 5; OWNER DECISION 2026-11-05 "Grant updater the right") -- THE ONE LIST of
@@ -22,6 +21,7 @@
     Application.ReadWrite.OwnedBy.
     PURE: no network. ASCII only; PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimUpdaterGraphAppRoles {

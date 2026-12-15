@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Verify on an Intune-managed Windows endpoint that all three policies of
@@ -34,6 +33,7 @@ param(
     [Parameter()]
     [switch]$ForceIntuneSync
 )
+#Requires -Version 5.1
 
 # ---- Intune enrollment + sync check ---------------------------------------
 Write-Host '=== Intune enrollment ===' -ForegroundColor Cyan

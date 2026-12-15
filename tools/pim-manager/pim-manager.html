@@ -13658,7 +13658,7 @@
       const carried = !!s.carried; const canAct = canApply && !carried;
       const carriedWhen = carried ? fmtTime(s.carriedFromUtc) : '';
       let status;
-      if (carried) status = '<span class="driftCarried" style="color:#9a6700;font-weight:600;" title="' + esc(s.carriedReason || '') + '">' + (s.stale ? 'UNKNOWN (DRIFT-SOURCE-STALE) &mdash; ' : '') + 'not checked since ' + esc(carriedWhen) + ' &mdash; shown from the last complete read</span>';
+      if (carried) status = '<span class="driftCarried" style="color:#9a6700;font-weight:600;" title="' + esc(s.carriedReason || '') + '">' + (s.held ? 'NOT KNOWN - the source is switched off, so this is not read as fixed - ' : '') + (s.stale ? 'UNKNOWN (DRIFT-SOURCE-STALE) &mdash; ' : '') + 'not checked since ' + esc(carriedWhen) + ' &mdash; shown from the last complete read</span>';
       else if (s.ok === false) status = '<span style="color:#cf222e;font-weight:600;">error &mdash; could not check</span>';
       else if (skipped) status = '<span style="color:#9a6700;font-weight:600;">not checked &mdash; ' + esc(skipWhy) + '</span>';
       else if (n === 0) status = '<span style="color:#1a7f37;font-weight:600;">in sync</span>';
@@ -14470,7 +14470,7 @@
         '<td class="covCaret">' + (open ? '&#9662;' : '&#9656;') + '</td>' +
         (canStage ? '<td class="covTick">' + tick + '</td>' : '') +
         '<td>' + esc(r.workload || '') + '</td>' +
-        '<td><b>' + esc(r.item || '') + '</b>' + (covCarried ? '<div class="covCarried" style="color:#9a6700;font-size:11px;">' + (r.stale ? 'UNKNOWN (COVERAGE-SOURCE-STALE) &mdash; ' : '') + 'not checked since ' + esc(fmtTime(r.carriedFromUtc)) + ' &mdash; shown from the last complete read</div>' : '') + '</td>' +
+        '<td><b>' + esc(r.item || '') + '</b>' + (covCarried ? '<div class="covCarried" style="color:#9a6700;font-size:11px;">' + (r.held ? 'NOT KNOWN - the source is switched off, so this is not read as fixed - ' : '') + (r.stale ? 'UNKNOWN (COVERAGE-SOURCE-STALE) &mdash; ' : '') + 'not checked since ' + esc(fmtTime(r.carriedFromUtc)) + ' &mdash; shown from the last complete read</div>' : '') + '</td>' +
         '<td><span class="covStatus" style="color:' + color + ';font-weight:600;">' + esc(covStatusLabel(r.status)) + '</span>' + (units.length ? ' <span style="color:#57606a;font-size:11px;">' + (pend.length ? (selN + '/' + pend.length + ' selected') : 'staged') + '</span>' : '') +
           // REQ-W: an amber one-liner when the proposal's workload role assignment would be held (filled below).
           (units.length ? ' <span class="cov-held-row" data-spec="' + esc(JSON.stringify(Array.from(new Set([].concat.apply([], units.map(covUnitPrereqSpecs)))))) + '"></span>' : '') + '</td>' +
@@ -17698,6 +17698,7 @@
     c.licence = lic; c.perm = perm; c.mail = mail; c.jobs = home && home.tiles && home.tiles.jobs; c.alerting = alerting; c.breakglass = bg;
     c.confirm = (gs && gs.confirmations) || {};
     c.policyChoices = (gs && gs.policyChoices && typeof gs.policyChoices === 'object') ? gs.policyChoices : null;   // PIM 100.93: { known, waiting, needsReview }
+    c.signedRequests = (gs && gs.signedRequestsAlert && typeof gs.signedRequestsAlert === 'object') ? gs.signedRequestsAlert : null;   // ENFORCE-NO-LOCKOUT-1: { shown, mode, reason }
     c.jobList =Array.isArray(jobs && jobs.jobs) ? jobs.jobs : [];
     c.discoveryJob = c.jobList.find(j => j && (j.type === 'discovery' || j.name === 'discovery')) || null;
     c.fullJob = c.jobList.find(j => j && j.type === 'engine-full') || c.jobList.find(j => j && j.name === 'full-reconcile') || null;
@@ -17797,6 +17798,17 @@
     return '<div class="gsWho" style="margin:0 0 10px;"><div class="gs-sub">Who needs what</div>' +
       '<div class="gs-hint" style="margin:0 0 4px;">Every right below is given to one of these identities -- grant it to that object id, never to a person.</div>' +
       '<table class="set-table gsWhoTable"><tr><th>Identity</th><th>Object id</th><th>Its rights</th></tr>' + rows + '</table></div>';
+  }
+  // ENFORCE-NO-LOCKOUT-1 (3.1.93): the Get Started ALERT -- shown ONLY while signed requests are on enforce AND no sign-in token
+  // arrives (GET /api/get-started signedRequestsAlert.shown === true, decided by the server). Not a setup step (never in
+  // GET_STARTED_STEPS: the step list is Invardia's setup-report contract). Wording OK'd by Invardia 2026-12-15.
+  function gsSignedReqAlertHtml(c) {
+    const s = (c && c.signedRequests) || null;
+    if (!s || s.shown !== true) return '';
+    return '<div class="gsSignedReqAlert" role="alert" style="margin:0 0 10px;padding:8px 10px;border:1px solid ' + pimSevColour('amber', 'line') + ';background:' + pimSevColour('amber', 'soft') + ';color:' + pimSevColour('amber', 'fg') + ';border-radius:6px;font-size:12.5px;">' +
+      '<b>! Signed requests are on enforce, but no sign-in token arrives, so every change is refused.</b> ' +
+      'Turn the sign-in\'s token store back on.' +
+      '</div>';
   }
   function gsPolicyHoldCount(c) {
     const j = (c && c.jobs) || {};
@@ -19876,6 +19888,7 @@
       '<h2 style="margin:6px 0 4px;">Get Started</h2>' +
       '<div style="display:flex;justify-content:space-between;font-size:12px;color:#57606a;"><span class="gsCount">' + done + ' of ' + total + ' steps done</span><span>' + pct + '%</span></div>' +
       '<div style="height:8px;background:#eaeef2;border-radius:4px;margin:4px 0 12px;"><div class="gsBar" style="height:8px;width:' + pct + '%;background:#0969da;border-radius:4px;"></div></div>' +
+      gsSignedReqAlertHtml(c) +
       '<div class="gsPills">' + steps.map(pill).join('') + '</div>' + pimSecurityPackLinkHtml() +
       (openReq.length ? '<div class="gsSetupNote" style="font-size:12px;color:#57606a;margin:0 0 8px;">The installation is complete. An amber step is a setup choice only you can make for your organisation (who, which roles, where mail goes) -- not an installation failure.</div>' : '') +
       (staged ? '<div class="gsStaged">' + staged + ' change(s) are saved on this page but not committed yet -- nothing reaches the tenant until they are committed. <button type="button" class="gsCommitNow primary">Commit now</button></div>' : '') +

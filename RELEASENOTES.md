@@ -13,6 +13,16 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.93 -- 2026-12-15
+
+Type: Fix-only
+
+- Fix: An update counts as finished only when every PIM Manager job and app runs on the new version. If one does not, the update is reported as failed and names it.
+- Fix: When a support session ends, PIM Manager keeps checking until it has confirmed that the administrator access to the database given for that session is removed.
+- Fix: PIM Manager no longer manages the local administrators of servers that run its hybrid worker.
+- Fix: When you switch off a source, its earlier findings in drift and coverage stay listed as not known. They are not shown as fixed just because the source is off.
+- Fix: The daily workload check has a time limit, so it no longer runs for hours. Alert mails reach every recipient when the addresses are separated by a vertical bar. Job and server problems have clearer messages.
+
 ## 3.1.92 -- 2026-12-13
 
 Type: Fix-only
@@ -131,7 +141,7 @@ Type: Feature update
 - Fix: The Get Started menu entry shows how many required steps are still open, and each step has its own address (Back returns to the previous step).
 - Fix: A licence issued for another product is refused with a message that names that product.
 
-## 3.1.80.1 -- 2026-12-02
+## Microsoft's .NET SDK image (2 Dec) -- 2026-12-02
 
 Type: Security update
 

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   SCHEMA-QUIESCE-818 (framework DOCS/REQUIREMENTS.md 8.18; owner 2026-11-05 "it can destroy schema"): the updater changes
@@ -27,6 +26,7 @@
   PURE except Invoke-PimSchemaQuiesce, whose I/O is injected (seams). ASCII; 5.1 + 7. Needs PIM-UpdateNow.ps1 (the
   executions shape) and, for the names, the install-name and database-job resolvers when loaded.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimSchemaQuiesceWaitMinutes  { <# PURE. LITERAL. The longest the updater waits for running PIM jobs before it defers. #> return 20 }

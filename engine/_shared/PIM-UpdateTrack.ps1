@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   OPEN-13 / framework 8.8 UPDATE-TRACK (owner 2026-10-09: "same with the updater telemetry"): every Pro update run reports
@@ -35,6 +34,7 @@
 
   PURE except the default HTTP seam. ASCII; 5.1 + 7.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 $script:PimUpdateTrackProduct = 'pim-manager'

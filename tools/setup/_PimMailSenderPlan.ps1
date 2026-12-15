@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   PURE decision cores for the mail send right (REQUIREMENTS 65.11). No network, no state.
 
@@ -16,6 +15,7 @@
   tools/setup/Test-PimTenantReady.ps1 (which checks no sending identity holds a tenant-wide
   Graph Mail.Send). Dot-sourceable: defines functions only.
 #>
+#Requires -Version 5.1
 # 12.7 / 12.10 item 11: the command for the person (New-PimMailSenderCommand) is the save-verify-preview-run form with the
 # documentation link -- built by _PimScriptDoc.ps1, loaded here so EVERY loader of this file has it (Confirm-PimInstall,
 # Invoke-PimDeployAll, Install-PimEngineAppRegistration, Test-PimTenantReady, the mail scripts).

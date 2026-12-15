@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Build the STANDALONE support scripts Invardia publishes for download (https://invardia.com/support/pim/...), so a
@@ -124,6 +123,7 @@ param(
     # in it is a forbidden name in a published script, like the internal denylist's. Not on this machine = a warning.
     [string]$WordListPath = 'C:\ProgramData\Invardia\package-clean\words.txt'
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $script:PimPublicScriptWordFile = $WordListPath
 $setup = $PSScriptRoot
@@ -276,20 +276,27 @@ $script:PimSupportScriptPs51Exceptions = @('Install-PimHybridWorker.ps1', 'Initi
 function Get-PimSupportScriptRequirementProblems {
     <#
       PURE. PS7-REQ: what is wrong with a PUBLISHED script's requirements -- the same rule Invardia's import enforces from
-      the 3.0.16 hand-over: (1) its FIRST line is "#Requires -Version 7.0" (5.1 for the two named exceptions), and (2) its
-      comment-based help has a .NOTES section that STARTS with "Requirements:" and has a "PowerShell:", a "Role:" and a
-      "Hosts:" line (an exception's PowerShell line says "Why:"). Empty result = handed over; anything else = refused.
-      -Text is the file as published (a UTF-8 BOM before line 1 is allowed), -Name its file name.
+      the 3.0.16 hand-over: (1) it carries the line "#Requires -Version 7.0" (5.1 for the named exceptions) and
+      (HOST-2-REQUIRES-AFTER-HELP-1, framework HOST-2 as corrected 2026-12-12) that line comes AFTER the comment-based help
+      (+ param block), never above it -- on line 1 it hides the help from Get-Help; and (2) its comment-based help has a
+      .NOTES section that STARTS with "Requirements:" and has a "PowerShell:", a "Role:" and a "Hosts:" line (an
+      exception's PowerShell line says "Why:"). Empty result = handed over; anything else = refused.
+      -Text is the file as published (a UTF-8 BOM is allowed), -Name its file name.
     #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string]$Name)
     $out = New-Object System.Collections.Generic.List[string]
     $is51 = @($script:PimSupportScriptPs51Exceptions) -contains $Name
     $want = if ($is51) { '5.1' } else { '7.0' }
-    $clean = "$Text" -replace '^﻿', ''   # a UTF-8 BOM read as text: not part of line 1, and not for the parser
-    $first = ($clean -split "`r?`n", 2)[0]
-    if ($first -notmatch ('^#Requires -Version ' + [regex]::Escape($want) + '[ \t]*$')) { $out.Add("line 1 is not '#Requires -Version $want' (it is: '$first')") }
-    $perr = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseInput($clean, [ref]$null, [ref]$perr)
+    $clean = "$Text" -replace '^﻿', ''   # a UTF-8 BOM read as text: not for the parser
+    $perr = $null; $tok = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($clean, [ref]$tok, [ref]$perr)
+    # HOST-2-REQUIRES-AFTER-HELP-1: the script's own help is the first <# ... .SYNOPSIS ... #> comment; every #Requires
+    # comment must come after it, and one of them must be exactly '#Requires -Version <want>' on its own line
+    $reqToks = @(@($tok) | Where-Object { $_.Kind -eq [System.Management.Automation.Language.TokenKind]::Comment -and $_.Text -match '^#requires\b' })
+    $helpTok = @(@($tok) | Where-Object { $_.Kind -eq [System.Management.Automation.Language.TokenKind]::Comment -and $_.Text.StartsWith('<#') -and $_.Text -match '(?m)^\s*\.SYNOPSIS\b' } | Select-Object -First 1)
+    $reqWant = @($reqToks | Where-Object { $_.Extent.StartColumnNumber -eq 1 -and $_.Text -match ('^#Requires -Version ' + [regex]::Escape($want) + '[ \t]*$') })
+    if (-not $reqWant.Count) { $out.Add("no '#Requires -Version $want' line") }
+    if ($helpTok.Count -and @($reqToks | Where-Object { $_.Extent.StartOffset -lt $helpTok[0].Extent.StartOffset }).Count) { $out.Add("a #Requires line comes before the comment-based help (it hides the help from Get-Help) -- it goes after the help + param block") }
     $help = if (-not @($perr).Count) { $ast.GetHelpContent() } else { $null }
     $notes = if ($help) { "$($help.Notes)" } else { '' }
     if (-not $help) { $out.Add('no comment-based help that Get-Help reads') }
@@ -463,14 +470,19 @@ function Set-PimSupportScriptPublishRequires {
     <#
       PURE. HYBRID-DEPLOY-STANDALONE + PS7-REQ: a script whose SOURCE keeps '#Requires -Version 5.1' for the package (it runs
       there in Windows PowerShell 5.1 too) but is PUBLISHED for PowerShell 7 opts in with its own line
-      "# BUILD-PUBLISH-REQUIRES-7": line 1 of the published copy becomes '#Requires -Version 7.0'. Nothing else changes.
-      Opted in with any other line 1 = throws (never a copy that silently keeps 5.1). Not opted in = unchanged.
+      "# BUILD-PUBLISH-REQUIRES-7": its '#Requires -Version 5.1' line becomes '#Requires -Version 7.0' in the published
+      copy, where it stands (HOST-2-REQUIRES-AFTER-HELP-1: after the help + param block, no longer line 1). Nothing else
+      changes. Opted in without exactly ONE '#Requires -Version 5.1' line (an inlined helper's #Requires is already gone) =
+      throws (never a copy that silently keeps 5.1). Not opted in = unchanged.
     #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     if (-not [regex]::IsMatch($Text, '(?m)^[ \t]*#[ \t]*BUILD-PUBLISH-REQUIRES-7[ \t]*\r?$')) { return $Text }
-    $m = [regex]::Match($Text, '^#Requires -Version 5\.1[ \t]*(?=\r?\n)')
-    if (-not $m.Success) { throw 'BUILD-PUBLISH-REQUIRES-7: line 1 is not "#Requires -Version 5.1" -- nothing handed over' }
-    return '#Requires -Version 7.0' + $Text.Substring($m.Length)
+    $ms = [regex]::Matches($Text, '(?m)^(?:﻿)?#Requires -Version 5\.1[ \t]*(?=\r?$)')
+    if ($ms.Count -ne 1) { throw "BUILD-PUBLISH-REQUIRES-7: the script has $($ms.Count) '#Requires -Version 5.1' lines, not exactly one -- nothing handed over" }
+    $m = $ms[0]
+    # ordinal: a culture-aware StartsWith treats U+FEFF as ignorable and answers TRUE for every line -- that put a BOM in front of a MID-FILE 7.0 line (HOST-2-REQUIRES-AFTER-HELP-1 moved it off line 1), so the parser no longer saw it
+    $lead = if ($m.Value.StartsWith([string][char]0xFEFF, [System.StringComparison]::Ordinal)) { [string][char]0xFEFF } else { '' }
+    return $Text.Substring(0, $m.Index) + $lead + '#Requires -Version 7.0' + $Text.Substring($m.Index + $m.Length)
 }
 
 function Test-PimSupportScriptNoOptionalLoads {
@@ -641,7 +653,7 @@ function Invoke-PimSupportScriptBuild {
     $noLoads = Test-PimSupportScriptNoOptionalLoads -Text $srcText
     if ($noLoads) { $body = Remove-PimSupportScriptOptionalLoads -Text $body }
     # HYBRID-DEPLOY-STANDALONE: the files a BUILD-CARRY script runs from the tree travel inside it (vetted, hashed); the
-    # published copy of a "# BUILD-PUBLISH-REQUIRES-7" script gets '#Requires -Version 7.0' as line 1 (PS7-REQ)
+    # published copy of a "# BUILD-PUBLISH-REQUIRES-7" script gets '#Requires -Version 7.0' in place of its 5.1 line (PS7-REQ)
     $solDir = Split-Path $tools -Parent
     $srcRelDir = ([IO.Path]::GetFullPath((Split-Path $src -Parent))).Substring(([IO.Path]::GetFullPath($solDir)).TrimEnd('\').Length).Trim('\').Replace('\', '/')
     # HOST-PACKAGE-VERSION-1 (3.1.91, Invardia ruling: Release Publishing compares RAW bytes, DLV-03): a hybrid worker host
@@ -671,7 +683,8 @@ function Invoke-PimSupportScriptBuild {
     if ($Product -eq 'hybrid-worker' -and $hostVersion) { $body = Set-HybridWorkerHostBuildVersion -Text $body -Version $hostVersion }
     if ($Product -eq 'hybrid-worker' -and $body -notmatch ("(?m)^[ \t]*\`$script:HybridWorkerHostScriptVersion = '" + [regex]::Escape($hostVersion) + "'[ \t]*# BUILD-HOST-VERSION stamped")) { throw "$name`: the inlined _PimScriptDoc.ps1 has no stamped host version (BUILD-HOST-VERSION line) -- its banner would not name the host version" }
     $body = ConvertTo-PimPublicScriptText -Text $body -Name $name   # public: no customer / internal names (100.14)
-    # keep '#Requires' first if the script starts with it
+    # keep '#Requires' first if the script starts with it (HOST-2-REQUIRES-AFTER-HELP-1: no published script does any more --
+    # its #Requires stands after the help + param block, so the header goes on top, a blank line before the help)
     if ($body -match '^(#Requires[^\r\n]*\r?\n)') { $body = $Matches[1] + $hdr + $body.Substring($Matches[1].Length) } else { $body = $hdr + $body }
     # INSTALL-1 ALIGN: the launcher is built TWICE from the same text. <OutDir>\community\ gets the COMMUNITY copy (the file
     # attached to the public GitHub release: self-contained, its own SHA256SUMS.txt -- the raw repository file loads a helper
@@ -696,11 +709,11 @@ function Invoke-PimSupportScriptBuild {
     # must still parse
     $errs = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile($out, [ref]$null, [ref]$errs)
     if (@($errs).Count) { throw "$name does not parse after inlining: $($errs[0].Message)" }
-    # PS7-REQ: the same rule Invardia's import enforces -- '#Requires -Version 7.0' as the FIRST line of the published
-    # file (5.1 for the two named exceptions) and a "Requirements:" section first in the help's .NOTES. Refused here, so a
+    # PS7-REQ: the same rule Invardia's import enforces -- '#Requires -Version 7.0' in the published file, after its help
+    # + param block (HOST-2-REQUIRES-AFTER-HELP-1; 5.1 for the named exceptions) and a "Requirements:" section first in the help's .NOTES. Refused here, so a
     # script without them is never handed over.
     $reqBad = @(Get-PimSupportScriptRequirementProblems -Text ([IO.File]::ReadAllText($out)) -Name $name)
-    if ($reqBad.Count) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue; throw "$name is not handed over (PS7-REQ): $($reqBad -join '; ') -- fix the source script's first line / help .NOTES" }
+    if ($reqBad.Count) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue; throw "$name is not handed over (PS7-REQ): $($reqBad -join '; ') -- fix the source script's #Requires line (after the help + param block) / help .NOTES" }
     if ($manifest) {
         $help = $ast.GetHelpContent()
         if (-not $help -or -not @($help.Links | Where-Object { "$_".Trim() -eq $docUrl }).Count) { throw "$name`: the built help has no .LINK $docUrl (Get-Help would not find it)" }

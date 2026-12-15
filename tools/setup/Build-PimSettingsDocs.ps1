@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Hand the PIM Manager settings catalog over to Invardia for the per-setting documentation pages (framework section 12.9
@@ -40,6 +39,7 @@ param(
     [Parameter(Mandatory)][string]$OutDir,
     [string]$CatalogPath
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $setup = $PSScriptRoot
 $tools = Split-Path $setup -Parent

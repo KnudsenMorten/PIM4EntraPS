@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Exports PIM Manager settings (for example the naming conventions) from one environment's store to a settings document
@@ -62,6 +60,8 @@ param(
     [Parameter(Mandatory)][string]$CertThumbprint,
     [switch]$Force
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path      # ...\tools\setup

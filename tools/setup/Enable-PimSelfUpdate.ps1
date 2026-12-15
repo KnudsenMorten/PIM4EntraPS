@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     ONE command that takes an environment from "needs someone to build for it" to "updates itself
     every night". §55.
@@ -59,6 +58,7 @@ param(
     [switch]$NoRun,
     [int]$RunTimeoutSeconds = 900
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath
 # 100.41 (framework 12.17 NO-AZ): ARM / registry REST through PIM-Rest's one token client (engine/_shared/PIM-ArmSetup.ps1).
@@ -91,7 +91,7 @@ if ("$SourceUrlTemplate".Trim()) {
 } else {
     Fail 'no -SourceUrlTemplate and no $env:PIM_UPDATE_SOURCE_URL.'
     Fail 'Without a source this environment can only ROLL images somebody else builds -- which is'
-    Fail 'the very thing this command exists to end. Publish one with Publish-PimSourceArchive.ps1.'
+    Fail 'the very thing this command exists to end. (The unsigned pim-src archive is retired: UPDATE-SIGNED-ONLY-1.)'
     exit 2
 }
 

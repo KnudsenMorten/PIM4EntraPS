@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     JOB-RENAME (PIM 3.0.68; framework NAMING-PROGRAMME-1 / RIGHTS-1, owner 2026-11-09): every PIM Container Apps JOB of an
@@ -43,6 +42,7 @@
       A configuration PATCH WITHOUT 'secrets' keeps the job's secrets (the proven PIM-UpdateNow / PIM-JobSelfId pattern).
     ASCII only; PS 5.1 + 7.
 #>
+#Requires -Version 5.1
 
 if (-not (Get-Command Get-PimIdentityMoveField -ErrorAction SilentlyContinue)) {
     $__pimJrMove = Join-Path $PSScriptRoot 'PIM-IdentityMove.ps1'

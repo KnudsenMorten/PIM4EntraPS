@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Updates a PIM Manager installation by hand: it reads Invardia's signed release for this edition and ring, verifies it exactly as the in-cloud updater does, and only with -Apply downloads the release, checks its size and SHA-256, and deploys it with the parameters the last successful deploy saved.
@@ -75,6 +73,8 @@ param(
     # --- test seam (tests\script-docs\Update-PimCommunity.case.ps1) ---
     [scriptblock]$StepRunner
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimDeployProfile.ps1')
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')

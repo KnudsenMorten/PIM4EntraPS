@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     REQ-U (IaC import) -- prepare MANY environments from one config: per environment, the workload prerequisites
@@ -58,6 +57,7 @@ param(
     # TEST SEAM (tests\Test-PimTemplateImport.ps1): the folder holding the four scripts this driver runs. Default: here.
     [string]$ToolRoot
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $solRoot 'engine\_shared\PIM-WorkloadPrereqs.ps1')   # the workload names (Get-PimWorkloadPrereqWorkloads)

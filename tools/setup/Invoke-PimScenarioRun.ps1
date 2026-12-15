@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     §31.3 Phase-2 -- the SCENARIO-BOUND engine runner live wrapper. Thin
     orchestrator over the PURE core in engine/msp/PIM-Downlink.ps1
@@ -109,6 +108,7 @@ param(
     [int64]$LastVersion = 0,
     [switch]$WhatIfMode = $true
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $shared = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared'

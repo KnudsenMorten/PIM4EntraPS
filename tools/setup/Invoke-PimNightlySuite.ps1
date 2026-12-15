@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     ⛔ SUPERSEDED AS THE NIGHTLY (2026-12-01, framework RELEASE-FLOW-2 THE CONTRACT): PIM's nightly full run is tests/nightly.json,
@@ -35,6 +34,7 @@ param(
     [ValidateRange(1, 12)][int]$Hours = 3,
     [ValidateRange(1, 365)][int]$KeepDays = 14
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $sol = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $SourceRepo) { $SourceRepo = Split-Path (Split-Path $sol -Parent) -Parent }

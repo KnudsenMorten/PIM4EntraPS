@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     REQUIREMENTS FLEET-SETUPSTEPS (framework contract, agreed with Invardia 2026-11-03; the same field from SI, PIM and EPS):
@@ -35,6 +34,7 @@
     the updater calls (Get-PimSetupStepUpdaterFacts; ARM GET + one SQL scalar through seams; never throws, never writes).
     PS 5.1 + 7, no modules, no az, ASCII only.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 # SEC-10: keyvault-secrets-only takes WHO fixes it from the updater's move (Get-PimSkvSetupStepState) -- loaded when present.
 if (-not (Get-Command Get-PimSkvSetupStepState -ErrorAction SilentlyContinue)) { $__pimSkvLib = Join-Path $PSScriptRoot 'PIM-SecretsToKeyVault.ps1'; if (Test-Path -LiteralPath $__pimSkvLib) { . $__pimSkvLib } }
@@ -562,6 +562,17 @@ function New-PimSetupSteps {
     # "time-limited (swapped <utc>)" first. Its state stays what the database read says (ok when the read-only user + the
     # just-in-time path are in place) -- the swap never makes a missing database part look done.
     $sgSwap = ConvertTo-PimSetupStepUtc (Get-PimSetupStepField $sgRec 'swapDone')
+    # SUPPORT-SQL-VERSION-1 (3.1.93): the updater's read of the installed support SQL version (pim.Settings SupportConsentState
+    # .supportSql = ok | differs | missing | unknown, against this release's SHA-256). The detail STARTS with 'support-sql <word>';
+    # differs / missing turn an ok step into missing (the support objects are not this release's yet -- the updater's refresh
+    # starts the consent job's install step); unknown / absent (an older updater) changes nothing.
+    $svRec = ConvertTo-PimSetupStepObject (Get-PimSetupStepField $Facts 'SupportConsent')
+    $svState = "$(Get-PimSetupStepField $svRec 'supportSql')".Trim().ToLowerInvariant()
+    if ($svState -in @('ok', 'differs', 'missing') -and $res.ContainsKey('support-sql')) {
+        $svDet = "$(Get-PimSetupStepField $svRec 'supportSqlDetail')".Trim()
+        $res['support-sql'].detail = "support-sql $svState$(if ($svDet) { " ($svDet)" }); $($res['support-sql'].detail)"
+        if ($svState -in @('differs', 'missing') -and $res['support-sql'].state -eq 'ok') { $res['support-sql'].state = 'missing' }
+    }
     if ($sgPerm.Count -and $res.ContainsKey('support-sql')) {
         $sgWarn = "WARNING: the Support app holds a PERMANENT $($sgPerm -join ' + ') assignment on the SQL admin group (SQL admin with no support session open)"
         $res['support-sql'].detail = "$sgWarn; $($res['support-sql'].detail)"
@@ -838,6 +849,16 @@ function New-PimSetupSteps {
             'ok'      { & $set 'live-rights-updater' 'unknown' ("not determined (partly read): $(if ($lrd) { $lrd } else { 'it may run the support-grant sweep' }); its other rights are not read yet") $upAt }
             'n/a'     { & $set 'live-rights-updater' 'unknown' ("not determined (partly read): $(if ($lrd) { $lrd } else { 'no support-session procedures here' }); its other rights are not read yet") $upAt }
             default   { & $set 'live-rights-updater' 'unknown' $(if ($lrd) { "not determined: $lrd" } else { 'not checked by this version' }) $upAt }
+        }
+        # TOKEN-DENY-EVERY-RUN-1 (3.1.93): the schema step's token-table DENY needs the updater's db_owner on PIM's database. Read
+        # without it (tokenDenyDbOwner false) = missing, said first in Invardia's words; the DENY read back = said in the detail.
+        $tdo = ConvertTo-PimSetupStepBool (& $uf 'tokenDenyDbOwner'); $tds = "$(& $uf 'tokenDeny')".Trim().ToLowerInvariant(); $tdd = "$(& $uf 'tokenDenyDetail')".Trim()
+        if ($tdo -eq $false) {
+            $lrPrev = "$($res['live-rights-updater'].detail)"
+            & $set 'live-rights-updater' 'missing' ("$(if ($tdd) { $tdd } else { 'missing (Invardia support grants it): db_owner on PIM''s database for the updater -- the read role''s token-table DENY is not applied' })$(if ($lru -eq 'missing' -and $lrPrev) { "; $lrPrev" })") $upAt
+        } elseif ($tds -in @('ok', 'missing') -and $tdd) {
+            $res['live-rights-updater'].detail = "$($res['live-rights-updater'].detail); token-table DENY: $tdd"
+            if ($tds -eq 'missing') { $res['live-rights-updater'].state = 'missing' }
         }
     }
 

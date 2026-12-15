@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     G3A-COPY-LEFTOVER (PIM REQUIREMENTS 100.156 B, framework 12.23 P5; Invardia 2026-11-07) -- the managed-tenant PULL JOB's
@@ -26,6 +25,7 @@
     RULES OF THIS FILE (Test-PimDownlinkSqlUser Z): no ARM or Graph WRITE at all (GET only), no group membership write, no
     DROP, no REVOKE, no fixed db_* role, ASCII only; PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimDownlinkSqlUserJobPattern { <# PURE. LITERAL. A pull job's name. #> return '^(?i)caj?-pim-downlink' }

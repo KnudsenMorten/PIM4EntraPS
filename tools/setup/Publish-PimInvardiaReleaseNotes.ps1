@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   Send the release notes of a PIM release to Invardia (the fix list the owner reads in the ring-2 / ring-3 approval mail),
@@ -35,8 +34,8 @@
   invardia-publisher-thumbprint-pim-manager are read from that vault over its REST API (no command-line tool, no module),
   as -KeyVaultClientId + -KeyVaultCertThumbprint (a vault reader, certificate; in -KeyVaultTenantId, default -TenantId)
   or else this host's managed identity.
-  No -KeyVaultSubscription: the REST read addresses the vault by name (Publish-PimInvardiaRelease.ps1 needs one for its
-  command-line read; this script does not). The publisher certificate (key not exportable) is in Cert:\LocalMachine\My on the publishing machine.
+  No -KeyVaultSubscription: the REST read addresses the vault by name (Publish-PimInvardiaRelease.ps1 reads the same way
+  since 3.1.93, NO-AZ-SHIPPED-SETUP-1, and only accepts the parameter for its existing callers). The publisher certificate (key not exportable) is in Cert:\LocalMachine\My on the publishing machine.
 
 .EXAMPLE
   .\tools\setup\Publish-PimInvardiaReleaseNotes.ps1 -Version 2.4.644 -TenantId <tenant of the publisher app> -FromReleaseNotes          # plan
@@ -65,6 +64,7 @@ param(
     [string]$ReleaseNotesPath = '',
     [switch]$Apply
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 function Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 

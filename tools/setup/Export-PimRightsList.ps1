@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     RIGHTS-LIVE-1 (framework, owner 2026-11-10): writes PIM Manager's approved rights list for one version --
@@ -30,6 +28,8 @@ param(
     [Parameter(Mandatory)][string]$OutDir,
     [string]$Approval = ''
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)

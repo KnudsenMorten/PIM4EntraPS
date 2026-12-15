@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM4EntraPS offline license verification (Core + Pro split).
@@ -33,6 +32,7 @@
     PS 5.1 note: certificate is loaded from raw bytes (X509Certificate2), and
     RSA comes via RSACertificateExtensions -- no ImportFromPem (PS 7-only).
 #>
+#Requires -Version 5.1
 
 # Public certificate of the licensing key (CN=PIM4EntraPS-Licensing).
 # The PRIVATE key never leaves the maintainer's machine store.

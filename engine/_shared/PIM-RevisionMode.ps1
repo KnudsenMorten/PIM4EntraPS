@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   SEC-PATCH-PIPELINE-1 point 6 (owner 2026-11-26 via Invardia: "will an attacker see the new or old image if they try to
@@ -23,6 +22,7 @@
     - every ARM call is a seam ( -ListRevisions / -Fix / -Deactivate / -ReadApp ), so the suite runs with no Azure.
   PURE except Invoke-PimRevisionModeCheck, whose Azure calls are its seams. ASCII; PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimRevisionField {

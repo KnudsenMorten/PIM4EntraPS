@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     NAM-03 / framework §12.11c item 3 + CR8 (owner 2026-11-04, CRITICAL): ONE user-assigned identity per ROLE, named
@@ -29,6 +28,8 @@
       Get-PimIdentityNamesOld          PURE: the install's OLD identities (non-standard user-assigned + every system-assigned)
       Read-PimIdentityNamesFact        READ: apps + jobs + identities + the old identities' rights (ARM / Graph GET only) -> that fact
 #>
+
+#Requires -Version 5.1
 
 function Get-PimIdentityRoleWords {
     <#

@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Pure, offline registry-policy/plan BUILDER for the PIM Activator hybrid
     (on-prem / standalone) deploy. NO network, NO DC, NO admin, NO modules.
@@ -79,6 +78,7 @@
     their other extensions' entries are MERGED with ours, never replaced. Both local
     writers use this one layout, so they can no longer disagree.
 #>
+#Requires -Version 5.1
 
 # Vendor registry sub-paths under HKLM\SOFTWARE\Policies, keyed by our browser
 # label.

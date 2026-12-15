@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Converts a public (external) PIM Manager environment to private (internal) with one command: it runs the steps of the
@@ -120,6 +118,8 @@ param(
     [switch]$Resume,
     [switch]$Apply
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 $null = Start-PimScriptRun -Script 'Convert-PimToPrivate'

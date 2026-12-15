@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   §95.2 -- the LICENCE REQUEST CLIENT (job 'licence-request'): PIM asks Invardia for its licence and installs the signed
   file itself. Contract: Invardia's LICENCE-REQUESTS.md (2026-10-04).
@@ -30,6 +29,7 @@
   The pull token (it only fetches this install's licence; 30 days) is kept in pim.Settings 'LicenceRequestToken', a
   setting no API or page returns. State for the admin: pim.Settings 'LicenceRequestState'.
 #>
+#Requires -Version 5.1
 
 $script:PimLicenceRequestDefaultBase = 'https://invardia.com'
 $script:PimLicenceRenewDays = 30

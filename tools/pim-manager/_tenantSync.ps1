@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Tenant-list cache builder for PIM Manager.
@@ -52,6 +51,7 @@
     Solution     : PIM4EntraPS
     Developed by : Morten Knudsen, Microsoft MVP
 #>
+#Requires -Version 5.1
 
 # ---------------------------------------------------------------------------
 # Cache store -- SQL pim.TenantCache (one row per kind)

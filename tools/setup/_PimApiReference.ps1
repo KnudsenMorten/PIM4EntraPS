@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   APIDOC-1 -- the PIM Manager's API + MCP reference, built from the code. Library: dot-sourced by
@@ -21,6 +20,7 @@
                   A new route is therefore left out until somebody classifies it public here.
   Summaries come ONLY from tools/pim-manager/api-descriptions.json (curated) -- never from code comments.
 #>
+#Requires -Version 5.1
 
 $script:PimApiRefRank = @{ None = -1; Reader = 0; Delegated = 0; Demo = 0; Admin = 1; SuperAdmin = 2 }
 

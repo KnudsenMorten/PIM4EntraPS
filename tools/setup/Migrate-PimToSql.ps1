@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Migrate a PIM4EntraPS instance's CSV config into the SQL store (the SQL-only
     data layer). NON-DESTRUCTIVE: the CSV files are read, never modified. Same
@@ -125,6 +124,7 @@ param(
     # V1-IMPORT-POLICY-KEEP: the named confirmation -PolicyChoiceForImported recommendation | microsoft needs.
     [switch]$ConfirmPolicyChange
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $shared = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared'
 # V1-IMPORT-POLICY-KEEP: refused before anything is read or written.

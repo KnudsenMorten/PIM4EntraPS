@@ -5366,9 +5366,10 @@ routinely (extension notices, interpreter hints), so a warning that changes noth
 abort a deploy **after** the image has been built and pushed. PowerShell 7 does not
 behave this way, so the fault is invisible on a developer machine.
 
-Every Azure-CLI call in the setup/deploy family therefore goes through one guarded
-invocation (`tools/setup/_PimAz.ps1`), which each entry point loads **before its first
-CLI call**. The guard neutralises the error preference around the native call, restores
+The setup/deploy family no longer calls the Azure CLI at all: every Azure call goes over
+the REST APIs, and a whole-tree check refuses any CLI call in shipped code. The guarded
+invocation described here is kept only for the post-deploy smoke test, which loads it
+**before its first CLI call**. The guard neutralises the error preference around the native call, restores
 it afterwards, and decides success by the **exit code alone** — so a genuine failure is
 still a failure, and its captured error output is printed in full rather than swallowed.
 Redirection alone (`2>$null`) does not achieve this: it changes where the text goes, not

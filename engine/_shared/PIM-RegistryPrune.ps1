@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 <#
 .SYNOPSIS
     IMAGE-PRUNE (framework IMAGE-PATCH-1, owner decision 2026-11-12): after a SUCCESSFUL update that read back healthy,
@@ -45,6 +44,7 @@
       Op 'children'  -> the child digests of the image index $Arg
       Op 'delete'    -> deletes manifest $Arg
 #>
+#Requires -Version 7.0
 
 # The only job / app setting whose image value counts as "in use" (the watchdog starts it). Never a pin such as
 # PIM_UPDATE_TARGET_IMAGE: that is a request, not a running image.

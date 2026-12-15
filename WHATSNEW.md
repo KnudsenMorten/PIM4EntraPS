@@ -1,5 +1,21 @@
 # What's new in PIM Manager
 
+## 3.1.93 · 2026-12-15 · Fix-only
+
+Updates and support sessions are confirmed before they count as finished.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Updates finish only when everything runs** - An update counts as finished only when every PIM Manager job and app runs on the new version. If one does not, the update is reported as failed and names it.
+- **Support sessions are confirmed closed** - When a support session ends, PIM Manager keeps checking until it has confirmed that the administrator access to the database given for that session is removed.
+- **The hybrid worker server is left alone** - PIM Manager no longer manages the local administrators of servers that run its hybrid worker.
+- **Findings stay when a source is off** - When you switch off a source, its earlier findings in drift and coverage stay listed as not known. They are not shown as fixed just because the source is off.
+- **Smaller fixes** - The daily workload check has a time limit, so it no longer runs for hours. Alert mails reach every recipient when the addresses are separated by a vertical bar. Job and server problems have clearer messages.
+
 ## 3.1.92 · 2026-12-13 · Fix-only
 
 Security hardening for support access, changes and jobs.
@@ -41,8 +57,8 @@ None in this version.
 
 ### Fixes
 
-- **Hybrid worker server: tighter identity access** - On the hybrid worker server, only Windows and PIM Manager's own accounts can use the server's identity. Run each product on its own hybrid worker server.
-- **Clearer identity names for new installations** - New installations name the image pull identity id-pim-pull and the SQL setup identity id-pim-sqlsetup. Existing installations keep their current names and keep working.
+- **Only PIM Manager uses the hybrid worker's identity** - Only Windows and PIM Manager's own service accounts can now use the hybrid worker server's managed identity, so nothing else on the server can act as PIM Manager. Another product's worker on the same server needs its own server.
+- **Clearer identity names for new installations** - New installations give the image and database setup identities clearer names. Existing installations keep their current names and keep working.
 
 ## 3.1.89 · 2026-12-12 · Fix-only
 

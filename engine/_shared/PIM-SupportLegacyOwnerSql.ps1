@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SECAUDIT-1a 4a (framework, owner-decided; PIM REQUIREMENTS 104.8 / 104.9) -- the DATABASE JOB's half: "remove, then prove,
@@ -28,6 +27,7 @@
       5 success -> state removed, audit rows (the removal; the grant / revoke rows of the signed path)
     Never another principal or role, never DROP USER, the read-only role never touched. ASCII only; PS 5.1 + 7.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimSupportLegacyOwnerProofReason { <# PURE. LITERAL. The proof grant's reason. #> return 'SECAUDIT-1a 4a proof after legacy removal' }

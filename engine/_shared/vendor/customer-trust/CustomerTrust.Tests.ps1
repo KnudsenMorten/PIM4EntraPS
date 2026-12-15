@@ -585,3 +585,45 @@ Describe '1.0.4 the deliberate-removal marker and the updater decision' {
     $d.Action | Should -Be 'keep'; $d.Heartbeat | Should -Be 'unreadable'; $d.Reason | Should -Match '403'
   }
 }
+
+Describe '1.0.5 a DISABLED secret (-Remove disables it, never deletes it) is stripped like an absent one' {
+  BeforeAll {
+    $script:dp = 'https://kv-pim-abc123.vault.azure.net/secrets/customer-trust-ca?api-version=7.4'
+    $script:arm = 'https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-pim/providers/Microsoft.KeyVault/vaults/kv-pim-abc123/secrets/customer-trust-ca?api-version=2023-07-01'
+    $script:armOff = '{"id":"/subscriptions/x/resourceGroups/rg-pim/providers/Microsoft.KeyVault/vaults/kv-pim-abc123/secrets/customer-trust-ca","name":"customer-trust-ca","properties":{"attributes":{"enabled":false,"created":1765400000},"secretUri":"https://kv-pim-abc123.vault.azure.net/secrets/customer-trust-ca"}}'
+    $script:dpForbidden = '{"error":{"code":"Forbidden","message":"Operation get is not allowed on a disabled secret.","innererror":{"code":"SecretDisabled"}}}'
+    $script:marked = (Update-CustomerTrustRemovalTag -Tags @{ env = 'x' } -Product pim -Action Mark -Now ([DateTimeOffset]::new(2026, 12, 11, 8, 0, 0, [TimeSpan]::Zero))).Tags
+  }
+  It 'ARM 200 with properties.attributes.enabled = false is disabled (a string body and an object body)' {
+    $r = Get-CustomerTrustReadState -StatusCode 200 -Uri $arm -Body $armOff
+    $r.State | Should -Be 'disabled'; $r.Absent | Should -BeFalse
+    $r.Reason | Should -Be 'the secret customer-trust-ca is disabled'
+    (Get-CustomerTrustReadState -StatusCode 200 -Uri $arm -Body ($armOff | ConvertFrom-Json)).State | Should -Be 'disabled'
+    (Get-CustomerTrustReadState -StatusCode 200 -Uri $dp -Body @{ value = 'x'; attributes = @{ enabled = $false } }).State | Should -Be 'disabled' -Because 'the data plane flag is attributes.enabled'
+  }
+  It 'data plane 403 with innererror SecretDisabled on the secret''s own path is disabled' {
+    $r = Get-CustomerTrustReadState -StatusCode 403 -Uri $dp -Body $dpForbidden
+    $r.State | Should -Be 'disabled'; $r.Absent | Should -BeFalse
+    $r.Reason | Should -Be 'the secret customer-trust-ca is disabled'
+    (Get-CustomerTrustReadState -StatusCode 403 -Uri 'https://kv-pim-abc123.vault.azure.net/secrets/other' -Body $dpForbidden).State | Should -Be 'unreadable' -Because 'another path is never this secret'
+  }
+  It '200 with enabled = true (or no flag) is still ok; another 403 is still unreadable' {
+    (Get-CustomerTrustReadState -StatusCode 200 -Uri $arm -Body ($armOff -replace '"enabled":false', '"enabled":true')).State | Should -Be 'ok'
+    (Get-CustomerTrustReadState -StatusCode 200 -Uri $dp -Body '{"value":"x","attributes":{"enabled":true}}').State | Should -Be 'ok'
+    (Get-CustomerTrustReadState -StatusCode 200 -Uri $dp -Body 'not json').State | Should -Be 'ok'
+    (Get-CustomerTrustReadState -StatusCode 200 -Uri $dp).State | Should -Be 'ok'
+    $f = Get-CustomerTrustReadState -StatusCode 403 -Uri $dp -Body '{"error":{"code":"Forbidden","message":"Caller is not authorized","innererror":{"code":"AccessDenied"}}}'
+    $f.State | Should -Be 'unreadable'
+    (Get-CustomerTrustReadState -StatusCode 403 -Uri $dp).State | Should -Be 'unreadable'
+  }
+  It 'the updater: disabled + marker = deliberate strip with a readable off; disabled alone = disabled outside setup' {
+    foreach ($read in @((Get-CustomerTrustReadState -StatusCode 200 -Uri $arm -Body $armOff), (Get-CustomerTrustReadState -StatusCode 403 -Uri $dp -Body $dpForbidden))) {
+      $d = Get-CustomerTrustUpdaterDecision -ReadState $read -Tags $marked -Product pim
+      $d.Action | Should -Be 'strip'; $d.Deliberate | Should -BeTrue; $d.Heartbeat | Should -Be 'off'
+      $d.Reason | Should -Be 'removed through support on 2026-12-11T08:00:00Z'
+      $d = Get-CustomerTrustUpdaterDecision -ReadState $read -Tags @{ env = 'x' } -Product pim
+      $d.Action | Should -Be 'strip'; $d.Deliberate | Should -BeFalse; $d.Heartbeat | Should -Be 'unreadable'
+      $d.Reason | Should -Be 'the secret customer-trust-ca was disabled outside setup'
+    }
+  }
+}

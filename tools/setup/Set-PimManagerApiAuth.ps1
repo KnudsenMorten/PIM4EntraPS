@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Prepares the PIM Manager so a script or a service can sign in to its API with its own application identity.
     PLANS by default; changes nothing without -Apply.
@@ -47,6 +46,7 @@ param(
     # the future fix. This script never switches it on.
     [switch]$Apply
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $script:PimApiRoleValue = 'PimManager.Api'
 # EDITION-API (owner 2026-11-01): the plan always says the feature needs Pro (it still plans without one)

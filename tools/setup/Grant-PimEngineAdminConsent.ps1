@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     DEPRECATED redirect -> Grant-PimGraphAppRoles.ps1 (pure REST, certificate auth).
 
@@ -48,6 +47,7 @@ param(
     [Parameter(Mandatory)][string]   $AdminClientId,
     [Parameter(Mandatory)][string]   $AdminCertThumbprint
 )
+#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $rest = Join-Path $here 'Grant-PimGraphAppRoles.ps1'

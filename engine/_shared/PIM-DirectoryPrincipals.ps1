@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     GRAPH-PICKER (framework SECURE-WEB-1, owner 2026-11-16 "yes extend the rule to pim too"): the directory people / groups
@@ -38,6 +37,7 @@
     PS 5.1 + 7, ASCII, no modules. Depends on PIM-SqlStore.ps1 (Invoke-PimSqlQuery / -NonQuery); every SQL and Graph call
     takes a seam (-Query / -Exec / -Graph) so the offline suites drive it.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimDirectoryLookupPendingText { return 'PIM is looking this up in the directory -- this takes about a minute' }

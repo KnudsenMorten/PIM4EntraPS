@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 100.40 (f) / framework 12.16 CONVERGE-DEFAULTS for SETTINGS PAGES -- a page saved once no longer
@@ -33,6 +32,7 @@
     mixed ring (an older engine next to a newer Manager) sends the same mail.
     PURE. PS 5.1 + 7, no modules. Never throws on a malformed row (it reads as "nothing person-set").
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 

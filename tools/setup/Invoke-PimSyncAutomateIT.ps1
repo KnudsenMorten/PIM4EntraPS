@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS -- sync-automateit: controlled container auto-update with safe roll +
     post-update health check + auto-rollback. (REQUIREMENTS sec.1/sec.2/sec.6)
@@ -93,6 +92,7 @@ param(
     [string]$Reason,
     [string]$UpdateJobName   = 'ca-pim-update'
 )
+#requires -Version 5.1
 # The ring reader (_PimUpdateRing.ps1 Get-PimEnvironmentUpdaterEnv) still takes the subscription in its old
 # @('--subscription', <id>) DATA shape and reads the id out of it over REST -- nothing here invokes az.
 $subArgs = @(); if ("$SubscriptionId".Trim()) { $subArgs = @('--subscription', "$SubscriptionId".Trim()) }

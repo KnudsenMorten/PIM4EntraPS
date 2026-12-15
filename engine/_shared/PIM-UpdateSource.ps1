@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Fetch the SOURCE for an approved version, so the environment can build its own image. §55.
 
@@ -30,6 +29,8 @@
     PS 5.1-safe. No modules. TLS 1.2 forced -- 5.1 still defaults lower on some hosts and the
     failure reads as a connection reset rather than a protocol refusal.
 #>
+
+#Requires -Version 5.1
 
 function Resolve-PimUpdateSourceUrl {
     <#
@@ -231,6 +232,34 @@ function ConvertTo-PimUpdateVersion {
     $v = $null
     if ([version]::TryParse($s, [ref]$v)) { return $v }
     return $null
+}
+
+function Get-PimUpdateSupersededDecision {
+    <#
+      PURE. UPDATE-SUPERSEDED-1 (fix request 9cb7cdb1, 2026-12-08): has ANOTHER run moved this
+      environment to -TargetVersion or past it while THIS run was busy (a hand-started run waited 90 min for its build while
+      the scheduled run rolled a newer version, then wrote "failed" over that newer success)? Returns
+        { superseded; from; now; to; message }
+      superseded = the Manager now runs a comparable version that DIFFERS from the one this run started on (-StartVersion)
+      AND is the same as or newer than the target. Then this run has nothing left to do: it stops, records the install as
+      healthy ('ahead', never 'failed') and never writes over the newer run's result.
+      Not superseded (the run goes on exactly as before) when: the version did not change since the start (the normal
+      path -- the start-of-run downgrade check already judged it); the now-running or the target version is unreadable;
+      or the new version is still older than the target. NEVER throws.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$TargetVersion,
+          [AllowEmptyString()][AllowNull()][string]$StartVersion,
+          [AllowEmptyString()][AllowNull()][string]$NowRunningVersion)
+    $to = ConvertTo-PimUpdateVersion $TargetVersion
+    $now = ConvertTo-PimUpdateVersion $NowRunningVersion
+    $from = ConvertTo-PimUpdateVersion $StartVersion
+    $no = [pscustomobject]@{ superseded = $false; from = "$from"; now = "$now"; to = "$to"; message = '' }
+    if (-not $to -or -not $now) { return $no }
+    if ($from -and $now -eq $from) { return $no }
+    if ($now -lt $to) { return $no }
+    $word = if ($now -eq $to) { 'already runs' } else { 'already runs a newer version,' }
+    return [pscustomobject]@{ superseded = $true; from = "$from"; now = "$now"; to = "$to"
+        message = "superseded: another update run moved this environment while this run was busy -- it $word $now (this run started on $(if ($from) { "$from" } else { 'an unreadable version' }), target $to). Nothing to roll; the newer run's result stands." }
 }
 
 function Get-PimUpdateDowngradeDecision {

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Build a container image IN a registry, over plain ARM REST -- no `az` CLI, no Docker,
@@ -28,6 +27,7 @@
     PS 5.1-safe. Depends on Invoke-PimArm (PIM-Rest.ps1) for the three ARM calls; step 2 is a plain
     web request precisely because it must NOT carry the ARM token.
 #>
+#Requires -Version 5.1
 
 # The ACR *tasks* surface is a different API version from the registry resource itself.
 # listBuildSourceUploadUrl / scheduleRun / runs live under the preview tasks API and have been

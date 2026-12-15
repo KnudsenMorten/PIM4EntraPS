@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
     Builds the PIM Activator Intune Remediation (Detect + Remediate) for your tenant and uploads it to Intune -- creates it, or updates it in place when a Remediation with the same name exists -- and assigns it to the one group you name (nobody otherwise).
@@ -89,6 +87,8 @@ param(
     # With an assignment: run every N hours instead of daily (e.g. 1 = every hour).
     [ValidateRange(1, 23)][int]$EveryHours
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 # The pure builder (catalog + the filled pair) and the shipped Detect / Remediate text. Loaded with the literal form below

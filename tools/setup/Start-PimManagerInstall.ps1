@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 # BUILD-NO-OPTIONAL-LOADS
 
 <#
@@ -157,6 +156,7 @@ param(
     # INSTALL-1 point 4 seam: the ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
     [scriptblock]$ArmHttp
 )
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 # INSTALL-1 ALIGN (owner 2026-11-02: "trial and pro are th same functionality. license is different in time (backend)"):
 # the ONE line that differs between the two copies. The repository and the GitHub release say 'community'; the copy built

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS s98.3 -- NIGHTLY BASELINE RESTORE of the live demo environment (job 'demo-baseline-restore').
@@ -36,6 +35,7 @@
 
   Windows PowerShell 5.1 + pwsh 7. ASCII only. No modules. Offline tests: tests/Test-PimDemoBaselineRestore.ps1.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 # The libraries this job needs, loaded only when the process does not have them yet (the scheduler loads the store, the

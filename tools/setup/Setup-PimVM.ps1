@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS — native VM host (alternative to the container deployment).
 
@@ -55,6 +54,7 @@ param(
     [string]$SqlAdminClientId,
     [string]$SqlAdminClientSecret
 )
+#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)

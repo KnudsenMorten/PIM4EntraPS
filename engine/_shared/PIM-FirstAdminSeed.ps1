@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     FIRST-SUPERADMIN-1 (Invardia approved design 2026-11-20) -- the FIRST SuperAdmin of a PRIVATE-SQL first install, without
@@ -32,6 +31,7 @@
     THROWS "... HTTP 404 ..." or answers $null), -KvGet / -KvDelete param($Name) -> @{ status; body }. No module, no az.
     ASCII only; PS 5.1 + 7.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 . (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')   # SECRETS-WRITE: the one guard before every secret write (own vault + declared names)

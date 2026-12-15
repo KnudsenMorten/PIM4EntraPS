@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 70.17 (owner decision 2026-10-29: "Delta + skip if unchanged") -- a TIMER engine-delta job is skipped
@@ -34,6 +33,7 @@
     whose reads go through functions an offline test stubs (Get-PimSetting / Set-PimSetting, Get-PimSqlEntitySignatures,
     Get-PimSqlRows, Get-PimEngineItemFailures). No module, no az, no Graph. ASCII only; PS 5.1 + 7.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimDeltaSkipLimits {

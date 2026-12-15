@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 <#
 .SYNOPSIS
     SEC-LANE-1 (framework, owner 2026-11-14: "patched" = what RUNS, read back per install): the images this install's container
@@ -17,6 +16,8 @@
                                 -> ASPNET_VERSION (else DOTNET_VERSION). A digest reference reads the config only. Cached per run.
     No module, no az CLI.
 #>
+
+#Requires -Version 7.0
 
 function Split-PimRunningImageRef {
     <# PURE. 'login/repo/path:tag@sha256:...' -> @{ loginServer; repository; tag; digest } (any part may be ''). #>

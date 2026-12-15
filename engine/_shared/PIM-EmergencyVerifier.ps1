@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SECURE-WEB-1 (3.1.26, owner: "the internet-facing identity has NO Key Vault edge") -- the emergency override
@@ -25,6 +24,7 @@
 
     PURE (no I/O). PS 5.1 + 7. ASCII only. No modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimEmergencyVerifierSettingName { 'EmergencyPassphraseVerifier' }

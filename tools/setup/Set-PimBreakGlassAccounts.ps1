@@ -1,6 +1,4 @@
-﻿#Requires -Version 5.1
-
-<#
+﻿<#
 .SYNOPSIS
   Replaces the list of break-glass (emergency) accounts that PIM Manager never disables, revokes or offboards, writing
   it straight to the environment's store with a justification; for when the normal two-person route in PIM Manager
@@ -64,6 +62,8 @@ param(
     [switch]$UseSignedInAccount,
     [string]$OutFile
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath

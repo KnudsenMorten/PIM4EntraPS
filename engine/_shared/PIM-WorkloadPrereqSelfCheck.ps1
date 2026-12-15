@@ -178,6 +178,113 @@ function Get-PimWorkloadPrereqSelfCheckGroupName {
     return 'grp-pim-powerbi-admin-api'
 }
 
+# ---- WORKLOAD-PREREQS-BUDGET-1 (3.1.93, CAPACITY-WATCH-1 task 5838d97d) -------------------------------------------------
+# A customer's daily run of this job took 17.1 h (its 14-day median: 1 min) with NOTHING in the log between start and end,
+# holding the area lock; the PowerBI / AzureRbac calls were the suspects. Now:
+#   (1) every workload check has a time budget (10 min) and the whole run one too (30 min): over budget = that workload is
+#       recorded 'notChecked: took too long (budget)' (a stored DECIDED check is kept by Merge-PimWorkloadPrereqRecord) and
+#       the run goes on to the next workload -- never a 17 h hold;
+#   (2) one log line per workload at its start and at its end (with the duration), and a progress line at least every
+#       3 minutes inside a long check (the framework PROGRESS rule) at every call and every wait;
+#   (3) a wait inside a check (Retry-After / throttle backoff / a read-back retry) counts against the budget: one that would
+#       pass it is never slept -- it ends the check.
+# HOW it is enforced (no thread is killed): the budget is a hashtable set on Ctx.budget (the runner's waits,
+# Wait-PimPrereqDelay) and $global:PIM_RestBudget (Invoke-PimRest: checked before every call / page / retry, every
+# backoff through it, and each call's HTTP timeout clamped to the time left). One call that never answers is therefore cut
+# by its own timeout at the latest when the budget ends. Limit: a token request (Get-PimRestToken, 60 s bound) and the
+# in-memory verdicts are not clamped -- both are short and bounded on their own.
+function Get-PimWorkloadPrereqBudgetSeconds {
+    # LITERALS (child-scope safe): per workload, the whole run, the progress line period.
+    return @{ workload = 600; run = 1800; progress = 180 }
+}
+
+function Get-PimWorkloadPrereqBudgetLeft {
+    # Seconds the budget has left (negative = spent). The clock is the budget's own seam.
+    param([Parameter(Mandatory)][hashtable]$Budget)
+    return ([datetime]$Budget.deadlineUtc - [datetime](& $Budget.clock)).TotalSeconds
+}
+
+function Write-PimWorkloadPrereqBudgetProgress {
+    # The PROGRESS line, at most every progressSeconds: which workload, how long it has run, what it is doing now.
+    param([Parameter(Mandatory)][hashtable]$Budget, [string]$What = '')
+    $now = [datetime](& $Budget.clock)
+    if (($now - [datetime]$Budget.lastProgressUtc).TotalSeconds -lt [double]$Budget.progressSeconds) { return }
+    $Budget.lastProgressUtc = $now
+    $ran = [int]($now - [datetime]$Budget.startedUtc).TotalSeconds
+    $left = [int][Math]::Max(0, ([datetime]$Budget.deadlineUtc - $now).TotalSeconds)
+    try { & $Budget.log "[workload-prereqs] $($Budget.workload): still running after $ran s (budget left $left s)$(if ("$What".Trim()) { " -- $What" })" } catch { }
+}
+
+function Get-PimWorkloadPrereqBudgetMessage {
+    param([Parameter(Mandatory)][hashtable]$Budget, [string]$What = '')
+    return "not checked: took too long (budget $([int]$Budget.budgetSeconds) s) -- $(if ("$What".Trim()) { "$What" } else { 'the check' }) was not started/waited because the budget was spent"
+}
+
+function Assert-PimWorkloadPrereqBudget {
+    # Before a call: THROWS 'took too long (budget)' when the budget is spent (and marks it spent).
+    param([Parameter(Mandatory)][hashtable]$Budget, [string]$What = '')
+    Write-PimWorkloadPrereqBudgetProgress -Budget $Budget -What $What
+    if ((Get-PimWorkloadPrereqBudgetLeft -Budget $Budget) -le 0) {
+        $Budget.spent = $true; $Budget.spentAt = "$What"
+        throw (Get-PimWorkloadPrereqBudgetMessage -Budget $Budget -What $What)
+    }
+}
+
+function Wait-PimWorkloadPrereqBudget {
+    # A wait that counts against the budget: one that would reach or pass it is NOT slept (THROWS); otherwise it is slept
+    # in pieces of at most progressSeconds, with the progress line between them.
+    param([Parameter(Mandatory)][hashtable]$Budget, [int]$Seconds, [string]$What = 'a wait')
+    if ($Seconds -le 0) { return }
+    Write-PimWorkloadPrereqBudgetProgress -Budget $Budget -What $What
+    $left = Get-PimWorkloadPrereqBudgetLeft -Budget $Budget
+    if ([double]$Seconds -ge $left) {
+        $Budget.spent = $true; $Budget.spentAt = "$What ($Seconds s wait, $([int][Math]::Max(0, $left)) s left)"
+        throw (Get-PimWorkloadPrereqBudgetMessage -Budget $Budget -What "$What ($Seconds s wait, $([int][Math]::Max(0, $left)) s left)")
+    }
+    $rest = $Seconds
+    while ($rest -gt 0) {
+        $piece = [int][Math]::Min($rest, [Math]::Max(1, [int]$Budget.progressSeconds))
+        & $Budget.sleep $piece
+        $rest -= $piece
+        Write-PimWorkloadPrereqBudgetProgress -Budget $Budget -What $What
+    }
+}
+
+function New-PimWorkloadPrereqBudget {
+    <#
+      One workload check's budget: deadline = the earlier of now + -Seconds and -RunDeadlineUtc. The shape
+      $global:PIM_RestBudget / Ctx.budget take (see PIM-Rest.ps1 Get-PimRestBudget): left / check / wait scriptblocks that
+      take the budget itself as their first argument. -Clock / -Sleep / -Log are seams (tests); the defaults are the real ones.
+    #>
+    param([Parameter(Mandatory)][string]$Workload, [int]$Seconds = 600, [Nullable[datetime]]$RunDeadlineUtc = $null,
+          [scriptblock]$Clock = { [datetime]::UtcNow }, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          [scriptblock]$Log = { param($line) Write-Host $line }, [int]$ProgressSeconds = 180)
+    $now = [datetime](& $Clock)
+    $dl = $now.AddSeconds([Math]::Max(1, $Seconds))
+    if ($null -ne $RunDeadlineUtc -and [datetime]$RunDeadlineUtc -lt $dl) { $dl = [datetime]$RunDeadlineUtc }
+    return @{
+        workload = $Workload; startedUtc = $now; deadlineUtc = $dl; budgetSeconds = [int][Math]::Max(0, ($dl - $now).TotalSeconds)
+        lastProgressUtc = $now; progressSeconds = [Math]::Max(1, $ProgressSeconds); spent = $false; spentAt = ''
+        clock = $Clock; sleep = $Sleep; log = $Log
+        left  = { param($B) Get-PimWorkloadPrereqBudgetLeft -Budget $B }
+        check = { param($B, $What) Assert-PimWorkloadPrereqBudget -Budget $B -What $What }
+        wait  = { param($B, $Seconds, $What) Wait-PimWorkloadPrereqBudget -Budget $B -Seconds $Seconds -What $What }
+    }
+}
+
+function New-PimWorkloadPrereqBudgetChecks {
+    # The record of a workload cut at its budget: every catalog check of it NOT CHECKED with the reason (a portal step stays
+    # 'manual' -- the budget says nothing about it). Merge-PimWorkloadPrereqRecord keeps a stored DECIDED check over these.
+    param([Parameter(Mandatory)][string]$Workload, [Parameter(Mandatory)][string]$Reason, [string]$By = '', [string]$CheckedUtc = '')
+    $cat = Get-PimWorkloadPrereqCatalog -Workload $Workload
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @($cat[@($cat.Keys)[0]].checks)) {
+        $st = if ("$($d.kind)" -eq 'portal') { 'manual' } else { 'notChecked' }
+        $out.Add((New-PimWorkloadPrereqCheck -Id "$($d.id)" -Status $st -Detail $Reason -By $By -CheckedUtc $CheckedUtc))
+    }
+    return $out.ToArray()
+}
+
 function Invoke-PimWorkloadPrereqSelfCheck {
     <#
       The self-check, every seam injected (the job handler passes the live ones; the tests pass stubs):
@@ -185,30 +292,70 @@ function Invoke-PimWorkloadPrereqSelfCheck {
         -WriteStored { param($v) }  -> write the whole value (and nothing else)
         -Audit       { param($action, $target, $before, $after) }
         -AzureRows   { }            -> the PIM-Assignments-Azure-Resources rows; THROW = unreadable (AzureRbac stays as stored)
-      Returns @{ ok; whatIf; results = @{ <workload> = <merged record> }; errors = @{ <workload> = <message> }; detail }.
+      Returns @{ ok; whatIf; results = @{ <workload> = <merged record> }; errors = @{ <workload> = <message> }; budget = @{ <workload> = <reason> }; detail }.
       A workload whose run throws keeps its stored record (the error is reported, never recorded as a result).
+      WORKLOAD-PREREQS-BUDGET-1: each workload runs under a budget (-WorkloadBudgetSeconds, the run under -RunBudgetSeconds);
+      one cut at it is recorded with its checks 'notChecked: took too long (budget)' (listed in .budget) and the run goes on.
+      -Clock / -Sleep / -Log are seams (tests); the defaults are the real clock, Start-Sleep and Write-Host.
     #>
     param([Parameter(Mandatory)][object]$Identity, [hashtable]$RoleMap = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf,
           [string[]]$Workloads = @(), [Parameter(Mandatory)][scriptblock]$ReadStored, [Parameter(Mandatory)][scriptblock]$WriteStored,
-          [scriptblock]$Audit = { param($a, $t, $b, $f) }, [scriptblock]$AzureRows = { @() })
+          [scriptblock]$Audit = { param($a, $t, $b, $f) }, [scriptblock]$AzureRows = { @() },
+          [int]$WorkloadBudgetSeconds = (Get-PimWorkloadPrereqBudgetSeconds).workload, [int]$RunBudgetSeconds = (Get-PimWorkloadPrereqBudgetSeconds).run,
+          [int]$ProgressSeconds = (Get-PimWorkloadPrereqBudgetSeconds).progress,
+          [scriptblock]$Clock = { [datetime]::UtcNow }, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Log = { param($line) Write-Host $line })
     $want = @(if (@($Workloads | Where-Object { "$_".Trim() }).Count) { @($Workloads | Where-Object { (Get-PimWorkloadPrereqWorkloads) -contains "$_" }) } else { Get-PimWorkloadPrereqWorkloads })
     $stored = & $ReadStored
     $rowsErr = ''; $rows = @()
     try { $rows = @(& $AzureRows | Where-Object { $null -ne $_ }) } catch { $rowsErr = "$($_.Exception.Message)" }
     $ctx = New-PimWorkloadPrereqSelfCheckContext -Identity $Identity -RoleMap $RoleMap -AzureRows $rows -PowerBiGroupName (Get-PimWorkloadPrereqSelfCheckGroupName -Stored $stored)
     $ver = Get-PimWorkloadPrereqSelfCheckToolVersion
-    $fresh = [ordered]@{}; $errors = [ordered]@{}
+    $fresh = [ordered]@{}; $errors = [ordered]@{}; $overBudget = [ordered]@{}
+    $runStart = [datetime](& $Clock); $runDeadline = $runStart.AddSeconds([Math]::Max(1, $RunBudgetSeconds))
+    $at = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $mkRecord = {
+        param($wl, $checks)
+        Get-PimWorkloadPrereqResult -Workload $wl -Checks $checks -RanUtc $NowUtc -RanBy $script:PimWorkloadPrereqSelfCheckActor -ToolVersion $ver `
+            -TenantId "$($Identity.tenantId)" -EngineIdentity "$($Identity.engine.displayName) ($($Identity.engine.objectId))" -EngineObjectId "$($Identity.engine.objectId)"
+    }
     foreach ($w in $want) {
         if ($w -eq 'AzureRbac' -and $rowsErr) { $errors[$w] = "the delegation rows (PIM-Assignments-Azure-Resources) could not be read: $rowsErr"; continue }
+        $t0 = [datetime](& $Clock)
+        if ($t0 -ge $runDeadline) {
+            # The RUN's budget is spent: this workload is not started at all (recorded, logged) -- the run never overstays.
+            $why = "not checked: took too long (budget) -- the run's $RunBudgetSeconds s budget was spent before $w could start"
+            $overBudget[$w] = $why
+            $fresh[$w] = & $mkRecord $w @(New-PimWorkloadPrereqBudgetChecks -Workload $w -Reason $why -By $script:PimWorkloadPrereqSelfCheckActor -CheckedUtc $at)
+            try { & $Log "[workload-prereqs] ${w}: not started -- the run's budget ($RunBudgetSeconds s) is spent" } catch { }
+            continue
+        }
+        $budget = New-PimWorkloadPrereqBudget -Workload $w -Seconds $WorkloadBudgetSeconds -RunDeadlineUtc $runDeadline -Clock $Clock -Sleep $Sleep -Log $Log -ProgressSeconds $ProgressSeconds
+        try { & $Log "[workload-prereqs] ${w}: start (budget $($budget.budgetSeconds) s)" } catch { }
+        $outcome = ''
+        $prevBudget = $global:PIM_RestBudget
+        $global:PIM_RestBudget = $budget; $ctx.budget = $budget
         try {
             $checks = @(Invoke-PimWorkloadPrereqRun -Workload $w -Ctx $ctx)
-            $at = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            if ($budget.spent) { throw (Get-PimWorkloadPrereqBudgetMessage -Budget $budget -What "$($budget.spentAt)") }
             $checks = @($checks | ForEach-Object { Copy-PimWorkloadPrereqCheck -Check $_ -Set @{ by = $script:PimWorkloadPrereqSelfCheckActor; checkedUtc = $at } })
-            $fresh[$w] = Get-PimWorkloadPrereqResult -Workload $w -Checks $checks -RanUtc $NowUtc -RanBy $script:PimWorkloadPrereqSelfCheckActor -ToolVersion $ver `
-                           -TenantId "$($Identity.tenantId)" -EngineIdentity "$($Identity.engine.displayName) ($($Identity.engine.objectId))" -EngineObjectId "$($Identity.engine.objectId)"
-        } catch { $errors[$w] = "$($_.Exception.Message)" }
+            $fresh[$w] = & $mkRecord $w $checks
+            $outcome = "$($fresh[$w].state)"
+        } catch {
+            $m = "$($_.Exception.Message)"
+            if ($budget.spent -or (Test-PimPrereqBudgetError -Message $m)) {
+                # Cut at the budget: recorded NOT CHECKED with the reason (never failed, never green), the run goes on.
+                $why = if (Test-PimPrereqBudgetError -Message $m) { $m } else { Get-PimWorkloadPrereqBudgetMessage -Budget $budget -What "$($budget.spentAt)" }
+                $overBudget[$w] = $why
+                $fresh[$w] = & $mkRecord $w @(New-PimWorkloadPrereqBudgetChecks -Workload $w -Reason $why -By $script:PimWorkloadPrereqSelfCheckActor -CheckedUtc $at)
+                $outcome = 'notChecked (took too long: budget)'
+            } else { $errors[$w] = $m; $outcome = "error: $m" }
+        } finally {
+            $global:PIM_RestBudget = $prevBudget; $ctx.budget = $null
+        }
+        $secs = [int][Math]::Round(([datetime](& $Clock) - $t0).TotalSeconds)
+        try { & $Log "[workload-prereqs] ${w}: end -- $outcome after $secs s" } catch { }
     }
-    $res = [ordered]@{ ok = $true; whatIf = [bool]$WhatIf; results = [ordered]@{}; errors = $errors; detail = '' }
+    $res = [ordered]@{ ok = $true; whatIf = [bool]$WhatIf; results = [ordered]@{}; errors = $errors; budget = $overBudget; detail = '' }
     if (-not $fresh.Count) {
         $res.ok = $false
         $res.detail = "workload-prereqs: nothing could be checked -- $(@($errors.Keys | ForEach-Object { "${_}: $($errors[$_])" }) -join '; ')"
@@ -240,7 +387,12 @@ function Invoke-PimWorkloadPrereqSelfCheck {
     }
     $parts = @($res.results.Keys | ForEach-Object { "$_=$($res.results[$_].state)" })
     $errTxt = if ($errors.Count) { " | not checked: $(@($errors.Keys | ForEach-Object { "${_} ($($errors[$_]))" }) -join '; ')" } else { '' }
-    $res.detail = "workload-prereqs: $($parts -join ', ') (checked as $($Identity.engine.displayName))$errTxt$(if ($WhatIf) { ' (what-if: nothing written)' })"
+    # WORKLOAD-PREREQS-BUDGET-1: a workload cut at its budget is named as such (its record says notChecked with the reason).
+    $budTxt = if ($overBudget.Count) { " | not checked, took too long (budget): $(@($overBudget.Keys) -join ', ')" } else { '' }
+    $res.detail = "workload-prereqs: $($parts -join ', ') (checked as $($Identity.engine.displayName))$errTxt$budTxt$(if ($WhatIf) { ' (what-if: nothing written)' })"
+    # Every workload cut at the budget (or failed) and none checked = the run did not check anything: not ok (the job fails,
+    # visibly) -- the budget records are still written so the page says why.
+    if (($fresh.Count - $overBudget.Count) -le 0) { $res.ok = $false }
     return $res
 }
 
@@ -273,7 +425,11 @@ function Invoke-PimWorkloadPrereqSelfCheckJob {
         if ($global:PIM_DesiredResolved -is [hashtable] -and $global:PIM_DesiredResolved.ContainsKey('PIM-Assignments-Azure-Resources') -and -not $global:PIM_DesiredResolved['PIM-Assignments-Azure-Resources']) { throw 'the store read did not resolve' }
         $got
     }
-    $id = Get-PimWorkloadPrereqSelfCheckIdentity
+    # WORKLOAD-PREREQS-BUDGET-1: reading who the engine is (one token + one Graph read) runs under a budget too (5 min) --
+    # a throttled read there must not hold the job either. Over it = the job fails with the reason (nothing was checked).
+    $prevB = $global:PIM_RestBudget
+    $global:PIM_RestBudget = New-PimWorkloadPrereqBudget -Workload 'engine identity' -Seconds 300
+    try { $id = Get-PimWorkloadPrereqSelfCheckIdentity } finally { $global:PIM_RestBudget = $prevB }
     $map = @{}; $m = Get-PimWorkloadPrereqRoleMapFromSource; foreach ($k in $m.Keys) { $map[$k] = $m[$k] }
     $r = Invoke-PimWorkloadPrereqSelfCheck -Identity $id -RoleMap $map -NowUtc $NowUtc -WhatIf:$WhatIf -ReadStored $read -WriteStored $write -Audit $audit -AzureRows $rowsFn
     if (-not $r.ok) { throw "[workload-prereqs] $($r.detail)" }

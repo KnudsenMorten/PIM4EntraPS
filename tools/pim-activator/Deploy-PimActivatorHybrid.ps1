@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Deploys the PIM Activator browser-extension policy (force-install, install source, extension settings and a multi-tenant catalog) to on-premises or standalone machines without Intune: as a JSON artifact, as this machine's local policy (HKLM), or as an Active Directory Group Policy Object.
@@ -225,6 +223,8 @@ param(
     [ValidatePattern('^([01][0-9]|2[0-3]):[0-5][0-9]$')]
     [string]$ActivationEndTime
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 

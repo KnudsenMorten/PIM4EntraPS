@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
     Check, and fix, the prerequisites of ONE workload PIM Manager delegates into (Defender XDR, Intune, Power BI, Azure
@@ -145,6 +143,8 @@ param(
     # The store's PIM-Assignments-Workloads rows are read too when -SqlServerFqdn reaches the store.
     [string[]]$WorkspaceId = @()
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Rest.ps1')
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-WorkloadPrereqs.ps1')

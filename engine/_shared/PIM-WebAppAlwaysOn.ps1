@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   WEBAPP-ONDEMAND-1 points 2 + 5 and WEBAPP-ALWAYSON-APPLY-1 (framework; owner 2026-11-29 / 2026-12-04) -- the Manager web
@@ -27,6 +26,7 @@
               A NEW install is created on demand (min 0) unless -WebAppAlwaysOn.
   Never throws from the apply; ASCII; PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimWebAppAlwaysOnSettingName { <# PURE. LITERAL. The pim.Settings row the Manager's Settings page writes. #> return 'WebAppAlwaysOn' }

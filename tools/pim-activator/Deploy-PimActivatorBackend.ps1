@@ -1,6 +1,4 @@
-﻿#Requires -Version 7.0
-
-<#
+﻿<#
 .SYNOPSIS
     Creates or updates the PIM Activator app registration in your tenant (the sign-in app of the PIM Activator browser extension): its SPA redirect URIs, its delegated Microsoft Graph and Azure permissions, and tenant-wide admin consent for them. Every user of the tenant can sign in to the app ("Assignment required" is off); what a person can activate is decided by their PIM eligibility, not by this app.
 
@@ -216,6 +214,8 @@ param(
     [Parameter(DontShow)]
     [string]$AssignToGroupId
 )
+
+#Requires -Version 7.0
 
 $ErrorActionPreference = 'Stop'
 $script:PimActivatorAppOnly = [bool]($AppId -and $CertificateThumbprint -and -not $AccessToken)

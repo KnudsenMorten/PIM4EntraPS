@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SEC-PKG-INTERNAL (2026-11-03) -- what a PIM Manager release PACKAGE must never carry, in ONE place.
@@ -6,7 +5,8 @@
 .DESCRIPTION
     Two packers build the archives an install's updater (and, with PRO-PACKAGE-FROM-INVARDIA, a customer admin's PC) receives:
       * Publish-PimInvardiaRelease.ps1  pim-manager-src-<v>.zip, git archive of the release TAG (Invardia's update platform);
-      * Publish-PimSourceArchive.ps1    pim-src-<v>.tar.gz, git archive of HEAD (or a tar of a synced tree).
+      * Publish-PimSourceArchive.ps1    pim-src-<v>.tar.gz, git archive of HEAD (or a tar of a synced tree) -- DELETED 3.1.93
+                                        (NO-AZ-SHIPPED-SETUP-1; the pim-src source is retired, UPDATE-SIGNED-ONLY-1).
     Both packed `.dockerignore SOLUTIONS/PIM4EntraPS` whole, so internal/ (real identifiers, install values, identities),
     CLAUDE.md, docs/REQUIREMENTS.md, docs/TESTS.md and tests/ (live harness values) rode along. The images were always clean
     (the Manager Dockerfile deletes tests/ internal/ docs/ before its final stage); the PACKAGE was not.
@@ -27,6 +27,7 @@
       Get-PimReleaseZipInternalEntries the same, read from a zip file (its entry names, optional top folder stripped)
       Test-PimReleaseZip              Publish-PimInvardiaRelease's whole "check the zip" step (shape + version + internal)
 #>
+#Requires -Version 5.1
 
 $script:PimReleaseStripFileNames = @('CLAUDE.md', 'REQUIREMENTS.md', 'TESTS.md')
 $script:PimReleaseStripDirNames = @('internal', 'logs', 'staging', 'demo', 'output')

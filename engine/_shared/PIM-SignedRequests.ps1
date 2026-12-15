@@ -152,27 +152,64 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(N'pim_support_read') IS NULL THEN 0 ELSE 
 "@
 }
 
+function Get-PimSignedTokenDenyOwnerProbeSql {
+    <# PURE. TOKEN-DENY-EVERY-RUN-1 (3.1.93): ONE read-only row -- does THIS identity hold db_owner on PIM's database (the right the
+       DENY needs; the updater holds it once Invardia support granted it)? No statement that changes anything. #>
+    return "SELECT CASE WHEN IS_ROLEMEMBER(N'db_owner') = 1 OR USER_NAME() = N'dbo' THEN 1 ELSE 0 END AS dbOwner;"
+}
+
+function Get-PimSignedTokenDenyMissingOwnerText {
+    <# PURE. LITERAL. TOKEN-DENY-EVERY-RUN-1: the plain words when the updater lacks db_owner (Invardia's wording, as the
+       updater's other missing rights). #>
+    return 'missing (Invardia support grants it): db_owner on PIM''s database for the updater -- the read role''s token-table DENY is not applied'
+}
+
 function Set-PimSignedTokenReadDeny {
-    <# Fix round 2 (review B): runs Get-PimSignedTokenReadDenySql and judges its read-back. -> @{ ok; role; tables; denies; line }.
+    <# Fix round 2 (review B): runs Get-PimSignedTokenReadDenySql and judges its read-back. -> @{ ok; role; tables; denies; line;
+       state; detail; dbOwner }.
        ok only when the role is absent (nothing to deny) or every token table that exists carries its DENY; a failed run or
-       read-back is NOT ok and said (never "ok"). Never throws. Seam: -Query { param($sql) -> rows }. #>
+       read-back is NOT ok and said (never "ok"). Never throws. Seam: -Query { param($sql) -> rows }.
+       TOKEN-DENY-EVERY-RUN-1 (3.1.93): FIRST a read-only probe (Get-PimSignedTokenDenyOwnerProbeSql): an updater WITHOUT db_owner
+       sends no DENY at all and says 'missing (Invardia support grants it)' -- so a customer install without the grant shows it
+       (setupFacts tokenDeny / tokenDenyDetail / tokenDenyDbOwner, the heartbeat's setup step live-rights-updater). A probe that
+       answers nothing readable is not judged (the DENY is tried as before). state = ok | missing | n/a | unknown. #>
     param([string]$ConnectionString = '', [scriptblock]$Query = $null)
+    $r = { param($ok, $role, $tb, $dn, $line, $state, $own) @{ ok = $ok; role = $role; tables = $tb; denies = $dn; line = $line; state = $state; detail = ("$line" -replace '^signed requests: ', ''); dbOwner = $own } }
+    $own = $null
     try {
         if (-not $Query) {
-            if (-not "$ConnectionString".Trim()) { return @{ ok = $false; role = $null; tables = 0; denies = 0; line = 'signed requests: no store -- the read role''s token-table DENY was not checked' } }
+            if (-not "$ConnectionString".Trim()) { return (& $r $false $null 0 0 'signed requests: no store -- the read role''s token-table DENY was not checked' 'unknown' $null) }
             $csD = "$ConnectionString"
             $Query = { param($sql) @(Invoke-PimSqlQuery -ConnectionString $csD -Sql $sql) }
         }
+        try {
+            $pr = @(& $Query (Get-PimSignedTokenDenyOwnerProbeSql))
+            if ($pr.Count -and $null -ne $pr[0] -and $pr[0].PSObject.Properties['dbOwner'] -and "$($pr[0].dbOwner)" -match '^[01]$') { $own = ("$($pr[0].dbOwner)" -eq '1') }
+        } catch { $own = $null }
+        if ($own -eq $false) { return (& $r $false $null 0 0 "signed requests: $(Get-PimSignedTokenDenyMissingOwnerText)" 'missing' $false) }
         $rows = @(& $Query (Get-PimSignedTokenReadDenySql))
-        if (-not $rows.Count -or $null -eq $rows[0]) { return @{ ok = $false; role = $null; tables = 0; denies = 0; line = 'signed requests: the read role''s token-table DENY read back NOTHING -- not confirmed' } }
+        if (-not $rows.Count -or $null -eq $rows[0]) { return (& $r $false $null 0 0 'signed requests: the read role''s token-table DENY read back NOTHING -- not confirmed' 'unknown' $own) }
         $ro = 0; $tb = 0; $dn = 0
         [void][int]::TryParse("$($rows[0].role)", [ref]$ro); [void][int]::TryParse("$($rows[0].tables)", [ref]$tb); [void][int]::TryParse("$($rows[0].denies)", [ref]$dn)
-        if ($ro -ne 1) { return @{ ok = $true; role = $false; tables = $tb; denies = 0; line = 'signed requests: no read role pim_support_read here -- nothing to deny' } }
-        if ($dn -lt $tb) { return @{ ok = $false; role = $true; tables = $tb; denies = $dn; line = "signed requests: the read role pim_support_read is NOT denied SELECT on every token table ($dn of $tb read back) -- tried again on the next update run" } }
-        return @{ ok = $true; role = $true; tables = $tb; denies = $dn; line = "signed requests: the read role pim_support_read is denied SELECT on pim's token tables ($dn of $tb, read back)" }
+        if ($ro -ne 1) { return (& $r $true $false $tb 0 'signed requests: no read role pim_support_read here -- nothing to deny' 'n/a' $own) }
+        if ($dn -lt $tb) { return (& $r $false $true $tb $dn "signed requests: the read role pim_support_read is NOT denied SELECT on every token table ($dn of $tb read back) -- tried again on the next update run" 'missing' $own) }
+        return (& $r $true $true $tb $dn "signed requests: the read role pim_support_read is denied SELECT on pim's token tables ($dn of $tb, read back)" 'ok' $own)
     } catch {
-        return @{ ok = $false; role = $null; tables = 0; denies = 0; line = "signed requests: the read role's token-table DENY could not be applied / read back ($((("$($_.Exception.Message)") -split "`n")[0])) -- tried again on the next update run" }
+        return (& $r $false $null 0 0 "signed requests: the read role's token-table DENY could not be applied / read back ($((("$($_.Exception.Message)") -split "`n")[0])) -- tried again on the next update run" 'unknown' $own)
     }
+}
+
+function Get-PimSignedTokenDenySetupFact {
+    <# PURE. TOKEN-DENY-EVERY-RUN-1: the run record's facts (UpdateState.setupFacts) from Set-PimSignedTokenReadDeny's answer:
+       tokenDeny = ok | missing | n/a | unknown, tokenDenyDetail (the read-back line, <= 200, no server text beyond the first
+       line), tokenDenyDbOwner = $true | $false | $null. No answer = nothing (the last record is carried). #>
+    param([AllowNull()]$Result)
+    $o = [ordered]@{}
+    if ($null -eq $Result) { return $o }
+    $st = "$($Result.state)".Trim().ToLowerInvariant(); if ($st -notin @('ok', 'missing', 'n/a', 'unknown')) { $st = 'unknown' }
+    $dt = "$($Result.detail)".Trim(); if ($dt.Length -gt 200) { $dt = $dt.Substring(0, 197) + '...' }
+    $o['tokenDeny'] = $st; $o['tokenDenyDetail'] = $dt; $o['tokenDenyDbOwner'] = $Result.dbOwner
+    return $o
 }
 
 function Initialize-PimSignedRequestStore {
@@ -791,6 +828,47 @@ function Get-PimSignedTokenClaimGate {
     $why = "the token claim could not be recorded ($("$($Claim.error)".Trim()))"
     if ($m -eq 'enforce') { return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = $why } }
     return @{ refuse = $false; status = 200; code = 'token-claim-unavailable'; error = ''; record = 'signedrequests.token-claim-failed'; why = "$why (observe: recorded, not refused)" }
+}
+
+function Get-PimSignedRequestModeMail {
+    <#
+      PURE. ENFORCE-NO-LOCKOUT-1: the alert mail of a stored mode change (-Setting = New-PimSignedRequestSettingValue's value).
+      Sent when the change LEAVES enforce (enforce -> observe / off). Every other change: send = $false (audited only, as before).
+      The wording is customer-visible: OK'd by Invardia 2026-12-15.
+      -> @{ send; event; title; detail; problem; todo }.
+    #>
+    param([AllowNull()][object]$Setting = $null, [string]$By = '')
+    $none = @{ send = $false; event = ''; title = ''; detail = ''; problem = ''; todo = '' }
+    if ($null -eq $Setting) { return $none }
+    $g = { param($n) if ($Setting -is [System.Collections.IDictionary]) { "$($Setting[$n])" } elseif ($Setting.PSObject.Properties[$n]) { "$($Setting.$n)" } else { '' } }
+    $prev = (& $g 'previousMode').Trim().ToLowerInvariant(); $now = (& $g 'mode').Trim().ToLowerInvariant()
+    if ($prev -cne 'enforce' -or $now -ceq 'enforce') { return $none }
+    $who = "$By".Trim(); if (-not $who) { $who = (& $g 'setBy').Trim() }; if (-not $who) { $who = 'a SuperAdmin' }
+    $why = (& $g 'reason').Trim()
+    # customer-visible wording OK'd by Invardia 2026-12-15 (ENFORCE-NO-LOCKOUT-1)
+    $means = if ($now -ceq 'off') { 'Changes are no longer checked for a sign-in proof' } else { 'Changes without a valid sign-in proof are now logged, not refused' }
+    $title = "Signed requests lowered from enforce to $now"
+    $detail = "Changed by $who; reason: $why"
+    return @{ send = $true; event = 'break-glass'; title = $title; detail = $detail
+              problem = "Signed requests were lowered from enforce to $now by $who. $means"
+              todo = 'Check that this was intended. If not, switch enforce on again' }
+}
+
+function Get-PimSignedRequestCaptureAlert {
+    <#
+      PURE. ENFORCE-NO-LOCKOUT-1 (2): the Get Started alert "enforce is on but no sign-in token arrives". Shown ONLY when the
+      mode is enforce AND no capture arrives: THIS (page) request carries no verifiable sign-in ID token (-ThisRequestEvidenceOk
+      false), or the newest write that came without a capture is newer than the newest capture (-LastMissUtc > -LastCaptureUtc;
+      both in this process). Mode off / observe = never shown. -> @{ shown; mode; reason }.
+    #>
+    param([string]$Mode = '', [bool]$ThisRequestEvidenceOk = $false, [AllowNull()][object]$LastCaptureUtc = $null, [AllowNull()][object]$LastMissUtc = $null)
+    $m = "$Mode".Trim().ToLowerInvariant()
+    if ($m -cne 'enforce') { return @{ shown = $false; mode = $m; reason = '' } }
+    if (-not $ThisRequestEvidenceOk) { return @{ shown = $true; mode = $m; reason = 'this page request carries no verifiable sign-in token' } }
+    if ($LastMissUtc -is [datetime] -and ($LastCaptureUtc -isnot [datetime] -or $LastMissUtc.ToUniversalTime() -gt $LastCaptureUtc.ToUniversalTime())) {
+        return @{ shown = $true; mode = $m; reason = 'the latest change arrived without a sign-in token' }
+    }
+    return @{ shown = $false; mode = $m; reason = '' }
 }
 
 function Get-PimSignedRequestRows {

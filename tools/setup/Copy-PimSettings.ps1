@@ -1,6 +1,4 @@
-﻿#Requires -Version 5.1
-
-<#
+﻿<#
 .SYNOPSIS
     Copies named PIM Manager settings (for example the naming conventions) from one environment's store to another
     environment's store: it reads both, shows the difference, backs up the target's current value, and only with
@@ -79,6 +77,8 @@ param(
     [switch]$MergeKeys,
     [switch]$Apply
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path      # ...\tools\setup

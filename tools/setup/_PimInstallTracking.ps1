@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS §99 "Support-app installs report their steps to Invardia" (owner via Invardia 2026-10-08: "where are all
@@ -19,6 +18,7 @@
      query strings, key=value secrets) before it leaves; the token itself is only ever a header.
   The guided (trial) install does NOT use this: Invardia's bootstrap passes -Reporter and posts the events itself.
 #>
+#Requires -Version 5.1
 
 $script:PimInstallEventsDefaultUrl = 'https://invardia.com/api/install/events'
 

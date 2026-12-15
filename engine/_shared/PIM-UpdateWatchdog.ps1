@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Restore the nightly updater when it has adopted a build it cannot run. §56.5.
 
@@ -26,6 +25,8 @@
     PS 5.1-safe. Get-PimUpdateWatchdogPlan touches nothing; Invoke-PimUpdateWatchdog does the ARM
     read and the single write.
 #>
+
+#Requires -Version 5.1
 
 function ConvertTo-PimUtcOrNull {
     <#

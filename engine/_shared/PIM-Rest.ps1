@@ -1143,6 +1143,47 @@ function Get-PimRestTimeoutSec {
   if ($v -ge 10) { return $v }
   return 180
 }
+# ---- WORKLOAD-PREREQS-BUDGET-1 (3.1.93): an OPTIONAL call budget around a bounded piece of work --------------------------
+# A daily prerequisite run held its area for 17 h with no log line: a call inside it waited (throttle backoff / a stuck
+# endpoint) with nothing bounding the whole. A caller that must finish in time sets $global:PIM_RestBudget for the duration
+# (and restores it): a hashtable carrying
+#   left  = { param($B) <seconds left, a number> }
+#   check = { param($B, $What) <THROWS 'took too long (budget)' when the time is spent> }
+#   wait  = { param($B, $Seconds, $What) <sleeps, or THROWS when the wait would pass the budget -- never sleeps past it> }
+# Unset (every other caller) = exactly the behaviour before: these helpers are inert. Owner of the shape today:
+# engine\_shared\PIM-WorkloadPrereqSelfCheck.ps1 (New-PimWorkloadPrereqBudget).
+function Get-PimRestBudget {
+  $b = $global:PIM_RestBudget
+  if ($b -is [hashtable] -and $b.ContainsKey('left') -and $b.ContainsKey('check') -and $b.ContainsKey('wait')) { return $b }
+  return $null
+}
+function Get-PimRestCallTimeoutSec {
+  # The per-call timeout: the normal bound, clamped to the time the budget has left (floor 1 s) -- so ONE call that never
+  # answers can hold the work at most until the budget ends, never a full 180 s past it.
+  $t = Get-PimRestTimeoutSec
+  $b = Get-PimRestBudget
+  if ($b) {
+    $left = 0.0; try { $left = [double](& $b.left $b) } catch { $left = [double]$t }
+    $l = [int][Math]::Ceiling($left)
+    if ($l -lt $t) { $t = [Math]::Max(1, $l) }
+  }
+  return $t
+}
+function Assert-PimRestBudget {
+  # Before every call / retry: THROWS when a budget is set and spent. No budget = no-op.
+  param([string]$What = 'a call')
+  $b = Get-PimRestBudget
+  if ($b) { & $b.check $b $What }
+}
+function Wait-PimRestBackoff {
+  # Every backoff in Invoke-PimRest (429 / 5xx Retry-After, network retry) waits HERE: with a budget set, a wait that would
+  # pass it THROWS instead of sleeping (the wait counts against the budget). No budget = Start-Sleep, as before.
+  param([int]$Seconds, [string]$What = 'a backoff')
+  if ($Seconds -le 0) { return }
+  $b = Get-PimRestBudget
+  if ($b) { & $b.wait $b $Seconds $What; return }
+  Start-Sleep -Seconds $Seconds
+}
 function Test-PimRestTimeoutError {
   # pwsh 7: HttpClient's timeout surfaces as TaskCanceledException / TimeoutException ("The request was canceled due to the
   # configured HttpClient.Timeout"); PS 5.1: WebException status Timeout ("The operation has timed out").
@@ -1337,10 +1378,14 @@ function Invoke-PimRest {
   while ($next) {
     $attempt = 0; $netTry = 0
     while ($true) {
+      # WORKLOAD-PREREQS-BUDGET-1: a caller's budget (if any) is checked before EVERY call, page and retry -- and OUTSIDE the
+      # try below, so a spent budget is never mistaken for a call failure and retried.
+      Assert-PimRestBudget -What "$Method $next"
       try {
         # 🔴 2026-10-02: NO -TimeoutSec = wait FOREVER on pwsh 7. One Graph call that never answered froze the hybrid worker's
         # continuous AD sync for 22 hours (process alive, task "Running", IgnoreNew -> never restarted). Every call is bounded now.
-        $args = @{ Method = $Method; Uri = $next; Headers = $h; TimeoutSec = (Get-PimRestTimeoutSec) }
+        # WORKLOAD-PREREQS-BUDGET-1: and never past a caller's budget (Get-PimRestCallTimeoutSec = the normal bound without one).
+        $args = @{ Method = $Method; Uri = $next; Headers = $h; TimeoutSec = (Get-PimRestCallTimeoutSec) }
         # (see Get-PimRestErrorBody / Get-PimRestErrorDetail above for the failure path)
         if ($null -ne $Body -and $Method -ne 'GET') {
           # MAIL-WIRE-1 (3.1.20, 2026-11-12): the body goes as UTF-8 BYTES with 'charset=utf-8' -- since ~17:55Z Graph sendMail
@@ -1367,13 +1412,13 @@ function Invoke-PimRest {
         if ($isTimeout) { throw "$Method $next -> timed out after $(Get-PimRestTimeoutSec) s (twice) -- the service did not answer" }
         # UPDATER-ARM-RETRY: a one-off network fault (no HTTP status) is tried again with a short backoff (5, 10, 20 s)
         if ((-not $code) -and (Test-PimRestNetworkError -ErrorRecord $_ -Method $Method)) {
-          if ($netTry -lt (Get-PimRestNetworkRetryMax)) { Start-Sleep -Seconds ([int](5 * [Math]::Pow(2, $netTry))); $netTry++; continue }
+          if ($netTry -lt (Get-PimRestNetworkRetryMax)) { Wait-PimRestBackoff -Seconds ([int](5 * [Math]::Pow(2, $netTry))) -What "network retry of $Method $next"; $netTry++; continue }
         }
         if (($code -eq 429 -or $code -ge 500 -or $isReplDelay) -and $attempt -lt $MaxRetry) {
           if ($code -eq 429 -or $code -ge 500) { Add-PimRestRetryCount -Code ([int]$code) -Resource $Resource }   # §33.0 round 2
           $wait = [Math]::Min(60, [Math]::Pow(2, $attempt + 1))
           try { $ra = [int]("$($_.Exception.Response.Headers['Retry-After'])"); if ($ra -gt 0) { $wait = $ra } } catch {}
-          Start-Sleep -Seconds $wait; $attempt++; continue
+          Wait-PimRestBackoff -Seconds ([int]$wait) -What "HTTP $code backoff (Retry-After) of $Method $next"; $attempt++; continue
         }
         # section 9 missing-role hint: on a 403 / insufficient-privileges, append the EXACT
         # Graph app-role to grant (engine SPN, app-only) so the operator isn't left

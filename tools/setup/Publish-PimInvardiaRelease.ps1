@@ -1,4 +1,3 @@
-﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   Publish a PIM release to Invardia's Pro update platform as PIM's OWN publisher identity (Invardia DESIGN §10; framework
@@ -24,7 +23,10 @@
 
   Identity: client id + certificate thumbprint from -KeyVault (invardia-publisher-clientid-pim-manager /
   invardia-publisher-thumbprint-pim-manager) unless passed; the certificate (key not exportable) is in
-  Cert:\LocalMachine\My on the publishing machine.
+  Cert:\LocalMachine\My on the publishing machine. NO-AZ-SHIPPED-SETUP-1 (3.1.93): the vault is read over its REST API
+  (no command-line tool, no module) as -KeyVaultClientId + -KeyVaultCertThumbprint (a vault reader, certificate; in
+  -KeyVaultTenantId, default -TenantId) or else this host's managed identity -- the same read as
+  Publish-PimInvardiaReleaseNotes.ps1. -KeyVaultSubscription is accepted and not needed (the vault is addressed by name).
 
 .EXAMPLE
   .\tools\setup\Publish-PimInvardiaRelease.ps1 -Version 2.4.496 -TenantId <tenant of the publisher app>          # plan
@@ -37,7 +39,11 @@ param(
     [string]$ClientId = '',
     [string]$CertThumbprint = '',
     [string]$KeyVault = '',
+    # NO-AZ-SHIPPED-SETUP-1: the vault is read over REST by name -- accepted for the existing callers, no longer used
     [string]$KeyVaultSubscription = '',
+    [string]$KeyVaultClientId = '',
+    [string]$KeyVaultCertThumbprint = '',
+    [string]$KeyVaultTenantId = '',
     [string]$Endpoint = 'https://invardia.com',
     [string]$Audience = 'api://a5a57537-c847-482b-8878-9a229cbca61b',
     [ValidateSet('code')][string]$Kind = 'code',
@@ -95,9 +101,42 @@ param(
     # 3.1.71 J3 (re-review B5): -Ring on the PUBLISH call (no -Promote) carries no testGate -- REFUSED unless this switch is given
     [switch]$LegacyRingPublish
 )
+#Requires -Version 5.1
 if ($PlanCheck) { $CheckOnly = [switch]$true }
 $ErrorActionPreference = 'Stop'
 function Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
+function Get-PimKeyVaultSecretValue {
+    # NO-AZ-SHIPPED-SETUP-1 (3.1.93): one Key Vault secret over REST (no command-line tool, no module); '' when it cannot be read.
+    # The same read as Publish-PimInvardiaReleaseNotes.ps1.
+    param([Parameter(Mandatory)][string]$Vault, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Token)
+    try {
+        $u = "https://$Vault.vault.azure.net/secrets/$Name" + '?api-version=7.4'
+        $r = Invoke-RestMethod -Method GET -Uri $u -Headers @{ Authorization = "Bearer $Token" } -TimeoutSec 60
+        return "$($r.value)".Trim()
+    } catch { return '' }
+}
+function Resolve-PimPublisherIdentity {
+    # NO-AZ-SHIPPED-SETUP-1 (3.1.93): the publisher client id + certificate thumbprint -- passed, or read from -KeyVault over
+    # its REST API with a vault-reader token from PIM-Rest (-KeyVaultClientId + -KeyVaultCertThumbprint, certificate, in
+    # -KeyVaultTenantId (default -TenantId); else this host's managed identity). -KeyVaultSubscription is accepted and not
+    # needed: the REST read addresses the vault by name. PIM-Rest.ps1 must be loaded. -> @{ ClientId; CertThumbprint }
+    $cidOut = $ClientId; $thumbOut = $CertThumbprint
+    # an older caller still passes -KeyVaultSubscription (the az path's subscription): said once, never used, never an error
+    if ("$KeyVaultSubscription".Trim()) { Write-Host '  note: -KeyVaultSubscription is no longer needed (Key Vault is read over REST by its name) -- ignored' -ForegroundColor DarkGray }
+    if (-not $cidOut -or -not $thumbOut) {
+        # No vault is baked in (the source ships publicly): name it, or pass -ClientId and -CertThumbprint.
+        if (-not $KeyVault) { throw 'pass -ClientId and -CertThumbprint, or -KeyVault (with -KeyVaultClientId + -KeyVaultCertThumbprint, or on a host with a managed identity) to read them' }
+        $kvTenant = $TenantId
+        if ($KeyVaultTenantId) { $kvTenant = $KeyVaultTenantId.Trim() }
+        $kvToken = if ($KeyVaultClientId -and $KeyVaultCertThumbprint) { Get-PimRestToken -Resource 'https://vault.azure.net' -TenantId $kvTenant -ClientId $KeyVaultClientId -CertThumbprint $KeyVaultCertThumbprint -Force }
+                   else { Get-PimRestToken -Resource 'https://vault.azure.net' -TenantId $kvTenant -UseManagedIdentity -Force }
+        if (-not "$kvToken".Trim()) { throw "no token for Key Vault $KeyVault" }
+        if (-not $cidOut) { $cidOut = Get-PimKeyVaultSecretValue -Vault $KeyVault -Name 'invardia-publisher-clientid-pim-manager' -Token $kvToken }
+        if (-not $thumbOut) { $thumbOut = Get-PimKeyVaultSecretValue -Vault $KeyVault -Name 'invardia-publisher-thumbprint-pim-manager' -Token $kvToken }
+    }
+    if ($cidOut -notmatch '^[0-9a-fA-F-]{36}$' -or $thumbOut -notmatch '^[0-9a-fA-F]{40}$') { throw 'publisher client id / certificate thumbprint not found (Key Vault or parameters)' }
+    return @{ ClientId = $cidOut; CertThumbprint = $thumbOut }
+}
 function Test-PimImageOnlyCheckAccepted {
     <# PURE. IMAGE-ONLY-CHECK-OK (framework dry-run point 2b, Invardia 2026-11-28, main e78678bb4). -Body = the ring-call body,
        -CheckBody = the /check answer. A body that claims imageOnly is accepted ONLY when the answer's imageOnly.ok is the boolean
@@ -449,14 +488,9 @@ if ($Promote) {
     }
     # -CheckOnly passes the plan return to reach the dry-run check, and returns right after it (before any ring POST -- W5)
     if (-not $Apply) { if (-not $CheckOnly) { Write-Host "`nPLAN ONLY -- nothing was sent. With -Apply: POST $purl $($pBody | ConvertTo-Json -Compress). -CheckOnly asks Invardia's dry-run check with the exact body." -ForegroundColor Yellow; return [pscustomobject]@{ promoted = $false; version = $Version; ring = $Ring; url = $purl; changedScopes = @($pScopes) } } }
-    if (-not $ClientId -or -not $CertThumbprint) {
-        if (-not $KeyVault -or -not $KeyVaultSubscription) { throw "pass -ClientId and -CertThumbprint, or -KeyVault and -KeyVaultSubscription to read them" }
-        $kvArgs = @('keyvault', 'secret', 'show', '--vault-name', $KeyVault, '--subscription', $KeyVaultSubscription, '--query', 'value', '-o', 'tsv')
-        if (-not $ClientId) { $ClientId = (& az @kvArgs --name 'invardia-publisher-clientid-pim-manager' 2>$null | Select-Object -Last 1).Trim() }
-        if (-not $CertThumbprint) { $CertThumbprint = (& az @kvArgs --name 'invardia-publisher-thumbprint-pim-manager' 2>$null | Select-Object -Last 1).Trim() }
-    }
-    if ($ClientId -notmatch '^[0-9a-fA-F-]{36}$' -or $CertThumbprint -notmatch '^[0-9a-fA-F]{40}$') { throw 'publisher client id / certificate thumbprint not found (Key Vault or parameters)' }
     . (Join-Path $sol 'engine\_shared\PIM-Rest.ps1')
+    $pubId = Resolve-PimPublisherIdentity
+    $ClientId = $pubId.ClientId; $CertThumbprint = $pubId.CertThumbprint
     $token = Get-PimRestToken -Resource $Audience -TenantId $TenantId -ClientId $ClientId -CertThumbprint $CertThumbprint -Force
     if (-not "$token".Trim()) { throw 'no token for the Invardia Back Office audience' }
     # Invardia 2026-10-16: a RING call carries the UNION from the ring's CURRENT version to the target (the publish call keeps
@@ -668,15 +702,9 @@ if (-not $Apply) {
 }
 
 Step 'publisher identity (certificate, from Key Vault unless passed)'
-if (-not $ClientId -or -not $CertThumbprint) {
-    # No vault or subscription is baked in (the source ships publicly): name them, or pass -ClientId and -CertThumbprint.
-    if (-not $KeyVault -or -not $KeyVaultSubscription) { throw "pass -ClientId and -CertThumbprint, or -KeyVault and -KeyVaultSubscription to read them" }
-    $kvArgs = @('keyvault', 'secret', 'show', '--vault-name', $KeyVault, '--subscription', $KeyVaultSubscription, '--query', 'value', '-o', 'tsv')
-    if (-not $ClientId) { $ClientId = (& az @kvArgs --name 'invardia-publisher-clientid-pim-manager' 2>$null | Select-Object -Last 1).Trim() }
-    if (-not $CertThumbprint) { $CertThumbprint = (& az @kvArgs --name 'invardia-publisher-thumbprint-pim-manager' 2>$null | Select-Object -Last 1).Trim() }
-}
-if ($ClientId -notmatch '^[0-9a-fA-F-]{36}$' -or $CertThumbprint -notmatch '^[0-9a-fA-F]{40}$') { throw 'publisher client id / certificate thumbprint not found (Key Vault or parameters)' }
 . (Join-Path $sol 'engine\_shared\PIM-Rest.ps1')
+$pubId = Resolve-PimPublisherIdentity
+$ClientId = $pubId.ClientId; $CertThumbprint = $pubId.CertThumbprint
 $token = Get-PimRestToken -Resource $Audience -TenantId $TenantId -ClientId $ClientId -CertThumbprint $CertThumbprint -Force
 if (-not "$token".Trim()) { throw 'no token for the Invardia Back Office audience' }
 

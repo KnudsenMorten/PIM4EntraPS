@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Framework 12.7 SCRIPT-DOC-1 + 12.10 item 11 -- the ONE place that knows where a PIM script's documentation page,
@@ -19,6 +18,7 @@
     manifest tools\setup\script-docs\<Script>.doc.json, a .LINK to its page, the Documentation line, -WhatIf, and a
     -WhatIf run case under tests\script-docs\.
 #>
+#Requires -Version 5.1
 
 # --- the constants (Invardia confirmed 2026-10-09: page = <base><Script>/ with a trailing slash; index = <base>) -------
 $script:PimScriptDocBaseUrl     = 'https://invardia.com/docs/pim/scripts/'

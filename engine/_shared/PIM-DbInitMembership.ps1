@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM DBINIT-MEMBERSHIP (framework 4.5 point 5, owner via Invardia 2026-11-05) -- the database job's identity (id-pim-dbinit)
@@ -38,6 +37,7 @@
     memberships (Test-PimDbInitJob Z3) and is loaded by setup scripts a customer runs (Test-PimScriptDocs B2).
     Never starts a job. Never throws (every caller-facing function). ASCII only; PS 5.1 + 7; no modules, no az.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimDbInitMembershipRenewDays { <# PURE. A time-limited membership is renewed when it ends within this many days (a literal). #> return 30 }

@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Inactivity sweep for privileged admins (REQUIREMENTS §25c "Inactivity
     auto-disable sweep" / DESIGN §17.18 step 4). PURE, offline, unit-testable
@@ -36,6 +35,7 @@
     PowerShell 5.1 safe: no ?./??, no ternary; nullable dates handled explicitly;
     List[object] materialised with .ToArray() (never @()-wrapped).
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 

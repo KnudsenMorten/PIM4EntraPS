@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     The CADENCE of the two MSP jobs, set in the Manager's Job schedule and decided by each job itself:
@@ -40,6 +39,7 @@
     injected (-ReadValues, -CompareAndSet, -Write, -ArmGet), so the offline tests drive the real code with the store and
     ARM stubbed. ASCII only; PS 5.1 + 7.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 $script:PimJobCadenceTriggerMinutes   = 5      # the job's cron: '*/5 * * * *'

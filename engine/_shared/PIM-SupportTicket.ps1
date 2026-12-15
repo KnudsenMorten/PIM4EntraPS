@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   100.91 / 100.79 (4a) -- "GET SUPPORT": PIM Manager opens a support ticket at Invardia, from the Manager SERVER.
@@ -26,6 +25,7 @@
   Everything is PURE or takes its I/O as a seam (-Http, -GetSetting, -GetRunLog), like PIM-LicenceRequest.ps1. Plain
   scriptblocks only -- never .GetNewClosure() (a closure cannot see the dot-sourced store functions).
 #>
+#Requires -Version 5.1
 
 $script:PimSupportEndpoint   = 'https://invardia.com/api/mcp/v1'
 $script:PimSupportKeyHeader  = 'X-Invardia-Install-Key'

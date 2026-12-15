@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Verifies a PIM Manager installation at the end of the install (and any time later): it reads every result an install must leave behind, repairs what can be repaired, prints one table with the fix for each line, and refuses "done" when a required line fails.
@@ -132,6 +130,8 @@ param(
     [scriptblock]$EngineAzureArm,
     [object]$EngineAzureRows
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 . (Join-Path $here '_PimInstallVerify.ps1')

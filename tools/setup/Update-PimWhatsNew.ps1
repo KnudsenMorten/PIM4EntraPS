@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 <#
 .SYNOPSIS
     WHATS-NEW-1 (framework REQUIREMENTS "## WHATS-NEW-1"): after a whats-new/<version>.json is added or changed, refresh
@@ -16,6 +15,7 @@
     pwsh -NoProfile -File tools\setup\Update-PimWhatsNew.ps1
 #>
 [CmdletBinding()] param([string]$SolutionRoot = '')
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 if (-not "$SolutionRoot".Trim()) { $SolutionRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $dir = Join-Path $SolutionRoot 'whats-new'

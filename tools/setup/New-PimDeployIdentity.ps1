@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Create (or find) the DEPLOY identity a first deploy needs, and hand back the three forms of it
@@ -64,6 +63,7 @@ param(
     [switch]$GrantGraph,
     [switch]$Apply
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimDeployGraph.ps1')
 # 100.41 (framework 12.17 NO-AZ): Graph + ARM REST through PIM-Rest's one token client (engine/_shared/PIM-ArmSetup.ps1).

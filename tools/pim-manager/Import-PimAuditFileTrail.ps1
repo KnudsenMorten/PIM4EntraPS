@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     §36.3 phase 1b -- ONE-SHOT import of the retired filesystem audit trail
     (output/audit/pim-audit-<yyyyMM>.jsonl) into pim.AuditEvents, then archive the files.
@@ -58,6 +57,7 @@ param(
     [string] $ConnectionString,
     [switch] $KeepFiles
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 

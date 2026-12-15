@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM 100.166 (a) / framework 12.24 -- the UPDATER's half of "pull / publish read their own run status": existing jobs
@@ -7,6 +6,7 @@
     which must not carry a role-assignment they never run (Test-PimScriptDocs B2). Needs PIM-TenantSizing.ps1 (its ACA api
     version) and PIM-ArmContainerApps.ps1 (Invoke-PimArmBusyRetry) loaded first. ASCII only; PS 5.1 + 7.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimJobSelfReaderAssignmentName {

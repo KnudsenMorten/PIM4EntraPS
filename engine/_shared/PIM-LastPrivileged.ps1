@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM 100.72 (7) / framework DOCS/REQUIREMENTS.md 12.21: BLOCK (+ APPROVE) any change that would remove the LAST Global
@@ -22,6 +21,7 @@
     SuperAdmin left nobody could release it, approve it or undo it). Add another SuperAdmin first.
   ASCII only (PS 5.1 reads a file without a BOM as CP1252).
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 

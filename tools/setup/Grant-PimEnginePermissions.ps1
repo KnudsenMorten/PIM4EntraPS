@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
     Give the PIM Manager engine identity the Microsoft Graph (and other API) application permissions and Azure role
@@ -95,6 +93,8 @@ param(
     [switch]$PlanOnly,
     [switch]$PassThru
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimEnginePermissions.ps1')
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')

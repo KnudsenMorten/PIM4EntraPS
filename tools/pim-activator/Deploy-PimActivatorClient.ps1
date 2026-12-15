@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Installs the PIM Activator browser extension on this machine (Edge, Chrome or both) through local Chromium enterprise policy in the registry -- force-install, install source, extension settings and the tenant catalog -- for servers and machines without Intune; -Uninstall removes only what it wrote.
@@ -294,6 +292,8 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')]
     [switch]$Uninstall
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 

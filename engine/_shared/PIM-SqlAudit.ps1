@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SECPACK-SQL-AUDIT (owner 2026-10-23 wizard, "SQL auditing at install"): the install's SQL server audits to the install's
@@ -44,6 +43,7 @@
     Returns @{ ok; changed; warnings; lines = @(@{ id; level = info | changed | warn; text }); workspaceId; foreignTarget }.
     NEVER throws.
 #>
+#Requires -Version 5.1
 
 $script:PimSqlAuditSettingName = 'pim-sql-audit'
 

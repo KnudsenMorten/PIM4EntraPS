@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     KV-POLICY-DENIED-PRIVATE / framework installer rule 11 (Invardia 2026-11-03) -- a PRIVATE install's Key Vault is private.
@@ -23,6 +22,7 @@
     No module, no az: -Arm is the caller's ARM client, param([string]$Method, [string]$Path, [object]$Body) with the path's own
     api-version; a GET of something that is not there answers $null.
 #>
+#Requires -Version 5.1
 
 $script:PimKvRule11Zone = 'privatelink.vaultcore.azure.net'
 $script:PimKvApi = 'api-version=2023-07-01'

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     The rules of Import-PimEnvironmentBackup.ps1 -- PURE (no SQL, no network), so they are tested offline
@@ -28,6 +27,7 @@
     BACKUPS: a snapshot id the target lacks is inserted.
     CHANGE QUEUE: never imported -- an old environment's queued work must not run again (reported by status).
 #>
+#Requires -Version 5.1
 
 $script:PimImportNeverCopyExact = @(
     'License', 'MailSender', 'ManagerUrl', 'UpdateState', 'SchedulerTriggers', 'SchedulerTickJobId', 'JobRunHistory',

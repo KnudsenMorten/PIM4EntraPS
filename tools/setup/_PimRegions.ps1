@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     The hosting-region checks every entry point runs BEFORE anything is created. THE CUSTOMER DECIDES THE REGION.
@@ -23,6 +22,8 @@
       distance over the subscription's locations' latitude / longitude) where every service is offered and Azure SQL's
       capability is confirmed.
 #>
+
+#Requires -Version 5.1
 
 function Test-PimSetupRegion {
     # PURE. '' when -Location is a plausible Azure region name, else the customer-language reason it is refused.

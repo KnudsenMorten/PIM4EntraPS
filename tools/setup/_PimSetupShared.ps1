@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Shared helpers for the PIM4EntraPS setup/deploy family (container / VM / MSP /
     engine app-registration).
@@ -44,6 +43,7 @@
     RSA.ImportFromPem, no PS7-only members). No real tenant/subscription/customer
     values are baked in -- callers pass them.
 #>
+#requires -Version 5.1
 
 # The PURE image-reference helpers (Test-PimImageDigest / New-PimImageReference /
 # Test-PimImageDeployed). Kept in engine/_shared because the deploy scripts, the update
@@ -66,11 +66,8 @@
 if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-Rest.ps1') }
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ArmSetup.ps1') }
 
-# The guarded `az` shadow -- kept ONLY for the setup scripts that still call az themselves (the 100.41 remainder, listed
-# in tests/_shared/no-az-allowlist.json); nothing in THIS file invokes az any more. az writes ordinary WARNINGS to stderr,
-# and under $ErrorActionPreference='Stop' PowerShell 5.1 makes any such write terminating. See _PimAz.ps1.
-# 🪤 A script that calls az BEFORE dot-sourcing this file is not covered -- such scripts load _PimAz.ps1 themselves.
-. (Join-Path $PSScriptRoot '_PimAz.ps1')
+# NO-AZ-SHIPPED-SETUP-1 (3.1.93): the guarded az shadow (_PimAz.ps1) is gone -- no shipped file invokes az any more
+# (tests/Test-PimNoAzWholeTree.ps1 fails on any az CommandAst anywhere in the solution outside tests/).
 
 # 100.62 (owner 2026-10-10, "customer decide region"): THE CUSTOMER DECIDES THE REGION. The BUG-299 three-region allow-list
 # and the France denial are gone -- data residency is the customer's. _PimRegions.ps1 holds the offline name check

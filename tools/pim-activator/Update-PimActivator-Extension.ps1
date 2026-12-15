@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Trigger a PIM Activator extension update on the local browser.
 
@@ -31,7 +30,7 @@
     want to manually kill processes, evict the cached CRX, wait hours
     for the update poll, etc.
 
-.WARNING (2026-06-09 incident)
+WARNING (2026-06-09 incident)
     Earlier versions of this script ran TWO destructive actions on every
     "flush" invocation: (1) rewrote <profile>\Preferences + Secure
     Preferences via a PS 5.1 ConvertFrom-Json / ConvertTo-Json round-trip,
@@ -49,7 +48,7 @@
 
     A casual re-run can no longer destroy profile data.
 
-.WARNING (2026-06-10 incident)
+WARNING (2026-06-10 incident)
     A second profile-loss event: Chrome's Local State (the JSON registry
     at <User Data>\Local State -- one level above \Default) ended up
     reset to a near-empty form during a flush run, and Chrome forgot
@@ -158,6 +157,7 @@ param(
     # know the published CRX is right and the check cannot run (e.g. offline).
     [switch]$SkipCrxKeyCheck
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $EXT_ID    = 'eheocihmlppcophaeakmdenhgcookkab'

@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   §95.4 -- the Pro UPDATE CLIENT: a Pro install takes its updates from Invardia's update platform, and claims the
   install key that authorises it. Contract: Invardia docs/design/PRO-UPDATE-PLATFORM.md §10-11 (FROZEN 2026-10-04).
@@ -29,6 +28,7 @@
   🔒 OFF by default twice over: the claim needs the feature 'updates.invardia'; the pull needs PIM_UPDATE_SOURCE=invardia
      on the update job (Deploy-PimUpdateJob -UpdateSource Invardia). Community installs keep their GitHub / pim-src source.
 #>
+#Requires -Version 5.1
 
 $script:PimInvardiaProduct = 'pim-manager'
 $script:PimInvardiaDefaultBase = 'https://invardia.com'

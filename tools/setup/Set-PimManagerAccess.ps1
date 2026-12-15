@@ -1,6 +1,4 @@
-﻿#Requires -Version 5.1
-
-<#
+﻿<#
 .SYNOPSIS
   Sets who may use PIM Manager and at what level (Reader, Admin, SuperAdmin or Delegated) by writing the
   ManagerAccess setting in the environment's store: it merges with what is stored, refuses a model with no
@@ -66,6 +64,8 @@ param(
     [switch]$AllowNoSuperAdmin,
     [string]$OutFile
 )
+
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath

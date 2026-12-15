@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     TEST-09 -- does what is RUNNING match what this environment is APPROVED to run? Reports
     version drift between the deployed container images and the version the environment's
@@ -102,6 +101,7 @@ param(
     [int]$MaxAgeDays = 45,
     [switch]$Quiet
 )
+#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 # 100.41 (framework 12.17 NO-AZ): the live half reads ARM + the registry over REST through PIM-Rest's ONE token client
 # (engine/_shared/PIM-ArmSetup.ps1) -- no az CLI, so no az stderr noise to misread as "cannot read the deployed image".

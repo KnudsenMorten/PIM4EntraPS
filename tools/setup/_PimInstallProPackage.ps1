@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PRO-PACKAGE-FROM-INVARDIA (2026-11-03; framework INSTALL-1 "github should be for community only" / "pro installs from
@@ -25,6 +24,7 @@
     !!! THE ANSWER'S SHAPE IS NOT FINAL. Invardia sends the exact fields and status codes when the route is live; until then
     ConvertFrom-PimInstallProPackageAnswer (below) reads the updater's manifest shape. It is the ONE place to change.
 #>
+#Requires -Version 5.1
 
 . (Join-Path $PSScriptRoot '../../engine/_shared/InvardiaUpdate.verify.ps1')
 . (Join-Path $PSScriptRoot '_PimLoopbackAnswer.ps1')

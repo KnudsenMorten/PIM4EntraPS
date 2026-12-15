@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     71.18 -- run ONE step of the one-shot MSP build (Invoke-PimMspBuild.ps1) in its own process, on the host the step
@@ -17,6 +16,7 @@ param(
     [Parameter(Mandatory)][string]$ArgsFile,
     [string]$OutFile
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $spec = Get-Content -LiteralPath $ArgsFile -Raw | ConvertFrom-Json
 $splat = @{}

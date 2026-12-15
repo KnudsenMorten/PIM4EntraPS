@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 100.31 / framework DOCS/REQUIREMENTS.md 12.15 TENANT-SIZING-1 -- PIM's engine jobs are sized for
@@ -49,6 +48,7 @@
 
     Everything here is PURE except Get-PimTenantObjectCounts, whose Graph read is a scriptblock seam. PS 5.1 + 7, no modules.
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 

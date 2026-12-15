@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 <#
 .SYNOPSIS
     WHATS-NEW-1 (framework point 4): the release hand-over's whats-new part -- every release's <version>.json plus a
@@ -19,6 +18,7 @@
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version,   # <release>.N = an image-only patch (SEC-LANE-1)
     [Parameter(Mandatory)][string]$OutDir
 )
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $src = Join-Path $sol 'whats-new'

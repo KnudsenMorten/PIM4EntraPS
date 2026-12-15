@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Report every credential a PIM environment depends on, with days remaining. Read-only.
 
@@ -42,6 +41,7 @@ param(
     [int]$WarnDays = 60,
     [int]$FailDays = 21
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 
 # 100.41 (framework 12.17 NO-AZ): ARM + Graph REST through PIM-Rest's one token client (engine/_shared/PIM-ArmSetup.ps1).

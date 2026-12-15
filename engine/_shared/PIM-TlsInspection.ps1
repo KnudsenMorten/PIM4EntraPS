@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PRIVATE-NO-TLS-INSPECT-1 (framework, owner 2026-12-07: "it is due to tls inspection, tell pim + invardia the cause").
@@ -29,6 +28,7 @@
     PURE apart from Invoke-PimTlsHandshakeProbe (one TCP connect + TLS handshake, nothing sent) and the ARM reads of
     Resolve-PimTlsSourceSubnetLabel (through a seam). PS 5.1 + 7, no modules, ASCII only.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimNoTlsInspectionHosts {

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     WEB-TRIM-1 (REQUIREMENTS 102, owner 2026-11-16 "Auto-remove excess") -- on EVERY update the updater trims the
@@ -64,6 +63,7 @@
       New-PimWebTrimMailPayload          the run's findings -> ONE queued notify-mail payload (alert-notice)
       Invoke-PimWebIdentityTrim          the step (read, classify, remove what may be removed, read back, report)
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 function Get-PimWebTrimGraphAppId { <# PURE. LITERAL. Microsoft Graph's application id. #> return '00000003-0000-0000-c000-000000000000' }
 function Get-PimWebTrimSettingName { <# PURE. LITERAL. The pim.Settings row this step remembers its reported items in. #> return 'WebIdentityTrim' }

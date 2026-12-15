@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     WAKE-1 (framework SECURE-WEB-1 point 1, 3.1.26) -- the in-container entry point of the wake job (caj-pim-wake).
@@ -22,6 +21,7 @@
 #>
 [CmdletBinding()]
 param([string]$StorageAccount = "$($env:PIM_WAKE_STORAGE)")
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 function JobLog { param([string]$m, [string]$lvl = 'INFO') Write-Host ("[{0}] [wake-job] [{1}] {2}" -f ([datetime]::UtcNow.ToString('o')), $lvl, $m) }
 

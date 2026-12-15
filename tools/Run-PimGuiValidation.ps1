@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     REAL-BROWSER (headless chromium) GUI validation gate for the PIM4EntraPS
@@ -61,6 +60,7 @@ param(
     [switch]$KeepServer,
     [switch]$SkipInstall
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here       = Split-Path -Parent $MyInvocation.MyCommand.Path           # ...\tools

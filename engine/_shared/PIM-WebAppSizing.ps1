@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   WEBAPP-ONDEMAND-1 point 4 (framework; owner 2026-12-04 via Invardia: "make sure all solutions report it daily") -- the
@@ -24,6 +23,7 @@
        memory <= 512 GiB, minReplicas int 0..30); a value outside them is left out, never sent.
   PURE except Save-PimWebAppSizingFact, whose store calls are seams. ASCII; PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimWebAppSizingSettingName { <# PURE. LITERAL. The pim.Settings row the updater records the fact in. #> return 'WebAppSizingFact' }
@@ -190,6 +190,192 @@ function Get-PimWebAppAlwaysOn {
     return $null
 }
 
+# ---- WEBAPP-IDLE-PROOF-1 (framework WEBAPP-ONDEMAND-1 v3 point 9 / HEARTBEAT-FIELDS v9, live on Invardia 1.0.1831) ----------
+# Two optional SOFT Sizing keys:
+#   webAppAlwaysOnSource  default | install | settings (support is never sent by PIM: no Support-app path sets the choice) --
+#                         where the 24x7 / on-demand choice came from: the stored setting 'WebAppAlwaysOn' -> settings; else
+#                         the app's tag invardia-webapp-alwayson (the install parameter -WebAppAlwaysOn) -> install; else the
+#                         product default -> default. The same order as Resolve-PimWebAppAlwaysOn. With webAppAlwaysOn only.
+#   webAppIdleHours24h    0..24 -- the updater's DAILY read of the Manager's ARM metric Replicas (PT1H, Minimum, the 24 h before
+#                         the read): the hours whose minimum was 0. Recorded in pim.Settings 'WebAppIdleFact' (its own row:
+#                         the sizing fact is rewritten from ARM on every change and would drop it). Repeated on every Sizing
+#                         heartbeat while the reading is under 26 h old; LEFT OUT (never 0) when the read failed / was refused
+#                         (a failed read replaces the reading, so the repeat stops), within 24 h after the install, and within
+#                         24 h after a change of webAppAlwaysOn (a reading taken before change + 24 h is never sent).
+# The read uses the Contributor the updater already holds on the PIM resource group (it covers Microsoft.Insights/metrics/read
+# on the app) -- no new right. The ARM call is the caller's seam (-ReadMetrics); this library makes none of its own.
+function Get-PimWebAppIdleSettingName { <# PURE. LITERAL. The pim.Settings row of the idle reading. #> return 'WebAppIdleFact' }
+function Get-PimWebAppIdleMaxAgeHours { <# PURE. LITERAL. A reading is repeated while it is younger than this (framework: 26 h). #> return 26 }
+function Get-PimWebAppIdleQuietHours { <# PURE. LITERAL. No reading for this long after an install / a change of webAppAlwaysOn. #> return 24 }
+function Get-PimWebAppIdleReadEveryHours { <# PURE. LITERAL. The daily read: due again after this long (24 h less one 15-minute slot). #> return 23.75 }
+function Get-PimWebAppAlwaysOnSources { <# PURE. LITERAL. Invardia's closed list (HEARTBEAT-FIELDS v9). #> return @('default', 'install', 'settings', 'support') }
+
+function ConvertTo-PimWebAppSizingFlag {
+    <# PURE. true / false (1/0, yes/no, on/off, a JSON-quoted word, a [bool]) -> $true / $false; anything else -> $null. #>
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value -or $Value -is [System.DBNull]) { return $null }
+    if ($Value -is [bool]) { return [bool]$Value }
+    $t = "$Value".Trim().Trim('"').Trim()
+    if ($t -match '^(?i)(true|1|yes|on)$') { return $true }
+    if ($t -match '^(?i)(false|0|no|off)$') { return $false }
+    return $null
+}
+
+function Get-PimWebAppAlwaysOnSource {
+    <# PURE. The setting (raw) + the app's tag -> settings | install | default (Resolve-PimWebAppAlwaysOn's order). #>
+    param([AllowNull()][object]$Setting, [AllowNull()][string]$Tag = '')
+    if ($null -ne (ConvertTo-PimWebAppSizingFlag $Setting)) { return 'settings' }
+    if ($null -ne (ConvertTo-PimWebAppSizingFlag $Tag)) { return 'install' }
+    return 'default'
+}
+
+function Get-PimWebAppIdleMetricsPath {
+    <# PURE. The ARM metrics read for the app: Replicas, PT1H, Minimum, the 24 h ending at -ToUtc. '' without an app id. #>
+    param([AllowNull()][string]$AppId, [Parameter(Mandatory)][datetime]$ToUtc)
+    $id = "$AppId".Trim().TrimEnd('/')
+    if ($id -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.App/containerApps/[^/?]+$') { return '' }
+    $to = $ToUtc.ToUniversalTime(); $from = $to.AddHours(-24)
+    $ts = '{0}/{1}' -f $from.ToString('yyyy-MM-ddTHH:mm:ssZ'), $to.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    return "$id/providers/Microsoft.Insights/metrics?api-version=2023-10-01&metricnames=Replicas&interval=PT1H&aggregation=Minimum&timespan=$ts"
+}
+
+function ConvertFrom-PimWebAppIdleMetrics {
+    <#
+      PURE. ARM's metrics answer -> @{ ok; idleHours (0..24 or $null); reason }. Per hour (timeStamp) the minimum of Replicas;
+      with more than one series the hour counts as idle only when EVERY series' minimum is 0. An hour without a minimum is not
+      counted. No data point with a minimum at all = not ok (never a 0).
+    #>
+    param([AllowNull()][object]$Answer)
+    $a = ConvertFrom-PimWebAppSizingStored $Answer
+    if ($null -eq $a) { return @{ ok = $false; idleHours = $null; reason = 'no metrics answer' } }
+    $byHour = @{}
+    foreach ($m in @(Get-PimWebAppSizingProp $a 'value')) {
+        if ($null -eq $m) { continue }
+        foreach ($s in @(Get-PimWebAppSizingProp $m 'timeseries')) {
+            if ($null -eq $s) { continue }
+            foreach ($d in @(Get-PimWebAppSizingProp $s 'data')) {
+                if ($null -eq $d) { continue }
+                $mn = ConvertTo-PimWebAppSizingNumber (Get-PimWebAppSizingProp $d 'minimum')
+                $tt = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $d 'timeStamp')
+                if ($null -eq $mn -or $null -eq $tt) { continue }
+                $k = $tt.ToString('yyyy-MM-ddTHH:mm:ssZ')
+                if (-not $byHour.ContainsKey($k) -or $mn -gt $byHour[$k]) { $byHour[$k] = $mn }
+            }
+        }
+    }
+    if ($byHour.Count -eq 0) { return @{ ok = $false; idleHours = $null; reason = 'the metric Replicas returned no data' } }
+    $keys = @($byHour.Keys | Sort-Object | Select-Object -Last 24)
+    $n = @($keys | Where-Object { $byHour[$_] -eq 0 }).Count
+    return @{ ok = $true; idleHours = [int]$n; reason = '' }
+}
+
+function Test-PimWebAppIdleReadDue {
+    <#
+      PURE. Is the daily read due? Never within 24 h after the install (-InstalledUtc) or after a change of webAppAlwaysOn
+      (-ChangedUtc). Else due when there is no reading, the last read (ok or not) is a day old, or the last reading was taken
+      before change + 24 h (the first new reading comes on the first read at least 24 h after the change).
+    #>
+    param([AllowNull()][object]$Previous, [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][object]$InstalledUtc = $null, [AllowNull()][object]$ChangedUtc = $null)
+    $now = $NowUtc.ToUniversalTime(); $q = Get-PimWebAppIdleQuietHours
+    $inst = Get-PimWebAppSizingUtc $InstalledUtc; $chg = Get-PimWebAppSizingUtc $ChangedUtc
+    if ($inst -and $now -lt $inst.AddHours($q)) { return @{ due = $false; reason = 'less than 24 h since the install' } }
+    if ($chg -and $now -lt $chg.AddHours($q)) { return @{ due = $false; reason = 'less than 24 h since webAppAlwaysOn changed' } }
+    $p = ConvertFrom-PimWebAppSizingStored $Previous
+    $last = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $p 'readUtc')
+    if ($null -eq $last) { return @{ due = $true; reason = 'no reading yet' } }
+    if ($chg -and $last -lt $chg.AddHours($q)) { return @{ due = $true; reason = 'the last reading is from before the change' } }
+    if ($last -gt $now -or ($now - $last).TotalHours -ge (Get-PimWebAppIdleReadEveryHours)) { return @{ due = $true; reason = 'daily' } }
+    return @{ due = $false; reason = 'read today' }
+}
+
+function Invoke-PimWebAppIdleRead {
+    <#
+      THE UPDATER'S DAILY STEP (WEBAPP-IDLE-PROOF-1). -App = the Manager app this run already read (and applied); -ReadMetrics
+      { param($Path) } = the ARM read (GET; throws on an error); -GetSetting / -SetSetting = the store seams. Records
+      pim.Settings 'WebAppIdleFact' { readUtc; ok; idleHours; reason; alwaysOn; changedUtc; installedUtc }:
+        alwaysOn    what the app runs now (minReplicas >= 1); a different value than the recorded one = a CHANGE: changedUtc = now
+        installedUtc the app's systemData.createdAt
+      A failed / refused read is recorded as ok = false WITH the time, so the repeat stops (never a 0). NEVER throws, never
+      prints: returns @{ ran; ok; idleHours; reason; written }.
+    #>
+    param([AllowNull()][object]$App, [scriptblock]$ReadMetrics, [scriptblock]$GetSetting, [scriptblock]$SetSetting, [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = @{ ran = $false; ok = $false; idleHours = $null; reason = ''; written = $false }
+    try {
+        $now = $NowUtc.ToUniversalTime()
+        if ($null -eq $App) { $out.reason = 'the Manager app was not read this run'; return $out }
+        if (-not $SetSetting) { $out.reason = 'no store'; return $out }
+        $prev = $null
+        if ($GetSetting) { try { $prev = ConvertFrom-PimWebAppSizingStored (& $GetSetting (Get-PimWebAppIdleSettingName)) } catch { $prev = $null } }
+        $props = Get-PimWebAppSizingProp $App 'properties'
+        $minR = ConvertTo-PimWebAppSizingInt (Get-PimWebAppSizingProp (Get-PimWebAppSizingProp (Get-PimWebAppSizingProp $props 'template') 'scale') 'minReplicas')
+        if ($null -eq $minR -and $null -ne (Get-PimWebAppSizingProp $props 'template')) { $minR = 0 }   # no minReplicas on a template = 0 (what Container Apps uses)
+        $curOn = $(if ($null -eq $minR) { $null } else { [bool]($minR -ge 1) })
+        $prevOn = ConvertTo-PimWebAppSizingFlag (Get-PimWebAppSizingProp $prev 'alwaysOn')
+        $chg = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $prev 'changedUtc')
+        $changedNow = ($null -ne $curOn -and $null -ne $prevOn -and $curOn -ne $prevOn)
+        if ($changedNow) { $chg = $now }
+        $inst = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp (Get-PimWebAppSizingProp $App 'systemData') 'createdAt')
+        $iso = { param($t) if ($t) { $t.ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null } }
+        $rec = [ordered]@{ readUtc = (Get-PimWebAppSizingProp $prev 'readUtc'); ok = [bool](ConvertTo-PimWebAppSizingFlag (Get-PimWebAppSizingProp $prev 'ok'))
+                           idleHours = (ConvertTo-PimWebAppSizingInt (Get-PimWebAppSizingProp $prev 'idleHours')); reason = "$(Get-PimWebAppSizingProp $prev 'reason')"
+                           alwaysOn = $(if ($null -ne $curOn) { $curOn } else { $prevOn }); changedUtc = (& $iso $chg); installedUtc = (& $iso $inst) }
+        $rt = Get-PimWebAppSizingUtc $rec.readUtc; $rec.readUtc = (& $iso $rt)
+        $due = Test-PimWebAppIdleReadDue -Previous $prev -NowUtc $now -InstalledUtc $inst -ChangedUtc $chg
+        if ($due.due) {
+            $out.ran = $true
+            $path = Get-PimWebAppIdleMetricsPath -AppId "$(Get-PimWebAppSizingProp $App 'id')" -ToUtc $now
+            $res = $null
+            if (-not $path) { $res = @{ ok = $false; idleHours = $null; reason = 'the Manager app carries no resource id' } }
+            elseif (-not $ReadMetrics) { $res = @{ ok = $false; idleHours = $null; reason = 'no metrics reader' } }
+            else {
+                try { $res = ConvertFrom-PimWebAppIdleMetrics (& $ReadMetrics $path) }
+                catch {
+                    $m = ((("$($_.Exception.Message)") -split "`n")[0]).Trim()
+                    if ($m.Length -gt 180) { $m = $m.Substring(0, 180) }
+                    $why = $(if ($m -match '(?i)\b403\b|AuthorizationFailed|Forbidden') { "refused (403) -- the updater's existing rights do not cover the metrics read: $m" } else { "the metrics read failed: $m" })
+                    $res = @{ ok = $false; idleHours = $null; reason = $why }
+                }
+            }
+            $rec.readUtc = $now.ToString('yyyy-MM-ddTHH:mm:ssZ'); $rec.ok = [bool]$res.ok
+            $rec.idleHours = $(if ($res.ok) { [int]$res.idleHours } else { $null }); $rec.reason = "$($res.reason)"
+            $out.ok = [bool]$res.ok; $out.idleHours = $rec.idleHours; $out.reason = $rec.reason
+        } else { $out.reason = "$($due.reason)" }
+        $instPrev = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $prev 'installedUtc')
+        if ($due.due -or $changedNow -or $null -eq $prev -or "$(& $iso $instPrev)" -ne "$($rec.installedUtc)" -or ($null -eq $prevOn -and $null -ne $curOn)) {
+            & $SetSetting (Get-PimWebAppIdleSettingName) ([pscustomobject]$rec | ConvertTo-Json -Depth 3 -Compress)
+            $out.written = $true
+        }
+        return $out
+    } catch {
+        $out.reason = "not recorded ($((("$($_.Exception.Message)") -split "`n")[0]))"
+        return $out
+    }
+}
+
+function Get-PimWebAppIdleHeartbeatValue {
+    <#
+      PURE. The recorded reading -> webAppIdleHours24h as [int] 0..24, or $null = LEFT OUT (never 0 on doubt): no fact, a
+      failed / refused read, a reading 26 h old or older (or from the future), within 24 h after the install or a change of
+      webAppAlwaysOn (now or the reading), or a reading taken before change + 24 h. A value outside 0..24 / not whole = $null.
+    #>
+    param([AllowNull()][object]$IdleFact, [datetime]$NowUtc = [datetime]::UtcNow)
+    $f = ConvertFrom-PimWebAppSizingStored $IdleFact
+    if ($null -eq $f) { return $null }
+    if ((ConvertTo-PimWebAppSizingFlag (Get-PimWebAppSizingProp $f 'ok')) -ne $true) { return $null }
+    $now = $NowUtc.ToUniversalTime(); $q = Get-PimWebAppIdleQuietHours
+    $rt = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $f 'readUtc')
+    if ($null -eq $rt -or $rt -gt $now.AddMinutes(5) -or ($now - $rt).TotalHours -ge (Get-PimWebAppIdleMaxAgeHours)) { return $null }
+    foreach ($k in 'installedUtc', 'changedUtc') {
+        $t = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $f $k)
+        if ($t -and ($now -lt $t.AddHours($q) -or $rt -lt $t.AddHours($q))) { return $null }
+    }
+    $raw = Get-PimWebAppSizingProp $f 'idleHours'
+    if ($raw -is [bool]) { return $null }
+    $n = ConvertTo-PimWebAppSizingInt $raw
+    if ($null -eq $n -or $n -lt 0 -or $n -gt 24) { return $null }
+    return [int]$n
+}
+
 function New-PimUplinkSizingField {
     <#
       PURE. The recorded fact (pim.Settings 'WebAppSizingFact', text or object) -> the heartbeat's Sizing value, or $null
@@ -198,7 +384,10 @@ function New-PimUplinkSizingField {
     # -Setting (3.1.84): pim.Settings 'WebAppAlwaysOn' as stored. Framework WEBAPP-ONDEMAND-1 point 4 reports THE SETTING as
     # Sizing.webAppAlwaysOn, so a stored true / false wins (Invardia's webapp-ondemand-mismatch then compares the choice with
     # the running minReplicas); not set / unusable = the tag, else minReplicas (an install that never chose: what it runs).
-    param([AllowNull()][object]$Fact, [AllowNull()][object]$Setting = $null)
+    # -IdleFact / -NowUtc (WEBAPP-IDLE-PROOF-1, 3.1.93): pim.Settings 'WebAppIdleFact' -> webAppIdleHours24h (soft: left out on
+    # any doubt, Get-PimWebAppIdleHeartbeatValue); webAppAlwaysOnSource goes with webAppAlwaysOn. -IdleFields $false = neither.
+    param([AllowNull()][object]$Fact, [AllowNull()][object]$Setting = $null, [AllowNull()][object]$IdleFact = $null, [datetime]$NowUtc = [datetime]::UtcNow,
+          [bool]$IdleFields = $true)
     $f = ConvertFrom-PimWebAppSizingStored $Fact
     if ($null -eq $f) { return $null }
     $name = "$(Get-PimWebAppSizingProp $f 'name')".Trim()
@@ -221,6 +410,16 @@ function New-PimUplinkSizingField {
     $t = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $f 'readUtc')
     if ($t) { $out['countedUtc'] = $t.ToString('yyyy-MM-ddTHH:mm:ssZ') }
     if ($null -ne $on) { $out['webAppAlwaysOn'] = [bool]$on }
+    if ($IdleFields) {
+        # SOFT, each on its own: a value outside the closed list / 0..24 is left out ALONE, never the block (and never thrown)
+        if ($null -ne $on) {
+            try {
+                $src = Get-PimWebAppAlwaysOnSource -Setting $Setting -Tag "$(Get-PimWebAppSizingProp $f 'alwaysOnTag')"
+                if ((Get-PimWebAppAlwaysOnSources) -ccontains $src -and $src -cne 'support') { $out['webAppAlwaysOnSource'] = $src }
+            } catch { }
+        }
+        try { $idle = Get-PimWebAppIdleHeartbeatValue -IdleFact $IdleFact -NowUtc $NowUtc; if ($null -ne $idle) { $out['webAppIdleHours24h'] = [int]$idle } } catch { }
+    }
     if ($null -ne $item) { $out['items'] = [object[]]@([pscustomobject]$item) }
     return [pscustomobject]$out
 }

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     POST-ROLL SAFETY NET (PIM REQUIREMENTS 100.20; framework DOCS/REQUIREMENTS.md 12.1 SPEED RULE item 2): after a Manager
@@ -55,6 +54,7 @@ param(
     [string]$CertThumbprint = '',
     [scriptblock]$SmokeCommand = $null      # test seam: param($SmokeArgs) -> exit code
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 if ($EnvironmentsFile) {
     $list = @(Get-Content -LiteralPath $EnvironmentsFile -Raw | ConvertFrom-Json | ForEach-Object { $_ })

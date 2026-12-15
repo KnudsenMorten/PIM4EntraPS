@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     REQ 92 NET-2 -- rebuild a PIM environment that was built EXTERNAL so it is INTERNAL-ONLY (reachable only from its
@@ -67,6 +65,8 @@ param(
     [string]$HostingAccessCertThumbprint,
     [switch]$Apply
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 $null = Start-PimScriptRun -Script 'Rebuild-PimEnvInternal'

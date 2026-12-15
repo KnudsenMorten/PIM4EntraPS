@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
     Make a role-assignable security group (default grp-pim-sql-admins) the Microsoft Entra admin of a PIM Manager
@@ -109,6 +107,8 @@ param(
     # take the application this run signs in as out of the group again (its OWN membership only), read back
     [switch]$ReleaseOwnMembership
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Rest.ps1')   # the ONE token client (framework 12.17)
 . (Join-Path $PSScriptRoot '_PimSignedIn.ps1')                    # the sign-in rule: the Support session, else the browser

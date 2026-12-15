@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   Mint a self-signed certificate and attach it to an EXISTING engine SPN -- create or rotate.
 
@@ -56,6 +55,7 @@ param(
     [switch]$NewCertAlways,
     [string]$OutFile
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Validate a folder of v1 PIM CSV definition files BEFORE anything is imported (REQ-G).
@@ -52,6 +51,7 @@ param(
     [switch]$AsJson,
     [switch]$ShowAll
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-CsvImportCheck.ps1')
 

@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Set the PIM Manager SQL database to the right Standard tier with a 250 GB maximum size, and optionally pin its tier.
@@ -69,6 +67,8 @@ param(
     [ValidateRange(1, 120)][int]$ReadBackMinutes = 20,
     [ValidateRange(0, 300)][int]$PollSeconds = 20
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimMailSetup.ps1')
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')

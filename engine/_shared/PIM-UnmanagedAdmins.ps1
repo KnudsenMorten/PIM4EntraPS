@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     IMP-33 (2026-09-18) -- the unmanaged-admin REPORT: privileged accounts that exist in the directory but have NO
@@ -10,6 +9,8 @@
     offboard path into 'account-disable is OFF' (Test-PimManagerSql, measured 2026-09-18). Pure functions + one
     never-throwing save; nothing here decides or performs a disable. PIM-DisableGuard.ps1 dot-sources this file.
 #>
+
+#Requires -Version 5.1
 
 function Get-PimUnmanagedAdminSettingName { 'UnmanagedAdmins' }
 

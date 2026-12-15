@@ -37,7 +37,7 @@
     8. The updater carries the Manager's PIM_SqlServer / PIM_SqlDatabase and its identity gets a
        contained database user (the tick's grant path), so its schema step can verify a release.
 
-  Dot-source AFTER _PimAz.ps1 (the guarded az shadow). ASCII only: this file is read by Windows
+  ASCII only: this file is read by Windows
   PowerShell 5.1 on deploy hosts.
 #>
 

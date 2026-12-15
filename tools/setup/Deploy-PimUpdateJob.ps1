@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     §53 -- deploy the NIGHTLY UPDATER as an Azure Container Apps scheduled Job (`ca-pim-update`).
     ONE command. Idempotent. Cloud-only: no Windows host, no scheduled task, no VisualCron.
@@ -99,6 +98,7 @@ param(
     # first nightly run. Never replaces a real run record. This switch turns it off.
     [switch]$SkipUpdateStateSeed
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath
 # REQUIREMENTS 100.41 / framework 12.17 NO-AZ: every Azure call below is ARM / Graph / registry REST through

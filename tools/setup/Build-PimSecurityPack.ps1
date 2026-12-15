@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Build PIM Manager's CISO / security review pack (framework REQUIREMENTS 12.10 SECURITY-PACK-1) and hand it over to
@@ -50,6 +49,7 @@ param(
     [switch]$WriteSource,
     [switch]$NoHandover
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $SourceDir) { $SourceDir = Join-Path $solRoot 'docs\security-pack' }

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 100.116 (framework 4.1b) -- the Invardia Support app's STANDING access to the PIM database: its own
@@ -35,6 +34,8 @@
     -Sql   { param([string]$Query) }                         ONE scalar from the PIM database, a new sign-in each call
   Defaults are functions that return a literal (a $script: variable is $null in a child script scope).
 #>
+
+#Requires -Version 5.1
 
 function Get-PimSupportSqlUserDefaultName { return 'invardia-support' }
 # OPEN-01: the ONE role this file ever adds the Support app's user to -- the read role (the literal of

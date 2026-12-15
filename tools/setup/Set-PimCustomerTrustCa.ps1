@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Sets up, or removes, your company's CA certificate for PIM Manager, for a firewall that inspects TLS. Only with Invardia support. -WhatIf shows the plan first.
@@ -18,8 +16,8 @@
     5. Adds the certificate to every PIM job (the secret reference) and to the PIM Manager web app (the certificate as a
        value: its internet-facing identity gets no Key Vault right), with a read-only folder /mnt/customer-trust and two
        settings (SSL_CERT_DIR, NODE_EXTRA_CA_CERTS). Reads each one back. The nightly update keeps the web app in step.
-  -Remove takes it off every app and job, reads them back, takes the one-secret read rights off, and only then deletes the
-  vault secret.
+  -Remove takes it off every app and job, reads them back, takes the one-secret read rights off, and only then disables
+  the vault secret (never deletes it) and records the removal; each step read back.
   Image updates keep the certificate: it lives outside the image.
 
   Sign-in: the Invardia Support app's session open in this window, otherwise your own browser sign-in. No Azure CLI, no
@@ -31,7 +29,7 @@
 
 .EXAMPLE
   .\Set-PimCustomerTrustCa.ps1 -TenantId <tenant id> -SubscriptionId <subscription id> -ResourceGroup rg-pim -Remove
-  Takes the certificate off every app and job, then deletes the vault secret.
+  Takes the certificate off every app and job, then disables the vault secret.
 
 .NOTES
   Requirements:
@@ -54,13 +52,15 @@ param(
     [string]$PemPath = '',
     # the installation's own Key Vault; without it the one Key Vault of the resource group
     [string]$KeyVaultName = '',
-    # take the certificate off every app and job, then delete the vault secret
+    # take the certificate off every app and job, then disable the vault secret
     [switch]$Remove,
     # --- test seams (tests/Test-PimCustomerTrust.ps1); omit them for a real run ---
     [scriptblock]$Arm,
     [scriptblock]$Kv,
     [scriptblock]$Sleep
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 # Published as ONE standalone file (https://invardia.com/support/pim/Set-PimCustomerTrustCa.ps1): every helper is dot-sourced
 # by a literal path relative to this script's folder, so Build-PimSupportScripts.ps1 inlines it.
@@ -114,7 +114,7 @@ if (-not $Arm) { $Arm = { param([string]$Method = 'GET', [string]$Path, $Body) I
 if (-not $Kv) { $Kv = { param([string]$Method = 'GET', [string]$Url, $Body) Invoke-SctRest -Resource 'https://vault.azure.net' -Method $Method -Url $Url -Body $Body } }
 if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
 
-$what = if ($Remove) { 'take the customer CA certificate off every PIM app and job, then delete the vault secret customer-trust-ca' } else { 'write the checked customer CA certificate(s) to the vault secret customer-trust-ca and add them to every PIM app and job that can read the vault' }
+$what = if ($Remove) { 'take the customer CA certificate off every PIM app and job, then disable the vault secret customer-trust-ca' } else { 'write the checked customer CA certificate(s) to the vault secret customer-trust-ca and add them to every PIM app and job that can read the vault' }
 $whatIfOnly = -not $PSCmdlet.ShouldProcess("PIM installation in resource group $ResourceGroup", $what)
 $r = Invoke-PimCustomerTrustInstall -Arm $Arm -Kv $Kv -SubscriptionId $sub -ResourceGroup "$ResourceGroup".Trim() -VaultName "$KeyVaultName".Trim() `
         -Pem $pem -Remove:$Remove -WhatIfOnly:$whatIfOnly -Sleep $Sleep
@@ -129,7 +129,7 @@ Write-Host ''
 $blocked = @(@($r.rows) | Where-Object { $_.state -eq 'blocked' } | ForEach-Object { $_.name })
 if ($r.whatIf) { Write-Host 'RESULT: preview only -- nothing was changed.' -ForegroundColor DarkYellow }
 elseif ($r.exit -ne 0) { Write-Host 'RESULT: NOT DONE (see above).' -ForegroundColor Red }
-elseif ($Remove) { Write-Host 'RESULT: done -- the customer CA certificate is off every app and job, the one-secret read rights are off, and the vault secret is deleted. Each step was read back.' -ForegroundColor Green }
+elseif ($Remove) { Write-Host 'RESULT: done -- the customer CA certificate is off every app and job, the one-secret read rights are off, and the vault secret is disabled. Each step was read back.' -ForegroundColor Green }
 else {
     Write-Host "RESULT: done -- the customer CA certificate is on $(@(@($r.rows) | Where-Object { $_.state -in @('add', 'kept', 'add-value', 'grant-add') }).Count) app(s) and job(s). Each step was read back." -ForegroundColor Green
     if ($blocked.Count) { Write-Host "  Not on: $($blocked -join ', ') (see above)." -ForegroundColor Yellow }

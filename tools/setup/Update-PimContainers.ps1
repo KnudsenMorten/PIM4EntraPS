@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS — update all hosted containers to a new image (zero-downtime), or roll back.
 
@@ -138,6 +137,7 @@ param(
     # Without it the edition is unknown and the gate treats the environment as not exempt.
     [string]$SqlConnectionString
 )
+#requires -Version 5.1
 
 # 100.41 (framework 12.17 NO-AZ): every Azure call this script makes goes over ARM REST through PIM-Rest's ONE token
 # client (engine/_shared/PIM-ArmSetup.ps1 + PIM-ArmContainerApps.ps1) -- ARM addresses a resource BY subscription, so an
@@ -639,7 +639,7 @@ if ($Rollback -or "$RollbackImage".Trim()) {   # §53.6: EITHER anchor puts us i
             # the one situation it exists for is worse than no safety net, because it costs
             # attention exactly when attention is scarcest.
             # 🪤 THE FIRST FIX FOR THIS MATCHED ON THE ERROR TEXT, AND COULD NOT WORK.
-            # `az` here is the guarded shadow (_PimAz.ps1), whose entire purpose is that stderr
+            # `az` here was the guarded shadow (_PimAz.ps1, removed 3.1.93), whose entire purpose was that stderr
             # never reaches the caller: it splits the error records out and prints them itself,
             # returning only stdout. So `2>&1` captured nothing, the match never fired, and the
             # throw happened exactly as before -- a fix that shipped, ran, and changed nothing.

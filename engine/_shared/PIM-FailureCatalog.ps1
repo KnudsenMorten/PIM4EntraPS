@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Engine item failures, CLASSIFIED: what failed, why, what to do -- and, where the data is the
@@ -47,9 +46,13 @@
              db_owner and its removal by the database job)
       src    a report job's data source not read: stale for   0101..
              a week (framework TRUST-1 point 8) or a right missing
+      job    the fallback code of a failed scheduler job run   0101..
+             per job kind, when its text names no class
+             (RUN-REPORT-CATALOGUE-CODE-1, 3.1.93)
       gen    the GENERIC code of each CauseClass: a failure    0001..
              that has no own class yet (UNCLASSIFIED = 0001)
 #>
+#Requires -Version 5.1
 
 $script:PimFailureRules = @(
     # ---- safety holds: FIRST, because a hold message quotes counts, hashes and rule names that the
@@ -77,6 +80,46 @@ $script:PimFailureRules = @(
        cause = 'This run would have changed more Entra directory role PIM policies than the breaker allows at once: too many policies, too large a share of those checked, or too many WEAKENING changes (MFA/justification/ticketing removed from activation, a longer maximum duration, expiration no longer required, a named notification recipient removed, approval turned off). Admin-path enablement and notification defaults aligned to the template count as changes, not as weakening. A mass change is what a wrong template or a wrong template link looks like, so the engine wrote NOTHING and recorded the plan.'
        remedy = 'Review the plan in Jobs > Engine logs & errors (or Get-PimPolicyMassHold -Provider EntraRolePolicies). If it is intended, approve exactly that plan hash (Approve-PimPolicyMassChange -Provider EntraRolePolicies -PlanHash <hash> -By <you>; valid 24 hours) and the next run applies it. If not, fix the template or the rows. Any change to the plan changes the hash and needs a new approval.'
        retryable = $false; severity = 'policy'
+       fixes = @() }
+
+    # ---- support fix 2ebc74ea / SUP-2026-01049 (3.1.93): every outcome of the hybrid worker's server-onboarding job has its
+    #      OWN class (never UNCLASSIFIED pim-gen-0001). The worker tags each one ([HYBRID-AD-SERVER-...], PIM-HybridAdGroups.ps1
+    #      Get-PimHybridAdServerOutcomeClass); the untagged sentence of an older worker is matched too. Ahead of every generic
+    #      rule: the job's text quotes Windows' raw answer ("Access is denied", a WinRM error) and its summary counts.
+    @{ code = 'HYBRID-AD-SERVER-NO-ACCESS'
+       match = { param($m, $row) $m -match '\[HYBRID-AD-SERVER-NO-ACCESS\]|the worker is not a local administrator on ' }
+       title = 'The hybrid worker is not a local administrator on a server it onboards'
+       cause = 'Server onboarding reads and adds the members of a server''s local Administrators group over WinRM, as the server-onboarding gMSA. Windows refused it (access denied): the gMSA''s permission group is not in that server''s local Administrators. The servers GPO made by Initialize-PimHybridWorkerAd.ps1 -ServerGmsaName -ServerOu adds it; a server outside that OU, a GPO that has not applied yet, or a server moved to an OU that blocks the GPO is refused. Nothing was changed on the server.'
+       remedy = 'Run Initialize-PimHybridWorkerAd.ps1 -ServerGmsaName <name> -ServerOu <servers OU> on a domain controller as a domain administrator (it creates / links the servers GPO), then gpupdate /target:computer on the server (or wait for its refresh). A hybrid worker host is never onboarded (HYBRID-WORKER-NOT-MANAGED-1, 3.1.93).'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+    @{ code = 'HYBRID-AD-SERVER-ADD-FAILED'
+       match = { param($m, $row) $m -match '\[HYBRID-AD-SERVER-ADD-FAILED\]|(?i)hybrid-ad-servers( \(whatif\))?: servers=\d+ .*\bfailed=[1-9]' }
+       title = 'A server''s local Administrators could not be updated'
+       cause = 'Server onboarding tried to add a defined PIM group to a server''s local Administrators and Windows refused it for a reason other than access (the raw answer is in the text, per server and member). Nothing else on that server was changed; the other servers were onboarded.'
+       remedy = 'Read the raw answer per server. The next run tries again; when it repeats for the same server, check the group exists in Active Directory and the server can resolve it.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'HYBRID-AD-SERVER-GROUP-NOT-WRITTEN'
+       match = { param($m, $row) $m -match '\[HYBRID-AD-SERVER-GROUP-NOT-WRITTEN\]|(?i)automatic groups: \d+ definition\(s\) could not be written' }
+       title = 'An automatic server group could not be defined'
+       cause = 'A SuperAdmin approved automatic server groups for an OU, and the store refused writing one or more of their definitions (the text names the server and the store''s answer). Nothing was half-defined; the rest of the run went on.'
+       remedy = 'The next run tries the same servers again. When it repeats, read the store''s answer in the text.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'HYBRID-AD-SERVER-UNREACHABLE'
+       match = { param($m, $row) $m -match '\[HYBRID-AD-SERVER-UNREACHABLE\]' }
+       title = 'A server could not be reached for onboarding'
+       cause = 'Server onboarding could not reach a server over WinRM (switched off, no network path, or WinRM not answering). It is left as it is and does not fail the job.'
+       remedy = 'Nothing to do while the server is off. When it should be reachable, check WinRM and the network path from the hybrid worker.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'HYBRID-AD-SERVER-NOT-DEFINED'
+       match = { param($m, $row) $m -match '\[HYBRID-AD-SERVER-NOT-DEFINED\]' }
+       title = 'A server has no defined PIM group yet'
+       cause = 'A Windows server was found that has no defined per-server PIM group, so server onboarding does not touch it. Discovery / Coverage offers its group. Not a failure.'
+       remedy = 'Nothing has to be done. To manage the server, create its group from Coverage and commit.'
+       retryable = $false; severity = 'info'
        fixes = @() }
 
     # PIM 100.143 (Invardia fix-request watcher 2026-10-14, a customer production environment on 2.4.622): "the execution
@@ -937,6 +980,13 @@ function Get-PimFailureCodeTable {
         ,@('TAP-TENANT-POLICY',                'pim-tap-0102',   'customer-config',   'customer', '',      '2.4.638')
         ,@('TAP-NO-RECIPIENT',                 'pim-tap-0103',   'customer-config',   'customer', '',      '2.4.638')
         ,@('AD-CLEANUP-RIGHT-MISSING',         'pim-ad-0101',    'permission',        'customer', '',      '2.4.638')
+        # support fix 2ebc74ea / SUP-2026-01049 (3.1.93): every outcome of the server-onboarding job has its own code
+        # (Get-PimHybridAdServerOutcomeClass); no-access is the customer's (one script + gpupdate, with its Solution)
+        ,@('HYBRID-AD-SERVER-NO-ACCESS',       'pim-ad-0102',    'customer-config',   'customer', '',      '3.1.93')
+        ,@('HYBRID-AD-SERVER-UNREACHABLE',     'pim-ad-0103',    'upstream-error',    'nobody',   '',      '3.1.93')
+        ,@('HYBRID-AD-SERVER-NOT-DEFINED',     'pim-ad-0104',    'customer-config',   'nobody',   '',      '3.1.93')
+        ,@('HYBRID-AD-SERVER-ADD-FAILED',      'pim-ad-0105',    'upstream-error',    'support',  '',      '3.1.93')
+        ,@('HYBRID-AD-SERVER-GROUP-NOT-WRITTEN', 'pim-ad-0106',  'upstream-error',    'support',  '',      '3.1.93')
         ,@('UPDATE-ROLL-INCOMPLETE',           'pim-upd-0101',   'platform-timeout',  'nobody',   '',      '2.4.652')
         ,@('UPDATE-NO-LICENCE',                'pim-upd-0102',   'customer-config',   'support',  '',      '2.4.652')
         ,@('UPDATE-REGISTRY-PUSH-FAILED',      'pim-upd-0103',   'upstream-error',    'nobody',   '',      '2.4.671')
@@ -968,6 +1018,17 @@ function Get-PimFailureCodeTable {
         # 3.1.88 UPLINK-CAUSES / UPDATE-NOW point 7 (framework 2026-11-30): a run a FORCED update stopped -- a warning, never a
         # failure, alert, ticket or fix request (whoActs nobody). Only the scheduler's close of a force-stopped execution sends it.
         ,@('FORCE-CANCELLED',                  'pim-upd-0110',   'force-cancelled',   'nobody',   '',      '3.1.88')
+        # DEPLOY-3 (Invardia 2026-12-14): the updater could not move ITSELF to the new version; it keeps its previous image and
+        # re-stamps on its next run. A warning on the updater's run, never a ticket (whoActs nobody); two in a row show in the fleet view.
+        ,@('UPDATE-SELF-STAMP-DEFERRED',       'pim-upd-0111',   'upstream-error',    'nobody',   '',      '3.1.93')
+        # RUN-REPORT-CATALOGUE-CODE-1 (3.1.93, Invardia run monitor task e2b96a6a): a FAILED scheduler job run whose text names
+        # no class of its own -> one fallback code per job kind (Get-PimUplinkJobKind), sent as the run report's Code. No
+        # engine rule matches them (only the uplink chooses them); still a PIM defect to classify (product acts).
+        ,@('JOB-FAILED-ENGINE',                'pim-job-0101',   'unclassified',      'product',  '',      '3.1.93')
+        ,@('JOB-FAILED-HYBRID-AD',             'pim-job-0102',   'unclassified',      'product',  '',      '3.1.93')
+        ,@('JOB-FAILED-REPORTS',               'pim-job-0103',   'unclassified',      'product',  '',      '3.1.93')
+        ,@('JOB-FAILED-UPDATES',               'pim-job-0104',   'unclassified',      'product',  '',      '3.1.93')
+        ,@('JOB-FAILED-MAINTENANCE',           'pim-job-0105',   'unclassified',      'product',  '',      '3.1.93')
         # the generic code of each CauseClass (framework 8.16: "an unknown failure gets the generic code of its CauseClass")
         ,@('UNCLASSIFIED',                     'pim-gen-0001',   'unclassified',      'product',  '',      '2.4.638')
         ,@('GENERIC:customer-config',          'pim-gen-0002',   'customer-config',   'customer', '',      '2.4.638')
@@ -1021,7 +1082,7 @@ function Get-PimErrorDefaultText {
         'upstream-error'       { return @("A Microsoft service answered with an error, so this step was not done. $next", $(if ($WhoActs -eq 'nobody') { 'Nothing to do.' } else { 'Nothing to do for you: Invardia support looks at it.' })) }
         'held-for-approval'    { return @('A safety check held a large change for approval. Nothing was changed; an approver in your tenant decides.', 'Open Jobs > Engine logs & errors in PIM Manager, review the held change and approve it, or correct what caused it and commit in Pending changes.') }
         'not-converged'        { return @('A change you committed is not in place in your tenant yet. PIM Manager tries again on every run, and Invardia support looks at why.', 'Nothing to do for you: Invardia support looks at it.') }
-        'unclassified'         { return @('PIM Manager met a problem it does not recognise yet. Nothing was changed wrongly; Invardia support looks at it.', 'Nothing to do for you: Invardia support looks at it.') }
+        'unclassified'         { return @('PIM Manager met a problem it does not recognise yet. Invardia support looks at it.', 'Nothing to do for you: Invardia support looks at it.') }
         'too-large'            { return @('The engine job needs more resources for this tenant, so part of its work is not done yet.', 'Nothing to do when updates are on: the next update gives the job more resources. Invardia support can do it with you now.') }
         'settings-unreachable' { return @("PIM Manager could not save the result of one run in its own database. $next", $(if ($WhoActs -eq 'nobody') { 'Nothing to do.' } else { 'Nothing to do for you: Invardia support looks at it.' })) }
         'platform-timeout'     { return @("The run was stopped before it finished. $next", 'Nothing to do.') }
@@ -1043,14 +1104,14 @@ function Get-PimFailureClassOwnText {
     #>
     param([string]$Class)
     switch ("$Class".Trim().ToUpperInvariant()) {
-        'RUN-STALLED' { return @('A PIM Manager run has made no progress for a while, or is running far longer than usual. It keeps running and nothing was stopped; Invardia support has been told.',
+        'RUN-STALLED' { return @('A PIM Manager run has made no progress for a while, or is running far longer than usual. It keeps running and nothing was stopped.',
                                  'Nothing to do for you: Invardia support looks at it. This clears by itself when the job runs normally again.') }
         'DEFENDER-DATASOURCES-CHANGED' { return @('A Defender XDR role assignment covers other data sources than the workload template names. PIM Manager reported it and changed nothing; the access stays as it is.',
                                  'Nothing to do. PIM Manager compares again on every run.') }
         'WORKLOAD-ROLE-GONE' { return @('A role that a workload row binds was deleted in the workload after PIM Manager had assigned it, so there is nothing to assign. Nothing failed; everything else is applied.',
                                  'Nothing has to be done. To stop the warning, delete the row in Advanced View (grid) and commit, or recreate the role in the workload.') }
         # 3.1.54: the register-once run report's own classes (internal fix requests to Invardia; never a customer mail)
-        'WEB-IDENTITY-EXCESS' { return @('The update found a right on the web app''s identity that is outside its approved set and that the update may not remove by itself. Nothing was changed; Invardia support has been told.',
+        'WEB-IDENTITY-EXCESS' { return @('The update found a right on the web app''s identity that is outside its approved set and that the update may not remove by itself. Nothing was changed.',
                                  'Nothing to do for you: Invardia support removes the right with you.') }
         'SQL-SUPPORT-OWNER' { return @('Invardia support''s database access holds full rights outside an open support session. Nothing was changed; the database job removes the standing rights once its checks pass.',
                                  'Nothing to do for you: Invardia support looks at it.') }
@@ -1064,17 +1125,41 @@ function Get-PimFailureClassOwnText {
                                  'Nothing to do for you: Invardia support looks at it.') }
         'DRIFT-SOURCE-STALE' { return @('Part of the drift view has not been read for more than a week. Its last findings stay listed with their date; nothing was changed.',
                                  'Nothing to do for you: Invardia support looks at it.') }
-        'COVERAGE-RIGHT-MISSING' { return @('The engine is missing a right it needs to read one part of the coverage view (for example the Fabric Administrator role while Power BI is on). That part is not read; nothing was changed. Invardia support has been told.',
+        'COVERAGE-RIGHT-MISSING' { return @('The engine is missing a right it needs to read one part of the coverage view (for example the Fabric Administrator role while Power BI is on). That part is not read; nothing was changed.',
                                  'Nothing to do for you: Invardia support looks at it with you.') }
         'COVERAGE-SOURCE-STALE' { return @('Part of the coverage view has not been read for more than a week. Its last findings stay listed with their date; nothing was changed.',
                                  'Nothing to do for you: Invardia support looks at it.') }
-        'UPDATE-RUN-HUNG-STOPPED' { return @('One PIM Manager job run had stopped working: it ran far longer than usual and wrote nothing since it started. The update stopped that one run and then went ahead. Invardia support has been told.',
+        'UPDATE-RUN-HUNG-STOPPED' { return @('One PIM Manager job run had stopped working: it ran far longer than usual and wrote nothing since it started. The update stopped that one run and then went ahead.',
                                  'Nothing to do for you: the job runs again on its next schedule, and Invardia support looks at why it stopped working.') }
-        'UPDATE-RUN-HUNG-STOP-FAILED' { return @('One PIM Manager job run had stopped working, and the update could not stop it. The update waits and nothing was changed. Invardia support has been told.',
+        'UPDATE-RUN-HUNG-STOP-FAILED' { return @('One PIM Manager job run had stopped working, and the update could not stop it. The update waits and nothing was changed.',
                                  'Nothing to do for you: Invardia support looks at it, and the update tries again by itself.') }
         # 3.1.74 STUCK-RUN-TELEMETRY-1 -- customer words OK'd by Invardia 2026-11-28
-        'UPDATE-RUN-NEVER-STARTED' { return @('One PIM Manager job run never started: Azure gave it a place to run but did not start it. PIM stopped that one run; nothing was changed. Invardia support has been told.',
+        'UPDATE-RUN-NEVER-STARTED' { return @('One PIM Manager job run never started: Azure gave it a place to run but did not start it. PIM stopped that one run; nothing was changed.',
                                  'Nothing to do for you: the job runs again on its next schedule.') }
+        # 3.1.93 DEPLOY-3 -- customer words OK'd by Invardia 2026-12-14
+        'UPDATE-SELF-STAMP-DEFERRED' { return @('PIM Manager updated and is working. Only the update job itself is still on the previous version; Azure did not accept that last change.',
+                                 'Nothing to do for you: the update job moves itself on its next run.') }
+        # 3.1.93 support fix 2ebc74ea -- customer words OK'd by Invardia 2026-12-15 (no-access has its Solution below instead). 'Invardia support has been told' is never a
+        # fixed sentence (Invardia 2026-12-15): it is true only when the run report really reached Invardia
+        'HYBRID-AD-SERVER-UNREACHABLE' { return @('The hybrid worker could not reach one or more Windows servers to check their local Administrators, for example because they are switched off. Nothing was changed on them; every other server was handled.',
+                                 'Nothing to do while a server is switched off. If it should be reachable, check that the hybrid worker can reach it over the network.') }
+        'HYBRID-AD-SERVER-NOT-DEFINED' { return @('PIM Manager found Windows servers that have no PIM group for their local Administrators yet, so it does not manage them. Nothing is wrong.',
+                                 'Nothing has to be done. To manage a server, create its group on the Coverage page and commit in Pending changes.') }
+        'HYBRID-AD-SERVER-ADD-FAILED' { return @('The hybrid worker could not add a PIM group to the local Administrators of a Windows server. Other groups and servers were still handled.',
+                                 'Nothing to do for you: the next run tries again, and Invardia support looks at it if it repeats.') }
+        'HYBRID-AD-SERVER-GROUP-NOT-WRITTEN' { return @('PIM Manager could not save the PIM group of one or more new Windows servers that a SuperAdmin approved. Nothing was half-made; everything else was done.',
+                                 'Nothing to do for you: the next run tries the same servers again.') }
+        # 3.1.93 RUN-REPORT-CATALOGUE-CODE-1 -- customer words OK'd by Invardia 2026-12-15 (one sentence per job kind; no promise about a failure PIM does not know)
+        'JOB-FAILED-ENGINE' { return @('A PIM Manager job that applies your changes did not finish this run, for a reason PIM Manager does not recognise yet. What was already applied stays; the rest is tried again on the next run.',
+                                 'Nothing to do for you: the job runs again on its next schedule, and Invardia support looks at it.') }
+        'JOB-FAILED-HYBRID-AD' { return @('A PIM Manager job on the hybrid worker did not finish this run, for a reason PIM Manager does not recognise yet. What was already applied stays; the rest is tried again on the next run.',
+                                 'Nothing to do for you: the job runs again on its next schedule, and Invardia support looks at it.') }
+        'JOB-FAILED-REPORTS' { return @('A PIM Manager report or check did not finish this run, for a reason PIM Manager does not recognise yet.',
+                                 'Nothing to do for you: the job runs again on its next schedule, and Invardia support looks at it.') }
+        'JOB-FAILED-UPDATES' { return @('A PIM Manager job that keeps the installation up to date did not finish this run, for a reason PIM Manager does not recognise yet.',
+                                 'Nothing to do for you: the job runs again on its next schedule, and Invardia support looks at it.') }
+        'JOB-FAILED-MAINTENANCE' { return @('A PIM Manager maintenance job did not finish this run, for a reason PIM Manager does not recognise yet. What was already applied stays; the rest is tried again on the next run.',
+                                 'Nothing to do for you: the job runs again on its next schedule, and Invardia support looks at it.') }
     }
     return $null
 }
@@ -1364,6 +1449,13 @@ function Get-PimFailureSolutionCatalog {
             affected = 'Nothing was deleted in Active Directory. The groups and their members stay as they are; everything else the worker does keeps working.'
             steps = @('On a domain controller, as a domain administrator, run these two lines with the values used at the install (Settings > Hybrid Active Directory in PIM Manager shows them with your OU filled in): Invoke-WebRequest https://invardia.com/support/pim/Initialize-PimHybridWorkerAd.ps1 -OutFile Initialize-PimHybridWorkerAd.ps1 -- then -- .\Initialize-PimHybridWorkerAd.ps1 -WorkerComputerName <worker> -ComputerOu ''<OU of the worker computer>'' -GmsaOu ''<OU of the gMSA>'' -GroupsOu ''<OU for new AD groups>'' -AllowGroupCleanup. It grants the one right "Delete Group objects" on that OU and changes nothing else.')
             after = 'The worker deletes the approved groups at its next run (about hourly) and the status turns OK by itself. An approval that expired meanwhile is approved again on the same page.' }
+        # 3.1.93 support fix 2ebc74ea -- customer words OK'd by Invardia 2026-12-15
+        'HYBRID-AD-SERVER-NO-ACCESS' = @{ short = 'the hybrid worker is not a local administrator on a server it onboards'
+            what = 'The hybrid worker may not manage the local Administrators of one or more Windows servers: {item}.'
+            affected = 'Nothing was changed on those servers. Every other server was handled.'
+            steps = @('On a domain controller, as a domain administrator: Invoke-WebRequest https://invardia.com/support/pim/Initialize-PimHybridWorkerAd.ps1 -OutFile Initialize-PimHybridWorkerAd.ps1 -- then -- .\Initialize-PimHybridWorkerAd.ps1 -ServerGmsaName <server gMSA> -ServerOu ''<OU of the servers>'' (Settings > Hybrid Active Directory shows the values).',
+                      'Then run gpupdate /target:computer on each server named (or wait for its policy refresh).')
+            after = 'The worker handles the servers at its next run (about hourly) and the status turns OK by itself.' }
         'AZURE-NOT-VISIBLE' = @{ short = 'PIM Manager cannot see the Azure management groups and subscriptions'
             what = 'PIM Manager cannot see your Azure management groups and subscriptions: {item}.'
             affected = 'Discovery shows nothing for Azure. Access that is already defined keeps working.'

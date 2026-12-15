@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM s96.6 / framework GUARD-1.6 (operator 2026-10-06: "I need a way to release guards"): RELEASING A GUARD.
@@ -41,6 +40,7 @@
   atomic compare-and-set (Set-PimSqlSettingIfUnchanged) so two runs cannot both use them.
   Test seam: $global:PIM_GuardReleaseStore = @{} (setting name -> JSON text) replaces SQL.
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 

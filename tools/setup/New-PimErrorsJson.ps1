@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM 100.167 / framework DOCS/REQUIREMENTS.md 8.16 UPLINK-CAUSES -- PIM's ERROR CATALOGUE for Invardia: errors.json (one
@@ -27,6 +26,7 @@ param(
     # the version that carries this catalogue; default: the solution's VERSION file
     [string]$Version = ''
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $script:PimErrSol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not (Get-Command Get-PimFailureCodeTable -ErrorAction SilentlyContinue)) { . (Join-Path $script:PimErrSol 'engine\_shared\PIM-FailureCatalog.ps1') }
@@ -131,7 +131,14 @@ function New-PimErrorsCatalogue {
                   'UPDATE-RUN-HUNG-STOPPED' = 'A hung job run was stopped so the update could go ahead'
                   'UPDATE-RUN-HUNG-STOP-FAILED' = 'A hung job run could not be stopped; the update waits'
                   'UPDATE-RUN-NEVER-STARTED' = 'A job run the platform never started was stopped'
-                  'FORCE-CANCELLED' = 'A forced update stopped a job run so the new version could start' }
+                  'FORCE-CANCELLED' = 'A forced update stopped a job run so the new version could start'
+                  'UPDATE-SELF-STAMP-DEFERRED' = 'The update job could not move itself to the new version yet'
+                  # 3.1.93 RUN-REPORT-CATALOGUE-CODE-1: the fallback code of a failed job run per job kind
+                  'JOB-FAILED-ENGINE' = 'An engine job failed for a reason not classified yet'
+                  'JOB-FAILED-HYBRID-AD' = 'A hybrid worker job failed for a reason not classified yet'
+                  'JOB-FAILED-REPORTS' = 'A report or check job failed for a reason not classified yet'
+                  'JOB-FAILED-UPDATES' = 'An update or licence job failed for a reason not classified yet'
+                  'JOB-FAILED-MAINTENANCE' = 'A maintenance job failed for a reason not classified yet' }
     # 3.1.54: the internal note of the register-once run report's own classes (no engine rule carries a cause / remedy)
     $noteOf = @{
         'WEB-IDENTITY-EXCESS' = ' The updater''s least-privilege trim found a right of the internet-facing web identity outside its approved set that the updater may not remove itself. One fix request per item (FailedStep = the item); support removes it through the Support app; the update run lists it.'
@@ -146,6 +153,12 @@ function New-PimErrorsCatalogue {
         'UPDATE-RUN-HUNG-STOPPED' = ' ROLL-HUNG-1: the updater''s schema quiesce found a job execution Running more than 10x its usual length AND at least 120 min with NO log line since its start; it stopped that one execution, read back Stopped and rolled. ONE fix request per execution (FailedStep = <job>.<execution>, since = its start); the run is recorded in UpdateState hungStops. Find out why the run hung.'
         'UPDATE-RUN-NEVER-STARTED' = ' STUCK-RUN-TELEMETRY-1 (3.1.74): the updater''s 15-minute run found a job execution Running at least 10 min whose Container Apps system log has its scheduling line (AssigningReplica) but no container created or started (a pulled image alone is not a start) and no console line -- the platform never started it, so no PIM code ran. The updater stopped that one execution and read back Stopped. ONE fix request per execution (FailedStep ends .notstarted); recorded in UpdateState hungStops (kind never-started). A platform fault, not PIM code: watch for a repeat on the same install.'
         'FORCE-CANCELLED' = ' UPLINK-CAUSES / UPDATE-NOW point 7 (3.1.88): a FORCED update (update now with force) stopped this run so the new version could start. Reported as a warning with ErrorClass force-cancelled, never a failure: no alert, ticket or fix request. Invardia believes it only with a force order of the last 24 h (else force-cancelled-unproven). The updater records the stopped executions (pim.Settings ForceCancelledRuns, 24 h); the scheduler closes their run records with this cause.'
+        'UPDATE-SELF-STAMP-DEFERRED' = ' DEPLOY-3 (3.1.93, Invardia 2026-12-14): the update completed and the install is healthy, but the updater''s LAST step -- setting its own job image for its next execution -- did not land (the PATCH failed after the bounded wait, or the read-back named another image). The job keeps its previous image and re-stamps on its next run; the run outcome stays ok. One warning per run (FailedStep self.<version>); two runs in a row with this code = the updater is stuck on the old image: check the job''s ARM write rights / a provisioning lock.'
+        'JOB-FAILED-ENGINE' = ' RUN-REPORT-CATALOGUE-CODE-1 (3.1.93): a FAILED run of an engine job (Jobs page group Engine: engine-delta / engine-full / queue-apply / msp-pull / rfa-sync ...) whose text names no catalogue class -- the run report''s Code instead of pim-gen-0001 (its ErrorClass stays unclassified). Give the failure its own class from the text.'
+        'JOB-FAILED-HYBRID-AD' = ' RUN-REPORT-CATALOGUE-CODE-1 (3.1.93): a FAILED run of a hybrid worker job (hybrid-ad-*) whose text names no catalogue class -- the run report''s Code instead of pim-gen-0001. Give the failure its own class from the text.'
+        'JOB-FAILED-REPORTS' = ' RUN-REPORT-CATALOGUE-CODE-1 (3.1.93): a FAILED run of a report / check job (Jobs page group Reports: workload-prereqs, coverage, trust-check, reminders ...) whose text names no catalogue class -- the run report''s Code instead of pim-gen-0001 (Invardia task e2b96a6a: workload-prereqs sent code "-"). Give the failure its own class from the text.'
+        'JOB-FAILED-UPDATES' = ' RUN-REPORT-CATALOGUE-CODE-1 (3.1.93): a FAILED run of an update / licence / telemetry job (Jobs page group Updates, and the updater''s own run pim-update) whose text names no catalogue class -- the run report''s Code instead of pim-gen-0001. Give the failure its own class from the text.'
+        'JOB-FAILED-MAINTENANCE' = ' RUN-REPORT-CATALOGUE-CODE-1 (3.1.93): a FAILED run of any other scheduler job (Jobs page group Maintenance -- also the group of a job type not listed yet) whose text names no catalogue class -- the run report''s Code instead of pim-gen-0001. Give the failure its own class from the text.'
         'UPDATE-RUN-HUNG-STOP-FAILED' = ' ROLL-HUNG-1: the same hung execution, but the stop call failed or the read-back was not Stopped (e.g. a 403 on Microsoft.App/jobs/stop/action). Nothing rolled; the quiesce keeps holding and the 15-minute retry tries again. ONE fix request per execution (FailedStep ends .held); recorded in UpdateState hungStops. Stop it through the Support app (stop-job-execution) and check the updater''s rights.'
     }
     $genericTitle = @{ 'customer-config' = 'A row or setting cannot be applied as written'; 'target-missing' = 'A row names something that does not exist in the tenant'

@@ -1,4 +1,3 @@
-#requires -Version 5.1
 <#
 .SYNOPSIS
     PIM4EntraPS Manager -- EMERGENCY / break-glass edition (runs on a client PC).
@@ -66,6 +65,7 @@ param(
     [string]$TenantId   = $(if ($env:PIM_TenantId)    { $env:PIM_TenantId }    else { 'organizations' }),
     [int]$Port = 0
 )
+#requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }

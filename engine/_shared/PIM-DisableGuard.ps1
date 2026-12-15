@@ -898,7 +898,7 @@ function Get-PimSafetyAlertRecipients {
     [CmdletBinding()] param()
     $out = New-Object System.Collections.Generic.List[string]
     $add = { param($v) $t = "$v".Trim(); if ($t -and -not (@($out) | Where-Object { $_ -ieq $t })) { $out.Add($t) } }
-    foreach ($x in ("$(Get-PimSafetyKnob -Name 'PIM_AlertRecipient')" -split '[;,]')) { & $add $x }   # SEC-07: one reader
+    foreach ($x in ("$(Get-PimSafetyKnob -Name 'PIM_AlertRecipient')" -split '[|;,]')) { & $add $x }   # SEC-07: one reader
     if (Get-Command Get-PimJobAlertingConfig -ErrorAction SilentlyContinue) {
         try { foreach ($x in @((Get-PimJobAlertingConfig).recipients)) { & $add $x } }
         catch { Write-Warning "[engine] the Manager's alert recipients (pim.Settings['Alerting']) could not be read: $($_.Exception.Message)" }

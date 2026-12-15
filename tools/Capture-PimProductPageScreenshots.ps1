@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Capture the invardia.com PRODUCT-PAGE screenshots of PIM Manager (<feature-slug>-<n>.png, 1600 px wide) against
@@ -42,6 +41,7 @@ param(
     [string[]]$Only = @(),
     [switch]$SkipInstall
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path          # ...\tools

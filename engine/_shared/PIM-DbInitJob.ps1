@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM OPEN-06 / NO-PERSON-DB-ADMIN -- the in-network database job (ca-pim-dbinit, manual trigger) on EVERY install, public
@@ -16,6 +15,7 @@
       * the job definition the updater writes carries no PIM_DBINIT_SQL_ACCESS and no PIM_DBINIT_MANAGER_ACCESS.
     ASCII only; PS 5.1 + 7; no modules, no az.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimDbInitJobEntryPath { return '/app/PIM4EntraPS/tools/pim-engine/dbinit-job-entry.ps1' }

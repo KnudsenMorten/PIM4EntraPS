@@ -701,7 +701,7 @@ function Get-PimAcaJobRollPlan {
             $skip += [pscustomobject]@{ name = $name; reason = "runs '$cur', not '$repo'" }
             continue
         }
-        $roll += [pscustomobject]@{ name = $name; from = "$($cs[0].image)" }
+        $roll += [pscustomobject]@{ name = $name; from = "$($cs[0].image)"; state = "$($j.properties.provisioningState)" }
     }
     [pscustomobject]@{ repo = $repo; roll = @($roll); skip = @($skip) }
 }
@@ -715,9 +715,60 @@ function Test-PimAcaRollNoop {
       was reported pim-upd-0101 "still on the previous build". The Manager already skips this case ("already on this
       image -- nothing to roll"); the discovered jobs and apps now do the same. A digest target never matches a tag: rolled.
     #>
-    param([AllowEmptyString()][string]$From, [AllowEmptyString()][string]$TargetImage)
+    # -State (re-review 2026-12-15): on the target image but its last provisioning FAILED = written again (else nothing ever repairs
+    # it and every run reports it as not verified). '' = not known: as before.
+    param([AllowEmptyString()][string]$From, [AllowEmptyString()][string]$TargetImage, [AllowEmptyString()][string]$State = '')
+    if ("$State".Trim() -match '(?i)^(Failed|Canceled)$') { return $false }
     $f = "$From".Trim(); $t = "$TargetImage".Trim()
     return ([bool]($f -and $t -and $f -ieq $t))
+}
+
+function Get-PimAcaNotVerified {
+    <#
+      DEPLOY-3 v2 (3.1.93 review A1): the updater moves ITSELF only after every other component was rolled AND VERIFIED HEALTHY.
+      A roll that ARM accepted proves nothing yet (Set-PimAcaAppImage / Set-PimAcaJobImage do not wait). This reads every named
+      component back until it is proven or -TimeoutSeconds is over:
+        job   its template names -TargetImage and its provisioning ended 'Succeeded' (a job that is gone = nothing to prove)
+        app   provisioning 'Succeeded', its template names the image AND the active (latest READY) revision runs that image and
+              is not Failed / Degraded / Unhealthy (the Manager's own health rule; a scale-to-zero app is healthy)
+      -> @( { name; why } ), one per component that is NOT proven; empty = all verified. Never throws: a read that fails is
+      asked again, and at the end it is 'could not be read' -- never taken as healthy. Reads only.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$TargetImage,
+          [string[]]$Jobs = @(), [string[]]$Apps = @(), [int]$TimeoutSeconds = 300, [int]$PollSeconds = 10, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $open = New-Object System.Collections.Generic.List[object]
+    foreach ($n in @($Jobs | Where-Object { "$_".Trim() } | Select-Object -Unique)) { $open.Add([pscustomobject]@{ kind = 'job'; name = "$n"; why = 'not read' }) }
+    foreach ($n in @($Apps | Where-Object { "$_".Trim() } | Select-Object -Unique)) { $open.Add([pscustomobject]@{ kind = 'app'; name = "$n"; why = 'not read' }) }
+    $waited = 0
+    while ($open.Count) {
+        foreach ($c in @($open.ToArray())) {
+            $why = ''; $final = $false
+            try {
+                $type = if ($c.kind -eq 'job') { 'jobs' } else { 'containerApps' }
+                $o = Invoke-PimArm -Method GET -ApiVersion $script:PimAcaApi -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/$type/$($c.name)"
+                $img = "$(@($o.properties.template.containers)[0].image)"; $st = "$($o.properties.provisioningState)"
+                if ($img -ine $TargetImage) { $why = "names '$img'" }
+                elseif ($st -match '(?i)^(Failed|Canceled)$') { $why = "its provisioning ended '$st'"; $final = $true }
+                elseif ($st -and $st -notmatch '(?i)^Succeeded$') { $why = "its provisioning is still '$st'" }
+                elseif ($c.kind -eq 'app') {
+                    $rev = Get-PimAcaActiveRevision -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $c.name
+                    $rImg = if ($rev) { "$(@($rev.properties.template.containers)[0].image)" } else { '' }
+                    if (-not $rev) { $why = 'has no active revision' }
+                    elseif ($rImg -ine $TargetImage) { $why = "the new revision is not ready: '$($rev.name)' still serves '$rImg'" }
+                    elseif ("$($rev.properties.runningState)" -match '(?i)^(Failed|Degraded)$' -or "$($rev.properties.healthState)" -match '(?i)^Unhealthy$') { $why = "revision '$($rev.name)' is $($rev.properties.runningState) / $($rev.properties.healthState)" }
+                    elseif ("$($rev.properties.runningState)" -match '(?i)^Activat') { $why = "revision '$($rev.name)' is still starting ($($rev.properties.runningState))" }
+                }
+            } catch {
+                $m = (("$($_.Exception.Message)") -split "`n")[0]
+                if ($c.kind -eq 'job' -and $m -match '(?i)HTTP 404|ContainerAppsJobNotFound') { $why = '' } else { $why = "could not be read ($m)" }
+            }
+            $c.why = $why
+            if (-not $why) { [void]$open.Remove($c) } elseif ($final) { $c | Add-Member -NotePropertyName 'final' -NotePropertyValue $true -Force }
+        }
+        if (-not @($open | Where-Object { -not $_.PSObject.Properties['final'] }).Count -or $waited -ge $TimeoutSeconds) { break }
+        & $Sleep $PollSeconds; $waited += [Math]::Max(1, $PollSeconds)
+    }
+    return @($open | ForEach-Object { [pscustomobject]@{ name = $_.name; why = $_.why } })
 }
 
 function Get-PimAcaJobs {

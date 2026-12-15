@@ -1,5 +1,3 @@
-#requires -Version 5.1
-
 <#
 .SYNOPSIS
     Deploy or update the whole of PIM Manager in your own Azure subscription in one run: the hosting resources, the container image, the containers and their identities, the database schema, the mail sender, sign-in, the code, the nightly updater and the first administrators -- then verify it. Without -Apply it only prints the plan.
@@ -493,7 +491,7 @@ param(
     [string]$UpdateCron     = '0 3 * * *',   # UTC; stagger across an estate so 100 do not roll at once
     # §55 -- WHERE THIS ENVIRONMENT FETCHES SOURCE, so it can build its own images and never need a
     # build host. A template with {version} in it; the approved version is substituted at run time.
-    # Produced by tools/setup/Publish-PimSourceArchive.ps1. Without it a fresh install gets an
+    # (Once produced by Publish-PimSourceArchive.ps1, deleted 3.1.93: UPDATE-SIGNED-ONLY-1.) Without it a fresh install gets an
     # updater that can only ROLL, which means that customer needs someone else to build for it
     # forever -- so pass it on every real deployment. Falls back to $env:PIM_UPDATE_SOURCE_URL so an
     # estate can set it once for the whole run rather than on every command line.
@@ -604,6 +602,8 @@ param(
     [scriptblock]$EnrollmentSleep,
     [int]$EnrollmentTimeoutSeconds = 900
 )
+
+#requires -Version 5.1
 # BRAND-SOURCE-1: -Source normalised ONCE, here, before anything reads it. The customer-facing value is 'hosted'; the
 # internal libraries (Get-PimDeployAllPlan, Get-PimUpdateSourceProfile, Invoke-PimUpdate, Build-PimManagerImage) know the
 # hosted path by its internal value 'sync-automateit', which also stays accepted on the command line as a silent synonym.
@@ -742,10 +742,8 @@ trap {
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 # 🔒 REQUIREMENTS 100.41 / framework 12.17 NO-AZ: THIS script invokes no az. Its fact probes and reads go over ARM / Graph /
 # the registry's data plane through engine\_shared\PIM-ArmSetup.ps1, with the token from PIM-Rest's ONE client (the deploy
-# identity's certificate or secret, or the signed-in person). The guarded az shadow (_PimAz.ps1) is still loaded ONLY for
-# the child steps run in this process that have not been ported yet (they inherit it): az writes ordinary WARNINGS to
-# stderr and PowerShell 5.1 makes any such write terminating under $ErrorActionPreference='Stop'.
-. "$here\_PimAz.ps1"
+# identity's certificate or secret, or the signed-in person). NO-AZ-SHIPPED-SETUP-1 (3.1.93): the guarded az shadow
+# (_PimAz.ps1) is gone -- no shipped file invokes az (tests/Test-PimNoAzWholeTree.ps1 is the gate).
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)            # SOLUTIONS/PIM4EntraPS
 . (Join-Path $solRoot 'engine\_shared\PIM-Rest.ps1')
 . (Join-Path $solRoot 'engine\_shared\PIM-ArmSetup.ps1')

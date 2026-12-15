@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Example client for the PIM Manager API as an APPLICATION (scripts and services). Self-contained: REST and .NET only,
@@ -67,6 +66,7 @@ param(
     [string[]]$Environment = @(),
     [switch]$Apply
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 

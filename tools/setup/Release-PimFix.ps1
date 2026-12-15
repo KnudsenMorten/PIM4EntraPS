@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     FAST RELEASE PATH (PIM REQUIREMENTS 100.20; framework DOCS/REQUIREMENTS.md 12.1 SPEED RULE): one fix, from the
@@ -57,6 +56,7 @@ param(
     [string]$KeyVaultSubscription = '',
     [string]$AzureConfigDir = ''
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $plan = [bool]$WhatIfPreference
 $sol = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent

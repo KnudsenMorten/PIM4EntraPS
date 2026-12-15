@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
     Writes the script the hub network owner runs before (or during) a private PIM Manager installation: the hub side of the peering with exactly the name PIM setup looks for, optionally the rights for the deploy identity, and a check of both sides. It only writes a file; nothing in Azure is touched.
@@ -55,6 +53,8 @@ param(
     [string[]]$PrivateDnsZoneName = @(),
     [string]$OutDirectory = (Get-Location).Path
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Reachability.ps1')
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   JOB-RENAME on an install whose database is PRIVATE (public network access off): pim.Settings 'SchedulerTickJobId' and
@@ -38,6 +37,8 @@
   Needs _PimSupportSqlJob.ps1 loaded first (its pure helpers: the api version, the tag name, the JSON map, the job command,
   the log query, the database job's identity setting, the image's product folder).
 #>
+
+#Requires -Version 5.1
 
 function Get-PimJobRenameSqlJobName { return 'caj-pim-renamesql' }
 function Get-PimJobRenameSqlJobTagValue { return 'job-rename-sql' }

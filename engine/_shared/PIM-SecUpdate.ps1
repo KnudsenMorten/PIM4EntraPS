@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SEC-PATCH-PIPELINE-1 pt 8 (owner 2026-11-27 via Invardia: "and dont run except when needed"; "make sure to tell them to
@@ -25,6 +24,7 @@
       Get-PimDockerfileBasePins         the pinned digests of one FROM image in a Dockerfile text (the image-patch job's)
       Set-PimDockerfileBasePins         move those pins to one digest (text in, text out; the image-patch job's)
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimSecUpdateJobName      { return 'caj-pim-secupdate' }

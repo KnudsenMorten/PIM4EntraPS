@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     71.33 -- the SIGNED-IN (interactive) identity for the one-shot MSP build and the setup steps it runs.
 
@@ -29,6 +28,7 @@
 
     Pure parts are offline-tested in tests/Test-PimMspBuild.ps1 (section S).
 #>
+#Requires -Version 5.1
 
 $script:PimSignedInGuid = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 # Environment variables that make a token call authenticate as SOMEBODY ELSE than the signed-in user.

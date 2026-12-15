@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     REQ-U (IaC import) -- import permission template packs (templates\<id>.template.json) into ONE environment's store,
@@ -73,6 +72,7 @@ param(
     # Never set in production.
     [string]$TestFailApplyEntity
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimSetupSql.ps1')      # Connect-PimSetupStore / Write-PimSetupAudit (+ PIM-Rest, PIM-SqlStore)
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 100.68 (b) -- the DEMO DATASET for the internal demo environment: a seeded, synthetic, tenant-scale
@@ -22,6 +21,7 @@
   🔒 Disable removes it completely: every pimdemo table and the schema are dropped.
   Names are generic (first name + a fictional company name as surname, contoso.example), never real people.
 #>
+#Requires -Version 5.1
 
 $script:PimDemoSchema = 'pimdemo'
 # s98.3: the demo-environment PROOF (ConvertTo-PimDemoRingNumber, Get-PimDemoModeEligibility, Get-PimDemoEnvironmentProof and

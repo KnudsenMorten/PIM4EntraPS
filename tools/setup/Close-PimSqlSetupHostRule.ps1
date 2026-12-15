@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Remove THIS build's setup-host firewall rule ('AllowSetupHost') from an environment's SQL server, and read it back.
@@ -24,6 +23,7 @@ param(
     [Parameter(Mandatory)][string]$ResourceGroup,
     [Parameter(Mandatory)][string]$SqlServerName
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 # 100.41 (NO-AZ): ARM REST (engine/_shared/PIM-ArmSetup.ps1) over PIM-Rest's ONE token client. A caller that already set up
 # PIM-Rest's identity (the MSP build's step launcher) keeps it; otherwise sign in: the Invardia Support app's REST session for

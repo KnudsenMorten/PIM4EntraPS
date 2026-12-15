@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   "UPDATE NOW" for a ring / an environment (framework DOCS/REQUIREMENTS.md 8.18 UPDATE-NOW; PIM docs/REQUIREMENTS.md
@@ -55,6 +54,7 @@
   handledVersion; startedUtc; lastResult; changedUtc } -- written only when something in it changes.
   PURE except Invoke-PimUpdateNowQuickCheck / Set-PimUpdateNowHandled, whose I/O is injected (seams). ASCII; 5.1 + 7.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimUpdateNowDefaultRings {

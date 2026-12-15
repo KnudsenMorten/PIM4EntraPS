@@ -6,12 +6,12 @@
   "new": [],
   "fixes": [
     {
-      "title": "Hybrid worker server: tighter identity access",
-      "text": "On the hybrid worker server, only Windows and PIM Manager's own accounts can use the server's identity. Run each product on its own hybrid worker server."
+      "title": "Only PIM Manager uses the hybrid worker's identity",
+      "text": "Only Windows and PIM Manager's own service accounts can now use the hybrid worker server's managed identity, so nothing else on the server can act as PIM Manager. Another product's worker on the same server needs its own server."
     },
     {
       "title": "Clearer identity names for new installations",
-      "text": "New installations name the image pull identity id-pim-pull and the SQL setup identity id-pim-sqlsetup. Existing installations keep their current names and keep working."
+      "text": "New installations give the image and database setup identities clearer names. Existing installations keep their current names and keep working."
     }
   ]
 }

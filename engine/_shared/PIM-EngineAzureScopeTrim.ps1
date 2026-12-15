@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     4.3 ENGINE UAA SCOPE TRIM (Invardia ruling 2026-11-08): the engine holds User Access Administrator ONLY at the top
@@ -6,6 +5,7 @@
     PIM-EngineAzureAccess.ps1, whose 95.2k converge never removes (tests C10). Load PIM-EngineAzureAccess.ps1 first.
     Run only as a recorded Support-app step (ops engine-uaa-scope.ps1), never by the updater. PS 5.1 + 7, REST seam, ASCII.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimEngineAzureScopeTrimPlan {

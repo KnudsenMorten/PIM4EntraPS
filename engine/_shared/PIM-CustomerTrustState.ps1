@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   CUSTOMER-TRUST-LAYER-1 (framework; owner 2026-12-09): the READ side of the customer trust layer -- the recorded fact, the
@@ -22,6 +21,7 @@
   Not set = enabled false = no warning, nothing open. PURE except the job (its store / mail calls are seams). ASCII only;
   PowerShell 5.1 + 7; no module.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimCustomerTrustStateSettingName { <# PURE. LITERAL. The pim.Settings row of the recorded fact. #> return 'CustomerTrustState' }

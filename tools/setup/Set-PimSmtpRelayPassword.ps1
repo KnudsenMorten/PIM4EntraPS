@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Put the SMTP relay password of a PIM Manager environment into its Key Vault, and let the environment's ENGINE job
@@ -94,6 +92,8 @@ param(
     [string]$SqlDatabase = 'PimPlatform',
     [string]$OutFile
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 # Published as ONE standalone file (Build-PimSupportScripts.ps1 inlines every helper below); the next line makes the build
 # leave out the optional loads the engine libraries end with and fail on any load left.

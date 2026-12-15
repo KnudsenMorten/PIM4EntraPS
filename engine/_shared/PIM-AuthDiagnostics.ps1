@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Auth / Identity diagnostics for PIM4EntraPS (REQUIREMENTS.md / FEATURES.md section 9).
 
@@ -42,6 +41,7 @@
     Solution     : PIM4EntraPS
     Developed by : Morten Knudsen, Microsoft MVP
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 # PRIVATE-NO-TLS-INSPECT-1: the connectivity check names a firewall that inspects or drops TLS (Get-PimConnectivityCheck)

@@ -82,16 +82,19 @@ function Get-PimSupportQueryAdminBatches {
     return @($b.ToArray())
 }
 function Get-PimSupportQueryReaderRightsSql {
-    <# PURE. The read-back of the reader's OWN rights (@Reader = its user name): every permission row + every role membership. #>
+    <# PURE. The read-back of the reader's OWN rights (@Reader = its user name): every permission row + every role membership.
+       3.1.92 internal read (2026-12-13): every text column carries COLLATE DATABASE_DEFAULT -- the catalog's columns
+       (Latin1_General_CI_AS_KS_WS on Azure SQL) and the literals (the database default, e.g. SQL_Latin1_General_CP1_CI_AS) do
+       not mix in a UNION ALL ("Cannot resolve collation conflict"), which failed the support-read step on every Azure install. #>
     return @'
-SELECT p.state_desc AS State, p.permission_name AS Permission, p.class_desc AS Class,
-  CASE p.class WHEN 0 THEN N'' WHEN 3 THEN SCHEMA_NAME(p.major_id)
+SELECT p.state_desc COLLATE DATABASE_DEFAULT AS State, p.permission_name COLLATE DATABASE_DEFAULT AS Permission, p.class_desc COLLATE DATABASE_DEFAULT AS Class,
+  (CASE p.class WHEN 0 THEN N'' WHEN 3 THEN SCHEMA_NAME(p.major_id)
     WHEN 1 THEN OBJECT_SCHEMA_NAME(p.major_id) + N'.' + OBJECT_NAME(p.major_id) + CASE WHEN p.minor_id <> 0 THEN N'.' + COL_NAME(p.major_id, p.minor_id) ELSE N'' END
-    ELSE CONCAT(N'class', p.class, N':', p.major_id) END AS Target
+    ELSE CONCAT(N'class', p.class, N':', p.major_id) END) COLLATE DATABASE_DEFAULT AS Target
 FROM sys.database_permissions AS p
 WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(@Reader)
 UNION ALL
-SELECT N'MEMBER' AS State, r.name AS Permission, N'ROLE' AS Class, N'' AS Target
+SELECT N'MEMBER' COLLATE DATABASE_DEFAULT AS State, r.name COLLATE DATABASE_DEFAULT AS Permission, N'ROLE' COLLATE DATABASE_DEFAULT AS Class, N'' COLLATE DATABASE_DEFAULT AS Target
 FROM sys.database_role_members AS m
 JOIN sys.database_principals AS r ON r.principal_id = m.role_principal_id
 WHERE m.member_principal_id = DATABASE_PRINCIPAL_ID(@Reader);

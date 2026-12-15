@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Generic Entra context builder + filtered-list accessor for PIM4EntraPS
@@ -45,6 +44,8 @@
       - $global:PIM_Filters must be loaded (Initialize-LauncherConfig does this).
       - Microsoft Graph PowerShell SDK must be imported + authenticated.
 #>
+
+#Requires -Version 5.1
 
 function Get-PimContextExtraGroupNames {
     # IMP-49 i (ss33.28). The group names the DEFINITIONS manage that do NOT start with the lean-fetch prefix

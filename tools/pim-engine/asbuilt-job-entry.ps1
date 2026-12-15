@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 100.61 -- the in-container entry point of the as-built job (caj-pim-asbuilt): renders the as-built PDF
@@ -34,6 +33,7 @@ param(
     [string]$Container      = $(if ("$($env:PIM_ASBUILT_CONTAINER)".Trim()) { "$($env:PIM_ASBUILT_CONTAINER)".Trim() } else { 'asbuilt' }),
     [string]$ExecutionName  = "$($env:CONTAINER_APP_JOB_EXECUTION_NAME)"
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 function JobLog { param([string]$m, [string]$lvl = 'INFO') Write-Host ("[{0}] [asbuilt-job] [{1}] {2}" -f ([datetime]::UtcNow.ToString('o')), $lvl, $m) }
 

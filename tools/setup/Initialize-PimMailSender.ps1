@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Set up the shared mailbox PIM Manager sends its notification mail from: create the mailbox, give each sending identity a send right scoped to that one mailbox (Exchange RBAC for applications), remove any tenant-wide Microsoft Graph Mail.Send from those identities, and store the sender in the PIM store.
@@ -264,6 +262,8 @@ param(
     # one plain progress line per wait (the deploy forwards it to the install's reporter as a 'waiting' event)
     [scriptblock]$OnProgress
 )
+
+#Requires -Version 7.0
 
 $ErrorActionPreference = 'Stop'
 

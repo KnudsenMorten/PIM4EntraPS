@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Registers an issued PIM Manager licence in the environment's store: it verifies the signed licence document first,
@@ -96,6 +94,8 @@ param(
     [ValidateSet('', 'Master', 'Slave')][string]$RequireMspRole = '',
     [string]$OutFile
 )
+
+#Requires -Version 7.0
 
 $ErrorActionPreference = 'Stop'
 # REQUIREMENTS 100.81: published as ONE standalone file (https://invardia.com/support/pim/Set-PimLicense.ps1). Every helper

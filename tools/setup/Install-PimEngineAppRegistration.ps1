@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     Create / maintain the Entra app registration (SPN + certificate + Graph app-roles
     + Exchange ManageAsApp + Azure User Access Administrator) that the PIM4EntraPS
@@ -126,6 +125,7 @@ param(
     [string]$LauncherConfigPath,
     [switch]$NoWriteLauncherConfig
 )
+#requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }

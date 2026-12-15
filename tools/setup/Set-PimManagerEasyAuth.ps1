@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   §44.5 / §47.3 -- put Easy Auth in front of the hosted Manager, as a DEPLOY STEP.
 
@@ -123,6 +122,7 @@ param(
     [string]$TokenStoreAccount = '',
     [string]$OutFile
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 # Built here rather than defaulted in the param block: a parameter default cannot reference another
 # parameter, and deriving it from -TenantId is the whole point (Entra refuses a uri that contains

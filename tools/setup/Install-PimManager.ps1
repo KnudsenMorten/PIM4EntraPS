@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
   Install PIM Manager into your own Azure subscription in one guided run: check the answers, check your sign-in, rights and subscription, deploy PIM Manager, give the Invardia Support app its access when you named one, and verify the installation.
@@ -232,6 +230,8 @@ param(
     # --- test seam (INSTALL-1 item 5, public -> private): param([hashtable]$A) -> the exit code of Convert-PimToPrivate.ps1 ---
     [scriptblock]$ConvertToPrivate
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 # INSTALL-SAMPLES: the command-line answers, captured FIRST -- PowerShell variables are case-insensitive, and this script's own
 # $installId (assigned below) IS the -InstallId parameter; read the answers only from this copy.

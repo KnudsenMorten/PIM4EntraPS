@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     BUG-155 -- the Microsoft Graph application roles the DEPLOY identity needs, and the pure plan
@@ -23,6 +22,7 @@
       * RoleManagement.ReadWrite.Directory -- the mail-sender step's time-bound Exchange Administrator
     The ids are the SAME values _PimSetupShared.ps1 grants; the test pins that they agree.
 #>
+#Requires -Version 5.1
 
 # 🔴 BUG-169 -- THE SCOPES A HUMAN SIGN-IN TO THE MANAGER ASKS FOR. Easy Auth on the v2 issuer requests
 # openid/profile/email (offline_access when it keeps a refresh token), and the registration lists

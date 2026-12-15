@@ -545,7 +545,9 @@ function Get-PimJobAlertingConfig {
     if ($raw -is [string]) { try { $raw = $raw | ConvertFrom-Json } catch { return $out } }
 
     $rec = Get-PimJobAlertField -Item $raw -Name 'recipients'
-    if ($rec) { $out.recipients = @(@($rec) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+    # support fix a3a3205c (SUP-2026-01113, 2026-12-15): an entry the Manager stored pipe-joined ("a@x|b@y", its list format) is TWO
+    # recipients -- split each entry on | ; , (the same separators as Split-PimMailRecipients), never sent as one address
+    if ($rec) { $out.recipients = @(@($rec) | ForEach-Object { "$_" -split '[|;,]' } | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
     $ev = Get-PimJobAlertField -Item $raw -Name 'events'
     # 100.40 (f) / framework 12.16: the events = the product default with what a PERSON switched laid over it (an old whole
     # row by the migration rule), so a changed product default reaches an install whose Alerting page was saved.

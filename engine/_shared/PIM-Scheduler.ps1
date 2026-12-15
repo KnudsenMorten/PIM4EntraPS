@@ -175,6 +175,77 @@ function Get-PimSchedulerSettingName {
     $i = Get-PimSchedulerInstance
     if ($i) { return "$Base.$i" } else { return $Base }
 }
+function Get-PimHybridWorkerHostsSettleMinutes { <# PURE. LITERAL. A hosts map younger than this may miss a worker host that has not reported yet (a worker reports every 5 minutes by default). #> return 60 }
+function Get-PimHybridWorkerHostsSince {
+    <# PURE. HYBRID-WORKER-NOT-MANAGED-1: since when the heartbeat's hosts map has stood without a break: the stored 'hostsSince'
+       while the stored heartbeat still carries its map; else (no heartbeat, a broken one, or one a worker older than 3.1.93 wrote
+       without the map) NOW -- the wait starts again. ISO UTC text. #>
+    param([AllowNull()][object]$Old, [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime().ToString('o')
+    try {
+        if ($null -eq $Old -or -not $Old.PSObject.Properties['hosts'] -or $null -eq $Old.hosts -or -not @($Old.hosts.PSObject.Properties).Count -or -not $Old.PSObject.Properties['hostsSince']) { return $now }
+        $v = $Old.hostsSince
+        $at = if ($v -is [datetime]) { $v.ToUniversalTime() } else { [datetimeoffset]::Parse("$v", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime }
+        if ($at -gt $NowUtc.ToUniversalTime()) { return $now }
+        return $at.ToString('o')
+    } catch { return $now }
+}
+function Get-PimHybridWorkerHostsMerged {
+    <#
+      PURE. HYBRID-WORKER-NOT-MANAGED-1 (3.1.93): the heartbeat's 'hosts' map (host name -> last seen UTC) after this write: the
+      stored map (and the stored 'host' of a heartbeat written before the map existed), this -HostName stamped now, entries
+      older than 30 days dropped, at most the 20 newest kept. Never throws.
+    #>
+    param([AllowNull()][object]$Old, [string]$HostName = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $m = @{}
+    try {
+        if ($Old -and $Old.PSObject.Properties['hosts'] -and $Old.hosts) {
+            foreach ($p in @($Old.hosts.PSObject.Properties)) { $m["$($p.Name)"] = $(if ($p.Value -is [datetime]) { $p.Value.ToUniversalTime().ToString('o') } else { "$($p.Value)" }) }
+        }
+        if ($Old -and $Old.PSObject.Properties['host'] -and "$($Old.host)".Trim() -and -not $m.ContainsKey("$($Old.host)".Trim())) {
+            $u = if ($Old.PSObject.Properties['updatedUtc']) { $Old.updatedUtc } else { '' }
+            $m["$($Old.host)".Trim()] = $(if ($u -is [datetime]) { $u.ToUniversalTime().ToString('o') } else { "$u" })
+        }
+    } catch { }
+    if ("$HostName".Trim()) { $m["$HostName".Trim()] = $NowUtc.ToUniversalTime().ToString('o') }
+    $cut = $NowUtc.ToUniversalTime().AddDays(-30)
+    $rows = @(foreach ($k in @($m.Keys)) {
+        $at = $null; try { if ("$($m[$k])".Trim()) { $at = ([datetime]::Parse("$($m[$k])", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)) } } catch { $at = $null }
+        if ($null -eq $at -or $at -lt $cut) { continue }
+        [pscustomobject]@{ name = $k; at = $at; text = $at.ToString('o') }
+    })
+    $out = [ordered]@{}
+    foreach ($r in @($rows | Sort-Object at -Descending | Select-Object -First 20 | Sort-Object name)) { $out[$r.name] = $r.text }
+    return $out
+}
+function Get-PimHybridWorkerMetadataBlockMerged {
+    <#
+      PURE. HEARTBEAT-WORKER-METADATA-BLOCK-1: the 'metadataBlock' map host -> { state; reason; atUtc } of the worker heartbeat.
+      The OLD map's entries are kept for hosts still in -Hosts (the merged worker host map, 30 days); THIS host's entry is
+      replaced by -Record (bin\metadata-block.json as read) when that carries a state; else its old entry stays. Times are
+      re-saved as ISO text (pwsh 7 reads them back as [datetime]). At most 20 hosts.
+    #>
+    param([AllowNull()][object]$Old, [string]$HostName = '', [AllowNull()][object]$Record = $null, [AllowNull()][System.Collections.IDictionary]$Hosts = $null)
+    $iso = { param($v) if ($v -is [datetime]) { $v.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { "$v" } }
+    $m = [ordered]@{}
+    try {
+        if ($Old -and $Old.PSObject.Properties['metadataBlock'] -and $Old.metadataBlock) {
+            foreach ($p in @($Old.metadataBlock.PSObject.Properties)) {
+                if ($null -ne $Hosts -and -not $Hosts.Contains("$($p.Name)")) { continue }
+                $v = $p.Value; if ($null -eq $v) { continue }
+                $m["$($p.Name)"] = [ordered]@{ state = "$($v.state)"; reason = "$($v.reason)"; atUtc = (& $iso $v.atUtc) }
+            }
+        }
+    } catch { }
+    $h = "$HostName".Trim()
+    if ($h -and $null -ne $Record) {
+        $st = ''; try { $st = "$($Record.state)".Trim() } catch { $st = '' }
+        if ($st) { $m[$h] = [ordered]@{ state = $st; reason = "$($Record.reason)"; atUtc = (& $iso $Record.atUtc) } }
+    }
+    $out = [ordered]@{}
+    foreach ($k in @($m.Keys | Sort-Object | Select-Object -First 20)) { $out[$k] = $m[$k] }
+    return $out
+}
 function Save-PimHybridWorkerHeartbeat {
     # Written by the 'hybrid' instance every tick: tells the main tick that the hybrid jobs have an owner.
     # PER JOB ('seen': type -> last seen UTC): the worker runs TWO processes -- the 5-minute scheduler (hybrid-ad-apply,
@@ -186,20 +257,36 @@ function Save-PimHybridWorkerHeartbeat {
     # instance 'hybridsrv', and it claims its job exactly like the 'hybrid' instance does.
     if ((Get-PimSchedulerInstance) -notlike 'hybrid*' -or -not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) { return }
     try {
-        $seen = [ordered]@{}; $plan = [ordered]@{}
+        $seen = [ordered]@{}; $plan = [ordered]@{}; $old = $null
         if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) {
+            try { $raw = Get-PimSetting -Name 'HybridWorkerHeartbeat' }
+            catch { Write-Warning "[scheduler] hybrid worker heartbeat not written this tick: the stored one could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- writing it now would lose the other worker hosts"; return }
             try {
-                $raw = Get-PimSetting -Name 'HybridWorkerHeartbeat'; $old = if ($raw -is [string]) { $raw | ConvertFrom-Json } else { $raw }
+                $old = if ($raw -is [string]) { $raw | ConvertFrom-Json } else { $raw }
                 if ($old -and $old.PSObject.Properties['seen'] -and $old.seen) { foreach ($p in $old.seen.PSObject.Properties) { $seen[$p.Name] = $(if ($p.Value -is [datetime]) { $p.Value.ToUniversalTime().ToString('o') } else { "$($p.Value)" }) } }   # pwsh 7 reads an ISO stamp back as [datetime]; "$()" would re-save it as '10/01/2026 14:38:52' (seen live 2026-10-02)
                 if ($old -and $old.PSObject.Properties['planOnly'] -and $old.planOnly) { foreach ($p in $old.planOnly.PSObject.Properties) { $plan[$p.Name] = [bool]$p.Value } }
             } catch { }
         }
         foreach ($t in @($Scope)) { if ("$t".Trim()) { $k = "$t".Trim().ToLowerInvariant(); $seen[$k] = $NowUtc.ToUniversalTime().ToString('o'); $plan[$k] = [bool]$PlanOnly } }
-        $payload = [ordered]@{ owner = (Resolve-PimSchedulerOwner); host = "$env:COMPUTERNAME"; seen = $seen; planOnly = $plan; updatedUtc = $NowUtc.ToUniversalTime().ToString('o') }
+        # HYBRID-WORKER-NOT-MANAGED-1 (3.1.93): every host that runs a worker lane (a worker host is Tier 0; the server
+        # onboarding job leaves each one out) -- merged, not replaced: the 'hybrid' and 'hybridsrv' lanes may run on two hosts
+        $hosts = Get-PimHybridWorkerHostsMerged -Old $old -HostName "$env:COMPUTERNAME" -NowUtc $NowUtc
+        $payload = [ordered]@{ owner = (Resolve-PimSchedulerOwner); host = "$env:COMPUTERNAME"; hosts = $hosts; hostsSince = (Get-PimHybridWorkerHostsSince -Old $old -NowUtc $NowUtc); seen = $seen; planOnly = $plan; updatedUtc = $NowUtc.ToUniversalTime().ToString('o') }
         # HW-SELFTEST (framework rule 2026-11-08): the last self-update result of this worker (ok / rolled-back / failed, the
         # version running, the failed version), written by the SYSTEM update task to bin\update-result.json
         $upr = "$env:PIM_HybridWorkerUpdateResultPath".Trim()
         if ($upr -and (Test-Path -LiteralPath $upr)) { try { $u = Get-Content -LiteralPath $upr -Raw | ConvertFrom-Json; $payload['update'] = [ordered]@{ state = "$($u.state)"; version = "$($u.version)"; failedVersion = "$($u.failedVersion)"; detail = "$($u.detail)"; utc = $(if ($u.utc -is [datetime]) { $u.utc.ToUniversalTime().ToString('o') } else { "$($u.utc)" }) } } catch { } }
+        # HEARTBEAT-WORKER-METADATA-BLOCK-1: the worker's own read-back of the VM-token block (bin\metadata-block.json, written by
+        # Install-PimHybridWorker's Invoke-PimImdsRuleStep as SYSTEM) per worker host -- merged like 'hosts'; a host that never
+        # wrote one has no entry (the uplink then leaves it out). An unreadable file keeps the host's last entry.
+        try {
+            $mbp = "$env:PIM_HybridWorkerMetadataBlockPath".Trim()
+            if (-not $mbp -and $upr) { $mbp = Join-Path (Split-Path -Parent $upr) 'metadata-block.json' }
+            $mbFile = $null
+            if ($mbp -and (Test-Path -LiteralPath $mbp)) { try { $mbFile = Get-Content -LiteralPath $mbp -Raw | ConvertFrom-Json } catch { $mbFile = $null } }
+            $mb = Get-PimHybridWorkerMetadataBlockMerged -Old $old -HostName "$env:COMPUTERNAME" -Record $mbFile -Hosts $hosts
+            if ($mb.Count) { $payload['metadataBlock'] = $mb }
+        } catch { }
         Set-PimSetting -Name 'HybridWorkerHeartbeat' -Value ($payload | ConvertTo-Json -Depth 4 -Compress)
     } catch { Write-Warning "[scheduler] hybrid worker heartbeat did not persist: $($_.Exception.Message)" }
 }

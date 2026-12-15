@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   The install's OWN Key Vault step (BUILT-IN-AUTH-1, owner 2026-11-14) and the installer's REST I/O (New-PimInstallIo).
@@ -14,6 +13,8 @@
   PURE functions are offline-tested (tests/Test-PimInstallKeyVault.ps1); the I/O is injected (-Io), so the step runs with
   no Azure at all. PS 5.1 + 7, REST / .NET only, no modules.
 #>
+
+#Requires -Version 5.1
 
 function Test-PimInstallKeyVaultName {
     <# PURE. A Key Vault name Azure accepts: 3-24 letters, digits and dashes, starts with a letter, ends with a letter or digit, no '--'. #>

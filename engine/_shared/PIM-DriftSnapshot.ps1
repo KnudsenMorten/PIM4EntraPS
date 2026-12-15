@@ -550,8 +550,10 @@ function Get-PimDriftCarriedSet {
     }
     foreach ($s in @(@(Get-PimDriftSnapshotField $Doc 'scopes') | Where-Object { $null -ne $_ })) {
         $name = "$(Get-PimDriftSnapshotField $s 'scope')"
-        if (-not [bool](Get-PimDriftSnapshotField $s 'carried') -and -not $lrStale.ContainsKey($name)) { continue }
-        $scopes[$name] = $(if ([bool](Get-PimDriftSnapshotField $s 'carried')) { "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $s 'carriedFromUtc'))" } else { $lrStale[$name] })
+        # TRUST-SOURCE-OFF-HOLD-1: an area HELD because its source is switched off is not from today either -- refused the same way
+        $isHeld = [bool](Get-PimDriftSnapshotField $s 'held')
+        if (-not [bool](Get-PimDriftSnapshotField $s 'carried') -and -not $isHeld -and -not $lrStale.ContainsKey($name)) { continue }
+        $scopes[$name] = $(if ([bool](Get-PimDriftSnapshotField $s 'carried')) { "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $s 'carriedFromUtc'))" } elseif ($isHeld) { "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $s 'heldFromUtc'))" } else { $lrStale[$name] })
         foreach ($it in @(@(Get-PimDriftSnapshotField $s 'items') | Where-Object { $null -ne $_ })) {
             $k = "$(Get-PimDriftSnapshotField $it 'key')"; if ($k) { [void]$keys.Add("$name|$k") }
             $gd = Get-PimDriftSnapshotField $it 'groupDelete'; $g = "$(Get-PimDriftSnapshotField $gd 'groupId')".Trim(); if ($g) { [void]$gids.Add($g) }
@@ -641,27 +643,60 @@ function Merge-PimDriftCarriedScopes {
                           carriedReason); none to carry = the entry stays (not checked, no counts).
         stale             a carried scope older than Get-PimTrustCarryMaxAgeDays (point 8): still listed with its date (stale =
                           $true), named in scopesStale with DRIFT-SOURCE-STALE; staleNew = it became stale on THIS run.
+        held              TRUST-SOURCE-OFF-HOLD-1 (TRUST-1 point 9): an absent-by-design area (its feature OFF) that had findings
+                          before keeps them HELD as not known (held, heldFromUtc, heldCode DRIFT-SOURCE-OFF-HELD), named in
+                          scopesHeld; still unknown (it blocks nothing), out of the totals, never fixed / mailed / actionable.
       Every engine scope runs on the engine's approved Graph rights, so -Approved defaults to $true (an erroring core scope is
       always failed this time); a scope behind a feature asks -FeatureOn (Test-PimDriftScopeFeatureOn).
       Round 3 item 12: the counters are recomputed -- scopesChecked = compared THIS run, scopesCarried, scopesFailed = failed this
       run, scopesNotChecked = every scope not compared this run; ok = nothing failed this run. Totals over compared + carried.
-      Changes -Doc in place; returns @{ failed = [string[]]; carried; unknown; stale; staleNew; reasons }.
+      Changes -Doc in place; returns @{ failed = [string[]]; carried; unknown; stale; staleNew; reasons; held }.
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Doc, [AllowNull()][object]$Previous = $null, [datetime]$NowUtc = [datetime]::UtcNow,
           [scriptblock]$FeatureOn = $null, [scriptblock]$Approved = $null, [switch]$PreviousUnreadable, [scriptblock]$Gated = $null)
     if (-not $FeatureOn) { $FeatureOn = { param($s) Test-PimDriftScopeFeatureOn -Scope $s } }
     if (-not $Approved) { $Approved = { param($s) $true } }
     if (-not $Gated) { $Gated = { param($s) Test-PimDriftScopeFeatureGated -Scope $s } }
-    $prevBy = @{}
+    $prevBy = @{}; $prevHeld = @{}
     $prevAt = "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $Previous 'refreshedUtc'))"
     foreach ($ps in @(@(Get-PimDriftSnapshotField $Previous 'scopes') | Where-Object { $null -ne $_ })) {
         if ([bool](Get-PimDriftSnapshotField $ps 'ok') -and [bool](Get-PimDriftSnapshotField $ps 'checked')) { $prevBy["$(Get-PimDriftSnapshotField $ps 'scope')"] = $ps }
+        # TRUST-SOURCE-OFF-HOLD-1: an area HELD by the previous run (its source switched off by design) still has its earlier findings
+        elseif ([bool](Get-PimDriftSnapshotField $ps 'held')) { $prevHeld["$(Get-PimDriftSnapshotField $ps 'scope')"] = $ps }
     }
     $failed = [System.Collections.Generic.List[string]]::new(); $carried = [System.Collections.Generic.List[object]]::new()
     $unknown = [System.Collections.Generic.List[object]]::new(); $reasons = [System.Collections.Generic.List[object]]::new()
     $stale = [System.Collections.Generic.List[object]]::new(); $staleNew = [System.Collections.Generic.List[object]]::new()
+    $held = [System.Collections.Generic.List[object]]::new()
     $out = [System.Collections.Generic.List[object]]::new()
     $maxDays = Get-PimTrustCarryMaxAgeDays
+    # TRUST-SOURCE-OFF-HOLD-1 (framework TRUST-1 v2 point 9): an area whose source is switched OFF by design (its feature off for
+    # this install) keeps the run complete and trusted, BUT the findings it had before are HELD as "not known - not checked since
+    # <date>": its entry keeps them (held = $true, heldFromUtc = when it was last compared, heldCode DRIFT-SOURCE-OFF-HELD), never
+    # read as fixed, never mailed, never actionable (Get-PimDriftCarriedSet refuses them), and out of the document's totals (the
+    # area was not compared, so the uplink's driftItems stays today's drift). No 7-day stale step and no fix request (absent by
+    # design is no failure). They retire with the area (an area no longer in the document is gone) or when the source answers
+    # again (its fresh comparison decides). A previous area with no finding is nothing to hold.
+    $holdOff = {
+        param($sd, [string]$name, [string]$why)
+        $src = $null; $from = ''
+        if ($prevBy.ContainsKey($name)) {
+            $src = $prevBy[$name]
+            $from = if ([bool](Get-PimDriftSnapshotField $src 'carried')) { "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $src 'carriedFromUtc'))" } else { $prevAt }
+            if (-not $from) { $from = $prevAt }
+        } elseif ($prevHeld.ContainsKey($name)) {
+            $src = $prevHeld[$name]; $from = "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $src 'heldFromUtc'))"
+        }
+        if ($null -eq $src -or $sd -isnot [System.Collections.IDictionary]) { return }
+        $its = @(@(Get-PimDriftSnapshotField $src 'items') | Where-Object { $null -ne $_ })
+        $n = 0; foreach ($k in 'missing', 'changed', 'extra', 'warnings') { $n += [int](Get-PimDriftSnapshotField $src $k) }
+        if ($its.Count -eq 0 -and $n -le 0) { return }
+        $sd['held'] = $true; $sd['heldFromUtc'] = $from; $sd['heldCode'] = 'DRIFT-SOURCE-OFF-HELD'
+        $sd['heldReason'] = "the source of this area is switched off for this install ($why) -- its earlier findings are NOT KNOWN (not checked since $from), never read as fixed"
+        $sd['items'] = $its
+        foreach ($k in 'missing', 'changed', 'extra', 'warnings', 'truncated') { $sd[$k] = [int](Get-PimDriftSnapshotField $src $k) }
+        $held.Add([ordered]@{ scope = $name; code = 'DRIFT-SOURCE-OFF-HELD'; sinceUtc = $from; items = $its.Count })
+    }
     foreach ($sd in @($Doc['scopes'])) {
         if ($null -eq $sd) { continue }
         $name = "$(Get-PimDriftSnapshotField $sd 'scope')"
@@ -669,7 +704,9 @@ function Merge-PimDriftCarriedScopes {
         $skipF = "$(Get-PimDriftSnapshotField $sd 'skippedFeature')".Trim()
         if (-not $ok -or (-not $chk -and -not $skipF)) {
             $why = "$(Get-PimDriftSnapshotField $sd 'error')".Trim(); if (-not $why) { $why = "$(Get-PimDriftSnapshotField $sd 'notCheckedReason')".Trim() }
-            $readBefore = $prevBy.ContainsKey($name)
+            # TRUST-SOURCE-OFF-HOLD-1: an area held last run (its source off) WAS compared before -- its source back on but failing
+            # now is failed this time (its held findings carried from their date), never "never compared"
+            $readBefore = $prevBy.ContainsKey($name) -or $prevHeld.ContainsKey($name)
             $fOn = [bool](& $FeatureOn $name)
             # round 4 item 2 (Invardia): a scope NEVER compared before fails THIS time only on a real rights-gap signal -- an
             # approved right refused (HTTP 401 / 403: DRIFT-RIGHT-MISSING, also a RIGHTS-LIVE-1 missing-right case); anything else
@@ -684,16 +721,24 @@ function Merge-PimDriftCarriedScopes {
                 $unknown.Add([ordered]@{ scope = $name; code = 'DRIFT-SCOPE-NOT-PRESENT'; reason = $(if (-not $fOn) { "the feature of this area is off for this install ($why)" } else { "never compared, no approved right refused ($why)" }) })
                 # round 4 item 10: an area the install does not have is not "not checked" -- it says skippedFeature, so the uplink's
                 # driftItems is not left out for good because of it
-                if (-not $fOn -and $sd -is [System.Collections.IDictionary]) { $sd['skippedFeature'] = 'off-for-this-install'; $sd['ok'] = $true; $sd['checked'] = $false; $sd['notCheckedReason'] = "the feature of this area is off for this install ($why)" }
+                if (-not $fOn -and $sd -is [System.Collections.IDictionary]) { $sd['skippedFeature'] = 'off-for-this-install'; $sd['ok'] = $true; $sd['checked'] = $false; $sd['notCheckedReason'] = "the feature of this area is off for this install ($why)"; & $holdOff $sd $name "its feature is off: $why" }
                 elseif ($sd -is [System.Collections.IDictionary]) { $sd['skippedFeature'] = 'not-present'; $sd['ok'] = $true; $sd['checked'] = $false; $sd['notCheckedReason'] = "not part of this install's check yet ($why)" }
                 $out.Add($sd); continue
             }
             $code = if ($rightsGap -and -not $readBefore) { 'DRIFT-RIGHT-MISSING' } else { '' }
             $failed.Add($name); $reasons.Add([ordered]@{ scope = $name; error = $why; code = $code })
             if ($readBefore) {
-                $p = $prevBy[$name]; $c = [ordered]@{}
-                foreach ($pp in $p.PSObject.Properties) { $c[$pp.Name] = $pp.Value }
+                $wasHeld = -not $prevBy.ContainsKey($name)
+                $p = if ($wasHeld) { $prevHeld[$name] } else { $prevBy[$name] }; $c = [ordered]@{}
+                if ($p -is [System.Collections.IDictionary]) { foreach ($pk in @($p.Keys)) { $c["$pk"] = $p[$pk] } } else { foreach ($pp in $p.PSObject.Properties) { $c[$pp.Name] = $pp.Value } }
                 $from = "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $p 'carriedFromUtc'))"; if (-not $from) { $from = $prevAt }
+                if ($wasHeld) {
+                    # TRUST-SOURCE-OFF-HOLD-1: the source is back on but FAILED this time -- the held findings are carried (TRUST-1
+                    # point 8 from here on) with the date they were last compared; the hold marks go
+                    $from = "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $p 'heldFromUtc'))"; if (-not $from) { $from = $prevAt }
+                    foreach ($hk in 'held', 'heldFromUtc', 'heldCode', 'heldReason') { [void]$c.Remove($hk) }
+                    $c['ok'] = $true; $c['checked'] = $true; $c['skippedFeature'] = ''; $c['notCheckedReason'] = ''; $c['error'] = ''
+                }
                 $c['carried'] = $true; $c['carriedFromUtc'] = $from; $c['carriedReason'] = $why
                 $at = $null; try { $at = [datetime]::Parse($from, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } catch { $at = $null }
                 if ($null -ne $at -and ($NowUtc.ToUniversalTime() - $at).TotalDays -gt $maxDays) {
@@ -706,6 +751,8 @@ function Merge-PimDriftCarriedScopes {
             }
         } elseif (-not $chk -and $skipF) {
             $unknown.Add([ordered]@{ scope = $name; code = 'DRIFT-SCOPE-NOT-PRESENT'; reason = "$(Get-PimDriftSnapshotField $sd 'notCheckedReason')" })
+            # TRUST-SOURCE-OFF-HOLD-1: the engine skipped the area because its feature is off (by design) -- hold what it found before
+            & $holdOff $sd $name "$(Get-PimDriftSnapshotField $sd 'notCheckedReason')".Trim()
         }
         $out.Add($sd)
     }
@@ -728,7 +775,8 @@ function Merge-PimDriftCarriedScopes {
     $Doc['scopesUnknown'] = $unknown.ToArray()
     $Doc['scopesStale'] = $stale.ToArray()
     $Doc['scopesFailedThisRun'] = $failed.ToArray()
-    return @{ failed = $failed.ToArray(); carried = $carried.ToArray(); unknown = $unknown.ToArray(); stale = $stale.ToArray(); staleNew = $staleNew.ToArray(); reasons = $reasons.ToArray() }
+    $Doc['scopesHeld'] = $held.ToArray()   # TRUST-SOURCE-OFF-HOLD-1
+    return @{ failed = $failed.ToArray(); carried = $carried.ToArray(); unknown = $unknown.ToArray(); stale = $stale.ToArray(); staleNew = $staleNew.ToArray(); reasons = $reasons.ToArray(); held = $held.ToArray() }
 }
 
 # ===========================================================================
@@ -847,6 +895,9 @@ function Invoke-PimDriftSnapshotJob {
         $heldTxt = 'Not checked this run (their drift is held, not mailed): ' + (@($failedThisRun | ForEach-Object { "$_" + $(if ($codeOf.ContainsKey("$_")) { " [$($codeOf["$_"])]" } else { '' }) + $(if ($cfrom.ContainsKey("$_")) { " (last complete check $($cfrom["$_"]))" } else { ' (never checked)' }) }) -join ', ')
         Write-Host "[$type] $heldTxt" -ForegroundColor DarkYellow
     }
+    # TRUST-SOURCE-OFF-HOLD-1: the areas whose source is switched off keep their earlier findings as NOT KNOWN -- said, never as fixed
+    $offTxt = ''
+    if (@($mg.held).Count) { $offTxt = 'Not known -- the source is switched off, earlier findings held (never read as fixed): ' + (@($mg.held | ForEach-Object { "$($_.scope) [$($_.code)] ($($_.items) item(s), not checked since $($_.sinceUtc))" }) -join ', ') }
     if ($mailTotal -gt 0) {
         $title = 'Configuration drift detected'
         # §79.3 (operator 2026-09-25: mails must carry "detailed information like configuration drift"): the counts, then
@@ -855,6 +906,7 @@ function Invoke-PimDriftSnapshotJob {
         $enc = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }
         $detail = "missing={0} changed={1} extra={2} warnings={3}" -f $mc.missing, $mc.changed, $mc.extra, [int]$mc.warnings
         if ($heldTxt) { $detail += '<br>' + (& $enc $heldTxt) }
+        if ($offTxt) { $detail += '<br>' + (& $enc $offTxt) }
         $all = @(foreach ($sd in $mailScopes) { foreach ($it in @($sd.items)) { if ($it -and "$($it.type)" -ne 'warning' -or ($it -and $it.counted)) { [pscustomobject]@{ scope = "$($sd.scope)"; type = "$($it.type)"; label = "$($it.label)"; detail = "$($it.detail)" } } } })
         if ($all.Count) {
             $lines = @($all | Select-Object -First 15 | ForEach-Object {
@@ -916,6 +968,7 @@ function Invoke-PimDriftSnapshotJob {
     $partialTxt = if ($failedThisRun.Count) { " PARTIAL -- could not check: " + (@($mg.reasons | ForEach-Object { "$($_.scope)" + $(if ("$($_.code)") { " [$($_.code)]" } else { '' }) }) -join ', ') } else { '' }
     if (@($mg.carried).Count) { $partialTxt += " | last good result kept: " + (@($mg.carried | ForEach-Object { "$($_.scope) (of $($_.fromUtc))" }) -join ', ') }
     if (@($mg.unknown).Count) { $partialTxt += " | UNKNOWN (not part of this install's check): " + (@($mg.unknown | ForEach-Object { "$($_.scope) [$($_.code)]" }) -join ', ') }
+    if ($offTxt) { $partialTxt += " | $offTxt" }
     # REQ-U: a skipped (gated) area is named too -- it was NOT checked, whatever the totals say.
     $skippedDocs = @($scopeDocs | Where-Object { $_.ok -and -not $_.checked })
     if ($skippedDocs.Count) { $partialTxt += " NOT CHECKED: " + (@($skippedDocs | ForEach-Object { "$($_.scope) ($($_.notCheckedReason))" }) -join '; ') }
@@ -1008,6 +1061,7 @@ function ConvertTo-PimDriftSnapshotView {
     $age = if ($refreshed) { [int64][math]::Max(0, [math]::Round(($now - $refreshed).TotalSeconds, 0)) } else { $null }
     $stale = ($null -ne $age) -and ($age -gt (2 * $CadenceMinutes * 60))
     $scopes = @(@(Get-PimDriftSnapshotField $Entry 'scopes') | Where-Object { $null -ne $_ })
+    $rawScopes = $scopes   # as stored: a held area is NOT checked (scopesNotChecked counts it)
     $flat = New-Object System.Collections.Generic.List[object]
     # Round 5 G2: a kept document whose lastRun (every area failed) names areas STALE -- their items are shown as not from today
     $lrSt = @{}; $lrStList = [System.Collections.Generic.List[object]]::new()
@@ -1018,6 +1072,20 @@ function ConvertTo-PimDriftSnapshotView {
         # round 6 F3: an area the newest run could not compare is shown as not from today at once (stale only once lastRun says so)
         foreach ($fn in @(@(Get-PimDriftSnapshotField $lrV 'failed') | Where-Object { "$_".Trim() })) { $lrHeld["$fn"] = "$refreshedIso" }
     }
+    # TRUST-SOURCE-OFF-HOLD-1: an area HELD because its source is switched off is handed to the page the way a carried area is
+    # (ok, checked, carried, carriedFromUtc = heldFromUtc, its heldReason as carriedReason) plus held = $true -- so the page lists
+    # its earlier findings as "NOT KNOWN -- not checked since <date>", never as in sync / fixed, and offers no action on them.
+    # The STORED document keeps it not checked (skippedFeature), so it never counts as compared anywhere else.
+    $vScopes = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in $scopes) {
+        if (-not [bool](Get-PimDriftSnapshotField $s 'held')) { $vScopes.Add($s); continue }
+        $o = [ordered]@{}
+        if ($s -is [System.Collections.IDictionary]) { foreach ($k in @($s.Keys)) { $o["$k"] = $s[$k] } } else { foreach ($p in @($s.PSObject.Properties)) { $o[$p.Name] = $p.Value } }
+        $o['ok'] = $true; $o['checked'] = $true; $o['skippedFeature'] = ''; $o['carried'] = $true; $o['held'] = $true
+        $o['carriedFromUtc'] = "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $s 'heldFromUtc'))"; $o['carriedReason'] = "$(Get-PimDriftSnapshotField $s 'heldReason')"
+        $vScopes.Add($o)
+    }
+    $scopes = @($vScopes.ToArray())
     foreach ($s in $scopes) {
         $sName = "$(Get-PimDriftSnapshotField $s 'scope')"; $sHeld = $lrHeld.ContainsKey($sName) -or $lrSt.ContainsKey($sName); $sLr = $lrSt.ContainsKey($sName)
         foreach ($it in @(@(Get-PimDriftSnapshotField $s 'items') | Where-Object { $null -ne $_ })) {
@@ -1026,6 +1094,7 @@ function ConvertTo-PimDriftSnapshotView {
                 kind = "$(Get-PimDriftSnapshotField $it 'kind')"   # REQ-U wave 2: a warning's kind (orphan-group / unmanaged-binding / wrong-permissions)
                 # TRUST-1 point 2: an item of an area carried from its last complete read says so (shown, never actionable)
                 carried = ([bool](Get-PimDriftSnapshotField $s 'carried') -or $sHeld); stale = ([bool](Get-PimDriftSnapshotField $s 'stale') -or $sLr)
+                held = [bool](Get-PimDriftSnapshotField $s 'held')   # TRUST-SOURCE-OFF-HOLD-1: not known (its source is off), never fixed
                 carriedFromUtc = $(if ($sHeld -and -not [bool](Get-PimDriftSnapshotField $s 'carried')) { $(if ($sLr) { $lrSt[$sName] } else { $lrHeld[$sName] }) } else { "$(ConvertTo-PimDriftIsoStamp (Get-PimDriftSnapshotField $s 'carriedFromUtc'))" }) })
         }
     }
@@ -1061,7 +1130,7 @@ function ConvertTo-PimDriftSnapshotView {
         ignoredItems    = @(@(Get-PimDriftSnapshotField $Entry 'ignoredItems') | Where-Object { $null -ne $_ })
         scopesFailed    = [int](Get-PimDriftSnapshotField $Entry 'scopesFailed')
         # REQ-U: an older document has no 'checked' -- a skipped (skippedFeature) or failed area is not checked.
-        scopesNotChecked = @($scopes | Where-Object {
+        scopesNotChecked = @($rawScopes | Where-Object {
             $ck = Get-PimDriftSnapshotField $_ 'checked'; $okS = Get-PimDriftSnapshotField $_ 'ok'
             ($null -ne $ck -and -not [bool]$ck) -or ($null -ne $okS -and -not [bool]$okS) -or "$(Get-PimDriftSnapshotField $_ 'skippedFeature')".Trim() }).Count
         # TRUST-1: the areas carried from their last complete read (with since when), the areas not part of this install, and
@@ -1069,6 +1138,8 @@ function ConvertTo-PimDriftSnapshotView {
         scopesCarried   = @(@(Get-PimDriftSnapshotField $Entry 'scopesCarried') | Where-Object { $null -ne $_ })
         scopesUnknown   = @(@(Get-PimDriftSnapshotField $Entry 'scopesUnknown') | Where-Object { $null -ne $_ })
         scopesFailedThisRun = @(@(Get-PimDriftSnapshotField $Entry 'scopesFailedThisRun') | Where-Object { "$_".Trim() })
+        # TRUST-SOURCE-OFF-HOLD-1: the areas whose source is switched off, their earlier findings held as not known (DRIFT-SOURCE-OFF-HELD)
+        scopesHeld      = @(@(Get-PimDriftSnapshotField $Entry 'scopesHeld') | Where-Object { $null -ne $_ })
         # round 4 item 11: the areas not compared for more than a week (DRIFT-SOURCE-STALE, still listed with their date)
         scopesStale     = @(@(@(Get-PimDriftSnapshotField $Entry 'scopesStale') | Where-Object { $null -ne $_ }) + @($lrStList.ToArray()))
         lastRun         = (Get-PimDriftSnapshotField $Entry 'lastRun')
@@ -1255,7 +1326,10 @@ function Invoke-PimDriftIgnoreFilter {
             $t = "$(Get-PimDriftSnapshotField $it 'type')"
             $counted = if ($t -eq 'warning') { [bool](Get-PimDriftSnapshotField $it 'counted') } else { $true }
             if ($counted) {
-                switch ($t) { 'missing' { $dm++; $sc['missing'] = [int]$sc['missing'] - 1 } 'changed' { $dc++; $sc['changed'] = [int]$sc['changed'] - 1 } 'extra' { $dx++; $sc['extra'] = [int]$sc['extra'] - 1 } 'warning' { $dw++; $sc['warnings'] = [int]$sc['warnings'] - 1 } }
+                # TRUST-SOURCE-OFF-HOLD-1: a HELD area's items are not in the document's totals (it was not compared), so hiding one
+                # lowers only the area's own counts
+                $inTot = -not [bool]$sc['held']
+                switch ($t) { 'missing' { if ($inTot) { $dm++ }; $sc['missing'] = [int]$sc['missing'] - 1 } 'changed' { if ($inTot) { $dc++ }; $sc['changed'] = [int]$sc['changed'] - 1 } 'extra' { if ($inTot) { $dx++ }; $sc['extra'] = [int]$sc['extra'] - 1 } 'warning' { if ($inTot) { $dw++ }; $sc['warnings'] = [int]$sc['warnings'] - 1 } }
             }
             $g = $ign[$k]
             $hidden.Add([ordered]@{ scope = "$($sc['scope'])"; key = "$(Get-PimDriftSnapshotField $it 'key')"; type = $t; label = "$(Get-PimDriftSnapshotField $it 'label')"

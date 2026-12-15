@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 100.61 -- deploy the as-built job (caj-pim-asbuilt): the Container Apps job that renders this installation's
@@ -43,6 +42,7 @@ param(
     [string]$RegistryIdentityResourceId,
     [switch]$SkipSqlGrant
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)

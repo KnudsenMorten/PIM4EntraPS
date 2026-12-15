@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Gives the Invardia Support app its read-only database user on a PIM Manager installation whose database is private (public network access off), from inside: a one-time job in the installation's own environment runs the support access step (the user from the application's client id, in the read role pim_support_read only), the result is read back, and the job is removed. Nothing is opened; -WhatIf shows it first. With -SupportHours the database owner role is given for that many hours only (never above the level you consented to): the job stays, takes the role back at the end by itself, and the read-only access stays.
@@ -116,6 +114,8 @@ param(
     [int]$PollSeconds = 10,
     [int]$LogWaitSeconds = 180
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 # Published as ONE standalone file (https://invardia.com/support/pim/Invoke-PimSupportSqlAccessJob.ps1): every helper is
 # dot-sourced by a literal path relative to this script's folder, so Build-PimSupportScripts.ps1 inlines it.

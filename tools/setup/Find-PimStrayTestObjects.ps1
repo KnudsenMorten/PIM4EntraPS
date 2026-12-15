@@ -1,6 +1,4 @@
-﻿#Requires -Version 5.1
-
-<#
+﻿<#
 .SYNOPSIS
   Finds groups and administrative units left behind by test runs (names starting with a test marker) in a tenant, and
   reports the directory roles they hold and who are their members and owners. Read-only: it changes nothing.
@@ -55,6 +53,8 @@ param(
     [string[]]$Marker = @('PIMCOREENGINE-', 'PIMTEST-'),
     [switch]$FailIfFound
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)   # tools\setup -> tools -> <solution root>

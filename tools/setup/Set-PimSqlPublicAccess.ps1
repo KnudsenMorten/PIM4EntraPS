@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     Turns the PIM SQL server's public network access off (-Disable) or back on (-Enable). Disable is refused unless the
@@ -47,6 +45,8 @@ param(
     [string]$TenantId,
     [switch]$Apply
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 $null = Start-PimScriptRun -Script 'Set-PimSqlPublicAccess'

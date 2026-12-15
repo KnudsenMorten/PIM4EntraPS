@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 100.116, decision (31) -- "a job inside the install": the Invardia Support app's database user on an
@@ -38,6 +37,7 @@
   (Invoke-PimSupportSqlReadOnlyUser) with the user in pim_support_read -- never db_owner, never the SQL admin group; a
   db_owner an earlier version gave is reported in the result line (legacyOwner), never kept as "in place".
 #>
+#Requires -Version 5.1
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SupportJit.ps1')    # the marker, the grant, the revoke and the sweep
 
 function Get-PimSupportSqlJobDefaultName { return 'caj-pim-supportsql' }
@@ -59,7 +59,7 @@ function Get-PimSupportSqlJobFunctionNames {
              'Get-PimSupportJitAdminRole', 'Get-PimSupportJitReadOnlyRole', 'Get-PimSupportJitReadSchemas', 'Get-PimSupportJitTokenTables', 'Get-PimSupportJitLegacyReadOnlyRole', 'Get-PimSupportJitDefaultHours', 'Get-PimSupportJitMaxHours',
              'Get-PimSupportJitNotSetUpText', 'Get-PimSupportJitLevels', 'ConvertTo-PimSupportJitLevel', 'Get-PimSupportJitLowerLevel', 'Test-PimSupportJitSessionWithinConsent', 'Test-PimSupportJitUserName', 'ConvertTo-PimSupportJitText',
              'Format-PimSupportJitUtc', 'ConvertFrom-PimSupportJitUtc', 'ConvertTo-PimSupportJitSqlText', 'Get-PimSupportJitTableSql', 'Get-PimSupportJitReadRoleSql',
-             'Get-PimSupportJitProcedureText', 'Get-PimSupportJitInstallBatches', 'Get-PimSupportJitInstallFactsSql', 'ConvertFrom-PimSupportJitAnswer',
+             'Get-PimSupportJitProcedureText', 'Get-PimSupportJitSqlVersionProcedureName', 'Get-PimSupportJitSqlText', 'Get-PimSupportJitSqlHash', 'Get-PimSupportJitSqlVersionProcedureText', 'Get-PimSupportJitInstallBatches', 'Get-PimSupportJitInstallFactsSql', 'ConvertFrom-PimSupportJitAnswer',
              'Get-PimSupportJitFirstLine', 'Test-PimSupportJitNotInstalled', 'Invoke-PimSupportJitGrant', 'Invoke-PimSupportJitRevoke',
              'Invoke-PimSupportJitSweep', 'Get-PimSupportJitState', 'Get-PimSupportJitStateSummary', 'Test-PimSupportJitNeedsLook', 'Invoke-PimSupportJitInstall')
 }

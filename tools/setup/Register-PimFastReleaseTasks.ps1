@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     The scheduled task behind the FAST RELEASE PATH (PIM REQUIREMENTS 100.20; framework 12.1 SPEED RULE item 2), as
@@ -28,6 +27,7 @@ param(
     [string]$TaskFolder = '\PIM\',
     [switch]$Apply
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $pw = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $pwPath = if ($pw) { $pw.Source } else { 'pwsh.exe' }

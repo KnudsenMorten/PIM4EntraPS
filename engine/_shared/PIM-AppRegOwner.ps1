@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     APP-REG-OWNER (framework SECAUDIT-1a item 2, Invardia ruling 2026-11-07; PIM 3.0.54) -- PIM's PRODUCT app registrations
@@ -31,6 +30,7 @@
     no owner add / remove, no app role assignment, no ARM write; ASCII only; PS 5.1 + 7; no modules.
     Seams: -Graph { param($Method, $Path, $Body) } (Graph v1.0 relative paths), -Arm { param($Method, $Path, $Body) }.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimAppRegOwnerMarker { <# PURE. LITERAL. The notes text of the one harmless proof PATCH. #> return "PIM Manager: owned by this installation's updater" }

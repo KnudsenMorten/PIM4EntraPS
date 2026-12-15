@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     The tenant Key Vault of a one-shot MSP build (RBAC mode + soft-delete + purge protection), and the bootstrap
@@ -35,6 +34,7 @@ param(
     [switch]$PurgeSoftDeleted,
     [ValidateRange(0, 600)][int]$WaitSeconds = 120
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $guid = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 if (-not $BootstrapAppId -and -not $ManagedIdentityObjectId) { throw 'New-PimTenantKeyVault: at least one of -BootstrapAppId or -ManagedIdentityObjectId must be supplied.' }

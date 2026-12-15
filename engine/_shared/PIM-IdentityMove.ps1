@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     NAM-03 / framework 12.11c item 3 + CR8 (owner 2026-11-04, CRITICAL): the identity MOVER. For ONE install, each PIM app /
@@ -49,6 +48,7 @@
       Format-PimIdentityMoveTable      the per-role output table
       Set-PimIdentityMoveSwitch        the container read-modify-write (also the undo of a switch)
 #>
+#Requires -Version 5.1
 
 if (-not (Get-Command Get-PimIdentityRoleOf -ErrorAction SilentlyContinue)) {
     $__pimIdSplit = Join-Path $PSScriptRoot 'PIM-IdentitySplit.ps1'

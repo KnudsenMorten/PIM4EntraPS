@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     71.18 -- one way for the MSP build's store-writing setup scripts (Set-PimScenario, Register-PimManagedTenant,
@@ -10,6 +9,7 @@
     a token for the wrong directory surfaces far away as "permission denied" (SEC-12). Run under Windows PowerShell 5.1
     (System.Data.SqlClient): the same code under pwsh 7 was measured failing login with "connection forcibly closed".
 #>
+#Requires -Version 5.1
 
 # 🔴 71.32 (rehearsal 2026-09-17) -- THESE DOT-SOURCES MUST BE AT FILE SCOPE, AND THEY WERE INSIDE THE FUNCTION.
 # Dot-sourcing INSIDE a function loads the definitions into that function's LOCAL scope, and they are discarded the

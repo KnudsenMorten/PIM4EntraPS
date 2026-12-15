@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     The DEPLOY PROFILE -- the parameters a successful Invoke-PimDeployAll -Apply ran with, saved so
@@ -16,6 +15,8 @@
     certificate itself stays in the machine store; the profile holds its thumbprint and PEM path only.
     Run modes (-Apply / -WhatIf / common parameters) are never saved: the updater decides those.
 #>
+
+#Requires -Version 5.1
 
 function Get-PimDeployProfileDir {
     $base = if ("$env:LOCALAPPDATA".Trim()) { $env:LOCALAPPDATA } else { [IO.Path]::GetTempPath() }

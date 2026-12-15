@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   Builds the PIM Activator's toolbar / extension icons (icons\icon-16/32/48/128.png) from the brand icon, cropped to the
@@ -20,6 +19,7 @@ param(
     [ValidateRange(0.5, 1.0)][double]$Fill = 0.94,
     [int[]]$Sizes = @(16, 32, 48, 128)
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 if (-not (Test-Path -LiteralPath $Source)) { throw "brand icon not found: $Source" }

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     71.18 -- converge the hosting identities' access on an EXISTING environment: the tick's Graph app roles (Engine set),
@@ -52,6 +51,7 @@ param(
     [string]$UpdaterJobName = '',
     [switch]$SkipEngineUpdaterJobAccess
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimSetupShared.ps1')
 . (Join-Path $PSScriptRoot '_PimSetupSql.ps1')

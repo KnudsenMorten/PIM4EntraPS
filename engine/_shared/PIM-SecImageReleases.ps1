@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   SEC-IMAGE-OVERVIEW-1 (owner 2026-11-25, relayed by Invardia 2026-11-26): Operations > "Security image release overview" --
@@ -25,6 +24,7 @@
       "PIM Manager could not read the security image releases from Invardia: <reason>".
   Everything is PURE or takes its I/O as a seam (-GetSetting, -Http). Plain scriptblocks only -- never .GetNewClosure().
 #>
+#Requires -Version 5.1
 
 $script:PimSecImageEndpoint     = 'https://invardia.com/api/updates/pim-manager/security-image-releases'
 $script:PimSecImageKeyHeader    = 'X-Invardia-Install-Key'

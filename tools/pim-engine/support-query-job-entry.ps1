@@ -1,4 +1,3 @@
-#Requires -Version 7.2
 <#
 .SYNOPSIS
     PRIVATE-SUPPORT-READ-1 v4 -- the in-container entry point of caj-pim-support-query: ONE signed support read, inside the install.
@@ -39,6 +38,7 @@ param(
     # watchdog (framework point 1; 3.1.92 release review E). Never set by the job definition.
     [switch]$WatchedChild
 )
+#Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 # PRIVATE-SUPPORT-READ-1 point 10: the pack's SHA-256 is a LITERAL fixed at build time (tools/setup/Build-PimSupportQueryPack.ps1
 # prints it); tests/Test-PimSupportQuery.ps1 recomputes it from the pack file. Never computed from the file at run time.

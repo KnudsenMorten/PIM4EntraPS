@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Lints / validates the PIM Activator browser-extension package without signing it.
@@ -54,6 +53,7 @@ param(
     [string]$Path = $PSScriptRoot,
     [switch]$Quiet
 )
+#Requires -Version 5.1
 
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'

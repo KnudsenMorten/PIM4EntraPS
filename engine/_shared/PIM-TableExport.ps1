@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 100.67 -- export what a PIM Manager view shows to Excel (.xlsx) or PDF.
@@ -21,6 +20,7 @@
   The environment label in a file is the caller's decision. Since 100.124 the Manager always passes -Hide $false: the
   option to hide the names is retired and its stored value is read by nothing. Nothing here reads SQL, Graph or ARM.
 #>
+#Requires -Version 5.1
 
 $script:PimTableExportPlaceholder = 'PIM Manager'
 $script:PimTableExportMaxRows = 50000

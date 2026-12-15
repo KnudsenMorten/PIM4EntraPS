@@ -1,4 +1,3 @@
-#Requires -Version 7.2
 <#
 .SYNOPSIS
     PRIVATE-SUPPORT-READ-1 point 4 / 10 -- builds PIM's support query pack (engine/_shared/support-query/pim-support-query-pack.json)
@@ -18,6 +17,7 @@
 #>
 [CmdletBinding()]
 param([switch]$Check)
+#Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $solRoot 'engine/_shared/vendor/support-query/SupportQuery.ps1')

@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS's READINESS PROBE -- is this environment actually RUNNING, not merely deployed?
 
@@ -52,6 +51,7 @@ param(
     [string]$EngineCertThumbprint,
     [string]$MailSenderExpected
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Continue'
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

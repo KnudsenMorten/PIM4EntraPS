@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 100.158 -- CR3 RELEASE CONTROL, PIM's half (framework DOCS/REQUIREMENTS.md 12.11e; the wire shapes MATCH
@@ -38,6 +37,7 @@
      `scopeStability` only when PIM_Telemetry_ScopeStability is on (OFF by default until Invardia confirms the field).
   ASCII only; PS 5.1 + 7; no module.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimReleaseControlScopeIds {
@@ -320,15 +320,17 @@ function Get-PimBaseGateAnswer {
                 $fe = if ($final[0] -match '\bbaseImageOutdated\b') { 'baseImageOutdated' } else { 'basePinsNotJudgeable' }
                 return @{ action = 'stop'; error = $fe; reason = ($final -join ' | '); waitSeconds = 0 }
             }
-            if ($base.Count -eq $problems.Count -and -not @($base | Where-Object { $_ -notmatch '\bbaseNotYetSeen\b' }).Count) {
-                return @{ action = 'retry'; error = 'baseNotYetSeen'; reason = ($base -join ' | '); waitSeconds = $wait }
+            # RELEASE-BASE-GATE-1 as changed by SECURITY-OWN-LANE-1: securityLaneFirst is a WAIT like baseNotYetSeen (the security lane ships the base, then the same call passes)
+            if ($base.Count -eq $problems.Count -and -not @($base | Where-Object { $_ -notmatch '\b(baseNotYetSeen|securityLaneFirst)\b' }).Count) {
+                return @{ action = 'retry'; error = $(if (@($base | Where-Object { $_ -match '\bsecurityLaneFirst\b' }).Count) { 'securityLaneFirst' } else { 'baseNotYetSeen' }); reason = ($base -join ' | '); waitSeconds = $wait }
             }
         }
         return $none
     }
     $err = "$(& $prop 'error')".Trim()
     $reason = ("$(& $prop 'reason')" -replace '\s+', ' ').Trim()
-    if ($Status -eq 409 -and $err -eq 'baseNotYetSeen') {
+    # SECURITY-OWN-LANE-1 (rule text 2026-12-14): 409 securityLaneFirst = retry after Retry-After, never ask the owner, never rebuild on the new base; retry:false ('publish it first') = stop
+    if ($Status -eq 409 -and $err -in @('baseNotYetSeen', 'securityLaneFirst')) {
         $rt = & $prop 'retry'
         if ($null -ne $rt -and -not [bool]$rt) { return @{ action = 'stop'; error = $err; reason = $reason; waitSeconds = 0 } }
         return @{ action = 'retry'; error = $err; reason = $reason; waitSeconds = $wait }
@@ -389,7 +391,8 @@ function Get-PimBaseGateStopText {
     $a = Get-PimBaseGateAnswer -Status $Status -Content $Content -RetryAfter $RetryAfter -CheckAnswer:$CheckAnswer
     if ($a.action -eq 'stop') {
         $next = if ($a.error -eq 'archive') { 'the archive Invardia stores cannot be read as a zip -- build the release zip again from the tag' }
-                elseif ($a.error -eq 'baseImageOutdated') { 'rebuild on the newest Microsoft base (FROM mcr.microsoft.com/<image>:<watched tag>@sha256:<newest>) and release that version' }
+                elseif ($a.error -eq 'securityLaneFirst') { 'this release pins a newer Microsoft base than the security lane has shipped: the security lane ships it FIRST (its own image-only patch, never in a feature release -- SECURITY-OWN-LANE-1); build this version on the base the lane shipped' }
+                elseif ($a.error -eq 'baseImageOutdated') { 'rebuild on the base the security lane has shipped to that ring (the newest digest it shipped, never an unshipped one -- SECURITY-OWN-LANE-1) and release that version' }
                 else { 'pin every Microsoft base image as FROM mcr.microsoft.com/<image>:<watched tag>@sha256:... (or declare it) and release that version' }
         return ("BASE GATE STOP ({0}): ring {1} for {2} -- Invardia: {3}. Nothing was written; not retried -- {4}. Do not ask the owner." -f $a.error, $Ring, $Version, $(if ($a.reason) { $a.reason } else { '(no reason given)' }), $next)
     }

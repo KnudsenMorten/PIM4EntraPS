@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 95.2i -- after a roll, the in-cloud updater CHECKS the engine identity's rights against what THIS
@@ -33,6 +32,7 @@
     Every decision is PURE and offline-tested (tests/Test-PimUpdaterPermissionCheck.ps1); the I/O step takes seams.
     PS 5.1 + 7, no modules, no az, ASCII only.
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 . (Join-Path $PSScriptRoot 'PIM-PermissionHealth.ps1')

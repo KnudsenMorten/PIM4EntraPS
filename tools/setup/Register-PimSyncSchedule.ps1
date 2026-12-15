@@ -1,5 +1,4 @@
-﻿#requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS -- register the STANDALONE update on a VisualCron / Windows Task Scheduler
     cadence. This is the unattended host for the update mechanism. (REQUIREMENTS sec.1/sec.6;
@@ -164,6 +163,7 @@ param(
     # login: the pre-auth points at the CUSTOMER tenant, the vault is in the OPERATOR's.
     [string]$SyncTokenBootstrapConfig
 )
+#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $atText = [string]::Format('{0:00}:{1:00}', $AtHour, $AtMinute)

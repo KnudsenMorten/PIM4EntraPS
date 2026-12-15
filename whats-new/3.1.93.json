@@ -1,0 +1,29 @@
+{
+  "version": "3.1.93",
+  "date": "2026-12-15",
+  "type": "fix-only",
+  "summary": "Updates and support sessions are confirmed before they count as finished.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Updates finish only when everything runs",
+      "text": "An update counts as finished only when every PIM Manager job and app runs on the new version. If one does not, the update is reported as failed and names it."
+    },
+    {
+      "title": "Support sessions are confirmed closed",
+      "text": "When a support session ends, PIM Manager keeps checking until it has confirmed that the administrator access to the database given for that session is removed."
+    },
+    {
+      "title": "The hybrid worker server is left alone",
+      "text": "PIM Manager no longer manages the local administrators of servers that run its hybrid worker."
+    },
+    {
+      "title": "Findings stay when a source is off",
+      "text": "When you switch off a source, its earlier findings in drift and coverage stay listed as not known. They are not shown as fixed just because the source is off."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "The daily workload check has a time limit, so it no longer runs for hours. Alert mails reach every recipient when the addresses are separated by a vertical bar. Job and server problems have clearer messages."
+    }
+  ]
+}

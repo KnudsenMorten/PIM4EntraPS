@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     WAKE-1 (framework SECURE-WEB-1 point 1, 3.1.26) -- the wake queue, the wake job (caj-pim-wake) and their rights on an
@@ -38,6 +37,7 @@ param(
     # report only: create the queue and the job, grant nothing (what the updater does)
     [switch]$SkipGrant
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)

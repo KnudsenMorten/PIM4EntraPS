@@ -1,4 +1,4 @@
-﻿<#
+<#
   PIM-ManagerApiApps.ps1 -- SCRIPT / SERVICE SIGN-IN for the PIM Manager REST API (PIM REQUIREMENTS 93.4 / 93.5, framework
   APIDOC-1 "Who may call": "A product REST API offers script / service sign-in mapped to a product role").
 
@@ -475,6 +475,7 @@ function Get-PimManagerAppTierMap {
         (& $e 'PUT'    '^/api/settings/api-applications$'          3 'security' '' 'API-application enrolment: which applications may use the API (the listed-applications store)')
         (& $e 'ANY'    '^/api/settings/api-applications/request(?:/[\w\.-]+)?$' 3 'security' '' 'API-application enrolment requests and decisions (a second SuperAdmin)')
         (& $e 'PUT'    '^/api/settings/breakglass-accounts$'       3 'security' '' 'break-glass accounts')
+        (& $e 'POST'   '^/api/signed-requests/mode$'               3 'security' '' 'signed requests: the request-signing mode (off / observe / enforce) -- ENFORCE-NO-LOCKOUT-1, SuperAdmin only')
         (& $e 'ANY'    '^/api/settings/breakglass-accounts/request(?:/[\w\.-]+)?$' 3 'security' '' 'break-glass change requests and decisions')
         (& $e 'PUT'    '^/api/license$'                            3 'security' '' 'licence')
         (& $e 'PUT'    '^/api/settings/edition$'                   3 'security' '' 'edition')

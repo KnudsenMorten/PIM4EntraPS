@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     SECAUDIT-1a 4a (framework, owner-decided; PIM REQUIREMENTS 104.8) -- the Invardia Support app's LEGACY standing db_owner
@@ -44,6 +43,7 @@
 
     ASCII only; PS 5.1 + 7; no modules, no az.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimSupportLegacyOwnerSettingName { <# PURE. LITERAL. The database job's answer (pim.Settings). #> return 'SupportLegacyOwner' }

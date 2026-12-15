@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     GS-WHO-NEEDS-WHAT (owner 2026-11-10, at a customer: "i cannot see which id to give what permissions") -- WHICH identity
@@ -19,6 +18,7 @@
         web app holds no mail right -- SECURE-WEB-1), only in shared-mailbox mode.
     An identity whose id is not known yet says so ("not known yet -- the engine records it on its next run"), never blank.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimWhoNeedsWhatUnknownText { 'not known yet -- the engine records it on its next run' }

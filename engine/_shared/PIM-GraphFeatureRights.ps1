@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1 "only what an enabled feature needs"):
@@ -23,6 +22,7 @@
     PURE except Get-PimGraphRightFeatureStatesLive (it asks the feature gate of the process it runs in). ASCII only;
     PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimGraphFeatureRights {

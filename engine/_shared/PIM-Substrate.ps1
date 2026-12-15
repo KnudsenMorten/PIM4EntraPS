@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     MSP shared substrate + multiple sync models + signed-baseline kill-switch
     (REQUIREMENTS.md § 4 / DESIGN.md § 13). Pure, offline-testable contracts that
@@ -30,6 +29,7 @@
     PS 5.1-safe: no ImportFromPem / ?. / ?? ; signature verify reuses the public
     cert + RSACertificateExtensions pattern from PIM-Baseline.ps1.
 #>
+#Requires -Version 5.1
 
 # ---------------------------------------------------------------------------
 # 1. Shared substrate -- Product-keyed platform registry (TenantManager reuse)

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Hand PIM Manager's UPLINK-SETUP closed lists over to Invardia: setup-catalog.json = { product, version, steps[],
@@ -32,6 +31,7 @@
 #>
 [CmdletBinding()]
 param([string]$OutDir)
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $setup = $PSScriptRoot
 $solution = Split-Path (Split-Path $setup -Parent) -Parent

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   The 15-MINUTE EXPEDITE CHECK (framework DOCS/REQUIREMENTS.md 12.1 Phase C; owner: "Ring 0 + 1 always; customers only on
@@ -32,6 +31,8 @@
   warning; warningUtc; noRouteLogUtc }. REST only, no modules; Windows PowerShell 5.1 + PowerShell 7; ASCII only.
   Seams (tests): -GetSetting / -SetSetting / -Http / -StartJob / -IsRunning / -Warn / -Log / -NowUtc.
 #>
+
+#Requires -Version 5.1
 
 function Get-PimUpdateExpediteIntervalMinutes { <# PURE. The cadence of the check -- a literal (child-scope safe). #> return 15 }
 

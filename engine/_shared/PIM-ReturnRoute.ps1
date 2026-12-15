@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Framework installer rule 11d (2026-11-04) -- THE RETURN ROUTE of a private install.
@@ -32,6 +31,7 @@
     No module, no az: -Arm is the caller's ARM client, param([string]$Method, [string]$Path, [object]$Body), the path carries
     its own api-version, and a GET of something that is not there answers $null.
 #>
+#Requires -Version 5.1
 
 # Literal-returning functions, never script-scope variables: a function called from a CHILD script sees that script's own
 # script scope, where a pin set here would be $null.

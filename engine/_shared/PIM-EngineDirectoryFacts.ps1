@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     WEB-GRAPH-MIN-1 (3.0.69, owner decision 2026-11-09): the directory facts the ENGINE reads and records, and the
@@ -33,6 +32,7 @@
     PS 5.1 + 7, ASCII, no modules. The ENGINE half depends on PIM-Rest.ps1 (Invoke-PimGraph / Invoke-PimArm /
     Get-PimRestToken) and PIM-SqlStore.ps1 (Get-/Set-PimSqlSetting); every call is guarded with Get-Command.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimEngineFactPendingText { return 'the engine has not recorded this yet -- it does on its next run' }

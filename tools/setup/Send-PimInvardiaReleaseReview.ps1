@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   Read the release review thread of a PIM release at Invardia, and reply to it, as PIM's OWN publisher identity.
@@ -57,6 +56,7 @@ param(
     [string]$ReplyId = '',
     [switch]$Apply
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 function Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 

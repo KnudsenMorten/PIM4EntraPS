@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   WEBAPP-ONDEMAND-1 (framework point 3; PIM's PROOF 2026-12-04, docs/REQUIREMENTS.md "steps F/E/I") -- the three steps a
@@ -22,6 +21,7 @@
   upgraded store the old templates) -- the follow-up run on the new updater does it (update-job-entry step 4).
   Never throws; ASCII; PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimManagerStartStepsSettingName { <# PURE. LITERAL. #> return 'ManagerStartSteps' }

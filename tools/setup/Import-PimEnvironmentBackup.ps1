@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Bring an environment's PIM configuration back from its backup into ANOTHER running environment: definitions
@@ -54,6 +53,7 @@ param(
     [switch]$Apply,
     [switch]$ResumeEngine
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimEnvironmentImport.ps1')
 function Say($m, $c = 'Gray') { Write-Host "[import] $m" -ForegroundColor $c }

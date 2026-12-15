@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   SEC-10 mover (framework 4 "secrets in Key Vault only", owner batch 2026-11-03; Invardia ruling 2026-11-11): moves the
@@ -29,6 +28,7 @@
     -Sleep { param($Seconds) }
   ASCII; PowerShell 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 . (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')   # SECRETS-WRITE: the one guard before every secret write (own vault + declared names)

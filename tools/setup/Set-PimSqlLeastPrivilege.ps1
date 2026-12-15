@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   Least privilege in PIM's database (framework 12.11f CR8 steps 1 + 3): proves the shared pull identity has NO database user,
@@ -30,6 +29,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')][string]$SharedPullClientId,
     [string]$ManagerUser = 'ca-pim-manager'
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 # Published as ONE standalone file: every helper is dot-sourced by a literal path relative to this script (Build-PimSupportScripts inlines it).
 # BUILD-NO-OPTIONAL-LOADS

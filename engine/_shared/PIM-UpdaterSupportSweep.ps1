@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   SECAUDIT-1a 4c (framework) / WEBAPP-ONDEMAND-1 point 3 (3.1.84) -- the UPDATER is an independent sweeper of ended
@@ -21,6 +20,7 @@
   every 15-minute check; cleared (and said) when a later sweep is clean. Every revoke (and failed revoke) is audited.
   ASCII; PS 5.1 + 7; no modules.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimUpdaterSupportSweepSettingName { <# PURE. LITERAL. The last reported problem (reported once). #> return 'UpdaterSupportSweepProblem' }

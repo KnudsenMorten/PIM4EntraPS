@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   OPEN-13 / framework "Pipeline.longRun on the heartbeat" (DELIVERY-CONTRACT A): EVERY identified heartbeat carries Pipeline
@@ -36,6 +35,7 @@
 
   PURE (every input a parameter). ASCII; 5.1 + 7. Needs PIM-SchemaQuiesce.ps1 (loaded here when the caller has not).
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 if (-not (Get-Command Get-PimSchemaQuiesceUsualSeconds -ErrorAction SilentlyContinue)) {
     $__pimPlLib = Join-Path $PSScriptRoot 'PIM-SchemaQuiesce.ps1'

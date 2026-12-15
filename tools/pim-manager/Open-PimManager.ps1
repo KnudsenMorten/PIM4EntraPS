@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Open the PIM4EntraPS graph mapper (v0.2 -- editor).
@@ -90,6 +89,7 @@ param(
     # gone with the file store (2026-09-12). Extra databases are listed in $env:PIM_SqlDatabases.
     [string]$Instance
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 
@@ -1307,7 +1307,7 @@ function Invoke-PimManagerSignedTokenClaim {
       a store that cannot take the claim = 503 (fail closed); observe: recorded only. Never throws (a failure in enforce
       refuses).
     #>
-    param([string]$Route = '')
+    param([string]$Route = '', [AllowNull()][object]$Request = $null)
     $mode = 'off'
     try {
         # application callers stay OUTSIDE the claim (Invardia ruling 2026-12-13: bound by token life + app role)
@@ -1316,9 +1316,14 @@ function Invoke-PimManagerSignedTokenClaim {
         if ($mode -eq 'off') { return $null }
         $cap = $global:PIM_SignedRequestCapture
         if ($null -eq $cap -or -not "$($cap.token)".Trim()) {
+            # ENFORCE-NO-LOCKOUT-1: the Get Started alert reads when the last write came without a capture (this process)
+            $script:PimSignedRequestLastMissUtc = [datetime]::UtcNow
             # fix round 2: a PERSON's non-GET request with NO capture never fails open -- in enforce it is refused (503, nothing
             # runs); observe goes on as before (the engine reports the change as unsigned)
-            if ($mode -eq 'enforce') { return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = 'no sign-in token was captured for this write'; tokenSha = '' } }
+            if ($mode -eq 'enforce') {
+                # no exemption, also not for lowering the mode (that needs the owner's decision 922d8fc5; not in 3.1.93)
+                return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = 'no sign-in token was captured for this write'; tokenSha = '' }
+            }
             return $null
         }
         if (-not (Get-Command Request-PimSignedTokenClaim -ErrorAction SilentlyContinue)) { throw 'the claim store library is not loaded' }
@@ -1331,6 +1336,37 @@ function Invoke-PimManagerSignedTokenClaim {
         if ($mode -eq 'enforce') { return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = "the token claim failed ($err)" } }
         return @{ refuse = $false; status = 200; code = 'token-claim-unavailable'; error = ''; record = 'signedrequests.token-claim-failed'; why = "the token claim failed ($err) (observe: recorded, not refused)" }
     }
+}
+
+function Get-PimManagerSignedRequestCaptureAlert {
+    <# ENFORCE-NO-LOCKOUT-1 (2): the Get Started alert for THIS page request -- enforce on AND no capture arrives (this request
+       carries no verifiable sign-in ID token, or the newest write without a capture is newer than the newest capture, this
+       process). Only while hosted. -> @{ shown; mode; reason }. Never throws. #>
+    param([AllowNull()][object]$Request = $null)
+    $off = [ordered]@{ shown = $false; mode = ''; reason = '' }
+    try {
+        if (-not $script:PimHosted -or -not (Get-Command Get-PimSignedRequestCaptureAlert -ErrorAction SilentlyContinue)) { return $off }
+        $mode = Get-PimManagerSignedRequestMode
+        if ($mode -ne 'enforce') { return [ordered]@{ shown = $false; mode = "$mode"; reason = '' } }
+        $evOk = $false
+        if ($Request -is [System.Net.HttpListenerRequest]) { try { $evOk = [bool](Get-PimManagerIdTokenEvidence -Request $Request).ok } catch { $evOk = $false } }
+        $a = Get-PimSignedRequestCaptureAlert -Mode $mode -ThisRequestEvidenceOk $evOk -LastCaptureUtc $script:PimSignedRequestLastCaptureUtc -LastMissUtc $script:PimSignedRequestLastMissUtc
+        return [ordered]@{ shown = [bool]$a.shown; mode = "$($a.mode)"; reason = "$($a.reason)" }
+    } catch { return $off }
+}
+
+function Send-PimManagerSignedRequestModeMail {
+    <# ENFORCE-NO-LOCKOUT-1: mails a stored mode change that LEAVES enforce (Get-PimSignedRequestModeMail decides)
+       through the alert path (Send-PimManagerAlert: queued for the engine, recorded in the feed),
+       never debounced. Returns Send-PimManagerAlert's answer or $null (nothing to mail). Never throws. #>
+    param([AllowNull()][object]$Setting = $null, [string]$By = '')
+    try {
+        if (-not (Get-Command Get-PimSignedRequestModeMail -ErrorAction SilentlyContinue)) { return $null }
+        $m = Get-PimSignedRequestModeMail -Setting $Setting -By $By
+        if (-not $m.send) { return $null }
+        return (Send-PimManagerAlert -Event "$($m.event)" -Title "$($m.title)" -Detail "$($m.detail)" -LinkTab 'settings' -DebounceMinutes 0 `
+                    -Who 'Customer' -Status "Needs customer's action" -Problem "$($m.problem)" -Todo "$($m.todo)")
+    } catch { return $null }
 }
 
 function Invoke-PimManagerSignedTokenClaimAnswer {
@@ -14839,6 +14875,7 @@ function Invoke-Server {
             $global:PIM_SignedRequestCapture = $null
             if ($script:PimHosted -and "$script:CurrentRequestPrincipal".Trim() -and "$($ctx.Request.HttpMethod)" -in @('POST', 'PUT', 'DELETE', 'PATCH')) {
                 try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimManagerSignedRequestCapture -Request $ctx.Request -Identity "$script:CurrentRequestPrincipal" } } catch { $global:PIM_SignedRequestCapture = $null }
+                if ($global:PIM_SignedRequestCapture -and "$($global:PIM_SignedRequestCapture.token)".Trim()) { $script:PimSignedRequestLastCaptureUtc = [datetime]::UtcNow }   # the Get Started alert
             }
             # ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): in ENFORCE a browser write whose sign-in refresh failed, or whose ID token
             # already backs a stored request, is refused at once (409, "Reload the page and try again.") -- never the heartbeat
@@ -14853,7 +14890,7 @@ function Invoke-Server {
             # fix round 2: also a hosted PERSON's non-GET request WITHOUT a capture is asked (enforce refuses it: never fails open)
             if ($script:PimHosted -and "$script:CurrentRequestPrincipal".Trim() -and "$($ctx.Request.HttpMethod)" -in @('POST', 'PUT', 'DELETE', 'PATCH') -and
                 "$($ctx.Request.Url.AbsolutePath)" -notin @('/api/heartbeat', '/mcp') -and -not ($__fresh -and $__fresh.refuse)) {
-                $__claimGate = Invoke-PimManagerSignedTokenClaim -Route $__claimRoute
+                $__claimGate = Invoke-PimManagerSignedTokenClaim -Route $__claimRoute -Request $ctx.Request
             }
             try {
                 if ($__fresh -and $__fresh.refuse) {
@@ -17603,7 +17640,10 @@ function Handle-Request {
                 # read here (the value view itself is Admin+). known = false: the count could not be read (never "0 waiting").
                 $gsPc = [ordered]@{ known = $false; waiting = 0; needsReview = 0 }
                 try { if (Get-Command Get-PimManagerPolicyChoiceCounts -ErrorAction SilentlyContinue) { $gsPc = Get-PimManagerPolicyChoiceCounts } } catch { }
-                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ confirmations = $(if ($gsRaw) { $gsRaw } else { [ordered]@{} }); confirmable = @($script:PimGetStartedConfirmSteps); policyChoices = $gsPc })
+                # ENFORCE-NO-LOCKOUT-1 (2): the alert "enforce is on but no sign-in token arrives" (shown = false otherwise)
+                $gsSr = [ordered]@{ shown = $false; mode = ''; reason = '' }
+                try { $gsSr = Get-PimManagerSignedRequestCaptureAlert -Request $req } catch { }
+                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ confirmations = $(if ($gsRaw) { $gsRaw } else { [ordered]@{} }); confirmable = @($script:PimGetStartedConfirmSteps); policyChoices = $gsPc; signedRequestsAlert = $gsSr })
                 return 200
             } catch {
                 Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the Get Started confirmations could not be read: $($_.Exception.Message)" }
@@ -18633,6 +18673,9 @@ function Handle-Request {
                 Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequests' -Value $smRes.value
                 $script:PimSignedRequestModeCache = @{ at = [datetime]::UtcNow; mode = "$($smRes.value.mode)" }
                 Write-PimManagerAuditEvent -Action 'signedrequests.mode' -Target 'signed-requests' -Result 'ok' -After ([ordered]@{ mode = "$($smRes.value.mode)"; previousMode = "$($smRes.value.previousMode)"; audiences = @($smRes.value.audiences); reason = "$($smRes.value.reason)" })
+                # ENFORCE-NO-LOCKOUT-1: a mode change that LEAVES enforce is mailed to the alert recipients
+                # -- never throws, never fails the change that is already stored
+                try { [void](Send-PimManagerSignedRequestModeMail -Setting $smRes.value -By "$($smRole.identity)") } catch { }
                 Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; setting = $smRes.value
                     note = $(if (-not @($smRes.value.audiences).Count -and "$($smRes.value.mode)" -ne 'off') { 'no audience is pinned (PIM_HOSTED_EASYAUTH_AUD is empty on this Manager) -- the engine cannot verify any token until one is' } else { '' }) })
                 return 200

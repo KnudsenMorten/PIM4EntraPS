@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PRIVATE-SUPPORT-READ-1 v4 (framework; owner decisions 15f4b90b + 48ae1150) -- the support read path of an install: the queue
@@ -41,6 +40,7 @@ param(
     # report only: grant nothing (what the updater does)
     [switch]$SkipGrant
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)

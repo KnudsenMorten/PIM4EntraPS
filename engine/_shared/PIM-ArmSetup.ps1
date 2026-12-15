@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     PIM4EntraPS -- what the SETUP / INSTALL scripts need from Azure, over ARM / Graph / data-plane REST.
     No Azure CLI, no PowerShell module (REQUIREMENTS 100.41, framework DOCS/REQUIREMENTS.md 12.17 NO-AZ).
@@ -25,6 +24,7 @@
 
     PS 5.1-safe. Dot-source PIM-Rest.ps1 first (Connect-PimSetupRest loads it when it is missing).
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 

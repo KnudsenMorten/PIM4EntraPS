@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-# BUILD-PUBLISH-REQUIRES-7
+﻿# BUILD-PUBLISH-REQUIRES-7
 # (SITE-PARITY-1 row 12: the package keeps 5.1; the published copy on invardia.com/support/pim/ is for PowerShell 7)
 
 <#
@@ -76,6 +75,7 @@ param(
     # ARM: param([string]$Method, [string]$Path, $Body, [string]$ApiVersion) -> the response object ($null = not found)
     [scriptblock]$Arm
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 # SITE-PARITY-1 row 12 (published standalone): only the two helpers this script uses -- PIM-Rest's ONE token client and the

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     71.36 -- the PRIVATE store's BUILD WINDOW: -Open lets THIS host reach the environment's Azure SQL server for the minutes
@@ -34,6 +33,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Open', 'Close', 'Show')][string]$Mode,
     [string]$HostIp
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $solRoot 'engine\_shared\PIM-SqlBuildWindow.ps1')   # FREE (owner 2026-11-07): the one check this script uses, no Pro code

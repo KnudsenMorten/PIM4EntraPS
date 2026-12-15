@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 100.40 / framework DOCS/REQUIREMENTS.md 12.16 CONVERGE-DEFAULTS -- the install defaults that the
@@ -27,6 +26,7 @@
     customer value always wins); idempotent (a converged install = 'noop'); one plain line per decision; NEVER throws.
     PS 5.1 + 7, no modules, no az.
 #>
+#Requires -Version 5.1
 
 Set-StrictMode -Off
 

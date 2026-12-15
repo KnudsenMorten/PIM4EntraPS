@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     INSTALL-HARDEN-1 item 5 (PIM REQUIREMENTS §99, owner 2026-10-08) -- the install sets WHO GETS THE ALERTS:
@@ -37,6 +36,7 @@ param(
     [scriptblock]$Store,      # param($op = get|set|audit, $name, $value) -> the stored value for 'get'
     [scriptblock]$Graph       # param($path) -> the Graph response object (throws on failure)
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimInstallVerify.ps1')
 # -SubscriptionId fed `az --subscription` before 100.41 (no az now); callers still pass it, so it names the environment in the result.

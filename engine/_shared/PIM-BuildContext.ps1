@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
     BUG-154 -- build the Manager image from EITHER repository layout.
 
@@ -25,6 +24,8 @@
 
     Pure/offline-testable: no az, no network. tests/Test-PimBuildContext.ps1.
 #>
+
+#Requires -Version 5.1
 
 function Get-PimBuildLayout {
     <#

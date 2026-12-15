@@ -1,5 +1,4 @@
-﻿#Requires -Version 5.1
-<#
+﻿<#
 .SYNOPSIS
   IMP-07 -- give a newly-deployed environment an EXPLICIT feature-gate baseline, so it is not inert.
 
@@ -61,6 +60,7 @@ param(
     [string[]]$Disable = @(),
     [string]$OutFile
 )
+#Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }

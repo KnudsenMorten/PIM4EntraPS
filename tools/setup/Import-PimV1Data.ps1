@@ -1,5 +1,3 @@
-#Requires -Version 7.0
-
 <#
 .SYNOPSIS
   Imports the data of a PIM version 1 installation (its CSV files and naming conventions) into an existing PIM Manager installation. By default it only checks and previews -- it writes nothing; -Apply adds the new rows by key, never deletes, and stops before writing anything when a row conflicts.
@@ -135,6 +133,8 @@ param(
     [scriptblock]$Sleep,
     [scriptblock]$Probe
 )
+
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
 # Published as ONE file (https://invardia.com/support/pim/Import-PimV1Data.ps1). The doc helper is inlined by
 # Build-PimSupportScripts.ps1; the importer and the libraries it loads travel inside this file (BUILD-EMBED below) and are

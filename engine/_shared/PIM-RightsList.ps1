@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     RIGHTS-LIVE-1 (framework, owner 2026-11-10) step 1 -- PIM Manager's APPROVED rights list in Invardia's normalised shape
@@ -38,6 +37,7 @@
     PERMISSIONS-FEATURE-GRANTS-1: the engine / downlink rows of RoleManagement.ReadWrite.Defender and
     DeviceManagementRBAC.ReadWrite.All are when=feature, featureKey connectors.workload (engine\_shared\PIM-GraphFeatureRights.ps1).
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 $script:PimRightsListSolRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -520,6 +520,15 @@ function Get-PimRightsOutOfFormatRows {
                     when = 'feature'; featureKey = 'private-sql'
                     feature = 'The database job creates the contained users, the schema and the access model as a member of the SQL admin group'
                     source = 'tools\setup\New-PimHostingPrerequisites.ps1 step 6a (Invoke-PimSqlAdminGroupStep -ExtraMembers); engine\_shared\PIM-DbInitMembership.ps1' }
+        # SUPPORT-SQL-VERSION-1 (3.1.93; Invardia registered it 2026-12-13 in naming-standard.json id-pim-updater sql rights, main
+        # 3ab58789a): EXECUTE on the ONE signed version procedure, granted by the support SQL itself (the support-session step /
+        # the consent job's install step, never by the updater) to the updater's role pim_updater. Listed even where db_owner
+        # covers it, so the live-rights read stays exact.
+        [ordered]@{ identity = 'updater'; key = 'execute@support-sql-version'; kind = 'sql'; role = 'EXECUTE on [pimsupport].[usp_SupportSqlVersion]'
+                    scope = 'the install''s PIM database (PimPlatform), that one procedure only'
+                    when = 'always'; featureKey = ''
+                    feature = 'Reads the installed support SQL version (a constant SHA-256) to report the setup step support-sql (ok / differs / missing) and refresh older support objects'
+                    source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitInstallBatches (GRANT to pim_updater; any other grantee taken back)' }
         # PRIVATE-SUPPORT-READ-1 point 3 (owner decision 15f4b90b): the read identity's database user id-pim-support-read and its
         # EXACT rights (engine\_shared\PIM-SupportQueryDeploy.ps1 Get-PimSupportQueryReaderGrants, read back by the database job)
         [ordered]@{ identity = 'support-read'; key = 'select-execute@pimsupportread'; kind = 'sql'; role = 'database user id-pim-support-read: SELECT on the pimsupportread views + EXECUTE on pimsupportread.usp_SupportQueryJournal'

@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   REQUIREMENTS 95.2c / 100.15 -- ONE rule for "is this PIM group role-assignable?" (operator approved 2026-10-07,
@@ -28,6 +27,7 @@
 
   PURE: no Graph, no SQL, no globals. PS 5.1 + 7. ASCII only.
 #>
+#Requires -Version 5.1
 Set-StrictMode -Off
 
 function Get-PimRoleAssignableGroupLimit { return 500 }

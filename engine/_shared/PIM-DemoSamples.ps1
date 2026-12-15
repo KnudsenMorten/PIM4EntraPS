@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
   PIM REQUIREMENTS 98.5 -- the SAMPLE CONFIGURATION of the live demo environment: one made-up company, the common
@@ -34,6 +33,7 @@
 
   Windows PowerShell 5.1 and pwsh 7. ASCII only. No module, no az.
 #>
+#Requires -Version 5.1
 
 $script:PimDemoSampleSource = 'demo-samples'
 $script:PimDemoSampleCompany = 'Quillmere'

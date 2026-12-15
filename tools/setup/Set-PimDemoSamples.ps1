@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     PIM REQUIREMENTS 98.5 -- put a believable SAMPLE CONFIGURATION on the live demo environment (one made-up company,
@@ -67,6 +66,7 @@ param(
     [string]$CertThumbprint,
     [switch]$UseSignedInAccount
 )
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $solRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ("$ConnectionString".Trim()) {

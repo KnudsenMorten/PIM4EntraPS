@@ -1,5 +1,3 @@
-#Requires -Version 5.1
-
 <#
 .SYNOPSIS
     71.36 -- remove ONE environment's Container Apps stack (every Container Apps job + app + the managed environment in the
@@ -34,6 +32,8 @@ param(
     [Parameter(Mandatory)][string]$ResourceGroup,
     [switch]$Apply
 )
+
+#Requires -Version 5.1
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 . (Join-Path $PSScriptRoot '_PimSignInIdentity.ps1')   # IDENTITY-MOVE-1: the identity an app / job signs in as

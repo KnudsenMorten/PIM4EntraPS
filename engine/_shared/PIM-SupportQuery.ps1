@@ -838,3 +838,169 @@ function Invoke-PimSupportQueryConverge {
     } catch { & $add 'sq' 'warn' "converge stopped: $((("$($_.Exception.Message)") -split "`n")[0])"; $state = 'missing' }
     return (& $finish)
 }
+
+# ---- SUPPORT-READ-DEPLOY-EXISTING-1 (3.1.93) -- THE READ PATH ON AN EXISTING INSTALL, PICKED UP WITHIN THE HOUR ----------------
+# Live 2026-12-13/14: the converge above made the queue + the identity, then caj-pim-support-query was refused (HTTP 400: no
+# AcrPull yet -- the updater may not grant roles). Invardia granted the three rights (decision 15f4b90b), but the converge ran
+# ONLY in a full update, so nothing made the job until the next roll. Now the updater's 15-minute check (and the nightly run
+# with nothing to roll) READS the path at most once an hour and runs the converge when the job is MISSING and the read
+# identity's rights READ ok -- never a role write (no -Grant here; a missing right is REPORTED: heartbeat Update.supportQuery
+# 'waiting-grant'). The record (pim.Settings 'SupportQueryPath') is the updater's; the heartbeat only reads it.
+function Get-PimSupportQueryPathSetting { <# PURE. LITERAL. pim.Settings: the updater's last read of the support read path (heartbeat Update.supportQuery + the hourly quick converge). #> return 'SupportQueryPath' }
+function Get-PimSupportQueryQuickIntervalMinutes { <# PURE. LITERAL. The quick check reads the path (and may converge it) at most once in this many minutes. #> return 60 }
+function Get-PimSupportQueryPathWords { <# PURE. LITERAL. Invardia's closed vocabulary of Update.supportQuery.job (HEARTBEAT-FIELDS v8). #> return @('present', 'waiting-grant', 'off') }
+
+function ConvertTo-PimSupportQueryReason {
+    <# PURE. A reason as plain text for the heartbeat: printable ASCII only, white space collapsed, at most 200 characters. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $t = (("$Text" -replace '[^\x20-\x7E]', ' ') -replace '\s+', ' ').Trim()
+    if ($t.Length -gt 200) { $t = $t.Substring(0, 197).TrimEnd() + '...' }
+    return $t
+}
+
+function Get-PimSupportQueryPathState {
+    <#
+      PURE. The heartbeat's Update.supportQuery from what the updater read -> @{ job; reason }:
+        off            the recorded support level is none (Invardia's word; the path is not used)
+        present        caj-pim-support-query exists (its rights, when not ok, are named in the reason)
+        waiting-grant  the job is not there and the read identity's rights READ missing -- it cannot be created until Invardia's
+                       Support app grants them (never granted by the updater)
+        ''             anything else (the job missing with its rights ok or not readable, or not read): NOT a word of the closed
+                       list -- the key is left out of the heartbeat, never a guess and never 'ok' for a path that is not deployed
+      -Job present | missing | unknown; -Rights ok | missing | unknown; -Missing the role names that read missing; -Detail a
+      plain reason for the '' case.
+    #>
+    param([AllowEmptyString()][string]$Job = '', [AllowEmptyString()][string]$Rights = '', [AllowEmptyString()][AllowNull()][string]$SupportLevel = '',
+          [AllowNull()][string[]]$Missing = @(), [AllowEmptyString()][AllowNull()][string]$Detail = '')
+    $miss = @(@($Missing) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() -replace '^Storage Queue Data ', '' })   # short: the reason has 200 characters
+    if ("$SupportLevel".Trim().ToLowerInvariant() -eq 'none') { return @{ job = 'off'; reason = 'the support level is none -- the support read path is not used' } }
+    if ("$Job" -eq 'present') {
+        return @{ job = 'present'; reason = $(if ("$Rights" -eq 'missing') { ConvertTo-PimSupportQueryReason "missing for id-pim-support-read (Invardia support grants it): $($miss -join ', ')" } elseif ("$Rights" -eq 'unknown') { 'the read identity''s rights could not be read' } else { '' }) }
+    }
+    if ("$Job" -in @('missing', 'unknown') -and "$Rights" -eq 'missing') {
+        return @{ job = 'waiting-grant'; reason = (ConvertTo-PimSupportQueryReason "missing for id-pim-support-read (Invardia support grants it): $($miss -join ', ')") }
+    }
+    return @{ job = ''; reason = (ConvertTo-PimSupportQueryReason "$Detail") }
+}
+
+function Get-PimSupportQueryReadiness {
+    <#
+      READ ONLY. Is caj-pim-support-query there, and does id-pim-support-read hold its three rights (Storage Queue Data Message
+      Processor + Storage Queue Data Reader on THIS queue, AcrPull on the install's registry in this resource group -- the same
+      list Invoke-PimSupportQueryConverge step 6 reads)? Only GETs: never a PUT, never a role assignment.
+      -Arm { param($method, $path, $body) } (path WITH api-version; an absent resource may throw "HTTP 404" or return $null).
+      Returns @{ job = present | missing | unknown; rights = ok | missing | unknown; missing = @(role on what); reason }.
+      NEVER throws.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$EngineJob,
+          [string]$StorageAccount = '', [string]$AsBuiltJob = '', [Parameter(Mandatory)][scriptblock]$Arm)
+    $n = Get-PimSupportQueryNames
+    $o = [ordered]@{ job = 'unknown'; rights = 'unknown'; missing = @(); reason = '' }
+    # @{ ok; value }: ok $false = the read FAILED (not "absent"); an absent resource = ok $true, value $null
+    $read = {
+        param($p)
+        try { return @{ ok = $true; value = (& $Arm 'GET' $p $null) } }
+        catch { if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|ResourceNotFound|NotFound|ResourceGroupNotFound') { return @{ ok = $true; value = $null } }; return @{ ok = $false; value = $null; error = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+    }
+    $fin = { return [pscustomobject]$o }
+    try {
+        $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+        $aca = "api-version=$($n.acaApiVersion)"; $st = 'api-version=2023-01-01'; $az = 'api-version=2022-04-01'; $mi = 'api-version=2023-01-31'
+        $j = & $read "$rg/providers/Microsoft.App/jobs/$($n.jobName)`?$aca"
+        if (-not $j.ok) { $o.reason = "the job $($n.jobName) could not be read ($($j.error))"; return (& $fin) }
+        $o.job = $(if ($j.value) { 'present' } else { 'missing' })
+        $eng = & $read "$rg/providers/Microsoft.App/jobs/$EngineJob`?$aca"
+        if (-not $eng.value) { $o.reason = "the engine job '$EngineJob' could not be read -- the rights were not read"; return (& $fin) }
+        $acct = "$StorageAccount".Trim()
+        if (-not $acct -and "$AsBuiltJob".Trim()) {
+            $ab = & $read "$rg/providers/Microsoft.App/jobs/$("$AsBuiltJob".Trim())`?$aca"
+            foreach ($c in @(Get-PimSupportQueryField (Get-PimSupportQueryField (Get-PimSupportQueryField $ab.value 'properties') 'template') 'containers')) { foreach ($e in @(Get-PimSupportQueryField $c 'env')) { if ("$(Get-PimSupportQueryField $e 'name')" -eq 'PIM_ASBUILT_STORAGE') { $acct = "$(Get-PimSupportQueryField $e 'value')".Trim() } } }
+        }
+        if (-not (Test-PimSupportQueryStorageAccountName $acct)) { $acct = Get-PimSupportQueryDefaultStorageAccountName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
+        $qPath = "$rg/providers/Microsoft.Storage/storageAccounts/$acct/queueServices/default/queues/$($n.queueName)"
+        $q = & $read "$qPath`?$st"
+        if (-not $q.value) { $o.reason = "the queue $acct/$($n.queueName) is $(if ($q.ok) { 'not made yet (the next full update makes it)' } else { 'not readable' }) -- the rights were not read"; return (& $fin) }
+        $idr = & $read "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.identityName)`?$mi"
+        $oid = "$(Get-PimSupportQueryField (Get-PimSupportQueryField $idr.value 'properties') 'principalId')".Trim().ToLowerInvariant()
+        if (-not (Test-PimSupportQueryGuid $oid)) { $o.reason = "the identity $($n.identityName) is $(if ($idr.ok -and -not $idr.value) { 'not made yet (the next full update makes it)' } else { 'not readable' }) -- the rights were not read"; return (& $fin) }
+        $ids = Get-PimSupportQueryRoleIds
+        $need = New-Object System.Collections.Generic.List[object]
+        $need.Add(@{ scope = $qPath; role = 'Storage Queue Data Message Processor'; id = $ids.Processor; what = "$acct/$($n.queueName)" })
+        $need.Add(@{ scope = $qPath; role = 'Storage Queue Data Reader'; id = $ids.Reader; what = "$acct/$($n.queueName)" })
+        foreach ($rgy in @(Get-PimSupportQueryField (Get-PimSupportQueryField (Get-PimSupportQueryField $eng.value 'properties') 'configuration') 'registries')) {
+            $srv = "$(Get-PimSupportQueryField $rgy 'server')".Trim().ToLowerInvariant()
+            if ($srv -match '^([a-z0-9]{5,50})\.azurecr\.io$') {
+                $acrPath = "$rg/providers/Microsoft.ContainerRegistry/registries/$($Matches[1])"
+                $acr = & $read "$acrPath`?api-version=2023-07-01"
+                if ($acr.value) { $need.Add(@{ scope = $acrPath; role = 'AcrPull'; id = $ids.AcrPull; what = $srv }) }
+            }
+        }
+        $miss = New-Object System.Collections.Generic.List[string]; $unknown = 0
+        foreach ($nd in $need) {
+            $ra = & $read ("$($nd.scope)/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId%20eq%20%27{0}%27&{1}" -f [uri]::EscapeDataString($oid), $az)
+            if (-not $ra.ok -or $null -eq $ra.value) { $unknown++; continue }
+            $held = @(@(Get-PimSupportQueryField $ra.value 'value') | Where-Object { $_ -and ("$(Get-PimSupportQueryField (Get-PimSupportQueryField $_ 'properties') 'roleDefinitionId')" -split '/')[-1] -ieq $nd.id -and "$(Get-PimSupportQueryField (Get-PimSupportQueryField $_ 'properties') 'principalId')" -ieq $oid }).Count -gt 0
+            if (-not $held) { $miss.Add("$($nd.role) on $($nd.what)") }
+        }
+        $o.missing = @($miss.ToArray())
+        $o.rights = $(if ($miss.Count) { 'missing' } elseif ($unknown) { 'unknown' } else { 'ok' })
+        $o.reason = $(if ($miss.Count) { "id-pim-support-read is missing $($miss -join ', ')" } elseif ($unknown) { "$unknown of the read identity's rights could not be read" } else { 'the read identity holds its rights' })
+    } catch { $o.reason = "the read stopped: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    return (& $fin)
+}
+
+function Invoke-PimSupportQueryQuickCheck {
+    <#
+      The 15-minute check's part of SUPPORT-READ-DEPLOY-EXISTING-1 (also the nightly run with nothing to roll). NEVER throws.
+        -Record        the last record (pim.Settings SupportQueryPath: { job; reason; checkedUtc; attemptUtc }), $null = none
+        -SupportLevel  Invardia's recorded support level word (none | read | troubleshoot | setup | '')
+        -Readiness     { } -> Get-PimSupportQueryReadiness's shape (READ ONLY)
+        -Converge      { } -> Invoke-PimSupportQueryConverge's shape (the updater's own converge WITHOUT -Grant)
+      Rules: nothing at all (no read) while the last read is younger than -IntervalMinutes; support level none = 'off' (no
+      Azure read); the job there = 'present' (nothing done); the job missing + the rights READ ok + no attempt within the
+      interval = the converge runs ONCE; the rights missing = 'waiting-grant' (no converge, no grant -- the updater may not
+      grant roles). Returns @{ checked; ran; record ($null = nothing to write); line ('' = quiet) }.
+    #>
+    param([AllowNull()]$Record, [AllowEmptyString()][AllowNull()][string]$SupportLevel = '', [Parameter(Mandatory)][scriptblock]$Readiness,
+          [Parameter(Mandatory)][scriptblock]$Converge, [datetime]$NowUtc = [datetime]::UtcNow, [int]$IntervalMinutes = (Get-PimSupportQueryQuickIntervalMinutes))
+    $now = $NowUtc.ToUniversalTime()
+    $out = [ordered]@{ checked = $false; ran = $false; record = $null; line = '' }
+    try {
+        $r = $Record
+        if ($r -is [string]) { $t = "$r".Trim(); $r = $null; if ($t.StartsWith('{')) { try { $r = $t | ConvertFrom-Json } catch { $r = $null } } }
+        $__sqToUtc = { param($v) if ($null -eq $v) { return $null }; if ($v -is [datetime]) { if ($v.Kind -eq [DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($v, [DateTimeKind]::Utc) }; return $v.ToUniversalTime() }; $x = [datetimeoffset]::MinValue; if ([datetimeoffset]::TryParse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$x)) { return $x.UtcDateTime }; return $null }
+        $lastChecked = & $__sqToUtc (Get-PimSupportQueryField $r 'checkedUtc')
+        $lastAttempt = & $__sqToUtc (Get-PimSupportQueryField $r 'attemptUtc')
+        if ($lastChecked -and $lastChecked -le $now -and ($now - $lastChecked).TotalMinutes -lt $IntervalMinutes) { return [pscustomobject]$out }
+        $out.checked = $true
+        $fmt = { param($d) if ($null -eq $d) { return '' }; return ([datetime]$d).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+        $rec = [ordered]@{ job = ''; reason = ''; checkedUtc = (& $fmt $now); attemptUtc = (& $fmt $lastAttempt) }
+        if ("$SupportLevel".Trim().ToLowerInvariant() -eq 'none') {
+            $ps = Get-PimSupportQueryPathState -SupportLevel 'none'
+            $rec.job = $ps.job; $rec.reason = $ps.reason; $out.record = [pscustomobject]$rec
+            return [pscustomobject]$out
+        }
+        $rd = & $Readiness
+        $job = "$($rd.job)"; $rights = "$($rd.rights)"
+        $due = (-not $lastAttempt) -or $lastAttempt -gt $now -or ($now - $lastAttempt).TotalMinutes -ge $IntervalMinutes
+        if ($job -eq 'missing' -and $rights -eq 'ok' -and $due) {
+            $out.ran = $true
+            $rec.attemptUtc = (& $fmt $now)
+            $cv = $null; try { $cv = & $Converge } catch { $cv = [pscustomobject]@{ state = 'missing'; rights = 'unknown'; lines = @([pscustomobject]@{ level = 'warn'; text = "support query: the converge stopped: $((("$($_.Exception.Message)") -split "`n")[0])" }) } }
+            $warn = @(@($cv.lines) | Where-Object { $_ -and "$($_.level)" -eq 'warn' } | ForEach-Object { "$($_.text)" }) | Select-Object -First 1
+            if ("$($cv.state)" -eq 'ok') {
+                $ps = Get-PimSupportQueryPathState -Job 'present' -Rights "$($cv.rights)" -SupportLevel $SupportLevel -Missing @($rd.missing)
+                $out.line = "support query (15-minute check): the job was missing and the read identity's rights read ok -- caj-pim-support-query made and read back (rights $($cv.rights))"
+            } else {
+                $ps = Get-PimSupportQueryPathState -Job 'missing' -Rights $rights -SupportLevel $SupportLevel -Detail "the converge did not make caj-pim-support-query: $warn"
+                $out.line = "support query (15-minute check): the job was missing and the rights read ok, but the converge did not make it -- $warn; the next try is after $IntervalMinutes min"
+            }
+        } else {
+            $detail = $(if ($job -eq 'missing' -and $rights -eq 'ok') { "caj-pim-support-query is missing; the last converge attempt was at $(& $fmt $lastAttempt) -- the next one is due $IntervalMinutes min after it" } else { "$($rd.reason)" })
+            $ps = Get-PimSupportQueryPathState -Job $job -Rights $rights -SupportLevel $SupportLevel -Missing @($rd.missing) -Detail $detail
+        }
+        $rec.job = "$($ps.job)"; $rec.reason = "$($ps.reason)"
+        $out.record = [pscustomobject]$rec
+    } catch { $out.line = "support query (15-minute check): not checked ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    return [pscustomobject]$out
+}
