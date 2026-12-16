@@ -3496,39 +3496,11 @@ function Get-PimJobsStatus {
         # attention until a LATER completed run shows the approved plan applied -- the same recovery rule as a failure.
         $heldRuns = @($recentWindow | Where-Object { "$($_.status)" -eq 'held' })
         $standingHeld = @($heldRuns | Where-Object { -not (& $isRecovered $_) })
-        # 2026-09-21 (operator: "i approved but it still says this" / "approval shows as blocker"): a held run whose
-        # change set(s) someone has ALREADY APPROVED is waiting for its next run, not for a person. Every plan hash the
-        # latest held run names must carry a recorded approval (Get-PimPolicyMassChangeApproval) -- then it is
-        # "approved, applies on the next run" and is not counted as needing approval.
-        $approvedPending = $false; $heldResolved = $false
-        if ($standingHeld.Count -and ($null -ne $PolicyHoldState -or (Get-Command Get-PimPolicyMassChangeApproval -ErrorAction SilentlyContinue))) {
-            $latestHeld = $standingHeld | Select-Object -First 1
-            $hashes = @([regex]::Matches("$($latestHeld.detail)", '(?i)PlanHash\s+([0-9a-f]{64})') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Select-Object -Unique)
-            if ($hashes.Count) {
-                # A hash counts as dealt with when it is APPROVED, or when it is no longer ANY provider's current hold (it was
-                # approved and applied by another job's run -- operator 2026-09-21: "i stil have 2 jobs that needs approval":
-                # the pull job and delta-policies both named the same test-tenant hold; one applied it and cleared the approval, the
-                # other still showed "needs approval" until its own next run).
-                $approved = @{}; $stillHeld = @{}; $holdKnown = $true
-                if ($null -ne $PolicyHoldState) {
-                    # PIM 100.84: the caller read the hold records (ONE read for the whole view) -- judge by those.
-                    $holdKnown = [bool]$PolicyHoldState.known
-                    foreach ($x in @($PolicyHoldState.approved)) { if ("$x".Trim()) { $approved["$x".Trim().ToLowerInvariant()] = $true } }
-                    foreach ($x in @($PolicyHoldState.held)) { if ("$x".Trim()) { $stillHeld["$x".Trim().ToLowerInvariant()] = $true } }
-                }
-                else { foreach ($prov in 'GroupsPolicies', 'EntraRolePolicies', 'AzResPolicies') {
-                    try { $ap = Get-PimPolicyMassChangeApproval -Provider $prov; if ($ap -and "$($ap.planHash)".Trim()) { $approved["$($ap.planHash)".Trim().ToLowerInvariant()] = $true } } catch { }
-                    if (Get-Command Get-PimPolicyMassHold -ErrorAction SilentlyContinue) {
-                        try { $ch = Get-PimPolicyMassHold -Provider $prov; if ($ch -and "$($ch.planHash)".Trim()) { $stillHeld["$($ch.planHash)".Trim().ToLowerInvariant()] = $true } } catch { $holdKnown = $false }
-                    } else { $holdKnown = $false }
-                } }
-                # PIM 100.84: every change set the held run named is no longer held by any provider (applied, or no longer
-                # planned) -- nothing waits for a person OR for a next run; the row says so instead of "approved".
-                $heldResolved = [bool]($holdKnown -and -not @($hashes | Where-Object { $stillHeld.ContainsKey($_) }).Count)
-                $approvedPending = -not @($hashes | Where-Object { -not $approved.ContainsKey($_) -and -not ($holdKnown -and -not $stillHeld.ContainsKey($_)) }).Count
-            }
-        }
-        if ($approvedPending) { $standingHeld = @() }
+        # ...an administrator hold is judged by its own scope (Get-PimJobStandingHold), not by a later good run of the whole job
+        $standingHeld = @($heldRuns | Where-Object { $hr = $_; $standingHeld -contains $hr -or @(Get-PimRunAdminHolds -Run $hr).Count })
+        # What still waits, and for whom -- one answer for the whole row (Get-PimJobStandingHold).
+        $sh = Get-PimJobStandingHold -Runs $recentWindow -Standing $standingHeld -PolicyHoldState $PolicyHoldState
+        $standingHeld = @($sh.needsPerson); $approvedPending = $sh.approvedPending; $heldResolved = $sh.heldResolved; $heldRetry = $sh.heldRetry
         if ($outOfScope -or $featOff) { $recentFails = @(); $unackedFails = @(); $recoveredFails = @(); $unrunnable = @(); $unimplemented = @(); $heldRuns = @(); $standingHeld = @() }
         # §95.2o QUEUED / WAITING (operator 2026-10-07: "i have run them manually many times"): a Run now that is queued, or a
         # due run, while another run holds the area it writes, says what it waits for -- never "overdue" or "failed".
@@ -3643,6 +3615,7 @@ function Get-PimJobsStatus {
             needsApproval      = [bool]($standingHeld.Count -gt 0)
             approvedPending    = [bool]$approvedPending   # held, but every change set it named is approved -- applies on the next run
             heldResolved       = [bool]$heldResolved      # PIM 100.84: held earlier, and no provider holds that change set any more
+            heldRetry          = [bool]$heldRetry         # held only because something could not be read: waits, tries again by itself
             heldDetail         = $(if ($standingHeld.Count) { "$(@($standingHeld)[0].detail)" } else { '' })
             # §95.2o lanes: the Jobs page section, what the job writes, and what a queued / due run waits for
             group              = (Get-PimJobGroup -Type "$($j.type)")
@@ -3816,6 +3789,116 @@ function Set-PimRunFailureStreak {
     return $Run
 }
 
+function Get-PimEngineAdminHoldText {
+    <# PURE over an engine run's results. What the administrator check holds, one line per scope, those that need a person first; '' = nothing. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results = @())
+    $all = @(foreach ($r in @($Results)) { if ($r -and $r.PSObject.Properties['warnings']) { foreach ($w in @($r.warnings)) { if ("$w" -match '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY)\]') { "$($r.scope): $w" } } } })
+    return (@(@($all | Where-Object { $_ -match '\[LAST-GLOBAL-ADMIN\]' }) + @($all | Where-Object { $_ -notmatch '\[LAST-GLOBAL-ADMIN\]' })) -join '; ')
+}
+
+function New-PimEngineRunResult {
+    <#
+      The ONE place where an engine job's handler makes its result (the run record is written from it). -Fields: what the handler's own branch
+      says (detail, waiting, warning ..., held / heldCount / holds of a policy change set). What the administrator check holds is added here for
+      every branch: the run is then HELD -- whatever else it was -- with its count and its text. A plan (-WhatIf) holds nothing.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results = @(), [Parameter(Mandatory)][System.Collections.IDictionary]$Fields, [switch]$WhatIf)
+    $n = 0; if (-not $WhatIf) { foreach ($r in @($Results)) { if ($r -and $r.PSObject.Properties['adminHeld']) { $n += [int]$r.adminHeld } } }
+    $o = [ordered]@{ ran = $true; whatIf = [bool]$WhatIf; held = $false; heldCount = 0; detail = '' }
+    foreach ($k in @($Fields.Keys)) { $o[$k] = $Fields[$k] }
+    # which scopes this run looked at, which it did not, and what the administrator check holds in which -- as lists, on every return
+    $chk = @(); $nc = @(); $adm = @(); $ncTxt = @()
+    foreach ($r in @($Results)) {
+        if ($null -eq $r -or -not "$($r.scope)".Trim()) { continue }
+        $sc = "$($r.scope)".Trim(); $off = $r.PSObject.Properties['skippedFeature'] -and "$($r.skippedFeature)".Trim()
+        if ($r.PSObject.Properties['notChecked'] -and $r.notChecked) { $ncTxt += "$sc NOT CHECKED ($($r.skippedReason)$($r.error))"; if (-not $off) { $nc += $sc; continue } }
+        $chk += $sc   # a feature switched off is looked at: nothing is done there, so nothing waits there
+        $w = @(if ($r.PSObject.Properties['warnings']) { @($r.warnings) | ForEach-Object { "$_" } })
+        if (@($w | Where-Object { $_ -match '\[LAST-GLOBAL-ADMIN\]' }).Count) { $adm += "$sc|last" } elseif (@($w | Where-Object { $_ -match '\[ADMIN-CHECK-RETRY\]' }).Count) { $adm += "$sc|retry" }
+    }
+    if (-not $Fields.Contains('notChecked')) { $o.notChecked = @($ncTxt); if ($ncTxt.Count) { $o.detail = "$($o.detail) | $($ncTxt -join '; ')" } }
+    $o.checkedScopes = @(if (-not $WhatIf) { $chk }); $o.notCheckedScopes = @($nc); $o.adminHolds = @(if (-not $WhatIf) { $adm })
+    if ($n) { $o.held = $true; $o.heldCount = $n + [int]$o.heldCount; $o.detail = "$($o.detail) | HELD: $(Get-PimEngineAdminHoldText -Results $Results)" }
+    return [pscustomobject]$o
+}
+
+function Get-PimRunAdminHolds {
+    <# PURE. What the administrator check holds in one stored run: @{ scope; basis = last | retry }. A run stored without the list but with the tags: one entry for scope '*'. #>
+    param([AllowNull()][object]$Run)
+    if ($null -eq $Run) { return @() }
+    if ($Run.PSObject.Properties['adminHolds']) { return @(foreach ($x in @($Run.adminHolds)) { $p = "$x" -split '\|', 2; if ($p[0].Trim()) { [pscustomobject]@{ scope = $p[0].Trim(); basis = "$($p[1])".Trim() } } }) }
+    $d = "$($Run.detail)"
+    if ($d -match '\[LAST-GLOBAL-ADMIN\]') { return @([pscustomobject]@{ scope = '*'; basis = 'last' }) }
+    if ($d -match '\[ADMIN-CHECK-RETRY\]') { return @([pscustomobject]@{ scope = '*'; basis = 'retry' }) }
+    return @()
+}
+
+function Test-PimRunSettlesAdminHold {
+    <# PURE. Did this (newer) stored run look at -Scope and hold nobody there? Only a run that names the scopes it checked can say so. '*': it looked at all it should and holds nothing. #>
+    param([AllowNull()][object]$Run, [Parameter(Mandatory)][string]$Scope)
+    if ($null -eq $Run -or "$($Run.status)" -notin @('completed', 'held', 'warning') -or -not $Run.PSObject.Properties['checkedScopes']) { return $false }
+    $held = @(Get-PimRunAdminHolds -Run $Run)
+    if ($Scope -eq '*') { return (@($Run.checkedScopes).Count -gt 0 -and -not @($Run.notCheckedScopes | Where-Object { "$_".Trim() }).Count -and -not $held.Count) }
+    return ((@($Run.checkedScopes) | Where-Object { "$_" -ieq $Scope }) -and -not @($held | Where-Object { $_.scope -ieq $Scope -or $_.scope -eq '*' }).Count)
+}
+
+function Get-PimJobStandingHold {
+    <#
+      The ONE answer to "what of this job's held runs still waits, and for whom". -Runs: its recent runs, newest first; -Standing: the held ones no
+      later completed run has settled (for a policy change set). What the administrator check holds is judged per scope: it waits until a newer run
+      CHECKED that scope and held nobody there (Test-PimRunSettlesAdminHold) -- a newer run that did not check that scope settles nothing.
+        needs a person   an administrator hold that needs a person ('last'); a policy change set (PlanHash) neither approved nor gone; a hold that names neither
+        waits, retries   only a read that did not work ('retry')
+        approved         every change set it names is approved: it applies on the next run
+        resolved         nothing it held waits any more
+      @{ needsPerson (runs); heldRetry; approvedPending; heldResolved } -- at most one of the last three, and none while anything needs a person.
+      -PolicyHoldState: the hold records the caller read (@{ known; held; approved }); $null = the engine's own functions are asked, once.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Runs = @(), [AllowNull()][AllowEmptyCollection()][object[]]$Standing = @(), [AllowNull()][object]$PolicyHoldState = $null)
+    $hashesOf = { param($r) @([regex]::Matches("$($r.detail)", '(?i)PlanHash\s+([0-9a-f]{64})') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Select-Object -Unique) }
+    $ids = @{}; foreach ($r in @($Standing)) { if ($r) { $ids["$($r.runId)"] = $true } }
+    $approved = @{}; $live = @{}; $known = $false
+    if (@($Standing | Where-Object { $_ -and @(& $hashesOf $_).Count }).Count) {
+        if ($null -ne $PolicyHoldState) {
+            $known = [bool]$PolicyHoldState.known
+            foreach ($x in @($PolicyHoldState.approved)) { if ("$x".Trim()) { $approved["$x".Trim().ToLowerInvariant()] = $true } }
+            foreach ($x in @($PolicyHoldState.held)) { if ("$x".Trim()) { $live["$x".Trim().ToLowerInvariant()] = $true } }
+        } elseif (Get-Command Get-PimPolicyMassChangeApproval -ErrorAction SilentlyContinue) {
+            $known = [bool](Get-Command Get-PimPolicyMassHold -ErrorAction SilentlyContinue)
+            foreach ($prov in 'GroupsPolicies', 'EntraRolePolicies', 'AzResPolicies') {
+                try { $ap = Get-PimPolicyMassChangeApproval -Provider $prov; if ($ap -and "$($ap.planHash)".Trim()) { $approved["$($ap.planHash)".Trim().ToLowerInvariant()] = $true } } catch { Write-Verbose "approval of ${prov} not read: $($_.Exception.Message)" }
+                if ($known) { try { $ch = Get-PimPolicyMassHold -Provider $prov; if ($ch -and "$($ch.planHash)".Trim()) { $live["$($ch.planHash)".Trim().ToLowerInvariant()] = $true } } catch { $known = $false } }
+            }
+        }
+    }
+    $list = @($Runs | Where-Object { $null -ne $_ })
+    $person = @(); $retry = 0; $appr = 0; $any = $false
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $r = $list[$i]; if ("$($r.status)" -ne 'held') { continue }
+        $stand = $ids.ContainsKey("$($r.runId)")
+        $newer = @(if ($i -gt 0) { $list[0..($i - 1)] })
+        $adm = @(Get-PimRunAdminHolds -Run $r)
+        $open = @($adm | Where-Object { $sc = $_.scope; -not @($newer | Where-Object { Test-PimRunSettlesAdminHold -Run $_ -Scope $sc }).Count })
+        if (-not $stand -and -not $open.Count) { continue }
+        $any = $true
+        $h = @(if ($stand) { & $hashesOf $r })
+        $gone = @($h | Where-Object { $known -and -not $live.ContainsKey($_) }); $openH = @($h | Where-Object { -not $approved.ContainsKey($_) -and $gone -notcontains $_ })
+        if (@($open | Where-Object { $_.basis -ne 'retry' }).Count -or $openH.Count -or ($stand -and -not $h.Count -and -not $adm.Count)) { $person += $r }
+        elseif ($open.Count) { $retry++ }
+        elseif ($h.Count -gt $gone.Count) { $appr++ }
+    }
+    $calm = $any -and -not $person.Count
+    return [pscustomobject]@{ needsPerson = $person; heldRetry = [bool]($calm -and $retry); approvedPending = [bool]($calm -and -not $retry -and $appr); heldResolved = [bool]($calm -and -not $retry -and -not $appr) }
+}
+
+function Add-PimRunAdminFields {
+    <# The scope lists of an engine run (New-PimEngineRunResult) onto its run record; nothing when the handler gave none. #>
+    param([Parameter(Mandatory)][object]$Run, [AllowNull()][object]$Inner)
+    if ($null -eq $Inner) { return $Run }
+    foreach ($k in 'checkedScopes', 'notCheckedScopes', 'adminHolds') { if ($Inner.PSObject.Properties[$k]) { $Run | Add-Member -NotePropertyName $k -NotePropertyValue @($Inner.$k) -Force } }
+    return $Run
+}
+
 function Write-PimJobRunRecord {
     # Persist a finished run (called from the tick for every scheduled + trigger run).
     # 'ran' reflects whether the handler actually did work (vs a logged no-op stub);
@@ -3886,6 +3969,7 @@ function Write-PimJobRunRecord {
         version     = $startVer
     }
     if ("$ModelMark".Trim()) { $rec | Add-Member -NotePropertyName modelMark -NotePropertyValue "$ModelMark".Trim() -Force }   # LASTRUN-VERSION-1
+    $rec = Add-PimRunAdminFields -Run $rec -Inner $inner   # which scopes were checked, and what the administrator check holds in which
     $rec = Add-PimRunStepFields -Run $rec -Job $Job   # 2.4.646: stepsOk / failedSteps per provider (Invardia StepsOk)
     $rec = Set-PimRunThrottleState -Run $rec   # §100.45: throttling is a retry, not a failure -- one rule for every job
     $rec = Set-PimRunFailureStreak -Run $rec -Job $Job   # ALERT-QUIET-1: failed N in a row + the job's interval
@@ -4130,6 +4214,7 @@ function Invoke-PimJobForceStart {
         version     = $fsVer   # LASTRUN-VERSION-1: read when this run started
     }
     if ($fsModel) { $rec | Add-Member -NotePropertyName modelMark -NotePropertyValue $fsModel -Force }
+    $rec = Add-PimRunAdminFields -Run $rec -Inner $inner   # which scopes were checked, and what the administrator check holds in which
     $rec = Add-PimRunStepFields -Run $rec -Job $Job   # 2.4.646, as Write-PimJobRunRecord
     $rec = Set-PimRunThrottleState -Run $rec   # §100.45, as Write-PimJobRunRecord
     $rec = Set-PimRunFailureStreak -Run $rec -Job $Job   # ALERT-QUIET-1, as Write-PimJobRunRecord

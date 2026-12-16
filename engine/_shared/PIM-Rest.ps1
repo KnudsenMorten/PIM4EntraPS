@@ -1574,7 +1574,7 @@ function Invoke-PimGraphBatchGet {
     $p = [Math]::Min($paceCap, [Math]::Max(1, $RetryAfter))
     $p = [Math]::Min($p, $paceBudget - $script:PimBatchStats.pacedSeconds)
     $script:PimBatchStats.pacedSeconds += $p; $script:PimBatchStats.waitedSeconds += $p
-    if ($script:PimBatchSleep -is [scriptblock]) { & $script:PimBatchSleep $p } else { Start-Sleep -Seconds $p }
+    if ($script:PimBatchSleep -is [scriptblock]) { & $script:PimBatchSleep $p } else { Wait-PimRestBackoff -Seconds $p -What 'a batch pause' }   # bounded by the caller's budget, when it has one
   }
   $sendBatch = {
     param([int[]]$Indexes)
@@ -1657,7 +1657,7 @@ function Invoke-PimGraphBatchGet {
     $script:PimBatchStats.retryRounds = $round
     $wait = [Math]::Min(30, [Math]::Max($maxRa, [int][Math]::Pow(2, $round)))
     $script:PimBatchStats.waitedSeconds += $wait
-    if ($script:PimBatchSleep -is [scriptblock]) { & $script:PimBatchSleep $wait } else { Start-Sleep -Seconds $wait }   # test seam
+    if ($script:PimBatchSleep -is [scriptblock]) { & $script:PimBatchSleep $wait } else { Wait-PimRestBackoff -Seconds $wait -What 'a batch retry' }   # test seam; bounded by the caller's budget, when it has one
     $queue = @($retryQueue.ToArray() | Where-Object { $null -eq $results[$_] })
     $retryQueue.Clear(); $maxRa = 0
     $o = 0

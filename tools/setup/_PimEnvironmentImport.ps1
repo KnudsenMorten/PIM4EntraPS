@@ -41,7 +41,7 @@ $script:PimImportNeverCopyExact = @(
     'DemoMode', 'DemoGuestGroup',   # s98: a live demo's own switch -- an import never turns another environment into a demo
     'LogRepeatSeen',    # §100.46: which repeating log lines THIS environment already printed (runtime state)
     'AdminDeletePins',   # review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
-    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: another environment's approvals / releases / holds are not this one's, and a guard's limit is set here by a SuperAdmin (audited), never carried in
+    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: another environment's approvals / releases / holds are not this one's, and a guard's limit is set here by a SuperAdmin (audited), never carried in
     'ReconcileRemovalMode', 'EnableAutomaticOffboarding',   # REVIEW FIXES 2026-10-13: the TARGET's own protection switches -- an import never changes whether THIS environment removes leftovers or offboards on its own; they are set on its Settings page (confirmation + the count shown)
     'WorkloadPrereqs'   # checks made against the SOURCE's engine identity (2026-10-04: the new internal environment showed the old one's green checks)
 )

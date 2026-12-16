@@ -75,7 +75,7 @@ function Get-PimConfigBackupSettingDenyList {
                      # PIM 100.119 B1: the guards' own records. An old copy written over the live one would make a consumed or
                      # revoked approval / release ACTIVE again (used = []), and move a limit with no 'guard.limit' audit.
                      # A limit is set by a SuperAdmin on the Guards page, never by a restore.
-                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'GuardLimits',
+                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'GuardLimits',
                      # review 1 fixes 2026-10-13 (decision 54): a restored delete pin would make a tombstone ACTIVE again
                      'AdminDeletePins',
                      # PIM 100.123: the AD clean-up / server-group approvals and the worker's own records -- an old approval restored would be usable again

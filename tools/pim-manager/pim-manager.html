@@ -21347,7 +21347,9 @@
     // never red "failed" (nothing broke).
     else if (j.status === 'held' && j.heldResolved) { bg = '#eaeef2'; fg = '#57606a'; label = 'held earlier -- nothing waits now'; }   // PIM 100.84: no provider holds that change set any more
     else if (j.status === 'held' && j.approvedPending) { bg = '#dafbe1'; fg = '#1a7f37'; label = 'approved -- applies next run'; }   // 2026-09-21: an approved hold is not a blocker
+    else if (j.status === 'held' && j.heldRetry) { bg = '#eaeef2'; fg = '#57606a'; label = 'waits, tries again'; }   // something could not be read: nobody has to do anything
     else if (j.status === 'held') { bg = '#fff1d6'; fg = '#9a6700'; label = 'needs approval'; }
+    else if (j.needsApproval && (j.status === 'completed' || j.status === 'warning')) { bg = '#fff1d6'; fg = '#9a6700'; label = 'needs approval'; }   // an earlier run's hold still waits for a person
     // §95.2o: an update restart / a platform stop cut the last run short -- not a failure, the next run decides. Twice in a
     // row it counts as failing (unackedFailureCount) and is shown red.
     else if (j.status === 'interrupted' && !((Number(j.unackedFailureCount) || 0) > 0)) { bg = '#eaeef2'; fg = '#57606a'; label = 'interrupted -- runs again'; }
@@ -22733,7 +22735,7 @@
       rows: jobs.map(j => [
         j.name || '', j.type || '', j.scope || '', j.cadence || '',
         (j.enabled ? 'yes' : 'no'),
-        (j.inProgress ? 'running' : (j.neverRun ? 'never run' : (j.status === 'held' ? (j.heldResolved ? 'held earlier -- nothing waits now' : (j.approvedPending ? 'approved -- applies next run' : 'needs approval')) : (j.status === 'interrupted' ? 'interrupted' : j.status === 'cancelled' ? 'cancelled' : j.status === 'throttled' ? (j.throttleStuck ? 'throttled -- stuck' : 'throttled -- retrying') : j.status === 'warning' ? 'warning' : (j.lastOk === false ? 'failed' : (j.lastOk === true ? 'ok' : 'unknown')))))),
+        (j.inProgress ? 'running' : (j.neverRun ? 'never run' : (j.status === 'held' ? (j.heldResolved ? 'held earlier -- nothing waits now' : (j.approvedPending ? 'approved -- applies next run' : (j.heldRetry ? 'waits, tries again' : 'needs approval'))) : (j.status === 'interrupted' ? 'interrupted' : j.status === 'cancelled' ? 'cancelled' : j.status === 'throttled' ? (j.throttleStuck ? 'throttled -- stuck' : 'throttled -- retrying') : j.status === 'warning' ? 'warning' : (j.lastOk === false ? 'failed' : (j.lastOk === true ? 'ok' : 'unknown')))))),
         (j.neverRun ? '' : (j.lastRunUtc || '')),
         (j.lastResult || ''),
         (j.lastOk === true ? 'true' : (j.lastOk === false ? 'false' : '')),
@@ -22840,6 +22842,7 @@
       return { state: 'refused', final: true, bad: true, text: 'Not run: ' + (res || 'it was skipped.') };
     }
     if (j.status === 'cancelled') return { state: 'cancelled', final: true, bad: false, text: 'Cancelled.' + (res ? ' ' + res : '') };
+    if (j.status === 'held' && j.heldRetry) return { state: 'held', final: true, bad: false, text: 'Part of it waits: something could not be read. The next run tries again by itself.' };
     if (j.status === 'held') return { state: 'held', final: true, bad: false, text: 'Held -- it needs an approval before it changes anything (see Approvals).' };
     if (j.lastOk === false || String(j.lastStatus || '') === 'failed') return { state: 'failed', final: true, bad: true, text: 'Failed: ' + (res || 'see Logs.') };
     return { state: 'done', final: true, bad: false, text: 'Done' + (res ? ': ' + res : '.') };
@@ -23068,7 +23071,8 @@
     const rows = runs.map(r => {
       const ok = !!r.ok;
       const badge = (r.status === 'held')
-        ? '<span style="color:#9a6700;font-weight:600;">HELD &mdash; needs approval</span>'
+        ? (/\[ADMIN-CHECK-RETRY\]/.test(r.detail || '') && !/\[LAST-GLOBAL-ADMIN\]|PlanHash\s/i.test(r.detail || '')
+          ? '<span style="color:#57606a;font-weight:600;">WAITS &mdash; tries again</span>' : '<span style="color:#9a6700;font-weight:600;">HELD &mdash; needs approval</span>')
         : (r.status === 'interrupted')
         ? ('<span class="histInterrupted" style="color:#57606a;font-weight:600;" title="An update restart or a platform stop cut this run short -- not a failure; the next run decides.">INTERRUPTED</span>' + (histOpen.has(r.runId) ? ' <span style="color:#cf222e;">(again -- counts as failing)</span>' : ''))
         : (r.status === 'throttled')

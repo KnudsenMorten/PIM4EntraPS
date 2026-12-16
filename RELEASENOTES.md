@@ -13,6 +13,13 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.96 -- 2026-12-16
+
+Type: Security update
+
+- Fix: PIM Manager never takes the last Global Administrator of your tenant away by itself, whatever groups the role comes through. If it cannot check, it waits and tries again.
+- Fix: Only the affected change waits. It is shown on Operations > Guards and in a mail, and a SuperAdmin can release exactly that change.
+
 ## 3.1.95 -- 2026-12-15
 
 Type: Security update

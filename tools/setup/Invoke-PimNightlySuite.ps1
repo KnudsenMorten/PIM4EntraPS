@@ -32,7 +32,8 @@ param(
     [string]$Lane = 'nightly',
     [ValidateRange(1, 32)][int]$Throttle = 16,
     [ValidateRange(1, 12)][int]$Hours = 3,
-    [ValidateRange(1, 365)][int]$KeepDays = 14
+    [ValidateRange(1, 365)][int]$KeepDays = 14,
+    [string]$OwnerFullRunApproval = ''   # TEST-RUN-1: the owner's own words for this full run; a real run without them is refused
 )
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
@@ -63,6 +64,7 @@ Write-Host "  > pwsh -NoProfile -File $VmRunner -Repo $tree -Lane $Lane -Throttl
 Write-Host "  > red -> append a fix request to $fixFile ; verdict -> $(Join-Path $WorkRoot 'last-nightly.json')"
 Write-Host "  > git -C $SourceRepo worktree remove --force $tree"
 if (-not $PSCmdlet.ShouldProcess($SourceRepo, 'nightly full suite on origin/main (test VM)')) { exit 0 }
+if (-not "$OwnerFullRunApproval".Trim()) { Write-Host 'REFUSED: this starts the FULL suite, and only the owner starts a full run -- pass his words as -OwnerFullRunApproval (TEST-RUN-1).' -ForegroundColor Red; exit 3 }
 
 New-Item -ItemType Directory -Force -Path $WorkRoot, $outDir | Out-Null
 [void](RepoGit fetch origin main); if ($script:GitExit) { throw 'git fetch origin main failed' }
@@ -70,7 +72,7 @@ $commit = "$(RepoGit rev-parse origin/main)".Trim()
 [void](RepoGit worktree add --detach $tree origin/main); if ($script:GitExit) { throw "git worktree add $tree failed" }
 $code = 'error'; $red = @()
 try {
-    & pwsh -NoProfile -File $VmRunner -Repo $tree -Lane $Lane -Throttle $Throttle -Hours $Hours -WithProfile -OutDir $outDir | Out-Host
+    & pwsh -NoProfile -File $VmRunner -Repo $tree -Lane $Lane -Throttle $Throttle -Hours $Hours -WithProfile -OutDir $outDir -OwnerFullRunApproval $OwnerFullRunApproval | Out-Host
     $code = if (Test-Path (Join-Path $outDir 'suite.done')) { (Get-Content (Join-Path $outDir 'suite.done') -Raw).Trim() } else { 'missing' }
     $log = if (Test-Path (Join-Path $outDir 'suite.log')) { Get-Content (Join-Path $outDir 'suite.log') } else { @() }
     $red = @(Get-PimNightlyRedSuites $log)

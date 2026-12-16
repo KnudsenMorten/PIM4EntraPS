@@ -1,5 +1,18 @@
 # What's new in PIM Manager
 
+## 3.1.96 · 2026-12-16 · Security
+
+PIM Manager never takes the last Global Administrator of your tenant away by itself.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Your last Global Administrator stays** - PIM Manager never takes the last Global Administrator of your tenant away by itself, whatever groups the role comes through. If it cannot check, it waits and tries again.
+- **You see what waits, and why** - Only the affected change waits. It is shown on Operations > Guards and in a mail, and a SuperAdmin can release exactly that change.
+
 ## 3.1.95 · 2026-12-15 · Security
 
 PIM Manager finishes and reports every update of the Microsoft image it runs on.

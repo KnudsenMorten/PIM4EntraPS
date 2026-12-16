@@ -108,6 +108,11 @@ function Get-PimJobFailureAlert {
         $out.reason = 'run record has no job name'
         return $out
     }
+    # Held only by the administrator check: that check mails by itself (who waits, and what to do), so the job sends no second mail.
+    if ($status -eq 'held' -and $detail -match '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY)\]' -and $detail -notmatch '(?i)PlanHash\s+[0-9a-f]{64}') {
+        $out.reason = 'held by the administrator check, which sends its own mail'
+        return $out
+    }
 
     $out.fire  = $true
     $out.title = if ($status -eq 'held') { "Job '$label' HELD -- needs approval" } else { "Job '$label' FAILED" }

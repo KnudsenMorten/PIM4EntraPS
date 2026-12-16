@@ -78,7 +78,7 @@ function Get-PimGuardReleaseCatalog {
         # PIM 100.72 (7): removing the LAST Global Administrator does not heal -- held; released only for exactly that plan, one run.
         [pscustomobject]@{ guardId = 'engine.last-global-admin'; title = 'Last Global Administrator'; release = 'release'; locked = ''
             protects = 'The tenant from being left without a Global Administrator.'
-            what = 'A change that would leave the tenant with no Global Administrator is held (the rest of the run goes ahead). Give another person Global Administrator first; a release lets ONE run apply exactly the held plan.' }
+            what = 'A change PIM Manager makes by itself is held when it would leave the tenant with no Global Administrator. Give another person Global Administrator first; a release lets ONE run apply exactly the held plan. When another limit holds the same plan, each needs its own release, in any order. A release given before the update has to be given again.' }
         # PIM 100.72 (4): 'engine.ledger-unreadable' is telemetry, not a guard (Get-PimNotAGuardIds) -- the prune still removes
         # nothing while the ledger cannot be read, and heals on the next run that reads it.
         # PIM 100.82 (owner 2026-10-11): many policy changes in one run HOLD again (2.4.594 only warned), weakening or not; a SuperAdmin approves.
@@ -528,10 +528,10 @@ function Use-PimGuardRelease {
     <#
       Engine: is this exact plan released? Returns the release record (and, for a ONE-RUN release, marks it consumed by an
       atomic compare-and-set first -- a run that loses the race does not get it), or $null. NEVER throws.
-      A release that does not cover -Requested is not used (and not consumed).
+      A release that does not cover -Requested is not used (and not consumed). -LookOnly: only whether it is there; nothing is spent.
     #>
     param([Parameter(Mandatory)][string]$GuardId, [string]$Scope = '', [Parameter(Mandatory)][string]$PlanHash,
-          [int]$Requested = 0, [string]$RunKind = '', [datetime]$NowUtc = [datetime]::UtcNow)
+          [int]$Requested = 0, [string]$RunKind = '', [datetime]$NowUtc = [datetime]::UtcNow, [switch]$LookOnly)
     try {
         for ($try = 0; $try -lt 3; $try++) {
             $text = Get-PimGuardStoreText -Name 'GuardReleases'
@@ -539,6 +539,7 @@ function Use-PimGuardRelease {
             $rel = Find-PimGuardRelease -Releases $all -GuardId $GuardId -Scope $Scope -PlanHash $PlanHash -NowUtc $NowUtc
             if (-not $rel) { return $null }
             if (-not (Test-PimGuardReleaseCovers -Release $rel -Requested $Requested)) { return $null }
+            if ($LookOnly) { return $rel }
             $now = $NowUtc.ToUniversalTime().ToString('o')
             $used = 0; [void][int]::TryParse("$($rel.usedCount)", [ref]$used)
             $new = foreach ($r in $all) {
@@ -570,6 +571,40 @@ function Use-PimGuardRelease {
     }
 }
 
+
+function Complete-PimGuardRelease {
+    <#
+      Engine, right before the FIRST change of a scope's pass: the releases this pass goes by (Invoke-PimGuardHoldOrRelease -Context) are spent
+      now, and their holds leave the Guards page. Until then nothing is spent: while another check still holds the plan, every release given
+      for it stays valid, so each reason is released once and in any order. $true = go. $false = one of them is no longer there (used by
+      another run, revoked, expired): nothing of this scope is changed in this run. Asked again in the same pass = the same answer.
+    #>
+    param([AllowNull()][hashtable]$Context, [string]$Scope = '')
+    if ($null -eq $Context -or -not ($Context['guardPending'] -is [hashtable]) -or -not $Context['guardPending'].ContainsKey($Scope)) { return $true }
+    $p = $Context['guardPending'][$Scope]
+    if ($null -ne $p.go) { return [bool]$p.go }
+    $p.go = $true
+    foreach ($x in @($p.list)) { if (-not (Use-PimGuardRelease @x -LookOnly)) { $p.go = $false } }   # all of them are still there, or none is spent
+    if ($p.go) {
+        foreach ($x in @($p.list)) {
+            $rel = Use-PimGuardRelease @x
+            if (-not $rel) { $p.go = $false; break }
+            [void](Clear-PimGuardHold -GuardId $x.GuardId -Scope $Scope)
+            $p.spent += [pscustomobject]@{ guardId = $x.GuardId; releaseId = "$($rel.id)"; planHash = $x.PlanHash }
+            Write-Host ("[engine] {0}: guard {1} RELEASED for this run by {2}{3} (plan {4}, {5}): {6}" -f $Scope, $x.GuardId, $rel.createdBy, $(if ("$($rel.approvedBy)") { " + $($rel.approvedBy)" } else { '' }), $x.PlanHash.Substring(0, 12), $rel.mode, $rel.reason) -ForegroundColor Magenta
+        }
+    }
+    if (-not $p.go) { Write-Warning "  [guard] ${Scope}: a release this plan needs is no longer there -- nothing is changed in this run; the next run holds the plan again" }
+    return [bool]$p.go
+}
+
+function Get-PimGuardSpentReleases {
+    <# PURE over the Context. The releases a scope's pass really used: @( @{ guardId; releaseId; planHash } ). #>
+    param([AllowNull()][hashtable]$Context, [string]$Scope = '')
+    if ($null -eq $Context -or -not ($Context['guardPending'] -is [hashtable]) -or -not $Context['guardPending'].ContainsKey($Scope)) { return @() }
+    return @($Context['guardPending'][$Scope].spent)
+}
+
 function Invoke-PimGuardHoldOrRelease {
     <#
       Engine: a RELEASABLE guard tripped on a run that writes. Hash the plan, use a matching release, or record the hold so the
@@ -578,14 +613,27 @@ function Invoke-PimGuardHoldOrRelease {
     #>
     param([Parameter(Mandatory)][string]$GuardId, [string]$Scope = '', [AllowNull()][AllowEmptyCollection()][string[]]$Keys = @(),
           [int]$Count = 0, [AllowNull()][object]$Measured, [string]$RunKind = '', [switch]$WhatIf,
-          [switch]$NoHold, [datetime]$NowUtc = [datetime]::UtcNow)
-    $res = [pscustomobject]@{ released = $false; release = $null; planHash = '' }
+          [switch]$NoHold, [datetime]$NowUtc = [datetime]::UtcNow,
+          # WHY the guard holds, when one guard has more than one reason: part of the plan that is released ('' = as before)
+          [string]$Basis = '',
+          # only record the hold: no release is looked for or spent. stored = the Guards page has it
+          [switch]$HoldOnly,
+          # the run's Context: a release that is found is NOT spent yet -- Complete-PimGuardRelease spends it when the pass really
+          # changes something; until then the hold stays on the page, beside the other holds of the same plan
+          [AllowNull()][hashtable]$Context = $null)
+    $res = [pscustomobject]@{ released = $false; release = $null; planHash = ''; stored = $false }
     try {
-        $res.planHash = Get-PimGuardPlanHash -GuardId $GuardId -Scope $Scope -Keys @($Keys)
+        $res.planHash = Get-PimGuardPlanHash -GuardId $GuardId -Scope $Scope -Keys @(@($Keys) + $(if ("$Basis".Trim()) { "basis|$Basis" }))
         if ($WhatIf) { return $res }
-        $rel = Use-PimGuardRelease -GuardId $GuardId -Scope $Scope -PlanHash $res.planHash -Requested $Count -RunKind $RunKind -NowUtc $NowUtc
+        $rel = if ($HoldOnly) { $null } else { Use-PimGuardRelease -GuardId $GuardId -Scope $Scope -PlanHash $res.planHash -Requested $Count -RunKind $RunKind -NowUtc $NowUtc -LookOnly:($null -ne $Context) }
         if ($rel) {
             $res.released = $true; $res.release = $rel
+            if ($null -ne $Context) {
+                if (-not ($Context['guardPending'] -is [hashtable])) { $Context['guardPending'] = @{} }
+                if (-not $Context['guardPending'].ContainsKey($Scope)) { $Context['guardPending'][$Scope] = @{ list = @(); go = $null; spent = @() } }
+                $Context['guardPending'][$Scope].list += @{ GuardId = $GuardId; Scope = $Scope; PlanHash = $res.planHash; Requested = $Count; RunKind = $RunKind }
+                return $res
+            }
             [void](Clear-PimGuardHold -GuardId $GuardId -Scope $Scope)
             try { Write-Host ("[engine] {0}: guard {1} RELEASED for this run by {2}{3} (plan {4}, {5}): {6}" -f $Scope, $GuardId, $rel.createdBy, $(if ("$($rel.approvedBy)") { " + $($rel.approvedBy)" } else { '' }), $res.planHash.Substring(0, 12), $rel.mode, $rel.reason) -ForegroundColor Magenta } catch { }
             return $res
@@ -597,9 +645,9 @@ function Invoke-PimGuardHoldOrRelease {
             $hold = [pscustomobject][ordered]@{ guardId = "$GuardId".Trim().ToLowerInvariant(); scope = "$Scope".Trim(); planHash = $res.planHash; count = $Count
                 items = @($allKeys); itemsTruncated = $false
                 measured = $Measured; runKind = $RunKind; firstSeenUtc = $NowUtc.ToUniversalTime().ToString('o'); lastSeenUtc = $NowUtc.ToUniversalTime().ToString('o') }
-            [void](Set-PimGuardHold -Hold $hold)
+            $res.stored = [bool](Set-PimGuardHold -Hold $hold)
         }
-    } catch { }
+    } catch { Write-Warning "  [guard] ${Scope}: the hold of $GuardId was not recorded ($($_.Exception.Message)) -- it stands for this run" }
     return $res
 }
 
@@ -611,12 +659,12 @@ function Resolve-PimRemoveBudgetRelease {
                              apply exactly that plan, whatever its size (PIM 100.119: no ceiling), and is consumed
                              (one-run); returns @{ decision (allowed); used }. No release -> the hold is recorded; $null.
     #>
-    param([Parameter(Mandatory)][object]$Decision, [string]$Scope = '', [object[]]$Remove = @(), [object[]]$Retype = @(), [int]$Scanned = 0, [string]$RunKind = '')
+    param([Parameter(Mandatory)][object]$Decision, [string]$Scope = '', [object[]]$Remove = @(), [object[]]$Retype = @(), [int]$Scanned = 0, [string]$RunKind = '', [AllowNull()][hashtable]$Context = $null)
     try {
         if ($Decision.allowed) { [void](Clear-PimGuardHold -GuardId 'engine.remove-budget' -Scope $Scope -RunKind $RunKind); return $null }
         $keys = @(@(@($Remove) | Where-Object { $_ } | ForEach-Object { "remove|$($_.key)" }) + @(@($Retype) | Where-Object { $_ } | ForEach-Object { "retype|$($_.key)" }))
         $n = $keys.Count
-        $g = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope $Scope -Keys $keys -Count $n -RunKind $RunKind `
+        $g = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope $Scope -Keys $keys -Count $n -RunKind $RunKind -Context $Context `
                 -Measured @{ toRemove = $n; budget = [int]$Decision.budget; scanned = $Scanned }
         if (-not $g.released) { return $null }
         $lim = [int]$g.release.raiseTo

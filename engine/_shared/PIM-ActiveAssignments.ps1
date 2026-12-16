@@ -496,12 +496,8 @@ function Save-PimActiveAssignmentsSnapshotFailure {
     return [pscustomobject]@{ kept = $false; newer = $false; where = "$w"; keptRefreshedUtc = ''; stale = @() }
 }
 
-function Test-PimGroupNotPimOnboardedError {
-    # BUG-217. PURE. A per-group assignmentSchedules error that only means "this group is not a PIM group" -- not a
-    # failed read. Anything else (401/403/5xx, throttling) is still counted as a failure.
-    param([string]$Message)
-    return ("$Message" -match '(?i)ResourceNotOnboarded|NotOnboarded|not onboarded|ResourceTypeNotSupported|RoleAssignmentDoesNotExist|GroupNotFound|Request_ResourceNotFound')
-}
+# Test-PimGroupNotPimOnboardedError ("this group is not a PIM group", not a failed read) is shared with the administrator check.
+if (-not (Get-Command Test-PimGroupNotPimOnboardedError -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GraphErrors.ps1') }
 
 function Get-PimManagerLookupCaches {
     # Populate $script:PimManager_Users / Groups / Roles for principal +

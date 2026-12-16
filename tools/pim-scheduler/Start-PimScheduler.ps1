@@ -612,8 +612,8 @@ $engineHandler = {
     if ($bad.Count -and (Get-Command Get-PimEngineRunOutcome -ErrorAction SilentlyContinue)) { $outcome = Get-PimEngineRunOutcome -Results @($res) }
     if ($outcome -and $outcome.outcome -eq 'held') {
         $sumH = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
-        return [pscustomobject]@{ ran=$true; held=$true; heldCount=[int]$outcome.heldCount; holds=@($outcome.holds)
-            detail=("engine $mode [$scope] " + ($sumH -join ' ') + " -- NEEDS APPROVAL: " + $outcome.detail); whatIf=[bool]$whatIf }
+        return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ held=$true; heldCount=[int]$outcome.heldCount; holds=@($outcome.holds)
+            detail=("engine $mode [$scope] " + ($sumH -join ' ') + " -- NEEDS APPROVAL: " + $outcome.detail) })
     }
     # 🔴 WAITING IS NOT FAILING (operator, 2026-09-22: an alert for 'delta-admins' whose only problem
     # was "1x The group this item needs does not exist yet [GROUP-NOT-CREATED-YET]" -- "bug"). That
@@ -629,8 +629,8 @@ $engineHandler = {
         if (-not $__unboundAny -and $__allItems.Count -and (Test-PimEngineFailuresAreAllTransient -Failures $__allItems -NowUtc $now)) {
             $sumW = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
             $waitTxt = if (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue) { Format-PimFailureSummary -Failures $__allItems } else { "$($__allItems.Count) item(s) waiting" }
-            return [pscustomobject]@{ ran=$true; waiting=[int]$__allItems.Count; whatIf=[bool]$whatIf
-                detail=("engine $mode [$scope] " + ($sumW -join ' ') + ' -- ' + $waitTxt) }
+            return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ waiting=[int]$__allItems.Count
+                detail=("engine $mode [$scope] " + ($sumW -join ' ') + ' -- ' + $waitTxt) })
         }
     }
     # JOB-ROW-WARN-1 (owner 2026-11-17, Home: "2 job(s) FAILED: delta-workloads, full-reconcile" -- the only cause was two
@@ -653,9 +653,9 @@ $engineHandler = {
             $sumD = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
             $rdTxt = Format-PimRowDataWarning -Failures $__rdRows
             $wtTxt = if ($__rdRest.Count -and (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue)) { ' ' + (Format-PimFailureSummary -Failures $__rdRest) } else { '' }
-            return [pscustomobject]@{ ran=$true; whatIf=[bool]$whatIf; warning=$true; warningKind='customer-data'; warningSummary=$rdTxt
+            return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ warning=$true; warningKind='customer-data'; warningSummary=$rdTxt
                 rowFindings=[int]$__rdRows.Count; warnings=@($rdTxt)
-                detail=("engine $mode [$scope] " + ($sumD -join ' ') + ' -- WARNING: ' + $rdTxt + $wtTxt) }
+                detail=("engine $mode [$scope] " + ($sumD -join ' ') + ' -- WARNING: ' + $rdTxt + $wtTxt) })
         }
     }
     if ($bad.Count) {
@@ -689,12 +689,14 @@ $engineHandler = {
         # when its only errors are throttling (Test-PimRunFailureTransient reads "applied=N").
         $__appliedN = 0; foreach ($__x in @($res)) { if ($__x -and $__x.PSObject.Properties['applied']) { $__appliedN += [int]$__x.applied } }
         $__appliedTxt = if ($__appliedN -gt 0) { " (applied=$__appliedN this run)" } else { '' }
-        throw ("[scheduler] engine job '$($job.name)' FAILED: " + ($parts -join ' | ') + $__appliedTxt)
+        $__admTxt = Get-PimEngineAdminHoldText -Results @($res)   # a failed run stays failed; what it holds is named with it
+        throw ("[scheduler] engine job '$($job.name)' FAILED: " + ($parts -join ' | ') + $__appliedTxt + $(if ($__admTxt) { " | HELD: $__admTxt" }))
     }
     $sum = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
     # REQ-U (2.4.378): scope WARNINGS (e.g. "group X has a Workload but its binding provider is turned off", or an area
     # NOT CHECKED) reach the run's summary line -- the Jobs page and the run record -- not only the captured log.
     $warns = @(@($res) | ForEach-Object { $sc = "$($_.scope)"; if ($_.PSObject.Properties['warnings']) { @($_.warnings) | Where-Object { "$_".Trim() } | ForEach-Object { "${sc}: $_" } } })
+    $warns = @($warns | Where-Object { "$_" -notmatch '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY)\]' })   # New-PimEngineRunResult says what the administrator check holds
     $notChk = @(@($res) | Where-Object { $_.PSObject.Properties['notChecked'] -and $_.notChecked } | ForEach-Object { "$($_.scope) NOT CHECKED ($($_.skippedReason)$($_.error))" })
     $tail = ''
     # PIM 100.93: a policy scope says in plain words what it found -- "12 settings wait for your choice; 0 changes". Information,
@@ -718,8 +720,7 @@ $engineHandler = {
         $tail += $(if ($__rrMode -eq 'enforce') { " | reconcile removal (enforce): $__rrR removed of $__rrW qualifying; $($__rrC - $__rrW) left alone" } else { " | reconcile removal (report only): would remove $__rrW; $($__rrC - $__rrW) held by a rule" })
     }
     if ($__ledgerWarn.Count) { $tail += " | the managed-key ledger could not be read in [$($__ledgerWarn -join ', ')] -- nothing was pruned there (telemetry, not a guard)" }
-    [pscustomobject]@{ ran=$true; detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); whatIf=[bool]$whatIf
-                       warning=[bool]($__ledgerWarn.Count -gt 0) }
+    New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0) }
 }
 Register-PimJobHandler -Type 'engine-delta' -Handler $engineHandler
 Register-PimJobHandler -Type 'engine-full'  -Handler $engineHandler

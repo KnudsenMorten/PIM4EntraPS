@@ -45,6 +45,7 @@ param(
     [string[]]$Files = @(),                             # the fix's files (repo-relative); default: what differs from origin/main
     [ValidateRange(1, 7)][int]$From = 1,
     [switch]$FullGate,
+    [string]$OwnerFullRunApproval = '',                 # TEST-RUN-1: -FullGate starts only on the owner's own words for that run
     [string]$Repo = '',
     [string]$VmRunner = 'C:\ProgramData\pim\ops\run-pim-suite-vm.ps1',
     [string]$Lane = 'gate',                             # a RELEASE lane on the test VM: never waits, AboveNormal priority
@@ -164,7 +165,10 @@ if ($From -le 2) {
         if (-not (Test-Path -LiteralPath $VmRunner)) { Red "no VM runner at $VmRunner (offline tests never run on this machine)" }
         New-Item -ItemType Directory -Force -Path $vmOut | Out-Null
         $t0 = [Diagnostics.Stopwatch]::StartNew()
-        if ($FullGate) { & pwsh -NoProfile -File $VmRunner -Lane $Lane -Repo $Repo -OutDir $vmOut -Hours 2 | Out-Host }
+        if ($FullGate) {
+            if (-not "$OwnerFullRunApproval".Trim()) { Red "-FullGate is the full suite: only the owner starts a full run -- pass his words as -OwnerFullRunApproval (TEST-RUN-1)" }
+            & pwsh -NoProfile -File $VmRunner -Lane $Lane -Repo $Repo -OutDir $vmOut -Hours 2 -OwnerFullRunApproval $OwnerFullRunApproval | Out-Host
+        }
         else { & pwsh -NoProfile -File $VmRunner -Tests $gateList -Lane $Lane -Hours 1 -Repo $Repo -OutDir $vmOut | Out-Host }
         $done = if (Test-Path "$vmOut\suite.done") { (Get-Content "$vmOut\suite.done" -Raw).Trim() } else { 'missing' }
         $log = if (Test-Path "$vmOut\suite.log") { Get-Content "$vmOut\suite.log" } else { @() }

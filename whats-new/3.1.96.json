@@ -1,0 +1,17 @@
+{
+  "version": "3.1.96",
+  "date": "2026-12-16",
+  "type": "security",
+  "summary": "PIM Manager never takes the last Global Administrator of your tenant away by itself.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Your last Global Administrator stays",
+      "text": "PIM Manager never takes the last Global Administrator of your tenant away by itself, whatever groups the role comes through. If it cannot check, it waits and tries again."
+    },
+    {
+      "title": "You see what waits, and why",
+      "text": "Only the affected change waits. It is shown on Operations > Guards and in a mail, and a SuperAdmin can release exactly that change."
+    }
+  ]
+}

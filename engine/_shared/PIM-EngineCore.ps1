@@ -931,6 +931,8 @@ function Invoke-PimEngineScope {
     # provider is gated off) travel back in the scope result, so the run's job log / alerting can name them.
     $Context['__pimScopeWarnings'] = New-Object System.Collections.Generic.List[string]
     $Context['__pimLiveReadError'] = $null
+    if (Get-Command Start-PimLastGaScope -ErrorAction SilentlyContinue) { Start-PimLastGaScope -Context $Context -Scope $Scope }   # the administrator check holds nothing of THIS pass yet
+    if ($Context['guardPending'] -is [hashtable]) { $Context['guardPending'].Remove($Scope) }   # ...and it goes by no release yet
     # Per-scope read-quality flags (the Context is shared by every scope of a run): a partial read in one scope must not
     # be taken for one in the next. SEC-80: __pimLiveNarrowed = the provider read only the principals the rows name.
     $Context['__pimLiveIncomplete'] = $null; $Context['__pimLiveNarrowed'] = $false
@@ -1377,6 +1379,23 @@ function Invoke-PimEngineScope {
         $diff = [pscustomobject]@{ create = @($diff.create); update = @($diff.update); remove = @(); nochange = @($diff.nochange) }
     }
 
+    # --- PIM 100.72 (7): THE LAST GLOBAL ADMINISTRATOR (BLOCK + release) --------------------------------------------------
+    # A removal that would leave the tenant with NO Global Administrator is damage that does not heal (nobody could repair
+    # it). Asked BEFORE the removal budget and for the whole list: both holds then stand beside each other on Operations > Guards, each
+    # with its own release, in any order. The held items are taken out below, after the budget; the rest goes ahead.
+    # GroupMembers: a group taken out of a group is one link of the chain from a person to the role, like any other.
+    # Asked with nothing to remove too: then a hold of an earlier run leaves the Guards page. The check not loaded = no removal in these
+    # scopes. The drift read lists, it never writes: skipped.
+    $__lga = $null; $__lgaAll = @($diff.remove)
+    if (-not ($WhatIf -and $global:PIM_DriftReadPlan) -and $Scope -in @('EntraRoles', 'EntraRolesDirect', 'AdminMembers', 'GroupMembers', 'AccessPackages')) {
+        if (Get-Command Invoke-PimLastGlobalAdminGuard -ErrorAction SilentlyContinue) {
+            $__lga = Invoke-PimLastGlobalAdminGuard -Scope $Scope -Remove $__lgaAll -Context $Context -RunKind $__runKind -WhatIf:([bool]$WhatIf) -CanRelease $__canRelease
+        } elseif ($__lgaAll.Count) {
+            $__lga = [pscustomobject]@{ blocked = $true; heldKeys = @($__lgaAll | ForEach-Object { "$($_.key)".Trim().ToLowerInvariant() }) }
+            Write-Warning "  [engine] ${Scope}: the administrator check (PIM-LastPrivileged.ps1) is not loaded -- $($__lgaAll.Count) removal(s) NOT made in this run"
+        }
+    }
+
     # --- G4: UNIVERSAL REMOVAL BUDGET (operator directive 2026-08-06) -----------------
     # The breaker above guards ONE provider class (isAccountDisable = Admins). This caps
     # removals in EVERY scope, so a -Prune on RolesAUs / GroupMembers / AzRes cannot wipe
@@ -1438,8 +1457,8 @@ function Invoke-PimEngineScope {
         # §96.6 / BUG-291: G4 is releasable for EXACTLY this set (plan hash), one run (PIM-GuardRelease.ps1). PIM 100.119:
         # no ceiling of 50 -- and the plan that is hashed, held and released is what was not approved at commit.
         if (-not $WhatIf -and $__canRelease) {
-            $__g4 = Resolve-PimRemoveBudgetRelease -Decision $rb -Scope $Scope -Remove @($__rmRest) -Retype @($__retype) -Scanned @($live).Count -RunKind $__runKind
-            if ($__g4) { $__guardReleases.Add($__g4.used); $rb = $__g4.decision }
+            $__g4 = Resolve-PimRemoveBudgetRelease -Decision $rb -Scope $Scope -Remove @($__rmRest) -Retype @($__retype) -Scanned @($live).Count -RunKind $__runKind -Context $Context
+            if ($__g4) { $rb = $__g4.decision }
         }
         if (-not $rb.allowed) {
             # A -WhatIf (plan / verify) run removes nothing: it is logged, never mailed as an engine failure.
@@ -1459,25 +1478,20 @@ function Invoke-PimEngineScope {
         [void](Clear-PimGuardHold -GuardId 'engine.remove-budget' -Scope $Scope -RunKind $__runKind)
     }
 
-    # --- PIM 100.72 (7): THE LAST GLOBAL ADMINISTRATOR (BLOCK + release) --------------------------------------------------
-    # A removal that would leave the tenant with NO Global Administrator is damage that does not heal (nobody could repair
-    # it). The Global Administrator assignments (EntraRoles / EntraRolesDirect) and the memberships of the groups that hold
-    # it (AdminMembers) are checked against who holds the role NOW; the held items are dropped from this run, the rest goes
-    # ahead. Releasable for exactly that plan, one run (Operations > Guards). The drift read lists, it never writes: skipped.
-    if (@($diff.remove).Count -gt 0 -and -not $__driftRead -and $Scope -in @('EntraRoles', 'EntraRolesDirect', 'AdminMembers', 'AccessPackages') -and (Get-Command Invoke-PimLastGlobalAdminGuard -ErrorAction SilentlyContinue)) {
-        $__lga = Invoke-PimLastGlobalAdminGuard -Scope $Scope -Remove @($diff.remove) -RunKind $__runKind -WhatIf:([bool]$WhatIf) -CanRelease $__canRelease
-        if ($__lga.released -and $__lga.used) { $__guardReleases.Add($__lga.used) }
-        elseif ($__lga.blocked) {
-            $__lgaKeys = @{}; foreach ($__k in @($__lga.heldKeys)) { $__lgaKeys["$__k"] = $true }
-            $diff = [pscustomobject]@{ create = @($diff.create); update = @($diff.update); remove = @(@($diff.remove) | Where-Object { $_ -and -not $__lgaKeys.ContainsKey("$($_.key)".Trim().ToLowerInvariant()) }); nochange = @($diff.nochange) }
-            if (-not ($Context['__pimScopeWarnings'] -is [System.Collections.IList])) { $Context['__pimScopeWarnings'] = New-Object System.Collections.Generic.List[string] }
-            try { [void]$Context['__pimScopeWarnings'].Add(("{0} removal(s) HELD by the last-Global-Administrator guard: {1} [LAST-GLOBAL-ADMIN]" -f @($__lga.heldKeys).Count, $__lga.reason)) } catch { }
-        }
+    # What the administrator check holds (asked above, before the budget) is taken out of this run. What the budget held is not removed after
+    # all: it counts as still there for the later scopes.
+    if ($__lga) {
+        $__lgaKeys = @{}; if ($__lga.blocked) { foreach ($__k in @($__lga.heldKeys)) { $__lgaKeys["$__k"] = $true } }
+        $diff = [pscustomobject]@{ create = @($diff.create); update = @($diff.update); remove = @(@($diff.remove) | Where-Object { $_ -and -not $__lgaKeys.ContainsKey("$($_.key)".Trim().ToLowerInvariant()) }); nochange = @($diff.nochange) }
+        $__lgaNot = @($__lgaAll | Where-Object { $_ -and @($diff.remove) -notcontains $_ } | ForEach-Object { "$($_.key)" })
+        if ($__lgaNot.Count -and (Get-Command Remove-PimLastGaPlanned -ErrorAction SilentlyContinue)) { Remove-PimLastGaPlanned -Context $Context -Scope $Scope -Keys $__lgaNot }
     }
 
     # ENTRA ACCESS PACKAGES: what the budget and the last-GA guard above cannot express (all-or-nothing group removals; a chain reaching Global Administrator is always held for release).
     if ($p.ExpandRemovals -and @($diff.remove).Count -gt 0 -and (Get-Command Select-PimAccessPackageHeldRemovals -ErrorAction SilentlyContinue)) {
         $__apHr = Select-PimAccessPackageHeldRemovals -Remove @($diff.remove) -Scope $Scope -RunKind $__runKind -WhatIf:([bool]$WhatIf) -DriftRead:([bool]$__driftRead) -CanRelease $__canRelease
+        $__apWas = @(@($diff.remove) | Where-Object { $_ -and @($__apHr.remove) -notcontains $_ } | ForEach-Object { "$($_.key)" })
+        if ($__apWas.Count -and (Get-Command Remove-PimLastGaPlanned -ErrorAction SilentlyContinue)) { Remove-PimLastGaPlanned -Context $Context -Scope $Scope -Keys $__apWas }   # held here: still there for the later scopes
         $diff = [pscustomobject]@{ create = @($diff.create); update = @($diff.update); remove = @($__apHr.remove); nochange = @($diff.nochange) }
         if ($__apHr.used) { $__guardReleases.Add($__apHr.used) }
         foreach ($__w in @($__apHr.warnings)) { try { [void]$Context['__pimScopeWarnings'].Add("$__w") } catch { } }
@@ -1583,6 +1597,23 @@ function Invoke-PimEngineScope {
                     return
                 }
             }
+        }
+        # A change that takes Global Administrator from somebody is looked at once more right before the writes (marked by the guard; no mark = no
+        # read): one read and one lock for all of this scope's, kept until they are made (the finally around the writes below).
+        if (-not $WhatIf -and $op -ne 'Create' -and (Get-Command Test-PimLastGaBeforeWrite -ErrorAction SilentlyContinue)) {
+            $__gaNow = Test-PimLastGaBeforeWrite -Context $Context -Scope $Scope -Item "$($item.key)"
+            if (-not $__gaNow.ok) {
+                Write-Host ("    [h] {0} HELD: {1}" -f $item.key, $__gaNow.reason) -ForegroundColor Red
+                & $watchAdd $op $item 'waiting' "held: $($__gaNow.reason)"
+                $script:__skipped++
+                return
+            }
+        }
+        # The first removal that is really made spends the releases this pass goes by (a provider that removes in its own update does the same).
+        if (-not $WhatIf -and $op -eq 'Remove' -and (Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $Context -Scope $Scope)) {
+            & $watchAdd $op $item 'waiting' 'held: a release this plan needs is no longer there'
+            $script:__skipped++
+            return
         }
         if (-not $WhatIf -and ($p.$handlerName -or ($__isRetype -and $p.ApplyRemove -and $p.ApplyCreate))) {
             try {
@@ -1749,9 +1780,11 @@ function Invoke-PimEngineScope {
             catch { Write-Warning ("    [engine] could not classify the held item {0}: {1}" -f $__dKey, $_.Exception.Message) }
         }
     }
-    foreach ($i in $diff.create) { & $do 'Create' $i 'ApplyCreate' }
-    foreach ($i in $diff.update) { & $do 'Update' $i 'ApplyUpdate' }
-    foreach ($i in $diff.remove) { & $do 'Remove' $i 'ApplyRemove' }   # only present in Full
+    try {
+        foreach ($i in $diff.create) { & $do 'Create' $i 'ApplyCreate' }
+        foreach ($i in $diff.update) { & $do 'Update' $i 'ApplyUpdate' }
+        foreach ($i in $diff.remove) { & $do 'Remove' $i 'ApplyRemove' }   # only present in Full
+    } finally { if (Get-Command Exit-PimLastGaLock -ErrorAction SilentlyContinue) { Exit-PimLastGaLock -Context $Context } }
     # §88: an item the platform already matches is LIVE for the watcher.
     foreach ($i in $diff.nochange) { & $watchAdd 'NoChange' $i 'ok' '' }
     # A Remove row REVOKES a delegation and is then DELETED, so nothing re-applies it (operator 2026-09-13:
@@ -1910,7 +1943,7 @@ function Invoke-PimEngineScope {
         held=$__held.Count; absent=$__absent.Count; conflicts=$__conflicts.Count
         removeRowsDone=$__rowsDone
         unmanaged=@($__unmanaged).Count           # SEC-80: live items a prune left alone (not defined in PIM Manager)
-        guardReleases=$__guardReleases.ToArray()  # §96.6: the guard releases this run used ({ guardId; releaseId; planHash })
+        guardReleases=@($__guardReleases.ToArray()) + @($(if (Get-Command Get-PimGuardSpentReleases -ErrorAction SilentlyContinue) { Get-PimGuardSpentReleases -Context $Context -Scope $Scope }) | Where-Object { $_ })  # §96.6: the guard releases this run used ({ guardId; releaseId; planHash })
         guardApprovals=$__guardApprovals.ToArray()  # PIM 100.119: the approvals given at commit this run used ({ guardId; approvalId; approvedBy; items })
         reconcileRemoval=$__rrPlan                # 96.5: the daily reconcile's removal plan (report / enforce), $null otherwise
         reconcileRemoved=[int]$script:__rrRemoved # 96.5: how many of them an ENFORCE pass really removed
@@ -1921,6 +1954,7 @@ function Invoke-PimEngineScope {
         policyChoices=$Context["$Scope.choiceSummary"]   # PIM 100.93: a policy scope's { waiting; review; decided; keep; changes; held }; $null for other scopes
         ownerMigration=$Context["$Scope.ownerMigration"] # 95.2l: GroupOwners' migration plan { eligibleOn; migrateOn; count; moves; held; moved; kept }; $null otherwise
         warnings=@($Context['__pimScopeWarnings'])
+        adminHeld=$(if (Get-Command Get-PimLastGaHeld -ErrorAction SilentlyContinue) { [int](Get-PimLastGaHeld -Context $Context -Scope $Scope).count } else { 0 })   # held by the administrator check: the job says 'held', the next run is not skipped
         # .ToArray(), never @(): pwsh 7 throws "Argument types do not match" on @() over a List[object] from a hashtable.
         findings=$(if ($Context['__pimLiveFindings'] -is [System.Collections.Generic.List[object]]) { $Context['__pimLiveFindings'].ToArray() } else { @() })
     }
@@ -2331,6 +2365,7 @@ function Invoke-PimEngine {
     $__adDefer = [bool]((Get-Command Test-PimAdminDeleteDeferRun -ErrorAction SilentlyContinue) -and (Test-PimAdminDeleteDeferRun -Scopes @($res.scopes) -WhatIf:$WhatIf))
     $Context['adminDeleteDefer'] = $__adDefer
     $Context['adminDeleteDeferred'] = $null
+    $Context.Remove('ga')   # the administrator check starts a new notebook: who holds Global Administrator is read once per run
     foreach ($s in @($res.scopes)) {
         # §95.2o: a scheduler run over several AREAS holds only the area of the scope it is on. The gate takes that area
         # (waiting while another run writes it) before the scope runs; a scope whose area stayed busy is reported NOT
@@ -2363,6 +2398,7 @@ function Invoke-PimEngine {
             $__adOut = @(Invoke-PimAdminDeferredDeletes -Context $Context)
             $__adRes = $null; foreach ($__o in $out) { if ($__o -and "$($__o.scope)" -ieq 'Admins') { $__adRes = $__o } }
             Add-PimAdminHeldDeleteResults -ScopeResult $__adRes -Outcomes $__adOut -WhatIf:$WhatIf
+            if ($__adRes -and $__adRes.PSObject.Properties['adminHeld'] -and (Get-Command Get-PimLastGaHeld -ErrorAction SilentlyContinue)) { $__adRes.adminHeld = [int](Get-PimLastGaHeld -Context $Context -Scope 'Admins').count }
         }
         # §70.22: a scheduler tick sets this so committed queue actions (TAP re-issue, revoke) are applied between the
         # scopes of a long multi-scope run instead of after it. Never on the last scope, never in a plan; output discarded.
@@ -2376,9 +2412,12 @@ function Invoke-PimEngine {
             $__adOut = @(Invoke-PimAdminDeferredDeletes -Context $Context)
             $__adRes = $null; foreach ($__o in $out) { if ($__o -and "$($__o.scope)" -ieq 'Admins') { $__adRes = $__o } }
             Add-PimAdminHeldDeleteResults -ScopeResult $__adRes -Outcomes $__adOut -WhatIf:$WhatIf
+            if ($__adRes -and $__adRes.PSObject.Properties['adminHeld'] -and (Get-Command Get-PimLastGaHeld -ErrorAction SilentlyContinue)) { $__adRes.adminHeld = [int](Get-PimLastGaHeld -Context $Context -Scope 'Admins').count }
         }
     }
     $Context['adminDeleteDefer'] = $false
+    # what the administrator check holds is remembered and, when it is due, mailed once for the whole run
+    if (-not $WhatIf -and (Get-Command Save-PimLastGaRun -ErrorAction SilentlyContinue)) { Save-PimLastGaRun -Context $Context -Results $out.ToArray() }
     # §83: the upcoming extensions the assignment scopes saw this run -> pim.Settings 'AutoExtendOutlook' (the monthly report
     # and the owner page read it). Best effort: a failed save never fails the run; the next run saves it.
     if (Get-Command Save-PimAutoExtendOutlook -ErrorAction SilentlyContinue) {

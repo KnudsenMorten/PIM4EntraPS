@@ -210,6 +210,21 @@ function Test-PimAdminDeleteDeferRun {
     $ia = [array]::IndexOf($list, 'admins'); $im = [array]::IndexOf($list, 'adminmembers')
     return ($ia -ge 0 -and $im -gt $ia)
 }
+function Get-PimDeferredDeleteAdminHolds {
+    <#
+      The held account deletes run AFTER this run's membership removals: those the administrator check marked in the Admins pass are looked at
+      once more, together (Test-PimLastGaBeforeWrite: one read, under the install's lock, which the caller lets go after the deletes).
+      Returns item key -> reason for the deletes that wait; the hold stands on Operations > Guards in this same run.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Items = @(), [Parameter(Mandatory)][hashtable]$Context)
+    $out = @{}
+    if (-not $Context['adminsDisable']) { return $out }
+    $keys = @(@($Items) | Where-Object { $_ } | ForEach-Object { "$($_.key)".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    if (-not (Get-Command Test-PimLastGaBeforeWrite -ErrorAction SilentlyContinue)) { foreach ($k in $keys) { $out[$k] = 'the administrator check (PIM-LastPrivileged.ps1) is not loaded -- not deleted this run' }; return $out }
+    Reset-PimLastGaGate -Context $Context -Scope 'Admins' -Items $keys
+    foreach ($k in $keys) { $g = Test-PimLastGaBeforeWrite -Context $Context -Scope 'Admins' -Item $k; if (-not $g.ok) { $out[$k] = $g.reason } }
+    return $out
+}
 function Invoke-PimAdminDeferredDeletes {
     # ADMIN-DELETE-ORDER: carry out the account deletes the Admins scope held in $Context['adminDeleteDeferred'], once
     # AdminMembers has run (or at the end of the run when it did not). Each goes through the SAME guarded delete
@@ -228,9 +243,15 @@ function Invoke-PimAdminDeferredDeletes {
     if ($null -ne $src) { foreach ($x in $src) { if ($null -ne $x) { [void]$held.Add($x) } } }
     $Context['adminDeleteDeferred'] = $null
     if ($held.Count -eq 0) { return @() }
+    $adHold = Get-PimDeferredDeleteAdminHolds -Items $held.ToArray() -Context $Context
     Write-Host ('  [admins] ' + $held.Count + ' account delete(s) held until the membership removals of this run were applied -- deleting now') -ForegroundColor Cyan
-    $results = @(foreach ($it in $held) {
+    try { $results = @(foreach ($it in $held) {
         $k = "$($it.key)"
+        if ($adHold.ContainsKey($k.Trim().ToLowerInvariant())) {
+            Write-Host ("    [!] {0}: NOT deleted -- last Global Administrator guard: {1}" -f $k, $adHold[$k.Trim().ToLowerInvariant()]) -ForegroundColor Yellow
+            [pscustomobject]@{ item = $it; key = $k; outcome = 'reported'; error = '' }
+            continue
+        }
         try {
             $r = @(Remove-PimAdminAccountApproved -Item $it -Context $Context)
             # the scope's own rule (BUG-35a): an object carrying pimApplied = $false is "reported only", anything else applied
@@ -242,7 +263,7 @@ function Invoke-PimAdminDeferredDeletes {
             $m = "$($_.Exception.Message)"
             [pscustomobject]@{ item = $it; key = $k; outcome = 'failed'; error = $m }
         }
-    })
+    }) } finally { if (Get-Command Exit-PimLastGaLock -ErrorAction SilentlyContinue) { Exit-PimLastGaLock -Context $Context } }
     return $results
 }
 function Remove-PimAdminAccountApproved {
@@ -303,6 +324,7 @@ function Remove-PimAdminAccountApproved {
     $__adMax = Get-PimAdminDeleteMaxPerRun; if ($n -ge $__adMax) { return (& $refuse "more than $__adMax account deletes in one run -- the rest wait for the next run") }
     # ONE-SHOT: the pin is CLAIMED before the call (a run that cannot record the claim deletes nothing), closed as a tombstone
     # after a confirmed delete or a 404, and marked failed (retried next run, same object id only) on any other error.
+    if ((Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $Context -Scope 'Admins')) { return (& $refuse 'a release this plan needs is no longer there') }
     $pinId = "$($pd.pin.id)"
     try { Set-PimAdminDeletePinState -Id $pinId -Status 'claimed' -ObjectId "$($pd.pinObjectId)" -Note "delete started for object id $uid" }
     catch { return (& $refuse "the delete could not be recorded before it was made ($($_.Exception.Message)) -- nothing is deleted without its record") }
@@ -549,7 +571,7 @@ function Update-PimAdminsDisableDecision {
     $liveByKey = @{}
     foreach ($l in @($Live)) { if ($null -ne $l) { $k = Get-PimAdminRowKey -Row $l; if ($k) { $liveByKey[$k] = $l } } }
     $bg = @(); if (Get-Command Get-PimBreakGlassIdentifiers -ErrorAction SilentlyContinue) { $bg = @(Get-PimBreakGlassIdentifiers) }
-    $cand = @{}; $unauth = @{}; $bgHit = New-Object System.Collections.Generic.List[string]; $leftOff = New-Object System.Collections.Generic.List[string]
+    $cand = @{}; $candAct = @{}; $unauth = @{}; $bgHit = New-Object System.Collections.Generic.List[string]; $leftOff = New-Object System.Collections.Generic.List[string]
     foreach ($d in $all) {
         # ADMIN-EXISTING-ACCOUNT: an existing office account is never a disable candidate (its status / end date removes
         # the PIM memberships only -- AdminMembers + AdminOffboarding).
@@ -569,7 +591,7 @@ function Update-PimAdminsDisableDecision {
                 $auth = Test-PimAdminStatusChangeAuthorized -UserPrincipalName "$($l.userPrincipalName)" -ProvidedCode (Get-PimRowProp -Row $d -Names @('StatusChangeCode'))
                 if (-not $auth.authorized) { $unauth[$k] = $auth.reason; continue }
             }
-            $cand[$k] = $dec.reason
+            $cand[$k] = $dec.reason; $candAct[$k] = $(if ($dec.PSObject.Properties['delete'] -and $dec.delete) { 'delete' } else { 'disable' })
         } elseif ($dec.desiredEnabled -eq $true -and -not $on -and -not $dec.mayEnable) {
             [void]$leftOff.Add("$($l.userPrincipalName)")
         }
@@ -589,7 +611,7 @@ function Update-PimAdminsDisableDecision {
         # itself. G1 / G3, break-glass (taken out above) and an unauthorised status change (taken out above) are never
         # released. A plan (WhatIf) never uses a release.
         if (-not $decision.allowed -and "$($decision.tripped)" -eq 'mass-disable' -and -not $Context['__pimWhatIf'] -and (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue)) {
-            $__gr = Invoke-PimGuardHoldOrRelease -GuardId 'engine.disable-guard' -Scope 'Admins' -Keys @($cand.Keys | ForEach-Object { "$_" }) -Count $cand.Count `
+            $__gr = Invoke-PimGuardHoldOrRelease -GuardId 'engine.disable-guard' -Scope 'Admins' -Keys @($cand.Keys | ForEach-Object { "$_" }) -Count $cand.Count -Context $Context `
                 -Measured @{ toDisable = $cand.Count; scanned = @($Live).Count }
             if ($__gr.released) {
                 $__d2 = Test-PimExplicitDisablePassAllowed -ToDisable $cand.Count -Scanned @($Live).Count -Desired $all -DesiredResolved $resolved -MaxCount ([int]$__gr.release.raiseTo)
@@ -605,12 +627,16 @@ function Update-PimAdminsDisableDecision {
     }
     # PIM 100.72 (7): a disable (or delete) that would take away the LAST Global Administrator is HELD (BLOCK + release on
     # Operations > Guards) -- only those accounts; every other disable goes ahead. Fail closed when the holders cannot be read.
+    # Asked for the whole list whatever the limit above says: both holds then stand beside each other, each with its own release. Asked also when
+    # there is nobody to disable: then an earlier hold leaves the Guards page.
     $lastGa = @{}
-    if ($cand.Count -gt 0 -and $decision -and $decision.allowed -and (Get-Command Invoke-PimLastGlobalAdminGuard -ErrorAction SilentlyContinue)) {
-        $__du = @(@($cand.Keys) | ForEach-Object { $lu = $liveByKey["$_"]; if ($lu -and "$($lu.id)".Trim()) { [pscustomobject]@{ key = "$_"; userId = "$($lu.id)".Trim() } } })
-        $__lg = Invoke-PimLastGlobalAdminGuard -Scope 'Admins' -DisableUsers $__du -RunKind 'admins-disable' -WhatIf:([bool]$Context['__pimWhatIf']) -CanRelease ([bool](Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue))
+    $__du = @(if ($cand.Count -gt 0) { @($cand.Keys) | ForEach-Object { $lu = $liveByKey["$_"]; if ($lu -and "$($lu.id)".Trim()) { [pscustomobject]@{ key = "$_"; userId = "$($lu.id)".Trim(); action = $candAct["$_"] } } } })
+    if (Get-Command Invoke-PimLastGlobalAdminGuard -ErrorAction SilentlyContinue) {
+        $__lg = Invoke-PimLastGlobalAdminGuard -Scope 'Admins' -DisableUsers $__du -Context $Context -RunKind 'admins-disable' -WhatIf:([bool]$Context['__pimWhatIf']) -CanRelease ([bool](Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue))
         if ($__lg.blocked) { foreach ($__k in @($__lg.heldKeys)) { $lastGa["$__k"] = "$($__lg.reason)" } }
-    }
+        # the limit holds them all: nobody is disabled, so they count as still there for the later scopes
+        if (-not ($decision -and $decision.allowed)) { Remove-PimLastGaPlanned -Context $Context -Scope 'Admins' -Keys @($cand.Keys | ForEach-Object { "$_" }) }
+    } else { foreach ($__x in $__du) { $lastGa["$($__x.key)"] = 'the administrator check (PIM-LastPrivileged.ps1) is not loaded' } }
     # §96.6: nothing left to disable = nothing held any more (a stale hold must not be offered for release)
     if ($cand.Count -eq 0 -and -not $Context['__pimWhatIf'] -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) { [void](Clear-PimGuardHold -GuardId 'engine.disable-guard' -Scope 'Admins') }
     if ($bgHit.Count) { Write-Host ("    [admins] BREAK-GLASS never disabled, whatever its row says: {0}" -f ($bgHit -join ', ')) -ForegroundColor Yellow }
@@ -1312,6 +1338,7 @@ function New-PimAdminsProvider {
                     $rs = if ($st.decision) { "$($st.decision.reason)" } else { 'the account was not a disable candidate when the pass was decided' }
                     $blocked = "account-disable circuit breaker [$tr]: $rs"
                 }
+                elseif ((Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $ctx -Scope 'Admins')) { $blocked = 'a release this plan needs is no longer there' }
                 else { $body['accountEnabled'] = $false; $disabling = $true }
             } elseif ($dec.desiredEnabled -eq $true -and -not $on -and $dec.mayEnable) {
                 $body['accountEnabled'] = $true; $enabling = $true
@@ -9262,6 +9289,55 @@ function Invoke-PimAdminOffboardSteps {
     return [pscustomobject]@{ pimApplied = $true; steps = $done.ToArray() }
 }
 
+function Set-PimAdminCheckAnswer {
+    <# The administrator check's answer on the records of a pass: 'blocked' says why one waits. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Records = @(), [AllowNull()][object]$Answer, [Parameter(Mandatory)][scriptblock]$KeyOf, [string]$NotDone = 'not done')
+    foreach ($r in @($Records)) {
+        if ($null -eq $Answer) { $r.blocked = "the administrator check (PIM-LastPrivileged.ps1) is not loaded -- $NotDone this run" }
+        elseif (@($Answer.heldKeys) -contains "$(& $KeyOf $r)".Trim().ToLowerInvariant()) { $r.blocked = "last Global Administrator guard: $($Answer.reason)" }
+    }
+}
+
+function Set-PimOffboardAdminCheck {
+    <#
+      Offboarding uses the same administrator check as the admin run (Invoke-PimLastGlobalAdminGuard): all offboardings of the pass are decided
+      TOGETHER, only the ones the check holds wait, the others go ahead. Asked with nobody too: then an earlier hold leaves the Guards page.
+      What an offboarding takes away: the account step = the person; memberships only (AccountStatus = Revoked, an existing office account) =
+      the person's place in every group PIM manages and every group of its access packages. Those groups not readable = counted as the person.
+      An account that is already disabled is nobody's administrator: nothing to ask (an offboarding that stopped half way is finished).
+      -PlanOnly: the same decision, nothing recorded.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Records = @(), [Parameter(Mandatory)][hashtable]$Context, [switch]$PlanOnly)
+    $recs = @(@($Records) | Where-Object { $null -ne $_ -and "$($_.principalId)".Trim() -and -not ($_.PSObject.Properties['accountOff'] -and $_.accountOff) })
+    $users = [System.Collections.Generic.List[object]]::new(); $places = [System.Collections.Generic.List[object]]::new()
+    $groupIds = $null; $asked = $false
+    foreach ($r in $recs) {
+        $key = "$($r.UserPrincipalName)".Trim().ToLowerInvariant(); $uid = "$($r.principalId)".Trim(); $item = Get-PimAdminRowKey -Row $r
+        if (@($r.steps) -contains 'disable') { $users.Add([pscustomobject]@{ key = $key; item = $item; userId = $uid }); continue }
+        if (@($r.steps) -notcontains 'memberships') { continue }
+        if (-not $asked) {
+            $asked = $true
+            try {
+                $set = @{}
+                $own = Get-PimSolutionOwnedGroups
+                if (-not $own -or -not $own.byId) { throw 'the groups PIM manages could not be resolved' }
+                foreach ($g in @($own.byId.Keys)) { $set["$g".Trim().ToLowerInvariant()] = $true }
+                if (Get-Command Get-PimAccessPackageBindingRecord -ErrorAction SilentlyContinue) {
+                    $ap = Get-PimAccessPackageBindingRecord
+                    if (-not $ap.ok) { throw "the access package record could not be read: $($ap.error)" }
+                    foreach ($b in @($ap.record.bindings.Values)) { if ($b -and "$($b.groupId)".Trim()) { $set["$($b.groupId)".Trim().ToLowerInvariant()] = $true } }
+                }
+                $groupIds = @($set.Keys)
+            } catch { $groupIds = $null; Write-Warning "  [AdminOffboarding] $($_.Exception.Message) -- an offboarding that removes memberships only is checked as the whole person" }
+        }
+        if ($null -eq $groupIds) { $users.Add([pscustomobject]@{ key = $key; item = $item; userId = $uid; action = 'memberships' }) }
+        else { foreach ($g in $groupIds) { $places.Add([pscustomobject]@{ key = $key; item = $item; live = [pscustomobject]@{ principalId = $uid; groupId = $g } }) } }
+    }
+    $answer = if (Get-Command Invoke-PimLastGlobalAdminGuard -ErrorAction SilentlyContinue) {
+        Invoke-PimLastGlobalAdminGuard -Scope 'AdminOffboarding' -Remove $places.ToArray() -DisableUsers $users.ToArray() -Context $Context -RunKind 'admin-offboarding' -WhatIf:([bool]$PlanOnly) -CanRelease ([bool](Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue)) }
+    Set-PimAdminCheckAnswer -Records $recs -Answer $answer -KeyOf { param($x) $x.UserPrincipalName } -NotDone 'not offboarded'
+}
+
 function New-PimOffboardingProvider {
     # #12 -- per ADMIN, not per membership, and no -Prune. v2's first version diffed memberships
     # and removed them only under -Mode Full -Prune plus OffboardCleanupMode=Enforce: no scheduled
@@ -9274,7 +9350,7 @@ function New-PimOffboardingProvider {
     # GATES, all decided in GetLive for the whole pass: automatic offboarding enabled (env-aware,
     # v1's gate) -> OffboardCleanupMode (Off / Report / Enforce, default Enforce) -> the offboarding
     # state store is reachable (else fail closed) -> break-glass excluded -> G4 removal budget over
-    # the admins with destructive steps -> the account-disable circuit breaker over the disables.
+    # the admins with destructive steps -> the account-disable circuit breaker over the disables -> the administrator check.
     @{
         scope = 'AdminOffboarding'; entity = 'Account-Definitions-Admins'; order = 90; refreshBefore = $true
         GetDesired = {
@@ -9319,17 +9395,21 @@ function New-PimOffboardingProvider {
         GetLive = {
             param($ctx)
             $cands = @($ctx['offboardCandidates'] | Where-Object { $null -ne $_ })
-            if (-not $cands.Count) { return @() }
+            # the administrator check holds nobody when this pass offboards nobody: its hold on Guards goes (nobody left, switched off, report only)
+            $obClear = { if (-not $ctx['__pimWhatIf']) { Set-PimOffboardAdminCheck -Records @() -Context $ctx } }
+            if (-not $cands.Count) { & $obClear; return @() }
             $rec = { param($c, $complete, $note) [pscustomobject]@{ UserPrincipalName = $c.upn; kind = $c.kind; reason = $c.reason; complete = [bool]$complete; steps = @(); note = $note; blocked = '' } }
             # OPERATOR POLICY: automatic offboarding is env-aware OFF in a protected tenant. One loud
             # line, no Graph read, nothing owed.
             if (-not (Test-PimAutoOffboardingEnabled)) {
+                & $obClear
                 Write-Host ("    [AdminOffboarding] SKIPPED -- automatic offboarding is DISABLED (operator policy): {0} admin row(s) flagged for offboarding/revoke are NOT processed. Set PIM_EnableAutomaticOffboarding=true (global, env or pim.Settings 'EnableAutomaticOffboarding') to opt in." -f $cands.Count) -ForegroundColor DarkYellow
                 return @($cands | ForEach-Object { & $rec $_ $true 'automatic offboarding disabled' })
             }
             $mode = Get-PimOffboardMode
             $ctx['offboardMode'] = $mode
             if ($mode -match '(?i)^off') {
+                & $obClear
                 Write-Host "    [AdminOffboarding] SKIPPED -- OffboardCleanupMode=Off." -ForegroundColor DarkYellow
                 return @($cands | ForEach-Object { & $rec $_ $true 'OffboardCleanupMode=Off' })
             }
@@ -9390,6 +9470,7 @@ function New-PimOffboardingProvider {
                 $s = Get-PimAdminOffboardSteps -Kind $c.kind -State $stRec -Found $found -AccountEnabled (Test-PimAdminValueTrue $u.accountEnabled) -NowUtc $now -ExistingAccount:([bool](Test-PimAdminIsExistingAccount -Row $row))
                 if ($s.note) { Write-Host "    [AdminOffboarding] $($c.upn): $($s.note)" -ForegroundColor DarkYellow }
                 $r | Add-Member -NotePropertyName principalId -NotePropertyValue "$($u.id)" -Force
+                $r | Add-Member -NotePropertyName accountOff -NotePropertyValue ([bool]($found -and "$($u.accountEnabled)" -ieq 'False')) -Force   # only when the directory says so
                 $r | Add-Member -NotePropertyName deleteDueUtc -NotePropertyValue $s.deleteDueUtc -Force
                 $r.steps = @($s.steps); $r.complete = (@($s.steps).Count -eq 0); $r.note = $s.note
                 [void]$live.Add($r)
@@ -9397,6 +9478,13 @@ function New-PimOffboardingProvider {
             # BLAST RADIUS, decided once for the whole pass (v1 10997-11009 budgeted the sweep).
             $destructive = @($live | Where-Object { -not $_.complete -and -not $_.blocked -and (@($_.steps | Where-Object { $_ -ne 'notice' }).Count -gt 0) })
             $toDisable = @($destructive | Where-Object { $_.steps -contains 'disable' }).Count
+            # The administrator check first, then the two limits, each on the WHOLE list and whatever the others say: every hold stands on Operations >
+            # Guards beside the others, with its own release, in any order. No release is spent before somebody is really offboarded
+            # (Complete-PimGuardRelease in ApplyUpdate), so one check never uses up what was given for another.
+            $obReport = ($mode -notmatch '(?i)^enforce')
+            if ($ctx['offboardBlocked'] -or $obReport) { & $obClear }   # nobody is offboarded by this pass
+            if (-not $ctx['offboardBlocked']) { Set-PimOffboardAdminCheck -Records $destructive -Context $ctx -PlanOnly:([bool]$ctx['__pimWhatIf'] -or $obReport) }
+            $obStore = "$($ctx['offboardBlocked'])"
             if (-not $ctx['offboardBlocked'] -and $destructive.Count -gt 0) {
                 if (Get-Command Test-PimRemoveBudgetAllowed -ErrorAction SilentlyContinue) {
                     $rb = Test-PimRemoveBudgetAllowed -ToRemove $destructive.Count -Scope 'AdminOffboarding' -Scanned @($ctx['offboardAll']).Count -Operation 'auto-disable'
@@ -9407,7 +9495,7 @@ function New-PimOffboardingProvider {
                     if (-not $__obWhatIf -and (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue)) {
                         if (-not $rb.allowed) {
                             $__obKeys = @($destructive | ForEach-Object { "offboard|$("$($_.UserPrincipalName)".Trim().ToLowerInvariant())" })
-                            $__obG = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope 'AdminOffboarding' -Keys $__obKeys -Count $destructive.Count -RunKind 'admin-offboarding' `
+                            $__obG = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope 'AdminOffboarding' -Keys $__obKeys -Count $destructive.Count -RunKind 'admin-offboarding' -Context $ctx `
                                         -Measured @{ toRemove = $destructive.Count; budget = [int]$rb.budget }
                             if ($__obG.released -and $destructive.Count -le [int]$__obG.release.raiseTo) {
                                 Write-Host ("    [AdminOffboarding] the released plan goes ahead for this run -- exactly these {0} offboarding(s)" -f $destructive.Count) -ForegroundColor Magenta
@@ -9421,7 +9509,7 @@ function New-PimOffboardingProvider {
                     }
                 } else { $ctx['offboardBlocked'] = 'the removal budget (PIM-DisableGuard.ps1) is not loaded -- refusing to offboard (fail closed)' }
             }
-            if (-not $ctx['offboardBlocked'] -and $toDisable -gt 0) {
+            if (-not $obStore -and $toDisable -gt 0) {
                 $resolved = $null
                 if ($global:PIM_DesiredResolved -is [hashtable] -and $global:PIM_DesiredResolved.ContainsKey('Account-Definitions-Admins')) { $resolved = [bool]$global:PIM_DesiredResolved['Account-Definitions-Admins'] }
                 if (Get-Command Test-PimExplicitDisablePassAllowed -ErrorAction SilentlyContinue) {
@@ -9432,7 +9520,7 @@ function New-PimOffboardingProvider {
                     if (-not [bool]$ctx['__pimWhatIf'] -and (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue)) {
                         if (-not $dec.allowed -and "$($dec.tripped)" -eq 'mass-disable') {
                             $__odKeys = @($destructive | Where-Object { $_.steps -contains 'disable' } | ForEach-Object { "disable|$("$($_.UserPrincipalName)".Trim().ToLowerInvariant())" })
-                            $__odG = Invoke-PimGuardHoldOrRelease -GuardId 'engine.disable-guard' -Scope 'AdminOffboarding' -Keys $__odKeys -Count $toDisable -RunKind 'admin-offboarding' `
+                            $__odG = Invoke-PimGuardHoldOrRelease -GuardId 'engine.disable-guard' -Scope 'AdminOffboarding' -Keys $__odKeys -Count $toDisable -RunKind 'admin-offboarding' -Context $ctx `
                                         -Measured @{ toDisable = $toDisable; scanned = @($ctx['offboardAll']).Count }
                             if ($__odG.released) {
                                 $__od2 = Test-PimExplicitDisablePassAllowed -ToDisable $toDisable -Scanned @($ctx['offboardAll']).Count -Desired @($ctx['offboardAll']) -DesiredResolved $resolved -MaxCount ([int]$__odG.release.raiseTo)
@@ -9441,11 +9529,14 @@ function New-PimOffboardingProvider {
                         } elseif ($dec.allowed -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) { [void](Clear-PimGuardHold -GuardId 'engine.disable-guard' -Scope 'AdminOffboarding' -RunKind 'admin-offboarding') }
                     }
                     if (-not $dec.allowed) {
-                        if (Get-Command Write-PimDisableAbortAlert -ErrorAction SilentlyContinue) { Write-PimDisableAbortAlert -Scope 'AdminOffboarding' -Decision $dec }
-                        $ctx['offboardBlocked'] = "account-disable circuit breaker [$($dec.tripped)]: $($dec.reason)"
+                        # one alert is enough when the budget above has already sent one for the same list
+                        if (-not $ctx['offboardBlocked'] -and (Get-Command Write-PimDisableAbortAlert -ErrorAction SilentlyContinue)) { Write-PimDisableAbortAlert -Scope 'AdminOffboarding' -Decision $dec }
+                        $ctx['offboardBlocked'] = ((@("$($ctx['offboardBlocked'])", "account-disable circuit breaker [$($dec.tripped)]: $($dec.reason)") | Where-Object { $_ }) -join '; ')
                     }
                 } else { $ctx['offboardBlocked'] = 'the account-disable circuit breaker (PIM-DisableGuard.ps1) is not loaded -- refusing to offboard (fail closed)' }
             }
+            # a limit stopped the list: nobody goes, and all of them count as still there for the later scopes of this run
+            if ($ctx['offboardBlocked'] -and -not $obStore -and (Get-Command Remove-PimLastGaPlanned -ErrorAction SilentlyContinue)) { Remove-PimLastGaPlanned -Context $ctx -Scope 'AdminOffboarding' -Keys @($destructive | ForEach-Object { $_.UserPrincipalName }) }
             $live.ToArray()
         }
         KeyOf = { param($r) Get-PimAdminRowKey -Row $r }
@@ -9470,6 +9561,8 @@ function New-PimOffboardingProvider {
                 # BUG-35a: REPORT mode changes nothing, so it must not be counted as applied.
                 return [pscustomobject]@{ pimApplied = $false; reason = "offboardMode=$mode (report only)" }
             }
+            # somebody is really offboarded now: the releases this pass goes by are spent here, once
+            if (@($l.steps | Where-Object { $_ -ne 'notice' }).Count -and (Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $ctx -Scope 'AdminOffboarding')) { return [pscustomobject]@{ pimApplied = $false; reason = 'a release this plan needs is no longer there' } }
             Invoke-PimAdminOffboardSteps -Live $l -Desired $item.desired -Context $ctx
         }
     }
@@ -9603,6 +9696,20 @@ function Complete-PimRetiredGroupRow {
     }
 }
 
+function Set-PimGroupRetirementAdminCheck {
+    <#
+      Retiring a group takes its role assignments, its members and the group itself: every chain through it. The same administrator check as the
+      admin run, for all groups of the pass together; a group it holds is not touched at all, the others go ahead. Asked with no group too:
+      then an earlier hold leaves the Guards page. -PlanOnly: the same decision, nothing recorded.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Records = @(), [Parameter(Mandatory)][hashtable]$Context, [switch]$PlanOnly)
+    $recs = @(@($Records) | Where-Object { $null -ne $_ -and "$($_.groupId)".Trim() })
+    $del = @($recs | ForEach-Object { [pscustomobject]@{ key = "$($_.GroupName)".Trim().ToLowerInvariant(); groupId = "$($_.groupId)".Trim() } })
+    $answer = if (Get-Command Invoke-PimLastGlobalAdminGuard -ErrorAction SilentlyContinue) {
+        Invoke-PimLastGlobalAdminGuard -Scope 'GroupRetirement' -DeleteGroups $del -Context $Context -RunKind 'group-retirement' -WhatIf:([bool]$PlanOnly) -CanRelease ([bool](Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue)) }
+    Set-PimAdminCheckAnswer -Records $recs -Answer $answer -KeyOf { param($x) $x.GroupName } -NotDone 'not retired'
+}
+
 function New-PimGroupRetirementProvider {
     @{
         scope = 'GroupRetirement'; entity = 'PIM-Definitions'; order = 92; refreshBefore = $true
@@ -9610,9 +9717,12 @@ function New-PimGroupRetirementProvider {
         GetLive = {
             param($ctx)
             $rows = @($ctx['retireRows'] | Where-Object { $null -ne $_ })
-            if (-not $rows.Count) { return @() }
+            # no group is retired by this pass (none marked, switched off, none left): the administrator check holds none
+            $gaClear = { if (-not $ctx['__pimWhatIf'] -and (Get-Command Set-PimGroupRetirementAdminCheck -ErrorAction SilentlyContinue)) { Set-PimGroupRetirementAdminCheck -Records @() -Context $ctx } }
+            if (-not $rows.Count) { & $gaClear; return @() }
             $rec = { param($r, $complete, $note) [pscustomobject]@{ GroupName = $r.GroupName; groupId = ''; complete = [bool]$complete; blocked = ''; note = $note; itemId = "$($r.ItemId)" } }
             if (-not (Test-PimGroupRetirementEnabled)) {
+                & $gaClear
                 Write-Host ("    [GroupRetirement] SKIPPED -- automatic group retirement is DISABLED (operator policy): {0} Lifecycle=Retire row(s) not processed. Set PIM_EnableGroupRetirement=true (global, env or pim.Settings 'EnableGroupRetirement') to opt in." -f $rows.Count) -ForegroundColor DarkYellow
                 return @($rows | ForEach-Object { & $rec $_ $true 'group retirement disabled' })
             }
@@ -9674,6 +9784,9 @@ function New-PimGroupRetirementProvider {
             $ctx['retireBlocked'] = ''
             $pending = @($live | Where-Object { -not $_.complete -and -not $_.blocked })
             if ($pending.Count -gt 0) {
+                # The administrator check first, then the budget on the whole list, as in offboarding: both holds stand beside each other, each with its own
+                # release. An approval given at commit is used only for a group that is really retired; a release is spent at the first one.
+                Set-PimGroupRetirementAdminCheck -Records $pending -Context $ctx -PlanOnly:([bool]$ctx['__pimWhatIf'])
                 if (Get-Command Test-PimRemoveBudgetAllowed -ErrorAction SilentlyContinue) {
                     # PIM 100.119 (5) (owner 2026-10-13): group deletion goes through the SAME approval as every removal.
                     #   1. the groups a SuperAdmin approved when the Retire marks were committed (the exact list, each group
@@ -9687,7 +9800,7 @@ function New-PimGroupRetirementProvider {
                     $whatIf = [bool]$ctx['__pimWhatIf']
                     $okIds = @{}
                     if (-not $whatIf -and (Get-Command Use-PimGuardApprovalItems -ErrorAction SilentlyContinue)) {
-                        $want = @($pending | Where-Object { "$($_.itemId)".Trim() } | ForEach-Object { "$($_.itemId)" })
+                        $want = @($pending | Where-Object { "$($_.itemId)".Trim() -and -not $_.blocked } | ForEach-Object { "$($_.itemId)" })
                         if ($want.Count) {
                             $ua = Use-PimGuardApprovalItems -GuardId 'engine.remove-budget' -ItemIds $want -Scope 'GroupRetirement' -RunKind 'group-retirement'
                             foreach ($k in @($ua.ids)) { $okIds["$k"] = $true }
@@ -9698,7 +9811,7 @@ function New-PimGroupRetirementProvider {
                     $rb = Test-PimRemoveBudgetAllowed -ToRemove $rest.Count -Scope 'GroupRetirement' -Scanned $rows.Count -Operation 'delete group'
                     $restKeys = @($rest | ForEach-Object { "delete-group|$("$($_.GroupName)".Trim().ToLowerInvariant())" })
                     if (-not $rb.allowed -and -not $whatIf -and (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue)) {
-                        $gr = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope 'GroupRetirement' -Keys $restKeys -Count $rest.Count -RunKind 'group-retirement' `
+                        $gr = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope 'GroupRetirement' -Keys $restKeys -Count $rest.Count -RunKind 'group-retirement' -Context $ctx `
                                 -Measured @{ toRemove = $rest.Count; budget = [int]$rb.budget; scanned = $rows.Count }
                         if ($gr.released -and $rest.Count -le [int]$gr.release.raiseTo) {
                             Write-Host ("    [GroupRetirement] the released plan goes ahead for this run -- exactly these {0} group deletion(s)" -f $rest.Count) -ForegroundColor Magenta
@@ -9709,12 +9822,15 @@ function New-PimGroupRetirementProvider {
                     }
                     if (-not $rb.allowed) {
                         if (Get-Command Write-PimRemoveBudgetAlert -ErrorAction SilentlyContinue) { Write-PimRemoveBudgetAlert -Decision $rb -PlanOnly:$whatIf }
-                        foreach ($x in $rest) { $x.blocked = "removal budget: $($rb.reason) Not approved: a SuperAdmin approves this exact list when it is committed (Review & commit), or releases the held plan on Operations > Guards." }
+                        foreach ($x in @($rest | Where-Object { -not $_.blocked })) { $x.blocked = "removal budget: $($rb.reason) Not approved: a SuperAdmin approves this exact list when it is committed (Review & commit), or releases the held plan on Operations > Guards." }
                     }
                 } else { $ctx['retireBlocked'] = 'the removal budget (PIM-DisableGuard.ps1) is not loaded -- refusing to delete groups (fail closed)' }
+                # what the budget holds is not retired after all: it counts as still there for the later scopes of this run
+                if (Get-Command Remove-PimLastGaPlanned -ErrorAction SilentlyContinue) { Remove-PimLastGaPlanned -Context $ctx -Scope 'GroupRetirement' -Keys @($pending | Where-Object { $_.blocked -or $ctx['retireBlocked'] } | ForEach-Object { $_.GroupName }) }
             } elseif (-not $ctx['__pimWhatIf'] -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) {
                 # nothing left to delete: a stale hold must not be offered for release
                 [void](Clear-PimGuardHold -GuardId 'engine.remove-budget' -Scope 'GroupRetirement' -RunKind 'group-retirement')
+                & $gaClear
             }
             $live.ToArray()
         }
@@ -9743,6 +9859,7 @@ function New-PimGroupRetirementProvider {
                 Write-Host ("    [!] {0}: NOT retired -- {1}" -f $gn, $why) -ForegroundColor Yellow
                 return [pscustomobject]@{ pimApplied = $false; reason = $why }
             }
+            if ((Get-Command Complete-PimGuardRelease -ErrorAction SilentlyContinue) -and -not (Complete-PimGuardRelease -Context $ctx -Scope 'GroupRetirement')) { return [pscustomobject]@{ pimApplied = $false; reason = 'a release this plan needs is no longer there' } }
             $warn = New-Object System.Collections.Generic.List[string]
             # 1. directory role assignments held BY the group (v1 11161-11171)
             try {
