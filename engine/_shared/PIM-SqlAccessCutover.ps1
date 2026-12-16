@@ -18,9 +18,14 @@ Set-StrictMode -Off
 function Get-PimSqlCutoverAdminJobName { if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { return (Get-PimInstallName -Role dbinit) }; return 'ca-pim-dbinit' }
 
 function Get-PimAcaImageTag {
-    <# PURE. The tag of a Container Apps job / app's first container image ('' when unreadable). #>
+    <# PURE. The version a Container Apps job / app runs: its first container image's tag; an image by digest (the shared
+       image-update job's) = the resource's own tag invardia-code-version; '' when neither says it (never the digest's hex). #>
     param([AllowNull()][object]$Resource)
     try { $img = "$(@($Resource.properties.template.containers)[0].image)" } catch { $img = '' }
+    if ($img -match '@sha256:') {
+        $cv = "$(if ($Resource.tags -is [System.Collections.IDictionary]) { $Resource.tags['invardia-code-version'] } elseif ($Resource.tags) { $Resource.tags.'invardia-code-version' })".Trim()
+        return $(if ($cv -match '^\d+\.\d+\.\d+$') { $cv } else { '' })
+    }
     if ($img -notmatch ':([^:/@]+)$') { return '' }
     return $Matches[1]
 }

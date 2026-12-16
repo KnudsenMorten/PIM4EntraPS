@@ -535,6 +535,17 @@ function Get-CvFact([string]$Id) {
     return $null
 }
 
+function Get-CvImageVersion {
+    # PURE. The version a resource runs: its image's tag; an image by digest (Invardia's shared image-update job puts those on) =
+    # the resource's own tag invardia-code-version; '' when neither says it -- never the digest's hex.
+    param([AllowEmptyString()][string]$Image, [AllowNull()][object]$Resource)
+    if ("$Image" -match '@') {
+        $cv = "$(if ($Resource -and $Resource.tags) { $Resource.tags.'invardia-code-version' })".Trim()
+        return $(if ($cv -match '^\d+\.\d+\.\d+$') { $cv } else { '' })
+    }
+    return $(if ("$Image" -match ':([^:/@]+)$') { $Matches[1] } else { '' })
+}
+
 # ============================================================================ repairs (replaced by -Repair in tests)
 function Invoke-CvRepair([string]$Id, $Fact) {
     if ($NoRepair) { return $false }
@@ -549,9 +560,13 @@ function Invoke-CvRepair([string]$Id, $Fact) {
             # oid-bound hand-over; a missing or name-only SuperAdmin is reported, never written here.
             'updater' {
                 if ($NoUpdater -or -not "$AcrName".Trim() -or -not "$EnvName".Trim()) { return $false }
-                $img = "$(@(@((Get-CvArm (Get-CvResId 'Microsoft.App/containerApps' $ManagerApp)).properties.template.containers) | Where-Object { $_ -and "$($_.name)" -ne 'signin-front' })[0].image)".Trim()   # the Manager, never [0] = the sign-in front
-                $tag = if ("$img" -match ':([^:/@]+)$') { $Matches[1] } else { '' }
-                if (-not $tag) { return $false }
+                $mgrNow = Get-CvArm (Get-CvResId 'Microsoft.App/containerApps' $ManagerApp)
+                $img = "$(@(@($mgrNow.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -ne 'signin-front' })[0].image)".Trim()   # the Manager, never [0] = the sign-in front
+                $tag = Get-CvImageVersion -Image $img -Resource $mgrNow
+                if (-not $tag) {
+                    if ($img -match '@sha256:') { Write-Host "    the Manager runs an image by digest and has no tag invardia-code-version -- its version is unknown, so the updater is not re-installed on a guess; the next update run writes the tag" -ForegroundColor Yellow }
+                    return $false
+                }
                 $a = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; EnvName = $EnvName; AcrName = $AcrName; ImageRepo = $ImageRepo; ImageTag = $tag
                         TargetImage = "$img".Trim(); TargetVersion = $tag; LastBuiltVersion = $tag; JobName = $UpdateJobName; ManagerApp = $ManagerApp; TickJobName = $TickJobName; TenantId = $TenantId }
                 if ($UpdateRing -ge 0) { $a['UpdateRing'] = $UpdateRing }

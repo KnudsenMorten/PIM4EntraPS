@@ -1,0 +1,2 @@
+# SHARED-IMAGE-JOB-ADOPT-1: Invardia's shared image-update job, vendored BYTE FOR BYTE (SHA256SUMS.txt is checked by tests/Test-PimSharedImageJob.ps1) -- never convert line ends
+* -text

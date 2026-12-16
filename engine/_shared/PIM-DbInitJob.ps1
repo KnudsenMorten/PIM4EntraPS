@@ -224,8 +224,13 @@ function Resolve-PimDbInitIdentity {
 }
 
 function Get-PimDbInitImageTag {
-    # PURE. The tag of an image reference ('' when none).
-    param([AllowEmptyString()][string]$Image)
+    # PURE. The version an image reference names: its tag; an image by digest (the shared image-update job's) = -Resource's own tag
+    # invardia-code-version; '' when neither says it (never the digest's hex).
+    param([AllowEmptyString()][string]$Image, [AllowNull()][object]$Resource = $null)
+    if ("$Image" -match '@sha256:') {
+        $cv = "$(if ($Resource) { if ($Resource.tags -is [System.Collections.IDictionary]) { $Resource.tags['invardia-code-version'] } elseif ($Resource.tags) { $Resource.tags.'invardia-code-version' } })".Trim()
+        return $(if ($cv -match '^\d+\.\d+\.\d+$') { $cv } else { '' })
+    }
     if ("$Image".Trim() -notmatch ':([^:/@]+)$') { return '' }
     return $Matches[1]
 }
@@ -388,7 +393,7 @@ function Invoke-PimDbInitJobConverge {
         $envId = "$($mgr.properties.environmentId)".Trim(); if (-not $envId) { $envId = "$($mgr.properties.managedEnvironmentId)".Trim() }
         $location = "$($mgr.location)".Trim()
         $sqlSrv = "$($menv['PIM_SqlServer'])".Trim(); $sqlDb = $(if ("$($menv['PIM_SqlDatabase'])".Trim()) { "$($menv['PIM_SqlDatabase'])".Trim() } else { 'PimPlatform' })
-        $o.managerImageTag = Get-PimDbInitImageTag -Image $image
+        $o.managerImageTag = Get-PimDbInitImageTag -Image $image -Resource $mgr
 
         # ---- the job: the install's name first, then every name the role can carry ------------------------------------
         $want = "$JobName".Trim(); if (-not $want) { $want = Get-PimDbInitJobName -ManagerApp $ManagerApp }
@@ -421,7 +426,7 @@ function Invoke-PimDbInitJobConverge {
             # ---- an EXISTING job: read only (no PUT, no PATCH) ----------------------------------------------------------
             $o.present = $true
             $jimg = "$(@(@($job.properties.template.containers) | Where-Object { $_ })[0].image)".Trim()
-            $o.imageTag = Get-PimDbInitImageTag -Image $jimg
+            $o.imageTag = Get-PimDbInitImageTag -Image $jimg -Resource $job
             $o.onVersion = [bool]($o.imageTag -and $o.imageTag -eq $o.managerImageTag)
             $jenv = Get-PimDbInitJobEnv -Job $job
             $o.managerAccessOnDefinition = [bool]("$($jenv['PIM_DBINIT_MANAGER_ACCESS'])".Trim())
@@ -466,7 +471,7 @@ function Invoke-PimDbInitJobConverge {
                         $o.created = $true; $o.present = $true; $o.imageTag = $o.managerImageTag; $o.onVersion = [bool]$o.imageTag
                         & $add 'changed' "$($o.jobName) created (manual trigger, never started by the updater) on $image as $($o.identityName)"
                         $back = & $get "$rg/providers/Microsoft.App/jobs/$($o.jobName)`?$aca"
-                        if ($back) { $bi = "$(@(@($back.properties.template.containers) | Where-Object { $_ })[0].image)".Trim(); if ($bi) { $o.imageTag = Get-PimDbInitImageTag -Image $bi; $o.onVersion = [bool]($o.imageTag -and $o.imageTag -eq $o.managerImageTag) } }
+                        if ($back) { $bi = "$(@(@($back.properties.template.containers) | Where-Object { $_ })[0].image)".Trim(); if ($bi) { $o.imageTag = Get-PimDbInitImageTag -Image $bi -Resource $back; $o.onVersion = [bool]($o.imageTag -and $o.imageTag -eq $o.managerImageTag) } }
                     } catch { $o.reason = "the job could not be created ($(& $first $_))"; & $add 'warn' "$($o.jobName) not created: $($o.reason) -- the next update retries" }
                 }
             }
@@ -507,7 +512,7 @@ function Update-PimDbInitResultImage {
     param([AllowNull()][object]$Result, [AllowNull()][object]$Job)
     if ($null -eq $Result -or $null -eq $Job) { return $Result }
     $img = "$(@(@((Get-PimDbInitObjField (Get-PimDbInitObjField (Get-PimDbInitObjField $Job 'properties') 'template') 'containers')) | Where-Object { $_ })[0].image)".Trim()
-    $tag = Get-PimDbInitImageTag -Image $img
+    $tag = Get-PimDbInitImageTag -Image $img -Resource $Job
     if (-not $tag) { return $Result }
     $Result.imageTag = $tag
     $Result.onVersion = [bool]($tag -eq "$($Result.managerImageTag)")

@@ -1,0 +1,17 @@
+{
+  "version": "3.1.94",
+  "date": "2026-12-15",
+  "type": "security",
+  "summary": "Newer Microsoft images can reach your installation without a new PIM Manager version.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Microsoft images install by themselves",
+      "text": "When Microsoft publishes a newer version of the image PIM Manager runs on, your installation gets it by itself, without waiting for a new PIM Manager version."
+    },
+    {
+      "title": "Your work goes on meanwhile",
+      "text": "Jobs that are already running are not interrupted. If PIM Manager does not work on the new image, the previous one is put back."
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "version": "3.1.95",
+  "date": "2026-12-15",
+  "type": "security",
+  "summary": "PIM Manager finishes and reports every update of the Microsoft image it runs on.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Microsoft image updates are reported",
+      "text": "PIM Manager now finishes its own part of an image update in every run, and reports which Microsoft image your installation runs on."
+    },
+    {
+      "title": "Setup of a private installation goes on",
+      "text": "Setting up a new private installation no longer stops at the Key Vault step."
+    },
+    {
+      "title": "Only PIM Manager's own Key Vault",
+      "text": "PIM Manager changes the network settings only of a Key Vault it made itself. Network rules that others added stay as they are."
+    }
+  ]
+}

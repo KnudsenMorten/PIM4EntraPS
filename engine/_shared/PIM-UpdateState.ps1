@@ -226,8 +226,9 @@ function New-PimUpdateStateRecord {
     # (New-PimRollHungStopRecord), written by the quiesce right after the stop and carried the same way.
     # SEC-PATCH-PIPELINE-1 pt 6 (3.1.70): 'revisions' -- the updater's last read of the apps' revision mode (Save-PimUpdaterRevisions),
     # carried the same way (Update.revisions on the heartbeat).
+    # SHARED-IMAGE-JOB-ADOPT-1: 'imageUpdate' -- the shared image-update job's own fields (Save-PimUpdaterRunningImages), carried too.
     if ($Previous) {
-        foreach ($ck in 'runningImages', 'imagePrune', 'hungStops', 'revisions') {
+        foreach ($ck in 'runningImages', 'imagePrune', 'hungStops', 'revisions', 'imageUpdate') {
             $cv = Get-PimUpdateStateField -Object $Previous -Key $ck
             if ($null -ne $cv -and -not ($cv -is [string] -and -not $cv.Trim())) { $rec[$ck] = $(if ($ck -in @('runningImages', 'hungStops')) { @($cv) } else { $cv }) }
         }
@@ -791,10 +792,14 @@ function Get-PimUpdaterSelfRecordWrites {
     param([AllowEmptyString()][AllowNull()][string]$SelfImageNow, [AllowEmptyString()][AllowNull()][string]$TargetImage,
           [AllowEmptyString()][AllowNull()][string]$Ring, [int]$Sequence = 0, [int]$AppliedSequence = 0,
           # COMMUNITY-INCLOUD-UPDATER: the Community channel's counter is its own -> PIM_UPDATE_INVARDIA_CSEQ_R<n>, no legacy pair
-          [ValidateSet('code', 'community')][string]$Kind = 'code')
+          [ValidateSet('code', 'community')][string]$Kind = 'code',
+          # SHARED-IMAGE-JOB-ADOPT-1: the code version the image of PIM_UPDATE_LAST_GOOD carries -> PIM_UPDATE_LAST_GOOD_CODE, in the
+          # same write ('unknown' when it is not three-part); not passed = not recorded (the adoption is off)
+          [AllowNull()][object]$SelfCodeVersion = $null)
     $w = [ordered]@{}
     $lg = [bool]("$SelfImageNow".Trim() -and "$SelfImageNow".Trim() -ne "$TargetImage".Trim())
     if ($lg) { $w['PIM_UPDATE_LAST_GOOD'] = "$SelfImageNow".Trim() }
+    if ($lg -and $null -ne $SelfCodeVersion) { $w['PIM_UPDATE_LAST_GOOD_CODE'] = $(if ("$SelfCodeVersion".Trim() -match '^\d+\.\d+\.\d+$') { "$SelfCodeVersion".Trim() } else { 'unknown' }) }
     $n = -1; $var = ''
     if ([int]::TryParse("$Ring".Trim(), [ref]$n) -and $n -ge 0 -and $n -le 3) { $var = $(if ($Kind -eq 'community') { "PIM_UPDATE_INVARDIA_CSEQ_R$n" } else { "PIM_UPDATE_INVARDIA_SEQ_R$n" }) }
     $sq = [bool]($var -and $Sequence -gt 0 -and $Sequence -gt $AppliedSequence)

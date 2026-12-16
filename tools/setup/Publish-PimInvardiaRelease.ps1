@@ -631,6 +631,15 @@ $zipPaths = @('.dockerignore', 'SOLUTIONS/PIM4EntraPS')
 $zipExcludes = @(Get-PimReleaseExcludePathspecs)
 & git -C $repo archive --format=zip "--prefix=pim-manager-src-$Version/" -o $zip $tag -- @zipPaths @zipExcludes
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zip)) { throw "git archive failed (exit $LASTEXITCODE)" }
+# SHARED-IMAGE-JOB-ADOPT-1 (a pure addition): the image map from the TAG, also at the zip ROOT, where Invardia's shared
+# image-update job reads it (Add-PimReleaseImageMap, _PimReleasePackage.ps1). A tag without it packs as before; a map that
+# fails its check = REFUSED, the zip removed, nothing sent. The check step below scans it like every other entry.
+$iuMapText = ''
+# ls-tree, not cat-file -e: a missing path is an empty answer (exit 0, nothing on stderr -- stderr under Stop throws in 5.1)
+$iuMapListed = "$(& git -C $repo ls-tree --name-only $tag -- 'SOLUTIONS/PIM4EntraPS/invardia-image-map.json')".Trim()
+if ($LASTEXITCODE -eq 0 -and $iuMapListed -eq 'SOLUTIONS/PIM4EntraPS/invardia-image-map.json') { $iuMapText = (@(& git -C $repo show "${tag}:SOLUTIONS/PIM4EntraPS/invardia-image-map.json") -join "`n") + "`n" }
+try { $iuMapAdd = Add-PimReleaseImageMap -ZipPath $zip -Version $Version -MapText $iuMapText; Write-Host "    image map: $($iuMapAdd.reason)" -ForegroundColor DarkGray }
+catch { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; throw "$($_.Exception.Message) -- nothing was sent" }
 
 Step 'check the zip'
 # The shape (one top folder, VERSION inside = -Version) AND SEC-PKG-INTERNAL: REFUSED when any internal-only path is in it --

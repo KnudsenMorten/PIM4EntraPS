@@ -68,7 +68,7 @@ function Invoke-PimInstallVaultCore {
           [Parameter(Mandatory)][string]$SolutionRoot, [bool]$PrivateNetwork = $false, [Parameter(Mandatory)][hashtable]$Io,
           [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$OnLine)
     $kvApi = '2023-07-01'
-    $tasks = @()
+    $tasks = @(); $made = $false
     $vault = & $Io.Arm 'GET' $VaultPath $null $kvApi
     if (-not $vault) {
         $avail = & $Io.Arm 'POST' "/subscriptions/$SubscriptionId/providers/Microsoft.KeyVault/checkNameAvailability" @{ name = $KeyVaultName; type = 'Microsoft.KeyVault/vaults' } $kvApi
@@ -76,6 +76,7 @@ function Invoke-PimInstallVaultCore {
             throw ("the Key Vault name '$KeyVaultName' is taken ($($avail.reason)) -- a deleted vault keeps its name for 90 days. " +
                    "Set another name in the answers (keyVaultName) and resume the installation")
         }
+        $made = $true
         $vault = & $Io.Arm 'PUT' $VaultPath (New-PimInstallKeyVaultBody -Location $Location -TenantId $TenantId -Private:$PrivateNetwork) $kvApi
         for ($i = 0; $i -lt 36 -and "$($vault.properties.provisioningState)" -notin 'Succeeded', ''; $i++) { & $Sleep 5; $vault = & $Io.Arm 'GET' $VaultPath $null $kvApi }
         if (-not $vault) { throw "the Key Vault $KeyVaultName was not created" }
@@ -87,9 +88,10 @@ function Invoke-PimInstallVaultCore {
         if (-not (Get-Command Invoke-PimKeyVaultRule11 -ErrorAction SilentlyContinue)) { . (Join-Path $SolutionRoot 'engine\_shared\PIM-KeyVaultPrivate.ps1') }
         # no GetNewClosure() (see New-PimInstallIo): $Io / $kvApi are found through the call chain
         $kvArm = { param($m, $p, $b) $pp, $q = "$p" -split '\?api-version=', 2; & $Io.Arm $m $pp $b $(if ($q) { $q } else { $kvApi }) }
-        $kv11 = Invoke-PimKeyVaultRule11 -Arm $kvArm -VaultId $VaultPath -SqlServerName (("$SqlServer" -split '\.')[0]) -Sleep $Sleep
+        $kv11 = Invoke-PimKeyVaultRule11 -Arm $kvArm -VaultId $VaultPath -SqlServerName (("$SqlServer" -split '\.')[0]) -Sleep $Sleep -Made:$made -Proven
         foreach ($l in @($kv11.lines)) { if ($OnLine) { & $OnLine $(if ("$($l.level)" -eq 'warn') { 'warning' } else { 'waiting' }) "$($l.text)" } }
         if ($kv11.ok -and "$($kv11.customerTask)".Trim()) { $tasks += "$($kv11.customerTask)" }
+        if (-not $kv11.ok -and $kv11.notOwn) { throw "the Key Vault $KeyVaultName already exists and does not carry PIM Manager's own mark, so nothing in it was changed -- set another name in the answers (keyVaultName) and resume the installation" }
         if (-not $kv11.ok) { throw "the install is private, so its Key Vault must be too -- $($kv11.reason). Nothing was stored in the vault; resume the installation once it is fixed" }
     }
     return @{ vault = $vault; customerTasks = @($tasks) }

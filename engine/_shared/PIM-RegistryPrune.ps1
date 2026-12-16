@@ -95,7 +95,7 @@ function Get-PimRegistryPrunePlan {
           [string[]]$PreviousDigests = @(), [bool]$PreviousRecorded = $true, [switch]$RequirePreviousRecord,
           # point 2 (Invardia 2026-11-12): @{ <referrer digest> = '<what it refers to>' } -- the OCI referrers (attestations,
           # signatures) of kept images, transitively; kept and counted with the child manifests.
-          [hashtable]$Referrers = @{})
+          [hashtable]$Referrers = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
     $all = @($Manifests | Where-Object { $_ -and "$($_.digest)".Trim() })
     $res = @{ ok = $false; reason = ''; current = "$CurrentVersion".Trim(); previous = ''; keep = @(); delete = @(); total = $all.Count; indexes = @() }
     if ($RequirePreviousRecord -and -not $PreviousRecorded) { $res.reason = 'the previous release is not recorded (what ran before this update could not be read) -- nothing deleted'; return $res }
@@ -136,6 +136,9 @@ function Get-PimRegistryPrunePlan {
         # $onePrev / $prev are still computed for the report only. The in-run rollback is unaffected: the prune runs only
         # after an OK roll whose Manager read back on the target (Test-PimRegistryPruneDue), so the old image exists all run.
         elseif ($live.ContainsKey($dg)) { $why[$dg] = 'live-used by ' + $(if ("$($by[$dg])".Trim()) { "$($by[$dg])" } else { 'a live container or job' }); $extra[$dg] = $true }
+        # SHARED-IMAGE-JOB-ADOPT-1: the shared image-update job's build (<version>-iu<n>) and its rollback anchors (iuprev-<resource>)
+        # are its own to clean up: never taken younger than 24 hours, nor when their age cannot be read
+        elseif (@(@($m.tags) | Where-Object { "$_" -match '^iuprev-|-iu\d*$' }).Count -and (-not ($mAt = Get-PimRegistryPruneTime $m) -or ($NowUtc.ToUniversalTime() - $mAt).TotalHours -lt 24)) { $why[$dg] = 'the shared image update''s, younger than 24 hours'; $extra[$dg] = $true }
         elseif ($m.changeableAttributes -and $m.changeableAttributes.PSObject.Properties['deleteEnabled'] -and $m.changeableAttributes.deleteEnabled -eq $false) { $why[$dg] = 'kept: locked (delete disabled in the registry; not unlocked)'; $extra[$dg] = $true }
     }
     # The platform children of a KEPT image index stay with it (a multi-platform image is the index + its platform manifests).
@@ -338,6 +341,11 @@ function Invoke-PimRegistryPruneRest {
             }
             return , @($list.ToArray())
         }
+        'tag' {
+            # is the tag $Arg there? $true / $false (404); any other answer THROWS
+            try { [void](Invoke-RestMethod -Method GET -Uri "https://$LoginServer/v2/$Repository/manifests/$Arg" -Headers @{ Authorization = "Bearer $script:PimRegistryPruneToken"; Accept = (($script:PimRegistryPruneIndexTypes + @('application/vnd.docker.distribution.manifest.v2+json', 'application/vnd.oci.image.manifest.v1+json')) -join ', ') } -TimeoutSec 60); return $true }
+            catch { $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }; if ($code -eq 404) { return $false }; throw }
+        }
         'children' {
             $h = @{ Authorization = "Bearer $script:PimRegistryPruneToken"; Accept = ($script:PimRegistryPruneIndexTypes -join ', ') }
             $r = ConvertFrom-PimRegistryBody (Invoke-RestMethod -Method GET -Uri "https://$LoginServer/v2/$Repository/manifests/$Arg" -Headers $h -TimeoutSec 60)
@@ -360,6 +368,23 @@ function Invoke-PimRegistryPruneRest {
             return $true
         }
     }
+}
+
+function Resolve-PimLastBuiltVersion {
+    <#
+      "Already built here" is true only while the image is still in the registry -> @{ version; detail }. version = -LastBuiltVersion
+      (PIM_UPDATE_LAST_BUILT), or '' when its tag is gone: the plan then builds it again instead of rolling to an image that is not
+      there, every night. A registry that cannot be read changes nothing (said). Never throws.
+    #>
+    param([AllowEmptyString()][string]$LastBuiltVersion = '', [AllowEmptyString()][string]$LoginServer = '', [AllowEmptyString()][string]$Repository = '')
+    $v = "$LastBuiltVersion".Trim()
+    if (-not $v -or -not $LoginServer -or -not $Repository) { return @{ version = $v; detail = '' } }
+    try {
+        $tok = Invoke-PimRegistryPruneRest -Op 'token' -LoginServer $LoginServer -Repository $Repository
+        $script:PimRegistryPruneToken = "$($tok.token)"
+        if (Invoke-PimRegistryPruneRest -Op 'tag' -LoginServer $LoginServer -Repository $Repository -Arg $v) { return @{ version = $v; detail = '' } }
+        return @{ version = ''; detail = "$v was built here, but its image is no longer in the registry -- it is built again" }
+    } catch { return @{ version = $v; detail = "whether the image of $v is still in the registry could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
 }
 
 function Get-PimRegistryTokenActions {
@@ -440,7 +465,10 @@ function Invoke-PimRegistryPrune {
           [ValidateRange(5, 600)][int]$BeatSeconds = 50, [int]$MaxDeletes = -1,
           # SECURE-WEB-1 LEFTOVER CLEANUP (2026-11-19): repositories of a RETIRED design (Get-PimRegistryRetiredRepositories) --
           # every stored image goes unless one is used live (then nothing) or locked (kept). Pruned after the Manager repository.
-          [string[]]$RetiredRepositories = @())
+          [string[]]$RetiredRepositories = @(),
+          # SHARED-IMAGE-JOB-ADOPT-1: { } -> why nothing may be deleted NOW ('' = go on); asked at the start and again right before
+          # the deletes of each repository. It throws = nothing deleted.
+          [scriptblock]$Hold = $null)
     $res = @{ ran = $false; skipped = $true; reason = ''; planOnly = [bool]$PlanOnly; kept = 0; total = 0; deleted = 0; failed = 0
               children = 0; locked = 0; warnings = 0; backlog = 0; repos = @(); line = ''; lines = @() }
     $lines = New-Object System.Collections.Generic.List[string]
@@ -454,6 +482,9 @@ function Invoke-PimRegistryPrune {
     if ($MaxDeletes -lt 0) { $MaxDeletes = Get-PimRegistryPruneMaxDeletes }
     $ls = "$LoginServer".Trim().ToLowerInvariant()
     if (-not $ls -or -not "$ManagerRepository".Trim()) { return (& $stop "registry: not pruned -- this install's registry is not known") }
+    $holdNow = { if (-not $Hold) { return '' }; try { return "$(& $Hold)".Trim() } catch { return "what the shared image update does could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+    $hw = & $holdNow
+    if ($hw) { return (& $stop "registry: not pruned -- $hw -- nothing deleted") }
     # point 3: the install's OWN registry, in its own resource group
     if ($OwnRegistry) {
         $own = $false; $ownErr = ''
@@ -583,6 +614,8 @@ function Invoke-PimRegistryPrune {
             }   # end of the normal (not retired) plan
             $rr.plan = $plan
             if (-not $plan.ok) { $rr.reason = $plan.reason; $rr.kept = $rr.total; & $say "registry: $repo -- $($rr.total) images, nothing deleted ($($plan.reason))"; $res.repos += $rr; continue }
+            $hw = & $holdNow
+            if ($hw) { $rr.reason = $hw; $rr.kept = $rr.total; & $say "registry: $repo -- $($rr.total) images, nothing deleted ($hw)"; $res.repos += $rr; continue }
             $keepAll = @($plan.keep)
             $rr.children = @($keepAll | Where-Object { $_.child }).Count
             $rr.locked = @($keepAll | Where-Object { "$($_.why)" -like 'kept: locked*' }).Count

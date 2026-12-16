@@ -1,0 +1,37 @@
+{
+  "schema": "invardia.image-map/1",
+  "product": "pim-manager",
+  "job": { "name": "caj-pim-image-patch", "identity": "id-pim-updater" },
+  "tool": { "version": "0.2.21" },
+  "archive": { "name": "pim-manager-src-{version}.zip", "root": "pim-manager-src-{version}", "mount": { "community": "SOLUTIONS/PIM4EntraPS" } },
+  "components": [
+    { "component": "pim-manager", "kind": "mixed", "dockerfile": "SOLUTIONS/PIM4EntraPS/tools/pim-manager/Dockerfile", "context": ".",
+      "health": { "path": "/health", "ok": [200, 302, 401] },
+      "wakeSeconds": 120,
+      "resources": [
+        { "name": "ca-pim-manager", "kind": "app" },
+        { "name": "ca-pim-rfa", "kind": "app" },
+        { "name": "ca-pim-tick", "kind": "job" },
+        { "name": "caj-pim-engine", "kind": "job" },
+        { "name": "ca-pim-update", "kind": "job" },
+        { "name": "caj-pim-updater", "kind": "job" },
+        { "name": "caj-pim-asbuilt", "kind": "job" },
+        { "name": "caj-pim-docs", "kind": "job" },
+        { "name": "ca-pim-publish", "kind": "job" },
+        { "name": "caj-pim-publish", "kind": "job" },
+        { "name": "ca-pim-downlink-s6", "kind": "job" },
+        { "name": "caj-pim-downlink", "kind": "job" },
+        { "name": "ca-pim-dbinit", "kind": "job" },
+        { "name": "caj-pim-dbinit", "kind": "job" },
+        { "name": "caj-pim-wake", "kind": "job" },
+        { "name": "caj-pim-support-query", "kind": "job" }
+      ] }
+  ],
+  "proofJobMayStart": false,
+  "proofMaxMinutes": 25,
+  "updaterComponent": "pim-manager",
+  "pruneKeepEnv": ["PIM_UPDATE_LAST_GOOD"],
+  "pruneUntagged": false,
+  "pruneLocked": false,
+  "legacyTags": {}
+}

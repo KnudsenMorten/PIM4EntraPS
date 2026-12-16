@@ -3380,6 +3380,12 @@ function New-PimUplinkUpdateField {
         $ri = ConvertTo-PimUplinkRunningImages -Value (Get-PimUplinkField $us 'runningImages')
         if ($null -ne $ri) { $o['runningImages'] = @($ri) }
     }
+    # SHARED-IMAGE-JOB-ADOPT-1 (HEARTBEAT-FIELDS): Update.imageUpdate* -- what Invardia's shared image-update job at this install
+    # says about itself, as the updater read it (UpdateState.imageUpdate). PIM_UPLINK_IMAGEUPDATE=0/off leaves them out.
+    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_IMAGEUPDATE'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+        $iuf = ConvertTo-PimUplinkImageUpdate -Value (Get-PimUplinkField $us 'imageUpdate')
+        foreach ($iuk in @($iuf.Keys)) { $o[$iuk] = $iuf[$iuk] }
+    }
     # SEC-PATCH-PIPELINE-1 point 6 (Invardia 2026-11-26, TELEMETRY-SAME-1 shape, live): Update.revisions -- the updater's last
     # read of the apps' revision mode (UpdateState.revisions, Save-PimUpdaterRevisions). PIM_UPLINK_REVISIONS=0/off leaves it
     # out; no (valid) record = left out (soft).
@@ -3569,7 +3575,8 @@ function ConvertTo-PimUplinkRevisions {
 function ConvertTo-PimUplinkRunningImages {
     <#
       PURE. Invardia's Update.runningImages shape (heartbeatstate.ts, SEC-LANE-1), EXACTLY these keys per item:
-        { component (req, a-z0-9._-, max 80); repo (a-z0-9._/-, max 80); digest ('sha256:' + 64 hex); dotnet (x.y.z); readUtc }
+        { component (req, a-z0-9._-, max 80); repo (a-z0-9._/-, max 80); digest ('sha256:' + 64 hex); dotnet (x.y.z); readUtc;
+          baseRepo + baseDigest (the Microsoft image it sits on, from the shared image-update job; both or neither) }
       at most 40, component unique. A key whose value does not fit is left out of that item (never a guess); an item without
       a valid component is dropped. Nothing valid = $null (the field is left out).
     #>
@@ -3588,6 +3595,8 @@ function ConvertTo-PimUplinkRunningImages {
             $dn = "$(Get-PimUplinkField $r 'dotnet')".Trim(); if ($dn -match '^\d+\.\d+\.\d+$') { $it['dotnet'] = $dn }
             $at = ConvertTo-PimUplinkUtc (Get-PimUplinkField $r 'readUtc')
             if ($at) { $it['readUtc'] = $at.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+            $bRepo = "$(Get-PimUplinkField $r 'baseRepo')".Trim(); $bDg = "$(Get-PimUplinkField $r 'baseDigest')".Trim()
+            if ($bRepo -cmatch '^mcr\.microsoft\.com/[a-z0-9][a-z0-9._/-]{0,79}$' -and $bDg -cmatch '^sha256:[0-9a-f]{64}$') { $it['baseRepo'] = $bRepo; $it['baseDigest'] = $bDg }
             $items.Add([pscustomobject]$it)
             if ($items.Count -ge 40) { break }
         }
@@ -3595,6 +3604,29 @@ function ConvertTo-PimUplinkRunningImages {
         # the comma keeps ONE item an array (the contract is an array; a bare object would be refused by its shape)
         return , @($items.ToArray())
     } catch { return $null }
+}
+
+function ConvertTo-PimUplinkImageUpdate {
+    <#
+      PURE. Invardia's Update.imageUpdate* fields (HEARTBEAT-FIELDS) from UpdateState.imageUpdate -> [ordered], EMPTY when there is
+      nothing valid: imageUpdatePhase / imageUpdateResult (closed lists), imageUpdateSequence (a whole number above 0),
+      imageUpdateError / imageUpdateWarning (at most 200 characters, no markup, no line break), imageUpdateTool (x.y.z). A value
+      that does not fit is left out, never changed into another.
+    #>
+    param([AllowNull()][object]$Value)
+    $o = [ordered]@{}
+    if ($null -eq $Value) { return $o }
+    $ph = "$(Get-PimUplinkField $Value 'imageUpdatePhase')"; if ($ph -cin @('building', 'swapping', 'proving', 'rollingback', 'done')) { $o['imageUpdatePhase'] = $ph }
+    $rs = "$(Get-PimUplinkField $Value 'imageUpdateResult')"
+    if ($rs -cin @('applied', 'building', 'waiting', 'nothing-new', 'nothing-to-move', 'rolled-back', 'dropped', 'retry', 'failed', 'auth-failed', 'not-listed')) { $o['imageUpdateResult'] = $rs }
+    $sq = 0; if ([int]::TryParse("$(Get-PimUplinkField $Value 'imageUpdateSequence')", [ref]$sq) -and $sq -gt 0) { $o['imageUpdateSequence'] = $sq }
+    foreach ($k in 'imageUpdateError', 'imageUpdateWarning') {
+        $t = ("$(Get-PimUplinkField $Value $k)" -replace '[\u0000-\u001f\u007f]+', ' ' -replace '[<>]', '' -replace '\s{2,}', ' ').Trim()
+        if ($t.Length -gt 200) { $t = $t.Substring(0, 199) + '~' }
+        if ($t) { $o[$k] = $t }
+    }
+    $tv = "$(Get-PimUplinkField $Value 'imageUpdateTool')"; if ($tv -match '^\d+\.\d+\.\d+$') { $o['imageUpdateTool'] = $tv }
+    return $o
 }
 
 function ConvertTo-PimUplinkImagePrune {

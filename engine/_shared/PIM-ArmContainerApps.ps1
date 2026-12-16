@@ -131,6 +131,23 @@ function Get-PimAcaManagerContainer {
     return $null
 }
 
+function Update-PimAcaDigestEnv {
+    <#
+      UPDATE-NOTICE-1 v3 / SHARED-IMAGE-JOB-ADOPT-1: a container's IU_IMAGE_DIGEST never names another image than the one it
+      runs. Invardia's shared image job writes it with every image it puts on; PIM's own image write sets it when the image is
+      named by its digest and REMOVES it when it is named by a tag -- in the SAME write. A container without the setting that
+      gets a tagged image is left exactly as read. Every other setting stays as it is, in order. Changes -Container in place.
+    #>
+    param([Parameter(Mandatory)][object]$Container, [Parameter(Mandatory)][string]$Image)
+    $dg = if ("$Image".Trim() -match '@(sha256:[0-9a-fA-F]{64})$') { $Matches[1].ToLowerInvariant() } else { '' }
+    $have = @(@($Container.env) | Where-Object { $_ -and "$($_.name)" -ceq 'IU_IMAGE_DIGEST' })
+    if (-not $have.Count -and -not $dg) { return }
+    $out = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in @($Container.env)) { if ($e -and "$($e.name)" -cne 'IU_IMAGE_DIGEST') { $out.Add($e) } }
+    if ($dg) { $out.Add([pscustomobject]@{ name = 'IU_IMAGE_DIGEST'; value = $dg }) }
+    $Container | Add-Member -NotePropertyName env -NotePropertyValue @($out.ToArray()) -Force
+}
+
 function Set-PimAcaAppImage {
     <#
       Swap the image on ONE named container and write the template back whole.
@@ -155,7 +172,9 @@ function Set-PimAcaAppImage {
         # CR7 (framework 12.11g, PIM 100.168): OTHER named containers of the same revision whose image moves in THIS write
         # (@{ 'signin-front' = '<registry>/signin-front:1.1.0' }) -- the sign-in front rolls together with the Manager, one
         # write, one new revision. A name the template does not carry is skipped (never added). Empty = today's write.
-        [hashtable]$SidecarImages
+        [hashtable]$SidecarImages,
+        # SHARED-IMAGE-JOB-ADOPT-1: the code this image carries -> the app's tags invardia-image / invardia-code-version in THIS write
+        [AllowEmptyString()][string]$CodeVersion = ''
     )
     $app = Get-PimAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name
     if (-not $app) { throw "Set-PimAcaAppImage: container app '$Name' not found in $ResourceGroup." }
@@ -170,6 +189,7 @@ function Set-PimAcaAppImage {
                "Pass -ContainerName. Refusing to guess -- rolling the wrong container is silent.")
     }
     $target.image = $Image
+    Update-PimAcaDigestEnv -Container $target -Image $Image
     if ($SidecarImages -and $SidecarImages.Count) {
         foreach ($scName in @($SidecarImages.Keys)) {
             if ("$scName" -eq "$($target.name)" -or -not "$($SidecarImages[$scName])".Trim()) { continue }
@@ -207,6 +227,8 @@ function Set-PimAcaAppImage {
             if ($null -ne $ResizeOut) { $ResizeOut['applied'] = [pscustomobject]@{ app = $Name; from = $was; cpu = $rzCpu; memory = $rzMem; detail = "$($rz.detail)" } }
         }
     }
+    $iuTg = Get-PimIuWriteTags -Existing $(if ($body['tags']) { $body['tags'] } else { $app.tags }) -CodeVersion $CodeVersion
+    if ($iuTg) { $body['tags'] = $iuTg }
     Invoke-PimArm -Method PATCH -Path (Get-PimAcaAppId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name) `
                   -Body $body -ApiVersion $script:PimAcaApi
 }
@@ -296,7 +318,9 @@ function Invoke-PimAcaRoll {
         [scriptblock]$Resize,
         # CR7 (PIM 100.168): other named containers rolled in the SAME write (Set-PimAcaAppImage -SidecarImages), and put
         # back with the Manager on a rollback. Only containers the app carries count. Empty = exactly today's roll.
-        [hashtable]$SidecarImages
+        [hashtable]$SidecarImages,
+        # SHARED-IMAGE-JOB-ADOPT-1: the target's code version, written with the image (and the OLD one with the image put back)
+        [AllowEmptyString()][string]$CodeVersion = ''
     )
     $result = @{ app = $Name; from = ''; to = $Image; rolled = $false; healthy = $null
                  rolledBack = $false; state = ''; reason = ''
@@ -324,7 +348,13 @@ function Invoke-PimAcaRoll {
     }
 
     $rollResizeOut = @{}
-    $setArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name; Image = $Image; ContainerName = $ContainerName; Resize = $Resize; ResizeOut = $rollResizeOut }
+    $setArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name; Image = $Image; ContainerName = $ContainerName; Resize = $Resize; ResizeOut = $rollResizeOut; CodeVersion = $CodeVersion }
+    # what the image before the roll carries: its version tag, else (an image by digest) the code tag the app has now
+    $codeBefore = ''
+    if ($CodeVersion) {
+        $codeBefore = if ("$($result.from)" -notmatch '@' -and "$($result.from)" -match ':([^:/]+)$') { ConvertTo-PimIuCodeVersion -Value $Matches[1] } else { '' }
+        if (-not $codeBefore) { $codeBefore = Get-PimIuTagValue -Tags $app.tags -Name (Get-PimIuTagNames).code }
+    }
     if ($scMove.Count) { $setArgs['SidecarImages'] = $scMove }
     [void](Set-PimAcaAppImage @setArgs)
     $rollResize = $null; if ($rollResizeOut.ContainsKey('applied')) { $rollResize = $rollResizeOut['applied'] }
@@ -360,7 +390,7 @@ function Invoke-PimAcaRoll {
     }
 
     if ($result.rolled -and $result.healthy -eq $false -and "$($result.from)".Trim()) {
-        $backArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name; Image = $result.from; ContainerName = $ContainerName }
+        $backArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name; Image = $result.from; ContainerName = $ContainerName; CodeVersion = $codeBefore }
         if ($scFrom.Count) { $backArgs['SidecarImages'] = $scFrom }
         [void](Set-PimAcaAppImage @backArgs)
         $back = Wait-PimAcaProvisioned -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -TimeoutSeconds $TimeoutSeconds
@@ -384,7 +414,11 @@ function Set-PimAcaJobImage {
         [Parameter(Mandatory)][string]$ResourceGroup,
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$Image,
-        [string]$ContainerName
+        [string]$ContainerName,
+        # SHARED-IMAGE-JOB-ADOPT-1: the code this image carries -> the job's tags invardia-image / invardia-code-version in THIS write
+        [AllowEmptyString()][string]$CodeVersion = '',
+        # the code of this image is NOT KNOWN: the tag of the image before it goes in THIS write (never a newer code's tag on it)
+        [switch]$DropCodeVersion
     )
     $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$Name"
     $job = Invoke-PimArm -Method GET -Path $path -ApiVersion $script:PimAcaApi
@@ -396,7 +430,14 @@ function Set-PimAcaJobImage {
               } elseif ($containers.Count -eq 1) { $containers[0] } else { $null }
     if (-not $target) { throw "Set-PimAcaJobImage: pass -ContainerName; '$Name' has $($containers.Count) containers." }
     $target.image = $Image
-    Invoke-PimArm -Method PATCH -Path $path -Body @{ properties = @{ template = $job.properties.template } } -ApiVersion $script:PimAcaApi
+    Update-PimAcaDigestEnv -Container $target -Image $Image
+    $jBody = @{ properties = @{ template = $job.properties.template } }
+    $iuTg = Get-PimIuWriteTags -Existing $job.tags -CodeVersion $CodeVersion
+    if (-not $iuTg -and $DropCodeVersion -and (Get-PimIuTagValue -Tags $job.tags -Name (Get-PimIuTagNames).code)) {
+        $iuTg = [ordered]@{}; foreach ($pr in $job.tags.PSObject.Properties) { if ($pr.Name -ine (Get-PimIuTagNames).code) { $iuTg[$pr.Name] = "$($pr.Value)" } }
+    }
+    if ($iuTg) { $jBody['tags'] = $iuTg }
+    Invoke-PimArm -Method PATCH -Path $path -Body $jBody -ApiVersion $script:PimAcaApi
 }
 
 function Stop-PimAcaJobOtherVersionExecutions {
@@ -411,9 +452,12 @@ function Stop-PimAcaJobOtherVersionExecutions {
       Returns @{ ok; stopped[]; kept[]; failed[]; detail }.
       -ImageOnly (IMAGE-30MIN-1 point 3 / IMAGE-ONLY-NO-STOP-1, 3.1.91): an image-only update (same code, new base image) NEVER
       stops a running execution -- it finishes on its old image and the next run starts on the new one. No ARM call at all.
+      -KeepCodeVersion (SHARED-IMAGE-JOB-ADOPT-1, owner 2026-12-15: "running jobs will continue to run, as we rip and replace the
+      image"): an execution on ANOTHER image of the same code version is kept. With the SameCode switch (the install already runs that
+      code) an image by digest, whose code its name does not say, is kept too. Only a run of another code version is stopped.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name,
-          [Parameter(Mandatory)][string]$KeepImage, [scriptblock]$Arm, [switch]$ImageOnly)
+          [Parameter(Mandatory)][string]$KeepImage, [scriptblock]$Arm, [switch]$ImageOnly, [AllowEmptyString()][string]$KeepCodeVersion = '', [switch]$SameCode)
     if ($ImageOnly) {
         return [pscustomobject]@{ ok = $true; stopped = @(); kept = @(); failed = @(); detail = "image-only update: a running run of $Name is never stopped -- it finishes on its old image, the next run starts on the new one" }
     }
@@ -430,6 +474,10 @@ function Stop-PimAcaJobOtherVersionExecutions {
         $en = "$($e.name)".Trim(); if (-not $en) { continue }
         $imgs = @(@($e.properties.template.containers) | ForEach-Object { "$($_.image)".Trim() } | Where-Object { $_ })
         if (-not $imgs.Count -or ($imgs -contains "$KeepImage".Trim())) { $kept.Add($en); continue }
+        if ($KeepCodeVersion) {
+            $other = @($imgs | Where-Object { $ic = $(if ($_ -notmatch '@' -and $_ -match ':([^:/]+)$') { ConvertTo-PimIuCodeVersion -Value $Matches[1] } else { '' }); $(if ($ic) { $ic -cne $KeepCodeVersion } else { -not $SameCode }) })
+            if (-not $other.Count) { $kept.Add($en); continue }
+        }
         try { [void](& $Arm 'POST' "$jobId/executions/$en/stop?api-version=$($script:PimAcaApi)"); $stopped.Add("$en ($($imgs -join ', '))") }
         catch { $failed.Add("$en ($((("$($_.Exception.Message)") -split "`n")[0]))") }
     }
@@ -921,4 +969,272 @@ function Set-PimAcaAppEnvValue {
     if ($null -eq $stored) { throw "Set-PimAcaAppEnvValue [$Name]: wrote $VariableName but it is ABSENT on read-back." }
     if ($stored -ne $Value) { throw "Set-PimAcaAppEnvValue [$Name]: wrote $VariableName but read back a DIFFERENT value (wrote $($Value.Length) chars, read back $($stored.Length))." }
     return [pscustomobject]@{ changed = $true; value = $stored }
+}
+
+# ---- SHARED-IMAGE-JOB-ADOPT-1 (PIM side): the switch, the tags and the version read --------------------------------------------
+# Invardia's shared image-update job (engine/_shared/vendor/image-update) reads three tags the PRODUCT writes: invardia-image (the
+# map entry the resource runs), invardia-code-version (the code it runs) and, on the updater, invardia-updater-phase (mid-roll
+# marker: anything but '' / 'idle' / 'done' = the shared job waits). The job itself is made and kept by PIM-SharedImageJob.ps1.
+# update-job-entry.ps1 calls all of it ONLY when Test-PimIuAdoptOn says on. Functions, not $script: tables (the child-scope
+# trap). ASCII only.
+function Get-PimIuMinToolVersion {
+    <# PURE. LITERAL. The first shared tool version PIM runs at installs (Invardia ruling (2), 2026-12-14): it scales a private
+       install's build pool, keeps the updater's last-known-good image in its clean-up and reads the Community archive. An older
+       vendored tool is a placeholder: nothing of the adoption runs with it (Test-PimIuAdoptOn). #>
+    return '0.2.21'
+}
+function Test-PimIuAdoptOn {
+    <# PURE. Is the adoption on in this run? -Value = the updater's PIM_IU_ADOPT: '1' / 'true' / 'on' / 'yes' = on (a drill); any
+       other value that is set = off (the support switch). Not set = on when the vendored tool (-ToolVersion, its VERSION file)
+       is Get-PimIuMinToolVersion or newer; an unreadable version = off. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value, [AllowNull()][AllowEmptyString()][string]$ToolVersion = '')
+    $v = "$Value".Trim()
+    if ($v) { return [bool]($v -match '^(?i)(1|true|on|yes)$') }
+    $t = "$ToolVersion".Trim()
+    if ($t -notmatch '^\d+\.\d+\.\d+$') { return $false }
+    return ([version]$t -ge [version](Get-PimIuMinToolVersion))
+}
+function Get-PimIuTagNames {
+    <# PURE. LITERAL. The tag names exactly as the shared tool reads them ($script:IuTag Component / Code / UpdaterPhase). #>
+    return [ordered]@{ image = 'invardia-image'; code = 'invardia-code-version'; phase = 'invardia-updater-phase'; pending = 'invardia-updater-pending' }
+}
+function Get-PimIuImageId { <# PURE. LITERAL. PIM's ONE image-map entry (invardia-image-map.json components[0].component). #> return 'pim-manager' }
+function Get-PimIuDefaultJobName {
+    <# PURE. LITERAL. The per-install job (Invardia 2026-12-12). PIM's ops job of the same name lives in PIM's own build resource
+       group and is never part of an install. #>
+    return 'caj-pim-image-patch'
+}
+function Get-PimIuTagValue {
+    <# PURE. A tag from an ARM resource's 'tags' (pscustomobject from JSON, or a hashtable); '' when absent. -Name is a tag name. #>
+    param([AllowNull()][object]$Tags, [Parameter(Mandatory)][string]$Name)
+    if ($null -eq $Tags) { return '' }
+    if ($Tags -is [System.Collections.IDictionary]) { if ($Tags.Contains($Name)) { return "$($Tags[$Name])".Trim() }; return '' }
+    $p = $Tags.PSObject.Properties[$Name]
+    if ($p) { return "$($p.Value)".Trim() }
+    return ''
+}
+function ConvertTo-PimIuCodeVersion {
+    <# PURE. An image tag or version -> the THREE-PART code version (IMAGE-NO-VERSION-1: the code version is x.y.z; a four-part
+       x.y.z.N image tag runs code x.y.z). Anything else (empty, a digest, text) -> ''. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    $m = [regex]::Match("$Value".Trim(), '^(\d+\.\d+\.\d+)(\.\d+)?$')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+function Get-PimIuCodeProof {
+    <#
+      PURE. Which code does the Manager run, and WHAT PROVES IT? -> @{ version; source; tag; mismatch }.
+        'image'    the image's own version tag (-ImageTag; a four-part tag is returned as it is)
+        'updater'  an image by digest that is the very image this updater run started from (-OwnImage = -ManagerImage): its VERSION
+                   file (-OwnVersion) is the Manager's code
+        'record'   an image by digest whose tag invardia-code-version agrees with the install's recorded release (-RecordVersion)
+        'unknown'  none of them: version '' -- never the tag alone (anybody who may write a tag could hold the install back with a
+                   raised one or take it to older code with a lowered one), never the record alone (a guess)
+      mismatch = the code is proven and the tag says something else. unread = not known only because the recorded release could NOT
+      BE READ (-RecordUnread): that says nothing about the tag, so nobody takes it off for it.
+    #>
+    param([AllowNull()][object]$Tags, [AllowNull()][AllowEmptyString()][string]$ImageTag, [AllowEmptyString()][string]$ManagerImage = '', [AllowEmptyString()][string]$OwnImage = '',
+          [AllowEmptyString()][string]$OwnVersion = '', [AllowEmptyString()][string]$RecordVersion = '', [bool]$RecordUnread = $false)
+    $t = Get-PimIuTagValue -Tags $Tags -Name (Get-PimIuTagNames).code
+    $o = @{ version = ''; source = 'unknown'; tag = $t; mismatch = $false; unread = $false }
+    $own = ConvertTo-PimIuCodeVersion -Value $OwnVersion; $rec = ConvertTo-PimIuCodeVersion -Value $RecordVersion
+    if (ConvertTo-PimIuCodeVersion -Value $ImageTag) { $o.version = "$ImageTag".Trim(); $o.source = 'image' }
+    elseif ($own -and "$ManagerImage".Trim() -match '@sha256:[0-9a-fA-F]{64}$' -and "$OwnImage".Trim() -ieq "$ManagerImage".Trim()) { $o.version = $own; $o.source = 'updater' }
+    elseif ($rec -and $t -ceq $rec) { $o.version = $rec; $o.source = 'record' }
+    $o.unread = [bool](-not $o.version -and $RecordUnread)
+    $o.mismatch = [bool]($o.version -and $t -and $t -cne (ConvertTo-PimIuCodeVersion -Value $o.version))
+    return $o
+}
+function Get-PimIuRunningCodeVersion {
+    <#
+      PURE. The code version the Manager runs (the version the plan, the records and the reports use). -Adopt $false = -ImageTag as
+      given, byte for byte (today's read). On: Get-PimIuCodeProof's version; not proven = -ImageTag as given ('' for an image by
+      digest) = the code is NOT KNOWN.
+    #>
+    param([AllowNull()][object]$Tags, [AllowNull()][AllowEmptyString()][string]$ImageTag, [bool]$Adopt = $false, [AllowEmptyString()][string]$ManagerImage = '',
+          [AllowEmptyString()][string]$OwnImage = '', [AllowEmptyString()][string]$OwnVersion = '', [AllowEmptyString()][string]$RecordVersion = '', [bool]$RecordUnread = $false)
+    if (-not $Adopt) { return "$ImageTag" }
+    $pf = Get-PimIuCodeProof -Tags $Tags -ImageTag $ImageTag -ManagerImage $ManagerImage -OwnImage $OwnImage -OwnVersion $OwnVersion -RecordVersion $RecordVersion
+    if ($pf.version) { return "$($pf.version)" }
+    return "$ImageTag"
+}
+function Get-PimIuCodeFloor {
+    <# PURE. The highest code this install is KNOWN to have had (its recorded release, this updater's own version): what an update is
+       measured against while the running code is not known -- so "not known" never becomes a downgrade. '' = nothing known. #>
+    param([AllowEmptyString()][string]$OwnVersion = '', [AllowEmptyString()][string]$RecordVersion = '')
+    $v = @(@($OwnVersion, $RecordVersion) | ForEach-Object { ConvertTo-PimIuCodeVersion -Value $_ } | Where-Object { $_ } | Sort-Object { [version]$_ } -Descending)
+    if ($v.Count) { return "$($v[0])" }
+    return ''
+}
+function Get-PimIuKeepImage {
+    <#
+      PURE. The release the ring approves is the code the Manager ALREADY runs and its image is named by digest (the shared job
+      put a newer Microsoft image under the same code) -> that image = this run's target, so a nightly run never rolls an
+      install back to the release's own, older image. '' = the plan stands as it is (another version, an image with a version
+      tag, another repository, no version).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$ManagerImage, [AllowNull()][AllowEmptyString()][string]$RunningCode,
+          [AllowNull()][AllowEmptyString()][string]$TargetVersion, [AllowNull()][AllowEmptyString()][string]$TargetImage)
+    $img = "$ManagerImage".Trim()
+    if ($img -notmatch '@sha256:[0-9a-fA-F]{64}$') { return '' }
+    $run = ConvertTo-PimIuCodeVersion -Value $RunningCode
+    # the code the target carries: an older image-only build of the same code (its fourth part) is the same code
+    if (-not $run -or (ConvertTo-PimIuCodeVersion -Value $TargetVersion) -cne $run) { return '' }
+    if ((Get-PimAcaImageRepo -Image $img) -ine (Get-PimAcaImageRepo -Image "$TargetImage")) { return '' }
+    return $img
+}
+function ConvertTo-PimIuStage {
+    <# PURE. The updater's effective ring ('0'..'3') -> IU_STAGE ('ring0'..'ring3', the shared tool's $script:IuStages); else ''. #>
+    param([AllowNull()][AllowEmptyString()][string]$Ring)
+    $r = "$Ring".Trim()
+    if ($r -match '^[0-3]$') { return "ring$r" }
+    return ''
+}
+function Test-PimIuPhaseStale {
+    <# PURE. A mid-roll marker left by a run that ended without clearing it (a throw past every exit path): stale only when
+       the marker says mid-roll AND no other updater execution runs ($false). Unreadable ($null) = kept (never guessed). With
+       -RunStartUtc (when THIS run started): a marker set at or after it belongs to a run that is younger, or not seen yet = kept. #>
+    param([AllowNull()][AllowEmptyString()][string]$Phase, [AllowNull()][object]$OtherRunning, [AllowNull()][object]$RunStartUtc = $null)
+    $p = "$Phase".Trim()
+    if ($p -in @('', 'idle', 'done')) { return $false }
+    $at = [datetimeoffset]::MinValue
+    if ($RunStartUtc -is [datetime] -and $p -match '^rolling\|(.+)$' -and [datetimeoffset]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$at) -and $at.UtcDateTime -ge $RunStartUtc.ToUniversalTime()) { return $false }
+    return ($OtherRunning -is [bool] -and $OtherRunning -eq $false)
+}
+function Get-PimIuResourceId {
+    <# PURE. The ARM id of a PIM app ('app') or job ('job'). #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][ValidateSet('app', 'job')][string]$Kind, [Parameter(Mandatory)][string]$Name)
+    $t = if ($Kind -eq 'app') { 'containerApps' } else { 'jobs' }
+    "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/$t/$Name"
+}
+function Get-PimIuTagsNow {
+    <# One read of a resource's tags (-Path = its Microsoft.Resources/tags/default); $null when it could not be read. #>
+    param([Parameter(Mandatory)][string]$Path)
+    try { return (Invoke-PimArm -Method GET -ApiVersion '2021-04-01' -Path $Path).properties.tags } catch { return $null }
+}
+function Remove-PimIuResourceTag {
+    <# ONE tag taken off a resource (the tag merge's operation Delete; every other tag stays), read back. Not there = ok, nothing
+       written. Never throws. -> @{ ok; changed; detail } #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][ValidateSet('app', 'job')][string]$Kind,
+          [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Tag, [int[]]$Waits = @(10, 20, 30), [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $path = (Get-PimIuResourceId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind $Kind -Name $Name) + '/providers/Microsoft.Resources/tags/default'
+    try {
+        $now = (Invoke-PimArm -Method GET -ApiVersion '2021-04-01' -Path $path).properties.tags
+        $old = Get-PimIuTagValue -Tags $now -Name $Tag
+        if (-not $old) { return [pscustomobject]@{ ok = $true; changed = $false; detail = "$Name`: no tag $Tag" } }
+        [void](Invoke-PimArmBusyRetry -Waits $Waits -Sleep $Sleep -Write { Invoke-PimArm -Method PATCH -ApiVersion '2021-04-01' -Path $path -Body @{ operation = 'Delete'; properties = @{ tags = @{ $Tag = $old } } } })
+        foreach ($rbWait in @(0, 2, 3)) {
+            if ($rbWait) { & $Sleep $rbWait }
+            $back = (Invoke-PimArm -Method GET -ApiVersion '2021-04-01' -Path $path).properties.tags
+            if (-not (Get-PimIuTagValue -Tags $back -Name $Tag)) { return [pscustomobject]@{ ok = $true; changed = $true; detail = "$Name`: tag $Tag removed (it said '$old'; read back)" } }
+        }
+        return [pscustomobject]@{ ok = $false; changed = $true; detail = "$Name`: tag $Tag is still there after it was removed" }
+    } catch { return [pscustomobject]@{ ok = $false; changed = $false; detail = "$Name`: tag $Tag not removed ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+function Set-PimIuResourceTags {
+    <#
+      ONE ARM tag MERGE on a resource (Microsoft.Resources/tags/default, operation Merge: the customer's own tags and every other
+      tag stay; nothing of the template is sent), then READ BACK: every tag written must read back exactly. Never throws.
+      A resource that is busy (409 OperationInProgress: its own write a second ago, another writer) is waited for (-Waits), and a
+      read-back that still shows the old tags is asked again, three times in all -- one such answer never fails an update.
+      Refused before any call: an empty name / value, or a value with a digest ('sha256:' -- design note rule 9, no digest in a tag).
+      -> @{ ok; detail }
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][ValidateSet('app', 'job')][string]$Kind, [Parameter(Mandatory)][string]$Name,
+          [Parameter(Mandatory)][System.Collections.IDictionary]$Tags, [int[]]$Waits = @(10, 20, 30), [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    if (-not $Tags.Count) { return [pscustomobject]@{ ok = $false; detail = "$Name`: no tag to write" } }
+    $body = [ordered]@{}
+    foreach ($k in @($Tags.Keys)) {
+        $v = "$($Tags[$k])".Trim()
+        if (-not "$k".Trim() -or -not $v) { return [pscustomobject]@{ ok = $false; detail = "$Name`: tag '$k' has no value -- nothing written" } }
+        if ($v -match '(?i)sha256:') { return [pscustomobject]@{ ok = $false; detail = "$Name`: tag '$k' would carry a digest -- nothing written" } }
+        $body["$k"] = $v
+    }
+    $path = (Get-PimIuResourceId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind $Kind -Name $Name) + '/providers/Microsoft.Resources/tags/default'
+    try {
+        [void](Invoke-PimArmBusyRetry -Waits $Waits -Sleep $Sleep -Write { Invoke-PimArm -Method PATCH -ApiVersion '2021-04-01' -Path $path -Body @{ operation = 'Merge'; properties = @{ tags = $body } } })
+        $bad = @($body.Keys)
+        foreach ($rbWait in @(0, 2, 3)) {
+            if ($rbWait) { & $Sleep $rbWait }
+            $bt = Get-PimIuTagsNow -Path $path
+            $bad = @(@($body.Keys) | Where-Object { (Get-PimIuTagValue -Tags $bt -Name $_) -cne "$($body[$_])" })
+            if (-not $bad.Count) { break }
+        }
+        if ($bad.Count) { return [pscustomobject]@{ ok = $false; detail = "$Name`: written but $($bad -join ', ') did not read back" } }
+        return [pscustomobject]@{ ok = $true; detail = "$Name`: $(@(@($body.Keys) | ForEach-Object { "$_=$($body[$_])" }) -join ', ') (read back)" }
+    } catch { return [pscustomobject]@{ ok = $false; detail = "$Name`: tags not written ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+function Set-PimIuUpdaterPhase {
+    <# The mid-roll marker on the updater job: -Phase 'rolling' before the roll, written as 'rolling|<the time, ISO UTC>' (the
+       shared tool ignores one older than 6 h: a crashed roll never blocks a security image), 'idle' after it. A tag merge +
+       read back (Set-PimIuResourceTags). Never throws. -> @{ ok; detail } #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][string]$JobName, [Parameter(Mandatory)][ValidateSet('rolling', 'idle')][string]$Phase, [datetime]$NowUtc = [datetime]::UtcNow)
+    $v = if ($Phase -eq 'rolling') { 'rolling|' + $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } else { $Phase }
+    Set-PimIuResourceTags -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind job -Name $JobName -Tags ([ordered]@{ ((Get-PimIuTagNames).phase) = $v })
+}
+function Get-PimIuWriteTags {
+    <# PURE. The FULL tag set a write that puts an image on sends with it: every tag the resource has (-Existing), -Extra over
+       them, and invardia-image + invardia-code-version = -CodeVersion -- so the shared job never sees new code under an old code
+       tag. $null when there is no three-part code version (then no tags are sent: the ones there stay). #>
+    param([AllowNull()][object]$Existing, [AllowNull()][object]$Extra, [AllowEmptyString()][string]$CodeVersion = '')
+    if ("$CodeVersion".Trim() -notmatch '^\d+\.\d+\.\d+$') { return $null }
+    $t = [ordered]@{}
+    foreach ($src in @($Existing, $Extra)) {
+        if ($src -is [System.Collections.IDictionary]) { foreach ($k in @($src.Keys)) { $t["$k"] = "$($src[$k])" } }
+        elseif ($null -ne $src) { foreach ($pr in $src.PSObject.Properties) { $t[$pr.Name] = "$($pr.Value)" } }
+    }
+    $n = Get-PimIuTagNames
+    $t[$n.image] = Get-PimIuImageId; $t[$n.code] = "$CodeVersion".Trim()
+    return $t
+}
+function Add-PimIuBodyTags {
+    <#
+      The updater's converge steps write whole job definitions (the documentation job, the wake job, the support read job, the
+      database job, the sizes) -- a PUT / PATCH of a PIM job or app that carries PIM's image gets the resource's own tags + the two
+      code tags IN THE SAME write; without this such a write would drop them. Any other call, another repository's image, an image
+      whose code is not known = -Body as it is. One GET of the resource as it is now; never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Path, [AllowNull()][object]$Body, [AllowEmptyString()][string]$ManagerImage = '', [AllowEmptyString()][string]$ManagerCode = '')
+    try {
+        if ($Method -notin 'PUT', 'PATCH' -or $Body -isnot [System.Collections.IDictionary] -or $Path -notmatch '(?i)/providers/Microsoft\.App/(jobs|containerApps)/[^/?]+(\?|$)') { return $Body }
+        $img = "$(@($Body['properties'].template.containers)[0].image)".Trim()
+        if (-not $img -or -not $ManagerImage -or (Get-PimAcaImageRepo -Image $img) -ine (Get-PimAcaImageRepo -Image $ManagerImage)) { return $Body }
+        $code = if ($img -notmatch '@' -and $img -match ':([^:/]+)$') { ConvertTo-PimIuCodeVersion -Value $Matches[1] } elseif ($img -ieq $ManagerImage) { ConvertTo-PimIuCodeVersion -Value $ManagerCode } else { '' }
+        if (-not $code) { return $Body }
+        # not there yet (404) = a new job; any other failed read = the tags are not known, so none are sent
+        $now = $null; try { $now = Invoke-PimArm -Method GET -Path $Path } catch { if ("$($_.Exception.Message)" -notmatch '(?i)HTTP 404|NotFound') { return $Body } }
+        $out = [ordered]@{}; foreach ($k in @($Body.Keys)) { $out["$k"] = $Body[$k] }
+        $out['tags'] = Get-PimIuWriteTags -Existing $now.tags -Extra $Body['tags'] -CodeVersion $code
+        return $out
+    } catch { return $Body }
+}
+function Invoke-PimIuRollTags {
+    <#
+      After a roll: invardia-image = PIM's map entry and invardia-code-version = -CodeVersion (three-part) on every resource the
+      roll put on the target (-Resources: @{ kind = app|job; name }). One tag merge + read back per resource; a failure is a line,
+      never a failed update. No valid code version (a digest-only target) = nothing written, said. -> @{ tagged[]; failed[]; lines[] }
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [AllowEmptyCollection()][object[]]$Resources = @(), [AllowNull()][AllowEmptyString()][string]$CodeVersion)
+    $tagged = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]; $lines = New-Object System.Collections.Generic.List[string]
+    $cv = "$CodeVersion".Trim()
+    if ($cv -notmatch '^\d+\.\d+\.\d+$') {
+        $lines.Add("shared image update: no three-part code version for the target ('$cv') -- the invardia-image / invardia-code-version tags are not written")
+        return [pscustomobject]@{ tagged = @(); failed = @(); lines = @($lines) }
+    }
+    $tn = Get-PimIuTagNames
+    $seen = @{}
+    foreach ($r in @($Resources)) {
+        if ($null -eq $r) { continue }
+        $n = "$($r.name)".Trim(); $k = "$($r.kind)".Trim()
+        if (-not $n -or $k -notin @('app', 'job') -or $seen.ContainsKey("$k/$n")) { continue }
+        $seen["$k/$n"] = 1
+        $res = Set-PimIuResourceTags -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind $k -Name $n -Tags ([ordered]@{ ($tn.image) = (Get-PimIuImageId); ($tn.code) = $cv })
+        if ($res.ok) { $tagged.Add($n) } else { $failed.Add($n) }
+        $lines.Add("shared image update tags: $($res.detail)")
+    }
+    return [pscustomobject]@{ tagged = @($tagged); failed = @($failed); lines = @($lines) }
 }

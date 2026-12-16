@@ -310,10 +310,11 @@ function Invoke-PimUpdateWatchdog {
         }
         $containers = @($job.properties.template.containers)
         $current = if ($containers.Count -eq 1) { "$($containers[0].image)" } else { '' }
-        $lastGood = ''; $nightly = ''; $unValue = ''; $unRing = ''; $nightlyDays = ''
+        $lastGood = ''; $lastGoodCode = ''; $nightly = ''; $unValue = ''; $unRing = ''; $nightlyDays = ''
         foreach ($c in $containers) {
             foreach ($v in @($c.env)) {
                 if ("$($v.name)" -eq 'PIM_UPDATE_LAST_GOOD') { $lastGood = "$($v.value)".Trim() }
+                if ("$($v.name)" -eq 'PIM_UPDATE_LAST_GOOD_CODE') { $lastGoodCode = "$($v.value)".Trim() }   # the code version that image carries (an image by digest does not say)
                 if ("$($v.name)" -eq 'PIM_UPDATE_NIGHTLY_UTC') { $nightly = "$($v.value)".Trim() }
                 if ("$($v.name)" -eq 'PIM_UPDATE_NIGHTLY_DAYS') { $nightlyDays = "$($v.value)".Trim() }   # F1 (3.1.73)
                 if ("$($v.name)" -eq 'PIM_UPDATE_NOW') { $unValue = "$($v.value)".Trim() }
@@ -342,8 +343,21 @@ function Invoke-PimUpdateWatchdog {
         # obvious in a log somebody reads later, not a quiet correction.
         & $say "  [watchdog] THE UPDATER IS STUCK: $($plan.reason)" 'Red'
         & $say "  [watchdog] restoring $JobName -> $($plan.toImage)" 'Yellow'
+        # SHARED-IMAGE-JOB-ADOPT-1: the code the restored image carries goes with it -- under the newer code tag the shared
+        # image-update job would build the very code this restore steps back from
+        # Known = the image's own version tag, else what was recorded beside PIM_UPDATE_LAST_GOOD; not known = the code tag goes, in
+        # the same write (a resource without it is never built for).
+        $wdCode = ''; $wdIu = [bool](Get-Command ConvertTo-PimIuCodeVersion -ErrorAction SilentlyContinue)
+        if ($wdIu) {
+            if ("$($plan.toImage)" -notmatch '@' -and "$($plan.toImage)" -match ':([^:/]+)$') { $wdCode = ConvertTo-PimIuCodeVersion -Value $Matches[1] }
+            elseif ("$($plan.toImage)" -ieq $lastGood) { $wdCode = ConvertTo-PimIuCodeVersion -Value $lastGoodCode }
+        }
         [void](Set-PimAcaJobImage -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup `
-                 -Name $JobName -Image $plan.toImage)
+                 -Name $JobName -Image $plan.toImage -CodeVersion $wdCode -DropCodeVersion:(-not $wdCode))
+        if ($wdIu -and -not $wdCode) {
+            $wdRm = Remove-PimIuResourceTag -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind job -Name $JobName -Tag (Get-PimIuTagNames).code
+            & $say "  [watchdog] the code version of the restored image is not known -- $($wdRm.detail)" $(if ($wdRm.ok) { 'DarkGray' } else { 'Yellow' })
+        }
         & $say "  [watchdog] restored. The next scheduled run uses the last image that completed an update." 'Yellow'
         return ($plan + @{ acted = $true })
     } catch {

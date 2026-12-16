@@ -357,3 +357,71 @@ function Get-PimReleaseZipInternalEntries {
     try { $names = @($z.Entries | ForEach-Object { $_.FullName }) } finally { $z.Dispose() }
     return @(Get-PimReleaseInternalEntries -Names $names -StripTop $StripTop)
 }
+
+# ---- SHARED-IMAGE-JOB-ADOPT-1 -- THE IMAGE MAP IN THE RELEASE ZIP (a pure addition) -------------------------------------------
+# Invardia's shared image-update job reads invardia-image-map.json at the ROOT of the code archive (after it strips the map's
+# archive.root, pim-manager-src-{version}); that version's map then wins over the deployed one for its Dockerfile paths. The
+# map lives in the solution (SOLUTIONS/PIM4EntraPS/invardia-image-map.json) and is read from the TAG; a copy goes to the zip
+# root. A tag without the file packs exactly as before. Nothing reads it today but the shared job.
+$script:PimReleaseImageMapName = 'invardia-image-map.json'
+
+function Test-PimReleaseImageMapText {
+    <#
+      PURE. PIM's image map -> @{ ok; reason }. The checks of the shared tool's ConvertFrom-IuImageMap that PIM's map must meet
+      (closed top level, schema invardia.image-map/1) plus PIM's own shape: product pim-manager, ONE image entry pim-manager,
+      context '.', the Manager Dockerfile, resources named once each (app / job), the per-install job caj-pim-image-patch
+      (Invardia's name) under the updater's identity id-pim-updater.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $no = { param($why) return @{ ok = $false; reason = "image map: $why" } }
+    if (-not "$Text".Trim()) { return (& $no 'empty') }
+    $m = $null; try { $m = "$Text" | ConvertFrom-Json } catch { return (& $no 'not JSON') }
+    $top = @('schema', 'product', 'job', 'tool', 'archive', 'components', 'proofJob', 'proofJobMayStart', 'proofMaxMinutes', 'updaterComponent', 'runLimits', 'pruneUntagged', 'pruneLocked', 'legacyTags', 'healthyRedirectHosts', 'pruneKeepEnv')
+    $extra = @($m.PSObject.Properties.Name | Where-Object { $_ -cnotin $top })
+    if ($extra.Count) { return (& $no "unknown field(s) $($extra -join ', ')") }
+    if ("$($m.schema)" -cne 'invardia.image-map/1') { return (& $no "schema '$($m.schema)' is not invardia.image-map/1") }
+    if ("$($m.product)" -cne 'pim-manager') { return (& $no "product '$($m.product)' is not pim-manager") }
+    if ("$($m.job.name)" -cne 'caj-pim-image-patch') { return (& $no "job.name '$($m.job.name)' is not caj-pim-image-patch") }
+    if ("$($m.job.identity)" -cne 'id-pim-updater') { return (& $no "job.identity '$($m.job.identity)' is not id-pim-updater") }
+    if ("$($m.tool.version)" -notmatch '^\d+\.\d+\.\d+$') { return (& $no 'tool.version missing') }
+    if ("$($m.archive.mount.community)" -cne 'SOLUTIONS/PIM4EntraPS') { return (& $no 'archive.mount.community is not SOLUTIONS/PIM4EntraPS (the Community archive holds that folder''s content at its root)') }
+    if (@($m.pruneKeepEnv) -cnotcontains 'PIM_UPDATE_LAST_GOOD') { return (& $no 'pruneKeepEnv does not name PIM_UPDATE_LAST_GOOD (the updater''s fallback image)') }
+    $comps = @($m.components | Where-Object { $_ })
+    if ($comps.Count -ne 1) { return (& $no "$($comps.Count) image entries (PIM has ONE image)") }
+    $c = $comps[0]
+    if ("$($c.component)" -cne 'pim-manager') { return (& $no "the entry is '$($c.component)', not pim-manager") }
+    if ("$($c.dockerfile)" -cne 'SOLUTIONS/PIM4EntraPS/tools/pim-manager/Dockerfile' -or "$($c.context)" -cne '.') { return (& $no 'dockerfile / context is not the Manager build (context ., SOLUTIONS/PIM4EntraPS/tools/pim-manager/Dockerfile)') }
+    if ("$($c.kind)" -notin @('job', 'app', 'mixed')) { return (& $no "kind '$($c.kind)'") }
+    $seen = @{}
+    $rs = @($c.resources | Where-Object { $_ })
+    if (-not $rs.Count) { return (& $no 'no resources') }
+    foreach ($r in $rs) {
+        if ("$($r.name)" -notmatch '^[a-z0-9][a-z0-9-]{0,62}$' -or "$($r.kind)" -notin @('app', 'job')) { return (& $no "resource '$($r.name)' malformed") }
+        if ($seen.ContainsKey("$($r.name)")) { return (& $no "resource '$($r.name)' twice") }
+        $seen["$($r.name)"] = 1
+    }
+    if ("$($m.updaterComponent)" -and "$($m.updaterComponent)" -cne 'pim-manager') { return (& $no "updaterComponent '$($m.updaterComponent)'") }
+    return @{ ok = $true; reason = '' }
+}
+
+function Add-PimReleaseImageMap {
+    <#
+      Adds -MapText as <top>/invardia-image-map.json to the release zip (top = pim-manager-src-<Version>). '' = nothing added
+      (a tag without the map). A map Test-PimReleaseImageMapText refuses, or a zip that already holds that entry = THROWS
+      (the caller removes the zip and sends nothing). UTF-8 without a BOM. -> @{ added; entry; reason }
+    #>
+    param([Parameter(Mandatory)][string]$ZipPath, [Parameter(Mandatory)][string]$Version, [AllowNull()][AllowEmptyString()][string]$MapText)
+    $entry = "pim-manager-src-$Version/$($script:PimReleaseImageMapName)"
+    if (-not "$MapText".Trim()) { return @{ added = $false; entry = $entry; reason = 'the tag carries no image map -- nothing added' } }
+    $chk = Test-PimReleaseImageMapText -Text $MapText
+    if (-not $chk.ok) { throw "REFUSED: $($chk.reason)" }
+    if (-not ('System.IO.Compression.ZipFile' -as [type])) { Add-Type -AssemblyName System.IO.Compression.FileSystem }
+    $z = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+        if ($z.GetEntry($entry)) { throw "REFUSED: the zip already holds $entry" }
+        $e = $z.CreateEntry($entry)
+        $w = New-Object System.IO.StreamWriter($e.Open(), (New-Object System.Text.UTF8Encoding($false)))
+        try { $w.Write("$MapText") } finally { $w.Dispose() }
+    } finally { $z.Dispose() }
+    return @{ added = $true; entry = $entry; reason = "added $entry" }
+}

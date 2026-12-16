@@ -13,6 +13,21 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.95 -- 2026-12-15
+
+Type: Security update
+
+- Fix: PIM Manager now finishes its own part of an image update in every run, and reports which Microsoft image your installation runs on.
+- Fix: Setting up a new private installation no longer stops at the Key Vault step.
+- Fix: PIM Manager changes the network settings only of a Key Vault it made itself. Network rules that others added stay as they are.
+
+## 3.1.94 -- 2026-12-15
+
+Type: Security update
+
+- Fix: When Microsoft publishes a newer version of the image PIM Manager runs on, your installation gets it by itself, without waiting for a new PIM Manager version.
+- Fix: Jobs that are already running are not interrupted. If PIM Manager does not work on the new image, the previous one is put back.
+
 ## 3.1.93 -- 2026-12-15
 
 Type: Fix-only

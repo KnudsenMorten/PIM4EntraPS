@@ -330,6 +330,24 @@ function New-PimAcrBuildPoolState {
                 checkedUtc = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
 }
 
+function Wait-PimAcrOtherRuns {
+    <#
+      SHARED-IMAGE-JOB-ADOPT-1: the pool is shared with the install's image-update job. After this run's own build ended, other
+      runs still Queued / Running on the registry are waited for (at most -MaxSeconds) before the caller sets the pool back to 0.
+      A run list that cannot be read, or the time over = go on (that job treats a build cut off by the pool as a passing fault
+      and builds again). Never throws. -> @{ waited (seconds); active (left) }
+    #>
+    param([Parameter(Mandatory)][string]$RegistryPath, [int]$PollSeconds = 10, [int]$MaxSeconds = 1200, [scriptblock]$Arm, [AllowEmptyString()][string]$OwnRunId = '')
+    $w = 0
+    while ($true) {
+        $r = Get-PimAcrActiveRuns -RegistryPath $RegistryPath -Arm $Arm
+        $n = @($r.active | Where-Object { $_ -and (-not $OwnRunId -or ("$($_.name)" -ne $OwnRunId -and "$($_.properties.runId)" -ne $OwnRunId)) }).Count   # never its own run (one this caller stopped waiting for)
+        if (-not $r.ok -or -not $n -or $w -ge $MaxSeconds) { return @{ waited = $w; active = $n } }
+        if ($PollSeconds -gt 0) { Start-Sleep -Seconds ([Math]::Max(30, $PollSeconds)) }
+        $w += 30
+    }
+}
+
 function Invoke-PimAcrBuildPoolScope {
     <#
       Runs -Build with the pool up: scale to 2 (read back), & $Build, then -- in a finally, whatever happened -- scale back
@@ -348,7 +366,7 @@ function Invoke-PimAcrBuildPoolScope {
             $why = "the build pool '$PoolName' did not reach $($pol.BuildCount) instances: $($up.reason)"
             $res = @{ ok = $false; status = 'PoolNotReady'; runId = ''; seconds = 0; bytes = 0; images = @(); error = $why
                       attempts = 0; pushFault = ''; firstRunId = ''; detail = $why }
-        } else { $res = & $Build }
+        } else { $res = & $Build; [void](Wait-PimAcrOtherRuns -RegistryPath ($PoolPath -replace '/agentPools/[^/]+$', '') -PollSeconds $PollSeconds -Arm $Arm -OwnRunId "$($res.runId)") }
     } finally {
         $down = Set-PimAcrBuildPoolCount -PoolPath $PoolPath -Count $pol.IdleCount -PollSeconds $PollSeconds -Arm $Arm
         if (-not $down.ok) { Write-Warning (Get-PimAcrBuildPoolDownWarning -PoolName $PoolName -Reason $down.reason) }

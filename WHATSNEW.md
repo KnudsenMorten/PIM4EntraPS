@@ -1,5 +1,32 @@
 # What's new in PIM Manager
 
+## 3.1.95 · 2026-12-15 · Security
+
+PIM Manager finishes and reports every update of the Microsoft image it runs on.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Microsoft image updates are reported** - PIM Manager now finishes its own part of an image update in every run, and reports which Microsoft image your installation runs on.
+- **Setup of a private installation goes on** - Setting up a new private installation no longer stops at the Key Vault step.
+- **Only PIM Manager's own Key Vault** - PIM Manager changes the network settings only of a Key Vault it made itself. Network rules that others added stay as they are.
+
+## 3.1.94 · 2026-12-15 · Security
+
+Newer Microsoft images can reach your installation without a new PIM Manager version.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Microsoft images install by themselves** - When Microsoft publishes a newer version of the image PIM Manager runs on, your installation gets it by itself, without waiting for a new PIM Manager version.
+- **Your work goes on meanwhile** - Jobs that are already running are not interrupted. If PIM Manager does not work on the new image, the previous one is put back.
+
 ## 3.1.93 · 2026-12-15 · Fix-only
 
 Updates and support sessions are confirmed before they count as finished.

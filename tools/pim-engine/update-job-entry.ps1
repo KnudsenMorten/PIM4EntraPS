@@ -121,6 +121,7 @@ if (Test-Path -LiteralPath $aiChatLib) { . $aiChatLib }
 . (Join-Path $solRoot 'engine\_shared\PIM-FirstAdminSeed.ps1')    # FIRST-SUPERADMIN-1 (A): the job identity's grant on the used first-SuperAdmin secret removed (step 2h-ter)
 . (Join-Path $solRoot 'engine\_shared\PIM-SupportLegacyOwner.ps1') # SECAUDIT-1a 4a: the Support app's legacy standing db_owner -- the database job removes it after both proofs (step 2h-bis)
 . (Join-Path $solRoot 'engine\_shared\PIM-ManagerApiApps.ps1')   # SUPPORT-FIX-API-1 (framework 12.30 / 12.31): enrol the tagged support app (role Support) + READ the API app hardening (step 2d-api)
+. (Join-Path $solRoot 'engine\_shared\PIM-SharedImageJob.ps1')   # SHARED-IMAGE-JOB-ADOPT-1: Invardia's shared image-update job caj-pim-image-patch (steps 2-iu, 3-iu)
 
 function Say($m, $c = 'Gray') { Write-Host ("[update] " + $m) -ForegroundColor $c }
 # 100.61: the image the as-built converge (2e) left caj-pim-asbuilt on THIS run ('' = it did not converge the job) -- the job
@@ -264,7 +265,8 @@ function Invoke-PimUpdaterConvergeStep {
             }
         } catch { }
     }
-    $armSeam = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
+    # SHARED-IMAGE-JOB-ADOPT-1: a job definition a converge step writes keeps its tags and carries its code version in the same write
+    $armSeam = { param($m, $p, $b) if ($script:PimIuAdopt) { $b = Add-PimIuBodyTags -Method $m -Path $p -Body $b -ManagerImage "$($script:PimIuManagerImage)" -ManagerCode "$($script:PimRunningVersion)" }; if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
     $cvChanged = 0; $cvWarnings = 0; $abChanged = 0; $abWarnings = 0
     # FLEET-ASBUILT-REPORT: the as-built state of this run, for the heartbeat setupSteps (Get-PimAsBuiltSetupState's shape)
     $script:PimAsBuiltSetupState = [ordered]@{ storage = 'unknown'; rights = 'unknown'; detail = 'as-built: not converged this run' }
@@ -952,9 +954,10 @@ function Invoke-PimUpdaterConvergeStep {
         Say ("setup steps: facts recorded for the heartbeat$(if ($ssUnk.Count) { " (not readable: $($ssUnk -join ', '))" })") 'DarkGray'
     } catch { Say "  setup steps not checked: $($_.Exception.Message)" 'Yellow' }
     # ---- 2g-bis. KV-POLICY-DENIED-PRIVATE / framework installer rule 11 -- A PRIVATE INSTALL'S KEY VAULT IS PRIVATE ------------
-    # Only where the install IS private (its environment is internal, step 2g's fact). Every Key Vault in the install's resource
-    # group is PATCHED to the rule-11 shape and READ BACK, then given its private endpoint (beside the SQL endpoint) in
-    # privatelink.vaultcore.azure.net (Invoke-PimKeyVaultRule11, the installer's own routine). A public install: nothing.
+    # Only where the install IS private (its environment is internal, step 2g's fact). PIM's OWN Key Vault -- the one proven by what
+    # the install uses (Get-PimSkvOwnVault) -- is PATCHED to the rule-11 shape and READ BACK, then given its private endpoint (beside
+    # the SQL endpoint) in privatelink.vaultcore.azure.net (Invoke-PimKeyVaultRule11, the installer's own routine). Any other vault in
+    # the group may be the customer's: NEVER written, one line. Nothing proven = nothing written. A public install: nothing.
     # Reported, never fails the update; what the updater may not do (e.g. a central zone it cannot write) is said in yellow.
     try {
         if ($script:PimSetupFacts -and $script:PimSetupFacts['privateNetwork'] -eq $true -and (Get-Command Invoke-PimKeyVaultRule11 -ErrorAction SilentlyContinue)) {
@@ -962,13 +965,16 @@ function Invoke-PimUpdaterConvergeStep {
             $kvArm = { param($m, $p, $b)
                 try { if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
                 catch { if ($m -eq 'GET' -and "$($_.Exception.Message)" -match '(?i)\b404\b|NotFound|ResourceNotFound') { $null } else { throw } } }
-            $kvList = @(@((& $kvArm 'GET' "$kvRgPath/providers/Microsoft.KeyVault/vaults?api-version=2023-07-01" $null).value) | Where-Object { $_ })
+            $kvInst = Read-PimSkvInstall -Arm $kvArm -SubscriptionId $sub -ResourceGroup $rg
+            $kvOwn = Get-PimSkvOwnVault -Install $kvInst -ResourceGroupId $kvRgPath -ManagerApp $managerApp
             $kvSql = ("$(if ("$($env:PIM_SqlServer)".Trim()) { $env:PIM_SqlServer } else { $global:PIM_SqlServer })".Trim() -split '\.')[0]
-            foreach ($kvItem in $kvList) {
-                $kv11 = Invoke-PimKeyVaultRule11 -Arm $kvArm -VaultId "$kvRgPath/providers/Microsoft.KeyVault/vaults/$($kvItem.name)" -SqlServerName $kvSql
+            if ($kvOwn.ok) {
+                $kv11 = Invoke-PimKeyVaultRule11 -Arm $kvArm -VaultId $kvOwn.id -SqlServerName $kvSql -Proven
                 foreach ($l in @($kv11.lines)) { Say ("private vault: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
             }
-            if (-not $kvList.Count) { Say 'private vault: no Key Vault in the resource group' 'DarkGray' }
+            if (-not @($kvInst.vaults).Count) { Say 'private vault: no Key Vault in the resource group' 'DarkGray' }
+            elseif (-not $kvOwn.ok) { Say "private vault: not changed -- $($kvOwn.reason), so none of them is taken for PIM's own: $(@(@($kvInst.vaults) | ForEach-Object { $kvD = @(Get-PimKeyVaultRule11Drift -Vault $_); "$($_.name) ($(if ($kvD.Count) { 'not private' } else { 'private' }))" }) -join ', ')" 'DarkGray' }
+            elseif (@($kvOwn.others).Count) { Say "private vault: $(@($kvOwn.others) -join ', ') left alone -- not PIM's own" 'DarkGray' }
         }
     } catch { Say "  private vault not checked: $($_.Exception.Message)" 'Yellow' }
     # ---- 2g-ter. framework installer rule 11d (2026-11-04) -- THE RETURN ROUTE, REPORTED ONLY -----------------------------
@@ -1274,6 +1280,15 @@ function Send-PimUpdateOutcome {
     )
     # SCHEMA-QUIESCE-818: every exit path records its outcome HERE, so the hold on the scheduled jobs is lifted here too.
     Clear-PimUpdaterSchemaHold
+    # SHARED-IMAGE-JOB-ADOPT-1: the mid-roll marker this run set before the Manager roll is cleared HERE -- every exit path after
+    # the roll (healthy, rolled back, a job left behind) comes here. Two exceptions ($script:PimIuPhaseHold): the healthy path
+    # holds it until its revision clean-up is done (cleared at the end of the run), and a run that could not write the code
+    # version tags leaves it on (the shared job would build the code an old tag names) until the next check has written them.
+    # Only set with the adoption on; never fails the run.
+    if ($script:PimIuPhaseSet -and -not $script:PimIuPhaseHold) {
+        $script:PimIuPhaseSet = $false
+        try { $iuClr = Set-PimIuUpdaterPhase -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Phase 'idle'; Say "shared image update: mid-roll marker cleared -- $($iuClr.detail)" $(if ($iuClr.ok) { 'DarkGray' } else { 'Yellow' }) } catch { Say 'shared image update: mid-roll marker not cleared -- the next check clears it' 'Yellow' }
+    }
     if ($script:PimTelemetrySent) { return }        # one record per run, never two
     $script:PimTelemetrySent = $true
     # PRIVATE-NO-TLS-INSPECT-1 (framework point 2): an error that shows a firewall inspecting or dropping TLS (an EOF / reset
@@ -1435,7 +1450,7 @@ function Get-PimUpdaterRunRing {
 # with this job's identity -- a private registry nobody outside can read is reported too. -MaxAgeMinutes: a run that changed
 # nothing re-reads only when the recorded read is older than that. Best effort: never changes the outcome or the exit code.
 function Save-PimUpdaterRunningImages {
-    param([int]$MaxAgeMinutes = 0)
+    param([int]$MaxAgeMinutes = 0, [switch]$Quiet)   # -Quiet: recorded, its line not said (the 15-minute check stays ONE line)
     try {
         $riCs = $null; try { $riCs = Get-PimSqlConnectionString } catch { $riCs = $null }
         if (-not "$riCs".Trim()) { return }
@@ -1450,10 +1465,30 @@ function Save-PimUpdaterRunningImages {
         $riRes = @(Get-PimRegistryPruneResources -SubscriptionId $sub -ResourceGroup $rg -ApiVersion $script:PimAcaApi | Where-Object { "$($_.name)" -notmatch ' revision ' })
         $riList = @(Get-PimRunningImages -Resources $riRes -Resolve { param($i) Resolve-PimRegistryImage -Image $i })
         if (-not $riList.Count) { return }
+        # SHARED-IMAGE-JOB-ADOPT-1: the shared image-update job's own fields (its phase, result, set, error), and the Microsoft image
+        # each entry sits on -- only for exactly the image it runs, a known one kept (Merge-PimIuImageBase). Not readable = the fields
+        # stored before stay, and the next read is in an hour, like any other (the record below is written all the same).
+        $riHb = $null
+        if ($script:PimIuAdopt) { $riHb = Get-PimIuHeartbeat -Job $script:PimIuJob -Key "$($script:PimIuKey)" }
+        $riUs = Read-PimUpdateState -ConnectionString $riCs   # again: the reads above may have taken minutes -- only this step's own fields change
+        if (-not $riUs -or $riUs -is [string]) { Say 'running images: not recorded (the update state could not be read again)' 'Yellow'; return }
         $riH = [ordered]@{}; foreach ($pp in $riUs.PSObject.Properties) { $riH[$pp.Name] = $pp.Value }
+        if ($script:PimIuAdopt) {
+            $riList = @(Merge-PimIuImageBase -Items $riList -Ours @($(if ($riHb) { $riHb.runningImages }) | Where-Object { $_ }) -Previous @(Get-PimUpdateStateField -Object $riUs -Key 'runningImages' | Where-Object { $_ }))
+            $riPrev = Get-PimUpdateStateField -Object $riUs -Key 'imageUpdate'
+            $riFld = $riHb
+            if (-not $riHb -and $script:PimIuJob -and $riPrev) { $riFld = [ordered]@{}; foreach ($k in 'imageUpdatePhase', 'imageUpdateResult', 'imageUpdateSequence', 'imageUpdateError', 'imageUpdateTool') { $riFld[$k] = (Get-PimUpdateStateField -Object $riPrev -Key $k) } }
+            $riRec = ConvertTo-PimIuStateRecord -Heartbeat $riFld -StateKey (Get-PimIuStateKey -Job $script:PimIuJob -Note "$($script:PimIuNote)") -Note "$($script:PimIuNote)" -Waits @($script:PimIuWaits) -PhaseKey (Get-PimIuPhaseKey -Job $script:PimIuJob) -Refused "$($script:PimIuRefused)" -Corrected @($script:PimIuCorrected) -Previous $riPrev
+            if ("$($script:PimIuBaseWhy)") {
+                $riRec['baseWhy'] = "$($script:PimIuBaseWhy)"
+                if ("$(Get-PimUpdateStateField -Object $riPrev -Key 'baseWhy')" -cne "$($script:PimIuBaseWhy)") { Say "shared image update: the Microsoft image of a resource is not told -- $($script:PimIuBaseWhy); a known one is kept, read again within the hour" 'Yellow' }
+            }
+            $riH['imageUpdate'] = $riRec
+        }
         $riH['runningImages'] = @($riList)
-        [void](Save-PimUpdateState -ConnectionString $riCs -Record ([pscustomobject]$riH))
-        Say "running images: $(@($riList | ForEach-Object { "$($_.component)=$("$($_.digest)".Replace('sha256:', '').Substring(0, [Math]::Min(12, "$($_.digest)".Replace('sha256:', '').Length)))$(if ($_.dotnet) { " .NET $($_.dotnet)" })" }) -join '; ')" 'DarkGray'
+        $riSv = Save-PimUpdateState -ConnectionString $riCs -Record ([pscustomobject]$riH)
+        if (-not $riSv.ok) { Say "running images: not recorded ($($riSv.reason))" 'Yellow'; return }
+        if (-not $Quiet) { Say "running images: $(@($riList | ForEach-Object { "$($_.component)=$("$($_.digest)".Replace('sha256:', '').Substring(0, [Math]::Min(12, "$($_.digest)".Replace('sha256:', '').Length)))$(if ($_.dotnet) { " .NET $($_.dotnet)" })" }) -join '; ')" 'DarkGray' }
     } catch { Say "running images: not recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray' }
 }
 
@@ -1701,6 +1736,9 @@ function Invoke-PimUpdaterForceStop {
       handled (a failed stop never uses up the force) and again at the quiesce (a run that started in between).
     #>
     param([AllowEmptyString()][string]$Cs = '')
+    # SHARED-IMAGE-JOB-ADOPT-1 (owner 2026-12-15): the approved version is the code that already runs (only an image may differ) --
+    # nothing is stopped or restarted for it
+    if ($script:PimUpdateForce -and $script:PimUpdateForce.sameCode) { Say 'force: the approved version is the code this install runs -- no run is stopped' 'DarkGray'; return @{ ok = $true; stopped = @(); line = 'the same code: nothing stopped' } }
     $fsRec = $null; if ("$Cs".Trim()) { try { $fsRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames' } catch { $fsRec = $null } }
     $fsExisting = $null
     try { $fsList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $fsExisting = @(@($fsList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" }) } catch { $fsExisting = $null }
@@ -1790,6 +1828,7 @@ if (-not $sub -or -not $rg) {
 $srcUrlTpl   = "$($env:PIM_UPDATE_SOURCE_URL)".Trim()
 $targetVer   = "$($env:PIM_UPDATE_TARGET_VERSION)".Trim()
 $lastBuilt   = "$($env:PIM_UPDATE_LAST_BUILT)".Trim()
+$lastBuiltGone = $false   # its image is no longer in the registry (read right before the pull): the plan and the download then build it again
 $imageRepo   = $(if ("$($env:PIM_ImageRepo)".Trim()) { "$($env:PIM_ImageRepo)".Trim() } else { 'pim-manager' })
 
 # Self-configuring: the Manager's CURRENT image already names this environment's registry and
@@ -1802,6 +1841,41 @@ $imageRepo   = $(if ("$($env:PIM_ImageRepo)".Trim()) { "$($env:PIM_ImageRepo)".T
 $loginServer = ''
 $resolveErr  = ''
 $app = $null; $ref = $null
+# an image by digest does not say its code, and the tag invardia-code-version ALONE is never believed (Get-PimIuCodeProof has the
+# rules). What can prove it, read once per run: the image THIS execution started from + this image's VERSION file, and the
+# install's recorded release (pim.Settings 'RunningRelease', written only when the code was proven). Not readable = no proof.
+function Get-PimUpdaterCodeEvidence {
+    param([AllowEmptyString()][string]$Image = '')
+    $ev = @{ ManagerImage = $Image; OwnImage = ''; OwnVersion = ''; RecordVersion = ''; RecordUnread = $false }
+    if ($Image -notmatch '@sha256:') { return $ev }
+    $evVer = ''; try { $evVer = [IO.File]::ReadAllText((Join-Path $solRoot 'VERSION')).Trim() } catch { $evVer = '' }
+    if ($null -eq $script:PimIuOwnImage) {
+        $script:PimIuOwnImage = ''
+        $evExec = "$([Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_EXECUTION_NAME'))".Trim()
+        if ($evExec) {
+            try {
+                $evMine = @(Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$selfJob/executions" -ApiVersion $script:PimAcaApi -All | Where-Object { "$($_.name)" -eq $evExec })[0]
+                $evC = @($evMine.properties.template.containers | Where-Object { $_ })
+                if ($evC.Count -eq 1) { $script:PimIuOwnImage = "$($evC[0].image)".Trim() }
+            } catch { Say "shared image update: the image this run started from could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray' }
+        }
+    }
+    if ($null -eq $script:PimIuRecord) {
+        $script:PimIuRecord = ''; $script:PimIuRecordUnread = $true   # until it was read: a failed read proves nothing either way
+        try {
+            $evCs = "$(Get-PimSqlConnectionString)".Trim()
+            if ($evCs) { $evRaw = "$(Get-PimSqlSettingRaw -ConnectionString $evCs -Name 'RunningRelease')"; if ($evRaw.Trim()) { $script:PimIuRecord = "$(($evRaw | ConvertFrom-Json).version)".Trim() }; $script:PimIuRecordUnread = $false }
+        } catch { Say "shared image update: the recorded release could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray' }
+    }
+    $ev.OwnImage = "$($script:PimIuOwnImage)"; $ev.OwnVersion = $evVer; $ev.RecordVersion = "$($script:PimIuRecord)"; $ev.RecordUnread = [bool]$script:PimIuRecordUnread
+    return $ev
+}
+# SHARED-IMAGE-JOB-ADOPT-1: the ONE switch for the PIM side of Invardia's shared image-update job (Test-PimIuAdoptOn): on from
+# the first vendored tool version PIM runs at installs, PIM_IU_ADOPT=1 / 0 forces it. Off = every step it guards is skipped.
+$script:PimIuAdopt = Test-PimIuAdoptOn -Value "$($env:PIM_IU_ADOPT)" -ToolVersion (Get-PimIuToolVersion)
+$script:PimIuJob = $null; $script:PimIuKey = ''; $script:PimIuNote = ''; $script:PimIuPhaseHold = $false; $script:PimIuCorrected = @(); $script:PimIuRefused = ''; $script:PimIuSameCode = $false
+$script:PimIuOwnImage = $null; $script:PimIuRecord = $null; $script:PimIuRecordUnread = $false; $script:PimIuOld = $null; $script:PimIuWaits = @(); $script:PimIuFloor = ''   # what proves the code of a Manager image by digest (Get-PimUpdaterCodeEvidence)
+$script:PimIuKeep = ''; $script:PimIuKeepVersion = ''; $script:PimIuManagerImage = ''   # the Manager's image when this run started; kept as the target or not
 try {
     $app = Get-PimAcaApp -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
     # A LEFTOVER of the retired sign-in front (a second container) never stops the update: the Manager's container is the
@@ -1809,12 +1883,24 @@ try {
     if (-not $container -and @(@($app.properties.template.containers) | Where-Object { $_ }).Count -gt 1) { $mcPick = Get-PimAcaManagerContainer -App $app -ContainerName ''; if ($mcPick) { $container = "$($mcPick.name)" } }
     $cur = Get-PimAcaAppImage -App $app -ContainerName $container
     $ref = Split-PimImageReference -Image "$cur"
+    $script:PimIuManagerImage = "$cur"
     if ($ref) {
         $loginServer = $ref.loginServer
         if ($ref.repository) { $imageRepo = $ref.repository }
         # §71.43 -- what this environment was RUNNING when the update run started. Recorded so a
         # failed/no-op run still says which version it was looking at.
-        $script:PimRunningVersion = "$($ref.tag)"
+        # SHARED-IMAGE-JOB-ADOPT-1: with the adoption on, an image with no version tag (the shared job puts images on by digest)
+        # is read from the Manager's invardia-code-version tag. Off = the image tag, as before.
+        # Not proven = the version is NOT KNOWN (''): the plan is then measured against the highest code this install is known to have
+        # had ($script:PimIuFloor) -- never a downgrade, and the next full run puts the approved release on by its version tag.
+        $iuEv = @{}
+        if ($script:PimIuAdopt) {
+            $iuEv = Get-PimUpdaterCodeEvidence -Image "$cur"
+            # only while the code is NOT known: beside a proven one a recorded release could only be wrong (and hold updates back)
+            if (-not (Get-PimIuCodeProof -Tags $app.tags -ImageTag "$($ref.tag)" @iuEv).version) { $script:PimIuFloor = Get-PimIuCodeFloor -OwnVersion "$($iuEv.OwnVersion)" -RecordVersion "$($iuEv.RecordVersion)" }
+        }
+        if ($script:PimIuAdopt) { $script:PimRunningVersion = Get-PimIuRunningCodeVersion -Tags $app.tags -ImageTag "$($ref.tag)" -Adopt $true @iuEv; $ref.tag = "$($script:PimRunningVersion)" }
+        else { $script:PimRunningVersion = "$($ref.tag)" }
     }
     else { $resolveErr = "the Manager's image ('$cur') names no registry" }
 } catch { $resolveErr = "$($_.Exception.Message)" }
@@ -1942,7 +2028,7 @@ function Get-PimUpdateNowPatchApproval {
     try {
         $ringN = -1; if (-not [int]::TryParse($ring, [ref]$ringN) -or $ringN -lt 0 -or $ringN -gt 3) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- no update ring ('$ring'); not started" } }
         $b = ''; try { $b = "$(Get-PimSqlSetting -ConnectionString $Cs -Name 'LicenceRequestBaseUrl')".Trim() } catch { }
-        $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
+        $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)", "$($script:PimIuFloor)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
         $dArgs = @{ RunningVersion = "$($script:PimRunningVersion)"; Ring = $ringN; HighestKnownVersion = $(if ($hk.Count) { "$($hk[0])" } else { '' })
                     AllowDowngrade = ("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1'); AllowMajor = ("$($env:PIM_UPDATE_ALLOW_MAJOR)".Trim() -eq '1') }
         if ($updSource -eq 'invardia') {
@@ -2043,6 +2129,76 @@ try {
 # set time, taken back by that job. The updater no longer puts the Support app into the SQL admin GROUP (and since framework
 # G5a, 3.1.26, it holds no PIM-for-Groups right to do so -- the step could only refuse); its library is deleted.
 
+function Enter-PimUpdaterSharedImageRoll {
+    <#
+      Before anything that writes an image: the mid-roll marker on this job, READ BACK -- then, with the shared job held off by it,
+      the Manager and the shared job are read AGAIN (minutes may have passed since this run planned) and Get-PimIuRollDecision
+      decides on what is true now. No marker, or no second read, at an install that has the shared job = nothing is written
+      (failed = $true): two writers would undo each other. -> @{ go; failed; same; keep; reason }
+    #>
+    param([AllowEmptyString()][string]$TargetVersion = '', [AllowEmptyString()][string]$TargetImage = '', [switch]$ConvergeOnly)
+    $o = @{ go = $true; failed = $false; same = $false; keep = ''; reason = ''; known = $true }
+    if ($script:PimIuAdopt -and $selfJob) {
+        $script:PimIuPhaseSet = $true
+        $erSet = $null
+        try { $erSet = Set-PimIuUpdaterPhase -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Phase 'rolling' } catch { $erSet = [pscustomobject]@{ ok = $false; detail = "$((("$($_.Exception.Message)") -split "`n")[0])" } }
+        Say "shared image update: mid-roll marker $(if ($erSet.ok) { 'set' } else { 'NOT set' }) -- $($erSet.detail)" $(if ($erSet.ok) { 'DarkGray' } else { 'Yellow' })
+        try {
+            $erRead = { try { Invoke-PimArm -Method GET -ApiVersion $script:PimAcaApi -Path (Get-PimIuResourceId -SubscriptionId $sub -ResourceGroup $rg -Kind job -Name (Get-PimIuDefaultJobName)) } catch { if ("$($_.Exception.Message)" -match '(?i)HTTP 404|NotFound') { $null } else { throw } } }
+            $erJob = & $erRead
+            # the shared job reads the marker right before each of its writes: one already on its way lands before the second read
+            if ($erJob -and (Test-PimIuMidSwap -Job $erJob)) { Start-Sleep -Seconds 30; $erJob = & $erRead }
+            if ($erJob) { $script:PimIuJob = $erJob }
+            $erApp = Get-PimAcaApp -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
+            $erImg = "$(Get-PimAcaAppImage -App $erApp -ContainerName $container)"
+            if (-not $erImg) { throw 'the Manager names no image' }
+            $erEv = Get-PimUpdaterCodeEvidence -Image $erImg
+            $erCode = Get-PimIuRunningCodeVersion -Tags $erApp.tags -ImageTag "$((Split-PimImageReference -Image $erImg).tag)" -Adopt $true @erEv
+            $script:PimIuManagerImage = $erImg; $o.known = [bool](ConvertTo-PimIuCodeVersion -Value $erCode)
+            if ($erJob -and -not $erSet.ok) { $o.go = $false; $o.failed = $true; $o.reason = "the mid-roll marker could not be written and read back ($($erSet.detail)) -- nothing is rolled while the shared image-update job may write the same apps and jobs" }
+            else { $erD = Get-PimIuRollDecision -ManagerImage $erImg -RunningCode $erCode -TargetVersion $TargetVersion -TargetImage $TargetImage -Job $erJob -ConvergeOnly:$ConvergeOnly -CodeUnread:([bool]$erEv.RecordUnread); $o.go = $erD.go; $o.same = $erD.same; $o.keep = $erD.keep; $o.reason = $erD.reason }
+        } catch { $o.go = $false; $o.failed = $true; $o.reason = "what runs now could not be read again ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing is rolled on what was read earlier" }
+    }
+    return $o
+}
+
+function Invoke-PimUpdaterMarkedWrite {
+    <#
+      A write OUTSIDE the roll that sends a WHOLE template (-Write): it carries the image that was read, so with the shared
+      image-update job swapping in between it would put the old image back. Adoption on: never while another updater run works (asked
+      again every 30 s, -Tries times) or the shared job is between its swap and its proof, and behind the mid-roll marker, which
+      goes again at once. Not possible = THROWS the reason, nothing written. Adoption off, or inside the roll (its marker stands) =
+      the write, as it is.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Write, [int]$Tries = 1)
+    if (-not $script:PimIuAdopt -or $script:PimIuPhaseSet) { return (& $Write) }
+    for ($mwN = 1; ; $mwN++) {
+        $mwEx = ConvertTo-PimUpdateNowExecutions -Items (Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$selfJob/executions" -ApiVersion $script:PimAcaApi -All)
+        if ((Get-PimUpdateNowOtherRunning -Executions $mwEx -OwnExecution "$([Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_EXECUTION_NAME'))") -ne $true) { break }
+        if ($mwN -ge $Tries) { throw 'another updater run works on this install -- the next check does it' }
+        Start-Sleep -Seconds 30
+    }
+    $mwIn = Enter-PimUpdaterSharedImageRoll -ConvergeOnly
+    try {
+        if (-not $mwIn.go) { throw "$($mwIn.reason) -- the next check does it" }
+        return (& $Write)
+    } finally {
+        if ($script:PimIuPhaseSet) {
+            $script:PimIuPhaseSet = $false
+            $mwClr = Set-PimIuUpdaterPhase -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Phase 'idle'
+            if (-not $mwClr.ok) { Say "shared image update: mid-roll marker not cleared ($($mwClr.detail)) -- the next check clears it" 'Yellow' }
+        }
+    }
+}
+function Invoke-PimUpdaterManagerPatch {
+    <# The Manager's template outside the roll (24x7 / on demand), read before the marker stood: written only when the image it carries
+       is still the one the Manager runs (read again behind the marker, Invoke-PimUpdaterMarkedWrite). #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][object]$Body)
+    Invoke-PimUpdaterMarkedWrite -Write {
+        if ($script:PimIuAdopt -and @(@($Body.properties.template.containers) | ForEach-Object { "$($_.image)" }) -cnotcontains "$($script:PimIuManagerImage)") { throw 'the Manager got another image meanwhile -- the next check does it' }
+        Invoke-PimArm -Method PATCH -Path $Path -Body $Body
+    }
+}
 # ---- 2-ao. WEBAPP-ONDEMAND-1 points 2 + 5 / WEBAPP-ALWAYSON-APPLY-1 (owner 2026-11-29 / 2026-12-04) -- 24x7 OR ON DEMAND ------
 # The UPDATER applies the choice; the web identity only stores it (pim.Settings 'WebAppAlwaysOn', Settings page). Order: the
 # setting, else the app's tag invardia-webapp-alwayson (the install parameter), else the product default = ON DEMAND (min
@@ -2058,7 +2214,7 @@ try {
         $aoSet = $null; $aoRead = $true
         if ("$aoCs".Trim()) { try { $aoSet = Get-PimSqlSettingRaw -ConnectionString $aoCs -Name (Get-PimWebAppAlwaysOnSettingName) } catch { $aoRead = $false; Say "  web app 24x7 / on demand: the setting could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing changed this run" 'Yellow' } }
         if ($aoRead) {
-            $aoArm = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
+            $aoArm = { param($m, $p, $b) if ($m -eq 'PATCH') { Invoke-PimUpdaterManagerPatch -Path $p -Body $b } elseif ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
             $ao = Invoke-PimWebAppAlwaysOnApply -SubscriptionId $sub -ResourceGroup $rg -AppName $managerApp -Arm $aoArm -Setting $aoSet -ApiVersion $script:PimAcaApi
             if ($ao.changed -or -not $ao.ok) {
                 Say "web app: $($ao.detail)" $(if (-not $ao.ok) { 'Yellow' } else { 'Cyan' })
@@ -2273,6 +2429,85 @@ if ($updSource -eq 'invardia') {
     }
 }
 
+# ---- 2-iu. SHARED-IMAGE-JOB-ADOPT-1 -- INVARDIA'S SHARED IMAGE-UPDATE JOB AT THIS INSTALL (only with the adoption on) -----------
+# Every run, the 15-minute check too, and again after a roll (3-iu): the tags on every resource, the job caj-pim-image-patch made /
+# put right / re-pointed at the image the Manager runs (engine/_shared/PIM-SharedImageJob.ps1 has the rules), a mid-roll marker a
+# crashed run left on this job cleared -- only when no other updater execution runs and every code version tag is right -- and
+# the job's heartbeat fields stored when its state changed (at most hourly otherwise). A 15-minute check says nothing when there
+# is nothing to say. Never fails, delays or changes the update.
+function Invoke-PimUpdaterSharedImageStep {
+    param([string]$When = 'this run', [switch]$Quiet, [switch]$AfterRoll)
+    if ($script:PimIuAdopt) {
+        try {
+            $iuExecs = $unExecs   # an install still on its nightly-only cron has not read them above
+            if (-not $AfterRoll -and $null -eq $iuExecs) { try { $iuExecs = ConvertTo-PimUpdateNowExecutions -Items (Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$selfJob/executions" -ApiVersion $script:PimAcaApi) } catch { $iuExecs = $null } }
+            $iuOther = $(if ($AfterRoll) { $false } else { Get-PimUpdateNowOtherRunning -Executions $iuExecs -OwnExecution $unOwnExec })
+            if ($iuOther -eq $true) { if (-not $Quiet) { Say 'shared image update: another updater execution runs -- it does this' 'DarkGray' }; return }
+            if (-not (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue)) {
+                . (Join-Path $solRoot 'engine\_shared\PIM-LicenceRequest.ps1')
+                . (Join-Path $solRoot 'engine\_shared\PIM-InvardiaUpdate.ps1')
+            }
+            # the key: a store that cannot be read is 'unknown' (nothing is made or removed on it), never 'none'
+            $iuCs = "$(Get-PimUpdaterStoreCsHealed)".Trim(); $iuKey = ''; $iuKs = 'unknown'
+            if ($iuCs) {
+                try {
+                    [void](Get-PimSqlSettingRaw -ConnectionString $iuCs -Name 'InvardiaInstallKey')
+                    $iuKey = "$(Resolve-PimInvardiaInstallKey -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $iuCs -Name $n })".Trim()
+                    $iuKs = $(if ($iuKey) { 'present' } else { 'none' })
+                } catch { $iuKey = ''; $iuKs = 'unknown' }
+            }
+            $iuApp = Get-PimAcaApp -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
+            $iuImg = "$(Get-PimAcaAppImage -App $iuApp -ContainerName $container)"
+            $iuRef = Split-PimImageReference -Image $iuImg
+            $iuEv2 = Get-PimUpdaterCodeEvidence -Image $iuImg
+            $iuPf = Get-PimIuCodeProof -Tags $iuApp.tags -ImageTag "$($iuRef.tag)" @iuEv2
+            $iuCode = "$($iuPf.version)"
+            # the recorded release: written only from a proof that is not the record itself
+            $iuC3 = ConvertTo-PimIuCodeVersion -Value $iuCode
+            if ($iuCs -and $iuC3 -and $iuPf.source -in @('image', 'updater')) {
+                $iuRr = ''; try { $iuRr = "$((Get-PimSqlSettingRaw -ConnectionString $iuCs -Name 'RunningRelease' | ConvertFrom-Json).version)" } catch { $iuRr = '' }
+                if ($iuRr -cne $iuC3) { try { Set-PimSqlSetting -ConnectionString $iuCs -Name 'RunningRelease' -ValueJson (ConvertTo-Json -InputObject ([ordered]@{ version = $iuC3; provenBy = "$($iuPf.source)"; atUtc = [datetime]::UtcNow.ToString('o') }) -Compress) } catch { Say "shared image update: the running release was not recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow' } }
+                $script:PimIuRecord = $iuC3
+            }
+            $iuKv = { param($m, $u, $b) if ($null -ne $b) { Invoke-PimRest -Method $m -Url $u -Body $b -Resource 'https://vault.azure.net' -MaxRetry 2 } else { Invoke-PimRest -Method $m -Url $u -Resource 'https://vault.azure.net' -MaxRetry 2 } }
+            $script:PimIuOld = $null
+            if ($iuCs) { try { $script:PimIuOld = Get-PimUpdateStateField -Object (Read-PimUpdateState -ConnectionString $iuCs) -Key 'imageUpdate' } catch { $script:PimIuOld = $null } }
+            $iuRes = Invoke-PimIuConverge -Record $script:PimIuOld -CodeUnread:([bool]$iuPf.unread) -SubscriptionId $sub -ResourceGroup $rg -UpdaterJobName "$selfJob" -ManagerImage $iuImg -RunningCode $iuCode -Ring $ring -Source $updSource `
+                         -KeyState $iuKs -Key $iuKey -AgentPool "$($env:PIM_ACR_AGENT_POOL)" -Kv $iuKv
+            # a 15-minute check says a change at once, and why there is no job only when that is news (or hourly)
+            $iuNote = $(if ($iuRes.state -in @('none', 'error')) { "$($iuRes.detail)" } else { '' })
+            $iuDue = $false
+            $iuOld = $script:PimIuOld
+            if (-not $AfterRoll -and $iuCs) { $iuDue = Test-PimIuStateDue -Stored $iuOld -StateKey (Get-PimIuStateKey -Job $iuRes.job -Note $iuNote) }
+            foreach ($l in @($iuRes.lines)) { if (-not $Quiet -or $l.level -eq 'changed' -or ($l.level -eq 'warn' -and $iuDue)) { Say "shared image update ($When): $($l.text)" $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) } }
+            $script:PimIuJob = $iuRes.job; $script:PimIuKey = $iuKey
+            $script:PimIuNote = $iuNote
+            if (@($iuRes.corrected).Count) { $script:PimIuCorrected = @($iuRes.corrected); $iuDue = $true }
+            $script:PimIuRefused = "$($iuRes.refused)"
+            $script:PimIuWaits = @(@($iuRes.waits) | Where-Object { $_ -in @('IU_STAGE', 'IU_CHANNEL', 'IU_IMAGE_MAP') })
+            if ("$($iuOld.refused)" -cne $script:PimIuRefused -or "$($iuOld.waits)" -cne ($script:PimIuWaits -join ', ') -or "$($iuOld.phaseKey)" -cne (Get-PimIuPhaseKey -Job $iuRes.job)) { $iuDue = $true }
+            if ($AfterRoll) { if (-not $iuRes.tagsOk) { $script:PimIuPhaseHold = $true; Say 'shared image update: the mid-roll marker stays on until the code version tags are written (the next check)' 'Yellow' } }
+            elseif ($selfJob -and $iuRes.tagsOk) {
+                $iuSelf = Invoke-PimArm -Method GET -ApiVersion $script:PimAcaApi -Path (Get-PimIuResourceId -SubscriptionId $sub -ResourceGroup $rg -Kind job -Name $selfJob)
+                $iuPh = Get-PimIuTagValue -Tags $iuSelf.tags -Name (Get-PimIuTagNames).phase
+                # the executions again, right before it is cleared: a run that started meanwhile may have set it (this step takes a while)
+                $iuNow = $null
+                if (Test-PimIuPhaseStale -Phase $iuPh -OtherRunning $iuOther -RunStartUtc $script:PimUpdateStartedUtc) {
+                    try { $iuNow = Get-PimUpdateNowOtherRunning -OwnExecution $unOwnExec -Executions (ConvertTo-PimUpdateNowExecutions -Items (Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$selfJob/executions" -ApiVersion $script:PimAcaApi)) } catch { $iuNow = $null }
+                }
+                if (Test-PimIuPhaseStale -Phase $iuPh -OtherRunning $iuNow -RunStartUtc $script:PimUpdateStartedUtc) {
+                    $iuClr = Set-PimIuUpdaterPhase -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Phase 'idle'
+                    Say "shared image update: a mid-roll marker ('$iuPh') no run owns -- $($iuClr.detail)" $(if ($iuClr.ok) { 'DarkGray' } else { 'Yellow' })
+                }
+            }
+            if ($iuDue) { Save-PimUpdaterRunningImages -Quiet:$Quiet }
+        } catch {
+            if ($AfterRoll) { $script:PimIuPhaseHold = $true }   # the tags are not known to be right: the marker stays on
+            Say "shared image update ($When): not checked ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow'
+        }
+    }
+}
+Invoke-PimUpdaterSharedImageStep -When $(if ($unKind.kind -eq 'quick') { '15-minute check' } else { "$($unKind.kind) run" }) -Quiet:($unKind.kind -eq 'quick')
 if ($unKind.kind -eq 'quick') {
     $unCs = Get-PimUpdaterStoreCsHealed
     # STUCK-RUN-TELEMETRY-1 (3) (owner 2026-11-28): every 15 minutes, not only while an update waits -- silent when nothing has
@@ -2445,7 +2680,8 @@ if ($unKind.kind -eq 'quick') {
         # UPDATE-NOW-FORCE-1 step 1: a force stops every running PIM run and goes on only when they are confirmed ended -- BEFORE
         # the signal is marked handled, so a stop that fails never uses up the force (the next 15-minute slot tries again).
         if ($unQ.force) {
-            $script:PimUpdateForce = [pscustomobject]@{ reason = "$($unQ.forceReason)"; overriddenHold = [bool]$unQ.overriddenHold; raisedAt = $unQ.signal.raisedAt }
+            $script:PimUpdateForce = [pscustomobject]@{ reason = "$($unQ.forceReason)"; overriddenHold = [bool]$unQ.overriddenHold; raisedAt = $unQ.signal.raisedAt
+                                                       sameCode = [bool]((ConvertTo-PimIuCodeVersion -Value "$($unAp.version)") -and (ConvertTo-PimIuCodeVersion -Value "$($unAp.version)") -ceq (ConvertTo-PimIuCodeVersion -Value "$($script:PimRunningVersion)")) }
             $unFs = Invoke-PimUpdaterForceStop -Cs $unCs
             if (-not $unFs.ok) { exit 0 }
         }
@@ -2494,7 +2730,11 @@ if (-not $script:PimBuildPoolNone) {
         }
     }
 }
-if (-not $script:PimBuildPoolNone) {
+# SHARED-IMAGE-JOB-ADOPT-1: the shared image-update job raised the pool for its own build and sets it back itself -- left alone then
+$bpShared = $false
+if ($script:PimIuAdopt) { $bpShared = Test-PimIuPoolInUse -Job $script:PimIuJob }
+if ($bpShared) { Say 'build pool: not checked -- the shared image update is using it' 'DarkGray' }
+elseif (-not $script:PimBuildPoolNone) {
     try {
         $bpName = "$($env:PIM_ACR_AGENT_POOL)".Trim()
         $bpReg = $(if ($loginServer) { Split-PimImageReference -Image "$loginServer/x:y" } else { $null })
@@ -2661,9 +2901,15 @@ if ($updFrozen) {
     $seqRes = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring -Kind $(if ($invCommunity) { 'community' } else { 'code' })
     $script:PimInvardiaApplied = [int]$seqRes.applied
     Say "Invardia replay watermark: $($seqRes.reason)" 'DarkGray'
+    # SHARED-IMAGE-JOB-ADOPT-1: "already built here" counts only while the image is still in the registry (the shared job cleans it up
+    # too): gone = fetched and built again, never a roll to an image that is not there. The Manager running it = it is there.
+    if ($script:PimIuAdopt -and $lastBuilt -and (ConvertTo-PimIuCodeVersion -Value $lastBuilt) -cne (ConvertTo-PimIuCodeVersion -Value "$($script:PimRunningVersion)")) {
+        $lbNow = Resolve-PimLastBuiltVersion -LastBuiltVersion $lastBuilt -LoginServer $loginServer -Repository $imageRepo
+        $lastBuiltGone = [bool](-not $lbNow.version); if ($lbNow.detail) { Say "registry: $($lbNow.detail)" 'Yellow' }
+    }
     # The highest version this environment is known to have reached: a manifest below it is AHEAD (nothing fetched).
     $highestKnown = ''
-    $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
+    $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)", "$($script:PimIuFloor)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
     if ($hk.Count) { $highestKnown = "$($hk[0])" }
     $allowMajor = ("$($env:PIM_UPDATE_ALLOW_MAJOR)".Trim() -eq '1')   # PUB-8: the owner's planned major, for one run
     # RING-AUTHORITY-1 4(c): a MALFORMED head answer (a 200 without a usable ring) changes nothing this run -- no update, no
@@ -2702,7 +2948,7 @@ if ($updFrozen) {
     }
     if ($invCommunity) {
         $t = Get-PimInvardiaCommunityTarget -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
-                -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $lastBuilt -Ring $ring `
+                -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $(if ($lastBuiltGone) { '' } else { $lastBuilt }) -Ring $ring `
                 -HighestKnownVersion $highestKnown -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
                 -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
                 -SecurityOnly:([bool]($script:PimHeldSecPatch -and $script:PimHeldSecPatch.apply))   # SEC-LANE-HOLD-1: held = the image-only patch only
@@ -2711,7 +2957,7 @@ if ($updFrozen) {
     # for exactly that ring and the signed manifest must name it. UPDATE-RETRY-AFTER-1: the nightly run's pull + archive wait.
     $t = Get-PimInvardiaUpdateTarget -Http { param($m, $u, $b, $h) Invoke-PimLicenceHttp -Method $m -Url $u -Body $b -Headers $h } `
             -InstallKey $invKey -InstallId $invId -LicenceText $licText -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
-            -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $lastBuilt -Ring $ring `
+            -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $(if ($lastBuiltGone) { '' } else { $lastBuilt }) -Ring $ring `
             -UnprovenLegacySequence ([int]$seqRes.unprovenLegacy) -HighestKnownVersion $highestKnown `
             -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
             -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
@@ -2794,7 +3040,19 @@ if ($updFrozen) {
 # PIM_UPDATE_SOURCE=pim-src / blob is REFUSED above (Resolve-PimUpdateSourceMode), before anything is fetched.
 
 $plan = Get-PimUpdateSourcePlan -TargetVersion $targetVer -SourceUrlTemplate $srcUrlTpl `
-                                -LastBuiltVersion $lastBuilt -LoginServer $loginServer -Repository $imageRepo
+                                -LastBuiltVersion $(if ($lastBuiltGone) { '' } else { $lastBuilt }) -LoginServer $loginServer -Repository $imageRepo
+# SHARED-IMAGE-JOB-ADOPT-1: the ring approves the code this install already runs, and the shared job put a newer Microsoft image
+# under it -- the target is that running image (nothing built, nothing rolled back to the release's own image; a job left on
+# another image is moved to it). Get-PimIuKeepImage ('' = the plan stands). While the shared job is between its swap and its proof
+# the images are its own to move or put back: this run then leaves them (the next nightly run converges).
+if ($script:PimIuAdopt -and $plan.action -ne 'none') {
+    $script:PimIuKeep = Get-PimIuKeepImage -ManagerImage $script:PimIuManagerImage -RunningCode "$($script:PimRunningVersion)" -TargetVersion "$($plan.version)" -TargetImage "$($plan.image)"
+    if ($script:PimIuKeep) {
+        $script:PimIuKeepVersion = ConvertTo-PimIuCodeVersion -Value "$($script:PimRunningVersion)"
+        $plan.action = $(if (Test-PimIuMidSwap -Job $script:PimIuJob) { 'none' } else { 'roll' }); $plan.image = $script:PimIuKeep
+        $plan.reason = "$($plan.version) already runs here, on a newer Microsoft image -- kept$(if ($plan.action -eq 'none') { '; the shared image update is still proving it' })"
+    }
+}
 
 if ($plan.action -eq 'none') {
     Say "plan: $($plan.action) -- $($plan.reason)" 'DarkGray'
@@ -2819,6 +3077,9 @@ if ($plan.action -eq 'none') {
 # WHETHER this environment moves (Sec.60, untouched above); this decides only that it never moves
 # DOWN on its own. PIM_UPDATE_ALLOW_DOWNGRADE=1 is the operator's way back, and it is stated loudly.
 $runningVer = if ($ref) { "$($ref.tag)" } else { '' }
+# SHARED-IMAGE-JOB-ADOPT-1: the running code is not proven (an image by digest) -- measured against the highest code this install is
+# known to have had; a newer release goes on, an older one never does
+if (-not $runningVer -and "$($script:PimIuFloor)") { $runningVer = "$($script:PimIuFloor)"; Say "the code version of the running image is not proven -- the approved release is compared with $runningVer, the highest this install is known to have had" 'Yellow' }
 $dg = Get-PimUpdateDowngradeDecision -TargetVersion "$($plan.version)" -RunningVersion $runningVer `
           -LastBuiltVersion $lastBuilt -LastGoodImage "$($env:PIM_UPDATE_LAST_GOOD)" -Ring $ring `
           -AllowDowngrade:(("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -or [bool]$script:PimInvardiaRollbackMarked) -UpdateJobName $selfJob
@@ -2844,7 +3105,14 @@ if ($isAhead) {
     Say "  It takes the ring's next release once that is newer than $aheadFrom." 'DarkGray'
     # 100.40: no version moves, but the install defaults still converge (sizing, database, 2d) -- an environment kept ahead
     # of its ring used to exit before any of that ran, so it never got them.
+    # SHARED-IMAGE-JOB-ADOPT-1: its steps write job definitions with the image they read: behind the mid-roll marker, and never while
+    # the shared job proves a newer image (the next run does it)
+    $iuHold = $null
+    if ($script:PimIuAdopt) { $iuHold = Enter-PimUpdaterSharedImageRoll -ConvergeOnly }
+    if ($iuHold -and -not $iuHold.go) { Say "  install defaults: not converged this run -- $($iuHold.reason)" 'Yellow' }
+    else {
     Invoke-PimUpdaterConvergeStep -When 'ahead of the ring'   # ... which also runs the web identity trim (2h) on this exit
+    }
     Send-PimUpdateOutcome -Action 'none' -Outcome 'ahead'
     Save-PimUpdaterRunningImages -MaxAgeMinutes 360   # SEC-LANE-1
     Save-PimUpdaterRevisions -MaxAgeMinutes 360       # SEC-PATCH-PIPELINE-1 pt 6
@@ -2877,6 +3145,7 @@ function Stop-PimUpdaterIfSuperseded {
         $nowApp = Get-PimAcaApp -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
         $nowRef = Split-PimImageReference -Image "$(Get-PimAcaAppImage -App $nowApp -ContainerName $container)"
         if ($nowRef) { $nowVer = "$($nowRef.tag)" }
+        if ($nowRef -and $script:PimIuAdopt) { $nowEv = Get-PimUpdaterCodeEvidence -Image "$(Get-PimAcaAppImage -App $nowApp -ContainerName $container)"; $nowVer = Get-PimIuRunningCodeVersion -Tags $nowApp.tags -ImageTag $nowVer -Adopt $true @nowEv }
     } catch { return }
     $sd = Get-PimUpdateSupersededDecision -TargetVersion "$($plan.version)" -StartVersion $runningVer -NowRunningVersion $nowVer
     if (-not $sd.superseded) { return }
@@ -2953,8 +3222,9 @@ if ($plan.action -eq 'build') {
         # Remember it, so tomorrow night is a roll and not another build. Takes effect on the NEXT
         # run by the same rule the self-stamp does -- this run already knows what it built.
         try {
-            [void](Set-PimAcaJobEnvValue -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob `
-                     -VariableName 'PIM_UPDATE_LAST_BUILT' -Value $plan.version)
+            $lbWrite = { [void](Set-PimAcaJobEnvValues -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob `
+                     -Values ([ordered]@{ 'PIM_UPDATE_LAST_BUILT' = "$($plan.version)" })) }
+            if ($script:PimIuAdopt) { Invoke-PimUpdaterMarkedWrite -Tries 6 -Write $lbWrite } else { & $lbWrite }
         } catch { Say "  could not record the built version (it will rebuild next run): $($_.Exception.Message)" 'Yellow' }
     } finally {
         Remove-Item -LiteralPath $ctx -Force -ErrorAction SilentlyContinue
@@ -2967,6 +3237,12 @@ if (-not $targetImg) {
     Say 'no target image could be resolved -- refusing to guess.' 'Red'
     Send-PimUpdateOutcome -Action 'failed' -Outcome 'failed' -ErrorText 'no target image could be resolved'
     exit 2
+}
+# SHARED-IMAGE-JOB-ADOPT-1: this image waits for its roll (maybe for days, behind a running job): marked on this job, so the shared
+# job's registry clean-up keeps it. The tag goes when the Manager runs it (Invoke-PimIuConverge, every run).
+if ($script:PimIuAdopt -and -not $script:PimIuKeep -and $targetImg -notmatch '@' -and $targetImg -cne "$($script:PimIuManagerImage)") {
+    $iuPd = Set-PimIuResourceTags -SubscriptionId $sub -ResourceGroup $rg -Kind job -Name $selfJob -Tags ([ordered]@{ ((Get-PimIuTagNames).pending) = $targetImg })
+    if (-not $iuPd.ok) { Say "shared image update: $targetImg not marked as waiting for its roll ($($iuPd.detail)) -- it is built again if a clean-up takes it" 'Yellow' }
 }
 # UPDATE-SUPERSEDED-1: the last read before any schema or container moves
 Stop-PimUpdaterIfSuperseded -Stage 'before the roll'
@@ -3055,7 +3331,9 @@ if ($storeHeal.source -eq 'manager') {
     Set-Variable -Name 'PIM_SqlServer' -Scope Global -Value "$($storeHeal.server)"
     if ("$($storeHeal.database)".Trim()) { Set-Variable -Name 'PIM_SqlDatabase' -Scope Global -Value "$($storeHeal.database)" }
     Say "  store self-heal: $($storeHeal.reason)" 'Yellow'
-    $saved = Save-PimUpdaterStoreSettings -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Writes $storeHeal.persist
+    $ssWrite = { Save-PimUpdaterStoreSettings -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Writes $storeHeal.persist }
+    if ($script:PimIuAdopt) { try { $saved = Invoke-PimUpdaterMarkedWrite -Tries 2 -Write $ssWrite } catch { $saved = [pscustomobject]@{ ok = $false; written = @(); reason = "$($_.Exception.Message)" } } }
+    else { $saved = & $ssWrite }
     if ($saved.ok) { Say "  store settings recorded on $selfJob ($(@($saved.written) -join ', ')) -- the next run needs no copy" 'DarkGray' }
     else { Say "  NOTE: could not record the store settings on $selfJob ($($saved.reason)); this run continues with the copied values and the next run copies them again." 'Yellow' }
 } elseif ($storeHeal.source -eq 'job' -and "$($storeHeal.database)".Trim() -and -not "$($global:PIM_SqlDatabase)".Trim()) {
@@ -3353,6 +3631,34 @@ try {
 # ---- 0-esb. ENV-SUPERADMIN-BIND-1 -- the PIM_SuperAdmins binding is written BEFORE the Manager rolls, so the new Manager
 # (which grants env SuperAdmin on the bound object id only) never starts without it. Inert for the running old Manager.
 if (Get-Command Invoke-PimUpdaterEsbStep -ErrorAction SilentlyContinue) { Invoke-PimUpdaterEsbStep -When 'before the roll' }
+# ---- 0-iu. SHARED-IMAGE-JOB-ADOPT-1 -- THE MID-ROLL MARKER, SET BEFORE THE FIRST RESOURCE MOVES (adoption on only) --------------
+# invardia-updater-phase = 'rolling' on this job: Invardia's shared image-update job waits while it is set, so the two never
+# write the same resources at once. Cleared ('idle') in Send-PimUpdateOutcome on every failure exit, on the healthy path after
+# the revision clean-up.
+# Then what runs is read AGAIN: a swap that landed since this run planned is kept, never rolled back; one still being proven ends
+# this run (nothing moves, the next run looks again).
+$iuWriteCode = ''
+if ($script:PimIuAdopt) {
+    $iuEnter = Enter-PimUpdaterSharedImageRoll -TargetVersion "$($plan.version)" -TargetImage $targetImg
+    if (-not $iuEnter.go) {
+        Say "nothing rolled: $($iuEnter.reason)" 'Yellow'
+        if ($iuEnter.failed) {
+            Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText "nothing rolled: $($iuEnter.reason)"
+            exit 1
+        }
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'ok'
+        exit 0
+    }
+    # (the code of the replaced image not known = its runs cannot be judged: none is stopped for its image)
+    $script:PimIuSameCode = [bool]($iuEnter.same -or -not $iuEnter.known)
+    $script:PimIuKeep = "$($iuEnter.keep)"
+    if ($script:PimIuKeep) {
+        $script:PimIuKeepVersion = ConvertTo-PimIuCodeVersion -Value "$($plan.version)"
+        if ($script:PimIuKeep -cne $targetImg) { Say "the install runs a newer Microsoft image under the same code $($script:PimIuKeepVersion) -- kept: $($script:PimIuKeep)" 'Cyan'; $targetImg = $script:PimIuKeep }
+    }
+    # the code every write below puts on: invardia-code-version goes out IN the image's own write
+    $iuWriteCode = ConvertTo-PimIuCodeVersion -Value "$($plan.version)"
+}
 # ---- 1. the Manager ---------------------------------------------------------------------------
 Say "rolling $managerApp -> $targetImg"
 # PIM 100.114 (framework 12.16 CONVERGE-DEFAULTS): the roll is a read-modify-write of the WHOLE template -- whatever size
@@ -3361,7 +3667,7 @@ Say "rolling $managerApp -> $targetImg"
 # restart, never an image PATCH followed by a size PATCH (the second is refused 409 OperationInProgress).
 $mgrSizeEnv = @{}; foreach ($ev in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $mgrSizeEnv["$($ev.Key)"] = "$($ev.Value)" }
 $roll = Invoke-PimAcaRoll -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -Image $targetImg `
-                          -ContainerName $container -Resize { param($rzContainer, $rzApp) Get-PimManagerAppResize -Container $rzContainer -App $rzApp -Environment $mgrSizeEnv } -HealthCheck {
+                          -ContainerName $container -Resize { param($rzContainer, $rzApp) Get-PimManagerAppResize -Container $rzContainer -App $rzApp -Environment $mgrSizeEnv } -CodeVersion $iuWriteCode -HealthCheck {
     # Healthy = the app provisioned AND has an active revision the platform reports as running.
     $rev = Get-PimAcaActiveRevision -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
     if (-not $rev) { return $false }
@@ -3462,7 +3768,7 @@ $selfImageBefore = ''; $selfStamped = $false
 if ($tickJob) {
     try {
         Say "rolling the tick job $tickJob"
-        [void](Invoke-PimArmBusyRetry -Write { Set-PimAcaJobImage -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -Image $targetImg -ContainerName $jobContainer })
+        [void](Invoke-PimArmBusyRetry -Write { Set-PimAcaJobImage -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -Image $targetImg -ContainerName $jobContainer -CodeVersion $iuWriteCode })
     } catch { $jobFailed += $tickJob; Say "  tick job not rolled: $($_.Exception.Message)" 'Yellow' }
     # PIM 100.166 (b) / framework 12.24: a run that started on the OLD image may run for days now (7-day limit) -- stop it,
     # so old code does not keep writing after the roll. Closed as interrupted by the update; it runs again on the new code.
@@ -3471,9 +3777,11 @@ if ($tickJob) {
     # Get-PimImageOnlyUpdateDecision above) NEVER stops a running execution -- it finishes on its old image, the next run
     # starts on the new one. Only a code release stops old-version runs. The guard lives in the function (-ImageOnly), so it
     # is proven against the ARM seam in Test-PimJobCancel.ps1 E7/E8.
+    # SHARED-IMAGE-JOB-ADOPT-1 (owner 2026-12-15: "running jobs will continue to run, as we rip and replace the image"): a run on
+    # another IMAGE of the same code is never stopped either, whatever this run planned -- only one of another code version.
     if ($tickJob -notin $jobFailed -and "$targetImg".Trim()) {
         try {
-            $ov = Stop-PimAcaJobOtherVersionExecutions -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -KeepImage $targetImg -ImageOnly:([bool]($script:PimImageOnly -and $script:PimImageOnly.imageOnly))
+            $ov = Stop-PimAcaJobOtherVersionExecutions -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -KeepImage $targetImg -ImageOnly:([bool]($script:PimImageOnly -and $script:PimImageOnly.imageOnly)) -KeepCodeVersion $iuWriteCode -SameCode:([bool]$script:PimIuSameCode)
             Say "  $($ov.detail)" $(if (-not $ov.ok) { 'Yellow' } elseif (@($ov.stopped).Count) { 'Cyan' } else { 'DarkGray' })
         } catch { Say "  old-version runs not checked: $($_.Exception.Message)" 'Yellow' }
     }
@@ -3506,6 +3814,8 @@ try {
     # updater's own one-time job is never rolled (it is built from the current image each time it is created).
     $rollExclude = @($tickJob, $selfJob)
     if (Get-Command Get-PimSupportConsentJobName -ErrorAction SilentlyContinue) { $rollExclude += (Get-PimSupportConsentJobName) } else { $rollExclude += 'caj-pim-supportconsent' }
+    # SHARED-IMAGE-JOB-ADOPT-1: the shared image-update job has its own step (3-iu: never while it runs, read back, its settings with it)
+    if ($script:PimIuAdopt) { $rollExclude += (Get-PimIuDefaultJobName) }
     $plan = Get-PimAcaJobRollPlan -Jobs $all -TargetImage $targetImg -Exclude $rollExclude
     foreach ($s in @($plan.skip)) { Say "  skipping $($s.name): $($s.reason)" 'DarkGray' }
     foreach ($r in @($plan.roll)) {
@@ -3528,7 +3838,7 @@ try {
             Say "rolling $($r.name) (same image as the Manager)"
             # A job still provisioning a write from earlier in this run answers 409 OperationInProgress: wait it out (bounded,
             # Invoke-PimArmBusyRetry -- the GET inside Set-PimAcaJobImage is repeated on each attempt), never a failed update.
-            [void](Invoke-PimArmBusyRetry -NetworkWaits @(5, 15, 30) -Write { Set-PimAcaJobImage -SubscriptionId $sub -ResourceGroup $rg -Name $r.name -Image $targetImg })
+            [void](Invoke-PimArmBusyRetry -NetworkWaits @(5, 15, 30) -Write { Set-PimAcaJobImage -SubscriptionId $sub -ResourceGroup $rg -Name $r.name -Image $targetImg -CodeVersion $iuWriteCode })
             $discovered++
         } catch {
             # ROLL-RACE-1: a job that was listed and is GONE now (404 ContainerAppsJobNotFound) was removed meanwhile -- there is
@@ -3577,7 +3887,7 @@ try {
             # 2.4.649 (live 2026-10-18, internal: "GET .../ca-pim-rfa -> HTTP 0 : Cannot assign requested address" made a healthy
             # update report "still on the previous build"): a busy app is waited out and a request that never reached ARM is asked
             # again (the image PATCH is idempotent), as for the jobs above.
-            [void](Invoke-PimArmBusyRetry -NetworkWaits @(5, 15, 30) -Write { Set-PimAcaAppImage -SubscriptionId $sub -ResourceGroup $rg -Name $r.name -Image $targetImg })
+            [void](Invoke-PimArmBusyRetry -NetworkWaits @(5, 15, 30) -Write { Set-PimAcaAppImage -SubscriptionId $sub -ResourceGroup $rg -Name $r.name -Image $targetImg -CodeVersion $iuWriteCode })
             $discovered++
         } catch { $jobFailed += $r.name; Say "  app $($r.name) NOT rolled: $($_.Exception.Message)" 'Yellow' }
     }
@@ -3628,7 +3938,8 @@ elseif ($selfJob) {
         # watermark was never (fully) written: "could not record the applied Invardia sequence". Now ONE PATCH carries all
         # of them (Get-PimUpdaterSelfRecordWrites -> Set-PimAcaJobEnvValues, which waits out a busy job and reads back).
         $selfRec = Get-PimUpdaterSelfRecordWrites -SelfImageNow $selfNow -TargetImage $targetImg -Ring $ring `
-                       -Sequence $script:PimInvardiaSequence -AppliedSequence $script:PimInvardiaApplied -Kind $(if ($updSource -eq 'invardia-community') { 'community' } else { 'code' })
+                       -Sequence $script:PimInvardiaSequence -AppliedSequence $script:PimInvardiaApplied -Kind $(if ($updSource -eq 'invardia-community') { 'community' } else { 'code' }) `
+                       -SelfCodeVersion $(if ($script:PimIuAdopt) { try { [IO.File]::ReadAllText((Join-Path $solRoot 'VERSION')).Trim() } catch { '' } } else { $null })   # this run's own code = the code of the image it started from
         $seqVar = $selfRec.variable
         if ($selfRec.writes.Count) {
             try {
@@ -3655,7 +3966,7 @@ elseif ($selfJob) {
         foreach ($wait in @(0, 10, 20, 40, 60)) {
             if ($wait) { Say "  an operation is still in flight -- retrying in ${wait}s" 'DarkGray'; Start-Sleep -Seconds $wait }
             try {
-                [void](Set-PimAcaJobImage -SubscriptionId $sub -ResourceGroup $rg -Name $selfJob -Image $targetImg -ContainerName $jobContainer)
+                [void](Set-PimAcaJobImage -SubscriptionId $sub -ResourceGroup $rg -Name $selfJob -Image $targetImg -ContainerName $jobContainer -CodeVersion $iuWriteCode)
                 $stamped = $true; break
             } catch {
                 $lastErr = "$($_.Exception.Message)"
@@ -3707,6 +4018,11 @@ elseif ($selfJob) {
     }
 }
 
+# ---- 3-iu. SHARED-IMAGE-JOB-ADOPT-1 -- THE TAGS AND THE SHARED JOB AFTER THE ROLL (adoption on only) ---------------------------
+# Before the outcome (so before the marker can be cleared): invardia-image / invardia-code-version on every resource, from the image
+# each one runs NOW -- one left on the previous build keeps the previous code version -- and caj-pim-image-patch on the new image.
+Invoke-PimUpdaterSharedImageStep -When 'after the roll' -AfterRoll
+if ($script:PimIuKeep) { $roll.to = $script:PimIuKeepVersion }   # the version the run record names: an image by digest names none
 Say "done: $($roll.from) -> $($roll.to) (healthy=$($roll.healthy)); jobs rolled by discovery: $discovered" 'Green'
 # WEB-TRIM-1 (step 2h): AFTER the roll -- the Manager reached a healthy revision (an unhealthy roll exited above) and the jobs
 # and this job were rolled; before the outcome, so the run record carries what was removed / reported. Never fails the run.
@@ -3727,6 +4043,8 @@ if ("$selfStampDeferred".Trim()) {
 # 📌 A deferred self-stamp (B8) is still an OK outcome: the environment rolled and is healthy.
 # OPEN-13: health = the Manager reached a healthy running revision (checked by the roll) and every job is on the new build.
 Set-PimUpdTrackStage -Stage 'health' -Message 'the Manager runs a healthy revision; every job is on the new build'
+# SHARED-IMAGE-JOB-ADOPT-1: the marker stays on through the clean-ups below (the shared job writes the same apps and registry)
+$iuTagsLate = [bool]$script:PimIuPhaseHold; $script:PimIuPhaseHold = $true
 Send-PimUpdateOutcome -Action 'rolled' -Outcome 'ok' -ToVersion "$($roll.to)"
 
 # ---- 3b. IMAGE-PRUNE (framework IMAGE-PATCH-1, owner 2026-11-12) -- THE INSTALL'S OWN REGISTRY KEEPS CURRENT + PREVIOUS -----
@@ -3739,7 +4057,10 @@ try {
     try { $prApp = Get-PimAcaApp -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp; $prMgrImg = "$(Get-PimAcaAppImage -App $prApp -ContainerName $container)" } catch { $prMgrImg = '' }
     $prDue = Test-PimRegistryPruneDue -Outcome 'ok' -Healthy $roll.healthy -Held ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1') `
                 -ManagerImage $prMgrImg -TargetImage $targetImg -JobsNotRolled $jobFailed -Disable "$($env:PIM_UPDATE_NO_PRUNE)" -Switch (Get-PimRegistryPruneSwitchValue)
-    if (-not $prDue.due) { Say "registry: not pruned -- $($prDue.reason)" 'DarkGray' }
+    # SHARED-IMAGE-JOB-ADOPT-1: nothing was released here (the install keeps the image the shared job put on), and that job cleans the
+    # registry itself after each image it proved -- this clean-up reads releases by their version tag, which such an image has not
+    if ($prDue.due -and $script:PimIuKeep) { Say 'registry: not pruned -- the running image is the shared image update''s, which cleans up after its own swaps' 'DarkGray' }
+    elseif (-not $prDue.due) { Say "registry: not pruned -- $($prDue.reason)" 'DarkGray' }
     else {
         $prRef = Split-PimImageReference -Image $targetImg
         $prLs = "$($prRef.loginServer)"
@@ -3787,7 +4108,9 @@ try {
         } catch { $prProven = $false; Say "registry: the image-only proof could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- PIM_UPDATE_LAST_GOOD (the image this run started from) still names the old image, so it stays live" 'Yellow' }
         if ($prProven) {
             try {
-                [void](Set-PimAcaJobEnvValues -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Values @{ PIM_UPDATE_LAST_GOOD = "$targetImg" })
+                $prLg = [ordered]@{ PIM_UPDATE_LAST_GOOD = "$targetImg" }
+                if ($script:PimIuAdopt) { $prLg['PIM_UPDATE_LAST_GOOD_CODE'] = $(if ($iuWriteCode) { $iuWriteCode } else { 'unknown' }) }
+                [void](Set-PimAcaJobEnvValues -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Values $prLg)
                 Say "registry: the image-only swap to $($prRef.tag) is proven (the new updater runs, the Manager is healthy) -- PIM_UPDATE_LAST_GOOD now names $($prRef.tag), so nothing keeps the previous release $($prStored.previous.version); only $($prRef.tag) is kept" 'Cyan'
             } catch { $prProven = $false; Say "registry: the last-known-good image could not be moved to $($prRef.tag) ($((("$($_.Exception.Message)") -split "`n")[0])) -- PIM_UPDATE_LAST_GOOD still names the old image (the image this run started from), so it stays live" 'Yellow' }
         }
@@ -3831,6 +4154,22 @@ try {
             Progress = { param($st) if ("$csUpd".Trim()) { try { $st['atUtc'] = [datetime]::UtcNow.ToString('o'); $st['version'] = "$($prRef.tag)"; Set-PimSqlSetting -ConnectionString $csUpd -Name 'RegistryPrune' -ValueJson (ConvertTo-Json -InputObject $st -Depth 4 -Compress) } catch { } } }
             Beat = { Write-Host (Format-PimBeatLine -Execution $prBeatExec -Step 'image-prune' -UpMinutes ([int][Math]::Floor(([datetime]::UtcNow - $prBeatStart).TotalMinutes))) }
         }
+        # SHARED-IMAGE-JOB-ADOPT-1: never while the shared job is in any unfinished step (its build and its rollback anchors are tags
+        # nothing runs yet) -- its phase is read again right before the deletes; not readable = nothing deleted
+        if ($script:PimIuAdopt) {
+            $prArgs['Hold'] = {
+                $phJob = $null
+                try { $phJob = Invoke-PimArm -Method GET -ApiVersion $script:PimAcaApi -Path (Get-PimIuResourceId -SubscriptionId $sub -ResourceGroup $rg -Kind job -Name (Get-PimIuDefaultJobName)) }
+                catch { if ("$($_.Exception.Message)" -notmatch '(?i)HTTP 404|NotFound') { throw } }
+                if ($script:PimIuAdopt) {
+                    $phEx = $null
+                    if (Get-PimIuPhaseKey -Job $phJob) { $phEx = @(Invoke-PimArm -Method GET -ApiVersion $script:PimAcaApi -Path "$(Get-PimIuResourceId -SubscriptionId $sub -ResourceGroup $rg -Kind job -Name (Get-PimIuDefaultJobName))/executions" -All | Where-Object { $_ }) }
+                    $phU = Get-PimIuUnfinished -Job $phJob -Executions $phEx -Record $script:PimIuOld
+                    if ($phU.stuck) { Say "registry: $($phU.why) for more than 24 hours and it does not run -- the clean-up does not wait for it any more" 'Yellow' }
+                    Get-PimIuPruneHold -Job $phJob -Executions $phEx -Record $script:PimIuOld
+                }
+            }
+        }
         try { $prune = Invoke-PimRegistryPrune @prArgs }
         finally { Set-PimBeatStep '-'; [void](Set-PimBeatPeriod -Seconds 0) }
         Say $prune.line $(if ($prune.skipped) { 'Yellow' } elseif ($prune.warnings) { 'Yellow' } else { 'Cyan' })
@@ -3858,6 +4197,13 @@ try {
 } catch { Say "registry: not pruned ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
 Save-PimUpdaterRunningImages   # SEC-LANE-1: what runs NOW, after the roll + the clean-up (best effort)
 Save-PimUpdaterRevisions       # SEC-PATCH-PIPELINE-1 pt 6: the LAST step of the swap (normal + image-only): Single, ONE active revision at 100 %
+# SHARED-IMAGE-JOB-ADOPT-1: the last write to the install's resources is done -- the marker goes, unless a code version tag is still
+# to be written (then the next 15-minute check writes it and clears the marker)
+if ($script:PimIuPhaseSet -and -not $iuTagsLate) {
+    $script:PimIuPhaseSet = $false; $script:PimIuPhaseHold = $false
+    try { $iuClr = Set-PimIuUpdaterPhase -SubscriptionId $sub -ResourceGroup $rg -JobName $selfJob -Phase 'idle'; Say "shared image update: mid-roll marker cleared -- $($iuClr.detail)" $(if ($iuClr.ok) { 'DarkGray' } else { 'Yellow' }) }
+    catch { Say "shared image update: mid-roll marker not cleared ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next check clears it" 'Yellow' }
+}
 
 # ---- 4. §71.44 -- ONE FOLLOW-UP RUN ON THE NEW UPDATER -------------------------------------------
 # 🔴 This run was executed by the PREVIOUS updater image, so whatever the new release changed in the

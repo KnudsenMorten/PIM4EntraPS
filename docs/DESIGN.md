@@ -13093,3 +13093,5 @@ gates -- the wake queue is the normal path).
 
 **The store and the queue** are `engine/_shared/PIM-DirectoryPrincipals.ps1` (both halves) and REQUIREMENTS §103 (the
 contract). Enforcement: `tests/Test-PimWebNoGraph.ps1` (static) + `Invoke-PimRest` (`$global:PIM_WebNoGraph`, run time).
+
+- **HYBRID-WORKER-NOT-MANAGED-1, how the worker hosts are known (3.1.93):** the worker heartbeat's `hosts` map (every host that ran a worker lane, 30 days) + every computer the worker accounts' own `msDS-GroupMSAMembership` allows (nested groups followed). Not readable, absent, or younger than 60 minutes = the run changes no server's local Administrators, defines no automatic group and runs no clean-up, and says why. **Known limit:** a server that is on while its worker is stopped, and that Active Directory cannot name, counts as an ordinary server after the 60 minutes (accepted by Invardia 2026-12-15; 3.1.94 makes the run name that state).

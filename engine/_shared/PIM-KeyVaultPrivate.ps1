@@ -50,18 +50,33 @@ function New-PimKeyVaultRule11Patch {
         networkAcls = [ordered]@{ defaultAction = 'Deny'; bypass = 'AzureServices'; ipRules = @(); virtualNetworkRules = @() } } }
 }
 
+function Test-PimKeyVaultMadeByPim {
+    <# PURE. Does the LIVE vault (ARM GET answer) carry BOTH tags PIM sets when it makes a vault (New-PimInstallKeyVaultBody:
+       product=pim-manager, purpose=pim-secrets), compared exactly? PIM never adds them to a vault it did not make. #>
+    param([AllowNull()][object]$Vault)
+    if ($null -eq $Vault -or $null -eq $Vault.tags) { return $false }
+    $t = @{}; foreach ($x in $Vault.tags.PSObject.Properties) { $t["$($x.Name)"] = "$($x.Value)" }
+    return ("$($t['product'])" -ceq 'pim-manager' -and "$($t['purpose'])" -ceq 'pim-secrets')
+}
+
 function Invoke-PimKeyVaultRule11 {
     <#
       THIN. -VaultId /subscriptions/../resourceGroups/../providers/Microsoft.KeyVault/vaults/<name>; -SqlServerName the install's
       SQL server (its pe-<name> gives the subnet + the zone's resource group). -Sleep param($s) (test seam). Never throws:
       @{ ok; changed (bool); reason (why not ok); lines (@{ level = ok|changed|warn; text }) }.
       ok = the vault holds the shape (read back) AND has its endpoint in the zone. The CALLER decides: the installer stops before
-      the key step on ok = $false; the updater reports it.
+      the key step on ok = $false; the updater reports it. The CALLER also proves that the vault is PIM's own (the installer names or
+      makes it, the updater: Get-PimSkvOwnVault) and says so with -Proven. USING a vault is not OWNING it, so anything about the
+      vault (network, endpoint, DNS) is written ONLY when it was made in this very run (-Made), or it is -Proven AND carries both
+      tags PIM makes a vault with. Any other: nothing is written, .notOwn = $true, ok only when it already is private with an
+      approved endpoint. Network rules PIM did not write: nothing is changed, ok with .customerTask.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId, [string]$SqlServerName = '',
-          [scriptblock]$Sleep, [int]$ReadBackTries = 6)
+          [scriptblock]$Sleep, [int]$ReadBackTries = 6,
+          # the caller made this vault in this very run: whatever it came with (a vault back from its deleted state) gets the shape
+          [switch]$Made, [switch]$Proven)
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
-    $res = @{ ok = $false; changed = $false; reason = ''; customerTask = ''; lines = (New-Object System.Collections.Generic.List[object]) }
+    $res = @{ ok = $false; changed = $false; notOwn = $false; reason = ''; customerTask = ''; lines = [System.Collections.Generic.List[object]]::new() }   # never New-Object: both callers read @($r.lines), which throws on that (PS-LIST-1)
     $add = { param($lvl, $t) $res.lines.Add(@{ level = $lvl; text = $t }) | Out-Null; if ($lvl -eq 'changed') { $res.changed = $true } }
     $vid = "$VaultId".Trim().TrimEnd('/')
     $vName = ($vid -split '/')[-1]
@@ -70,6 +85,28 @@ function Invoke-PimKeyVaultRule11 {
         # ---- 1. the shape: PATCH whenever it is not there, then READ BACK (a recovered vault ignores networkAcls) ------------
         $v = & $Arm 'GET' "$vid`?$script:PimKvApi" $null
         if (-not $v) { $res.reason = "the Key Vault $vName was not found"; return $res }
+        if (-not $Made -and -not ($Proven -and (Test-PimKeyVaultMadeByPim -Vault $v))) {
+            $res.notOwn = $true
+            # said as it is, never who made it: an older setup marked its vault differently
+            $miss = @(Get-PimKeyVaultRule11Drift -Vault $v)
+            if (-not @(@($v.properties.privateEndpointConnections) | Where-Object { $_ -and "$($_.properties.privateLinkServiceConnectionState.status)" -ieq 'Approved' }).Count) { $miss += 'no approved private endpoint' }
+            $res.ok = (-not $miss.Count)
+            if ($res.ok) { & $add 'ok' "Key Vault $vName is private; PIM Manager changes nothing on it (it does not carry PIM Manager's own mark)" }
+            else {
+                $res.reason = "the Key Vault $vName does not carry PIM Manager's own mark"
+                & $add 'warn' "Key Vault $vName is not private as an installation like this needs ($($miss -join '; ')); PIM Manager changes nothing on it, because it does not carry PIM Manager's own mark"
+            }
+            return $res
+        }
+        # an IP or network rule is never PIM's (it writes none): a vault that has one is left exactly as it is -- turning public
+        # access off would switch those rules off just the same -- and the owner of the installation decides (Invardia 2026-12-15)
+        $rules = @(@($v.properties.networkAcls.ipRules) + @($v.properties.networkAcls.virtualNetworkRules) | Where-Object { $_ }).Count
+        if ($rules -and -not $Made) {
+            $res.customerTask = "Key Vault $vName has $rules network rule(s) PIM did not write -- nothing on its network is changed; the owner of the installation decides whether they go and the vault is made private"
+            & $add 'warn' $res.customerTask
+            $res.ok = $true
+            return $res
+        }
         $drift = @(Get-PimKeyVaultRule11Drift -Vault $v)
         if ($drift.Count) {
             [void](& $Arm 'PATCH' "$vid`?$script:PimKvApi" (New-PimKeyVaultRule11Patch))

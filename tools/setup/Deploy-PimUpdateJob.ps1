@@ -713,7 +713,7 @@ $seedPlan = Get-PimUpdateStateSeedPlan -Skip ([bool]$SkipUpdateStateSeed) -WhatI
 $seedVersion = if ("$LastBuiltVersion".Trim()) { "$LastBuiltVersion".Trim() }
                elseif ("$TargetVersion".Trim()) { "$TargetVersion".Trim() }
                elseif ($ringPlan.writes.Contains('PIM_UPDATE_LAST_BUILT')) { "$($ringPlan.writes['PIM_UPDATE_LAST_BUILT'])" }
-               elseif ("$TargetImage" -match ':(?<t>[^:/]+)$') { $Matches['t'] } else { '' }
+               elseif ("$TargetImage" -notmatch '@' -and "$TargetImage" -match ':(?<t>[^:/]+)$') { $Matches['t'] } else { '' }   # an image by digest names no version: unknown, never the digest's hex
 $seedInfo = [ordered]@{
     environment      = $ResourceGroup
     ring             = "$($ringPlan.ring)"
@@ -959,7 +959,7 @@ if (-not $WhatIfPreference) {
 $curVer = if ("$LastBuiltVersion".Trim()) { "$LastBuiltVersion".Trim() }
           elseif ("$TargetVersion".Trim()) { "$TargetVersion".Trim() }
           elseif ($ringPlan.writes.Contains('PIM_UPDATE_LAST_BUILT')) { "$($ringPlan.writes['PIM_UPDATE_LAST_BUILT'])" }
-          elseif ("$TargetImage" -match ':(?<t>[^:/]+)$') { $Matches['t'] } else { '' }
+          elseif ("$TargetImage" -notmatch '@' -and "$TargetImage" -match ':(?<t>[^:/]+)$') { $Matches['t'] } else { '' }   # never a digest's hex
 
 # ---- 4a. 2026-10-08 -- RECORD THE RING IN THE ENVIRONMENT'S OWN STORE ---------------------------------------
 # 🔴 Owner, on a freshly installed production environment whose header said "Update ring: not recorded": "the page

@@ -355,6 +355,55 @@ function Get-PimSkvVaultChoice {
     return $out
 }
 
+function Get-PimSkvOwnVault {
+    <#
+      PURE. Which vault of the resource group is PROVEN to be PIM's own (-Install = Read-PimSkvInstall, -ResourceGroupId its id)?
+      Needed before anything about a vault ITSELF is changed (its network, its endpoint): a vault beside it may be the customer's
+      (Invardia 2026-12-15: by the resource id setup stored, never by a name pattern, never "the first in the list").
+        1. the resource id setup stored on a PIM job (the setting PIM_KeyVaultId, the database job);
+        2. none stored: the vault PIM's own Key Vault secret references point at, its address resolved to the ONE vault of this
+           resource group that has exactly that address (the customer CA layer's reference is no proof).
+      Read only from PIM's own apps and jobs (they run the Manager's image repository). Nothing, or more than one = NOT proven;
+      being the only vault in the group is no proof. Usable at all = Get-PimSkvVaultChoice's answer.
+      -> @{ ok; name; id; proof; reason; others[] (every other vault's name) }
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Install, [Parameter(Mandatory)][string]$ResourceGroupId, [string]$ManagerApp = 'ca-pim-manager')
+    $repoOf = { param($i) ("$i".Trim() -split '@')[0] -replace ':[^:/]+$', '' }
+    $boxes = { param($r) $t = Get-PimSkvField (Get-PimSkvField $r 'properties') 'template'; @(@(Get-PimSkvField $t 'containers') + @(Get-PimSkvField $t 'initContainers') | Where-Object { $_ }) }
+    $vs = @(@($Install.vaults) | Where-Object { $_ }); $names = @($vs | ForEach-Object { "$(Get-PimSkvField $_ 'name')" })
+    $idOf = { param($v) "$("$ResourceGroupId".TrimEnd('/'))/providers/Microsoft.KeyVault/vaults/$(Get-PimSkvField $v 'name')" }
+    $hostOf = { param($u) if ("$u".Trim() -match '(?i)^https://([a-z0-9.-]+)') { $Matches[1].ToLowerInvariant() } else { '' } }
+    $mgr = @(@($Install.apps) | Where-Object { $_ -and "$(Get-PimSkvField $_ 'name')" -ieq $ManagerApp })[0]
+    $repos = @($(if ($mgr) { & $boxes $mgr }) | ForEach-Object { & $repoOf (Get-PimSkvField $_ 'image') } | Where-Object { $_ })
+    $ids = @(); $urls = @()
+    foreach ($r in @(@($Install.apps) + @($Install.jobs) | Where-Object { $_ })) {
+        $bx = @(& $boxes $r)
+        if (-not @($bx | Where-Object { $repos -contains (& $repoOf (Get-PimSkvField $_ 'image')) }).Count) { continue }
+        foreach ($b in $bx) { foreach ($e in @(Get-PimSkvField $b 'env')) { if ($e -and "$(Get-PimSkvField $e 'name')" -ceq 'PIM_KeyVaultId' -and "$(Get-PimSkvField $e 'value')".Trim()) { $ids += "$(Get-PimSkvField $e 'value')".Trim().TrimEnd('/').ToLowerInvariant() } } }
+        foreach ($x in @(Get-PimSkvField (Get-PimSkvField (Get-PimSkvField $r 'properties') 'configuration') 'secrets')) {
+            $u = "$(Get-PimSkvField $x 'keyVaultUrl')".Trim()
+            if ($u -match '(?i)^https://[^/]+/secrets/([^/?]+)' -and $Matches[1] -ine 'customer-trust-ca') { $urls += (& $hostOf $u) }
+        }
+    }
+    $ids = @($ids | Select-Object -Unique); $urls = @($urls | Select-Object -Unique)
+    $o = @{ ok = $false; name = ''; id = ''; proof = ''; reason = ''; others = $names }
+    $hit = @()
+    if ($ids.Count) {
+        $hit = @($vs | Where-Object { $ids -contains (& $idOf $_).ToLowerInvariant() })
+        if ($ids.Count -gt 1) { $o.reason = "PIM's jobs name $($ids.Count) different Key Vaults"; return $o }
+        if (-not $hit.Count) { $o.reason = 'the Key Vault setup stored is not in this resource group'; return $o }
+        $o.proof = 'the resource id setup stored'
+    } else {
+        $hit = @($vs | Where-Object { $h = & $hostOf (Get-PimSkvField (Get-PimSkvField $_ 'properties') 'vaultUri'); $h -and $urls -contains $h })
+        if ($hit.Count -gt 1) { $o.reason = "PIM's secrets are read from $($hit.Count) Key Vaults of this resource group"; return $o }
+        if (-not $hit.Count) { $o.reason = 'setup stored no Key Vault, and no secret of PIM is read from one in this resource group'; return $o }
+        $o.proof = 'PIM''s own secrets are read from it'
+    }
+    $ch = Get-PimSkvVaultChoice -Vaults $vs -VaultName "$(Get-PimSkvField $hit[0] 'name')"
+    if (-not $ch.ok) { $o.proof = ''; $o.reason = "$($ch.reason)"; return $o }
+    $o.ok = $true; $o.name = "$($ch.name)"; $o.id = (& $idOf $hit[0]); $o.others = @($names | Where-Object { $_ -ine $ch.name })
+    return $o
+}
 function Get-PimSkvPlan {
     <#
       PURE. The whole plan of one install from what was read (Read-PimSkvInstall):
