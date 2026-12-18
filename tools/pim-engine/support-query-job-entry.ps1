@@ -35,7 +35,7 @@
 [CmdletBinding()]
 param(
     # INTERNAL: the entry runs the request in a CHILD process of itself (-WatchedChild); the parent is the HARD 120 s inline
-    # watchdog (framework point 1; 3.1.92 release review E). Never set by the job definition.
+    # watchdog (framework point 1). Never set by the job definition.
     [switch]$WatchedChild
 )
 #Requires -Version 7.2
@@ -83,7 +83,7 @@ if (-not $WatchedChild) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
     foreach ($a in @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-WatchedChild')) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true
-    # fix round 2: the child measures its inline budget on THIS clock (it refuses at 110 s; this parent stops it at 120 s)
+    # the child measures its inline budget on THIS clock (it refuses at 110 s; this parent stops it at 120 s)
     $psi.Environment['PIM_SQ_PARENT_START_UTC'] = [datetime]::UtcNow.ToString('o')
     $child = [System.Diagnostics.Process]::Start($psi)
     $mark = $null; $eof = $false; $postingSeen = $false
@@ -158,7 +158,7 @@ $post = {
     Send-SupportQueryOutcome -Outcome $outcome -Product (Get-PimSupportQueryNames).product -Token $tok -BaseUrl $baseUrl
 }
 $packPath = Get-PimSupportQueryPackPath
-# fix round 2: the child's inline budget runs on the PARENT's clock and ends at 110 s (the parent stops it at 120 s), so the
+# the child's inline budget runs on the PARENT's clock and ends at 110 s (the parent stops it at 120 s), so the
 # child's own 'timeout' post always lands before the parent's stop
 $parentStart = Get-PimSupportQueryParentStartUtc -Value "$($env:PIM_SQ_PARENT_START_UTC)"
 $elapsedFn = if ($parentStart) { { ([datetime]::UtcNow - $parentStart).TotalSeconds }.GetNewClosure() } else { { $watch.Elapsed.TotalSeconds }.GetNewClosure() }

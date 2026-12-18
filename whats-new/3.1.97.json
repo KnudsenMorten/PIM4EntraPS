@@ -1,0 +1,46 @@
+{
+  "version": "3.1.97",
+  "date": "2026-12-17",
+  "type": "feature",
+  "summary": "PIM Manager never adds Invardia support to your SQL admin group, the version shown is the one you run, and a damaged setting now makes PIM Manager wait and tell you.",
+  "new": [
+    {
+      "title": "Support not added to your SQL admin group",
+      "text": "PIM Manager never makes the Invardia Support app a member of the SQL admin group, also not when the app runs an installation. If an installation stops half way, run it again from the same computer and folder."
+    },
+    {
+      "title": "Fewer database rights for new installations",
+      "text": "On a new installation, the updater gets only the database rights it needs to apply each release. An existing installation keeps the rights it has."
+    },
+    {
+      "title": "The version you run, in plain words",
+      "text": "Every version you read in PIM Manager has three numbers: in the header, on the Jobs page, in the reports and on the documentation page."
+    },
+    {
+      "title": "Setup with a certificate or client secret",
+      "text": "A deployment that signs in with a certificate or a client secret must be allowed to read applications in Microsoft Graph (Application.Read.All). If it is not, the setup stops before it creates any resource and says so."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Dates over New Year",
+      "text": "From 1 January, PIM Manager would have treated new job runs and access reviews as older than those of December. It now goes by the real date. Nothing had gone wrong yet: the fault would first have shown in January."
+    },
+    {
+      "title": "PIM Manager waits when a setting is damaged",
+      "text": "If the setting that proves sign-in requests cannot be read, PIM Manager waits with its changes, tells you on Get Started and in a mail, and never treats the setting as switched off. Contact Invardia support when you see it."
+    },
+    {
+      "title": "Switching updates off",
+      "text": "When updates from Invardia are switched off, PIM Manager installs no new feature version until you switch them on again. Security updates always install. If you switched it off before, it takes effect only when you set it again."
+    },
+    {
+      "title": "Trial installations made by Invardia support",
+      "text": "A trial installation that Invardia support sets up no longer records its edition by itself. The licence request starts when you add a licence."
+    },
+    {
+      "title": "Clearer documents",
+      "text": "The documents no longer name a time limit for security updates, and they say that the local administrators of the servers that run the hybrid worker are not managed by PIM Manager."
+    }
+  ]
+}

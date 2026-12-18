@@ -8,9 +8,9 @@
   The SAME sweep every other sweeper runs (the grant job, the uplink job -- Invoke-PimSupportJitSweep in PIM-SupportJit.ps1):
   ONE call of the SIGNED procedure [pimsupport].[usp_SupportRevoke] @Mode = 'expired'. The role changes and the session ends
   are made by the procedure's in-database signer; the caller needs EXECUTE on the procedure only. The updater's OWN contained
-  user holds that through db_owner on PIM's database (owner decision d4a324be, PIM-SqlAccess.ps1 'updater' = pim_updater +
-  db_ddladmin + db_owner) -- NO right is added anywhere. An install whose updater user cannot EXECUTE it is REPORTED, never
-  built around.
+  user holds exactly that through its role pim_updater (UPDATER-REVOKE-GRANT-IN-SETUP-1, 3.1.97, owner decision 4d0824ec): the
+  support SQL grants it (PIM-SupportJit.ps1 Get-PimSupportJitExecuteGrants), and the refresh brings it to every existing install.
+  NO right is added here. An install whose updater user cannot EXECUTE it is REPORTED, never built around.
   A SMALL COPY of the call + answer parsing (the same small-copy pattern the updater's other support reads use): the updater's load closure
   carries NO security SQL (Test-PimSqlAccess L2) -- PIM-SupportJit.ps1, which holds the install batches, is never loaded here.
   The answer is the procedure's ONE JSON scalar { found; revoked[]; failed[]; open[]; sessionsEnded; sessionsChecked;
@@ -52,7 +52,7 @@ function Read-PimUpdaterSupportSweepRightFact {
         $v = "$(& $SqlScalar (Get-PimUpdaterSupportSweepRightSql))".Trim().ToLowerInvariant()
         switch ($v) {
             'ok'      { $o.updaterSweepRight = 'ok';      $o.updaterSweepRightDetail = 'it may run the support-grant sweep (EXECUTE on [pimsupport].[usp_SupportRevoke])' }
-            'missing' { $o.updaterSweepRight = 'missing'; $o.updaterSweepRightDetail = 'missing (Invardia support grants it): EXECUTE on [pimsupport].[usp_SupportRevoke] (db_owner on PIM''s database)' }
+            'missing' { $o.updaterSweepRight = 'missing'; $o.updaterSweepRightDetail = 'missing (Invardia support grants it): EXECUTE on [pimsupport].[usp_SupportRevoke]' }
             'n/a'     { $o.updaterSweepRight = 'n/a';     $o.updaterSweepRightDetail = 'the support-session procedures are not installed here: no sweep to run' }
             default   { $o.updaterSweepRightDetail = 'not read: the database gave no answer' }
         }

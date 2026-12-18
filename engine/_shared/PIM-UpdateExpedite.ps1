@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  The 15-MINUTE EXPEDITE CHECK (framework DOCS/REQUIREMENTS.md 12.1 Phase C; owner: "Ring 0 + 1 always; customers only on
+  The 15-MINUTE EXPEDITE CHECK (framework 12.1 Phase C; owner: "Ring 0 + 1 always; customers only on
   my word, in agreed hours" -- "Invardia builds the expedite mark; each product builds its updater's short-interval check").
 
 .DESCRIPTION
@@ -152,7 +152,7 @@ function Invoke-PimUpdateExpediteCheck {
         $base = "$BaseUrl".Trim().TrimEnd('/')
         if ($base -notmatch '^(?i)https://') { $res.detail = 'off (the update address is not https)'; return [pscustomobject]$res }
         if (-not (Get-Command Resolve-PimInvardiaRingAuthority -ErrorAction SilentlyContinue)) { $res.detail = 'off (the update client PIM-InvardiaUpdate.ps1 is not loaded: the head is asked only the way the updater asks it)'; return [pscustomobject]$res }
-        if (-not "$LicenceText".Trim() -and -not "$LicenceReadError".Trim()) { $res.detail = 'off (no licence: a Pro head check carries the licence -- RING-AUTHORITY-1)'; return [pscustomobject]$res }
+        if (-not "$LicenceText".Trim() -and -not "$LicenceReadError".Trim()) { $res.detail = 'off (no licence: a Pro head check carries the licence)'; return [pscustomobject]$res }
 
         $st = $null; try { $st = & $GetSetting 'UpdateExpediteState' } catch { $st = $null }
         for ($i = 0; $i -lt 2 -and $st -is [string]; $i++) { $t0 = "$st".Trim(); if ($t0.StartsWith('{')) { try { $st = $t0 | ConvertFrom-Json } catch { $st = $null } } else { $st = $null } }

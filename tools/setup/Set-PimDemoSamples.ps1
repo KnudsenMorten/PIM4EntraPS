@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 98.5 -- put a believable SAMPLE CONFIGURATION on the live demo environment (one made-up company,
+    PIM 98.5 -- put a believable SAMPLE CONFIGURATION on the live demo environment (one made-up company,
     its departments, made-up admin accounts and their delegations, as real PIM Manager definitions), or take exactly
     those rows away again (-Remove). Plan by default; -Apply to change.
 

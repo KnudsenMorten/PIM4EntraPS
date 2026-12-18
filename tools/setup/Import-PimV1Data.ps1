@@ -3,6 +3,11 @@
   Imports the data of a PIM version 1 installation (its CSV files and naming conventions) into an existing PIM Manager installation. By default it only checks and previews -- it writes nothing; -Apply adds the new rows by key, never deletes, and stops before writing anything when a row conflicts.
 
 .DESCRIPTION
+  READ THIS FIRST: After the import PIM Manager starts working in your tenant. Switch the engine off before you import,
+  check the preview, then switch it on again. The switch is 'Scheduled jobs' in PIM Manager, under Settings > Features &
+  edition > Feature customization. While it is off, no job runs at all: nothing is applied, no reminder is sent, and no new
+  version of PIM Manager is installed.
+
   V1-IMPORT-PUBLISHED. The person-facing wrapper around PIM Manager's own importer (Migrate-PimToSql.ps1, which runs the
   pre-import check engine\_shared\PIM-CsvImportCheck.ps1 and writes through the store's Merge-PimSqlEntityRows). Nothing
   of that logic is repeated here; this script finds the installation, signs you in, makes the network path for the run,
@@ -326,6 +331,9 @@ $writeData = [bool]$Apply -and -not $WhatIfPreference
 Write-Host ('=' * 78) -ForegroundColor Cyan
 Write-Host " PIM MANAGER -- IMPORT PIM VERSION 1 DATA   $(if ($writeData) { 'IMPORT (-Apply)' } elseif ($WhatIfPreference) { 'PREVIEW (-WhatIf)' } else { 'CHECK + PREVIEW (writes nothing)' })" -ForegroundColor Cyan
 Write-Host ('=' * 78) -ForegroundColor Cyan
+# V1-IMPORT-ENGINE-FIRST (3.1.97): the first thing the person reads, before anything is checked or asked
+Write-Host '  After the import PIM Manager starts working in your tenant. Switch the engine off before you import, check the preview, then switch it on again.' -ForegroundColor Yellow
+Write-Host "  The switch is 'Scheduled jobs' in PIM Manager, under Settings > Features & edition > Feature customization." -ForegroundColor Yellow
 
 # ---- the folder ------------------------------------------------------------------------------------------------------
 if (-not (Test-Path -LiteralPath $SourcePath -PathType Container)) { Stop-V1 "the folder '$SourcePath' does not exist." }

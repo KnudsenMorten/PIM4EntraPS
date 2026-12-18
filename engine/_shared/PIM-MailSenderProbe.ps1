@@ -223,7 +223,7 @@ function Invoke-PimMailSenderProbeRun {
             $recS = [ordered]@{ at = $NowUtc.ToUniversalTime().ToString('o'); mode = 'smtp'; sender = $(if ($dr.relayFrom) { $dr.relayFrom } else { $ms }); restriction = ''
                                 drift = [bool]$dr.drift; driftReasons = @($(if ($dr.drift) { $dr.text })); identities = @() }
             if ($Writer) { try { & $Writer (Get-PimMailSenderProbeSettingName) $recS } catch { Write-Warning "  [Mail] the sender check could not be stored: $($_.Exception.Message)" } }
-            if ($dr.drift) { Write-Host "  [Mail] sender check (ONE-SENDER-1): SMTP relay -- DRIFT: $($dr.text)" }
+            if ($dr.drift) { Write-Host "  [Mail] sender check: SMTP relay -- DRIFT: $($dr.text)" }
             return $recS
         }
         $sender = "$(& $val 'MailSender')".Trim()
@@ -255,7 +255,7 @@ function Invoke-PimMailSenderProbeRun {
         }
         $rec = New-PimMailSenderProbeRecord -MailSender $sender -Identities $ids -SetupCheck $setup -ProbeMailbox $pm -NowUtc $NowUtc
         if ($Writer) { try { & $Writer (Get-PimMailSenderProbeSettingName) $rec } catch { Write-Warning "  [Mail] the sender check could not be stored: $($_.Exception.Message)" } }
-        Write-Host "  [Mail] sender check (ONE-SENDER-1): $($rec.restriction)$(if ($rec.drift) { ' -- DRIFT: ' + (@($rec.driftReasons) -join '; ') })"
+        Write-Host "  [Mail] sender check: $($rec.restriction)$(if ($rec.drift) { ' -- DRIFT: ' + (@($rec.driftReasons) -join '; ') })"
         return $rec
     } catch { Write-Warning "  [Mail] the sender check did not run: $($_.Exception.Message)"; return $null }
 }

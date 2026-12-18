@@ -1,7 +1,7 @@
-﻿# =================================================================================================
+# =================================================================================================
 # PIM-SqlBootstrap.ps1 -- the database's own setup, decided PURELY.
 #
-# 🔑 WHY THIS EXISTS. A policy-restricted tenant creates Azure SQL with publicNetworkAccess
+# WHY THIS EXISTS. A policy-restricted tenant creates Azure SQL with publicNetworkAccess
 # disabled -- correct: SQL needs no inbound path from the internet. But the deploy used to connect
 # to SQL from the DEPLOY HOST to create the contained users, and with the public endpoint closed
 # there is no route for that connection. Making the deploy identity the Entra admin only made it
@@ -36,7 +36,7 @@ function New-PimSqlUserDdl {
     <#
       The idempotent create-or-repoint for one contained user.
 
-      🔴 BUG-47 -- THIS IS NOT AN UNCONDITIONAL DROP + CREATE, AND MUST NOT BECOME ONE. The user
+      BUG-47 -- THIS IS NOT AN UNCONDITIONAL DROP + CREATE, AND MUST NOT BECOME ONE. The user
       holds db_ddladmin (it applies the schema), so once it creates a schema it OWNS that schema,
       and an owner cannot be dropped:
           "The database principal owns a schema in the database, and cannot be dropped."
@@ -83,6 +83,29 @@ function New-PimSqlUserDdl {
     return $sb.ToString()
 }
 
+function Get-PimDbInitOldUpdaterSkip {
+    <#
+      PURE. UPDATER-OLD-USER-OWNER-1 (3.1.97 review): the database job's settings can still name the OLD updater job's user ca-pim-update
+      (PIM_DBINIT_PRINCIPALS / PIM_DBINIT_SQL_ACCESS of an install that moved to id-pim-updater), and running them would make that user
+      again, in db_owner. So once id-pim-updater is in the list OR in the database (-NewUserInDatabase), an entry with EXACTLY the old name
+      is left out of both. Every other entry is returned as it is; without id-pim-updater nothing is left out.
+      -Access: the parsed PIM_DBINIT_SQL_ACCESS ($null = not set). Returns { principals; access; skipped (bool); lines }.
+    #>
+    param([AllowEmptyCollection()][object[]]$Principals = @(), [AllowNull()][object]$Access = $null, [bool]$NewUserInDatabase = $false)
+    $old = 'ca-pim-update'; $new = 'id-pim-updater'
+    $ps = @($Principals | Where-Object { $null -ne $_ })
+    $o = [ordered]@{ principals = $ps; access = $Access; skipped = $false; lines = @() }
+    $accName = if ($Access) { "$($Access.updaterUserName)".Trim() } else { '' }
+    if (-not ($NewUserInDatabase -or $accName -ieq $new -or @($ps | Where-Object { "$($_.name)".Trim() -ieq $new }).Count)) { return [pscustomobject]$o }
+    $keep = @($ps | Where-Object { "$($_.name)".Trim() -ine $old })
+    if ($keep.Count -ne $ps.Count) { $o.principals = $keep; $o.skipped = $true; $o.lines += "$old is left out: the updater's user here is $new" }
+    if ($accName -ieq $old) {
+        $c = [ordered]@{}; foreach ($p in $Access.PSObject.Properties) { if ($p.Name -notin @('updaterUserName', 'updaterAppId')) { $c[$p.Name] = $p.Value } }
+        $o.access = [pscustomobject]$c; $o.skipped = $true; $o.lines += "the access model does not name ${old}: the updater's user here is $new"
+    }
+    return [pscustomobject]$o
+}
+
 function Get-PimSqlBootstrapPlan {
     <#
       PURE. Turns the principals an environment needs into an ordered list of {name, appId, sid,
@@ -90,7 +113,7 @@ function Get-PimSqlBootstrapPlan {
 
       Principals: @( @{ name='ca-pim-manager'; appId='<guid>'; roles=@(...) }, ... )
 
-      🔒 A PRINCIPAL WITH NO APP ID IS A PROBLEM, NEVER A SKIP. That is the case where a managed
+      A PRINCIPAL WITH NO APP ID IS A PROBLEM, NEVER A SKIP. That is the case where a managed
       identity has not replicated to Graph yet, and silently omitting it produces a database that
       looks set up and an app that cannot log in.
     #>
@@ -166,7 +189,7 @@ function Test-PimDropUsersSqlSafe {
 
 function Test-PimSqlBootstrapDdlSafe {
     <#
-      🔴 THE BLAST-RADIUS GUARD. This bootstrap runs unattended, as a database ADMIN, against a
+      THE BLAST-RADIUS GUARD. This bootstrap runs unattended, as a database ADMIN, against a
       customer's production store. Its legitimate footprint is tiny: principals and role
       membership. Nothing it does should ever touch a table, a row, or a schema's contents.
 
@@ -198,7 +221,7 @@ function Test-PimSqlBootstrapDdlSafe {
         @{ rx = '(?i)\bINSERT\s+INTO\b';       why = 'INSERT' }
         @{ rx = '(?i)\bMERGE\b';               why = 'MERGE' }
         @{ rx = '(?i)\bALTER\s+TABLE\b';       why = 'ALTER TABLE' }
-        # 🪤 CREATE TABLE too, even though it destroys nothing. This guard's contract is "principals
+        # CREATE TABLE too, even though it destroys nothing. This guard's contract is "principals
         # and role membership, NOTHING ELSE", and the way it stops being true is by someone widening
         # the user path to also do a little schema work -- at which point the narrow guard silently
         # becomes the broad one. Schema work has its own guard (Test-PimSqlSchemaFileSafe) and its
@@ -214,7 +237,7 @@ function Test-PimSqlBootstrapDdlSafe {
 
 function Test-PimSqlSchemaFileSafe {
     <#
-      🔴 THE SAME QUESTION, ASKED OF THE SHIPPED SCHEMA FILES.
+      THE SAME QUESTION, ASKED OF THE SHIPPED SCHEMA FILES.
 
       With a PRIVATE SQL server the base schema cannot be applied from the deploy host either --
       there is no route -- so the in-cloud bootstrap applies sql/platform-schema.sql as well
@@ -223,7 +246,7 @@ function Test-PimSqlSchemaFileSafe {
       unattended against a customer's store, so it gets its own guard rather than inheriting the
       user-DDL one (which refuses CREATE TABLE and would be wrong here).
 
-      🔴 THE REAL ENFORCEMENT IS NOT THIS FUNCTION -- IT IS "ONLY EVER APPLY TO AN EMPTY STORE",
+      THE REAL ENFORCEMENT IS NOT THIS FUNCTION -- IT IS "ONLY EVER APPLY TO AN EMPTY STORE",
       checked as a RUNTIME FACT by the job (zero tables in the 'pim' schema) before these files are
       executed. That is stronger than any regex, and it is what makes the shipped files safe:
       sql/platform-schema.sql line 91 carries
@@ -234,7 +257,7 @@ function Test-PimSqlSchemaFileSafe {
       precondition that the in-cloud path has to make explicit, because it would otherwise run them
       on every bootstrap, including against a populated customer database.
 
-      🔑 SO WHAT THIS FUNCTION IS FOR: the verbs that are destructive EVEN ON AN EMPTY STORE, where
+      SO WHAT THIS FUNCTION IS FOR: the verbs that are destructive EVEN ON AN EMPTY STORE, where
       the table count cannot protect anything. Dropping the database, dropping a schema, restoring
       over it, renaming objects -- none of those belongs in a shipped schema file at any time.
 
@@ -243,10 +266,10 @@ function Test-PimSqlSchemaFileSafe {
       ALLOWED: CREATE / ALTER of schemas, tables, indexes, views, procedures -- including
                ALTER TABLE ... DROP COLUMN, which can remove nothing from a store with no rows, and
                which the shipped upgrade path legitimately uses.
-      🪤 INSERT is allowed, unlike in the user-DDL guard: a schema file legitimately seeds a lookup
+      INSERT is allowed, unlike in the user-DDL guard: a schema file legitimately seeds a lookup
       or a version row, and on an empty store that ADDS rather than overwrites.
 
-      🪤 COMMENTS ARE STRIPPED FIRST. Without that, the (now retired) sql/local-schema.sql was refused for
+      COMMENTS ARE STRIPPED FIRST. Without that, the (now retired) sql/local-schema.sql was refused for
       "BACKUP/RESTORE" because line 4 of its header prose contains the word "backup". A guard that
       fires on a comment gets switched off by the next person who hits it, and then protects nothing.
 

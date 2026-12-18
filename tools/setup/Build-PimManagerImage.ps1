@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     PIM4EntraPS -- BUILD a fresh Manager image FROM THE PULLED CODE (the gap the update-lifecycle
-    fills). REQUIREMENTS.md sec.2 (Containers) + sec.1 (Hosting/Runtime).
+    fills). PIM sec.2 (Containers) + sec.1 (Hosting/Runtime).
 
 .DESCRIPTION
     Update-PimContainers.ps1 -SkipBuild and the sync-automateit roll only ROLL a pre-built image;

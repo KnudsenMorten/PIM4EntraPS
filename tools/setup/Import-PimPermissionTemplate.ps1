@@ -210,7 +210,7 @@ try {
                 }
                 if ($collide.Count) {
                     throw ("REFUSED before any write: $($collide.Count) added row(s) share a store key with another row, so saving would OVERWRITE a row that is already there " +
-                           "(the store keeps one workload binding per group -- BUG-204): $($collide -join '; '). Import the other groups with -Only, or change the existing row first.")
+                           "(the store keeps one workload binding per group): $($collide -join '; '). Import the other groups with -Only, or change the existing row first.")
                 }
                 if (-not $PSCmdlet.ShouldProcess("template:$id ($($plan.missingCount) row(s) in $(@($plan.missing.Keys) -join ', '))", 'import')) {
                     $pr.status = 'whatIf'

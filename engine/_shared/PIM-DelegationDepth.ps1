@@ -7,7 +7,7 @@
 # Pure + time-free decision functions -> fully testable offline. NOTHING here
 # sends mail or writes to Entra/Azure; the engine/Manager consume the decisions.
 #
-# THE TWO-APPROVAL MODEL (REQUIREMENTS.md §13 / §25e) -- kept strictly distinct:
+# THE TWO-APPROVAL MODEL (§13 / §25e) -- kept strictly distinct:
 #
 #   1. DELEGATION / ASSIGNMENT approval  (engine/GUI-owned, OUR workflow)
 #        When an admin is ASSIGNED to a group and that assignment needs approval,
@@ -32,7 +32,7 @@ Set-StrictMode -Off
 
 # --- 1. LOCAL SELF-DELEGATION --------------------------------------------------
 # Local IT on the LOCAL plane self-delegates ANY permission (incl. privileged)
-# with no MSP request (REQUIREMENTS.md §10 + §4 "local plane fully autonomous;
+# with no MSP request (§10 + §4 "local plane fully autonomous;
 # Owner tag = provenance not a gate"). The ONLY gate is the deployment plane:
 #   - local  : self-delegation always allowed (full local autonomy).
 #   - msp    : self-delegation NOT allowed (the customer pulls baseline; an MSP
@@ -229,12 +229,12 @@ function Get-PimApprovalModelSummary {
 
 # --- 3. REACHABILITY-BY-CLASSIFICATION -----------------------------------------
 # How far a permission's NETWORK reach extends, by classification (tier/plane/
-# level). REQUIREMENTS.md §10: tier-1/MP limited; tier-1/WDP/L3+ whole-network;
+# level). §10: tier-1/MP limited; tier-1/WDP/L3+ whole-network;
 # configurable. This is the access-path/segmentation classification that pairs
 # with the PAW gate (PIM-PortalAccess.ps1) -- PAW says "from which device", this
 # says "to how much of the network". Fully overridable via $global:PIM_ReachPolicy.
 #
-# PAW DETECTION IS OPT-IN AND DEFAULTS TO OFF (REQUIREMENTS.md §10 / §22:
+# PAW DETECTION IS OPT-IN AND DEFAULTS TO OFF (§10 / §22:
 # "security tight but customizable to maturity; tight is NOT the default;
 # PAW/tier-0 opt-in"). When detection is OFF (the default), reachability does NOT
 # restrict anything to the PAW segment -- every classification resolves to

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 100.40 / framework DOCS/REQUIREMENTS.md 12.16 CONVERGE-DEFAULTS -- the install defaults that the
+    PIM 100.40 / framework 12.16 CONVERGE-DEFAULTS -- the install defaults that the
     in-cloud updater (tools/pim-engine/update-job-entry.ps1, step 2d) brings an EXISTING installation to, on every update.
 
 .DESCRIPTION
@@ -12,10 +12,11 @@
                         SuperAdmins' mailboxes); every older install with an EMPTY list sends its alerts to nobody.
                         Apply = the setup script itself (tools/setup/Set-PimAlertRecipients.ps1 with its -Store/-Graph
                         seams) -- one implementation. Only an EMPTY list is ever written (a list someone set is kept).
-      tick-start        pim.Settings 'SchedulerTickJobId' (the Manager starts the engine right after a commit) -- written
-                        only by Initialize-PimHostingAccess.ps1 (MSP build / rebuilds), never by the single-tenant
-                        install. Set here when ABSENT and the Manager already holds 'Container Apps Jobs Operator' on
-                        the tick (else the start would only fail); a different value someone set is kept.
+      tick-start        pim.Settings 'SchedulerTickJobId' -- WHERE the engine job is (its Azure path; a path, not a right). Written
+                        by Initialize-PimHostingAccess.ps1 (MSP build / rebuilds), never by the single-tenant install. Set here
+                        when ABSENT and this run READ the engine job (ENGINE-PATH-KNOWN-1, 3.1.99: the Manager's permission check
+                        reads the engine's identity at that path); a different value someone set is kept. It starts nothing:
+                        SECURE-WEB-1 stays, the Manager starts no job.
       role checks       the role assignments the install makes and the updater may NOT make (Contributor cannot write
                         Microsoft.Authorization): the Manager's Reader on the resource group (100.22 b, 2.4.538), the
                         Manager's 'Container Apps Jobs Operator' on the tick, the tick's Reader on itself (BUG-268,
@@ -142,7 +143,7 @@ function Get-PimWebNeverRightDecision {
         'a4417e6f-fecd-4de8-b567-7b0420556985' = 'Key Vault Certificates Officer'
         'db79e9a7-68ee-4b58-9aeb-b90e7c24fcba' = 'Key Vault Certificate User'
     }
-    $what = "SECURE-WEB-1: $ManagerApp (internet-facing) holds no job right, Contributor, role-assignment write, AcrPush or Key Vault role"
+    $what = "$ManagerApp (internet-facing) holds no job right, Contributor, role-assignment write, AcrPush or Key Vault role"
     if ($null -eq $Assignments) {
         return [pscustomobject]@{ level = 'warn'; held = @(); line = "$what -- not checked ($(if ($ReadError) { $ReadError } else { 'the role assignments could not be read' }))" }
     }
@@ -216,19 +217,20 @@ function Get-PimTickJobIdConvergeDecision {
       PURE. pim.Settings 'SchedulerTickJobId' on an existing install.
         stored = this tick                      -> noop
         stored = something else (set by hand)   -> keep  (an explicit value wins; never overwritten here)
-        absent + the Manager may start the tick -> set
-        absent + it may not / unknown           -> report (writing it would only make every "Run now" fail)
-      -ManagerMayStart: $true / $false / $null (not readable).
+        absent + this run read the engine job   -> set   (ENGINE-PATH-KNOWN-1: a path, not a right -- no job is started with it)
+        absent + the job was not read           -> report (a path nobody has read is never written)
+      -TickJobId: the engine job's resource id as ARM answered it; '' = not read.
     #>
-    param([AllowNull()][object]$Current, [Parameter(Mandatory)][AllowEmptyString()][string]$TickJobId, [AllowNull()][object]$ManagerMayStart, [string]$Fix = '')
+    param([AllowNull()][object]$Current, [Parameter(Mandatory)][AllowEmptyString()][string]$TickJobId, [string]$Fix = '')
     $cur = "$Current".Trim().Trim('"')
     $tid = "$TickJobId".Trim()
-    if (-not $tid) { return [pscustomobject]@{ action = 'report'; value = ''; line = "immediate engine start -- not checked (the tick job's id is unknown)" } }
-    if ($cur -and $cur -ieq $tid) { return [pscustomobject]@{ action = 'noop'; value = $cur; line = 'immediate engine start (SchedulerTickJobId) -- already set' } }
-    if ($cur) { return [pscustomobject]@{ action = 'keep'; value = $cur; line = "immediate engine start (SchedulerTickJobId) -- kept: it names another job ('$cur'), set on purpose" } }
-    if ($ManagerMayStart -eq $true) { return [pscustomobject]@{ action = 'set'; value = $tid; line = 'immediate engine start (SchedulerTickJobId) -- set' } }
-    $why = if ($ManagerMayStart -eq $false) { "the Manager does not hold 'Container Apps Jobs Operator' on the tick" } else { "the Manager's right to start the tick could not be read" }
-    return [pscustomobject]@{ action = 'report'; value = ''; line = "immediate engine start (SchedulerTickJobId) -- not set: $why (the engine still runs on its schedule). Fix: $Fix" }
+    $what = "where the engine job is (SchedulerTickJobId, read by the Manager's permission check)"
+    if ($cur -and $tid -and $cur -ieq $tid) { return [pscustomobject]@{ action = 'noop'; value = $cur; line = "$what -- already set" } }
+    if ($cur) { return [pscustomobject]@{ action = 'keep'; value = $cur; line = "$what -- kept: $(if ($tid) { "it names another job ('$cur'), set on purpose" } else { "'$cur' (the engine job could not be read now)" })" } }
+    if ($tid -notmatch '(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.App/jobs/[^/]+$') {
+        return [pscustomobject]@{ action = 'report'; value = ''; line = "$what -- not set: the engine job could not be read. The next update run tries again$(if ("$Fix".Trim()) { "; or $Fix" })" }
+    }
+    return [pscustomobject]@{ action = 'set'; value = $tid; line = "$what -- set" }
 }
 
 function Set-PimTickJobIdSetting {
@@ -289,7 +291,7 @@ function Get-PimWebSharedIdentityDecision {
       Move-PimIdentities.ps1 step. Returns @{ level = info | warn; shared = @("<identity> on <job>"); line }.
     #>
     param([AllowNull()][object]$Manager, [AllowNull()][object[]]$Jobs, [string]$ReadError = '', [string]$ManagerApp = 'ca-pim-manager')
-    $what = "SECURE-WEB-1: $ManagerApp (internet-facing) shares no identity with a job of the install"
+    $what = "$ManagerApp (internet-facing) shares no identity with a job of the install"
     if ($null -eq $Manager) { return [pscustomobject]@{ level = 'warn'; shared = @(); line = "$what -- not checked (the Manager could not be read)" } }
     if ($null -eq $Jobs) { return [pscustomobject]@{ level = 'warn'; shared = @(); line = "$what -- not checked ($(if ($ReadError) { $ReadError } else { 'the jobs could not be read' }))" } }
     $idOf = { param($r)
@@ -420,17 +422,20 @@ function Invoke-PimUpdateConvergeDefaults {
     }
 
     # ---- SchedulerTickJobId ----------------------------------------------------------------------------------------
-    if (-not $Store) { & $add 'tick-start' 'warn' 'immediate engine start (SchedulerTickJobId) -- not checked (no store)' }
+    if (-not $Store) { & $add 'tick-start' 'warn' 'where the engine job is (SchedulerTickJobId) -- not checked (no store)' }
     else {
         try {
-            # SECURE-WEB-1: the Manager never starts the engine (no job right), so an absent SchedulerTickJobId is correct and
-            # never a warning; a stored one is left as it is (nothing reads it to start a job any more)
-            $tickId = $(if ($t -and "$($t.id)".Trim()) { "$($t.id)".Trim() } elseif ($tickOid) { $tickScope } else { '' })
+            # ENGINE-PATH-KNOWN-1 (3.1.99): the Manager's permission check reads the engine's identity at this path, and nothing else
+            # filled it on a single-tenant install. Only the id ARM answered for the engine job itself is written, only when the
+            # setting is empty, read back (Set-PimTickJobIdSetting). SECURE-WEB-1 stays: the Manager starts no job with it.
+            $tickId = $(if ($t -and "$($t.id)".Trim() -ieq $tickScope) { "$($t.id)".Trim() } else { '' })
             $cur = & $Store 'get' 'SchedulerTickJobId' $null
-            $dt = Get-PimTickJobIdConvergeDecision -Current $cur -TickJobId $tickId -ManagerMayStart $false -Fix $hostingFix
-            if ($dt.action -eq 'report') { & $add 'tick-start' 'info' 'immediate engine start -- off by design (SECURE-WEB-1: the Manager starts no job; the engine runs on its schedule)' }
-            else { & $add 'tick-start' 'info' $dt.line }
-        } catch { & $add 'tick-start' 'warn' "immediate engine start (SchedulerTickJobId) -- not converged: $(((("$($_.Exception.Message)") -split "`n")[0]).Trim()). Fix: $hostingFix" }
+            $dt = Get-PimTickJobIdConvergeDecision -Current $cur -TickJobId $tickId -Fix $hostingFix
+            if ($dt.action -eq 'set') {
+                $ts = Set-PimTickJobIdSetting -TickJobId $tickId -Store $Store
+                if ($ts.action -eq 'set') { & $add 'tick-start' 'changed' "$($dt.line), read back" } else { & $add 'tick-start' 'info' "where the engine job is (SchedulerTickJobId) -- $($ts.reason)" }
+            } else { & $add 'tick-start' 'info' $dt.line }
+        } catch { & $add 'tick-start' 'warn' "where the engine job is (SchedulerTickJobId) -- not converged: $(((("$($_.Exception.Message)") -split "`n")[0]).Trim()). Fix: $hostingFix" }
     }
 
     # ---- SECURE-WEB-1 (3.1.26): the break-glass check moves from Key Vault into the PIM database, ONCE ---------------

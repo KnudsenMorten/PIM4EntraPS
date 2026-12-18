@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     MSP shared substrate + multiple sync models + signed-baseline kill-switch
-    (REQUIREMENTS.md § 4 / DESIGN.md § 13). Pure, offline-testable contracts that
+    (§ 4). Pure, offline-testable contracts that
     keep the MSP "vary the edges, never the core" rule:
 
       * Shared substrate (§ 4 "Shared platform/data model with TenantManager"):
@@ -308,7 +308,7 @@ function Resolve-PimCentralKill {
     .SYNOPSIS
         Verify a SIGNED central-kill manifest and emit the AccountStatus flips.
     .DESCRIPTION
-        MSP-wide central kill (REQUIREMENTS.md § 4): a CISO-held KV secret /
+        MSP-wide central kill (§ 4): a CISO-held KV secret /
         signed manifest disables or revokes an admin (or a whole product) across
         ALL tenants. This is NOT a new write path -- it is signed DESIRED state:
         the manifest is verified exactly like a baseline bundle (same public key,
@@ -387,7 +387,7 @@ function Get-PimAcrImportArgs {
         Build the `az acr import` argument list to mirror the engine image from
         the MSP central registry into the CUSTOMER's registry.
     .DESCRIPTION
-        REQUIREMENTS.md § 4: the image is built ONCE centrally and IMPORTED to
+        § 4: the image is built ONCE centrally and IMPORTED to
         the customer ACR (no per-customer build); MI/SQL/license/config stay
         local. `az acr import` is server-side -- the blobs copy registry-to-
         registry, the customer never pulls/pushes through a local host, and the

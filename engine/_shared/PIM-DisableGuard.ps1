@@ -930,11 +930,14 @@ function Send-PimSafetyAlert {
         # PIM 100.105: the alert table's own rows (plain text): who acts, the status ("Held back" only when the caller says a
         # safety check paused a change on purpose), the problem and what to do. Empty = the mail's safe default. Labels in
         # the mail only -- what the guard blocks or holds is decided elsewhere.
-        [string]$Who = '', [string]$Status = '', [string]$Problem = '', [string]$Todo = '', [object[]]$Findings = @()
+        [string]$Who = '', [string]$Status = '', [string]$Problem = '', [string]$Todo = '', [object[]]$Findings = @(),
+        # more addresses than the alert recipients (each once): the SuperAdmins, when only they can act
+        [string[]]$AlsoTo = @()
     )
     $res = [ordered]@{ status = ''; sent = 0; recipients = @(); failures = @(); detail = '' }
     try {
         $to = @(Get-PimSafetyAlertRecipients)
+        foreach ($x in @($AlsoTo)) { $x = "$x".Trim(); if ($x -and -not @($to | Where-Object { "$_" -ieq $x }).Count) { $to += $x } }
         $res.recipients = $to
         if (-not $to.Count) {
             $res.status = 'no-recipient'
@@ -1069,7 +1072,7 @@ function Write-PimRemoveBudgetAlert {
                "read or a bulk edit can never clear out access in one pass. This run wanted to delete {1}, which is over that ceiling, " +
                "so it applied NONE of them and left '{2}' exactly as it was. {3}") -f `
                $Decision.budget, $what, $Decision.scope, $(if ($kinds.Count) { '' } else { 'Nothing else in this run was affected.' })
-    # CR4 GUARD-STRICT: a trip while Strict halved the limit says so, calmly, with the configured and the effective number
+    # GUARD-STRICT: the trip record says that Strict was on; Strict changes no limit (v2), so the text is empty
     $strictT = if (Get-Command Get-PimGuardStrictTripText -ErrorAction SilentlyContinue) { Get-PimGuardStrictTripText -GuardId 'engine.remove-budget' } else { @{ text = ''; strict = $false } }
     if ($strictT.text) { $detail = "$detail $($strictT.text)" }
     # PIM 100.119 (7) / 100.117: the way through is said per scope -- the old text sent every reader to "release it on
@@ -1088,13 +1091,18 @@ function Write-PimRemoveBudgetAlert {
             Write-PimSwallowed -Scope 'remove-budget-audit' -ErrorRecord $_ -Consequence 'the removal-budget trip was NOT written to the audit trail'
         }
     }
-    $r = Send-PimSafetyAlert -SwallowScope 'remove-budget-alert-mail' `
+    # LEAVER-HOLD-MAIL-1: an offboarding list is PEOPLE -- the mail says how many, who, and where to release it (once per person)
+    $lv = $null
+    if ("$($Decision.scope)" -ieq 'AdminOffboarding' -and (Get-Command Send-PimLeaverHoldMail -ErrorAction SilentlyContinue)) {
+        $lv = Send-PimLeaverHoldMail -Limit ([int]$Decision.budget) -Reasons $(if ($Decision.PSObject.Properties['people']) { $Decision.people } else { $null })
+    }
+    $r = if ($lv -and $lv.handled) { [pscustomobject]@{ status = $lv.status; sent = [int]$lv.sent; recipients = @(); failures = @(); detail = '' } } else { Send-PimSafetyAlert -SwallowScope 'remove-budget-alert-mail' `
             -Title ("{0} deletion(s) in '{1}' were blocked -- nothing was changed" -f $Decision.toRemove, $Decision.scope) `
             -Headline $headline -Detail $detail -Action $action `
             -Who 'Customer' -Status 'Held back' `
             -Problem ("{0} deletion(s) in '{1}' were held back by a safety limit of {2} per run: nothing was changed" -f $Decision.toRemove, $Decision.scope, $Decision.budget) `
-            -Todo $way.todo
-    # GUARD-1: state + audit 'guard.trip' + telemetry (the mail above IS this guard's mail)
+            -Todo $way.todo }
+    # GUARD-1: state + audit 'guard.event.trip' + telemetry (the mail above IS this guard's mail)
     if (Get-Command Invoke-PimGuardTrip -ErrorAction SilentlyContinue) {
         [void](Invoke-PimGuardTrip -GuardId 'engine.remove-budget' -Outcome halted -Area "$($Decision.scope)" -Job 'engine' -CallerMailed `
             -Title ("{0} deletion(s) in '{1}' were blocked" -f $Decision.toRemove, $Decision.scope) -Detail $headline -ActionText $way.action `
@@ -1130,14 +1138,20 @@ function Write-PimDisableAbortAlert {
     # SEC-07 (same class): the recipient is read $global: then $env: (the containers set it as an ENV
     # VAR). BUG-184: through Send-PimSafetyAlert, so the send actually uses a template that exists and
     # a failed send is reported under 'disable-abort-alert-mail' ("nobody is being paged").
-    # CR4 GUARD-STRICT: a trip while Strict halved the limit says so, calmly, with the configured and the effective number
+    # GUARD-STRICT: the trip record says that Strict was on; Strict changes no limit (v2), so the text is empty
     $strictD = if (Get-Command Get-PimGuardStrictTripText -ErrorAction SilentlyContinue) { Get-PimGuardStrictTripText -GuardId 'engine.disable-guard' } else { @{ text = '' } }
-    $r = Send-PimSafetyAlert -SwallowScope 'disable-abort-alert-mail' `
+    # LEAVER-HOLD-MAIL-1: too many disables in one run = a hold of named people (only where the hold was recorded; else the words below)
+    $lv = $null
+    if ("$($Decision.tripped)" -eq 'mass-disable' -and "$Scope" -match '^(Admins|AdminOffboarding)\b' -and (Get-Command Send-PimLeaverHoldMail -ErrorAction SilentlyContinue)) {
+        $lv = Send-PimLeaverHoldMail -Limit ([int]$(if ($Decision.PSObject.Properties['maxCount']) { $Decision.maxCount } else { 0 })) `
+                -Reasons $(if ($Decision.PSObject.Properties['people']) { $Decision.people } else { $null })
+    }
+    $r = if ($lv -and $lv.handled) { [pscustomobject]@{ status = $lv.status; sent = [int]$lv.sent; recipients = @(); failures = @(); detail = '' } } else { Send-PimSafetyAlert -SwallowScope 'disable-abort-alert-mail' `
             -Title ("account-disable circuit breaker tripped -- {0} [{1}]" -f $Scope, $Decision.tripped) -Detail $(if ($strictD.text) { "$msg $($strictD.text)" } else { $msg }) `
             -Who 'Customer' -Status 'Held back' `
             -Problem ("Disabling accounts in '{0}' was held back by a safety check: no account was disabled" -f $Scope) `
-            -Todo 'Open Jobs > Engine logs & errors and check why so many accounts would be disabled before the next run'
-    # GUARD-1: state + audit 'guard.trip' + telemetry (the mail above IS this guard's mail)
+            -Todo 'Open Jobs > Engine logs & errors and check why so many accounts would be disabled before the next run' }
+    # GUARD-1: state + audit 'guard.event.trip' + telemetry (the mail above IS this guard's mail)
     if (Get-Command Invoke-PimGuardTrip -ErrorAction SilentlyContinue) {
         $dm = @{}; foreach ($k in 'toDisable', 'scanned') { if ($Decision.PSObject.Properties[$k]) { $dm[$k] = $Decision.$k } }
         [void](Invoke-PimGuardTrip -GuardId 'engine.disable-guard' -Outcome halted -Area $Scope -Job 'engine' -CallerMailed `

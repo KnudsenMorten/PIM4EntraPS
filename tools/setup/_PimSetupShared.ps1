@@ -18,7 +18,7 @@
       * Grant-PimMiGraph          -- assign the directory app-roles the engine needs
                                      to an MI/SPN object (idempotent).
       * Set-PimSqlNoAutoPause     -- assert/disable Azure SQL serverless auto-pause
-                                     (persistent compute, REQUIREMENTS S5).
+                                     (persistent compute, PIM S5).
       * Get-PimGsaPrivateLinkGuidance / Show-PimGsaPrivateLinkGuidance --
                                      the GSA / Private Access + private-link/DNS
                                      advice (which zones to add) printed at the end
@@ -60,7 +60,7 @@
 # fix command the Manager's Get Started step shows, so a refused grant reads the same everywhere.
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-PermissionHealth.ps1')
 
-# REQUIREMENTS 100.41 / framework 12.17 NO-AZ: this file's own Azure calls go over ARM / Graph REST through PIM-Rest's ONE
+# PIM 100.41 / framework 12.17 NO-AZ: this file's own Azure calls go over ARM / Graph REST through PIM-Rest's ONE
 # token client (engine/_shared/PIM-ArmSetup.ps1). Loaded only when the caller has not loaded them: dot-sourcing PIM-Rest
 # again would reset its token cache (a browser sign-in the caller already made would be asked for again).
 if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-Rest.ps1') }
@@ -266,7 +266,7 @@ function Invoke-PimSetupSqlAccessModel {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$SqlServerFqdn, [Parameter(Mandatory)][string]$SqlDatabase, [Parameter(Mandatory)][string]$TenantId,
           [string]$SqlAdminClientId, [string]$SqlAdminClientSecret, [string]$SqlAdminCertThumbprint, [switch]$UseSignedInAccount,
-          [string]$UpdaterUserName = '', [string]$UpdaterAppId = '')
+          [string]$UpdaterUserName = '', [string]$UpdaterAppId = '', [switch]$UpdaterNoDbOwner)
     $shared = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared'
     if (-not (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $shared 'PIM-InstallNames.ps1') }
     if (-not (Get-Command Invoke-PimSqlAccessInstall -ErrorAction SilentlyContinue)) { . (Join-Path $shared 'PIM-SqlAccess.ps1') }
@@ -284,7 +284,7 @@ function Invoke-PimSetupSqlAccessModel {
                $rows.ToArray() }.GetNewClosure()
         $x = { param($csx, $sql) $m = $c.CreateCommand(); $m.CommandText = $sql; $m.CommandTimeout = 120; [void]$m.ExecuteNonQuery() }.GetNewClosure()
         # -SetupGate: an EXISTING install that was never cut over is left alone (the Support-app cut-over owns it, P8).
-        return (Invoke-PimSqlAccessInstall -Query $q -Exec $x -UpdaterUserName $UpdaterUserName -UpdaterAppId $UpdaterAppId -WithPrerequisites -SetupGate)
+        return (Invoke-PimSqlAccessInstall -Query $q -Exec $x -UpdaterUserName $UpdaterUserName -UpdaterAppId $UpdaterAppId -UpdaterNoDbOwner:$UpdaterNoDbOwner -WithPrerequisites -SetupGate)
     } finally { $c.Close() }
 }
 
@@ -316,7 +316,10 @@ function Grant-PimMiSql {
     $sid = ConvertTo-PimSqlSidFromAppId -AppId $MiAppId
     # A database that does not carry the model yet (an existing install, never cut over) keeps today's set for a component
     # user, so a setup script adding one cannot leave it with an empty pim_* role there. Inert on a new install.
-    $legacy = if (@($Roles | Where-Object { "$_" -cmatch '^pim_[a-z]{2,30}$' }).Count) { @('db_datareader', 'db_datawriter', 'db_ddladmin') } else { @() }
+    # NEVER for the updater's own user (pim_updater without the web / engine role): db_datareader / db_datawriter are no approved right of
+    # it, and it needs neither -- its user is made after the model, or holds db_owner on an older install (3.1.97).
+    $updOnly = @($Roles) -ccontains 'pim_updater' -and -not @($Roles | Where-Object { "$_" -cin @('pim_web', 'pim_engine') }).Count
+    $legacy = if (-not $updOnly -and @($Roles | Where-Object { "$_" -cmatch '^pim_[a-z]{2,30}$' }).Count) { @('db_datareader', 'db_datawriter', 'db_ddladmin') } else { @() }
     $b = Get-PimSetupSqlUserGrantSql -DbUserName $DbUserName -Sid $sid -Roles $Roles -LegacyRoles $legacy
     # everything the caller gave is passed on, so Open-PimSetupAdminSqlConnection refuses a mixed / missing credential
     $auth = @{ SqlServerFqdn = $SqlServerFqdn; SqlDatabase = $SqlDatabase; TenantId = $TenantId; SqlAdminClientId = $SqlAdminClientId
@@ -765,7 +768,7 @@ function Grant-PimMiGraph {
     # 🔴 BUG-150 -- THIS MINTED A GRAPH TOKEN WITH NO TENANT PINNING, AND THEN GRANTED WITH IT.
     # `az account get-access-token` with no --subscription uses the CLI's DEFAULT context. On a host
     # that holds logins for more than one tenant -- which the build host does -- that default is
-    # frequently a DIFFERENT COMPANY's tenant (CLAUDE.md records it landing on another company's tenant, and
+    # frequently a DIFFERENT COMPANY's tenant (it has landed on another company's tenant, and
     # SEC-12 is the same failure in the engine's own token path). The best case is a confusing
     # failure; the worst is issuing app-role grants against the wrong directory.
     # 🔑 So: pin the subscription when the caller knows it, and ALWAYS decode the token and assert
@@ -787,7 +790,7 @@ function Grant-PimMiGraph {
         }
     }
     $gh = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json; charset=utf-8' }
-    $graphSp = (Invoke-RestMethod -Headers $gh -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'").value[0]
+    $graphSp = (Invoke-RestMethod -Headers $gh -Uri "https://graph.microsoft.com/beta/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'").value[0]
     # 🪤 DO NOT go back to "POST everything and tolerate an 'already exists' error string". Graph
     # answers a duplicate assignment with **HTTP 400**, and the explanatory text ("Permission being
     # assigned already exists on the object") is in the response BODY -- `$_.Exception.Message` is
@@ -796,7 +799,7 @@ function Grant-PimMiGraph {
     # stay idempotent, and why swallowing them hid a genuinely un-granted identity. Reading the
     # current assignments first removes the guesswork: assign only what is missing, and then any
     # failure that remains is real.
-    $assignUri = "https://graph.microsoft.com/v1.0/servicePrincipals/$MiObjectId/appRoleAssignments"
+    $assignUri = "https://graph.microsoft.com/beta/servicePrincipals/$MiObjectId/appRoleAssignments"
     function Get-PimAssignedRoleIds {
         param($Headers, $Uri)
         # PERMISSIONS-FEATURE-GRANTS-1: ', @(...)' -- an identity that holds NOTHING is an empty list, never $null ($null = not readable)
@@ -966,7 +969,7 @@ function Grant-PimEngineDirectoryRoles {
         }
     }
     $gh = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json; charset=utf-8' }
-    $readUri = "https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$MiObjectId'"
+    $readUri = "https://graph.microsoft.com/beta/roleManagement/directory/roleAssignments?`$filter=principalId eq '$MiObjectId'"
     $read = { try { @((Invoke-RestMethod -Headers $gh -Uri $readUri -ErrorAction Stop).value) } catch { $null } }
     $have = & $read
     if ($null -eq $have) { $have = @() }
@@ -976,7 +979,7 @@ function Grant-PimEngineDirectoryRoles {
         $attempt = 0; $waits = @(10, 20, 30, 45)
         while ($true) {
             try {
-                Invoke-RestMethod -Method POST -Headers $gh -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ErrorAction Stop | Out-Null
+                Invoke-RestMethod -Method POST -Headers $gh -Uri 'https://graph.microsoft.com/beta/roleManagement/directory/roleAssignments' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ErrorAction Stop | Out-Null
                 break
             } catch {
                 $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
@@ -1145,7 +1148,7 @@ function Resolve-PimAcrImageDigest {
     if (-not (Test-PimImageDigest -Digest $digest)) {
         throw ("Could not resolve a digest for '$AcrName.azurecr.io/$ref' (got '$digest'). Either the tag " +
                "was never pushed, or this identity cannot read the registry. Refusing to deploy by tag as a " +
-               "fallback -- a tag deploy can silently keep running the previous image (BUG-40).")
+               "fallback -- a tag deploy can silently keep running the previous image.")
     }
     return $digest
 }
@@ -1394,7 +1397,7 @@ function Set-PimVnetPeering {
     }
     if ($bad.Count) {
         throw ("VNet peering is NOT Connected in both directions ($($bad -join ', ')). The Manager will have no " +
-               "route from the hub, which every resource-level check will still report as a healthy deploy (BUG-49).")
+               "route from the hub, which every resource-level check will still report as a healthy deploy.")
     }
 }
 
@@ -1515,7 +1518,7 @@ function Grant-PimMiAzureRbac {
       azure-rbac-roles=0` next to `ARM managementGroups list failed ... 403 AuthorizationFailed`.
       Nothing failed. There was simply nothing to see.
 
-      This is the exact mirror of framework DOCS/REQUIREMENTS.md §10.0b -- "Global Administrator
+      This is the exact mirror of framework §10.0b -- "Global Administrator
       is a directory role and grants nothing in Azure" -- read in the other direction.
 
       Non-fatal BY DESIGN, unlike the Graph grant: the deploying identity frequently has enough
@@ -1556,7 +1559,7 @@ function Grant-PimMiAzureRbac {
     if ($failed.Count) {
         $msg = ("Azure RBAC NOT granted to '$Name' ($MiObjectId): " + ($failed -join '; ') + ". " +
                 "PIM's Azure half will be BLIND -- the tenant cache will report azure-scopes=0 " +
-                "azure-rbac-roles=0 while the directory half looks perfect (BUG-51). Grant it with: " +
+                "azure-rbac-roles=0 while the directory half looks perfect. Grant it with: " +
                 "az role assignment create --assignee-object-id $MiObjectId --assignee-principal-type " +
                 "ServicePrincipal --role Reader --scope /subscriptions/$SubscriptionId")
         if ($Required) { throw $msg }
@@ -1736,7 +1739,7 @@ function Grant-PimEngineRootAzureAccess {
                        "Discovery cannot see Azure until Reader is there (the Manager's Get Started > Engine permissions step stays open and shows this command). " +
                        "The installing identity needs Owner or User Access Administrator at the tenant root (a Global Administrator first turns on 'Access management for Azure resources' in Microsoft Entra ID > Properties). " +
                        "The install continues. Fix -- as a Global Administrator, browser sign-in, no modules:")
-        # REQUIREMENTS 100.77: plain text -- the doc page as ONE line UNDER the two command lines, outside the block
+        # PIM 100.77: plain text -- the doc page as ONE line UNDER the two command lines, outside the block
         Write-Host ("      " + ((Add-PimSupportScriptDocLines -Text $fix) -replace "`n", "`n      ")) -ForegroundColor Yellow
     } else {
         foreach ($r in $rows) { Write-Host ("    {0} at the tenant root for {1}: {2}" -f $r.role, $Name, $r.state) -ForegroundColor DarkGray }
@@ -1809,7 +1812,7 @@ function Get-PimSetupTenantObjectCounts {
         if ($tid -ne "$ExpectedTenantId".Trim()) { return (& $none "the Graph token is for tenant '$tid', not '$ExpectedTenantId' -- not counted") }
     }
     $h = @{ Authorization = "Bearer $tok"; ConsistencyLevel = 'eventual' }
-    return (Get-PimTenantObjectCounts -GraphGet { param($p) Invoke-RestMethod -Method GET -Uri ('https://graph.microsoft.com/v1.0' + $p) -Headers $h -TimeoutSec 60 })
+    return (Get-PimTenantObjectCounts -GraphGet { param($p) Invoke-RestMethod -Method GET -Uri ('https://graph.microsoft.com/beta' + $p) -Headers $h -TimeoutSec 60 })
 }
 
 function Test-PimJobCron {

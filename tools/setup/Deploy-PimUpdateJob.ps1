@@ -96,7 +96,10 @@ param(
     # 2026-10-08 -- the deploy RECORDS the ring it sets in the environment's store (pim.Settings['UpdateState'],
     # kind 'deploy'), so the Manager header shows "ring N -- no update run yet" instead of "not recorded" until the
     # first nightly run. Never replaces a real run record. This switch turns it off.
-    [switch]$SkipUpdateStateSeed
+    [switch]$SkipUpdateStateSeed,
+    # 3.1.97 -- the NAME of PIM's own Key Vault, the only vault the updater's identity ever gets a right on. Not given = the one setup
+    # recorded on the database job, else kv-pim-<token> of the SQL server's name; never "the one vault of the resource group".
+    [string]$KeyVaultName = ''
 )
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
@@ -110,6 +113,7 @@ if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Jo
 . (Join-Path $here '_PimUpdateRing.ps1')                # ring + source enforcement, ARM-safe env writes
 . (Join-Path $here '_PimSqlAdminGroup.ps1')             # the SQL admin group: membership for the updater identity
 . (Join-Path $PSScriptRoot '_PimSignInIdentity.ps1')   # IDENTITY-MOVE-1: the identity an app / job signs in as
+. (Join-Path $PSScriptRoot '_PimUpdaterIdentity.ps1')  # NEW-INSTALL-UPDATER-ID-1: a new install's updater is id-pim-updater from its first run
 . (Join-Path $solRootR 'engine\_shared\PIM-UpdateNow.ps1')   # framework 8.18 UPDATE-NOW: the 15-minute cron + PIM_UPDATE_NIGHTLY_UTC
 
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
@@ -232,8 +236,14 @@ if ("$TargetImage".Trim() -and -not "$SourceUrlTemplate".Trim()) {
 # is the NORMAL answer the first time this runs, so the very first line a customer saw was
 # "az exit 1: ERROR: (ResourceNotFound)" during a completely healthy install. Same defect, same
 # fix, as the image-tag probe in Invoke-PimDeployAll: ask "what is there", not "show me this one".
-$exists = @(Get-PimArmAcaJobList -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ErrorAsNull | ForEach-Object { "$($_.name)" }) |
-          Where-Object { "$_".Trim() -eq $JobName }
+$jobNames = @(Get-PimArmAcaJobList -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ErrorAsNull | ForEach-Object { "$($_.name)".Trim() })
+$exists = @($jobNames | Where-Object { $_ -eq $JobName })
+if (-not $exists) {
+    # NEW-INSTALL-UPDATER-ID-1: "not there" now also decides the identity model, so it must be READ, never a list that failed (the call
+    # above answers an unreadable group with an empty list). This one throws on anything but a real answer.
+    $jobNames = @(Get-PimArmAcaJobList -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup | ForEach-Object { "$($_.name)".Trim() })
+    $exists = @($jobNames | Where-Object { $_ -eq $JobName })
+}
 
 $envVars = @(
     "PIM_SubscriptionId=$SubscriptionId"
@@ -276,6 +286,10 @@ if ($exists) {
 # 🔴 MEASURED 2026-09-13 on four live environments: this job carried no PIM_SqlServer, so its schema
 # step logged "no local store" about environments running on Azure SQL -- a false sentence that read as
 # a clean skip. The Manager is the authority on which store the environment uses: read it, copy it.
+# NEW-INSTALL-UPDATER-ID-1 (3.1.97): new = id-pim-updater with its rights, made before the job; own = it already is; existing = kept as it is
+$updMode = Get-PimUpdaterIdentityMode -Job $(if ($exists) { $existingJob } else { $null }) -SignIn $(if ($exists) { Get-PimSignInIdentity -Resource $existingJob } else { $null }) `
+               -OtherUpdaterJobs @($jobNames | Where-Object { $_ -ne $JobName -and $_ -in @('ca-pim-update', 'caj-pim-updater') })
+Note "updater identity: $($updMode.reason)"
 $mgrObj = $null
 try {
     $mgrObj = & $armInvoker -Method GET -ApiVersion $script:PimAcaApi `
@@ -354,6 +368,12 @@ elseif ("$($cronR.keepDaysRaw)".Trim()) { $envVars += "PIM_UPDATE_NIGHTLY_DAYS=$
 # system identity (no rights left -> every update fails). The job's identities themselves are never changed by an update.
 if ("$($existingEnv['PIM_ManagedIdentityClientId'])".Trim()) { $envVars += "PIM_ManagedIdentityClientId=$("$($existingEnv['PIM_ManagedIdentityClientId'])".Trim())" }
 $yamlNames = @($envVars | ForEach-Object { ("$_" -split '=', 2)[0] })
+if ($updMode.mode -eq 'new') { $yamlNames += 'PIM_ManagedIdentityClientId' }   # added to the job below, once the identity exists
+# NEW-INSTALL-UPDATER-ID-1: the job remembers that its database user is not confirmed yet ('pending', 'ok' once it is read back), so a
+# run that stopped in between is not taken for a finished one by the next
+$updDbMark = "$($existingEnv['PIM_UPDATER_DB_USER'])".Trim()
+$updDbMust = [bool]($updMode.mode -eq 'new' -or $updDbMark -eq 'pending')
+if ($updDbMust -or $updDbMark) { $envVars += "PIM_UPDATER_DB_USER=$(if ($updDbMust) { 'pending' } else { $updDbMark })"; $yamlNames += 'PIM_UPDATER_DB_USER' }
 # Throws -- before any create/update -- when no source can be resolved, or when the job carries a ring
 # value that is not a ring and -UpdateRing was not passed.
 $ringPlan = Get-PimUpdateJobRingPlan -ExistingEnv $existingEnv -UpdateRing $UpdateRing `
@@ -407,9 +427,57 @@ if (-not "$RegistryIdentityResourceId".Trim()) {
     }
 }
 
+# NEW-INSTALL-UPDATER-ID-1: the identity and every right BEFORE the job exists. A right that cannot be given stops here, named -- there is
+# then no job, so the same command again (-Resume) comes back to this point. Never a fall back to a system identity.
+$newUpd = $null
+$ownVault = ''
+if ($updMode.mode -ne 'existing') {
+    . (Join-Path $here '_PimSetupShared.ps1')                  # Grant-PimMiGraph / Get-PimUpdaterGraphAppRoles
+    if (-not (Get-Command Get-PimSkvOwnVaultName -ErrorAction SilentlyContinue)) { . (Join-Path $solRootR 'engine\_shared\PIM-SecretsToKeyVault.ps1') }
+    if (-not (Get-Command Get-PimSqlUpdaterLeastRoles -ErrorAction SilentlyContinue)) { . (Join-Path $solRootR 'engine\_shared\PIM-SqlAccess.ps1') }
+    $dbJobNow = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -ErrorAsNull
+    $ownVault = Get-PimSkvOwnVaultName -Given $KeyVaultName -RecordedId "$((ConvertTo-PimJobEnvMap -Job $dbJobNow)['PIM_KeyVaultId'])" -SqlServer "$($storePlan.writes['PIM_SqlServer'])" -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    $regObj = Get-PimArmAcr -SubscriptionId $SubscriptionId -Name $AcrName -ErrorAsNull
+    # named BEFORE anything is given, in every kind of run
+    Step "$(Get-PimUpdaterIdentityName): the rights this run $(if ($WhatIfPreference) { 'would give' } else { 'gives' })$(if ($SkipRoleAssignment) { ' -- NONE in Azure or Microsoft Graph (-SkipRoleAssignment)' })"
+    foreach ($al in @(Get-PimUpdaterRightsAnnounceLines -New:($updMode.mode -eq 'new') -KeyVaultName $ownVault -GraphNames @((Get-PimUpdaterGraphAppRoles).Keys) `
+                          -AzureRows @(Get-PimUpdaterAzureRightsPlan -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -RegistryId "$(if ($regObj) { $regObj.id })" -OwnPull (-not "$RegistryIdentityResourceId".Trim())))) { Note "- $al" }
+}
+if ($updMode.mode -eq 'new' -and $WhatIfPreference) {
+    Note "-WhatIf: would create $(Get-PimUpdaterIdentityName) and give it these rights, each read back, then create the job signing in as it (no system-assigned identity)"
+} elseif ($updMode.mode -eq 'new') {
+    Step "the updater's own identity $(Get-PimUpdaterIdentityName) and its rights"
+    $newUpd = Invoke-PimNewUpdaterIdentity -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Location $location -TenantId $TenantId `
+                  -RegistryId "$(if ($regObj) { $regObj.id })" -OwnPull (-not "$RegistryIdentityResourceId".Trim()) -SkipRights:$SkipRoleAssignment
+    if ($newUpd.principalId -and -not $SkipRoleAssignment) {
+        $kvRight = Invoke-PimNewUpdaterVaultRight -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Location $location -SolutionRoot $solRootR -KeyVaultName $ownVault
+        switch ($kvRight.state) {
+            'given'   { $newUpd.given = @($newUpd.given) + $kvRight.text }
+            'missing' { $newUpd.missing = @($newUpd.missing) + $kvRight.text; $newUpd.ok = $false }
+            'later'   { Note $kvRight.text }
+            default   { Warn $kvRight.text }
+        }
+    }
+    foreach ($g in @($newUpd.given)) { Note "given + read back: $g" }
+    if ($SkipRoleAssignment) { Warn "-SkipRoleAssignment: $(Get-PimUpdaterIdentityName) got no right from this run" }
+    if (-not $newUpd.ok) {
+        throw ("Deploy-PimUpdateJob: $(Get-PimUpdaterIdentityName) did not get: " + (@($newUpd.missing) -join '; ') + ". The updater job was NOT created. " +
+               'Fix that right (or run it as an account that may give it), then run the same command again (an installation: with -Resume).')
+    }
+    $envVars += "PIM_ManagedIdentityClientId=$($newUpd.clientId)"
+} elseif ($updMode.mode -eq 'own' -and -not $SkipRoleAssignment -and -not $WhatIfPreference) {
+    # a re-run REPAIRS the one vault right (the person running setup gives it; the updater never gives a right itself)
+    $kvRight = Invoke-PimNewUpdaterVaultRight -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Location $location -SolutionRoot $solRootR -KeyVaultName $ownVault
+    if ($kvRight.state -eq 'given') { Note "in place, read back: $($kvRight.text)" } elseif ($kvRight.state -eq 'later') { Note $kvRight.text } else { Warn "NOT in place: $($kvRight.text)" }
+}
+
 $jobIdentity = @{ type = 'SystemAssigned' }
 $jobRegistry = @{ server = "$AcrName.azurecr.io"; identity = 'system' }
-if ("$RegistryIdentityResourceId".Trim()) {
+if ($newUpd) {
+    # NEW-INSTALL-UPDATER-ID-1: its own identity (and the image-pull identity when there is one) -- NO system-assigned identity
+    $ownId = New-PimUpdaterJobIdentity -OwnIdentityId $newUpd.resourceId -PullIdentityId "$RegistryIdentityResourceId" -RegistryServer "$AcrName.azurecr.io"
+    $jobIdentity = $ownId.identity; $jobRegistry = $ownId.registry
+} elseif ("$RegistryIdentityResourceId".Trim()) {
     # SystemAssigned as well: the system identity is what gets Contributor to ROLL, while the
     # user-assigned one PULLS. Two identities, two jobs, neither able to do the other's.
     $jobIdentity = @{ type = 'SystemAssigned,UserAssigned'; userAssignedIdentities = @{ "$("$RegistryIdentityResourceId".Trim())" = @{} } }
@@ -563,7 +631,8 @@ function Add-PimUpdJobRole {
 # 🔴 WITHOUT THIS THE JOB RUNS NIGHTLY AND CHANGES NOTHING, reporting an ARM 403 into a log nobody
 # reads. Contributor on the RESOURCE GROUP is the smallest role that can PATCH a container app and
 # a job; it is scoped to this environment's own resource group and nothing wider.
-if (-not $SkipRoleAssignment -and -not $WhatIfPreference) {
+# NEW-INSTALL-UPDATER-ID-1: a new install's identity got its rights (and their read-back) before the job was created -- nothing here.
+if (-not $SkipRoleAssignment -and -not $WhatIfPreference -and -not $newUpd) {
     $mi = Get-PimUpdJobPrincipal -Name $JobName
     if (-not $mi) {
         Warn 'could not read the job managed identity -- grant Contributor on this resource group by hand, or the nightly roll will 403.'
@@ -636,7 +705,11 @@ if (-not $SkipRoleAssignment -and -not $WhatIfPreference) {
 
         $acrIdObj = Get-PimArmAcr -SubscriptionId $SubscriptionId -Name $AcrName -ErrorAsNull
         $acrId = if ($acrIdObj) { "$($acrIdObj.id)".Trim() } else { '' }
-        if (-not $acrId) {
+        # NEW-INSTALL-UPDATER-ID-1: id-pim-updater pulls nothing itself when the job pulls with the image-pull identity -- no AcrPull then
+        $ownJobPull = "$(@($existingJob.properties.configuration.registries)[0].identity)".Trim()
+        if ($updMode.mode -eq 'own' -and $ownJobPull -and $ownJobPull -notmatch "(?i)/$([regex]::Escape((Get-PimUpdaterIdentityName)))$") {
+            Note "the image is pulled with $(($ownJobPull -split '/')[-1]) -- $(Get-PimUpdaterIdentityName) needs no AcrPull"
+        } elseif (-not $acrId) {
             Warn "registry '$AcrName' not found in this subscription -- cannot grant AcrPull; the job may be unable to pull its image."
         } else {
             $hasPull = @(Get-PimUpdJobRoleNames -PrincipalId $mi -Scope $acrId) |
@@ -659,7 +732,7 @@ if (-not $SkipRoleAssignment -and -not $WhatIfPreference) {
 # setup sets the database job identity's permanent direct membership once). THE ONE LIST: Get-PimUpdaterGraphAppRoles (engine/_shared/PIM-UpdaterGraphRoles.ps1),
 # granted through the same idempotent, tenant-pinned grant as the engine set (Grant-PimMiGraph -RoleSet Updater). A refusal
 # is said with what is missing -- the updater then reports it on every run (it never grants itself).
-if (-not $SkipRoleAssignment -and -not $WhatIfPreference) {
+if (-not $SkipRoleAssignment -and -not $WhatIfPreference -and -not $newUpd) {
     $updGraphOid = Get-PimUpdJobPrincipal -Name $JobName
     if (-not $updGraphOid) { Warn 'could not read the job managed identity -- its Graph permissions (Get-PimUpdaterGraphAppRoles) are not granted; the updater reports them as missing' }
     else {
@@ -735,7 +808,7 @@ $groupMember = $false
 # never joins; it gets its own contained user (pim_updater + db_ddladmin + db_owner on PIM's database) in the next step, and
 # an updater an earlier version put in the group leaves it in step 2c once that user is read back.
 $keepsUpdater = [bool](Get-PimSqlAdminGroupKeepsUpdater)
-if (-not $keepsUpdater -and -not $WhatIfPreference -and $storePlan.hasStore) {
+if (-not $keepsUpdater -and -not $WhatIfPreference -and $storePlan.hasStore -and $updMode.mode -eq 'existing') {
     Note "SQL admin group '$SqlAdminGroupName': the updater is NOT made a member -- it reaches the store as its own contained user, db_owner on PIM's database (owner decision d4a324be)"
 }
 # d4a324be MIGRATION, part 1 (an EXISTING install): is the updater still a standing member? READ ONLY here. When it is, the
@@ -744,6 +817,8 @@ if (-not $keepsUpdater -and -not $WhatIfPreference -and $storePlan.hasStore) {
 $updDbOwnerProof = $null
 $updExitCtx = $null
 $updExitKept = ''
+$updOwnDbFailed = $false     # NEW-INSTALL-UPDATER-ID-1: id-pim-updater's database user is not confirmed -> the step fails at the end
+$updOwnDbOk = $false
 if (-not $keepsUpdater -and -not $WhatIfPreference -and -not $SkipSqlAdminGroup -and $storePlan.hasStore -and $storePlan.writes.Contains('PIM_SqlServer')) {
     try {
         $invX = New-PimSqlAdminGroupInvokers -SubscriptionId $SubscriptionId
@@ -804,9 +879,72 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
     } elseif ($grantPlan.action -in @('infra', 'manual')) {
         $sqlGrantProblem = $grantPlan.message
         Write-Host "    $($grantPlan.message)" -ForegroundColor Red
+        # id-pim-updater's user is made HERE only (the INFRA step leaves a user-assigned updater alone), so without the database job it
+        # would never be made: the step fails and is run again once that job is there
+        # (and the same on public SQL without an admin sign-in: nobody else makes it)
+        if ($updDbMust) { $updOwnDbFailed = $true }
     } elseif (-not $storePlan.writes.Contains('PIM_SqlServer')) {
         $sqlGrantProblem = "$JobName has no PIM_SqlServer to grant against (see the store step above)."
         Write-Host "    $sqlGrantProblem" -ForegroundColor Red
+    } elseif ($updMode.mode -ne 'existing') {
+        # NEW-INSTALL-UPDATER-ID-1: the database user is id-pim-updater (never the job's name), in pim_updater + db_ddladmin, NOT db_owner
+        # (Invardia 2026-12-15). What is there is kept; a user that cannot be confirmed FAILS this step at the end, named.
+        try {
+            $ownCid = if ($newUpd) { "$($newUpd.clientId)" } else { "$((Get-PimSignInIdentity -Resource $existingJob).clientId)" }
+            if (-not $ownCid) { throw "the client id of $(Get-PimUpdaterIdentityName) could not be read" }
+            . (Join-Path $here '_PimSetupShared.ps1')                  # Grant-PimMiSql / Invoke-PimSetupSqlAccessModel
+            if (-not (Get-Command Get-PimSqlUpdaterLeastRoles -ErrorAction SilentlyContinue)) { . (Join-Path $solRootR 'engine\_shared\PIM-SqlAccess.ps1') }
+            if ($grantPlan.action -eq 'direct') {
+                if (-not $storePlan.writes.Contains('PIM_SqlDatabase')) { throw "$ManagerApp carries no PIM_SqlDatabase -- refusing to guess which database to create the user in." }
+                . (Join-Path $solRootR 'engine\_shared\PIM-SqlStore.ps1')  # New-PimSqlConnection
+                $ownAuth = @{ SqlServerFqdn = "$($storePlan.writes['PIM_SqlServer'])"; SqlDatabase = "$($storePlan.writes['PIM_SqlDatabase'])"; TenantId = $TenantId }
+                if ($UseSignedInAccount) { $ownAuth['UseSignedInAccount'] = $true }
+                else {
+                    $ownAuth['SqlAdminClientId'] = $SqlAdminClientId
+                    if ("$SqlAdminCertThumbprint".Trim()) { $ownAuth['SqlAdminCertThumbprint'] = $SqlAdminCertThumbprint } else { $ownAuth['SqlAdminClientSecret'] = $SqlAdminClientSecret }
+                }
+                $ownRead = {
+                    $oc = Open-PimSetupAdminSqlConnection @ownAuth
+                    try {
+                        $ocm = $oc.CreateCommand(); $ocm.CommandTimeout = 60
+                        $ocm.CommandText = Get-PimUpdaterLeastUserProofSql -DbUserName (Get-PimUpdaterIdentityName) -Sid (ConvertTo-PimSqlSidFromAppId -AppId $ownCid)
+                        $ord = $ocm.ExecuteReader(); $orow = $null
+                        try { if ($ord.Read()) { $orow = [pscustomobject]@{ userOk = $ord['userOk']; pimUpdater = $ord['pimUpdater']; ddlAdmin = $ord['ddlAdmin']; dbOwner = $ord['dbOwner'] } } } finally { $ord.Close() }
+                        $orow
+                    } finally { $oc.Close() }
+                }
+                $ownDb = Set-PimUpdaterOwnDatabaseUser -Route direct -ClientId $ownCid -Read $ownRead `
+                             -Grant { param($n, $roles) Grant-PimMiSql -DbUserName $n -MiAppId $ownCid -Roles $roles @ownAuth } `
+                             -Model { param($n) $om = Invoke-PimSetupSqlAccessModel @ownAuth -UpdaterUserName $n -UpdaterAppId $ownCid -UpdaterNoDbOwner; if ($om.skipped) { throw "the least-privilege model is not in this database, so $n would have no rights there: $($om.reason)" } }
+            } else {
+                $ownDbPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$DbInitJobName"
+                $ownDb = Set-PimUpdaterOwnDatabaseUser -Route dbinit -ClientId $ownCid -DbInitJobName $DbInitJobName `
+                             -GetJobEnv { ConvertTo-PimJobEnvMap -Job (& $armInvoker -Method GET -Path $ownDbPath -ApiVersion $script:PimAcaApi) -ContainerName $DbInitJobName } `
+                             -RunJob {
+                                 param($w)
+                                 # the update-state seed (step 4a) rides this same run instead of starting a second one
+                                 if ($seedPlan.action -eq 'dbinit') { $w['PIM_DBINIT_UPDATE_SEED'] = ($seedInfo | ConvertTo-Json -Compress) }
+                                 [void](Invoke-PimUpdateJobEnvWrites -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $DbInitJobName -Writes $w -ContainerName $DbInitJobName -ArmInvoker $armInvoker)
+                                 $ox = Start-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName
+                                 if (-not $ox) { throw "could not start '$DbInitJobName'." }
+                                 $ost = ''
+                                 for ($oi = 0; $oi -lt 60; $oi++) {
+                                     Start-Sleep -Seconds 10
+                                     $ost = "$((Get-PimArmAcaJobExecution -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -Execution $ox).properties.status)".Trim()
+                                     if ($ost -in @('Succeeded', 'Failed', 'Degraded')) { break }
+                                 }
+                                 $ost
+                             }
+                if ($seedPlan.action -eq 'dbinit') { $seedRode = $true }
+            }
+            Note $ownDb.reason
+            $updOwnDbOk = $true
+            if ($updDbMust) { [void](Invoke-PimUpdateJobEnvWrites -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $JobName -Writes ([ordered]@{ PIM_UPDATER_DB_USER = 'ok' }) -ContainerName $JobName -ArmInvoker $armInvoker) }
+        } catch {
+            $sqlGrantProblem = "$(("$($_.Exception.Message)" -split "`n")[0])"
+            $updOwnDbFailed = $updDbMust
+            Write-Host "    $sqlGrantProblem" -ForegroundColor Red
+        }
     } else {
         Note $grantPlan.message
         try {
@@ -922,6 +1060,11 @@ if (-not $WhatIfPreference) {
     $back = if ($backJob) { ([ordered]@{ name = "$($backJob.name)"; trigger = "$($backJob.properties.configuration.triggerType)"; cron = "$($backJob.properties.configuration.scheduleTriggerConfig.cronExpression)"; image = "$(@($backJob.properties.template.containers)[0].image)" } | ConvertTo-Json -Compress) } else { '' }
     if (-not $back) { throw "Deploy-PimUpdateJob: '$JobName' cannot be read back after deployment -- do not treat this as installed." }
     Note "verified: $back"
+    if ($newUpd) {
+        $ownBack = Test-PimUpdaterJobOwnIdentity -Job $backJob -SignIn (Get-PimSignInIdentity -Resource $backJob)
+        if (-not $ownBack.ok) { throw "Deploy-PimUpdateJob: '$JobName' was created, but $($ownBack.reason) -- do not treat this as installed." }
+        Note "verified: $($ownBack.reason)"
+    }
 
     # BUG-162 -- THE RING THE JOB ACTUALLY CARRIES, READ OFF THE DEPLOYED JOB.
     # A silently different ring is a silently different VERSION: dp998 was built at 2.4.366 with
@@ -945,7 +1088,7 @@ if (-not $WhatIfPreference) {
     if ($ringBack -ne "$($ringPlan.ring)") {
         throw ("Deploy-PimUpdateJob: the DEPLOYED ring is not the ring this deploy decided -- '$JobName' carries " +
                "PIM_UPDATE_RING=$ringBack, expected $($ringPlan.ring). A different ring approves a different " +
-               'VERSION, so this environment would move somewhere nobody asked for (BUG-162: a ring-2 job on an ' +
+               'VERSION, so this environment would move somewhere nobody asked for (a ring-2 job on an ' +
                'environment built for ring 1 rolled it 42 versions BACKWARD overnight). Re-run this script with ' +
                "-UpdateRing $($ringPlan.ring) and check nothing else is writing this job.")
     }
@@ -1040,6 +1183,11 @@ if ($updExitKept) { Write-Host "==> SQL ADMIN GROUP: $updExitKept" -ForegroundCo
 if ($chRep.level -eq 'error') {
     Write-Host "==> FAILED: '$JobName' is deployed, but its update source is not a signed release -- it will NOT update." -ForegroundColor Red
     Write-Host "    $($chRep.message)" -ForegroundColor Red
+    exit 1
+}
+if ($updOwnDbFailed -or ($updDbMust -and -not $updOwnDbOk -and -not $WhatIfPreference -and $storePlan.level -eq 'error')) {
+    if (-not $sqlGrantProblem) { $sqlGrantProblem = 'the store PIM Manager uses could not be read, so no database user was made' }
+    Write-Host "==> FAILED: '$JobName' is there, but its database access is not complete ($sqlGrantProblem). Run the same command again (an installation: with -Resume)." -ForegroundColor Red
     exit 1
 }
 Write-Host "==> Nightly updater installed on ring $($ringPlan.ring). It runs $Cron (UTC)$(if ($jobCron -ne "$Cron") { " and checks for an update-now signal on '$jobCron'" })." -ForegroundColor Green

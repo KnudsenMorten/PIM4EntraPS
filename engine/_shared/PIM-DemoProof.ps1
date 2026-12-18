@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  REQUIREMENTS s98 (live demo environment) -- THE ONE PROOF that an environment is the internal demo one.
+  PIM s98 (live demo environment) -- THE ONE PROOF that an environment is the internal demo one.
 
 .DESCRIPTION
   Moved here unchanged (s98.3, 2026-10-29) from the demo dataset module, so that the scheduler's 'demo-baseline-restore'

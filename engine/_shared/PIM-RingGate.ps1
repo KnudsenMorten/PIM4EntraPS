@@ -5,8 +5,8 @@
 # -----------------------------------------------------------------------------
 # 🔒 THE PLATFORM OWNS THIS DESIGN. THIS FILE DOES NOT.
 # -----------------------------------------------------------------------------
-# The source of truth is the FRAMEWORK file `sync/_AitRings.ps1` (AutomateIT
-# repo-root DOCS/REQUIREMENTS.md, "RING-1 -- Generic ring + capability gating").
+# The source of truth is the FRAMEWORK file `sync/_AitRings.ps1` (AutomateIT,
+# "RING-1 -- Generic ring + capability gating").
 # PIM4EntraPS is an ordinary SOLUTION on top of AutomateIT -- Platform* IS
 # AutomateIT itself -- so PIM CONSUMES this design and must never redefine it.
 # Operator decision 2026-08-07: PIM's own ring model becomes one PROVIDER behind
@@ -20,7 +20,7 @@
 #   at PIM runtime on a customer machine the platform core does not exist on disk
 #   and cannot be dot-sourced. PIM therefore carries its own copy of the PURE
 #   decision functions.
-#   This is the trade PIM's CLAUDE.md prescribes: "Duplicating a little logic into
+#   This is PIM's chosen trade: "Duplicating a little logic into
 #   this solution is the CORRECT trade versus widening a shared tool. Isolation
 #   beats DRY here." The copy is kept honest by tests/Test-PimDeployContract.ps1,
 #   which diffs PIM's verdicts against the real `sync/_AitRings.ps1` whenever that

@@ -1,10 +1,10 @@
 ﻿<#
-  PIM4EntraPS -- approval-gated offboarding + revoke ENGINE (REQUIREMENTS §27 H3/H4).
+  PIM4EntraPS -- approval-gated offboarding + revoke ENGINE (§27 H3/H4).
 
   WHY THIS EXISTS (closes the incident gap)
   -----------------------------------------
   After the 2026-06-15 mass account-disable incident, AUTOMATIC offboarding was
-  PROHIBITED (REQUIREMENTS §13): a date-driven / whole-population destructive pass
+  PROHIBITED (§13): a date-driven / whole-population destructive pass
   must NEVER fire on its own. The catastrophe guards (PIM-DisableGuard: empty/unresolved
   desired abort + mass-disable circuit breaker) and the interim Manager revoke guard
   (#81: break-glass exclusion + count-confirm) are SAFETY NETS, not a control plane.
@@ -44,6 +44,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 # IMP-03: the one visible way to swallow a non-fatal error (loaded defensively --
 # tests and the Manager dot-source this file standalone).
@@ -398,7 +399,7 @@ function Get-PimApprovalRequests {
     if ("$Status".Trim()) { $all = @($all | Where-Object { "$($_.status)" -eq "$Status" }) }
     if ("$Action".Trim()) { $act = Test-PimApprovalAction -Action $Action; $all = @($all | Where-Object { (Test-PimApprovalAction -Action "$($_.action)") -eq $act }) }
     if ("$Target".Trim()) { $t = "$Target".Trim().ToLowerInvariant(); $all = @($all | Where-Object { "$($_.target)".Trim().ToLowerInvariant() -eq $t }) }
-    return @($all | Sort-Object { "$($_.requestedUtc)" } -Descending)
+    return @($all | Sort-Object { Get-PimTimeSortKey $_.requestedUtc } -Descending)
 }
 
 function Save-PimApprovalRequests {
@@ -540,7 +541,7 @@ function Test-PimOffboardExecutionAllowed {
     )
     # GATE 0 -- automatic offboarding is PROHIBITED, unconditionally.
     if ($Automatic) {
-        return [pscustomobject]@{ allowed = $false; gate = 'automatic-prohibited'; reason = 'automatic offboarding is PROHIBITED (REQUIREMENTS §13) -- offboarding may only run from an explicit, approved request'; approval = $null }
+        return [pscustomobject]@{ allowed = $false; gate = 'automatic-prohibited'; reason = 'automatic offboarding is PROHIBITED -- offboarding may only run from an explicit, approved request'; approval = $null }
     }
     # GATE 1 -- an Approved request must exist.
     $appr = Test-PimApprovalApprovedFor -Requests $Requests -Action 'offboard' -Target $Target -NowUtc $NowUtc
@@ -657,7 +658,7 @@ function Test-PimRevokeExecutionAllowed {
 }
 
 # ---- OFFBOARD EXECUTOR (request -> approve -> EXECUTE; once-only) ------------
-# This is the missing wiring half of REQUIREMENTS s27 [H4]: it connects an APPROVED
+# This is the missing wiring half of PIM s27 [H4]: it connects an APPROVED
 # offboard request to the EXISTING account-status-change pipeline. The decision of
 # WHETHER it may run lives entirely in Test-PimOffboardExecutionAllowed (above) --
 # this function NEVER re-implements a gate; it asks that one and refuses on any block.
@@ -829,7 +830,7 @@ function Invoke-PimOffboardExecution {
 }
 
 # ---- REVOKE EXECUTOR (request -> approve -> EXECUTE; once-only) --------------
-# This is the missing wiring half of REQUIREMENTS §28 [H3]: it connects an APPROVED
+# This is the missing wiring half of §28 [H3]: it connects an APPROVED
 # over-threshold bulk-revoke request to the EXISTING active-assignment revoke pipeline.
 # It is the EXACT mirror of Invoke-PimOffboardExecution: the decision of WHETHER a
 # batch may run lives entirely in Test-PimRevokeExecutionAllowed (above) -- this

@@ -489,6 +489,7 @@ $_writeGuardLib = Join-Path $solutionRoot 'engine\_shared\PIM-ManagerWriteGuards
 # change is refused (Test-PimSupportChangeRequest fails closed without Test-SupportChangeSignature).
 . (Join-Path $solutionRoot 'engine\_shared\PIM-SupportChangeSigned.ps1')
 if ($PSVersionTable.PSVersion -ge [version]'7.2') { . (Join-Path $solutionRoot 'engine\_shared\vendor\support-query\SupportQuery.ps1') }
+. (Join-Path $solutionRoot 'engine\_shared\PIM-SupportChangeEngine.ps1')   # point 6: what the web app hands to the engine (the evidence key, the SUPPORT-CHANGE line)
 . (Join-Path $PSScriptRoot '_approvers.ps1')  # CODE REVIEW 2 (owner decision 58): who may APPROVE an offboarding / account delete / bulk revoke -- Test-PimApprovalApproverAllowed; a missing file stops the Manager (fail closed)
 
 # Alert FEED + recorded-send proof (engine/_shared/PIM-AlertFeed.ps1, REQUIREMENTS
@@ -667,6 +668,10 @@ if (Test-Path -LiteralPath $_govPreviewLib) { . $_govPreviewLib }
 # Get-/Set-PimManagerSetting chokepoint, so GUI state == the gates the engine honours.
 $_featureCatalogLib = Join-Path $solutionRoot 'engine\_shared\PIM-FeatureCatalog.ps1'
 if (Test-Path -LiteralPath $_featureCatalogLib) { . $_featureCatalogLib }
+# UPDATES-SWITCH-SECURITY-1 (3.1.97): the marks of the updates switches (New-PimUpdateSwitchMarks, Test-PimUpdateSwitchMarked) --
+# the SAME rules the updater reads them with (engine/_shared/PIM-UpdateNow.ps1, functions only)
+$_updateNowLib = Join-Path $solutionRoot 'engine\_shared\PIM-UpdateNow.ps1'
+if (Test-Path -LiteralPath $_updateNowLib) { . $_updateNowLib }
 
 # Deployment-scenario descriptor + resolvers (engine/_shared/PIM-ScenarioProfile.ps1,
 # REQUIREMENTS §31). The SINGLE source of truth for the six supported topologies
@@ -1229,19 +1234,34 @@ function Get-PimEasyAuthPrincipalExtras {
 }
 
 # ---------------------------------------------------------------------------
-# Framework §12.11f item 2 (CR8) / PIM 100.144a -- SIGNED REQUESTS, observe-only first (engine\_shared\PIM-SignedRequests.ps1).
-# The signed-in user's Entra token, as this request brought it (Easy Auth's token store: X-MS-TOKEN-AAD-ID-TOKEN; on /mcp
-# the verified bearer), is kept WITH the change it asked for, so the ENGINE can verify it before it acts. pim.Settings
-# 'SignedRequests'.mode off (the default) = nothing is captured. The ambient capture lives for ONE request only.
+# SIGNED REQUESTS (engine\_shared\PIM-SignedRequests.ps1).
+# The signed-in user's token is kept with the change it asked for, so the engine can verify it before it acts. The
+# capture lives for one request only; mode off = nothing is captured.
 # ---------------------------------------------------------------------------
 function Get-PimManagerSignedRequestMode {
     # off | observe | enforce, cached 30 s (read only on a write request). No store / no library = off.
+    # 3.1.97 : a mode that could not be read is 'unknown', never 'off' and never an older off / observe:
+    # every person's write is then refused (Invoke-PimManagerSignedTokenClaim). Only an enforce read before stands (it is the
+    # strictest). The read is tried twice before that, so one short fault stops nobody; after two failures it is tried again after
+    # 10 s -- not on every request, each would wait for the same SQL timeout. A stored setting without a usable mode is 'unknown'
+    # too ($script:PimSignedRequestModeDamaged says so).
     if (-not "$($script:PimSqlCs)".Trim() -or -not (Get-Command Get-PimSignedRequestConfig -ErrorAction SilentlyContinue)) { return 'off' }
     $now = [datetime]::UtcNow
     if ($script:PimSignedRequestModeCache -and ($now - $script:PimSignedRequestModeCache.at).TotalSeconds -lt 30) { return "$($script:PimSignedRequestModeCache.mode)" }
-    $mode = 'off'
-    try { $mode = (Get-PimSignedRequestConfig -Value (Get-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequests')).mode }
-    catch { if ($script:PimSignedRequestModeCache) { $mode = "$($script:PimSignedRequestModeCache.mode)" } }
+    $notRead = if ($script:PimSignedRequestModeCache -and "$($script:PimSignedRequestModeCache.mode)" -eq 'enforce') { 'enforce' } else { 'unknown' }
+    if ($script:PimSignedRequestModeFailedUtc -is [datetime] -and [Math]::Abs(($now - $script:PimSignedRequestModeFailedUtc).TotalSeconds) -lt 10) { return $notRead }
+    $mode = ''; $mErr = ''
+    foreach ($try in 1, 2) {
+        try { $mode = "$((Get-PimSignedRequestConfig -Value (Get-PimSignedRequestStored -ConnectionString $script:PimSqlCs)).mode)"; $mErr = ''; break }
+        catch { $mErr = Get-PimSignedSafeError $_; if ($try -eq 1) { Start-Sleep -Milliseconds 500 } }
+    }
+    $script:PimSignedRequestModeDamaged = ($mode -eq 'unreadable')
+    if ($mErr -or $mode -notin @('off', 'observe', 'enforce')) {
+        Write-Warning "  [signed-requests] the mode could not be read, changes are refused until it can: $(if ($mErr) { $mErr } else { 'the stored setting holds no usable mode' })"
+        $script:PimSignedRequestModeFailedUtc = [datetime]::UtcNow
+        return $notRead
+    }
+    $script:PimSignedRequestModeFailedUtc = $null
     $script:PimSignedRequestModeCache = @{ at = $now; mode = $mode }
     return $mode
 }
@@ -1298,46 +1318,158 @@ function Test-PimManagerSignInFreshForWrite {
 
 function Invoke-PimManagerSignedTokenClaim {
     <#
-      SECURITY-BASELINE-1 v4 point 2 (3.1.92 release review): THIS non-GET request claims its own token ATOMICALLY (its SHA-256
-      once in pim.SignedTokenUse, Request-PimSignedTokenClaim) -- called at request entry, BEFORE Handle-Request / any side
-      effect, for every request that carries a captured token: the browser's ID token, a script's or MCP's bearer (claims +
-      SHA-256 capture: the hash it carries is the raw token's) -- writes, staging ('stage:'), approvals ('approval:') and
-      settings alike. Never for: mode off, no capture, an APPLICATION caller (app:*: its change is bound by its own signed,
-      one-use support-change nonce). -> $null (nothing claimed) or Get-PimSignedTokenClaimGate's answer. Enforce: a replay = 401,
-      a store that cannot take the claim = 503 (fail closed); observe: recorded only. Never throws (a failure in enforce
-      refuses).
+      3.1.97 -- THE GATE of every non-GET request of a person, called at request entry BEFORE Handle-Request /
+      any side effect (a /mcp tools/call: before the tool runs). One rule: in ENFORCE a write goes on only with a VERIFIED sign-in
+      proof (Test-PimSignedRequestProof: the sign-in's ID token, verified for this caller) whose token is claimed here, once
+      (SECURITY-BASELINE-1 v4 point 2: its SHA-256 in pim.SignedTokenUse, Request-PimSignedTokenClaim). No token, a script's or an
+      MCP client's token, a token that did not verify, a check that could not run, a replay, a claim the store could not take:
+      refused, each with its own reason. Lowering the mode is a write like any other. OBSERVE: the same cases are recorded before the
+      write runs (Start-PimManagerSignedProofMiss) and go on. The mode not readable = enforce's rule and nobody passes, except the
+      one write that repairs a damaged setting (POST /api/signed-requests/mode), with its proof.
+      The local Manager captures no token, so in enforce it changes nothing.
+      Not for an APPLICATION caller (app:*, Invardia ruling 2026-12-13: its change is bound by its own signed, one-use request).
+      -> $null (go on) or @{ refuse; status; code; error; record; why; tokenSha }. Never throws (a fault refuses outside observe).
     #>
     param([string]$Route = '', [AllowNull()][object]$Request = $null)
     $mode = 'off'
     try {
-        # application callers stay OUTSIDE the claim (Invardia ruling 2026-12-13: bound by token life + app role)
         if ("$script:CurrentRequestPrincipal".Trim() -like 'app:*') { return $null }
         $mode = Get-PimManagerSignedRequestMode
         if ($mode -eq 'off') { return $null }
         $cap = $global:PIM_SignedRequestCapture
-        if ($null -eq $cap -or -not "$($cap.token)".Trim()) {
-            # ENFORCE-NO-LOCKOUT-1: the Get Started alert reads when the last write came without a capture (this process)
-            $script:PimSignedRequestLastMissUtc = [datetime]::UtcNow
-            # fix round 2: a PERSON's non-GET request with NO capture never fails open -- in enforce it is refused (503, nothing
-            # runs); observe goes on as before (the engine reports the change as unsigned)
-            if ($mode -eq 'enforce') {
-                # no exemption, also not for lowering the mode (that needs the owner's decision 922d8fc5; not in 3.1.93)
-                return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = 'no sign-in token was captured for this write'; tokenSha = '' }
-            }
-            return $null
+        $why = Get-PimSignedNoProofReason -Capture $cap -CaptureError "$script:PimSignedRequestCaptureError"
+        if ($mode -eq 'unknown' -and ($why -or -not $script:PimSignedRequestModeDamaged -or $Route -notmatch '^POST /api/signed-requests/mode$')) {
+            return @{ refuse = $true; status = 503; code = 'signed-request-mode-unknown'; error = (Get-PimSignedRequestText -Name 'mode-unreadable'); record = 'signedrequests.mode-unreadable'; why = 'the signed-request mode could not be read'; tokenSha = '' }
         }
-        if (-not (Get-Command Request-PimSignedTokenClaim -ErrorAction SilentlyContinue)) { throw 'the claim store library is not loaded' }
-        $claim = Request-PimSignedTokenClaim -ConnectionString "$script:PimSqlCs" -Token "$($cap.token)" -Kind 'request' -RequestRef $Route
-        $g = Get-PimSignedTokenClaimGate -Mode $mode -Claim $claim
-        $g['tokenSha'] = (Get-PimSignedTokenSha256Hex -Token "$($cap.token)")   # item 7: one observe audit row per token
+        $strict = ($mode -ne 'observe'); $g = $null
+        $src = Get-PimSignedProofSource $cap
+        if (-not $src) { $src = Get-PimSignedMissSource -Route $Route -HasAuthorization ([bool]$(try { "$($Request.Headers['Authorization'])".Trim() } catch { '' })) -FetchMode $(try { "$($Request.Headers['Sec-Fetch-Mode'])" } catch { '' }) }
+        if (-not $why) {
+            $claim = Request-PimSignedTokenClaim -ConnectionString "$script:PimSqlCs" -Token "$($cap.token)" -Kind 'request' -RequestRef $Route
+            $g = Get-PimSignedTokenClaimGate -Mode $(if ($strict) { 'enforce' } else { 'observe' }) -Claim $claim
+            $g['tokenSha'] = (Get-PimSignedTokenSha256Hex -Token "$($cap.token)")   # item 7: one observe audit row per token
+            if ($g.refuse -or -not "$($g.record)") { return $g }
+            $why = "$($g.why)"   # observe: a replay, or a claim the store could not take, is no proof either
+        }
+        # ENFORCE-NO-LOCKOUT-1: the Get Started alert reads when the last write came without a proof (this process)
+        $script:PimSignedRequestLastMissUtc = [datetime]::UtcNow
+        if ($strict) {
+            [void](Start-PimManagerSignedProofMiss -Route $Route -Mode 'enforce' -Source $src -Reason $why)
+            $none = ($null -eq $cap -or -not "$($cap.token)".Trim())
+            return @{ refuse = $true; status = $(if ($none) { 503 } else { 409 }); code = $(if ($none) { 'token-claim-unavailable' } else { 'sign-in-proof-missing' }); error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = $why; tokenSha = '' }
+        }
+        if (-not (Start-PimManagerSignedProofMiss -Route $Route -Mode 'observe' -Source $src -Reason $why)) {
+            return @{ refuse = $true; status = 503; code = 'sign-in-proof-not-recorded'; error = (Get-PimSignedRequestText -Name 'not-recorded'); record = ''; why = 'the record of this change could not be written'; tokenSha = '' }
+        }
         return $g
     } catch {
-        $err = ((("$($_.Exception.Message)") -split "`n")[0])
-        if ($mode -eq 'enforce') { return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name 'write-refused'); record = 'signedrequests.token-claim-failed'; why = "the token claim failed ($err)" } }
-        return @{ refuse = $false; status = 200; code = 'token-claim-unavailable'; error = ''; record = 'signedrequests.token-claim-failed'; why = "the token claim failed ($err) (observe: recorded, not refused)" }
+        return @{ refuse = $true; status = 503; code = 'token-claim-unavailable'; error = (Get-PimSignedRequestText -Name $(if ($mode -eq 'observe') { 'not-recorded' } else { 'write-refused' })); record = 'signedrequests.token-claim-failed'; why = "the sign-in check could not run ($(Get-PimSignedSafeError $_))"; tokenSha = '' }
     }
 }
 
+function Start-PimManagerSignedProofMiss {
+    <# ENFORCE-SAFE-WAY-1 (2) + (3): THIS write has no sign-in proof. Recorded BEFORE it runs, so a restart, a crash or another replica
+       never loses it; Complete-PimManagerSignedProofMiss says afterwards what became of it. Only for a person who may change
+       something here (Delegated or above); a commit is counted by the change journal in any case.
+       -> $false only when the record could not be written. #>
+    param([string]$Route = '', [string]$Mode = '', [string]$Source = '', [string]$Reason = '')
+    $script:PimSignedProofMissOpen = $null
+    $r = Get-PimManagerRole
+    if ("$($r.role)" -notin @('Delegated', 'Admin', 'SuperAdmin')) { return $true }
+    $id = [guid]::NewGuid().ToString(); $who = "$script:CurrentRequestPrincipal".Trim(); if (-not $who) { $who = "$($r.identity)" }
+    if (-not (Save-PimSignedProofMiss -ConnectionString "$script:PimSqlCs" -Actor $who -Route $Route -Source $Source -Reason $Reason -CorrelationId $id -Refused:($Mode -eq 'enforce'))) { return $false }
+    if ($Mode -eq 'enforce') { Set-PimManagerSignedProofDue } else { $script:PimSignedProofMissOpen = @{ id = $id; route = $Route; who = $who } }
+    return $true
+}
+
+function Complete-PimManagerSignedProofMiss {
+    <# After the answer: a write its route refused (4xx: the role check, a bad request, no such route) changed nothing and is taken
+       back; one that ran keeps its record, with the commits it made (never counted twice), and a mail about it is due. #>
+    param([int]$Status = 0)
+    $o = $script:PimSignedProofMissOpen; $script:PimSignedProofMissOpen = $null
+    $made = @(if ($global:PIM_RequestCommitIds -is [System.Collections.Generic.List[string]]) { $global:PIM_RequestCommitIds.ToArray() })
+    if ($null -eq $o) { return }
+    $done = ($made.Count -gt 0 -or $Status -lt 400 -or $Status -ge 500)
+    if (-not $done -or $made.Count) { [void](Save-PimSignedProofMissEnd -ConnectionString "$script:PimSqlCs" -Actor $o.who -Route $o.route -CorrelationId $o.id -Done $done -Commits $made) }
+    if ($done) { Set-PimManagerSignedProofDue }
+}
+
+function Get-PimManagerSignedStoredValue {
+    # The stored 'SignedRequests' setting for the routes: $null = never set; '' / a text without a usable mode = damaged. THROWS when unread.
+    # the audit trail is never read from here: an empty row uses the answer the update run kept
+    return (Get-PimSignedRequestStored -ConnectionString $script:PimSqlCs)
+}
+
+function Set-PimManagerSignedProofDue { <# ENFORCE-SAFE-WAY-1 (3): a change without a sign-in proof was seen -- Invoke-PimManagerSignedProofAlert mails it when its time has come. #> $script:PimSignedProofDue = 'seen' }
+
+function Invoke-PimManagerSignedProofAlert {
+    <# ENFORCE-SAFE-WAY-1 (3), Invardia 2026-12-15: called after every request. Observe: at most ONE mail a day, as information;
+       enforce: one at once, then at most one an hour. Each with the NUMBER of such changes since the last one, counted in the
+       store (so a restart or a second replica neither loses nor doubles any): the send is claimed in pim.Settings
+       'SignedProofAlertState' first, one winner. Nothing to say = no read at all (a start looks once). Never throws. #>
+    try {
+        if (-not $script:PimHosted -or -not "$script:PimSqlCs".Trim()) { return $null }
+        if ($null -eq $script:PimSignedProofDue) { $script:PimSignedProofDue = 'start' }
+        if (-not "$script:PimSignedProofDue") { return $null }
+        $mode = Get-PimManagerSignedRequestMode; $now = [datetime]::UtcNow
+        if ($mode -eq 'unknown') { return $null }
+        if ($mode -notin @('observe', 'enforce')) { $script:PimSignedProofDue = ''; return $null }
+        if ($script:PimSignedProofNext -isnot [hashtable]) { $script:PimSignedProofNext = @{} }
+        if ($script:PimSignedProofNext[$mode] -is [datetime] -and $now -lt $script:PimSignedProofNext[$mode]) { return $null }
+        $script:PimSignedProofNext[$mode] = $now.AddMinutes(5)   # whatever happens below: not again on the next request
+        $raw = Get-PimSqlSettingRaw -ConnectionString $script:PimSqlCs -Name 'SignedProofAlertState'
+        $plan = Get-PimSignedProofAlertPlan -Mode $mode -State $raw -NowUtc $now
+        if (-not $plan.due) { $script:PimSignedProofNext[$mode] = $plan.nextUtc; return $null }
+        # count from the last mail, never from before this mode was set
+        $setTxt = Get-PimManagerSignedStoredValue; $set = $null; if ("$setTxt".Trim()) { try { $set = $setTxt | ConvertFrom-Json } catch { $set = $null } }
+        $from = $now.AddDays(-7); $since = if ($mode -eq 'observe') { Get-PimSignedObserveSince -Setting $setTxt } else { $null }
+        if ($null -eq $since -and $null -ne $set -and $set.PSObject.Properties['setUtc']) { $since = ConvertTo-PimSignedUtc $set.setUtc }
+        foreach ($d in @($plan.lastUtc, $since)) { if ($d -is [datetime] -and $d -gt $from) { $from = $d } }
+        $hist = Get-PimSignedProofHistory -ConnectionString $script:PimSqlCs -FromUtc $from
+        if (-not $hist.ok) { return $null }
+        if ([int]$hist.missing -lt 1) { $script:PimSignedProofDue = ''; $script:PimSignedProofNext[$mode] = $null; return $null }   # nothing to say: not asked again until a new one is seen
+        $st = $null; if ("$raw".Trim()) { try { $st = $raw | ConvertFrom-Json } catch { $st = $null } }
+        $new = [ordered]@{}; foreach ($k in 'observeUtc', 'enforceUtc') { $kv = if ($null -ne $st -and $st.PSObject.Properties[$k]) { ConvertTo-PimSignedUtc $st.$k } else { $null }; $new[$k] = $(if ($null -ne $kv) { $kv.ToString('o') } else { '' }) }
+        $new["${mode}Utc"] = $now.ToString('o'); $newJson = $new | ConvertTo-Json -Compress
+        if ([int](Set-PimSqlSettingIfUnchanged -ConnectionString $script:PimSqlCs -Name 'SignedProofAlertState' -NewValueJson $newJson -ExpectedValueJson $raw) -lt 1) { return $null }
+        # the time in the zone PIM's mails use; the web app may not have loaded that setting yet, so it is read
+        $tzId = ''; try { if (Get-Command Get-PimMailTimeZoneId -ErrorAction SilentlyContinue) { $tzId = Get-PimMailTimeZoneId }; if (-not $tzId) { $tzId = "$(Get-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'TimeZone')".Trim() } } catch { $tzId = '' }
+        $pa = Get-PimSignedProofAlert -Mode $mode -Count ([int]$hist.missing) -FromUtc $from -TimeZoneId $tzId
+        try {
+            $sent = Send-PimManagerAlert -Event "$($pa.event)" -Title "$($pa.title)" -Detail "$($pa.detail)" -LinkTab 'settings' -DebounceMinutes 0 `
+                        -Who 'Customer' -Status "$($pa.status)" -Problem "$($pa.problem)" -Todo "$($pa.todo)"
+        } catch { [void](Set-PimSqlSettingIfUnchanged -ConnectionString $script:PimSqlCs -Name 'SignedProofAlertState' -NewValueJson $(if ("$raw".Trim()) { $raw } else { '{}' }) -ExpectedValueJson $newJson); throw }
+        $script:PimSignedProofDue = ''; $script:PimSignedProofNext[$mode] = (Get-PimSignedProofAlertPlan -Mode $mode -State $newJson -NowUtc $now).nextUtc
+        return $sent
+    } catch { Write-Warning "  [signed-requests] the mail about a change without a sign-in proof was not sent: $(Get-PimSignedSafeError $_)"; return $null }
+}
+function Get-PimManagerSignedEnforceCheck {
+    <# ENFORCE-SAFE-WAY-1 (2): may THIS install be switched to enforce now (Get-PimSignedEnforceCheck, on what the store holds)?
+       Never throws: whatever cannot be read is a refusal with its reason. #>
+    param([AllowNull()][object]$Setting)
+    $now = [datetime]::UtcNow; $hist = $null; $facts = $null
+    $since = Get-PimSignedObserveSince -Setting $Setting
+    if ($null -ne $since) {
+        $from = $now.AddDays(-(Get-PimSignedProofWindowDays)); if ($since -gt $from) { $from = $since }
+        $hist = Get-PimSignedProofHistory -ConnectionString "$script:PimSqlCs" -FromUtc $from
+    }
+    try { $usRec = Read-PimUpdateState -ConnectionString $script:PimSqlCs; if ($null -ne $usRec) { $facts = Get-PimUpdateStateField -Object $usRec -Key 'setupFacts' } } catch { $facts = $null }
+    return (Get-PimSignedEnforceCheck -Setting $Setting -History $hist -SetupFacts $facts -NowUtc $now)
+}
+
+function Get-PimManagerSignedModeChanged {
+    <# MODE-CHANGED-OUTSIDE-1: the Get Started line -- the last change of the sign-in proof setting that PIM did not make, as the engine
+       recorded it; gone when the setting is saved in PIM Manager. -> @{ shown; text }. Never throws. #>
+    $no = [ordered]@{ shown = $false; text = '' }
+    try {
+        if (-not "$script:PimSqlCs".Trim()) { return $no }
+        $r = ConvertFrom-PimSignedModeRecord (Get-PimSqlSettingRaw -ConnectionString $script:PimSqlCs -Name (Get-PimSignedModeRecordName))
+        if ($null -eq $r -or $null -eq $r.outside) { return $no }
+        # not readable, and readable again (support set it): the line goes at once, before the engine records it
+        if ($r.outside.now -eq 'not readable') { try { if ((Get-PimManagerSignedRequestMode) -in @('off', 'observe', 'enforce')) { return $no } } catch { } }
+        return [ordered]@{ shown = $true; text = (Get-PimSignedModeChangedText -Was $r.outside.was -Now $r.outside.now); todo = (Get-PimSignedModeChangedTodo -Now $r.outside.now -Where page) }
+    } catch { return $no }
+}
 function Get-PimManagerSignedRequestCaptureAlert {
     <# ENFORCE-NO-LOCKOUT-1 (2): the Get Started alert for THIS page request -- enforce on AND no capture arrives (this request
        carries no verifiable sign-in ID token, or the newest write without a capture is newer than the newest capture, this
@@ -1364,8 +1496,17 @@ function Send-PimManagerSignedRequestModeMail {
         if (-not (Get-Command Get-PimSignedRequestModeMail -ErrorAction SilentlyContinue)) { return $null }
         $m = Get-PimSignedRequestModeMail -Setting $Setting -By $By
         if (-not $m.send) { return $null }
-        return (Send-PimManagerAlert -Event "$($m.event)" -Title "$($m.title)" -Detail "$($m.detail)" -LinkTab 'settings' -DebounceMinutes 0 `
-                    -Who 'Customer' -Status "Needs customer's action" -Problem "$($m.problem)" -Todo "$($m.todo)")
+        # 3.1.97: always sent (an event switch or a personal notification setting never drops it), and
+        # what became of it is recorded
+        $mr = $null; $mErr = ''
+        try {
+            $mr = Send-PimManagerAlert -Event "$($m.event)" -Title "$($m.title)" -Detail "$($m.detail)" -LinkTab 'settings' -DebounceMinutes 0 `
+                    -Who 'Customer' -Status "Needs customer's action" -Problem "$($m.problem)" -Todo "$($m.todo)" -AlwaysSend -IgnoreNotifications
+        } catch { $mErr = (("$($_.Exception.Message)" -split "`n")[0]) }
+        $mOk = ($null -ne $mr -and ([int]$mr.queued -gt 0 -or [int]$mr.sent -gt 0))
+        try { Write-PimManagerAuditEvent -Action 'signedrequests.mode-mail' -Target 'signed-requests' -Result $(if ($mOk) { 'ok' } else { 'failed' }) -After ([ordered]@{ title = "$($m.title)"; queued = [int]$mr.queued; sent = [int]$mr.sent; reason = $(if ($mErr) { $mErr } else { "$($mr.reason)" }) }) } catch { }
+        if (-not $mOk) { Write-Warning "  [signed-requests] the mail that enforce was switched off was NOT sent: $(if ($mErr) { $mErr } else { "$($mr.reason)" })" }
+        return $mr
     } catch { return $null }
 }
 
@@ -1393,12 +1534,10 @@ function New-PimManagerSignedRequestCapture {
     if (-not $script:PimHosted -or -not "$Identity".Trim() -or -not (Get-Command New-PimSignedRequestCapture -ErrorAction SilentlyContinue)) { return $null }
     $route = ("{0} {1}" -f $Request.HttpMethod, $Request.Url.AbsolutePath)
     # OWNER-ANSWERS-1 point 2 (3.1.92): a browser request keeps the sign-in's ID token RAW once verified for this caller -- the
-    # evidence the engine re-verifies (an ID token is never accepted as a bearer here, so a SQL reader cannot replay it)
+    # evidence the engine re-verifies
     $ev = Get-PimManagerIdTokenEvidence -Request $Request
     if ($ev.ok) {
-        # 3.1.92 release review B: the RAW ID token is kept ONLY in ENFORCE, where the engine's judgement needs it; OBSERVE keeps
-        # claims + SHA-256 (as 3.1.91) -- a raw sign-in token is never stored where nothing needs it (Container Apps' built-in
-        # auth could take an unexpired ID token for a session)
+        # the ID token is kept only in enforce, where the engine needs it; observe keeps claims + SHA-256
         $keepRaw = ((Get-PimManagerSignedRequestMode) -eq 'enforce')
         return (New-PimSignedRequestCapture -Token "$($ev.token)" -Identity "$Identity".Trim() -Role 'committer' -TokenKind id -Route $route `
                     -ManagerCheck ('verified by the Manager on receipt (the sign-in''s ID token: signature, issuer, audience, expiry, the caller''s object id)' + $(if (-not $keepRaw) { '; observe: claims + SHA-256 kept' } else { '' })) -KeepRawToken:$keepRaw)
@@ -1413,7 +1552,7 @@ function New-PimManagerSignedRequestCapture {
     if (-not $tok) {
         if (-not $script:PimSignedRequestNoTokenWarned) {
             $script:PimSignedRequestNoTokenWarned = $true
-            Write-Warning '  [signed-requests] a signed-in write arrived WITHOUT X-MS-TOKEN-AAD-ID-TOKEN -- nothing can be signed until the auth edge stores tokens (Easy Auth token store on, framework 12.11f item 3). The engine reports these changes as unsigned.'
+            Write-Warning '  [signed-requests] a signed-in write arrived WITHOUT X-MS-TOKEN-AAD-ID-TOKEN -- nothing can be signed until the auth edge stores tokens (Easy Auth token store on). The engine reports these changes as unsigned.'
         }
         return $null
     }
@@ -1446,7 +1585,11 @@ function Get-PimManagerCommitSignatures {
             $ap = Get-PimSignedRequestLatestFor -ConnectionString $script:PimSqlCs -CommitId ("approval:" + "$ApprovalId".Trim()) -Identities @("$Approver".Trim())
             foreach ($k in @($ap.Keys)) { $c = ConvertFrom-PimSignedRequestRow -Row $ap[$k] -Role 'approver'; if ($c) { $out.Add($c) } }
         }
-    } catch { Write-Warning "  [signed-requests] the commit's carried signatures could not be gathered (the committer's own is kept): $($_.Exception.Message)" }
+        # ENFORCE-SAFE-WAY-1 (3): a person this commit names without a sign-in proof = the one alert
+        $named = @(@($me) + @($others) + @("$Approver".Trim()) | Where-Object { Test-PimSignedRequestPerson -Actor "$_" })
+        $proven = @($out.ToArray() | Where-Object { Test-PimSignedRequestProof $_ } | ForEach-Object { "$($_.identity)".Trim() })
+        if (@($named | Where-Object { $proven -notcontains $_ }).Count) { Set-PimManagerSignedProofDue }
+    } catch { Write-Warning "  [signed-requests] the commit's carried signatures could not be gathered (the committer's own is kept): $(Get-PimSignedSafeError $_)" }
     return @($out.ToArray() | Where-Object { $null -ne $_ })
 }
 
@@ -1831,6 +1974,23 @@ function Get-PimManagerSwitchAccountUrl {
     return '/.auth/logout?post_logout_redirect_uri=/.auth/login/aad'
 }
 
+function Get-PimManagerSignOutUrl {
+    # PURE. The header's "Sign out": the hosting sign-in's OWN logout route, which ends its session cookie, its stored tokens and
+    # the Microsoft session, and shows its signed-out page. '' = no link: a local Manager has no hosting sign-in to end, and
+    # nobody is signed in without an identity. A fixed, same-site path: nothing from the request goes into it.
+    param([bool]$Hosted, [string]$Identity)
+    if (-not $Hosted -or -not "$Identity".Trim()) { return '' }
+    return '/.auth/logout'
+}
+
+function Get-PimManagerNumberFormats { <# PURE. The number formats a person or the admin-wide default can name (the page's list). #> return @('auto', 'da-DK', 'en-US', 'en-GB', 'de-DE') }
+function Resolve-PimManagerNumberFormat {
+    # PURE. A stored or sent value -> its exact spelling, or '' when it is not one of the formats.
+    param($Value)
+    foreach ($n in (Get-PimManagerNumberFormats)) { if ("$Value".Trim() -eq $n) { return $n } }
+    return ''
+}
+
 function Test-PimManagerNoGrant {
     <#
       PURE. SIGNIN-SWITCH (3.1.26): is this a HOSTED sign-in that nobody granted a role -- the fail-closed Reader of
@@ -1851,8 +2011,11 @@ function Get-PimManagerAccessBootstrapState {
       where SQL ManagerAccess is empty and no PIM_SuperAdmins/PIM_Admins env var is set has
       nobody who can save a change, and that must be said on screen with the remedy -- not
       discovered from a 403 on a change somebody already composed.
+      NO-SUPERADMIN-1 (3.1.99): noSuperAdmin = access IS configured, but nobody can be SuperAdmin: no SuperAdmin in SQL, and none of
+      the names in PIM_SuperAdmins is bound to a person (on a hosted Manager only a bound name grants it). settingNames / settingBound
+      are counts. Said only when both sources were READ; a doubt is $false, never a false alarm.
     #>
-    $entries = 0
+    $entries = 0; $sqlRead = $true; $sqlSuper = 0
     try {
         $raw = $null
         if ($script:PimSqlCs -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue)) {
@@ -1860,13 +2023,26 @@ function Get-PimManagerAccessBootstrapState {
         } elseif ($global:PIM_NamingConventions -is [hashtable] -and $global:PIM_NamingConventions.ContainsKey('ManagerAccess')) {
             $raw = $global:PIM_NamingConventions['ManagerAccess']
         }
-        if ($raw -is [string] -and "$raw".Trim()) { try { $raw = "$raw" | ConvertFrom-Json } catch { $raw = $null } }
+        if ($raw -is [string] -and "$raw".Trim()) { try { $raw = "$raw" | ConvertFrom-Json } catch { $raw = $null; $sqlRead = $false } }
         if ($null -ne $raw) {
             $list = @(if ($raw.PSObject.Properties['managerAccess']) { $raw.managerAccess } else { $raw })
             $entries = @($list | Where-Object { $_ -and "$($_.identity)".Trim() }).Count
+            $sqlSuper = @($list | Where-Object { $_ -and "$($_.identity)".Trim() -and "$($_.role)".Trim() -eq 'SuperAdmin' }).Count
         }
-    } catch { $entries = 0 }
+    } catch { $entries = 0; $sqlRead = $false }
     $envAdmins = [bool]("$env:PIM_SuperAdmins".Trim() -or "$env:PIM_Admins".Trim())
+    $names = @("$env:PIM_SuperAdmins" -split '[,;]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+    $bound = 0; $bindRead = $true
+    if ($names.Count -and $script:PimHosted) {
+        $bindRead = $false
+        try {
+            if ($script:PimSqlCs -and (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue) -and (Get-Command ConvertFrom-PimEsbStored -ErrorAction SilentlyContinue)) {
+                $bd = @(ConvertFrom-PimEsbStored -Stored (Get-PimSqlSettingRaw -ConnectionString $script:PimSqlCs -Name (Get-PimEsbSettingName)))
+                $bound = @($bd | Where-Object { $names -contains "$(Get-PimEsbField $_ 'identity')".Trim().ToLowerInvariant() -and "$(Get-PimEsbField $_ 'state')" -ceq 'bound' }).Count
+                $bindRead = $true
+            }
+        } catch { $bindRead = $false }
+    }
     # FIRST-SUPERADMIN-1 (C): this is a STATE, never a grant -- with no SuperAdmin NOBODY gets a role by signing in first
     # (Get-PimManagerRole has no bootstrap / first-sign-in-wins branch; the Manager never writes ManagerAccess for a caller
     # who is not already a SuperAdmin). The first SuperAdmin is the person who installed, bound to their object id.
@@ -1874,6 +2050,9 @@ function Get-PimManagerAccessBootstrapState {
         sqlEntries = [int]$entries
         envAdmins  = $envAdmins
         configured = [bool]($entries -gt 0 -or $envAdmins)
+        noSuperAdmin = [bool]($script:PimHosted -and ($entries -gt 0 -or $envAdmins) -and $sqlRead -and $bindRead -and $sqlSuper -eq 0 -and $bound -eq 0)
+        settingNames = [int]$names.Count
+        settingBound = [int]$bound
         firstSignInGrants = $false
         fixHint    = ('No Manager access is configured yet, so every sign-in is a Reader and nobody can save a change -- signing in first gives nobody a role. ' +
                       'The first SuperAdmin is the person who installed PIM Manager: that person re-runs the installer to issue a fresh first-SuperAdmin grant. ' +
@@ -3160,6 +3339,14 @@ function Get-PimSolutionVersion {
     return 'v?'
 }
 
+function Get-PimShownSolutionVersion {
+    # NO-FOURPART-1: the version a PERSON reads (the header, the reports, the exports): its first three parts. Telemetry, records
+    # and comparisons keep Get-PimSolutionVersion.
+    $v = Get-PimSolutionVersion
+    if (Get-Command Format-PimShownVersion -ErrorAction SilentlyContinue) { return (Format-PimShownVersion $v) }
+    return ([regex]::Replace("$v", '(?<![\d.])(\d+\.\d+\.\d+)\.\d+(?![\d.])', '$1'))
+}
+
 function Get-PimManagerInstances {
     # Returns array of @{ name = 'sql:<db>'; configRoot; outputRoot; sqlDatabase }. SQL databases only.
     $list = New-Object System.Collections.ArrayList
@@ -3293,7 +3480,7 @@ function Initialize-PimManagerPublishJobViews {
     param([Parameter(Mandatory)][string]$ConnectionString)
     if (-not (Get-Command Get-PimPublishJobControlViewRefreshSql -ErrorAction SilentlyContinue)) { return }
     try { [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimPublishJobControlViewRefreshSql)) }
-    catch { Write-Warning "  [store] the publish job's control view could NOT be refreshed (REQ-Y licence row): $($_.Exception.Message)" }
+    catch { Write-Warning "  [store] the publish job's control view could NOT be refreshed: $($_.Exception.Message)" }
 }
 
 function Initialize-PimManagerMailTemplates {
@@ -4883,6 +5070,31 @@ function Get-PimManagerTickJobId {
     if ($id -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.App/jobs/[^/]+$') { return '' }
     return $id
 }
+function Get-PimManagerEngineJobReadPath {
+    <#
+      ENGINE-PATH-KNOWN-1 (3.1.99): where the engine job is, for READING it (who the engine signs in as) -- never for a start or a
+      stop (those take Get-PimManagerTickJobId; SECURE-WEB-1: the Manager starts no job). In this order, with no new right and no
+      Azure read above this resource group:
+        1. the configured path (PIM_TickJobId / pim.Settings SchedulerTickJobId)
+        2. this Manager's own resource id from its token (-OwnResourceId), else the Azure path the ENGINE recorded for this
+           Manager's identity (-WebObjectId) or for its own identity: the resource group in it + the engine job's name
+      '' = not known. Never throws.
+    #>
+    param([AllowEmptyString()][string]$OwnResourceId = '', [AllowEmptyString()][string]$WebObjectId = '')
+    $set = ''; try { $set = "$(Get-PimManagerTickJobId)" } catch { $set = '' }
+    if ($set) { return $set }
+    $rx = '(?i)^/subscriptions/([^/]+)/resourcegroups/([^/]+)/'
+    $name = ''; try { $name = "$(Get-PimInstallName -Role engine)".Trim() } catch { $name = '' }
+    if (-not $name) { $name = "$($env:PIM_ENGINE_JOB_NAME)".Trim() }; if (-not $name) { $name = 'ca-pim-tick' }
+    if ($OwnResourceId -match $rx) { return "/subscriptions/$($Matches[1])/resourceGroups/$($Matches[2])/providers/Microsoft.App/jobs/$name" }
+    $ids = @($WebObjectId)
+    try { $bkP = Get-PimEngineRecordedBook; if ($bkP) { $ids += "$($bkP.engineObjectId)" } } catch { }
+    foreach ($id in @($ids | ForEach-Object { "$_".Trim() } | Where-Object { $_ })) {
+        $sp = $null; try { $sp = Invoke-PimEngineRecordedGraph -Path "/servicePrincipals/$id" } catch { $sp = $null }
+        foreach ($an in @($sp.alternativeNames)) { if ("$an" -match $rx) { return "/subscriptions/$($Matches[1])/resourceGroups/$($Matches[2])/providers/Microsoft.App/jobs/$name" } }
+    }
+    return ''
+}
 function Add-PimManagerCommittedAction {
     <#
       SEC-79-1 (operator 2026-09-25): a write the READ-ONLY Manager must not make itself is queued as an engine action AND
@@ -4965,7 +5177,7 @@ function Start-PimManagerTickNow {
     # starts the engine within a minute. The Manager still starts no job itself and holds no job right.
     if (Get-Command Send-PimManagerWake -ErrorAction SilentlyContinue) {
         $wk = $null; try { $wk = Send-PimManagerWake -NowUtc $now } catch { $wk = $null }
-        if ($wk -and $wk.sent) { return [pscustomobject]@{ started = $false; queued = $true; reason = 'queued'; detail = 'queued; the engine starts within a minute' } }
+        if ($wk -and $wk.sent) { return [pscustomobject]@{ started = $false; queued = $true; reason = 'queued'; detail = "queued; the engine starts $(Get-PimEngineStartsWithin)" } }
     }
     # 🔒 SECURE-WEB-1 (framework 12.11f, 2026-11-14): the Manager is INTERNET-FACING and holds NO job right -- a job start accepts
     # a container override, so the web app could run any command as the engine identity. The Manager never starts a job; without
@@ -5201,7 +5413,10 @@ function Invoke-PimManagerSafeCommit {
         } catch { Write-Warning "  [journal] per-row initiators could not be resolved -- every row is journaled as the committer's: $($_.Exception.Message)" }
         # framework §12.11f item 2 / PIM 100.144a: the signed tokens of everyone this commit names (empty while the mode is off).
         $__sigs = @(Get-PimManagerCommitSignatures -Base $Base -Committer "$who" -Classification $Classification -Approver $Approver -ApprovalId $ApprovalId)
-        $__jctx = New-PimCommitJournalContext -CommitId $commitId -Source $Source -InitiatedBy "$who" -ApprovedBy $Approver -UndoOf $UndoOf -Attribution $__attr -Signatures $__sigs
+        # SUPPORT-CHANGE-SIGNED-1 point 6: a change the Support app saves itself carries its signed request, in the same transaction; none = not saved
+        $__sup = $null
+        if ($script:CurrentRequestApp -and $script:CurrentRequestApp.supportCommit -eq $true) { $__sup = $script:CurrentSupportEvidence; if ($null -eq $__sup) { throw 'a support change is saved only with the request Invardia signed -- nothing was saved' } }
+        $__jctx = New-PimCommitJournalContext -CommitId $commitId -Source $Source -InitiatedBy "$who" -ApprovedBy $Approver -UndoOf $UndoOf -Attribution $__attr -Signatures $__sigs -SupportChange $__sup
     }
     # §88: say how long the SQL part of a commit took and how much it really wrote, so a slow commit can be measured.
     $__sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -5567,6 +5782,8 @@ $script:PimAlertEventCatalog += 'target-missing'
 $script:PimAlertEventCatalog += 'pending-uncommitted'
 # CUSTOMER-TRUST-LAYER-1: the customer CA certificate expires in 30 / 14 / 7 days or has expired (the scheduler's 'trust-check' job).
 $script:PimAlertEventCatalog += 'customer-ca-cert'
+# ENFORCE-SAFE-WAY-1 (3.1.97): a change arrived without a sign-in proof -- its own switch, so break-glass off never silences it.
+$script:PimAlertEventCatalog += 'sign-in-proof'
 # 97.1 / WIZARD-1: the Get Started steps that are done by a CONFIRMATION (their work happens outside the product).
 # 2026-10-08 (owner): 'naming' = "these names are right" (step 1), 'policies' = the activation policies verified and
 # approved, 'breakglass-later' = the break-glass step skipped for now (a deferral: the step stays not-done and every
@@ -5846,7 +6063,7 @@ function Add-PimManagerRecipientReaders {
           # PIM 100.24 DEPT-OWNER-ACCESS reuses this ONE audited path for department owners: the same merge, read-back and
           # audit action -- only the recorded source, the audit reason and the error wording differ.
           [string]$Source = 'mail-recipient',
-          [string]$Reason = 'added as a mail recipient (MAIL-2 auto-Reader)',
+          [string]$Reason = 'added as a mail recipient',
           [string]$SavedWhat = 'recipients')
     $out = [ordered]@{ added = @(); known = @(); invalid = @(); error = '' }
     if (-not @($Addresses | Where-Object { "$_".Trim() }).Count) { return $out }
@@ -6086,7 +6303,8 @@ function Send-PimWebhookAlert {
         [string]$Detail,
         [string]$LinkTab,
         [object]$Config,
-        [switch]$WhatIf
+        [switch]$WhatIf,
+        [string]$Severity = ''
     )
     $res = [ordered]@{ attempted = $false; sent = $false; kind = ''; reason = '' }
     $cfg = $Config; if (-not $cfg) { $cfg = Get-PimAlertingConfig }
@@ -6104,7 +6322,7 @@ function Send-PimWebhookAlert {
     $tenantCtx = try { Get-PimManagerTenantContext } catch { @{ tenantName = '' } }
     $payload = $null
     try {
-        $payload = New-PimWebhookPayload -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -TenantName "$($tenantCtx.tenantName)" -Instance "$($script:PimInstanceName)" -Kind $kind
+        $payload = New-PimWebhookPayload -Severity $Severity -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -TenantName "$($tenantCtx.tenantName)" -Instance "$($script:PimInstanceName)" -Kind $kind
     } catch { $res.reason = "payload build failed: $($_.Exception.Message)"; return $res }
     if ($WhatIf) { $res.reason = 'rendered only (whatif)'; return $res }
     try {
@@ -6618,7 +6836,7 @@ function Get-PimManagerMailIdentities {
                 # resourceId -- the Manager was taken for a local run, neither sending identity was resolved and the tenant-wide
                 # Mail.Send line stayed "not checked". Hosted = a managed identity; its resource group is the engine job's (same
                 # fallback as the 3.0.79 permission-health fix), its name the one the engine recorded for this object id.
-                $tj0 = ''; try { $tj0 = "$(Get-PimManagerTickJobId)" } catch { $tj0 = '' }
+                $tj0 = "$(Get-PimManagerEngineJobReadPath -WebObjectId "$($me.objectId)")"
                 $nm0 = ''; try { $nm0 = "$((Invoke-PimEngineRecordedGraph -Path "/servicePrincipals/$($me.objectId)").displayName)" } catch { $nm0 = '' }
                 $self = [pscustomobject]@{ id = "$($me.objectId)"; displayName = $nm0; servicePrincipalType = 'ManagedIdentity'; alternativeNames = @($(if ($tj0 -match '(?i)^/subscriptions/[^/]+/resourcegroups/[^/]+/') { $tj0 })) }
             }
@@ -6629,7 +6847,7 @@ function Get-PimManagerMailIdentities {
                 if ("$rid" -match '(?i)^/subscriptions/([^/]+)/resourcegroups/([^/]+)/') { $o.subscriptionId = $Matches[1]; $o.resourceGroup = $Matches[2] }
                 # CR5 step 1 (PIM 100.149): the install record (incl. PIM_ENGINE_JOB_NAME); today's name is the default
                 $job = if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { Get-PimInstallName -Role engine } elseif ("$($env:PIM_ENGINE_JOB_NAME)".Trim()) { "$($env:PIM_ENGINE_JOB_NAME)".Trim() } else { 'ca-pim-tick' }
-                $tj = Get-PimManagerTickJobId
+                $tj = Get-PimManagerEngineJobReadPath -OwnResourceId "$rid" -WebObjectId "$($self.id)"
                 if ($tj -match '(?i)/jobs/([^/]+)$') { $job = $Matches[1] }
                 $o.tickJobName = $job
                 # NAM-03 (2026-11-09, owner at internal: "we have chg to other identity, but it still reference -tick"): the
@@ -6679,7 +6897,7 @@ function ConvertTo-PimManagerSmtpPasswordFact {
     #>
     param([AllowNull()]$Check, [AllowNull()]$Config)
     $g = { param($o, $n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
-    $wait = 'checked by the engine at its test mail (Send test mail queues it; the engine runs within about 5 minutes)'
+    $wait = "checked by the engine at its test mail (Send test mail queues it; the engine starts $(Get-PimEngineStartsWithin))"
     if ($null -eq $Check) { return @{ readable = $null; reason = $wait } }
     if ("$(& $g $Check 'vaultName')".Trim() -ine "$(& $g $Config 'vaultName')".Trim() -or "$(& $g $Check 'secretName')".Trim() -ine "$(& $g $Config 'secretName')".Trim()) { return @{ readable = $null; reason = "$wait -- the last check was for another vault or secret" } }
     $rd = "$(& $g $Check 'readable')" -match '(?i)^true$'
@@ -7110,7 +7328,7 @@ function Invoke-PimManagerAccessSigninAssign {
 function Get-PimManagerQueuedMailNote {
     # SECURE-WEB-1: the ONE sentence the GUI shows where it used to say "mail sent".
     param([int]$Recipients = 0)
-    return ("Queued; the engine sends it at its next run (within about 5 minutes)" + $(if ($Recipients -gt 0) { " to $Recipients recipient(s)." } else { '.' }))
+    return ("Queued; the engine sends it at its next run ($(Get-PimEngineStartsWithin))" + $(if ($Recipients -gt 0) { " to $Recipients recipient(s)." } else { '.' }))
 }
 
 function Send-PimManagerAlert {
@@ -7133,6 +7351,8 @@ function Send-PimManagerAlert {
         [switch]$WhatIf,
         # MAIL-2: the Settings "Send test alert" proves delivery to EVERY recipient, whatever their Notifications say
         [switch]$IgnoreNotifications,
+        # 3.1.97: sent also when the event is switched off (signed requests lowered from enforce)
+        [switch]$AlwaysSend,
         # PIM 100.105: the alert mail's own rows -- who acts (Customer / PIM Manager team / Not known), the status (Error /
         # Warning / Held back / Needs customer's action), the problem and what to do in ONE plain line each, and the
         # findings as @(@{ kind; name }). Wording only: not part of the debounce key, the webhook or who is mailed.
@@ -7141,7 +7361,7 @@ function Send-PimManagerAlert {
     $cfg = Get-PimAlertingConfig
     $webhookOn = [bool]$cfg.webhookEnabled
     $result = [ordered]@{ event = $Event; fired = $false; sent = 0; queued = 0; queueId = ''; recipients = @($cfg.recipients); reason = ''; recorded = $false; debounced = $false; webhookKind = "$($cfg.webhookKind)"; webhookSent = $false }
-    if (-not ($cfg.events.ContainsKey($Event) -and $cfg.events[$Event])) { $result.reason = 'event disabled'; return $result }
+    if (-not $AlwaysSend -and -not ($cfg.events.ContainsKey($Event) -and $cfg.events[$Event])) { $result.reason = 'event disabled'; return $result }
     $mailPossible = (@($cfg.recipients).Count -gt 0 -and (Get-Command Add-PimManagerNotifyRequest -ErrorAction SilentlyContinue))
     # The alert can deliver via mail and/or the outbound webhook. Only bail when
     # NEITHER channel is configured (no recipients/notify path AND no webhook).
@@ -7197,7 +7417,7 @@ function Send-PimManagerAlert {
     $webhookState = ''
     if ($webhookOn -and (Get-Command Send-PimWebhookAlert -ErrorAction SilentlyContinue)) {
         try {
-            $wr = Send-PimWebhookAlert -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -Config $cfg -WhatIf:$WhatIf
+            $wr = Send-PimWebhookAlert -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -Config $cfg -WhatIf:$WhatIf -Severity $(if ("$Status" -eq 'Information') { 'info' } else { '' })
             if ($wr.attempted) {
                 if ([bool]$wr.sent) { $result.webhookSent = $true; $result.sent = [int]$result.sent + 1; $webhookState = 'delivered' }
                 else { $webhookState = $(if ($WhatIf) { 'rendered' } else { 'failed' }); if (-not $lastReason -and "$($wr.reason)".Trim()) { $lastReason = "$($wr.reason)" } }
@@ -7308,6 +7528,8 @@ function Get-PimManagerPolicyTemplateCatalog {
         $desc = ''
         if ($tpl -is [System.Collections.IDictionary]) { $desc = "$($tpl['description'])" } elseif ($tpl -and $tpl.PSObject.Properties['description']) { $desc = "$($tpl.description)" }
         $label = if ("$id" -eq $grpStd) { 'Use default' } else { "$id" }
+        # the shipped texts name our own work items (a store keeps its copy): a person never reads such an id
+        $desc = ($desc -replace " \((?:BUG|SEC|REQ|IMP)-[\w.]+\)", "") -replace "\b(?:BUG|SEC|REQ|IMP)-[\w.]+,? ?", ""
         $hint  = if ("$desc".Trim()) { "$desc".Trim() } elseif ("$id" -eq $grpStd) { 'the tenant baseline every managed group gets' } elseif ($hasApproval) { 'activation needs approval' } else { '' }
         # REQ-L: `kind` (group | directoryRole | azureRole) lets the grid's PolicyTemplate picker offer only the templates
         # written for the row's type; `name` is the template's own (editable) display name. Additive -- older wizards ignore both.
@@ -7628,10 +7850,53 @@ function Set-PimFeatureGates {
     # Persist a (partial/full) kill-switch map. Reduce to the MINIMAL override set
     # (only advanced features differing from default; core never stored) then store
     # under { gates = ... }. Returns the same shape as Get-PimFeatureGates.
-    param([object]$Gates)
-    $overrides = ConvertTo-PimFeatureGateOverrides -Raw $Gates
-    Set-PimManagerSetting -Name 'FeatureGates' -Value ([ordered]@{ gates = $overrides })
-    return (Get-PimFeatureGates)
+    # -Confirm: the switches the person set again as they are (UPDATES-SWITCH-SECURITY-1: "not set under the current text")
+    param([object]$Gates, [string[]]$Confirm = @())
+    # what is stored now decides whether an OFF of 'Scheduled jobs' is stored as an OFF; not readable = nothing is saved (the route says so)
+    $storedGates = Get-PimManagerSetting -Name 'FeatureGates'
+    $overrides = ConvertTo-PimFeatureGateOverrides -Raw $Gates -Stored $storedGates
+    $newStored = [ordered]@{ gates = $overrides }
+    $newStoredJson = ($newStored | ConvertTo-Json -Depth 6 -Compress)
+    # UPDATES-SWITCH-SECURITY-1: a person's setting of the updates switches is MARKED in its own row (never inside FeatureGates): only a
+    # marked OFF stops a new feature version. Written only here, only for a switch set in this save (a valid mark of a switch this save
+    # leaves alone is carried on). The MARK is written FIRST and carries the fingerprint of the value written next (data-quality review
+    # 3.1.97): a failed value write leaves a mark that matches nothing (it counts for nothing); a failed mark write stops the save --
+    # nothing is saved and the page says so, so a person's OFF is never stored unmarked in silence.
+    $nm = $null
+    if (Get-Command New-PimUpdateSwitchMarks -ErrorAction SilentlyContinue) {
+        $who = ''; try { $mr = Get-PimManagerRole; if ($mr -and "$($mr.identity)".Trim()) { $who = "$($mr.identity)".Trim() } } catch { $who = '' }
+        $before = (Resolve-PimFeatureGate -Raw $storedGates).gates
+        $after = (Resolve-PimFeatureGate -Raw $newStoredJson).gates
+        $nm = New-PimUpdateSwitchMarks -Stored (Get-PimManagerSetting -Name (Get-PimUpdateSwitchMarkSetting)) -Before $before -After $after -StoredBefore $storedGates -StoredAfter $newStoredJson -Confirm @($Confirm) -By $who
+        if ($nm.changed) {
+            try { Set-PimManagerSetting -Name (Get-PimUpdateSwitchMarkSetting) -Value $nm.marks }
+            catch { throw "nothing was saved: your setting of the updates switches could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- try again" }
+        }
+    }
+    Set-PimManagerSetting -Name 'FeatureGates' -Value $newStored
+    $out = Get-PimFeatureGates
+    $out['switchMarks'] = @()
+    if ($nm -and @($nm.keys).Count) {
+        $out['switchMarks'] = @($nm.keys)
+        Write-PimManagerAuditEvent -Action 'settings.update-switch.mark' -Target 'settings:update-switch-marks' -After ([ordered]@{ keys = (@($nm.keys) -join ','); setUnderText = (Get-PimUpdateSwitchTextVersion) }) -Result 'ok'
+    }
+    if (Get-Command Get-PimUpdateSwitchState -ErrorAction SilentlyContinue) {
+        $ms = Get-PimManagerUpdateSwitchMarkState
+        $out['updateSwitchUnmarked'] = @($ms.unmarked); $out['updateSwitchRead'] = [bool]$ms.read
+    }
+    return $out
+}
+
+function Get-PimManagerUpdateSwitchMarkState {
+    # UPDATES-SWITCH-SECURITY-1: @{ read; unmarked } -- the updates switches stored OFF without a person's valid mark under the current
+    # text (they do not stop a new version; the page shows "not set under the current text"). read $false = the switches or their marks
+    # could not be read: the page says "the switch's state could not be read" (data-quality review 3.1.97), never a plain "Disabled".
+    try {
+        # a read through the setting itself (never a captured variable: the reader has its own $raw)
+        $st = Get-PimUpdateSwitchState -Read { Get-PimManagerSetting -Name 'FeatureGates' } -ReadMarks { Get-PimManagerSetting -Name (Get-PimUpdateSwitchMarkSetting) } -Sleep { param($s) }
+        if (-not $st.read) { return @{ read = $false; unmarked = @() } }
+        return @{ read = $true; unmarked = @($st.unmarked) }
+    } catch { return @{ read = $false; unmarked = @() } }
 }
 
 function Get-PimEditionConfig {
@@ -7793,7 +8058,7 @@ function Request-PimManagerInstallKeyClaim {
     if ($key) { return [ordered]@{ queued = $false; detail = 'this installation already has its install key' } }
     try { & $AddTrigger } catch { return [ordered]@{ queued = $false; detail = "the install key is claimed by the engine's next install-key run (within 6 hours): $($_.Exception.Message)" } }
     $kick = $null; try { $kick = & $KickTick } catch { $kick = $null }
-    return [ordered]@{ queued = $true; detail = $(if ($kick -and $kick.started) { 'the install key is being claimed now (within a few minutes)' } else { 'the install key is claimed at the engine''s next run (within about 5 minutes)' }) }
+    return [ordered]@{ queued = $true; detail = $(if ($kick -and $kick.started) { 'the install key is being claimed now (within a few minutes)' } else { "the install key is claimed at the engine's next run ($(Get-PimEngineStartsWithin))" }) }
 }
 
 function Get-PimManagerInvardiaConnectView {
@@ -8209,7 +8474,7 @@ function Invoke-PimManagerCsvPut {
         $undoRole = Get-PimManagerRole
         $undoEntries = @()
         try { $undoEntries = @(Get-PimCommitJournalEntries -ConnectionString $script:PimSqlCs -CommitId $undoOf) } catch { $undoEntries = @() }
-        $undoAcc = if ($delegCtx -and $delegCtx.isDelegated) { @{ canSee = $false; reason = 'A delegated administrator cannot undo a commit (CONFIG-1.2).' } }
+        $undoAcc = if ($delegCtx -and $delegCtx.isDelegated) { @{ canSee = $false; reason = 'A delegated administrator cannot undo a commit.' } }
                    else { Get-PimCommitUndoAccess -Role "$($undoRole.role)" -Identity "$($undoRole.identity)" -Entries $undoEntries }
         if (-not $undoEntries.Count -or -not $undoAcc.canSee) {
             $uSt = if (-not $undoEntries.Count) { 404 } else { 403 }
@@ -10856,7 +11121,7 @@ function Get-PimManagerAttentionSources {
             $covered = @{}; foreach ($x in @($rels | Where-Object { $_.state -in @('active', 'pending') })) { $covered[("{0}|{1}|{2}" -f "$($x.r.guardId)", "$($x.r.scope)", "$($x.r.planHash)").ToLowerInvariant()] = $true }
             $src.guardHolds = @(@(Get-PimGuardHolds -Fresh) | Where-Object { $_ -and "$($_.planHash)".Trim() -and $relKind["$($_.guardId)".Trim().ToLowerInvariant()] -eq 'release' -and
                     -not $covered[("{0}|{1}|{2}" -f "$($_.guardId)", "$($_.scope)", "$($_.planHash)").ToLowerInvariant()] } |
-                ForEach-Object { [pscustomobject]@{ guardId = "$($_.guardId)"; scope = "$($_.scope)"; count = (& $toInt $_.count) } })
+                ForEach-Object { [pscustomobject]@{ guardId = "$($_.guardId)"; scope = "$($_.scope)"; count = (& $toInt $_.count); items = @($(if ((Get-Command Test-PimLeaverHold -ErrorAction SilentlyContinue) -and (Test-PimLeaverHold -Hold $_)) { $_.items })) } })   # LEAVER-HOLD-MAIL-1: people only
             $src.guardReleases = @($rels | Where-Object { $_.state -eq 'pending' } | ForEach-Object { [pscustomobject]@{ guardId = "$($_.r.guardId)"; createdBy = "$($_.r.createdBy)" } })
         }
     } catch { $errs.Add("guards: $($_.Exception.Message)") }
@@ -10978,8 +11243,10 @@ function Get-PimManagerAttention {
     } catch { $errs.Add("break-glass request: $($_.Exception.Message)") }
     $gh = @($s.guardHolds)
     if ($gh.Count) {
-        $items.Add([ordered]@{ id = 'guard-holds'; tab = 'guards'; count = $gh.Count
-            text = ("{0} holding a plan -- the engine skips it until it is released or the plan changes ({1})" -f (& $plural $gh.Count 'guard is' 'guards are'), ((@($gh | ForEach-Object { "$($_.guardId)$(if ("$($_.scope)".Trim()) { " / $($_.scope)" })" }) | Select-Object -First 4) -join ', '))
+        # LEAVER-HOLD-MAIL-1: admins who should be disabled and wait in a hold are said as people (Overview + Get Started read leaversText)
+        $lvT = if (Get-Command Get-PimLeaverHoldSummary -ErrorAction SilentlyContinue) { Get-PimLeaverHoldSentence -Count ([int](Get-PimLeaverHoldSummary -Holds $gh).count) } else { '' }
+        $items.Add([ordered]@{ id = 'guard-holds'; tab = 'guards'; count = $gh.Count; leaversText = $lvT
+            text = $(if ($lvT) { "$lvT. " } else { '' }) + ("{0} holding a plan -- the engine skips it until it is released or the plan changes ({1})" -f (& $plural $gh.Count 'guard is' 'guards are'), ((@($gh | ForEach-Object { "$($_.guardId)$(if ("$($_.scope)".Trim()) { " / $($_.scope)" })" }) | Select-Object -First 4) -join ', '))
             canAct = $isSuper; who = 'a SuperAdmin releases it (Operations > Guards)'
             # GUARDS-RED-COUNT (owner 2026-10-27): the guards that hold, once each -- the Guards menu counts GUARDS, not holds
             guardIds = @(@($gh | ForEach-Object { "$($_.guardId)".Trim() } | Where-Object { $_ }) | Sort-Object -Unique) })
@@ -11269,9 +11536,9 @@ function Get-PimHomeOverview {
             $unrunnable = @($jobs | Where-Object { $_.lastOk -eq $false -and "$($_.lastResult)" -match '^no-handler' })
             $running = @($jobs | Where-Object { $_.inProgress })
             # The most recent completed run across all jobs (for "last run" headline).
-            $lastRunJob = @($jobs | Where-Object { "$($_.lastRunUtc)".Trim() } | Sort-Object { "$($_.lastRunUtc)" } -Descending) | Select-Object -First 1
+            $lastRunJob = @($jobs | Where-Object { "$($_.lastRunUtc)".Trim() } | Sort-Object { Get-PimTimeSortKey $_.lastRunUtc } -Descending) | Select-Object -First 1
             # Next scheduled run across all enabled jobs.
-            $nextRunJob = @($jobs | Where-Object { $_.enabled -and "$($_.nextRunUtc)".Trim() } | Sort-Object { "$($_.nextRunUtc)" }) | Select-Object -First 1
+            $nextRunJob = @($jobs | Where-Object { $_.enabled -and (Get-PimTimeSortKey $_.nextRunUtc) } | Sort-Object { Get-PimTimeSortKey $_.nextRunUtc }) | Select-Object -First 1
             # Drift signal (REQUIREMENTS §26b "...next run / drift"). An engine reconcile
             # job whose LAST run *applied* changes (lastRan = $true) means the live estate
             # had drifted from the desired set and was corrected on that pass. A clean
@@ -11279,7 +11546,7 @@ function Get-PimHomeOverview {
             # most-recent engine reconcile run's outcome; non-engine jobs (discovery,
             # tenant-cache, mail) never carry a drift signal.
             $engineJobs = @($jobs | Where-Object { "$($_.type)" -match '(?i)^engine' -and "$($_.lastRunUtc)".Trim() })
-            $lastEngine = @($engineJobs | Sort-Object { "$($_.lastRunUtc)" } -Descending) | Select-Object -First 1
+            $lastEngine = @($engineJobs | Sort-Object { Get-PimTimeSortKey $_.lastRunUtc } -Descending) | Select-Object -First 1
             $drift = $null
             if ($lastEngine) {
                 $drifted = ($lastEngine.lastOk -ne $false -and [bool]$lastEngine.lastRan)
@@ -11321,7 +11588,7 @@ function Get-PimHomeOverview {
                 historyCount  = [int]$histCount
                 failedJobs    = @($failed  | ForEach-Object { [ordered]@{ name = "$($_.name)"; type = "$($_.type)"; scope = "$($_.scope)"; lastRunUtc = "$($_.lastRunUtc)"; detail = "$($_.lastResult)"; runId = "$($_.lastRunId)" } } | Select-Object -First 12)
                 runningJobs   = @($running | ForEach-Object { [ordered]@{ name = "$($_.name)"; type = "$($_.type)"; scope = "$($_.scope)"; runId = "$($_.runningRunId)" } } | Select-Object -First 12)
-                lastRun       = $(if ($lastRunJob) { [ordered]@{ name = "$($lastRunJob.name)"; whenUtc = "$($lastRunJob.lastRunUtc)"; ok = [bool]$lastRunJob.lastOk; detail = "$($lastRunJob.lastResult)"; status = "$($lastRunJob.status)"; throttleStuck = [bool]$lastRunJob.throttleStuck } } else { $null })
+                lastRun       = $(if ($lastRunJob) { [ordered]@{ name = "$($lastRunJob.name)"; whenUtc = "$($lastRunJob.lastRunUtc)"; ok = [bool]$lastRunJob.lastOk; detail = "$($lastRunJob.lastResult)"; status = "$($lastRunJob.status)"; throttleStuck = [bool]$lastRunJob.throttleStuck; transientKind = "$($lastRunJob.transientKind)" } } else { $null })
                 nextRun       = $(if ($nextRunJob) { [ordered]@{ name = "$($nextRunJob.name)"; whenUtc = "$($nextRunJob.nextRunUtc)"; synthesized = [bool]$nextRunJob.nextRunSynthesized } } else { $null })
                 drift         = $drift
             }
@@ -11595,12 +11862,12 @@ function Get-PimSupportDiagnostics {
             $eff = @(Get-PimManagerEffectiveSchedule)
             $vm  = if ($eff.Count -gt 0) { Get-PimJobsStatus -Jobs $eff } else { Get-PimJobsStatus }
             $jobs = @($vm.jobs)
-            $lrj = @($jobs | Where-Object { "$($_.lastRunUtc)".Trim() } | Sort-Object { "$($_.lastRunUtc)" } -Descending) | Select-Object -First 1
-            if ($lrj) { $lastRun = @{ name = "$($lrj.name)"; whenUtc = "$($lrj.lastRunUtc)"; ok = [bool]$lrj.lastOk; detail = "$($lrj.lastResult)"; status = "$($lrj.status)"; throttleStuck = [bool]$lrj.throttleStuck } }
+            $lrj = @($jobs | Where-Object { "$($_.lastRunUtc)".Trim() } | Sort-Object { Get-PimTimeSortKey $_.lastRunUtc } -Descending) | Select-Object -First 1
+            if ($lrj) { $lastRun = @{ name = "$($lrj.name)"; whenUtc = "$($lrj.lastRunUtc)"; ok = [bool]$lrj.lastOk; detail = "$($lrj.lastResult)"; status = "$($lrj.status)"; throttleStuck = [bool]$lrj.throttleStuck; transientKind = "$($lrj.transientKind)" } }
         }
     } catch {}
     $health = Get-PimSupportHealthSummary -StorageMode $script:PimStorageMode -CacheFreshness $freshness `
-        -LastRun $lastRun -InstanceName $script:PimInstanceName -ManagerVersion (Get-PimSolutionVersion)
+        -LastRun $lastRun -InstanceName $script:PimInstanceName -ManagerVersion (Get-PimShownSolutionVersion)
 
     $result = [ordered]@{
         generatedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -11613,7 +11880,7 @@ function Get-PimSupportDiagnostics {
     if ($IncludeBundle) {
         $tenantCtx = try { Get-PimManagerTenantContext } catch { @{ tenantId = ''; tenantName = '' } }
         $versions = [ordered]@{
-            manager    = "$(Get-PimSolutionVersion)"
+            manager    = "$(Get-PimShownSolutionVersion)"
             powershell = "$($PSVersionTable.PSVersion)"
             dotnet     = "$([System.Environment]::Version)"
             os         = "$([System.Environment]::OSVersion.VersionString)"
@@ -13494,7 +13761,7 @@ function Get-PimManagerPermissionHealthBody {
     if (-not (Get-Command Get-PimPermissionHealth -ErrorAction SilentlyContinue)) {
         return $null
     }
-    $identityName = 'the engine identity'; $granted = @(); $readable = $false; $azScopes = @(); $oid = ''; $permReadErr = ''; $engDisplayName = ''
+    $identityName = 'the engine identity'; $granted = @(); $readable = $false; $azScopes = @(); $oid = ''; $permReadErr = ''; $engDisplayName = ''; $permNotReported = $false
     try {
         # WHO AM I, AND WHO IS THE ENGINE. 🔴 Operator 2026-09-25 on 2.4.423 (internal): "it doesnt show
         # permissions and have option to fix". Two defects:
@@ -13526,12 +13793,20 @@ function Get-PimManagerPermissionHealthBody {
         # "missing" and a Grant command that would give the web app the engine's write rights. A hosted Manager is NEVER the
         # engine: find the resource group from the engine job's ARM path (the one Azure read this check makes) and check the
         # engine there; if even that cannot be read, say so -- never check the web app as if it were the engine.
+        # ENGINE-PATH-KNOWN-1 (3.1.99): the path may come from the engine's own record too; with no path at all the engine is still
+        # known when it has recorded its OWN object id ('pim-identities') -- only with neither the check cannot be done.
+        $engRecordedOnly = $false
         if (-not $selfRid -and $script:PimHosted) {
-            $tj0 = $null; try { $tj0 = Get-PimManagerTickJobId } catch { $tj0 = $null }
-            if ("$tj0" -match '^/subscriptions/[^/]+/resourcegroups/[^/]+/' ) { $selfRid = "$tj0"; $self | Add-Member -NotePropertyName servicePrincipalType -NotePropertyValue 'ManagedIdentity' -Force }
-            else { throw "the engine identity could not be determined (this hosted PIM Manager's own resource is not named in its token, and the engine job's path is not known) -- the web app is never checked as the engine" }
+            $tj0 = Get-PimManagerEngineJobReadPath -WebObjectId "$($self.id)"
+            if ("$tj0" -match '(?i)^/subscriptions/[^/]+/resourcegroups/[^/]+/' ) { $selfRid = "$tj0" }
+            else {
+                $bk0 = $null; try { $bk0 = Get-PimEngineRecordedBook } catch { $bk0 = $null }
+                if ($bk0 -and "$($bk0.engineObjectId)".Trim()) { $engRecordedOnly = $true }
+                else { $permNotReported = $true; throw 'the engine has not reported its identity yet' }
+            }
+            $self | Add-Member -NotePropertyName servicePrincipalType -NotePropertyValue 'ManagedIdentity' -Force
         }
-        if ("$($self.servicePrincipalType)" -eq 'ManagedIdentity' -and $selfRid) {
+        if ("$($self.servicePrincipalType)" -eq 'ManagedIdentity' -and ($selfRid -or $engRecordedOnly)) {
             # CR5 step 1 (PIM 100.149): the install record (incl. PIM_ENGINE_JOB_NAME); today's name is the default
             $engineJob = if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { Get-PimInstallName -Role engine } elseif ("$($env:PIM_ENGINE_JOB_NAME)".Trim()) { "$($env:PIM_ENGINE_JOB_NAME)".Trim() } else { 'ca-pim-tick' }
             $rgPrefix = ("$selfRid" -replace '(?i)^(/subscriptions/[^/]+/resourcegroups/[^/]+/).*$', '$1').ToLowerInvariant()
@@ -13541,7 +13816,7 @@ function Get-PimManagerPermissionHealthBody {
             $eng = $null
             # IDENTITY-MOVE-1 (3.0.67): FIRST the identity the engine job SIGNS IN AS, read from the job itself (PIM_ManagedIdentityClientId
             # -> its attached user-assigned identity) -- a name search only when the job cannot be read.
-            $tjP = Get-PimManagerTickJobId
+            $tjP = Get-PimManagerEngineJobReadPath -OwnResourceId "$selfRid" -WebObjectId "$($self.id)"
             if ($tjP -and (Get-Command Invoke-PimArm -ErrorAction SilentlyContinue)) {
                 try {
                     # the engine job is in THIS resource group (the web app's Reader there) -- the one Azure read this check makes
@@ -13553,7 +13828,7 @@ function Get-PimManagerPermissionHealthBody {
                     }
                 } catch { $eng = $null }
             }
-            if (-not $eng) { foreach ($nm in @('id-pim-engine', $engineJob)) {
+            if (-not $eng -and $selfRid) { foreach ($nm in @('id-pim-engine', $engineJob)) {   # by name ONLY inside this resource group
                 $cands = $null; try { $cands = Invoke-PimEngineRecordedGraph -Path ("/servicePrincipals?`$filter=displayName eq '{0}'&`$select=id,displayName,servicePrincipalType,alternativeNames" -f $nm) } catch { $cands = $null }
                 $eng = @(@($cands.value) | Where-Object { @($_.alternativeNames) | Where-Object { "$_".ToLowerInvariant().StartsWith($rgPrefix) } }) | Select-Object -First 1
                 if ($eng) { break }
@@ -13562,7 +13837,7 @@ function Get-PimManagerPermissionHealthBody {
                 $bkE = Get-PimEngineRecordedBook
                 if ($bkE -and "$($bkE.engineObjectId)".Trim()) { $eng = $null; try { $eng = Invoke-PimEngineRecordedGraph -Path "/servicePrincipals/$($bkE.engineObjectId)" } catch { $eng = [pscustomobject]@{ id = "$($bkE.engineObjectId)"; displayName = 'the engine identity' } } }
             }
-            if (-not $eng) { throw "the engine job's managed identity '$engineJob' was not found in this Manager's resource group ($rgPrefix) -- is the engine job deployed with a system-assigned identity?" }
+            if (-not $eng) { if (-not $bkE) { $permNotReported = $true }; throw "the identity of the engine job '$engineJob' was not found in this Manager's resource group ($rgPrefix)" }
             $oid = "$($eng.id)"; $identityName = "Engine job: $engineJob - runs as $($eng.displayName)"   # framework NAMING-CONVENTIONS (owner 2026-11-09)
             $engDisplayName = $(if ("$($eng.displayName)" -ne 'the engine identity') { "$($eng.displayName)".Trim() } else { '' })   # GS-WHO-NEEDS-WHAT
         } else {
@@ -13634,7 +13909,7 @@ function Get-PimManagerPermissionHealthBody {
         try {
             $lastReal = @(Read-PimAlertFeedSql -ConnectionString $script:PimSqlCs) |
                 Where-Object { $_ -and $_.fired -and -not $_.whatIf -and ([int]$_.sent -gt 0 -or "$($_.reason)" -match '(?i)forbidden|denied|403|failed|error') } |
-                Sort-Object { "$($_.ts)" } -Descending | Select-Object -First 1
+                Sort-Object { Get-PimTimeSortKey $_.ts } -Descending | Select-Object -First 1
             if ($lastReal) { $mailProof = ([int]$lastReal.sent -gt 0) }
         } catch { $mailProof = $null }
     }
@@ -13676,7 +13951,12 @@ function Get-PimManagerPermissionHealthBody {
                 -AzureDelegationCount $azDefs -RootReaderHeld $rootReader -RootUaaHeld $rootUaa -TenantId $permTid -EngineObjectId $oid `
                 -DirectoryRoleIds $dirRoleIds
     # Say WHY the check failed -- "could not be checked" with no cause left the operator nothing to act on.
-    if (-not $readable -and $permReadErr -and $health.PSObject.Properties['detail']) { $health.detail = "$($health.detail) Cause: $permReadErr" }
+    # ENGINE-PATH-KNOWN-1: in plain words (PIM keeps working, only the check could not be done, what happens next); the technical
+    # reason comes last, and "the engine has not reported yet" is no technical fault.
+    if (-not $readable -and $permReadErr -and $health.PSObject.Properties['detail']) {
+        $permPending = [bool]($permNotReported -or $permReadErr.Contains((Get-PimEngineFactPendingText)))   # loaded with _tenantSync.ps1, as every other caller here
+        $health.detail = Get-PimPermissionUncheckedText -NotReported:$permPending -Reason $permReadErr
+    }
     $identities = @()
     if ($oid) {
         if (-not "$identityName".Trim()) { $identityName = "the engine identity (object id $oid)" }   # never an empty -Name (2026-11-10, see above)
@@ -13740,6 +14020,7 @@ function Get-PimManagerPermissionHealthBody {
         detail     = $hDetail
         engineDenied = @($engineDenied | ForEach-Object { [ordered]@{ scope = "$($_.scope)"; key = "$($_.key)"; label = "$($_.label)"; message = "$($_.message)"; lastSeenUtc = "$($_.lastSeenUtc)"; count = $_.count } })
         identity   = "$($health.identity)"
+        checkDone  = [bool]$readable   # ENGINE-PATH-KNOWN-1: $false = the engine's rights were not read -- never shown as "all held"
         objectId   = "$oid"
         tenantId   = $(if ("$($global:PIM_TenantId)".Trim()) { "$($global:PIM_TenantId)".Trim() } else { "$($env:PIM_TenantId)".Trim() })
         grantedCount = @($granted).Count
@@ -13813,12 +14094,12 @@ function Get-PimManagerEnvironmentReport {
     if ($envRepCs -and (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) { $envRepSql = { param($Query) Invoke-PimSqlQuery -ConnectionString $envRepCs -Sql $Query } }
     $envRepSources = @{
         tenant          = { $t = Get-PimManagerTenantContext; [ordered]@{ tenantId = "$($t.tenantId)"; tenantName = "$($t.tenantName)" } }
-        version         = { Get-PimSolutionVersion }
+        version         = { Get-PimShownSolutionVersion }
         environmentName = { Get-PimEnvironmentDisplayName -GetSetting { param($n) Get-PimSetting -Name $n } }
         mode            = { "$(Get-PimManagerMspLicenseRole)" }
         edition         = { Get-PimEditionConfig }
         license         = { Get-PimManagerLicenseBody }
-        updateState     = { if (-not $envRepCs) { throw 'no SQL store is wired in this host' }; Get-PimUpdateStateVerdict -Record (Read-PimUpdateState -ConnectionString $envRepCs) -RunningVersion (Get-PimSolutionVersion) }
+        updateState     = { if (-not $envRepCs) { throw 'no SQL store is wired in this host' }; ConvertTo-PimShownUpdateView -View (Get-PimUpdateStateVerdict -Record (Read-PimUpdateState -ConnectionString $envRepCs) -RunningVersion (Get-PimSolutionVersion)) }
         diagnostics     = { Get-PimSupportDiagnostics }
         permissionHealth = { $b = Get-PimManagerPermissionHealthBody -Refresh:$envRepRefresh; if ($null -eq $b) { throw 'the permission check (PIM-PermissionHealth.ps1) is not loaded in this build' }; $b }
         identityContext = {
@@ -13856,7 +14137,7 @@ function Get-PimManagerEnvironmentReport {
             @($rows.ToArray())
         }
         commits         = { if (-not $envRepCs -or -not (Get-Command Get-PimCommitUndoHistory -ErrorAction SilentlyContinue)) { throw 'no SQL store is wired in this host' }; @(Get-PimCommitUndoHistory -ConnectionString $envRepCs -Days 365 -Top 60) }
-        settingsAudit   = { @(Get-PimManagerAuditEvents -Months 12 -NoPayload | Where-Object { "$($_.action)" -match '^(settings|emergency|config|licence|access|manager|guard|api-key|msp|downlink|schedule)\.' -and "$($_.action)" -ne 'manager.login' } | Sort-Object { "$($_.ts)" } -Descending | Select-Object -First 60) }
+        settingsAudit   = { @(Get-PimManagerAuditEvents -Months 12 -NoPayload | Where-Object { "$($_.action)" -match '^(settings|emergency|config|licence|access|manager|guard|api-key|msp|downlink|schedule)\.' -and "$($_.action)" -ne 'manager.login' } | Sort-Object { Get-PimTimeSortKey $_.ts } -Descending | Select-Object -First 60) }
         config          = {
             [ordered]@{
                 containerAppName = "$($env:CONTAINER_APP_NAME)".Trim(); envDnsSuffix = "$($env:CONTAINER_APP_ENV_DNS_SUFFIX)".Trim()
@@ -14856,6 +15137,7 @@ function Invoke-Server {
             # Hosted: capture THIS request's Easy Auth principal for role resolution.
             # AUTH-MODERN-1: which token proved THIS request (bearer | access-token | id-token-fallback | '') and the token itself
             $script:CurrentRequestTokenPath = ''; $script:CurrentRequestToken = ''; $script:CurrentRequestTokenKind = ''
+            $script:CurrentSupportEvidence = $null   # SUPPORT-ENGINE-VERIFY-1: what a Support request kept for the engine, per request
             $script:CurrentRequestApp = $null; $script:CurrentRequestOid = ''
             if ($script:PimHosted) { try { $script:CurrentRequestPrincipal = Get-PimEasyAuthPrincipal -Request $ctx.Request } catch { $script:CurrentRequestPrincipal = $null; $script:CurrentRequestOid = '' } }
             # §98: the other names + group claim of THIS request's (already trusted) principal, for the demo-group check only.
@@ -14872,9 +15154,10 @@ function Invoke-Server {
             if ($script:PimHosted -and (Test-PimSignedRequestModeHeaderAllowed -Principal "$script:CurrentRequestPrincipal" -Status 200)) { try { $ctx.Response.Headers['X-PIM-Signed-Requests'] = "$(Get-PimManagerSignedRequestMode)" } catch { } }
             # framework §12.11f item 2 / PIM 100.144a: THIS write request's signed token, kept with whatever change it asks for
             # (journal context, change queue, staging, approval). Writes only; mode off = $null (nothing captured).
-            $global:PIM_SignedRequestCapture = $null
+            $global:PIM_SignedRequestCapture = $null; $script:PimSignedRequestCaptureError = ''; $script:PimSignedProofMissOpen = $null
+            $global:PIM_RequestCommitIds = New-Object System.Collections.Generic.List[string]   # the commits THIS request makes
             if ($script:PimHosted -and "$script:CurrentRequestPrincipal".Trim() -and "$($ctx.Request.HttpMethod)" -in @('POST', 'PUT', 'DELETE', 'PATCH')) {
-                try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimManagerSignedRequestCapture -Request $ctx.Request -Identity "$script:CurrentRequestPrincipal" } } catch { $global:PIM_SignedRequestCapture = $null }
+                try { if ((Get-PimManagerSignedRequestMode) -ne 'off') { $global:PIM_SignedRequestCapture = New-PimManagerSignedRequestCapture -Request $ctx.Request -Identity "$script:CurrentRequestPrincipal" } } catch { $global:PIM_SignedRequestCapture = $null; $script:PimSignedRequestCaptureError = 'the check could not run' }
                 if ($global:PIM_SignedRequestCapture -and "$($global:PIM_SignedRequestCapture.token)".Trim()) { $script:PimSignedRequestLastCaptureUtc = [datetime]::UtcNow }   # the Get Started alert
             }
             # ONE-TOKEN-ONE-ROW (Invardia 2026-12-12): in ENFORCE a browser write whose sign-in refresh failed, or whose ID token
@@ -14887,8 +15170,9 @@ function Invoke-Server {
             # BEFORE Handle-Request (any side effect) -- never the heartbeat (the page sends it without a fresh sign-in) and never
             # /mcp here (its handler claims a tools/call itself; the MCP handshake / list carry no side effect)
             $__claimGate = $null; $__claimRoute = ("{0} {1}" -f $ctx.Request.HttpMethod, $ctx.Request.Url.AbsolutePath)
-            # fix round 2: also a hosted PERSON's non-GET request WITHOUT a capture is asked (enforce refuses it: never fails open)
-            if ($script:PimHosted -and "$script:CurrentRequestPrincipal".Trim() -and "$($ctx.Request.HttpMethod)" -in @('POST', 'PUT', 'DELETE', 'PATCH') -and
+            # fix round 2: also a hosted PERSON's non-GET request WITHOUT a capture is asked (enforce refuses it)
+            # 3.1.97: the local Manager too
+            if ((-not $script:PimHosted -or "$script:CurrentRequestPrincipal".Trim()) -and "$($ctx.Request.HttpMethod)" -in @('POST', 'PUT', 'DELETE', 'PATCH') -and
                 "$($ctx.Request.Url.AbsolutePath)" -notin @('/api/heartbeat', '/mcp') -and -not ($__fresh -and $__fresh.refuse)) {
                 $__claimGate = Invoke-PimManagerSignedTokenClaim -Route $__claimRoute -Request $ctx.Request
             }
@@ -14913,9 +15197,12 @@ function Invoke-Server {
             if ($script:CurrentRequestApp) { Write-PimManagerAppCallAudit -Status ([int]$status) }
             $script:CurrentRequestApp = $null; $script:CurrentRequestOid = ''
             $script:CurrentRequestTokenPath = ''; $script:CurrentRequestToken = ''; $script:CurrentRequestTokenKind = ''
-            $global:PIM_SignedRequestCapture = $null
+            try { Complete-PimManagerSignedProofMiss -Status ([int]$status) } catch { Write-Warning "  [signed-requests] what became of a change could not be recorded: $(Get-PimSignedSafeError $_)" }
+            $global:PIM_SignedRequestCapture = $null; $global:PIM_RequestCommitIds = $null
             # SEC-90: bind Manager access entries to their Entra object id (self-throttled to once an hour; never throws)
             try { [void](Invoke-PimManagerAccessObjectIdBackfill) } catch { }
+            # ENFORCE-SAFE-WAY-1 (3): the mail about changes without a sign-in proof, after the answer (self-limited; never throws)
+            [void](Invoke-PimManagerSignedProofAlert)
             $ts = $started.ToString('HH:mm:ss')
             # BUG-264: the loop is single-threaded, so a slow request holds every request behind it -- name its duration.
             $took = ((Get-Date) - $started).TotalSeconds
@@ -15200,7 +15487,7 @@ function Invoke-PimManagerGetRouteGuards {
             try {
                 $gs = Get-PimManagerSetting -Name 'GuardTrips'
                 if ($gs -is [string]) { $gs = $gs | ConvertFrom-Json }
-                if ($gs) { $gl = @($gs.PSObject.Properties | ForEach-Object { $_.Value } | Sort-Object { "$($_.lastSeenUtc)" } -Descending) }
+                if ($gs) { $gl = @($gs.PSObject.Properties | ForEach-Object { $_.Value } | Sort-Object { Get-PimTimeSortKey $_.lastSeenUtc } -Descending) }
                 # PIM 100.72: what is NOT a guard (a confirm, form validation, telemetry) is never listed -- not even a trip an
                 # older version recorded.
                 if (Get-Command Select-PimGuardTripsShown -ErrorAction SilentlyContinue) { $gl = @(Select-PimGuardTripsShown -Trips $gl) }
@@ -15475,8 +15762,12 @@ function Invoke-PimManagerGetRouteAutoextendUpcoming {
             if ($all -or $depts.Count) {
                 $items = @(Get-PimAutoExtendUpcoming -Items @(Get-PimAutoExtendField $outl 'items') -Decisions $ctx.decisions -LeadDays $ctx.leadDays -WithinDays 31 -Departments $depts -IncludeNotExtending)
             }
+            # DENY-ENDS-ACCESS-1: access a Deny has ended, with who denied it; an administrator can give it again
+            $endedSt = Get-PimAccessEndStore -Refresh   # read fresh: the page shows what the record says now
+            $ended = @(); if (($all -or $depts.Count) -and $endedSt.ok) { $ended = @(Get-PimAccessEndedList -Notes $endedSt.notes -Departments $depts) }
             Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{
                 identity = "$($role.identity)"; departments = @($owned); isAdmin = $isAdmin; all = [bool]$all
+                ended = @($ended); endedRead = [bool]$endedSt.ok
                 leadDays = $ctx.leadDays; defaultOn = $ctx.defaultOn; updatedUtc = "$(Get-PimAutoExtendField $outl 'updatedUtc')"
                 items = @($items); count = @($items).Count
             })
@@ -16089,6 +16380,35 @@ function Invoke-PimManagerPostRouteOwnerKeepRemove {
                 note = $(if ($hold.approvalRaised) { 'Removal requested. A PIM administrator approves it; until then nothing changes.' } else { "$($hold.note)" }) })
             return $st
 }
+function Invoke-PimManagerAccessGiveAgain {
+    <#
+      DENY-ENDS-ACCESS-1: "Give access again" for access a Deny has ended. A PIM administrator (Admin or above; never a delegated operator,
+      an application or a department owner) -- the same who may commit a line that gives access. Recorded: who and when. The engine gives it
+      on its next run, from the line as it is now.
+    #>
+    param([string]$Key, [string]$Why, [object]$Role, $Response)
+    if ($script:CurrentRequestApp -or -not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) {
+        Write-PimManagerAuditEvent -Action 'autoextend.give' -Target $Key -Result 'denied' -After ([ordered]@{ by = "$($Role.identity)" })
+        Write-JsonResponse -Response $Response -Status 403 -Body @{ error = 'only a PIM administrator can give ended access again.' }; return 403
+    }
+    $cs = (Get-PimManagerStoreCs)
+    if (-not $cs) { Write-JsonResponse -Response $Response -Status 503 -Body @{ error = 'no SQL store is wired in this host -- nothing was recorded.' }; return 503 }
+    $st = Get-PimAccessEndStore -Refresh
+    if (-not $st.ok) { Write-JsonResponse -Response $Response -Status 503 -Body @{ error = 'the decisions could not be read -- nothing was changed. Please try again.' }; return 503 }
+    $n = @(Get-PimAccessEndedList -Notes $st.notes | Where-Object { $_.key -eq $Key }) | Select-Object -First 1
+    if (-not $n) { Write-JsonResponse -Response $Response -Status 404 -Body @{ error = 'that access is not in the list of ended access -- reload the page.' }; return 404 }
+    $saved = $false
+    try { $saved = Save-PimAccessEndNotes -ConnectionString $cs -Patch @{ $Key = @{ givenUtc = [datetime]::UtcNow.ToString('o'); givenBy = "$($Role.identity)" } } } catch { $saved = $false }
+    if (-not $saved) { Write-JsonResponse -Response $Response -Status 503 -Body @{ error = 'the decision could not be saved -- nothing was changed. Please try again.' }; return 503 }
+    Write-PimManagerAuditEvent -Action 'autoextend.give' -Target $Key -Result 'ok' -After ([ordered]@{ key = $Key; by = "$($Role.identity)"; department = "$($n.department)"; principal = "$($n.principal)"; target = "$($n.target)"; endDate = "$($n.endDate)"; deniedBy = "$($n.deniedBy)"; reason = $Why })
+    $scope = switch ("$($n.kind)") { 'Admins' { 'AdminMembers' } 'Groups' { 'GroupMembers' } 'Roles' { 'EntraRoles' } 'RolesAUs' { 'RolesAUs' } 'Direct' { 'EntraRolesDirect' } 'Azure' { 'AzRes' } default { 'GroupOwners' } }
+    if (Get-Command Add-PimJobTrigger -ErrorAction SilentlyContinue) {
+        try { [void](Add-PimJobTrigger -Type 'engine-delta' -Scope $scope -Reason "give-access-again:$($Role.identity)"); [void](Start-PimManagerTickNow -Reason 'give-access-again') }
+        catch { Write-Warning "[auto-extend] the engine could not be started now; its next run gives the access: $($_.Exception.Message)" }
+    }
+    Write-JsonResponse -Response $Response -Status 200 -Body ([ordered]@{ ok = $true; key = $Key; decision = 'give'; note = 'Recorded: PIM gives this access again on its next run, as the line says now.' })
+    return 200
+}
 function Invoke-PimManagerPostRouteAutoextendDecide {
     # 93.4 MCP-GAP-3a/4a (owner 2026-10-31): the body of POST /api/autoextend/decide, MOVED here unchanged -- the route and the MCP tool
     # run this same code (role gates, Pro gates, answer). Returns the HTTP status (or nothing = the route falls through).
@@ -16099,7 +16419,8 @@ function Invoke-PimManagerPostRouteAutoextendDecide {
             if ("$($role.role)" -eq 'None') { Write-JsonResponse -Response $resp -Status 401 -Body @{ error = 'sign in first' }; return 401 }
             $body = Read-RequestJson -Request $req
             $key = "$($body.key)".Trim().ToLowerInvariant(); $dec = "$($body.decision)".Trim().ToLowerInvariant(); $why = "$($body.reason)".Trim()
-            if (-not $key -or $dec -notin 'approve', 'deny', 'clear') { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'say which permission (key) and approve, deny or clear.' }; return 400 }
+            if (-not $key -or $dec -notin 'approve', 'deny', 'clear', 'give') { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'say which permission (key) and approve, deny, clear or give.' }; return 400 }
+            if ($dec -eq 'give') { return (Invoke-PimManagerAccessGiveAgain -Key $key -Why $why -Role $role -Response $resp) }
             if ($dec -eq 'deny' -and -not $why) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = 'say why it should NOT be extended -- the administrators see it.' }; return 400 }
             $outl = $null; try { $outl = ConvertTo-PimAutoExtendObject (Get-PimManagerSettingObject -Name 'AutoExtendOutlook') } catch { $outl = $null }
             $item = @(@(Get-PimAutoExtendField $outl 'items') | Where-Object { $_ -and "$($_.key)".ToLowerInvariant() -eq $key }) | Select-Object -First 1
@@ -16120,6 +16441,11 @@ function Invoke-PimManagerPostRouteAutoextendDecide {
             }
             $cs = (Get-PimManagerStoreCs)
             if (-not $cs) { Write-JsonResponse -Response $resp -Status 503 -Body @{ error = 'no SQL store is wired in this host -- nothing was recorded.' }; return 503 }
+            # DENY-ENDS-ACCESS-1: the engine's own record first when a Deny is taken back (else the Deny would still count there)
+            if ($dec -ne 'deny') {
+                try { if (-not (Save-PimAccessEndNotes -ConnectionString $cs -Patch @{ $key = @{ givenUtc = [datetime]::UtcNow.ToString('o'); givenBy = "$($role.identity)" } })) { throw 'the record changed under every attempt' } }
+                catch { Write-JsonResponse -Response $resp -Status 503 -Body @{ error = 'the decision could not be saved -- nothing was changed. Please try again.' }; return 503 }
+            }
             $saved = $false; $after = $null
             for ($try = 0; $try -lt 6 -and -not $saved; $try++) {
                 $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name 'AutoExtendDecisions'
@@ -16129,10 +16455,11 @@ function Invoke-PimManagerPostRouteAutoextendDecide {
                 if (-not $saved) { Start-Sleep -Milliseconds (40 * ($try + 1)) }
             }
             if (-not $saved) { Write-JsonResponse -Response $resp -Status 409 -Body @{ error = 'someone else was deciding at the same moment -- please try again.' }; return 409 }
+            if ($dec -eq 'deny') { try { [void](Save-PimAccessEndNotes -ConnectionString $cs) } catch { Write-Warning "[auto-extend] the engine's own record of this Deny was not written now (the next engine run writes it from the decision): $($_.Exception.Message)" } }
             [void](Get-PimAutoExtendContext -Refresh)
-            Write-PimManagerAuditEvent -Action "autoextend.$dec" -Target $key -Result 'ok' -After ([ordered]@{ by = "$($role.identity)"; department = $dept; principal = "$($item.principal)"; target = "$($item.target)"; endDate = "$($item.endDate)"; reason = $why })
+            Write-PimManagerAuditEvent -Action "autoextend.$dec" -Target $key -Result 'ok' -After ([ordered]@{ key = $key; by = "$($role.identity)"; department = $dept; principal = "$($item.principal)"; target = "$($item.target)"; endDate = "$($item.endDate)"; reason = $why })
             $note = switch ($dec) {
-                'deny'    { "Not extended: this permission ends on $($item.endDate). Clear the decision to extend it after all." }
+                'deny'    { "Not extended: this permission ends on $($item.endDate) and is not given again. Undo the decision to extend it after all." }
                 'approve' { "Approved: it is extended about $($item.extendOnUtc)." }
                 default   { 'Decision cleared: it is extended as normal.' }
             }
@@ -16491,6 +16818,9 @@ function Handle-Request {
         # SIGNIN-SWITCH (3.1.26): a signed-in person whom nobody granted a role (the fail-closed Reader) is offered "Sign in
         # with another account" -- Microsoft's built-in sign-in is in front of every hosted Manager (prompt=select_account)
         try { $roleBoot['noGrant'] = (Test-PimManagerNoGrant -Role $roleBoot); if ($roleBoot['noGrant']) { $roleBoot['switchAccountUrl'] = (Get-PimManagerSwitchAccountUrl) } } catch { }
+        # BRAND-2.2 / 2.6: the header's Sign out (only with a hosting sign-in in front) and the admin-wide number format
+        try { $roleBoot['signOutUrl'] = (Get-PimManagerSignOutUrl -Hosted ([bool]$script:PimHosted) -Identity "$($roleBoot['identity'])") } catch { $roleBoot['signOutUrl'] = '' }
+        try { $nfB = Resolve-PimManagerNumberFormat (Get-PimSetting -Name 'NumberFormatDefault'); $roleBoot['numberFormatDefault'] = $(if ($nfB) { $nfB } else { 'auto' }) } catch { $roleBoot['numberFormatDefault'] = 'auto' }
         # §98: the demo banner renders before first paint (on = demo mode; viewer = THIS person is a demo viewer).
         try { $roleBoot['demoMode'] = (Get-PimManagerDemoBoot) } catch { $roleBoot['demoMode'] = @{ on = $false } }
         $roleJson = ($roleBoot | ConvertTo-Json -Compress -Depth 4)
@@ -16528,7 +16858,7 @@ function Handle-Request {
             '__PIM_NAMING__'        = (ConvertTo-PimScriptSafeJson $namingJson)
             '__PIM_TENANT_LISTS__'  = (ConvertTo-PimScriptSafeJson $tenantJson)
             '__PIM_INSTANCES__'     = (ConvertTo-PimScriptSafeJson $instJson)
-            '__PIM_VERSION__'       = [System.Net.WebUtility]::HtmlEncode("$(Get-PimSolutionVersion)")
+            '__PIM_VERSION__'       = [System.Net.WebUtility]::HtmlEncode("$(Get-PimShownSolutionVersion)")
             '__PIM_ROLE__'          = (ConvertTo-PimScriptSafeJson $roleJson)
             '__PIM_FEATUREFLAGS__'  = (ConvertTo-PimScriptSafeJson $featureFlagsJson)
             '__PIM_GOVPREVIEW__'    = (ConvertTo-PimScriptSafeJson $govPreviewJson)
@@ -16907,6 +17237,7 @@ function Handle-Request {
         }
         if ($path -eq '/api/support/fix' -and $method -eq 'POST') { return (Invoke-PimManagerSupportRoute -Mode 'fix' -Request $req -Response $resp) }
         if ($path -eq '/api/support/change' -and $method -eq 'POST') { return (Invoke-PimManagerSupportRoute -Mode 'change' -Request $req -Response $resp) }
+        if ($path -eq '/api/support/access-add' -and $method -eq 'POST') { return (Invoke-PimManagerSupportRoute -Mode 'access-add' -Request $req -Response $resp) }
 
         # ---- §79.13 SHARED PENDING CHANGES ----------------------------------------------------------------------------
         # GET  /api/pending              every staged change of every administrator (Reader+). Clears first what the
@@ -17162,6 +17493,26 @@ function Handle-Request {
             return 200
         }
 
+        # BRAND-2.6: the admin-wide number format (pim.Settings 'NumberFormatDefault') -- for a person who has not chosen one.
+        # Read: every signed-in role. Change: SuperAdmin, one of the known formats, audited.
+        if ($path -eq '/api/settings/number-format' -and $method -eq 'GET') {
+            $script:lastHeartbeat = Get-Date
+            $nf = ''; try { $nf = Resolve-PimManagerNumberFormat (Get-PimSetting -Name 'NumberFormatDefault') } catch { $nf = '' }
+            Write-JsonResponse -Response $resp -Status 200 -Body @{ value = $(if ($nf) { $nf } else { 'auto' }); values = @(Get-PimManagerNumberFormats); canWrite = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin') }
+            return 200
+        }
+        if ($path -eq '/api/settings/number-format' -and $method -eq 'PUT') {
+            $script:lastHeartbeat = Get-Date
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'SuperAdmin role required to change the number format for everyone.' }; return 403 }
+            $sb = Read-RequestJson -Request $req
+            $want = if ($sb -and $sb.PSObject.Properties['value']) { Resolve-PimManagerNumberFormat $sb.value } else { '' }
+            if (-not $want) { Write-JsonResponse -Response $resp -Status 400 -Body @{ error = "Choose one of these number formats: $((Get-PimManagerNumberFormats) -join ', ')." }; return 400 }
+            $before = ''; try { $before = "$(Get-PimSetting -Name 'NumberFormatDefault')".Trim() } catch { }
+            Set-PimManagerSettingObject -Name 'NumberFormatDefault' -Value $want
+            Write-PimManagerAuditEvent -Action 'settings.number-format.save' -Target 'NumberFormatDefault' -Result 'ok' -Before @{ value = $before } -After @{ value = $want }
+            Write-JsonResponse -Response $resp -Status 200 -Body @{ ok = $true; value = $want }
+            return 200
+        }
         if ($path -eq '/api/settings/environment-name' -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
             $v = ''; try { $v = "$(Get-PimSetting -Name 'EnvironmentName')".Trim() } catch { $v = '' }
@@ -17247,7 +17598,7 @@ function Handle-Request {
             }
             $xDemo = $false; try { if (Get-Command Test-PimManagerDemoDataOn -ErrorAction SilentlyContinue) { $xDemo = [bool](Test-PimManagerDemoDataOn) } } catch { $xDemo = $false }
             try {
-                $model = ConvertTo-PimTableExportModel -Payload $xb -EnvironmentLabel (Get-PimTableExportEnvironmentLabel -Hide $xHide -EnvironmentName $xEnv -TenantName $xTen) -Version "$(Get-PimSolutionVersion)" -DemoData:$xDemo
+                $model = ConvertTo-PimTableExportModel -Payload $xb -EnvironmentLabel (Get-PimTableExportEnvironmentLabel -Hide $xHide -EnvironmentName $xEnv -TenantName $xTen) -Version "$(Get-PimShownSolutionVersion)" -DemoData:$xDemo
             } catch {
                 Write-JsonResponse -Response $resp -Status 400 -Body @{ error = "$($_.Exception.Message)" }; return 400
             }
@@ -17507,7 +17858,7 @@ function Handle-Request {
         # list, read-only, and the Departments & owners page shows those names once. Nothing is deleted from the store.
         if ($path -eq '/api/settings/approvers' -and $method -eq 'PUT') {
             $script:lastHeartbeat = Get-Date
-            Write-PimManagerAuditEvent -Action 'settings.approvers.save' -Target 'settings:approvers' -After @{ refused = 'gone'; reason = 'the Approvers directory is retired (REQ-D)' } -Result 'refused'
+            Write-PimManagerAuditEvent -Action 'settings.approvers.save' -Target 'settings:approvers' -After @{ refused = 'gone'; reason = 'the Approvers directory is retired' } -Result 'refused'
             Write-JsonResponse -Response $resp -Status 410 -Body @{
                 ok = $false; gone = $true
                 error = 'The Approvers directory is retired: nothing used it. Approvals and mail go to a department''s owners -- add the person as an owner of a department on Access > Departments & owners. The names already stored are kept and shown there once; nothing was changed.'
@@ -17544,7 +17895,7 @@ function Handle-Request {
                 return 200
             }
             try {
-                $doc = New-PimSettingsExport -Sections $secs -Reader { param($n) Get-PimManagerSetting -Name $n } -ProductVersion "$(Get-PimSolutionVersion)" -Source "$($script:PimInstanceName)"
+                $doc = New-PimSettingsExport -Sections $secs -Reader { param($n) Get-PimManagerSetting -Name $n } -ProductVersion "$(Get-PimShownSolutionVersion)" -Source "$($script:PimInstanceName)"
                 Write-PimManagerAuditEvent -Action 'settings.export' -Target 'settings' -After @{ sections = @($doc.sections.PSObject.Properties | ForEach-Object { $_.Name }) } -Result 'ok'
                 Write-JsonResponse -Response $resp -Status 200 -Body $doc
                 return 200
@@ -17643,7 +17994,7 @@ function Handle-Request {
                 # ENFORCE-NO-LOCKOUT-1 (2): the alert "enforce is on but no sign-in token arrives" (shown = false otherwise)
                 $gsSr = [ordered]@{ shown = $false; mode = ''; reason = '' }
                 try { $gsSr = Get-PimManagerSignedRequestCaptureAlert -Request $req } catch { }
-                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ confirmations = $(if ($gsRaw) { $gsRaw } else { [ordered]@{} }); confirmable = @($script:PimGetStartedConfirmSteps); policyChoices = $gsPc; signedRequestsAlert = $gsSr })
+                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ confirmations = $(if ($gsRaw) { $gsRaw } else { [ordered]@{} }); confirmable = @($script:PimGetStartedConfirmSteps); policyChoices = $gsPc; signedRequestsAlert = $gsSr; signedRequestsChanged = (Get-PimManagerSignedModeChanged) })
                 return 200
             } catch {
                 Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the Get Started confirmations could not be read: $($_.Exception.Message)" }
@@ -18636,13 +18987,15 @@ function Handle-Request {
             if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required.' }; return 403 }
             if (-not $script:PimSqlCs -or -not (Get-Command Get-PimSignedRequestConfig -ErrorAction SilentlyContinue)) { Write-JsonResponse -Response $resp -Status 409 -Body @{ error = 'no SQL store or the signed-request library is not loaded' }; return 409 }
             try {
-                $srSet = Get-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequests'
-                $srCfg = Get-PimSignedRequestConfig -Value $srSet
+                $srTxt = Get-PimManagerSignedStoredValue; $srSet = $srTxt; if ("$srTxt".Trim().StartsWith('{')) { try { $srSet = $srTxt | ConvertFrom-Json } catch { $srSet = $srTxt } }
+                $srCfg = Get-PimSignedRequestConfig -Value $srTxt   # the stored text itself; $srSet is only shown
                 $srStats = Get-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequestStats'
                 $srAd = @(); try { $srAd = @(Get-PimSignedRequestAdoptionRows -ConnectionString $script:PimSqlCs | Select-Object -First 1) } catch { $srAd = @() }
                 Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{
                     mode = $srCfg.mode; unknownValue = [bool]$srCfg.unknown; audiences = @($srCfg.audiences); setting = $srSet; stats = $srStats
                     latestAdoption = $(if ($srAd.Count) { [ordered]@{ commitId = "$($srAd[0].CommitId)"; by = "$($srAd[0].Identity)"; capturedUtc = "$($srAd[0].CapturedUtc)"; reason = "$($srAd[0].Reason)" } } else { $null })
+                    # ENFORCE-SAFE-WAY-1: what is still missing before enforce can be switched on ($null once it is on)
+                    enforceCheck = $(if ($srCfg.mode -eq 'enforce') { $null } else { Get-PimManagerSignedEnforceCheck -Setting $srTxt })
                     tokenOnThisRequest = [bool]("$script:CurrentRequestToken".Trim() -or "$($req.Headers['X-MS-TOKEN-AAD-ID-TOKEN'])".Trim())
                     # AUTH-MODERN-1: which token verified the requests (access token = the standard; id-token-fallback = an
                     # install whose sign-in does not request the API scope yet)
@@ -18661,22 +19014,36 @@ function Handle-Request {
             $smAud = @(@("$env:PIM_HOSTED_EASYAUTH_AUD" -split '[,;]+') + @("$env:PIM_MCP_AUDIENCE" -split '[,;]+') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
             $smTid = "$env:PIM_HOSTED_AUTH_TENANT".Trim(); if (-not $smTid) { $smTid = "$($global:PIM_TenantId)".Trim() }
             try {
-                $smPrev = Get-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequests'
+                $smPrev = Get-PimManagerSignedStoredValue
                 # OWNER-ANSWERS-1 point 2 (3.1.92): enforce is available only when THIS request carries the SuperAdmin's verified
                 # sign-in ID token -- proof that the install stores verifiable evidence (a script / MCP call never switches it on)
                 $smEv = Get-PimManagerIdTokenEvidence -Request $req
-                $smRes = New-PimSignedRequestSettingValue -Previous $smPrev -Mode "$(& $smGet 'mode')" -Audiences $smAud -TenantId $smTid -By "$($smRole.identity)" -Reason "$(& $smGet 'reason')" -ConfirmEnforce ([bool]((& $smGet 'confirmEnforce') -eq $true)) -EnforceAvailable ([bool]$smEv.ok)
+                # ENFORCE-SAFE-WAY-1 (2): 7 days of observe with a proof on every person's change, and no view on the token tables
+                $smChk = $null; if ("$(& $smGet 'mode')".Trim() -eq 'enforce') { $smChk = Get-PimManagerSignedEnforceCheck -Setting $smPrev }
+                $smRes = New-PimSignedRequestSettingValue -Previous $smPrev -Mode "$(& $smGet 'mode')" -Audiences $smAud -TenantId $smTid -By "$($smRole.identity)" -Reason "$(& $smGet 'reason')" -ConfirmEnforce ([bool]((& $smGet 'confirmEnforce') -eq $true)) -EnforceAvailable ([bool]$smEv.ok) -EnforceCheck $smChk
                 if (-not $smRes.ok) {
                     Write-PimManagerAuditEvent -Action 'signedrequests.mode' -Target 'signed-requests' -Result 'refused' -After ([ordered]@{ asked = "$(& $smGet 'mode')"; error = "$($smRes.error)"; idTokenEvidence = "$($smEv.reason)" })
-                    Write-JsonResponse -Response $resp -Status ([int]$smRes.status) -Body @{ ok = $false; error = "$($smRes.error)" }; return [int]$smRes.status
+                    Write-JsonResponse -Response $resp -Status ([int]$smRes.status) -Body ([ordered]@{ ok = $false; error = "$($smRes.error)"; enforceCheck = $smChk }); return [int]$smRes.status
                 }
+                # no mode change without its audit row: written first, and if it cannot be written nothing is changed
+                try { [void](Write-PimSqlAuditEvent -ConnectionString $script:PimSqlCs -Actor "$($smRole.identity)" -ActorSource 'signed-requests' -Action 'signedrequests.mode-asked' -Target 'signed-requests' -After ([ordered]@{ mode = "$($smRes.value.mode)"; previousMode = "$($smRes.value.previousMode)"; reason = "$($smRes.value.reason)" }) -Result 'asked') }
+                catch { Write-JsonResponse -Response $resp -Status 503 -Body ([ordered]@{ ok = $false; code = 'sign-in-proof-not-recorded'; error = (Get-PimSignedRequestText -Name 'not-recorded') }); return 503 }
+                # MODE-CHANGED-OUTSIDE-1: PIM's own change is recorded first (the old mode stays valid while it is written), so an engine
+                # run in between never takes it for a change made outside PIM
+                $smRecN = Get-PimSignedModeRecordName; $smRecM = "$($smRes.value.mode)"
+                try { Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name $smRecN -ValueJson (New-PimSignedModeRecord -Mode $smRecM -Pending (Get-PimSignedModeWord $smPrev)) }
+                catch { Write-JsonResponse -Response $resp -Status 503 -Body ([ordered]@{ ok = $false; code = 'sign-in-proof-not-recorded'; error = (Get-PimSignedRequestText -Name 'not-recorded') }); return 503 }
                 Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name 'SignedRequests' -Value $smRes.value
-                $script:PimSignedRequestModeCache = @{ at = [datetime]::UtcNow; mode = "$($smRes.value.mode)" }
+                # the mode IS stored here; when its record cannot be closed the answer says so (recordClosed), and an engine run closes it
+                $smClosed = $true
+                try { Set-PimSqlSetting -ConnectionString $script:PimSqlCs -Name $smRecN -ValueJson (New-PimSignedModeRecord -Mode $smRecM) }
+                catch { $smClosed = $false; Write-Warning "  [signed-requests] the mode is saved, its record could not be closed, the next engine run does it: $(Get-PimSignedSafeError $_)" }
+                $script:PimSignedRequestModeCache = @{ at = [datetime]::UtcNow; mode = "$($smRes.value.mode)" }; $script:PimSignedRequestModeFailedUtc = $null; $script:PimSignedRequestModeDamaged = $false
                 Write-PimManagerAuditEvent -Action 'signedrequests.mode' -Target 'signed-requests' -Result 'ok' -After ([ordered]@{ mode = "$($smRes.value.mode)"; previousMode = "$($smRes.value.previousMode)"; audiences = @($smRes.value.audiences); reason = "$($smRes.value.reason)" })
                 # ENFORCE-NO-LOCKOUT-1: a mode change that LEAVES enforce is mailed to the alert recipients
                 # -- never throws, never fails the change that is already stored
                 try { [void](Send-PimManagerSignedRequestModeMail -Setting $smRes.value -By "$($smRole.identity)") } catch { }
-                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; setting = $smRes.value
+                Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; setting = $smRes.value; recordClosed = $smClosed
                     note = $(if (-not @($smRes.value.audiences).Count -and "$($smRes.value.mode)" -ne 'off') { 'no audience is pinned (PIM_HOSTED_EASYAUTH_AUD is empty on this Manager) -- the engine cannot verify any token until one is' } else { '' }) })
                 return 200
             } catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "$($_.Exception.Message)" }; return 500 }
@@ -18832,7 +19199,7 @@ function Handle-Request {
         # anywhere -- the caj-pim-asbuilt job runs the SAME generator for Invardia support (with the customer's consent).
         if (($path -eq '/api/asbuilt' -or $path -eq '/api/asbuilt/pdf') -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
-            if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required for the as-built document.' }; return 403 }
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required for the installation documentation.' }; return 403 }
             $wantPdf = ($path -eq '/api/asbuilt/pdf')
             $abLib = Join-Path $solutionRoot 'engine\_shared\PIM-AsBuilt.ps1'
             try {
@@ -18859,7 +19226,7 @@ function Handle-Request {
                     [pscustomobject]@{ model = $model; bytes = $bytes; file = (Get-PimAsBuiltFileName) }
                 } $abLib $wantPdf
             } catch {
-                Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the as-built document could not be built: $($_.Exception.Message)" }
+                Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "the installation documentation could not be made: $($_.Exception.Message)" }
                 return 500
             }
             $answered = (@($ab.model.sections | ForEach-Object { @($_.rows).Count }) | Measure-Object -Sum).Sum
@@ -18903,14 +19270,14 @@ function Handle-Request {
                 } catch {
                     $msg = "$($_.Exception.Message)"
                     $code = if ($msg -match 'does not match|holds nothing') { 409 } else { 400 }
-                    Write-PimManagerAuditEvent -Action 'guard.release' -Target $gId -After @{ scope = $scope; planHash = "$($body.planHash)"; mode = $mode; reason = "$($body.reason)" } -Result 'refused'
+                    Write-PimManagerAuditEvent -Action 'guard.release.approve' -Target $gId -After @{ scope = $scope; planHash = "$($body.planHash)"; mode = $mode; reason = "$($body.reason)" } -Result 'refused'
                     Write-JsonResponse -Response $resp -Status $code -Body @{ ok = $false; error = $msg }; return $code
                 }
                 $w = 0
                 try { $w = Save-PimGuardReleases -Releases (@($all) + @($rec)) -NowUtc $now -ExpectedText $relText -Cas }
                 catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ ok = $false; error = "the release was NOT stored: $($_.Exception.Message)" }; return 500 }
                 if ([int]$w -ne 1) { Write-JsonResponse -Response $resp -Status 409 -Body @{ ok = $false; error = $changedMeanwhile }; return 409 }
-                Write-PimManagerAuditEvent -Action 'guard.release' -Target $gId -After $rec -Result 'ok'
+                Write-PimManagerAuditEvent -Action (Get-PimGuardReleaseAuditAction -Release $rec) -Target $gId -After $rec -Result 'ok'
                 Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $true; release = $rec
                     note = $(if ("$($rec.status)" -eq 'pending') { 'Waiting for a second SuperAdmin to approve it (Guards page).' } elseif ($rec.mode -eq 'one-run') { 'Released for the next run that holds exactly this plan.' } else { "Released until $($rec.expiresUtc) for exactly this plan." }) })
                 return 200
@@ -19580,7 +19947,7 @@ function Handle-Request {
         # so a private-network install reads them too. Read-only, every signed-in role (it is the product manual).
         if ($path -eq '/api/docs' -and $method -eq 'GET') {
             $dix = Get-PimDocsIndex -ManualDir (Get-PimDocsDir -SolutionRoot $solutionRoot)
-            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $dix.ok; version = "$(Get-PimSolutionVersion)"; pages = @($dix.pages); error = $dix.error })
+            Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{ ok = $dix.ok; version = "$(Get-PimShownSolutionVersion)"; pages = @($dix.pages); error = $dix.error })
             return 200
         }
         # WHATS-NEW-1 (framework): Settings > What's new -- every release file SHIPPED with this version (whats-new/), passed
@@ -20748,7 +21115,15 @@ function Handle-Request {
         # -------------------------------------------------------------------
         if ($path -eq '/api/settings/feature-gates' -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
-            try { Write-JsonResponse -Response $resp -Status 200 -Body (Get-PimFeatureGates); return 200 }
+            try {
+                $fgOut = Get-PimFeatureGates
+                # UPDATES-SWITCH-SECURITY-1: the updates switches stored off that were not set under the current text (the page says so)
+                if (Get-Command Get-PimUpdateSwitchState -ErrorAction SilentlyContinue) {
+                    $fgMs = Get-PimManagerUpdateSwitchMarkState
+                    $fgOut['updateSwitchUnmarked'] = @($fgMs.unmarked); $fgOut['updateSwitchRead'] = [bool]$fgMs.read
+                }
+                Write-JsonResponse -Response $resp -Status 200 -Body $fgOut; return 200
+            }
             catch { Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "$($_.Exception.Message)" }; return 500 }
         }
 
@@ -20788,7 +21163,8 @@ function Handle-Request {
                 foreach ($k in $turnOn) { if (-not (Test-PimManagerProFeature -Key $k -Response $resp)) { return 403 } }
             }
             try {
-                $cfg = Set-PimFeatureGates -Gates $payload
+                $confirmKeys = @(); if ($body -and $body.PSObject.Properties['confirmSwitches']) { $confirmKeys = @(@($body.confirmSwitches) | Where-Object { "$_" -in @('updates.invardia', 'scheduler.jobs') } | ForEach-Object { "$_" }) }
+                $cfg = Set-PimFeatureGates -Gates $payload -Confirm $confirmKeys
                 $enabled = @(); foreach ($k in $cfg.gates.Keys) { if ([bool]$cfg.gates[$k]) { $enabled += "$k" } }
                 $depKeys = @(); $depNote = ''
                 if ($depAdd -and @($depAdd.added).Count) { $depKeys = @(@($depAdd.added) | ForEach-Object { "$($_.key)" }); $depNote = "$($depAdd.message)" }
@@ -20880,7 +21256,7 @@ function Handle-Request {
                 if (-not (Get-Command Get-PimUpdateStateVerdict -ErrorAction SilentlyContinue)) {
                     Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{
                         recorded = $false; readable = $false; ring = ''; ringLabel = 'not recorded'; state = 'unknown'
-                        runningVersion = (Get-PimSolutionVersion)
+                        runningVersion = (Get-PimShownSolutionVersion)
                         message = 'This build of the Manager does not carry the update-state reader.'
                     })
                     return 200
@@ -20918,6 +21294,8 @@ function Handle-Request {
                         if ("$($wh.label)") { $body['wave'] = $wh.wave; $body['waveLabel'] = "$($wh.label)" }
                     }
                 } catch { }
+                # NO-FOURPART-1: what a person reads carries three parts (the verdict above compared the full versions)
+                if (Get-Command ConvertTo-PimShownUpdateView -ErrorAction SilentlyContinue) { $body = ConvertTo-PimShownUpdateView -View $body }
                 Write-JsonResponse -Response $resp -Status 200 -Body $body
                 return 200
             } catch {
@@ -22480,7 +22858,10 @@ function Handle-Request {
                     foreach ($e in $list) {
                         $eid = "$($e.identity)".Trim(); if (-not $eid) { continue }
                         $r = "$($e.role)"; if ($r -notin @('Reader','Delegated','Admin','SuperAdmin')) { $r = 'Reader' }
-                        [void]$entries.Add(@{ identity = $eid; role = $r })
+                        $ent = [ordered]@{ identity = $eid; role = $r }
+                        # SUPPORT-ADD-PERSON-1 point 5: who was added (or raised) by Invardia support says so, with the date and the ticket
+                        $sMark = Get-PimAccessEntrySupportMark -Entry $e; if ($sMark) { $ent['addedBySupport'] = $sMark }
+                        [void]$entries.Add($ent)
                     }
                 }
             } catch { $readError = "$($_.Exception.Message)" }

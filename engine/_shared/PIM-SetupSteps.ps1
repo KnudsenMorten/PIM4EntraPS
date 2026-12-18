@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    REQUIREMENTS FLEET-SETUPSTEPS (framework contract, agreed with Invardia 2026-11-03; the same field from SI, PIM and EPS):
+    FLEET-SETUPSTEPS (framework contract, agreed with Invardia 2026-11-03; the same field from SI, PIM and EPS):
     the heartbeat field `setupSteps` -- one entry per ONE-TIME install step, with its state from a REAL check.
 
 .DESCRIPTION
@@ -54,8 +54,8 @@ function Get-PimSetupStepCatalog {
         [ordered]@{ key = 'private-no-tls-inspection'; title = 'No TLS inspection on the firewall (private network)';  since = '3.1.84';  how = 'customer' }
         [ordered]@{ key = 'support-arm';              title = 'Support app: subscription rights';                    since = '2.4.649'; how = 'customer' }
         [ordered]@{ key = 'support-sql';              title = 'Support app: database access';                        since = '2.4.649'; how = 'support-app' }
-        [ordered]@{ key = 'asbuilt-storage';          title = 'As-built storage, identity and job';                  since = '2.4.581'; how = 'updater' }
-        [ordered]@{ key = 'asbuilt-rights';           title = 'As-built write right and support role';               since = '2.4.581'; how = 'customer' }
+        [ordered]@{ key = 'asbuilt-storage';          title = 'Installation documentation: storage, identity and job';                  since = '2.4.581'; how = 'updater' }
+        [ordered]@{ key = 'asbuilt-rights';           title = 'Installation documentation: write right and support role';               since = '2.4.581'; how = 'customer' }
         [ordered]@{ key = 'signin-front';             title = 'Sign-in front in place of Easy Auth';                 since = '2.4.655'; how = 'support-app' }
         [ordered]@{ key = 'front-state';              title = 'Sign-in front key and database schema';               since = '2.4.656'; how = 'support-app' }
         [ordered]@{ key = 'cr8-hardening';            title = 'Registry, Key Vault, update source and SQL audit hardening'; since = '2.4.632'; how = 'support-app' }
@@ -271,7 +271,7 @@ function Get-PimSetupStepAsBuiltFacts {
         if ($rt -notin @('ok', 'missing', 'unknown')) { $rt = 'unknown' }
         return [ordered]@{ asBuiltStorage = $st; asBuiltRights = $rt; asBuiltDetail = "$(Get-PimSetupStepField $r 'detail')" }
     } catch {
-        return [ordered]@{ asBuiltStorage = 'unknown'; asBuiltRights = 'unknown'; asBuiltDetail = "the as-built state could not be read: $(((("$($_.Exception.Message)") -split "`n")[0]).Trim())" }
+        return [ordered]@{ asBuiltStorage = 'unknown'; asBuiltRights = 'unknown'; asBuiltDetail = "the installation documentation state could not be read: $(((("$($_.Exception.Message)") -split "`n")[0]).Trim())" }
     }
 }
 
@@ -552,8 +552,8 @@ function New-PimSetupSteps {
         elseif ($jo -eq $false) { & $set 'support-sql' 'missing' ("the just-in-time grant path is not set up on this install$(if ($standing) { " (standing access meanwhile: $standing)" })") $at }
         else { & $set 'support-sql' 'unknown' 'not determined: the just-in-time access state could not be read' $at }
     }
-    # SUPPORT-SQL-JIT-1 (framework rule, owner 2026-11-09): the Support app is SQL admin only through a TIME-LIMITED membership
-    # of the SQL admin group made by the updater while a support session is open. A PERMANENT member / owner assignment of the
+    # SUPPORT-SQL-JIT-1 (framework rule, owner 2026-11-09): the Support app has no standing SQL admin right: its database
+    # access is opened for a support session or an active ticket, and closed again. A PERMANENT member / owner assignment of the
     # Support app there (read by the updater, pim.Settings SupportConsentState.sqlGroup.permanent) is a FINDING, said first in
     # plain words -- the state stays what the database read says; its removal is a separate recorded step, never this code.
     $sgRec = Get-PimSetupStepField (ConvertTo-PimSetupStepObject (Get-PimSetupStepField $Facts 'SupportConsent')) 'sqlGroup'
@@ -570,8 +570,15 @@ function New-PimSetupSteps {
     $svState = "$(Get-PimSetupStepField $svRec 'supportSql')".Trim().ToLowerInvariant()
     if ($svState -in @('ok', 'differs', 'missing') -and $res.ContainsKey('support-sql')) {
         $svDet = "$(Get-PimSetupStepField $svRec 'supportSqlDetail')".Trim()
-        $res['support-sql'].detail = "support-sql $svState$(if ($svDet) { " ($svDet)" }); $($res['support-sql'].detail)"
+        $svOwn = @(@(Get-PimSetupStepField $svRec 'dbOwners') | Where-Object { "$_".Trim() })   # 3.1.97: who is in db_owner, by name
+        $res['support-sql'].detail = "support-sql $svState$(if ($svDet) { " ($svDet)" })$(if ($svOwn.Count) { "; members of db_owner: $($svOwn -join ', ')" }); $($res['support-sql'].detail)"
         if ($svState -in @('differs', 'missing') -and $res['support-sql'].state -eq 'ok') { $res['support-sql'].state = 'missing' }
+        # 3.1.97: a right the support SQL sets is not there (the updater starts the install step again), and who is in db_owner -- the
+        # ones that are not expected first (reported, never removed)
+        $svGone = "$(Get-PimSetupStepField $svRec 'supportSqlRightsMissing')".Trim()
+        if ($svGone) { $res['support-sql'].detail = "missing: $svGone; $($res['support-sql'].detail)"; if ($res['support-sql'].state -eq 'ok') { $res['support-sql'].state = 'missing' } }
+        $svOth = @(@(Get-PimSetupStepField $svRec 'dbOwnersOther') | Where-Object { "$_".Trim() })
+        if ($svOth.Count) { $res['support-sql'].detail = "NOT expected in db_owner: $($svOth -join ', '); $($res['support-sql'].detail)" }
     }
     if ($sgPerm.Count -and $res.ContainsKey('support-sql')) {
         $sgWarn = "WARNING: the Support app holds a PERMANENT $($sgPerm -join ' + ') assignment on the SQL admin group (SQL admin with no support session open)"
@@ -586,14 +593,14 @@ function New-PimSetupSteps {
         $abs = "$(& $uf 'asBuiltStorage')".Trim().ToLowerInvariant(); $abr = "$(& $uf 'asBuiltRights')".Trim().ToLowerInvariant()
         $abd = "$(& $uf 'asBuiltDetail')".Trim()
         switch ($abs) {
-            'ok'      { & $set 'asbuilt-storage' 'ok' $(if ($abd) { $abd } else { 'the as-built storage, identity and job are in place' }) $upAt }
-            'missing' { & $set 'asbuilt-storage' 'missing' $(if ($abd) { $abd } else { 'the as-built storage, identity or job is missing' }) $upAt }
-            'denied'  { & $set 'asbuilt-storage' 'missing' $(if ($abd) { $abd } else { 'the as-built storage was refused (a tenant policy)' }) $upAt }
+            'ok'      { & $set 'asbuilt-storage' 'ok' $(if ($abd) { $abd } else { 'the installation documentation storage, identity and job are in place' }) $upAt }
+            'missing' { & $set 'asbuilt-storage' 'missing' $(if ($abd) { $abd } else { 'the installation documentation storage, identity or job is missing' }) $upAt }
+            'denied'  { & $set 'asbuilt-storage' 'missing' $(if ($abd) { $abd } else { 'the installation documentation storage was refused (a tenant policy)' }) $upAt }
             default   { & $set 'asbuilt-storage' 'unknown' $(if ($abd) { $abd } else { 'not checked by this version' }) $upAt }
         }
         switch ($abr) {
-            'ok'      { & $set 'asbuilt-rights' 'ok' 'the as-built job may write its PDF and the support role exists' $upAt }
-            'missing' { & $set 'asbuilt-rights' 'missing' $(if ($abd) { $abd } else { 'the as-built write right or the support role is missing (an Owner grants them)' }) $upAt }
+            'ok'      { & $set 'asbuilt-rights' 'ok' 'the installation documentation job may write its PDF and the support role exists' $upAt }
+            'missing' { & $set 'asbuilt-rights' 'missing' $(if ($abd) { $abd } else { 'the installation documentation write right or the support role is missing (an Owner grants them)' }) $upAt }
             default   { & $set 'asbuilt-rights' 'unknown' $(if ($abd) { $abd } else { 'not checked by this version' }) $upAt }
         }
     }
@@ -691,10 +698,11 @@ function New-PimSetupSteps {
     else {
         # SECURE-WEB-1 (framework 12.11f, 2026-11-14): the step's key stays (Invardia's list); its meaning turned around -- the
         # internet-facing Manager must hold NO job right (nor Contributor, role-assignment write, AcrPush, Key Vault secrets).
-        # Commit / Run now wait for the next scheduled engine start; SchedulerTickJobId is no longer needed.
+        # Commit / Run now wait for the next scheduled engine start; SchedulerTickJobId only
+        # says where the engine job is (the Manager's permission check reads it; the updater fills it -- ENGINE-PATH-KNOWN-1).
         $wc = & $ub 'webNeverRightsClear'
-        if ($wc -eq $true) { & $set 'jobs-operator' 'ok' 'the Manager holds no job right (SECURE-WEB-1); the engine runs on its schedule' $upAt }
-        elseif ($wc -eq $false) { & $set 'jobs-operator' 'missing' 'SECURITY (SECURE-WEB-1): the Manager still holds a job right or another right an internet-facing app must not hold -- Invardia removes it through the Support app' $upAt }
+        if ($wc -eq $true) { & $set 'jobs-operator' 'ok' 'the Manager holds no job right; the engine runs on its schedule' $upAt }
+        elseif ($wc -eq $false) { & $set 'jobs-operator' 'missing' 'SECURITY: the Manager still holds a job right or another right an internet-facing app must not hold -- Invardia removes it through the Support app' $upAt }
         else { & $set 'jobs-operator' 'unknown' 'not read: the Manager''s role assignments could not be read' $upAt }
     }
 
@@ -800,7 +808,7 @@ function New-PimSetupSteps {
                 # design -- the mover's secretsToKeyVaultStay) the step is n/a, never left open
                 $sty = ConvertTo-PimSetupStepCount (& $uf 'secretsToKeyVaultStay')
                 if ($skv.state -in @('ok', 'n/a') -and $null -ne $sty -and $sty -gt 0 -and ($spv + $spe) -le $sty) {
-                    & $set 'keyvault-secrets-only' 'n/a' ("n/a -- SECURE-WEB-1: the Manager's secrets stay app secrets ($($spv + $spe), names not sent); every other secret is a Key Vault reference") $upAt
+                    & $set 'keyvault-secrets-only' 'n/a' ("n/a -- the Manager's secrets stay app secrets ($($spv + $spe), names not sent); every other secret is a Key Vault reference") $upAt
                 }
                 elseif ($skv.state -eq 'missing' -and $skv.how -eq 'support-app') {
                     $res['keyvault-secrets-only'].how = 'support-app'
@@ -850,16 +858,45 @@ function New-PimSetupSteps {
             'n/a'     { & $set 'live-rights-updater' 'unknown' ("not determined (partly read): $(if ($lrd) { $lrd } else { 'no support-session procedures here' }); its other rights are not read yet") $upAt }
             default   { & $set 'live-rights-updater' 'unknown' $(if ($lrd) { "not determined: $lrd" } else { 'not checked by this version' }) $upAt }
         }
-        # TOKEN-DENY-EVERY-RUN-1 (3.1.93): the schema step's token-table DENY needs the updater's db_owner on PIM's database. Read
-        # without it (tokenDenyDbOwner false) = missing, said first in Invardia's words; the DENY read back = said in the detail.
+        # TOKEN-DENY-EVERY-RUN-1 (3.1.93), changed by UPDATER-REVOKE-GRANT-IN-SETUP-1 (3.1.97, owner decision 4d0824ec): this step names
+        # ONE missing right, EXECUTE on the sweep procedure, and never asks for db_owner. An updater without db_owner (tokenDenyDbOwner
+        # false) cannot correct database check 1 itself: the support SQL step sets it (Get-PimSupportJitReadRoleSql), so it is never a
+        # missing right of the updater -- but it is called set ONLY when it was read back through the signed state procedure; else
+        # 'not confirmed'. What an updater with db_owner read back = said as before.
         $tdo = ConvertTo-PimSetupStepBool (& $uf 'tokenDenyDbOwner'); $tds = "$(& $uf 'tokenDeny')".Trim().ToLowerInvariant(); $tdd = "$(& $uf 'tokenDenyDetail')".Trim()
-        if ($tdo -eq $false) {
-            $lrPrev = "$($res['live-rights-updater'].detail)"
-            & $set 'live-rights-updater' 'missing' ("$(if ($tdd) { $tdd } else { 'missing (Invardia support grants it): db_owner on PIM''s database for the updater -- the read role''s token-table DENY is not applied' })$(if ($lru -eq 'missing' -and $lrPrev) { "; $lrPrev" })") $upAt
-        } elseif ($tds -in @('ok', 'missing') -and $tdd) {
-            $res['live-rights-updater'].detail = "$($res['live-rights-updater'].detail); token-table DENY: $tdd"
-            if ($tds -eq 'missing') { $res['live-rights-updater'].state = 'missing' }
+        # The detail is cut at 200 characters (Get-PimSetupStepDetailMax): a right the updater misses comes first, then this check, then
+        # the rest. The words are neutral (a customer reads them); a text of an older version is never shown as it was.
+        $lrMiss = if ($lru -eq 'missing') { "$($res['live-rights-updater'].detail)" } else { '' }
+        $tdLine = if ($tds -in @('ok', 'missing', 'n/a') -and $tdd -like 'database check 1:*') { $tdd } elseif ($tds -eq 'ok') { 'database check 1: ok' } else { 'database check 1: not confirmed, the next update run reads it again' }
+        $tdShort = ($tdo -ne $false -and $tds -eq 'missing')   # an updater that can correct it and has not yet: the step is missing
+        if ($tdo -eq $false -or ($tds -in @('ok', 'missing') -and $tdd)) {
+            $res['live-rights-updater'].detail = $(if ($lrMiss) { "$lrMiss; $tdLine" } else { "$tdLine; $($res['live-rights-updater'].detail)" })
+            if ($tdShort -and $tdd) { $res['live-rights-updater'].state = 'missing' }
         }
+        # SUPPORT-READ-VIEW-CHECK-1 (3.1.97): database check 2 needs a correction = the step is
+        # missing (a fault already said stays first); checked and clean, or not readable, is said in the detail only
+        # (the detail is neutral on purpose: a customer can read it -- the reason is in Invardia's internal note)
+        $tvs = "$(& $uf 'dbCheck2')".Trim().ToLowerInvariant(); $tvd = "$(& $uf 'dbCheck2Detail')".Trim()
+        if ($tvs -eq 'missing') {
+            $tvPrev = "$(if ($lrMiss) { "$lrMiss; " })$(if ($tdShort -and $tdd) { "$tdLine; " })"   # only what is missing: the whole must fit
+            & $set 'live-rights-updater' 'missing' ("${tvPrev}$(if ($tvd) { $tvd } else { 'The database needs a correction (check 2). Invardia support does it.' })") $upAt
+        } elseif ($tvs -in @('ok', 'unknown') -and $tvd) {
+            # beside check 1, so that the cut never takes it off
+            $was = "$($res['live-rights-updater'].detail)"; $at = $was.IndexOf($tdLine)
+            $res['live-rights-updater'].detail = $(if ($at -ge 0) { $was.Insert($at + $tdLine.Length, "; $tvd") } elseif ($lrMiss) { "$was; $tvd" } else { "$tvd; $was" })
+        }
+    }
+
+    # ---- RIGHTS-1.8 live-rights-<role> (updater: Read-PimLiveRights, setupFacts.liveRights) -- every identity against the approved list
+    # The updater's own read goes into its step above: what it misses comes first; with nothing missing and its database part read, the
+    # step says ok. The other identities of this install get a step each (appended below; an identity that is not here gets none).
+    $lrAll = @(& $uf 'liveRights' | Where-Object { $_ -and "$(Get-PimSetupStepField $_ 'role')" -match '^[a-z0-9]+(-[a-z0-9]+)*$' -and "$(Get-PimSetupStepField $_ 'state')" -in @('ok', 'missing', 'unknown') })
+    $lrOwn = @($lrAll | Where-Object { "$(Get-PimSetupStepField $_ 'role')" -eq 'updater' })[0]
+    if ($lrOwn -and $res['live-rights-updater']) {
+        $lc = $res['live-rights-updater']; $lrTxt = "$(Get-PimSetupStepField $lrOwn 'detail')"; $lrSt = "$(Get-PimSetupStepField $lrOwn 'state')"
+        $lc.detail = ("$($lc.detail)" -replace 'not determined \(partly read\): ', '' -replace '; its other rights are not read yet', '').Trim()
+        if ($lrSt -eq 'missing') { $lc.state = 'missing'; $lc.detail = "$lrTxt; $($lc.detail)" }
+        else { if ($lc.state -eq 'unknown' -and "$(& $uf 'updaterSweepRight')" -in @('ok', 'n/a')) { $lc.state = $lrSt }; $lc.detail = "$($lc.detail); $lrTxt" }
     }
 
     # ---- assemble, in the catalog's order; validate; cap -------------------------------------------------------------
@@ -883,6 +920,13 @@ function New-PimSetupSteps {
         }
         if (Test-PimSetupStepEntry -Entry $e) { $out.Add($e) }
         if ($out.Count -ge (Get-PimSetupStepMax)) { break }
+    }
+    foreach ($x in @($lrAll | Where-Object { "$(Get-PimSetupStepField $_ 'role')" -ne 'updater' } | Sort-Object { "$(Get-PimSetupStepField $_ 'role')" })) {
+        if ($out.Count -ge (Get-PimSetupStepMax)) { break }
+        $xr = "$(Get-PimSetupStepField $x 'role')"
+        $e = [ordered]@{ key = "live-rights-$xr"; title = "Rights of the identity id-pim-$xr (live read)"; state = "$(Get-PimSetupStepField $x 'state')"; since = '3.1.99'; how = 'support-app'
+                         checkedAt = (& $iso $upAt); detail = (ConvertTo-PimSetupStepDetail -Text "$(Get-PimSetupStepField $x 'detail')") }
+        if (Test-PimSetupStepEntry -Entry $e) { $out.Add($e) }
     }
     return @($out.ToArray())
 }

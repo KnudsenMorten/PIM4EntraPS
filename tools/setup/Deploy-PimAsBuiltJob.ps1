@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 100.61 -- deploy the as-built job (caj-pim-asbuilt): the Container Apps job that renders this installation's
+    PIM 100.61 -- deploy the as-built job (caj-pim-asbuilt): the Container Apps job that renders this installation's
     as-built PDF and writes it to the PIM storage account (container 'asbuilt', deleted after 1 day). REST / ARM only.
 
 .DESCRIPTION
-    Framework DOCS/REQUIREMENTS.md 8.12 (replacement contract, owner 2026-10-10). Idempotent. In order:
+    Framework 8.12 (replacement contract, owner 2026-10-10). Idempotent. In order:
       1. the PIM storage account (-StorageAccount, else the default name Get-PimAsBuiltStorageAccountName): created when
          missing -- StorageV2, TLS 1.2, HTTPS only, NO shared-key access, NO anonymous blob access (Entra tokens only), on
          every installation, internal ones included (owner 2026-10-10: the on-demand fetch is only via the Support app): the

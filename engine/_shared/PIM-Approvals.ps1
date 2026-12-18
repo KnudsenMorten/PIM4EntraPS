@@ -1,6 +1,6 @@
 ﻿# IMP-02: the locale-safe stamp reader. Loaded defensively so this file stays correct
 # when a test dot-sources it on its own (PIM-Functions.psm1 also loads it up front).
-if (-not (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
 # PIM4EntraPS -- resource approvers/owners: approval routing + access reviews.
 # Dot-sourced by PIM-Functions.psm1 (uses PIM-ChangeQueue.ps1 + PIM-PortalAccess.ps1)
 # and the pim-manager.
@@ -229,7 +229,7 @@ function Test-PimCanApprove {
 #     PIM-Functions.psm1     loads ApprovalGate (l.80) then Approvals (l.181)  -> PORTAL won
 #     Open-PimManager.ps1    loads Approvals (l.183) then ApprovalGate (l.268) -> GATE won
 # One name, two behaviours, decided by load order. This already broke the change queue once
-# (2026-06-15, recorded in REQUIREMENTS §25), and the fix taken then only made the GATE's INTERNAL
+# (2026-06-15, recorded in §25), and the fix taken then only made the GATE's INTERNAL
 # callers immune by giving them private names -- the public names kept colliding, so the next
 # caller to use the documented name would hit it again, in exactly one of the two hosts.
 # 🔑 Two different contracts deserve two different names. The portal's assignment-request flow

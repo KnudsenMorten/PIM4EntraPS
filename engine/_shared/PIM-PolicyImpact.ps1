@@ -1,6 +1,6 @@
 #requires -Version 5.1
 <#
-  PIM-PolicyImpact.ps1 -- REQ-WHATIF (REQUIREMENTS 77.1, operator 2026-09-21: "we need to change that so you run
+  PIM-PolicyImpact.ps1 -- REQ-WHATIF (PIM 77.1, operator 2026-09-21: "we need to change that so you run
   a whatif first, that shows the actual impact" / "you need to compare the current policies with new policies to
   show any change").
 
@@ -224,7 +224,7 @@ function Get-PimPolicyHoldLead {
     $t = if ($Impact) { $Impact.totals } else { $null }
     $mix = if ($t) { " ({0} setting change(s): {1} tighten, {2} loosen, {3} neutral)" -f $t.settings, $t.tightens, $t.loosens, $t.neutral } else { '' }
     $why = if ($Impact -and @($Impact.reasons).Count) { ' ' + (@($Impact.reasons) -join ' ') } else { '' }
-    "NEEDS APPROVAL -- $Changes $Noun(s) would change$mix because of the policy settings you chose; every policy change waits for a SuperAdmin's approval (PIM 100.93). NOTHING was written.$why Review the WhatIf (current -> new, per setting) on the Approvals page (Reviews & controls > Approvals) and approve it there, or change your choice. --"
+    "NEEDS APPROVAL -- $Changes $Noun(s) would change$mix because of the policy settings you chose; every policy change waits for a SuperAdmin's approval. NOTHING was written.$why Review the WhatIf (current -> new, per setting) on the Approvals page (Reviews & controls > Approvals) and approve it there, or change your choice. --"
 }
 
 function ConvertTo-PimMailHtmlText {

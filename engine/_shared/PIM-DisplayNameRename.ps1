@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM-DisplayNameRename.ps1 -- framework DOCS/REQUIREMENTS.md §12.11c NAMING (CR5) item 5, PIM REQUIREMENTS 100.149:
+  PIM-DisplayNameRename.ps1 -- framework §12.11c NAMING (CR5) item 5, PIM 100.149:
   "Short code in Azure, full name where people read" -- at EXISTING installs too, by the update. The product is
   "PIM Manager", never "PIM4EntraPS", in every display name a person reads.
 

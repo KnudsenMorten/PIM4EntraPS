@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 100.116, decision (31) -- "a job inside the install": the Invardia Support app's database user on an
+  PIM 100.116, decision (31) -- "a job inside the install": the Invardia Support app's database user on an
   installation whose database is PRIVATE (public network access off), given by a one-time Container Apps job that runs
   INSIDE the installation's own environment. Shared by Invoke-PimSupportSqlAccessJob.ps1 and its offline test.
 
@@ -39,6 +39,8 @@
 #>
 #Requires -Version 5.1
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SupportJit.ps1')    # the marker, the grant, the revoke and the sweep
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SqlBootstrap.ps1')    # the rules for dropping an old database user (Get-PimDropUsersPlan)
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-UpdaterOldUser.ps1')    # UPDATER-OLD-USER-OWNER-1: the old updater job's database user
 
 function Get-PimSupportSqlJobDefaultName { return 'caj-pim-supportsql' }
 function Get-PimSupportSqlJobTemplateName { return 'ca-pim-dbinit' }
@@ -61,7 +63,13 @@ function Get-PimSupportSqlJobFunctionNames {
              'Format-PimSupportJitUtc', 'ConvertFrom-PimSupportJitUtc', 'ConvertTo-PimSupportJitSqlText', 'Get-PimSupportJitTableSql', 'Get-PimSupportJitReadRoleSql',
              'Get-PimSupportJitProcedureText', 'Get-PimSupportJitSqlVersionProcedureName', 'Get-PimSupportJitSqlText', 'Get-PimSupportJitSqlHash', 'Get-PimSupportJitSqlVersionProcedureText', 'Get-PimSupportJitInstallBatches', 'Get-PimSupportJitInstallFactsSql', 'ConvertFrom-PimSupportJitAnswer',
              'Get-PimSupportJitFirstLine', 'Test-PimSupportJitNotInstalled', 'Invoke-PimSupportJitGrant', 'Invoke-PimSupportJitRevoke',
-             'Invoke-PimSupportJitSweep', 'Get-PimSupportJitState', 'Get-PimSupportJitStateSummary', 'Test-PimSupportJitNeedsLook', 'Invoke-PimSupportJitInstall')
+             'Invoke-PimSupportJitSweep', 'Get-PimSupportJitState', 'Get-PimSupportJitStateSummary', 'Test-PimSupportJitNeedsLook', 'Get-PimSupportJitExecuteGrants', 'Get-PimSupportJitRightsLines',
+             'Get-PimSupportJitRecordedConsentSql', 'Test-PimSupportJitConsentKept', 'Invoke-PimSupportJitInstall',
+             'Get-PimSupportGrantAuditAction',   # SUPPORT-EXTEND-AUDIT-1: the job's audit row names an extension as one
+             # UPDATER-OLD-USER-OWNER-1 (mode consent, when the updater names itself): the old updater user, db_owner reported
+             'ConvertTo-PimSqlSid', 'Get-PimDropUsersPlan', 'Get-PimDropUsersReadQuery', 'Test-PimDropUsersSqlSafe',
+             'Get-PimUpdaterOldUserName', 'ConvertFrom-PimSqlUserSid', 'Get-PimUpdaterOldUserUsersSql', 'Get-PimUpdaterOldUserMembersSql', 'Get-PimUpdaterRevokeRightProofSql',
+             'Get-PimUpdaterOldUserOwnerDropSql', 'Get-PimUpdaterOldUserPlan', 'Get-PimDbOwnerReport', 'Invoke-PimUpdaterOldUserStep')
 }
 
 function ConvertTo-PimSupportSqlJobMap {
@@ -99,6 +107,9 @@ function Get-PimSupportSqlJobScript {
                             The support-session step with Invardia's consent first (idempotent: objects current + signed,
                             the read role, the consent row, the read user -- or for none every grant closed and the user
                             removed), then the open / close, then the state READ BACK. Exit 0 only when it reads back as asked.
+                            UPDATER-OLD-USER-OWNER-1: last, and only when the updater named itself (PIM_SUPPORTSQL_UPDATER_APP_ID /
+                            PIM_SUPPORTSQL_UPDATER_OLD_JOB), the old updater job's database user leaves db_owner and goes, and
+                            every db_owner member is reported ("[supportsql] OWNERS <text>") -- never part of the exit code.
       Every mode but install first SWEEPS ("[supportsql] SWEEP {json}"); every open / close / revoke is audited
       ("[supportsql] AUDIT {json}" + a row in the audit table when the image has the writer).
     #>
@@ -155,6 +166,9 @@ try {
     $mode = "$($env:PIM_SUPPORTSQL_MODE)".Trim().ToLowerInvariant()
     if (-not $mode) { $mode = 'standing' }
     if ($mode -notin @('standing', 'install', 'grant', 'close', 'consent')) { throw "PIM_SUPPORTSQL_MODE '$mode' is not standing, install, grant, close or consent -- nothing was changed" }
+    # CONSENT-KEPT-1 (security review 3.1.97): a run opened by the Invardia Support app never changes a recorded consent level --
+    # the consent row is insert-only and a different level asked is refused before anything is written
+    $keepConsent = ("$($env:PIM_SUPPORTSQL_SUPPORT_SESSION)".Trim() -eq '1') -or ("$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)".Trim() -like 'Invardia Support app*')
     $sweepBad = $false; $sw0Line = $null
     if ($mode -ne 'install') {
         # ---- the sweep FIRST (framework SECAUDIT-1a 4c): every marker past its end is taken back before anything is given
@@ -168,7 +182,7 @@ try {
     if ($mode -eq 'install') {
         # ---- THE SUPPORT-SESSION STEP (4c): consent, the standing read-only user, the signed procedures. Owner-level identity.
         $consent = "$($env:PIM_SUPPORTSQL_CONSENT_LEVEL)".Trim().ToLowerInvariant()
-        $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
+        $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)" -KeepRecordedConsent:$keepConsent
         try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.install'; target = 'the support access procedures'; source = 'job'; consented = "$($i.consented)"; result = $(if ($i.ok) { 'ok' } else { 'failed' }); detail = (@($i.problems) -join '; ') }) }
         catch { Write-SupportSqlLine ('WARNING the audit record of the installation could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         $result = [ordered]@{ ok = [bool]$i.ok; state = $(if ($i.ok) { 'installed' } else { 'failed' }); mode = 'install'; consented = "$($i.consented)"; userName = $userName
@@ -190,11 +204,11 @@ try {
         $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
         foreach ($ip in @($i.problems)) { $cp.Add("$ip") }
         $g = $null; $cl = $null
-        # 2. the open (setup inside an open support session) or the close
+        # 2. the open (setup, for an open session) or the close
         if ($action -eq 'open-admin' -and $i.ok) {
             $g = Invoke-PimSupportJitGrant -Sql $sql -Level 'setup' -SessionLevel $sessLevel -Hours (Get-PimSupportJitMaxHours) -UntilUtc "$($env:PIM_SUPPORTSQL_JIT_UNTIL)" -Reason "$($env:PIM_SUPPORTSQL_JIT_REASON)" -Ticket "$($env:PIM_SUPPORTSQL_JIT_TICKET)" -OpenedBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
             if (-not $g.ok) { $cp.Add("the open: $($g.problem)") }
-            try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.open'; target = 'the Support app''s database user'; source = 'job:consent'; level = "$($g.level)"; requested = 'setup'; sessionLevel = $sessLevel; consented = "$($g.consented)"
+            try { & $jobAudit ([pscustomobject][ordered]@{ action = (Get-PimSupportGrantAuditAction -Grant $g); target = 'the Support app''s database user'; source = 'job:consent'; level = "$($g.level)"; requested = 'setup'; sessionLevel = $sessLevel; consented = "$($g.consented)"
                                                              grantId = "$($g.grantId)"; untilUtc = "$($g.untilUtc)"; result = $(if ($g.ok) { 'ok' } else { 'failed' }); detail = "$($g.problem)" }) }
             catch { Write-SupportSqlLine ('WARNING the audit record of the open could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         } elseif ($action -eq 'close-admin') {
@@ -216,6 +230,13 @@ try {
             }
         }
         if ($sweepBad) { $cp.Add("the sweep before the action: $(@($sw0.problems) -join '; ')") }
+        # 4. UPDATER-OLD-USER-OWNER-1: after the install step granted the updater its own right. Reported only, never a problem of this run
+        if ("$($env:PIM_SUPPORTSQL_UPDATER_OLD_JOB)".Trim()) {
+            try {
+                $ou = Invoke-PimUpdaterOldUserStep -Sql $sql -UpdaterAppId "$($env:PIM_SUPPORTSQL_UPDATER_APP_ID)" -OldJob "$($env:PIM_SUPPORTSQL_UPDATER_OLD_JOB)".Trim() -SupportAppId $appId -SupportGrantOpen ([bool]($st.read -and $st.jitOpen)) -Audit $jobAudit
+                foreach ($ol in @($ou.lines)) { Write-SupportSqlLine "OWNERS $ol" }
+            } catch { Write-SupportSqlLine ('OWNERS the step stopped: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
+        }
         $result = [ordered]@{ ok = [bool](-not $cp.Count); state = $action; mode = 'consent'; action = $action; consented = "$($st.consented)"; userExists = $st.userExists; readOnly = $st.readOnly
                               inOwner = $st.inOwner; jitOpen = $st.jitOpen; jitUntil = "$($st.jitUntil)"; userName = $userName; problem = (@($cp.ToArray()) -join '; '); sweep = $sw0Line }
         Write-SupportSqlLine ('RESULT ' + ($result | ConvertTo-Json -Compress -Depth 4))
@@ -235,7 +256,7 @@ try {
         if ($level -eq 'read') { $level = 'troubleshoot' }   # a request for read = the read-only user only (the request word troubleshoot)
         if ($level -notin @('troubleshoot', 'setup')) { throw "PIM_SUPPORTSQL_JIT_LEVEL '$($env:PIM_SUPPORTSQL_JIT_LEVEL)' is not troubleshoot or setup -- nothing was given" }
         $g = Invoke-PimSupportJitGrant -Sql $sql -Level $level -Hours $hours -Reason "$($env:PIM_SUPPORTSQL_JIT_REASON)" -Ticket "$($env:PIM_SUPPORTSQL_JIT_TICKET)" -OpenedBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
-        try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.open'; target = 'the Support app''s database user'; source = 'job'; level = "$($g.level)"; requested = "$($g.requested)"; consented = "$($g.consented)"
+        try { & $jobAudit ([pscustomobject][ordered]@{ action = (Get-PimSupportGrantAuditAction -Grant $g); target = 'the Support app''s database user'; source = 'job'; level = "$($g.level)"; requested = "$($g.requested)"; consented = "$($g.consented)"
                                                          grantId = "$($g.grantId)"; untilUtc = "$($g.untilUtc)"; result = $(if ($g.ok) { 'ok' } else { 'failed' }); detail = "$($g.problem)" }) }
         catch { Write-SupportSqlLine ('WARNING the audit record of the grant could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         $problem = "$($g.problem)"; if (-not $problem -and $sweepBad) { $problem = "the sweep before the grant: $(@($sw0.problems) -join '; ')" }
@@ -270,7 +291,7 @@ try {
         # A db_owner an earlier version gave is REPORTED (legacyOwner), never counted as "in place" and never removed here.
         $consent = "$($env:PIM_SUPPORTSQL_CONSENT_LEVEL)".Trim().ToLowerInvariant()
         if ($consent -and $consent -notin @('troubleshoot', 'setup')) { throw "PIM_SUPPORTSQL_CONSENT_LEVEL '$consent' is not troubleshoot or setup -- nothing was changed" }
-        $u = Invoke-PimSupportSqlReadOnlyUser -Sql $sql -AppId $appId -DbUserName $userName -ConsentLevel $consent -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
+        $u = Invoke-PimSupportSqlReadOnlyUser -Sql $sql -AppId $appId -DbUserName $userName -ConsentLevel $consent -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)" -KeepRecordedConsent:$keepConsent
         $state = 'failed'
         if ($u.ok) { if ($u.created) { $state = 'created' } else { $state = 'in-place' } }
         $problem = "$($u.problem)"; if (-not $problem -and $sweepBad) { $problem = "the sweep before the grant: $(@($sw0.problems) -join '; ')" }
@@ -396,7 +417,13 @@ function Get-PimSupportSqlJobPlan {
         [string]$UntilUtc = '',
         [datetime]$NowUtc = [datetime]::UtcNow,
         # mode consent, open-admin: the support session's level (SUPPORT-ACCESS-1 pt 1); '' = setup (as before)
-        [string]$SessionLevel = ''
+        [string]$SessionLevel = '',
+        # mode consent, UPDATER-OLD-USER-OWNER-1: the app id the updater signs in to the database with, and the state of the old
+        # updater job (gone | self | there | unknown); '' = the step does not run
+        [string]$UpdaterAppId = '',
+        [string]$UpdaterOldJob = '',
+        # CONSENT-KEPT-1 (security review 3.1.97): the run is the Invardia Support app's -- the job never changes a recorded consent level
+        [switch]$SupportSession
     )
     $p = [ordered]@{ ok = $false; problem = ''; identityResourceId = ''; identityName = ''; identityClientId = ''; identitySource = ''; pullIdentities = @()
                      sqlServer = ''; sqlDatabase = ''; image = ''; environmentId = ''; location = ''; appRoot = ''; script = ''; resource = $null; untilUtc = '' }
@@ -422,7 +449,7 @@ function Get-PimSupportSqlJobPlan {
             if (-not $ConsentLevel) { $p.problem = 'the consent level is not none, troubleshoot or setup'; return [pscustomobject]$p }
             if ($ConsentAction -eq 'open-admin') {
                 # framework SHARED-METHOD-1 pick 6 (2026-12-08): troubleshoot = READ-ONLY, never db_owner -- the admin access ONLY
-                # under consent setup AND for a setup support session, and only until an end that lies ahead -- at most 8 h (the
+                # under consent setup AND for a setup support session, and only until an end that lies ahead -- 8 h after the opening at the latest (the
                 # procedure checks both again)
                 $sl = "$SessionLevel".Trim().ToLowerInvariant(); if (-not $sl) { $sl = 'setup' }
                 if (-not (Test-PimSupportJitSessionWithinConsent -Session $sl -Consent $ConsentLevel)) { $p.problem = "an admin access needs consent setup and a setup support session; troubleshoot is read only (session '$sl', consent '$ConsentLevel')"; return [pscustomobject]$p }
@@ -525,6 +552,8 @@ function Get-PimSupportSqlJobPlan {
             )
         }
         if ($Mode -eq 'install') { $envList += @(@{ name = 'PIM_SUPPORTSQL_CONSENT_LEVEL'; value = "$ConsentLevel" }) }
+        # CONSENT-KEPT-1: opened by the Invardia Support app -> the job never changes a recorded consent level
+        if ($SupportSession) { $envList += @(@{ name = 'PIM_SUPPORTSQL_SUPPORT_SESSION'; value = '1' }) }
         if ($Mode -eq 'standing' -and "$ConsentLevel".Trim()) { $envList += @(@{ name = 'PIM_SUPPORTSQL_CONSENT_LEVEL'; value = "$ConsentLevel" }) }
         if ($Mode -eq 'consent') {
             # OPEN-01: one short run -- the action, Invardia's consent level, the end of an admin access; the job ends itself
@@ -536,6 +565,12 @@ function Get-PimSupportSqlJobPlan {
                 @{ name = 'PIM_SUPPORTSQL_JIT_TICKET'; value = (ConvertTo-PimSupportJitText -Text $TicketNumber -Max 40) }
             )
             if ($ConsentAction -eq 'open-admin') { $envList += @(@{ name = 'PIM_SUPPORTSQL_JIT_SESSION_LEVEL'; value = "$SessionLevel" }) }
+            if ("$UpdaterOldJob".Trim()) {
+                $envList += @(
+                    @{ name = 'PIM_SUPPORTSQL_UPDATER_APP_ID'; value = $(if ("$UpdaterAppId".Trim() -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { "$UpdaterAppId".Trim().ToLowerInvariant() } else { '' }) }
+                    @{ name = 'PIM_SUPPORTSQL_UPDATER_OLD_JOB'; value = $(if ("$UpdaterOldJob".Trim() -in @('gone', 'self', 'there')) { "$UpdaterOldJob".Trim().ToLowerInvariant() } else { 'unknown' }) }
+                )
+            }
             # JOB-RUN-LIMIT-FIX-1 (3.1.92, framework JOB-RUN-LIMIT): the consent run keeps 604,800 s like every job -- it is
             # not a timer job and not window-bound; Invoke-PimSupportSqlJobGrant removes the one-time job (read back) when its
             # bounded wait ends, which also ends a stuck run. SUPERSEDED: "$timeout = 1800".
@@ -575,7 +610,7 @@ function Get-PimSupportSqlJobPlan {
 
 function Invoke-PimSupportSqlJobGrant {
     <#
-      The one-time job, end to end (PIM REQUIREMENTS 100.116, decision 31):
+      The one-time job, end to end (PIM 100.116, decision 31):
         1. read the installation's database setup job; plan the one-time job from it (identity, database, image). No
            usable identity -> STOP with the options; nothing is changed
         2. read: is there already a job of the one-time name (a leftover of a killed run carries this script's tag; a
@@ -622,6 +657,11 @@ function Invoke-PimSupportSqlJobGrant {
         [datetime]$NowUtc = [datetime]::UtcNow,
         # mode consent, open-admin: the support session's level (SUPPORT-ACCESS-1 pt 1); '' = setup (as before)
         [string]$SessionLevel = '',
+        # mode consent, UPDATER-OLD-USER-OWNER-1 (Get-PimSupportSqlJobPlan)
+        [string]$UpdaterAppId = '',
+        [string]$UpdaterOldJob = '',
+        # CONSENT-KEPT-1: the run is the Invardia Support app's (Get-PimSupportSqlJobPlan -SupportSession)
+        [switch]$SupportSession,
         # SECAUDIT-1a CLOSE (owner 2026-12-04): Microsoft Graph for the close's SQL admin group check ONLY (default -Graph).
         # The updater hands in its own Graph here (its -Graph stays $null, so the Support-app lookup of step 2 is unchanged).
         [scriptblock]$AdminGroupGraph,
@@ -633,9 +673,9 @@ function Invoke-PimSupportSqlJobGrant {
     # procedure) AND any SQL admin group membership of the Support app (Invoke-PimSupportSqlAdminGroupClose, read back)
     $closing = ($Mode -eq 'close' -or ($Mode -eq 'consent' -and "$ConsentAction".Trim().ToLowerInvariant() -in @('close-admin', 'remove-user')))
     $groupGraph = if ($AdminGroupGraph) { $AdminGroupGraph } else { $Graph }
-    # review C (9) / D (8): on a CLOSE an early return still runs the SQL admin group close ($finish) -- "nothing was changed"
+    # on a CLOSE an early return still runs the SQL admin group close ($finish) -- "nothing was changed"
     # then means the database part only, and says so
-    # review round 2 M4: the close runs only with a Graph session -- without one the text says the group was NOT checked
+    # the close runs only with a Graph session -- without one the text says the group was NOT checked
     $ncTail = if (-not $closing -or $WhatIfOnly) { '' } elseif ($groupGraph) { ' in the database (the SQL admin group close ran: see below)' } else { ' in the database (the SQL admin group was not checked: no Microsoft Graph session)' }
     $jit = ($Mode -eq 'grant')
     $role = Get-PimSupportJitAdminRole          # the role a time-limited setup session adds (and takes back)
@@ -657,7 +697,7 @@ function Invoke-PimSupportSqlJobGrant {
         catch { if ("$($_.Exception.Message)" -match $notFound) { return $null }; throw }
     }
     # ---- 7. SECAUDIT-1a CLOSE: the Support app's SQL admin group membership (what a session may have given beside the
-    # database role) is taken back and READ BACK. 3.1.81 review (3): on EVERY close path -- the early returns too (no
+    # database role) is taken back and READ BACK. On EVERY close path -- the early returns too (no
     # database job, a foreign job of the one-time name, a failed read), not only after the job ran: the group close does not
     # depend on the database step. Only on a close (never on an open), never on -WhatIfOnly, at most once per call.
     $gcState = @{ done = $false }
@@ -673,7 +713,8 @@ function Invoke-PimSupportSqlJobGrant {
             if ($gc.ok) { & $say "SQL admin group: $($gc.detail)" $(if ("$($gc.state)" -eq 'removed') { 'Yellow' } else { 'Green' }) }
             else { $problems.Add("the close did NOT remove all admin access: $($gc.detail)") }
         } else {
-            $warnings.Add('SQL admin group: the Support app''s membership was not checked at the close (no Microsoft Graph session in this run)')
+            # review 2: a close that could not check it is not a proven close
+            $problems.Add('the SQL admin group could not be checked at this close (no Microsoft Graph session in this run) -- NOT proven closed')
         }
     }
     $finish = {
@@ -709,7 +750,7 @@ function Invoke-PimSupportSqlJobGrant {
     }
     $plan = Get-PimSupportSqlJobPlan -Template $tpl -TemplateJobName $TemplateJobName -JobName $JobName -SupportAppId $SupportAppId -DbUserName $DbUserName -SqlIdentityClientId $SqlIdentityClientId `
                 -Mode $Mode -SupportHours $SupportHours -Level $Level -ConsentLevel $ConsentLevel -Reason $Reason -TicketNumber $TicketNumber -OpenedBy $OpenedBy -NowUtc $NowUtc `
-                -ConsentAction $ConsentAction -UntilUtc $UntilUtc -SessionLevel $SessionLevel
+                -ConsentAction $ConsentAction -UntilUtc $UntilUtc -SessionLevel $SessionLevel -UpdaterAppId $UpdaterAppId -UpdaterOldJob $UpdaterOldJob -SupportSession:$SupportSession
     $res.plan = $plan
     if (-not $plan.ok) { $problems.Add("$($plan.problem). Nothing was changed$ncTail.`n  $options"); return (& $finish) }
     $sid = ConvertTo-PimSupportSqlSid -AppId $SupportAppId

@@ -3,7 +3,7 @@
   "product": "pim",
   "title": "Import the data of a PIM version 1 installation into PIM Manager",
   "purpose": "Imports the data of a PIM version 1 installation (its CSV files and naming conventions) into an existing PIM Manager installation. By default it only checks and previews -- it writes nothing; -Apply adds the new rows by key, never deletes, and stops before writing anything when a row conflicts.",
-  "whenToRun": "Once, when you move from PIM version 1 to PIM Manager: after PIM Manager is installed, point it at the version 1 data folder (the folder with the *.custom.csv files). Run it first without -Apply and read the preview; then run the same command with -Apply. Running it again is safe: rows already there are left alone. For a private installation (the SQL server has no public endpoint), run it from a machine inside the installation's network, or ask Invardia support.",
+  "whenToRun": "Read this first: After the import PIM Manager starts working in your tenant. Switch the engine off before you import, check the preview, then switch it on again. The switch is 'Scheduled jobs' in PIM Manager, under Settings > Features & edition > Feature customization. Then: once, when you move from PIM version 1 to PIM Manager: after PIM Manager is installed, point it at the version 1 data folder (the folder with the *.custom.csv files). Run it first without -Apply and read the preview; then run the same command with -Apply. Running it again is safe: rows already there are left alone. For a private installation (the SQL server has no public endpoint), run it from a machine inside the installation's network, or ask Invardia support.",
   "standalone": true,
   "sourcePath": "tools/setup/Import-PimV1Data.ps1",
   "runAs": [

@@ -4,7 +4,7 @@
     download and checksum list live, the command form every surface shows (line 1 download, line 2+ run -- owner
     2026-10-11), and the run
     frame every script a person runs uses (the first line "<Script> version <x.y.z> - documentation: <page>",
-    REQUIREMENTS 100.52, and a local transcript).
+    PIM 100.52, and a local transcript).
 
 .DESCRIPTION
     PURE except Start-PimScriptRun / Stop-PimScriptRun (they print and start / stop a transcript in the temp folder).
@@ -27,7 +27,7 @@ $script:PimSupportScriptBaseUrl = 'https://invardia.com/support/pim/'
 $script:PimInstallReleaseDownloadBase = 'https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/'
 $script:PimSupportScriptSumsUrl = 'https://invardia.com/support/pim/SHA256SUMS.txt'
 
-# --- the version the banner names (REQUIREMENTS 100.52, owner 2026-10-10: "do you provide the version in all scripts, so i
+# --- the version the banner names (PIM 100.52, owner 2026-10-10: "do you provide the version in all scripts, so i
 # can troubleshoot better"). Build-PimSupportScripts.ps1 rewrites the NEXT line in a standalone file to the version it was
 # built from (the marker comment is what it looks for); in the repository it stays empty and Get-PimScriptVersion reads
 # the solution's VERSION file next to this helper (tools\setup\..\..\VERSION).
@@ -168,7 +168,7 @@ function Get-PimSupportScriptCommand {
 }
 
 function Get-PimSupportScriptDocLine {
-    # PURE. REQUIREMENTS 100.77 (owner 2026-10-11, "Yes, outside block"): the ONE plain line that goes UNDER a command block
+    # PURE. PIM 100.77 (owner 2026-10-11, "Yes, outside block"): the ONE plain line that goes UNDER a command block
     # in PLAIN TEXT (an install event / install mail, "Send to customer", a console fix, a report), where no link can sit
     # next to the block the way the Manager page shows it: "What does this script do: <the script's doc page>".
     param([Parameter(Mandatory)][string]$Script)
@@ -177,7 +177,7 @@ function Get-PimSupportScriptDocLine {
 
 function Add-PimSupportScriptDocLines {
     <#
-      PURE. REQUIREMENTS 100.77. Plain text that carries one or more published-script command blocks (the lines
+      PURE. PIM 100.77. Plain text that carries one or more published-script command blocks (the lines
       Get-PimSupportScriptCommand returns: "Invoke-WebRequest <support base><Script>.ps1 -OutFile <Script>.ps1", then the
       ".\<Script>.ps1 ..." run line(s)) -> the same text with Get-PimSupportScriptDocLine inserted directly UNDER each
       block's last run line, at the block's indentation. The block itself is never changed (it stays exactly its download
@@ -246,7 +246,7 @@ function Get-PimScriptBannerText {
 
 function Write-PimScriptBanner {
     <#
-      REQUIREMENTS 100.52: the FIRST line every script a person runs prints -- its own name, version and documentation
+      PIM 100.52: the FIRST line every script a person runs prints -- its own name, version and documentation
       page -- so a transcript a customer sends shows exactly what ran. Called by Start-PimScriptRun (every in-scope script
       calls that first thing after loading its helpers), so it is written once, here.
       Write-Host = the host / Information stream: Start-Transcript records it, the pipeline (JSON, -PassThru) never sees
@@ -272,7 +272,7 @@ function Start-PimScriptRun {
     <#
       12.7 + 12.10 item 11: call it right after the param block / helper loading, BEFORE anything else prints.
       Starts a transcript in <temp>\pim-manager-logs\<Script>-<utc>.log (nothing else on disk; the temp folder is the
-      one place -WhatIf may write) and prints, as the first line, the banner (Write-PimScriptBanner, REQUIREMENTS 100.52:
+      one place -WhatIf may write) and prints, as the first line, the banner (Write-PimScriptBanner, PIM 100.52:
       "<Script> version <x.y.z> - documentation: <doc page>"; the outermost script only), then "Log: <path>".
       Nested runs (one in-scope script calling another in the same process) keep the outer transcript.
       Returns the log path ('' when the transcript could not start -- the run goes on, with a warning).

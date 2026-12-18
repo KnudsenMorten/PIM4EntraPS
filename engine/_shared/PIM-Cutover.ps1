@@ -2,7 +2,7 @@
 # Dot-sourced by PIM-Functions.psm1 (after PIM-SqlStore.ps1 + PIM-SchemaConformance.ps1,
 # whose functions it orchestrates) and standalone by the pim-manager.
 #
-# THE INVARIANTS (REQUIREMENTS.md  5):
+# THE INVARIANTS (PIM 5):
 #   * Azure SQL is the single desired store in ALL modes (hosted, VM, emergency).
 #   * SQLEXPRESS / Integrated is a DEV-ONLY convenience -- NEVER a production or
 #     break-glass store. The ceremony refuses to "finalize" a cutover whose target
@@ -241,7 +241,7 @@ function Test-PimRecalcNeeded {
 }
 
 # --- ON-DEMAND RECALC: SQL change-detector that triggers an engine recalc --------
-# REQUIREMENTS.md  5: "a monitor detecting a SQL change triggers an engine recalc."
+# PIM 5: "a monitor detecting a SQL change triggers an engine recalc."
 # The scheduler already drains 'engine-delta' triggers each tick (PIM-Scheduler.ps1).
 # This monitor reads the live SQL DATA signature, compares it to the last one we
 # acted on (persisted in pim.Settings 'RecalcSignature'), and ENQUEUES an engine-delta
@@ -378,7 +378,7 @@ function Test-PimTriggerRetryAllowed {
               reason = "attempt $($FailureCount + 1) of $Ceiling." }
 }
 
-# --- PERSISTENT-SQL requirement (REQUIREMENTS.md  5 new persistent-SQL req) ------
+# --- PERSISTENT-SQL requirement (PIM 5 new persistent-SQL req) ------
 # Azure SQL serverless auto-pause makes /health and the first request after an idle
 # window cold-start (and time out behind a probe). The hosted PIM SQL compute MUST
 # run persistent: auto-pause DISABLED (provisioned or serverless with AutoPauseDelay
@@ -579,7 +579,7 @@ function Add-PimCutoverCompletedStage {
     return [pscustomobject]@{ completed = $c.ToArray(); final = ($Stage -eq 'finalize'); audit = $a; updatedUtc = [datetime]::UtcNow.ToString('o') }
 }
 
-# --- ABORT / ROLLBACK (REQUIREMENTS.md s28 [L3]) --------------------------------
+# --- ABORT / ROLLBACK (PIM s28 [L3]) --------------------------------
 # A cutover that has been STARTED but not yet FINALIZED can be cleanly aborted: the
 # operator decides not to make SQL authoritative after all. Abort is safe by design
 # because the ceremony has not damaged the prior (CSV) store --
@@ -649,7 +649,7 @@ function Invoke-PimCutoverAbort {
     }
 }
 
-# --- HUMAN-READABLE STAGE AUDIT (REQUIREMENTS.md s28 [L3]) -----------------------
+# --- HUMAN-READABLE STAGE AUDIT (PIM s28 [L3]) -----------------------
 # The Manager used to dump the per-stage audit as raw JSON. This PURE formatter turns
 # the recorded audit object into plain, admin-readable lines so the GUI (and tooling)
 # render the SAME human summary. Pure over the audit object -- no IO.

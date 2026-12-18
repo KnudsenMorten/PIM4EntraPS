@@ -52,9 +52,9 @@ function Invoke-PimSecUpdateConverge {
       delete (no new right). -Arm { param($method, $path, $body) } (path WITH api-version; a GET of an absent resource
       returns $null or throws). NEVER throws. @{ lines; changed; warnings; state = absent|removed|failed; writes }.
       ⛔ SUPERSEDED 2026-11-27: "create / re-write the job when enabled (3.1.72 K5: absent = ON), NOTHING when off".
-      3.1.72 review R5 (2026-11-27): the GET means "no job" ONLY when it returns $null or throws a 404 / NotFound; ANY other
+      the GET means "no job" ONLY when it returns $null or throws a 404 / NotFound; ANY other
       error = state 'failed' + a warn line (⛔ SUPERSEDED: "a GET that throws = absent").
-      3.1.72 review R6 (2026-11-27): the DELETE is long-running (202) -- the read-back is polled, bounded (-ReadBackPolls x
+      the DELETE is long-running (202) -- the read-back is polled, bounded (-ReadBackPolls x
       -ReadBackSeconds, default 6 x 10 s, -Sleep seam), and a job whose provisioningState is Deleting counts as removed.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,

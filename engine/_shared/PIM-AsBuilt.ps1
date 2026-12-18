@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM-AsBuilt.ps1 -- PIM REQUIREMENTS 100.61 (owner 2026-10-10, via Invardia; framework DOCS/REQUIREMENTS.md 8.12 replacement
+  PIM-AsBuilt.ps1 -- PIM 100.61 (owner 2026-10-10, via Invardia; framework 8.12 replacement
   contract): the AS-BUILT document, rendered INSIDE the customer's environment.
 
   WHAT IT IS
@@ -13,7 +13,7 @@
     (Test-PimAsBuiltSafeValue) that drops anything shaped like an address, a GUID or a credential.
 
   WHO RENDERS IT (one generator, two callers)
-    * the hosted Manager:  GET /api/asbuilt/pdf (Admin+, audited) -- the "As-built document" card in Settings > Copy & tools.
+    * the hosted Manager:  GET /api/asbuilt/pdf (Admin+, audited) -- the "Installation documentation" card in Settings > Copy & tools.
     * the Container Apps job caj-pim-asbuilt (manual trigger; tools/pim-engine/asbuilt-job-entry.ps1): writes
       https://<PIM storage account>.blob.core.windows.net/asbuilt/<executionName>.pdf for Invardia support, which starts the
       job and reads that one blob with the customer's consent (tools/setup/Grant-PimSupportAccess.ps1). A lifecycle rule
@@ -692,7 +692,7 @@ function Import-PimAsBuiltPdfLibrary {
     param([string]$DllDir = "$env:PIM_PDF_DLL_DIR", [string]$FontDir = "$env:PIM_PDF_FONT_DIR")
     if ($script:PimAsBuiltPdfReady) { return }
     $p = Resolve-PimAsBuiltPdfPaths -DllDir $DllDir -FontDir $FontDir
-    if (-not $p.libraryPresent) { throw "the PDF library (PDFsharp + MigraDoc) is not in this image ($($p.dllDir)) -- the as-built PDF needs an image built with the PDF library (tools/pim-manager/Dockerfile stage 'pdflib')" }
+    if (-not $p.libraryPresent) { throw "the PDF library (PDFsharp + MigraDoc) is not in this image ($($p.dllDir)) -- the installation documentation needs an image built with the PDF library (tools/pim-manager/Dockerfile stage 'pdflib')" }
     if (-not $p.regular) { throw "no font for the PDF in $($p.fontDir) -- the image carries DejaVu Sans there" }
     $loaded = @{}; foreach ($a in [AppDomain]::CurrentDomain.GetAssemblies()) { try { $loaded[$a.GetName().Name] = $true } catch { } }
     foreach ($dll in $script:PimAsBuiltPdfDlls) {
@@ -741,7 +741,7 @@ $script:PimAsBuiltPdfTableFontPt = 8
 $script:PimAsBuiltPdfTables = [ordered]@{
     facts     = @{ widthsCm = @(5.0, 12.8);      headers = @('Fact', 'Value') }
     endpoints = @{ widthsCm = @(3.0, 4.0, 10.8); headers = @('Kind', 'Label', 'Address') }
-    section   = @{ widthsCm = @(6.0, 5.0, 6.8);  headers = @('Question', 'As built', 'Source') }
+    section   = @{ widthsCm = @(6.0, 5.0, 6.8);  headers = @('Question', 'This installation', 'Source') }
 }
 
 function Get-PimAsBuiltPdfCellMaxChars {
@@ -827,7 +827,7 @@ function Get-PimAsBuiltPdfPlan {
         & $add "$($s.title)" 'section' $secRows.ToArray()
     }
     return [pscustomobject][ordered]@{
-        title       = 'PIM Manager - as-built configuration'
+        title       = 'PIM Manager - installation documentation'
         intro       = "Generated $($Model.generatedUtc) inside this installation. Every value below is read from the installation; a question it cannot answer is left out, never guessed. A value marked (default) is what PIM Manager does when nothing is set -- nobody chose it. No secrets, people, user names or object ids are included."
         textWidthCm = $script:PimAsBuiltPdfTextWidthCm
         blocks      = $blocks.ToArray()
@@ -845,8 +845,8 @@ function ConvertTo-PimAsBuiltPdf {
     $plan = Get-PimAsBuiltPdfPlan -Model $Model
     $U = [MigraDoc.DocumentObjectModel.Unit]
     $doc = New-Object MigraDoc.DocumentObjectModel.Document
-    $doc.Info.Title = 'PIM Manager as-built'
-    $doc.Info.Subject = 'As-built configuration of this PIM Manager installation'
+    $doc.Info.Title = 'PIM Manager installation documentation'
+    $doc.Info.Subject = 'The configuration of this PIM Manager installation'
     $doc.Info.Author = 'PIM Manager'
     $normal = $doc.Styles['Normal']; $normal.Font.Name = 'PimSans'; $normal.Font.Size = 8.5
     $sec = $doc.AddSection()
@@ -861,7 +861,7 @@ function ConvertTo-PimAsBuiltPdf {
     $sec.PageSetup = $ps
     $foot = $sec.Footers.Primary.AddParagraph()
     $foot.Format.Font.Size = 7
-    [void]$foot.AddText("PIM Manager as-built - generated $($Model.generatedUtc) - page ")
+    [void]$foot.AddText("PIM Manager installation documentation - generated $($Model.generatedUtc) - page ")
     [void]$foot.AddPageField(); [void]$foot.AddText(' of '); [void]$foot.AddNumPagesField()
 
     $h = $sec.AddParagraph("$($plan.title)")
@@ -1472,7 +1472,7 @@ function Get-PimAsBuiltSetupState {
     #>
     param([AllowNull()][object]$Result)
     $out = [ordered]@{ storage = 'unknown'; rights = 'unknown'; detail = '' }
-    if (-not $Result) { $out.detail = 'as-built: not converged this run'; return $out }
+    if (-not $Result) { $out.detail = 'installation documentation: not converged this run'; return $out }
     $ls = @(@($Result.lines) | Where-Object { $_ })
     $warns = @($ls | Where-Object { "$($_.level)" -eq 'warn' })
     $st = "$($Result.storage)".Trim().ToLowerInvariant()
@@ -1486,6 +1486,8 @@ function Get-PimAsBuiltSetupState {
     }
     $out.storage = $st; $out.rights = $rt
     $d = if ($warns.Count) { (@($warns | ForEach-Object { ("$($_.text)" -replace '^as-built:\s*', '').Trim() }) -join ' | ') } elseif ($st -eq 'ok' -and $rt -eq 'ok') { 'ready' } else { "storage $st, rights $rt" }
+    # NAMING-CONVENTIONS (3.1.99): a person reads this detail (the setup steps) -- the word is "installation documentation"
+    $d = [regex]::Replace($d, '(?i)\bas-built\b', 'installation documentation')
     if ($d.Length -gt 200) { $d = $d.Substring(0, 197) + '...' }
     $out.detail = $d
     return $out

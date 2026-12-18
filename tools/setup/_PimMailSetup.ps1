@@ -2,7 +2,7 @@
 # script signs in, the BROWSER sign-in itself, and a per-API token cache. Dot-source it; it defines functions only (no
 # side effects on load).
 #
-# MAIL-1 (framework DOCS/REQUIREMENTS.md 12.3, owner 2026-10-08): "we dont use certificates here, either interactive login
+# MAIL-1 (framework 12.3, owner 2026-10-08): "we dont use certificates here, either interactive login
 # or secret. not certificates". So the published scripts sign in in the BROWSER (an Exchange or Global Administrator) or
 # with the Invardia Support app's secret; a certificate stays accepted for old callers and is never what a page prints.
 #

@@ -25,7 +25,7 @@
                    governs the roll; with NO ring the roll's ring gate reads the edition from the store (window, named)
     THE EMPTY-START RULE (ACA-START-OVERRIDE + Invardia point 8, decision A): a job start sends the EMPTY body, and the
     deploy writes NO setting on the database job's definition -- no exception.
-    STILL OPEN (docs/REQUIREMENTS.md NO-PERSON-DB-ADMIN D2): infra (contained users) and licence still connect as the person.
+    NO-PERSON-DB-ADMIN D2: infra (contained users) and licence connect as the person.
     A caller that runs its own SQL after the deploy (-SkipInstallVerify / -KeepSetupIdentityInSqlAdminGroup: the guided
     install, the MSP build) keeps the window too and owns its release (Install-PimManager: the same hard stop).
 

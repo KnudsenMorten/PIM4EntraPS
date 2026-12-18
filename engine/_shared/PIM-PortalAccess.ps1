@@ -365,7 +365,7 @@ function Test-PimPortalCanEnableConsultant {
 
 function Test-PimPortalCanManageAdmin {
     <#
-      REQUIREMENTS §35.3 -- may this caller perform an ACCOUNT OPERATION on this admin?
+      §35.3 -- may this caller perform an ACCOUNT OPERATION on this admin?
       (enable/disable · reset TAP · flag for deletion · revoke sign-in sessions · modify)
 
       🔑 WHY THIS IS ITS OWN CAPABILITY, AND NOT `assign-admin`.

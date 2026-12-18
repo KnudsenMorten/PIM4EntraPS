@@ -66,7 +66,7 @@ if ($WhatIfPreference) { Write-Host 'What if: this script is read-only -- it run
 
 function Line($m, $c = 'Gray') { Write-Host $m -ForegroundColor $c }
 
-Line "=== SEC-14 stray test-object sweep (READ-ONLY) ===" 'Cyan'
+Line "=== Stray test-object sweep (READ-ONLY) ===" 'Cyan'
 Line ("  markers: {0}" -f ($Marker -join ', ')) 'DarkGray'
 Line ("  tenant : {0}" -f "$($global:PIM_TenantId)") 'DarkGray'
 if (-not "$($global:PIM_TenantId)".Trim()) {
@@ -74,8 +74,8 @@ if (-not "$($global:PIM_TenantId)".Trim()) {
     exit 0
 }
 
-$groups = New-Object System.Collections.Generic.List[object]
-$aus    = New-Object System.Collections.Generic.List[object]
+$groups = [System.Collections.Generic.List[object]]::new()
+$aus    = [System.Collections.Generic.List[object]]::new()
 foreach ($m in $Marker) {
     $f = [uri]::EscapeDataString("startswith(displayName,'$m')")
     try {

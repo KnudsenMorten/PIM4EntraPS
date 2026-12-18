@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    WHATS-NEW-1 (framework REQUIREMENTS "## WHATS-NEW-1"): after a whats-new/<version>.json is added or changed, refresh
+    WHATS-NEW-1 (framework "## WHATS-NEW-1"): after a whats-new/<version>.json is added or changed, refresh
     the two files made FROM the folder -- whats-new/SHA256SUMS.txt and the Community repo's WHATSNEW.md. Never hand-write either.
 
 .DESCRIPTION

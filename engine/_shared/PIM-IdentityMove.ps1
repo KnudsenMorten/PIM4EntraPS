@@ -383,6 +383,22 @@ function Get-PimIdentityMoveCustomerCommand {
     return "az role assignment delete --assignee $who --role $rg --scope $sc"
 }
 
+function Get-PimIdentityMoveMailStep {
+    <#
+      PURE. The one step of a move PIM cannot do itself: the right to send from the mail sender's mailbox lives in Exchange, and the
+      mover holds no Exchange right (nor may it get one). $null for a role that sends no mail; else @{ what; command } -- said BEFORE the
+      move starts and again when the role has moved. The script reads the identity the engine signs in as, so it runs AFTER the move.
+    #>
+    param([Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$TenantId = '', [string]$EngineJob = '')
+    if ("$Role".Trim().ToLowerInvariant() -notin @('engine', 'requests')) { return $null }
+    $tid = if ("$TenantId".Trim()) { "$TenantId".Trim() } else { '<tenant id>' }
+    $job = if ("$EngineJob".Trim()) { "$EngineJob".Trim() } else { '<engine job>' }
+    return [pscustomobject]@{
+        what    = 'PIM Manager cannot send mail after this move until an Exchange administrator has run this command. Agree the time first. Skip it if mail goes through an SMTP relay.'
+        command = ".\Initialize-PimMailSender.ps1 -TenantId $tid -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TickJobName $job -MailboxName <name of the sender mailbox>"
+    }
+}
+
 # ---------------------------------------------------------------------------------------------------------- the plan
 function Get-PimIdentityMoveRoleNeeds {
     <#
@@ -580,7 +596,7 @@ function Get-PimIdentityMovePlan {
             # id-pim-updater ("updater-not-sql-admin" missing after the move, a customer test install 2026-11-08 23:03Z).
             if ($role -ne 'dbinit' -and @($use.groups | Where-Object { "$($_.displayName)" -ieq 'grp-pim-sql-admins' }).Count) {
                 $use = @{ azure = @($use.azure); graph = @($use.graph); groups = @($use.groups | Where-Object { "$($_.displayName)" -ine 'grp-pim-sql-admins' }); dirRoles = @($use.dirRoles); kv = @($use.kv) }
-                $notCopied.Add("PIM group grp-pim-sql-admins (from $($s.name); SEC-09: only the database job is a standing member)")
+                $notCopied.Add("PIM group grp-pim-sql-admins (from $($s.name); only the database job is a standing member)")
             }
             # SEC-108 (owner 2026-11-09: "the web, updater etc does not need user admin ... it is only the engine"): User Access
             # Administrator / Owner are NEVER copied to a role but the engine -- ALWAYS, from ANY source (a customer install's
@@ -590,7 +606,7 @@ function Get-PimIdentityMovePlan {
                 $drop = @($use.azure | Where-Object { $_ -and $never -contains (@("$($_.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) })
                 if ($drop.Count) {
                     $use = @{ azure = @($use.azure | Where-Object { $_ -and $never -notcontains (@("$($_.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) }); graph = @($use.graph); groups = @($use.groups); dirRoles = @($use.dirRoles); kv = @($use.kv) }
-                    foreach ($d in $drop) { $notCopied.Add("Azure role $(@("$($d.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) at $($d.scope) (from $($s.name); SEC-108: User Access Administrator / Owner are the engine's only)") }
+                    foreach ($d in $drop) { $notCopied.Add("Azure role $(@("$($d.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) at $($d.scope) (from $($s.name); User Access Administrator / Owner are the engine's only)") }
                 }
             }
             # framework G5a (3.1.26) + 2026-11-17 (Invardia: the three PIM-for-Groups rights came BACK on an updater after the
@@ -833,12 +849,14 @@ function Merge-PimIdentityMoveDbInitPrincipals {
     # SECURE-WEB-1 ONE STANDARD (a) (2026-11-19): no principal is marked signinOwner any more (the retired sign-in front's
     # schema signin is never created or granted on -- only the leftover clean-up drops it); a stale flag is not carried.
     param([AllowEmptyString()][AllowNull()][string]$Json, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$AppId, [string[]]$Roles = @())
-    $list = New-Object System.Collections.Generic.List[object]
+    $list = [System.Collections.Generic.List[object]]::new(); $pruned = $false
     if ("$Json".Trim()) {
         $parsed = $null
         try { $parsed = ("$Json" | ConvertFrom-Json) } catch { throw "PIM_DBINIT_PRINCIPALS of the database job is not valid JSON -- refusing to overwrite it: $($_.Exception.Message)" }
         foreach ($p in @($parsed)) {
             if ($p -and "$($p.name)".Trim()) {
+                # UPDATER-OLD-USER-OWNER-1 (3.1.97): id-pim-updater takes the place of the old updater user, which the job would make again
+                if ($Name -ieq 'id-pim-updater' -and "$($p.name)".Trim() -ieq 'ca-pim-update') { $pruned = $true; continue }
                 $e = [ordered]@{ name = "$($p.name)"; appId = "$($p.appId)" }
                 $pr = @($p.roles | Where-Object { "$_".Trim() } | ForEach-Object { "$_" })
                 if ($pr.Count) { $e['roles'] = $pr }
@@ -850,7 +868,7 @@ function Merge-PimIdentityMoveDbInitPrincipals {
     $changed = $true
     $hit = @($list | Where-Object { "$($_.name)" -ieq $Name })
     $sameRoles = { param($e) $have = @(if ($e.Contains('roles')) { $e['roles'] }); (@($have | Sort-Object) -join ',') -eq (@($want | Sort-Object) -join ',') }
-    if ($hit.Count -and "$($hit[0].appId)" -ieq $AppId -and (& $sameRoles $hit[0])) { $changed = $false }
+    if ($hit.Count -and "$($hit[0].appId)" -ieq $AppId -and (& $sameRoles $hit[0])) { $changed = $pruned }
     elseif ($hit.Count) { $hit[0].appId = $AppId; if ($want.Count) { $hit[0]['roles'] = $want } elseif ($hit[0].Contains('roles')) { $hit[0].Remove('roles') } }
     else { $e = [ordered]@{ name = $Name; appId = $AppId }; if ($want.Count) { $e['roles'] = $want }; [void]$list.Add($e) }
     $out = ConvertTo-Json -Compress -Depth 5 -InputObject @($list.ToArray())
@@ -1242,7 +1260,7 @@ function Invoke-PimIdentityMoveRole {
             }
             foreach ($g in @($rp.toCopy.groups)) {
                 if ($DryRun) { & $step 'graph' "would add $tgtName to the PIM group $($g.displayName)" '' ''; continue }
-                [void](Invoke-PimIdentityMoveGraphAdd -Graph $Graph -Path "/groups/$($g.id)/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$tgtPid" })
+                [void](Invoke-PimIdentityMoveGraphAdd -Graph $Graph -Path "/groups/$($g.id)/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/beta/directoryObjects/$tgtPid" })
                 $back = Wait-PimIdentityMoveGraphBack -Sleep $Sleep -Read { @(Get-PimIdentityMoveList -Seam $Graph -Path "/servicePrincipals/$tgtPid/memberOf/microsoft.graph.group?`$select=id,displayName" | Where-Object { "$(Get-PimIdentityMoveField $_ 'id')" -ieq $g.id }) }
                 if (-not $back.Count) { throw "$tgtName was added to $($g.displayName) but the membership does not read back" }
                 & $step 'graph' "added $tgtName to the PIM group $($g.displayName)" 'read back' "Invoke-PimGraph -Method DELETE -Path '/groups/$($g.id)/members/$tgtPid/`$ref'"
@@ -1258,7 +1276,7 @@ function Invoke-PimIdentityMoveRole {
             }
             foreach ($ow in @($rp.toCopy.owned)) {
                 if ($DryRun) { & $step 'graph' "would add $tgtName as owner of the app registration $($ow.displayName)" '' ''; continue }
-                [void](Invoke-PimIdentityMoveGraphAdd -Graph $Graph -Path "/applications/$($ow.id)/owners/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$tgtPid" })
+                [void](Invoke-PimIdentityMoveGraphAdd -Graph $Graph -Path "/applications/$($ow.id)/owners/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/beta/directoryObjects/$tgtPid" })
                 $back = Wait-PimIdentityMoveGraphBack -Sleep $Sleep -Read { @(Get-PimIdentityMoveList -Seam $Graph -Path "/applications/$($ow.id)/owners?`$select=id" | Where-Object { "$(Get-PimIdentityMoveField $_ 'id')" -ieq $tgtPid }) }
                 if (-not $back.Count) { throw "$tgtName was added as owner of $($ow.displayName) but does not read back as one" }
                 & $step 'graph' "added $tgtName as owner of the app registration $($ow.displayName)" 'read back' "Invoke-PimGraph -Method DELETE -Path '/applications/$($ow.id)/owners/$tgtPid/`$ref'"
@@ -1267,7 +1285,7 @@ function Invoke-PimIdentityMoveRole {
             foreach ($fc in @($rp.toCopy.fic)) {
                 $fn = ("signin-front-$tgtName" -replace '[^A-Za-z0-9-]', '-')
                 if ($DryRun) { & $step 'graph' "would add the federated credential $fn for $tgtName on $($fc.appName) (the sign-in front signs in as it)" '' ''; continue }
-                [void](Invoke-PimIdentityMoveGraphAdd -Graph $Graph -Path "/applications/$($fc.appObjectId)/federatedIdentityCredentials" -Body @{ name = $fn; issuer = $fc.issuer; subject = $tgtPid; audiences = @($fc.audiences); description = "PIM Manager sign-in front: the web identity $tgtName is the client credential -- no secret (NAM-03 move)." })
+                [void](Invoke-PimIdentityMoveGraphAdd -Graph $Graph -Path "/applications/$($fc.appObjectId)/federatedIdentityCredentials" -Body @{ name = $fn; issuer = $fc.issuer; subject = $tgtPid; audiences = @($fc.audiences); description = "PIM Manager sign-in front: the web identity $tgtName is the client credential -- no secret." })
                 $back = Wait-PimIdentityMoveGraphBack -Sleep $Sleep -Read { @(Get-PimIdentityMoveList -Seam $Graph -Path "/applications/$($fc.appObjectId)/federatedIdentityCredentials" | Where-Object { "$(Get-PimIdentityMoveField $_ 'subject')" -ieq $tgtPid -and "$(Get-PimIdentityMoveField $_ 'issuer')" -ieq $fc.issuer }) }
                 if (-not $back.Count) { throw "the federated credential for $tgtName on $($fc.appName) does not read back" }
                 & $step 'graph' "added the federated credential $fn for $tgtName on $($fc.appName)" 'read back' "Invoke-PimGraph -Method DELETE -Path '/applications/$($fc.appObjectId)/federatedIdentityCredentials/$(Get-PimIdentityMoveField $back[0] 'id')'"
@@ -1316,7 +1334,7 @@ function Invoke-PimIdentityMoveRole {
             if ($rp.sql.needed -and $rp.state -eq 'move') {
                 if (-not "$($rp.sql.jobId)".Trim()) {
                     $rec.state = 'blocked'; $rec.failedStep = 'sql'
-                    $rec.error = "the in-network database job (ca-pim-dbinit / caj-pim-dbinit) is not on this install -- the contained user $tgtName ($(@($rp.sql.roles) -join ', ')) cannot be made; the update that creates the job (OPEN-06) comes first. Nothing switched, nothing removed."
+                    $rec.error = "the in-network database job (ca-pim-dbinit / caj-pim-dbinit) is not on this install -- the contained user $tgtName ($(@($rp.sql.roles) -join ', ')) cannot be made; the update that creates the job comes first. Nothing switched, nothing removed."
                     $rec.rollback = @(@($rec.steps.ToArray()) | Where-Object { "$($_.undo)".Trim() }); $rb = @($rec.rollback); $rev = New-Object System.Collections.Generic.List[object]; for ($i = $rb.Count - 1; $i -ge 0; $i--) { $rev.Add($rb[$i]) }; $rec.rollback = @($rev.ToArray())
                     return $rec
                 }
@@ -1464,7 +1482,7 @@ function Invoke-PimIdentityMoveCleanup {
         foreach ($g in @($sr.groups)) {
             if (-not $orphan -and -not $haveM.ContainsKey("$($g.id)".ToLowerInvariant())) { $rec.kept.Add("$($s.name): $($g.displayName) membership kept -- the target is not a member"); continue }
             [void](& $Graph 'DELETE' "/groups/$($g.id)/members/$($s.principalId)/`$ref" $null)
-            & $Step 'cleanup' "removed $($s.name) from the PIM group $($g.displayName)" 'removed' "Invoke-PimGraph -Method POST -Path '/groups/$($g.id)/members/`$ref' -Body @{ '@odata.id' = 'https://graph.microsoft.com/v1.0/directoryObjects/$($s.principalId)' }"
+            & $Step 'cleanup' "removed $($s.name) from the PIM group $($g.displayName)" 'removed' "Invoke-PimGraph -Method POST -Path '/groups/$($g.id)/members/`$ref' -Body @{ '@odata.id' = 'https://graph.microsoft.com/beta/directoryObjects/$($s.principalId)' }"
             $rec.removed.Add("$($s.name): group $($g.displayName)")
         }
         $haveD = @{}; foreach ($d in @($now.dirRoles)) { $haveD["$($d.roleDefinitionId)".ToLowerInvariant()] = $true }
@@ -1486,7 +1504,7 @@ function Invoke-PimIdentityMoveCleanup {
             $own = @(Get-PimIdentityMoveList -Seam $Graph -Path "/applications/$($ow.id)/owners?`$select=id" | ForEach-Object { "$(Get-PimIdentityMoveField $_ 'id')".ToLowerInvariant() })
             if (-not ($own -contains "$TargetPrincipalId".ToLowerInvariant())) { $rec.kept.Add("$($s.name): owner of $($ow.displayName) kept -- $($RolePlan.target) is not an owner"); continue }
             [void](& $Graph 'DELETE' "/applications/$($ow.id)/owners/$($s.principalId)/`$ref" $null)
-            & $Step 'cleanup' "removed $($s.name) as owner of the app registration $($ow.displayName)" 'removed' "Invoke-PimGraph -Method POST -Path '/applications/$($ow.id)/owners/`$ref' -Body @{ '@odata.id' = 'https://graph.microsoft.com/v1.0/directoryObjects/$($s.principalId)' }"
+            & $Step 'cleanup' "removed $($s.name) as owner of the app registration $($ow.displayName)" 'removed' "Invoke-PimGraph -Method POST -Path '/applications/$($ow.id)/owners/`$ref' -Body @{ '@odata.id' = 'https://graph.microsoft.com/beta/directoryObjects/$($s.principalId)' }"
             $rec.removed.Add("$($s.name): owner of $($ow.displayName)")
         }
         if ($RolePlan.sql.needed) { $rec.kept.Add("$($s.name): its database user is kept (removing it is a database-job step, not done by the mover)") }

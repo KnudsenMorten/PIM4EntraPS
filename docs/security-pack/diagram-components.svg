@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 590" role="img" aria-label="The parts of PIM Manager and what they connect to" font-family="Segoe UI, system-ui, Arial, sans-serif">
+<title>The parts of PIM Manager and what they connect to</title>
+<desc>All parts run in your Azure subscription. Administrators open the Manager over HTTPS with Entra sign-in. The Manager writes to Azure SQL Database and puts a message on the wake queue; the wake job reads it and starts the engine. The engine reads SQL and calls Microsoft, and sends its health to the Invardia support link. The updater and the image-update job build images in your container registry and ask invardia.com for signed releases.</desc>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#57606a"/></marker></defs>
+<rect width="1000" height="590" fill="#ffffff"/>
+<rect x="190" y="16" width="560" height="520" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/><text x="204" y="37" font-size="13" font-weight="700" fill="#1f2328">Your Azure subscription - one resource group</text>
+<rect x="14" y="96" width="140" height="64" rx="6" fill="#ffffff" stroke="#1a7f37" stroke-width="1.4"/><text x="84" y="126" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Administrators</text><text x="84" y="141" text-anchor="middle" font-size="11" fill="#57606a">browser</text>
+<rect x="214" y="96" width="170" height="64" rx="6" fill="#ffffff" stroke="#0969da" stroke-width="1.4"/><text x="299" y="126" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">The Manager</text><text x="299" y="141" text-anchor="middle" font-size="11" fill="#57606a">web app, Entra sign-in</text>
+<rect x="214" y="236" width="170" height="56" rx="6" fill="#ffffff" stroke="#0969da" stroke-width="1.4"/><text x="299" y="262" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">The wake job</text><text x="299" y="277" text-anchor="middle" font-size="11" fill="#57606a">starts the engine</text>
+<rect x="556" y="96" width="170" height="64" rx="6" fill="#ffffff" stroke="#0969da" stroke-width="1.4"/><text x="641" y="126" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">The engine</text><text x="641" y="141" text-anchor="middle" font-size="11" fill="#57606a">job on a schedule</text>
+<rect x="600" y="236" width="126" height="56" rx="6" fill="#ffffff" stroke="#8250df" stroke-width="1.4"/><text x="663" y="262" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Key Vault</text><text x="663" y="277" text-anchor="middle" font-size="11" fill="#57606a">a feature's secrets</text>
+<rect x="385" y="170" width="170" height="56" rx="6" fill="#ffffff" stroke="#8250df" stroke-width="1.4"/><text x="470" y="196" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Azure SQL Database</text><text x="470" y="211" text-anchor="middle" font-size="11" fill="#57606a">desired state, audit</text>
+<rect x="385" y="304" width="170" height="56" rx="6" fill="#ffffff" stroke="#8250df" stroke-width="1.4"/><text x="470" y="330" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Storage account</text><text x="470" y="345" text-anchor="middle" font-size="11" fill="#57606a">wake queue, sign-in tokens</text>
+<rect x="214" y="400" width="170" height="56" rx="6" fill="#ffffff" stroke="#0969da" stroke-width="1.4"/><text x="299" y="426" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">The updater</text><text x="299" y="441" text-anchor="middle" font-size="11" fill="#57606a">builds and rolls versions</text>
+<rect x="556" y="400" width="170" height="56" rx="6" fill="#ffffff" stroke="#0969da" stroke-width="1.4"/><text x="641" y="426" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">The image-update job</text><text x="641" y="441" text-anchor="middle" font-size="11" fill="#57606a">Microsoft's image updates</text>
+<rect x="385" y="468" width="170" height="52" rx="6" fill="#ffffff" stroke="#8250df" stroke-width="1.4"/><text x="470" y="492" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Container registry</text><text x="470" y="507" text-anchor="middle" font-size="11" fill="#57606a">the images</text>
+<rect x="385" y="52" width="170" height="36" rx="6" fill="#ffffff" stroke="#8250df" stroke-width="1.4"/><text x="470" y="75" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Log Analytics workspace</text>
+<rect x="806" y="72" width="180" height="112" rx="6" fill="#ffffff" stroke="#1a7f37" stroke-width="1.4"/><text x="896" y="105" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Microsoft</text><text x="896" y="120" text-anchor="middle" font-size="11" fill="#57606a">Entra ID, PIM for Groups</text><text x="896" y="135" text-anchor="middle" font-size="11" fill="#57606a">Azure role management</text><text x="896" y="150" text-anchor="middle" font-size="11" fill="#57606a">Intune, Defender XDR</text><text x="896" y="165" text-anchor="middle" font-size="11" fill="#57606a">Exchange Online</text>
+<rect x="806" y="394" width="180" height="84" rx="6" fill="#ffffff" stroke="#9a6700" stroke-width="1.4"/><text x="896" y="427" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">invardia.com</text><text x="896" y="442" text-anchor="middle" font-size="11" fill="#57606a">signed releases, licence</text><text x="896" y="457" text-anchor="middle" font-size="11" fill="#57606a">Invardia support link</text>
+<polyline points="154,128 212,128" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="183" y="120" text-anchor="middle" font-size="11" fill="#1f2328">HTTPS</text>
+<polyline points="384,140 420,140 420,168" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="556,140 520,140 520,168" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="384,112 470,112 470,90" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="556,112 486,112 486,90" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="214,146 202,146 202,340 383,340" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="299,292 299,322 383,322" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="384,264 578,264 578,162" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="478" y="258" text-anchor="middle" font-size="11" fill="#1f2328">starts</text>
+<polyline points="663,160 663,234" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="726,128 804,128" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="726,146 778,146 778,408 804,408" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="766" y="120" text-anchor="middle" font-size="11" fill="#1f2328">REST</text>
+<polyline points="300,456 300,494 383,494" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="641,456 641,494 557,494" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="299,400 299,380 770,380 770,420 804,420" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="726,440 804,440" fill="none" stroke="#57606a" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="470" y="556" text-anchor="middle" font-size="11" fill="#1f2328">Every arrow starts at the part that opens the connection. Support access is your decision: chapter 5.</text>
+<text x="470" y="574" text-anchor="middle" font-size="11" fill="#1f2328">The parts sign in with managed identities: chapter 2. The image-update job exists at an installation with an install key.</text>
+</svg>

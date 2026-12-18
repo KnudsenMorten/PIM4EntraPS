@@ -38,7 +38,7 @@
   -WhatIf verifies the document, reads what the store holds now, prints the licence, what it replaces and every write it
   would make (the License setting, the install key or its claim), and writes nothing.
 
-  Published as ONE self-contained file at https://invardia.com/support/pim/Set-PimLicense.ps1 (REQUIREMENTS 100.81): it
+  Published as ONE self-contained file at https://invardia.com/support/pim/Set-PimLicense.ps1 (PIM 100.81): it
   runs in PowerShell 7 with nothing next to it.
 
 .EXAMPLE
@@ -98,7 +98,7 @@ param(
 #Requires -Version 7.0
 
 $ErrorActionPreference = 'Stop'
-# REQUIREMENTS 100.81: published as ONE standalone file (https://invardia.com/support/pim/Set-PimLicense.ps1). Every helper
+# PIM 100.81: published as ONE standalone file (https://invardia.com/support/pim/Set-PimLicense.ps1). Every helper
 # is dot-sourced by a literal path relative to this script's folder, so Build-PimSupportScripts.ps1 can inline it -- the
 # built file loads nothing and needs no repository next to it. The next line tells the build to leave out the OPTIONAL
 # loads the engine libraries end with (files that sit next to them in the repository) and to fail on any load left.

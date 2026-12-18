@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM-DemoMode.ps1 -- REQUIREMENTS s98 "LIVE DEMO ENVIRONMENT ON RING 2" (owner 2026-10-07).
+  PIM-DemoMode.ps1 -- PIM s98 "LIVE DEMO ENVIRONMENT ON RING 2" (owner 2026-10-07).
 
   DEMO MODE: a setting (pim.Settings 'DemoMode', default OFF). When it is on, a signed-in viewer who is a member of the
   demo guest group (pim.Settings 'DemoGuestGroup', default 'Invardia-Demo-Guests') gets the role 'Demo': they may look

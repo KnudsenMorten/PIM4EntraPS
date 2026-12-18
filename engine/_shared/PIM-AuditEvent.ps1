@@ -80,7 +80,7 @@ function Write-PimAuditEvent {
                 $(if ($sqlErr) { "the SQL sink failed: $sqlErr" } else { 'no SQL store is configured (PIM v2 keeps the audit trail in SQL only)' }))
         }
 
-        # Optional Log Analytics sink (REQUIREMENTS REQ 13/REQ 23 "Audit to Log Analytics").
+        # Optional Log Analytics sink (PIM REQ 13/REQ 23 "Audit to Log Analytics").
         # OFF by default; opt in by setting $global:PIM_AuditLogAnalytics with the DCR
         # ingestion target. SQL pim.AuditEvents is the source of truth; the LA push is
         # best-effort and never blocks the engine.

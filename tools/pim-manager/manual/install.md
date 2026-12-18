@@ -27,7 +27,8 @@ before anything is touched.
 5. The licence is registered and the installation is verified end to end.
 
 A failed step stops the run with the reason and the fix. Run the same command again with `-Resume` after fixing it;
-completed steps are skipped.
+completed steps are skipped. If the installation stops half way, run it again from the same computer and folder; it then
+removes anything it gave.
 
 ## What the install sets up for database access
 
@@ -35,8 +36,8 @@ completed steps are skipped.
   [Database access](sql-access)).
 - The signed grant procedure and its in-database certificate are installed once, by the install itself. From then on
   every update applies its schema and grants on its own: nothing routine ever needs a database administrator again.
-- The setup identity is a database administrator only for the length of the install. Afterwards the SQL admin group is
-  empty, unless you name the Invardia Support app (see [Support access](support-access)).
+- The setup identity is a database administrator only for the length of the install. Afterwards the SQL admin group
+  holds the identity of the database job and no person. PIM Manager never makes the Support app a member of it, also not during an install that you let the Support app run (see [Support access](support-access)).
 - SQL auditing is switched on to the installation's own Log Analytics workspace, kept 90 days.
 
 ## Choices you make at install

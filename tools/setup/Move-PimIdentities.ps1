@@ -20,6 +20,8 @@
   A failure at any step stops the run and writes a rollback record (everything done, in order, with the exact undo command).
   A right at the tenant root where the Support app has no root User Access Administrator is a CUSTOMER step (the exact
   command is printed); the role does not switch until it reads back. -WhatIf writes nothing.
+  The right to send mail from the sender mailbox is NOT moved: the plan prints the mail step (a command for an Exchange
+  administrator, run after the move of the engine or the requests role) before anything moves, and the run prints it again.
 
   Run it in a PowerShell session connected to the install's tenant through the Invardia Support app (its REST context).
   Never touches an identity, app or group that is not PIM's own.
@@ -116,12 +118,14 @@ try {
     # the SQL access catalog (the database roles of each role's user), when it loads
     try { . (Join-Path $solRoot 'engine\_shared\PIM-SqlAccess.ps1') } catch { Say "  (the SQL access catalog did not load: $($_.Exception.Message) -- the built-in role list is used)" 'DarkGray' }
 
-    Say "=== NAM-03 identity move: $ResourceGroup ($(if ($Apply) { if ($dry) { 'APPLY, What if' } else { 'APPLY ' + ($Role -join ', ') } } else { 'PLAN, read-only' })) ===" 'Cyan'
+    Say "=== Identity move: $ResourceGroup ($(if ($Apply) { if ($dry) { 'APPLY, What if' } else { 'APPLY ' + ($Role -join ', ') } } else { 'PLAN, read-only' })) ===" 'Cyan'
     Say "  subscription $SubscriptionId  tenant $(if ($tid) { $tid } else { '(not known: root scopes read as / only)' })  root access for the Support app: $(if ($SupportHasRootAccess) { 'yes' } else { 'NO -- root rights are customer steps' })" 'DarkGray'
     if ($Apply -and -not @($Role).Count) { throw '-Apply needs -Role (one role at a time is the agreed way: web, engine, updater, ...)' }
 
     $plan = Get-PimIdentityMovePlan -Arm $Arm -Graph $Graph -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $tid `
                 -SupportHasRootAccess:$SupportHasRootAccess -ExtraScopes $ExtraScopes -PimGroupNames $PimGroupNames -NeedOnly:$NeedOnly
+    $mvEngJob = "$(@(@($plan.roles | Where-Object { $_.role -eq 'engine' })[0].resources | Where-Object { $_ })[0].resource)"
+    $mailStep = { param($mvMr) Get-PimIdentityMoveMailStep -Role $mvMr -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $tid -EngineJob $mvEngJob }
     foreach ($mvRp in @($plan.roles)) {
         Say ''
         Say ("[{0}] {1} -> {2}{3}" -f $mvRp.state, $mvRp.role, $mvRp.target, $(if ($mvRp.targetExists) { ' (exists)' } else { ' (to create)' })) $(if ($mvRp.state -eq 'ok') { 'Green' } else { 'White' })
@@ -137,6 +141,9 @@ try {
         foreach ($mvGr in @($mvTc.graph)) { Say "      app role: $($mvGr.appRoleId) of $(if ($mvGr.resourceDisplayName) { $mvGr.resourceDisplayName } else { $mvGr.resourceId })" 'DarkGray' }
         foreach ($mvNc in @($mvRp.notCopied)) { Say "      not copied (the role does not need it): $mvNc" 'DarkGray' }
         foreach ($mvCs in @($mvRp.customerSteps)) { Say "    CUSTOMER STEP ($($mvCs.when)): $($mvCs.what)" 'Yellow'; Say "      $($mvCs.command)" 'Yellow' }
+        # IDENTITY-MOVE-1 line 3: the mailbox right is not carried by this move -- said here, before anything moves
+        $mvMail = if ($mvRp.state -eq 'move') { & $mailStep $mvRp.role } else { $null }
+        if ($mvMail) { Say "    MAIL STEP (after the move): $($mvMail.what)" 'Yellow'; Say "      $($mvMail.command)" 'Yellow' }
     }
     $planOut = Join-Path $LogDir "identity-move-plan-$stamp.json"
     $planJson = [pscustomobject]@{ subscriptionId = $plan.subscriptionId; resourceGroup = $plan.resourceGroup; tenantId = $plan.tenantId; supportHasRootAccess = $plan.supportHasRootAccess
@@ -169,6 +176,8 @@ try {
         foreach ($mvCs2 in $mvRec.customerSteps.ToArray()) { Say "  CUSTOMER STEP ($($mvCs2.when)): $($mvCs2.what)" 'Yellow'; Say "    $($mvCs2.command)" 'Yellow' }
         $col = switch ($mvRec.state) { 'done' { 'Green' } 'nothing-to-do' { 'Green' } 'dry-run' { 'Yellow' } 'proven' { 'Green' } 'failed' { 'Red' } default { 'Yellow' } }
         Say "  RESULT $ro : $($mvRec.state)$(if ($mvRec.error) { ' -- ' + $mvRec.error })" $col
+        $mvMail2 = if ($mvRec.state -in @('done', 'proven', 'proof-pending') -and @($plan.roles | Where-Object { $_.role -eq $ro -and $_.state -eq 'move' }).Count) { & $mailStep $ro } else { $null }
+        if ($mvMail2) { Say "  MAIL STEP (now): $($mvMail2.what)" 'Yellow'; Say "    $($mvMail2.command)" 'Yellow' }
         if ($mvRec.state -eq 'failed') {
             $bad = $true
             Say "  STOPPED at step '$($mvRec.failedStep)'. Nothing old was removed. To undo what this run did (newest first):" 'Red'

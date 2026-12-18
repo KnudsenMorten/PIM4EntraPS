@@ -393,7 +393,8 @@ function Resolve-FirstPartySp {
     [pscustomobject]@{
         Id                     = $raw.id
         DisplayName            = $raw.displayName
-        Oauth2PermissionScopes = @($raw.oauth2PermissionScopes | ForEach-Object { [pscustomobject]@{ Id = $_.id; Value = $_.value } })
+        # GRAPH-BETA-1: a service principal's delegated scopes are 'publishedPermissionScopes' on beta ('oauth2PermissionScopes' on v1.0)
+        Oauth2PermissionScopes = @(@(if ($raw.oauth2PermissionScopes) { $raw.oauth2PermissionScopes } else { $raw.publishedPermissionScopes }) | ForEach-Object { [pscustomobject]@{ Id = $_.id; Value = $_.value } })
     }
 }
 

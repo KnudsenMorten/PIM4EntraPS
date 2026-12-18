@@ -6,15 +6,17 @@ no guard can be switched off. Their limits are **counts**, never a share of a li
 ## The guards with a limit
 
 A SuperAdmin sets these limits on the **Guards** page, inside a fixed range. A stored value outside its range, or one
-that cannot be read, is ignored and the default applies. An environment setting can lower a limit, never raise it.
+that cannot be read, is ignored, the default applies, and the page says why. The page shows one number per guard: the
+limit in use. Only when a server setting of the installation lowers a limit does it show a second one, "In effect now",
+with the name of that setting. A server setting can never raise a limit.
 
-| Guard | Protects against | Default | Range | Strict limit (default) |
-|---|---|---|---|---|
-| Commit removal check | A commit that takes many rows out of one list | 25 rows of one list in one commit | 5 to 200 | 12 |
-| Removal budget | One engine run removing a lot in one scope (removals, prune, reconcile, offboarding, group deletes, queued deletes, a managed tenant's retraction) | 5 removals per scope per run | 1 to 25 | 2 |
-| Mass-disable breaker | One run disabling many admin accounts | 3 accounts per run | 1 to 25 | 1 |
-| Bulk revoke | A large revoke from the portal | 5 assignments in one batch | 1 to 25 | 2 |
-| Account delete | Many account deletes in one run | 5 deletes per run | 1 to 25 | 2 |
+| Guard | Protects against | Default | Range |
+|---|---|---|---|
+| Commit removal check | A commit that takes many rows out of one list | 25 rows of one list in one commit | 5 to 200 |
+| Removal budget | One engine run removing a lot in one scope (removals, prune, reconcile, offboarding, group deletes, queued deletes, a managed tenant's retraction) | 5 removals per scope per run | 1 to 25 |
+| Mass-disable breaker | One run disabling many admin accounts | 3 accounts per run | 1 to 25 |
+| Bulk revoke | A large revoke from the portal | 5 assignments in one batch | 1 to 25 |
+| Account delete | Many account deletes in one run | 5 deletes per run | 1 to 25 |
 
 Other guards hold changes whatever the numbers: the policy brake holds mass or weakening policy changes for **the
 tenant's own SuperAdmin**, and the hybrid server batch limits how many servers are changed at once.
@@ -54,19 +56,11 @@ keeps a deleted user restorable for 30 days.
 
 ## Strict mode after an engine change
 
-For **24 hours** after an update that changed the engine's code, every numbered limit is halved:
+For 24 hours after an update that changed engine code, PIM Manager warns a SuperAdmin to check that its changes are what they expect. The limits stay as you set them.
+Nothing is held or stopped because of it.
 
-```text
-effective limit = max(1, floor(configured limit / 2))
-```
-
-So a limit of 1 stays 1, and 25 becomes 12. Strict covers every guard in the table above, the policy brake counts and
-the hybrid server batch.
-
-- The **Guards** page shows the configured and the effective limit and when Strict ends. The portal header shows
-  "Guard mode: Strict" to SuperAdmins.
+- The portal header shows "Guard mode: Strict" to SuperAdmins. The **Guards** page shows when the 24 hours end.
 - A SuperAdmin can end Strict early, with a reason (at least ten characters). Ending it is audited.
-- A Strict trip is held and approved like any other trip.
 - The first version that brings Strict to an installation only records the engine's fingerprint, so the switch itself
   never starts it.
 - Whether a release changed the engine is decided when it is published, from a fingerprint of the engine code.

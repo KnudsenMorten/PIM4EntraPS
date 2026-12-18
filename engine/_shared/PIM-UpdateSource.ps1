@@ -127,7 +127,7 @@ function Get-PimUpdateSourcePlan {
 
     if (-not "$SourceUrlTemplate".Trim()) {
         return @{ action = 'none'; version = ''; image = ''
-                  reason = "no update source -- '$v' was not named by Invardia's signed release for this ring, so nothing moves (UPDATE-SIGNED-ONLY-1: there is no roll-only mode)" }
+                  reason = "no update source -- '$v' was not named by Invardia's signed release for this ring, so nothing moves (there is no roll-only mode)" }
     }
     if ("$LastBuiltVersion".Trim() -eq $v) {
         return @{ action = 'roll'; version = $v; image = $img
@@ -358,7 +358,7 @@ function Get-PimUpdateDowngradeDecision {
     & $refuse 'backward' `
         "$ringTxt approves $toRaw, but this environment is on $from ($fromSrc) -- that is BACKWARD." `
         ("A roll backward is a ROLLBACK, and a rollback is an attended operation: an older image simply does not " +
-         "contain what a newer one added, so the damage surfaces somewhere else entirely (BUG-162: 2.4.324 has no " +
+         "contain what a newer one added, so the damage surfaces somewhere else entirely (2.4.324 has no " +
          "publish-job-entry.ps1, so the managing tenant stopped publishing and nothing alerted). Known here: $whereTxt.")
 }
 
@@ -708,12 +708,12 @@ function Get-PimUpdateSchemaLoginRefusal {
            else { "$UpdateJobName's managed identity (the identity it signs in as -- id-pim-updater after the identity move; object id not readable here, see the System Documentation)" }
     $srv = if ("$SqlServer".Trim()) { "$SqlServer".Trim() } else { 'the SQL server' }
     $msg = "the updater's identity cannot log in to $srv -- schema NOT checked"
-    $detail = ("$who was refused by $srv. Give it its own database user, db_owner on PIM's database: re-run " +
+    $detail = ("$who was refused by $srv. Give it its own database user in PIM's database (roles pim_updater + db_ddladmin; database owner is not needed): re-run " +
                "tools/setup/Deploy-PimUpdateJob.ps1 as an SQL admin (it creates the user and reads it back). Do not add it to the SQL admin group '$g' " +
                "(full server administration; owner decision d4a324be). NOT rolling.")
     [pscustomobject]@{
         message   = $msg
         detail    = $detail
-        errorText = "updater identity $(if ($oid) { $oid } else { '<unknown>' }) cannot log in to $srv -- needs its own db_owner database user (re-run Deploy-PimUpdateJob.ps1), never SQL admin group '$g' (roll refused: schema not verified)"
+        errorText = "updater identity $(if ($oid) { $oid } else { '<unknown>' }) cannot log in to $srv -- needs its own database user (re-run Deploy-PimUpdateJob.ps1), never SQL admin group '$g' (roll refused: schema not verified)"
     }
 }

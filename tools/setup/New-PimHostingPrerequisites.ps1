@@ -101,7 +101,7 @@ param(
     # hangs. The dns-zone-group below registers both, which is why it is used instead of hand-built
     # A records.
     [string]$PrivateDnsResourceGroup,
-    # PRIVATE NETWORK (framework INSTALL-1 item 5, EPS DESIGN §2b): the customer's CENTRAL privatelink zones, as a resource group
+    # PRIVATE NETWORK (framework INSTALL-1 item 5): the customer's CENTRAL privatelink zones, as a resource group
     # id (any subscription). USED, never created or written: a zone that is not there stops this step (nothing is made in its
     # place) and no virtual network link is written -- the zone must already answer inside the VNet. Only the private
     # endpoint's own DNS zone group points at it. Empty = today's behaviour (-PrivateDnsResourceGroup, created when missing).
@@ -110,7 +110,7 @@ param(
     # customer's network resource group, same subscription). The VNet, its subnets and the private endpoints' subnet are read
     # and created there; everything else stays in -ResourceGroupName. Empty = the install's resource group (as before).
     [string]$VnetResourceGroup,
-    # PRIVATE STAYS PRIVATE (INSTALL-1 item 5 / Invardia DESIGN ch 12): with -SqlPrivateEndpoint, the SQL server is created
+    # PRIVATE STAYS PRIVATE (INSTALL-1 item 5): with -SqlPrivateEndpoint, the SQL server is created
     # with public network access DISABLED (an existing one is switched off once its private endpoint exists), and NO
     # firewall rule is written (no AllowAzureServices, no AllowSetupHost). Off = today's behaviour.
     [switch]$SqlPublicAccessDisabled,
@@ -134,6 +134,9 @@ param(
     # a VNet resource. Implied by an internal-only design; the ACA env then reaches its own database
     # inside the VNet, and no deploy host ever needs a path to it.
     [switch]$SqlPrivateEndpoint,
+    # SQLADMIN-SUPPORT-NEVER-1: the database is administered by the install's own SQL setup identity (and its database job), never by
+    # the deploy identity -- the SQL server keeps its public endpoint. Implied when the deploy runs as the Invardia Support app.
+    [switch]$SqlAdminViaJob,
     [string]$AcrAgentPoolName,
     # BUILDPOOL-11G (framework rule 11g): S2 with 0 instances between builds -- each build scales it to 2 and back to 0
     [int]$AcrAgentPoolCount = 0,
@@ -168,8 +171,7 @@ param(
     [string]$SqlAdminGroupName = 'grp-pim-sql-admins',
     # CR5 step 1 (PIM 100.149): the updater job's name, a parameter (today's name is the default), never a literal below
     [string]$UpdateJobName = 'ca-pim-update',
-    # The Invardia Support app's application id -- NEVER added to the SQL admin group (framework SECAUDIT-1a: SQL admin only
-    # just-in-time inside an open support session); the group step only says so. The old name -TroubleshootingAppId still binds.
+    # The Invardia Support app's application id -- NEVER added to the SQL admin group (framework SECAUDIT-1a: database admin rights of its own while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)); the group step only says so. The old name -TroubleshootingAppId still binds.
     [Alias('TroubleshootingAppId')][string]$SupportAppId,
     [switch]$SkipSqlAdminGroup,
     # IMP-49 t -- THIS host's public IP for the setup-host firewall rule. Without it the IP is read from
@@ -385,7 +387,7 @@ if ("$($subObj.tenantId)".Trim() -and "$($subObj.tenantId)".Trim() -ine "$Tenant
 # Graph + ARM callers for the SQL admin group step (_PimSqlAdminGroup.ps1's contract: param($Method, $Path, $Body), throw
 # "<METHOD> <path> -> HTTP <code> : <detail>") -- over the same REST session, never an az context.
 $prereqGraph = { param([string]$Method = 'GET', [string]$Path, [object]$Body)
-    $u = if ($Path -match '^https://') { $Path } else { "https://graph.microsoft.com/v1.0$Path" }
+    $u = if ($Path -match '^https://') { $Path } else { "https://graph.microsoft.com/beta$Path" }
     Invoke-PimSetupRest -Method $Method -Url $u -Body $Body -Resource 'graph' }
 $prereqArm = { param([string]$Method = 'GET', [string]$Path, [object]$Body)
     $u = if ($Path -match '^https://') { $Path } else { "https://management.azure.com$Path" }
@@ -804,7 +806,7 @@ if ($SkipSql) {
         }
         $r = Invoke-PimSqlAdminGroupStep -Graph $inv.Graph -Arm $inv.Arm -TenantId $inv.TenantId -SubscriptionId $SubscriptionId `
                 -ResourceGroup $rg -SqlServerName $sqlSrv -GroupName $SqlAdminGroupName -NoDiscovery -UpdateJobName $UpdateJobName `
-                -SupportAppId $SupportAppId -ExtraMembers $ExtraMembers -Mode converge
+                -SupportAppId $SupportAppId -RefuseIds @("$(if ($signedIn) { $signedIn.supportAppId })") -ExtraMembers $ExtraMembers -Mode converge
         Write-PimSqlAdminGroupReport -Result $r -Indent '         '
         if ($r.ok) { $script:sqlAdminGroupOk = $true; return }
         if ($r.permissionDenied) {
@@ -817,7 +819,18 @@ if ($SkipSql) {
         throw ("the SQL admin group '$SqlAdminGroupName' was NOT converged on $sqlSrv -- see [FAIL] above. The Entra admin is left " +
                "as it was; fix the cause and re-run (every step is idempotent).")
     }
-    if (-not $SqlPrivateEndpoint) {
+    # SQLADMIN-SUPPORT-NEVER-1 (decision 2e3e8e43): the Invardia Support app is never a member of the SQL admin group and never the
+    # server's administrator -- a deploy run as it takes the setup-identity shape (the database job administers the database)
+    $sqlSupportApp = [bool]($signedIn -and "$($signedIn.supportAppId)".Trim())
+    $sqlViaJob = [bool]($SqlPrivateEndpoint -or $SqlAdminViaJob -or $sqlSupportApp)
+    if (-not $sqlViaJob -and -not $signedIn) {
+        # review 2: the deploy application becomes the new server's administrator -- never the Invardia Support app, never one that cannot be read
+        # (the service principal read above, whole: its tags and name)
+        $rfP = Get-PimSetupAppSupportRefusal -Graph { param($Method, $Path, $Body) if ($deploySp) { return @{ value = @($deploySp) } }; throw "its service principal could not be read $global:PimSetupRestLastError" } -AppId $AdminAppId -SupportAppId "$SupportAppId"
+        # 3.1.99 (review 3): one that cannot be READ is refused only when a NEW server would get it as its administrator
+        if ($rfP.refuse -and ($rfP.checked -or -not "$((Get-PimArmSqlServer -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlSrv -ErrorAsNull).id)".Trim())) { throw "REFUSED (the SQL server was not created): $($rfP.reason)" }
+    }
+    if (-not $sqlViaJob) {
         Write-Host "    [6a] sql admin: the DEPLOY SPN at create, then the SQL admin group (external/public SQL)" -ForegroundColor Yellow
         $spName = if ($signedIn) { $signedIn.userName } else { "$($deploySp.displayName)" }
         $sqlId = "$((Get-PimArmSqlServer -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlSrv -ErrorAsNull).id)"
@@ -850,7 +863,7 @@ if ($SkipSql) {
     foreach ($sqlCand in @(Get-PimInstallIdentityCandidates -Role sqlsetup -Token $Token)) {
         if ("$((Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlCand -ErrorAsNull).id)".Trim()) { $sqlUami = $sqlCand; break }
     }
-    Write-Host "    [6a] sql admin identity $sqlUami (private SQL -- the environment administers itself)" -ForegroundColor Yellow
+    Write-Host "    [6a] sql admin identity $sqlUami ($(if ($SqlPrivateEndpoint) { 'private SQL' } else { 'the database job administers the database' }) -- the environment administers itself)" -ForegroundColor Yellow
     try { [void](New-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlUami -Location $Location) } catch { Write-PrereqRestNote $_.Exception.Message }
     $sqlUamiObj  = Get-PimArmIdentity -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $sqlUami -ErrorAsNull
     $sqlUamiId   = "$($sqlUamiObj.id)"
@@ -879,9 +892,10 @@ if ($SkipSql) {
     }
     # The SQL identity MUST be a member: the in-cloud bootstrap job administers the database as it.
     # PIM 100.156 B: the pull identity id-pim-pull (id-pim-<token>) is NOT a member (it only pulls the image).
-    Invoke-PimPrereqSqlAdminGroup -ExtraMembers @(
-        [pscustomobject]@{ objectId = "$sqlUamiOid".Trim();    label = "SQL identity $sqlUami" }
-        [pscustomobject]@{ objectId = "$spOid".Trim();         label = "deploy identity $deployWho" })
+    $sqlExtra = @([pscustomobject]@{ objectId = "$sqlUamiOid".Trim(); label = "SQL identity $sqlUami" })
+    # review 1: -SqlAdminViaJob is set only when the deploy runs as the Support app (signed in, or its certificate in an MSP build)
+    if (-not $sqlSupportApp -and -not $SqlAdminViaJob) { $sqlExtra += [pscustomobject]@{ objectId = "$spOid".Trim(); label = "deploy identity $deployWho" } }
+    Invoke-PimPrereqSqlAdminGroup -ExtraMembers $sqlExtra
     $admin0        = @(Get-PimArmSqlAdmins -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv) | Select-Object -First 1
     $adminNowSid   = "$($admin0.sid)".Trim()
     $adminNowLogin = "$($admin0.login)".Trim()

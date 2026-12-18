@@ -3,7 +3,7 @@
 
 <#
 .SYNOPSIS
-  Gives (or with -Remove takes back) the customer's Invardia Support app its access to this PIM Manager installation: its own read-only database user (the read role pim_support_read) and the time-limited support access module with the level as the consent ('asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open setup support session (at most 8 hours)); asbuilt = start the as-built job (caj-pim-asbuilt) and read the PDFs it writes (troubleshoot and setup include it). The Support app is never made a member of the SQL admin group, never a database owner and never an owner of PIM's app registrations or groups. Every change is read back.
+  Gives (or with -Remove takes back) the customer's Invardia Support app its access to this PIM Manager installation: its own read-only database user (the read role pim_support_read) and the time-limited support access module with the level as the consent ('asbuilt' and 'troubleshoot' read only; 'setup' admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)); asbuilt = start the as-built job (caj-pim-asbuilt) and read the PDFs it writes (troubleshoot and setup include it). The Support app is never made a member of the SQL admin group, never a database owner and never an owner of PIM's app registrations or groups. Every change is read back.
 
 .DESCRIPTION
   §95.2 / GUIDED-INSTALL §4.6; framework SECAUDIT-1a / OPEN-01 (the Support app's standing access is read-only).
@@ -15,7 +15,7 @@
   (SELECT on the product schemas pim and platform, nothing else). It is made by the time-limited support access module,
   installed in the same run (the consent table, the read role, the signed procedures), with this level as the consent:
   troubleshoot  the read-only user, and nothing more -- never admin rights, in or out of a support session.
-  setup         the read-only user; admin rights (db_owner) only inside an open setup support session (at most 8 hours),
+  setup         the read-only user; admin rights (db_owner) while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active),
                 opened and closed by the installation's own support job -- never a standing right.
   asbuilt       (PIM 100.61, framework 8.12) the read-only user (with -SqlServer; consent troubleshoot), and the as-built
                 document: the custom role 'PIM Manager as-built runner (<rg>)' (Microsoft.App/jobs/start/action +
@@ -96,7 +96,7 @@ $null = Start-PimScriptRun -Script 'Grant-PimSupportAccess'
 $script:grantRc = 0
 try {
 
-$G = 'https://graph.microsoft.com/v1.0'
+$G = 'https://graph.microsoft.com/beta'
 # 100.41 (NO-AZ): every token comes from PIM-Rest's ONE token client, PINNED to -TenantId -- never a default context, which
 # on a machine holding several logins is another directory (code audit 2026-10-04). A caller that already set up PIM-Rest's
 # identity keeps it; otherwise sign in: the Invardia Support app's REST session for this tenant, else the person's browser.
@@ -138,9 +138,9 @@ if (-not $Graph) {
     $Graph = {
         param([string]$Method, [string]$Path, $Body)
         $h = @{ Authorization = "Bearer $gTok"; ConsistencyLevel = 'eventual' }
-        # review round 3 (3 / D3) + round 4 (B): EVERY path goes through ConvertTo-PimSupportSqlGraphNextPath -- an absolute URL
-        # only when it is https://graph.microsoft.com/v1.0/... (made relative), a relative '/path' without '..'; anything else
-        # THROWS and the token is never sent. The call is always "$G<relative path>" (pinned to /v1.0/).
+        # EVERY path goes through ConvertTo-PimSupportSqlGraphNextPath -- an absolute URL
+        # only when it is https://graph.microsoft.com/beta/... (made relative), a relative '/path' without '..'; anything else
+        # THROWS and the token is never sent. The call is always "$G<relative path>" (pinned to /beta/, GRAPH-BETA-1).
         $uri = "$G$(& $gsaNextPath -NextLink "$Path")"
         $a = @{ Method = $Method; Uri = $uri; Headers = $h }
         if ($null -ne $Body) { $a['Body'] = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6 -Compress)); $a['ContentType'] = 'application/json; charset=utf-8' }
@@ -183,7 +183,7 @@ function Find-One([string]$Kind, [string]$DisplayName, [string]$Id = '') {
 }
 
 # ---- the support app's service principal in THIS tenant
-# review round 2 M8: -AppId is a GUID (ValidatePattern); the service principal is picked CLIENT-side by its appId
+# -AppId is a GUID (ValidatePattern); the service principal is picked CLIENT-side by its appId
 $sp = @(@((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$([uri]::EscapeDataString("appId eq '$AppId'"))" $null).value) | Where-Object { $_ -and "$($_.appId)" -ieq "$AppId" }) | Select-Object -First 1
 if (-not $sp) { throw "the support app $AppId has no service principal in tenant $TenantId -- run Invardia's New-InvardiaSupportApp.ps1 (admin consent) first" }
 Write-Host "Invardia Support app: $($sp.displayName) ($AppId) -- $(if ($Remove) { 'REMOVE all access' } else { "grant '$Level'" })" -ForegroundColor Cyan
@@ -205,9 +205,12 @@ $earlier = New-Object System.Collections.Generic.List[string]
 foreach ($o in $objects) {
     if (-not $Remove -and $o.what -ne 'SQL admin group') { continue }
     $obj = Find-One $o.kind $o.name $(if ($o.what -eq 'SQL admin group') { $script:gsaSqlAdminGroupId } else { '' })
-    if (-not $obj) { Say "($($o.what) '$($o.name)' does not exist here -- nothing to do)" 'DarkGray'; continue }
-    if ($Remove) {
-        # review round 2 B3 + M6: the owners are read on EVERY page, and "owner removed" is said only after a paged READ-BACK
+    # review 2: -Remove of the SQL admin group goes on to the ONE close also when no group has the name -- the close reads the SQL
+    # server's own administrator (a renamed group, or the Support app itself), so "no such name" is never the proof
+    $closeAnyway = [bool](-not $obj -and $Remove -and $o.what -eq 'SQL admin group')
+    if (-not $obj -and -not $closeAnyway) { Say "($($o.what) '$($o.name)' does not exist here -- nothing to do)" 'DarkGray'; continue }
+    if ($Remove -and $obj) {
+        # the owners are read on EVERY page, and "owner removed" is said only after a paged READ-BACK
         $ownerIds = { @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/$($o.kind)/$($obj.id)/owners?`$select=id" | ForEach-Object { "$($_.id)".ToLowerInvariant() }) }
         $isOwner = $null
         try { $isOwner = (& $ownerIds) -contains "$($sp.id)".ToLowerInvariant() } catch { $problems.Add("the owners of '$($o.name)' could not be read: $((("$($_.Exception.Message)" -split "`n")[0]).Trim()) -- not proven absent") }
@@ -223,28 +226,36 @@ foreach ($o in $objects) {
     # ROLE-ASSIGNABLE-MEMBERS-READ-1 (framework SUPPORT-SQL-JIT-1 "from the member's side", 2026-12-04): the SQL admin group is
     # role-assignable, and its /members list can read 0 entries to the caller while the Support app IS a member. Membership is
     # read from the MEMBER's side (checkMemberObjects, a read-only POST); the list can only ADD a "member", a miss is no proof.
-    $isMember = $null
+    $isMember = $null; $gsch = @{ ok = $true; items = @(); error = '' }
+    if ($obj) {
     try { $cmo = & $Graph 'POST' "/servicePrincipals/$($sp.id)/checkMemberObjects" @{ ids = @("$($obj.id)") }; $isMember = [bool](@(@($cmo.value) | ForEach-Object { "$_".ToLowerInvariant() }) -contains "$($obj.id)".ToLowerInvariant()) } catch { $isMember = $null }
     if ($isMember -ne $true) {
-        # review round 4 (C): the list on EVERY page (the page helper: Graph v1.0 only, a page cap); a failed read is "not proven"
+        # the list on EVERY page (the page helper: Graph v1.0 only, a page cap); a failed read is "not proven"
         try {
             $members = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/groups/$($obj.id)/members?`$select=id" | ForEach-Object { "$($_.id)".ToLowerInvariant() })
             if ($members -contains "$($sp.id)".ToLowerInvariant()) { $isMember = $true }
         } catch { if ($null -eq $isMember) { $problems.Add("SQL admin group '$($o.name)': its member list could not be read either ($((("$($_.Exception.Message)" -split "`n")[0]).Trim())) -- not proven absent") } }
     }
-    # SUPPORT-SQL-JIT-1 "How to check" (review D 3): a PIM-for-Groups assignment / eligibility does not show as a member --
+    # SUPPORT-SQL-JIT-1 "How to check": a PIM-for-Groups assignment / eligibility does not show as a member --
     # read it too (member AND owner)
     $gsch = Get-PimSupportSqlGroupSchedules -Graph $Graph -GroupId "$($obj.id)" -SpObjectId "$($sp.id)"
+    }
     $doClose = [bool]($Remove -and $PSCmdlet.ShouldProcess($o.name, 'remove the Support app''s membership, PIM-for-Groups assignments and ownership'))
-    # review round 2 M5: whenever the close does NOT run (a grant, or -Remove -WhatIf), an unread answer is still said
+    # whenever the close does NOT run (a grant, or -Remove -WhatIf), an unread answer is still said
     if (-not $doClose) {
         if ($null -eq $isMember) { $problems.Add("SQL admin group '$($o.name)': the Support app's membership could not be read from its side (checkMemberObjects) -- not proven absent") }
         if (-not $gsch.ok) { $problems.Add("SQL admin group '$($o.name)': the Support app's PIM-for-Groups assignments could not be read ($($gsch.error)) -- not proven absent") }
     }
     if ($Remove -and $doClose) {
-        # review D (2): ONE close path -- adminRemove, else members/$ref, then the schedules and the owner entry; "removed" is
+        # ONE close path -- adminRemove, else members/$ref, then the schedules and the owner entry; "removed" is
         # said only after the MEMBER side reads "not a member" and the schedules read back empty
-        $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $Graph -SupportAppId $AppId -GroupName "$($o.name)" -GroupId "$($obj.id)"
+        # review 2: with the SQL server named, its own administrator is read too (and says which group it is)
+        $gsaArm = $null
+        if ($Arm) { $gsaArmIn = $Arm; $gsaArm = { param($m, $p, $b) $av = ''; if ("$p" -match '[?&]api-version=([^&]+)') { $av = $Matches[1] }; & $gsaArmIn $m ("$p" -replace '\?api-version=[^&]+$', '') $b $av }.GetNewClosure() }
+        elseif ($global:PIM_SetupRestMode -or "$($global:PIM_ClientId)".Trim()) { $gsaArm = { param($m, $p, $b) Invoke-PimSetupRest -Method $m -Url "https://management.azure.com$p" -Body $b -Resource 'arm' } }
+        $gc = Invoke-PimSupportSqlAdminGroupClose -Graph $Graph -SupportAppId $AppId -GroupName "$(if ($obj -and "$($obj.displayName)".Trim()) { $obj.displayName } else { $o.name })" -GroupId $script:gsaSqlAdminGroupId `
+                  -Arm $gsaArm -SubscriptionId "$SubscriptionId".Trim() -ResourceGroup "$ResourceGroup".Trim() -SqlServerName "$SqlServer".Trim()
+        if ("$($gc.state)" -eq 'unread' -and -not ("$SqlServer".Trim() -and "$SubscriptionId".Trim())) { $gc.detail = "$($gc.detail) Run it again with -SqlServer, -SubscriptionId and -ResourceGroup." }
         if ($gc.ok) { Say "SQL admin group '$($o.name)': $($gc.detail)" 'Green' }
         else { $problems.Add("SQL admin group '$($o.name)': $($gc.detail)") }
     } elseif (-not $Remove -and $isMember -eq $true) {
@@ -258,8 +269,7 @@ foreach ($o in $objects) {
 # ---- OPEN-01 (framework SECAUDIT-1a, Invardia audit item 3): the Support app's ONE standing database right -- its own
 # database user, looked up BY ITS ID (the client id as a SID, never by name, never FROM EXTERNAL PROVIDER), in the read
 # role pim_support_read. Made by the time-limited support access module (Invoke-PimSupportJitInstall), installed in this
-# run with the level as the consent: 'asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open
-# setup support session (at most 8 hours) -- framework SHARED-METHOD-1 pick 6 (2026-12-08): troubleshoot never db_owner.
+# run with the level as the consent: 'asbuilt' and 'troubleshoot' read only; 'setup' admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active) -- framework SHARED-METHOD-1 pick 6 (2026-12-08): troubleshoot never db_owner.
 # No db_owner, no db_datareader, no VIEW DEFINITION from here.
 if (-not $Remove) {
     $readRole = Get-PimSupportJitReadOnlyRole
@@ -276,7 +286,7 @@ if (-not $Remove) {
             $ji = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel $consent -UserName $DbUserName -SetBy 'Grant-PimSupportAccess (installation)'
             $st = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role $readRole -ReadOnly
             if ($ji.ok -and $st.ok) {
-                Say "read-only database access: database user [$($st.userName)] ($(if ($pre.userName) { 'already there' } else { 'created from the client id' })) is in $readRole only (read back); support access consent '$consent'$(if ($consent -eq 'setup') { ' -- admin rights only inside an open setup support session, for at most 8 hours' }). It ends when the Support app is switched off in Microsoft Entra ID, or with -Remove." 'Green'
+                Say "read-only database access: database user [$($st.userName)] ($(if ($pre.userName) { 'already there' } else { 'created from the client id' })) is in $readRole only (read back); support access consent '$consent'$(if ($consent -eq 'setup') { ' -- admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)' }). It ends when the Support app is switched off in Microsoft Entra ID, or with -Remove." 'Green'
                 # what an EARLIER version of this script gave is said, never added again and never widened
                 foreach ($legacyRole in @('db_owner', (Get-PimSupportJitLegacyReadOnlyRole))) {
                     $lr = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role $legacyRole -ReadOnly

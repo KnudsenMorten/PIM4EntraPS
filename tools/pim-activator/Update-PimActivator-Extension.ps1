@@ -674,7 +674,7 @@ if ($Repack -or $PackOnly) {
     # instance), forbids any device-code auth path, asserts the PKCE loopback
     # sign-in is still wired, and refuses to ship a CRX with a real tenant /
     # subscription GUID baked into a shipped file (NOSECRET). This is the
-    # repack/deploy gate called for in REQUIREMENTS.md S16: a drifted id or a
+    # repack/deploy gate called for in PIM S16: a drifted id or a
     # leaked GUID blocks the build BEFORE the master-key sign step runs.
     Write-Step "Pre-flight: source package linter (Test-PimActivatorPackage)"
     $validatorPath = Join-Path $SCRIPT_DIR 'Test-PimActivatorPackage.ps1'
@@ -1024,7 +1024,7 @@ if ($Repack -or $PackOnly) {
     try {
         $rc = Invoke-GitQuiet @('add',$ChannelCrxName,$ChannelXmlName)
         if ($rc -ne 0) { throw "git add in gh-pages clone failed (exit $rc)." }
-        $rc = Invoke-GitQuiet @('-c','user.email=mok@mortenknudsen.net','-c','user.name=Morten Knudsen','commit','-m',"PIM Activator ($Channel) v$newVer")
+        $rc = Invoke-GitQuiet @('-c','user.email=noreply@invardia.com','-c','user.name=PIM Activator release','commit','-m',"PIM Activator ($Channel) v$newVer")
         if ($rc -ne 0) { Write-Warn "git commit reported non-zero exit. Continuing to push (may be no-op if nothing changed)." }
         $rc = Invoke-GitQuiet @('push','origin','gh-pages')
         if ($rc -ne 0) { throw "git push to gh-pages failed (exit $rc). Run 'git push origin gh-pages' inside $GhPagesDir to see the error." }

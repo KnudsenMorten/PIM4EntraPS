@@ -23,7 +23,7 @@ portal only**; those are called out below so nothing here is a fake stub.
 | `power-platform` | powerplatform | Power Platform **environment roles** (Environment Admin / Maker) | Structure built; pairs with the environment-discovery planner; live-validation pending a Power Platform admin SP |
 
 `entra-approle` is the high-leverage one: the *catalog* of 100+ Entra-integrated
-apps (`docs/ENTRA-GROUP-APP-CATALOG.md`) collapses to **this single connector**
+apps collapses to **this single connector**
 for every app whose access is an Entra app role. Finance/HR/SecOps JIT use cases
 that need *app-level* access (get into SAP / ServiceNow / a custom app) are
 covered here.

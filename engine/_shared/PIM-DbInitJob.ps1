@@ -17,6 +17,7 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 function Get-PimDbInitJobEntryPath { return '/app/PIM4EntraPS/tools/pim-engine/dbinit-job-entry.ps1' }
 function Get-PimDbInitIdentityNameDefault { if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { return (Get-PimInstallName -Role dbinitIdentity) }; return 'id-pim-dbinit' }
@@ -131,6 +132,27 @@ function Get-PimDbInitJobSpec {
     $res = @{ location = $Location; properties = $props }
     if (-not $Exists) { $res['identity'] = $identity }
     return @{ ok = $true; reason = ''; env = $envOut; resource = $res }
+}
+
+function Get-PimDbInitLastRun {
+    <#
+      PURE. YEAR-END-ORDER-1 (3.1.99): the newest of the job's executions (ARM), for the proof-by-run. @{ run; proven; reason }.
+      A run without a readable start cannot be placed: when it succeeded it proves nothing, and when it did not it may be the
+      newest one, so then nothing is proven. A run that is still going proves nothing either (its status is not Succeeded).
+    #>
+    param([AllowNull()][object[]]$Executions = @())
+    $runs = @(@($Executions) | Where-Object { $_ } | ForEach-Object {
+        $p = Get-PimDbInitObjField $_ 'properties'
+        [pscustomobject]@{ name = "$(Get-PimDbInitObjField $_ 'name')"; status = "$(Get-PimDbInitObjField $p 'status')"; startTime = (Get-PimDbInitObjField $p 'startTime'); key = (Get-PimTimeSortKey (Get-PimDbInitObjField $p 'startTime')) } })
+    $doubt = @($runs | Where-Object { -not $_.key -and $_.status -ne 'Succeeded' })[0]
+    if ($doubt) { return @{ run = $doubt; proven = $false; reason = "the job's run $($doubt.name) is $($doubt.status) and has no readable start time -- not a proof" } }
+    $last = @($runs | Where-Object { $_.key } | Sort-Object { $_.key } -Descending)[0]
+    if ($last) {
+        if ($last.status -eq 'Succeeded') { return @{ run = $last; proven = $true; reason = '' } }
+        return @{ run = $last; proven = $false; reason = "the job's last run $($last.name) is $($last.status) -- not a proof" }
+    }
+    if ($runs.Count) { return @{ run = $runs[0]; proven = $false; reason = "the job's run $($runs[0].name) has no readable start time -- not a proof" } }
+    return @{ run = $null; proven = $false; reason = '' }
 }
 
 function Get-PimDbInitObjField {
@@ -302,7 +324,7 @@ function Read-PimDbInitAdminMembership {
     $g2 = [guid]::Empty
     if (-not [guid]::TryParse("$PrincipalId".Trim(), [ref]$g2)) { $o.reason = "the job identity's object id is not known"; return $o }
     if (-not $Graph) { $o.reason = 'Microsoft Graph was not asked'; if ($pt) { $o.adminIsGroup = $true }; return $o }
-    # 2026-11-04 (merge review): an admin set over REST can carry NO principalType (a test install after its admin move) -- then ask Graph
+    # 2026-11-04: an admin set over REST can carry NO principalType (a test install after its admin move) -- then ask Graph
     # whether the admin's object id IS a group (read), instead of reporting the type as unreadable.
     if (-not $pt) {
         try { $gg = & $Graph "/groups/$sid`?`$select=id"; if ("$(Get-PimDbInitObjField $gg 'id')".Trim() -ieq $sid) { $pt = 'Group' } }
@@ -311,7 +333,7 @@ function Read-PimDbInitAdminMembership {
     }
     $o.adminIsGroup = $true
     try {
-        # 2026-11-04 (merge review): read from the MEMBER's side. The group's own member list hides service principals from
+        # 2026-11-04: read from the MEMBER's side. The group's own member list hides service principals from
         # some callers (a test install 2026-11-04: 0 members listed while the member side showed it; also 2026-10-18) -- a false "not a
         # member" would be reported as missing, which is worse than unknown.
         $path = "/servicePrincipals/$PrincipalId/memberOf/microsoft.graph.group" + '?$select=id&$top=999'
@@ -487,12 +509,12 @@ function Invoke-PimDbInitJobConverge {
             if ($null -eq $mem.inAdminGroup -and $mem.adminIsGroup -ne $false) {
                 try {
                     $ex = & $Arm 'GET' "$rg/providers/Microsoft.App/jobs/$($o.jobName)/executions?$aca" $null
-                    $last = @(@($ex.value) | Where-Object { $_ } | Sort-Object { "$($_.properties.startTime)" } -Descending)[0]
-                    if ($last -and "$($last.properties.status)" -eq 'Succeeded') {
+                    $lr = Get-PimDbInitLastRun -Executions @($ex.value); $last = $lr.run
+                    if ($lr.proven) {
                         $o.inAdminGroup = $true; $o.adminIsGroup = $true
-                        $o.membershipReason = "proven by the job's run $($last.name) (Succeeded $("$($last.properties.startTime)")): its identity has no database user of its own, so it signed in through the SQL admin group"
+                        $o.membershipReason = "proven by the job's run $($last.name) (Succeeded $("$($last.startTime)")): its identity has no database user of its own, so it signed in through the SQL admin group"
                         & $add 'info' $o.membershipReason
-                    } elseif ($last) { $o.membershipReason = "$($mem.reason); the job's last run $($last.name) is $("$($last.properties.status)") -- not a proof" }
+                    } elseif ($last) { $o.membershipReason = "$($mem.reason); $($lr.reason)" }
                     else { $o.membershipReason = "$($mem.reason); the job has not run yet -- the first run (after the Support app reads the membership back) proves it" }
                 } catch { }
             }
@@ -519,4 +541,40 @@ function Update-PimDbInitResultImage {
     $s = Get-PimDbInitSetupState -Result $Result
     $Result.state = $s.dbJob; $Result.detail = $s.dbJobDetail
     return $Result
+}
+
+function Invoke-PimDbInitOldUpdaterPrune {
+    <#
+      UPDATER-OLD-USER-OWNER-1 (3.1.97 review): the updater takes the OLD updater user out of the database job's SETTINGS
+      (PIM_DBINIT_PRINCIPALS / PIM_DBINIT_SQL_ACCESS), so no later run of that job makes ca-pim-update again. Only when this updater is in
+      the database as id-pim-updater AND the old job is proven gone (-OldJob gone; self / there / unknown = nothing is written). Every other
+      entry and field stays. No right, no SQL, no start of the job. One write, read back by -SetEnv (Set-PimAcaJobEnvValues). Never throws.
+      Returns { state = none | pruned | failed; detail }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$JobName,
+          [AllowEmptyString()][string]$SelfUser = '', [AllowEmptyString()][string]$OldJob = '',
+          [scriptblock]$SetEnv = { param($s, $r, $j, $v) [void](Set-PimAcaJobEnvValues -SubscriptionId $s -ResourceGroup $r -JobName $j -Values $v) })
+    $old = 'ca-pim-update'
+    if ("$SelfUser".Trim() -ine 'id-pim-updater') { return [pscustomobject]@{ state = 'none'; detail = 'the updater is not in the database as id-pim-updater' } }
+    if ("$OldJob" -ne 'gone') { return [pscustomobject]@{ state = 'none'; detail = "the old updater job is not proven gone ($OldJob)" } }
+    try {
+        $job = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${JobName}?api-version=2025-01-01" $null
+        $vals = @{}; foreach ($c in @($job.properties.template.containers)) { foreach ($e in @($c.env)) { if ($e) { $vals["$($e.name)"] = "$($e.value)" } } }
+        $set = [ordered]@{}
+        if ("$($vals['PIM_DBINIT_PRINCIPALS'])".Trim()) {
+            $parsed = "$($vals['PIM_DBINIT_PRINCIPALS'])" | ConvertFrom-Json
+            $all = @($parsed | ForEach-Object { $_ } | Where-Object { $_ }); $keep = @($all | Where-Object { "$($_.name)".Trim() -ine $old })
+            if ($keep.Count -ne $all.Count) { $set['PIM_DBINIT_PRINCIPALS'] = $(if ($keep.Count) { ConvertTo-Json -Compress -Depth 5 -InputObject $keep } else { '[]' }) }
+        }
+        if ("$($vals['PIM_DBINIT_SQL_ACCESS'])".Trim()) {
+            $acc = "$($vals['PIM_DBINIT_SQL_ACCESS'])" | ConvertFrom-Json
+            if ("$($acc.updaterUserName)".Trim() -ieq $old) {
+                $a2 = [ordered]@{}; foreach ($p in $acc.PSObject.Properties) { if ($p.Name -notin @('updaterUserName', 'updaterAppId')) { $a2[$p.Name] = $p.Value } }
+                $set['PIM_DBINIT_SQL_ACCESS'] = (ConvertTo-Json -Compress -Depth 5 -InputObject $a2)
+            }
+        }
+        if (-not $set.Count) { return [pscustomobject]@{ state = 'none'; detail = "$JobName does not name $old" } }
+        & $SetEnv $SubscriptionId $ResourceGroup $JobName $set
+        return [pscustomobject]@{ state = 'pruned'; detail = "$old taken out of the settings of $JobName ($(@($set.Keys) -join ', '), read back)" }
+    } catch { return [pscustomobject]@{ state = 'failed'; detail = "$old could not be taken out of the settings of $JobName ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
 }

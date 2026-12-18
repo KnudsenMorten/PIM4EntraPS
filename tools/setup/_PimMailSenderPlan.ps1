@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  PURE decision cores for the mail send right (REQUIREMENTS 65.11). No network, no state.
+  PURE decision cores for the mail send right (PIM 65.11). No network, no state.
 
 .DESCRIPTION
   Operator decision 2026-09-13: the HOSTED engine sends as its MANAGED IDENTITY. The scoped
@@ -56,7 +56,7 @@ function Get-PimJobManagedIdentityPrincipalId {
     if ($ua.Count -eq 1 -and $ua[0].principalId) {
         # With a user-assigned identity ONLY and no client id, IDENTITY_ENDPOINT issues no token
         # (BUG-76), so the engine cannot send at all -- named, not papered over.
-        return [pscustomobject]@{ principalId = ''; kind = ''; reason = "the job has only a user-assigned identity ($($ua[0].clientId)) and no PIM_ManagedIdentityClientId -- the engine gets no managed-identity token (BUG-76); set PIM_ManagedIdentityClientId on the job first" }
+        return [pscustomobject]@{ principalId = ''; kind = ''; reason = "the job has only a user-assigned identity ($($ua[0].clientId)) and no PIM_ManagedIdentityClientId -- the engine gets no managed-identity token; set PIM_ManagedIdentityClientId on the job first" }
     }
     return [pscustomobject]@{ principalId = ''; kind = ''; reason = 'the job has no managed identity' }
 }
@@ -800,7 +800,7 @@ function New-PimMailSenderExoPlan {
 }
 
 # =============================================================================================
-# 2026-09-18 (REQUIREMENTS §33.25 BUG-166 / BUG-167, §33.23 IMP-31). The same script failed partway on
+# 2026-09-18 (§33.25 BUG-166 / BUG-167, §33.23 IMP-31). The same script failed partway on
 # TWO customer tenants, three times, from ONE pattern: a transient failure on a READ silently became a
 # wrong PLAN. The decisions below separate "absent" from "could not read" and "already there" from
 # "failed", so the script can be idempotent by construction and the rules are provable offline.
@@ -1034,7 +1034,7 @@ function New-PimMailSenderSetupCheck {
 
 function New-PimMailSenderAddressRecord {
     <#
-      PURE (INSTALL-FIX, REQUIREMENTS 100.25 item 4). The record Initialize-PimMailSender stores in pim.Settings
+      PURE (INSTALL-FIX, PIM 100.25 item 4). The record Initialize-PimMailSender stores in pim.Settings
       'MailSenderAddress': the mailbox's PRIMARY SMTP address -- what the customer chose (name@their domain) -- next to the
       MailSender it belongs to (the mailbox's UPN, BUG-296: what Microsoft Graph sends by, often on the initial domain).
       PIM Manager and the end-of-install check SHOW the address with the UPN as detail, and only while 'sender' is still
@@ -1120,7 +1120,7 @@ function Resolve-PimDeployMailSignedIn {
                             [string[]]$PersonRoleTemplateIds = @(), [bool]$PersonExoToken = $false)
     $cmd = New-PimMailSenderCommand -TenantId $TenantId -ManagedIdentityObjectId $ManagedIdentityObjectId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup `
                -TickJobName $TickJobName -ManagerAppName $ManagerAppName -SqlServerFqdn $SqlServerFqdn
-    # REQUIREMENTS 100.77: plain text (this window / the install log) -- the doc page is ONE line UNDER the two command lines.
+    # PIM 100.77: plain text (this window / the install log) -- the doc page is ONE line UNDER the two command lines.
     $after = @(
         '  DO IT AFTERWARDS (no certificate): PIM Manager > Get Started > Mail sender -- choose Shared mailbox (it prints this',
         '  command with the values filled in: an Exchange or Global Administrator runs it and signs in in the browser) or SMTP relay:') +

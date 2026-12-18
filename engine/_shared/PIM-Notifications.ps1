@@ -6,7 +6,7 @@ if (-not (Get-Command New-PimMailDocument -ErrorAction SilentlyContinue)) { . (J
 if (-not (Get-Command Get-PimAudienceLink -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailNotifications.ps1') }
 if (-not (Get-Command Invoke-PimGetStartedReminder -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GetStartedReminder.ps1') }
 <#
-  PIM4EntraPS -- notification BATCH logic (REQUIREMENTS §12): pure aggregation +
+  PIM4EntraPS -- notification BATCH logic (§12): pure aggregation +
   render-prep for the four notification features, plus the secure ServiceNow->Manager
   inbound intake broker. NO network here -- every function is a pure transform
   (events/rows/now -> tokens / decision / store record) so the whole batch is unit
@@ -16,7 +16,7 @@ if (-not (Get-Command Invoke-PimGetStartedReminder -ErrorAction SilentlyContinue
   Dot-sourced by PIM-Functions.psm1 (after PIM-Approvals.ps1 / PIM-Lifecycle.ps1 /
   PIM-ChangeQueue.ps1) and standalone by the scheduler / pim-manager.
 
-  TWO-APPROVAL MODEL (REQUIREMENTS §25, §12):
+  TWO-APPROVAL MODEL (§25, §12):
     The engine notifies on DELEGATION / ASSIGNMENT lifecycle only (new admin, new
     delegation, removal, daily summary of those, delegation-approval escalation).
     ACTIVATION emails are Entra-PIM-native and are NEVER produced here. The

@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Gives the Invardia Support app its read-only access to the database of an existing PIM Manager installation: its own database user (created from the application's client id) in the read role pim_support_read, and the support access step that gives admin rights only inside an open support session. Run once per installation; -WhatIf shows it first.
+  Gives the Invardia Support app its read-only access to the database of an existing PIM Manager installation: its own database user (created from the application's client id) in the read role pim_support_read, and the support access step that gives admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). Run once per installation; -WhatIf shows it first.
 
 .DESCRIPTION
-  PIM REQUIREMENTS 100.116 (framework 4.1b, SECAUDIT-1a). A new installation does this by itself when a Support app is
+  PIM 100.116 (framework 4.1b, SECAUDIT-1a). A new installation does this by itself when a Support app is
   named. This script brings an EXISTING installation to the same state. It changes nothing else, and it leaves the SQL
   server's administrator and its firewall exactly as it found them.
 
@@ -14,27 +14,29 @@
        it. A membership an earlier version gave is shown as a WARNING and left as found.
     3. Opens the firewall rule 'AllowSetupHost' for this machine's public address, when it is not there. A rule that
        is already there for another address stops the run (another setup may be using it); nothing is changed.
-    4. Signs in to the database as you. When the database refuses AND this window is the Invardia Support app's
-       session, the Support app is made the server's administrator FOR THIS STEP, and the script waits until a
-       database sign-in answers.
+    4. Signs in to the database as you (a member of the SQL admin group). When this window is the Invardia Support
+       app's session, the step ALWAYS runs through the installation's OWN database job instead (the same one-time job
+       as Invoke-PimSupportSqlAccessJob.ps1, with the identity of the installation's database job), whatever the
+       Support app's own sign-in would answer. The Support app is never made the server's administrator or a member of
+       the SQL admin group, and runs no database step as itself. When the installation has no usable database job, the
+       script stops, changes nothing and says what to do. In that session -ConsentLevel is refused: the consent level
+       is the customer's (the level already recorded is used, troubleshoot when none).
     5. Installs the support access step with the consent level (-ConsentLevel; without it the level already recorded,
        else troubleshoot): the database user from the Support app's client id when no user has that id (an existing
        user of the Support app is reused whatever its name), in pim_support_read only. Reads it back. A database owner
        role an earlier version gave is shown as a WARNING and left as found; it is never added.
-    6. ALWAYS, also after a failed step: puts the server's administrator back exactly as read and reads it back;
-       removes the firewall rule it opened and reads that back.
+    6. ALWAYS, also after a failed step: removes the firewall rule it opened and reads that back. The server's
+       administrator is never changed.
     7. Proof: in a Support session, a new database sign-in as the Support app. Otherwise it says "not checked" and
        why; the evidence is then the user and its role, read back.
   Prints "before" and "after", and what it restored.
 
-  Admin rights: consent 'setup' lets Invardia support open a support session (at most 8 hours) that adds the database
-  owner role until its end; consent 'troubleshoot' is read-only. Outside a session the Support app reads only.
+  Admin rights: consent 'setup' adds the database owner role while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active); consent 'troubleshoot' is read-only. Otherwise the Support app reads only.
 
   Sign-in: the Invardia Support app's session open in this window, otherwise your own browser sign-in. No Azure CLI,
   no PowerShell module, no secret on the command line. Every token is pinned to -TenantId.
 
-  Exit codes: 0 done (warnings allowed); 1 not done (the reason and the next step are printed); 2 the server's
-  administrator could NOT be put back -- the exact values to set by hand are printed.
+  Exit codes: 0 done (warnings allowed); 1 not done (the reason and the next step are printed).
 
 .EXAMPLE
   .\Grant-PimSupportSqlAccess.ps1 -TenantId <tenant id> -SubscriptionId <subscription id> -ResourceGroup rg-pim -SqlServerName sql-pim-contoso -SupportAppId <Invardia Support app client id> -WhatIf
@@ -44,9 +46,12 @@
   Requirements:
     PowerShell: 7.0 or later (pwsh). Windows PowerShell 5.1 is not supported.
     Role: SQL Server Contributor (or Contributor / Owner) on the PIM SQL server or its resource group (Azure); a
-          database owner -- a member of the SQL admin group or the server's Microsoft Entra administrator.
+          database owner -- a member of the SQL admin group or the server's Microsoft Entra administrator. In the
+          Invardia Support app's session: Contributor on the installation's resource group (the one-time database job)
+          and, to show the job's log lines, Log Analytics Reader (optional).
     Hosts: login.microsoftonline.com, management.azure.com, graph.microsoft.com, *.database.windows.net (port 1433),
-           api.ipify.org (this machine's public address, unless -SetupHostIp is given)
+           api.ipify.org (this machine's public address, unless -SetupHostIp is given), api.loganalytics.io (the
+           database job's log lines, Support session only)
 
 .LINK
   https://invardia.com/docs/pim/scripts/Grant-PimSupportSqlAccess/
@@ -66,15 +71,17 @@ param(
     [string]$SqlAdminGroupName = 'grp-pim-sql-admins',
     # this machine's public address for the firewall rule; without it the address is read from api.ipify.org
     [ValidatePattern('^$|^\d{1,3}(\.\d{1,3}){3}$')][string]$SetupHostIp = '',
-    [ValidateRange(20, 1800)][int]$SignInWaitSeconds = 300,
-    # the consent level recorded with the read-only user: troubleshoot (read only) or setup (admin only inside an open
-    # support session); without it the level already recorded on this installation, else troubleshoot
+    # the consent level recorded with the read-only user: troubleshoot (read only) or setup (admin while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)); without it the level already recorded on this installation, else troubleshoot
     [ValidateSet('', 'troubleshoot', 'setup')][string]$ConsentLevel = '',
     # --- test seams (tests/Test-PimSupportSqlAccess.ps1); omit them for a real run ---
     [scriptblock]$Arm,
     [scriptblock]$Graph,
     [scriptblock]$Sql,
-    [scriptblock]$Sleep
+    [scriptblock]$Sleep,
+    # the installation's own database job (SQLADMIN-SUPPORT-NEVER-1): { param([string]$ConsentLevel) } -> Invoke-PimSupportSqlJobGrant's result
+    [scriptblock]$DatabaseJob,
+    # marks the seam run as the Support app's session (tests only; a real run reads the session from the sign-in)
+    [switch]$AsSupportSession
 )
 
 #Requires -Version 7.0
@@ -89,6 +96,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimSignedIn.ps1')                        # the sign-in rule: the Support session, else the browser
 . (Join-Path $PSScriptRoot '_PimSupportSqlAccess.ps1')
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SupportJit.ps1')   # OPEN-01: the support access step (the read role, the consent)
+. (Join-Path $PSScriptRoot '_PimSupportSqlJob.ps1')                   # SQLADMIN-SUPPORT-NEVER-1: the installation's own database job (a Support session)
 $null = Start-PimScriptRun -Script 'Grant-PimSupportSqlAccess'
 $script:gssRc = 1
 try {
@@ -113,8 +121,10 @@ $app = "$SupportAppId".Trim().ToLowerInvariant()
 if (-not $app) { $app = $sessionApp }
 if (-not $app) { throw 'Grant-PimSupportSqlAccess: pass -SupportAppId <the Invardia Support app''s client id> (it is only known by itself in the Support app''s own session). Nothing was touched.' }
 if ($sessionApp -and $sessionApp -ne $app) { throw "Grant-PimSupportSqlAccess: this window is the session of the Support app $sessionApp, but -SupportAppId names $app -- REFUSED (the right would go to another application). Nothing was touched." }
-$isSupportSession = [bool]($sessionApp -and $sessionApp -eq $app)
+$isSupportSession = [bool](($sessionApp -and $sessionApp -eq $app) -or ($AsSupportSession -and $Arm -and $Graph))
 Write-Host "  Invardia Support app: $app$(if ($isSupportSession) { ' (this window is its session)' })" -ForegroundColor DarkGray
+# review 3.1.97: the consent level is the CUSTOMER's -- the Invardia Support app never sets it from its command line
+if ($isSupportSession -and "$ConsentLevel".Trim()) { throw "Grant-PimSupportSqlAccess: REFUSED -- the consent level is the customer's: set it in PIM Manager. In the Invardia Support app's session -ConsentLevel is not taken (the level already recorded is used, troubleshoot when none); run again without it. Nothing was touched." }
 
 # ---- the callers (REST / .NET only) ---------------------------------------------------------------------------------
 # PLAIN scriptblocks over script-level functions, never a bound closure: a closure runs in its own module scope and
@@ -144,8 +154,40 @@ function Invoke-GssSqlScalar {
     try { $cmd = $c.CreateCommand(); $cmd.CommandText = $Query; $cmd.CommandTimeout = 60; return $cmd.ExecuteScalar() } finally { $c.Close() }
 }
 if (-not $Arm) { $Arm = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-GssRest -Base 'https://management.azure.com' -Resource 'https://management.azure.com' -Method $Method -Path $Path -Body $Body } }
-if (-not $Graph) { $Graph = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-GssRest -Base 'https://graph.microsoft.com/v1.0' -Resource 'https://graph.microsoft.com' -Method $Method -Path $Path -Body $Body } }
+if (-not $Graph) { $Graph = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-GssRest -Base 'https://graph.microsoft.com/beta' -Resource 'https://graph.microsoft.com' -Method $Method -Path $Path -Body $Body } }
 if (-not $Sql) { $Sql = { param([string]$Query) Invoke-GssSqlScalar -Query $Query } }
+function Get-GssLogLines {
+    # The console lines of one execution of the database job, from the environment's Log Analytics workspace. A read only.
+    param([string]$WorkspaceId, [string]$Execution)
+    $q = Get-PimSupportSqlJobLogQuery -Execution $Execution
+    $r = Invoke-GssRest -Base 'https://api.loganalytics.io' -Resource 'https://api.loganalytics.io' -Method 'POST' -Path "/v1/workspaces/$WorkspaceId/query" -Body @{ query = $q; timespan = 'P1D' }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($tb in @(@($r.tables) | Select-Object -First 1)) {
+        $at = 0; $cols = @($tb.columns)
+        for ($i = 0; $i -lt $cols.Count; $i++) { if ("$($cols[$i].name)" -eq 'Log_s') { $at = $i } }
+        foreach ($row in @($tb.rows)) { $out.Add("$(@($row)[$at])") }
+    }
+    return @($out.ToArray())
+}
+function Invoke-GssDatabaseJob {
+    # SQLADMIN-SUPPORT-NEVER-1: the support access step through the installation's OWN database job (ca-pim-dbinit, else
+    # caj-pim-dbinit) -- the route Invoke-PimSupportSqlAccessJob.ps1 and the guided install take in a Support session. The
+    # job is planned from that job's identity; no identity gets a new right. No usable job: its problems, nothing changed.
+    param([string]$ConsentLevel)
+    $tpl = 'ca-pim-dbinit'
+    foreach ($tn in @('ca-pim-dbinit', 'caj-pim-dbinit')) {
+        $found = $null
+        try { $found = & $script:gssArm 'GET' "/subscriptions/$($script:gssSub)/resourceGroups/$($script:gssRg)/providers/Microsoft.App/jobs/${tn}?api-version=$(Get-PimSupportSqlJobAcaApi)" $null } catch { $found = $null }
+        if ($found) { $tpl = $tn; break }
+    }
+    $ja = @{ Arm = $script:gssArm; Graph = $script:gssGraph; Logs = { param([string]$WorkspaceId, [string]$Execution) Get-GssLogLines -WorkspaceId $WorkspaceId -Execution $Execution }
+             SubscriptionId = $script:gssSub; ResourceGroup = $script:gssRg; SupportAppId = $script:gssApp; TemplateJobName = $tpl; DbUserName = $script:gssDbUser
+             Mode = 'standing'; ConsentLevel = "$ConsentLevel"; OpenedBy = "Invardia Support app $($script:gssApp)"; SupportSession = $true }
+    if ($script:gssSleep) { $ja['Sleep'] = $script:gssSleep }
+    return (Invoke-PimSupportSqlJobGrant @ja)
+}
+$script:gssArm = $Arm; $script:gssGraph = $Graph; $script:gssSub = $sub; $script:gssRg = $ResourceGroup; $script:gssApp = $app; $script:gssDbUser = $DbUserName; $script:gssSleep = $Sleep
+if (-not $DatabaseJob) { $DatabaseJob = { param([string]$ConsentLevel) Invoke-GssDatabaseJob -ConsentLevel $ConsentLevel } }
 
 $whatIfOnly = -not $PSCmdlet.ShouldProcess("SQL server $srv, database $SqlDatabase", "give the Invardia Support app $app its read-only database access (database user in pim_support_read only; no database owner role, no SQL admin group membership)")
 $ip = "$SetupHostIp".Trim()
@@ -155,7 +197,7 @@ if (-not $ip -and -not $whatIfOnly) {
 }
 $ga = @{ Arm = $Arm; Graph = $Graph; Sql = $Sql; TenantId = $tid; SubscriptionId = $sub; ResourceGroup = $ResourceGroup; SqlServerName = $srv; SqlDatabase = $SqlDatabase
          SupportAppId = $app; SessionIsSupportApp = $isSupportSession; DbUserName = $DbUserName; SqlAdminGroupName = $SqlAdminGroupName; HostIp = $ip
-         SignInWaitSeconds = $SignInWaitSeconds; ConsentLevel = $ConsentLevel; WhatIfOnly = $whatIfOnly }
+         DatabaseJob = $DatabaseJob; ConsentLevel = $ConsentLevel; WhatIfOnly = $whatIfOnly }
 if ($Sleep) { $ga['Sleep'] = $Sleep }
 $r = Invoke-PimSupportSqlAccessGrant @ga
 
@@ -163,11 +205,10 @@ foreach ($w in @($r.warnings)) { Write-Host "  WARNING: $w" -ForegroundColor Yel
 foreach ($p in @($r.problems)) { Write-Host "  NOT DONE: $p" -ForegroundColor Red }
 Write-Host ''
 if ($r.whatIf) { Write-Host "RESULT: preview only -- nothing was changed$(if (@($r.problems).Count) { ' (see NOT DONE above)' })." -ForegroundColor DarkYellow }
-elseif ($r.exit -eq 2) { Write-Host 'RESULT: THE ADMINISTRATOR WAS NOT PUT BACK -- set it by hand now (the values are above).' -ForegroundColor Red }
-elseif ($r.exit -ne 0) { Write-Host "RESULT: NOT DONE$(if ($r.swapped) { ' -- the administrator is back exactly as read' })." -ForegroundColor Red }
+elseif ($r.exit -ne 0) { Write-Host "RESULT: NOT DONE -- the server's administrator was not touched$(if ($r.viaJob -and $r.job -and $r.job.jobCreated) { $(if ($r.job.jobRemoved) { '; the one-time database job was removed' } else { '; THE ONE-TIME DATABASE JOB IS STILL THERE (see above)' }) })." -ForegroundColor Red }
 else {
     $proof = if ("$($r.proof.state)" -eq 'proven') { 'proven by a database sign-in as the Support app' } else { "the user and its role were read back; a sign-in as the Support app was not checked ($($r.proof.detail))" }
-    Write-Host "RESULT: done$(if (@($r.warnings).Count) { " with $(@($r.warnings).Count) warning(s)" }) -- database user [$($r.user.userName)] in pim_support_read (read-only), consent '$($r.user.consented)'; $proof.$(if ($r.swapped) { ' The administrator is back exactly as read.' })" -ForegroundColor Green
+    Write-Host "RESULT: done$(if (@($r.warnings).Count) { " with $(@($r.warnings).Count) warning(s)" }) -- database user [$($r.user.userName)] in pim_support_read (read-only), consent '$($r.user.consented)'; $proof.$(if ($r.viaJob) { " Made by the installation's own database job; the server's administrator was not touched." })" -ForegroundColor Green
     Write-Host '  The customer ends this access by switching the Invardia Support app off in Microsoft Entra ID (or Grant-PimSupportAccess.ps1 -Remove).' -ForegroundColor DarkGray
 }
 $script:gssRc = [int]$r.exit

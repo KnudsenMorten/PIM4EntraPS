@@ -42,7 +42,7 @@ What keeps those rights in check:
   which runs as the engine's identity, starts one normal engine run, usually within a minute. If the wake queue cannot
   be used, the next scheduled run picks the change up, within about five minutes.
 - Database: its own role (pim_web), with no right to change the schema.
-- Each update removes any right the portal's identity should not hold, where it can, and reports the rest.
+- Each update checks the portal's rights against this list, takes away what does not belong there and reports the result.
 
 ## Mail
 

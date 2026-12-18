@@ -1,7 +1,7 @@
 ﻿<#
   PIM4EntraPS -- "deploy everything" core (the PURE, fully-testable decision brain behind the
   ONE-SHOT full-solution stand-up/update orchestrator tools/setup/Invoke-PimDeployAll.ps1).
-  REQUIREMENTS.md sec.3 (Setup / Deploy) -- the "one-shot deploy everything" item.
+  PIM sec.3 (Setup / Deploy) -- the "one-shot deploy everything" item.
 
   This file only DECIDES + RENDERS PLANS. No az calls, no HTTP, no PowerShell modules, no git,
   no file writes, no SQL. The thin orchestrator (tools/setup/Invoke-PimDeployAll.ps1) gathers
@@ -50,7 +50,7 @@ function Get-PimDeployStepCatalog {
       order -- it walks THIS list. Order is load-bearing: identity/grants before prereq, prereq before
       the image (az acr build needs the registry), the image before infra (infra pins its digest),
       infra before schema, schema before code, code before verify; rollback is verify-driven.
-      -Enrollment (framework 8.6 "SINGLE-TENANT enrollment too"; PIM REQUIREMENTS 99): the deploy was given an Invardia
+      -Enrollment (framework 8.6 "SINGLE-TENANT enrollment too"; PIM 99): the deploy was given an Invardia
       enrollment key. Two steps are added -- 'enroll' FIRST (the claim: environment, licence, install key) and 'licence'
       after 'features' (the store exists; the containers that 'code' rolls boot licensed). Without it the catalog is
       exactly the list below, step for step.

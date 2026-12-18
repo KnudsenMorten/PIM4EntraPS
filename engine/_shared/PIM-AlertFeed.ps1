@@ -1,8 +1,8 @@
 ﻿# IMP-02: the locale-safe stamp reader. Loaded defensively so this file stays correct
 # when a test dot-sources it on its own (PIM-Functions.psm1 also loads it up front).
-if (-not (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
 <#
-  PIM4EntraPS -- ALERT FEED + recorded-send proof (REQUIREMENTS §26c / §28 [H2] +
+  PIM4EntraPS -- ALERT FEED + recorded-send proof (§26c / §28 [H2] +
   the [M5] residual: "stays open until the notify path proves a recorded send").
 
   The PUSH side of the dashboard. Two things were missing under the alerting work:
@@ -35,7 +35,7 @@ Set-StrictMode -Off
 # Canonical event types the feed understands (mirrors the Manager's
 # $script:PimAlertEventCatalog -- kept here so the engine/scheduler can validate
 # an event name without loading the Manager).
-$script:PimAlertFeedEventCatalog = @('engine-failure','drift','expiring-access','break-glass','coverage','target-missing','pending-uncommitted','customer-ca-cert')   # 'customer-ca-cert': CUSTOMER-TRUST-LAYER-1; 'coverage': REQ-I + REQ-U; 'target-missing': §79.1
+$script:PimAlertFeedEventCatalog = @('engine-failure','drift','expiring-access','break-glass','coverage','target-missing','pending-uncommitted','customer-ca-cert','sign-in-proof')   # 'customer-ca-cert': CUSTOMER-TRUST-LAYER-1; 'coverage': REQ-I + REQ-U; 'target-missing': §79.1
 
 function Get-PimAlertFeedField {
     # Read a field from a hashtable OR a PSObject, returning '' when absent. (Same

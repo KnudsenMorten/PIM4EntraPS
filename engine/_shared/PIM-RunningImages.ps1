@@ -54,12 +54,25 @@ function Get-PimRunningImages {
             $dg = if ($res -and "$($res.digest)" -match '^sha256:[0-9a-f]{64}$') { "$($res.digest)" } elseif ($ref.digest -match '^sha256:[0-9a-f]{64}$') { $ref.digest } else { '' }
             if ($dg) { $item['digest'] = $dg }
             if ($res -and "$($res.dotnet)" -match '^\d+\.\d+\.\d+$') { $item['dotnet'] = "$($res.dotnet)" }
+            if ($res -and "$($res.commit)" -cmatch '^[0-9a-f]{7,40}$') { $item['commit'] = "$($res.commit)" }
             $item['readUtc'] = $read
             $out.Add([pscustomobject]$item)
             if ($out.Count -ge $Max) { return @($out.ToArray()) }
         }
     }
     return @($out.ToArray())
+}
+
+function Get-PimImageConfigCommit {
+    <# PURE. HEARTBEAT-FIELDS v10: the source commit an image was BUILT from = its OCI label org.opencontainers.image.revision (7-40 lower-case hex),
+       '' when the image carries none or something else (never a guess). -Config: the parsed image configuration. #>
+    param([AllowNull()][object]$Config)
+    $l = $null; if ($Config -and $Config.config) { $l = $Config.config.Labels }
+    if ($null -eq $l) { return '' }
+    $p = $l.PSObject.Properties['org.opencontainers.image.revision']
+    $v = "$(if ($p) { $p.Value })".Trim()
+    if ($v -cmatch '^[0-9a-f]{7,40}$') { return $v }
+    return ''
 }
 
 function Resolve-PimRegistryImage {
@@ -85,7 +98,7 @@ function Resolve-PimRegistryImage {
         if (-not $ref.tag) { throw "no tag and no digest: $Image" }
         $dg = "$((Invoke-RestMethod -Method GET -Uri "https://$ls/acr/v1/$repo/_tags/$($ref.tag)" -Headers $h -TimeoutSec 60).tag.digest)".ToLowerInvariant()
     }
-    $dotnet = ''
+    $dotnet = ''; $commit = ''
     try {
         # a vendor media type comes back as bytes / text, not parsed (ConvertFrom-PimRegistryBody, PIM-RegistryPrune.ps1)
         $man = Invoke-RestMethod -Method GET -Uri "https://$ls/v2/$repo/manifests/$dg" -Headers $h -TimeoutSec 60
@@ -97,8 +110,9 @@ function Resolve-PimRegistryImage {
         $envs = @($cfg.config.Env)
         $v = @($envs | Where-Object { "$_" -like 'ASPNET_VERSION=*' }) + @($envs | Where-Object { "$_" -like 'DOTNET_VERSION=*' })
         if ($v.Count) { $dotnet = ("$($v[0])" -split '=', 2)[1] }
-    } catch { $dotnet = '' }
-    $res = @{ digest = $dg; dotnet = $dotnet }
+        $commit = Get-PimImageConfigCommit -Config $cfg
+    } catch { $dotnet = ''; $commit = '' }
+    $res = @{ digest = $dg; dotnet = $dotnet; commit = $commit }
     $script:PimRunningImageCache[$Image] = $res
     return $res
 }

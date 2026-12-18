@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Auth / Identity diagnostics for PIM4EntraPS (REQUIREMENTS.md / FEATURES.md section 9).
+    Auth / Identity diagnostics for PIM4EntraPS.
 
 .DESCRIPTION
     Pure, dependency-free helpers (no Graph/Az/MSAL modules, PS 5.1 + 7 compatible)
@@ -28,8 +28,8 @@
 
       * ConvertFrom-PimJwtClaims / Test-PimTokenHasMfa / Assert-PimManagerMfa
           MFA-gated Manager login. Decode a JWT's claims with no library, test whether the
-          `amr` (authentication-methods) claim proves MFA, and gate the Manager so a stolen
-          script can't be replayed without a fresh MFA sign-in. Reuses the Edge PKCE
+          `amr` (authentication-methods) claim proves MFA, and gate the Manager on
+          a fresh MFA sign-in. Reuses the Edge PKCE
           loopback (Get-PimInteractiveToken) -- NEVER device-code (MS blocks it via CA),
           never the system-default browser. On the hosted Manager, Easy Auth is the MFA
           boundary, so this gate is a no-op there (it must never break Easy Auth).
@@ -611,7 +611,7 @@ function Protect-PimDiagnosticsText {
           * certificate thumbprints (40-hex) -> ***REDACTED-THUMBPRINT***
           * any GUID (tenant / subscription / object id) -> first 8 chars + masked tail,
             so a bundle can still SAY "tenant 1234abcd-..." for correlation without
-            exposing the full id (REQUIREMENTS s22: never tenant/subscription IDs).
+            exposing the full id (PIM s22: never tenant/subscription IDs).
           * key=value pairs whose KEY looks secret (password/secret/key/token/pwd/
             clientsecret/sas/connectionstring) -> value masked.
         Returns the masked string; on $null/empty returns ''.
@@ -793,6 +793,8 @@ function Get-PimSupportHealthSummary {
             whenUtc = "$($LastRun.whenUtc)"
             ok      = $ok
             detail  = "$($LastRun.detail)"
+            # THROTTLE-TRUE-WORDS-1 (3.1.97): the page says "retrying", not FAILED, for a run Microsoft ended -- it needs these
+            status  = "$($LastRun.status)"; throttleStuck = [bool]$LastRun.throttleStuck; transientKind = "$($LastRun.transientKind)"
         }
     }
 

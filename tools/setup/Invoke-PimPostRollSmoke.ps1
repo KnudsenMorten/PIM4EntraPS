@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    POST-ROLL SAFETY NET (PIM REQUIREMENTS 100.20; framework DOCS/REQUIREMENTS.md 12.1 SPEED RULE item 2): after a Manager
+    POST-ROLL SAFETY NET (PIM 100.20; framework 12.1 SPEED RULE item 2): after a Manager
     roll, run the hosted smoke; on RED roll the Manager back to the last-good image and report what happened.
 
 .DESCRIPTION
@@ -23,7 +23,7 @@
     Every outcome is written as JSON (-OutcomeFile, default <StateDir>\<env>-last-outcome.json) and appended to
     <StateDir>\outcomes.jsonl; the console line starts with POST-ROLL so a log reader finds it.
 
-    No az CLI, no PowerShell modules (REQUIREMENTS 100.41, framework 12.17): ARM REST through PIM-Rest's one token client
+    No az CLI, no PowerShell modules (PIM 100.41, framework 12.17): ARM REST through PIM-Rest's one token client
     (engine/_shared/PIM-ArmSetup.ps1) -- a certificate identity when -TenantId/-ClientId/-CertThumbprint are given (the
     unattended watcher), else the Invardia Support app's session or the person signed in. -WhatIf prints the plan (no
     smoke, no roll, nothing written). -SmokeCommand and $global:PIM_SetupRestStub are the test seams

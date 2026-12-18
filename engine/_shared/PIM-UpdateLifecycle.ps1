@@ -1,7 +1,7 @@
 ﻿<#
   PIM4EntraPS -- update-lifecycle core (the PURE, fully-testable decision brain behind the
   full update-lifecycle automation: detect -> build -> deploy -> verify -> notify ->
-  ensure-monitor). REQUIREMENTS.md sec.1 (Hosting/Runtime) + sec.2 (Containers) + sec.5
+  ensure-monitor). PIM sec.1 (Hosting/Runtime) + sec.2 (Containers) + sec.5
   (SQL/Data) + sec.20 (Testing).
 
   This file only DECIDES + RENDERS PLANS. No az calls, no HTTP, no PowerShell modules, no
@@ -385,7 +385,7 @@ function Get-PimUpdateSourceProfile {
                               the managed tenant always pulled latest, ring-filtering only the ADMIN
                               SET, never the version. The version gate now exists in
                               Get-PimDownlinkPlan but is OPT-IN via -RingPlan (inert without it, per
-                              the non-breaking rule). See docs/REQUIREMENTS.md sec.33 BUG-29.
+                              the non-breaking rule). See PIM sec.33 BUG-29.
       Returns { source; buildMode; deployMode; isHosted; ringGated; supported; unsupportedReason } --
       buildMode in {acr-build, local-build}, deployMode in {aca-roll, local-relaunch}.
       🔴 IMP-43: local-relaunch (a local/VM Manager: local build + relaunch, SQLEXPRESS) is NOT a

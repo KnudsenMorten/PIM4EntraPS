@@ -1,6 +1,6 @@
 # =================================================================================================
 # PIM-SqlAccess.ps1 -- least-privilege database access per component (framework §12.23 P2-P4, P9;
-# PIM REQUIREMENTS 100.156). PURE: T-SQL text only -- no connection, no token -- so every decision is
+# PIM 100.156). PURE: T-SQL text only -- no connection, no token -- so every decision is
 # testable offline.
 #
 # THE MODEL
@@ -25,9 +25,12 @@
 
 Set-StrictMode -Off
 
-$script:PimSqlAccessMarker = 'pim-access v2'
-$script:PimSqlAccessSchemas = @('pim', 'platform', 'pimdemo')
-$script:PimSqlAccessPermissions = @('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'EXECUTE')
+# The fixed lists are FUNCTIONS, never $script: variables: a function reads $script: from the script that RUNS it, not from this
+# file. A deploy script started from a session that had this library loaded already (so it did not load it again) read every list
+# as empty, and the access model was refused at a new install ("permission 'SELECT' is not one of").
+function Get-PimSqlAccessMarker { <# PURE. LITERAL. #> return 'pim-access v2' }
+function Get-PimSqlAccessSchemas { <# PURE. LITERAL. #> return @('pim', 'platform', 'pimdemo') }
+function Get-PimSqlAccessPermissions { <# PURE. LITERAL. #> return @('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'EXECUTE') }
 
 function Get-PimSqlAccessCatalog {
     <#
@@ -95,12 +98,12 @@ function Test-PimSqlAccessGrant {
     [CmdletBinding()] param([string]$Role, [string]$Perm, [string]$On)
     $p = New-Object System.Collections.Generic.List[string]
     if (-not (Test-PimSqlAccessRoleName -Role $Role)) { [void]$p.Add("role '$Role' is not pim_<letters>") }
-    if ("$Perm" -notin $script:PimSqlAccessPermissions) { [void]$p.Add("permission '$Perm' is not one of $($script:PimSqlAccessPermissions -join ', ')") }
+    if ("$Perm" -notin (Get-PimSqlAccessPermissions)) { [void]$p.Add("permission '$Perm' is not one of $((Get-PimSqlAccessPermissions) -join ', ')") }
     if ("$On" -match '^SCHEMA::([A-Za-z_]+)$') {
-        if ($Matches[1] -notin $script:PimSqlAccessSchemas) { [void]$p.Add("schema '$($Matches[1])' is not a product schema") }
+        if ($Matches[1] -notin (Get-PimSqlAccessSchemas)) { [void]$p.Add("schema '$($Matches[1])' is not a product schema") }
         if ("$Perm" -eq 'EXECUTE') { [void]$p.Add('EXECUTE on a whole schema is refused (it would reach the access procedure)') }
     } elseif ("$On" -match '^([A-Za-z_]+)\.([A-Za-z_][A-Za-z0-9_]*)$') {
-        if ($Matches[1] -notin $script:PimSqlAccessSchemas) { [void]$p.Add("schema '$($Matches[1])' is not a product schema") }
+        if ($Matches[1] -notin (Get-PimSqlAccessSchemas)) { [void]$p.Add("schema '$($Matches[1])' is not a product schema") }
         if ($Matches[2] -eq 'usp_ApplyAccess') { [void]$p.Add('the access procedure itself is never granted through itself') }
     } else { [void]$p.Add("target '$On' is neither SCHEMA::<schema> nor <schema>.<object>") }
     return [pscustomobject]@{ ok = ($p.Count -eq 0); problems = @($p.ToArray()) }
@@ -113,7 +116,7 @@ function Get-PimSqlAccessProcedureText {
       text is this version without comparing whitespace.
     #>
     [CmdletBinding()] param()
-    $m = $script:PimSqlAccessMarker
+    $m = (Get-PimSqlAccessMarker)
     return @"
 CREATE OR ALTER PROCEDURE [pim].[usp_ApplyAccess]
     @Action     NVARCHAR(10),
@@ -234,8 +237,10 @@ function Get-PimSqlAccessAdminBatches {
           (owner decision d4a324be: db_owner on PIM's own database replaces the standing SQL admin group membership)
     #>
     [CmdletBinding()]
-    param([string]$UpdaterUserName = '', [string]$UpdaterAppId = '')
-    $m = $script:PimSqlAccessMarker
+    # -UpdaterNoDbOwner (NEW-INSTALL-UPDATER-ID-1, 3.1.97): the updater's user gets pim_updater + db_ddladmin and NOT db_owner -- a new
+    # install. Not given = as before (d4a324be), so an existing install's admin run stays what it was. Never takes db_owner away.
+    param([string]$UpdaterUserName = '', [string]$UpdaterAppId = '', [switch]$UpdaterNoDbOwner)
+    $m = (Get-PimSqlAccessMarker)
     $proc = (Get-PimSqlAccessProcedureText).Replace("'", "''")
     $b = New-Object System.Collections.Generic.List[string]
     # 2.4.644 (live 2026-10-16, internal: pimdemo created AFTER run 1 signed -> 4 of 47 statements refused): every product
@@ -304,10 +309,10 @@ END
         if ("$UpdaterUserName" -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$') { throw "Get-PimSqlAccessAdminBatches: '$UpdaterUserName' is not a safe database user name." }
         $g = [guid]"$UpdaterAppId"
         $n = "$UpdaterUserName".Replace("'", "''"); $q = "[$("$UpdaterUserName".Replace(']', ']]'))]"
+        $ownerLine = if ($UpdaterNoDbOwner) { '' } else { "`nIF IS_ROLEMEMBER('db_owner', N'$n') = 0 ALTER ROLE [db_owner] ADD MEMBER $q;" }
         [void]$b.Add(@"
 EXEC [pim].[usp_ApplyAccess] @Action = N'user', @Role = N'pim_updater', @UserName = N'$n', @AppId = '$g';
-IF IS_ROLEMEMBER('db_ddladmin', N'$n') = 0 ALTER ROLE [db_ddladmin] ADD MEMBER $q;
-IF IS_ROLEMEMBER('db_owner', N'$n') = 0 ALTER ROLE [db_owner] ADD MEMBER $q;
+IF IS_ROLEMEMBER('db_ddladmin', N'$n') = 0 ALTER ROLE [db_ddladmin] ADD MEMBER $q;$ownerLine
 "@)
     }
     return @($b.ToArray())
@@ -323,13 +328,13 @@ IF IS_ROLEMEMBER('db_owner', N'$n') = 0 ALTER ROLE [db_owner] ADD MEMBER $q;
 # parameters are only COMPARED. Installed by an ADMIN run (Invoke-PimSqlAccessInstall: setup, the Support-app cut-over, the
 # in-network admin job; or Invoke-PimSqlAccessFactsInstall alone through the Support app). Absent = the callers keep today's
 # read (null = unknown). The caller's half lives in PIM-SetupSteps.ps1 (Read-PimAccessFacts).
-$script:PimSqlAccessFactsMarker = 'pim-access-facts v1'
-$script:PimSqlAccessFactsSignerPrefix = 'pim_facts_signer'
+function Get-PimSqlAccessFactsMarker { <# PURE. LITERAL. #> return 'pim-access-facts v1' }
+function Get-PimSqlAccessFactsSignerPrefix { <# PURE. LITERAL. #> return 'pim_facts_signer' }
 
 function Get-PimSqlAccessFactsProcedureText {
     <# PURE. The read-only procedure. One scalar: 'v1|visible|sidUsers|sidInRole|namedSid|namedInRole|runtimeFound|broadUsers'. #>
     [CmdletBinding()] param()
-    $m = $script:PimSqlAccessFactsMarker
+    $m = (Get-PimSqlAccessFactsMarker)
     return @"
 CREATE OR ALTER PROCEDURE [pim].[usp_AccessFacts]
     @AppIds       NVARCHAR(4000) = NULL,
@@ -382,7 +387,7 @@ function Get-PimSqlAccessFactsInstallBatches {
         3 EXECUTE for the engine and the updater roles (the catalog grants the same, so the updater's converge keeps it)
     #>
     [CmdletBinding()] param()
-    $m = $script:PimSqlAccessFactsMarker; $pfx = $script:PimSqlAccessFactsSignerPrefix
+    $m = (Get-PimSqlAccessFactsMarker); $pfx = (Get-PimSqlAccessFactsSignerPrefix)
     $proc = (Get-PimSqlAccessFactsProcedureText).Replace("'", "''")
     $b = New-Object System.Collections.Generic.List[string]
     [void]$b.Add(@"
@@ -424,7 +429,7 @@ END
 function Get-PimSqlAccessFactsStateSql {
     <# PURE. READ-ONLY, for the admin run's read-back: one row -- the procedure, its version, its signer, the key, the signer's rights. #>
     [CmdletBinding()] param()
-    $m = $script:PimSqlAccessFactsMarker; $pfx = $script:PimSqlAccessFactsSignerPrefix
+    $m = (Get-PimSqlAccessFactsMarker); $pfx = (Get-PimSqlAccessFactsSignerPrefix)
     $sig = "FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(N'pim.usp_AccessFacts') AND c.name LIKE N'$pfx%'"
     return @"
 DECLARE @sg SYSNAME = (SELECT TOP 1 c.name $sig);
@@ -453,7 +458,7 @@ function Test-PimSqlAccessFactsInstalledState {
     if ($null -eq $Facts) { return [pscustomobject]@{ ok = $false; problems = @('the read-back returned no row -- nothing is proven') } }
     if ("$($Facts.procExists)" -ne '1') { [void]$p.Add('the access facts procedure does not exist') }
     if ("$($Facts.procCurrent)" -ne '1') { [void]$p.Add('the access facts procedure is not this version') }
-    if ("$($Facts.signer)" -notlike "$($script:PimSqlAccessFactsSignerPrefix)*") { [void]$p.Add('the access facts procedure is not signed') }
+    if ("$($Facts.signer)" -notlike "$((Get-PimSqlAccessFactsSignerPrefix))*") { [void]$p.Add('the access facts procedure is not signed') }
     if (-not $Facts.signerExpiry -or ([datetime]$Facts.signerExpiry).Year -lt 2099) { [void]$p.Add("the signer certificate expires before 2099 ($($Facts.signerExpiry))") }
     if ("$($Facts.privateKeyRemoved)" -ne '1') { [void]$p.Add('the signer certificate still holds its private key') }
     if ("$($Facts.signerViewDefinition)" -ne '1') { [void]$p.Add('the signer does not hold VIEW DEFINITION') }
@@ -522,7 +527,7 @@ function Get-PimSqlAccessStateSql {
       -Revoke and a cut-over can prove its result. Result sets: 1 = one row of facts, 2 = role / perm / on rows.
     #>
     [CmdletBinding()] param()
-    $m = $script:PimSqlAccessMarker
+    $m = (Get-PimSqlAccessMarker)
     return @"
 SELECT
   CASE WHEN OBJECT_ID(N'pim.usp_ApplyAccess') IS NULL THEN 0 ELSE 1 END AS procExists,
@@ -560,7 +565,7 @@ function Get-PimSqlAccessRevokeList {
         # schema OUTSIDE the product schemas belongs to another signed module (the support JIT, PIM-SupportJit.ps1, grants its
         # own procedures) -- the converge neither owns nor may revoke it, so it is left alone.
         $hs = if ("$($h.on)" -match '^SCHEMA::([A-Za-z_]+)$') { $Matches[1] } elseif ("$($h.on)" -match '^([A-Za-z_]+)\.') { $Matches[1] } else { '' }
-        if ($hs -and $hs -notin $script:PimSqlAccessSchemas) { continue }
+        if ($hs -and $hs -notin (Get-PimSqlAccessSchemas)) { continue }
         if (-not $want.ContainsKey("$($h.role)|$($h.perm)|$($h.on)".ToLowerInvariant())) {
             [void]$out.Add([pscustomobject]@{ role = "$($h.role)"; perm = "$($h.perm)"; on = "$($h.on)" })
         }
@@ -673,6 +678,16 @@ function Get-PimSqlComponentAccess {
     return [pscustomobject]@{ component = $c; roles = @($roles) }
 }
 
+function Get-PimSqlUpdaterLeastRoles {
+    <#
+      PURE. LITERAL. NEW-INSTALL-UPDATER-ID-1 (3.1.97, Invardia 2026-12-15): the database roles of id-pim-updater at a NEW install --
+      pim_updater + db_ddladmin, NOT db_owner (d4a324be narrowed the updater down from SQL server admin; less is enough). The full
+      update sequence is proven with exactly these two on real SQL (tests/Test-PimSqlAccessRealSql.ps1 section P). An existing
+      install keeps what it has: Get-PimSqlComponentAccess 'updater' is unchanged and nothing takes db_owner away.
+    #>
+    return @('pim_updater', 'db_ddladmin')
+}
+
 function Get-PimSqlAccessPrerequisiteSql {
     <#
       PURE. What must exist BEFORE the admin batches sign the procedure, so the signer gets CONTROL on it: the platform
@@ -727,7 +742,7 @@ function Test-PimSqlAccessSetupGate {
     if ("$($Row.hasProc)" -eq '1') { return [pscustomobject]@{ install = $true; reason = 'the access procedure is installed -- converging (idempotent)' } }
     if ([int]"$($Row.broadUsers)" -eq 0) { return [pscustomobject]@{ install = $true; reason = 'a new store (no user holds a broad role) -- installing the least-privilege model' } }
     return [pscustomobject]@{ install = $false; reason = ("an EXISTING install that was never cut over ($($Row.broadUsers) user(s) still hold db_datareader / db_datawriter) -- " +
-                                                         'the model is NOT installed by setup; it moves by the Support-app cut-over (framework 12.23 P8). Nothing changed.') }
+                                                         'the model is NOT installed by setup; it moves by the Support-app cut-over. Nothing changed.') }
 }
 
 function Invoke-PimSqlAccessConverge {
@@ -899,7 +914,7 @@ function Invoke-PimSqlAccessInstall {
     #>
     [CmdletBinding()]
     param([string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Exec,
-          [string]$UpdaterUserName = '', [string]$UpdaterAppId = '', [System.Collections.IDictionary]$NameMap, [switch]$WithPrerequisites,
+          [string]$UpdaterUserName = '', [string]$UpdaterAppId = '', [switch]$UpdaterNoDbOwner, [System.Collections.IDictionary]$NameMap, [switch]$WithPrerequisites,
           # -SetupGate (setup, PIM 100.156 B): first Test-PimSqlAccessSetupGate -- an existing install never cut over is
           # LEFT ALONE (returns { ok; skipped = $true; reason }), the cut-over owns it (framework 12.23 P8).
           [switch]$SetupGate)
@@ -909,7 +924,7 @@ function Invoke-PimSqlAccessInstall {
         if (-not $g.install) { return [pscustomobject]@{ ok = $true; skipped = $true; reason = $g.reason; signer = ''; signerExpiry = $null; converge = $null } }
     }
     if ($WithPrerequisites) { foreach ($p in @(Get-PimSqlAccessPrerequisiteSql)) { & $Exec $ConnectionString $p } }
-    foreach ($b in @(Get-PimSqlAccessAdminBatches -UpdaterUserName $UpdaterUserName -UpdaterAppId $UpdaterAppId)) { & $Exec $ConnectionString $b }
+    foreach ($b in @(Get-PimSqlAccessAdminBatches -UpdaterUserName $UpdaterUserName -UpdaterAppId $UpdaterAppId -UpdaterNoDbOwner:$UpdaterNoDbOwner)) { & $Exec $ConnectionString $b }
     $facts = (Get-PimSqlAccessState -ConnectionString $ConnectionString -Query $Query).facts
     $v = Test-PimSqlAccessInstalledState -Facts $facts
     if (-not $v.ok) { throw "the access model did not install: $($v.problems -join '; ')" }
@@ -922,7 +937,7 @@ function Invoke-PimSqlAccessInstall {
     $stats = $null
     if (Get-Command Initialize-PimSqlStatistics -ErrorAction SilentlyContinue) {
         try { $stats = Initialize-PimSqlStatistics -ConnectionString $ConnectionString -Query $Query -Exec $Exec -Admin }
-        catch { Write-Warning "[access] statistics (framework 12.27) not set by the admin run: $($_.Exception.Message)" }
+        catch { Write-Warning "[access] statistics not set by the admin run: $($_.Exception.Message)" }
     }
     $conv = Invoke-PimSqlAccessConverge -ConnectionString $ConnectionString -Query $Query -Exec $Exec -NameMap $NameMap
     return [pscustomobject]@{ ok = $true; skipped = $false; reason = ''; signer = "$($facts.signer)"; signerExpiry = $facts.signerExpiry; converge = $conv; accessFacts = $af; statistics = $stats }
@@ -962,7 +977,7 @@ function Invoke-PimSqlAccessGrantsOnly {
     #>
     [CmdletBinding()]
     param([string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][scriptblock]$Exec,
-          [string]$UpdaterUserName = '', [string]$UpdaterAppId = '', [System.Collections.IDictionary]$NameMap,
+          [string]$UpdaterUserName = '', [string]$UpdaterAppId = '', [switch]$UpdaterNoDbOwner, [System.Collections.IDictionary]$NameMap,
           [AllowNull()][object]$SupportState = $null, [switch]$SetupGate)
     $o = [ordered]@{ ok = $true; skipped = $false; reason = ''; resign = 'none'; resignReason = ''; signer = ''; signerExpiry = $null; converge = $null }
     if ($SetupGate) {
@@ -988,7 +1003,7 @@ function Invoke-PimSqlAccessGrantsOnly {
         return [pscustomobject]$o
     }
     $o.resign = $(if ($need) { 'done' } else { 'none' })
-    foreach ($b in @(Get-PimSqlAccessAdminBatches -UpdaterUserName $UpdaterUserName -UpdaterAppId $UpdaterAppId)) { & $Exec $ConnectionString $b }
+    foreach ($b in @(Get-PimSqlAccessAdminBatches -UpdaterUserName $UpdaterUserName -UpdaterAppId $UpdaterAppId -UpdaterNoDbOwner:$UpdaterNoDbOwner)) { & $Exec $ConnectionString $b }
     $facts2 = (Get-PimSqlAccessState -ConnectionString $ConnectionString -Query $Query).facts
     $v = Test-PimSqlAccessInstalledState -Facts $facts2
     if (-not $v.ok) { throw "the access model did not install: $($v.problems -join '; ')" }
@@ -1023,9 +1038,9 @@ function Get-PimSqlAccessState {
 # does run 1 (Invoke-PimSqlAccessInstall) and, on a LATER update, run 2 (Invoke-PimSqlAccessRun2). The updater only
 # decides (Get-PimSqlAccessCutoverStep) and starts the job; it never runs admin SQL itself (Test-PimSqlAccess L4).
 
-$script:PimSqlAccessBroadRoles = @('db_datareader', 'db_datawriter', 'db_ddladmin')
-$script:PimSqlAccessRun2MinHours = 12
-$script:PimSqlAccessFactsAskHours = 24
+function Get-PimSqlAccessBroadRoles { <# PURE. LITERAL. #> return @('db_datareader', 'db_datawriter', 'db_ddladmin') }
+function Get-PimSqlAccessRun2MinHours { <# PURE. LITERAL. #> return 12 }
+function Get-PimSqlAccessFactsAskHours { <# PURE. LITERAL. #> return 24 }
 
 function Get-PimSqlAccessSignerUtc {
     <# PURE. The UTC time run 1 signed the procedure, from the signer's name (pim_access_signer_yyyyMMddHHmmss); $null when unreadable. #>
@@ -1074,23 +1089,23 @@ function Get-PimSqlAccessCutoverStep {
         -FactsVisible      it answered SIGNED (facts.visible); an unsigned one is re-signed by the same admin run
         -FactsAskedUtc     when the updater last asked the admin job for it (PIM_DBINIT_SQL_ACCESS factsAskedUtc), or $null
       Returns { step = 'run1' | 'run2' | 'facts' | 'none'; reason }. run 2 never in the same update as run 1: at least
-      $script:PimSqlAccessRun2MinHours after the signing, and only on green runs since. 'facts': the updater has LEFT the SQL
+      (Get-PimSqlAccessRun2MinHours) after the signing, and only on green runs since. 'facts': the updater has LEFT the SQL
       admin group, run 1 is done, and the read-only facts procedure is NOT installed (or unsigned) -- installs cut over before
       it existed lack it, so run 2 could no longer be read once the updater left the admin group (setupSteps
       sql-least-privilege 'unknown'). The admin job's run 1 again (Invoke-PimSqlAccessInstall: ADDITIVE, idempotent, installs
-      the facts procedure; run2 false = nothing is dropped); at most once a day ($script:PimSqlAccessFactsAskHours).
+      the facts procedure; run2 false = nothing is dropped); at most once a day ((Get-PimSqlAccessFactsAskHours)).
     #>
     [CmdletBinding()]
     param([bool]$PrivateSql, [bool]$AdminJobOk, [bool]$UpdaterIsAdmin, [bool]$HasProc, [AllowNull()][object]$BroadUsers,
           [AllowNull()][object]$SignerUtc, [AllowNull()][object]$RunsGreen, [AllowNull()][object]$FactsPresent = $null,
           [bool]$FactsVisible = $false, [AllowNull()][object]$FactsAskedUtc = $null, [datetime]$NowUtc = [datetime]::UtcNow)
     $no = { param($why) [pscustomobject]@{ step = 'none'; reason = $why } }
-    if (-not $PrivateSql) { return (& $no 'public SQL: an existing install moves by the Support-app cut-over (framework 12.23 P8)') }
+    if (-not $PrivateSql) { return (& $no 'public SQL: an existing install moves by the Support-app cut-over') }
     if (-not $UpdaterIsAdmin -and $HasProc -and ($FactsPresent -eq $false -or ($FactsPresent -eq $true -and -not $FactsVisible))) {
         $what = $(if ($FactsPresent -eq $false) { 'not installed' } else { 'not signed' })
         if (-not $AdminJobOk) { return (& $no "the access facts procedure is $what, but the in-network admin job is missing or not on this release yet") }
         if ($null -ne $FactsAskedUtc) {
-            $askH = [int]$script:PimSqlAccessFactsAskHours; if ($askH -lt 1) { $askH = 24 }   # literal floor: a $script: default can read $null in a child scope
+            $askH = [int](Get-PimSqlAccessFactsAskHours); if ($askH -lt 1) { $askH = 24 }   # literal floor: a $script: default can read $null in a child scope
             $ago = ($NowUtc.ToUniversalTime() - ([datetime]$FactsAskedUtc).ToUniversalTime()).TotalHours
             if ($ago -ge 0 -and $ago -lt $askH) { return (& $no ("the access facts procedure is $what; the admin job was asked {0:N1} h ago (at most once in {1} h)" -f $ago, $askH)) }
         }
@@ -1108,7 +1123,7 @@ function Get-PimSqlAccessCutoverStep {
     if (-not $AdminJobOk) { return (& $no 'run 2 is due, but the in-network admin job is missing or not on this release yet') }
     if ($null -eq $SignerUtc) { return (& $no 'run 2 waits: the time of run 1 could not be read from the signer') }
     $age = ($NowUtc.ToUniversalTime() - ([datetime]$SignerUtc).ToUniversalTime()).TotalHours
-    if ($age -lt $script:PimSqlAccessRun2MinHours) { return (& $no ("run 2 waits: run 1 is {0:N1} h old (at least {1} h)" -f $age, $script:PimSqlAccessRun2MinHours)) }
+    if ($age -lt (Get-PimSqlAccessRun2MinHours)) { return (& $no ("run 2 waits: run 1 is {0:N1} h old (at least {1} h)" -f $age, (Get-PimSqlAccessRun2MinHours))) }
     if ($null -eq $RunsGreen -or -not [bool]$RunsGreen.ok) { return (& $no ("run 2 waits: $(if ($RunsGreen) { $RunsGreen.reason } else { 'the run history could not be read' })")) }
     return [pscustomobject]@{ step = 'run2'; reason = ("private SQL, run 1 done {0:N0} h ago and green since ({1}): run 2 (the broad roles off the web app and the engine) through the in-network admin job" -f $age, $RunsGreen.reason) }
 }
@@ -1151,7 +1166,7 @@ function Get-PimSqlAccessRun2Plan {
         }
     }
     & $gate 'every web + engine catalog grant held (pimdemo too)' (-not $gap.Count) ($gap -join '; ')
-    $drop = @(foreach ($u in $webUser, $engUser) { foreach ($r in $script:PimSqlAccessBroadRoles) { if (& $in $u $r) { [pscustomobject]@{ role = $r; member = $u } } } })
+    $drop = @(foreach ($u in $webUser, $engUser) { foreach ($r in (Get-PimSqlAccessBroadRoles)) { if (& $in $u $r) { [pscustomobject]@{ role = $r; member = $u } } } })
     return [pscustomobject]@{ ok = (-not @($gates | Where-Object { -not $_.ok }).Count); gates = @($gates.ToArray()); drop = $drop; users = @($webUser, $engUser) }
 }
 

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
-  PIM-MailLayout.ps1 -- the ONE designed mail / report layout (framework DOCS/REQUIREMENTS.md §12.11 MAIL-2 items 1, 4, 7;
-  PIM REQUIREMENTS §100.5). PURE: strings in, HTML out; no network, no store.
+  PIM-MailLayout.ps1 -- the ONE designed mail / report layout (framework §12.11 MAIL-2 items 1, 4, 7;
+  PIM §100.5). PURE: strings in, HTML out; no network, no store.
 
   Every designed PIM mail and its print-ready report copy is built from these pieces:
     * a BRAND-2 header: the PIM Manager logo (inline CID image 'cid:pim-logo' in a mail -- the chokepoint
@@ -172,6 +172,22 @@ function New-PimMailFrameHtml {
             'font-family:' + $b.font + ';font-size:15px;line-height:22px;color:' + $b.text + ';">' + $InnerHtml + '</div></div>')
 }
 
+function ConvertTo-PimMailHtmlDocument {
+    <#
+      PURE. MAIL-UTF8-1 (3.1.99): the HTML that leaves PIM is a whole document that DECLARES UTF-8 -- a mail body was a fragment
+      without a head, so a client had to guess. A fragment is wrapped; a document without the line gets it as the FIRST thing in
+      its head; a document that declares UTF-8 already comes back unchanged (so a second call changes nothing). '' stays ''.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Html)
+    $h = "$Html"; if (-not $h.Trim()) { return $h }
+    $meta = '<meta charset="utf-8">'
+    if ($h -match '(?is)<head\b[^>]*>.*?<meta\b[^>]*charset\s*=\s*["'']?utf-8\b.*?</head>') { return $h }
+    if ($h -match '(?i)<head\b[^>]*>') { return ([regex]::new('(?i)<head\b[^>]*>')).Replace($h, '$0' + $meta, 1) }
+    if ($h -match '(?i)<html\b[^>]*>') { return ([regex]::new('(?i)<html\b[^>]*>')).Replace($h, '$0<head>' + $meta + '</head>', 1) }
+    if ($h -match '(?i)<body\b') { return '<!doctype html><html lang="en"><head>' + $meta + '</head>' + $h + '</html>' }
+    return '<!doctype html><html lang="en"><head>' + $meta + '</head><body style="margin:0;padding:0;">' + $h + '</body></html>'
+}
+
 function Get-PimMailBrandDir {
     # docs/img/brand of this solution -- the logos the page and the docs already ship (BRAND-1). '' when not present.
     if ("$($global:PIM_BrandDir)".Trim()) { return "$($global:PIM_BrandDir)" }
@@ -258,7 +274,7 @@ function ConvertTo-PimMailCssString {
 
 # =====================================================================================================================
 # PIM 100.135 -- THE MAIL FORMAT FROM INVARDIA (owner 2026-10-13 on a job-failure mail: "example of mail that must be
-# rewritten. ask invardia about format"; Invardia's answer = its DESIGN §14 + framework §12.11 MAIL-2 items 1, 4, 7).
+# rewritten. ask invardia about format"; Invardia's answer = framework §12.11 MAIL-2 items 1, 4, 7).
 # EVERY PIM Manager mail has ONE structure, in this order:
 #   logo -> heading "PIM Manager for <environment> - <topic>" (never the subject again) -> a calm summary panel (1-3
 #   sentences: what happened / is anything lost or changed / does anyone need to act; no CRITICAL or FAILED) -> facts
@@ -1236,6 +1252,7 @@ function Get-PimAlertEventClass {
         'drift'             { return 'warning' }       # the tenant differs from the definitions: decide Apply / Ignore
         'expiring-access'   { return 'warning' }       # access ends soon
         'break-glass'       { return 'warning' }       # the emergency override is in use
+        'sign-in-proof'     { return 'warning' }       # a change without a sign-in proof (its sender says Information on observe)
         'engine-failure'    { return 'warning' }       # a run problem that is not itself a failure (throttled streak)
     }
     return 'warning'
@@ -1295,6 +1312,7 @@ function Get-PimMailSeverityCatalog {
         [pscustomobject]@{ kind = 'drift';               source = 'alert'; severity = 'Warning';       old = 'Warning';       rule = 'the tenant differs from the definitions: Apply or Ignore' }
         [pscustomobject]@{ kind = 'expiring-access';     source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'access ends soon: extend what is still needed (the auto-extension list is Information: old Warning)' }
         [pscustomobject]@{ kind = 'break-glass';         source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'the emergency override was switched on: check it and switch it off' }
+        [pscustomobject]@{ kind = 'sign-in-proof';       source = 'alert'; severity = 'By status';     old = 'By status';     rule = 'a change without a sign-in proof: refused (enforce) = Action needed; done (observe) = Information' }
         [pscustomobject]@{ kind = 'coverage';            source = 'alert'; severity = 'Information';   old = 'Warning';       rule = 'new gaps ("not delegated yet"), orphan groups, unmanaged bindings: no action is needed (a department without an owner or a review nobody answered asks the customer to act = Action needed)' }
         [pscustomobject]@{ kind = 'target-missing';      source = 'alert'; severity = 'Information';   old = 'Warning';       rule = 'a delegation points at something gone; nothing was changed' }
         [pscustomobject]@{ kind = 'customer-ca-cert';   source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'the customer CA certificate expires in 30 / 14 / 7 days, has expired, is not mounted everywhere or cannot be read: Invardia support fixes it with the customer' }

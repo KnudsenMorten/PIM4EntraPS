@@ -183,7 +183,7 @@ function Get-PimWorkloadPrereqCatalog {
            manualStep = 'The scopes are read from your PIM-Assignments-Azure-Resources rows. None yet? Pass -AzureScope /subscriptions/<id> (or a management group path) to check a scope before you delegate it.'
            learn = $L.azureRoles }
         @{ id = 'azure.uaa'; name = 'Engine identity holds User Access Administrator (or Owner) at every Azure scope PIM manages'; kind = 'api'; required = $true; fixable = $true
-           fix = 'OPT-IN (-GrantAzureUserAccessAdministrator): assigns User Access Administrator at each uncovered scope through ARM and reads it back. Never automatic -- it is standing privilege (SEC-34).'
+           fix = 'OPT-IN (-GrantAzureUserAccessAdministrator): assigns User Access Administrator at each uncovered scope through ARM and reads it back. Never automatic -- it is standing privilege.'
            manualStep = 'Azure portal > <scope> > Access control (IAM) > Add role assignment > User Access Administrator > Members: the engine identity -- or the published Grant-PimEnginePermissions.ps1 -AzureRoleAssignments (browser sign-in; PIM Manager shows the command). Role Based Access Control Administrator is NOT enough: PIM writes roleEligibilityScheduleRequests and roleManagementPolicies, which that role''s actions (roleAssignments write/delete only) do not include.'
            learn = $L.azureRoles }
     ) }

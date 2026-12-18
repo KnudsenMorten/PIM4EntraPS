@@ -155,7 +155,7 @@ FROM [pim].[Settings] AS s
 WHERE $where;
 "@
     }
-    # 3.1.92 (release review, PRIVATE-SUPPORT-READ-1 3d/3e): the run history, the failing items and the alert feed are
+    # PRIVATE-SUPPORT-READ-1 3d/3e: the run history, the failing items and the alert feed are
     # PROJECTED to metadata columns (OPENJSON ... WITH: codes, scope, counts, result, timestamps, durations) -- never the raw
     # ValueJson, which carries item labels / keys, alert titles + texts + recipients and run logs naming users, UPNs, groups.
     # Every WITH column is nvarchar (a malformed old record never breaks the read); a value that is not a JSON array (or the
@@ -176,7 +176,7 @@ SELECT TOP (200) $runSel
 $runFrom
 ORDER BY j.StartedUtc DESC;
 "@
-    # fix round 2 (review A item 6): the scheduler state and the update facts are projected too -- their JSON (UpdateState's
+    # the scheduler state and the update facts are projected too -- their JSON (UpdateState's
     # setupFacts *Detail texts, an update-now 'by', ...) may name a person. Two levels of OPENJSON (key, sub key), the JSON type
     # and length always, a VALUE only for a fixed allow-list of metadata keys (status, kind, ring, version, outcome, times, ...)
     # -- never a detail / text / by / name. OUTER APPLY: every setting row appears once even with no entries (the job's export
@@ -409,14 +409,13 @@ function Get-PimSupportQueryExportState {
     }
     return [pscustomobject]@{ dataWrite = $dw; exportRunning = $ex }
 }
-# ---- the HARD 120 s inline budget (framework point 1; 3.1.92 release review E) ---------------------------------------------
+# ---- the HARD 120 s inline budget (framework point 1) ---------------------------------------------
 function Get-PimSupportQueryRequestHint {
     <#
       PURE (needs the helper's ConvertFrom-SupportQueryBase64). UNTRUSTED: READS -- never verifies -- the message's envelope:
       its requestId (a GUID) and whether its query is an EXPORT query of the pack -> @{ requestId; mode 'inline' | 'export' }.
-      Used ONLY to pick the watchdog's budget and to address a 'timeout' refusal: the helper verifies everything (an unsigned
-      message is refused in milliseconds whatever it claims; a forged requestId is harmless -- Invardia accepts a post only
-      for a request naming this install). Anything unreadable = 'inline' (the SHORTER budget, never the longer).
+      Used ONLY to pick the watchdog's budget and to address a 'timeout' refusal: the helper verifies everything, and
+      Invardia accepts a post only for a request naming this install. Anything unreadable = 'inline' (the SHORTER budget, never the longer).
     #>
     param([AllowNull()][AllowEmptyString()][string]$Text, [AllowNull()]$Pack)
     $o = [ordered]@{ requestId = ''; mode = 'inline' }
@@ -441,9 +440,9 @@ function Get-PimSupportQueryWatchMarker {
     param([string]$Mode, [string]$RequestId, [string]$Audience)
     return ("PIMSQ-WATCH mode={0} request={1} audience={2}" -f $(if ("$Mode" -ceq 'export') { 'export' } else { 'inline' }), "$RequestId", "$Audience")
 }
-function Get-PimSupportQueryChildBudgetSec { <# PURE. LITERAL. Fix round 2: the CHILD refuses an inline run at 110 s on the PARENT's clock, so the parent's stop at 120 s never lands mid-post. #> return 110 }
+function Get-PimSupportQueryChildBudgetSec { <# PURE. LITERAL. The CHILD refuses an inline run at 110 s on the PARENT's clock, so the parent's stop at 120 s never lands mid-post. #> return 110 }
 function Get-PimSupportQueryPostingMarker {
-    <# PURE. Fix round 2: the line the child prints RIGHT BEFORE it posts an outcome -- once the parent has seen it, the parent never posts a second outcome for that request. #>
+    <# PURE. The line the child prints RIGHT BEFORE it posts an outcome -- once the parent has seen it, the parent never posts a second outcome for that request. #>
     param([string]$RequestId)
     return ("PIMSQ-POSTING request={0}" -f "$RequestId")
 }
@@ -454,7 +453,7 @@ function Test-PimSupportQueryPostingMarker {
 }
 function Get-PimSupportQueryWatchdogAction {
     <#
-      PURE. Fix round 2: what the PARENT does when it stops an inline run at its budget.
+      PURE. What the PARENT does when it stops an inline run at its budget.
         posting seen            -> 'none'  (the child had started posting: never a second outcome)
         a requestId known       -> 'post'  (post the refusal 'timeout'; the audience from the marker, else read by the parent)
         nothing known           -> 'none'  (no request was taken: nothing to answer)
@@ -465,7 +464,7 @@ function Get-PimSupportQueryWatchdogAction {
     return 'none'
 }
 function Get-PimSupportQueryParentStartUtc {
-    <# PURE. Fix round 2: the parent's start time handed to the child (PIM_SQ_PARENT_START_UTC, round-trip UTC) -- $null when it
+    <# PURE. The parent's start time handed to the child (PIM_SQ_PARENT_START_UTC, round-trip UTC) -- $null when it
        is missing, unreadable, in the future or older than 20 min (the child then keeps its own clock). #>
     param([AllowNull()][AllowEmptyString()][string]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
     $o = [datetimeoffset]::MinValue
@@ -513,7 +512,7 @@ function Invoke-PimSupportQueryJob {
     catch { & $log "support query: the queue could not be read -- $((("$($_.Exception.Message)") -split "`n")[0])"; $res.exitCode = 1; $res.lines = @($lines.ToArray()); return [pscustomobject]$res }
     if (-not $msg.found) { & $log 'support query: no message on the queue (another execution took it) -- nothing run'; $res.lines = @($lines.ToArray()); return [pscustomobject]$res }
     & $log "support query: message $($msg.id) taken$(if (-not $msg.deleted) { ' (NOT deleted -- it may start one more execution, which the journal nonce refuses)' })"
-    # fix round 2: the watchdog learns the request AT ONCE (the audience follows after the state read) -- a stop before the
+    # the watchdog learns the request AT ONCE (the audience follows after the state read) -- a stop before the
     # state read can still be answered with 'timeout'
     $packHint = $null; try { $packHint = ConvertFrom-SupportQueryJsonBytes -Bytes ([System.IO.File]::ReadAllBytes($PackPath)) } catch { $packHint = $null }
     $hint = Get-PimSupportQueryRequestHint -Text "$($msg.text)" -Pack $packHint
@@ -556,7 +555,7 @@ function Invoke-PimSupportQueryJob {
         & $log ("support query: request {0} -> {1} (trusted {2})" -f $(if ($out.RequestId) { $out.RequestId } else { '(no readable id)' }), $(if ($out.Refused) { "refused '$($out.Refused)'" } else { "$($out.Mode) result" }), [bool]$out.Trusted)
         if (-not $state.appId) { & $log 'support query: NOT posted -- the Support app id (the token audience) is not recorded'; $res.exitCode = 1 }
         else {
-            # fix round 2: the posting marker goes out RIGHT BEFORE the post -- the parent then never posts a second outcome
+            # the posting marker goes out RIGHT BEFORE the post -- the parent then never posts a second outcome
             & $Say (Get-PimSupportQueryPostingMarker -RequestId "$($out.RequestId)")
             try { $res.posted = [int](& $Post $out $state.appId); & $log "support query: posted ($($res.posted) call(s))" }
             catch { & $log "support query: the post failed -- $((("$($_.Exception.Message)") -split "`n")[0])"; $res.exitCode = 1 }
@@ -737,7 +736,8 @@ function Invoke-PimSupportQueryConverge {
     $add = { param($id, $level, $text) $lines.Add([pscustomobject]@{ id = $id; level = $level; text = "support query: $text" }) }
     $get = { param($p) try { & $Arm 'GET' $p $null } catch { $null } }
     $state = 'missing'; $rights = 'unknown'; $acct = ''; $ident = @{ principalId = ''; clientId = ''; resourceId = '' }
-    $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+    # never $rg: a caller's script block (-BeforeWrite) runs below this function and would read THIS value where it means the group's name
+    $rgIdPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
     $aca = "api-version=$($n.acaApiVersion)"; $st = 'api-version=2023-01-01'; $az = 'api-version=2022-04-01'; $mi = 'api-version=2023-01-31'
     $finish = {
         $arr = @($lines.ToArray())
@@ -746,16 +746,16 @@ function Invoke-PimSupportQueryConverge {
     }
     try {
         # ---- 1. the engine job
-        $eng = & $get "$rg/providers/Microsoft.App/jobs/$EngineJob`?$aca"
+        $eng = & $get "$rgIdPath/providers/Microsoft.App/jobs/$EngineJob`?$aca"
         if (-not $eng) { & $add 'sq' 'warn' "the engine job '$EngineJob' could not be read -- the support read path was not converged"; return (& $finish) }
         # ---- 2. the storage account
         $acct = "$StorageAccount".Trim()
         if (-not $acct -and "$AsBuiltJob".Trim()) {
-            $ab = & $get "$rg/providers/Microsoft.App/jobs/$("$AsBuiltJob".Trim())`?$aca"
+            $ab = & $get "$rgIdPath/providers/Microsoft.App/jobs/$("$AsBuiltJob".Trim())`?$aca"
             foreach ($c in @(Get-PimSupportQueryField (Get-PimSupportQueryField (Get-PimSupportQueryField $ab 'properties') 'template') 'containers')) { foreach ($e in @(Get-PimSupportQueryField $c 'env')) { if ("$(Get-PimSupportQueryField $e 'name')" -eq 'PIM_ASBUILT_STORAGE') { $acct = "$(Get-PimSupportQueryField $e 'value')".Trim() } } }
         }
         if (-not (Test-PimSupportQueryStorageAccountName $acct)) { $acct = Get-PimSupportQueryDefaultStorageAccountName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
-        $saPath = "$rg/providers/Microsoft.Storage/storageAccounts/$acct"
+        $saPath = "$rgIdPath/providers/Microsoft.Storage/storageAccounts/$acct"
         $sa = & $get "$saPath`?$st"
         if (-not $sa) { & $add 'sq-storage' 'warn' "the storage account $acct does not exist yet (the as-built step creates it) -- the support query queue waits for it"; return (& $finish) }
         if ((Get-PimSupportQueryField (Get-PimSupportQueryField $sa 'properties') 'allowSharedKeyAccess') -ne $false) { & $add 'sq-storage' 'warn' "the storage account $acct allows shared-key access -- the queue is created only on an Entra-only account"; return (& $finish) }
@@ -770,7 +770,7 @@ function Invoke-PimSupportQueryConverge {
             & $add 'sq-queue' 'changed' "queue $acct/$qn created (Entra-only account, no shared key)"
         } else { & $add 'sq-queue' 'info' "queue $acct/$qn present" }
         # ---- 4. the read identity
-        $idPath = "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.identityName)"
+        $idPath = "$rgIdPath/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.identityName)"
         $idr = & $get "$idPath`?$mi"
         if (-not $idr) {
             try { [void](& $Arm 'PUT' "$idPath`?$mi" ([ordered]@{ location = "$(Get-PimSupportQueryField $eng 'location')"; tags = @{ 'pim-component' = 'support-query' } })) }
@@ -786,7 +786,7 @@ function Invoke-PimSupportQueryConverge {
         $jn = $n.jobName
         $spec = Get-PimSupportQueryJobSpec -EngineJob $eng -StorageAccount $acct -Identity $ident -Image $Image
         if (-not $spec.ok) { & $add 'sq-job' 'warn' "job $jn not converged -- $($spec.reason)"; return (& $finish) }
-        $job = & $get "$rg/providers/Microsoft.App/jobs/$jn`?$aca"
+        $job = & $get "$rgIdPath/providers/Microsoft.App/jobs/$jn`?$aca"
         $why = @(if ($job) { Get-PimSupportQueryJobDrift -Job $job -Spec $spec })
         if (-not $job -or $why.Count) {
             $body = $spec.resource
@@ -794,9 +794,9 @@ function Invoke-PimSupportQueryConverge {
                 try { $body = & $BeforeWrite $jn $spec.resource }
                 catch { & $add 'sq-job' 'warn' "job $jn not updated -- $((("$($_.Exception.Message)") -split "`n")[0])"; return (& $finish) }
             }
-            try { [void](& $Arm 'PUT' "$rg/providers/Microsoft.App/jobs/$jn`?$aca" $body) }
+            try { [void](& $Arm 'PUT' "$rgIdPath/providers/Microsoft.App/jobs/$jn`?$aca" $body) }
             catch { & $add 'sq-job' 'warn' "job $jn not $(if ($job) { 'updated' } else { 'created' }): $((("$($_.Exception.Message)") -split "`n")[0]) -- the next run retries"; return (& $finish) }
-            $back = & $get "$rg/providers/Microsoft.App/jobs/$jn`?$aca"
+            $back = & $get "$rgIdPath/providers/Microsoft.App/jobs/$jn`?$aca"
             $left = @(if ($back) { Get-PimSupportQueryJobDrift -Job $back -Spec $spec } else { 'not readable' })
             if ($left.Count) { & $add 'sq-job' 'warn' "job $jn written but does not read back as planned ($($left -join '; ')) -- the next run retries"; return (& $finish) }
             & $add 'sq-job' 'changed' "job $jn $(if ($job) { "updated ($($why -join '; '))" } else { 'created' }) -- event trigger on $acct/$qn, image $($spec.image), as $($n.identityName) only; read back"
@@ -810,7 +810,7 @@ function Invoke-PimSupportQueryConverge {
         foreach ($rgy in @($spec.resource.properties.configuration.registries)) {
             $srv = "$($rgy.server)".Trim().ToLowerInvariant()
             if ($srv -match '^([a-z0-9]{5,50})\.azurecr\.io$') {
-                $acrPath = "$rg/providers/Microsoft.ContainerRegistry/registries/$($Matches[1])"
+                $acrPath = "$rgIdPath/providers/Microsoft.ContainerRegistry/registries/$($Matches[1])"
                 if (& $get "$acrPath`?api-version=2023-07-01") { $need.Add(@{ scope = $acrPath; role = 'AcrPull'; id = $ids.AcrPull; what = $srv; why = 'the job pulls its own image' }) }
                 else { & $add 'sq-acr' 'info' "the registry $srv is not in $ResourceGroup -- its AcrPull for $($n.identityName) is not managed here" }
             }
@@ -904,23 +904,23 @@ function Get-PimSupportQueryReadiness {
     }
     $fin = { return [pscustomobject]$o }
     try {
-        $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+        $rgIdPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
         $aca = "api-version=$($n.acaApiVersion)"; $st = 'api-version=2023-01-01'; $az = 'api-version=2022-04-01'; $mi = 'api-version=2023-01-31'
-        $j = & $read "$rg/providers/Microsoft.App/jobs/$($n.jobName)`?$aca"
+        $j = & $read "$rgIdPath/providers/Microsoft.App/jobs/$($n.jobName)`?$aca"
         if (-not $j.ok) { $o.reason = "the job $($n.jobName) could not be read ($($j.error))"; return (& $fin) }
         $o.job = $(if ($j.value) { 'present' } else { 'missing' })
-        $eng = & $read "$rg/providers/Microsoft.App/jobs/$EngineJob`?$aca"
+        $eng = & $read "$rgIdPath/providers/Microsoft.App/jobs/$EngineJob`?$aca"
         if (-not $eng.value) { $o.reason = "the engine job '$EngineJob' could not be read -- the rights were not read"; return (& $fin) }
         $acct = "$StorageAccount".Trim()
         if (-not $acct -and "$AsBuiltJob".Trim()) {
-            $ab = & $read "$rg/providers/Microsoft.App/jobs/$("$AsBuiltJob".Trim())`?$aca"
+            $ab = & $read "$rgIdPath/providers/Microsoft.App/jobs/$("$AsBuiltJob".Trim())`?$aca"
             foreach ($c in @(Get-PimSupportQueryField (Get-PimSupportQueryField (Get-PimSupportQueryField $ab.value 'properties') 'template') 'containers')) { foreach ($e in @(Get-PimSupportQueryField $c 'env')) { if ("$(Get-PimSupportQueryField $e 'name')" -eq 'PIM_ASBUILT_STORAGE') { $acct = "$(Get-PimSupportQueryField $e 'value')".Trim() } } }
         }
         if (-not (Test-PimSupportQueryStorageAccountName $acct)) { $acct = Get-PimSupportQueryDefaultStorageAccountName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
-        $qPath = "$rg/providers/Microsoft.Storage/storageAccounts/$acct/queueServices/default/queues/$($n.queueName)"
+        $qPath = "$rgIdPath/providers/Microsoft.Storage/storageAccounts/$acct/queueServices/default/queues/$($n.queueName)"
         $q = & $read "$qPath`?$st"
         if (-not $q.value) { $o.reason = "the queue $acct/$($n.queueName) is $(if ($q.ok) { 'not made yet (the next full update makes it)' } else { 'not readable' }) -- the rights were not read"; return (& $fin) }
-        $idr = & $read "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.identityName)`?$mi"
+        $idr = & $read "$rgIdPath/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.identityName)`?$mi"
         $oid = "$(Get-PimSupportQueryField (Get-PimSupportQueryField $idr.value 'properties') 'principalId')".Trim().ToLowerInvariant()
         if (-not (Test-PimSupportQueryGuid $oid)) { $o.reason = "the identity $($n.identityName) is $(if ($idr.ok -and -not $idr.value) { 'not made yet (the next full update makes it)' } else { 'not readable' }) -- the rights were not read"; return (& $fin) }
         $ids = Get-PimSupportQueryRoleIds
@@ -930,7 +930,7 @@ function Get-PimSupportQueryReadiness {
         foreach ($rgy in @(Get-PimSupportQueryField (Get-PimSupportQueryField (Get-PimSupportQueryField $eng.value 'properties') 'configuration') 'registries')) {
             $srv = "$(Get-PimSupportQueryField $rgy 'server')".Trim().ToLowerInvariant()
             if ($srv -match '^([a-z0-9]{5,50})\.azurecr\.io$') {
-                $acrPath = "$rg/providers/Microsoft.ContainerRegistry/registries/$($Matches[1])"
+                $acrPath = "$rgIdPath/providers/Microsoft.ContainerRegistry/registries/$($Matches[1])"
                 $acr = & $read "$acrPath`?api-version=2023-07-01"
                 if ($acr.value) { $need.Add(@{ scope = $acrPath; role = 'AcrPull'; id = $ids.AcrPull; what = $srv }) }
             }

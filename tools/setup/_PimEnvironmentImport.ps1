@@ -39,11 +39,18 @@ $script:PimImportNeverCopyExact = @(
     'GroupsPolicyMassChangeApproval', 'EntraRolePolicyMassHold', 'EntraRolePolicyMassChangeApproval',   # CODE REVIEW 2 (2026-10-13)
     'EnvironmentName',  # this environment's own display name ("Contoso (test)") -- never carried to another one
     'DemoMode', 'DemoGuestGroup',   # s98: a live demo's own switch -- an import never turns another environment into a demo
+    'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex',   # ENFORCE-SAFE-WAY-1 (3.1.97): the target's own observe days and mode
+    'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited',   # 3.1.97: which update began or was ordered HERE
+    'UpdateSwitchMarks',   # UPDATES-SWITCH-SECURITY-1 (3.1.97): which person set the updates switches HERE, under which text
     'LogRepeatSeen',    # §100.46: which repeating log lines THIS environment already printed (runtime state)
     'AdminDeletePins',   # review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
-    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: another environment's approvals / releases / holds are not this one's, and a guard's limit is set here by a SuperAdmin (audited), never carried in
+    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'SupportProposalMailState', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: another environment's approvals / releases / holds are not this one's, and a guard's limit is set here by a SuperAdmin (audited), never carried in
     'ReconcileRemovalMode', 'EnableAutomaticOffboarding',   # REVIEW FIXES 2026-10-13: the TARGET's own protection switches -- an import never changes whether THIS environment removes leftovers or offboards on its own; they are set on its Settings page (confirmation + the count shown)
-    'WorkloadPrereqs'   # checks made against the SOURCE's engine identity (2026-10-04: the new internal environment showed the old one's green checks)
+    'WorkloadPrereqs',   # checks made against the SOURCE's engine identity (2026-10-04: the new internal environment showed the old one's green checks)
+    # DENY-ENDS-ACCESS-1 (3.1.98, as in the configuration backup's never-copy list): the engine's own record of denied ends, the people's
+    # extension decisions (merged into that record at every read: a source's later "approve" would lift a Deny made HERE) and the last
+    # list of upcoming ends (a source end date past a Deny HERE would count that Deny as used up) belong to THIS install
+    'AccessEndState', 'AutoExtendDecisions', 'AutoExtendOutlook'
 )
 $script:PimImportNeverCopyPrefix = @('JobRunOutput:', 'SchedulerState', 'SchedulerLease', 'JobScope', 'HybridAdSyncMemory', 'DeltaSkipState:')   # 100.122 F1: the AD sync's memory belongs to one tenant; 70.17: a job's skip state is this store's own
 $script:PimImportUnion = @{ ManagerAccess = 'managerAccess'; PortalAdmins = 'portalAdmins' }

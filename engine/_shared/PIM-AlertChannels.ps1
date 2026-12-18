@@ -1,5 +1,5 @@
 ﻿<#
-  PIM4EntraPS -- OUTBOUND ALERT CHANNELS (REQUIREMENTS §26c "Alerting (email /
+  PIM4EntraPS -- OUTBOUND ALERT CHANNELS (§26c "Alerting (email /
   Teams)" + §28 [H2] residual: "the Teams/webhook channel -- only the email
   channel is wired today; the feed + dispatch are channel-agnostic so a Teams
   sender slots in behind the same Send-PimManagerAlert").
@@ -31,7 +31,7 @@ Set-StrictMode -Off
 
 # Canonical event types -- mirrors PIM-AlertFeed / the Manager catalog so the
 # channel core can label an event without loading the Manager.
-$script:PimAlertChannelEventCatalog = @('engine-failure','drift','expiring-access','break-glass')
+$script:PimAlertChannelEventCatalog = @('engine-failure','drift','expiring-access','break-glass','sign-in-proof')
 
 function Get-PimAlertChannelField {
     # Read a field from a hashtable OR a PSObject, returning '' when absent.
@@ -123,13 +123,15 @@ function New-PimWebhookPayload {
         [string]$Instance = '',
         [string]$Kind = 'generic',
         [string]$ManagerBaseUrl = '',
-        [datetime]$NowUtc = [datetime]::UtcNow
+        [datetime]$NowUtc = [datetime]::UtcNow,
+        [string]$Severity = ''   # 'info' = the sender says it is information only; else the event decides
     )
     $ev = "$Event".Trim()
     $title = $(if ("$Title".Trim()) { "$Title".Trim() } else { $ev })
     $whenUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
-    $colourMap = @{ 'break-glass' = 'D13438'; 'engine-failure' = 'D13438'; 'drift' = 'D4A72C'; 'expiring-access' = '0078D4' }
+    $colourMap = @{ 'break-glass' = 'D13438'; 'sign-in-proof' = 'D13438'; 'engine-failure' = 'D13438'; 'drift' = 'D4A72C'; 'expiring-access' = '0078D4' }
     $colour = $(if ($colourMap.ContainsKey($ev)) { $colourMap[$ev] } else { '57606A' })
+    if ("$Severity" -eq 'info') { $colour = '0078D4' }   # the sender says it is information only
     $link = ''
     if ("$LinkTab".Trim()) {
         # §79.3: no caller passed -ManagerBaseUrl, so every card linked a bare '#tab'. The recorded Manager address is the
@@ -174,7 +176,7 @@ function New-PimWebhookPayload {
         event      = $ev
         title      = $title
         detail     = "$Detail"
-        severity   = $(if ($ev -eq 'break-glass' -or $ev -eq 'engine-failure') { 'high' } elseif ($ev -eq 'drift') { 'medium' } else { 'info' })
+        severity   = $(if ("$Severity" -eq 'info') { 'info' } elseif ($ev -in @('break-glass', 'engine-failure', 'sign-in-proof')) { 'high' } elseif ($ev -eq 'drift') { 'medium' } else { 'info' })
         tenantName = "$TenantName"
         instance   = "$Instance"
         link       = $link

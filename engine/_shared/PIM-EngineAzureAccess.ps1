@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 95.2k -- "the engine's rights must follow its configuration, automatically" (owner 2026-10-07 at a
+    PIM 95.2k -- "the engine's rights must follow its configuration, automatically" (owner 2026-10-07 at a
     customer: "dont do any manual chg" / "engine must automatically work"; build approved 2026-10-29).
 
 .DESCRIPTION

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM 100.167 / framework DOCS/REQUIREMENTS.md 8.16 UPLINK-CAUSES -- PIM's ERROR CATALOGUE for Invardia: errors.json (one
+    PIM 100.167 / framework 8.16 UPLINK-CAUSES -- PIM's ERROR CATALOGUE for Invardia: errors.json (one
     entry per stable code pim-<area>-<nnnn>) + SHA256SUMS.txt, built from the product's own failure catalog
     (engine/_shared/PIM-FailureCatalog.ps1: Get-PimFailureCodeTable, the rules' title / cause / remedy, the customer-ready
     solutions). Handed over per release to C:\ProgramData\Invardia\handover\errors\pim-manager\<version>\ (the release step

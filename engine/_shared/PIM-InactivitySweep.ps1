@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Inactivity sweep for privileged admins (REQUIREMENTS §25c "Inactivity
-    auto-disable sweep" / DESIGN §17.18 step 4). PURE, offline, unit-testable
+    Inactivity sweep for privileged admins (§25c "Inactivity
+    auto-disable sweep", step 4). PURE, offline, unit-testable
     decision core -- no Graph, no SQL, no destructive write of its own.
 
 .DESCRIPTION

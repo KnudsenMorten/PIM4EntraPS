@@ -1,7 +1,7 @@
 # IMP-02: the locale-safe stamp reader. Loaded defensively so this file stays correct
 # when a test dot-sources it on its own (PIM-Functions.psm1 also loads it up front).
 if (-not (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
-# PIM4EntraPS -- safe, reversible commits for Review & Save (REQUIREMENTS.md s28 [M1]).
+# PIM4EntraPS -- safe, reversible commits for Review & Save (PIM s28 [M1]).
 # Dot-sourced by the pim-manager (after PIM-SqlStore.ps1, whose row helpers it
 # orchestrates) and standalone by the offline tests.
 #

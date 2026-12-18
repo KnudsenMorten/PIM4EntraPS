@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 98.5 -- the SAMPLE CONFIGURATION of the live demo environment: one made-up company, the common
+  PIM 98.5 -- the SAMPLE CONFIGURATION of the live demo environment: one made-up company, the common
   departments and made-up admin accounts, as REAL PIM Manager definitions (owner 2026-10-11: "demo: you are free to
   configure samples - make up a company and make common dept and make up sampe admins").
 
 .DESCRIPTION
-  Not the synthetic DISPLAY dataset of REQUIREMENTS 100.68 (b) (that one lives in its own SQL schema and is never read
+  Not the synthetic DISPLAY dataset of PIM 100.68 (b) (that one lives in its own SQL schema and is never read
   by the engine). THESE rows are ordinary definitions in pim.Rows: once they are committed the engine creates the
   matching Entra objects (admin accounts, groups, assignments) on its next run. That is intended on the demo tenant and
   is exactly why tools/setup/Set-PimDemoSamples.ps1 refuses anywhere else (the caller's demo-environment proof).

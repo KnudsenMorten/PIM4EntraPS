@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  "UPDATE NOW" for a ring / an environment (framework DOCS/REQUIREMENTS.md 8.18 UPDATE-NOW; PIM docs/REQUIREMENTS.md
+  "UPDATE NOW" for a ring / an environment (framework 8.18 UPDATE-NOW; PIM
   33.0 bullet '"UPDATE NOW" FOR A RING / AN ENVIRONMENT'; agreed SI + PIM + Invardia 2026-10-16, owner: "i like it").
 
 .DESCRIPTION
@@ -24,7 +24,7 @@
     * at most ONE update per raisedAt (marked BEFORE the update starts); a failed update is not retried by the signal (the
       nightly run retries); none while another execution of the updater is running; a signal older than 24 h is ignored.
 
-  UPDATE-NOW-HEAD (Invardia 2026-11-03, Invardia DESIGN 12 "Quicker updates"; owner rule 2026-10-12) -- the quick check
+  UPDATE-NOW-HEAD (Invardia 2026-11-03, "Quicker updates"; owner rule 2026-10-12) -- the quick check
   now asks first:
       POST <base>/api/updates/pim-manager/head   headers X-Invardia-Install-Key [+ X-Invardia-Install-Id]
            body { kind: 'code'; licence: <the licence text, as the manifest pull sends it>; ring }   (writes nothing)
@@ -58,8 +58,7 @@
 Set-StrictMode -Off
 
 function Get-PimUpdateNowDefaultRings {
-    <# PURE. LITERAL (child-scope safe). The rings UPDATE NOW is on for by default. UPDATE-NOW-ALL-RINGS (Invardia 2026-11-05,
-       binding; 13 ring-2 installs sat on 3.0.40 all day because their updater looked only at 03:00Z): EVERY ring -- the
+    <# PURE. LITERAL (child-scope safe). The rings UPDATE NOW is on for by default. UPDATE-NOW-ALL-RINGS: EVERY ring -- the
        15-minute signal check is PIM's default in setup AND the updater; PIM_UPDATE_NOW=0 on a job still switches it off. #>
     return @(0, 1, 2, 3)
 }
@@ -210,7 +209,7 @@ function Get-PimUpdateNowQuarterCron {
     return ('{0},{1},{2},{3} * * * *' -f $o, ($o + 15), ($o + 30), ($o + 45))
 }
 
-# ---- 3.1.72 review N2/C2 (2026-11-27): never widen the CODE cadence -------------------------------------------------------
+# ---- never widen the CODE cadence -------------------------------------------------------
 # The quarter-hour cron carries the SECURITY check only. An install whose own nightly cron runs on certain DAYS (a weekly
 # '0 3 * * 0', a monthly '0 3 1 * *') keeps that day pattern as the gate for CODE updates: it is kept on the job as
 # PIM_UPDATE_NIGHTLY_DAYS ('<day-of-month> <month> <day-of-week>', '* * *' = every day = the setting is left off), and
@@ -218,7 +217,7 @@ function Get-PimUpdateNowQuarterCron {
 function Get-PimUpdateNowEveryDay { <# PURE. LITERAL. The day pattern of a daily cron. #> return '* * *' }
 
 function ConvertTo-PimUpdateNowCronNumbers {
-    <# PURE. FIXED 2026-11-27 (3.1.72 final review D2, for 3.1.73): one cron field with day / month NAMES as numbers --
+    <# PURE. One cron field with day / month NAMES as numbers --
        -Kind dow: SUN..SAT -> 0..6 ('MON-FRI' -> '1-5', 'SAT,SUN' -> '6,0'); -Kind month: JAN..DEC -> 1..12. Case-insensitive.
        A name that is not one of them is LEFT AS IT IS (the caller's check then calls the field unreadable -- fail safe). #>
     param([AllowNull()][AllowEmptyString()][string]$Field, [ValidateSet('dow', 'month')][string]$Kind)
@@ -248,8 +247,40 @@ function ConvertFrom-PimUpdateNowDays {
     return @{ ok = $true; text = $t; every = ($t -eq (Get-PimUpdateNowEveryDay)) }
 }
 
+function Get-PimUpdateNowDaysText {
+    <# PURE. UPDATE-HOLD-REPORT-1: PIM_UPDATE_NIGHTLY_DAYS in plain words for the heartbeat (Update.days): 'every day', 'Sunday',
+       'Monday and Thursday', 'day 1 and 15 of the month'. Read with the product's own reader (ConvertFrom-PimUpdateNowDays) and its
+       own day rule (Test-PimUpdateNowDayMatch), no second one. A readable pattern that does not fit those words in 60 characters:
+       'certain days of the month', 'certain months' or 'certain days in certain months'. '' = an unreadable value or a pattern that
+       matches no day at all: the caller leaves it out, never 'every day'. Text only: what the updater does on a day is not decided here. #>
+    param([AllowNull()][AllowEmptyString()][string]$Days)
+    $d = ConvertFrom-PimUpdateNowDays -Text $Days
+    if (-not $d.ok) { return '' }
+    if ($d.every) { return 'every day' }
+    $f = @($d.text -split ' ')
+    $join = { param([string[]]$Names) if ($Names.Count -eq 1) { $Names[0] } else { (@($Names[0..($Names.Count - 2)]) -join ', ') + ' and ' + $Names[-1] } }
+    if ($f[0] -eq '*' -and $f[1] -eq '*') {
+        $monday = [datetime]::new(2026, 1, 5, 12, 0, 0, [DateTimeKind]::Utc)
+        $names = @(foreach ($i in 0..6) { $at = $monday.AddDays($i); if (Test-PimUpdateNowDayMatch -Days $d.text -DateUtc $at) { "$($at.DayOfWeek)" } })
+        if ($names.Count -eq 0) { return '' }
+        if ($names.Count -eq 7) { return 'every day' }
+        return (& $join $names)
+    }
+    # days of the month / months: one leap year, day by day (2028)
+    $jan1 = [datetime]::new(2028, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
+    $hits = @(foreach ($i in 0..365) { $at = $jan1.AddDays($i); if (Test-PimUpdateNowDayMatch -Days $d.text -DateUtc $at) { $at } })
+    if ($hits.Count -eq 0) { return '' }
+    if ($hits.Count -eq 366) { return 'every day' }
+    if ($f[1] -ne '*') { return $(if ($f[0] -eq '*' -and $f[2] -eq '*') { 'certain months' } else { 'certain days in certain months' }) }
+    if ($f[2] -eq '*') {
+        $text = 'day ' + (& $join @($hits | Where-Object { $_.Month -eq 1 } | ForEach-Object { "$($_.Day)" })) + ' of the month'
+        if ($text.Length -le 60) { return $text }
+    }
+    return 'certain days of the month'
+}
+
 function Get-PimUpdateNowCodeDaysFact {
-    <# PURE. FIXED 2026-11-27 (3.1.72 final review D3, for 3.1.73): the job's PIM_UPDATE_NIGHTLY_DAYS as a FACT, so an unreadable
+    <# PURE. The job's PIM_UPDATE_NIGHTLY_DAYS as a FACT, so an unreadable
        one is never only a run-log line. @{ state = ok | unreadable; days; line }. '' / '* * *' / a readable pattern = ok.
        unreadable = the install is security-only (no code update ever): the updater counts it "to fix by hand", records it for the
        heartbeat (UpdateState.setupFacts.updaterCodeDays -> the setup control 'updater-schedule' = wrong / disabled) and the
@@ -263,7 +294,7 @@ function Get-PimUpdateNowCodeDaysFact {
 }
 
 function Resolve-PimUpdateJobSetupCron {
-    <# PURE. FIXED 2026-11-27 (3.1.72 final review F3, for 3.1.73): the NIGHTLY cron a setup re-run works with.
+    <# PURE. The NIGHTLY cron a setup re-run works with.
          -Cron / -CronGiven   the -Cron parameter and whether it was passed      -ExistingCron  the job's cronExpression now
          -ExistingNightlyUtc / -ExistingNightlyDays   PIM_UPDATE_NIGHTLY_UTC / PIM_UPDATE_NIGHTLY_DAYS on the job now
        -Cron passed = that cron. NOT passed = the job's existing DAY pattern is kept (SUPERSEDED: the default '0 3 * * *' replaced
@@ -330,7 +361,7 @@ function Get-PimUpdateNowCronPlan {
       PURE. A nightly cron ('M H * * *', the only shape the updater has ever been deployed with) -> @{ ok; nightlyUtc
       ('HH:mm'); quarterCron; nightlyCron; nightlyDays; reason }. Any other shape -> ok = $false: the job keeps that cron, every
       execution a full run, and UPDATE NOW cannot be used there (said in reason).
-      3.1.72 review N2/C2: a cron at ONE time on certain days ('M H <dom> <month> <dow>', e.g. weekly '0 3 * * 0') is ok too:
+      a cron at ONE time on certain days ('M H <dom> <month> <dow>', e.g. weekly '0 3 * * 0') is ok too:
       nightlyDays = '<dom> <month> <dow>' (the CODE gate, kept on the job as PIM_UPDATE_NIGHTLY_DAYS); a daily cron = '* * *'.
     #>
     param([AllowNull()][AllowEmptyString()][string]$NightlyCron)
@@ -365,7 +396,7 @@ function Get-PimUpdateNowSelfCronPlan {
       longer changes the cron -- the quarter-hour slot carries the security check, and security is not something an
       operator opts out of. (Was: OFF on a 15-minute cron -> 'nightly', back to the daily cron.) -Enabled is kept for callers.
     #>
-    # 3.1.72 review N2/C2: -NightlyDays = PIM_UPDATE_NIGHTLY_DAYS on the job; every result carries nightlyDays (the CODE gate,
+    # -NightlyDays = PIM_UPDATE_NIGHTLY_DAYS on the job; every result carries nightlyDays (the CODE gate,
     # '* * *' = every day). A cron at one time on certain days (weekly / monthly) keeps its day pattern there.
     param([AllowNull()][AllowEmptyString()][string]$CurrentCron, [AllowNull()][AllowEmptyString()][string]$NightlyUtc, [bool]$Enabled,
           [AllowNull()][AllowEmptyString()][string]$NightlyDays = '')
@@ -376,7 +407,7 @@ function Get-PimUpdateNowSelfCronPlan {
     $daily = Get-PimUpdateNowCronPlan -NightlyCron $cur
     $isQuarter = [bool]($cur -match '^\d{1,2},\d{1,2},\d{1,2},\d{1,2} \* \* \* \*$')
     if ($daily.ok) { return @{ action = 'quarter'; cron = $daily.quarterCron; nightlyUtc = $daily.nightlyUtc; nightlyDays = $daily.nightlyDays; reason = "the updater checks every 15 minutes -- the security check always, feature updates when UPDATE NOW is on ($($daily.reason))" } }
-    # FIXED 2026-11-27 (3.1.72 final review D2, for 3.1.73): a cron at ONE time whose day part this updater still cannot read
+    # a cron at ONE time whose day part this updater still cannot read
     # (not '* * *', not a number / name pattern) keeps the CODE gate CLOSED: nightlyDays = that day part as written (unreadable ->
     # Test-PimUpdateNowDayMatch says no day, ever) -- never the daily fall-back below, which WIDENED code updates to every night.
     # The security check still gets its quarter-hour slots. SUPERSEDED: such a cron fell through to "nightlyDays = $kd" (''
@@ -434,7 +465,7 @@ function Get-PimUpdaterRunKind {
     #>
     param([AllowNull()][AllowEmptyString()][string]$NightlyUtc, [Parameter(Mandatory)][datetime]$StartUtc, [AllowNull()][object[]]$Executions = $null,
           [AllowNull()][AllowEmptyString()][string]$OwnExecution = '', [int]$ToleranceSeconds = 120, [bool]$Enabled = $true,
-          # 3.1.72 review N2/C2: PIM_UPDATE_NIGHTLY_DAYS ('' = every day). The nightly TIME on a day outside it is a 'quick'
+          # PIM_UPDATE_NIGHTLY_DAYS ('' = every day). The nightly TIME on a day outside it is a 'quick'
           # (security-only) slot -- the install's own code cadence is never widened.
           [AllowNull()][AllowEmptyString()][string]$NightlyDays = '')
     $n = ConvertFrom-PimUpdateNowNightly -Text $NightlyUtc
@@ -515,6 +546,9 @@ function ConvertFrom-PimUpdateNowSignal {
     $res.force = [bool]($fv -is [bool] -and $fv -and $res.scope -eq 'environment')
     $fr = ("$(Get-PimUpdateNowField $b 'forceReason')" -replace '\s+', ' ').Trim(); if ($fr.Length -gt 200) { $fr = $fr.Substring(0, 200) }
     $res.forceReason = $(if ($res.force) { $fr } else { '' })
+    # UPDATE-NOW-AUDIT-1: the order's reason as Invardia sent it -- for the audit row only (never stored with the signal)
+    $rs = ("$(Get-PimUpdateNowField $b 'reason')" -replace '\s+', ' ').Trim(); if ($rs.Length -gt 200) { $rs = $rs.Substring(0, 200) }
+    $res.reason = $rs
     # UPDATE-NOW-HEAD: a STORED record of a /head expedite carries its source + apply / until / sequence / key
     $res.source = 'signal'; $res.apply = ''; $res.until = $null; $res.sequence = 0; $res.key = ''
     if ("$(Get-PimUpdateNowField $b 'source')".Trim() -eq 'head') {
@@ -593,7 +627,7 @@ function Test-PimUpdateNowHeadPatch {
     $run = "$RunningVersion".Trim()
     if ("$($Patch.patchOf)" -cne $run) { return @{ ok = $false; reason = "the offered image patch $($Patch.version) patches $($Patch.patchOf), but this install runs '$run' -- not taken" } }
     if (-not (Test-PimUpdateNowImageOnly -Running $run -Target "$($Patch.version)")) { return @{ ok = $false; reason = "the offered $($Patch.version) is not a newer image-only build of the running $run -- not taken (a code release waits for the ring)" } }
-    return @{ ok = $true; reason = "image-only patch $($Patch.version) of the running $run (IMAGE-PATCH-FOR-RUNNING-CODE-1)" }
+    return @{ ok = $true; reason = "image-only patch $($Patch.version) of the running $run" }
 }
 
 function Get-PimUpdateNowPatchDecision {
@@ -631,9 +665,260 @@ function Get-PimUpdateNowPatchDecision {
         $pv = "$($sel.v.version)"
         if (-not (Test-PimUpdateNowImageOnly -Running $run -Target $pv)) { $res.line = "$pre -- $pv is not a newer image-only build of $run; not started"; return $res }
         $res.ok = $true; $res.version = $pv; $res.sequence = [int]$sel.v.sequence
-        $res.line = "update now: ring $Ring -- the verified image-only patch $pv of the running $run is rolled at once (IMAGE-PATCH-FOR-RUNNING-CODE-1: signed, patchOf $run, sequence $($sel.v.sequence); image-only path, no schema step)"
+        $res.line = "update now: ring $Ring -- the verified image-only patch $pv of the running $run is rolled at once (signed, patchOf $run, sequence $($sel.v.sequence); image-only path, no schema step)"
     } catch { $res.ok = $false; $res.line = "$pre -- the check failed ($((("$($_.Exception.Message)") -split "`n")[0])); not started" }
     return $res
+}
+
+# ---- UPDATES-SWITCH-WORKS-1 (3.1.97; framework UPDATE-1.6 (g), UPDATE-NOW point 6) -- THE CUSTOMER'S UPDATES-OFF SWITCH ------
+# 'updates.invardia' (updates) and 'scheduler.jobs' (the jobs master switch) are the CUSTOMER's. Until now only a FORCED update read
+# them, so every other path updated an installation that had switched updates off. One read and one decision for all of them.
+#
+# UPDATES-SWITCH-SECURITY-1 (3.1.97 fix, Invardia's ruling, owner: "security updates are NOT controlled by the solutions"):
+#   1. the switch stops FEATURE versions only. A release whose VERIFIED signed manifest says lane = security (and an image-only
+#      x.y.z.N of the running release, as before) is never stopped by it -- nor by 'Scheduled jobs' off as far as that gates a move.
+#   2. only an OFF a person set under the CURRENT text counts: PIM Manager's save writes a separate row (pim.Settings
+#      'UpdateSwitchMarks', never inside FeatureGates) when a person sets the switch. An OFF stored before (no mark, or a mark of an
+#      older text) does NOT stop a version move -- PIM Manager shows it as "not set under the current text". Nothing here rewrites
+#      a stored value.
+function Get-PimUpdateLaneField { <# PURE. LITERAL. The signed manifest's optional field that names the release's lane. #> return 'lane' }
+function Get-PimUpdateSecurityLane { <# PURE. LITERAL. Its value for a security release; absent or anything else = a feature release. #> return 'security' }
+function Get-PimUpdateSwitchMarkSetting { <# PURE. LITERAL. The pim.Settings row the marks are kept in. #> return 'UpdateSwitchMarks' }
+function Get-PimUpdateSwitchTextVersion { <# PURE. LITERAL. The text a mark must be set under to count (2 = 3.1.97's). #> return 2 }
+function Get-PimUpdateSwitchMarkKeys { <# PURE. LITERAL. The switches whose OFF stops a feature version only when marked. #> return @('updates.invardia', 'scheduler.jobs') }
+
+function Get-PimUpdateManifestLane {
+    <#
+      PURE. The lane of a release, read ONLY from the VERIFIED signed manifest (Test-PimInvardiaManifest's .manifest, the signed
+      bytes): 'security' when its lane field says so (case-insensitive), else 'feature'. Never read from an answer's unsigned parts.
+      -Verified = the hashtable Test-PimInvardiaManifest / Get-PimInvardiaUpdateTarget returned (ok + manifest), or the manifest
+      object itself. -Version: when given, the manifest must be for that version (else 'feature').
+    #>
+    param([AllowNull()][object]$Verified, [AllowEmptyString()][string]$Version = '')
+    if ($null -eq $Verified) { return 'feature' }
+    $m = $Verified
+    if ($Verified -is [System.Collections.IDictionary]) {
+        if ($Verified.Contains('ok') -and -not [bool]$Verified['ok']) { return 'feature' }
+        if ($Verified.Contains('manifest')) { $m = $Verified['manifest'] }
+    }
+    if ($null -eq $m -or $m -is [string] -or $m -is [ValueType]) { return 'feature' }
+    if ("$Version".Trim() -and "$(Get-PimUpdateNowField $m 'version')".Trim() -ne "$Version".Trim()) { return 'feature' }
+    $lv = Get-PimUpdateNowField $m (Get-PimUpdateLaneField)
+    if ($lv -is [string] -and "$lv".Trim() -ieq (Get-PimUpdateSecurityLane)) { return 'security' }
+    return 'feature'
+}
+
+function Get-PimUpdateSwitchGatesStamp {
+    <#
+      PURE. The fingerprint of the STORED switches (pim.Settings 'FeatureGates' as stored: { gates: {...} } or flat; JSON text or an
+      object): every stored key with its value, sorted, hashed (16 hex). A mark carries the fingerprint of the FeatureGates its save
+      wrote; ANY later write of FeatureGates by another writer (a deploy, a baseline, the import's pause, a converge) changes it, so an
+      old person's mark never covers a later automatic value (data-quality review 3.1.97). '' = nothing stored / not readable.
+    #>
+    param([AllowNull()][object]$Gates)
+    $g = $Gates
+    if ($g -is [string]) { if (-not "$g".Trim()) { return '' }; try { $g = $g | ConvertFrom-Json } catch { return '' } }
+    if ($null -eq $g -or $g -is [ValueType] -or $g -is [array]) { return '' }
+    $inner = Get-PimUpdateNowField $g 'gates'; if ($null -ne $inner) { $g = $inner }
+    $pairs = if ($g -is [System.Collections.IDictionary]) { @($g.Keys | ForEach-Object { @{ k = "$_"; v = $g[$_] } }) } else { @($g.PSObject.Properties | ForEach-Object { @{ k = "$($_.Name)"; v = $_.Value } }) }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $pairs) {
+        $v = "$($p.v)".Trim()
+        $nv = if ($v -match '^(?i)(true|1)$') { 'true' } elseif ($v -match '^(?i)(false|0)$') { 'false' } else { $v }
+        $lines.Add("$($p.k)=$nv")
+    }
+    $arr = $lines.ToArray(); [Array]::Sort($arr, [StringComparer]::Ordinal)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($arr -join ';'))) } finally { $sha.Dispose() }
+    return (($h[0..7] | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Test-PimUpdateSwitchMarked {
+    <#
+      PURE. Was -Key's OFF set by a person under the current text, and is it still what is stored? -Marks = the stored
+      'UpdateSwitchMarks' (object or JSON); -Stored = the stored 'FeatureGates' (object or JSON). Counts only when the mark is OFF,
+      of the current text, AND carries the fingerprint of the FeatureGates stored now (Get-PimUpdateSwitchGatesStamp): a write of
+      FeatureGates by any other writer since then = not marked.
+    #>
+    param([AllowNull()][object]$Marks, [Parameter(Mandatory)][string]$Key, [AllowNull()][object]$Stored)
+    if ($Marks -is [string]) { if (-not "$Marks".Trim()) { return $false }; try { $Marks = $Marks | ConvertFrom-Json } catch { return $false } }
+    $k = Get-PimUpdateNowField (Get-PimUpdateNowField $Marks 'keys') $Key
+    if ($null -eq $k) { return $false }
+    $tv = 0; [void][int]::TryParse("$(Get-PimUpdateNowField $k 'setUnderText')", [ref]$tv)
+    $v = Get-PimUpdateNowField $k 'value'
+    $st = "$(Get-PimUpdateNowField $k 'gatesStamp')".Trim()
+    $now = Get-PimUpdateSwitchGatesStamp $Stored
+    return ($tv -ge (Get-PimUpdateSwitchTextVersion) -and "$v".Trim() -match '^(?i)(false|0)$' -and $st -and $now -and $st -ceq $now)
+}
+
+function New-PimUpdateSwitchMarks {
+    <#
+      PURE. PIM Manager's save of the switches -> the new 'UpdateSwitchMarks' row. A key is MARKED when a person set it in this save:
+      its saved value differs from the value before, or the page sent it in -Confirm (the "set it again" of a switch shown as "not set
+      under the current text"). The mark records the value set, the text version, who, when, and the fingerprint of the FeatureGates
+      this save writes (-StoredAfter). A mark that was VALID before this save (its fingerprint = the FeatureGates stored before,
+      -StoredBefore) and whose switch this save does not change is carried on with the new fingerprint (a person's save of another
+      switch keeps it); a mark that was already stale stays stale. -> @{ changed ($true = write the row); marks; keys (marked now) }.
+      -Before / -After: key -> bool (the switches as resolved before and after the save).
+    #>
+    param([AllowNull()][object]$Stored, [AllowNull()][System.Collections.IDictionary]$Before, [AllowNull()][System.Collections.IDictionary]$After,
+          [AllowNull()][object]$StoredBefore, [AllowNull()][object]$StoredAfter,
+          [string[]]$Confirm = @(), [AllowEmptyString()][string]$By = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($Stored -is [string]) { if ("$Stored".Trim()) { try { $Stored = $Stored | ConvertFrom-Json } catch { $Stored = $null } } else { $Stored = $null } }
+    $stampB = Get-PimUpdateSwitchGatesStamp $StoredBefore; $stampA = Get-PimUpdateSwitchGatesStamp $StoredAfter
+    $keys = [ordered]@{}
+    $old = Get-PimUpdateNowField $Stored 'keys'
+    if ($null -ne $old) {
+        $pairs = if ($old -is [System.Collections.IDictionary]) { @($old.Keys | ForEach-Object { @{ k = "$_"; v = $old[$_] } }) } else { @($old.PSObject.Properties | ForEach-Object { @{ k = "$($_.Name)"; v = $_.Value } }) }
+        foreach ($p in $pairs) { if ((Get-PimUpdateSwitchMarkKeys) -contains $p.k) { $keys[$p.k] = $p.v } }
+    }
+    $now = @(); $carried = $false
+    foreach ($k in (Get-PimUpdateSwitchMarkKeys)) {
+        if ($null -eq $After -or -not $After.Contains($k)) { continue }
+        $a = [bool]$After[$k]
+        $hadB = ($null -ne $Before -and $Before.Contains($k))
+        $set = (@($Confirm) -contains $k) -or -not $hadB -or ([bool]$Before[$k] -ne $a)
+        if ($set) {
+            $keys[$k] = [ordered]@{ value = $a; setUnderText = (Get-PimUpdateSwitchTextVersion); by = "$By"; atUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); gatesStamp = $stampA }
+            $now += $k; continue
+        }
+        if ($keys.Contains($k) -and $stampB -and $stampA -and $stampA -cne $stampB) {
+            $om = $keys[$k]; $oa = Get-PimUpdateNowField $om 'atUtc'
+            if ("$(Get-PimUpdateNowField $om 'gatesStamp')".Trim() -ceq $stampB) {
+                $keys[$k] = [ordered]@{ value = (Get-PimUpdateNowField $om 'value'); setUnderText = (Get-PimUpdateNowField $om 'setUnderText'); by = "$(Get-PimUpdateNowField $om 'by')"; atUtc = $(if ($oa -is [datetime]) { $oa.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { "$oa" }); gatesStamp = $stampA }
+                $carried = $true
+            }
+        }
+    }
+    return @{ changed = [bool]($now.Count -or $carried); keys = @($now); marks = [ordered]@{ keys = $keys } }
+}
+
+function Get-PimUpdateSwitchState {
+    <#
+      The two switches as STORED (pim.Settings 'FeatureGates'). -Read { } returns the raw value; asked twice before it counts as not read.
+      -> @{ read; off = @(keys); reason }. read $false = not off AND not on (fail safe: no new version in this run).
+      off = stored as off BY SOMEBODY. A key nobody stored is not "switched off": 'scheduler.jobs' is off in the catalog until the
+      deployment turns it on, and an installation is never frozen by a value that was never set. THE ONE READER, for a forced update
+      too. (For the jobs themselves a missing 'scheduler.jobs' stays what the catalog says: off.) PIM Manager stores a person's OFF as
+      false (ConvertTo-PimFeatureGateOverrides).
+      UPDATES-SWITCH-SECURITY-1: -ReadMarks { } returns the stored 'UpdateSwitchMarks'. A stored OFF counts (in off) only when it is
+      MARKED (Test-PimUpdateSwitchMarked); an unmarked OFF is in unmarked and does not stop a version move. No -ReadMarks = no mark.
+      Marks not readable while a switch is stored off = read $false (fail safe, as for the switches).
+      -> @{ read; off; unmarked = @(keys); reason }.
+    #>
+    param([AllowNull()][scriptblock]$Read, [AllowNull()][scriptblock]$ReadMarks, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    $out = @{ read = $false; off = @(); unmarked = @(); reason = '' }
+    if (-not $Read) { $out.reason = 'no store'; return $out }
+    $raw = $null
+    foreach ($try in 1, 2) {
+        try { $raw = & $Read; $out.read = $true; $out.reason = ''; break }
+        catch { $out.reason = ((("$($_.Exception.Message)") -split "`n")[0]).Trim(); if ($try -eq 1) { & $Sleep 5 } }
+    }
+    if (-not $out.read) { return $out }
+    if ($raw -is [string]) {
+        if (-not "$raw".Trim()) { return $out }
+        try { $raw = $raw | ConvertFrom-Json } catch { $out.read = $false; $out.reason = 'the stored feature switches are not readable'; return $out }
+    }
+    if ($null -eq $raw) { return $out }
+    if ($raw -is [string] -or $raw -is [ValueType] -or $raw -is [array]) { $out.read = $false; $out.reason = 'the stored feature switches are not readable'; return $out }
+    $g = Get-PimUpdateNowField $raw 'gates'; if ($null -eq $g) { $g = $raw }
+    foreach ($k in 'updates.invardia', 'scheduler.jobs') {
+        $v = Get-PimUpdateNowField $g $k
+        if ($null -eq $v) { continue }
+        if ("$v".Trim() -match '^(?i)(false|0)$') { $out.off += $k }
+        elseif ("$v".Trim() -notmatch '^(?i)(true|1)$') { $out.read = $false; $out.off = @(); $out.reason = "the stored value of '$k' is not readable"; return $out }
+    }
+    if (-not @($out.off).Count) { return $out }
+    # UPDATES-SWITCH-SECURITY-1: only a MARKED off counts (a person set it under the current text)
+    $marks = $null
+    if ($ReadMarks) {
+        $mOk = $false; $mWhy = ''
+        foreach ($try in 1, 2) {
+            try { $marks = & $ReadMarks; $mOk = $true; break }
+            catch { $mWhy = ((("$($_.Exception.Message)") -split "`n")[0]).Trim(); if ($try -eq 1) { & $Sleep 5 } }
+        }
+        if (-not $mOk) { $out.read = $false; $out.off = @(); $out.reason = "the marks of the stored switches are not readable ($mWhy)"; return $out }
+    }
+    $counted = @(); $un = @()
+    foreach ($k in @($out.off)) { if (Test-PimUpdateSwitchMarked -Marks $marks -Key $k -Stored $raw) { $counted += $k } else { $un += $k } }
+    $out.off = @($counted); $out.unmarked = @($un)
+    return $out
+}
+
+function Get-PimUpdateCodeVersion {
+    <# PURE. The code part x.y.z of a version or tag ('' = none): a Microsoft image under the same code is not another code version. #>
+    param([AllowNull()][AllowEmptyString()][string]$Version = '')
+    if ("$Version".Trim().TrimStart('v', 'V') -match '^(\d+\.\d+\.\d+)(\.\d+)?$') { return $Matches[1] }
+    return ''
+}
+
+function Get-PimUpdateSwitchDecision {
+    <#
+      PURE. May THIS run move the installation to the code version -TargetVersion?
+        -State         Get-PimUpdateSwitchState's answer
+        -Forced        the owner's forced update: judged at the switches before it started (Get-PimUpdateNowForceDecision) -- not again
+        -Rollback      a signed (or the operator's) step down to an older version
+        -BegunVersion  an update to that version had started on the database here and its run never ended
+        -Lane          'security' | 'feature' (Get-PimUpdateManifestLane, from the VERIFIED manifest of -TargetVersion only)
+      -> @{ stop; reason ('' | 'off' | 'unreadable'); begun; line; text }
+      Never stopped: a security release (-Lane security, UPDATES-SWITCH-SECURITY-1), the same code (the rest of an update already
+      rolled, a follow-up run, a Microsoft image, an image-only x.y.z.N), an older version (the caller's 'ahead' rule), an update
+      already begun. Begun = its database step had started; only built or only approved is not begun, and a run that ended failed or
+      was rolled back is over.
+    #>
+    param([Parameter(Mandatory)][hashtable]$State, [AllowEmptyString()][string]$TargetVersion = '', [AllowEmptyString()][string]$RunningVersion = '',
+          [bool]$Forced = $false, [bool]$Rollback = $false, [AllowEmptyString()][string]$BegunVersion = '', [AllowEmptyString()][string]$Lane = '')
+    $out = @{ stop = $false; reason = ''; begun = $false; line = ''; text = '' }
+    $tv = "$TargetVersion".Trim()
+    if (-not $tv -or $Forced) { return $out }
+    if ("$Lane".Trim() -ieq (Get-PimUpdateSecurityLane)) { $out.line = "version $tv is a security release -- the updates switch never stops it"; return $out }
+    $tc = Get-PimUpdateCodeVersion $tv; $rc = Get-PimUpdateCodeVersion $RunningVersion
+    if ($tc -and $rc) {
+        if ($tc -eq $rc) { return $out }
+        if ((Compare-PimUpdateNowVersion -A $tc -B $rc) -lt 0 -and -not $Rollback) { return $out }
+    }
+    if ($State.read -and -not @($State.off).Count) { return $out }
+    if ($tc) { $tv = $tc }   # the text names the release, never a Microsoft image's own number
+    if ($tc -and $tc -eq (Get-PimUpdateCodeVersion $BegunVersion)) {
+        $out.begun = $true; $out.line = "updates are switched off at this installation, but the update to $tv had already started on the database -- it is finished"
+        return $out
+    }
+    $out.stop = $true
+    if ($State.read) {
+        $out.reason = 'off'; $out.text = "version $tv is available, updates are switched off at this installation"
+        $out.line = "$($out.text) ($(@($State.off) -join ', '))"
+    } else {
+        $out.reason = 'unreadable'; $out.text = "version $tv is available, but this installation's update switches could not be read -- no new version in this run, the next run tries again"
+        $out.line = "$($out.text)$(if ("$($State.reason)") { " ($($State.reason))" })"
+    }
+    return $out
+}
+
+function Add-PimUpdateNowAudit {
+    <#
+      UPDATE-NOW-AUDIT-1: ONE audit row for each 'update now' and each forced update, with who and why as Invardia sent it -- written when
+      this installation acts on it or refuses it at a switch, whichever comes first. Once per order: the orders already written are kept
+      in pim.Settings 'UpdateNowAudited' (their times only). A failed write is said and tried again at the next check. Never throws.
+      -Write { param($Record) }; -GetSeen { }; -SetSeen { param($Object) }. -> @{ first; written; line }.
+    #>
+    param([AllowNull()][hashtable]$Signal, [Parameter(Mandatory)][ValidateSet('started', 'refused')][string]$Outcome, [string[]]$Switches = @(), [AllowEmptyString()][string]$RunningVersion = '',
+          [scriptblock]$GetSeen, [scriptblock]$SetSeen, [scriptblock]$Write)
+    $out = @{ first = $false; written = $false; line = '' }
+    try {
+        if ($null -eq $Signal -or $null -eq $Signal.raisedAt) { $out.line = 'no order time'; return $out }
+        $key = "$(([datetime]$Signal.raisedAt).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture))|$(if ($Signal.force) { 'forced' } else { 'now' })|$($Signal.version)"
+        $seen = @(); if ($GetSeen) { $s = ConvertFrom-PimUpdateNowStored (& $GetSeen); $seen = @(Get-PimUpdateNowField $s 'orders' | Where-Object { "$_".Trim() } | ForEach-Object { "$_" }) }
+        if ($seen -contains $key) { return $out }
+        $out.first = $true
+        $why = if ($Signal.force) { "$($Signal.forceReason)" } else { "$($Signal.reason)" }
+        $rec = [pscustomobject][ordered]@{
+            action = $(if ($Signal.force) { 'update.forced' } else { 'update.now' }); version = "$($Signal.version)"; runningVersion = "$RunningVersion"; raisedUtc = ($key -split '\|')[0]
+            scope = "$($Signal.scope)"; askedBy = $(if ("$($Signal.by)".Trim()) { "$($Signal.by)".Trim() } else { 'Invardia (no name sent)' }); reason = $(if ($why.Trim()) { $why.Trim() } else { '(no reason sent)' })
+            outcome = $Outcome; switchesOff = @($Switches | Where-Object { $_ }) }
+        if ($Write) { & $Write $rec; $out.written = $true }
+        if ($SetSeen) { & $SetSeen ([pscustomobject]@{ orders = @(@($key) + $seen | Select-Object -First 30) }) }
+    } catch { $out.line = "the audit record of this order could not be written ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    return $out
 }
 
 function Get-PimUpdateNowForceDecision {
@@ -693,7 +978,7 @@ function Stop-PimUpdateNowForceRuns {
         $stopped = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]
         foreach ($jid in @($JobIds | Where-Object { "$_".Trim() })) {
             $run = @(); try { $run = @(& $live $jid) } catch {
-                # review A L5: a job that does not exist (404) is not here -- the same rule as the schema quiesce; any other error = failed
+                # a job that does not exist (404) is not here -- the same rule as the schema quiesce; any other error = failed
                 if ("$($_.Exception.Message)" -match '(?i)\b404\b|NotFound|ResourceNotFound') { continue }
                 $failed.Add("$(("$jid" -split '/')[-1]): the runs could not be listed"); continue }
             foreach ($e in $run) {
@@ -720,6 +1005,38 @@ function Stop-PimUpdateNowForceRuns {
     return $out
 }
 
+function Get-PimUpdateNowQueuedRunTypes { <# PURE. LITERAL. The run types a forced update takes out of the queue: engine runs. The full run it queues afterwards covers them all. #> return @('engine-delta', 'engine-full') }
+
+function Clear-PimUpdateNowQueuedRuns {
+    <#
+      UPDATE-NOW 2(a): a forced update empties the queue of waiting engine runs (pim.Settings SchedulerTriggers), so none of them
+      starts the moment the running one is stopped. Only the types above: a licence request, an emergency stop or a customer pull
+      in the same list stays, and is held by the schema hold like every new run. Compare-and-set on the stored text, as
+      Add-PimUpdateNowFullRunTrigger. A list that cannot be read is left as it is (ok = $false). Never throws.
+      Seams as there. Returns @{ ok; removed[] ('type scope'); line }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$GetRaw, [Parameter(Mandatory)][scriptblock]$SetIfUnchanged, [int]$Attempts = 6)
+    $out = @{ ok = $false; removed = @(); line = '' }
+    try {
+        for ($i = 0; $i -lt $Attempts; $i++) {
+            $raw = & $GetRaw
+            $cur = @()
+            if ("$raw".Trim()) { try { $p = "$raw" | ConvertFrom-Json; if ($p -is [string]) { $p = $p | ConvertFrom-Json }; $cur = @($p | Where-Object { $null -ne $_ }) } catch { $out.line = 'force: the queued runs could not be read -- left as they are'; return $out } }
+            $gone = @($cur | Where-Object { "$($_.type)" -in (Get-PimUpdateNowQueuedRunTypes) })
+            if (-not $gone.Count) { $out.ok = $true; $out.line = 'force: no engine run is queued'; return $out }
+            $keep = @($cur | Where-Object { "$($_.type)" -notin (Get-PimUpdateNowQueuedRunTypes) })
+            $n = 0; try { $n = [int](& $SetIfUnchanged (ConvertTo-Json -InputObject @($keep) -Depth 6 -Compress) $raw) } catch { $n = 0 }
+            if ($n -ge 1) {
+                $out.ok = $true; $out.removed = @($gone | ForEach-Object { "$($_.type) $($_.scope)".Trim() })
+                $out.line = "force: $($gone.Count) queued run(s) taken out of the queue ($($out.removed -join ', ')) -- one full run is queued when this update is over"
+                return $out
+            }
+            Start-Sleep -Milliseconds (40 * ($i + 1))
+        }
+        $out.line = "force: the queue changed under every one of $Attempts attempts -- the queued runs are left as they are"
+    } catch { $out.line = "force: the queued runs were not taken out ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    return $out
+}
 function Add-PimUpdateNowFullRunTrigger {
     <#
       UPDATE-NOW-FORCE-1 step 3 ("start a full run"): queue ONE full run -- the same SchedulerTriggers record a "Run now" on
@@ -790,7 +1107,7 @@ function Get-PimHeldSecurityPatchDecision {
     }
     if ($pick) {
         $res.apply = $true; $res.version = $pick
-        $res.line = "$pre -- the security patch $pick is applied anyway (SEC-LANE-1); feature releases stay held"
+        $res.line = "$pre -- the security patch $pick is applied anyway; feature releases stay held"
         return $res
     }
     if (-not $HeadRead -or (-not $hv -and -not $pv)) {
@@ -820,7 +1137,7 @@ function ConvertTo-PimUpdateNowHeadSignal {
     }
     return @{ ok = $true; updateNow = $upd; version = "$($Head.version)"; raisedAt = $raised; scope = 'ring'; by = ''
               source = 'head'; apply = $(if ($upd) { "$($Head.apply)" } else { '' }); until = $(if ($upd) { $Head.until } else { $null })
-              sequence = [int64]$Head.sequence; key = $key }
+              sequence = [int64]$Head.sequence; key = $key; reason = "$($Head.reason)" }
 }
 
 function Get-PimUpdateNowRefusalLine {
@@ -890,7 +1207,12 @@ function Invoke-PimUpdateNowQuickCheck {
               # Get-PimUpdateNowPatchDecision and rolls ONLY that verified patch, image-only)
               imagePatch = $false; patchOf = ''; patchNote = ''
               # SEC-LANE-HOLD-1: held (PIM_UPDATE_HOLD=1), but the signal is an image-only patch of the running version -> it runs
-              heldSecurityPatch = $false }
+              heldSecurityPatch = $false
+              # HB-TRUTH-1 (review 3.1.99): $true ONLY when Invardia gave a READABLE answer (200 / 204, or /signal's 304 with a
+              # stored signal) that really says there is nothing new for this install now. A refusal, a 5xx / 429, no answer,
+              # an unreadable body, a question never asked (no install key, no ring, no licence), a hold, a busy or unreadable
+              # updater = $false: the caller then never records the check as the updater's "nothing-to-do" sign of life.
+              nothingNew = $false }
     try {
         $now = $NowUtc.ToUniversalTime()
         $ringN = -1; [void][int]::TryParse("$Ring".Trim(), [ref]$ringN)
@@ -910,7 +1232,7 @@ function Invoke-PimUpdateNowQuickCheck {
         #   { raisedAt; outcome 'refused' | 'starting'; switches [updates.invardia | scheduler.jobs | updater-disabled]; overriddenHold }
         $forceNorm = {
             # the stored force object in ONE form (PowerShell 7 reads raisedAt back as a [datetime]; compared raw, an unchanged
-            # state would be written again every slot) -- review B round 1 M1
+            # state would be written again every slot)
             param($f)
             if ($null -eq $f) { return $null }
             [ordered]@{ raisedAt = (ConvertTo-PimUpdateNowIso (Get-PimUpdateNowField $f 'raisedAt')); outcome = "$(Get-PimUpdateNowField $f 'outcome')"
@@ -934,7 +1256,7 @@ function Invoke-PimUpdateNowQuickCheck {
         }
 
         # ---- UPDATE-NOW-HEAD: POST /head. RING-AUTHORITY-1 4(c): a 401 / 403 / 404 / 422 is a REFUSAL -- never a reason to
-        # ask anything else (the old "404 = an older Invardia -> GET /signal" fallback is gone: review of 3.1.82, lupd round 3).
+        # ask anything else (the old "404 = an older Invardia -> GET /signal" fallback is gone).
         # GET /signal is read only for a FORCE that /head named, or when no -Head seam is given at all (the old callers).
         $useSignal = (-not $Head)
         if ($Head) {
@@ -948,7 +1270,7 @@ function Invoke-PimUpdateNowQuickCheck {
                     # still waits for an expedite or the nightly slot. Running jobs are never stopped (images only).
                     # UPDATE NOW off (security only): an image-only release is applied now even when Invardia marked it 'window'.
                     if ($hp.ok -and (-not $hp.apply -or -not $Enabled) -and (Test-PimUpdateNowImageOnly -Running $RunningVersion -Target "$($hp.version)")) {
-                        $hp.apply = 'now'; $hp.reason = 'image-only security release (IMAGE-30MIN-1)'; $res.imageOnly = $true
+                        $hp.apply = 'now'; $hp.reason = 'image-only security release'; $res.imageOnly = $true
                     }
                     # IPRC-HEAD-FAST-1 (framework IMAGE-PATCH-FOR-RUNNING-CODE-1 "served from the next 15-minute call"): the ring
                     # serves another version, and /head names an image-only patch of EXACTLY the running version beside it ->
@@ -959,7 +1281,7 @@ function Invoke-PimUpdateNowQuickCheck {
                         $hpp = Test-PimUpdateNowHeadPatch -Patch $hp.imagePatch -RunningVersion $RunningVersion
                         if ($hpp.ok) {
                             $hp.version = "$($hp.imagePatch.version)"; $hp.sequence = [int64]$hp.imagePatch.sequence; $hp.apply = 'now'; $hp.until = $null
-                            $hp.reason = 'image-only patch of the running code (IMAGE-PATCH-FOR-RUNNING-CODE-1)'; $hp.force = $false
+                            $hp.reason = 'image-only patch of the running code'; $hp.force = $false
                             $res.imageOnly = $true; $res.imagePatch = $true; $res.patchOf = "$($hp.imagePatch.patchOf)"
                         } else { $res.patchNote = $hpp.reason }
                     }
@@ -1005,6 +1327,7 @@ function Invoke-PimUpdateNowQuickCheck {
         if ($null -eq $sig) { & $save "update now: no signal ($sigNote) -- nothing to do"; return $res }
         $res.signal = $sig
         if (-not $sig.updateNow) {
+            $res.nothingNew = $true   # a readable answer: no expedite / no update-now signal
             if ($isHead) {
                 $hv = "$($sig.version)"
                 $pn = $(if ($res.patchNote) { " ($($res.patchNote))" } else { '' })
@@ -1015,14 +1338,14 @@ function Invoke-PimUpdateNowQuickCheck {
         # UPDATE-NOW-FORCE-1: a forced environment signal. A CUSTOMER switch that is off wins: not updated, reported once per
         # raisedAt (never silent). Otherwise the force goes past PIM's own hold and the update window (it applies now); the
         # age, once-per-raisedAt, version and another-updater-running gates below still hold.
-        # review A L1: a force for a version this install already runs (or newer) is no force here -- the normal gates below say
+        # a force for a version this install already runs (or newer) is no force here -- the normal gates below say
         # "nothing to do"; never a "NOT updated" refusal for an install that is already up to date
         if ($sig.force) { $fCmp = Compare-PimUpdateNowVersion -A $sig.version -B $RunningVersion; if ($null -ne $fCmp -and $fCmp -le 0) { $sig.force = $false } }
         if ($sig.force) {
             if ($Switches) {
                 $sw = $null; $swErr = ''; try { $sw = & $Switches } catch { $sw = $null; $swErr = "$((("$($_.Exception.Message)") -split "`n")[0])" }
                 if ($null -eq $sw) {
-                    # review A M1: FAIL CLOSED -- the customer's switches could not be read, so a force cannot know it may go:
+                    # FAIL CLOSED -- the customer's switches could not be read, so a force cannot know it may go:
                     # not started (no run stopped), the line says why; the next 15-minute slot reads them again
                     $res.force = $true; $res.forceReason = "$($sig.forceReason)"
                     $forceInfo = [pscustomobject]@{ raisedAt = $(if ($null -ne $sig.raisedAt) { ([datetime]$sig.raisedAt).ToString('o') } else { '' }); outcome = 'not-started'; switches = @(); overriddenHold = $false }
@@ -1037,14 +1360,14 @@ function Invoke-PimUpdateNowQuickCheck {
             $res.force = $true; $res.forceReason = "$($sig.forceReason)"
             $fSw = @(); if (-not $UpdatesFeatureOn) { $fSw += 'updates.invardia' }; if (-not $JobsFeatureOn) { $fSw += 'scheduler.jobs' }; if ($UpdaterDisabled) { $fSw += 'updater-disabled' }
             $fRaised = $(if ($null -ne $sig.raisedAt) { ([datetime]$sig.raisedAt).ToString('o') } else { '' })
-            # review B round 1 M1: a force this install ALREADY acted on (handledRaisedAt = this raisedAt) keeps its recorded outcome
+            # a force this install ALREADY acted on (handledRaisedAt = this raisedAt) keeps its recorded outcome
             # ('starting' / 'updated') -- the gates below say "acted on", and the next slot never turns 'updated' back into 'not-started'
             $fHandled = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $st 'handledRaisedAt')
             $fActed = [bool]($null -ne $fHandled -and $null -ne $sig.raisedAt -and $fHandled -eq $sig.raisedAt)
-            # review B round 1 L2: a forced signal WITHOUT raisedAt cannot be reported "once" -- it is not reported at once (the
+            # a forced signal WITHOUT raisedAt cannot be reported "once" -- it is not reported at once (the
             # line + the hourly heartbeat carry it), never every 15 minutes
             if ($null -eq $sig.raisedAt) { $fd.reportNow = $false }
-            # review A M2: a force this install acted on whose update did not land (outcome still 'starting', no updater running
+            # a force this install acted on whose update did not land (outcome still 'starting', no updater running
             # now, the install still older than the forced version) FAILED -- outcome 'failed', reported AT ONCE, once (the
             # stored 'failed' is never turned back); the gates below then say "acted on" (the nightly run retries the update)
             if ($fActed -and $null -ne $forceInfo -and "$($forceInfo.outcome)" -eq 'starting') {
@@ -1055,7 +1378,7 @@ function Invoke-PimUpdateNowQuickCheck {
                 }
             }
             if ($fd.act -eq 'refuse') {
-                $res.forceRefused = $true; $res.forceReport = [bool]$fd.reportNow
+                $res.forceRefused = $true; $res.forceReport = [bool]$fd.reportNow; $res['forceSwitches'] = @($fSw)
                 if ($fd.reportNow -and $fRaised) { $forceRep = $fRaised }
                 $forceInfo = [pscustomobject]@{ raisedAt = $fRaised; outcome = 'refused'; switches = @($fSw); overriddenHold = $false }
                 & $save $fd.line; return $res
@@ -1069,24 +1392,27 @@ function Invoke-PimUpdateNowQuickCheck {
             # window, exactly as before; an image-only build of the running release goes on through every gate below.
             if (-not $isHead -and (Test-PimUpdateNowImageOnly -Running $RunningVersion -Target "$($sig.version)")) { $res.imageOnly = $true }
             if (-not $res.imageOnly) {
+                $res.nothingNew = $true   # a readable answer: a code release that waits for the nightly window -- nothing for this slot
                 & $save "update now: off for ring $ringN (PIM_UPDATE_NOW) -- the security check ran; $($sig.version) is a code release, not an image-only one of $RunningVersion -- it waits for the nightly window"
                 return $res
             }
         }
         $raised = $sig.raisedAt
         if ($null -eq $raised) { & $save 'update now: a signal without raisedAt -- ignored'; return $res }
-        if (($now - $raised).TotalHours -ge (Get-PimUpdateNowMaxAgeHours)) { & $save ("update now: the signal raised {0:u} is older than 24 h -- ignored (the nightly run takes it)" -f $raised); return $res }
+        if (($now - $raised).TotalHours -ge (Get-PimUpdateNowMaxAgeHours)) { $res.nothingNew = $true; & $save ("update now: the signal raised {0:u} is older than 24 h -- ignored (the nightly run takes it)" -f $raised); return $res }
         if ($isHead -and $null -ne $sig.until -and $now -ge $sig.until) {
+            $res.nothingNew = $true
             & $save ("update now: the expedite ($($sig.apply)) for $($sig.version) ran out at {0:u} -- nothing to do (the nightly run covers it)" -f $sig.until); return $res
         }
         $handled = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $st 'handledRaisedAt')
         if ($null -ne $handled -and $handled -eq $raised) {
+            $res.nothingNew = $true
             & $save ("update now: this signal (raised {0:u}) was acted on at {1} -- not again (a failed update is retried by the nightly run)" -f $raised, "$(Get-PimUpdateNowField $st 'startedUtc')"); return $res
         }
         $who = $(if ($isHead -and $res.imagePatch) { "ring $ringN (image-only patch of the running $($res.patchOf), applied at once)" } elseif ($isHead -and $res.imageOnly) { "ring $ringN (image-only security release, applied at once)" } elseif ($isHead) { "ring $ringN (expedite $($sig.apply))" } elseif ($sig.scope -eq 'environment') { 'this environment' } else { "ring $ringN" })
         $cmp = Compare-PimUpdateNowVersion -A $sig.version -B $RunningVersion
         if ($null -eq $cmp) { & $save "update now: signal for $who, but the version ('$($sig.version)') or the installed version ('$RunningVersion') cannot be read -- not started"; return $res }
-        if ($cmp -le 0) { & $save "update now: signal for $who names $($sig.version); this environment already runs $RunningVersion -- nothing to do"; return $res }
+        if ($cmp -le 0) { $res.nothingNew = $true; & $save "update now: signal for $who names $($sig.version); this environment already runs $RunningVersion -- nothing to do"; return $res }
         if ($isHead -and $sig.apply -eq 'window') {
             $ws = Get-PimUpdateWindowState -Window $UpdateWindow -NightlyUtc $NightlyUtc -NowUtc $now
             $wn = $(if ($ws.note) { " ($($ws.note))" } else { '' })
@@ -1107,15 +1433,34 @@ function Invoke-PimUpdateNowQuickCheck {
         if ($running -is [bool] -and $running) { & $save "update now: signal for $who ($($sig.version)), but another updater execution is running -- not started"; return $res }
         if (-not ($running -is [bool])) { & $save "update now: signal for $who ($($sig.version)), but the updater's executions could not be read -- not started"; return $res }
         $res.run = $true
-        # L-F14 (3.1.76 release review A): the quick check leaves 'not-started' -- 'starting' is written only by the handled
+        # L-F14: the quick check leaves 'not-started' -- 'starting' is written only by the handled
         # mark (Set-PimUpdateNowHandled -ForceStarting), i.e. after the ring approved the version AND the running runs were stopped
         $fTag =$(if ($res.force) { " -- FORCED ($(if ($res.forceReason) { "by the owner: $($res.forceReason)" } else { 'by the owner' }))$(if ($res.overriddenHold) { ', past the update hold' })" } else { '' })
         & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion$fTag$hsTag -- $(if ($res.imagePatch) { 'checking the signed patch (the install''s own check)' } else { 'checking the ring''s approval' })" -f $raised)
         return $res
     } catch {
-        $res.run = $false; $res.line = "update now: the check failed quietly ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing started"
+        $res.run = $false; $res.nothingNew = $false; $res.line = "update now: the check failed quietly ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing started"
         return $res
     }
+}
+
+function Test-PimUpdaterCheckTimeDue {
+    <#
+      PURE. HB-TRUTH-1 (review 3.1.99): may this 15-minute check write its time as the updater's sign of life
+      (UpdateState.lastCheckUtc -> the heartbeat's Update.lastUpdaterRunUtc with lastUpdaterResult 'nothing-to-do')?
+      Only when the quick check started no update AND Invardia's answer was readable and said nothing new (-Quick.nothingNew)
+      AND the install's own nightly-days state was readable. A refused (401/403/404/422), failed (5xx / 429), unanswered or
+      never asked check, an unreadable answer or an unreadable PIM_UPDATE_NIGHTLY_DAYS = $false: the old time stays.
+    #>
+    param([AllowNull()][object]$Quick, [AllowEmptyString()][string]$DaysState = '')
+    if ($null -eq $Quick) { return $false }
+    $qr = $null; $qn = $null
+    if ($Quick -is [System.Collections.IDictionary]) { $qr = $Quick['run']; $qn = $Quick['nothingNew'] }
+    else { try { $qr = $Quick.run; $qn = $Quick.nothingNew } catch { return $false } }
+    if ([bool]$qr) { return $false }
+    if (-not ($qn -is [bool]) -or -not $qn) { return $false }
+    if ("$DaysState".Trim() -ieq 'unreadable') { return $false }
+    return $true
 }
 
 # ---- ROLL-RETRY-1 (found 2026-11-11): a roll HELD by the schema quiesce is retried by the next 15-minute run ----------------
@@ -1288,7 +1633,7 @@ function Get-PimUpdateNowApprovalDecision {
         the ring approves a version OLDER than the signal's -> not ok (not approved for this ring yet)
         the ring's version is not newer than the installed  -> not ok
         else ok (the update runs; it installs what the RING approves)
-      3.1.72 review N1/C1 (2026-11-27): -ImageOnly = the run was let through by an IMAGE-ONLY signal (IMAGE-30MIN-1, also the
+      -ImageOnly = the run was let through by an IMAGE-ONLY signal (IMAGE-30MIN-1, also the
       security-only slot of SEC-PATCH-PIPELINE-1 pt 9). Then it may start ONLY when the ring-approved version is itself an
       image-only build of the RUNNING version (Test-PimUpdateNowImageOnly); a code release the ring approves is not rolled
       by it -- not ok, "waits for the nightly window", nothing changed. This holds with UPDATE NOW on as well.
@@ -1401,7 +1746,7 @@ function Invoke-PimUpdateNowSelfCronUpdate {
         $res.action = $plan.action
         if ($plan.action -eq 'none') { $res.detail = "update now: cron '$cur' -- $($plan.reason)"; return $res }
         $want = "$($plan.cron)"; $nightly = "$($plan.nightlyUtc)"
-        # 3.1.72 review N2/C2: the CODE day pattern rides along -- PIM_UPDATE_NIGHTLY_DAYS set for a weekly / monthly cron, left
+        # the CODE day pattern rides along -- PIM_UPDATE_NIGHTLY_DAYS set for a weekly / monthly cron, left
         # off (removed) for every day
         $days = "$($plan.nightlyDays)".Trim(); $daysEvery = (-not $days -or $days -eq (Get-PimUpdateNowEveryDay))
         [void](Invoke-PimArmBusyRetry -Waits $BusyWaits -Sleep $Sleep -Write {

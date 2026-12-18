@@ -37,7 +37,6 @@
 param(
     # SEC-02: real ids are environment values, not defaults baked into a script under the
     # published tree. Pass them, or set PIM_TenantId / PIM_SqlSubscriptionId.
-    # Real values: internal/REAL-IDENTIFIERS.md (never published).
     [string] $TenantId            = "$($env:PIM_TenantId)",
     # REQ 100.42: no longer read (it only scoped the Az PowerShell context); accepted so existing callers still bind.
     # audit:unused-ok SubscriptionId
@@ -46,7 +45,7 @@ param(
     [string] $CertificateThumbprint,         # its certificate thumbprint, in LocalMachine\My or CurrentUser\My (required)
     # SEC-02, same rule: a server FQDN / resource group / storage account name IS a real
     # environment identifier. Pass them, or set PIM_SqlServerFqdn / PIM_SqlResourceGroup /
-    # PIM_BackupStorageAccount. Real values: internal/REAL-IDENTIFIERS.md (never published).
+    # PIM_BackupStorageAccount.
     [string] $ServerFqdn          = "$($env:PIM_SqlServerFqdn)",
     [string] $DatabaseName        = 'PimPlatform',
     # IMP-49 j: no longer read (it only served the account-key lookup); accepted so existing callers still bind.

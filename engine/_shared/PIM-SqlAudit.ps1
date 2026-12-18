@@ -36,7 +36,7 @@
     SECURITY-BASELINE-1: "A predicate found on the product's own server that is not the product's form is REPLACED by it
     (logged; a filter only ever removes audit, so replacing it never hides more)" -- so ANY filter that is set is cleared,
     and the log names only its length. A foreign audit TARGET still = nothing written; a failed read still = nothing
-    written. 3.1.83: Invardia's principal-AND-action form once proven (REQUIREMENTS SUPPORT-SWEEP-TO-UPDATER-1).
+    written. 3.1.83: Invardia's principal-AND-action form once proven (SUPPORT-SWEEP-TO-UPDATER-1).
     Seam: -Arm { param($method, $path, $body) } with the api-version IN the path (the installer's $prereqArm and the updater's
     $armSeam both have this shape). Rights: Contributor on the resource group is enough for all three (+ Managed Identity
     read, which Contributor / Reader include).
@@ -199,13 +199,37 @@ function Test-PimSqlAuditDiagnosticOk {
     return [bool]$cat.Count
 }
 
+function Select-PimSqlAuditWorkspace {
+    <#
+      PURE. SQL-AUDIT-WS-CHOICE-1 (Invardia ruling 2026-12-17): which workspace of the resource group (-Workspaces, the ARM list)
+      the audit goes to when none is named -- never "the first of the list". -> @{ ws; how; reason } (ws $null + reason = refused,
+      nothing is written; ws $null + no reason = there is none).
+        1. the record: the workspace whose customerId the install's Container Apps environment(s) here write to (setup gives them
+           law-pim-<token>; workspaces carry no tag of PIM's). All of them name ONE workspace of this group = that one; several = refused.
+        2. none recorded: exactly ONE law-pim-* (law-pim-sentinel is the separate Sentinel workspace, never PIM's log workspace) =
+           that one; two or more = refused, said.
+        3. no law-pim-*: the ONE workspace of the group (as before); several = none.
+    #>
+    param([AllowEmptyCollection()][object[]]$Workspaces = @(), [AllowEmptyCollection()][string[]]$EnvironmentCustomerIds = @())
+    $all = @($Workspaces | Where-Object { $_ -and "$($_.id)".Trim() })
+    $cids = @(@($EnvironmentCustomerIds) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Select-Object -Unique)
+    $rec = @($all | Where-Object { $c = "$($_.properties.customerId)".Trim().ToLowerInvariant(); $c -and $cids -contains $c })
+    if ($rec.Count -eq 1) { return @{ ws = $rec[0]; how = 'the workspace the install''s Container Apps environment writes to'; reason = '' } }
+    if ($rec.Count -gt 1) { return @{ ws = $null; how = ''; reason = "the install's Container Apps environments write to $($rec.Count) workspaces ($((@($rec | ForEach-Object { "$($_.name)" })) -join ', ')) -- none is chosen" } }
+    $byName = @($all | Where-Object { "$($_.name)" -like 'law-pim-*' -and "$($_.name)" -ine 'law-pim-sentinel' })
+    if ($byName.Count -eq 1) { return @{ ws = $byName[0]; how = 'the one law-pim-* workspace'; reason = '' } }
+    if ($byName.Count -gt 1) { return @{ ws = $null; how = ''; reason = "the resource group has $($byName.Count) law-pim-* workspaces ($((@($byName | ForEach-Object { "$($_.name)" })) -join ', ')) and none is recorded as the install's -- none is chosen" } }
+    if ($all.Count -eq 1) { return @{ ws = $all[0]; how = 'the only workspace of the resource group'; reason = '' } }
+    return @{ ws = $null; how = ''; reason = '' }
+}
+
 function Invoke-PimSqlAuditConverge {
     param(
         [Parameter(Mandatory)][string]$SubscriptionId,
         [Parameter(Mandatory)][string]$ResourceGroup,
         [AllowEmptyString()][string]$SqlServer,
         [Parameter(Mandatory)][scriptblock]$Arm,
-        [string]$Workspace = '',              # the workspace NAME; '' = the one in the resource group (law-pim-* first)
+        [string]$Workspace = '',              # the workspace NAME; '' = Select-PimSqlAuditWorkspace (the record, then ONE law-pim-*; never the first of a list)
         [string]$SqlResourceGroup = ''        # '' = -ResourceGroup
     )
     $lines = New-Object System.Collections.Generic.List[object]
@@ -246,8 +270,16 @@ function Invoke-PimSqlAuditConverge {
         if (-not $ws) {
             $list = & $get "$rg/providers/Microsoft.OperationalInsights/workspaces`?$lawApi"
             $all = @(@($list.value) | Where-Object { $_ -and "$($_.id)" })
-            $ws = @($all | Where-Object { "$($_.name)" -like 'law-pim-*' } | Select-Object -First 1)[0]
-            if (-not $ws -and $all.Count -eq 1) { $ws = $all[0] }
+            # SQL-AUDIT-WS-CHOICE-1: never "the first of the list". The record first: the workspace the install's Container Apps
+            # environment(s) in this resource group write to (setup points them at law-pim-<token>); then by name.
+            $envs = & $get "$rg/providers/Microsoft.App/managedEnvironments`?api-version=2025-01-01"
+            $envLaw = @(@($envs.value) | Where-Object { $_ } | ForEach-Object { "$($_.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId)".Trim() } | Where-Object { $_ })
+            $pickWs = Select-PimSqlAuditWorkspace -Workspaces $all -EnvironmentCustomerIds $envLaw
+            if (-not $pickWs.ws -and $pickWs.reason) {
+                & $add 'sql-audit' 'warn' "SQL auditing: $($pickWs.reason) -- the audit setting of $srv is left as it is (name one with -Workspace)"
+                return (& $done)
+            }
+            $ws = $pickWs.ws
         }
         if (-not $ws -or -not "$($ws.id)".Trim()) {
             & $add 'sql-audit' 'warn' "SQL auditing: no Log Analytics workspace found in $ResourceGroup -- SQL auditing was NOT switched on (name one with -Workspace)"

@@ -70,6 +70,11 @@ Outbound: Microsoft Graph, Azure Resource Manager, Defender, Exchange Online, Po
 
 See [Database access (least privilege)](sql-access).
 
+## What Invardia support can change
+
+What Invardia support can change through the support connection, what needs your approval
+and what it can never change is listed in [Support access](support-access).
+
 ## Changes the product makes in your tenant
 
 See [Guards and Strict mode](guards) for the limits, approvals and the one delete path.

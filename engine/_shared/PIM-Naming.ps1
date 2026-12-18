@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# PIM4EntraPS -- day-to-day naming convention helpers + validation (REQUIREMENTS § 17).
+# PIM4EntraPS -- day-to-day naming convention helpers + validation (§ 17).
 #
 # Pure, offline, PS 5.1-safe. No I/O, no module deps, no live calls. Dot-sourced by
 # PIM-Functions.psm1 (engine + GUI + validator must resolve names identically) and
@@ -25,7 +25,7 @@
 # broke startswith(displayName,'PIM_') and produced duplicate creates; see locked config).
 #
 # Admin name = a VARIABLE PREFIX (driven by admin-type) + the 'Admin-{Initial}' core +
-# a VARIABLE SUFFIX (driven by the target environment), lower-cased. See REQUIREMENTS § 17.
+# a VARIABLE SUFFIX (driven by the target environment), lower-cased. See § 17.
 #   AdminType  -> {AdminTypePrefix} token:  internal-adminuser '' (no prefix),
 #                 external-adminuser 'x-', external-guest '' (no prefix)  (all configurable).
 #   Environment-> {Platform}/{EnvironmentSuffix} token: cloud/Entra '-ID', legacy/AD '-AD'
@@ -84,7 +84,7 @@ function Test-PimNamingConventionsUsable {
         return @{ ok = $false; missing = @($missing); blank = @()
                   reason = ("pim.Settings['NamingConventions'] is missing: " + ($missing -join ', ')) }
     }
-    # 🔴 NAME-1 (owner-approved 2026-10-09, PIM REQUIREMENTS §100.3): a key that is PRESENT but BLANK used to stop every
+    # 🔴 NAME-1 (owner-approved 2026-10-09, PIM §100.3): a key that is PRESENT but BLANK used to stop every
     # engine run here. A blank pattern names nothing, so the engine now uses the SHIPPED default for that key
     # (Get-PimNamingConvention does the substitution) and says so loudly; the Manager refuses to SAVE a blank one
     # (Test-PimNamingSaveAllowed), so a blank can only come from an older version or a hand edit of the store.

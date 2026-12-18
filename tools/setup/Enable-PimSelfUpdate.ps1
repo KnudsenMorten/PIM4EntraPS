@@ -91,7 +91,7 @@ if ("$SourceUrlTemplate".Trim()) {
 } else {
     Fail 'no -SourceUrlTemplate and no $env:PIM_UPDATE_SOURCE_URL.'
     Fail 'Without a source this environment can only ROLL images somebody else builds -- which is'
-    Fail 'the very thing this command exists to end. (The unsigned pim-src archive is retired: UPDATE-SIGNED-ONLY-1.)'
+    Fail 'the very thing this command exists to end. (The unsigned pim-src archive is retired.)'
     exit 2
 }
 

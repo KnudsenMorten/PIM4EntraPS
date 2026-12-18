@@ -1,4 +1,4 @@
-﻿# PIM Manager 3.1.96 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1)
+﻿# PIM Manager 3.1.100 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, ../../engine/_shared/pim-invardiaretry.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1)
 
 # BUILD-NO-OPTIONAL-LOADS
 
@@ -78,7 +78,7 @@
            then the installer's: login.microsoftonline.com, management.azure.com, graph.microsoft.com,
            *.database.windows.net (port 1433), *.azurecr.io, outlook.office365.com (mail sender)
 
-    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.96; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
+    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.100; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
     The person running it needs:
       - Owner [azureRbac, the target subscription] -- The installer it runs (Install-PimManager) creates the resource group and its resources and assigns Azure roles to the identities it creates (Contributor + User Access Administrator is the equivalent); its check stops before anything is created without it.
       - Privileged Role Administrator [entraRole, tenant] -- For the installer: Microsoft Graph application permissions for PIM Manager's identities and the SQL admin group. Without it the installation continues and ends with the command for the right person.
@@ -169,7 +169,9 @@ param(
     [scriptblock]$GetInstallToken,
     [scriptblock]$InvardiaHttp,
     # INSTALL-1 point 4 seam: the ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
-    [scriptblock]$ArmHttp
+    [scriptblock]$ArmHttp,
+    # UPDATE-RETRY-AFTER-1 seam: the wait when Invardia is busy { param($Seconds) }
+    [scriptblock]$InvardiaSleep
 )
 #Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
@@ -184,7 +186,7 @@ $script:PimInstallChannel = 'community'   # INSTALL-CHANNEL: 'community' (the Gi
     download and checksum list live, the command form every surface shows (line 1 download, line 2+ run -- owner
     2026-10-11), and the run
     frame every script a person runs uses (the first line "<Script> version <x.y.z> - documentation: <page>",
-    REQUIREMENTS 100.52, and a local transcript).
+    PIM 100.52, and a local transcript).
 
 .DESCRIPTION
     PURE except Start-PimScriptRun / Stop-PimScriptRun (they print and start / stop a transcript in the temp folder).
@@ -206,11 +208,11 @@ $script:PimSupportScriptBaseUrl = 'https://invardia.com/support/pim/'
 $script:PimInstallReleaseDownloadBase = 'https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/'
 $script:PimSupportScriptSumsUrl = 'https://invardia.com/support/pim/SHA256SUMS.txt'
 
-# --- the version the banner names (REQUIREMENTS 100.52, owner 2026-10-10: "do you provide the version in all scripts, so i
+# --- the version the banner names (PIM 100.52, owner 2026-10-10: "do you provide the version in all scripts, so i
 # can troubleshoot better"). Build-PimSupportScripts.ps1 rewrites the NEXT line in a standalone file to the version it was
 # built from (the marker comment is what it looks for); in the repository it stays empty and Get-PimScriptVersion reads
 # the solution's VERSION file next to this helper (tools\setup\..\..\VERSION).
-$script:PimScriptDocVersion = '3.1.96'   # BUILD-VERSION stamped by Build-PimSupportScripts
+$script:PimScriptDocVersion = '3.1.100'   # BUILD-VERSION stamped by Build-PimSupportScripts
 $script:PimScriptDocHelperDir = "$PSScriptRoot"
 
 # --- HYBRID-WORKER-1 (owner 2026-11-29; Invardia decision B): the SHARED hybrid worker host scripts (tools\hybrid-worker-host)
@@ -347,7 +349,7 @@ function Get-PimSupportScriptCommand {
 }
 
 function Get-PimSupportScriptDocLine {
-    # PURE. REQUIREMENTS 100.77 (owner 2026-10-11, "Yes, outside block"): the ONE plain line that goes UNDER a command block
+    # PURE. PIM 100.77 (owner 2026-10-11, "Yes, outside block"): the ONE plain line that goes UNDER a command block
     # in PLAIN TEXT (an install event / install mail, "Send to customer", a console fix, a report), where no link can sit
     # next to the block the way the Manager page shows it: "What does this script do: <the script's doc page>".
     param([Parameter(Mandatory)][string]$Script)
@@ -356,7 +358,7 @@ function Get-PimSupportScriptDocLine {
 
 function Add-PimSupportScriptDocLines {
     <#
-      PURE. REQUIREMENTS 100.77. Plain text that carries one or more published-script command blocks (the lines
+      PURE. PIM 100.77. Plain text that carries one or more published-script command blocks (the lines
       Get-PimSupportScriptCommand returns: "Invoke-WebRequest <support base><Script>.ps1 -OutFile <Script>.ps1", then the
       ".\<Script>.ps1 ..." run line(s)) -> the same text with Get-PimSupportScriptDocLine inserted directly UNDER each
       block's last run line, at the block's indentation. The block itself is never changed (it stays exactly its download
@@ -425,7 +427,7 @@ function Get-PimScriptBannerText {
 
 function Write-PimScriptBanner {
     <#
-      REQUIREMENTS 100.52: the FIRST line every script a person runs prints -- its own name, version and documentation
+      PIM 100.52: the FIRST line every script a person runs prints -- its own name, version and documentation
       page -- so a transcript a customer sends shows exactly what ran. Called by Start-PimScriptRun (every in-scope script
       calls that first thing after loading its helpers), so it is written once, here.
       Write-Host = the host / Information stream: Start-Transcript records it, the pipeline (JSON, -PassThru) never sees
@@ -451,7 +453,7 @@ function Start-PimScriptRun {
     <#
       12.7 + 12.10 item 11: call it right after the param block / helper loading, BEFORE anything else prints.
       Starts a transcript in <temp>\pim-manager-logs\<Script>-<utc>.log (nothing else on disk; the temp folder is the
-      one place -WhatIf may write) and prints, as the first line, the banner (Write-PimScriptBanner, REQUIREMENTS 100.52:
+      one place -WhatIf may write) and prints, as the first line, the banner (Write-PimScriptBanner, PIM 100.52:
       "<Script> version <x.y.z> - documentation: <doc page>"; the outermost script only), then "Log: <path>".
       Nested runs (one in-scope script calling another in the same process) keep the outer transcript.
       Returns the log path ('' when the transcript could not start -- the run goes on, with a warning).
@@ -499,7 +501,7 @@ function Stop-PimScriptRun {
 <#
 .SYNOPSIS
     PRO-PACKAGE-FROM-INVARDIA (2026-11-03; framework INSTALL-1 "github should be for community only" / "pro installs from
-    invardia"; Invardia DESIGN ch 8 "BINDING SPEC - Pro installs download the Pro package from Invardia"): the Pro copy of
+    invardia"): the Pro copy of
     Start-PimManagerInstall.ps1 takes the PIM Manager package from Invardia, never from GitHub.
 
 .DESCRIPTION
@@ -720,6 +722,163 @@ function Test-InvardiaArchiveFile {
 }
 
 # ===== END inlined helper: ../../engine/_shared/InvardiaUpdate.verify.ps1 =====
+# ===== BEGIN inlined helper: ../../engine/_shared/PIM-InvardiaRetry.ps1 =====
+<#
+.SYNOPSIS
+    UPDATE-RETRY-AFTER-1 (framework): the ONE implementation of "wait as the server asks" for every call PIM makes to Invardia.
+
+.DESCRIPTION
+    Pure helpers and one loop, no other file needed. Loaded by PIM-InvardiaUpdate.ps1 (the updater, the licence and key calls)
+    and by tools/setup/_PimInstallProPackage.ps1 (the installer's package download, inlined in the published launcher).
+#>
+
+# ---- UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04) ------
+# invardia.com answers an update call during its own deploy with 503 + Retry-After: 30, and a rate limit with 429 + Retry-After.
+# Every PIM call to Invardia's update platform (manifest pull, /head, /signal, the Community channel, the archive download,
+# the install-key claim, the installer's package and its download) on 503 / 429:
+#   * Retry-After <= 120 s (delay-seconds, or an IMF-fixdate HTTP date -- both RFC 9110 forms) -> wait it (30 s when the header
+#     is missing) and ask again, 3 attempts in all;
+#   * Retry-After  > 120 s ("slow down", e.g. a 429 saying 3600) OR UNPARSABLE (made precise 2026-12-04: "never a guessed
+#     default") -> give up THIS check at once; the next scheduled check asks;
+#   * then give up for this check as before -- and the check makes NO further Invardia call (busy = $true).
+# No retry (one call, its answer final) on: the 15-minute quick check's first call, a job-start wake-up check, and a "Run now"
+# started by a person. The nightly full run's calls DO wait and ask again (a miss costs a whole night).
+# PIM's earlier UPD-RETRY (no answer / 502 / 504) stays, on the same 3-attempt, 30 s footing (no header to read there).
+$script:PimInvardiaRetryMaxAttempts = 3
+$script:PimInvardiaRetryDefaultSec = 30
+$script:PimInvardiaRetryCapSec = 120
+
+function Get-PimInvardiaAnswerField {
+    <# PURE. One field of a seam's answer (hashtable or object); $null when absent. #>
+    param([AllowNull()][object]$Answer, [Parameter(Mandatory)][string]$Name)
+    if ($null -eq $Answer) { return $null }
+    if ($Answer -is [System.Collections.IDictionary]) { if ($Answer.Contains($Name)) { return $Answer[$Name] }; return $null }
+    $pr = $Answer.PSObject.Properties[$Name]; if ($pr) { return $pr.Value }
+    return $null
+}
+
+function Get-PimInvardiaRetryAfterSeconds {
+    <#
+      PURE. Framework UPDATE-RETRY-AFTER-1 (made precise 2026-12-04: "Retry-After is read in BOTH RFC 9110 forms - delay-seconds
+      or an IMF-fixdate HTTP-date (converted to seconds from now); a value over 120 s, or unparsable, = give up this check and
+      try at the next run (never a guessed default)"). The Retry-After header value -> whole seconds (>= 0); -1 when the
+      header is MISSING (empty); -2 when it is there but UNPARSABLE (Get-PimInvardiaRetryStep gives up the check on -2).
+      Both forms of RFC 9110: delay-seconds (ANY run of digits; a huge value is capped at [int]::MaxValue, so it gives up at
+      once) and an HTTP date in the exact IMF-fixdate form ('Fri, 04 Dec 2026 10:00:30 GMT', format 'r'; no loose parsing;
+      a date in the past = 0). A [TimeSpan] (PowerShell 7's typed header) is read too. A READ 0 (or a past date) waits the
+      30 s floor in the step -- a value was given, so that is a floor against a zero-second loop, not a guessed default.
+    #>
+    param([AllowNull()][object]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Value) { return -1 }
+    if ($Value -is [TimeSpan]) { $ts = [Math]::Ceiling($Value.TotalSeconds); if ($ts -ge [int]::MaxValue) { return [int]::MaxValue }; return [int][Math]::Max(0, $ts) }
+    $t = "$(@($Value)[0])".Trim()
+    if (-not $t) { return -1 }
+    if ($t -match '^\d+$') {
+        $big = [decimal]0
+        if (-not [decimal]::TryParse($t, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$big) -or $big -ge [int]::MaxValue) { return [int]::MaxValue }
+        return [int]$big
+    }
+    $d = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParseExact($t, 'r', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) {
+        $s = [Math]::Ceiling(($d.UtcDateTime - $NowUtc.ToUniversalTime()).TotalSeconds)
+        if ($s -ge [int]::MaxValue) { return [int]::MaxValue }
+        return [int][Math]::Max(0, $s)
+    }
+    return -2   # there, but neither delay-seconds nor an IMF-fixdate: UNPARSABLE (UPDATE-RETRY-AFTER-1: give up this check)
+}
+
+function Get-PimInvardiaRetryStep {
+    <#
+      PURE. After attempt -Attempt (1-based) answered -Status with -RetryAfter: ask again? Returns @{ again; waitSec; busy;
+      giveUp; line }:
+        busy    = the answer was 503 / 429 (the check then makes no further Invardia call)
+        giveUp  = '' (asked again, or nothing to retry) | 'no-retry' (this check makes one call) | 'attempts' (3 asked) |
+                  'slow-down' (Retry-After above 120 s: never asked sooner than the next scheduled check)
+      Only 503 / 429 (Retry-After) are asked again -- and, with -RetryNoAnswer (the manifest pull and the Community pull, PIM's
+      UPD-RETRY of 2026-11-03), also 0 / 502 / 504 (no answer); every other answer is final.
+    #>
+    param([int]$Status, [AllowNull()][object]$RetryAfter, [int]$Attempt = 1, [bool]$Retry = $true, [bool]$RetryNoAnswer = $false,
+          [int]$MaxAttempts = $script:PimInvardiaRetryMaxAttempts, [int]$CapSec = $script:PimInvardiaRetryCapSec,
+          [int]$DefaultSec = $script:PimInvardiaRetryDefaultSec, [datetime]$NowUtc = [datetime]::UtcNow)
+    $busy = ($Status -eq 503 -or $Status -eq 429)
+    $transport = ($RetryNoAnswer -and ($Status -eq 0 -or $Status -eq 502 -or $Status -eq 504))
+    $res = @{ again = $false; waitSec = 0; busy = $busy; giveUp = ''; line = '' }
+    if (-not $busy -and -not $transport) { return $res }
+    $ra = Get-PimInvardiaRetryAfterSeconds -Value $RetryAfter -NowUtc $NowUtc
+    $what = $(if ($busy) { "HTTP $Status" } elseif ($Status -eq 0) { 'no answer' } else { "HTTP $Status" })
+    if ($busy -and $ra -gt $CapSec) {
+        $res.giveUp = 'slow-down'
+        $res.line = "Invardia asked to wait $ra s ($what, above $CapSec s) -- not asked again in this check; the next scheduled check asks"
+        return $res
+    }
+    if ($busy -and $ra -eq -2) {
+        # UPDATE-RETRY-AFTER-1 (precise 2026-12-04): an UNPARSABLE Retry-After gives up this check -- never a guessed 30 s
+        $res.giveUp = 'slow-down'
+        $res.line = "Invardia asked to wait with a Retry-After that cannot be read ($what) -- not asked again in this check; the next scheduled check asks"
+        return $res
+    }
+    if (-not $Retry) { $res.giveUp = 'no-retry'; $res.line = "Invardia answered $what -- this check asks once; the next check asks again"; return $res }
+    if ($Attempt -ge $MaxAttempts) { $res.giveUp = 'attempts'; $res.line = "Invardia answered $what $Attempt times -- given up for this check"; return $res }
+    $res.again = $true
+    $res.waitSec = $(if ($ra -gt 0) { $ra } else { $DefaultSec })   # missing = 30 s (the rule); a read 0 / a past date = the 30 s floor
+    $res.line = "Invardia answered $what -- asking again in $($res.waitSec) s (attempt $($Attempt + 1) of $MaxAttempts)"
+    return $res
+}
+
+function Invoke-PimInvardiaRetry {
+    <#
+      Runs -Call { } (-> an answer with 'status' and, when the server sent one, 'retryAfter') under UPDATE-RETRY-AFTER-1.
+      -Sleep { param($Seconds) } is the seam (default Start-Sleep). Returns @{ answer; attempts; busy; giveUp; waits; line }.
+      Never throws for a throwing -Call: that is status 0 ('the request failed').
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Call, [bool]$Retry = $true, [bool]$RetryNoAnswer = $false, [scriptblock]$Sleep, [string]$What = 'the call')
+    $attempt = 0; $waits = New-Object System.Collections.Generic.List[int]; $step = $null; $ans = $null; $seenBusy = $false
+    while ($true) {
+        $attempt++
+        try { $ans = & $Call } catch { $ans = @{ status = 0; body = $null; error = 'the request failed'; reason = 'Invardia could not be reached: the request failed' } }
+        $st = 0; try { $st = [int](Get-PimInvardiaAnswerField $ans 'status') } catch { $st = 0 }
+        # once a 503 / 429 was met in this check it STAYS busy: a later no-answer / 502 / 504 is not asked again
+        $step = Get-PimInvardiaRetryStep -Status $st -RetryAfter (Get-PimInvardiaAnswerField $ans 'retryAfter') -Attempt $attempt -Retry $Retry -RetryNoAnswer ($RetryNoAnswer -and -not $seenBusy)
+        if ($step.busy) { $seenBusy = $true }
+        # a later answer that is not a success keeps the check busy (no further Invardia call); a success clears it
+        if ($seenBusy -and -not ($st -ge 200 -and $st -lt 400)) { $step.busy = $true }
+        if (-not $step.again) { break }
+        $waits.Add([int]$step.waitSec)
+        Write-Verbose "$What`: $($step.line)"
+        if ($step.waitSec -gt 0) { if ($Sleep) { & $Sleep $step.waitSec } else { Start-Sleep -Seconds $step.waitSec } }
+    }
+    return @{ answer = $ans; attempts = $attempt; busy = [bool]$step.busy; giveUp = "$($step.giveUp)"; waits = $waits.ToArray(); line = "$($step.line)" }
+}
+
+function Get-PimInvardiaRetryAfterHeader {
+    <#
+      The Retry-After header of a web answer or of a failed request's response, as text ('' = none). Windows PowerShell 5.1
+      (WebHeaderCollection / HttpWebResponse) and PowerShell 7 (HttpResponseHeaders, its typed RetryAfter) both. Never throws.
+    #>
+    param([AllowNull()][object]$Response)
+    if ($null -eq $Response) { return '' }
+    try {
+        $h = $Response.Headers
+        if ($null -eq $h) { return '' }
+        $typed = $null; try { if ($h.PSObject.Properties['RetryAfter']) { $typed = $h.RetryAfter } } catch { $typed = $null }
+        if ($null -ne $typed) {
+            if ($null -ne $typed.Delta) { return "$([int][Math]::Ceiling($typed.Delta.TotalSeconds))" }
+            if ($null -ne $typed.Date) { return $typed.Date.UtcDateTime.ToString('r', [Globalization.CultureInfo]::InvariantCulture) }
+        }
+        $v = $null
+        if ($h -is [System.Collections.IDictionary]) { if ($h.Contains('Retry-After')) { $v = $h['Retry-After'] } }
+        else {
+            try { $v = $h['Retry-After'] } catch { $v = $null }
+            # PowerShell 7: a value that is neither seconds nor a date has no typed form -- read it as sent, so it counts as
+            # "there but unreadable" (given up), never as "missing" (a guessed 30 s)
+            if ($null -eq $v) { try { if ($h.Contains('Retry-After')) { $v = @($h.GetValues('Retry-After'))[0] } } catch { $v = $null } }
+        }
+        if ($null -ne $v) { return "$(@($v)[0])".Trim() }
+    } catch { }
+    return ''
+}
+
+# ===== END inlined helper: ../../engine/_shared/PIM-InvardiaRetry.ps1 =====
 # ===== BEGIN inlined helper: _PimLoopbackAnswer.ps1 =====
 # PIM-LoopbackAnswer.ps1 -- the ONE wait for a browser sign-in's answer on the localhost loopback (auth code + PKCE).
 # Used by every PIM browser sign-in: the REST library's own (signed-in setup scripts), the mail setup (Initialize-PimMailSender,
@@ -808,7 +967,7 @@ function Wait-PimLoopbackAnswer {
 # ===== END inlined helper: _PimLoopbackAnswer.ps1 =====
 # ===== BEGIN inlined helper: ../../engine/_shared/PIM-InstallNames.ps1 =====
 <#
-  PIM-InstallNames.ps1 -- framework DOCS/REQUIREMENTS.md §12.11c NAMING (CR5) item 6, PIM REQUIREMENTS 100.149:
+  PIM-InstallNames.ps1 -- framework §12.11c NAMING (CR5) item 6, PIM 100.149:
   EVERY resource / identity name of THIS installation is read from ONE place, never from a literal in code, so the old
   names (every install today) and the standard ones (caj-pim-engine, caj-pim-updater, ... for NEW installs, and for an
   existing install after JOB-RENAME 3.0.68 -- web apps are never renamed) work side by side.
@@ -1485,8 +1644,8 @@ function ConvertFrom-PimInstallProPackageAnswer {
 }
 
 function Invoke-PimInstallProHttp {
-    <# The real seam: one GET with the bearer token, 60 s, @{ status; body; error }. A non-2xx is a status, never a throw;
-       the error text never carries the token. #>
+    <# The real seam: one GET with the bearer token, 60 s, @{ status; body; error; retryAfter }. A non-2xx is a status, never a
+       throw; the error text never carries the token; retryAfter = the Retry-After header as sent ('' = none). #>
     param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Token)
     try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.ServicePointManager]::SecurityProtocol } catch { }
     try {
@@ -1497,8 +1656,28 @@ function Invoke-PimInstallProHttp {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
         $b = $null; try { $t = "$($_.ErrorDetails.Message)".Trim(); if ($t.StartsWith('{')) { $b = $t | ConvertFrom-Json } } catch { $b = $null }
         $e = ((("$($_.Exception.Message)") -split "`n")[0]); if ($e.Contains($Token)) { $e = 'the request failed' }
-        return @{ status = $code; body = $b; error = $e }
+        $ra = ''; try { $ra = Get-PimInvardiaRetryAfterHeader -Response $_.Exception.Response } catch { $ra = '' }
+        return @{ status = $code; body = $b; error = $e; retryAfter = $ra }
     }
+}
+
+function Invoke-PimInstallProAsk {
+    <#
+      UPDATE-RETRY-AFTER-1 for the installer. One call to Invardia (-Call { } -> @{ status; body; error; retryAfter }): on 503 /
+      429 it waits the seconds the answer names (30 when it names none) and asks again, three attempts in all. Above 120 s, or a
+      value that cannot be read = given up at once. -Once = one attempt. -Sleep { param($Seconds) } is the seam.
+      Returns the last answer with giveUp ('' | 'attempts' | 'slow-down' | 'no-retry').
+      The names are this function's own: the blocks run below Invoke-PimInvardiaRetry, which has a -Call and a -Sleep too.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Call, [scriptblock]$Sleep, [switch]$Once)
+    $ipaCall = $Call; $ipaSleep = $Sleep
+    $ipaWait = { param($ipaSec)
+        Write-Host "Invardia is busy. Trying again in $ipaSec seconds."
+        if ($ipaSleep) { $null = & $ipaSleep $ipaSec } else { Start-Sleep -Seconds $ipaSec } }
+    $ipaR = Invoke-PimInvardiaRetry -Retry (-not $Once) -Sleep $ipaWait -What 'the install package' -Call { & $ipaCall }
+    $ipaA = $ipaR.answer
+    $ipaSt = 0; try { $ipaSt = [int](Get-PimInvardiaAnswerField $ipaA 'status') } catch { $ipaSt = 0 }
+    return @{ status = $ipaSt; body = (Get-PimInvardiaAnswerField $ipaA 'body'); error = "$(Get-PimInvardiaAnswerField $ipaA 'error')"; giveUp = "$($ipaR.giveUp)"; attempts = [int]$ipaR.attempts }
 }
 
 function Get-PimInstallJwtClaims {
@@ -1570,7 +1749,7 @@ function Get-PimInstallResumeLine {
 
 function Get-PimInstallResumeChoice {
     <#
-      FRAMEWORK INSTALLER RULE 12 (2026-11-04, "-Resume never reuses a different package"; PIM REQUIREMENTS OPEN-24). PURE.
+      FRAMEWORK INSTALLER RULE 12 (2026-11-04, "-Resume never reuses a different package"; PIM OPEN-24). PURE.
       On -Resume the launcher reuses the release folder it downloaded before ONLY when that folder is still there, really
       holds the version its note says, was downloaded by the SAME edition (the note's 'edition' = this copy's
       $script:PimInstallChannel; a note without one -- an older launcher -- is never trusted), and -- when the version this
@@ -1616,6 +1795,7 @@ function Get-PimInstallProPackage {
         -GetToken { param($TenantId) } -> @{ token; expiresOn } (or a token string)   default: Get-PimInstallSignInToken
         -Http     { param($Url, $Token) } -> @{ status; body; error }                 default: Invoke-PimInstallProHttp
         -Download { param($Url, $OutFile) }                                         the launcher's own download
+        -Sleep    { param($Seconds) }   the waits of UPDATE-RETRY-AFTER-1 (both asks and the download)   default: Start-Sleep
       -ResumeFrom (framework installer rule 12, -Resume): @{ version; edition; tree } of the release downloaded before (the
       launcher's Get-PimInstallResumeChoice with folderOk). When it is the Pro package of exactly the version the ring serves
       now, nothing is downloaded (reused = $true); otherwise its ONE line is printed and the package the ring serves now is
@@ -1629,7 +1809,7 @@ function Get-PimInstallProPackage {
           [hashtable]$ResumeFrom,
           # INSTALL-1 point 4: { param($Token) } -> Resolve-PimInstallPackageRing's answer, asked AFTER the one sign-in and
           # BEFORE Invardia is asked; its ring replaces -Ring (none = -Ring as given)
-          [scriptblock]$ResolveRing)
+          [scriptblock]$ResolveRing, [scriptblock]$Sleep)
     $res = @{ ok = $false; reused = $false; line = ''; reason = ''; dir = ''; zip = ''; version = ''; sha256 = ''; size = 0; token = ''; expiresOn = 0; ring = $Ring; ringSource = '' }
     $tid = "$TenantId".Trim().ToLowerInvariant()
     if ($tid -notmatch $script:PimInstallGuidRx) { $res.reason = 'PIM Manager Pro is downloaded for a tenant: give -TenantId (the tenant id, a GUID)'; return $res }
@@ -1646,14 +1826,18 @@ function Get-PimInstallProPackage {
     #    that route cannot answer (unreachable, 5xx, an answer without a ring) is the install's own ring read (-ResolveRing:
     #    its updater job through ARM; a new install = 3; an unreadable ring stops -- never ring 3 by default) and the
     #    package asked for that ring. A refusal (401 / 403 / 404 ...) is a refusal, never a fallback.
-    $a = $null; $p = $null
+    #    UPDATE-RETRY-AFTER-1: a 503 / 429 waits as the answer says, three attempts. "Come back later" (over 120 s, or not
+    #    readable) ends the command at once: no second route is tried. Three times busy = the second route is asked ONCE.
+    $a = $null; $p = $null; $proOnce = $false
     if ($ResolveRing) {
-        try { $a = & $Http (Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring -1 -TenantId $tid) $token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
+        $proUrl = Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring -1 -TenantId $tid
+        $a = Invoke-PimInstallProAsk -Sleep $Sleep -Call { & $Http $proUrl $token }
         $p = ConvertFrom-PimInstallProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring 3
         if ($p.ok -and [int]$p.ring -ge 0) {
             $Ring = [int]$p.ring; $res.ring = $Ring; $res.ringSource = $(if ("$($p.ringSource)".Trim()) { "$($p.ringSource)".Trim() } else { 'record' })
             Write-Host $(if ($res.ringSource -eq 'new') { "Update ring $Ring (a new installation)" } else { "Update ring $Ring (this installation's ring, as Invardia records it)" })
-        } elseif ($p.ok -or [int]$a.status -eq 0 -or [int]$a.status -ge 500) {
+        } elseif ($a.giveUp -ne 'slow-down' -and ($p.ok -or [int]$a.status -eq 0 -or [int]$a.status -ge 500)) {
+            $proOnce = ($a.giveUp -eq 'attempts')
             $rr = $null
             try { $rr = & $ResolveRing $token } catch { $rr = @{ ok = $false; reason = "this installation's update ring could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
             if (-not $rr -or -not $rr.ok) { $res.reason = "$($rr.reason)"; return $res }
@@ -1663,7 +1847,8 @@ function Get-PimInstallProPackage {
         } else { $res.reason = $p.reason; return $res }
     }
     if (-not $p) {
-        try { $a = & $Http (Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring $Ring -TenantId $tid) $token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
+        $proUrl = Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring $Ring -TenantId $tid
+        $a = Invoke-PimInstallProAsk -Sleep $Sleep -Once:$proOnce -Call { & $Http $proUrl $token }
         $p = ConvertFrom-PimInstallProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring $Ring
     }
     if (-not $p.ok) { $res.reason = $p.reason; return $res }
@@ -1683,7 +1868,17 @@ function Get-PimInstallProPackage {
     [void][IO.Directory]::CreateDirectory($dir)
     $zip = Join-Path $dir 'release.zip'
     Write-Host "PIM Manager Pro $($v.version) (ring $Ring, signed by Invardia) -- downloading into $dir"
-    try { & $Download "$($v.downloadUrl)" $zip } catch { Write-Verbose "download: $((("$($_.Exception.Message)") -split "`n")[0] -replace '\?\S+', '?***')" }
+    # the link is Invardia's own archive route, so it waits as the two asks above; every other failure is final as before
+    $proLink = "$($v.downloadUrl)"
+    $null = Invoke-PimInstallProAsk -Sleep $Sleep -Call {
+        try { $null = & $Download $proLink $zip; @{ status = 200 } }
+        catch {
+            Write-Verbose "download: $((("$($_.Exception.Message)") -split "`n")[0] -replace '\?\S+', '?***')"
+            $dlR = $null; try { $dlR = $_.Exception.Response } catch { $dlR = $null }
+            $dlS = 0; try { if ($dlR) { $dlS = [int]$dlR.StatusCode } } catch { $dlS = 0 }
+            @{ status = $dlS; error = 'the download failed'; retryAfter = (Get-PimInvardiaRetryAfterHeader -Response $dlR) }
+        }
+    }
     $chk = if (Test-Path -LiteralPath $zip -PathType Leaf) { Test-InvardiaArchiveFile -Path $zip -ExpectedSha256 $v.sha256 -ExpectedSize $v.size } else { @{ ok = $false; reason = 'the download did not complete' } }
     if (-not $chk.ok) { try { [IO.Directory]::Delete($dir, $true) } catch { }; $res.reason = "$($chk.reason) -- nothing was installed, the folder is removed"; return $res }
     $res.ok = $true; $res.dir = $dir; $res.zip = $zip; $res.version = "$($v.version)"; $res.sha256 = $v.sha256; $res.size = $v.size
@@ -1808,7 +2003,7 @@ try {
         }
         # -Resume (rule 12): the ring is asked which version it serves now; the package of the first run is reused only when
         # it is that version (one sign-in either way, handed to the installer below)
-        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
+        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Sleep $InvardiaSleep -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
         if (-not $pro.ok) { Write-Host "PIM Manager Pro could not be downloaded from Invardia: $($pro.reason). Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
         if ($pro.reused) {
             $tree = $resumeChoice.tree

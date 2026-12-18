@@ -1,5 +1,5 @@
 <#
-  CONFIG-1.1 (framework DOCS/REQUIREMENTS.md) / PIM §96.1 -- THE CHANGE JOURNAL (the transaction log).
+  CONFIG-1.1 (framework) / PIM §96.1 -- THE CHANGE JOURNAL (the transaction log).
 
   Operator 2026-10-06: "any commit must have a transaction log, which can be used for the later pruning (extra validation)"
   and "people make mistakes, so we need a way to undo a commit". Decision: the journal is written in the SAME database
@@ -41,6 +41,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_CommitJournal_Key'
 CREATE INDEX IX_pim_CommitJournal_Key ON pim.CommitJournal (Entity, [Key], CommittedUtc);
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_CommitJournal_Who')
 CREATE INDEX IX_pim_CommitJournal_Who ON pim.CommitJournal (InitiatedBy, CommittedUtc);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_CommitJournal_When')
+CREATE INDEX IX_pim_CommitJournal_When ON pim.CommitJournal (CommittedUtc) INCLUDE (CommitId, InitiatedBy, ApprovedBy);
 "@
 }
 
@@ -52,7 +54,7 @@ INSTEAD OF UPDATE, DELETE
 AS
 BEGIN
     SET NOCOUNT ON;
-    THROW 51010, 'pim.CommitJournal is append-only: a journal row is never changed or deleted (CONFIG-1.1).', 1;
+    THROW 51010, 'pim.CommitJournal is append-only: a journal row is never changed or deleted.', 1;
 END
 "@
 }
@@ -80,12 +82,14 @@ function New-PimCommitJournalContext {
     # -Signatures (framework §12.11f item 2 / PIM 100.144a): the signed-in people's captured Entra tokens for this commit
     # (PIM-SignedRequests.ps1); written ONCE per transaction next to the journal rows. Empty (mode off) = nothing written.
     param([string]$CommitId = '', [string]$Source = 'system', [string]$InitiatedBy = '', [string]$ApprovedBy = '',
-          [string]$UndoOf = '', [hashtable]$Attribution = @{}, [object[]]$Signatures = @())
+          [string]$UndoOf = '', [hashtable]$Attribution = @{}, [object[]]$Signatures = @(),
+          # SUPPORT-CHANGE-SIGNED-1 point 6: a change the Invardia Support app asked for -- its signed request + body (New-PimSupportChangeEvidence)
+          [AllowNull()][object]$SupportChange = $null)
     $id = if ("$CommitId".Trim()) { "$CommitId".Trim() } else { [guid]::NewGuid().ToString('N') }
     $ini = if ("$InitiatedBy".Trim()) { "$InitiatedBy".Trim() } else { Get-PimCommitJournalSystemActor }
     return [pscustomobject]@{ commitId = $id; source = $(if ("$Source".Trim()) { "$Source".Trim() } else { 'system' }); initiatedBy = $ini
                               approvedBy = "$ApprovedBy".Trim(); undoOf = "$UndoOf".Trim(); attribution = $Attribution
-                              signatures = @(@($Signatures) | Where-Object { $null -ne $_ }) }
+                              signatures = @(@($Signatures) | Where-Object { $null -ne $_ }); supportChange = $SupportChange }
 }
 
 function Get-PimCommitJournalSystemActor {
@@ -124,6 +128,12 @@ INSERT INTO pim.CommitJournal (CommitId, Entity, [Key], Op, BeforeJson, AfterJso
 VALUES (@jc, @je, @jk, @jo, @jb, @ja, @ji, @jp, @js, @ju);
 "@
 
+function Add-PimRequestCommit {
+    # The web app only: the commits THIS request makes (no list = not the web app). Both journal writers call it.
+    param([string]$CommitId)
+    $c = "$CommitId".Trim(); if ($c -and $global:PIM_RequestCommitIds -is [System.Collections.Generic.List[string]] -and -not $global:PIM_RequestCommitIds.Contains($c)) { $global:PIM_RequestCommitIds.Add($c) }
+}
+
 function Add-PimCommitJournalRowTx {
     <#
       Writes ONE journal row on the caller's connection + transaction, so it commits or rolls back with the change.
@@ -142,11 +152,14 @@ function Add-PimCommitJournalRowTx {
                      js = "$($Context.source)"; ju = $(if ("$($Context.undoOf)".Trim()) { "$($Context.undoOf)" } else { $null }) }
     foreach ($k in $p.Keys) { [void]$cmd.Parameters.AddWithValue("@$k", $(if ($null -eq $p[$k]) { [DBNull]::Value } else { $p[$k] })) }
     [void]$cmd.ExecuteNonQuery()
+    Add-PimRequestCommit -CommitId "$($Context.commitId)"
     # framework §12.11f item 2 (PIM 100.144a): the commit's captured signatures ride in the SAME transaction (once per
     # transaction; guarded -- a signature never fails the change). No signatures on the context (mode off) = nothing.
     if ($Context.PSObject.Properties['signatures'] -and @($Context.signatures).Count -and (Get-Command Add-PimSignedRequestRowsForJournalTx -ErrorAction SilentlyContinue)) {
         Add-PimSignedRequestRowsForJournalTx -Connection $Connection -Transaction $Transaction -Context $Context
     }
+    # a support change and its evidence are one transaction: not kept = the change is not made either
+    if ($Context.PSObject.Properties['supportChange'] -and $null -ne $Context.supportChange) { Add-PimSupportChangeEvidenceForJournalTx -Connection $Connection -Transaction $Transaction -Context $Context }
 }
 
 function Get-PimRowJsonTx {

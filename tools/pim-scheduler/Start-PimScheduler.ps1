@@ -40,7 +40,7 @@ param(
     # BACKWARDS COMPATIBLE: each one only overrides when actually supplied, so the container path
     # (env-driven) and Setup-PimVM's machine env vars keep working untouched.
     [string]$TenantId,
-    [string]$ClientId,              # engine SPN appId (cert auth -- see internal/ENGINE-IDENTITY.md)
+    [string]$ClientId,              # engine SPN appId (cert auth)
     [string]$CertThumbprint,        # thumbprint in LocalMachine\My; the private key never leaves it
     [string]$SqlServer,
     [string]$SqlDatabase,
@@ -179,6 +179,7 @@ if (Test-Path -LiteralPath "$shared\..\discovery\PIM-Discovery.ps1") { . "$share
 . "$shared\PIM-JobAlert.ps1"          # ALERT-01: a FAILED scheduled run now raises engine-failure.
                                       # This process already had a mail path (PIM-Notify above) but
                                       # no alerting logic on top of it, so a 03:00 failure was silent.
+. "$shared\PIM-MailCount.ps1"        # MAIL-COUNT-TRUE-1: the counted alert sender the job handlers call
 . "$shared\PIM-Scheduler.ps1"
 . "$shared\PIM-DeltaSkip.ps1"         # 70.17: skip a timer engine-delta whose scopes are unchanged (PIM-Scheduler also loads it)
 # §70.1b option 2: the active-assignments LIVE READ (Entra-role / Azure-RBAC / PIM-for-Groups) that used to freeze
@@ -658,6 +659,14 @@ $engineHandler = {
                 detail=("engine $mode [$scope] " + ($sumD -join ' ') + ' -- WARNING: ' + $rdTxt + $wtTxt) })
         }
     }
+    # 3.1.97: changes that wait because the sign-in proof setting could not be read = a WARNING, never a clean run: no later run is
+    # skipped as "unchanged", and a trigger stays queued (Invoke-PimTickJobRun). A real failure beside it still fails the run below.
+    $__srHeld = if (Get-Command Get-PimSignedRunHeld -ErrorAction SilentlyContinue) { [int](Get-PimSignedRunHeld -RunId "$($global:PIM_JobCorrelationId)") } else { 0 }
+    if (-not $whatIf -and $__srHeld -gt 0 -and -not $bad.Count) {
+        $sumS = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
+        return [pscustomobject]@{ ran=$true; waiting=$__srHeld; warning=$true; warningKind='sign-in-proof-setting'; whatIf=$false
+            detail=("engine $mode [$scope] " + ($sumS -join ' ') + " -- WARNING: $__srHeld change(s) wait, $(Get-PimSignedModeHeldText). The next run tries again") }
+    }
     if ($bad.Count) {
         $unbound = @($bad | Where-Object { "$($_.detail)" -match 'no provider for scope' })
         $failed  = @($bad | Where-Object { [int]$_.errors -gt 0 })
@@ -720,7 +729,10 @@ $engineHandler = {
         $tail += $(if ($__rrMode -eq 'enforce') { " | reconcile removal (enforce): $__rrR removed of $__rrW qualifying; $($__rrC - $__rrW) left alone" } else { " | reconcile removal (report only): would remove $__rrW; $($__rrC - $__rrW) held by a rule" })
     }
     if ($__ledgerWarn.Count) { $tail += " | the managed-key ledger could not be read in [$($__ledgerWarn -join ', ')] -- nothing was pruned there (telemetry, not a guard)" }
-    New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0) }
+    # DENY-ENDS-ACCESS-1: no time-limited access was given because the decisions could not be read: amber, with the sentence
+    $__decWarn = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['decisionsUnreadable'] -and $_.decisionsUnreadable } | ForEach-Object { "$($_.scope)" })
+    if ($__decWarn.Count) { $tail += " | the decisions about ended access could not be read: no time-limited access was given in [$($__decWarn -join ', ')] -- the next run tries again" }
+    New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0 -or $__decWarn.Count -gt 0) }
 }
 Register-PimJobHandler -Type 'engine-delta' -Handler $engineHandler
 Register-PimJobHandler -Type 'engine-full'  -Handler $engineHandler

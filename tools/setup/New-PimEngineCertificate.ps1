@@ -79,7 +79,7 @@ else { Fail 'supply -AdminSecret or -AdminCertThumbprint' }
 try { $tok = Get-PimRestToken @tokArgs } catch { Fail "could not authenticate as $AdminAppId : $($_.Exception.Message)" }
 $GH = @{ Authorization = "Bearer $tok"; 'Content-Type'='application/json; charset=utf-8' }
 function Gr { param([string]$Method='GET',[Parameter(Mandatory)][string]$Path,[object]$Body)
-    $a=@{ Method=$Method; Uri="https://graph.microsoft.com/v1.0/$Path"; Headers=$GH }
+    $a=@{ Method=$Method; Uri="https://graph.microsoft.com/beta/$Path"; Headers=$GH }
     # MAIL-UTF8-1: UTF-8 bytes with charset=utf-8
     if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body|ConvertTo-Json -Depth 20)) }
     Invoke-RestMethod @a }

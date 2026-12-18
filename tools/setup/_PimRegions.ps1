@@ -3,7 +3,7 @@
     The hosting-region checks every entry point runs BEFORE anything is created. THE CUSTOMER DECIDES THE REGION.
 
 .DESCRIPTION
-    REQUIREMENTS 100.62 (owner 2026-10-10, verbatim: "customer decide region") supersedes BUG-299's three-region allow-list
+    PIM 100.62 (owner 2026-10-10, verbatim: "customer decide region") supersedes BUG-299's three-region allow-list
     and the France denial: data residency is the customer's decision. There is NO region list in this file or anywhere else.
 
     Two checks, both before anything is created:

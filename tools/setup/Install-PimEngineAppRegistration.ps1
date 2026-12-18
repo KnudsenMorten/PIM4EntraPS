@@ -189,7 +189,7 @@ if (-not $gtok) {
 }
 $GH = @{ Authorization = "Bearer $gtok"; 'Content-Type' = 'application/json; charset=utf-8' }
 function Gr { param([string]$Method='GET',[string]$Path,[object]$Body)
-    $u = if ($Path -like 'http*') { $Path } else { "https://graph.microsoft.com/v1.0/$Path" }
+    $u = if ($Path -like 'http*') { $Path } else { "https://graph.microsoft.com/beta/$Path" }
     $a = @{ Method=$Method; Uri=$u; Headers=$GH }
     # MAIL-UTF8-1: UTF-8 bytes, not a string Windows PowerShell 5.1 would encode as ISO-8859-1
     if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20)) }

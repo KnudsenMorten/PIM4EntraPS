@@ -50,7 +50,7 @@ function ConvertTo-PimUtcOrNull {
 }
 
 function Get-PimUpdateWatchdogQuickUpdateSeconds {
-    <# LITERAL. 3.1.73 review round 2 X2 (b): a quick-slot execution that ran at least this long STARTED an update (a quick
+    <# LITERAL. A quick-slot execution that ran at least this long STARTED an update (a quick
        check alone ends in seconds; an update rolls apps / jobs for minutes). #>
     return 240
 }
@@ -84,12 +84,12 @@ function Test-PimUpdateWatchdogSameImage {
 }
 
 function Get-PimUpdateWatchdogCrashStreak {
-    <# LITERAL. 3.1.73 review round 3 Y2: this many CONSECUTIVE failed quick slots (two hours of 15-minute slots) = one failure. #>
+    <# LITERAL. This many CONSECUTIVE failed quick slots (two hours of 15-minute slots) = one failure. #>
     return 8
 }
 
 function Get-PimUpdateWatchdogCodeDayGapHours {
-    <# PURE. 3.1.73 review round 2 X2 (a): the LONGEST gap, in hours, between two consecutive code days of -NightlyDays
+    <# PURE. The LONGEST gap, in hours, between two consecutive code days of -NightlyDays
        (PIM_UPDATE_NIGHTLY_DAYS) over the last 400 days before -Now: daily = 24, weekly = 168, monthly '1 * *' = up to 744.
        '' / '* * *' = 24. $null = no code day at all in that window (an unreadable pattern; Test-PimUpdateNowDayMatch). #>
     param([AllowNull()][AllowEmptyString()][string]$NightlyDays, [datetime]$Now = (Get-Date).ToUniversalTime())
@@ -132,7 +132,7 @@ function Get-PimUpdateWatchdogPlan {
         # both, the job runs every 15 minutes and most executions are seconds-long signal checks that always exit 0 -- they
         # must never count as "the updater works", or a nightly that fails every night stays hidden behind them.
         [AllowEmptyString()][string]$NightlyUtc = '',
-        # FIXED 2026-11-27 (3.1.72 final review F1, for 3.1.73): IGNORED for the classification -- since SEC-PATCH-PIPELINE-1
+        # IGNORED for the classification -- since SEC-PATCH-PIPELINE-1
         # pt 9 the quarter-hour slots carry the security check WHATEVER PIM_UPDATE_NOW says, so a quick success never proves the
         # full-update path, update now on or off. Kept for callers. ⛔ SUPERSEDED: "quick successes are left out only when on".
         [bool]$UpdateNowOn = $false,
@@ -170,7 +170,7 @@ function Get-PimUpdateWatchdogPlan {
     # applies to itself): a Succeeded one says nothing about the update and is left out of the successes. A FAILED one stays a
     # failure -- a check never fails on its own, so it was a full update the signal started there.
     # F1 (3.1.73): classified whatever PIM_UPDATE_NOW says (was: `-and $UpdateNowOn`), with the job's day pattern.
-    # FIXED 2026-11-27 (3.1.73 review round 2 X2 (b)): a FAILED quick slot counts only when it STARTED an update there (an
+    # a FAILED quick slot counts only when it STARTED an update there (an
     # image-only apply / an update-now run). ARM carries no outcome per execution -- only status, startTime, endTime -- so the
     # run LENGTH tells it: a quick check that only checks ends in well under Get-PimUpdateWatchdogQuickUpdateSeconds; one that
     # started an update runs for minutes. A failed quick slot with no readable end is NOT counted (fail safe: never restore a
@@ -207,18 +207,18 @@ function Get-PimUpdateWatchdogPlan {
         $t = ConvertTo-PimUtcOrNull -Value "$($s.startTime)"
         if ($t -and (-not $lastOk -or $t -gt $lastOk)) { $lastOk = $t; $lastOkExec = $s }
     }
-    # FIXED 2026-11-27 (3.1.73 review round 3 Y2): an updater that CRASHES AT START fails every quick slot in seconds -- none of
+    # an updater that CRASHES AT START fails every quick slot in seconds -- none of
     # those counts on its own (X2 b), so on a weekly install it went unnoticed for about two weeks. A STREAK of
     # Get-PimUpdateWatchdogCrashStreak (8) or more CONSECUTIVE failed quick slots after the last success (a working quick check
     # exits 0; any Succeeded execution ends the streak) is the updater failing: every full block of 8 counts as ONE failure, and
     # such a streak voids the "healthy" window (the last full run no longer proves the updater starts).
-    # FIXED 2026-11-27 (3.1.73 review round 4 Z1): an outage OUTSIDE the updater (Entra / ARM / SQL / registry pull) fails every
+    # an outage OUTSIDE the updater (Entra / ARM / SQL / registry pull) fails every
     # quick slot too, at any time -- a crash at start follows an IMAGE CHANGE. So a streak counts ONLY from executions that started
     # AFTER the job's current image was stamped (-ImageSinceUtc = the job's systemData.lastModifiedAt: the updater stamps itself
     # last in a full run; setup / a restore change it too); not known = no streak (fail safe). And it replaces only staleness: a
     # last full success whose run ENDED at or after that stamp (a good full run on the current image) inside the window stays
     # healthy. ⛔ SUPERSEDED (round 3 Y2): "a streak ... voids the healthy window" (whenever it started).
-    # FIXED 2026-11-27 (3.1.73 review round 5 P6, B W4): the image's stamp = the START of the FIRST execution whose template image
+    # the image's stamp = the START of the FIRST execution whose template image
     # IS the job's current image (executions carry their template: .image); -ImageSinceUtc (systemData.lastModifiedAt -- it moves
     # on ANY job change, e.g. a setup re-run) only when no execution shows the image. ⛔ SUPERSEDED (round 4): lastModifiedAt always.
     $since = $null
@@ -249,7 +249,7 @@ function Get-PimUpdateWatchdogPlan {
         $age = ($Now - $lastOk).TotalHours
         # Z1: the streak overrides the window only when the last good full run is OLDER than the current image (its run ended
         # before the stamp); an unreadable end = the good run counts (stay healthy)
-        # FIXED 2026-11-27 (3.1.73 review round 5 P5, A E3): the good run counts for the current image only when it STARTED on
+        # the good run counts for the current image only when it STARTED on
         # it (its start at or after the stamp) -- ⛔ SUPERSEDED (round 4): "its run ENDED at or after the stamp" (the run that
         # rolled the image ended after its own stamp, so a crash of the NEW image was never seen).
         $goodOnCurrent = (-not $since) -or ($lastOk -ge $since)

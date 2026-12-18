@@ -6,7 +6,7 @@
     This was the Microsoft.Graph SDK + DEVICE-CODE admin-consent grant script. Two
     hard reasons it is retired:
       * It used Connect-MgGraph -UseDeviceCode. Device-code is BLOCKED by managed
-        Conditional Access (docs/REQUIREMENTS.md §22) and is never allowed.
+        Conditional Access (§22) and is never allowed.
       * It pulled in the Microsoft.Graph SDK; the engine + setup family are pure REST.
 
     The canonical, cert-authenticated, module-free, NO-device-code equivalent is:

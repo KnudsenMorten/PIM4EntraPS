@@ -554,6 +554,7 @@ function ConvertTo-PimInstallDeployArgs {
     $ar = @($Config.alertRecipients | Where-Object { "$_".Trim() })
     if ($ar.Count) { $a['AlertRecipients'] = @($ar) }
     $a['SkipInstallVerify'] = $true
+    $a['CallerOwnsSupportCleanup'] = $true   # SQLADMIN-SUPPORT-NEVER-1 review 1: the guided install runs the Support-app cleanup + marker itself
     $a['InvardiaInstallToken'] = ''
     # 2026-10-06 (install rehearsal): a PRO install deployed as S2 with no feed got NO updater. Pro updates arrive signed,
     # through Invardia, on this install's ring; the engine claims the install key once the licence is registered.
@@ -1050,7 +1051,7 @@ function Add-PimInstallLicenceKnockTrigger {
             $raw = "$(& $Sql $sel)"
             $cur = @(& $parse $raw)
             $add = @($types | Where-Object { $ty = $_; -not @($cur | Where-Object { "$($_.type)" -eq $ty -and "$($_.scope)" -eq 'All' }).Count } | ForEach-Object {
-                [pscustomobject][ordered]@{ type = $_; scope = 'All'; reason = 'install: edition recorded (INSTALL-LICENCE-KNOCK-1)'; requestedUtc = $req; job = $_ } })
+                [pscustomobject][ordered]@{ type = $_; scope = 'All'; reason = 'install: edition recorded'; requestedUtc = $req; job = $_ } })
             if (-not $add.Count) { break }
             $json = ConvertTo-Json -InputObject @(@($cur) + @($add)) -Depth 6 -Compress
             $w = if ("$raw".Trim()) {
@@ -1102,7 +1103,7 @@ function Invoke-PimInstallCommunityConnect {
       a failed record or claim is a line, never a failed install.
     #>
     param([Parameter(Mandatory)][bool]$Connect, [Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][scriptblock]$Http,
-          [string]$TenantId = '', [string]$BaseUrl = '', [datetime]$NowUtc = [datetime]::UtcNow)
+          [string]$TenantId = '', [string]$BaseUrl = '', [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Sleep)
     try {
         $io = New-PimInstallSqlSettingSeams -Sql $Sql
         & $io.set (Get-PimCommunityConnectSettingName) (New-PimCommunityConnectRecord -Connect $Connect -Source 'installer' -NowUtc $NowUtc)
@@ -1118,9 +1119,13 @@ function Invoke-PimInstallCommunityConnect {
             $iid = "$cur".Trim().ToLowerInvariant()
         } catch { $iid = '' }
         $base = $BaseUrl; if (-not "$base".Trim()) { try { $base = "$(& $io.get 'LicenceRequestBaseUrl')".Trim() } catch { $base = '' } }
-        # UPDATE-RETRY-AFTER-1: a person is waiting here, so the installer's claim is ONE call, its answer final (as a person's
-        # Run now); the engine's install-key job asks again with the Retry-After waits
-        $c = Invoke-PimCommunityInstallKeyClaim -Http $Http -GetSetting $io.get -SetSetting $io.set -TenantId $TenantId -InstallId $iid -BaseUrl $base -NowUtc $NowUtc -Retry $false
+        # UPDATE-RETRY-AFTER-1: the claim waits as the answer says and asks again, three attempts in all, then the installation
+        # goes on without a key; the engine's install-key job asks again
+        $ccSleep = $Sleep
+        $ccWait = { param($ccSec)
+            Write-Host "Invardia is busy. Trying again in $ccSec seconds."
+            if ($ccSleep) { $null = & $ccSleep $ccSec } else { Start-Sleep -Seconds $ccSec } }
+        $c = Invoke-PimCommunityInstallKeyClaim -Http $Http -GetSetting $io.get -SetSetting $io.set -TenantId $TenantId -InstallId $iid -BaseUrl $base -NowUtc $NowUtc -Sleep $ccWait
         return @{ ok = ($c.action -ne 'failed'); recorded = $true; claim = $c; line = "yes -- recorded; $($c.message)" }
     } catch {
         return @{ ok = $false; recorded = $false; claim = $null; line = "not recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- set it in PIM Manager > Settings > Licence; the installation goes on" }

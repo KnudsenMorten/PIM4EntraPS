@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SECAUDIT-1a 4a (framework, owner-decided; PIM REQUIREMENTS 104.8) -- the Invardia Support app's LEGACY standing db_owner
+    SECAUDIT-1a 4a (framework, owner-decided; PIM 104.8) -- the Invardia Support app's LEGACY standing db_owner
     is removed DELIBERATELY, as the last step of the switch to just-in-time support access, and only after both proofs at
     THIS install. This file is the UPDATER's half and the shared literals: it decides, starts the database job and reads the
     result back. It carries NO security statement (tests\Test-PimSqlAccess.ps1 L2 -- this file is on the update path); the
@@ -8,7 +8,7 @@
 
 .DESCRIPTION
     THE RULE (framework SECAUDIT-1a, rule 4a NEVER-LOSE-SQL-ACCESS + 4c): the Support app's database user holds db_owner ONLY
-    inside an open support session (the signed procedures of the support SQL access job, [pimsupport].[GrantMarker]). The JIT
+    while the support access is open: a support session or an active ticket (the signed procedures of the support SQL access job, [pimsupport].[GrantMarker]). The JIT
     revoke / sweep never removes a db_owner no marker added -- so an install that still holds the OLD standing db_owner keeps
     it until THIS step removes it. 3.1.45 (Invardia ruling 2026-11-17, option B "remove, then prove, else restore"): at such an
     install every JIT grant records PreExisting = 1 and is never taken back, so a proof recorded BEFORE the removal can never

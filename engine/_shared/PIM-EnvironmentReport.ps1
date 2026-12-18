@@ -20,6 +20,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 $script:PimEnvReportLibDir = $PSScriptRoot
 # 100.31 / framework 12.15: a job's size vs the tenant count recorded on it (pure). Loaded HERE, never behind a Get-Command guard.
@@ -583,7 +584,7 @@ function Get-PimEnvironmentReport {
     }
     foreach ($x in $resources) { if (-not $x.readable) { & $note 'architecture' "$($x.kind) $($x.name)" $false $x.reason } }
     $arch.resources = @($resources.ToArray())
-    $created = @($resources | Where-Object { "$($_.createdUtc)".Trim() } | ForEach-Object { "$($_.createdUtc)" } | Sort-Object) | Select-Object -First 1
+    $created = @($resources | Where-Object { "$($_.createdUtc)".Trim() } | ForEach-Object { "$($_.createdUtc)" } | Sort-Object { Get-PimTimeSortKey $_ }) | Select-Object -First 1
     $arch.createdUtc = "$created"
     $mgrRes = @($resources | Where-Object { "$($_.type)" -ieq 'Microsoft.App/containerApps' -and ("$($_.name)" -ieq "$(Get-PimEnvReportField $c 'containerAppName')" -or "$($_.details['identityObjectId'])" -ieq "$(Get-PimEnvReportField $ctx 'managerObjectId')") }) | Select-Object -First 1
     $managerUrl = ''
@@ -672,7 +673,7 @@ function Get-PimEnvironmentReport {
             $f = [uri]::EscapeDataString("displayName eq '$($sqlGrpName.Replace("'", "''"))'")
             $gr = @(Get-PimEnvReportField (& $g "/groups?`$filter=$f&`$select=id,displayName,securityEnabled") 'value') | Select-Object -First 1
         }
-        if ($gr) { [void](& $addId 'sql-admin-group' 'Group (SQL admin group)' "$($gr.displayName)" "$($gr.id)" '' 'Members administer PIM''s SQL database: the Invardia Support app as the only standing member (framework 12.23 P5), a setup identity only for the length of an install; the engine and the Manager use their own least-privilege database users, never this group; never people for daily work' 'Microsoft Graph' $null) }
+        if ($gr) { [void](& $addId 'sql-admin-group' 'Group (SQL admin group)' "$($gr.displayName)" "$($gr.id)" '' 'Members administer PIM''s SQL database: the database job identity as the standing member, a setup identity only for the length of an install; PIM Manager never makes the Invardia Support app a member, also not during an install that you let the Support app run; the engine and the Manager use their own least-privilege database users, never this group; never people for daily work' 'Microsoft Graph' $null) }
         & $note 'identities' 'SQL admin group (Microsoft Graph)' $true ''
     } catch { & $note 'identities' 'SQL admin group (Microsoft Graph)' $false (ConvertTo-PimEnvReportReason $_) }
     if ($sqlAdmin -and "$($sqlAdmin.sid)") {
@@ -918,7 +919,7 @@ function Get-PimEnvironmentReport {
         $history.Add([pscustomobject][ordered]@{ whenUtc = "$(Get-PimEnvReportField $uv 'lastRunUtc')"; kind = 'update'; who = 'update job'; approvedBy = ''
             summary = "update run: $(Get-PimEnvReportField $uv 'lastAction') $(Get-PimEnvReportField $uv 'lastOutcome') (running $(Get-PimEnvReportField $uv 'runningVersion'), approved $(Get-PimEnvReportField $uv 'approvedVersion'))"; source = 'update state'; id = '' })
     }
-    $histSorted = @($history | Sort-Object { "$($_.whenUtc)" } -Descending)
+    $histSorted = @($history | Sort-Object { Get-PimTimeSortKey $_.whenUtc } -Descending)
     $scriptJournal = [ordered]@{ readable = $false; reason = 'the setup scripts report their runs to Invardia (install tracking); this environment''s store records commits, settings changes and update runs, listed here'
                                  manifests = @(@($sDocs.value) | Where-Object { $_ }) }
     & $note 'changeHistory' 'script journal (setup scripts)' $false $scriptJournal.reason

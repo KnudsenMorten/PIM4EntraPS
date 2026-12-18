@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  WEBAPP-ONDEMAND-1 (framework point 3; PIM's PROOF 2026-12-04, docs/REQUIREMENTS.md "steps F/E/I") -- the three steps a
+  WEBAPP-ONDEMAND-1 (framework point 3; PIM's PROOF 2026-12-04, "steps F/E/I") -- the three steps a
   hosted PIM Manager used to run at its START, moved into the UPDATER, so a cold start of a web app scaled to zero only
   serves pages:
     (E) the settings seed  -- Import-PimSettingsSeed: keys of the seed not yet in pim.Settings are added, nothing is ever

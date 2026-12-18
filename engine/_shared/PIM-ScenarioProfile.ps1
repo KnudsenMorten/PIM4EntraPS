@@ -1,6 +1,6 @@
 ﻿# =============================================================================
 # PIM-ScenarioProfile.ps1 -- the SINGLE source of truth for the supported
-# deployment TOPOLOGIES (REQUIREMENTS s31): the {tenancy} x {edition} x
+# deployment TOPOLOGIES (PIM s31): the {tenancy} x {edition} x
 # {update-source} x {license} x {hosting + sync-file location} x {SPN model}
 # combinations PIM must explicitly support.
 #
@@ -249,7 +249,7 @@ function Get-PimActiveScenario {
 }
 
 # ---------------------------------------------------------------------------
-# REQUIREMENTS 68.6 row 36 (operator 2026-09-13: "gui must show which mode tenant is running, like
+# PIM 68.6 row 36 (operator 2026-09-13: "gui must show which mode tenant is running, like
 # single, managing tenant etc"). PURE. The mode named by ROLE and HOSTING -- never the internal S1-S6
 # codes. Derived from the same descriptor the engine resolves (role + hostingLocation).
 # Returns @{ key; label; role; hosting; masterName; slaveCount; detail }.

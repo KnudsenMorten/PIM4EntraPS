@@ -7,7 +7,7 @@
   Set the PIM Manager SQL database to the right Standard tier with a 250 GB maximum size, and optionally pin its tier so
   updates never change it.
 
-  Owner 2026-10-12 ("S3 at every ring 1+2 install"; PIM REQUIREMENTS 100.37 / 100.114, framework 12.15): PIM's database
+  Owner 2026-10-12 ("S3 at every ring 1+2 install"; PIM 100.37 / 100.114, framework 12.15): PIM's database
   is never Basic -- the product tier is S3 (Standard), for every edition -- and every Standard database has a 250 GB
   maximum size (268435456000 bytes). Raising a tier does NOT raise the maximum size, so a database moved up from Basic kept
   Basic's 2 GB limit and stopped accepting writes ("has reached its size quota"). The installer and every update apply the

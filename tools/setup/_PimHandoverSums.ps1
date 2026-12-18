@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  _PimHandoverSums.ps1 -- PIM REQUIREMENTS 100.30: the docs hand-over folder (C:\ProgramData\Invardia\handover\docs\
+  _PimHandoverSums.ps1 -- PIM 100.30: the docs hand-over folder (C:\ProgramData\Invardia\handover\docs\
   pim-manager\<version>\) carries ONE SHA256SUMS.txt over EVERY file in it. Each builder that writes into the folder
   (Build-PimSettingsDocs, Build-PimSecurityPack, Build-PimSetupCatalog) calls Write-PimHandoverSums last, so whichever runs
   last leaves a complete list -- the 2.4.538 folder's sums missed security-pack.* because each builder wrote its own.

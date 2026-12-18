@@ -26,3 +26,5 @@ Your company's CA certificate is set up in PIM Manager, so your firewall may ins
 Every other PIM host must still be allowed outbound (it may be inspected), as listed under No TLS inspection above.
 
 The CA certificate is shown, read-only, under **Support > About > Customer CA certificate**.
+
+PIM Manager accepts a root CA certificate with a 1024-bit RSA key (with a warning; 2048 bits or more is recommended), but other tools that use OpenSSL directly may still refuse a 1024-bit root.

@@ -1,8 +1,5 @@
 <#
-  Framework §12.11f item 2 (CR8, ONE WAY + SIGNED REQUESTS) / PIM 100.144a -- PIM step 2, FIRST STAGE: OBSERVE-ONLY.
-
-  Owner 2026-10-14 (CR8): "Yes, in steps" -- step 2 = a commit journal carrying the user's signed Entra token; the engine
-  applies only verified commits. Build approved 2026-10-18. The per-change passkey was DROPPED by the owner.
+  SIGNED REQUESTS -- a change carries the signed-in user's token, and the engine can verify it before it acts.
 
   WHAT THIS FILE DOES
   * THE SIGNATURE STORE (pim.SignedRequests, append-only): for every Manager write that leads to an outside change, the
@@ -19,8 +16,8 @@
     commit -- the engine then reports "no signed token was captured".
   * THE ENGINE CHECK (Test-PimEngineSignedRequest, called by the orchestrator right before a handler acts): the commit that
     asked for the change (Resolve-PimEngineChangeCommit) is verified -- signature against the tenant's PUBLISHED signing
-    keys (fetched over REST from the OpenID metadata; the key id kept; a token whose key is no longer published fails
-    closed), issuer (this tenant), audience (pim.Settings SignedRequests.audiences), iat <= captured <= exp, the user (the
+    keys (fetched over REST from the OpenID metadata; a key that is no longer published fails
+    closed), issuer (this tenant), audience (the job's own configuration, PIM_SIGNED_REQUEST_AUDIENCE), iat <= captured <= exp, the user (the
     token's user IS the person the journal names) and the role (Admin / SuperAdmin -- Delegated may initiate -- from PIM's
     own role store, pim.Settings ManagerAccess). Requester and approver each need their own verified token.
   * THE MODE (pim.Settings 'SignedRequests'.mode): off | observe | enforce, DEFAULT OFF.
@@ -32,8 +29,11 @@
       enforce  built, reached ONLY when the setting says exactly 'enforce': a change whose commit does not verify is NOT
                applied (held as a skipped item, the reason logged). Enforce refuses exactly what observe reports -- the
                same verdict function decides both.
-    An unknown value is OBSERVE (reported, never refused): a typo must neither switch protection off silently nor start
-    refusing changes nobody chose to refuse.
+    No such setting = off. The mode must be a TEXT with one of the three words; anything else that is stored (also an empty text, null,
+    0, false, a list) is 'unreadable': PIM Manager refuses changes and the engine lets them wait until a mode is saved again. Never
+    written over. An EMPTY setting (NULL, blank, {}) is off only when neither PIM's own record nor its audit trail names observe or
+    enforce as the last mode (the update run then stores "off" there once); else something emptied it: 'unreadable' too.
+    ONE reader: Get-PimSignedRequestStored + Get-PimSignedRequestConfig.
   * DERIVED CHANGES (SIGNED-REQ-DERIVED-1): a change no commit names itself but that a provider derives from stored rows
     (pimDerivedFrom on the desired item) is judged by the signed state of EVERY row it comes from -- that row's latest
     commit verifies AND the row still hashes as that commit wrote it, or the adoption covers the row. See the block above
@@ -43,12 +43,7 @@
     still hashes exactly as adopted (or a removal of a row already gone when adopted, by a commit made before it) is
     covered by the adoption; anything changed afterwards needs its own signed commit.
 
-  🔒 HONEST LIMIT (framework §12.11f item 2, recorded): an ID token is NOT bound to one request. A signature proves that
-  the named person was signed in within the token's life; anyone who can write the store during that life (a compromised
-  web app holding a captured token) can attach it to a change of its own. Signing narrows forgery to users signed in within
-  the token's life -- it does not stop a live session from being abused. The customer's own Entra sign-in design (MFA /
-  Conditional Access) applies. The web app can also still write pim.Settings (this mode) and pim.SignedRequests (insert)
-  until the per-component views of framework §12.23 step D.
+  WHAT A VERIFIED TOKEN SHOWS: the named person was signed in when the change was made. The tenant's own sign-in policies apply.
 
   PS 5.1 + 7: no ?. / ?? / ternary. REST / .NET only (System.Security.Cryptography via PIM-HostedAuth.ps1's verifier).
   Tests: tests/Test-PimSignedRequests.ps1 (a locally generated RSA key + a self-built JWKS; no tenant, no network).
@@ -97,7 +92,7 @@ INSTEAD OF UPDATE, DELETE
 AS
 BEGIN
     SET NOCOUNT ON;
-    THROW 51011, 'pim.SignedRequests is append-only: a captured signature is never changed or deleted (framework 12.11f).', 1;
+    THROW 51011, 'pim.SignedRequests is append-only: a captured signature is never changed or deleted.', 1;
 END
 "@
 }
@@ -136,7 +131,6 @@ function Get-PimSignedTokenReadDenySql {
        (db_owner) right after the claim store exists -- independent of the support consent step. Only when the role
        pim_support_read exists (no role = nothing to deny); idempotent (a DENY already there is not repeated); then ONE row read
        back: role (0 | 1), tables (the token tables that exist), denies (the role's DENY SELECT on them). #>
-    $t = "N'SignedRequests', N'SignedTokenUse'"
     @"
 SET NOCOUNT ON;
 IF DATABASE_PRINCIPAL_ID(N'pim_support_read') IS NOT NULL
@@ -146,6 +140,14 @@ BEGIN
     IF OBJECT_ID(N'pim.SignedTokenUse') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'pim.SignedTokenUse') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_support_read') AND permission_name = N'SELECT' AND state = 'D')
         DENY SELECT ON OBJECT::[pim].[SignedTokenUse] TO [pim_support_read];
 END
+$(Get-PimSignedTokenDenyStateSql)
+"@
+}
+
+function Get-PimSignedTokenDenyStateSql {
+    <# PURE. Read-only: ONE row, what is in place now (role, tables, denies) -- nothing is changed. #>
+    $t = "N'SignedRequests', N'SignedTokenUse'"
+    return @"
 SELECT CASE WHEN DATABASE_PRINCIPAL_ID(N'pim_support_read') IS NULL THEN 0 ELSE 1 END AS role,
        (SELECT COUNT(*) FROM sys.objects WHERE schema_id = SCHEMA_ID(N'pim') AND type = 'U' AND name IN ($t)) AS tables,
        (SELECT COUNT(*) FROM sys.database_permissions WHERE grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_support_read') AND class = 1 AND permission_name = N'SELECT' AND state = 'D' AND OBJECT_SCHEMA_NAME(major_id) = N'pim' AND OBJECT_NAME(major_id) IN ($t)) AS denies;
@@ -154,14 +156,43 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(N'pim_support_read') IS NULL THEN 0 ELSE 
 
 function Get-PimSignedTokenDenyOwnerProbeSql {
     <# PURE. TOKEN-DENY-EVERY-RUN-1 (3.1.93): ONE read-only row -- does THIS identity hold db_owner on PIM's database (the right the
-       DENY needs; the updater holds it once Invardia support granted it)? No statement that changes anything. #>
+       DENY needs)? An updater without it leaves the DENY to the support SQL step. No statement that changes anything. #>
     return "SELECT CASE WHEN IS_ROLEMEMBER(N'db_owner') = 1 OR USER_NAME() = N'dbo' THEN 1 ELSE 0 END AS dbOwner;"
 }
 
-function Get-PimSignedTokenDenyMissingOwnerText {
-    <# PURE. LITERAL. TOKEN-DENY-EVERY-RUN-1: the plain words when the updater lacks db_owner (Invardia's wording, as the
-       updater's other missing rights). #>
-    return 'missing (Invardia support grants it): db_owner on PIM''s database for the updater -- the read role''s token-table DENY is not applied'
+function Get-PimSignedSafeError {
+    <# PURE. A database error in words a customer may read: never the server's own text (it can name an object). #>
+    param([AllowNull()][object]$ErrorRecord)
+    $e = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }
+    $num = ''; $txt = "$ErrorRecord"; $depth = 0
+    while ($null -ne $e -and $depth -lt 8) {
+        $txt += " $($e.Message)"
+        if (-not $num -and $e.PSObject.Properties['Number'] -and "$($e.Number)" -match '^-?\d+$') { $num = "$($e.Number)" }
+        $e = $e.InnerException; $depth++
+    }
+    if ($txt -match '(?i)time-?out|timed out') { return 'the database did not answer in time' }
+    if ($txt -match '(?i)permission|denied') { return 'the database refused the read' }
+    if ($num) { return "database error $num" }
+    return 'the database could not be read'
+}
+
+function Get-PimSignedTokenDenyElsewhere {
+    <#
+      PURE. An updater without db_owner: the support SQL step sets the read role's DENY (PIM-SupportJit.ps1 Get-PimSupportJitReadRoleSql),
+      and this is what the signed state procedure read back -- { state = ok | missing | n/a | unknown; tables; denies; text }. Only
+      -StateJson with both counts is proof; anything else is 'not confirmed', never ok. -ErrorText: why it could not be read; no such
+      procedure = no support access here, so no read role. SUPERSEDED (3.1.97, owner decision 4d0824ec): "missing ... db_owner" -- the
+      updater is not meant to hold db_owner.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$StateJson = '', [AllowNull()][AllowEmptyString()][string]$ErrorText = '')
+    $o = @{ state = 'unknown'; tables = 0; denies = 0; text = 'database check 1: not confirmed, the support access step does it' }
+    if ("$ErrorText" -match '(?i)Could not find stored procedure|Msg 2812|Invalid object name .pimsupport') { $o.state = 'n/a'; $o.text = 'database check 1: nothing to check here'; return $o }
+    $a = $null; if ("$StateJson".Trim().StartsWith('{')) { try { $a = "$StateJson" | ConvertFrom-Json } catch { $a = $null } }
+    if ($null -eq $a -or -not $a.PSObject.Properties['tokenTables'] -or -not $a.PSObject.Properties['tokenDenies']) { return $o }
+    $o.tables = [int]$a.tokenTables; $o.denies = [int]$a.tokenDenies
+    if ($o.denies -lt $o.tables) { $o.state = 'missing'; $o.text = "database check 1: $($o.denies) of $($o.tables) in place, the support access step does it on its next run" }
+    else { $o.state = 'ok'; $o.text = "database check 1: ok ($($o.denies) of $($o.tables))" }
+    return $o
 }
 
 function Set-PimSignedTokenReadDeny {
@@ -170,15 +201,17 @@ function Set-PimSignedTokenReadDeny {
        ok only when the role is absent (nothing to deny) or every token table that exists carries its DENY; a failed run or
        read-back is NOT ok and said (never "ok"). Never throws. Seam: -Query { param($sql) -> rows }.
        TOKEN-DENY-EVERY-RUN-1 (3.1.93): FIRST a read-only probe (Get-PimSignedTokenDenyOwnerProbeSql): an updater WITHOUT db_owner
-       sends no DENY at all and says 'missing (Invardia support grants it)' -- so a customer install without the grant shows it
-       (setupFacts tokenDeny / tokenDenyDetail / tokenDenyDbOwner, the heartbeat's setup step live-rights-updater). A probe that
-       answers nothing readable is not judged (the DENY is tried as before). state = ok | missing | n/a | unknown. #>
+       sends no DENY at all and reads the state through the signed state procedure (3.1.97, Get-PimSignedTokenDenyElsewhere: not read =
+       'not confirmed'; setupFacts tokenDeny / tokenDenyDetail / tokenDenyDbOwner, the heartbeat's setup step live-rights-updater). A
+       probe that answers nothing readable is not judged (the DENY is tried as before). state = ok | missing | n/a | unknown. #>
     param([string]$ConnectionString = '', [scriptblock]$Query = $null)
-    $r = { param($ok, $role, $tb, $dn, $line, $state, $own) @{ ok = $ok; role = $role; tables = $tb; denies = $dn; line = $line; state = $state; detail = ("$line" -replace '^signed requests: ', ''); dbOwner = $own } }
+    $r = { param($ok, $role, $tb, $dn, $line, $state, $own) @{ ok = $ok; role = $role; tables = $tb; denies = $dn; line = $line; state = $state; detail = "$line"; dbOwner = $own } }
+    # The words are neutral on purpose (Invardia 2026-12-15): the run log and the setup step are read by customers. What
+    # "database check 1" is, and what to do, stands in Invardia's internal note only.
     $own = $null
     try {
         if (-not $Query) {
-            if (-not "$ConnectionString".Trim()) { return (& $r $false $null 0 0 'signed requests: no store -- the read role''s token-table DENY was not checked' 'unknown' $null) }
+            if (-not "$ConnectionString".Trim()) { return (& $r $false $null 0 0 'database check 1: not done, no database' 'unknown' $null) }
             $csD = "$ConnectionString"
             $Query = { param($sql) @(Invoke-PimSqlQuery -ConnectionString $csD -Sql $sql) }
         }
@@ -186,19 +219,32 @@ function Set-PimSignedTokenReadDeny {
             $pr = @(& $Query (Get-PimSignedTokenDenyOwnerProbeSql))
             if ($pr.Count -and $null -ne $pr[0] -and $pr[0].PSObject.Properties['dbOwner'] -and "$($pr[0].dbOwner)" -match '^[01]$') { $own = ("$($pr[0].dbOwner)" -eq '1') }
         } catch { $own = $null }
-        if ($own -eq $false) { return (& $r $false $null 0 0 "signed requests: $(Get-PimSignedTokenDenyMissingOwnerText)" 'missing' $false) }
+        if ($own -eq $false) {
+            # nothing is sent. What is in place is READ: the signed state procedure first; one that is older, or could not be read,
+            # leaves the read of the catalog, where only a full, positive answer counts (this user may not see everything there).
+            $sj = ''; $se = ''
+            try { $sr = @(& $Query 'EXEC [pimsupport].[usp_SupportState];'); if ($sr.Count -and $null -ne $sr[0]) { $sj = "$($sr[0].result)" } } catch { $se = "$($_.Exception.Message)" }
+            $el = Get-PimSignedTokenDenyElsewhere -StateJson $sj -ErrorText $se
+            if ($el.state -eq 'unknown') {
+                try {
+                    $st = @(& $Query (Get-PimSignedTokenDenyStateSql)); $sRo = 0; $sTb = 0; $sDn = 0
+                    if ($st.Count -and $null -ne $st[0]) { [void][int]::TryParse("$($st[0].role)", [ref]$sRo); [void][int]::TryParse("$($st[0].tables)", [ref]$sTb); [void][int]::TryParse("$($st[0].denies)", [ref]$sDn) }
+                    if ($sRo -eq 1 -and $sTb -gt 0 -and $sDn -ge $sTb) { $el = @{ state = 'ok'; tables = $sTb; denies = $sDn; text = "database check 1: ok ($sDn of $sTb)" } }
+                } catch { }
+            }
+            return (& $r ($el.state -in @('ok', 'n/a')) $null $el.tables $el.denies $el.text $el.state $false)
+        }
         $rows = @(& $Query (Get-PimSignedTokenReadDenySql))
-        if (-not $rows.Count -or $null -eq $rows[0]) { return (& $r $false $null 0 0 'signed requests: the read role''s token-table DENY read back NOTHING -- not confirmed' 'unknown' $own) }
         $ro = 0; $tb = 0; $dn = 0
-        [void][int]::TryParse("$($rows[0].role)", [ref]$ro); [void][int]::TryParse("$($rows[0].tables)", [ref]$tb); [void][int]::TryParse("$($rows[0].denies)", [ref]$dn)
-        if ($ro -ne 1) { return (& $r $true $false $tb 0 'signed requests: no read role pim_support_read here -- nothing to deny' 'n/a' $own) }
-        if ($dn -lt $tb) { return (& $r $false $true $tb $dn "signed requests: the read role pim_support_read is NOT denied SELECT on every token table ($dn of $tb read back) -- tried again on the next update run" 'missing' $own) }
-        return (& $r $true $true $tb $dn "signed requests: the read role pim_support_read is denied SELECT on pim's token tables ($dn of $tb, read back)" 'ok' $own)
+        if ($rows.Count -and $null -ne $rows[0]) { [void][int]::TryParse("$($rows[0].role)", [ref]$ro); [void][int]::TryParse("$($rows[0].tables)", [ref]$tb); [void][int]::TryParse("$($rows[0].denies)", [ref]$dn) }
+        if (-not $rows.Count -or $null -eq $rows[0]) { return (& $r $false $null 0 0 'database check 1: no answer, not confirmed' 'unknown' $own) }
+        if ($ro -ne 1) { return (& $r $true $false $tb 0 'database check 1: nothing to check here' 'n/a' $own) }
+        if ($dn -lt $tb) { return (& $r $false $true $tb $dn "database check 1: $dn of $tb in place, tried again on the next update run" 'missing' $own) }
+        return (& $r $true $true $tb $dn "database check 1: ok ($dn of $tb)" 'ok' $own)
     } catch {
-        return (& $r $false $null 0 0 "signed requests: the read role's token-table DENY could not be applied / read back ($((("$($_.Exception.Message)") -split "`n")[0])) -- tried again on the next update run" 'unknown' $own)
+        return (& $r $false $null 0 0 "database check 1: not done ($(Get-PimSignedSafeError $_)), tried again on the next update run" 'unknown' $own)
     }
 }
-
 function Get-PimSignedTokenDenySetupFact {
     <# PURE. TOKEN-DENY-EVERY-RUN-1: the run record's facts (UpdateState.setupFacts) from Set-PimSignedTokenReadDeny's answer:
        tokenDeny = ok | missing | n/a | unknown, tokenDenyDetail (the read-back line, <= 200, no server text beyond the first
@@ -212,6 +258,76 @@ function Get-PimSignedTokenDenySetupFact {
     return $o
 }
 
+# ---- SUPPORT-READ-VIEW-CHECK-1 (3.1.97): no view, function or synonym leads to the two tables ----------------------------------------------------
+# No object of the product is built on them, so any is reported as database check 2. Every schema is looked at.
+function Get-PimSignedTokenViewProbeSql {
+    <# PURE. One read-only row: canRead (may this identity see every view's text? without it the catalog hides views, and a count of
+       0 proves nothing) and noText (views whose text cannot be read: encrypted). #>
+    return @"
+SELECT CASE WHEN IS_ROLEMEMBER(N'db_owner') = 1 OR USER_NAME() = N'dbo' OR HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION') = 1 THEN 1 ELSE 0 END AS canRead,
+       (SELECT COUNT(*) FROM sys.objects v LEFT JOIN sys.sql_modules m ON m.object_id = v.object_id WHERE v.type IN ('V', 'IF', 'TF', 'FN') AND v.is_ms_shipped = 0 AND m.definition IS NULL) AS noText;
+"@
+}
+
+function Get-PimSignedTokenViewListSql {
+    <# PURE. Read-only: one row per view, function or synonym (viewName) that leads to a token table, also through a synonym -- by SQL Server's own dependency record, or by its text
+       with the brackets taken out ('pim.SignedRequests'; a view that only holds the setting name 'SignedRequests' is not one). #>
+    return @"
+SELECT QUOTENAME(SCHEMA_NAME(v.schema_id)) + N'.' + QUOTENAME(v.name) AS viewName
+FROM sys.objects v LEFT JOIN sys.sql_modules m ON m.object_id = v.object_id
+WHERE v.type IN ('V', 'IF', 'TF', 'FN') AND v.is_ms_shipped = 0 AND (
+      EXISTS (SELECT 1 FROM sys.sql_expression_dependencies d WHERE d.referencing_id = v.object_id AND (d.referenced_entity_name IN (N'SignedRequests', N'SignedTokenUse')
+              OR EXISTS (SELECT 1 FROM sys.synonyms y WHERE PARSENAME(y.base_object_name, 1) IN (N'SignedRequests', N'SignedTokenUse') AND (y.object_id = d.referenced_id OR y.name = d.referenced_entity_name))))
+   OR REPLACE(REPLACE(m.definition, N'[', N''), N']', N'') LIKE N'%pim.SignedRequests%'
+   OR REPLACE(REPLACE(m.definition, N'[', N''), N']', N'') LIKE N'%pim.SignedTokenUse%')
+UNION ALL
+SELECT QUOTENAME(SCHEMA_NAME(y.schema_id)) + N'.' + QUOTENAME(y.name) FROM sys.synonyms y WHERE PARSENAME(y.base_object_name, 1) IN (N'SignedRequests', N'SignedTokenUse')
+ORDER BY 1;
+"@
+}
+
+function Test-PimSignedTokenViews {
+    <# Run by the UPDATER on every run. -> @{ ok; state (ok | missing | unknown); count; names; line; detail }. ok ONLY when the
+       identity may read every view's text and no view names a token table; a view that does, or a view whose text is hidden =
+       'missing'; a read that failed or was not allowed = 'unknown', never ok. Never throws. Seam: -Query { param($sql) -> rows }. #>
+    param([string]$ConnectionString = '', [scriptblock]$Query = $null)
+    # neutral words (Invardia 2026-12-15): .line and .detail reach the run log and the setup step, which customers read. The
+    # reason and the query that names the views are in Invardia's internal note; .names never leaves this result.
+    $r = { param($ok, $state, $count, $names, $text) @{ ok = $ok; state = $state; count = $count; names = @($names); line = "$text"; detail = "$text" } }
+    try {
+        if (-not $Query) {
+            if (-not "$ConnectionString".Trim()) { return (& $r $false 'unknown' $null @() 'database check 2: not done, no database') }
+            $csV = "$ConnectionString"
+            $Query = { param($sql) @(Invoke-PimSqlQuery -ConnectionString $csV -Sql $sql) }
+        }
+        $pr = @(& $Query (Get-PimSignedTokenViewProbeSql))
+        $noText = 0
+        if (-not $pr.Count -or $null -eq $pr[0] -or -not [int]::TryParse("$($pr[0].noText)", [ref]$noText)) { return (& $r $false 'unknown' $null @() 'database check 2: not done, no answer') }
+        if ("$($pr[0].canRead)" -ne '1') { return (& $r $false 'unknown' $null @() 'database check 2: not done, the updater has no right to do it') }
+        $names = @(@(& $Query (Get-PimSignedTokenViewListSql)) | Where-Object { $null -ne $_ } | ForEach-Object { "$($_.viewName)" })
+        $n = $names.Count
+        if ($n -gt 0) { return (& $r $false 'missing' $n $names 'The database needs a correction (check 2). Invardia support does it.') }
+        if ($noText -gt 0) { return (& $r $false 'missing' $noText @() 'The database needs a correction (check 2). Invardia support does it.') }
+        return (& $r $true 'ok' 0 @() 'database check 2: ok')
+    } catch {
+        return (& $r $false 'unknown' $null @() "database check 2: not done ($(Get-PimSignedSafeError $_))")
+    }
+}
+
+function Get-PimSignedTokenViewSetupFact {
+    <# PURE. The run record's facts (UpdateState.setupFacts) from Test-PimSignedTokenViews: dbCheck2 = ok | missing | unknown,
+       dbCheck2Count, dbCheck2Detail (<= 200, neutral), dbCheck2Utc (when it was read). No answer = unknown. #>
+    param([AllowNull()]$Result, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $o = [ordered]@{}
+    $st = if ($null -eq $Result) { 'unknown' } else { "$($Result.state)".Trim().ToLowerInvariant() }
+    if ($st -notin @('ok', 'missing', 'unknown')) { $st = 'unknown' }
+    $dt = if ($null -eq $Result) { 'database check 2: not done' } else { "$($Result.detail)".Trim() }
+    if ($dt.Length -gt 200) { $dt = $dt.Substring(0, 197) + '...' }
+    $o['dbCheck2'] = $st; $o['dbCheck2Count'] = $(if ($null -eq $Result) { $null } else { $Result.count }); $o['dbCheck2Detail'] = $dt
+    $o['dbCheck2Utc'] = $NowUtc.ToUniversalTime().ToString('o')
+    return $o
+}
+
 function Initialize-PimSignedRequestStore {
     <# The schema step (Initialize-PimSqlStore, run by the updater / setup) only. Never throws: a store without the table
        still opens; the Manager then captures nothing and the engine reports every change as unsigned (observe) or holds
@@ -222,11 +338,164 @@ function Initialize-PimSignedRequestStore {
         [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimSignedRequestTriggerSql))
         # 3.1.92 (SECURITY-BASELINE-1 v4 point 2): the token claim store + the stored token's hash column
         [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimSignedTokenUseDdl))
-        return [pscustomobject]@{ ok = $true; detail = 'signed-request store + append-only trigger + token claim store in place' }
+        # SUPPORT-CHANGE-SIGNED-1 point 6: the evidence of a support change + the engine's record of its one use
+        foreach ($__scSql in @(Get-PimSupportChangeStoreSql)) { [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $__scSql) }
+        return [pscustomobject]@{ ok = $true; detail = 'signed requests: ready' }
     } catch {
-        Write-Warning "[signed-requests] pim.SignedRequests could not be created -- no signature is captured until it exists: $($_.Exception.Message)"
-        return [pscustomobject]@{ ok = $false; detail = "signed-request store NOT in place: $($_.Exception.Message)" }
+        Write-Warning "[signed-requests] not ready ($(Get-PimSignedSafeError $_)). Changes have no sign-in proof until the next update run completes it"
+        return [pscustomobject]@{ ok = $false; detail = "signed requests: not ready ($(Get-PimSignedSafeError $_))" }
     }
+}
+
+# ---- SUPPORT-CHANGE-SIGNED-1 point 6: what the engine verifies a support change from ------------------------------------------------
+
+function Get-PimSupportChangeStoreSql {
+    <#
+      PURE. The statements of the two tables, one batch each (idempotent, the updater's schema step):
+        pim.SupportChangeRequests  the signed request and the received body bytes of every change the Invardia Support app asked for,
+                                   kept in the change's own transaction. ReceivedUtc is written by the DATABASE: the INSTEAD OF INSERT
+                                   trigger puts its own clock in, whatever the caller sent.
+        pim.SupportChangeUses      the engine's record: one nonce and one requestId = one change (primary key + unique index).
+      Both append-only.
+    #>
+    $ao = { param($t, $tr) "CREATE OR ALTER TRIGGER pim.$tr ON pim.$t`nINSTEAD OF UPDATE, DELETE`nAS`nBEGIN`n    SET NOCOUNT ON;`n    THROW 51012, 'pim.$t is append-only: the evidence of a support change is never changed or deleted.', 1;`nEND" }
+    return @(
+        @"
+IF OBJECT_ID('pim.SupportChangeRequests') IS NULL
+CREATE TABLE pim.SupportChangeRequests (
+    Id             BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_pim_SupportChangeRequests PRIMARY KEY,
+    CommitId       NVARCHAR(100) NOT NULL,
+    AppId          NVARCHAR(64)  NOT NULL,
+    SignedRequest  NVARCHAR(MAX) NOT NULL,
+    BodyB64        NVARCHAR(MAX) NOT NULL,
+    ReceivedUtc    DATETIME2     NOT NULL CONSTRAINT DF_SupportChangeRequests_Ts DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_SupportChangeRequests_Commit')
+CREATE INDEX IX_pim_SupportChangeRequests_Commit ON pim.SupportChangeRequests (CommitId);
+IF OBJECT_ID('pim.SupportChangeUses') IS NULL
+CREATE TABLE pim.SupportChangeUses (
+    Nonce          NVARCHAR(32)  NOT NULL CONSTRAINT PK_pim_SupportChangeUses PRIMARY KEY,
+    RequestId      NVARCHAR(36)  NOT NULL CONSTRAINT UQ_pim_SupportChangeUses_Request UNIQUE,
+    CommitId       NVARCHAR(100) NOT NULL,
+    AtUtc          DATETIME2     NOT NULL CONSTRAINT DF_SupportChangeUses_At DEFAULT SYSUTCDATETIME()
+);
+"@
+        (& $ao 'SupportChangeRequests' 'TR_SupportChangeRequests_AppendOnly')
+        (& $ao 'SupportChangeUses' 'TR_SupportChangeUses_AppendOnly')
+        @"
+CREATE OR ALTER TRIGGER pim.TR_SupportChangeRequests_Received ON pim.SupportChangeRequests
+INSTEAD OF INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO pim.SupportChangeRequests (CommitId, AppId, SignedRequest, BodyB64, ReceivedUtc)
+    SELECT CommitId, AppId, SignedRequest, BodyB64, SYSUTCDATETIME() FROM inserted;
+END
+"@
+    )
+}
+
+function New-PimSupportChangeEvidence {
+    <# PURE. What the web app keeps of a VERIFIED support request: the header as received + the exact body bytes. #>
+    param([string]$Header = '', [AllowNull()][byte[]]$BodyBytes, [string]$AppId = '')
+    if ($null -eq $BodyBytes) { $BodyBytes = [byte[]]@() }
+    return [pscustomobject]@{ appId = "$AppId".Trim().ToLowerInvariant(); signedRequest = "$Header".Trim(); bodyB64 = [Convert]::ToBase64String([byte[]]$BodyBytes) }
+}
+
+$script:PimSupportChangeInsertSql = 'INSERT INTO pim.SupportChangeRequests (CommitId, AppId, SignedRequest, BodyB64) SELECT @sc, @sa, @sr, @sb WHERE NOT EXISTS (SELECT 1 FROM pim.SupportChangeRequests WHERE CommitId = @sc);'
+
+function Add-PimSupportChangeEvidenceTx {
+    <#
+      The evidence of one support commit, on the CALLER's connection + transaction. THROWS when it cannot be kept: the change then
+      rolls back with it -- without its evidence the engine would never carry it out. Test seam: $global:PIM_SupportChangeStore.
+    #>
+    param([AllowNull()][object]$Connection, [AllowNull()][object]$Transaction, [Parameter(Mandatory)][string]$CommitId, [Parameter(Mandatory)][object]$Evidence)
+    if ($global:PIM_SupportChangeStore -is [hashtable]) {
+        if (-not $global:PIM_SupportChangeStore.ContainsKey($CommitId)) { $global:PIM_SupportChangeStore[$CommitId] = [pscustomobject]@{ CommitId = $CommitId; AppId = $Evidence.appId; SignedRequest = $Evidence.signedRequest; BodyB64 = $Evidence.bodyB64; ReceivedUtc = [datetime]::UtcNow } }
+        return
+    }
+    $cmd = $Connection.CreateCommand(); if ($Transaction) { $cmd.Transaction = $Transaction }
+    $cmd.CommandText = $script:PimSupportChangeInsertSql
+    [void]$cmd.Parameters.AddWithValue('@sc', $CommitId); [void]$cmd.Parameters.AddWithValue('@sa', "$($Evidence.appId)")
+    [void]$cmd.Parameters.AddWithValue('@sr', "$($Evidence.signedRequest)"); [void]$cmd.Parameters.AddWithValue('@sb', "$($Evidence.bodyB64)")
+    [void]$cmd.ExecuteNonQuery()
+}
+
+function Add-PimSupportChangeEvidenceForJournalTx {
+    <# Called by both journal writers: the context's .supportChange (a support commit only), once per transaction. Throws with the write. #>
+    param([AllowNull()][object]$Connection, [AllowNull()][object]$Transaction, [AllowNull()][object]$Context)
+    if ($null -eq $Context -or -not $Context.PSObject.Properties['supportChange'] -or $null -eq $Context.supportChange) { return }
+    $m = if ($Context.PSObject.Properties['__supportTx']) { $Context.__supportTx } else { $null }
+    if ($null -ne $m -and [object]::ReferenceEquals($m, $Transaction)) { return }
+    Add-PimSupportChangeEvidenceTx -Connection $Connection -Transaction $Transaction -CommitId "$($Context.commitId)" -Evidence $Context.supportChange
+    if ($null -ne $Transaction) { $Context | Add-Member -NotePropertyName '__supportTx' -NotePropertyValue $Transaction -Force }
+}
+
+function Save-PimSupportChangeEvidence {
+    <# The evidence of a queued engine action (id 'action:<requestId>'), on its own connection, BEFORE the action is queued. Throws. #>
+    param([string]$ConnectionString = '', [Parameter(Mandatory)][string]$CommitId, [Parameter(Mandatory)][object]$Evidence)
+    if ($global:PIM_SupportChangeStore -is [hashtable]) { Add-PimSupportChangeEvidenceTx -CommitId $CommitId -Evidence $Evidence; return }
+    [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $script:PimSupportChangeInsertSql -Parameters @{ sc = $CommitId; sa = "$($Evidence.appId)"; sr = "$($Evidence.signedRequest)"; sb = "$($Evidence.bodyB64)" })
+}
+
+function Repair-PimSignedRequestEmptySetting {
+    <# 3.1.97, the schema step and every update run: a 'SignedRequests' row that is there but EMPTY (Test-PimSignedRequestEmptySetting:
+       NULL or blank, {}; an older settings restore wrote such) is set to off, with its audit row and PIM's own record in the same
+       transaction, and only when the row is still the one that was read. A damaged text is never touched. Off only when neither
+       PIM's own record nor the audit trail names observe or enforce (Resolve-PimSignedEmptyRow); without a record also not when this
+       was done before. A normal run never gets as far as the trail. -AskTrail: ONLY the update run, before it rolls -- without it
+       nothing kept = nothing done. A trail that does not answer: ok $false, failedRuns counted in 'SignedRequestsTrail' (with the
+       first time), and mustHold = $true when there is no record of PIM's own (the update then keeps the old version).
+       -> @{ ok; corrected; line; mustHold; failedRuns; firstFailUtc }. Never throws. Seam: -Query { param($sql, $params, $sec) -> rows }. #>
+    param([string]$ConnectionString = '', [scriptblock]$Query = $null, [switch]$AskTrail, [int]$TrailTimeoutSec = 300)
+    try {
+        if (-not $Query) { $csQ = "$ConnectionString"; $Query = New-PimSignedSqlQuerySeam }
+        $cur = @(& $Query "SELECT ValueJson, CASE WHEN ValueJson IS NULL THEN 1 ELSE 0 END AS IsNul, CONVERT(NVARCHAR(33), UpdatedUtc, 126) AS RowUtc, (SELECT ValueJson FROM pim.Settings WHERE Name = @rn) AS RecordJson, (SELECT ValueJson FROM pim.Settings WHERE Name = @tn) AS TrailJson FROM pim.Settings WHERE Name = N'SignedRequests'" @{ rn = (Get-PimSignedModeRecordName); tn = (Get-PimSignedModeTrailName) })
+        $done = @{ ok = $true; corrected = $false; line = ''; mustHold = $false; failedRuns = 0; firstFailUtc = '' }
+        if (-not $cur.Count -or $null -eq $cur[0] -or -not (Test-PimSignedRequestEmptySetting "$($cur[0].ValueJson)")) { return $done }
+        $recTxt = "$($cur[0].RecordJson)"; $rowUtc = "$($cur[0].RowUtc)"
+        try { $er = Resolve-PimSignedEmptyRow -Query $Query -RecordText $recTxt -RowUtc $rowUtc -TrailJson "$($cur[0].TrailJson)" -AskTrail:$AskTrail -TimeoutSec $TrailTimeoutSec }
+        catch {
+            # count it for THIS row (no answer kept), so the third run in a row can be reported once
+            $fn = 1; $ff = [datetime]::UtcNow.ToString('o')
+            try {
+                $pk = "$($cur[0].TrailJson)" | ConvertFrom-Json
+                if ((Test-PimSignedSameRowUtc $pk.rowUtc $rowUtc) -and -not "$($pk.was)") {
+                    $fn = 1 + [int]$pk.failedRuns
+                    # pwsh 7 reads the kept time back as a [datetime]: written again as the same ISO text
+                    if ($pk.firstFailUtc -is [datetime]) { $ff = $pk.firstFailUtc.ToUniversalTime().ToString('o') } elseif ("$($pk.firstFailUtc)") { $ff = "$($pk.firstFailUtc)" }
+                }
+            } catch { }
+            if ($rowUtc.Trim()) { try { [void](& $Query "MERGE pim.Settings AS t USING (SELECT @n AS Name, @v AS V) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET ValueJson = s.V, UpdatedUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, ValueJson, UpdatedUtc) VALUES (s.Name, s.V, SYSUTCDATETIME());" @{ n = (Get-PimSignedModeTrailName); v = ([ordered]@{ rowUtc = $rowUtc; was = ''; failedRuns = $fn; firstFailUtc = $ff } | ConvertTo-Json -Compress) }) } catch { } }
+            return @{ ok = $false; corrected = $false; mustHold = (-not $recTxt.Trim()); failedRuns = $fn; firstFailUtc = $ff
+                      line = "signed requests: the setting is empty and the audit trail could not be read ($(Get-PimSignedSafeError $_)); tried again on the next update run" }
+        }
+        if (-not $er.known -or $er.named -or ($er.corrected -and -not $recTxt.Trim())) { return $done }
+        $now = [datetime]::UtcNow
+        $val = [ordered]@{ mode = 'off'; audiences = @(); tenantId = ''; setBy = 'PIM update'; setUtc = $now.ToString('o'); reason = 'the setting was empty'; previousMode = ''; observeSinceUtc = '' } | ConvertTo-Json -Compress
+        $rows = @(& $Query @"
+SET NOCOUNT ON; SET XACT_ABORT ON;
+DECLARE @n INT = 0;
+BEGIN TRAN;
+IF ISNULL((SELECT ValueJson FROM pim.Settings WITH (UPDLOCK, HOLDLOCK) WHERE Name = @rn), N'') COLLATE Latin1_General_BIN2 = @rec
+BEGIN
+    UPDATE pim.Settings SET ValueJson = @v, UpdatedUtc = SYSUTCDATETIME() WHERE Name = N'SignedRequests'
+       AND ((@nul = 1 AND ValueJson IS NULL) OR (@nul = 0 AND ValueJson COLLATE Latin1_General_BIN2 = @old AND DATALENGTH(ValueJson) = DATALENGTH(@old)));
+    SET @n = @@ROWCOUNT;
+    IF @n > 0
+    BEGIN
+        INSERT INTO pim.AuditEvents (Actor, ActorSource, Action, Target, AfterJson, Result) VALUES (N'PIM update', N'update', N'signedrequests.empty-setting', N'signed-requests', @v, N'ok');
+        UPDATE pim.Settings SET ValueJson = @r, UpdatedUtc = SYSUTCDATETIME() WHERE Name = @rn;
+        IF @@ROWCOUNT = 0 INSERT INTO pim.Settings (Name, ValueJson, UpdatedUtc) VALUES (@rn, @r, SYSUTCDATETIME());
+    END
+END
+COMMIT;
+SELECT @n AS corrected;
+"@ @{ v = $val; nul = [int]"$($cur[0].IsNul)"; old = "$($cur[0].ValueJson)"; rec = $recTxt; rn = (Get-PimSignedModeRecordName); r = (New-PimSignedModeRecord -Mode 'off' -NowUtc $now) })
+        $n = 0
+        if (-not $rows.Count -or $null -eq $rows[0] -or -not [int]::TryParse("$($rows[0].corrected)", [ref]$n)) { return @{ ok = $false; corrected = $false; mustHold = $false; failedRuns = 0; firstFailUtc = ''; line = 'signed requests: the setting was not checked, no answer' } }
+        return @{ ok = $true; corrected = ($n -gt 0); mustHold = $false; failedRuns = 0; firstFailUtc = ''; line = $(if ($n -gt 0) { 'signed requests: the setting was empty, it is off now' } else { '' }) }
+    } catch { return @{ ok = $false; corrected = $false; mustHold = $false; failedRuns = 0; firstFailUtc = ''; line = "signed requests: the setting was not checked ($(Get-PimSignedSafeError $_))" } }
 }
 
 function Invoke-PimSignedRequestTokenMigration {
@@ -246,23 +515,20 @@ function Invoke-PimSignedRequestTokenMigration {
     $pfx = Get-PimSignedRequestInterimPrefix
     try {
         if (-not $Query) {
-            if (-not "$ConnectionString".Trim()) { return @{ ok = $false; replaced = 0; skipped = $false; line = 'signed requests: no store -- the token migration did not run' } }
+            if (-not "$ConnectionString".Trim()) { return @{ ok = $false; replaced = 0; skipped = $false; line = 'database check 3: not done, no database' } }
             $csQ = "$ConnectionString"
             $Query = { param($sql, $params) @(Invoke-PimSqlQuery -ConnectionString $csQ -Sql $sql -Parameters $params) }
         }
-        $modeVal = $Mode
-        if ($null -eq $modeVal) {
-            $mr = @(& $Query "IF OBJECT_ID('pim.Settings') IS NOT NULL SELECT ValueJson FROM pim.Settings WHERE Name = N'SignedRequests'" @{})
-            $modeVal = if ($mr.Count) { "$($mr[0].ValueJson)" } else { $null }
-        }
-        $mode = (Get-PimSignedRequestConfig -Value $modeVal).mode
+        # only said in the audit row: a mode that cannot be read never stops the correction
+        $mode = 'unreadable'
+        try { $mode = (Get-PimSignedRequestConfig -Value $(if ($null -ne $Mode) { $Mode } else { Get-PimSignedRequestStored -Query $Query })).mode } catch { $mode = 'unreadable' }
         $rows = @(& $Query "IF OBJECT_ID('pim.SignedRequests') IS NOT NULL SELECT Id, TokenKind, Token FROM pim.SignedRequests WHERE Token NOT LIKE @p" @{ p = "$pfx%" })
         # 3.1.92 (OWNER-ANSWERS-1 point 2): a raw ID TOKEN (TokenKind id, no scope) is the verifiable evidence and stays -- never
         # a bearer here. Every other raw token (an access token: a bearer the API accepts) is replaced, IN EVERY MODE (framework
         # §12.11f item 2: "an access token already stored is purged"; enforce now verifies the ID token instead).
         $isEvidence = { param($r) if ("$($r.TokenKind)".Trim().ToLowerInvariant() -ne 'id') { return $false }; $jp = Get-PimJwtParts -Token "$($r.Token)"; return ($null -ne $jp -and -not "$($jp.payload.scp)".Trim()) }
         $raw = @($rows | Where-Object { $_ -and "$($_.Token)".Trim() -and -not (Test-PimSignedRequestInterim -Token "$($_.Token)") -and -not (& $isEvidence $_) })
-        if (-not $raw.Count) { return @{ ok = $true; replaced = 0; skipped = $false; line = 'signed requests: no raw access token stored -- nothing to replace' } }
+        if (-not $raw.Count) { return @{ ok = $true; replaced = 0; skipped = $false; line = 'database check 3: ok, nothing to correct' } }
         $pairs = @($raw | ForEach-Object { [pscustomobject]@{ Id = [long]"$($_.Id)"; Token = (ConvertTo-PimSignedRequestInterimToken -Token "$($_.Token)") } })
         if (-not $Apply) {
             $csA = "$ConnectionString"
@@ -289,19 +555,19 @@ function Invoke-PimSignedRequestTokenMigration {
             }
         }
         $done = [int](& $Apply $pairs)
-        $evt = [ordered]@{ replaced = $done; found = $raw.Count; mode = $mode; note = 'raw tokens replaced in place by claims + SHA-256; no row deleted' }
+        $evt = [ordered]@{ replaced = $done; found = $raw.Count; mode = $mode; note = 'corrected in place; no row deleted' }
         # 3.1.88 review A (blocker): the ONE audit row is REQUIRED (Invardia 2026-12-10) -- "audited" is said only when it was
         # written; a missing / failed audit writer is said and the result is not ok (the rewrite itself is done and not redone)
         $audited = $false; $audErr = ''
         if ($Audit) { try { & $Audit $evt; $audited = $true } catch { $audErr = ((("$($_.Exception.Message)") -split "`n")[0]) } }
-        elseif (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { try { Write-PimAuditEvent -Action 'signedrequests.token-migration' -Target 'pim.SignedRequests' -After $evt -Actor 'updater'; $audited = $true } catch { $audErr = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+        elseif (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { try { Write-PimAuditEvent -Action 'signedrequests.database-check-3' -Target 'database check 3' -After $evt -Actor 'updater'; $audited = $true } catch { $audErr = ((("$($_.Exception.Message)") -split "`n")[0]) } }
         else { $audErr = 'no audit writer is loaded' }
         if (-not $audited) {
-            return @{ ok = $false; replaced = $done; skipped = $false; line = "signed requests: $done stored raw token(s) replaced in place by claims + SHA-256 (no row deleted) -- the audit row was NOT written ($audErr)" }
+            return @{ ok = $false; replaced = $done; skipped = $false; line = "database check 3: $done corrected (no row deleted), but the audit row was NOT written ($(Get-PimSignedSafeError $audErr))" }
         }
-        return @{ ok = $true; replaced = $done; skipped = $false; line = "signed requests: $done stored raw token(s) replaced in place by claims + SHA-256 (no row deleted; audited)" }
+        return @{ ok = $true; replaced = $done; skipped = $false; line = "database check 3: $done corrected (no row deleted; audited)" }
     } catch {
-        return @{ ok = $false; replaced = 0; skipped = $false; line = "signed requests: the token migration did NOT run ($((("$($_.Exception.Message)") -split "`n")[0])) -- tried again on the next update run" }
+        return @{ ok = $false; replaced = 0; skipped = $false; line = "database check 3: did NOT run ($(Get-PimSignedSafeError $_)), tried again on the next update run" }
     }
 }
 
@@ -310,37 +576,238 @@ function Invoke-PimSignedRequestTokenMigration {
 # =====================================================================================================================
 
 function ConvertTo-PimSignedRequestMode {
-    <# PURE. off | observe | enforce. Empty / absent = off (the default). 'enforce' only when spelled exactly so (any case).
-       Anything else = observe, with .unknown set (reported, never refused). Returns @{ mode; unknown; raw }. #>
+    <# PURE. off | observe | enforce, each only as a TEXT spelled so (any case). Anything else -- another word, an empty text, a number,
+       true / false, null, a list (also one that holds a known word), an object -- = 'unreadable' with .unknown set: never off, never
+       observe. Returns @{ mode; unknown; raw }. #>
     param([AllowNull()][object]$Value)
     $raw = "$Value".Trim()
-    $v = $raw.ToLowerInvariant()
-    if (-not $v -or $v -in @('off', 'none', 'disabled', '0', 'false')) { return @{ mode = 'off'; unknown = $false; raw = $raw } }
-    if ($v -eq 'observe') { return @{ mode = 'observe'; unknown = $false; raw = $raw } }
-    if ($v -eq 'enforce') { return @{ mode = 'enforce'; unknown = $false; raw = $raw } }
-    return @{ mode = 'observe'; unknown = $true; raw = $raw }
+    if ($Value -is [string] -and $raw.ToLowerInvariant() -in @('off', 'observe', 'enforce')) { return @{ mode = $raw.ToLowerInvariant(); unknown = $false; raw = $raw } }
+    return @{ mode = 'unreadable'; unknown = $true; raw = $raw }
+}
+
+function Test-PimSignedRequestEmptySetting {
+    <# PURE. Is a 'SignedRequests' setting that IS there empty: NULL, blank or {}? Anything else is not: an object without a mode, or
+       with an empty one, holds something and is damaged. #>
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return $true }
+    $o = $Value
+    if ($o -is [string]) {
+        if (-not $o.Trim()) { return $true }
+        if (-not $o.Trim().StartsWith('{')) { return $false }
+        try { $o = $o | ConvertFrom-Json } catch { return $false }
+        if ($null -eq $o) { return $false }
+    }
+    if ($o -is [array] -or $o -is [valuetype]) { return $false }
+    if ($o -is [System.Collections.IDictionary]) { return ($o.Count -eq 0) }
+    return (@($o.PSObject.Properties).Count -eq 0)
 }
 
 function Get-PimSignedRequestConfig {
     <#
-      PURE given -Value: pim.Settings['SignedRequests'] ({ mode; audiences[]; tenantId } -- a JSON string or the parsed object;
-      $null = absent) -> @{ mode; unknown; audiences; tenantId; raw }. Audiences: the setting's list + the extra list (env).
+      PURE given -Value: pim.Settings['SignedRequests'] ({ mode; audiences[]; tenantId } -- the stored text or the parsed object)
+      -> @{ mode; unknown; audiences; tenantId; raw }. $null = there is no such setting = off; an empty one (blank, {}:
+      Test-PimSignedRequestEmptySetting) = off too, when Get-PimSignedRequestStored gives it out as empty. A setting that holds
+      anything else and no usable mode = 'unreadable' (3.1.97).
     #>
     param([AllowNull()][object]$Value, [string[]]$ExtraAudiences = @())
-    $o = $Value
-    if ($o -is [string]) { if ("$o".Trim()) { try { $o = $o | ConvertFrom-Json } catch { $o = [pscustomobject]@{ mode = 'observe-unreadable' } } } else { $o = $null } }
+    $o = $Value; $broken = $false; $empty = Test-PimSignedRequestEmptySetting $Value
+    if ($empty -and $o -is [string] -and -not $o.Trim()) { $o = [pscustomobject]@{ mode = '' } }
+    if ($o -is [string]) {
+        # a list with one object would unroll to that object: only an object counts
+        if ($o.Trim().StartsWith('{')) { try { $o = $o | ConvertFrom-Json } catch { $broken = $true } } else { $broken = $true }
+    } elseif ($o -is [array]) { $broken = $true }
+    if ($broken) { $o = [pscustomobject]@{ mode = '' } }
     $get = { param($n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
-    $m = ConvertTo-PimSignedRequestMode -Value (& $get 'mode')
+    $h = @{ v = $null }   # the mode EXACTLY as stored: & $get would unroll a list of one to its word
+    if ($o -is [System.Collections.IDictionary]) { $h.v = $o['mode'] } elseif ($null -ne $o -and $o.PSObject.Properties['mode']) { $h.v = $o.PSObject.Properties['mode'].Value }
+    $m = if ($null -eq $o -or $empty) { @{ mode = 'off'; unknown = $false; raw = '' } } else { ConvertTo-PimSignedRequestMode -Value $h.v }
     $aud = New-Object System.Collections.Generic.List[string]
     foreach ($a in @(@(& $get 'audiences') + @($ExtraAudiences))) { foreach ($p in @("$a" -split '[,;]+')) { $t = $p.Trim(); if ($t -and -not $aud.Contains($t)) { $aud.Add($t) } } }
     return @{ mode = $m.mode; unknown = $m.unknown; raw = $m.raw; audiences = @($aud.ToArray()); tenantId = "$(& $get 'tenantId')".Trim() }
 }
 
+function Get-PimSignedRequestStored {
+    <# The stored 'SignedRequests' setting EXACTLY as it is: $null = no such row (never set); else its text, '' for an empty one --
+       with ONE exception: an EMPTY one (Test-PimSignedRequestEmptySetting) reads as 'emptied' (no usable mode: something other than
+       PIM emptied it) when PIM's own record names observe or enforce, when the audit trail's answer KEPT for this row does, or when
+       neither a record nor a kept answer exists (an install from before 3.1.97: its update run asks the trail BEFORE anything
+       rolls). Never reads the audit trail itself. THROWS when it cannot be read -- the caller never reads that as "never set".
+       Seam: -Query { param($sql, $params, $timeoutSec) -> rows }. #>
+    param([string]$ConnectionString = '', [scriptblock]$Query = $null)
+    if (-not $Query) { $csQ = "$ConnectionString"; $Query = New-PimSignedSqlQuerySeam }
+    $rows = @(& $Query "SELECT ValueJson, CONVERT(NVARCHAR(33), UpdatedUtc, 126) AS RowUtc, (SELECT ValueJson FROM pim.Settings WHERE Name = N'$(Get-PimSignedModeRecordName)') AS RecordJson, (SELECT ValueJson FROM pim.Settings WHERE Name = N'$(Get-PimSignedModeTrailName)') AS TrailJson FROM pim.Settings WHERE Name = N'SignedRequests'" @{})
+    if (-not $rows.Count) {
+        # review 1 (SIGNED-MODE-DAMAGED-1): the row DELETED while PIM's own record names observe or enforce (or cannot be read) is not
+        # "never set" -- it reads as 'emptied' (no usable mode), exactly like an emptied row. No record, or one that says off = never set.
+        $recRows = @(& $Query "SELECT ValueJson FROM pim.Settings WHERE Name = N'$(Get-PimSignedModeRecordName)'" @{})
+        if ($recRows.Count -and (Get-PimSignedRecordSays "$($recRows[0].ValueJson)") -eq 'set') { return 'emptied' }
+        return $null
+    }
+    $txt = "$($rows[0].ValueJson)"
+    if (-not (Test-PimSignedRequestEmptySetting $txt)) { return $txt }
+    $rec = "$($rows[0].RecordJson)"
+    $res = Resolve-PimSignedEmptyRow -Query $Query -RecordText $rec -RowUtc "$($rows[0].RowUtc)" -TrailJson "$($rows[0].TrailJson)"
+    if ($res.named -or (-not $res.known -and -not $rec.Trim())) { return 'emptied' }
+    return $txt
+}
+
+function New-PimSignedSqlQuerySeam {
+    <# { param($sql, $params, $timeoutSec) -> rows } on the store in the CALLER's $csQ (a plain block, read where it runs: never
+       .GetNewClosure(), which would not see a function defined in a script); a timeout of its own when one is given. #>
+    return { param($sql, $params, $sec)
+        $a = @{ ConnectionString = $csQ; Sql = $sql; Parameters = $(if ($params) { $params } else { @{} }) }
+        if ([int]$sec -gt 0 -and (Get-Command Invoke-PimSqlQuery).Parameters.ContainsKey('CommandTimeoutSec')) { $a['CommandTimeoutSec'] = [int]$sec }
+        @(Invoke-PimSqlQuery @a) }
+}
+
+function Get-PimSignedModeTrailName { <# PURE. LITERAL. Where the audit trail's answer for the empty row is kept. #> return 'SignedRequestsTrail' }
+function Get-PimSignedModeTrailFrom { <# PURE. LITERAL. No mode row is older: signed requests came after this day. #> return [datetime]::new(2026, 10, 1, 0, 0, 0, [DateTimeKind]::Utc) }
+function Get-PimSignedModeTrailIndexSql {
+    <# PURE. The filtered index the trail read uses (the schema step creates it, as the updater, db_owner): only the mode rows, so
+       the read is one row whatever the size of the audit table. ONLINE (default): PIM Manager's audit rows go on while it is built;
+       -Offline only when the database refuses an online build. The SET options a filtered index needs are set on this connection
+       (every PIM writer uses SqlClient, which has them on). #>
+    param([switch]$Offline, [switch]$LowPriority)
+    # DQ review 1 (3.1.97): ONLINE with WAIT_AT_LOW_PRIORITY -- it never queues PIM Manager's audit writes behind its schema lock; when
+    # the lock is not free in 5 minutes it gives up itself (ABORT_AFTER_WAIT = SELF) and the next day tries again
+    $with = if ($Offline) { 'ONLINE = OFF' } elseif ($LowPriority) { 'ONLINE = ON (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 5 MINUTES, ABORT_AFTER_WAIT = SELF))' } else { 'ONLINE = ON' }
+    return "SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF; IF OBJECT_ID(N'pim.AuditEvents') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_pim_AuditEvents_SignedMode' AND object_id = OBJECT_ID(N'pim.AuditEvents')) CREATE INDEX IX_pim_AuditEvents_SignedMode ON pim.AuditEvents (Ts DESC, Id DESC) INCLUDE (Action, Result) WHERE Action IN (N'signedrequests.mode', N'signedrequests.mode-outside', N'signedrequests.empty-setting') WITH ($with);"
+}
+
+function Get-PimSignedModeTrailIndexStateName { <# PURE. LITERAL. Where a failed build of the trail index is recorded. #> return 'SignedRequestsTrailIndex' }
+
+function Invoke-PimSignedModeTrailIndex {
+    <# The ONE-TIME build of the trail index (Get-PimSignedModeTrailIndexSql), from the schema step. COST (DATABASE-CHECKS.md): one read
+       of pim.AuditEvents, online; it waits for its lock at LOW priority (5 minutes, then it gives up itself) and its own run is limited
+       to -TimeoutSec. A FAILED build is recorded ('SignedRequestsTrailIndex' { failedUtc; error }) and NOT tried again the same UTC day:
+       a large install pays the scan at most once a day until it succeeds. Order: online at low priority; a database that does not
+       know WAIT_AT_LOW_PRIORITY -> plain online; one that refuses online -> offline. Never throws.
+       Seams: -Run { param($sql) } (throws on failure), -GetSetting { param($n) } (raw text), -SetSetting { param($n, $json) }.
+       -> @{ built; skipped; line } #>
+    param([Parameter(Mandatory)][scriptblock]$Run, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $name = Get-PimSignedModeTrailIndexStateName; $now = $NowUtc.ToUniversalTime()
+    $st = $null; if ($GetSetting) { try { $raw = & $GetSetting $name; if ("$raw".Trim()) { $st = "$raw" | ConvertFrom-Json } } catch { $st = $null } }
+    $failedAt = $null
+    if ($st -and $st.failedUtc) { if ($st.failedUtc -is [datetime]) { $failedAt = $st.failedUtc.ToUniversalTime() } else { $t = [datetimeoffset]::MinValue; if ([datetimeoffset]::TryParse("$($st.failedUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t)) { $failedAt = $t.UtcDateTime } } }
+    if ($failedAt -and $failedAt.Date -eq $now.Date) { return @{ built = $false; skipped = $true; line = "the index of the sign-in proof mode rows failed at $($failedAt.ToString('HH:mm'))Z today -- not tried again before tomorrow" } }
+    $err = ''
+    foreach ($v in @(@{ LowPriority = $true }, @{ }, @{ Offline = $true })) {
+        try { [void](& $Run (Get-PimSignedModeTrailIndexSql @v)); $err = ''; break }
+        catch {
+            $err = "$((("$($_.Exception.Message)") -split "`n")[0])"
+            # review 2 (3.1.97): another run builds it right now (SQL 1912, whose text also says "online index operation"), or has just
+            # made it (1913). Not a database that refuses ONLINE: never on to the offline build, which would hold the audit writes.
+            if ($err -match '(?i)conflicts with another concurrent operation|index or statistics with (the )?name .+ already exists') {
+                return @{ built = $false; skipped = $true; line = 'the index of the sign-in proof mode rows is being made by another run -- left to it' }
+            }
+            if ($v.LowPriority -and $err -match '(?i)WAIT_AT_LOW_PRIORITY|syntax') { continue }   # this database does not know it
+            if (-not $v.Offline -and -not $v.LowPriority -and $err -match '(?i)online') { continue }                               # it refuses an online build
+            if ($v.LowPriority -and $err -match '(?i)online') { continue }
+            break
+        }
+    }
+    if (-not $err) {
+        if ($st -and $SetSetting) { try { & $SetSetting $name '{"failedUtc":"","error":""}' } catch { } }
+        return @{ built = $true; skipped = $false; line = '' }
+    }
+    if ($SetSetting) { try { & $SetSetting $name (([ordered]@{ failedUtc = $now.ToString('o'); error = $err }) | ConvertTo-Json -Compress) } catch { } }
+    return @{ built = $false; skipped = $false; line = "the index of the sign-in proof mode rows could not be created ($err) -- tried again tomorrow" }
+}
+
+function Get-PimSignedRecordSays {
+    <# PURE. What PIM's own record of the mode (its text) says about a setting that is empty now:
+         off  the last mode PIM knew was off;
+         set  it names observe or enforce -- also as what it was before a change made outside PIM --, an unknown word, or the record
+              itself cannot be read;
+         ask  it does not know: no record, or only 'not readable'.
+       Off and ask: a kept answer of the audit trail is used too (empty = off only when NEITHER names observe or enforce). #>
+    param([AllowNull()][string]$RecordText)
+    if (-not "$RecordText".Trim()) { return 'ask' }
+    $r = ConvertFrom-PimSignedModeRecord $RecordText
+    if ($null -eq $r) { return 'set' }
+    $words = @($r.mode); if ($r.pending) { $words += $r.pending }; if ($null -ne $r.outside) { $words += $r.outside.was }
+    if (@($words | Where-Object { $_ -notin @('off', 'not readable') }).Count) { return 'set' }
+    if ($null -ne $r.outside) { return $(if ($r.outside.was -eq 'off') { 'off' } else { 'ask' }) }
+    return $(if (@($words | Where-Object { $_ -ne 'off' }).Count) { 'ask' } else { 'off' })
+}
+
+function Resolve-PimSignedEmptyRow {
+    <# Does something name observe or enforce as the last mode of a setting that is EMPTY now? -> @{ named; known; was; corrected }.
+       PIM's record names it = named. Else the audit trail's answer KEPT for this row ('SignedRequestsTrail', keyed by the row's own
+       UpdatedUtc). Nothing kept: -AskTrail (ONLY the update run, before it rolls) reads the trail (Get-PimSignedModeTrail, one
+       row on its filtered index, -TimeoutSec of its own) and keeps the answer; without it known = $false (the caller decides).
+       THROWS when the trail is asked and does not answer. #>
+    param([Parameter(Mandatory)][scriptblock]$Query, [string]$RecordText = '', [string]$RowUtc = '', [string]$TrailJson = '', [switch]$AskTrail, [int]$TimeoutSec = 300)
+    if ((Get-PimSignedRecordSays $RecordText) -eq 'set') { return @{ named = $true; known = $true; was = ''; corrected = $false } }
+    $t = Get-PimSignedModeTrailKept -TrailJson $TrailJson -RowUtc $RowUtc
+    if ($null -eq $t) {
+        if (-not $AskTrail) { return @{ named = $false; known = $false; was = ''; corrected = $false } }
+        $t = Get-PimSignedModeTrail -Query $Query -TimeoutSec $TimeoutSec
+        if ("$RowUtc".Trim()) {
+            $kj = [ordered]@{ rowUtc = "$RowUtc".Trim(); was = $t.was; corrected = [bool]$t.corrected; readUtc = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
+            try { [void](& $Query "MERGE pim.Settings AS t USING (SELECT @n AS Name, @v AS V) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET ValueJson = s.V, UpdatedUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, ValueJson, UpdatedUtc) VALUES (s.Name, s.V, SYSUTCDATETIME());" @{ n = (Get-PimSignedModeTrailName); v = $kj }) } catch { }
+        }
+    }
+    return @{ named = ($t.was -in @('observe', 'enforce', 'not known')); known = $true; was = $t.was; corrected = $t.corrected }
+}
+
+function Get-PimSignedModeTrailKept {
+    <# PURE. The trail's answer kept for THIS row -> @{ was; corrected } or $null (none, another row's, or a failed read's count). #>
+    param([string]$TrailJson = '', [string]$RowUtc = '')
+    if (-not "$RowUtc".Trim() -or -not "$TrailJson".Trim()) { return $null }
+    try { $k = "$TrailJson" | ConvertFrom-Json } catch { return $null }
+    if (-not (Test-PimSignedSameRowUtc $k.rowUtc $RowUtc) -or "$($k.was)" -notin @('off', 'none', 'observe', 'enforce', 'not known')) { return $null }
+    return @{ was = "$($k.was)"; corrected = [bool]$k.corrected }
+}
+
+function Test-PimSignedSameRowUtc {
+    <# PURE. Is a kept row time the row's own (-B, the text SQL gives)? pwsh 7's ConvertFrom-Json turns the kept ISO text into a
+       [datetime], so "$value" no longer reads as it was written: compared by ticks, a text that is no time by its exact text. #>
+    param([AllowNull()][object]$A, [AllowNull()][object]$B)
+    $tk = { param($v) if ($v -is [datetime]) { return $v.Ticks }; $d = [datetime]::MinValue
+        if ("$v".Trim() -and [datetime]::TryParse("$v".Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) { return $d.Ticks }; return $null }
+    if (-not "$B".Trim() -or $null -eq $A) { return $false }
+    $ta = & $tk $A; $tb = & $tk $B
+    if ($null -ne $ta -and $null -ne $tb) { return ($ta -eq $tb) }
+    return ("$A".Trim() -ceq "$B".Trim())
+}
+
+function Get-PimSignedModeTrail {
+    <# The last mode PIM's AUDIT TRAIL knows, for a setting that is empty. -> @{ was; corrected }: was = off | observe | enforce |
+       none (no mode row: never set, or pruned by the audit retention) | not known (the newest row cannot be read); corrected = the
+       newest row is the update run's own "empty = off".
+       COST: the mode rows only (a SuperAdmin's saved mode, a change seen outside PIM, the "empty = off"), newest first from the day
+       signed requests came, through the filtered index IX_pim_AuditEvents_SignedMode (Get-PimSignedModeTrailIndexSql): one row,
+       however big the table. Asked only by the update run. THROWS when the trail cannot be read. #>
+    param([Parameter(Mandatory)][scriptblock]$Query, [int]$TimeoutSec = 300)
+    $acts = @('signedrequests.mode', 'signedrequests.mode-outside', 'signedrequests.empty-setting')
+    # DQ review 1 (3.1.97): a REFUSED mode row is no mode -- left out IN the read, so 20 refused rows never hide an older saved one
+    $raw = @(& $Query "SELECT TOP (20) Action, Result, AfterJson FROM pim.AuditEvents WHERE Action IN (N'signedrequests.mode', N'signedrequests.mode-outside', N'signedrequests.empty-setting') AND NOT (Action = N'signedrequests.mode' AND ISNULL(Result, N'') <> N'ok') AND Ts >= @from ORDER BY Ts DESC, Id DESC" @{ from = (Get-PimSignedModeTrailFrom) } $TimeoutSec |
+              Where-Object { $_ })
+    $rows = @($raw | Where-Object { "$($_.Action)" -in $acts -and -not ("$($_.Action)" -eq 'signedrequests.mode' -and "$($_.Result)" -and "$($_.Result)" -ne 'ok') } | Select-Object -First 1)
+    # a full answer of rows that are all no mode cannot say there is none: an older saved mode may sit behind them
+    if (-not $rows.Count -and $raw.Count -ge 20) { return @{ was = 'not known'; corrected = $false } }
+    if (-not $rows.Count) { return @{ was = 'none'; corrected = $false } }
+    $r = $rows[0]; $a = "$($r.Action)"
+    if ($a -eq 'signedrequests.empty-setting') { return @{ was = 'off'; corrected = $true } }
+    $o = $null; try { $o = "$($r.AfterJson)" | ConvertFrom-Json } catch { $o = $null }
+    if ($null -eq $o) { return @{ was = 'not known'; corrected = $false } }
+    $w = { param($n) if ($o.PSObject.Properties[$n] -and $o.$n -is [string]) { $o.$n.Trim().ToLowerInvariant() } else { '' } }
+    if ($a -eq 'signedrequests.mode') { $m = & $w 'mode'; return @{ was = $(if ($m -in @('off', 'observe', 'enforce')) { $m } else { 'not known' }); corrected = $false } }
+    # a change seen outside PIM: either of its words naming observe or enforce counts, the new one first
+    $now = & $w 'now'; $was = & $w 'was'
+    foreach ($x in $now, $was) { if ($x -in @('observe', 'enforce')) { return @{ was = $x; corrected = $false } } }
+    if ($now -eq 'off' -or $was -eq 'off') { return @{ was = 'off'; corrected = $false } }
+    return @{ was = 'not known'; corrected = $false }
+}
+
 function Get-PimSignedRequestText {
     <# PURE. LITERAL. The customer-visible signed-request texts, EXACTLY as Invardia approved them (2026-12-12, lane K ruling).
        Change one only with a new approval. 'write-refused' = the first sentence of 'enforce-unavailable' + 'reload'. #>
-    param([ValidateSet('enforce-unavailable', 'interim', 'reload', 'write-refused', 'token-reused')][string]$Name)
+    param([ValidateSet('enforce-unavailable', 'interim', 'reload', 'write-refused', 'token-reused', 'mode-unreadable', 'not-recorded')][string]$Name)
     switch ($Name) {
+        'mode-unreadable'     { return 'PIM Manager could not read its sign-in proof setting, so nothing was changed. Try again in a minute.' }
+        'not-recorded'        { return 'PIM Manager could not record this change, so nothing was changed. Try again in a minute.' }
         'token-reused'        { return 'This sign-in was already used for another change. It was recorded, not run.' }
         'enforce-unavailable' { return 'Enforce needs a sign-in that can be verified. Switch it on from PIM Manager in the browser. A change made from a script or MCP cannot be verified. Observe stays available.' }
         'interim'             { return 'Not verifiable (interim): this request did not carry a verified browser sign-in (script or MCP caller). It was recorded, not run.' }
@@ -355,23 +822,38 @@ function New-PimSignedRequestSettingValue {
       stored), a reason of >= 10 characters, and for ENFORCE an explicit -ConfirmEnforce (enforce holds every change whose
       commit does not verify -- it is never reached by accident). -Audiences: the Manager's own sign-in audiences (Easy Auth
       client id, the MCP API); empty keeps the stored ones. Returns @{ ok; status; error; value }.
+      ENFORCE-SAFE-WAY-1 (3.1.97): the switch TO enforce also needs -EnforceCheck (Get-PimSignedEnforceCheck's answer) with
+      ok = $true; not given = refused (409, its .error says what is missing). Saving enforce while it IS on is no switch.
+      observeSinceUtc = since when observe runs without a break: kept on observe -> observe, new on every other way into observe.
     #>
     param([AllowNull()][object]$Previous, [string]$Mode = '', [string[]]$Audiences = @(), [string]$TenantId = '', [string]$By = '',
-          [string]$Reason = '', [bool]$ConfirmEnforce = $false, [datetime]$NowUtc = ([datetime]::UtcNow), [bool]$EnforceAvailable = $false)
+          [string]$Reason = '', [bool]$ConfirmEnforce = $false, [datetime]$NowUtc = ([datetime]::UtcNow), [bool]$EnforceAvailable = $false,
+          [AllowNull()][object]$EnforceCheck = $null)
     $m = "$Mode".Trim().ToLowerInvariant()
     if ($m -notin @('off', 'observe', 'enforce')) { return @{ ok = $false; status = 400; error = "mode must be off, observe or enforce (got '$Mode')"; value = $null } }
     if ("$Reason".Trim().Length -lt 10) { return @{ ok = $false; status = 400; error = 'a reason of at least 10 characters is required'; value = $null } }
+    $prev = Get-PimSignedRequestConfig -Value $Previous
+    # the switch TO enforce is locked in this version; an install that has it keeps it, and can lower it
+    if ($m -eq 'enforce' -and $prev.mode -ne 'enforce') { $lock = Get-PimSignedEnforceLock; if ($lock) { return @{ ok = $false; status = 409; error = $lock; value = $null } } }
     # OWNER-ANSWERS-1 point 2 (3.1.92; SEC-100 / SECURITY-BASELINE-1 point 2): enforce needs VERIFIABLE evidence. The Manager
     # sets -EnforceAvailable only when the request that switches enforce on itself carries the browser sign-in's ID token and
     # that token verifies (Test-PimSignedRequestIdTokenEvidence) -- proof that this install stores verifiable evidence.
     if ($m -eq 'enforce' -and -not $EnforceAvailable) { return @{ ok = $false; status = 409; error = (Get-PimSignedRequestText -Name 'enforce-unavailable'); value = $null } }
     if ($m -eq 'enforce' -and -not $ConfirmEnforce) { return @{ ok = $false; status = 400; error = 'enforce holds every change whose signed request does not verify -- send confirmEnforce: true to switch it on'; value = $null } }
-    $prev = Get-PimSignedRequestConfig -Value $Previous
+    # 3.1.97: lowering the mode needs the same proof as every other write, decided here too.
+    if ($m -ne 'enforce' -and $prev.mode -in @('enforce', 'unreadable') -and -not $EnforceAvailable) { return @{ ok = $false; status = 409; error = (Get-PimSignedRequestText -Name 'write-refused'); value = $null } }
+    if ($m -eq 'enforce' -and $prev.mode -ne 'enforce' -and -not ($null -ne $EnforceCheck -and $EnforceCheck.ok -eq $true)) {
+        $ecErr = if ($null -ne $EnforceCheck) { "$($EnforceCheck.error)".Trim() } else { '' }
+        if (-not $ecErr) { $ecErr = (Get-PimSignedEnforceCheck -Setting $Previous -History $null -SetupFacts $null -NowUtc $NowUtc).error }
+        return @{ ok = $false; status = 409; error = $ecErr; value = $null }
+    }
+    $obsSince = Get-PimSignedObserveSince -Setting $Previous
+    $obsText = if ($m -eq 'off') { '' } elseif ($null -ne $obsSince) { $obsSince.ToString('o') } elseif ($m -eq 'observe') { (ConvertTo-PimSignedUtc $NowUtc).ToString('o') } else { '' }
     $aud = @(@($Audiences) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if (-not $aud.Count) { $aud = @($prev.audiences) }
     $tid = "$TenantId".Trim(); if (-not $tid) { $tid = "$($prev.tenantId)" }
     return @{ ok = $true; status = 200; error = ''; value = [ordered]@{ mode = $m; audiences = @($aud); tenantId = $tid; setBy = "$By"; setUtc = $NowUtc.ToString('o')
-                                                                       reason = "$Reason".Trim(); previousMode = "$($prev.mode)" } }
+                                                                       reason = "$Reason".Trim(); previousMode = "$($prev.mode)"; observeSinceUtc = $obsText } }
 }
 
 function Get-PimSignedRequestSettingValue {
@@ -390,6 +872,422 @@ function Get-PimSignedRequestSettingValue {
 }
 
 # =====================================================================================================================
+# ENFORCE-SAFE-WAY-1 (3.1.97; Invardia 2026-12-15 after decision 922d8fc5): THE WAY INTO ENFORCE
+#   Enforce can be switched on only after 7 days of observe, in a row, in which EVERY person's change carried a sign-in proof,
+#   and while database check 2 is clean. Decided HERE, for every caller of POST /api/signed-requests/mode. No
+#   exemption: what cannot be read is a refusal with its reason.
+#   What is looked at (both must be clean):
+#     * the change journal (pim.CommitJournal): every commit that names a person (initiator / approver) needs a signature row
+#       of THAT person that the Manager verified as the sign-in's ID token, and whose token backs no earlier change -- what the
+#       engine would accept in enforce;
+#     * every write without a proof (settings, staging, approvals, queued actions ... -- most are in no journal): the Manager
+#       writes an audit row 'signedrequests.no-proof' BEFORE it runs one, so a restart or another replica never loses it; a
+#       write its route then refused is taken back with a second row, and a commit it made is not counted again.
+# =====================================================================================================================
+
+function Get-PimSignedProofWindowDays   { <# PURE. LITERAL. Days of observe without one unproven change before enforce. #> return 7 }
+function Get-PimSignedTokenViewMaxHours { <# PURE. LITERAL. How old the updater's view check may be when enforce is switched on. #> return 48 }
+function Get-PimSignedNoProofAction     { <# PURE. LITERAL. The audit action of a person's write that arrived without a sign-in token. #> return 'signedrequests.no-proof' }
+function Get-PimSignedNoProofEndAction  { <# PURE. LITERAL. What became of such a write: done = false (refused by its route, nothing changed) or the commits it made. #> return 'signedrequests.no-proof-end' }
+function Get-PimSignedProofCheckPrefix  { <# PURE. LITERAL. How ManagerCheck starts when the Manager verified the sign-in's ID token (New-PimManagerSignedRequestCapture). #> return 'verified by the Manager on receipt (the sign-in''s ID token' }
+
+function ConvertTo-PimSignedUtc {
+    <# PURE. A stored time (DATETIME2 = UTC without a kind, an ISO text, a JSON date) as UTC; $null when it is none. #>
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value -or $Value -is [DBNull]) { return $null }
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
+    if ($Value -is [datetime]) { if ($Value.Kind -eq [DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($Value, [DateTimeKind]::Utc) }; return $Value.ToUniversalTime() }
+    $o = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse("$Value".Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal', [ref]$o)) { return $o.UtcDateTime }
+    return $null
+}
+
+function Get-PimSignedObserveSince {
+    <# PURE. Since when the stored setting is on OBSERVE without a break (its observeSinceUtc); $null when it is not on observe, or
+       the start was never recorded (a setting stored before 3.1.97): observe is then saved once more. #>
+    param([AllowNull()][object]$Setting)
+    $c = Get-PimSignedRequestConfig -Value $Setting
+    if ($c.mode -ne 'observe' -or $c.unknown) { return $null }
+    $o = $Setting; if ($o -is [string]) { try { $o = $o | ConvertFrom-Json } catch { return $null } }
+    $v = if ($o -is [System.Collections.IDictionary]) { $o['observeSinceUtc'] } elseif ($null -ne $o -and $o.PSObject.Properties['observeSinceUtc']) { $o.observeSinceUtc } else { $null }
+    return (ConvertTo-PimSignedUtc $v)
+}
+
+function Test-PimSignedRequestProof {
+    <# PURE. Is this signature (a stored row, or a capture) a sign-in PROOF: an ID token the Manager verified for its caller, backing
+       no earlier change? A script's or MCP's bearer, or a token that was not verified, is none. #>
+    param([AllowNull()][object]$Signature)
+    if ($null -eq $Signature) { return $false }
+    if ("$($Signature.TokenKind)".Trim().ToLowerInvariant() -ne 'id') { return $false }
+    if (-not "$($Signature.ManagerCheck)".Trim().StartsWith((Get-PimSignedProofCheckPrefix), [StringComparison]::Ordinal)) { return $false }
+    return (-not "$($Signature.ReusedFrom)".Trim())
+}
+
+function Get-PimSignedProofSource {
+    <# PURE. What made this signature's request, from what the Manager wrote when it VERIFIED it (ManagerCheck): mcp | script | page;
+       '' when it does not say -- never a guess. #>
+    param([AllowNull()][object]$Signature)
+    $c = if ($null -eq $Signature) { '' } else { "$($Signature.ManagerCheck)".Trim() }
+    if ($c -match '^verified by the Manager on receipt \(MCP bearer\b') { return 'mcp' }
+    if ($c -match '^verified by the Manager on receipt \(bearer\b') { return 'script' }
+    if ($c -match '^verified by the Manager on receipt \((access-token|id-token-fallback)\b' -or $c.StartsWith((Get-PimSignedProofCheckPrefix), [StringComparison]::Ordinal)) { return 'page' }
+    return ''
+}
+
+function Get-PimSignedMissSource {
+    <# PURE. What made a write that arrived with NO token: mcp (its route), script (it sent an Authorization header), page (a browser:
+       Sec-Fetch-Mode is set by browsers only, a page script cannot set it); '' = not known. #>
+    param([string]$Route = '', [bool]$HasAuthorization = $false, [string]$FetchMode = '')
+    if ("$Route" -match '(?i)\s/mcp$') { return 'mcp' }
+    if ($HasAuthorization) { return 'script' }
+    if ("$FetchMode".Trim()) { return 'page' }
+    return ''
+}
+
+function Format-PimSignedMadeBy {
+    <# PURE. "Made by: a script, MCP, PIM Manager's web page, not known." -- only what applies; '' for an empty list. #>
+    param([string[]]$Sources = @())
+    $t = [ordered]@{ script = 'a script'; mcp = 'MCP'; page = "PIM Manager's web page"; unknown = 'not known' }
+    $l = @(foreach ($k in $t.Keys) { if (@($Sources) -contains $k) { $t[$k] } })
+    if (-not $l.Count) { return '' }
+    return "Made by: $($l -join ', ')."
+}
+
+function Measure-PimSignedProofGaps {
+    <# PURE. -Commits: journal rows { CommitId; InitiatedBy; ApprovedBy; AtUtc }. -Signatures: { CommitId; Identity; TokenKind;
+       ManagerCheck; ReusedFrom }. -Covered: commit ids a Manager record already counts (never counted twice). -> @{ changes (commits that name a person); missing (of them, without a proof of every person
+       they name); lastMissingUtc; sources (what made the missing ones: script | mcp | page | unknown) }. #>
+    param([object[]]$Commits = @(), [object[]]$Signatures = @(), [string[]]$Covered = @())
+    $have = @{}; $seen = @{}; $skip = @{}; foreach ($x in @($Covered)) { if ("$x".Trim()) { $skip["$x".Trim().ToLowerInvariant()] = $true } }
+    foreach ($s in @($Signatures)) {
+        if ($null -eq $s) { continue }
+        $sk = ("{0}|{1}" -f "$($s.CommitId)".Trim(), "$($s.Identity)".Trim()).ToLowerInvariant()
+        if (Test-PimSignedRequestProof $s) { $have[$sk] = $true }
+        $src = Get-PimSignedProofSource $s; if ($src) { $seen[$sk] = $src }
+    }
+    $all = @{}; $bad = @{}; $last = $null; $by = @{}
+    foreach ($c in @($Commits)) {
+        if ($null -eq $c) { continue }
+        $cid = "$($c.CommitId)".Trim().ToLowerInvariant()
+        if ($skip.ContainsKey($cid)) { continue }
+        foreach ($who in @("$($c.InitiatedBy)".Trim(), "$($c.ApprovedBy)".Trim())) {
+            if (-not (Test-PimSignedRequestPerson -Actor $who)) { continue }
+            $all[$cid] = $true; $hk = "$cid|$($who.ToLowerInvariant())"
+            if ($have.ContainsKey($hk)) { continue }
+            $bad[$cid] = $true; $by[$(if ($seen.ContainsKey($hk)) { $seen[$hk] } else { 'unknown' })] = $true
+            $at = ConvertTo-PimSignedUtc $c.AtUtc
+            if ($null -ne $at -and ($null -eq $last -or $at -gt $last)) { $last = $at }
+        }
+    }
+    return @{ changes = $all.Count; missing = $bad.Count; lastMissingUtc = $last; sources = @($by.Keys) }
+}
+
+function Get-PimSignedProofHistorySql {
+    <# PURE. The three reads of the window (@f = its start). No IF OBJECT_ID on purpose: a missing table must FAIL the read. #>
+    param([ValidateSet('commits', 'signatures', 'misses', 'covered')][string]$Part)
+    switch ($Part) {
+        'commits' { return @"
+SELECT CommitId, InitiatedBy, ApprovedBy, MAX(CommittedUtc) AS AtUtc FROM pim.CommitJournal
+WHERE CommittedUtc >= @f AND (InitiatedBy LIKE N'%@%' OR ApprovedBy LIKE N'%@%')
+GROUP BY CommitId, InitiatedBy, ApprovedBy
+"@ }
+        'signatures' { return @"
+SELECT s.CommitId, s.[Identity], s.TokenKind, s.ManagerCheck,
+       (SELECT TOP 1 p.CommitId FROM pim.SignedRequests p
+         WHERE p.TokenSha256 = s.TokenSha256 AND p.Id < s.Id AND p.CommitId <> s.CommitId AND p.CommitId NOT LIKE N'stage:%' AND p.CommitId NOT LIKE N'approval:%'
+         ORDER BY p.Id) AS ReusedFrom
+FROM pim.SignedRequests s
+WHERE s.CommitId IN (SELECT j.CommitId FROM pim.CommitJournal j WHERE j.CommittedUtc >= @f)
+"@ }
+        'misses' { return @"
+SELECT COUNT(*) AS n, MAX(Ts) AS LastUtc, COUNT(CASE WHEN m.Src = N'script' THEN 1 END) AS nScript, COUNT(CASE WHEN m.Src = N'mcp' THEN 1 END) AS nMcp, COUNT(CASE WHEN m.Src = N'page' THEN 1 END) AS nPage
+FROM (SELECT a.Ts, CASE WHEN ISJSON(a.AfterJson) = 1 THEN JSON_VALUE(a.AfterJson, '$.source') END AS Src FROM pim.AuditEvents a
+      WHERE a.Action = @a AND a.Ts >= @f AND NOT EXISTS (
+            SELECT 1 FROM pim.AuditEvents e WHERE e.Action = @e AND e.Ts >= @f AND e.CorrelationId = a.CorrelationId AND ISNULL(a.CorrelationId, N'') <> N''
+               AND CASE WHEN ISJSON(e.AfterJson) = 1 THEN JSON_VALUE(e.AfterJson, '$.done') END = N'false')) m
+"@ }
+        # the commits such a write made: it is counted there already
+        'covered' { return @"
+SELECT DISTINCT c.[value] AS CommitId FROM pim.AuditEvents e
+CROSS APPLY OPENJSON(CASE WHEN ISJSON(e.AfterJson) = 1 THEN e.AfterJson ELSE N'{}' END, '$.commits') c
+WHERE e.Action = @e AND e.Ts >= @f
+"@ }
+    }
+}
+
+function Get-PimSignedProofHistory {
+    <# The proof history since -FromUtc -> @{ ok; error; changes; missing; lastMissingUtc; sources }. ok $false = it could not be
+       read (the reason in .error, in words a customer may read) -- never "nothing was missing". Never throws.
+       Seam: -Query { param($sql, $params) -> rows }. #>
+    param([string]$ConnectionString = '', [Parameter(Mandatory)][datetime]$FromUtc, [scriptblock]$Query = $null)
+    $no = { param($e) @{ ok = $false; error = "$e"; changes = 0; missing = 0; lastMissingUtc = $null; sources = @() } }
+    try {
+        if (-not $Query) {
+            if (-not "$ConnectionString".Trim()) { return (& $no 'no database') }
+            $csH = "$ConnectionString"
+            $Query = { param($sql, $params) @(Invoke-PimSqlQuery -ConnectionString $csH -Sql $sql -Parameters $params) }
+        }
+        $from = $FromUtc.ToUniversalTime()
+        $cm = @(& $Query (Get-PimSignedProofHistorySql -Part commits) @{ f = $from })
+        $sg = @(& $Query (Get-PimSignedProofHistorySql -Part signatures) @{ f = $from })
+        $ms = @(& $Query (Get-PimSignedProofHistorySql -Part misses) @{ f = $from; a = (Get-PimSignedNoProofAction); e = (Get-PimSignedNoProofEndAction) })
+        $cv = @(@(& $Query (Get-PimSignedProofHistorySql -Part covered) @{ f = $from; e = (Get-PimSignedNoProofEndAction) }) | Where-Object { $null -ne $_ } | ForEach-Object { "$($_.CommitId)" })
+        $n = 0
+        if ($ms.Count -ne 1 -or $null -eq $ms[0] -or -not [int]::TryParse("$($ms[0].n)", [ref]$n)) { return (& $no 'the database gave no answer') }
+        $g = Measure-PimSignedProofGaps -Commits $cm -Signatures $sg -Covered $cv
+        $last = $g.lastMissingUtc; $lm = ConvertTo-PimSignedUtc $ms[0].LastUtc
+        if ($null -ne $lm -and ($null -eq $last -or $lm -gt $last)) { $last = $lm }
+        $by = @{}; foreach ($k in @($g.sources)) { $by["$k"] = $true }
+        $named = 0; foreach ($pair in @(@('script', 'nScript'), @('mcp', 'nMcp'), @('page', 'nPage'))) { $v = 0; [void][int]::TryParse("$($ms[0].($pair[1]))", [ref]$v); if ($v -gt 0) { $by[$pair[0]] = $true; $named += $v } }
+        if ($n -gt $named) { $by['unknown'] = $true }
+        return @{ ok = $true; error = ''; changes = ([int]$g.changes + $n); missing = ([int]$g.missing + $n); lastMissingUtc = $last; sources = @($by.Keys) }
+    } catch { return (& $no (Get-PimSignedSafeError $_)) }
+}
+function Save-PimSignedProofMiss {
+    <# Records ONE person's write that had no sign-in proof, BEFORE it runs (an audit row, so it survives a restart). -CorrelationId
+       ties it to what became of it (Save-PimSignedProofMissEnd). -> $true when it was written. Never throws.
+       Seam: -Write { param($action, $target, $actor, $after, $correlationId) }. #>
+    param([string]$ConnectionString = '', [string]$Actor = '', [string]$Route = '', [scriptblock]$Write = $null,
+          [string]$Source = '', [switch]$Refused, [string]$Reason = '', [string]$CorrelationId = '')   # -Source: what made it; -Refused: enforce did not do it
+    $t = "$Route".Trim(); if (-not $t) { $t = '(no route)' }; if ($t.Length -gt 400) { $t = $t.Substring(0, 400) }
+    $who = "$Actor".Trim(); if (-not $who) { $who = 'unknown' }
+    $rs = "$Reason".Trim(); if ($rs.Length -gt 300) { $rs = $rs.Substring(0, 300) }
+    $after = [ordered]@{ why = $(if ($Refused) { 'this change had no sign-in proof (refused)' } else { 'this change had no sign-in proof (observe: recorded, not refused)' }); reason = $rs; source = $(if ("$Source".Trim()) { "$Source".Trim() } else { 'unknown' }) }
+    try {
+        if ($Write) { [void](& $Write (Get-PimSignedNoProofAction) $t $who $after $CorrelationId); return $true }
+        if (-not "$ConnectionString".Trim() -or -not (Get-Command Write-PimSqlAuditEvent -ErrorAction SilentlyContinue)) { return $false }
+        [void](Write-PimSqlAuditEvent -ConnectionString $ConnectionString -Actor $who -ActorSource 'signed-requests' -Action (Get-PimSignedNoProofAction) -Target $t -After $after -Result $(if ($Refused) { 'refused' } else { 'recorded' }) -CorrelationId $CorrelationId)
+        return $true
+    } catch { Write-Warning "[signed-requests] a change without a sign-in proof could not be recorded: $(Get-PimSignedSafeError $_)"; return $false }
+}
+
+function Save-PimSignedProofMissEnd {
+    <# What became of a recorded write: -Done $false = its route refused it, nothing changed (it no longer counts); -Commits = the
+       commits it made (they are not counted again). A row that cannot be written leaves the count as it is, never lower. #>
+    param([string]$ConnectionString = '', [string]$Actor = '', [string]$Route = '', [Parameter(Mandatory)][string]$CorrelationId, [bool]$Done = $true, [string[]]$Commits = @())
+    $t = "$Route".Trim(); if (-not $t) { $t = '(no route)' }; if ($t.Length -gt 400) { $t = $t.Substring(0, 400) }
+    $who = "$Actor".Trim(); if (-not $who) { $who = 'unknown' }
+    try {
+        [void](Write-PimSqlAuditEvent -ConnectionString $ConnectionString -Actor $who -ActorSource 'signed-requests' -Action (Get-PimSignedNoProofEndAction) -Target $t -After ([ordered]@{ done = $Done; commits = @($Commits) }) -Result $(if ($Done) { 'ok' } else { 'refused' }) -CorrelationId $CorrelationId)
+        return $true
+    } catch { Write-Warning "[signed-requests] what became of a change without a sign-in proof could not be recorded: $(Get-PimSignedSafeError $_)"; return $false }
+}
+
+function Get-PimSignedNoProofReason {
+    <# PURE. Why THIS write has no verified sign-in proof, in its own words; '' = it has one (Test-PimSignedRequestProof). -Capture:
+       what the Manager kept of the request ($null = nothing arrived); -CaptureError: the check itself could not run. #>
+    param([AllowNull()][object]$Capture, [string]$CaptureError = '')
+    if ($null -eq $Capture -or -not "$($Capture.token)".Trim()) {
+        if ("$CaptureError".Trim()) { return 'the sign-in could not be checked' }
+        return 'no sign-in token arrived with this change'
+    }
+    if (Test-PimSignedRequestProof $Capture) { return '' }
+    switch (Get-PimSignedProofSource $Capture) {
+        'mcp'    { return 'an MCP client''s token is no sign-in proof' }
+        'script' { return 'a script''s token is no sign-in proof' }
+    }
+    $m = [regex]::Match("$($Capture.managerCheck)", 'SHA-256 kept: (.+)$')
+    if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    return 'the sign-in token was not verified'
+}
+
+function Get-PimSignedEnforceLock {
+    <# PURE. LITERAL. Why enforce cannot be switched on in this version, whatever else is met ('' = it can). Asked by
+       Get-PimSignedEnforceCheck and by New-PimSignedRequestSettingValue; a stored enforce stays as it is. #>
+    return 'This is not available yet.'
+}
+
+function Get-PimSignedEnforceCheck {
+    <# PURE. May signed requests be switched to enforce NOW: the lock first, then the conditions (Get-PimSignedEnforceConditions). Same
+       parameters, same answer. #>
+    param([AllowNull()][object]$Setting, [AllowNull()][object]$History, [AllowNull()][object]$SetupFacts, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $lock = Get-PimSignedEnforceLock
+    if ($lock) { return [ordered]@{ ok = $false; error = $lock; observeSinceUtc = ''; madeBy = @(); changes = $null; missing = $null; lastMissingUtc = ''; earliestUtc = '' } }
+    return (Get-PimSignedEnforceConditions -Setting $Setting -History $History -SetupFacts $SetupFacts -NowUtc $NowUtc)
+}
+
+function Get-PimSignedEnforceConditions {
+    <#
+      PURE. ENFORCE-SAFE-WAY-1 (2): are the conditions for enforce met NOW? -Setting: the stored 'SignedRequests';
+      -History: Get-PimSignedProofHistory for the last 7 days; -SetupFacts: the updater's record (UpdateState.setupFacts).
+      -> @{ ok; error (says everything that is missing, plain words); observeSinceUtc; changes; missing; lastMissingUtc;
+      earliestUtc ('' when it cannot be said) }. Anything absent or unreadable = not ok.
+    #>
+    param([AllowNull()][object]$Setting, [AllowNull()][object]$History, [AllowNull()][object]$SetupFacts, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $days = Get-PimSignedProofWindowDays; $now = $NowUtc.ToUniversalTime()
+    $iso = { param($d) if ($null -eq $d) { '' } else { $d.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture) } }
+    $say = { param($d) $d.ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture) + ' UTC' }
+    $why = New-Object System.Collections.Generic.List[string]
+    $cfg = Get-PimSignedRequestConfig -Value $Setting
+    $since = Get-PimSignedObserveSince -Setting $Setting
+    $readable = ($null -ne $History -and $History.ok -eq $true)
+    $missing = $null; $lastMiss = $null; $earliest = $null
+    if ($cfg.mode -ne 'observe' -or $cfg.unknown) { $why.Add("Signed requests are not on observe. Switch observe on first. Enforce is possible after $days days.") }
+    elseif ($null -eq $since) { $why.Add("The start of observe is not recorded. Switch observe on again to start the $days days.") }
+    else {
+        if ($readable) { $missing = [int]$History.missing; $lastMiss = ConvertTo-PimSignedUtc $History.lastMissingUtc }
+        if ($since.AddDays($days) -gt $now) { $why.Add("Observe runs since $(& $say $since). It must run $days days.") }
+        if (-not $readable) {
+            $e = if ($null -ne $History) { "$($History.error)".Trim().TrimEnd('.') } else { '' }; if (-not $e) { $e = 'no answer' }; if ($e.Length -gt 200) { $e = $e.Substring(0, 197) + '...' }
+            $why.Add("The changes of the last $days days could not be read: $e.")
+        } else {
+            $made = Format-PimSignedMadeBy -Sources @($History.sources)
+            if ($missing -gt 0) { $why.Add("Changes without a sign-in proof in the last $days days: $missing.$(if ($null -ne $lastMiss) { " The last one: $(& $say $lastMiss)." })$(if ($made) { " $made" })") }
+            # a missing proof starts the days again (one whose time is not known counts as now)
+            $start = $since
+            if ($missing -gt 0) { $m0 = if ($null -ne $lastMiss) { $lastMiss } else { $now }; if ($m0 -gt $start) { $start = $m0 } }
+            $earliest = $start.AddDays($days)
+            if ($earliest -gt $now) { $why.Add("Earliest switch: $(& $say $earliest.AddSeconds(59)), if every change until then has a sign-in proof.") }
+        }
+    }
+    # SUPPORT-READ-VIEW-CHECK-1: the updater's own check, fresh
+    $g = { param($n) if ($null -eq $SetupFacts) { $null } elseif ($SetupFacts -is [System.Collections.IDictionary]) { $SetupFacts[$n] } elseif ($SetupFacts.PSObject.Properties[$n]) { $SetupFacts.$n } else { $null } }
+    $vs = "$(& $g 'dbCheck2')".Trim().ToLowerInvariant(); $va = ConvertTo-PimSignedUtc (& $g 'dbCheck2Utc')
+    if ($vs -eq 'missing') { $why.Add('A setting in the database must be corrected first. Invardia support does it for you.') }
+    elseif ($vs -ne 'ok' -or $null -eq $va -or $va -lt $now.AddHours(-(Get-PimSignedTokenViewMaxHours)) -or $va -gt $now.AddMinutes(10)) { $why.Add('The database check is missing or too old. The next update run does it.') }
+    $ok = ($why.Count -eq 0)
+    return [ordered]@{ ok = $ok; error = $(if ($ok) { '' } else { 'Enforce cannot be switched on yet. ' + ($why.ToArray() -join ' ') }); observeSinceUtc = (& $iso $since)
+                       madeBy = $(if ($readable -and $missing -gt 0) { @($History.sources | Sort-Object) } else { @() })
+                       changes = $(if ($readable) { [int]$History.changes } else { $null }); missing = $missing; lastMissingUtc = (& $iso $lastMiss); earliestUtc = (& $iso $earliest) }
+}
+
+function Get-PimSignedProofAlertEvent { <# PURE. LITERAL. The alert event of a missing sign-in proof: its own switch, so switching the break-glass mails off never silences it. #> return 'sign-in-proof' }
+
+function Get-PimSignedProofAlertPlan {
+    <# PURE. Invardia 2026-12-15: at most ONE mail a day on observe, at most one an HOUR on enforce (the first at once). -State: the
+       stored 'SignedProofAlertState' { observeUtc; enforceUtc } = when each mode last mailed. -> @{ due; nextUtc; lastUtc }. #>
+    param([string]$Mode = '', [AllowNull()][object]$State = $null, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $m = "$Mode".Trim().ToLowerInvariant(); $now = $NowUtc.ToUniversalTime()
+    if ($m -notin @('observe', 'enforce')) { return @{ due = $false; nextUtc = $null; lastUtc = $null } }
+    $o = $State; if ($o -is [string]) { try { $o = $o | ConvertFrom-Json } catch { $o = $null } }
+    $f = "${m}Utc"; $v = if ($o -is [System.Collections.IDictionary]) { $o[$f] } elseif ($null -ne $o -and $o.PSObject.Properties[$f]) { $o.$f } else { $null }
+    $last = ConvertTo-PimSignedUtc $v
+    if ($null -eq $last -or $last -gt $now.AddMinutes(10)) { return @{ due = $true; nextUtc = $now; lastUtc = $null } }
+    $next = $last.AddHours($(if ($m -eq 'observe') { 24 } else { 1 }))
+    return @{ due = ($next -le $now); nextUtc = $next; lastUtc = $last }
+}
+
+function Get-PimSignedProofAlert {
+    <# PURE. ENFORCE-SAFE-WAY-1 (3): the mail of -Count changes without a sign-in proof since -FromUtc. Observe = information (they were
+       done); enforce = the customer acts (they were refused). Nothing counted, or mode off = none. #>
+    # -TimeZoneId: the zone PIM's mails show their times in (Get-PimMailTimeZoneId); none configured = UTC, said as UTC.
+    param([string]$Mode = '', [int]$Count = 0, [datetime]$FromUtc = ([datetime]::UtcNow), [string]$TimeZoneId = '')
+    $m = "$Mode".Trim().ToLowerInvariant()
+    if ($m -notin @('observe', 'enforce') -or $Count -lt 1) { return @{ send = $false } }
+    $since = $FromUtc.ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture) + ' UTC'
+    if (Get-Command Format-PimMailWhen -ErrorAction SilentlyContinue) { $w = Format-PimMailWhen -Value $FromUtc.ToUniversalTime() -TimeZoneId $TimeZoneId; if ($w) { $since = $w } }
+    $num = "Number of such changes since ${since}: $Count"
+    return @{ send = $true; event = (Get-PimSignedProofAlertEvent); status = $(if ($m -eq 'enforce') { "Needs customer's action" } else { 'Information' })
+              title = 'A change had no sign-in proof'
+              detail = "Signed requests are on, but a change arrived without a sign-in proof. $num"
+              problem = $(if ($m -eq 'enforce') { "A change arrived without a sign-in proof and was refused. $num" } else { "A change arrived without a sign-in proof. It was still done, because signed requests are on observe. $num" })
+              todo = 'Check in Azure that the token store of the app''s sign-in is on. A change from a script or MCP has no proof' }
+}
+# ---- MODE-CHANGED-OUTSIDE-1 (3.1.97): a change of the mode that PIM did not make -----------------------------------------
+function Get-PimSignedModeRecordName { <# PURE. LITERAL. The setting that holds the last mode PIM itself recorded. #> return 'SignedRequestsRecorded' }
+function Get-PimSignedModeWord { <# PURE. A stored setting's mode in the words of the alert. #> param([AllowNull()][object]$Stored) $m = "$((Get-PimSignedRequestConfig -Value $Stored).mode)"; if ($m -eq 'unreadable') { return 'not readable' }; return $m }
+function Get-PimSignedModeChangedText {
+    <# PURE. The alert's sentence (Invardia 2026-12-15). A setting that is not readable now has its own sentence (Invardia
+       2026-12-16, until the 3.1.98 settings card: no text asks a SuperAdmin to set it); what it was is only in the audit row. #>
+    param([string]$Was, [string]$Now)
+    if ($Now -eq 'not readable') { return 'The sign-in proof setting is not readable. PIM Manager waits with changes until it is readable again.' }
+    return "The sign-in proof setting was changed outside PIM Manager. It was $Was, it is now $Now."
+}
+function Get-PimSignedModeChangedTodo {
+    <# PURE. What to do, after Get-PimSignedModeChangedText. -Where mail | page. Until the 3.1.98 settings card, a setting that is not
+       readable is repaired by Invardia support. #>
+    param([string]$Now, [ValidateSet('mail', 'page')][string]$Where = 'mail')
+    if ($Now -eq 'not readable') { return $(if ($Where -eq 'mail') { 'Contact Invardia support with this mail.' } else { 'Contact Invardia support.' }) }
+    return "Look in the database's audit log in Azure, if it is on$(if ($Where -eq 'page') { '.' })"
+}
+
+function ConvertFrom-PimSignedModeRecord {
+    <# PURE. The record { mode; pending; utc; outside { was; now; seenUtc; told } } as a hashtable, or $null (none, or not usable). #>
+    param([AllowNull()][object]$Record)
+    $o = $Record; if ($o -is [string]) { try { $o = $o | ConvertFrom-Json } catch { $o = $null } }
+    if ($null -eq $o -or $o -is [array] -or -not $o.PSObject.Properties['mode'] -or -not "$($o.mode)".Trim()) { return $null }
+    $out = $null
+    if ($o.PSObject.Properties['outside'] -and $null -ne $o.outside) { $out = @{ was = "$($o.outside.was)"; now = "$($o.outside.now)"; seenUtc = (ConvertTo-PimSignedUtc $o.outside.seenUtc); told = [bool]$o.outside.told } }
+    return @{ mode = "$($o.mode)"; pending = $(if ($o.PSObject.Properties['pending']) { "$($o.pending)" } else { '' }); utc = $(if ($o.PSObject.Properties['utc']) { ConvertTo-PimSignedUtc $o.utc } else { $null }); outside = $out }
+}
+
+function New-PimSignedModeRecord {
+    <# PURE. The record as JSON. -Pending: the mode that is still stored while PIM's own change is being written. #>
+    param([Parameter(Mandatory)][string]$Mode, [string]$Pending = '', [AllowNull()][object]$Outside = $null, [datetime]$NowUtc = ([datetime]::UtcNow))
+    $r = [ordered]@{ mode = $Mode; pending = $Pending; utc = $NowUtc.ToUniversalTime().ToString('o'); outside = $null }
+    if ($null -ne $Outside) { $r.outside = [ordered]@{ was = "$($Outside.was)"; now = "$($Outside.now)"; seenUtc = $(if ($Outside.seenUtc -is [datetime]) { $Outside.seenUtc.ToString('o') } else { '' }); told = [bool]$Outside.told } }
+    return ($r | ConvertTo-Json -Depth 4 -Compress)
+}
+
+function Get-PimSignedModeWatchPlan {
+    <# PURE. What an engine run does with the stored mode (-Now: Get-PimSignedModeWord) and PIM's own record. -> @{ action; was; now;
+       record (what to store, '' = nothing) }:
+         start    no record yet: the mode found is the start, nothing is sent (a damaged setting is 'changed': told once, with
+                  -Was = what the audit trail knows, '' = not known);
+         same     it is what PIM recorded, or PIM's own change is being written (younger than 10 minutes);
+         settle   PIM's own change ended: the record says so, nothing is sent;
+         readable the record says 'not readable' and the setting is readable again: recorded, an audit row, NO mail;
+         changed  the stored mode is not what PIM recorded: told once;
+         tell     a change that was found but whose alert did not get through (10 minutes ago or more). #>
+    param([Parameter(Mandatory)][string]$Now, [AllowNull()][object]$Record = $null, [datetime]$NowUtc = ([datetime]::UtcNow), [string]$Was = '')
+    $r = ConvertFrom-PimSignedModeRecord $Record; $t = $NowUtc.ToUniversalTime()
+    if ($null -eq $r -and $Now -eq 'not readable') { return @{ action = 'changed'; was = $Was; now = $Now; record = (New-PimSignedModeRecord -Mode $Now -Outside @{ was = $Was; now = $Now; seenUtc = $t; told = $false } -NowUtc $t) } }
+    if ($null -eq $r) { return @{ action = 'start'; was = ''; now = $Now; record = (New-PimSignedModeRecord -Mode $Now -NowUtc $t) } }
+    if ($Now -ceq $r.mode) {
+        if ($null -ne $r.outside -and -not $r.outside.told -and ($null -eq $r.outside.seenUtc -or $r.outside.seenUtc -le $t.AddMinutes(-10))) {
+            $o = @{ was = $r.outside.was; now = $r.outside.now; seenUtc = $t; told = $false }
+            return @{ action = 'tell'; was = $o.was; now = $o.now; record = (New-PimSignedModeRecord -Mode $r.mode -Outside $o -NowUtc $t) }
+        }
+        if ($r.pending) { return @{ action = 'settle'; was = ''; now = $Now; record = (New-PimSignedModeRecord -Mode $Now -NowUtc $t) } }
+        return @{ action = 'same'; was = ''; now = $Now; record = '' }
+    }
+    if ($r.mode -eq 'not readable' -and $Now -ne 'not readable' -and -not $r.pending) { return @{ action = 'readable'; was = 'not readable'; now = $Now; record = (New-PimSignedModeRecord -Mode $Now -NowUtc $t) } }
+    if ($r.pending -and $Now -ceq $r.pending) {
+        if ($null -ne $r.utc -and $r.utc -gt $t.AddMinutes(-10)) { return @{ action = 'same'; was = ''; now = $Now; record = '' } }
+        return @{ action = 'settle'; was = ''; now = $Now; record = (New-PimSignedModeRecord -Mode $Now -NowUtc $t) }
+    }
+    return @{ action = 'changed'; was = $r.mode; now = $Now; record = (New-PimSignedModeRecord -Mode $Now -Outside @{ was = $r.mode; now = $Now; seenUtc = $t; told = $false } -NowUtc $t) }
+}
+
+function Invoke-PimSignedModeWatch {
+    <# MODE-CHANGED-OUTSIDE-1: once per engine run. Compares the stored mode with the last one PIM recorded; a difference = one row in
+       PIM's audit trail and one alert. Never puts the mode back, never says who. One winner between runs (the record is written only
+       when it is still the one read; it is read BEFORE the mode, so PIM's own change in between is never taken for another's).
+       -> the action ('' = not done: no database, or it did not answer). Never throws. #>
+    param([string]$ConnectionString = '', [datetime]$NowUtc = ([datetime]::UtcNow))
+    try {
+        $cs = "$ConnectionString".Trim(); if (-not $cs) { $cs = "$(Get-PimSignedRequestStoreCs)".Trim() }
+        if (-not $cs -or -not (Get-Command Set-PimSqlSettingIfUnchanged -ErrorAction SilentlyContinue)) { return '' }
+        $name = Get-PimSignedModeRecordName
+        $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name $name
+        $sv = Get-PimSignedRequestStored -ConnectionString $cs
+        # what it was, for the audit row only: the trail's answer the reader kept; never '' (that is a mode that was never set)
+        $was = 'not known'
+        if ($sv -ceq 'emptied') { try { $tw = "$((Get-PimSqlSettingRaw -ConnectionString $cs -Name (Get-PimSignedModeTrailName) | ConvertFrom-Json).was)"; if ($tw -in @('observe', 'enforce')) { $was = $tw } } catch { $was = 'not known' } }
+        $p = Get-PimSignedModeWatchPlan -Now (Get-PimSignedModeWord $sv) -Record $raw -NowUtc $NowUtc -Was $was
+        if (-not $p.record) { return $p.action }
+        # a process without the mail sender leaves it to the next run that has one (the tick job)
+        if ($p.action -in @('changed', 'tell') -and -not (Get-Command Send-PimJobAlertViaNotify -ErrorAction SilentlyContinue)) { return 'left' }
+        if ([int](Set-PimSqlSettingIfUnchanged -ConnectionString $cs -Name $name -NewValueJson $p.record -ExpectedValueJson $raw) -lt 1) { return 'same' }
+        if ($p.action -eq 'readable') {
+            # readable again (support set it): one audit row, no mail; the Get Started line goes with the record's 'outside'
+            [void](Write-PimSqlAuditEvent -ConnectionString $cs -Actor 'PIM engine' -ActorSource 'signed-requests' -Action 'signedrequests.mode-readable' -Target 'signed-requests' -After ([ordered]@{ was = 'not readable'; now = $p.now }) -Result 'recorded')
+            return $p.action
+        }
+        if ($p.action -notin @('changed', 'tell')) { return $p.action }
+        $text = Get-PimSignedModeChangedText -Was $p.was -Now $p.now
+        Write-Warning "[signed-requests] $text"
+        [void](Write-PimSqlAuditEvent -ConnectionString $cs -Actor 'PIM engine' -ActorSource 'signed-requests' -Action 'signedrequests.mode-outside' -Target 'signed-requests' -After ([ordered]@{ was = $p.was; now = $p.now; note = $text }) -Result 'recorded')
+        $title = $(if ($p.now -eq 'not readable') { 'The sign-in proof setting is not readable.' } else { 'The sign-in proof setting was changed outside PIM Manager' })
+        $todo = Get-PimSignedModeChangedTodo -Now $p.now -Where mail
+        [void](Send-PimJobAlertViaNotify -Event (Get-PimSignedProofAlertEvent) -Title $title -Detail $text -LinkTab 'settings' -DebounceMinutes 0 `
+                    -Who 'Customer' -Status "Needs customer's action" -Problem $text -Todo $todo)
+        $told = New-PimSignedModeRecord -Mode $p.now -Outside @{ was = $p.was; now = $p.now; seenUtc = $NowUtc.ToUniversalTime(); told = $true } -NowUtc $NowUtc
+        [void](Set-PimSqlSettingIfUnchanged -ConnectionString $cs -Name $name -NewValueJson $told -ExpectedValueJson $p.record)
+        return $p.action
+    } catch { Write-Warning "[signed-requests] the sign-in proof setting could not be compared with PIM's own record: $(Get-PimSignedSafeError $_)"; return '' }
+}
+# =====================================================================================================================
 # CAPTURE (the Manager side)
 # =====================================================================================================================
 
@@ -402,12 +1300,8 @@ function Get-PimSignedRequestTokenKid {
     return "$($j.header.kid)".Trim()
 }
 
-# ---- SEC-100 interim (Invardia decisions 2026-12-10): no token the API accepts as a bearer is stored -------------------------
-# A bearer (access token: a script's, MCP's, or the browser's) is kept as its claims + SHA-256 only ('pim-interim-v1:' + JSON).
-# Such a row cannot be re-verified: observe reports it as 'not verifiable (interim)' (its own count, never 'would refuse');
-# enforce refuses it with that reason. 3.1.92 (OWNER-ANSWERS-1 point 2): a browser request also keeps the sign-in's ID token RAW
-# once the Manager verified it for the caller (Test-PimSignedRequestIdTokenEvidence) -- the evidence the engine verifies, and
-# what makes enforce available (New-PimSignedRequestSettingValue -EnforceAvailable).
+# ---- What is stored of a token: a bearer is kept as its claims + SHA-256 only ('pim-interim-v1:' + JSON). A browser
+# request also keeps the sign-in's ID token once the Manager verified it for the caller; the engine verifies that one.
 function Get-PimSignedRequestInterimPrefix { <# PURE. LITERAL. #> return 'pim-interim-v1:' }
 
 function Test-PimSignedRequestInterim {
@@ -483,7 +1377,7 @@ function Test-PimSignedRequestIdTokenEvidence {
         -NowUtc (300 s skew; iat not in the future); tid = this tenant; oid = -CallerOid (the verified caller of THIS request,
         required -- a token of another person is never kept).
       Only an ok result is kept RAW (New-PimSignedRequestCapture -KeepRawToken): an ID token is never accepted as a bearer here
-      (an Authorization bearer needs the API's scp), so a SQL reader cannot replay it. Returns @{ ok; reason; user }.
+      (an Authorization bearer needs the API's scp). Returns @{ ok; reason; user }.
     #>
     param([string]$Token = '', [AllowNull()][object]$Jwks = $null, [string[]]$ExpectedIssuers = @(), [string[]]$ExpectedAudiences = @(),
           [string]$CallerOid = '', [string]$TenantId = '', [datetime]$NowUtc = ([datetime]::UtcNow), [int]$ClockSkewSeconds = 300)
@@ -574,8 +1468,8 @@ function Add-PimSignedRequestRowsTx {
             foreach ($k in $p.Keys) { [void]$cmd.Parameters.AddWithValue("@$k", $(if ($null -eq $p[$k]) { [DBNull]::Value } else { $p[$k] })) }
             $err = $cmd.ExecuteScalar()
             $n++
-            if ($null -ne $err -and -not ($err -is [DBNull]) -and "$err".Trim()) { Write-Warning "[signed-requests] the signature of $($s.identity) on commit $CommitId was NOT kept: $err" }
-        } catch { Write-Warning "[signed-requests] the signature of $($s.identity) on commit $CommitId was NOT kept: $($_.Exception.Message)" }
+            if ($null -ne $err -and -not ($err -is [DBNull]) -and "$err".Trim()) { Write-Warning "[signed-requests] the signature of $($s.identity) on commit $CommitId was NOT kept: $(Get-PimSignedSafeError $err)" }
+        } catch { Write-Warning "[signed-requests] the signature of $($s.identity) on commit $CommitId was NOT kept: $(Get-PimSignedSafeError $_)" }
     }
     return $n
 }
@@ -628,7 +1522,7 @@ function Save-PimSignedRequestRows {
         $n = Add-PimSignedRequestRowsTx -Connection $c -Transaction $null -CommitId $CommitId -Signatures $sigs
         return @{ ok = $true; written = $n; error = '' }
     } catch {
-        Write-Warning "[signed-requests] the signature(s) for $CommitId were NOT kept: $($_.Exception.Message)"
+        Write-Warning "[signed-requests] the signature(s) for $CommitId were NOT kept: $(Get-PimSignedSafeError $_)"
         return @{ ok = $false; written = 0; error = "$($_.Exception.Message)" }
     } finally { if ($c) { try { $c.Close(); $c.Dispose() } catch { } } }
 }
@@ -699,7 +1593,7 @@ IF OBJECT_ID('pim.SignedRequests') IS NOT NULL
 SELECT TOP 1 CommitId FROM pim.SignedRequests WHERE TokenKind = N'id' AND TokenSha256 = CONVERT(BINARY(32), HASHBYTES('SHA2_256', CONVERT(VARCHAR(MAX), @t))) AND CommitId NOT LIKE N'stage:%' AND CommitId NOT LIKE N'approval:%' ORDER BY Id
 "@)
         if ($r.Count -and $r[0]) { return "$($r[0].CommitId)" }
-    } catch { Write-Warning "[signed-requests] the token-use check could not read the store: $($_.Exception.Message)" }
+    } catch { Write-Warning "[signed-requests] an earlier use of this sign-in could not be checked: $(Get-PimSignedSafeError $_)" }
     return ''
 }
 
@@ -782,7 +1676,7 @@ function Request-PimSignedTokenClaim {
     if ($h -cnotmatch '^[0-9a-f]{64}$') { return @{ ok = $false; claimed = $false; firstRequest = ''; error = 'nothing to claim (no token)' } }
     $exp = if ($ExpiresUtc -is [datetime]) { $ExpiresUtc.ToUniversalTime() } else { Get-PimSignedTokenExpiryUtc -Token $Token }
     if ($null -eq $exp) { $exp = [datetime]::UtcNow.AddHours(24) }
-    $ref = "$RequestRef"; if ($ref.Length -gt 200) { $ref = $ref.Substring(0, 200) }
+    $ref = "$RequestRef"; if ($ref.Length -gt 160) { $ref = $ref.Substring(0, 160) }
     if ($global:PIM_SignedTokenUseStore -is [hashtable] -and -not $Query) {
         if ($global:PIM_SignedTokenUseStore.ContainsKey($h)) { return @{ ok = $true; claimed = $false; firstRequest = "$($global:PIM_SignedTokenUseStore[$h])"; error = '' } }
         $global:PIM_SignedTokenUseStore[$h] = $ref
@@ -794,12 +1688,21 @@ function Request-PimSignedTokenClaim {
             $csC = "$ConnectionString"
             $Query = { param($sql, $params) @(Invoke-PimSqlQuery -ConnectionString $csC -Sql $sql -Parameters $params) }
         }
-        $rows = @(& $Query $script:PimSignedTokenClaimSql @{ h = $h; k = $Kind; r = $ref; e = [datetime]::SpecifyKind($exp, [DateTimeKind]::Utc) })
-        if (-not $rows.Count -or $null -eq $rows[0]) { return @{ ok = $false; claimed = $false; firstRequest = ''; error = 'the claim store gave no answer' } }
-        $c = 0; [void][int]::TryParse("$($rows[0].claimed)", [ref]$c)
-        return @{ ok = $true; claimed = ($c -eq 1); firstRequest = "$($rows[0].firstRequest)"; error = '' }
+        # a claim whose answer did not arrive is asked ONCE more. It may have been stored all the same, so each call marks its claim
+        # with its own random id: on the second try a claim with THAT id is this call's own; any other one is a use before it.
+        $mine = "$ref [$([guid]::NewGuid().ToString('N'))]"; $err = ''
+        foreach ($try in 1, 2) {
+            if ($try -eq 2) { Start-Sleep -Milliseconds 500 }
+            try { $rows = @(& $Query $script:PimSignedTokenClaimSql @{ h = $h; k = $Kind; r = $mine; e = [datetime]::SpecifyKind($exp, [DateTimeKind]::Utc) }) }
+            catch { $err = Get-PimSignedSafeError $_; continue }
+            if (-not $rows.Count -or $null -eq $rows[0]) { $err = 'the claim store gave no answer'; continue }
+            $c = 0; [void][int]::TryParse("$($rows[0].claimed)", [ref]$c); $by = "$($rows[0].firstRequest)"
+            if ($c -eq 1 -or ($try -eq 2 -and $by -ceq $mine)) { return @{ ok = $true; claimed = $true; firstRequest = ''; error = '' } }
+            return @{ ok = $true; claimed = $false; firstRequest = ($by -replace ' \[[0-9a-f]{32}\]$', ''); error = '' }
+        }
+        return @{ ok = $false; claimed = $false; firstRequest = ''; error = $err }
     } catch {
-        return @{ ok = $false; claimed = $false; firstRequest = ''; error = ((("$($_.Exception.Message)") -split "`n")[0]) }
+        return @{ ok = $false; claimed = $false; firstRequest = ''; error = (Get-PimSignedSafeError $_) }
     }
 }
 
@@ -816,8 +1719,11 @@ function Get-PimSignedTokenClaimGate {
     param([string]$Mode = 'off', [AllowNull()][object]$Claim = $null)
     $m = "$Mode".Trim().ToLowerInvariant()
     $ok = @{ refuse = $false; status = 200; code = ''; error = ''; record = ''; why = '' }
-    if ($m -eq 'off' -or $null -eq $Claim) { return $ok }
-    if ($Claim.ok -and $Claim.claimed) { return $ok }
+    if ($m -eq 'off') { return $ok }
+    # only a clear "first use" goes on without a word; no answer at all, or a mode that is not observe, is judged as in enforce
+    if ($null -eq $Claim) { $Claim = @{ ok = $false; claimed = $false; firstRequest = ''; error = 'no answer' } }
+    if ($m -ne 'observe') { $m = 'enforce' }
+    if ($Claim.ok -eq $true -and $Claim.claimed -eq $true) { return $ok }
     if ($Claim.ok) {
         $why = "the token was already used$(if ("$($Claim.firstRequest)".Trim()) { " by $("$($Claim.firstRequest)".Trim())" })"
         # the customer-visible text is Invardia's approved 'write-refused' (no new wording); the page renews its sign-in and
@@ -940,7 +1846,7 @@ function Get-PimSignedRequestLatestFor {
             $k = "$($r.Identity)".Trim().ToLowerInvariant()
             if ($want.ContainsKey($k)) { $out[$k] = $r }
         }
-    } catch { Write-Warning "[signed-requests] the signatures kept under $CommitId could not be read: $($_.Exception.Message)" }
+    } catch { Write-Warning "[signed-requests] the signatures for $CommitId could not be read: $(Get-PimSignedSafeError $_)" }
     return $out
 }
 
@@ -1053,7 +1959,7 @@ function Test-PimSignedRequestToken {
     $iss = @($ExpectedIssuers | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     $aud = @($ExpectedAudiences | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     if (-not $iss.Count) { return (& $no 'no issuer is pinned (the tenant id is unknown to the engine)' '' $kid) }
-    if (-not $aud.Count) { return (& $no "no audience is pinned (pim.Settings 'SignedRequests'.audiences is empty)" '' $kid) }
+    if (-not $aud.Count) { return (& $no "no audience is pinned (this job's configuration names no sign-in audience)" '' $kid) }
     # AUTH-MODERN-1: the Manager signs with the token it VERIFIED -- since 3.1.26 the ACCESS token (the browser's, a script's
     # bearer, MCP); a v1 access token names the app as api://<id>. An ID token carries no scp.
     $kind = "$($Signature.TokenKind)".Trim().ToLowerInvariant()
@@ -1276,8 +2182,8 @@ function Get-PimSignedRequestStoreCs {
 function Test-PimSignedRequestSelfCheckNeeded {
     <# Are signed requests on (observe / enforce)? Only then does the engine verify tokens -- and must prove the library first. Never throws. #>
     try {
-        $cs = Get-PimSignedRequestStoreCs
-        return ((Get-PimSignedRequestConfig -Value (Get-PimSignedRequestSettingValue -ConnectionString $cs)).mode -ne 'off')
+        $rd = Read-PimSignedRequestModeSetting -ConnectionString (Get-PimSignedRequestStoreCs)
+        return (-not $rd.ok -or (Get-PimSignedRequestConfig -Value $rd.value).mode -ne 'off')
     } catch { return $true }   # unreadable = assume on: proving the library costs a second, skipping it could hide a broken one
 }
 
@@ -1294,6 +2200,36 @@ function Invoke-PimSignedRequestSelfCheck {
     $global:PIM_SignedRequestSelfCheck = $r
     return $r
 }
+function Get-PimSignedModeReadWaits { <# PURE. LITERAL. Seconds before each further try of the engine's read of the mode (4 tries in all). #> return @(1, 3, 6) }
+function Get-PimSignedRunHeld {
+    <# How many changes THIS run held because the sign-in proof setting could not be read (0 = none). -RunId: the run's id. #>
+    param([string]$RunId = '')
+    $s = $global:PIM_SignedRequestRun
+    if (-not ($s -is [hashtable]) -or "$($s.mode)" -ne 'unreadable' -or "$($s.run)" -ne "$RunId") { return 0 }
+    return [int]$s.held
+}
+function Get-PimSignedModeHeldText  { <# PURE. LITERAL. Why the engine holds every change while the mode cannot be read. #> return 'the sign-in proof setting could not be read' }
+
+function Read-PimSignedRequestModeSetting {
+    <#
+      The ENGINE's read of the stored 'SignedRequests' setting -> @{ ok; value; error }. "Never set" (ok, $null = off) and "could not
+      be read" (ok = $false, also a stored row without a usable mode) are two answers. The store itself is asked, and asked again
+      after short waits: the settings the run loaded earlier cannot tell a missing row from an empty or a failed one.
+      No store at all (an offline run) = never set.
+    #>
+    param([string]$ConnectionString = '')
+    $judge = { param($v) if ((Get-PimSignedRequestConfig -Value $v).mode -eq 'unreadable') { return @{ ok = $false; value = $null; error = 'the stored setting holds no usable mode' } }; return @{ ok = $true; value = $v; error = '' } }
+    if ($global:PIM_SignedRequestSettingSeam -is [hashtable]) { return (& $judge $global:PIM_SignedRequestSettingSeam['SignedRequests']) }
+    if (-not "$ConnectionString".Trim()) { return (& $judge $(if ($global:PIM_NamingConventions -is [hashtable]) { $global:PIM_NamingConventions['SignedRequests'] } else { $null })) }
+    $err = ''
+    foreach ($w in @(0) + @(Get-PimSignedModeReadWaits)) {
+        if ($w -gt 0) { Start-Sleep -Seconds $w }
+        try { $txt = Get-PimSignedRequestStored -ConnectionString $ConnectionString } catch { $err = Get-PimSignedSafeError $_; continue }
+        return (& $judge $txt)
+    }
+    return @{ ok = $false; value = $null; error = $err }
+}
+
 function Initialize-PimSignedRequestRun {
     <#
       Once per engine run (keyed by the job's correlation id): the mode; when not off, the pins, the published keys, the role
@@ -1303,22 +2239,36 @@ function Initialize-PimSignedRequestRun {
     param([scriptblock]$Fetch = $null, [switch]$Force)
     $corr = "$($global:PIM_JobCorrelationId)"
     $st = $global:PIM_SignedRequestRun
+    # one mode for the whole run, also for a run without an id (Invoke-PimEngine starts each of those afresh)
     if (-not $Force -and $st -is [hashtable] -and "$($st.run)" -eq $corr) { return $st }
     $cs = Get-PimSignedRequestStoreCs
     $extra = @("$env:PIM_SIGNED_REQUEST_AUDIENCE" -split '[,;]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $cfg = Get-PimSignedRequestConfig -Value (Get-PimSignedRequestSettingValue -ConnectionString $cs) -ExtraAudiences $extra
-    $st = @{ run = $corr; mode = $cfg.mode; unknown = $cfg.unknown; raw = $cfg.raw; audiences = @($cfg.audiences); issuers = @(); jwks = $null; keysError = ''
+    $rd = Read-PimSignedRequestModeSetting -ConnectionString $cs
+    if (-not $rd.ok) {
+        # every change of this run waits; nothing is judged, counted or remembered, the next run asks afresh
+        $st = @{ run = $corr; mode = 'unreadable'; atUtc = [datetime]::UtcNow; held = 0; counts = @{}; runCounts = @{}; reasons = @{}; judged = $null; judgedDirty = $false; lines = (New-Object System.Collections.Generic.List[string]) }
+        $st.lines.Add("signed requests: $(Get-PimSignedModeHeldText) ($($rd.error)). Every change of this run waits; the next run tries again")
+        Write-Warning "[signed-requests] $(Get-PimSignedModeHeldText) ($($rd.error)). Every change of this run waits; the next run tries again"
+        $global:PIM_SignedRequestRun = $st
+        return $st
+    }
+    $cfg = Get-PimSignedRequestConfig -Value $rd.value
+    # 3.1.97: the audiences and the tenant come from THIS job's own configuration only. What the database names is
+    # compared and a difference is said; it is never used.
+    $st = @{ run = $corr; mode = $cfg.mode; unknown = $cfg.unknown; raw = $cfg.raw; audiences = @($extra); issuers = @(); jwks = $null; keysError = ''
              roleMap = @{}; sigs = @{}; verdicts = @{}; tokenChecks = @{}; adoption = $null; adoptionNote = ''; rowHashes = $null
              counts = @{ checked = 0; verified = 0; wouldRefuse = 0; refused = 0; adopted = 0; derived = 0 }; reasons = @{}
              runCounts = @{ checked = 0; verified = 0; wouldRefuse = 0; refused = 0; adopted = 0; remembered = 0; derived = 0 }; lines = (New-Object System.Collections.Generic.List[string])
              judged = $null; judgedDirty = $false; originJournal = @{}; rowHashesFailed = $false }
     $global:PIM_SignedRequestRun = $st
     if ($st.mode -eq 'off') { return $st }
-    if ($st.unknown) { $st.lines.Add("signed requests: the mode '$($cfg.raw)' is not off / observe / enforce -- treated as OBSERVE (nothing is refused)") }
-    $tid = $cfg.tenantId
+    $tid = "$env:PIM_TenantId".Trim()
     if (-not $tid) { $tid = "$($global:PIM_TenantId)".Trim() }
-    if (-not $tid) { $tid = "$env:PIM_TenantId".Trim() }
-    if (-not $tid) { $tid = "$env:PIM_HOSTED_AUTH_TENANT".Trim() }
+    $bare = { param($l) @(@($l) | ForEach-Object { "$_".Trim().ToLowerInvariant() -replace '^api://', '' } | Where-Object { $_ } | Select-Object -Unique) }
+    $ownAud = & $bare $extra
+    if (-not @($extra).Count) { $st.lines.Add('signed requests: cannot verify, this job''s configuration names no sign-in audience (the next update run sets it)') }
+    elseif (@(& $bare $cfg.audiences | Where-Object { $ownAud -notcontains $_ }).Count) { $st.lines.Add('signed requests: the stored setting names another sign-in audience than this job''s configuration. The job''s own is used') }
+    if ($cfg.tenantId -and $tid -and $cfg.tenantId -ine $tid) { $st.lines.Add('signed requests: the stored setting names another tenant than this job''s configuration. The job''s own is used') }
     if ($tid -and (Get-Command Get-PimHostedDefaultIssuers -ErrorAction SilentlyContinue)) { $st.issuers = @(Get-PimHostedDefaultIssuers -TenantId $tid) }
     # WEB-AUTH-SELF-CHECK-1: no verification on an unproven token library -- every check then fails closed (no key set)
     $sc = Invoke-PimSignedRequestSelfCheck
@@ -1327,7 +2277,7 @@ function Initialize-PimSignedRequestRun {
     $st.jwks = $k.jwks; $st.keysError = "$($k.error)"
     $st.roleMap = Get-PimSignedRequestRoleMap -ManagerAccess (Get-PimSignedRequestSettingValue -ConnectionString $cs -Name 'ManagerAccess') `
                     -EnvSuperAdmins "$env:PIM_SuperAdmins" -EnvAdmins "$env:PIM_Admins" -EnvDelegated "$env:PIM_DelegatedAdmins"
-    # the newest adoption that VERIFIES (a SuperAdmin's token) -- an older one stays a fallback, a forged one covers nothing
+    # the newest adoption that VERIFIES (a SuperAdmin's token) -- an older one stays a fallback
     try {
         foreach ($a in @(Get-PimSignedRequestAdoptionRows -ConnectionString $cs)) {
             $v = Test-PimSignedRequestToken -Signature $a -Jwks $st.jwks -ExpectedIssuers $st.issuers -ExpectedAudiences $st.audiences `
@@ -1339,7 +2289,7 @@ function Initialize-PimSignedRequestRun {
             }
             if (-not $st.adoptionNote) { $st.adoptionNote = "adoption $($a.CommitId) by $($a.Identity) does not verify: $($v.reason)" }
         }
-    } catch { $st.adoptionNote = "the adoption could not be read: $($_.Exception.Message)" }
+    } catch { $st.adoptionNote = "the adoption could not be read: $(Get-PimSignedSafeError $_)" }
     if ($st.adoptionNote) { $st.lines.Add("signed requests: $($st.adoptionNote)") }
     if ($st.keysError) { $st.lines.Add("signed requests: $($st.keysError) -- every change is unverifiable this run") }
     return $st
@@ -1351,7 +2301,7 @@ function Get-PimSignedRequestRunSignatures {
     if ($State.sigs.ContainsKey($CommitId)) { return @($State.sigs[$CommitId]) }
     $rows = @()
     try { $m = Get-PimSignedRequestRows -ConnectionString (Get-PimSignedRequestStoreCs) -CommitIds @($CommitId); if ($m.ContainsKey($CommitId)) { $rows = @($m[$CommitId]) } }
-    catch { Write-Warning "[signed-requests] the signatures of commit $CommitId could not be read (treated as unsigned): $($_.Exception.Message)" }
+    catch { Write-Warning "[signed-requests] the signatures of commit $CommitId could not be read (treated as unsigned): $(Get-PimSignedSafeError $_)" }
     $State.sigs[$CommitId] = $rows
     return $rows
 }
@@ -1448,8 +2398,7 @@ function Save-PimSignedRequestJudged {
 #   * else the verified adoption covers the row when it hashes exactly as adopted;
 #   * else refused. EVERY origin must pass (fail closed). A change with no origin and no commit stays refused as before.
 # A change some commit names DIRECTLY keeps today's verdict unchanged (derived judging is only the no-commit case).
-# Observe logs each derived change that VERIFIES too ("verified through the row it comes from"), so the linkage can be
-# proven at an install before anyone switches enforce on.
+# Observe also logs each derived change that verifies ("verified through the row it comes from").
 # ---------------------------------------------------------------------------------------------------------------------
 
 function Get-PimSignedRequestOriginJournalSql {
@@ -1753,9 +2702,12 @@ function Add-PimSignedRequestObservation {
     $State.reasons[$cls] = 1 + [int]$State.reasons[$cls]
     # SEC-100 interim (Invardia 2026-12-10): a row kept as claims + SHA-256 only is 'not verifiable (interim)' -- its own count,
     # never 'would refuse' (observe keeps working without noise); enforce cannot be switched on while rows are interim
-    if ($cls -eq 'interim-unverifiable' -and -not $Verdict.refuse) {
+    # 3.1.97: a job without an audience or tenant of its own: 'cannot verify' has its own count
+    # (an adopted row names no commit: its adoption is counted the same way)
+    $noAnchor = ($State.ContainsKey('audiences') -and (-not @($State.audiences).Count -or -not @($State.issuers).Count))
+    if (($cls -in @('interim-unverifiable', 'no-audience', 'no-issuer') -or ($noAnchor -and $cls -eq 'no-commit')) -and -not $Verdict.refuse) {
         & $bump 'notVerifiable'
-        $nvl = ("signed request not verifiable (interim -- applied as today): {0} {1} {2}{3}" -f $Scope, $Op, $Key, $(if ("$($Verdict.commitId)") { " (commit $($Verdict.commitId))" } else { '' }))
+        $nvl = ("signed request $(if ($cls -eq 'interim-unverifiable') { 'not verifiable (interim -- applied as today)' } else { 'cannot verify (this job names no sign-in audience -- applied as today)' }): {0} {1} {2}{3}" -f $Scope, $Op, $Key, $(if ("$($Verdict.commitId)") { " (commit $($Verdict.commitId))" } else { '' }))
         if ($State.lines.Count -lt 200) { $State.lines.Add($nvl) }
         return $nvl
     }
@@ -1772,6 +2724,7 @@ function Get-PimSignedRequestRunLogLines {
     <# The run's signed-request lines + a count line, for the run log (Jobs > Engine logs & errors); CONSUMED (cleared). #>
     $st = $global:PIM_SignedRequestRun
     if (-not ($st -is [hashtable]) -or "$($st.mode)" -eq 'off') { return @() }
+    if ("$($st.mode)" -eq 'unreadable') { $ul = @($st.lines.ToArray()); $st.lines.Clear(); return $ul }
     $c = $st.runCounts
     if ([int]$c.checked -eq 0 -and $st.lines.Count -eq 0) { return @() }
     $out = @(("signed requests ({0}): {1} change(s) checked, {2} verified ({3} by the adoption), {4} would have been refused, {5} refused{6}{7}" -f $st.mode, [int]$c.checked, [int]$c.verified, [int]$c.adopted, [int]$c.wouldRefuse, [int]$c.refused,
@@ -1784,6 +2737,18 @@ function Get-PimSignedRequestRunLogLines {
     return $out
 }
 
+function ConvertTo-PimSignedRequestSinceText {
+    <# PURE. The stored 'since' of the totals as ISO UTC text; '' = none or not readable. A [datetime] (PowerShell 7's ConvertFrom-Json
+       makes one), ISO text, or the text 'MM/dd/yyyy HH:mm:ss' the totals were stored with until 3.1.97 (always that order, UTC). #>
+    param([AllowNull()][object]$Value)
+    $d = [datetimeoffset]::MinValue; $inv = [Globalization.CultureInfo]::InvariantCulture; $st = [Globalization.DateTimeStyles]::AssumeUniversal
+    if ($Value -is [datetime]) { $u = $(if ($Value.Kind -eq [DateTimeKind]::Local) { $Value.ToUniversalTime() } else { $Value }); return $u.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $inv) }
+    $t = "$Value".Trim()
+    if (($t -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$' -and [datetimeoffset]::TryParse($t, $inv, $st, [ref]$d)) -or
+        ($t -match '^\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}$' -and [datetimeoffset]::TryParseExact($t, 'MM/dd/yyyy HH:mm:ss', $inv, $st, [ref]$d))) { return $d.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $inv) }
+    return ''
+}
+
 function Merge-PimSignedRequestStats {
     <# PURE. The stored totals ('SignedRequestStats') + this run's counts -> the new record. #>
     param([AllowNull()][object]$Previous, [Parameter(Mandatory)][hashtable]$State, [datetime]$NowUtc = ([datetime]::UtcNow))
@@ -1791,7 +2756,7 @@ function Merge-PimSignedRequestStats {
     $p = $Previous; if ($p -is [string]) { try { $p = $p | ConvertFrom-Json } catch { $p = $null } }
     if ($p -is [System.Collections.IDictionary]) { try { $p = $p | ConvertTo-Json -Depth 6 | ConvertFrom-Json } catch { $p = $null } }
     $pt = $null; if ($p -and $p.PSObject.Properties['totals']) { $pt = $p.totals }
-    $since = if ($p -and "$($p.sinceUtc)".Trim() -and "$($p.mode)" -eq "$($State.mode)") { "$($p.sinceUtc)" } else { $NowUtc.ToString('o') }
+    $since = if ($p -and "$($p.sinceUtc)".Trim() -and "$($p.mode)" -eq "$($State.mode)") { $sx = ConvertTo-PimSignedRequestSinceText $p.sinceUtc; if ($sx) { $sx } else { "$($p.sinceUtc)" } } else { $NowUtc.ToUniversalTime().ToString('o') }
     if ($p -and "$($p.mode)" -ne "$($State.mode)") { $pt = $null }
     $reasons = [ordered]@{}
     if ($p -and $p.PSObject.Properties['reasons'] -and "$($p.mode)" -eq "$($State.mode)") { foreach ($q in $p.reasons.PSObject.Properties) { $reasons[$q.Name] = [int]$q.Value } }
@@ -1812,6 +2777,7 @@ function Save-PimSignedRequestStats {
     param([hashtable]$State = $null)
     if ($null -eq $State) { $State = $global:PIM_SignedRequestRun }
     # SIGNED-REQ-STUCK-1: the refusals judged this pass are remembered first (independent of the counts)
+    if ($State -is [hashtable] -and "$($State.mode)" -eq 'unreadable') { return $false }
     if ($State -is [hashtable] -and "$($State.mode)" -ne 'off') { [void](Save-PimSignedRequestJudged -State $State) }
     if (-not ($State -is [hashtable]) -or "$($State.mode)" -eq 'off' -or [int]$State.counts.checked -eq 0) { return $false }
     try {
@@ -1835,11 +2801,11 @@ function Get-PimSignedRequestHeartbeatValue {
        field is then left out, so an install that never switched it on sends exactly what it sent before). #>
     param([AllowNull()][object]$Setting, [AllowNull()][object]$Stats)
     $cfg = Get-PimSignedRequestConfig -Value $Setting
-    if ($cfg.mode -eq 'off') { return $null }
+    if ($cfg.mode -in @('off', 'unreadable')) { return $null }
     $s = $Stats; if ($s -is [string]) { try { $s = $s | ConvertFrom-Json } catch { $s = $null } }
     if ($s -is [System.Collections.IDictionary]) { try { $s = $s | ConvertTo-Json -Depth 6 | ConvertFrom-Json } catch { $s = $null } }
     $t = $null; if ($s -and $s.PSObject.Properties['totals'] -and "$($s.mode)" -eq $cfg.mode) { $t = $s.totals }
     $n = { param($n) if ($t -and $t.PSObject.Properties[$n]) { [int]$t.$n } else { 0 } }
     return [pscustomobject][ordered]@{ mode = $cfg.mode; checked = (& $n 'checked'); wouldRefuse = (& $n 'wouldRefuse'); refused = (& $n 'refused')
-                                       sinceUtc = $(if ($t) { "$($s.sinceUtc)" } else { '' }) }
+                                       sinceUtc = $(if ($t) { ConvertTo-PimSignedRequestSinceText $s.sinceUtc } else { '' }) }
 }

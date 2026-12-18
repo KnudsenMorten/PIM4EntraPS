@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 100.68 (b) -- the DEMO DATASET for the internal demo environment: a seeded, synthetic, tenant-scale
+  PIM 100.68 (b) -- the DEMO DATASET for the internal demo environment: a seeded, synthetic, tenant-scale
   dataset (thousands of users / groups / roles, months of activity, every health check green) that the Dashboard shows
   in place of the environment's own counters -- ONLY where the environment is flagged demo.
 

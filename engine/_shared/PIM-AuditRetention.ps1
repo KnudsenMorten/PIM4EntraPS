@@ -1,5 +1,5 @@
 ﻿<#
-  AUDIT-1.3 (framework DOCS/REQUIREMENTS.md, operator 2026-10-04: "an audit trail in si and invardia, similar to in pim"):
+  AUDIT-1.3 (framework, operator 2026-10-04: "an audit trail in si and invardia, similar to in pim"):
   the audit trail is APPEND-ONLY, and rows leave only through a documented retention job that is itself audited.
 
   * Append-only is enforced IN THE DATABASE, not by convention: an INSTEAD OF UPDATE, DELETE trigger on pim.AuditEvents.
@@ -29,12 +29,12 @@ AS
 BEGIN
     SET NOCOUNT ON;
     IF EXISTS (SELECT 1 FROM inserted)
-        THROW 51000, 'pim.AuditEvents is append-only: an audit row is never updated (AUDIT-1.3).', 1;
+        THROW 51000, 'pim.AuditEvents is append-only: an audit row is never updated.', 1;
     DECLARE @months INT = TRY_CONVERT(INT, SESSION_CONTEXT(N'pim_audit_retention_months'));
     IF @months IS NULL OR @months < $($script:PimAuditRetentionMinMonths)
-        THROW 51001, 'pim.AuditEvents is append-only: rows leave only through the audit retention job (AUDIT-1.3).', 1;
+        THROW 51001, 'pim.AuditEvents is append-only: rows leave only through the audit retention job.', 1;
     IF EXISTS (SELECT 1 FROM deleted WHERE Ts >= DATEADD(MONTH, -@months, SYSUTCDATETIME()))
-        THROW 51002, 'the audit retention job may delete only rows older than the retention period (AUDIT-1.3).', 1;
+        THROW 51002, 'the audit retention job may delete only rows older than the retention period.', 1;
     DELETE a FROM pim.AuditEvents a INNER JOIN deleted d ON d.Id = a.Id;
 END
 "@
@@ -61,7 +61,7 @@ function ConvertTo-PimAuditRetentionMonths {
     $n = 0
     if (-not [int]::TryParse($s, [ref]$n)) { throw "audit retention must be a whole number of months, or 0 to keep every row (got '$s')" }
     if ($n -lt 0 -or $n -gt 1200) { throw "audit retention must be 0 (keep every row) or $($script:PimAuditRetentionMinMonths) to 1200 months (got $n)" }
-    if ($n -gt 0 -and $n -lt $script:PimAuditRetentionMinMonths) { throw "audit retention must be at least $($script:PimAuditRetentionMinMonths) months (AUDIT-1.3), or 0 to keep every row (got $n)" }
+    if ($n -gt 0 -and $n -lt $script:PimAuditRetentionMinMonths) { throw "audit retention must be at least $($script:PimAuditRetentionMinMonths) months, or 0 to keep every row (got $n)" }
     return $n
 }
 

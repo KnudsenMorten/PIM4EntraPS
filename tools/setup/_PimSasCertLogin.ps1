@@ -7,8 +7,8 @@
     SEC-27 (operator 2026-09-18): the SAS transport is RETIRED. This file used to carry the certificate login for the
     weekly baseline read-link (SAS) rotation -- Test-PimSasCertLoginConfig, Get-PimSasRotationTaskArgLine and
     Invoke-PimSasCertLogin -- together with Update-PimBaselineSas.ps1, New-PimSasCertLoginConfig.ps1 and
-    internal/Invoke-PimEstateSasPreAuth.ps1 (which logged in with an onboarding client SECRET on the az.cmd command line).
-    All of that is deleted: the downlink is public-but-signed or private-endpoint (DESIGN 13.7), with no read link and
+    an internal pre-authentication script (which logged in with an onboarding client SECRET on the az.cmd command line).
+    All of that is deleted: the downlink is public-but-signed or private-endpoint, with no read link and
     no rotation. What remains is the generic, secret-free certificate login the MSP build uses:
 
       * ConvertTo-PimCertificatePem   -- a LocalMachine\My certificate WITH its key as the PEM az expects;

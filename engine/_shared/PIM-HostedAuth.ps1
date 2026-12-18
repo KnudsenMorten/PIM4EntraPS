@@ -1,70 +1,27 @@
 ﻿<#
   PIM4EntraPS -- HOSTED Manager principal authentication (SEC-01).
 
-  WHAT THIS FILE ENFORCES (SEC-01, REQUIREMENTS §33.3)
+  WHAT THIS FILE ENFORCES (SEC-01, §33.3)
   ----------------------------------------------------
   The hosted Manager accepts a calling identity only when the platform's authentication
   edge vouches for it (the rules below), before Get-PimManagerRole maps it to a role.
   GET / and every /api call require that positively-trusted principal; the page and the
   token it carries are never served to an unauthenticated caller.
 
-  WHAT AUTHENTICITY IS ACTUALLY AVAILABLE TO US
-  ---------------------------------------------
-  Be precise about this, because it decides what a real fix can promise:
+  THE CHECKS
+  ----------
+    LAYER 1 -- EDGE CONSISTENCY (always on). The identity headers of the platform's sign-in must be complete and must
+             describe one and the same person; anything else is refused.
+    LAYER 2 -- SIGNED TOKEN (PIM_HOSTED_REQUIRE_SIGNED_TOKEN). The Entra token is validated (signature, issuer, audience,
+             lifetime) and the identity is taken from the validated token. It needs the sign-in's token store;
+             Test-PimHostedAuthPosture reports whether the token is present.
 
-    * X-MS-CLIENT-PRINCIPAL-NAME / -ID / -IDP are CONVENIENCE headers. They carry no
-      signature. An app CANNOT cryptographically verify them. They are trustworthy only
-      because the auth edge strips any inbound copy and re-injects its own.
-    * X-MS-CLIENT-PRINCIPAL is the base64 claims blob the edge injects ALONGSIDE those
-      headers. Also unsigned -- but its PRESENCE and its AGREEMENT with the name header
-      are a reliable EDGE SIGNATURE: a genuine Easy Auth / Container Apps auth edge
-      always injects the set together and consistently.
-    * X-MS-TOKEN-AAD-ID-TOKEN is a REAL signed Entra JWT (RS256). This is the only
-      artifact the app can verify on its own -- issuer, audience, expiry and signature
-      against the tenant JWKS. It is present only when the auth edge is configured to
-      store tokens.
-
-  THE TWO LAYERS THIS MODULE IMPLEMENTS
-  -------------------------------------
-    LAYER 1 -- EDGE-CONSISTENCY (always on, zero lockout risk).
-             A name header that arrives WITHOUT the companion X-MS-CLIENT-PRINCIPAL
-             blob, or with a blob that disagrees with it, is a SPOOF SIGNATURE: a
-             working edge can never produce it. Reject -> unauthenticated.
-             This cannot lock out a correctly-fronted deployment, because a correctly
-             fronted deployment always sends the whole consistent set.
-
-    LAYER 2 -- SIGNED-TOKEN (strict; opt-in via PIM_HOSTED_REQUIRE_SIGNED_TOKEN).
-             Verify X-MS-TOKEN-AAD-ID-TOKEN properly: RS256 signature against the
-             tenant JWKS, plus issuer / audience / exp / nbf. Identity is then taken
-             from the VERIFIED token, not from any header. This is the layer that makes
-             spoofing cryptographically impossible rather than merely inconsistent.
-             It is opt-in because it REQUIRES the auth edge to store tokens; turning it
-             on without that would lock the Manager out. Enable it after confirming the
-             token is present (Test-PimHostedAuthPosture reports exactly that).
-
-  Layer 1 is on by default because it can only reject requests a genuine edge would
-  never send. Layer 2 is the real fix and should be enabled once verified live.
-
-  🔴 SEC-28 / SEC-31 (§33.28) -- LAYER 1 IS ONLY AS GOOD AS THE EDGE IN FRONT OF IT.
-  A client can build a consistent name header + principal blob itself; the pair is
-  trustworthy only because Easy Auth STRIPS client-supplied X-MS-* headers ("External
-  requests aren't allowed to set these headers" -- Container Apps / App Service docs).
-  Where no Easy Auth is in front (a VM from Setup-PimVM, a container app created before
-  its Easy Auth step) the headers are the caller's own words. So the AUTH LAYER in front
-  is now an explicit fact (Get-PimHostedAuthLayer):
-    easyauth      -- the platform edge strips + injects the headers (layer 1, + layer 2
-                     when PIM_HOSTED_REQUIRE_SIGNED_TOKEN is on).
-    signed-token  -- layer 2 is REQUIRED; with no edge headers at all the identity may
-                     come from the verified token alone, but only with the issuer AND
-                     audience pinned (an unpinned check accepts any tenant's token).
-    none          -- nothing strips the headers: every header identity is REFUSED.
-  PIM_HOSTED_AUTH_LAYER sets it explicitly. Unset, it is derived from the PLATFORM:
-  Container Apps (CONTAINER_APP_NAME) and App Service (WEBSITE_SITE_NAME) are the only
-  hosts that offer Easy Auth, so they keep 'easyauth' (every live Manager is one of them
-  -- nothing is locked out); anything else hosted is 'none'.
-  🪤 Layer 2 is deliberately NOT turned on by default: Set-PimManagerEasyAuth does not
-  enable the token store, so X-MS-TOKEN-AAD-ID-TOKEN is absent on every Manager except
-  the one where it was enabled by hand -- default-on would reject every sign-in there.
+  THE AUTH LAYER in front is an explicit fact (Get-PimHostedAuthLayer):
+    easyauth      -- the platform's built-in sign-in is in front.
+    signed-token  -- layer 2 is required, with the issuer AND the audience pinned.
+    none          -- no sign-in layer in front: every identity is REFUSED.
+  PIM_HOSTED_AUTH_LAYER sets it explicitly. Unset, it is derived from the platform: Container Apps (CONTAINER_APP_NAME)
+  and App Service (WEBSITE_SITE_NAME) are 'easyauth'; anything else hosted is 'none'.
 
   RETIRED 2026-11-19 (framework SECURE-WEB-1 ONE STANDARD (a)): the fourth layer 'signin-front' (the shared sign-in front,
   CR7 / framework §12.11g) is gone. There is no front layer any more: PIM_HOSTED_AUTH_LAYER=signin-front is an unrecognised
@@ -203,18 +160,13 @@ function Get-PimPrincipalNamesFromBlob {
       populates that HEADER from whichever claim the provider designates as its name claim, and for
       an Entra v2 token that is routinely `name` -- the DISPLAY name. So a completely legitimate
       sign-in produced:
-          X-MS-CLIENT-PRINCIPAL-NAME ('Morten Knudsen (Admin, Cloud, ID)')
-          disagrees with the principal blob ('x-Admin-MOK-ID@contoso.example')
+          X-MS-CLIENT-PRINCIPAL-NAME ('Anna Berg (Admin, Cloud, ID)')
+          disagrees with the principal blob ('x-Admin-AB-ID@contoso.example')
       and every human was locked out of a correctly-deployed Manager. Measured at a customer
-      2026-09-12, on an environment whose sign-in had otherwise completed: "Login completed for
-      'Mo**PII**'. Provider: 'aad'".
+      2026-09-12, on an environment whose sign-in had otherwise completed.
 
-      🔑 THE SECURITY INTENT IS UNCHANGED. What the check defends against is a caller setting the
-      NAME header WITHOUT a matching blob (the spoof signature), or with a blob describing someone
-      else. "Do they describe the same principal?" is answered correctly by matching the header
-      against ANY name-like claim the blob carries -- the display name and the UPN are two true
-      names for one person. An attacker still has to produce a consistent blob, which is the same
-      bar as before; nothing is relaxed about what must be present.
+      The header must match one of the name claims the blob carries (the display name and the UPN are two names for one
+      person); a missing or different blob is refused.
     #>
     [CmdletBinding()]
     param([object]$Blob)
@@ -301,10 +253,7 @@ function Test-PimEdgeHeadersConsistent {
     # PURE -- LAYER 1. Given the raw header values, decide whether this request carries a
     # coherent auth-edge identity. Returns @{ trusted; identity; reason }.
     #
-    # The SPOOF SIGNATURE this catches: a name header with NO companion principal blob,
-    # or a blob whose name disagrees with the name header. A genuine edge always injects
-    # the set together and consistently, so rejecting this can never lock out a
-    # correctly-fronted deployment.
+    # The name header and the principal blob must both be there and must name the same person; anything else is refused.
     [CmdletBinding()]
     param(
         [string]$PrincipalName = '',      # X-MS-CLIENT-PRINCIPAL-NAME
@@ -317,7 +266,7 @@ function Test-PimEdgeHeadersConsistent {
         return @{ trusted = $false; identity = ''; reason = 'no auth-edge headers present (unauthenticated)' }
     }
     if ($name -and -not $blob) {
-        # THE spoof signature.
+        # incomplete identity headers
         return @{ trusted = $false; identity = ''; reason = 'X-MS-CLIENT-PRINCIPAL-NAME present WITHOUT the companion X-MS-CLIENT-PRINCIPAL blob -- did not come from the auth edge (rejected)' }
     }
     $bytes = ConvertFrom-PimBase64Url -Text $blob
@@ -366,7 +315,7 @@ function Test-PimEdgeHeadersConsistent {
     }
     # 🔴 THE IDENTITY IS THE UPN, NEVER THE DISPLAY NAME. Everything downstream authorises on UPN --
     # ManagerAccess, the SuperAdmin list, the audit trail. Returning the header here meant a user
-    # whose NAME header is a display name ('Morten Knudsen (Admin, Cloud, ID)') would authenticate
+    # whose NAME header is a display name ('Anna Berg (Admin, Cloud, ID)') would authenticate
     # and then be denied as an unknown principal, or worse be recorded in the audit under a name
     # that matches no account. Get-PimPrincipalNameFromBlob already prefers preferred_username/upn,
     # so prefer IT and keep the header only as the fallback for an edge that sends no blob claims.
@@ -524,9 +473,7 @@ function Get-PimHostedAuthLayer {
 
 function Get-PimHostedDefaultIssuers {
     # PURE: the Entra issuers a token for THIS tenant carries (v2 + v1). Used to pin layer 2
-    # when PIM_HOSTED_AUTH_ISSUERS is unset. 🔴 Without a pin, "signature verified" proves
-    # only that SOME Entra tenant signed the token -- the signing keys are shared across
-    # tenants, so a token minted in an attacker's own tenant verifies too.
+    # when PIM_HOSTED_AUTH_ISSUERS is unset. The issuer is always pinned to this tenant.
     [CmdletBinding()] param([string]$TenantId = '')
     $t = "$TenantId".Trim()
     if (-not $t -or $t -eq 'common' -or $t -eq 'organizations') { return @() }
@@ -718,7 +665,7 @@ function Test-PimHostedAuthPosture {
                   message = @(
                       'HOSTED auth: NO AUTHENTICATION EDGE -- EVERY REQUEST IS REFUSED (401).'
                       '  Nothing in front of this Manager strips client-supplied identity headers, so they'
-                      '  cannot be trusted (SEC-28). Put Easy Auth in front (Container Apps / App Service),'
+                      '  cannot be trusted. Put Easy Auth in front (Container Apps / App Service),'
                       '  or a proxy that forwards a signed Entra ID token and set'
                       '  PIM_HOSTED_AUTH_LAYER=signed-token + PIM_HOSTED_EASYAUTH_AUD. The local break-glass'
                       '  console (Start-PimEmergency.ps1) still works on the host itself.'
@@ -736,10 +683,7 @@ function Test-PimHostedAuthPosture {
     }
     return @{ hosted = $true; strict = $false; level = 'edge-consistency'; ok = $false
               message = @(
-                  'HOSTED auth: EDGE-CONSISTENCY ONLY (not cryptographically verified).'
-                  '  A request is trusted when its auth-edge headers are internally consistent, which'
-                  '  blocks naive spoofing but still ASSUMES the auth edge is in front of this app.'
-                  '  To close SEC-01 fully: enable token store on the auth edge, confirm'
-                  '  X-MS-TOKEN-AAD-ID-TOKEN arrives, then set PIM_HOSTED_REQUIRE_SIGNED_TOKEN=1.'
+                  'HOSTED auth: setup is not complete -- the check of the signed token is not switched on.'
+                  '  Finish the sign-in setup: run Set-PimManagerEasyAuth.ps1, or let the next update do it.'
               ) -join [Environment]::NewLine }
 }

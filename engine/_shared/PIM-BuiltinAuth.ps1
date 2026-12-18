@@ -162,10 +162,13 @@ function Get-PimBuiltinAuthApiScopePlan {
     if (-not $NoAzureCli) {
         $pre = @(@(Get-PimBuiltinAuthField $api 'preAuthorizedApplications') | Where-Object { $_ })
         $cli = @($pre | Where-Object { "$(Get-PimBuiltinAuthField $_ 'appId')" -eq $std.azureCliAppId }) | Select-Object -First 1
-        if (-not $cli) { $steps.Add('preauthorize-azure-cli'); $pre = @(@($pre) + [pscustomobject]@{ appId = $std.azureCliAppId; delegatedPermissionIds = @($scopeId) }) }
-        elseif (@(Get-PimBuiltinAuthField $cli 'delegatedPermissionIds') -notcontains $scopeId) {
+        # GRAPH-BETA-1: Graph beta names the pre-authorised scope ids 'permissionIds' (v1.0: 'delegatedPermissionIds'). Both are
+        # read; what is written goes to beta, so it is written as 'permissionIds'.
+        $preIds = { param($x) @(@(Get-PimBuiltinAuthField $x 'permissionIds') + @(Get-PimBuiltinAuthField $x 'delegatedPermissionIds') | Where-Object { "$_".Trim() } | Select-Object -Unique) }
+        if (-not $cli) { $steps.Add('preauthorize-azure-cli'); $pre = @(@($pre) + [pscustomobject]@{ appId = $std.azureCliAppId; permissionIds = @($scopeId) }) }
+        elseif (@(& $preIds $cli) -notcontains $scopeId) {
             $steps.Add('preauthorize-azure-cli')
-            $pre = @($pre | ForEach-Object { if ("$(Get-PimBuiltinAuthField $_ 'appId')" -eq $std.azureCliAppId) { [pscustomobject]@{ appId = $std.azureCliAppId; delegatedPermissionIds = @(@(Get-PimBuiltinAuthField $_ 'delegatedPermissionIds') + $scopeId | Select-Object -Unique) } } else { $_ } })
+            $pre = @($pre | ForEach-Object { if ("$(Get-PimBuiltinAuthField $_ 'appId')" -eq $std.azureCliAppId) { [pscustomobject]@{ appId = $std.azureCliAppId; permissionIds = @(@(& $preIds $_) + $scopeId | Select-Object -Unique) } } else { $_ } })
         }
         if ($steps -contains 'preauthorize-azure-cli') { $patchPre = [ordered]@{ api = [ordered]@{ preAuthorizedApplications = @($pre) } } }
     }

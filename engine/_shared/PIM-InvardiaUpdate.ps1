@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   §95.4 -- the Pro UPDATE CLIENT: a Pro install takes its updates from Invardia's update platform, and claims the
-  install key that authorises it. Contract: Invardia docs/design/PRO-UPDATE-PLATFORM.md §10-11 (FROZEN 2026-10-04).
+  install key that authorises it. Contract: Invardia's Pro update platform (FROZEN 2026-10-04).
 
 .DESCRIPTION
   CLAIM  (job 'install-key', feature 'updates.invardia') when this install has no install key:
@@ -203,14 +203,14 @@ function Select-PimInvardiaRingOrPatch {
     $pOk = [bool]($Patch -and $Patch.ok)
     $run = "$RunningVersion".Trim()
     $toPatch = { param($why) @{ outcome = 'patch'; v = $Patch.verified
-        reason = "$why -- takes the image-only patch $($Patch.verified.version) of the running $($Patch.patchOf) instead (IMAGE-PATCH-FOR-RUNNING-CODE-1: signed, patchOf $($Patch.patchOf), the same code with new Microsoft base images; no schema step)" } }
+        reason = "$why -- takes the image-only patch $($Patch.verified.version) of the running $($Patch.patchOf) instead (signed, patchOf $($Patch.patchOf), the same code with new Microsoft base images; no schema step)" } }
     $withP = { param($r) if ($Patch -and $Patch.offered -and -not $Patch.ok) { "$r -- $($Patch.reason)" } else { $r } }
     if ($SecurityOnly) {
         $hpre = 'this environment is HELD (PIM_UPDATE_HOLD=1)'
         if (-not $v.hold -and (Test-PimInvardiaPatchIsImageOnly -Running $run -Target $v.version)) {
-            return @{ outcome = 'ring'; v = $v; reason = "$($v.reason) -- $hpre -- the security patch $($v.version) is applied anyway (SEC-LANE-1); feature releases stay held" }
+            return @{ outcome = 'ring'; v = $v; reason = "$($v.reason) -- $hpre -- the security patch $($v.version) is applied anyway; feature releases stay held" }
         }
-        if ($pOk) { return (& $toPatch "$hpre -- $RingLabel's $($v.version) is a feature release and stays held (SEC-LANE-1)") }
+        if ($pOk) { return (& $toPatch "$hpre -- $RingLabel's $($v.version) is a feature release and stays held") }
         return @{ outcome = 'hold'; v = $v; reason = (& $withP "$hpre -- $RingLabel's $($v.version) is not an image-only security patch of the running $(if ($run) { $run } else { '(unknown)' }); feature releases stay held, nothing moves") }
     }
     if ($v.hold) {
@@ -223,7 +223,7 @@ function Select-PimInvardiaRingOrPatch {
         return @{ outcome = 'attention'; v = $v; reason = (& $withP "$($v.reason) -- $($mj.reason)") }
     }
     if ($AppliedSequence -gt 0 -and $v.sequence -eq $AppliedSequence -and $run -match '^\d+\.\d+\.\d+\.\d+$' -and (Compare-PimReleaseVersion $v.version $run) -le 0) {
-        $why = "$($v.reason) -- at the sequence already applied ($AppliedSequence), $($v.version) is not newer than the running image patch ${run}: nothing moves (IMAGE-PATCH-FOR-RUNNING-CODE-1 point 4)"
+        $why = "$($v.reason) -- at the sequence already applied ($AppliedSequence), $($v.version) is not newer than the running image patch ${run}: nothing moves"
         if ($pOk) { return (& $toPatch $why) }
         return @{ outcome = 'ahead'; v = $v; reason = (& $withP $why) }
     }
@@ -234,153 +234,16 @@ function Select-PimInvardiaRingOrPatch {
     $signedRollback = Test-PimInvardiaSignedRollback -Manifest $v.manifest -Sequence $v.sequence -AppliedSequence $AppliedSequence
     if ("$HighestKnownVersion".Trim() -and (Compare-PimReleaseVersion $v.version "$HighestKnownVersion".Trim()) -lt 0 -and -not $signedRollback -and -not $AllowDowngrade) {
         $why = "$($v.reason) -- this environment already runs $("$HighestKnownVersion".Trim()), newer than $RingLabel approves: nothing to fetch"
-        if ($AppliedSequence -gt 0 -and $v.sequence -gt $AppliedSequence) { $why = "$why (a higher sequence without the signed rollback mark is not a rollback -- ROLLBACK-MARK-1: it stays put)" }
+        if ($AppliedSequence -gt 0 -and $v.sequence -gt $AppliedSequence) { $why = "$why (a higher sequence without the signed rollback mark is not a rollback -- it stays put)" }
         if ($pOk) { return (& $toPatch $why) }
         return @{ outcome = 'ahead'; v = $v; reason = (& $withP $why) }
     }
     return @{ outcome = 'ring'; v = $v; reason = $v.reason }
 }
 
-# ---- UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04; SI's reviews refined it the same day) -----------------------------
-# invardia.com answers an update call during its own deploy with 503 + Retry-After: 30, and a rate limit with 429 + Retry-After.
-# Every PIM call to Invardia's update platform (manifest pull, /head, /signal, the Community channel, the archive download,
-# the install-key claim) on 503 / 429:
-#   * Retry-After <= 120 s (delay-seconds, or an IMF-fixdate HTTP date -- both RFC 9110 forms) -> wait it (30 s when the header
-#     is missing) and ask again, 3 attempts in all;
-#   * Retry-After  > 120 s ("slow down", e.g. a 429 saying 3600) OR UNPARSABLE (made precise 2026-12-04: "never a guessed
-#     default") -> give up THIS check at once; the next scheduled check asks;
-#   * then give up for this check as before -- and the check makes NO further Invardia call (busy = $true).
-# No retry (one call, its answer final) on: the 15-minute quick check's first call, a job-start wake-up check, and a "Run now"
-# started by a person. The nightly full run's calls DO wait and ask again (a miss costs a whole night).
-# PIM's earlier UPD-RETRY (no answer / 502 / 504) stays, on the same 3-attempt, 30 s footing (no header to read there).
-$script:PimInvardiaRetryMaxAttempts = 3
-$script:PimInvardiaRetryDefaultSec = 30
-$script:PimInvardiaRetryCapSec = 120
+# ---- UPDATE-RETRY-AFTER-1: the wait-and-ask-again rule lives in PIM-InvardiaRetry.ps1 (shared with the installer) ------------
+. (Join-Path $PSScriptRoot 'PIM-InvardiaRetry.ps1')
 
-function Get-PimInvardiaAnswerField {
-    <# PURE. One field of a seam's answer (hashtable or object); $null when absent. #>
-    param([AllowNull()][object]$Answer, [Parameter(Mandatory)][string]$Name)
-    if ($null -eq $Answer) { return $null }
-    if ($Answer -is [System.Collections.IDictionary]) { if ($Answer.Contains($Name)) { return $Answer[$Name] }; return $null }
-    $pr = $Answer.PSObject.Properties[$Name]; if ($pr) { return $pr.Value }
-    return $null
-}
-
-function Get-PimInvardiaRetryAfterSeconds {
-    <#
-      PURE. Framework UPDATE-RETRY-AFTER-1 (made precise 2026-12-04: "Retry-After is read in BOTH RFC 9110 forms - delay-seconds
-      or an IMF-fixdate HTTP-date (converted to seconds from now); a value over 120 s, or unparsable, = give up this check and
-      try at the next run (never a guessed default)"). The Retry-After header value -> whole seconds (>= 0); -1 when the
-      header is MISSING (empty); -2 when it is there but UNPARSABLE (Get-PimInvardiaRetryStep gives up the check on -2).
-      Both forms of RFC 9110: delay-seconds (ANY run of digits; a huge value is capped at [int]::MaxValue, so it gives up at
-      once) and an HTTP date in the exact IMF-fixdate form ('Fri, 04 Dec 2026 10:00:30 GMT', format 'r'; no loose parsing;
-      a date in the past = 0). A [TimeSpan] (PowerShell 7's typed header) is read too. A READ 0 (or a past date) waits the
-      30 s floor in the step -- a value was given, so that is a floor against a zero-second loop, not a guessed default.
-    #>
-    param([AllowNull()][object]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
-    if ($null -eq $Value) { return -1 }
-    if ($Value -is [TimeSpan]) { $ts = [Math]::Ceiling($Value.TotalSeconds); if ($ts -ge [int]::MaxValue) { return [int]::MaxValue }; return [int][Math]::Max(0, $ts) }
-    $t = "$(@($Value)[0])".Trim()
-    if (-not $t) { return -1 }
-    if ($t -match '^\d+$') {
-        $big = [decimal]0
-        if (-not [decimal]::TryParse($t, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$big) -or $big -ge [int]::MaxValue) { return [int]::MaxValue }
-        return [int]$big
-    }
-    $d = [datetimeoffset]::MinValue
-    if ([datetimeoffset]::TryParseExact($t, 'r', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) {
-        $s = [Math]::Ceiling(($d.UtcDateTime - $NowUtc.ToUniversalTime()).TotalSeconds)
-        if ($s -ge [int]::MaxValue) { return [int]::MaxValue }
-        return [int][Math]::Max(0, $s)
-    }
-    return -2   # there, but neither delay-seconds nor an IMF-fixdate: UNPARSABLE (UPDATE-RETRY-AFTER-1: give up this check)
-}
-
-function Get-PimInvardiaRetryStep {
-    <#
-      PURE. After attempt -Attempt (1-based) answered -Status with -RetryAfter: ask again? Returns @{ again; waitSec; busy;
-      giveUp; line }:
-        busy    = the answer was 503 / 429 (the check then makes no further Invardia call)
-        giveUp  = '' (asked again, or nothing to retry) | 'no-retry' (this check makes one call) | 'attempts' (3 asked) |
-                  'slow-down' (Retry-After above 120 s: never asked sooner than the next scheduled check)
-      Only 503 / 429 (Retry-After) are asked again -- and, with -RetryNoAnswer (the manifest pull and the Community pull, PIM's
-      UPD-RETRY of 2026-11-03), also 0 / 502 / 504 (no answer); every other answer is final.
-    #>
-    param([int]$Status, [AllowNull()][object]$RetryAfter, [int]$Attempt = 1, [bool]$Retry = $true, [bool]$RetryNoAnswer = $false,
-          [int]$MaxAttempts = $script:PimInvardiaRetryMaxAttempts, [int]$CapSec = $script:PimInvardiaRetryCapSec,
-          [int]$DefaultSec = $script:PimInvardiaRetryDefaultSec, [datetime]$NowUtc = [datetime]::UtcNow)
-    $busy = ($Status -eq 503 -or $Status -eq 429)
-    $transport = ($RetryNoAnswer -and ($Status -eq 0 -or $Status -eq 502 -or $Status -eq 504))
-    $res = @{ again = $false; waitSec = 0; busy = $busy; giveUp = ''; line = '' }
-    if (-not $busy -and -not $transport) { return $res }
-    $ra = Get-PimInvardiaRetryAfterSeconds -Value $RetryAfter -NowUtc $NowUtc
-    $what = $(if ($busy) { "HTTP $Status" } elseif ($Status -eq 0) { 'no answer' } else { "HTTP $Status" })
-    if ($busy -and $ra -gt $CapSec) {
-        $res.giveUp = 'slow-down'
-        $res.line = "Invardia asked to wait $ra s ($what, above $CapSec s) -- not asked again in this check; the next scheduled check asks"
-        return $res
-    }
-    if ($busy -and $ra -eq -2) {
-        # UPDATE-RETRY-AFTER-1 (precise 2026-12-04): an UNPARSABLE Retry-After gives up this check -- never a guessed 30 s
-        $res.giveUp = 'slow-down'
-        $res.line = "Invardia asked to wait with a Retry-After that cannot be read ($what) -- not asked again in this check; the next scheduled check asks"
-        return $res
-    }
-    if (-not $Retry) { $res.giveUp = 'no-retry'; $res.line = "Invardia answered $what -- this check asks once; the next check asks again"; return $res }
-    if ($Attempt -ge $MaxAttempts) { $res.giveUp = 'attempts'; $res.line = "Invardia answered $what $Attempt times -- given up for this check"; return $res }
-    $res.again = $true
-    $res.waitSec = $(if ($ra -gt 0) { $ra } else { $DefaultSec })   # missing = 30 s (the rule); a read 0 / a past date = the 30 s floor
-    $res.line = "Invardia answered $what -- asking again in $($res.waitSec) s (attempt $($Attempt + 1) of $MaxAttempts)"
-    return $res
-}
-
-function Invoke-PimInvardiaRetry {
-    <#
-      Runs -Call { } (-> an answer with 'status' and, when the server sent one, 'retryAfter') under UPDATE-RETRY-AFTER-1.
-      -Sleep { param($Seconds) } is the seam (default Start-Sleep). Returns @{ answer; attempts; busy; giveUp; waits; line }.
-      Never throws for a throwing -Call: that is status 0 ('the request failed').
-    #>
-    param([Parameter(Mandatory)][scriptblock]$Call, [bool]$Retry = $true, [bool]$RetryNoAnswer = $false, [scriptblock]$Sleep, [string]$What = 'the call')
-    $attempt = 0; $waits = New-Object System.Collections.Generic.List[int]; $step = $null; $ans = $null; $seenBusy = $false
-    while ($true) {
-        $attempt++
-        try { $ans = & $Call } catch { $ans = @{ status = 0; body = $null; error = 'the request failed'; reason = 'Invardia could not be reached: the request failed' } }
-        $st = 0; try { $st = [int](Get-PimInvardiaAnswerField $ans 'status') } catch { $st = 0 }
-        # once a 503 / 429 was met in this check it STAYS busy: a later no-answer / 502 / 504 is not asked again
-        $step = Get-PimInvardiaRetryStep -Status $st -RetryAfter (Get-PimInvardiaAnswerField $ans 'retryAfter') -Attempt $attempt -Retry $Retry -RetryNoAnswer ($RetryNoAnswer -and -not $seenBusy)
-        if ($step.busy) { $seenBusy = $true }
-        # a later answer that is not a success keeps the check busy (no further Invardia call); a success clears it
-        if ($seenBusy -and -not ($st -ge 200 -and $st -lt 400)) { $step.busy = $true }
-        if (-not $step.again) { break }
-        $waits.Add([int]$step.waitSec)
-        Write-Verbose "$What`: $($step.line)"
-        if ($step.waitSec -gt 0) { if ($Sleep) { & $Sleep $step.waitSec } else { Start-Sleep -Seconds $step.waitSec } }
-    }
-    return @{ answer = $ans; attempts = $attempt; busy = [bool]$step.busy; giveUp = "$($step.giveUp)"; waits = $waits.ToArray(); line = "$($step.line)" }
-}
-
-function Get-PimInvardiaRetryAfterHeader {
-    <#
-      The Retry-After header of a web answer or of a failed request's response, as text ('' = none). Windows PowerShell 5.1
-      (WebHeaderCollection / HttpWebResponse) and PowerShell 7 (HttpResponseHeaders, its typed RetryAfter) both. Never throws.
-    #>
-    param([AllowNull()][object]$Response)
-    if ($null -eq $Response) { return '' }
-    try {
-        $h = $Response.Headers
-        if ($null -eq $h) { return '' }
-        $typed = $null; try { if ($h.PSObject.Properties['RetryAfter']) { $typed = $h.RetryAfter } } catch { $typed = $null }
-        if ($null -ne $typed) {
-            if ($null -ne $typed.Delta) { return "$([int][Math]::Ceiling($typed.Delta.TotalSeconds))" }
-            if ($null -ne $typed.Date) { return $typed.Date.UtcDateTime.ToString('r', [Globalization.CultureInfo]::InvariantCulture) }
-        }
-        $v = $null
-        if ($h -is [System.Collections.IDictionary]) { if ($h.Contains('Retry-After')) { $v = $h['Retry-After'] } }
-        else { try { $v = $h['Retry-After'] } catch { $v = $null } }
-        if ($null -ne $v) { return "$(@($v)[0])".Trim() }
-    } catch { }
-    return ''
-}
 # ---- framework 8.18 UPDATE-NOW -- the signal (PIM-UpdateNow.ps1 decides what it means) ------------------------------
 # GET <base>/api/updates/pim-manager/signal?ring=N, the SAME install key header as the manifest pull, If-None-Match with
 # the ETag of the last answer. 200 { updateNow; version; raisedAt; by; scope } + ETag, 304 unchanged. Never throws.
@@ -425,7 +288,7 @@ function Invoke-PimInvardiaUpdateSignal {
     return $a
 }
 
-# ---- UPDATE-NOW-HEAD (Invardia 2026-11-03, Invardia DESIGN 12 "Quicker updates") -- the quick check ------------------
+# ---- UPDATE-NOW-HEAD (Invardia 2026-11-03, "Quicker updates") -- the quick check ------------------
 # POST <base>/api/updates/pim-manager/head, the SAME install key header (+ X-Invardia-Install-Id) and the SAME licence text as
 # the manifest pull, body { kind; licence; ring }. 200 { version; sequence; wave?; expedite? }; refusals as the manifest pull
 # (401 / 403 / 422); 404 = an older Invardia without /head (PIM-UpdateNow.ps1 then asks GET /signal). Writes nothing at
@@ -558,7 +421,7 @@ function Resolve-PimInvardiaRingAuthority {
     if ($st -eq 200) {
         $rv = Get-PimInvardiaAnswerField $b 'ring'
         $rn = -1
-        # RING-AUTHORITY-1 4(c): `ring` is always a JSON NUMBER 0-3; text counts as malformed (review of 3.1.82, lupd round 3; as
+        # RING-AUTHORITY-1 4(c): `ring` is always a JSON NUMBER 0-3; text counts as malformed (as
         # EPS). The JSON paths here (ConvertFrom-Json in Invoke-PimInvardiaHeadHttp / Invoke-PimLicenceHttp) give an integer as
         # [int] (Windows PowerShell 5.1) or [long] (PowerShell 7); a fraction (1.5, and 2.0 too) comes back as [decimal] (5.1)
         # or [double] (7) -- so ONLY [int] / [long] in 0..3 is a ring: '1', ' 2 ', 1.5 and 2.0 are all malformed.
@@ -572,7 +435,7 @@ function Resolve-PimInvardiaRingAuthority {
         # MALFORMED answer -- doubt = nothing changes: no update, NO fallback to the own ring, NO second call; said, and asked
         # again on the next run.
         $res.malformed = $true
-        # the server's raw value is never echoed (review of 3.1.82, lupd round 3): only what KIND of value it was
+        # the server's raw value is never echoed: only what KIND of value it was
         $rvKind = $(if ($null -eq $rv) { 'no ring' } elseif ($rv -is [string]) { 'a text value' } elseif ($rv -is [int] -or $rv -is [long]) { 'a number outside 0-3' }
                     elseif ($rv -is [double] -or $rv -is [decimal] -or $rv -is [single]) { 'a fractional number' } else { 'a value of another type' })
         $res.line = "update ring: Invardia's head answer named no usable ring ($rvKind) -- a malformed answer: nothing changes this run (no update, no fallback to the own ring); asked again on the next run"
@@ -605,7 +468,7 @@ function Resolve-PimInvardiaRingAuthority {
     if (-not $repeat -or $own -lt 0 -or $h.busy) { return $res }
     $h2 = Invoke-PimInvardiaUpdateHead @common -Ring $own -Retry $Retry
     $res.head = $h2; $res.calls += [int]$h2.attempts; $res.busy = [bool]$h2.busy
-    # the repeat counts refusals exactly as the first call (review of 3.1.82, lupd round 3): anything that is not 2xx and not
+    # the repeat counts refusals exactly as the first call: anything that is not 2xx and not
     # "Invardia not reached" (0, 408, 429, 5xx) is a refusal -- 404 and a second 409 / 422 included; nothing is pulled
     $st2 = [int]$h2.status
     if ($st2 -eq 429) {
@@ -819,7 +682,7 @@ function Invoke-PimCommunityConnectHttp {
     } catch {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
         $b = $null; try { $t = "$($_.ErrorDetails.Message)".Trim(); if ($t.StartsWith('{')) { $b = $t | ConvertFrom-Json } } catch { $b = $null }
-        # 3.1.88 review A + B: the Retry-After header rides along (as every other Invardia seam), so UPDATE-RETRY-AFTER-1 can
+        # the Retry-After header rides along (as every other Invardia seam), so UPDATE-RETRY-AFTER-1 can
         # give up at once on a value over 120 s or an unreadable one -- without it every 503 / 429 read as "missing" (30 s)
         $ra = ''; try { $ra = Get-PimInvardiaRetryAfterHeader -Response $_.Exception.Response } catch { $ra = '' }
         return @{ status = $code; body = $b; error = ((("$($_.Exception.Message)") -split "`n")[0]); retryAfter = $ra }
@@ -1150,9 +1013,9 @@ function Test-PimUpdateMajorJump {
     if ("$Target".Trim() -notmatch '^(\d+)\.') { return @{ ok = $false; reason = "the target version '$Target' is not a release version" } }
     $tm = [int]$Matches[1]
     if ($tm -le $rm) { return @{ ok = $true; reason = '' } }
-    if ($rm -lt 3) { return @{ ok = $true; reason = "$RunningVersion -> ${Target}: the move from 2.x to 3.x is allowed (PUB-8)" } }
+    if ($rm -lt 3) { return @{ ok = $true; reason = "$RunningVersion -> ${Target}: the move from 2.x to 3.x is allowed" } }
     if ($AllowMajor) { return @{ ok = $true; reason = "$RunningVersion -> ${Target}: a major jump, allowed by PIM_UPDATE_ALLOW_MAJOR=1" } }
-    return @{ ok = $false; reason = ("$RunningVersion -> $Target is a MAJOR jump -- refused (framework PUB-8: a new major is a new generation that " +
+    return @{ ok = $false; reason = ("$RunningVersion -> $Target is a MAJOR jump -- refused (a new major is a new generation that " +
                                     'can break; only the owner plans it). Nothing moved. To take it on purpose, set PIM_UPDATE_ALLOW_MAJOR=1 on the update job for one run.') }
 }
 
@@ -1213,7 +1076,9 @@ function Get-PimInvardiaCommunityTarget {
           # patch taken). Sent as ?runningVersion=; an offered `imagePatch` is taken only when the ring's version may not be.
           [AllowEmptyString()][AllowNull()][string]$PatchRunningVersion = '',
           # SEC-LANE-HOLD-1: the environment is HELD -- take only an image-only patch of the running version (Select-PimInvardiaRingOrPatch)
-          [switch]$SecurityOnly)
+          [switch]$SecurityOnly,
+          # UPDATES-SWITCH-WORKS-1: { param($Version) } $false = this version is not installed in this run -- named, its archive not fetched
+          [AllowNull()][scriptblock]$FetchWhen = $null)
     $res = @{ ok = $false; version = ''; sequence = 0; hold = $false; reason = ''; contextPath = ''; ahead = $false; attention = $false; noKey = $false
               wave = ''; manifestVersion = ''; served = $false; busy = $false; imagePatch = $false; patchOf = ''; manifest = $null }
     $ringN = -1
@@ -1243,6 +1108,7 @@ function Get-PimInvardiaCommunityTarget {
     $res.manifest = $v.manifest   # COMMUNITY-IMAGE-PATCH-1 (b): the verified manifest taken (the ring's or the image patch's) -> the update job's image-only decision (one rule with Pro)
     $res.version = $v.version
     if ("$LastBuiltVersion".Trim() -eq $v.version) { $res.ok = $true; $res.reason = "$($v.reason) -- already built here"; return $res }
+    if ($FetchWhen -and -not (& $FetchWhen "$($v.version)" $v)) { $res.ok = $true; $res.reason = "$($v.reason) -- its archive is not fetched"; return $res }
     $zip = Join-Path $WorkDir ("$($script:PimInvardiaProduct)-community-$($v.version).zip")
     $ctx = Join-Path $WorkDir ("pim-src-$($v.version).tar.gz")
     try {
@@ -1285,7 +1151,7 @@ function Get-PimHybridWorkerUpdateTarget {
     if (-not "$($eff.ring)" -and "$key".Trim()) {
         return @{ ok = $false; version = ''; sequence = 0; hold = $false; contextPath = ''; ahead = $false; attention = $true; noKey = $false; noRing = $true
                   wave = ''; manifestVersion = ''; served = $false; busy = $false; imagePatch = $false; patchOf = ''; manifest = $null; ring = ''; ringSource = ''
-                  reason = "no update ring from Invardia yet: the PIM store holds no ring for this install (UpdateState, written by the install's updater from Invardia's record) -- the worker's own ring$(if ("$($eff.workerRing)") { " ($($eff.workerRing), worker.json)" }) is never used (RING-AUTHORITY-1); nothing is pulled, the running version stays; asked again on the next daily run" }
+                  reason = "no update ring from Invardia yet: the PIM store holds no ring for this install (UpdateState, written by the install's updater from Invardia's record) -- the worker's own ring$(if ("$($eff.workerRing)") { " ($($eff.workerRing), worker.json)" }) is never used; nothing is pulled, the running version stays; asked again on the next daily run" }
     }
     $applied = 0
     if ($State -and "$($State.ring)".Trim() -eq "$($eff.ring)") { [void][int]::TryParse("$($State.sequence)", [ref]$applied) }
@@ -1293,7 +1159,19 @@ function Get-PimHybridWorkerUpdateTarget {
     $a = @{ Http = $Http; InstallKey = $key; InstallId = $iid; LicenceText = $lic; BaseUrl = $base; AppliedSequence = $applied; RunningVersion = $run
             LastBuiltVersion = $run; HighestKnownVersion = $run; Ring = "$($eff.ring)"; TrustedKeys = $TrustedKeys; WorkDir = $WorkDir; AllowMajor = $AllowMajor }
     if ($Download) { $a['Download'] = $Download }
+    # UPDATES-SWITCH-WORKS-1 (3.1.97): the customer's updates switch stops the worker's own code too. It still follows the version the
+    # installation itself runs (UpdateState.runningVersion: an update that was finished there is finished here). Not read = no new version.
+    if (-not (Get-Command Get-PimUpdateSwitchState -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-UpdateNow.ps1') }
+    # UPDATES-SWITCH-SECURITY-1: only a MARKED off counts; a security release (lane of the VERIFIED manifest) is never stopped
+    $hwSw = Get-PimUpdateSwitchState -Read { & $GetSetting 'FeatureGates' } -ReadMarks { & $GetSetting (Get-PimUpdateSwitchMarkSetting) } -Sleep { param($s) }
+    $hwInst = "$(Get-PimInvardiaAnswerField $us 'runningVersion')".Trim()
+    $hwStop = { param($v, $vm) (Get-PimUpdateSwitchDecision -State $hwSw -TargetVersion "$v" -RunningVersion $run -BegunVersion $hwInst -Lane (Get-PimUpdateManifestLane -Verified $vm -Version "$v")).stop }
+    $a['FetchWhen'] = { param($v, $vm) -not (& $hwStop $v $vm) }
     $t = Get-PimInvardiaUpdateTarget @a
+    if ($t.ok -and "$($t.version)" -and -not $t.ahead) {
+        $hwD = Get-PimUpdateSwitchDecision -State $hwSw -TargetVersion "$($t.version)" -RunningVersion $run -BegunVersion $hwInst -Lane (Get-PimUpdateManifestLane -Verified $t.manifest -Version "$($t.version)")
+        if ($hwD.stop) { $t.version = ''; $t.contextPath = ''; $t.hold = $true; $t.reason = $hwD.text }
+    }
     if ($t -is [hashtable]) { $t['ring'] = "$($eff.ring)"; $t['ringSource'] = "$($eff.source)" }
     else { $t | Add-Member -NotePropertyName ring -NotePropertyValue "$($eff.ring)" -Force; $t | Add-Member -NotePropertyName ringSource -NotePropertyValue "$($eff.source)" -Force }
     return $t
@@ -1456,7 +1334,9 @@ function Get-PimInvardiaUpdateTarget {
           # field is left out and no patch is taken). The cloud updater passes it; the hybrid worker does not (it runs no image).
           [AllowEmptyString()][AllowNull()][string]$PatchRunningVersion = '',
           # SEC-LANE-HOLD-1: the environment is HELD -- take only an image-only patch of the running version (Select-PimInvardiaRingOrPatch)
-          [switch]$SecurityOnly)
+          [switch]$SecurityOnly,
+          # UPDATES-SWITCH-WORKS-1: { param($Version) } $false = this version is not installed in this run -- named, its archive not fetched
+          [AllowNull()][scriptblock]$FetchWhen = $null)
     # PIM 100.158 / framework 12.11e CR3: wave = the wave name from the SIGNED manifest ('' = served outside any wave);
     # manifestVersion = the version that signed manifest names (also on a hold / ahead / already-built answer). served = a
     # manifest (or a 204 "nothing released") was VERIFIED this run -- only then is the wave recorded.
@@ -1511,6 +1391,7 @@ function Get-PimInvardiaUpdateTarget {
     $res.manifest = $v.manifest   # the verified manifest TAKEN (the ring's or the image patch's) -> the update job's image-only decision
     $res.version = $v.version
     if ("$LastBuiltVersion".Trim() -eq $v.version) { $res.ok = $true; $res.reason = "$($v.reason) -- already built here"; return $res }
+    if ($FetchWhen -and -not (& $FetchWhen "$($v.version)" $v)) { $res.ok = $true; $res.reason = "$($v.reason) -- its archive is not fetched"; return $res }
     $zip = Join-Path $WorkDir ("$($script:PimInvardiaProduct)-src-$($v.version).zip")
     $ctx = Join-Path $WorkDir ("pim-src-$($v.version).tar.gz")
     try {

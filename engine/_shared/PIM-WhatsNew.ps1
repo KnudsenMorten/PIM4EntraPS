@@ -41,8 +41,11 @@ function Get-PimWhatsNewAnswer {
     if (Test-Path -LiteralPath $Dir -PathType Container) {
         foreach ($f in @(Get-ChildItem -LiteralPath $Dir -File -Filter '*.json' | Sort-Object Name)) {
             if ($f.Name -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]{1,30})?\.json$') { continue }
+            # NO-FOURPART-1 (owner 2026-12-15): a release a person reads about has three parts -- a four-part file is never shown
+            if ($f.Name -match '^\d+\.\d+\.\d+\.\d+\.json$') { continue }
             $t = ([IO.File]::ReadAllText($f.FullName)).TrimStart([char]0xFEFF).Trim()
-            try { $null = $t | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            $wo = $null; try { $wo = $t | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if ("$($wo.version)" -match '^\d+\.\d+\.\d+\.\d+$') { continue }
             if (-not $t.StartsWith('{')) { continue }
             $parts.Add($t)
         }

@@ -2,7 +2,7 @@
   PIM4EntraPS -- sync-automateit core (controlled container/VM auto-update).
 
   The PURE, fully-testable decision core behind the container/VM auto-update path
-  (REQUIREMENTS.md sec.1 Hosting/Runtime + sec.2 Containers).
+  (PIM sec.1 Hosting/Runtime + sec.2 Containers).
   No az calls, no HTTP, no PowerShell modules here -- this file only DECIDES. The thin
   STANDALONE orchestrators (tools/setup/Invoke-PimSyncAutomateIT.ps1 roll-only, and
   tools/setup/Invoke-PimUpdate.ps1 full lifecycle) feed it the facts (current deployed
@@ -89,7 +89,7 @@ function Compare-PimSemVer {
 # ---- "should we update?" --------------------------------------------------
 function Test-PimSyncUpdateNeeded {
     <#
-      Core gate (REQUIREMENTS sec.6: "only update when a newer pinned version exists").
+      Core gate (PIM sec.6: "only update when a newer pinned version exists").
       Update is needed ONLY when Latest is a VALID semver STRICTLY newer than Current.
       Equal, older, or unparseable Latest => no update (safe default).
         -PinnedTag : optional hard pin. If set, we only ever move TO this exact tag, and

@@ -2,7 +2,7 @@
   "schema": "invardia.image-map/1",
   "product": "pim-manager",
   "job": { "name": "caj-pim-image-patch", "identity": "id-pim-updater" },
-  "tool": { "version": "0.2.21" },
+  "tool": { "version": "1.1.0" },
   "archive": { "name": "pim-manager-src-{version}.zip", "root": "pim-manager-src-{version}", "mount": { "community": "SOLUTIONS/PIM4EntraPS" } },
   "components": [
     { "component": "pim-manager", "kind": "mixed", "dockerfile": "SOLUTIONS/PIM4EntraPS/tools/pim-manager/Dockerfile", "context": ".",
@@ -24,7 +24,8 @@
         { "name": "ca-pim-dbinit", "kind": "job" },
         { "name": "caj-pim-dbinit", "kind": "job" },
         { "name": "caj-pim-wake", "kind": "job" },
-        { "name": "caj-pim-support-query", "kind": "job" }
+        { "name": "caj-pim-support-query", "kind": "job" },
+        { "name": "caj-pim-image-patch", "kind": "job" }
       ] }
   ],
   "proofJobMayStart": false,

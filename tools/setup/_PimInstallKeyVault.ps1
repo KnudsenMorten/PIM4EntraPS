@@ -6,6 +6,9 @@
   Install-PimManager.ps1 runs Invoke-PimInstallKeyVault after the deploy, the licence and the support access: ONE step,
   'install-keyvault' -- the install's own vault (Standard, RBAC, soft delete 90 days, purge protection; private on a
   private install, framework installer rule 11), the place PIM's secrets go (SEC-10). No key, no role on a key.
+  UPDATER-VAULT-RIGHT-1 (3.1.97, owner decision b8d8bc2c): the same step gives the updater's identity id-pim-updater ONE right, Key
+  Vault Secrets Officer on that one vault, and reads it back. The updater never grants a role itself; an install made before
+  this gets the right from Invardia support (Move-PimSecretsToKeyVault.ps1 -GrantOnly).
   The sign-in is Microsoft's built-in sign-in (the deploy's 'easyauth' step). The shared sign-in front is RETIRED
   (framework SECURE-WEB-1 ONE STANDARD (a), owner 2026-11-14 / 2026-11-19): nothing here installs, builds or moves to it.
   This file replaces tools/setup/_PimInstallSigninFront.ps1 (its front steps were removed 2026-11-19).
@@ -94,10 +97,88 @@ function Invoke-PimInstallVaultCore {
         if (-not $kv11.ok -and $kv11.notOwn) { throw "the Key Vault $KeyVaultName already exists and does not carry PIM Manager's own mark, so nothing in it was changed -- set another name in the answers (keyVaultName) and resume the installation" }
         if (-not $kv11.ok) { throw "the install is private, so its Key Vault must be too -- $($kv11.reason). Nothing was stored in the vault; resume the installation once it is fixed" }
     }
-    return @{ vault = $vault; customerTasks = @($tasks) }
+    return @{ vault = $vault; customerTasks = @($tasks); made = $made }
 }
 
 function Get-PimInstallKeyVaultStepId { <# PURE. LITERAL. The install's Key Vault step (BUILT-IN-AUTH-1: no sign-in front steps any more). #> return 'install-keyvault' }
+
+function Get-PimInstallGivenRightsLines {
+    <#
+      PURE. UPDATER-VAULT-RIGHT-1 + NEW-INSTALL-UPDATER-ID-1: what the installer says BEFORE it starts about the rights a new
+      installation gives the update identity -- customer words, at most 40 each. The Graph names are the ones setup grants
+      (Get-PimUpdaterGraphAppRoles; tests/Test-PimUpdaterIdentity.ps1 holds the two together).
+    #>
+    param([Parameter(Mandatory)][string]$KeyVaultName, [Parameter(Mandatory)][string]$ResourceGroup)
+    return @(
+        "Azure: Contributor on the resource group $ResourceGroup, so it can update the apps and jobs."
+        "Azure: Key Vault Secrets Officer on this installation's own Key Vault ($KeyVaultName) only, so updates can store the installation's secrets there."
+        'Microsoft Graph: GroupMember.Read.All, Application.Read.All, Application.ReadWrite.OwnedBy and User.ReadBasic.All.'
+        'Database: the roles pim_updater and db_ddladmin in the PIM database. Not database owner.'
+    )
+}
+
+function Invoke-PimInstallUpdaterVaultRight {
+    <#
+      UPDATER-VAULT-RIGHT-1: Key Vault Secrets Officer for id-pim-updater at the install's OWN vault (resource scope), READ BACK.
+      A new install's update job signs in as it from the first run (NEW-INSTALL-UPDATER-ID-1), so the identity is there; it is made
+      here only when it is not (an install whose updater step was skipped). No other identity gets anything. The grant is
+      Invoke-PimSkvGrant (PIM-SecretsToKeyVault.ps1): that vault only, refused at any
+      other scope and for any other role. A new identity reaches the directory late: PrincipalNotFound is tried again.
+      ONLY on a vault that is PROVEN to be PIM's own: made in this very run (-Made), or it carries both tags PIM makes a vault with
+      (Test-PimKeyVaultMadeByPim). A role assignment is a change too: on any other vault nothing is written, not even the identity;
+      .notOwn = $true with the reason, and a right that is already there is read and used.
+      Never throws. Returns @{ ok; action = granted | present | ''; identity; reason; notOwn }.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Location,
+          [Parameter(Mandatory)][string]$KeyVaultName, [Parameter(Mandatory)][string]$SolutionRoot, [Parameter(Mandatory)][hashtable]$Io,
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [int]$Tries = 12, [bool]$Made = $false)
+    $o = @{ ok = $false; action = ''; identity = 'id-pim-updater'; reason = ''; notOwn = $false }
+    $msiApi = '2023-01-31'
+    try {
+        if (-not (Get-Command Invoke-PimSkvGrant -ErrorAction SilentlyContinue)) { . (Join-Path $SolutionRoot 'engine\_shared\PIM-SecretsToKeyVault.ps1') }
+        $o.identity = Get-PimSkvIdentityName -Role (Get-PimSkvWriterRole)
+        $idPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($o.identity)"
+        $idObj = & $Io.Arm 'GET' $idPath $null $msiApi
+        $vScope = Get-PimSkvVaultScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $KeyVaultName
+        # no GetNewClosure() (see New-PimInstallIo): $Io is found through the call chain; the path carries its own api-version
+        $grantArm = { param($m, $p, $b) & $Io.Arm $m $p $b '2022-04-01' }
+        if (-not $Made) {
+            if (-not (Get-Command Test-PimKeyVaultMadeByPim -ErrorAction SilentlyContinue)) { . (Join-Path $SolutionRoot 'engine\_shared\PIM-KeyVaultPrivate.ps1') }
+            if (-not (Test-PimKeyVaultMadeByPim -Vault (& $Io.Arm 'GET' $vScope $null '2023-07-01'))) {
+                $who = if ($idObj) { "$($idObj.properties.principalId)".Trim() } else { '' }
+                if ($who) {
+                    $has = @(Read-PimSkvVaultAssignments -Arm $grantArm -Scope $vScope | Where-Object { $_ -and "$($_.properties.principalId)" -ieq $who -and "$($_.properties.roleDefinitionId)" -like "*/$(Get-PimSkvOfficerRoleId)" -and "$($_.properties.scope)".TrimEnd('/') -ieq $vScope })
+                    if ($has.Count) { $o.ok = $true; $o.action = 'present'; $o.reason = "$($o.identity) has $(Get-PimSkvOfficerRoleName) on $KeyVaultName only (read back)"; return $o }
+                }
+                $o.notOwn = $true
+                $o.reason = "the Key Vault $KeyVaultName does not carry PIM Manager's own mark, so PIM Manager gave no right on it. Updates cannot store the installation's secrets there until the owner of the installation gives $($o.identity) the role $(Get-PimSkvOfficerRoleName) on it"
+                return $o
+            }
+        }
+        if (-not $idObj) {
+            [void](& $Io.Arm 'PUT' $idPath ([ordered]@{ location = $Location; tags = [ordered]@{ 'pim-component' = 'updater' } }) $msiApi)
+            for ($i = 0; $i -lt $Tries; $i++) {
+                $idObj = & $Io.Arm 'GET' $idPath $null $msiApi
+                if ($idObj -and "$($idObj.properties.principalId)".Trim()) { break }
+                & $Sleep 5
+            }
+        }
+        $principal = if ($idObj) { "$($idObj.properties.principalId)".Trim() } else { '' }
+        if (-not $principal) { throw "the identity $($o.identity) does not read back with a principal id" }
+        $grant = [pscustomobject]@{ identityName = $o.identity; identityId = $idPath; principalId = $principal; roleId = (Get-PimSkvOfficerRoleId); roleName = (Get-PimSkvOfficerRoleName)
+                                    scope = $vScope }
+        for ($i = 1; $i -le $Tries; $i++) {
+            $err = ''
+            try { $g = Invoke-PimSkvGrant -Arm $grantArm -Grant $grant -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $KeyVaultName -Sleep $Sleep; $o.action = "$($g.action)" }
+            catch { $err = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+            if (-not $err) { break }
+            if ($err -notmatch '(?i)PrincipalNotFound|does not exist in the directory' -or $i -ge $Tries) { throw $err }
+            & $Sleep 10
+        }
+        $o.ok = $true; $o.reason = "$($o.identity) has $(Get-PimSkvOfficerRoleName) on $KeyVaultName only (read back)"
+    } catch { $o.ok = $false; $o.reason = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    return $o
+}
 
 function Invoke-PimInstallKeyVault {
     <#
@@ -106,6 +187,8 @@ function Invoke-PimInstallKeyVault {
       role on any key, no front state, no front image, no front container. What the install still needs from this file is
       its OWN Key Vault (Standard, RBAC, soft delete 90 days, purge protection; private on a private install) -- the place
       PIM's secrets go (SEC-10). ONE step, id 'install-keyvault'; -Done = step ids already completed (resume).
+      UPDATER-VAULT-RIGHT-1: then the updater's one right on that vault (Invoke-PimInstallUpdaterVaultRight), read back. Refused = the
+      vault stands, the step ends 'warning' and is NOT counted as completed, so a resume tries the right again.
       -OnStep { param($Id, $State, $Message) }; -Io = New-PimInstallIo (Arm; Sleep).
       Returns @{ ok; failedStep; reason; completed[]; keyVaultId; customerTasks }.
     #>
@@ -114,7 +197,7 @@ function Invoke-PimInstallKeyVault {
           [Parameter(Mandatory)][string]$SolutionRoot, [string[]]$Done = @(), [scriptblock]$OnStep, [Parameter(Mandatory)][hashtable]$Io,
           [bool]$PrivateNetwork = $false)
     $step = Get-PimInstallKeyVaultStepId
-    $res = @{ ok = $false; failedStep = ''; reason = ''; completed = (New-Object System.Collections.Generic.List[string]); keyVaultId = ''; customerTasks = @() }
+    $res = @{ ok = $false; failedStep = ''; reason = ''; completed = (New-Object System.Collections.Generic.List[string]); keyVaultId = ''; customerTasks = @(); updaterRight = $null }
     $say = { param($id, $st, $msg) if ($OnStep) { try { & $OnStep $id $st $msg } catch { } } }
     $sleep = if ($Io.Sleep) { $Io.Sleep } else { { param($s) Start-Sleep -Seconds $s } }
     $vaultPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.KeyVault/vaults/$KeyVaultName"
@@ -130,9 +213,22 @@ function Invoke-PimInstallKeyVault {
         $core = Invoke-PimInstallVaultCore -SubscriptionId $SubscriptionId -TenantId $TenantId -Location $Location -VaultPath $vaultPath -KeyVaultName $KeyVaultName `
                     -SqlServer $sqlServer -SolutionRoot $SolutionRoot -PrivateNetwork $PrivateNetwork -Io $Io -Sleep $sleep -OnLine { param($st, $msg) & $say $step $st $msg }
         $res.customerTasks = @($core.customerTasks)
-        & $say $step 'ok' "Key Vault $KeyVaultName (Azure RBAC, soft delete 90 days, purge protection$(if ($PrivateNetwork) { ', private' })) -- no sign-in key and no role on it: the sign-in is Microsoft's built-in sign-in"
-        $res.completed.Add($step) | Out-Null
-        $res.ok = $true; $res.reason = 'the install''s Key Vault is in place'
+        $right = Invoke-PimInstallUpdaterVaultRight -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Location $Location -KeyVaultName $KeyVaultName -SolutionRoot $SolutionRoot -Io $Io -Sleep $sleep -Made ([bool]$core.made)
+        $res.ok = $true; $res.updaterRight = [bool]$right.ok
+        if ($right.ok) {
+            & $say $step 'ok' "Key Vault $KeyVaultName (Azure RBAC, soft delete 90 days, purge protection$(if ($PrivateNetwork) { ', private' })) -- no sign-in key: the sign-in is Microsoft's built-in sign-in; $($right.reason)"
+            $res.completed.Add($step) | Out-Null
+            $res.reason = 'the install''s Key Vault is in place'
+        } elseif ($right.notOwn) {
+            # nothing a resume could do: said, and left to the owner of the vault
+            $res.reason = "the install's Key Vault is in place; $($right.reason)"
+            $res.customerTasks = @($res.customerTasks) + $right.reason
+            & $say $step 'warning' "Key Vault $KeyVaultName is in place and used. $($right.reason)."
+            $res.completed.Add($step) | Out-Null
+        } else {
+            $res.reason = "the install's Key Vault is in place, but $($right.identity) did not get its right on it: $($right.reason)"
+            & $say $step 'warning' "Key Vault $KeyVaultName is in place, but the update identity did not get its right on it ($($right.reason)). Run the same command again with -Resume."
+        }
     } catch {
         $res.ok = $false; $res.failedStep = $step
         $res.reason = "$((("$($_.Exception.Message)") -split "`n")[0])"

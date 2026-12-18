@@ -11,9 +11,7 @@
   night of the release rather than a week later. That is why this ships before the fleet grows.
 
   🔒 WRITE-ONLY FROM THE CUSTOMER'S SIDE. The environment is given a URL that can only ADD a blob.
-  It cannot list, read or delete -- so one customer's credential cannot enumerate the fleet, and a
-  leaked one cannot destroy the history. Same shape as the source archive's read-only link (§55),
-  inverted.
+  It cannot list, read or delete.
 
   🔴 AND IT MUST NEVER AFFECT THE UPDATE. This runs inside an unattended job that keeps a customer's
   privileged-access platform current. Telemetry that can fail, hang or throw would trade a real
@@ -21,19 +19,14 @@
   returns $false. An update that succeeded must never be recorded as failed, or refused, because a
   blob write did not land.
 
-  📌 NO SECRETS ON THE RECORD. The source URL carries a SAS, and error text from a failed fetch
-  routinely contains it. Everything written here is either a version, a status, a duration, or an
+  📌 NO SECRETS ON THE RECORD. Everything written here is either a version, a status, a duration, or an
   error string that has been through Remove-PimTelemetrySecret first.
 #>
 
 function Remove-PimTelemetrySecret {
     <#
       Strip anything credential-shaped from free text before it leaves the tenant.
-      🪤 The realistic leak is not a password in a message -- it is a URL. A failed source fetch
-      reports the URL it tried, and that URL carries `sig=`, which is the credential itself. This
-      record is written to a place the vendor can read, so a SAS on it is a credential disclosed
-      across a tenant boundary. Redact the QUERY STRING, keep the path: which blob 404'd is the
-      useful half, and it is not secret.
+      The query string of every URL is removed and the path is kept.
     #>
     param([string]$Text)
     $t = "$Text"

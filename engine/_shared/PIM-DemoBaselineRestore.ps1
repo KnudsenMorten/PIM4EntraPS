@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS s98.3 -- NIGHTLY BASELINE RESTORE of the live demo environment (job 'demo-baseline-restore').
+  PIM s98.3 -- NIGHTLY BASELINE RESTORE of the live demo environment (job 'demo-baseline-restore').
 
 .DESCRIPTION
   Owner-approved 2026-10-29. With demo mode on, visitors write nothing (s98.2), so the demo store only drifts by the

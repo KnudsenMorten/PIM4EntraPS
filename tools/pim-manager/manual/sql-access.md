@@ -23,12 +23,12 @@ only the rights its own job needs.
 | Portal | pim_web | Read the store; write staged changes, settings and audit rows; no schema changes |
 | Engine | pim_engine | Read and write the store it applies; read-only on the tenant registry |
 | Updater | pim_updater + schema changes | Apply the schema; run the signed grant procedure; nothing else in security |
-| As-built job | pim_asbuilt | Read one view (the installation's configuration, without people or secrets) |
+| Installation documentation job | pim_asbuilt | Read one view (the installation's configuration, without people or secrets) |
 | Publish job (managing tenant) | pim_publish | Read named objects; write its own last-run row |
 | Downlink job (managed tenant) | pim_downlink | Read and write the settings it applies |
 | Hybrid worker | pim_hybrid | Read settings and definitions; write its own results and its audit records |
 | Image pull identity | none | No database access |
-| SQL admin group | server administrator | Empty after the install, or the Invardia Support app when you name one |
+| SQL admin group | server administrator | After the install it holds the identity of the database job and no person. PIM Manager never makes the Support app a member of the database admin group, also not during an install that you let the Support app run |
 
 ## The signed grant procedure
 
@@ -57,7 +57,7 @@ If anyone changes the procedure, SQL Server drops the signature and the procedur
 only **run** the procedure; on its own it is refused when it tries to grant anything. The procedure's rules are general
 enough for every future release, so it never needs to be changed or re-signed.
 
-These properties are proven on a real SQL Server with a least-privilege updater, and on a live installation: the
+These properties are tested on a real SQL Server with a least-privilege updater: the
 updater grants through the procedure and is refused without it; it reads the access state only through the procedure;
 the engine cannot run the procedure; a built-in role, the dbo schema, another database, CONTROL and the procedure
 itself are refused; a changed procedure has no rights until it is signed again.
@@ -69,18 +69,18 @@ Most installations are never in contact with Invardia. The design holds for that
 - Every update applies its own schema and grants, using only the updater's own database user and the signed procedure.
   No update ever needs the admin group, a person or the Support app.
 - Nothing expires: no password, no secret, no certificate that needs renewing.
-- If you ever want help, a Global Administrator adds the Invardia Support app to the SQL admin group. That is an
-  Entra change, so it needs nobody inside the database. If the group itself is gone, an Owner of the SQL server points
-  the server's Entra administrator at a new group. The database can never be locked out for good.
+- If you ever want help, Invardia support works through access that you consent to (see
+  [Support access](support-access)). PIM Manager never makes the Support app a member of the database admin group, also not during an install that you let the Support app run.
+- If the admin group itself is gone, an Owner of the SQL server points the server's Entra administrator at a new group.
+  The database can never be locked out for good.
 
 ## How an existing installation moves to this model
 
-Installations made before this version move in two runs, one environment at a time, Invardia's own environment first:
+An installation that was made before this model moves to it in two runs:
 
 1. **Run 1 (additive):** the roles, the signed procedure and its certificate are installed and every component user is
    added to its role. Nothing is taken away.
-2. **Run 2:** after a clean update with run 1 in place, the broad built-in roles are removed and the updater leaves the
-   admin group.
+2. **Run 2:** after a clean update, every component keeps only its own role, and the updater leaves the admin group.
 
 Each run shows its plan first, records what existed before (a rollback record) and reads every change back. Every
 statement is recorded with its reason before it runs.

@@ -5,7 +5,7 @@
     with -Apply writes each setting and reads it back. A second -Apply changes nothing.
 
 .DESCRIPTION
-    Settings as code (REQUIREMENTS 77.13 REQ-NAMING-IAC and 72.4: "a supported, idempotent script surface that applies a
+    Settings as code (PIM 77.13 REQ-NAMING-IAC and 72.4: "a supported, idempotent script surface that applies a
     settings document to a named environment, run deliberately by an operator (or a pipeline), with a plan/apply split
     and a read-back. Deliberately outside the downlink").
 

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 100.158 -- CR3 RELEASE CONTROL, PIM's half (framework DOCS/REQUIREMENTS.md 12.11e; the wire shapes MATCH
+  PIM 100.158 -- CR3 RELEASE CONTROL, PIM's half (framework 12.11e; the wire shapes MATCH
   SecurityInsight's, agreed with SI 2026-10-15). Everything here is PURE: the publish tool, the updater and the uplink job
   call it with what they already read.
 
@@ -14,7 +14,7 @@
                               tools/pim-hybrid-worker -> engine.hybrid-ad, tools/pim-rfa -> engine.rfa
         manager               tools/pim-manager
         updater               tools/pim-engine/update-job-entry.ps1, tools/setup/Deploy-PimUpdateJob.ps1, the Invardia update
-                              client (PIM-InvardiaUpdate.ps1, InvardiaUpdate.verify.ps1), PIM-JobSelfId.ps1
+                              client (PIM-InvardiaUpdate.ps1, PIM-InvardiaRetry.ps1, InvardiaUpdate.verify.ps1), PIM-JobSelfId.ps1
         scheduler             tools/pim-scheduler, PIM-Scheduler.ps1, PIM-JobLanes.ps1, PIM-JobCadence.ps1
         sql-schema            sql/
         setup                 tools/setup (but the per-release version stamp install-parameters.json), setup/, config*/,
@@ -153,7 +153,7 @@ function Get-PimChangedScopeOfFile {
     if ($l -eq 'tools/setup/install-parameters.json') { return '' }   # the per-release version stamp
     # the updater (before the general tools/setup and engine rules)
     if ($l -in @('tools/pim-engine/update-job-entry.ps1', 'tools/setup/deploy-pimupdatejob.ps1', 'engine/_shared/pim-invardiaupdate.ps1',
-                 'engine/_shared/invardiaupdate.verify.ps1', 'engine/_shared/pim-jobselfid.ps1')) { return 'updater' }
+                 'engine/_shared/pim-invardiaretry.ps1', 'engine/_shared/invardiaupdate.verify.ps1', 'engine/_shared/pim-jobselfid.ps1')) { return 'updater' }
     # the scheduler
     if ($l -match '^tools/pim-scheduler/') { return 'scheduler' }
     if ($l -in @('engine/_shared/pim-scheduler.ps1', 'engine/_shared/pim-joblanes.ps1', 'engine/_shared/pim-jobcadence.ps1')) { return 'scheduler' }

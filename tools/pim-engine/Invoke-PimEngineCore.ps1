@@ -247,7 +247,7 @@ if (-not $WhatIf -and (Get-Command Test-PimSignedRequestSelfCheckNeeded -ErrorAc
 
 $res = Invoke-PimEngine -Scope $Scope -Mode $Mode -WhatIf:$WhatIf -Prune:$Prune -FromQueue:$FromQueue
 
-# --- discovery sweep + per-type auto-create policy (REQUIREMENTS §8) ------------
+# --- discovery sweep + per-type auto-create policy (§8) ------------
 # Run on a normal full/delta sweep (NOT a commit-triggered -FromQueue run, which only
 # drains the queue). New resources of a type whose policy = 'auto' are enqueued as a
 # Create on the SAME change queue (applied by the next/commit run); 'pending' stages a

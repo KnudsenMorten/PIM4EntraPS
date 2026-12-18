@@ -1444,8 +1444,8 @@ async function watchPropagation(mode = 'activate', scopeIds = [], resumeStartedA
       }
     }
     let count = null, activeIds = null
-    // COMBINED permissions signal — PIM v2 group nesting (operator 2026-06-25; see docs/REQUIREMENTS.md
-    // "CRITICAL DESIGN — PIM v2 group nesting"). Activating the DIRECT role group fans out via nesting to
+    // COMBINED permissions signal — PIM v2 group nesting (operator 2026-06-25).
+    // Activating the DIRECT role group fans out via nesting to
     // INDIRECT groups that grant permissions across MANY planes — Entra (role-assignable group -> Entra role),
     // Azure RBAC (SQL VM / Cosmos), and workloads (AzDevOps, Power BI). Every indirect target is itself a GROUP,
     // so the group counts below capture them ALL regardless of plane. Watching ONLY eligible PIM groups misses
@@ -1892,7 +1892,7 @@ async function hydrateGroupNames(token, groupIds) {
 }
 
 // ---------------------------------------------------------------------------
-// Nested permission groups (two-tier PIM-for-Groups nesting -- DESIGN.md 3.1).
+// Nested permission groups (two-tier PIM-for-Groups nesting).
 // PIM Manager nests a role group inside permission groups ("PIM-Entra-ID-...",
 // "PIM-AzRes-...", "PIM-PowerBI-..."). Those second-tier permission groups need
 // NO separate discovery call: once a role group is active the user is the
@@ -2095,7 +2095,7 @@ async function listMyActiveEntraRoleDefIdsTransitive(token) {
 //   - nesting=false => a true LEAF that grants a role but nests no further; activating it never grows
 //                      the count -> complete on the role landing (entraRoleIds verified assigned) or,
 //                      when no role is detectable, on membership.
-// (operator 2026-06-26; see docs/REQUIREMENTS.md "INDIRECT-group activation completes on ROLE-LANDED".)
+// (operator 2026-06-26: an INDIRECT-group activation completes on ROLE-LANDED.)
 // entraRoleIds = the Entra role(s) the group grants, enumerated via the Show-Roles fan-out
 // (session-cached). On any query failure we default nesting=true — the SAFE default keeps the locked
 // count-settle and never releases a fan-out early.
@@ -5338,7 +5338,7 @@ async function loaded(token) {
       }
     }
     onGraphThrottle = null
-    // the morning flow (REQUIREMENTS "auto-activate the indirect chain"): a parent activated by hand -> its ticked
+    // the morning flow ("auto-activate the indirect chain"): a parent activated by hand -> its ticked
     // sub-groups are auto-activated as soon as they surface
     if (anySucceeded) { try { scheduleAutoActivateWait(token) } catch (_) {} }
     els.activate.disabled = false
@@ -5351,8 +5351,8 @@ async function loaded(token) {
       // groups we just activated.
       await setStored({ selectedIds: eligibleRows.filter(r => r.checked && r.groupId).map(r => r.groupId) })
 
-      // Nested permission groups a just-activated role group exposes (DESIGN.md
-      // 3.1) are picked up by the propagation poll below, which re-fetches the
+      // Nested permission groups a just-activated role group exposes
+      // are picked up by the propagation poll below, which re-fetches the
       // user's own eligibility list (filterByCurrentUser) as Entra propagates the
       // new membership's transitive eligibilities -- so the new permission groups
       // appear in-place with no separate per-parent discovery. (The former

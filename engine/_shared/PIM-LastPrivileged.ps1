@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM 100.72 (7) / framework DOCS/REQUIREMENTS.md 12.21: BLOCK (+ APPROVE) any change that would remove the LAST Global
+  PIM 100.72 (7) / framework 12.21: BLOCK (+ APPROVE) any change that would remove the LAST Global
   Administrator of the tenant, or the LAST PIM Manager SuperAdmin. Damage that does not heal: nobody could undo it.
 
 .DESCRIPTION

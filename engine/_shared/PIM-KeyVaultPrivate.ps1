@@ -3,7 +3,7 @@
     KV-POLICY-DENIED-PRIVATE / framework installer rule 11 (Invardia 2026-11-03) -- a PRIVATE install's Key Vault is private.
 
 .DESCRIPTION
-    Owner rule (Invardia DESIGN ch 12, 2026-10-19): "when we say it is private, it stays that way". THE SHAPE (rule 11, the
+    Owner rule (2026-10-19): "when we say it is private, it stays that way". THE SHAPE (rule 11, the
     common setting SI and EPS build):
       publicNetworkAccess Disabled + networkAcls { defaultAction Deny, bypass AzureServices, no ipRules, no virtualNetworkRules }
       + a vault private endpoint (groupId 'vault') registered in privatelink.vaultcore.azure.net.

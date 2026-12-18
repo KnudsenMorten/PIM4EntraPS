@@ -16,7 +16,9 @@
        default filled in.
     2. THE HEARTBEAT (engine/_shared/PIM-Uplink.ps1) sends New-PimUplinkSizingField of that fact as Sizing -- the shared
        shape Invardia validates (packages/core/src/heartbeatstate.ts SIZING, TELEMETRY-SAME-1):
-         { countedUtc; webAppAlwaysOn; items: [ { name; kind = 'app'; reservedCpu; reservedMemGi; minReplicas } ] }
+         { countedUtc; webAppAlwaysOn; items: [ { name; kind = 'app'; reservedCpu; reservedMemGi; minReplicas },
+                                                { name; kind = 'job'; reservedCpu; reservedMemGi; overridePinned; autoRaises } ] }
+       The second item is the engine job (ENGINE-SIZE-1), from pim.Settings 'EngineSizingFact' (Save-PimEngineSizingFact, the updater).
        webAppAlwaysOn = the stored setting 'WebAppAlwaysOn' when it says true / false (3.1.84, framework point 4: the setting);
        else the tag when it says true / false; else minReplicas >= 1; unknown = left out. No fact = no Sizing.
        Only fields the validator accepts, within its limits (name ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$, cpu <= 64,
@@ -171,6 +173,73 @@ function Save-PimWebAppSizingFact {
     } catch {
         return @{ written = $false; reason = "not recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" }
     }
+}
+
+# ---- ENGINE-SIZE-1 (owner 2026-12-17): the ENGINE job beside the web app -- what it reserves, whether the size is pinned, each raise ----
+function Get-PimEngineSizingSettingName { <# PURE. LITERAL. The pim.Settings row the updater records the engine's size in. #> return 'EngineSizingFact' }
+function Get-PimEngineSizingSendHours { <# PURE. LITERAL. A fact older than this is not sent: the updater reads the engine every 15 minutes and writes at least every 6 h. #> return 48 }
+
+function ConvertTo-PimEngineSizingFact {
+    <#
+      PURE. The engine job as ARM returns it -> { readUtc; name; cpu; memoryGi; pinned; raises [ { atUtc; from; to; reason } ] }, $null when -Job
+      is no job. -Size = the size this run just wrote (else the job's own); -Raised 'memory' | 'timeout' + -From '2.0 CPU / 4.0Gi' add one
+      raise to those of -Previous (the newest 3). cpu / memoryGi that cannot be read = $null, never a default.
+    #>
+    param([AllowNull()][object]$Job, [AllowNull()][object]$Size = $null, [string]$Raised = '', [string]$From = '', [AllowNull()][object]$Previous = $null,
+          [bool]$Pinned = $false, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Job) { return $null }
+    $c0 = @(Get-PimWebAppSizingProp (Get-PimWebAppSizingProp (Get-PimWebAppSizingProp $Job 'properties') 'template') 'containers')[0]
+    if ($null -eq $c0) { return $null }
+    $res = Get-PimWebAppSizingProp $c0 'resources'
+    $cpu = ConvertTo-PimWebAppSizingNumber $(if ($Size) { $Size.Cpu } else { Get-PimWebAppSizingProp $res 'cpu' })
+    $mem = ConvertTo-PimWebAppMemoryGi $(if ($Size) { $Size.Memory } else { Get-PimWebAppSizingProp $res 'memory' })
+    $iso = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $raises = @(@(Get-PimWebAppSizingProp (ConvertFrom-PimWebAppSizingStored $Previous) 'raises') | Where-Object { $_ })
+    if ($Raised -and $null -ne $cpu -and $null -ne $mem -and $From -match '^\s*([\d.]+) CPU / ([\d.]+)\s*Gi') {
+        $fc = ConvertTo-PimWebAppSizingNumber $Matches[1]; $fm = ConvertTo-PimWebAppSizingNumber $Matches[2]
+        $raises = @([pscustomobject]@{ atUtc = $iso; from = ('{0}/{1}' -f $fc.ToString('0.###', $inv), $fm.ToString('0.###', $inv)); to = ('{0}/{1}' -f $cpu.ToString('0.###', $inv), $mem.ToString('0.###', $inv)); reason = $(if ($Raised -eq 'memory') { 'oom-restart' } else { 'other' }) }) + $raises
+    }
+    return [ordered]@{ readUtc = $iso; name = "$(Get-PimWebAppSizingProp $Job 'name')".Trim(); cpu = $cpu; memoryGi = $mem; pinned = $Pinned; raises = [object[]]@($raises | Select-Object -First 3) }
+}
+
+function Save-PimEngineSizingFact {
+    <# The updater's half: records the fact when it changed or the recorded one is 6 h old. Same seams, same answer as Save-PimWebAppSizingFact.
+       NEVER throws. #>
+    param([AllowNull()][object]$Job, [AllowNull()][object]$Size = $null, [string]$Raised = '', [string]$From = '', [bool]$Pinned = $false,
+          [scriptblock]$GetSetting, [scriptblock]$SetSetting, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxAgeMinutes = (Get-PimWebAppSizingMaxAgeMinutes))
+    try {
+        if ($null -eq $Job) { return @{ written = $false; reason = 'the engine job was not read this run' } }
+        if (-not $SetSetting) { return @{ written = $false; reason = 'no store' } }
+        $prev = $null; if ($GetSetting) { $prev = ConvertFrom-PimWebAppSizingStored (& $GetSetting (Get-PimEngineSizingSettingName)) }
+        $fact = ConvertTo-PimEngineSizingFact -Job $Job -Size $Size -Raised $Raised -From $From -Previous $prev -Pinned $Pinned -NowUtc $NowUtc
+        if ($null -eq $fact) { return @{ written = $false; reason = 'the engine job carries no template' } }
+        if (-not $Raised -and $null -ne $prev) {
+            $same = $true; foreach ($k in 'name', 'cpu', 'memoryGi', 'pinned') { if ("$(Get-PimWebAppSizingProp $prev $k)" -ne "$($fact[$k])") { $same = $false } }
+            $pt = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $prev 'readUtc'); $age = $(if ($pt) { ($NowUtc.ToUniversalTime() - $pt).TotalMinutes } else { -1 })
+            if ($same -and $age -ge 0 -and $age -lt $MaxAgeMinutes) { return @{ written = $false; reason = 'unchanged' } }
+        }
+        & $SetSetting (Get-PimEngineSizingSettingName) (ConvertTo-Json -InputObject ([pscustomobject]$fact) -Depth 4 -Compress)
+        return @{ written = $true; reason = 'recorded' }
+    } catch { return @{ written = $false; reason = "not recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+
+function ConvertTo-PimEngineSizingItem {
+    <# PURE. The recorded fact -> the heartbeat's Sizing item of kind 'job' (Invardia heartbeatstate.ts sizingItem), $null = not sent: no fact, a name
+       the validator refuses, older than 48 h. A number that is not known is left out, never 0. #>
+    param([AllowNull()][object]$Fact, [datetime]$NowUtc = [datetime]::UtcNow)
+    $f = ConvertFrom-PimWebAppSizingStored $Fact; if ($null -eq $f) { return $null }
+    $name = "$(Get-PimWebAppSizingProp $f 'name')".Trim(); $t = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $f 'readUtc')
+    if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' -or -not $t -or $t -gt $NowUtc.ToUniversalTime().AddMinutes(5) -or ($NowUtc.ToUniversalTime() - $t).TotalHours -ge (Get-PimEngineSizingSendHours)) { return $null }
+    $i = [ordered]@{ name = $name; kind = 'job' }
+    $cpu = ConvertTo-PimWebAppSizingNumber (Get-PimWebAppSizingProp $f 'cpu'); if ($null -ne $cpu -and $cpu -gt 0 -and $cpu -le 64) { $i['reservedCpu'] = [double]$cpu }
+    $mem = ConvertTo-PimWebAppSizingNumber (Get-PimWebAppSizingProp $f 'memoryGi'); if ($null -ne $mem -and $mem -gt 0 -and $mem -le 512) { $i['reservedMemGi'] = [double]$mem }
+    $pin = Get-PimWebAppSizingProp $f 'pinned'; if ($pin -is [bool]) { $i['overridePinned'] = $pin }
+    $sz = '^\d{1,2}(\.\d{1,3})?/\d{1,3}(\.\d{1,3})?$'
+    $r = @(foreach ($x in @(Get-PimWebAppSizingProp $f 'raises' | Where-Object { $_ })) {
+        $at = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $x 'atUtc'); $a = "$(Get-PimWebAppSizingProp $x 'from')"; $b = "$(Get-PimWebAppSizingProp $x 'to')"; $w = "$(Get-PimWebAppSizingProp $x 'reason')"
+        if ($at -and $a -match $sz -and $b -match $sz -and $w -cin 'oom-restart', 'cpu-sustained', 'other') { [pscustomobject][ordered]@{ atUtc = $at.ToString('yyyy-MM-ddTHH:mm:ssZ'); from = $a; to = $b; reason = $w } } })
+    if ($r.Count) { $i['autoRaises'] = [object[]]@($r | Select-Object -First 3) }
+    return [pscustomobject]$i
 }
 
 function Test-PimUplinkSizingOn {
@@ -387,9 +456,15 @@ function New-PimUplinkSizingField {
     # -IdleFact / -NowUtc (WEBAPP-IDLE-PROOF-1, 3.1.93): pim.Settings 'WebAppIdleFact' -> webAppIdleHours24h (soft: left out on
     # any doubt, Get-PimWebAppIdleHeartbeatValue); webAppAlwaysOnSource goes with webAppAlwaysOn. -IdleFields $false = neither.
     param([AllowNull()][object]$Fact, [AllowNull()][object]$Setting = $null, [AllowNull()][object]$IdleFact = $null, [datetime]$NowUtc = [datetime]::UtcNow,
-          [bool]$IdleFields = $true)
+          [bool]$IdleFields = $true, [AllowNull()][object]$EngineFact = $null)
+    # ENGINE-SIZE-1: the engine job is an item of its own; without the web app's fact it is sent alone
+    $eng = $null; try { $eng = ConvertTo-PimEngineSizingItem -Fact $EngineFact -NowUtc $NowUtc } catch { $eng = $null }
     $f = ConvertFrom-PimWebAppSizingStored $Fact
-    if ($null -eq $f) { return $null }
+    if ($null -eq $f) {
+        if ($null -eq $eng) { return $null }
+        $et = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp (ConvertFrom-PimWebAppSizingStored $EngineFact) 'readUtc')
+        return [pscustomobject][ordered]@{ countedUtc = $et.ToString('yyyy-MM-ddTHH:mm:ssZ'); items = [object[]]@($eng) }
+    }
     $name = "$(Get-PimWebAppSizingProp $f 'name')".Trim()
     $minR = ConvertTo-PimWebAppSizingInt (Get-PimWebAppSizingProp $f 'minReplicas')
     $on = Get-PimWebAppAlwaysOn -Tag "$(Get-PimWebAppSizingProp $f 'alwaysOnTag')" -MinReplicas $minR
@@ -405,7 +480,7 @@ function New-PimUplinkSizingField {
         $mem = ConvertTo-PimWebAppSizingNumber (Get-PimWebAppSizingProp $f 'memoryGi'); if ($null -ne $mem -and $mem -le 512) { $item['reservedMemGi'] = [double]$mem }
         if ($null -ne $minR -and $minR -le 30) { $item['minReplicas'] = [int]$minR }
     }
-    if ($null -eq $on -and $null -eq $item) { return $null }
+    if ($null -eq $on -and $null -eq $item -and $null -eq $eng) { return $null }
     $out = [ordered]@{}
     $t = Get-PimWebAppSizingUtc (Get-PimWebAppSizingProp $f 'readUtc')
     if ($t) { $out['countedUtc'] = $t.ToString('yyyy-MM-ddTHH:mm:ssZ') }
@@ -420,6 +495,7 @@ function New-PimUplinkSizingField {
         }
         try { $idle = Get-PimWebAppIdleHeartbeatValue -IdleFact $IdleFact -NowUtc $NowUtc; if ($null -ne $idle) { $out['webAppIdleHours24h'] = [int]$idle } } catch { }
     }
-    if ($null -ne $item) { $out['items'] = [object[]]@([pscustomobject]$item) }
+    $all = @(@($(if ($null -ne $item) { [pscustomobject]$item }), $eng) | Where-Object { $null -ne $_ })
+    if ($all.Count) { $out['items'] = [object[]]$all }
     return [pscustomobject]$out
 }

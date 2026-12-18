@@ -96,4 +96,4 @@ entries can be **discarded** with a reason (kept for history, never applied).
 
 `tests/Test-PimManagerSql.ps1`, `tests/Test-PimManagerEndpoints.ps1` and the other Manager suites
 boot the Manager on a throwaway SQL Express database through `tests/_shared/PimSqlTestHarness.ps1`
-and never write the repo `config/` folder. See `docs/TESTS.md`.
+and never write the repo `config/` folder.

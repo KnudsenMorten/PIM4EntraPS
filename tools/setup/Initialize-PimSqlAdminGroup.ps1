@@ -2,8 +2,7 @@
 .SYNOPSIS
     Make a role-assignable security group (default grp-pim-sql-admins) the Microsoft Entra admin of a PIM Manager
     environment's Azure SQL server, with the environment's managed identities as its members.
-    Standing members: the database job identity. The Invardia Support app is never added (SQL admin only just-in-time,
-    inside an open support session). The updater is not a member: it has its own database user, db_owner of the PIM database only. One command, idempotent, every change read back; -WhatIf shows every
+    Standing members: the database job identity. The Invardia Support app is never added, also not during an install it runs (database admin rights of its own only just-in-time, while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)). The updater is not a member: it has its own database user, db_owner of the PIM database only. One command, idempotent, every change read back; -WhatIf shows every
     change first. Signs in in the browser as the person running it (or, inside an Invardia support session, as the
     Invardia Support app), or uses a certificate identity from the repository -- never a client secret, no other tools
     or modules.
@@ -17,10 +16,9 @@
       * the application a build runs as (-SetupIdentityAppId), for the length of that build
       * any -ExtraMemberObjectIds
       * the CURRENT admin, so converging never takes access away from whoever has it now
-    Standing members: the database job identity. The updater is not a member: it has its own database user, db_owner of the PIM database only.
+    Standing members: the database job identity. The updater is not a member: it has its own database user (pim_updater and db_ddladmin; an installation made before PIM Manager 3.1.97 may keep db_owner of the PIM database).
     The Invardia Support app is NOT a member (framework SECAUDIT-1a; owner 2026-12-04 "all must folow the framework"):
-    its one standing database right is its read-only database user (Grant-PimSupportAccess.ps1); database administration
-    only just-in-time, opened by a setup-level support session and fully removed when that session closes. Named with
+    its one standing database right is its read-only database user (Grant-PimSupportAccess.ps1); database admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). Named with
     -SupportAppId or -SupportObjectId, it is not added and the run says so.
     Entra-only authentication is left as it is and verified afterwards. Existing contained database users
     are not touched. Every change is read back; a second run reports no changes.
@@ -30,12 +28,10 @@
     The one-shot MSP build uses it at its end when its setting releaseOwnBuildMembership is on (off by default).
 
     Why: a group that holds every identity that must administer the store is the one arrangement that survives an identity being added later without a database login
-    being created by hand. See docs/DESIGN.md (the SQL admin group) and the framework contract in the
-    repository's DOCS/REQUIREMENTS.md section 4.5.
+    being created by hand.
 
 .PARAMETER SupportAppId
-    The application (client) id of the Invardia Support app. It is NOT added as a member (no standing database
-    administrator; SQL admin only just-in-time inside an open support session); the run says so. The old name
+    The application (client) id of the Invardia Support app. It is NOT added as a member (support works through its own database user); the run says so. The old name
     -TroubleshootingAppId still works.
 
 .PARAMETER SupportObjectId

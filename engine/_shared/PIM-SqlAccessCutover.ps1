@@ -121,6 +121,9 @@ function Invoke-PimSqlAccessCutoverStep {
         }
         # ---- set the admin run's setting (one write, read back) and start ONE execution ----------------------------------
         $wantO = [ordered]@{ updaterUserName = $UpdaterJob; updaterAppId = "$UpdaterAppId".ToLowerInvariant(); run2 = ($d.step -eq 'run2') }
+        # NEW-INSTALL-UPDATER-ID-1 (3.1.97): an updater that signs in as its own user id-pim-updater is named by THAT user, and an admin
+        # run it asks for never gives it db_owner when it does not hold it (it would also try to make a second user of one identity)
+        if ("$($me.userName)" -ceq 'id-pim-updater') { $wantO['updaterUserName'] = 'id-pim-updater'; if ("$($me.dbOwner)" -ne '1') { $wantO['updaterDbOwner'] = $false } }
         # 'facts': run 1 again (additive) -- the time it was asked rides along, so the next update does not ask again within a day
         if ($d.step -eq 'facts') { $wantO['factsAskedUtc'] = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
         $want = ConvertTo-Json -Compress -InputObject $wantO

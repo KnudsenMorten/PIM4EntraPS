@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 100.67 -- export what a PIM Manager view shows to Excel (.xlsx) or PDF.
+  PIM 100.67 -- export what a PIM Manager view shows to Excel (.xlsx) or PDF.
 
 .DESCRIPTION
   The page builds ONE payload from the view's own data model (the arrays it renders, after its filters / sort / search):
@@ -429,9 +429,14 @@ function ConvertTo-PimTableExportPdf {
     $demoTxt = if ($Model.demoData) { ' - Demo data' } else { '' }
     [void]$foot.AddText("$($Model.title) - $($Model.environment) - $($Model.generatedUtc) - PIM Manager $($Model.version)$demoTxt - page ")
     [void]$foot.AddPageField(); [void]$foot.AddText(' of '); [void]$foot.AddNumPagesField()
+    # MAIL-2 item 4 (3.1.99): a report that goes out by mail carries the logo and the link to PIM Manager (a page export sets neither)
+    $logo = $(if ($Model.PSObject.Properties['logoFile']) { "$($Model.logoFile)" } else { '' })
+    if ($logo -and (Test-Path -LiteralPath $logo)) { $im = $sec.AddImage($logo); $im.LockAspectRatio = $true; $im.Width = $U::FromCentimeter(4.5) }
     $h = $sec.AddParagraph("$($Model.title)")
     $h.Format.Font.Size = 15; $h.Format.Font.Bold = $true; $h.Format.SpaceAfter = $U::FromPoint(3)
     foreach ($m in @(Get-PimTableExportMetaLines -Model $Model)) { $p = $sec.AddParagraph($m); $p.Format.Font.Size = 8 }
+    $hu = $(if ($Model.PSObject.Properties['homeUrl']) { "$($Model.homeUrl)" } else { '' })
+    if ($hu -match '^https://') { $p = $sec.AddParagraph(); $p.Format.Font.Size = 8; $hl = $p.AddHyperlink($hu, [MigraDoc.DocumentObjectModel.HyperlinkType]::Web); [void]$hl.AddText("Open PIM Manager: $hu") }
     foreach ($s in @($Model.sections)) {
         $hp = $sec.AddParagraph("$($s.heading)"); $hp.Format.Font.Size = 11; $hp.Format.Font.Bold = $true
         $hp.Format.SpaceBefore = $U::FromPoint(10); $hp.Format.SpaceAfter = $U::FromPoint(4); $hp.Format.KeepWithNext = $true

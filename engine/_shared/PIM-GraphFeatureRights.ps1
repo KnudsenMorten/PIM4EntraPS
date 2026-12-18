@@ -56,7 +56,7 @@ function Get-PimGraphCoreWriteRights {
         'PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup'  = 'Active PIM for Groups membership -- core delegation'
         'AdministrativeUnit.ReadWrite.All'                     = 'Administrative units and their scoped roles -- core delegation scope'
         'UserAuthenticationMethod.ReadWrite.All'               = 'Issues and resets Temporary Access Passes for new admin accounts'
-        'AccessReview.ReadWrite.All'                           = 'Creates the group access reviews of rows with a ReviewCycle (BUG-256: no narrower application permission exists)'
+        'AccessReview.ReadWrite.All'                           = 'Creates the group access reviews of rows with a ReviewCycle (no narrower application permission exists)'
         # PERMISSIONS-FEATURE-GRANTS-1: NOT gated on connectors.apps although the enterprise-application role connector uses it --
         # the ENGINE also assigns every NEW SuperAdmin to the Manager's sign-in application (NEW-SUPERADMIN-SIGNIN, owner
         # 2026-11-10; Set-PimManagerEasyAuth makes that application assignment-required at every install) and keeps the access

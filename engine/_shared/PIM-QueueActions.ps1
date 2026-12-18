@@ -30,6 +30,12 @@ if (-not (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContin
     if (Test-Path -LiteralPath $__qaBgLib) { . $__qaBgLib }
 }
 
+# SUPPORT-CHANGE-SIGNED-1 point 6: a support request is verified by the engine before it is carried out; without the library it is refused.
+if (-not (Get-Command Invoke-PimQueueSupportRequest -ErrorAction SilentlyContinue)) {
+    $__qaScLib = Join-Path $PSScriptRoot 'PIM-SupportChangeEngine.ps1'
+    if (Test-Path -LiteralPath $__qaScLib) { . $__qaScLib }
+}
+
 # ---------------------------------------------------------------------------
 # The action catalog. One entry per thing the Manager can ask the engine to do.
 #
@@ -94,6 +100,12 @@ function Get-PimQueueActionCatalog {
         # sign-in application (assignment required -- Entra refuses them otherwise). The web app holds no Graph right, so the
         # ENGINE does it as its own identity (AppRoleAssignment.ReadWrite.All, an approved engine right). Adds ONE assignment
         # for that person, reads it back; never removes or changes anyone else's (Invoke-PimQueueManagerSigninAssign).
+        # SUPPORT-CHANGE-SIGNED-1 point 6: what Invardia support asked for in PIM Manager itself -- a setting on the owner's closed list
+        # (SUPPORT-SETTABLE-1) or a person added on the Access page (SUPPORT-ADD-PERSON-1). The entry names the signed request only;
+        # the engine verifies it and reads from it what to do (Invoke-PimQueueSupportRequest).
+        @{ type='support-request'
+           description='Carry out ONE request signed by Invardia: a setting support may change, or a person added (or raised) on the Access page; verified by the engine first'
+           verifiable=$true }
         @{ type='manager-signin-assign'
            description='Assign ONE new SuperAdmin to the PIM Manager sign-in application (assignment required); verified by reading the assignment back; never removes anyone'
            verifiable=$true }
@@ -896,7 +908,12 @@ function Invoke-PimQueueAction {
     # SECURE-WEB-1 (3.1.26): a mail the web app raised -- no directory call, so none of the directory guards below apply.
     if ($type -eq 'notify-mail') { return (Invoke-PimQueueNotifyMail -Payload $p) }
     # owner 2026-11-16: the Support fix 'create-defender-role' -- a Defender role, no principal, so none of the guards below apply
-    if ($type -eq 'defender-role-create') { return (Invoke-PimQueueDefenderRoleCreate -Payload $p) }   # Graph BETA as the engine identity
+    if ($type -eq 'defender-role-create') {
+        $scD = Test-PimSupportDefenderRoleAction -Entry $Entry -ConnectionString $ConnectionString
+        if ($scD -and -not $scD.ok) { return [pscustomobject]@{ ok = $false; terminal = (-not $scD.retry); verification = 'none'; detail = "defender-role-create NOT done -- nothing was created: PIM could not confirm Invardia support's request ($($scD.reason))" } }
+        return (Invoke-PimQueueDefenderRoleCreate -Payload $p)   # Graph BETA as the engine identity
+    }
+    if ($type -eq 'support-request') { return (Invoke-PimQueueSupportRequest -Payload $p -Graph $GraphInvoker -ConnectionString $ConnectionString) }
     # NEW-SUPERADMIN-SIGNIN: a new SuperAdmin -> the Manager's sign-in application (an ADD of one person's access; nothing is removed)
     if ($type -eq 'manager-signin-assign') { return (Invoke-PimQueueManagerSigninAssign -Payload $p -Graph $GraphInvoker -ConnectionString $ConnectionString) }
 

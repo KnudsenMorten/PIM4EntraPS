@@ -36,7 +36,10 @@
 .PARAMETER TenantId
   The tenant id.
 .PARAMETER VaultName
-  The install's own Key Vault (it must be in -ResourceGroup and use Azure RBAC). Default: the one vault of the group.
+  The install's own Key Vault (it must be in -ResourceGroup and use Azure RBAC). Default for -Apply and -GrantOnly: the
+  vault setup recorded, else kv-pim-<token> of the SQL server's name; not known = the run stops and asks for it. A vault
+  that does not carry PIM Manager's own mark is used only when it is named here. A plan without it shows the one vault of
+  the group.
 .PARAMETER Only
   Limit the move to these app / job names.
 .PARAMETER Apply
@@ -103,6 +106,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Rest.ps1')
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SecretsToKeyVault.ps1')
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-KeyVaultPrivate.ps1')   # PIM Manager's own mark on a vault, one check
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 . (Join-Path $PSScriptRoot '_PimSignedIn.ps1')                # -UseSignedInAccount: the Support session, else the browser
 
@@ -120,7 +124,7 @@ try {
     if ($GrantOnly -and $Apply) { throw '-GrantOnly and -Apply are two different runs: -GrantOnly grants (the updater then moves), -Apply moves by hand' }
     $act = [bool]($Apply -or $GrantOnly)
     $mode = if ($GrantOnly) { if ($dry) { 'GRANT, What if' } else { 'GRANT (the Support-app step)' } } elseif ($Apply -and -not $dry) { 'APPLY' } elseif ($Apply) { 'APPLY, What if' } else { 'PLAN, read-only' }
-    Say "=== SEC-10 move secrets to Key Vault: $ResourceGroup ($mode) ===" 'Cyan'
+    Say "=== Move secrets to Key Vault: $ResourceGroup ($mode) ===" 'Cyan'
     foreach ($p in @(@{ n = 'SubscriptionId'; v = $SubscriptionId }, @{ n = 'ResourceGroup'; v = $ResourceGroup }, @{ n = 'TenantId'; v = $TenantId })) {
         if (-not "$($p.v)".Trim()) { throw "-$($p.n) is required" }
     }
@@ -149,6 +153,21 @@ try {
 
     # --- read + plan (GET only) ----------------------------------------------------------------------------------------------
     $skvInstall = Read-PimSkvInstall -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    # 3.1.97: a run that GRANTS (-GrantOnly / -Apply) works only on the install's own vault BY NAME: "the one vault of the resource group"
+    # can be the customer's own. The plan alone still shows that one.
+    if ($act) {
+        $skvNamed = [bool]"$VaultName".Trim()
+        $skvOwn = Get-PimSkvOwnVaultName -Given $VaultName -RecordedId (Get-PimSkvInstallSetting -Install $skvInstall -Name 'PIM_KeyVaultId') -SqlServer (Get-PimSkvInstallSetting -Install $skvInstall -Name 'PIM_SqlServer') `
+                      -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+        if (-not $skvOwn) { Say 'RESULT: REFUSED -- the name of the install''s own Key Vault is not known; give it with -VaultName. Nothing was changed.' 'Yellow'; exit 1 }
+        $VaultName = $skvOwn
+        # 3.1.97: a name is no proof. Without PIM Manager's own mark (both tags) the person must name the vault; with it named, it is said.
+        $skvLive = @($skvInstall.vaults | Where-Object { $_ -and "$($_.name)" -ieq $skvOwn })[0]
+        if ($skvLive -and -not (Test-PimKeyVaultMadeByPim -Vault $skvLive)) {
+            if (-not $skvNamed) { Say "RESULT: REFUSED -- the Key Vault $skvOwn does not carry PIM Manager's own mark. If it is the install's own, give it with -VaultName. Nothing was changed." 'Yellow'; exit 1 }
+            Say "  the Key Vault $skvOwn does not carry PIM Manager's own mark -- it is used because it was given with -VaultName" 'Yellow'
+        }
+    }
     $skvChoice = Get-PimSkvVaultChoice -Vaults @($skvInstall.vaults) -VaultName $VaultName
     $skvAssign = @()
     if ($skvChoice.ok) { $skvAssign = @(Read-PimSkvVaultAssignments -Arm $Arm -Scope (Get-PimSkvVaultScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $skvChoice.name)) }

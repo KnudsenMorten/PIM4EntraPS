@@ -1,5 +1,5 @@
 # PIM-AuditQuery.ps1 -- pure audit-trail query + before/after diff + CSV export
-# (LIFECYCLE / GOVERNANCE -- "Audit you can defend", REQUIREMENTS.md s28 [H6]).
+# (LIFECYCLE / GOVERNANCE -- "Audit you can defend", PIM s28 [H6]).
 #
 # The Manager Audit tab reads the trail from SQL pim.AuditEvents (Get-PimSqlAuditEvents).
 # This shared, dependency-free, PS-5.1-safe library is the ONE decision core that the

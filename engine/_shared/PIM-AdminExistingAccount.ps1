@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM-AdminExistingAccount.ps1 -- ADMIN-EXISTING-ACCOUNT (owner 2026-11-11, docs/REQUIREMENTS.md).
+  PIM-AdminExistingAccount.ps1 -- ADMIN-EXISTING-ACCOUNT (owner 2026-11-11).
 
   An ADMIN TYPE "Existing account (office user)" (AdminType = 'existing-account'): a person who holds low (L4-L5)
   delegations on their normal office account. PIM manages the DELEGATIONS of such an admin (PIM-Assignments-Admins

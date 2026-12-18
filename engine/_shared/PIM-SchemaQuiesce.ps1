@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  SCHEMA-QUIESCE-818 (framework DOCS/REQUIREMENTS.md 8.18; owner 2026-11-05 "it can destroy schema"): the updater changes
+  SCHEMA-QUIESCE-818 (framework 8.18; owner 2026-11-05 "it can destroy schema"): the updater changes
   the database schema only BETWEEN runs of PIM's other jobs, and a waiting update goes first.
 
 .DESCRIPTION
@@ -621,7 +621,7 @@ function Invoke-PimSchemaQuiesce {
             }
             # (3) hung = past 3x its usual length AND silent > 30 min in its log -- reported once per execution, never stopped.
             foreach ($rr in @($st.running)) {
-                # 3.1.74 round 1 (reviewer 1; seen on a ring-1 test install 2026-11-29): a run ROLL-HUNG-1 already called HUNG (its stop failed, so it is
+                # a run ROLL-HUNG-1 already called HUNG (its stop failed, so it is
                 # still running) got a second, contradictory "log could not be read, so it is NOT called hung" line here -- skip it
                 $key = "$($rr.job)|$($rr.execution)"; if ($reported.ContainsKey($key) -or $rhHung.ContainsKey($key)) { continue }
                 $rdh = @($reads | Where-Object { "$($_.job)" -ieq "$($rr.job)" } | Select-Object -First 1)
@@ -705,7 +705,7 @@ function ConvertTo-PimDbInitStepFilter {
     param([AllowNull()][AllowEmptyString()][string]$Value)
     $v = "$Value".Trim().ToLowerInvariant()
     if ($v -eq '' -or $v -eq 'all') { return [pscustomobject]@{ ok = $true; filter = 'all'; reason = 'every step (no step filter)' } }
-    if ($v -eq 'grants') { return [pscustomobject]@{ ok = $true; filter = 'grants'; reason = 'grants only: the part that may run beside a running PIM job (framework 8.18)' } }
+    if ($v -eq 'grants') { return [pscustomobject]@{ ok = $true; filter = 'grants'; reason = 'grants only: the part that may run beside a running PIM job' } }
     return [pscustomobject]@{ ok = $false; filter = ''; reason = "$(Get-PimDbInitStepsSettingName) is '$("$Value".Trim())' -- it is 'all' or 'grants' (or not set)" }
 }
 function Get-PimSchemaQuiesceDbInitPlan {
@@ -731,12 +731,12 @@ function Get-PimSchemaQuiesceDbInitPlan {
         if ($c -eq 'grants') { [void]$run.Add($s); continue }
         $why = switch ($c) { 'removal' { 'it takes roles away from the users the running jobs sign in as' } 'data' { 'it writes rows the running jobs read' } default { 'it changes a table, a column, a database setting or a procedure the pipeline calls' } }
         if ($exp -contains $s) { [void]$bad.Add("$s ($why)"); continue }
-        [void]$held.Add([pscustomobject]@{ step = $s; class = $c; line = "beside a run: $s REFUSED -- $why; it waits for the run end (SCHEMA-QUIESCE-818: start the job without $(Get-PimDbInitStepsSettingName) between runs)" })
+        [void]$held.Add([pscustomobject]@{ step = $s; class = $c; line = "beside a run: $s REFUSED -- $why; it waits for the run end (start the job without $(Get-PimDbInitStepsSettingName) between runs)" })
     }
     $out.run = @($run.ToArray()); $out.held = @($held.ToArray())
     if ($bad.Count) {
         $out.refused = $true; $out.run = @()
-        $out.reason = "$(Get-PimDbInitStepsSettingName) = grants, but this run also asks for $($bad -join '; ') -- that waits for the run end (SCHEMA-QUIESCE-818); nothing was connected to or changed"
+        $out.reason = "$(Get-PimDbInitStepsSettingName) = grants, but this run also asks for $($bad -join '; ') -- that waits for the run end; nothing was connected to or changed"
         $out.lines = @("REFUSED: $($out.reason)")
         return [pscustomobject]$out
     }

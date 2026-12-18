@@ -15,9 +15,10 @@
     5. action + target equal the call it came with;
     6. bodySha256 = SHA-256 of the body bytes received;
     7. where the body carries a ticket, it equals the envelope's ticket;
-    8. the install's recorded support level is 'troubleshoot' or above ('read', 'none', unknown = refused);
+    8. the install's recorded support level is 'troubleshoot' or above ('read', 'none', unknown = refused); access-add: 'setup';
     9. the nonce (and requestId) recorded ONCE in PIM's own store -- a seen nonce = replay.
-  The caller gets the fixed code only (framework 12.32); the full reason goes to the audit row.
+  The caller gets the fixed code only (framework 12.32); the full reason goes to the audit row. Point 6, the engine's own check before
+  it carries the change out, is in PIM-SupportChangeEngine.ps1.
 
   PS 7.2+ (the vendored helper). PURE except -ClaimNonce (the store seam). REST / .NET only. Never throws.
 #>
@@ -38,7 +39,7 @@ function Get-PimSupportChangeFields {
 function Get-PimSupportChangeTargetFields {
     <# PURE. LITERAL: each action's closed target field set (framework point 3). #>
     param([string]$Action)
-    switch ("$Action") { 'fix' { return @('fixId', 'failureId', 'itemKey') } 'setting' { return @('name') } 'support-session' { return @('op', 'hours') } }
+    switch ("$Action") { 'fix' { return @('fixId', 'failureId', 'itemKey') } 'setting' { return @('name') } 'support-session' { return @('op', 'hours') } 'access-add' { return @('principal', 'principalType', 'role', 'scope') } }
     return $null
 }
 
@@ -52,14 +53,16 @@ function Get-PimSupportChangeSha256Hex {
 
 function Test-PimSupportChangeLevel {
     <# PURE. framework point 5: 'troubleshoot' or above (troubleshoot | setup). 'read' (Read only), 'none', '' or any other
-       word = refused. Invardia's own words only -- the database's v1 word mapping is NOT applied here. #>
-    param([AllowNull()][string]$Level)
+       word = refused. Invardia's own words only -- the database's v1 word mapping is NOT applied here.
+       -Action access-add (SUPPORT-ADD-PERSON-1 point 3): 'setup' only. #>
+    param([AllowNull()][string]$Level, [string]$Action = '')
+    if ("$Action" -ceq 'access-add') { return ("$Level".Trim().ToLowerInvariant() -eq 'setup') }
     return ("$Level".Trim().ToLowerInvariant() -in @('troubleshoot', 'setup'))
 }
 
 function Get-PimSupportChangeRecordedLevel {
     <#
-      PURE. 3.1.92 release review: the install's recorded support level (pim.Settings 'SupportConsentState', written by the
+      PURE. The install's recorded support level (pim.Settings 'SupportConsentState', written by the
       updater on every run: { consent; atUtc; ... }) -> Invardia's level word, with the SAME freshness rule as the support read
       (Get-PimSupportQueryRecordedConsent): a record that is unreadable, carries no atUtc, or was written more than -MaxAgeHours
       (48) ago = '' (the level is not known -- the updater stopped -- and the verifier refuses 'consent'). Never widens.
@@ -81,7 +84,7 @@ function Get-PimSupportChangeRecordedLevel {
 }
 
 function Get-PimSupportChangeNonceClaimKeys {
-    <# PURE. 3.1.92 release review: the two claim keys of one signed support change -- SHA-256 hex of 'support-change-nonce:<nonce>'
+    <# PURE. The two claim keys of one signed support change -- SHA-256 hex of 'support-change-nonce:<nonce>'
        and of 'support-change-request:<requestId lower>' -- each claimed ONCE in pim.SignedTokenUse (Kind support-change). #>
     param([Parameter(Mandatory)][string]$Nonce, [Parameter(Mandatory)][string]$RequestId)
     $h = { param($s) $sha = [System.Security.Cryptography.SHA256]::Create(); try { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() } }
@@ -90,7 +93,7 @@ function Get-PimSupportChangeNonceClaimKeys {
 
 function Request-PimSupportChangeNonceClaim {
     <#
-      3.1.92 release review (minor): the nonce claim in ONE SQL statement per key -- never the read-modify-write of a pim.Settings
+      the nonce claim in ONE SQL statement per key -- never the read-modify-write of a pim.Settings
       list. The nonce, then the requestId, each claimed atomically (Request-PimSignedTokenClaim: INSERT ... WHERE NOT EXISTS
       WITH (UPDLOCK, HOLDLOCK), the primary key the backstop). -> $true only when BOTH were first uses; $false = seen before
       (a replay). THROWS when the store cannot take a claim (the verifier then refuses 'replay': fails closed). Kept until the
@@ -117,8 +120,8 @@ function Test-PimSupportChangeRequest {
       keyId; nonce } -- code = the fixed code the caller gets ('' on ok); reason = the full reason (audit only).
         -Header       the X-Invardia-Signed-Request value as received ('' / $null = no signed request)
         -BodyBytes    the EXACT body bytes received
-        -Action       fix | setting | support-session (what THIS call is)
-        -Target       the call's target (fix: fixId, failureId, itemKey; setting: name; support-session: op, hours)
+        -Action       fix | setting | support-session | access-add (what THIS call is)
+        -Target       the call's target (fix: fixId, failureId, itemKey; setting: name; support-session: op, hours; access-add: principal, principalType, role, scope)
         -Install      @{ product; environmentId; installId } -- this install's own ids
         -ConsentLevel the install's recorded support level (Invardia's word)
         -BodyTicket   the SUP id the call's body carries ('' = none)
@@ -128,10 +131,10 @@ function Test-PimSupportChangeRequest {
           [AllowNull()][System.Collections.IDictionary]$Install, [AllowNull()][string]$ConsentLevel = '', [AllowNull()][string]$BodyTicket = '',
           [datetime]$NowUtc = ([datetime]::UtcNow), [AllowNull()][scriptblock]$ClaimNonce)
     $r = @{ ok = $false; code = ''; reason = ''; requestId = ''; requestedBy = ''; ticket = ''; keyId = ''; nonce = '' }
-    $no = { param($c, $why) $r.code = "signed-request-$c"; $r.reason = "SUPPORT-CHANGE-SIGNED-1 refused ($c): $why -- nothing was changed"; return $r }
+    $no = { param($c, $why) $r.code = "signed-request-$c"; $r.reason = "support change refused ($c): $why -- nothing was changed"; return $r }
     try {
         $h = "$Header".Trim()
-        if (-not $h) { $r.code = 'signed-request-required'; $r.reason = 'SUPPORT-CHANGE-SIGNED-1 refused: no X-Invardia-Signed-Request -- an application change runs only on an Invardia-signed request; nothing was changed'; return $r }
+        if (-not $h) { $r.code = 'signed-request-required'; $r.reason = 'support change refused: no X-Invardia-Signed-Request -- an application change runs only on an Invardia-signed request; nothing was changed'; return $r }
         if (-not (Get-Command Test-SupportChangeSignature -ErrorAction SilentlyContinue)) { return (& $no 'keyId' 'the shared support-query helper (the pinned support-change key) is not loaded -- fails closed') }
         # ---- 1. keyId + signature (the vendored helper, the pinned support-change kid the request names)
         $outer = ConvertFrom-SupportQueryBase64 $h
@@ -155,7 +158,7 @@ function Test-PimSupportChangeRequest {
         if (-not [guid]::TryParseExact($e['requestId'], 'D', [ref]$g)) { return (& $no 'schema' 'requestId is not a uuid') }
         if ($e['nonce'] -cnotmatch '^[0-9a-f]{32}\z') { return (& $no 'schema' 'nonce is not 32 lower-case hex') }
         if ($e['bodySha256'] -cnotmatch '^[0-9a-f]{64}\z') { return (& $no 'schema' 'bodySha256 is not 64 lower-case hex') }
-        if ($e['action'] -cnotin @('fix', 'setting', 'support-session')) { return (& $no 'schema' 'action is not fix, setting or support-session') }
+        if ($e['action'] -cnotin @('fix', 'setting', 'support-session', 'access-add')) { return (& $no 'schema' 'action is not fix, setting, support-session or access-add') }
         if ($e['reason'].Length -lt 1 -or $e['reason'].Length -gt 200 -or $e['reason'] -match '\p{Cc}') { return (& $no 'schema' 'reason must be 1..200 characters of plain text') }
         if ($e['ticket'] -cnotmatch '^SUP-[A-Za-z0-9][A-Za-z0-9-]{0,59}\z') { return (& $no 'schema' "ticket is not 'SUP-...'") }
         if (-not "$($e['requestedBy'])".Trim() -or $e['requestedBy'].Length -gt 320) { return (& $no 'schema' 'requestedBy is empty or too long') }
@@ -195,7 +198,7 @@ function Test-PimSupportChangeRequest {
         $bt = "$BodyTicket".Trim()
         if ($bt -and $bt -cne $e['ticket']) { return (& $no 'ticket' "the body's ticket is not the signed ticket") }
         # ---- 8. the install's recorded support level
-        if (-not (Test-PimSupportChangeLevel -Level $ConsentLevel)) { return (& $no 'consent' "this install's recorded support level ('$("$ConsentLevel".Trim())') does not allow a support change -- 'troubleshoot' or above is needed") }
+        if (-not (Test-PimSupportChangeLevel -Level $ConsentLevel -Action $Action)) { return (& $no 'consent' "this install's recorded support level ('$("$ConsentLevel".Trim())') does not allow a support change -- $(if ($Action -ceq 'access-add') { "'setup'" } else { "'troubleshoot' or above" }) is needed") }
         # ---- 9. the nonce, ONCE in PIM's own store
         if (-not $ClaimNonce) { return (& $no 'replay' 'no nonce store -- fails closed') }
         $claimed = $false

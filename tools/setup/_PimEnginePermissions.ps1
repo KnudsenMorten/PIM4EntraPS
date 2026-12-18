@@ -333,7 +333,7 @@ function Resolve-PimEpUri {
     if ($Api -eq 'arm') { return 'https://management.azure.com/' + $Path.TrimStart('/') }
     $rel = $Path.TrimStart('/')
     if ($rel -match '^(v1\.0|beta)/') { return "https://graph.microsoft.com/$rel" }
-    "https://graph.microsoft.com/v1.0/$rel"
+    "https://graph.microsoft.com/beta/$rel"
 }
 
 # HTTP status of a failed Invoke-RestMethod (5.1 WebException / 7 HttpResponseException), message as fallback. 0 = unknown.

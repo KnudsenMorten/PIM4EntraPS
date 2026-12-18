@@ -20,6 +20,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Send-PimJobAlertCounted -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailCount.ps1') }   # MAIL-COUNT-TRUE-1
 $script:PimTargetCheckJobType = 'target-check'
 $script:PimTargetCheckCacheKind = 'target-check'
 $script:PimTargetCheckAlertEvent = 'target-missing'
@@ -169,6 +170,7 @@ function Invoke-PimTargetCheckJob {
       failure: the job succeeds and says how many targets are gone. Never removes anything (§74).
     #>
     param([object]$Job, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf)
+    $mailN = New-PimMailCount
     # 🔴 R25-27: a row read that FAILS is not "no rows". It used to be swallowed, and a SQL failure then stored and reported
     # "0 row(s) checked -- 0 target(s) no longer exist" as a clean run, over the last real result.
     $readErrors = New-Object System.Collections.Generic.List[string]
@@ -215,9 +217,11 @@ function Invoke-PimTargetCheckJob {
             -Problem ("{0} delegation(s) point at an Azure resource or a role that no longer exists: nothing was changed" -f $new.Count) `
             -Todo 'Open the Discovery and gaps page and remove the delegations that are no longer needed (PIM Manager never removes them by itself)' `
             -Findings @($new | Select-Object -First 20 | ForEach-Object { @{ kind = $(switch ("$($_.kind)") { 'entra-role' { 'Entra role is gone'; break } default { 'Azure target is gone' } }); name = "$($_.target)" + $(if ("$($_.kind)" -ne 'entra-role') { " at $($_.scope)" } else { '' }) } }) }
-        try { [void](Send-PimJobAlertViaNotify -Event $script:PimTargetCheckAlertEvent -Title ("{0} delegation target(s) no longer exist" -f $new.Count) -Detail $detail -LinkTab 'coverage' -DebounceMinutes 1440 `
-                        -Headline 'Some delegations point at Azure resources or roles that no longer exist.' -Action 'Open Discovery &amp; gaps, review the delegations listed and remove the ones that are no longer needed. PIM never removes them by itself.' @am) } catch { Write-Warning "[target-check] the alert could not be sent: $($_.Exception.Message)" }
+        $mailN = Send-PimJobAlertCounted -Alert (@{ Event = $script:PimTargetCheckAlertEvent; Title = ("{0} delegation target(s) no longer exist" -f $new.Count); Detail = $detail; LinkTab = 'coverage'; DebounceMinutes = 1440
+                        Headline = 'Some delegations point at Azure resources or roles that no longer exist.'; Action = 'Open Discovery &amp; gaps, review the delegations listed and remove the ones that are no longer needed. PIM never removes them by itself.' } + $am)
+        if ($mailN.failed -or $mailN.held) { Write-Warning "[target-check] the alert could not be sent: $($mailN.reason)" }
     }
-    [pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf
-        detail = ("target-check: {0} Azure row(s), {1} Entra role row(s) checked -- {2} target(s) no longer exist ({3} new), {4} could not be verified" -f $az.Count, $en.Count, $missing.Count, $new.Count, $unver.Count) }
+    # MAIL-COUNT-TRUE-1: a refused mail fails the run, a held one makes it amber
+    Complete-PimJobMailResult -Job 'target-check' -Count $mailN -Result ([pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf
+        detail = ("target-check: {0} Azure row(s), {1} Entra role row(s) checked -- {2} target(s) no longer exist ({3} new), {4} could not be verified" -f $az.Count, $en.Count, $missing.Count, $new.Count, $unver.Count) })
 }

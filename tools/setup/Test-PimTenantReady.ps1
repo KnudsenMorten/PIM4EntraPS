@@ -3,7 +3,7 @@
     PIM4EntraPS's READINESS PROBE -- is this environment actually RUNNING, not merely deployed?
 
 .DESCRIPTION
-    The SOLUTION half of the framework readiness contract (DOCS/REQUIREMENTS.md DEPLOY-2 §7;
+    The SOLUTION half of the framework readiness contract (DEPLOY-2 §7;
     framework half: sync/_AitReadiness.ps1). The framework declares nothing about what PIM needs
     -- it runs whatever this script is declared to be in solution.deploy.json and reads the
     result shape. Everything PIM-specific lives here, which is what keeps the framework generic.
@@ -59,7 +59,7 @@ $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $sol 'engine\_shared\PIM-SqlStore.ps1')
 . (Join-Path $PSScriptRoot '_PimMailSenderPlan.ps1')   # pure verdict for the tenant-wide Mail.Send check
 
-$checks = New-Object System.Collections.Generic.List[object]
+$checks = [System.Collections.Generic.List[object]]::new()
 function Add-Check {
     param([string]$Name, [bool]$Ok, [string]$Detail = '', [bool]$Required = $true)
     $checks.Add([pscustomobject]@{ name = $Name; ok = $Ok; detail = $Detail; required = $Required }) | Out-Null
@@ -109,7 +109,7 @@ Invoke-Check -Name 'store reachable + schema present' -Body {
     if ($missing.Count) {
         # BUG-50's shape: the Manager and the tick both came up healthy against a database with no
         # schema, so nothing failed -- the engine simply could never do any work.
-        return @{ ok = $false; detail = "schema 'pim' is missing $($missing -join ', ') -- the schema upgrade did not apply (BUG-50 shape); present: $($have -join ', ')" }
+        return @{ ok = $false; detail = "schema 'pim' is missing $($missing -join ', ') -- the schema upgrade did not apply; present: $($have -join ', ')" }
     }
     return @{ ok = $true; detail = "pim.$($required -join ', pim.') present ($($have.Count) table(s) total)" }
 }
@@ -319,7 +319,7 @@ Invoke-Check -Name 'every Entra admin can receive its TAP' -Body {
 # promote-to-required decision.
 # =====================================================================================
 Invoke-Check -Name 'engine holds NO tenant-wide Graph Mail.Send' -Required $false -Body {
-    # REQUIREMENTS 65.11 (operator decision 2026-09-13): the hosted engine SENDS as its managed
+    # PIM 65.11 (operator decision 2026-09-13): the hosted engine SENDS as its managed
     # identity, so the managed identity is checked as well as the engine SPN -- a tenant-wide consent
     # on EITHER defeats the per-mailbox scope.
     $spIds = New-Object System.Collections.Generic.List[object]

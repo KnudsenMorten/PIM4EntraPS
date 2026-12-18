@@ -99,7 +99,7 @@ function Get-PimSkvAppSecretRoles {
     #>
     return @('web')
 }
-function Get-PimSkvAppSecretReason { <# PURE. LITERAL. The reason of the by-design state. #> return "SECURE-WEB-1: the Manager's secrets stay app secrets" }
+function Get-PimSkvAppSecretReason { <# PURE. LITERAL. The reason of the by-design state. #> return "the Manager's secrets stay app secrets" }
 
 # ---------------------------------------------------------------------------------------------------------- small pure
 function Get-PimSkvField {
@@ -330,16 +330,60 @@ function Get-PimSkvResourcePlan {
     return [pscustomobject]$plan
 }
 
+function Get-PimSkvOwnVaultName {
+    <#
+      PURE. The NAME of the install's own vault, for every step that GRANTS a right on it (3.1.97 review: "the one vault of the resource
+      group" can be the customer's own vault, so it is never enough for a grant). In this order: the name the person gave; the vault setup
+      recorded on the database job (PIM_KeyVaultId -- only when it lies in this resource group); kv-pim-<token>, the token of the SQL
+      server's name sql-pim-<token> (the rule of Invoke-PimDeployAll.ps1 Get-PimDeployFirstAdminVaultId). '' = not known: no grant.
+    #>
+    param([AllowEmptyString()][string]$Given = '', [AllowEmptyString()][string]$RecordedId = '', [AllowEmptyString()][string]$SqlServer = '',
+          [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    if ("$Given".Trim()) { return "$Given".Trim().ToLowerInvariant() }
+    $m = [regex]::Match("$RecordedId".Trim(), '^/subscriptions/(?<s>[^/]+)/resourceGroups/(?<g>[^/]+)/providers/Microsoft\.KeyVault/vaults/(?<n>[A-Za-z0-9-]{3,24})$', 'IgnoreCase')
+    if ($m.Success -and $m.Groups['s'].Value -ieq "$SubscriptionId".Trim() -and $m.Groups['g'].Value -ieq "$ResourceGroup".Trim()) { return $m.Groups['n'].Value.ToLowerInvariant() }
+    if ("$SqlServer".Trim() -match '^(?i)sql-pim-([a-z0-9]+)(\.|$)') {
+        $n = "kv-pim-$($Matches[1].ToLowerInvariant())"
+        if ($n.Length -gt 24) { $n = $n.Substring(0, 24).TrimEnd('-') }
+        return $n
+    }
+    return ''
+}
+
+function Get-PimSkvInstallSetting {
+    <# PURE. The value of a plain container setting (first app / job that carries it) in what Read-PimSkvInstall read; '' = none. #>
+    param([Parameter(Mandatory)][hashtable]$Install, [Parameter(Mandatory)][string]$Name)
+    foreach ($r in @(@($Install.jobs) + @($Install.apps) | Where-Object { $null -ne $_ })) {
+        if ((Get-PimSkvResourceIdentity -Resource $r).role -eq '') { continue }   # not a PIM app / job: another product's setting is no proof
+        foreach ($c in @(Get-PimSkvField (Get-PimSkvField (Get-PimSkvField $r 'properties') 'template') 'containers')) {
+            foreach ($e in @(Get-PimSkvField $c 'env')) { if ($e -and "$(Get-PimSkvField $e 'name')" -ceq $Name -and "$(Get-PimSkvField $e 'value')".Trim()) { return "$(Get-PimSkvField $e 'value')".Trim() } }
+        }
+    }
+    return ''
+}
+
 function Get-PimSkvVaultChoice {
     <#
       PURE. The install's OWN vault: -VaultName when given (it must be one of the resource group's vaults), else the ONE vault
       of the resource group. @{ ok; name; id; uri; rbac; reason }. A vault outside the resource group is never used.
+      -ByMarks (VAULT-CHOICE-BY-MARKS-1, the shared image job's copy of the install key): no name given and exactly ONE vault of
+      the resource group carries PIM's own two marks (Test-PimKeyVaultMadeByPim, PIM-KeyVaultPrivate.ps1) = that vault, whatever
+      other vaults are there; a vault without the marks is then never chosen. More than one marked = refused, said. None marked =
+      the rule above, unchanged (an older install's one vault may not carry the marks). Without -ByMarks nothing changes: the
+      secrets move and the secret hand-over keep the rule above until that is decided on its own.
     #>
-    param([AllowEmptyCollection()][object[]]$Vaults = @(), [AllowEmptyString()][string]$VaultName = '')
+    param([AllowEmptyCollection()][object[]]$Vaults = @(), [AllowEmptyString()][string]$VaultName = '', [switch]$ByMarks)
     $vs = @($Vaults | Where-Object { $null -ne $_ })
     $out = @{ ok = $false; name = ''; id = ''; uri = ''; rbac = $false; reason = '' }
     $pick = $null
-    if ("$VaultName".Trim()) {
+    if ($ByMarks -and -not "$VaultName".Trim() -and $vs.Count) {
+        if (-not (Get-Command Test-PimKeyVaultMadeByPim -ErrorAction SilentlyContinue)) { $out.reason = 'the check of PIM Manager''s own mark on a key vault is not loaded (PIM-KeyVaultPrivate.ps1) -- no vault is chosen'; return $out }
+        $marked = @($vs | Where-Object { Test-PimKeyVaultMadeByPim -Vault $_ })
+        if ($marked.Count -gt 1) { $out.reason = "the install's resource group has $($marked.Count) key vaults with PIM Manager's own mark ($((@($marked | ForEach-Object { "$(Get-PimSkvField $_ 'name')" })) -join ', ')) -- name the install's own one with -VaultName"; return $out }
+        if ($marked.Count -eq 1) { $pick = $marked[0] }
+    }
+    if ($pick) { }
+    elseif ("$VaultName".Trim()) {
         $pick = @($vs | Where-Object { "$(Get-PimSkvField $_ 'name')" -ieq "$VaultName".Trim() })[0]
         if (-not $pick) { $out.reason = "key vault '$VaultName' is not in the install's resource group -- only the install's own vault is used"; return $out }
     } elseif ($vs.Count -eq 1) { $pick = $vs[0] }
@@ -527,7 +571,7 @@ function Format-PimSkvPlanLines {
         else { $L.Add("$($w)GRANT $($wg.roleName) ($($wg.roleId)) to $($wg.identityName) (the updater job $($wg.job), principal $($wg.principalId)) at $($wg.scope) (resource scope: the vault only) -- it writes the secrets in its update run") }
     }
     $c = $Plan.counts
-    $L.Add("summary: $($c.secrets) secret(s) to move, $($c.grants) role assignment(s) to add, $($c.switches) app / job definition(s) to switch, $($c.refused) refused$(if ([int]$c.stay) { ", $($c.stay) stay app secrets by design (SECURE-WEB-1)" })")
+    $L.Add("summary: $($c.secrets) secret(s) to move, $($c.grants) role assignment(s) to add, $($c.switches) app / job definition(s) to switch, $($c.refused) refused$(if ([int]$c.stay) { ", $($c.stay) stay app secrets by design" })")
     return @($L.ToArray())
 }
 

@@ -124,7 +124,7 @@ function New-PimUpdateStateRecord {
         [AllowNull()][object]$SqlAccess = $null,
         # framework 8.17 SignIn: the Manager's sign-in layer read THIS run (Get-PimSignInLayer); $null = not read -> carried.
         [AllowNull()][object]$SignIn = $null,
-        # REQUIREMENTS 95.2i: the updater's check of the engine identity's rights for the version it rolled to
+        # PIM 95.2i: the updater's check of the engine identity's rights for the version it rolled to
         # (Invoke-PimUpdaterEnginePermissionCheck .record); $null = not checked this run -> the previous record's carried.
         [AllowNull()][object]$EnginePermissions = $null,
         # FLEET-SETUPSTEPS: the one-time steps' facts read THIS run (Get-PimSetupStepUpdaterFacts); $null = not read -> carried.
@@ -141,6 +141,12 @@ function New-PimUpdateStateRecord {
         # named: Invardia's record of the install) or 'own' (PIM_UPDATE_RING, on a fallback). '' / anything else = not asked
         # (a Community install, an early exit): the key is then left out and the heartbeat sends no Update.ringSource.
         [AllowEmptyString()][AllowNull()][string]$UpdateRingSource = '',
+        # UPDATES-SWITCH-WORKS-1: why this run moved no version: 'off' (the customer's updates switch) or 'unreadable' (the switches could
+        # not be read); '' = the key is left out. THIS run's fact -- never carried forward.
+        [AllowEmptyString()][AllowNull()][string]$UpdatesOff = '',
+        # UPDATE-HOLD-REPORT-1: the install's code update days in plain words (Get-PimUpdateNowDaysText); '' = could not be read:
+        # the key is left out. THIS run's fact -- never carried forward.
+        [AllowEmptyString()][AllowNull()][string]$UpdateDays = '',
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $ts = $NowUtc.ToUniversalTime().ToString('o')
@@ -219,6 +225,11 @@ function New-PimUpdateStateRecord {
     if ($null -ne $Retry -and $Outcome -eq 'failed') { $rec['retry'] = $Retry }
     $urs = "$UpdateRingSource".Trim().ToLowerInvariant()
     if ($urs -in @('record', 'own')) { $rec['updateRingSource'] = $urs }
+    if ("$UpdatesOff" -in @('off', 'unreadable')) { $rec['updatesOff'] = "$UpdatesOff" }
+    # UPDATE-HOLD-REPORT-1: PIM_UPDATE_HOLD carries no date, so the record remembers the first run that saw it. Not held = no key,
+    # so a hold that was released and set again starts with a new time.
+    if ($Hold) { $rec['holdFirstSeenUtc'] = Get-PimUpdateStateHoldFirstSeen -Previous $Previous -NowText $ts }
+    if ("$UpdateDays".Trim()) { $rec['updateDays'] = "$UpdateDays".Trim() }
     # SEC-LANE-1 / IMAGE-PRUNE point 5: written AFTER the outcome by the run that read them (read-modify-write of this record),
     # so every later record carries them on -- a 15-minute "nothing to do" run must not wipe what the heartbeat reports
     # (Update.runningImages / Update.imagePrune). Each says its own read time.
@@ -234,6 +245,18 @@ function New-PimUpdateStateRecord {
         }
     }
     return $rec
+}
+
+function Get-PimUpdateStateHoldFirstSeen {
+    <# PURE. UPDATE-HOLD-REPORT-1: when the hold that is on now was first seen, ISO UTC. The previous record was held too and has a
+       readable time = that time; anything else (not held then, no record, an older record without the time) = -NowText. #>
+    param([AllowNull()][object]$Previous, [Parameter(Mandatory)][string]$NowText)
+    $was = Get-PimUpdateStateField -Object $Previous -Key 'hold'
+    if (-not ($was -is [bool] -and $was)) { return $NowText }
+    $v = Get-PimUpdateStateField -Object $Previous -Key 'holdFirstSeenUtc'
+    $t = [datetimeoffset]::MinValue
+    if ("$v".Trim() -and [datetimeoffset]::TryParse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t)) { return $t.UtcDateTime.ToString('o') }
+    return $NowText
 }
 
 function Get-PimUpdateStateField {
@@ -419,11 +442,52 @@ function Test-PimUpdateStateUnsignedSource {
 function Get-PimUpdateStateHeldText {
     # PURE. SEC-LANE-HOLD-1 (framework SEC-LANE-1 v2): the one sentence for a HELD environment. The hold stops feature releases
     # only -- an image-only security patch of the running version is still applied, so the text never claims "does not move".
-    'This environment is HELD (PIM_UPDATE_HOLD=1): feature releases do not move it; an image-only security patch of the version it runs is still applied (SEC-LANE-1).'
+    'This environment is HELD (PIM_UPDATE_HOLD=1): new versions are not installed on schedule. Microsoft image updates are still installed, and an update forced by Invardia still is.'
+}
+function Get-PimUpdateStateSwitchedOffText {
+    # PURE. UPDATES-SWITCH-WORKS-1: the sentence for an installation that switched updates off (-Reason off) or whose switches could not be read.
+    param([AllowEmptyString()][string]$Reason = 'off', [AllowEmptyString()][string]$Version = '')
+    $v = if ("$Version".Trim()) { "Version $("$Version".Trim()) is available" } else { 'New versions are not installed' }
+    if ($Reason -eq 'unreadable') { return "$v. Your update switches could not be read, so no new version was installed. The next run tries again." }
+    return "$v. Updates are switched off at this installation, so it is not installed. Microsoft image updates and health checks go on. Switch updates on under Settings > Features & edition > Feature customization."
 }
 function Get-PimUpdateStateUnsignedSourceText {
     # PURE. The one sentence every view of the update status carries for an unsigned source (plain words, no setting named).
     'Unsigned update source: this environment takes its updates from a storage container chosen for it, not from the signed release service -- what is installed is not checked against a signature.'
+}
+
+function Format-PimShownVersion {
+    <# PURE. NO-FOURPART-1 (owner 2026-12-15 "stop to mention that number"; framework SEC-LANGUAGE-1, IMAGE-NO-VERSION-1): a version
+       a PERSON reads, as its first three parts -- '3.1.95.2' -> '3.1.95', 'v3.1.95.2' -> 'v3.1.95', an image reference
+       '...pim-manager:3.1.95.2' -> '...pim-manager:3.1.95'. For a VERSION value only (an address in a text is not one). Display
+       only: what is stored, sent and compared keeps every part. #>
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return $Value }
+    return ([regex]::Replace("$Value", '(?<![\d.])(\d+\.\d+\.\d+)\.\d+(?![\d.])', '$1'))
+}
+
+function ConvertTo-PimShownUpdateView {
+    <# PURE. NO-FOURPART-1: the update view a person reads (GET /api/update-ring, the environment report) with every version field cut
+       by Format-PimShownVersion, and each of THOSE values cut where a text (message, headline, approvedReason, lastError) repeats it
+       -- nothing else in a text is touched. A copy: the verdict itself is unchanged. #>
+    param([AllowNull()][object]$View)
+    if ($null -eq $View) { return $View }
+    $o = [ordered]@{}
+    if ($View -is [System.Collections.IDictionary]) { foreach ($k in $View.Keys) { $o["$k"] = $View[$k] } } else { foreach ($p in $View.PSObject.Properties) { $o[$p.Name] = $p.Value } }
+    $pairs = [System.Collections.Generic.List[object]]::new()
+    foreach ($f in 'runningVersion', 'approvedVersion', 'lastBuiltVersion', 'targetVersion', 'lastSuccessVersion', 'installedVersion', 'guardModeVersion', 'configuredVersion') {
+        if (-not $o.Contains($f) -or -not ($o[$f] -is [string]) -or -not $o[$f]) { continue }
+        $cut = Format-PimShownVersion $o[$f]
+        if ($cut -cne $o[$f]) { $pairs.Add([pscustomobject]@{ raw = "$($o[$f])"; cut = "$cut" }); $o[$f] = $cut }
+    }
+    foreach ($t in 'message', 'headline', 'approvedReason', 'lastError') {
+        if (-not $o.Contains($t) -or -not ($o[$t] -is [string])) { continue }
+        foreach ($pr in @($pairs | Sort-Object { - $_.raw.Length })) {
+            $o[$t] = $o[$t].Replace($pr.raw, $pr.cut)
+            $bare = $pr.raw -replace '^(?i)v', ''; if ($bare -cne $pr.raw) { $o[$t] = $o[$t].Replace($bare, ($pr.cut -replace '^(?i)v', '')) }
+        }
+    }
+    return [pscustomobject]$o
 }
 
 function Get-PimUpdateStateVerdict {
@@ -464,6 +528,7 @@ function Get-PimUpdateStateVerdict {
         attention          = $false   # 2026-10-09: the last run stopped on an operator decision (not a failure)
         ahead              = $false   # 2026-10-09: runs a NEWER version than its ring approves (healthy, green)
         waiting            = $false   # 100.69: the last run waited for the install key (fresh install; not a failure)
+        updatesOff         = ''       # UPDATES-SWITCH-WORKS-1: 'off' (the customer's switch) | 'unreadable' | ''
         stale             = $false
         runningVersion     = "$RunningVersion".Trim()
         approvedVersion    = ''
@@ -494,7 +559,7 @@ function Get-PimUpdateStateVerdict {
         # its archives carry no signature. Shown on every view of the update status, never only in the job log.
         unsignedSource     = $false
         installedVersion   = ''
-        # REQUIREMENTS 95.2i: the update run's check of the engine identity after its last roll (the recorded object, or
+        # PIM 95.2i: the update run's check of the engine identity after its last roll (the recorded object, or
         # $null), and whether it found a permission missing. The update itself is not coloured by it -- the roll succeeded;
         # the Home permission banner is where a missing permission turns red.
         enginePermissions  = $null
@@ -626,7 +691,7 @@ function Get-PimUpdateStateVerdict {
         $cfgLater  = $true
         if ($cfgUtc -and [datetime]::TryParse($cfgUtc, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$cfgParsed) -and
             $parsed -ne [datetime]::MinValue) { $cfgLater = ($cfgParsed -gt $parsed) }
-        # RING-AUTHORITY-1 4(d) (review of 3.1.82, lupd round 3): a run record that says where its ring came from
+        # RING-AUTHORITY-1 4(d): a run record that says where its ring came from
         # (updateRingSource record | own) holds the EFFECTIVE ring -- a deploy writes the OWN ring, which is not "the ring the
         # next run uses" any more (Invardia's record is). So no "deployment" override then; the configured ring is still shown.
         $runRs = "$(Get-PimUpdateStateField -Object $Record -Key 'updateRingSource')".Trim().ToLowerInvariant()
@@ -641,6 +706,7 @@ function Get-PimUpdateStateVerdict {
     $out.failing   = ($out.lastOutcome -eq 'failed')
     $out.attention = ($out.lastOutcome -eq 'attention')
     $out.waiting   = ($out.lastOutcome -eq 'waiting')
+    $uoV = "$(Get-PimUpdateStateField -Object $Record -Key 'updatesOff')".Trim().ToLowerInvariant(); if ($uoV -in @('off', 'unreadable')) { $out.updatesOff = $uoV }
 
     # ---- behind. Only ever asserted when BOTH versions parse. "I cannot compare these" is not "behind",
     # and an environment wrongly painted amber teaches an operator to ignore the colour.
@@ -663,6 +729,7 @@ function Get-PimUpdateStateVerdict {
     elseif ($out.attention) { $out.state = 'attention' }
     elseif ($out.waiting)   { $out.state = 'waiting' }   # 100.69: neutral -- a fresh install whose key is not claimed yet
     elseif ($out.held)      { $out.state = 'held' }
+    elseif ($out.updatesOff -and $out.behind) { $out.state = 'updates-off' }   # behind BECAUSE updates are switched off (as a hold)
     elseif ($out.behind)    { $out.state = 'behind' }
     elseif ($out.ahead)     { $out.state = 'ahead' }
     else                    { $out.state = 'current' }
@@ -680,6 +747,7 @@ function Get-PimUpdateStateVerdict {
     if ($out.held) {
         $bits.Add((Get-PimUpdateStateHeldText))
     }
+    if ($out.updatesOff -and $out.behind) { $bits.Add((Get-PimUpdateStateSwitchedOffText -Reason $out.updatesOff -Version $out.approvedVersion)) }
     $runTxt = ("$($out.runningVersion)" -replace '^(?i)v', '')
     if ($out.behind) {
         $bits.Add("It runs $($out.runningVersion); $apprLabel approves $($out.approvedVersion).")
@@ -776,7 +844,7 @@ function Save-PimUpdateState {
 function Get-PimUpdaterSelfRecordWrites {
     <#
       100.50 -- PURE. What the updater records on ITS OWN job at the end of a good run, as ONE ordered set of variables that
-      Set-PimAcaJobEnvValues (PIM-ArmContainerApps.ps1) writes in ONE PATCH (DESIGN: "after a good roll the job records the
+      Set-PimAcaJobEnvValues (PIM-ArmContainerApps.ps1) writes in ONE PATCH ("after a good roll the job records the
       applied sequence on itself"):
         PIM_UPDATE_LAST_GOOD          the image this run started from, when the job is about to move off it (§56.5)
         PIM_UPDATE_INVARDIA_SEQ_R<n>  the applied Invardia sequence for THIS ring (§95.4; per ring since 2026-10-09)

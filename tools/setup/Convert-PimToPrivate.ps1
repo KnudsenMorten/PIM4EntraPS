@@ -7,7 +7,7 @@
 .DESCRIPTION
     Converts a public (external) PIM Manager environment to private (internal-only) in one command. It runs the conversion guide's steps in order by calling the existing setup scripts (safety copy, private registry, remove and redeploy or rebuild, verify from inside the network, registry public access off, optional custom name, optional private SQL with its public access off), checks each step before the next, records progress per tenant and resource group so -Resume continues after a stop or a failure, and stops with exit code 10 where your network team must act. Data is kept. It only prints the plan unless -Apply is given.
 
-    REQUIREMENTS 100.64 (owner 2026-10-10). The internal/external setting of a Container Apps environment is fixed when
+    PIM 100.64 (owner 2026-10-10). The internal/external setting of a Container Apps environment is fixed when
     the environment is created, so the conversion deletes and recreates the Container Apps part only. Everything that
     holds data stays (SQL, registry, VNet, identities, Log Analytics, Key Vault, storage).
 
@@ -133,7 +133,7 @@ if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Jo
 . (Join-Path $PSScriptRoot '_PimDeployProfile.ps1')       # Get-PimDeployProfilePath / Read-PimDeployProfile
 . (Join-Path $PSScriptRoot '_PimInstallTracking.ps1')     # optional Invardia install tracking (best effort)
 Show-PimSetupBanner -ScriptName 'Convert-PimToPrivate'
-# The registry-lock decision is Rebuild -LockRegistry's own (REQUIREMENTS 100.64 (b)): ONLY that function is read from
+# The registry-lock decision is Rebuild -LockRegistry's own (PIM 100.64 (b)): ONLY that function is read from
 # Rebuild-PimEnvExternal.ps1 (running the file would start a rebuild), so both paths refuse for the same reasons.
 if (-not (Get-Command Get-PimRegistryLockDecision -ErrorAction SilentlyContinue)) {
     $cvRbAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Rebuild-PimEnvExternal.ps1'), [ref]$null, [ref]$null)

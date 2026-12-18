@@ -211,7 +211,7 @@ function Get-PimMgmtReportAuditQueries {
         approvals       = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND (Action IN ('approval.request.approved', 'approval.request.denied') OR Action LIKE '%.policy.masschange.approved')"
         reviewDecisions = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action IN ('access-review.decision', 'company-review.answer', 'owner.keep', 'owner.remove', 'owner.extend')"
         breakGlassUse   = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action = 'emergency.activate' AND Result = 'ok'"
-        guardTrips      = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action = 'guard.trip'"
+        guardTrips      = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action IN ('guard.event.trip', 'guard.trip')"   # 'guard.trip' = the name before 3.1.97
     }
 }
 

@@ -176,7 +176,7 @@ function New-PimSqlConnection {
                 $miIdLabel = if ($global:PIM_ManagedIdentityClientId) { "user-assigned $($global:PIM_ManagedIdentityClientId)" }
                              elseif ($env:PIM_ManagedIdentityClientId) { "user-assigned $($env:PIM_ManagedIdentityClientId)" } else { 'default (system, or the only one attached)' }
                 $credKind = if ("$sqlSec".Trim()) { 'secret' } elseif ("$sqlThumb".Trim()) { "cert $sqlThumb" }
-                            elseif ($env:AZURE_CLIENT_SECRET) { '$env:AZURE_CLIENT_SECRET is set and REFUSED (never a runtime credential, IDENTITY-TIERS-1)' } else { 'none' }
+                            elseif ($env:AZURE_CLIENT_SECRET) { '$env:AZURE_CLIENT_SECRET is set and REFUSED (never a runtime credential)' } else { 'none' }
                 $__sap = ("  [sql] auth plan: explicitSpn={0} sqlClientId='{1}' credential={2} | MI available={3} identity={4}" -f `
                                 $explicitSpn, "$sqlCid", $credKind, $miAvail, $miIdLabel)
                 # §100.46: in the tick a start-up diagnostic (printed on change / first of the day / PIM_LOG_VERBOSE=1)
@@ -418,11 +418,13 @@ function Assert-PimSqlDemoScope {
 }
 
 function Invoke-PimSqlQuery {
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Sql, [hashtable]$Parameters = @{})
+    # -CommandTimeoutSec: 0 = the provider default (30 s).
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Sql, [hashtable]$Parameters = @{}, [int]$CommandTimeoutSec = 0)
     Assert-PimSqlDemoScope -Sql $Sql
     $c = New-PimSqlConnection -ConnectionString $ConnectionString
     try {
         $c.Open(); $cmd = $c.CreateCommand(); $cmd.CommandText = $Sql
+        if ($CommandTimeoutSec -gt 0) { $cmd.CommandTimeout = $CommandTimeoutSec }
         foreach ($k in $Parameters.Keys) { [void]$cmd.Parameters.AddWithValue("@$k", $(if ($null -eq $Parameters[$k]) { [DBNull]::Value } else { $Parameters[$k] })) }
         $rd = $cmd.ExecuteReader(); $rows = New-Object System.Collections.Generic.List[object]
         while ($rd.Read()) { $o = [ordered]@{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $o[$rd.GetName($i)] = $(if ($rd.IsDBNull($i)) { $null } else { $rd.GetValue($i) }) }; $rows.Add([pscustomobject]$o) }
@@ -777,7 +779,7 @@ function Initialize-PimSqlStatistics {
             catch { $dErr = (("$($_.Exception.Message)" -split "`n")[0]).Trim(); Write-Warning "[store] pim.usp_DatabaseStats could not be created: $dErr -- the heartbeat reads what it may directly until it is; nothing else is affected" }
         } else { $left.Add('dbstats'); $dErr = 'this identity may not create an EXECUTE AS OWNER procedure -- left to the admin run' }
     }
-    if ($left.Count) { Write-Host "  statistics: $($left -join ' + ') left to the admin run (this identity holds no right for it; framework 12.27)" -ForegroundColor DarkGray }
+    if ($left.Count) { Write-Host "  statistics: $($left -join ' + ') left to the admin run (this identity holds no right for it)" -ForegroundColor DarkGray }
     return [pscustomobject]@{ async = $a; procedure = $pOk; procedureError = $pErr; dbStats = $dOk; dbStatsError = $dErr; left = @($left.ToArray()) }
 }
 
@@ -861,6 +863,17 @@ IF COL_LENGTH('pim.TenantCache','UpdatedUtc') IS NULL ALTER TABLE pim.TenantCach
     if (Get-Command Initialize-PimCommitApplied -ErrorAction SilentlyContinue) { [void](Initialize-PimCommitApplied -ConnectionString $ConnectionString) }
     # Framework §12.11f item 2 / PIM 100.144a: the captured signatures (PIM-SignedRequests.ps1). Never fails the open.
     if (Get-Command Initialize-PimSignedRequestStore -ErrorAction SilentlyContinue) { [void](Initialize-PimSignedRequestStore -ConnectionString $ConnectionString) }
+    # 3.1.97: the filtered index the update run's one-row read of the mode rows uses. Never fails the open (without the right it is
+    # created by the next update run, as the updater).
+    # DQ review 1: online at LOW priority; a failed build is recorded and tried again at most once a UTC day (Invoke-PimSignedModeTrailIndex)
+    if (Get-Command Invoke-PimSignedModeTrailIndex -ErrorAction SilentlyContinue) {
+        $ixCs = $ConnectionString
+        $ix = Invoke-PimSignedModeTrailIndex -Run { param($sql) [void](Invoke-PimSqlNonQuery -ConnectionString $ixCs -CommandTimeoutSec 900 -Sql $sql) } `
+                  -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $ixCs -Name $n } -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $ixCs -Name $n -ValueJson $j }
+        if ($ix.line) { Write-Warning "[store] $($ix.line)" }
+    }
+    # 3.1.97: an EMPTY 'SignedRequests' row is set to off once (only with an answer of the audit trail kept for it). Never fails the open.
+    if (Get-Command Repair-PimSignedRequestEmptySetting -ErrorAction SilentlyContinue) { $__es = Repair-PimSignedRequestEmptySetting -ConnectionString $ConnectionString; if ($__es.line) { Write-Host "  [store] $($__es.line)" } }
     # CONFIG-1.3: the configuration backup tables (PIM-ConfigBackup.ps1). Never fails the open.
     if (Get-Command Initialize-PimConfigBackupStore -ErrorAction SilentlyContinue) { [void](Initialize-PimConfigBackupStore -ConnectionString $ConnectionString) }
     # CR8 item 1 (PIM 100.152): the commit snapshot table (pim.Backups) is created HERE too -- the Manager used to create it
@@ -1671,7 +1684,7 @@ function Invoke-PimSqlActiveAssignmentSnapshotPrune {
         }
     } catch { $why = "the trust of the stored generations could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" }
     if ($why) {
-        Write-Warning "  [active-assignments] TRUST-1: $why -- NOTHING deleted this run (no generation is deleted when its trust cannot be read)"
+        Write-Warning "  [active-assignments] $why -- NOTHING deleted this run (no generation is deleted when its trust cannot be read)"
         return [pscustomobject]@{ pruned = $false; reason = $why; removedRows = 0; removed = @(); keep = [long[]]@() }
     }
     $plan = Select-PimActiveAssignmentSnapshotPrune -Generations $gens -OrphanIds $orphans -CurrentSnapshotId $CurrentSnapshotId -NewSnapshotId $NewSnapshotId
@@ -1682,7 +1695,7 @@ function Invoke-PimSqlActiveAssignmentSnapshotPrune {
     if (@($plan.delete).Count -gt 0) {
         $decRun = if ("$($global:PIM_JobCorrelationId)".Trim()) { "$($global:PIM_JobCorrelationId)" } elseif ("$($global:PIM_AuditRunId)".Trim()) { "$($global:PIM_AuditRunId)" } else { [guid]::NewGuid().ToString('N') }
         $decAfter = [ordered]@{
-            rule         = 'TRUST-1 point 5 (TRUST-1-KEEP-3)'
+            rule         = 'a decision is recorded before any delete; the newest trusted generation and the two before it are kept'
             collection   = 'active-assignments'
             decidedUtc   = [datetime]::UtcNow.ToString('o')
             run          = $decRun
@@ -1697,10 +1710,10 @@ function Invoke-PimSqlActiveAssignmentSnapshotPrune {
                 -Target 'pim.ActiveAssignmentSnapshots' -RunId $decRun -CorrelationId "aa-generation:$NewSnapshotId" -After $decAfter -Result 'ok'
         } catch {
             $why = "the prune decision could not be recorded: $((("$($_.Exception.Message)") -split "`n")[0])"
-            Write-Warning "  [active-assignments] TRUST-1: $why -- NOTHING deleted this run (no generation is deleted without a recorded decision)"
+            Write-Warning "  [active-assignments] $why -- NOTHING deleted this run (no generation is deleted without a recorded decision)"
             return [pscustomobject]@{ pruned = $false; reason = $why; removedRows = 0; removed = @(); keep = [long[]]@($plan.keep) }
         }
-        & $Log ("  [active-assignments] TRUST-1: prune decision recorded (run {0}): delete {1} -- keep {2}" -f $decRun, ((@($plan.delete) | ForEach-Object { $_.id }) -join ', '), ((@($plan.keep) | Sort-Object -Descending) -join ', '))
+        & $Log ("  [active-assignments] prune decision recorded (run {0}): delete {1} -- keep {2}" -f $decRun, ((@($plan.delete) | ForEach-Object { $_.id }) -join ', '), ((@($plan.keep) | Sort-Object -Descending) -join ', '))
     }
     $removed = [System.Collections.Generic.List[object]]::new(); $total = 0
     foreach ($d in @($plan.delete)) {
@@ -1713,7 +1726,7 @@ function Invoke-PimSqlActiveAssignmentSnapshotPrune {
         [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql 'DELETE FROM pim.ActiveAssignmentSnapshots WHERE SnapshotId = @s' -Parameters @{ s = [long]$d.id } -CommandTimeoutSec $timeout)
         $total += $n
         $removed.Add([pscustomobject]@{ id = [long]$d.id; reason = "$($d.reason)"; rows = $n })
-        & $Log ("  [active-assignments] TRUST-1: generation {0} deleted ({1}; {2} row(s)) -- kept: {3}" -f $d.id, $d.reason, $n, ((@($plan.keep) | Sort-Object -Descending) -join ', '))
+        & $Log ("  [active-assignments] generation {0} deleted ({1}; {2} row(s)) -- kept: {3}" -f $d.id, $d.reason, $n, ((@($plan.keep) | Sort-Object -Descending) -join ', '))
     }
     return [pscustomobject]@{ pruned = $true; reason = ''; removedRows = $total; removed = $removed.ToArray(); keep = [long[]]@($plan.keep) }
 }
@@ -2440,6 +2453,12 @@ function ConvertTo-PimSqlUtcDateTime {
     return [datetime]::Parse("$Value", [Globalization.CultureInfo]::InvariantCulture, $styles)
 }
 
+function Add-PimRequestQueueCommit {
+    # The web app only: the id the engine journals this queue entry under belongs to THIS request (no list = not the web app).
+    param([string]$QueueId)
+    if (Get-Command Add-PimRequestCommit -ErrorAction SilentlyContinue) { Add-PimRequestCommit -CommitId ("$QueueId".Trim().Replace('-', '')) }
+}
+
 function Add-PimSqlQueueChange {
     # §65 -- carries Kind/Origin/Justification. Both dimensions default at the DDL level to
     # DesiredState/Proposal, so a caller built before §65 (or one that passes a bare change record)
@@ -2458,6 +2477,7 @@ INSERT INTO pim.ChangeQueue (Id, Entity, [Key], Op, Payload, EnqueuedUtc, [By], 
 VALUES (@id, @e, @k, @op, @p, @enq, @by, 'pending', @kind, @origin, @just);
 "@ -Parameters @{ id = [guid]$Change.id; e = "$($Change.entity)"; k = "$($Change.key)"; op = "$($Change.op)"; p = $payload; enq = $enq; by = "$($Change.by)"; kind = $kind; origin = $origin; just = $just })
     # Framework §12.11f item 2 / PIM 100.144a: the requester's signature, when a signed-in Manager request enqueued this (never throws).
+    Add-PimRequestQueueCommit -QueueId "$($Change.id)"
     if ($global:PIM_SignedRequestCapture -and (Get-Command Save-PimSignedRequestForQueue -ErrorAction SilentlyContinue)) { [void](Save-PimSignedRequestForQueue -ConnectionString $ConnectionString -QueueId "$($Change.id)" -Role requester) }
 }
 
@@ -2481,6 +2501,7 @@ SELECT @id, @e, @k, @op, @p, @enq, @by, 'pending', @kind, @origin, @just
 WHERE NOT EXISTS (SELECT 1 FROM pim.ChangeQueue WITH (UPDLOCK, HOLDLOCK)
                   WHERE Entity=@e AND [Key]=@k AND Op=@op AND Status IN ('pending','committed','applying','failed'));
 "@ -Parameters @{ id = [guid]$Change.id; e = "$($Change.entity)"; k = "$($Change.key)"; op = "$($Change.op)"; p = $payload; enq = (ConvertTo-PimSqlUtcDateTime $Change.enqueuedUtc); by = "$($Change.by)"; kind = $kind; origin = $origin; just = $just }
+    if ([int]$n -gt 0) { Add-PimRequestQueueCommit -QueueId "$($Change.id)" }
     if ([int]$n -gt 0 -and $global:PIM_SignedRequestCapture -and (Get-Command Save-PimSignedRequestForQueue -ErrorAction SilentlyContinue)) { [void](Save-PimSignedRequestForQueue -ConnectionString $ConnectionString -QueueId "$($Change.id)" -Role requester) }
     return ([int]$n -gt 0)
 }
@@ -2507,6 +2528,7 @@ WHERE NOT EXISTS (SELECT 1 FROM pim.ChangeQueue WITH (UPDLOCK, HOLDLOCK)
                   WHERE Entity=@e AND [Key]=@k AND Op=@op AND Status='pending');
 "@ -Parameters @{ id = [guid]$Change.id; e = "$($Change.entity)"; k = "$($Change.key)"; op = "$($Change.op)"; p = $payload; enq = (ConvertTo-PimSqlUtcDateTime $Change.enqueuedUtc); by = "$($Change.by)"; kind = $kind; origin = $origin; just = $just }
     if ([int]$n -gt 0) {
+        Add-PimRequestQueueCommit -QueueId "$($Change.id)"
         if ($global:PIM_SignedRequestCapture -and (Get-Command Save-PimSignedRequestForQueue -ErrorAction SilentlyContinue)) { [void](Save-PimSignedRequestForQueue -ConnectionString $ConnectionString -QueueId "$($Change.id)" -Role requester) }
         return [pscustomobject]@{ added = $true; existingId = '' }
     }
@@ -2546,6 +2568,7 @@ UPDATE pim.ChangeQueue
 "@ -Parameters @{ id = $g; by = "$By" }
         if ([int]$n -eq 1) {
             # Framework §12.11f item 2 / PIM 100.144a: the approver's signature (the person who committed the entry; never throws).
+            Add-PimRequestQueueCommit -QueueId $id
             if ($global:PIM_SignedRequestCapture -and (Get-Command Save-PimSignedRequestForQueue -ErrorAction SilentlyContinue)) { [void](Save-PimSignedRequestForQueue -ConnectionString $ConnectionString -QueueId $id -Role approver) }
             $out.Add([pscustomobject]@{ id = $id; committed = $true; state = 'committed'; reason = '' })
         } else {
@@ -2908,7 +2931,7 @@ function Get-PimStoreRowKey {
         # the generic 'default' branch, derived a BLANK key, and every row was dropped on
         # save with a warning that scrolls past. An offboarding row is identified by the
         # ACCOUNT it offboards; a discovery row by its tag. Found because the scenario
-        # seeder reported "seeded PIM-Offboarding 0 rows" while TESTS.md said it plants one
+        # seeder reported "seeded PIM-Offboarding 0 rows" while it was said to plant one
         # -- so every assertion that depended on either entity was passing vacuously.
         'PIM-Offboarding'                {
             $o = (& $g 'Username'); if (-not "$o".Trim()) { $o = (& $g 'UserName') }
@@ -3050,11 +3073,14 @@ SELECT @jc, @e, k, op, b, CASE WHEN op = 'Remove' THEN NULL ELSE d END, i, a, @j
                          jc = "$($ctx.commitId)"; js = "$($ctx.source)"; ju = $(if ("$($ctx.undoOf)".Trim()) { "$($ctx.undoOf)" } else { $null }) }
         foreach ($k in $p.Keys) { [void]$cmd.Parameters.AddWithValue("@$k", $(if ($null -eq $p[$k]) { [DBNull]::Value } else { $p[$k] })) }
         [void]$cmd.ExecuteNonQuery()
+        if (Get-Command Add-PimRequestCommit -ErrorAction SilentlyContinue) { Add-PimRequestCommit -CommitId "$($ctx.commitId)" }
         # Framework §12.11f item 2 / PIM 100.144a: the commit's captured signatures join the same transaction (once per
         # transaction; guarded -- a signature never fails the change). None on the context (mode off) = nothing.
         if ($ctx.PSObject.Properties['signatures'] -and @($ctx.signatures).Count -and (Get-Command Add-PimSignedRequestRowsForJournalTx -ErrorAction SilentlyContinue)) {
             Add-PimSignedRequestRowsForJournalTx -Connection $Connection -Transaction $Transaction -Context $ctx
         }
+        # SUPPORT-CHANGE-SIGNED-1 point 6: a support change and its evidence are one transaction (a write that fails rolls both back)
+        if ($ctx.PSObject.Properties['supportChange'] -and $null -ne $ctx.supportChange) { Add-PimSupportChangeEvidenceForJournalTx -Connection $Connection -Transaction $Transaction -Context $ctx }
         $batches++; $done += $chunk.Count
         if ($FailAfter -ge 0 -and $done -ge $FailAfter) { throw "injected mid-commit failure after $done statement(s) (test seam)" }
     }
@@ -3062,7 +3088,7 @@ SELECT @jc, @e, k, op, b, CASE WHEN op = 'Remove' THEN NULL ELSE d END, i, a, @j
 }
 
 function Set-PimSqlEntityRowsTransactional {
-    # TRANSACTIONAL full-set replace of an entity's rows (REQUIREMENTS.md s28 [M1]).
+    # TRANSACTIONAL full-set replace of an entity's rows (PIM s28 [M1]).
     # Identical SEMANTICS to Set-PimSqlEntityRows -- upsert every submitted row by
     # its natural key, delete current keys no longer present -- but every upsert AND
     # delete runs inside ONE SqlTransaction on ONE connection. A failure mid-loop
@@ -3679,7 +3705,7 @@ function Test-PimSqlConnectivity {
 # $global:PIM_NamingConventions so Get-PimPolicySetting (engine/scheduler reader) resolves
 # the persisted values in ANY process. FAIL-SAFE: a read failure leaves whatever was
 # already configured untouched (it never CLEARS an existing kill switch and never
-# fails-open to sending more than configured). REQUIREMENTS s29.
+# fails-open to sending more than configured). PIM s29.
 function Get-PimSqlSettingsConnectionString {
     # Best-effort store CS for a cold process. Mirrors Invoke-PimSchedulerTick's resolver:
     # an explicit in-memory CS wins; else build from ambient SQL globals ONLY when one is
@@ -3759,8 +3785,8 @@ function Import-PimSettingsFromStore {
             try {
                 Set-PimSqlSetting -ConnectionString $cs -Name 'MailSender' -Value $__mig.sender
                 $global:PIM_NamingConventions['MailSender'] = $__mig.sender; $global:PIM_MailSender = $__mig.sender
-                Write-Host "  [settings] ONE-SENDER-1: $($__mig.reason)"
-            } catch { Write-Warning "  [settings] ONE-SENDER-1: MailSender could not be migrated from SmtpRelay.from (retried on the next start): $($_.Exception.Message)" }
+                Write-Host "  [settings] $($__mig.reason)"
+            } catch { Write-Warning "  [settings] MailSender could not be migrated from SmtpRelay.from (retried on the next start): $($_.Exception.Message)" }
         }
     }
     return $n

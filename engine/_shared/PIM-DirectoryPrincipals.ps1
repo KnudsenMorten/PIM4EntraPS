@@ -160,6 +160,19 @@ function Get-PimDirectoryPrincipal {
     return @($rows | ForEach-Object { ConvertFrom-PimDirectoryPrincipalRow -Row $_ } | Where-Object { $_ })
 }
 
+function Get-PimDirectoryUserIds {
+    <# WEB. ONE read: the stored users whose object id is in -Ids or whose sign-in name is in -Upns -> @( @{ id; upn } ), lower
+       case. Not stored = not in the answer. -Query is a seam (param($cs, $sql, $params) -> rows). #>
+    param([string]$ConnectionString, [string[]]$Ids = @(), [string[]]$Upns = @(), [scriptblock]$Query)
+    $i = @($Ids | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique); $u = @($Upns | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $i.Count -and -not $u.Count) { return @() }
+    if (-not $Query) { $Query = { param($cs, $sql, $prm) Invoke-PimSqlQuery -ConnectionString $cs -Sql $sql -Parameters $prm } }
+    $sql = "SELECT ObjectId, UserPrincipalName FROM pim.DirectoryPrincipal WHERE Kind = N'user' AND (" +
+           "ObjectId IN (SELECT v FROM OPENJSON(@i) WITH (v NVARCHAR(64) '$')) OR UserPrincipalName IN (SELECT v FROM OPENJSON(@u) WITH (v NVARCHAR(400) '$')))"
+    $rows = @(& $Query $ConnectionString $sql @{ i = (ConvertTo-Json -InputObject $i -Compress); u = (ConvertTo-Json -InputObject $u -Compress) })
+    return @($rows | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ id = "$($_.ObjectId)".Trim().ToLowerInvariant(); upn = "$($_.UserPrincipalName)".Trim().ToLowerInvariant() } } | Where-Object { $_.id -and $_.upn })
+}
+
 function Search-PimDirectoryPrincipals {
     <# WEB. The picker's search: a contains-match on the name, UPN or mail of the stored principals of -Kind; at most -Top + 1
        (so the caller can say "more match"). #>

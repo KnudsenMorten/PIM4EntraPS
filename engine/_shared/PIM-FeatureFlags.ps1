@@ -1,5 +1,5 @@
 ﻿# =============================================================================
-# PIM-FeatureFlags.ps1 -- Manager feature-flag registry (REQUIREMENTS [GUI gradual rollout]).
+# PIM-FeatureFlags.ps1 -- Manager feature-flag registry ([GUI gradual rollout]).
 #
 # A declarative catalog of the Manager's toggleable GUI surfaces (the tabs /
 # major panels) plus a PURE resolver that merges the shipped defaults with the
@@ -9,7 +9,7 @@
 #
 # WHY a shared lib: the GUI nav/tab render AND any server-side gate must resolve
 # the SAME effective flag set from the SAME persisted store -- GUI state ==
-# actual behaviour (the CLAUDE.md invariant). This file holds NO I/O: it takes a
+# actual behaviour (an invariant). This file holds NO I/O: it takes a
 # raw stored value (whatever the single Get-/Set-PimManagerSetting store handed
 # back) and returns a normalized, default-applied, always-on-guarded map. The
 # Manager's Get-/Set-PimFeatureFlags wrappers do the persistence through that
@@ -239,7 +239,7 @@ function ConvertTo-PimFeatureFlagOverrides {
 }
 
 # ---------------------------------------------------------------------------
-# 🔴 FLAGS-1 (owner-approved 2026-10-09, PIM REQUIREMENTS §100.3): a page switched OFF used to lose only its MENU
+# 🔴 FLAGS-1 (owner-approved 2026-10-09, PIM §100.3): a page switched OFF used to lose only its MENU
 # entry -- a ?tab= link still opened it and the server refused nothing. The flag is now enforced in two places:
 #   * the page: switchTab shows "this page is turned off" for a hidden page (any route into it: menu, deep link, code);
 #   * the server: the API routes that belong ONLY to that page answer 403 { gate = 'feature-off' } while it is off.

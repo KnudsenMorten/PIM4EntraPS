@@ -65,15 +65,16 @@ function Get-PimJobFailureAlert {
     if ($status -eq 'throttled') {
         $esc = Get-PimJobAlertField -Item $Run -Name 'throttleAlert'
         if (-not ($null -ne $esc -and [bool]$esc) -or -not $name) {
-            $out.reason = 'throttled by Microsoft -- retried on the next run, not alerted'
+            $out.reason = if ("$(Get-PimJobAlertField -Item $Run -Name 'transientKind')" -eq 'service') { 'a Microsoft service did not answer, retried on the next run, not alerted' } else { 'throttled by Microsoft -- retried on the next run, not alerted' }
             return $out
         }
         $n = 0; try { $n = [int](Get-PimJobAlertField -Item $Run -Name 'throttleCount') } catch { $n = 0 }
         $since = "$(Get-PimJobAlertField -Item $Run -Name 'throttleSinceUtc')".Trim()
         $out.fire  = $true
-        $out.title = "Job '$label' is STUCK: Microsoft has throttled it for $n run(s) in a row"
+        $sw = Get-PimThrottleStuckWords -Run $Run
+        $out.title = "Job '$label' is STUCK: $($sw.title) for $n run(s) in a row"
         $bits = New-Object System.Collections.Generic.List[string]
-        $bits.Add("Every run since $since was throttled (or Microsoft was unavailable), so the job has not completed for that long. PIM retries it on every run; this mail is sent once per streak.")
+        $bits.Add("$($sw.every) since $since, so the job has not completed for that long. PIM retries it on every run; this mail is sent once per streak.")
         if ($detail) { $bits.Add("Last answer: $detail") }
         if ($type)   { $bits.Add("type=$type") }
         if ($scope)  { $bits.Add("scope=$scope") }
@@ -130,6 +131,22 @@ function Get-PimJobFailureAlert {
     return $out
 }
 
+function Get-PimThrottleStuckWords {
+    <# PURE. THROTTLE-TRUE-WORDS-1: the words of the one STUCK mail by what the streak was (throttleStreakKind, else the run's own
+       transientKind): throttled = only rate limits; service = a Microsoft service did not answer; mixed = both. #>
+    param([Parameter(Mandatory)][object]$Run)
+    $k = "$(Get-PimJobAlertField -Item $Run -Name 'throttleStreakKind')".Trim().ToLowerInvariant()
+    if (-not $k) { $k = "$(Get-PimJobAlertField -Item $Run -Name 'transientKind')".Trim().ToLowerInvariant() }
+    switch ($k) {
+        'service' { return @{ title = 'a Microsoft service did not answer'; every = 'A Microsoft service did not answer in any run'; problem = 'a Microsoft service does not answer'
+                              todo = 'Nothing now, PIM Manager keeps retrying. If it lasts, check the Microsoft service health' } }
+        'mixed'   { return @{ title = 'Microsoft throttled it or did not answer'; every = 'Microsoft throttled or did not answer every run'; problem = 'Microsoft throttles it or does not answer'
+                              todo = 'Nothing now, PIM Manager keeps retrying. If it lasts, check the Microsoft service health' } }
+    }
+    return @{ title = 'Microsoft has throttled it'; every = 'Microsoft throttled every run'; problem = 'Microsoft keeps throttling it'
+              todo = 'Nothing now, PIM Manager keeps retrying. If it lasts, spread the job schedule on the Jobs page' }
+}
+
 function Get-PimJobAlertMailParts {
     <#
       The mail parts for a job alert: @{ title; headline; detailHtml; actionHtml; skip }. Never throws.
@@ -150,9 +167,10 @@ function Get-PimJobAlertMailParts {
                        who = 'Not known'; status = 'Warning'; problem = ''; todo = '' }
     if ($status -eq 'throttled') {
         $out.who = 'Customer'; $out.status = 'Warning'
-        $out.problem = "The job '$name' has not completed for a long time: Microsoft keeps throttling it"
-        $out.todo = 'Nothing now, PIM Manager keeps retrying. If it lasts, spread the job schedule on the Jobs page'
-        $out.headline = "The job '$name' is stuck: Microsoft keeps throttling it, so it has not completed for a long time."
+        $sw = Get-PimThrottleStuckWords -Run $Run
+        $out.problem = "The job '$name' has not completed for a long time: $($sw.problem)"
+        $out.todo = $sw.todo
+        $out.headline = "The job '$name' is stuck: $($sw.problem), so it has not completed for a long time."
         $out.actionHtml = 'Nothing is broken in your setup and PIM keeps retrying. If it does not recover, spread the job cadence (Jobs &rsaquo; Job schedule) or check the Microsoft service health. Open the PIM Manager, <b>Jobs &rsaquo; Engine logs &amp; errors</b>, for the runs.'
         return [pscustomobject]$out
     }
@@ -276,7 +294,7 @@ SELECT MAX(t) FROM (
 }
 
 # ---------------------------------------------------------------------------
-# PIM 100.167 (lane G) / framework DOCS/REQUIREMENTS.md 8.16 UPLINK-CAUSES "Order and links" (owner 2026-10-15: the customer's
+# PIM 100.167 (lane G) / framework 8.16 UPLINK-CAUSES "Order and links" (owner 2026-10-15: the customer's
 # failure mail and the owner know the same cause at the same time; known defects with a fix and licence gaps do not mail the
 # customer as alerts):
 #   1. FIRST the run record goes to Invardia (the uplink job's own cycle, flushed: same watermarks, never twice), THEN the
@@ -529,7 +547,7 @@ function Get-PimJobAlertingConfig {
 
     # 'coverage' (REQ-I + REQ-U): NEW gaps / orphans / unmanaged privileged groups found by the 'coverage' job.
     # §79.1: 'target-missing' -- delegation targets (Azure scopes / roles, Entra roles) that no longer exist ('target-check' job).
-    $catalog = @('engine-failure','drift','expiring-access','break-glass','coverage','target-missing','pending-uncommitted','customer-ca-cert')   # 'customer-ca-cert': CUSTOMER-TRUST-LAYER-1 ('trust-check' job)
+    $catalog = @('engine-failure','drift','expiring-access','break-glass','coverage','target-missing','pending-uncommitted','customer-ca-cert','sign-in-proof')   # 'customer-ca-cert': CUSTOMER-TRUST-LAYER-1 ('trust-check' job)
     # 'pending-uncommitted': §79.2 ('data-quality' removed, PIM 100.151)
     $events = @{}
     foreach ($e in $catalog) { $events[$e] = $true }
@@ -578,7 +596,8 @@ function Send-PimJobAlertViaNotify {
       event -- because those need Manager-only state. What it does NOT do is keep a
       private notion of who is notified or where the proof goes: config key, feed
       store and record shape are all shared with the Manager, so the two senders
-      cannot drift on the things that matter. Returns $true when it handled the alert.
+      cannot drift on the things that matter. Returns $true when it handled the alert -- that is NOT "a mail went out":
+      MAIL-COUNT-TRUE-1: what really happened is in $global:PIM_LastJobAlertResult (PIM-MailCount.ps1 reads it).
     #>
     [CmdletBinding()]
     param(
@@ -595,15 +614,17 @@ function Send-PimJobAlertViaNotify {
         # findings as @(@{ kind; name }). Wording only: none of them is part of the debounce key or changes who is mailed.
         [string]$Who = '', [string]$Status = '', [string]$Problem = '', [string]$Todo = '', [object[]]$Findings = @()
     )
-    if (-not (Get-Command Send-PimNotifyMail -ErrorAction SilentlyContinue)) { return $false }
+    $__tell = { param([hashtable]$w) $c = @{ sent = 0; held = 0; failed = 0; off = 0; repeat = 0; reason = '' }; foreach ($k in $w.Keys) { $c[$k] = $w[$k] }; $global:PIM_LastJobAlertResult = $c }
+    $global:PIM_LastJobAlertResult = $null
+    if (-not (Get-Command Send-PimNotifyMail -ErrorAction SilentlyContinue)) { & $__tell @{ failed = 1; reason = 'the mail sender is not loaded' }; return $false }
 
     $cs = $null
     if (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) {
         try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null }
     }
     $cfg = Get-PimJobAlertingConfig -ConnectionString $cs
-    if (-not ($cfg.events.ContainsKey($Event) -and $cfg.events[$Event])) { return $false }
-    if (@($cfg.recipients).Count -eq 0) { return $false }
+    if (-not ($cfg.events.ContainsKey($Event) -and $cfg.events[$Event])) { & $__tell @{ off = 1; reason = 'the event is switched off on the Alerting page' }; return $false }
+    if (@($cfg.recipients).Count -eq 0) { & $__tell @{ held = 1; reason = 'nobody is set to receive alerts' }; return $false }
 
     # Debounce against the shared feed so a job failing every 5 minutes does not mail
     # every 5 minutes. Best-effort: no store means no debounce, not no alert.
@@ -612,7 +633,15 @@ function Send-PimJobAlertViaNotify {
         (Get-Command Read-PimAlertFeedSql   -ErrorAction SilentlyContinue)) {
         try {
             $key = Get-PimAlertDedupeKey -Event $Event -Title $Title -Detail $Detail
-            if (Test-PimAlertDebounced -Feed (Read-PimAlertFeedSql -ConnectionString $cs) -DedupeKey $key -DebounceMinutes $DebounceMinutes) {
+            $feed = @(Read-PimAlertFeedSql -ConnectionString $cs)
+            if (Test-PimAlertDebounced -Feed $feed -DedupeKey $key -DebounceMinutes $DebounceMinutes) {
+                # the same alert a moment ago (newest first): did THAT one go out?
+                $__was = @($feed | Where-Object { $_ -and (Get-PimAlertDedupeKey -Event "$($_.event)" -Title "$($_.title)" -Detail "$($_.detail)") -eq $key })[0]
+                if ($__was -and "$($__was.sent)".Trim() -eq '0') {
+                    $__why = "$($__was.reason)"
+                    $__hold = (Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason $__why)
+                    & $__tell $(if ($__hold) { @{ held = 1; reason = $__why } } else { @{ failed = 1; reason = "the same mail was refused earlier: $__why" } })
+                } else { & $__tell @{ repeat = 1 } }
                 return $true
             }
         } catch {}
@@ -631,19 +660,24 @@ function Send-PimJobAlertViaNotify {
         # PIM 100.105: the four words of the alert table (empty = the mail's safe default) and its findings
         AlertWho = "$Who"; AlertStatus = "$Status"; AlertProblem = "$Problem"; AlertTodo = "$Todo"; AlertFindings = @($Findings)
     }
-    $sent = 0; $lastReason = ''
+    $sent = 0; $lastReason = ''; $heldN = 0; $failedN = 0
     # MAIL-2 item 2: each recipient's Notifications -- this alert on/off and their severity floor, read at send time.
     $alertRcpts = @($cfg.recipients)
     if ((Get-Command Get-PimMailNotificationPrefsFromStore -ErrorAction SilentlyContinue) -and (Get-Command Select-PimNotificationRecipients -ErrorAction SilentlyContinue)) {
         $alertRcpts = @((Select-PimNotificationRecipients -Prefs (Get-PimMailNotificationPrefsFromStore) -Recipients $alertRcpts -Type $Event -Kind 'alert').keep)
-        if (-not $alertRcpts.Count) { return $true }   # handled: every recipient switched this alert off (or it is below their floor)
+        if (-not $alertRcpts.Count) { & $__tell @{ off = 1; reason = 'every recipient switched this alert off' }; return $true }   # handled: every recipient switched this alert off (or it is below their floor)
     }
     foreach ($rcpt in $alertRcpts) {
         try {
             $r = Send-PimNotifyMail -Type 'alert-notice' -Tokens $tokens -Recipient $rcpt
-            if ($r.sent) { $sent++ } elseif ($r.reason) { $lastReason = "$($r.reason)" }
-        } catch { $lastReason = "$($_.Exception.Message)" }
+            if ($r.sent) { $sent++ }
+            else {
+                if ($r.reason) { $lastReason = "$($r.reason)" }
+                if ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($r.reason)")) { $heldN++ } else { $failedN++ }
+            }
+        } catch { $lastReason = "$($_.Exception.Message)"; $failedN++ }
     }
+    & $__tell @{ sent = $sent; held = $heldN; failed = $failedN; reason = $lastReason }
 
     # Record the proof in the shared feed, so a scheduled-run alert is as auditable
     # as a GUI one. Without this the tick would notify people with no record of it.
@@ -696,12 +730,13 @@ function Get-PimThrottleStreak {
     <#
       PURE. The throttled streak a new THROTTLED run belongs to. -Previous = the job's previous finished run that says
       something about its health (the caller steps over running / skipped / unimplemented / interrupted), or $null.
-      Returns @{ count; sinceUtc; stuck; alert }:
+      Returns @{ count; sinceUtc; stuck; alert; kind }:
         count    -- throttled runs in a row, this one included (the previous record carries its own count)
         sinceUtc -- when the streak started (the first throttled run's start)
         stuck    -- count >= -AfterRuns, or the streak is -AfterHours old: PIM is not handling it
         alert    -- stuck NOW and not already stuck on the previous run: the ONE run that mails. The next completed run
                     ends the streak by itself (no acknowledgement -- the self-heal rule).
+        kind     -- throttled | service | mixed: what every run of the streak was (a run without a transientKind = throttled)
     #>
     param([AllowNull()][object]$Previous, [Parameter(Mandatory)][object]$Run, [int]$AfterRuns = $script:PimThrottledAfterRunsDefault,
           [double]$AfterHours = $script:PimThrottledAfterHoursDefault)
@@ -711,6 +746,8 @@ function Get-PimThrottleStreak {
     $end   = & $parse (Get-PimJobAlertField -Item $Run -Name 'finishedUtc')
     if ($null -eq $end) { $end = $start }
     $count = 1; $since = $start; $prevStuck = $false
+    $kindOf = { param($o, $names) foreach ($nm in $names) { $kv = "$(Get-PimJobAlertField -Item $o -Name $nm)".Trim().ToLowerInvariant(); if ($kv) { return $kv } }; return 'throttled' }
+    $kind = & $kindOf $Run @('transientKind')
     $prevSt = "$(Get-PimJobAlertField -Item $Previous -Name 'status')".Trim().ToLowerInvariant()
     if ($Previous -and $prevSt -eq 'throttled') {
         $pc = 0; try { $pc = [int](Get-PimJobAlertField -Item $Previous -Name 'throttleCount') } catch { $pc = 0 }
@@ -720,6 +757,7 @@ function Get-PimThrottleStreak {
         if ($null -ne $ps) { $since = $ps }
         $pst = Get-PimJobAlertField -Item $Previous -Name 'throttleStuck'
         $prevStuck = ($null -ne $pst -and [bool]$pst)
+        if ((& $kindOf $Previous @('throttleStreakKind', 'transientKind')) -ne $kind) { $kind = 'mixed' }
     }
     $ageH = 0.0; if ($null -ne $since -and $null -ne $end) { $ageH = ($end - $since).TotalHours }
     $stuck = ($count -ge [Math]::Max(1, $AfterRuns)) -or ($AfterHours -gt 0 -and $ageH -ge $AfterHours)
@@ -728,6 +766,7 @@ function Get-PimThrottleStreak {
         sinceUtc = $(if ($null -ne $since) { $since.ToString('o') } else { '' })
         stuck    = [bool]$stuck
         alert    = [bool]($stuck -and -not $prevStuck)
+        kind     = "$kind"
     }
 }
 
@@ -778,6 +817,6 @@ function Test-PimAlertBelowFailureThreshold {
     $line = Get-PimAlertFailRunsInRow
     if ($n -ge $line) { return [pscustomobject]$out }
     $out.quiet = $true
-    $out.reason = "failed $n time(s) in a row -- recorded, mailed from the ${line}rd failed run in a row (ALERT-QUIET-1)"
+    $out.reason = "failed $n time(s) in a row -- recorded, mailed from the ${line}rd failed run in a row"
     return [pscustomobject]$out
 }

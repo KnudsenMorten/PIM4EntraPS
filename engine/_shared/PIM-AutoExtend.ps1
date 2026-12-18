@@ -24,12 +24,16 @@
   review's own state function is used only when it is loaded.
 #>
 Set-StrictMode -Off
+if (-not (Get-Command Send-PimJobAlertCounted -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailCount.ps1') }   # MAIL-COUNT-TRUE-1
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 $script:PimAutoExtendLeadDaysDefault = 14
 $script:PimAutoExtendOutlookDays     = 31      # the report looks this far beyond the lead time
 $script:PimAutoExtendContextTtlSec   = 120
 $script:PimAutoExtendContextCache    = $null
 $script:PimAutoExtendOutlook         = @{}     # key -> item, collected by the engine during a run
+
+if (-not (Get-Command Split-PimAccessEndCreates -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-AccessEnd.ps1') }   # DENY-ENDS-ACCESS-1
 
 function Get-PimAutoExtendField {
     param($O, [string]$N)
@@ -97,7 +101,7 @@ function Get-PimAutoExtendRowLabel {
     $g = { param($n) "$(Get-PimAutoExtendField $Row $n)".Trim() }
     $kind = Get-PimAutoExtendRowKind -Row $Row
     $principal = switch ($kind) {
-        'Admins' { & $g 'Username' } 'Direct' { $x = & $g 'Username'; if (-not $x) { $x = & $g 'UserPrincipalName' }; $x } 'Groups' { & $g 'SourceGroupTag' } default { & $g 'GroupTag' }
+        'Other' { if (& $g 'AccessId') { & $g 'UserPrincipalName' } else { & $g 'GroupTag' } } 'Admins' { & $g 'Username' } 'Direct' { $x = & $g 'Username'; if (-not $x) { $x = & $g 'UserPrincipalName' }; $x } 'Groups' { & $g 'SourceGroupTag' } default { & $g 'GroupTag' }
     }
     $target = switch ($kind) {
         'Admins'   { 'member of ' + (& $g 'GroupTag') }
@@ -105,6 +109,7 @@ function Get-PimAutoExtendRowLabel {
         'Roles'    { 'Entra role ' + (& $g 'RoleDefinitionName') }
         'Direct'   { 'Entra role ' + (& $g 'RoleDefinitionName') }
         'RolesAUs' { 'Entra role ' + (& $g 'RoleDefinitionName') + ' in AU ' + (& $g 'AdministrativeUnitTag') }
+        'Other'    { if (& $g 'AccessId') { 'owner of ' + (& $g 'GroupTag') } else { '' } }
         'Azure'    { 'Azure ' + (& $g 'AzScopePermission') + ' on ' + (& $g 'AzScope') }
         default    { '' }
     }
@@ -137,7 +142,8 @@ function Get-PimAutoExtendReviewIndex {
       PURE. From the review rules + campaigns + admin rows: who was KEPT / REMOVED by an access review of a department whose
       review is ENABLED. Latest campaign with a decided outcome per person wins (an open campaign counts once the person is
       decided in it). Returns @{ reviewedDepts = @{dept=1}; personDept = @{user=dept}; keep = @{user=1}; removeAll = @{user=1};
-      removeTags = @{ 'user|tag' = 1 } } -- users lower case, by UPN AND by local part.
+      removeTags = @{ 'user|tag' = 1 } } -- users lower case, by UPN AND by local part. A removal's value is 'noDate' instead of 1
+      when it rests only on a review none of whose dates can be read.
     #>
     param($Rules, $Campaigns, [object[]]$Admins = @())
     $ix = [pscustomobject]@{ reviewedDepts = @{}; personDept = @{}; keep = @{}; removeAll = @{}; removeTags = @{} }
@@ -171,11 +177,16 @@ function Get-PimAutoExtendReviewIndex {
     $campObj = ConvertTo-PimAutoExtendObject $Campaigns
     $list = @(Get-PimAutoExtendField $campObj 'campaigns')
     if (-not $list.Count -and $campObj -is [array]) { $list = @($campObj) }
-    $sorted = @($list | Where-Object { $_ } | Sort-Object { "$(Get-PimAutoExtendField $_ 'startedUtc')" } -Descending)
-    $seen = @{}
+    # newest first. A review without a readable start stands at its closing, else its due date; without any of them at the moment
+    # the review job found it that way, and before that it is the newest. At the same moment the review with a date comes first.
+    $sorted = @($list | Where-Object { $_ } | Sort-Object @{ Expression = { $k = Get-PimReviewTimeKey $_ -Found; if ($k) { $k } else { '9999' } }; Descending = $true }, @{ Expression = { -not (Get-PimReviewTimeKey $_) }; Descending = $false })
+    $seen = @{}; $keepLast = [System.Collections.Generic.List[string]]::new()
     foreach ($c in $sorted) {
         $cd = "$(Get-PimAutoExtendField $c 'department')".Trim().ToLowerInvariant()
         if (-not $ix.reviewedDepts.ContainsKey($cd)) { continue }
+        # no readable date at all: on doubt nothing is extended. Its "remove" counts unless a later review decided, its "keep" only
+        # where no other review decided, and it never hides what an older review removed.
+        $noDate = -not (Get-PimReviewTimeKey $c)
         foreach ($it in @(Get-PimAutoExtendField $c 'items')) {
             $u = "$(Get-PimAutoExtendField $it 'user')".Trim().ToLowerInvariant(); if (-not $u -or $seen.ContainsKey($u)) { continue }
             $state = ''; $rm = @()
@@ -186,6 +197,16 @@ function Get-PimAutoExtendReviewIndex {
                 if ($o -like 'keep*') { $state = 'keep' } elseif ($o -like 'remove*') { $state = 'remove'; $rm = @(Get-PimAutoExtendField $it 'removeAccess') }
             }
             if ($state -notin 'keep', 'remove') { continue }   # undecided in this campaign: an older one may still decide
+            if ($noDate) {
+                $tags = @(@($rm) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+                if ($state -eq 'keep' -or $tags.Count) { $keepLast.Add($u) }
+                # 'noDate' stays with THIS removal (the reason says so); a dated review that removes the same writes 1 over it
+                if ($state -eq 'remove') {
+                    if (-not $tags.Count) { & $addUser $ix.removeAll $u 'noDate' }
+                    else { foreach ($t in $tags) { $ix.removeTags["$u|$t"] = 'noDate'; $ix.removeTags["$(($u -split '@')[0])|$t"] = 'noDate' } }
+                }
+                continue
+            }
             $seen[$u] = 1; $seen[($u -split '@')[0]] = 1
             if ($state -eq 'keep') { & $addUser $ix.keep $u 1 }
             else {
@@ -198,6 +219,7 @@ function Get-PimAutoExtendReviewIndex {
             }
         }
     }
+    foreach ($u in $keepLast) { if (-not $seen.ContainsKey($u)) { & $addUser $ix.keep $u 1 } }
     return $ix
 }
 
@@ -220,13 +242,15 @@ function New-PimAutoExtendContext {
         groupDept = $groupDept
         deptName  = $deptName
         loaded    = $true
+        unreadable = $false
     }
 }
 
 function Get-PimAutoExtendContext {
     <#
       The context for THIS process, read from the store and cached for $script:PimAutoExtendContextTtlSec. Without a store
-      (or when a read fails) the SAFE defaults: 14 days, blank = extend, no review, no denials -- never "stop extending".
+      the SAFE defaults: 14 days, blank = extend, no review, no denials. A store that does not answer: unreadable = $true, and nothing
+      is extended in that run -- a Deny could be in what was not read; the lead time of 14 days leaves many more runs.
     #>
     param([switch]$Refresh)
     $c = $script:PimAutoExtendContextCache
@@ -234,7 +258,7 @@ function Get-PimAutoExtendContext {
     $cs = $null
     if ("$($global:PIM_SqlConnectionString)".Trim()) { $cs = "$($global:PIM_SqlConnectionString)" }
     elseif (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null } }
-    $ctx = $null
+    $ctx = $null; $bad = $false
     if ($cs -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue) -and (Get-Command Get-PimSqlRows -ErrorAction SilentlyContinue)) {
         try {
             $ctx = New-PimAutoExtendContext -Policy (Get-PimSqlSetting -ConnectionString $cs -Name 'AutoExtendPolicy') `
@@ -244,11 +268,15 @@ function Get-PimAutoExtendContext {
                 -Admins @(Get-PimSqlRows -ConnectionString $cs -Entity 'Account-Definitions-Admins') `
                 -Departments @(Get-PimSqlRows -ConnectionString $cs -Entity 'PIM-Definitions-Departments')
         } catch {
-            Write-Warning "[auto-extend] the policy could not be read ($($_.Exception.Message)) -- using the safe defaults (14 days, blank = extend)."
-            $ctx = $null
+            Write-Warning "[auto-extend] the policy could not be read ($($_.Exception.Message)) -- nothing is extended in this run."
+            $ctx = $null; $bad = $true
         }
     }
-    if (-not $ctx) { $ctx = New-PimAutoExtendContext -Policy $null -Decisions $null -ReviewRules $null -ReviewCampaigns $null; $ctx.loaded = $false }
+    if (-not $ctx) { $ctx = New-PimAutoExtendContext -Policy $null -Decisions $null -ReviewRules $null -ReviewCampaigns $null; $ctx.loaded = $false; $ctx.unreadable = $bad }
+    # DENY-ENDS-ACCESS-1: a Deny counts also when its decision is gone (the engine's own record); no answer = nothing is extended now
+    $ae = Get-PimAccessEndStore -Refresh:$Refresh
+    if (-not $ae.ok) { $ctx.unreadable = $true }
+    foreach ($k in @($ae.notes.Keys)) { $n = $ae.notes[$k]; if (-not $n.bad -and (Test-PimAccessEndActive $n) -and -not $ctx.decisions.ContainsKey($k)) { $ctx.decisions[$k] = @{ decision = 'deny'; endDate = $n.endDate; by = $n.by; utc = $n.deniedUtc; reason = $n.reason } } }
     $script:PimAutoExtendContextCache = @{ at = [datetime]::UtcNow; ctx = $ctx }
     return $ctx
 }
@@ -273,11 +301,12 @@ function Get-PimAutoExtendRowDepartment {
 function Resolve-PimAutoExtendDecision {
     <#
       PURE. Will THIS row's assignment be extended when it is due? @{ extend; source review-keep|review-remove|owner-deny|row|
-      default; reason }. -EndUtc = the live assignment's end (an owner decision applies to that end date only).
+      default; reason; reviewNoDate }. -EndUtc = the live assignment's end (an owner decision applies to that end date only).
+      reviewNoDate: the removing review has no readable date, so a person has to decide (shown on the page and in the mail).
     #>
     param([object]$Row, [AllowNull()][object]$EndUtc, $Context)
     $ctx = if ($Context) { $Context } else { Get-PimAutoExtendContext }
-    $r = { param($e, $s, $why) [pscustomobject]@{ extend = [bool]$e; source = $s; reason = $why } }
+    $r = { param($e, $s, $why, $nd) [pscustomobject]@{ extend = [bool]$e; source = $s; reason = $why; reviewNoDate = [bool]$nd } }
     $kind = Get-PimAutoExtendRowKind -Row $Row
     # 1. the access review (per person, over their group memberships)
     if ($kind -eq 'Admins') {
@@ -286,8 +315,13 @@ function Resolve-PimAutoExtendDecision {
         $lp = ($u -split '@')[0]
         $dept = ''; foreach ($k in @($u, $lp)) { if ($k -and $ctx.review.personDept.ContainsKey($k)) { $dept = $ctx.review.personDept[$k]; break } }
         if ($dept -and $ctx.review.reviewedDepts.ContainsKey($dept)) {
-            if ($ctx.review.removeAll.ContainsKey($u) -or $ctx.review.removeAll.ContainsKey($lp)) { return (& $r $false 'review-remove' 'the access review removed this person') }
-            if ($ctx.review.removeTags.ContainsKey("$u|$tag") -or $ctx.review.removeTags.ContainsKey("$lp|$tag")) { return (& $r $false 'review-remove' 'the access review removed this membership') }
+            $ndText = ', but none of the dates of that review can be read, so it counts as the newest one. If the person must keep the access, extend it by hand before it ends, or decide again in a new access review'
+            foreach ($k in @($u, $lp)) {
+                if ($ctx.review.removeAll.ContainsKey($k)) { $nd = "$($ctx.review.removeAll[$k])" -eq 'noDate'; return (& $r $false 'review-remove' ('the access review removed this person' + $(if ($nd) { $ndText } else { '' })) $nd) }
+            }
+            foreach ($k in @("$u|$tag", "$lp|$tag")) {
+                if ($ctx.review.removeTags.ContainsKey($k)) { $nd = "$($ctx.review.removeTags[$k])" -eq 'noDate'; return (& $r $false 'review-remove' ('the access review removed this membership' + $(if ($nd) { $ndText } else { '' })) $nd) }
+            }
             if ($ctx.review.keep.ContainsKey($u) -or $ctx.review.keep.ContainsKey($lp)) { return (& $r $true 'review-keep' 'kept in the access review') }
         }
     }
@@ -333,7 +367,7 @@ function Add-PimAutoExtendOutlookItem {
         department = (Get-PimAutoExtendRowDepartment -Row $Row -Context $ctx)
         endUtc = $EndUtc.ToUniversalTime().ToString('o'); endDate = $EndUtc.ToUniversalTime().ToString('yyyy-MM-dd')
         extendOnUtc = $EndUtc.ToUniversalTime().AddDays(-$ctx.leadDays).ToString('yyyy-MM-dd')
-        willExtend = [bool]$dec.extend; source = "$($dec.source)"; reason = "$($dec.reason)"
+        willExtend = [bool]$dec.extend; source = "$($dec.source)"; reason = "$($dec.reason)"; reviewNoDate = [bool](Get-PimAutoExtendField $dec 'reviewNoDate')
         days = $(if ("$(Get-PimAutoExtendField $Row 'NumOfDaysWhenExpire')".Trim() -match '^\d+$') { [int]"$(Get-PimAutoExtendField $Row 'NumOfDaysWhenExpire')".Trim() } else { 0 })
         seenUtc = $NowUtc.ToUniversalTime().ToString('o')
     }
@@ -361,7 +395,7 @@ function Merge-PimAutoExtendOutlook {
         if (-not $seen -or ($now - $seen).TotalDays -gt 3) { continue }
         $out.Add($i)
     }
-    return @($out.ToArray() | Sort-Object { "$(Get-PimAutoExtendField $_ 'endUtc')" })
+    return @($out.ToArray() | Sort-Object { Get-PimTimeSortKey (Get-PimAutoExtendField $_ 'endUtc') })
 }
 
 function Save-PimAutoExtendOutlook {
@@ -393,8 +427,9 @@ function Get-PimAutoExtendUpcoming {
     <#
       PURE. Outlook items + decisions -> the extensions of the coming period (end within leadDays + -WithinDays days), each
       with the owner decision for THAT end date (approve | deny | ''). -Departments limits it (lower case names; empty = all).
+      -IncludeNoDateReview: also the ones a review without a readable date removed (the mail asks a person to look at them).
     #>
-    param([object[]]$Items = @(), [hashtable]$Decisions = @{}, [int]$LeadDays = 14, [int]$WithinDays = 31, [string[]]$Departments = @(), [switch]$IncludeNotExtending, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([object[]]$Items = @(), [hashtable]$Decisions = @{}, [int]$LeadDays = 14, [int]$WithinDays = 31, [string[]]$Departments = @(), [switch]$IncludeNotExtending, [switch]$IncludeNoDateReview, [datetime]$NowUtc = [datetime]::UtcNow)
     $now = $NowUtc.ToUniversalTime()
     $want = @{}; foreach ($d in @($Departments)) { if ("$d".Trim()) { $want["$d".Trim().ToLowerInvariant()] = 1 } }
     $out = New-Object System.Collections.Generic.List[object]
@@ -407,13 +442,13 @@ function Get-PimAutoExtendUpcoming {
         if ($Decisions.ContainsKey($k)) { $d0 = $Decisions[$k]; if (-not $d0.endDate -or $d0.endDate -eq "$($i.endDate)") { $dc = $d0 } }
         $will = [bool]$i.willExtend
         if ($dc -and $dc.decision -eq 'deny' -and "$($i.source)" -notlike 'review-*') { $will = $false }
-        if (-not $will -and -not $IncludeNotExtending) { if (-not ($dc -and $dc.decision -eq 'deny')) { continue } }
+        if (-not $will -and -not $IncludeNotExtending -and -not ($IncludeNoDateReview -and [bool](Get-PimAutoExtendField $i 'reviewNoDate'))) { if (-not ($dc -and $dc.decision -eq 'deny')) { continue } }
         $o = [ordered]@{}; foreach ($p in $i.PSObject.Properties) { $o[$p.Name] = $p.Value }
         $o['willExtend'] = $will
         $o['decision'] = $(if ($dc) { $dc.decision } else { '' }); $o['decidedBy'] = $(if ($dc) { $dc.by } else { '' }); $o['decisionReason'] = $(if ($dc) { $dc.reason } else { '' })
         $out.Add([pscustomobject]$o)
     }
-    return @($out.ToArray() | Sort-Object { "$($_.department)" }, { "$($_.endUtc)" })
+    return @($out.ToArray() | Sort-Object { "$($_.department)" }, { Get-PimTimeSortKey $_.endUtc })
 }
 
 function Set-PimAutoExtendDecision {
@@ -443,7 +478,10 @@ function Invoke-PimAutoExtendReportJob {
     if (-not $cs) { throw '[autoextend-report] no SQL store -- the upcoming extensions cannot be read' }
     $ctx = Get-PimAutoExtendContext -Refresh
     $out = ConvertTo-PimAutoExtendObject (Get-PimSqlSetting -ConnectionString $cs -Name 'AutoExtendOutlook')
-    $items = @(Get-PimAutoExtendUpcoming -Items @(Get-PimAutoExtendField $out 'items') -Decisions $ctx.decisions -LeadDays $ctx.leadDays -WithinDays 31 -NowUtc $NowUtc)
+    $items = @(Get-PimAutoExtendUpcoming -Items @(Get-PimAutoExtendField $out 'items') -Decisions $ctx.decisions -LeadDays $ctx.leadDays -WithinDays 31 -NowUtc $NowUtc -IncludeNoDateReview)
+    # the ones a review without a readable date removed: NOT extended, and a person has to look at them
+    $isNoDate = { param($i) (-not $i.willExtend) -and [bool](Get-PimAutoExtendField $i 'reviewNoDate') }
+    $noDate = @($items | Where-Object { & $isNoDate $_ }); $items = @($items | Where-Object { -not (& $isNoDate $_) })
     $owners = @{}
     foreach ($r in @(Get-PimSqlRows -ConnectionString $cs -Entity 'PIM-Definitions-Departments')) {
         $n = "$(Get-PimAutoExtendField $r 'Department')".Trim(); if (-not $n) { continue }
@@ -458,51 +496,95 @@ function Invoke-PimAutoExtendReportJob {
         $ok = $false; $why = ''
         try { $m = Send-PimNotifyMail -Type 'alert-notice' -Tokens $tok -Recipient $to -WhatIf:$WhatIf; if ($m -is [hashtable]) { $ok = [bool]$m['sent']; $why = "$($m['reason'])" } elseif ($m) { $ok = [bool]$m.sent; $why = "$($m.reason)" } } catch { $why = "$($_.Exception.Message)" }
         [pscustomobject]@{ ok = ($ok -or $WhatIf); why = $why } }
+    # DENY-ENDS-ACCESS-1: what a Deny has ended in the last 31 days, for the people who get the mail anyway and the administrators
+    $endedAll = @(); $aeSt = Get-PimAccessEndStore
+    if ($aeSt.ok) { $endedAll = @(Get-PimAccessEndedList -Notes $aeSt.notes -NowUtc $NowUtc | Where-Object { $_.endDate -ge $NowUtc.ToUniversalTime().AddDays(-31).ToString('yyyy-MM-dd') }) }
+    $endedText = { param($list) if (-not @($list).Count) { '' } else { '<br><br><b>Ended, and not given again:</b><br>' + ((@($list | Select-Object -First 40 | ForEach-Object { '&bull; <b>' + (& $enc $_.principal) + '</b> -- ' + (& $enc $_.target) + $(if ($_.type) { ' (' + (& $enc $_.type) + ')' } else { '' }) + ' -- ended on ' + $_.endDate + ', denied by ' + (& $enc $_.deniedBy) })) -join '<br>') + '<br>A PIM administrator can give it again on the same page.' } }
+    $ndWhy = 'An access review removed this access, but none of the dates of that review can be read, so it counts as the newest one. If the person must keep the access, extend it by hand before it ends, or decide again in a new access review.'
+    $ndTodo = 'If a person must keep the access, extend it by hand before it ends, or decide again in a new access review'
+    $perm = { param([int]$n) "$n permission$(if ($n -ne 1) { 's' })" }   # 1 permission, 5 permissions
+    $ends = { param([int]$n) if ($n -eq 1) { 'ends' } else { 'end' } }
+    $ndBlock = { param($list, $max) $(if (@($list).Count -eq 1) { '<b>This permission is not extended.</b> ' } else { '<b>These permissions are not extended.</b> ' }) + $ndWhy + '<br><br>' + ((@($list | Select-Object -First $max | ForEach-Object { '&bull; <b>' + (& $enc $_.principal) + '</b>, ' + (& $enc $_.target) + $(if ($_.type) { ' (' + (& $enc $_.type) + ')' } else { '' }) + ', ends ' + $_.endDate })) -join '<br>') }
     $sent = 0; $held = 0; $failed = 0; $noOwner = New-Object System.Collections.Generic.List[string]
     $tally = { param($res, $label)
         if ($res.ok) { $script:__aeSent++ } elseif ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason $res.why)) { $script:__aeHeld++ } else { $script:__aeFailed++; Write-Warning "[autoextend-report] $label not sent: $($res.why)" } }
-    $script:__aeSent = 0; $script:__aeHeld = 0; $script:__aeFailed = 0
+    $script:__aeSent = 0; $script:__aeHeld = 0; $script:__aeFailed = 0; $adm = $null
     $stamp = $NowUtc.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
     foreach ($g in @($items | Group-Object { "$($_.department)".Trim().ToLowerInvariant() })) {
         $dept = "$($g.Group[0].department)"
         $to = if ($g.Name -and $owners.ContainsKey($g.Name)) { @($owners[$g.Name]) } else { @() }
         if (-not $to.Count) { $noOwner.Add($(if ($dept) { $dept } else { '(no department)' })) | Out-Null; continue }
         $tok = @{
-            AlertTitle  = ("{0}: {1} permission(s) will be extended in the coming month" -f $(if ($dept) { $dept } else { 'Your department' }), $g.Count)
+            AlertTitle  = ("{0}: {1} will be extended in the coming month" -f $(if ($dept) { $dept } else { 'Your department' }), (& $perm $g.Count))
             AlertEvent  = 'autoextend-report'
-            AlertDetail = ("You are an owner of <b>{0}</b>. These permissions end soon and PIM will extend them automatically, {1} days before they end. <b>If they should be extended, do nothing.</b> If one should not, open the link and choose <b>Deny</b> -- that permission then ends on its date.<br><br>{2}" -f (& $enc $dept), $ctx.leadDays, ((@($g.Group | Select-Object -First 40 | ForEach-Object { & $line $_ })) -join '<br>'))
+            AlertDetail = ("You are an owner of <b>{0}</b>. These permissions end soon and PIM will extend them automatically, {1} days before they end. <b>If they should be extended, do nothing.</b> If one should not, open the link and choose <b>Deny</b> -- that permission then ends on its date.<br><br>{2}{3}" -f (& $enc $dept), $ctx.leadDays, ((@($g.Group | Select-Object -First 40 | ForEach-Object { & $line $_ })) -join '<br>'), (& $endedText @($endedAll | Where-Object { "$($_.department)".Trim().ToLowerInvariant() -eq $g.Name })))
             PortalTab   = 'owner'
             TenantName  = "$($global:PIM_TenantName)"; Instance = 'scheduler'; WhenUtc = $stamp
             # PIM 100.105: the alert table's rows -- nothing is wrong and nothing has to be done (the owner acts only to STOP
             # an extension), so the status is "Information" (MAIL-SEV-1), not "Needs customer's action"
             AlertWho = 'Customer'; AlertStatus = 'Information'
-            AlertProblem = ("{0} permission(s) in {1} end soon and will be extended automatically" -f $g.Count, $(if ($dept) { $dept } else { 'your department' }))
+            AlertProblem = ("{0} in {1} {2} soon and will be extended automatically" -f (& $perm $g.Count), $(if ($dept) { $dept } else { 'your department' }), (& $ends $g.Count))
             AlertTodo = 'Nothing to do if they should be extended; to let one end, open the link and choose Deny'
             AlertFindings = @($g.Group | Select-Object -First 40 | ForEach-Object { @{ kind = 'Will be extended'; name = (& $findingName $_) } })
         }
+        $ndHere = @($noDate | Where-Object { "$($_.department)".Trim().ToLowerInvariant() -eq $g.Name })
+        if ($ndHere.Count) {
+            $tok.AlertDetail += '<br><br>' + (& $ndBlock $ndHere 40)
+            $tok.AlertStatus = "Needs customer's action"; $tok.AlertTodo = $ndTodo
+            $tok.AlertProblem += ("; {0} more will not be extended" -f $ndHere.Count)
+            $tok.AlertFindings = @($ndHere | Select-Object -First 40 | ForEach-Object { @{ kind = 'Not extended'; name = (& $findingName $_) } }) + @($tok.AlertFindings)
+        }
         foreach ($o in $to) { & $tally (& $send $o $tok) "$dept -> $o" }
     }
+    # a department where nothing is extended but a review without a readable date removed somebody: its owners are told as well
+    $mailed = @($items | ForEach-Object { "$($_.department)".Trim().ToLowerInvariant() })
+    foreach ($g in @($noDate | Where-Object { "$($_.department)".Trim().ToLowerInvariant() -notin $mailed } | Group-Object { "$($_.department)".Trim().ToLowerInvariant() })) {
+        if (-not ($g.Name -and $owners.ContainsKey($g.Name))) { continue }   # no owner to ask: the administrators get the whole list below
+        $dept = "$($g.Group[0].department)"; $ndHere = @($g.Group)
+        $tokN = @{
+            AlertTitle = ("{0}: {1} will not be extended" -f $dept, (& $perm $ndHere.Count)); AlertEvent = 'autoextend-report'
+            AlertDetail = (& $ndBlock $ndHere 40); PortalTab = 'owner'
+            TenantName = "$($global:PIM_TenantName)"; Instance = 'scheduler'; WhenUtc = $stamp
+            AlertWho = 'Customer'; AlertStatus = "Needs customer's action"
+            AlertProblem = ("{0} in {1} {2} soon and will not be extended" -f (& $perm $ndHere.Count), $dept, (& $ends $ndHere.Count)); AlertTodo = $ndTodo
+            AlertFindings = @($ndHere | Select-Object -First 40 | ForEach-Object { @{ kind = 'Not extended'; name = (& $findingName $_) } })
+        }
+        foreach ($o in @($owners[$g.Name])) { & $tally (& $send $o $tokN) "$dept -> $o" }
+    }
     # the administrators: the whole list (alert recipients), so it can be checked when reviews are not used
-    if (@($items).Count) {
+    if (@($items).Count -or $noDate.Count -or $endedAll.Count) {
         $tokA = @{
-            AlertTitle  = ("{0} permission(s) will be auto-extended in the coming month" -f @($items).Count)
+            AlertTitle  = ("{0} will be extended automatically in the coming month" -f (& $perm @($items).Count)) + $(if ($endedAll.Count) { ", $($endedAll.Count) ended" } else { '' })
             AlertEvent  = 'autoextend-report'
-            AlertDetail = ("PIM extends these permissions automatically {0} days before they end. Department owners were asked; no answer means extended. Deny one on the upcoming-extension page to let it end.<br><br>{1}" -f $ctx.leadDays, ((@($items | Select-Object -First 80 | ForEach-Object { '[' + (& $enc $(if ($_.department) { $_.department } else { 'no department' })) + '] ' + (& $line $_) })) -join '<br>'))
+            AlertDetail = ("PIM extends these permissions automatically {0} days before they end. Department owners were asked; no answer means extended. Deny one on the upcoming-extension page to let it end.<br><br>{1}" -f $ctx.leadDays, ((@($items | Select-Object -First 80 | ForEach-Object { '[' + (& $enc $(if ($_.department) { $_.department } else { 'no department' })) + '] ' + (& $line $_) })) -join '<br>')) + (& $endedText $endedAll)
             PortalTab   = 'owner'
             TenantName  = "$($global:PIM_TenantName)"; Instance = 'scheduler'; WhenUtc = $stamp
         }
+        $admStatus = 'Information'; $admTodo = 'Nothing to do if they should be extended; to let one end, choose Deny on the upcoming-extension page'
+        $admProblem = ("{0} {1} in the coming month and will be extended automatically" -f (& $perm @($items).Count), (& $ends @($items).Count))
+        if ($noDate.Count) {
+            $admStatus = "Needs customer's action"; $admTodo = $ndTodo; $admNd = & $ndBlock $noDate 80
+            if (@($items).Count) { $tokA.AlertDetail += '<br><br>' + $admNd; $tokA.AlertTitle += (", {0} will not be extended" -f $noDate.Count); $admProblem += ("; {0} more will not be extended" -f $noDate.Count) }
+            else { $tokA.AlertDetail = $admNd + (& $endedText $endedAll); $tokA.AlertTitle = ("{0} will not be extended" -f (& $perm $noDate.Count)) + $(if ($endedAll.Count) { ", $($endedAll.Count) ended" } else { '' }); $admProblem = ("{0} {1} in the coming month and will not be extended" -f (& $perm $noDate.Count), (& $ends $noDate.Count)) }
+        }
         # Alerting event 'expiring-access' (its on/off and recipients are on the Alerting page), linking the owner page.
-        if (-not $WhatIf -and (Get-Command Send-PimJobAlertViaNotify -ErrorAction SilentlyContinue)) {
+        if (-not $WhatIf) {
             # PIM 100.105: the alert table's rows, one row per permission (grouped by department); MAIL-SEV-1: Information
-            $am = @{}; if (Get-Command Get-PimAlertMailArgs -ErrorAction SilentlyContinue) { $am = Get-PimAlertMailArgs -Command 'Send-PimJobAlertViaNotify' -Who 'Customer' -Status 'Information' `
-                -Problem ("{0} permission(s) end in the coming month and will be extended automatically" -f @($items).Count) `
-                -Todo 'Nothing to do if they should be extended; to let one end, choose Deny on the upcoming-extension page' `
-                -Findings @($items | Select-Object -First 80 | ForEach-Object { @{ kind = $(if ($_.department) { "$($_.department)" } else { 'No department' }); name = (& $findingName $_) } }) }
-            try { if (Send-PimJobAlertViaNotify -Event 'expiring-access' -Title $tokA.AlertTitle -Detail $tokA.AlertDetail -LinkTab 'owner' -DebounceMinutes 1380 @am) { $script:__aeSent++ } else { $script:__aeHeld++ } }
-            catch { $script:__aeFailed++; Write-Warning "[autoextend-report] administrators not mailed: $($_.Exception.Message)" }
+            $am = @{}; if (Get-Command Get-PimAlertMailArgs -ErrorAction SilentlyContinue) { $am = Get-PimAlertMailArgs -Command 'Send-PimJobAlertViaNotify' -Who 'Customer' -Status $admStatus `
+                -Problem $admProblem `
+                -Todo $admTodo `
+                -Findings (@($noDate | Select-Object -First 80 | ForEach-Object { @{ kind = 'Not extended'; name = (& $findingName $_) } }) + @($items | Select-Object -First 80 | ForEach-Object { @{ kind = $(if ($_.department) { "$($_.department)" } else { 'No department' }); name = (& $findingName $_) } }) + @($endedAll | Select-Object -First 40 | ForEach-Object { @{ kind = 'Ended'; name = "$($_.principal), $($_.target), ended on $($_.endDate), denied by $($_.deniedBy)" } })) }
+            # MAIL-COUNT-TRUE-1: the mails that went out, not "handled"
+            $adm = Send-PimJobAlertCounted -Alert (@{ Event = 'expiring-access'; Title = $tokA.AlertTitle; Detail = $tokA.AlertDetail; LinkTab = 'owner'; DebounceMinutes = 1380 } + $am)
+            $script:__aeSent += $adm.sent; $script:__aeHeld += ($adm.held + $adm.off); $script:__aeFailed += $adm.failed
+            if ($adm.failed -or $adm.held) { Write-Warning "[autoextend-report] the administrators did not all get the mail: $($adm.reason)" }
         }
     }
     $detail = ("autoextend-report: {0} upcoming extension(s) in {1} department(s); {2} mail(s) sent, {3} held (mail off), {4} failed{5}" -f @($items).Count, @($items | Group-Object department).Count, $script:__aeSent, $script:__aeHeld, $script:__aeFailed,
-               $(if ($noOwner.Count) { '; NO owner to ask for: ' + (@($noOwner.ToArray() | Sort-Object -Unique) -join ', ') + ' (they are extended)' } else { '' }))
-    [pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf; failed = [bool]($script:__aeFailed -gt 0); detail = $detail; count = @($items).Count }
+               $(if ($noOwner.Count) { '; NO owner to ask for: ' + (@($noOwner.ToArray() | Sort-Object -Unique) -join ', ') + ' (they are extended)' } else { '' })) + $(if ($noDate.Count) { "; $($noDate.Count) NOT extended: the review that removed them has no readable date" } else { '' })
+    if ($null -ne $adm) { if ($adm.failed -or $adm.held) { $detail += "; the administrators' mail was not sent to everybody: $($adm.reason)" } elseif ($adm.repeat) { $detail += '; the administrators already got this mail' } }
+    $res = [pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf; failed = [bool]($script:__aeFailed -gt 0); detail = $detail; count = @($items).Count }
+    # the administrators' mail held back: amber on the Jobs page, never a green run
+    if (-not $res.failed -and $null -ne $adm -and $adm.held) { foreach ($p in @(@('warning', $true), @('warningKind', 'mail-not-sent'), @('warningSummary', 'A mail of this job was held back, so nobody got it.'))) { $res | Add-Member -NotePropertyName $p[0] -NotePropertyValue $p[1] -Force } }
+    $res
 }

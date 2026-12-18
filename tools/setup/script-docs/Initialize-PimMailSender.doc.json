@@ -57,7 +57,7 @@
     { "name": "PreviousStateFile", "required": false, "default": null, "help": "Where the previous send right is read from for -Restore (default: the file the earlier run wrote next to its log on this computer)." },
     { "name": "RemoveEngineSpnAssignment", "required": false, "default": false, "help": "Also remove the engine application's older scoped assignment (off by default: it is scoped to the same mailbox and widens nothing)." },
     { "name": "AdminAppId", "required": false, "default": null, "help": "The Invardia Support app's client id, with -AdminSecret (unattended support / deploy). Leave it out to sign in in the browser as a person." },
-    { "name": "AdminSecret", "required": false, "default": null, "help": "The Invardia Support app's secret (the one allowed secret, framework 4.1a). Never printed. Never what a page or a document prints." },
+    { "name": "AdminSecret", "required": false, "default": null, "help": "The Invardia Support app's secret (the one allowed secret). Never printed. Never what a page or a document prints." },
     { "name": "AdminCertThumbprint", "required": false, "default": null, "help": "Older callers only: a certificate of -AdminAppId instead of the secret. Not used by anything PIM Manager prints." },
     { "name": "UseSignedInAccount", "required": false, "default": false, "help": "Use the signed-in session of this window: the Invardia Support app session opened by Invardia's connect script, otherwise your own browser sign-in." },
     { "name": "KeyVaultName", "required": false, "default": null, "help": "Older callers only: read the engine application id (secret Modern-AppId) from this vault when neither -EngineAppId nor a managed identity is given; needs -BootstrapAppId and -BootstrapThumbprint." },

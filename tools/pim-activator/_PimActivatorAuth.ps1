@@ -437,6 +437,9 @@ function Connect-PimActivatorGraph {
         $me = Invoke-PaGraph -Method GET -Path '/me?$select=id,userPrincipalName'
         if (-not $ctx.Account -and $me) { $ctx.Account = "$($me.userPrincipalName)" }
     } catch {
+        # 403 = Graph ACCEPTED the token; it only lacks User.Read, which /me needs and this sign-in does not ask for (a tenant where
+        # 'Microsoft Graph Command Line Tools' never got it, 2026-12-17). Only the name shown is missing -- never a reason to stop.
+        if ("$($_.Exception.Message)" -match 'HTTP 403|Authorization_RequestDenied') { return $ctx }
         if ($ctx.AuthType -eq 'ProvidedToken') {
             throw ("The -AccessToken was rejected: $($_.Exception.Message)`nTokens expire after ~1 hour -- mint a fresh one.")
         }

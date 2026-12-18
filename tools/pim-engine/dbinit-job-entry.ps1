@@ -50,7 +50,7 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 # and the "no open Support session before a re-sign" read is the support-access module's own state read.
 . (Join-Path $solRoot 'engine/_shared/PIM-SchemaQuiesce.ps1')
 . (Join-Path $solRoot 'engine/_shared/PIM-SupportJit.ps1')
-# SECAUDIT-1a 4a (REQUIREMENTS 104.8): the Support app's LEGACY standing db_owner, removed after both proofs (step
+# SECAUDIT-1a 4a (PIM 104.8): the Support app's LEGACY standing db_owner, removed after both proofs (step
 # support-legacy-owner, a REMOVAL: never in a grants-only run). The rules first, then the job-only statements.
 . (Join-Path $solRoot 'engine/_shared/PIM-SupportLegacyOwner.ps1')
 . (Join-Path $solRoot 'engine/_shared/PIM-SupportLegacyOwnerSql.ps1')
@@ -102,7 +102,12 @@ try { $principals = @($rawPrin | ConvertFrom-Json) } catch {
     Say "PIM_DBINIT_PRINCIPALS is not valid JSON: $($_.Exception.Message)" 'Red'; exit 2
 }
 
-$plan = Get-PimSqlBootstrapPlan -Principals $principals
+# UPDATER-OLD-USER-OWNER-1: the old updater user is never made again once id-pim-updater is there (here: in the settings; after the
+# connection below: in the database)
+$djAccess = $null; try { if ("$($env:PIM_DBINIT_SQL_ACCESS)".Trim()) { $djAccess = "$($env:PIM_DBINIT_SQL_ACCESS)".Trim() | ConvertFrom-Json } } catch { $djAccess = $null }
+$djOld = Get-PimDbInitOldUpdaterSkip -Principals @($principals | ForEach-Object { $_ }) -Access $djAccess
+foreach ($l in @($djOld.lines)) { Say $l 'Yellow' }
+$plan = Get-PimSqlBootstrapPlan -Principals @($djOld.principals)
 foreach ($p in @($plan.problems)) { Say "PROBLEM: $p" 'Red' }
 if (@($plan.problems).Count) {
     # 🔒 REFUSE THE WHOLE RUN. A partially-created set of users is the worst outcome: the deploy
@@ -250,6 +255,11 @@ try {
 
 $failed = 0
 try {
+    # UPDATER-OLD-USER-OWNER-1: the same rule from the database itself. Not readable = the run stops here, before anything is made
+    $djNewC = $conn.CreateCommand(); $djNewC.CommandText = "SELECT COUNT(*) FROM sys.database_principals WHERE name = N'id-pim-updater'"
+    $djOld = Get-PimDbInitOldUpdaterSkip -Principals @($plan.users | ForEach-Object { [pscustomobject]$_ }) -Access $djAccess -NewUserInDatabase ([int]$djNewC.ExecuteScalar() -gt 0)
+    foreach ($l in @($djOld.lines)) { Say $l 'Yellow' }
+    $plan.users = @($djOld.principals); $djAccess = $djOld.access
     foreach ($u in @($plan.users)) {
         try {
             $cmd = $conn.CreateCommand(); $cmd.CommandText = $u.ddl; $cmd.CommandTimeout = 120
@@ -422,7 +432,10 @@ try {
     if (-not $failed -and "$($env:PIM_DBINIT_SQL_ACCESS)".Trim()) {
         Step 'least-privilege access'
         try {
-            $sa = "$($env:PIM_DBINIT_SQL_ACCESS)".Trim() | ConvertFrom-Json
+            $sa = if ($djAccess) { $djAccess } else { "$($env:PIM_DBINIT_SQL_ACCESS)".Trim() | ConvertFrom-Json }   # unreadable JSON: thrown here, as before
+            # NEW-INSTALL-UPDATER-ID-1 (3.1.97): "updaterDbOwner": false = the updater's user gets pim_updater + db_ddladmin only; not
+            # there = as before (an existing install)
+            $saNoOwner = [bool]($sa.PSObject.Properties['updaterDbOwner'] -and $sa.updaterDbOwner -is [bool] -and -not $sa.updaterDbOwner)
             $q = { param($csx, $sql) $c2 = $conn.CreateCommand(); $c2.CommandText = $sql; $c2.CommandTimeout = 120
                    $rd = $c2.ExecuteReader(); $rows = New-Object System.Collections.Generic.List[object]
                    while ($rd.Read()) { $o = [ordered]@{}; for ($i = 0; $i -lt $rd.FieldCount; $i++) { $o[$rd.GetName($i)] = $(if ($rd.IsDBNull($i)) { $null } else { $rd.GetValue($i) }) }; $rows.Add([pscustomobject]$o) }
@@ -434,7 +447,7 @@ try {
                 # only when no Support session is open (read here, through the support module's own state procedure).
                 $ss = { param($sqlText) $c4 = $conn.CreateCommand(); $c4.CommandText = $sqlText; $c4.CommandTimeout = 60; $c4.ExecuteScalar() }
                 $sup = Get-PimSupportJitState -Sql $ss
-                $ag = Invoke-PimSqlAccessGrantsOnly -Query $q -Exec $x -UpdaterUserName "$($sa.updaterUserName)" -UpdaterAppId "$($sa.updaterAppId)" -SupportState $sup -SetupGate:("$($sa.mode)" -eq 'setup')
+                $ag = Invoke-PimSqlAccessGrantsOnly -Query $q -Exec $x -UpdaterUserName "$($sa.updaterUserName)" -UpdaterAppId "$($sa.updaterAppId)" -UpdaterNoDbOwner:$saNoOwner -SupportState $sup -SetupGate:("$($sa.mode)" -eq 'setup')
                 if ($ag.skipped) { Say "grants only: least-privilege access NOT converged: $($ag.reason)" 'Yellow' }
                 else {
                     Say "grants only: re-sign $($ag.resign) -- $($ag.resignReason)" $(if ($ag.resign -eq 'held') { 'Yellow' } else { 'DarkGray' })
@@ -442,7 +455,7 @@ try {
                     elseif ($ag.converge) { Say "grants only: nothing converged: $($ag.converge.reason)" 'Yellow' }
                 }
             } else {
-            $ar = Invoke-PimSqlAccessInstall -Query $q -Exec $x -UpdaterUserName "$($sa.updaterUserName)" -UpdaterAppId "$($sa.updaterAppId)" -WithPrerequisites -SetupGate:("$($sa.mode)" -eq 'setup')
+            $ar = Invoke-PimSqlAccessInstall -Query $q -Exec $x -UpdaterUserName "$($sa.updaterUserName)" -UpdaterAppId "$($sa.updaterAppId)" -UpdaterNoDbOwner:$saNoOwner -WithPrerequisites -SetupGate:("$($sa.mode)" -eq 'setup')
             if ($ar.skipped) { Say "least-privilege access NOT installed: $($ar.reason)" 'Yellow' }
             else {
             Say ("access model installed: signer $($ar.signer) (expires $($ar.signerExpiry)), " +
@@ -721,7 +734,7 @@ try {
             } catch { Say "FAILED support-read: $($_.Exception.Message)" 'Red'; $failed++ }
         }
     }
-    # ---- SUPPORT-LEGACY-OWNER (framework SECAUDIT-1a 4a, REQUIREMENTS 104.8) -- THE SWITCH'S LAST STEP -------------------
+    # ---- SUPPORT-LEGACY-OWNER (framework SECAUDIT-1a 4a, PIM 104.8) -- THE SWITCH'S LAST STEP -------------------
     # The Invardia Support app's LEGACY standing db_owner (one no support grant marker added, so the JIT revoke never takes it)
     # is removed DELIBERATELY, as this job's identity (the SQL admin group). 3.1.45 (Invardia ruling, option B "remove, then
     # prove, else restore"): preconditions P1 (its read-only user in pim_support_read), no open support session, the signed

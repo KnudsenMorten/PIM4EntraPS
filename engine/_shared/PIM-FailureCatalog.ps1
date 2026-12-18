@@ -19,11 +19,11 @@
         "new today" and "failing since August" are different facts on screen.
       * Format-PimFailureSummary -- the one-line job result, grouped by cause instead of "see above".
 
-    AUTO-FIX NEVER WRITES. The Manager is read-only (REQUIREMENTS 65): a fix is STAGED into Pending changes as an
+    AUTO-FIX NEVER WRITES. The Manager is read-only (PIM 65): a fix is STAGED into Pending changes as an
     ordinary row edit or removal, and an operator commits it. Fixes are offered only where the change
     is unambiguous from the row itself; everything else carries a remedy, not a button.
 
-    STABLE ERROR CODES (framework DOCS/REQUIREMENTS.md 8.16 UPLINK-CAUSES; PIM REQUIREMENTS 100.167; owner 2026-10-15:
+    STABLE ERROR CODES (framework 8.16 UPLINK-CAUSES; PIM 100.167; owner 2026-10-15:
     "or define errorcodes"). Every class above has ONE public code pim-<area>-<nnnn> + a CauseClass + who acts
     (Get-PimFailureCodeTable). A code is NEVER changed or reused once released -- tests/pim-error-codes.freeze.txt pins
     every released one (Test-PimErrorCodes). New causes get the next free number of their area.
@@ -90,7 +90,7 @@ $script:PimFailureRules = @(
        match = { param($m, $row) $m -match '\[HYBRID-AD-SERVER-NO-ACCESS\]|the worker is not a local administrator on ' }
        title = 'The hybrid worker is not a local administrator on a server it onboards'
        cause = 'Server onboarding reads and adds the members of a server''s local Administrators group over WinRM, as the server-onboarding gMSA. Windows refused it (access denied): the gMSA''s permission group is not in that server''s local Administrators. The servers GPO made by Initialize-PimHybridWorkerAd.ps1 -ServerGmsaName -ServerOu adds it; a server outside that OU, a GPO that has not applied yet, or a server moved to an OU that blocks the GPO is refused. Nothing was changed on the server.'
-       remedy = 'Run Initialize-PimHybridWorkerAd.ps1 -ServerGmsaName <name> -ServerOu <servers OU> on a domain controller as a domain administrator (it creates / links the servers GPO), then gpupdate /target:computer on the server (or wait for its refresh). A hybrid worker host is never onboarded (HYBRID-WORKER-NOT-MANAGED-1, 3.1.93).'
+       remedy = 'Run Initialize-PimHybridWorkerAd.ps1 -ServerGmsaName <name> -ServerOu <servers OU> on a domain controller as a domain administrator (it creates / links the servers GPO), then gpupdate /target:computer on the server (or wait for its refresh). A hybrid worker host is never onboarded (3.1.93).'
        retryable = $true; severity = 'environment'
        fixes = @() }
     @{ code = 'HYBRID-AD-SERVER-ADD-FAILED'
@@ -237,8 +237,8 @@ $script:PimFailureRules = @(
     @{ code = 'ENGINE-OUT-OF-MEMORY'
        match = { param($m, $row) $m -match '(?i)System\.OutOfMemoryException|OutOfMemoryException|Insufficient memory to continue|\bOOMKilled\b|exit code 137\b' }
        title = 'The engine job ran out of memory'
-       cause = 'The scheduled engine job ran out of memory while it ran, so it was stopped and its work is not done. A tenant of 5,000 or more users, groups and service principals needs more than the 0.5 CPU / 1 GiB a small tenant''s job gets. The next update raises the job one size by itself (it reads this failure).'
-       remedy = 'the engine job ran out of memory -- the next update raises it to the next size by itself (2 CPU / 4 GiB; 4 CPU / 8 GiB from 15,000 objects; the run limit stays 7 days); to do it now, Invardia support raises it with you'
+       cause = 'The scheduled engine job ran out of memory while it ran, so it was stopped and its work is not done. The update job raises the engine one size by itself: it looks every 15 minutes and reads this failure.'
+       remedy = 'the engine job ran out of memory -- the update job raises it to the next size by itself within about 15 minutes (1 CPU / 2 GiB, then 2 / 4, then 4 / 8; 4 / 8 from 15,000 objects; the run limit stays 7 days); to do it now, Invardia support raises it with you'
        retryable = $false; severity = 'environment'
        fixes = @() }
 
@@ -542,7 +542,7 @@ $script:PimFailureRules = @(
        match = { param($m, $row) ($m -match '(?i)PowerBIEntityNotFound') -or
                  (($m -match '(?i)api\.fabric\.microsoft\.com/v1/workspaces/[^/\s]+/roleAssignments') -and ($m -match '(?i)HTTP 404\b')) }
        title = 'The Power BI workspace was not found'
-       cause = 'Power BI answered PowerBIEntityNotFound for the workspace in this row. Through the admin API (PIM 100.142) that means no workspace has that id -- it was deleted, or the row names a wrong id. Nothing was assigned for this row.'
+       cause = 'Power BI answered PowerBIEntityNotFound for the workspace in this row. Through the admin API that means no workspace has that id -- it was deleted, or the row names a wrong id. Nothing was assigned for this row.'
        remedy = 'Check the workspace id on the Workloads row and correct it, or take the row out when the workspace is gone. The next run assigns the role.'
        retryable = $true; severity = 'environment'
        fixes = @() }
@@ -773,7 +773,8 @@ $script:PimFailureRules = @(
        fixes = @() }
 
     @{ code = 'THROTTLED'
-       match = { param($m, $row) $m -match '(?i)\b429\b|TooManyRequests|throttl' }
+       # THROTTLE-TRUE-WORDS-1: never PIM's own store, never another company's host
+       match = { param($m, $row) $m -match '(?i)\b429\b|TooManyRequests|throttl' -and -not (Test-PimFailureOwnStore $m) -and -not (Test-PimFailureForeignHost $m) }
        title = 'Throttled by Microsoft'
        cause = 'The service rate-limited the engine and the retry budget ran out.'
        remedy = 'Nothing to change -- the item is retried on the next run. If it persists, spread the job cadence.'
@@ -781,9 +782,9 @@ $script:PimFailureRules = @(
        fixes = @() }
 
     @{ code = 'SERVICE-ERROR'
-       match = { param($m, $row) $m -match '(?i)\bHTTP 5\d\d\b|\b50[0234]\b|An error has occurred|InternalServerError|ServiceUnavailable' }
+       match = { param($m, $row) ($m -match '(?i)\bHTTP 5\d\d\b|\b50[0234]\b|An error has occurred|InternalServerError|ServiceUnavailable' -or (Test-PimFailureServiceTimeout $m)) -and -not (Test-PimFailureOwnStore $m) -and -not (Test-PimFailureForeignHost $m) }
        title = 'Microsoft service error'
-       cause = 'Azure or Graph returned a server error. If it repeats for the SAME scope every run, the object on the Microsoft side is likely broken (measured on internal: even a plain read of that policy returned 500).'
+       cause = 'Azure or Graph returned a server error or did not answer. If it repeats for the SAME scope every run, the object on the Microsoft side is likely broken (measured on internal: even a plain read of that policy returned 500).'
        remedy = 'Retried automatically. If it keeps failing, open a Microsoft support case for that scope, or remove the row.'
        retryable = $true; severity = 'environment'
        fixes = @() }
@@ -1113,13 +1114,13 @@ function Get-PimFailureClassOwnText {
         # 3.1.54: the register-once run report's own classes (internal fix requests to Invardia; never a customer mail)
         'WEB-IDENTITY-EXCESS' { return @('The update found a right on the web app''s identity that is outside its approved set and that the update may not remove by itself. Nothing was changed.',
                                  'Nothing to do for you: Invardia support removes the right with you.') }
-        'SQL-SUPPORT-OWNER' { return @('Invardia support''s database access holds full rights outside an open support session. Nothing was changed; the database job removes the standing rights once its checks pass.',
+        'SQL-SUPPORT-OWNER' { return @('Invardia support''s database access holds full rights that no open session and no active ticket explains. Nothing was changed; the database job removes the standing rights once its checks pass.',
                                  'Nothing to do for you: Invardia support looks at it.') }
         'SQL-SUPPORT-OWNER-PROOF' { return @('Invardia support''s standing database rights stay for now, because a check the database job needs before it removes them is not in place yet. Nothing was changed.',
                                  'Nothing to do for you: Invardia support looks at it. The database job tries again after a day.') }
         'SQL-SUPPORT-OWNER-FAILED' { return @('The database job could not finish removing Invardia support''s standing database rights. It put back exactly what it had removed; nothing else was changed.',
                                  'Nothing to do for you: Invardia support looks at it.') }
-        'SQL-SUPPORT-OWNER-REMOVED' { return @('The database job removed Invardia support''s standing database rights and read the result back. Support now gets these rights only inside a support session you open.',
+        'SQL-SUPPORT-OWNER-REMOVED' { return @('The database job removed Invardia support''s standing database rights and read the result back. At level Setup, support now gets these rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active).',
                                  'Nothing to do.') }
         'AA-SOURCE-STALE' { return @('Part of the active-assignments view has not been read for more than a week. Its last result stays listed with its date; nothing was changed.',
                                  'Nothing to do for you: Invardia support looks at it.') }
@@ -1728,51 +1729,103 @@ function New-PimEngineItemFailure {
 # §100.45 (owner 2026-10-10, after an alert mail for 'delta-pim-entra' whose only cause was HTTP 429 on the role schedule
 # preload: "did you not fix this across all jobs" / "maybe even have a throttle category ... it is not to alert me about,
 # except if you cannot handle it, but this is normal"). ONE rule for every job: a failed run whose every cause is Microsoft
-# throttling or a Microsoft-side outage, and which applied nothing, is THROTTLED -- retried on the next run, never mailed.
+# throttling or a Microsoft-side outage, and which applied nothing, has status 'throttled' -- retried on the next run, not mailed.
+# THROTTLE-TRUE-WORDS-1 (3.1.97; framework THROTTLE-IS-NORMAL v2): the words must be true. Two kinds of passing fault are amber,
+# not mailed, retried: 'throttled' = a rate-limit answer (HTTP 429); 'service' = a MICROSOFT SERVICE answered 5xx, timed out or
+# did not answer. PIM's OWN database or storage timing out is neither: it is a failure, with its real text and its mail.
 $script:PimRunTransientCodes = @('THROTTLED', 'SERVICE-ERROR')
-$script:PimRunTransientSignal = '(?i)\b429\b|Too ?Many ?Requests|throttl|\bHTTP 5\d\d\b|\b50[0234]\b|Service ?Unavailable|Bad ?Gateway|Gateway ?Time-?out|InternalServerError|timed out|\btimeout\b|TaskCanceledException|A task was canceled'
+$script:PimRunIdentityCode   = 'MI-TOKEN-UNAVAILABLE'   # a passing fault only when its text says the identity endpoint timed out or answered 429 / 5xx
+$script:PimRunThrottleSignal = '(?i)\b429\b|Too ?Many ?Requests|throttl'
+$script:PimRunServiceSignal  = '(?i)\bHTTP 5\d\d\b|\b50[0234]\b|Service ?Unavailable|Bad ?Gateway|Gateway ?Time-?out|InternalServerError'
+$script:PimRunTimeoutSignal  = '(?i)timed out|\btimeout\b|TaskCanceledException|A task was canceled|request was canceled|did not answer|->\s*HTTP\s*:'   # "-> HTTP  :" = PIM-Rest's words for a call that got no status at all
+# PIM's own store: SQL client words, its SQL / storage host names, its tables (pim.Settings ...), "the SQL store".
+$script:PimRunOwnStoreSignal = '(?i)Execution Timeout Expired|Connection Timeout Expired|The timeout period elapsed|SqlException|SqlClient|pre-?login handshake|connection from the pool|network-related or instance-specific|transport-level error|The wait operation timed out|[a-z0-9-]\.(privatelink\.)?database\.windows\.net|\bSQL (store|query|command|connection|login|timeout)\b|[a-z0-9-]\.(privatelink\.)?(blob|queue|table|file|dfs)\.core\.windows\.net|(?-i:\bpim\.[A-Z][A-Za-z]+\b)'
+$script:PimRunRestCall       = '(?i)\b(?:GET|POST|PUT|PATCH|DELETE)\s+(?:https?://([^/\s:"''<>()|;,]+)|/)'
+$script:PimRunMicrosoftHost  = '(?i)(^|\.)(microsoft\.com|microsoftonline\.com|azure\.com|azure\.net|windows\.net|windowsazure\.com|office\.com|office365\.com|outlook\.com|azurecr\.io|azure-automation\.net|powerbi\.com|microsoft\.us|azure\.us|microsoftonline\.us|usgovcloudapi\.net|azure\.cn|microsoftonline\.cn|chinacloudapi\.cn)$|^(localhost|127\.0\.0\.1|169\.254\.169\.254)$'
 # Anything here means a cause that is NOT throttling: a permission, a bad request / missing object, a code fault, a hold,
 # an unbound scope. Deliberately broad -- a doubt keeps the run FAILED (an alert too many beats a silent failure).
 $script:PimRunNonTransientSignal = '(?i)\bHTTP 4(?!29)\d\d\b|->\s*4(?!29)\d\d\b|\b40[13]\b|Forbidden|Unauthori[sz]ed|AuthorizationFailed|Authorization_RequestDenied|InsufficientPermissions|Insufficient privileges|BadRequest|\bNotFound\b|ResourceNotFound|no provider for scope|NEEDS APPROVAL|MASS-HOLD|REMOVE-BUDGET-HELD|OutOfMemory|NullReference|null-valued expression|Cannot index into|cannot be found|is not recognized|ParameterBinding|Exception calling'
 
-function Test-PimRunFailureTransient {
+function Test-PimFailureOwnStore {
+    <# PURE. Does this text speak of PIM's OWN database or storage (never "Microsoft did not answer")? #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    return [bool]("$Text" -match $script:PimRunOwnStoreSignal)
+}
+
+function Test-PimFailureForeignHost {
+    <# PURE. Was the failing call made to a host that is not Microsoft's ("POST https://<other host>/... -> HTTP 503", or the link to
+       Invardia)? Then its fault is never called Microsoft's. A call without a host ("GET /groups") is a Graph / ARM path. #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    $t = "$Text"
+    foreach ($m in [regex]::Matches($t, $script:PimRunRestCall)) {
+        $h = $m.Groups[1].Value.Trim('.')
+        if ($h -and $h -notmatch $script:PimRunMicrosoftHost) { return $true }
+    }
+    return [bool]($t -match '(?i)uplink POST|\bInvardia (could not|did not|answered|gave)\b')
+}
+
+function Test-PimFailureServiceTimeout {
+    <# PURE. Did a MICROSOFT SERVICE time out / not answer? Only when the text names the call ("GET https://graph... -> timed out").
+       A bare "The operation has timed out" does not say whose fault it is: not this. #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    $t = "$Text"
+    # Azure's identity endpoint (PIM-Rest: 'the identity endpoint did not issue a token ...') is a Microsoft service too
+    return [bool]($t -match $script:PimRunTimeoutSignal -and ($t -match $script:PimRunRestCall -or $t -match '(?i)\bidentity endpoint\b') -and -not (Test-PimFailureOwnStore $t) -and -not (Test-PimFailureForeignHost $t))
+}
+
+function Get-PimRunTransientKind {
     <#
-      PURE. §100.45. TRUE when a failed run is THROTTLED: every failing cause is HTTP 429 / "Too Many Requests" / throttling,
-      an HTTP 5xx / service unavailable / gateway error, or a timeout -- including the engine's "the live state could not be
-      read ... preload was INCOMPLETE (... -> HTTP 429 | ... -> HTTP 503)" -- AND the run applied nothing.
+      PURE. §100.45 + THROTTLE-TRUE-WORDS-1. Which passing Microsoft-side fault ended this run?
+        'throttled'  every cause is a rate limit (HTTP 429 / "Too Many Requests")
+        'service'    every cause is a Microsoft service's, and at least one answered 5xx, timed out or did not answer
+        ''           anything else = a real failure: PIM's own database or storage, another company's host, a permission, bad
+                     data, a code fault, a hold, a timeout that does not say whose it is, a cause without a signal, a MIX of any
+                     of these with a Microsoft fault, or a run that applied something ("applied=N", N > 0: a PARTIAL apply).
         -Text   the run's failure text (the job detail / the thrown error).
         -Items  the classified failing items (New-PimEngineItemFailure), when the caller has them.
-      FALSE when: any cause is something else (403, bad data, a code fault, a hold, an unknown catalog code); a cause of the
-      preload list ("<what> -> <answer>") carries no throttling signal; the run applied something ("applied=N", N > 0: a
-      PARTIAL apply is a real failure); or there is no throttling signal at all.
     #>
     param([AllowEmptyString()][AllowNull()][string]$Text = '', [object[]]$Items = @())
     $t = "$Text"
     $its = @(@($Items) | Where-Object { $_ })
-    if (-not $t.Trim() -and -not $its.Count) { return $false }
+    if (-not $t.Trim() -and -not $its.Count) { return '' }
+    $service = $false
     foreach ($x in $its) {
-        $c = "$($x.code)".Trim().ToUpperInvariant()
-        if ($c) { if ($c -notin $script:PimRunTransientCodes) { return $false }; continue }
-        $m = "$($x.message)"
-        if (-not ($m -match $script:PimRunTransientSignal) -or $m -match $script:PimRunNonTransientSignal) { return $false }
+        $c = "$($x.code)".Trim().ToUpperInvariant(); $m = "$($x.message)"
+        if (-not $c) { $k = Get-PimRunTransientKind -Text $m; if (-not $k) { return '' }; if ($k -eq 'service') { $service = $true }; continue }
+        if ($c -eq $script:PimRunIdentityCode -and $m -match '(?i)\bidentity endpoint\b') { $k = Get-PimRunTransientKind -Text $m; if (-not $k) { return '' }; if ($k -eq 'service') { $service = $true }; continue }
+        if ($c -notin $script:PimRunTransientCodes -or (Test-PimFailureOwnStore $m) -or (Test-PimFailureForeignHost $m)) { return '' }
+        if ($c -eq 'SERVICE-ERROR') { $service = $true }
     }
-    if (-not $t.Trim()) { return $true }
+    if (-not $t.Trim()) { return $(if ($service) { 'service' } else { 'throttled' }) }
     # A partial apply is not "nothing happened": the engine (and queue-apply) state how much they applied.
-    if ($t -match '(?i)\bapplied\s*[=:]\s*[1-9]\d*') { return $false }
-    if ($t -match $script:PimRunNonTransientSignal) { return $false }
+    if ($t -match '(?i)\bapplied\s*[=:]\s*[1-9]\d*') { return '' }
+    if ($t -match $script:PimRunNonTransientSignal) { return '' }
+    if ((Test-PimFailureOwnStore $t) -or (Test-PimFailureForeignHost $t)) { return '' }
     # Every catalog code the summary names must be a throttling / service code (UNCLASSIFIED included as "not").
     $known = @{}; foreach ($k in @(Get-PimFailureCatalogCodes)) { $known["$k"] = $true }
     foreach ($mm in [regex]::Matches($t, '\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*)\]')) {   # single-word codes too: THROTTLED, UNCLASSIFIED
         $code = $mm.Groups[1].Value
-        if ($known.ContainsKey($code) -and $code -notin $script:PimRunTransientCodes) { return $false }
+        if ($known.ContainsKey($code) -and $code -notin $script:PimRunTransientCodes) { return '' }
     }
+    $any = "$($script:PimRunThrottleSignal)|$($script:PimRunServiceSignal)|$($script:PimRunTimeoutSignal)|\[SERVICE-ERROR\]"
     # Each listed cause ("<request> -> <answer>", separated by ' | ' or '; ') must itself be throttling / service-side.
-    foreach ($seg in @($t -split '\s\|\s|;\s')) {
-        if ($seg -match '->' -and -not ($seg -match $script:PimRunTransientSignal)) { return $false }
+    foreach ($seg in @($t -split '\s\|\s|;\s')) { if ($seg -match '->' -and -not ($seg -match $any)) { return '' } }
+    # Each ' | ' part is one cause: it needs its own signal, and a timeout must name the Microsoft call that timed out.
+    foreach ($part in @($t -split '\s\|\s')) {
+        if ($part -notmatch $any) { return '' }
+        if ($part -match '(?i)\bHTTP 5\d\d\b|\[SERVICE-ERROR\]') { $service = $true }
+        elseif ($part -match $script:PimRunThrottleSignal) { continue }
+        elseif ($part -match $script:PimRunServiceSignal -or (Test-PimFailureServiceTimeout $part)) { $service = $true }
+        else { return '' }
     }
-    return [bool]($t -match $script:PimRunTransientSignal)
+    return $(if ($service) { 'service' } else { 'throttled' })
 }
 
+function Test-PimRunFailureTransient {
+    <# PURE. §100.45. TRUE when a failed run ended on a passing Microsoft-side fault only (Get-PimRunTransientKind says which). #>
+    param([AllowEmptyString()][AllowNull()][string]$Text = '', [object[]]$Items = @())
+    return [bool](Get-PimRunTransientKind -Text $Text -Items $Items)
+}
 function Test-PimEngineFailuresAreAllTransient {
     <#
       PURE. TRUE when every failed item in a run is a transient, retryable one -- today that is
@@ -2048,7 +2101,7 @@ function Get-PimEngineItemFailures {
 }
 
 # ---------------------------------------------------------------------------------------------
-# HELD FOR APPROVAL is its own outcome (REQUIREMENTS 71.13, operator 2026-09-15: "fix 1-3").
+# HELD FOR APPROVAL is its own outcome (PIM 71.13, operator 2026-09-15: "fix 1-3").
 #
 # A policy mass-change circuit breaker that HOLDS a plan is the safety net working: the engine wrote
 # nothing and recorded exactly what needs an operator's approval. Measured on a test tenant 2026-09-15: every

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS §99 "Support-app installs report their steps to Invardia" (owner via Invardia 2026-10-08: "where are all
+  PIM §99 "Support-app installs report their steps to Invardia" (owner via Invardia 2026-10-08: "where are all
   my pim installations") -- the install-step tracking the Support-app runners (Invoke-PimMspBuild, Invoke-PimDeployAll)
   post to Invardia, and the helper that opens a tracked install. Offline-tested in tests/Test-PimInstallVerify.ps1.
 
@@ -109,7 +109,7 @@ function Complete-PimInstallTracker {
 $script:PimSubStepLinePrefix = '##pim-substep '
 
 function Get-PimHostingSubStepCatalog {
-    <# PURE. The hosting step's stable sub-step ids -> customer-language titles (documented above; DESIGN "Install progress"). #>
+    <# PURE. The hosting step's stable sub-step ids -> customer-language titles (documented above). #>
     return [ordered]@{
         'enroll'         = 'Link to your Invardia account'
         'prereq'         = 'Network, registry, identity and database'

@@ -5,7 +5,7 @@ if (-not (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { . (Join-
 <#
 .SYNOPSIS
     Delegation Map risk overlay + search-result builder -- PURE, offline,
-    unit-testable. (REQUIREMENTS §28 [M8].)
+    unit-testable. (§28 [M8].)
 
 .DESCRIPTION
     Two pure functions over the SAME node/edge model the Delegation Map renders
@@ -384,7 +384,7 @@ function Get-PimMapRiskOverlay {
 }
 
 # =============================================================================
-# STAGE-A-REMOVAL FROM THE MAP  (REQUIREMENTS §28 [M8] residual)
+# STAGE-A-REMOVAL FROM THE MAP  (§28 [M8] residual)
 # =============================================================================
 # The Delegation Map can already STAGE ADDS (admin->group, role-group nest); the
 # residual is staging a REMOVAL (revoke a grant) directly from a flagged node or

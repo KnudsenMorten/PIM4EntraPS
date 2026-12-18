@@ -176,7 +176,7 @@ param(
     # tenant-wide Graph Mail.Send. Read from the environment's own Key Vault ('Modern-AppId') when
     # not supplied and no managed identity is given.
     [string]$EngineAppId,
-    # 🔒 THE HOSTED SENDER (REQUIREMENTS 65.11, operator decision 2026-09-13): the container sends as
+    # 🔒 THE HOSTED SENDER (PIM 65.11, operator decision 2026-09-13): the container sends as
     # its MANAGED IDENTITY, so the scoped assignment must name that identity -- the ENGINE (tick) job's
     # only: PIM Manager's web app sends no mail (SECURE-WEB-1, 3.1.26) and is never named here.
     # Service-principal OBJECT ids (the resource's identity.principalId). A non-managed-identity object is refused.
@@ -473,7 +473,7 @@ try {
 $GH = @{ Authorization = "Bearer $graphTok"; 'Content-Type' = 'application/json; charset=utf-8' }
 function Gr {
     param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, [object]$Body)
-    $u = if ($Path -like 'http*') { $Path } else { "https://graph.microsoft.com/v1.0/$Path" }
+    $u = if ($Path -like 'http*') { $Path } else { "https://graph.microsoft.com/beta/$Path" }
     $a = @{ Method = $Method; Uri = $u; Headers = $GH }
     # MAIL-UTF8-1: the JSON body goes out as UTF-8 bytes (charset=utf-8 in $GH)
     if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20)) }
@@ -534,7 +534,7 @@ function Invoke-PimGrant {
         try { $gaTok = "$(Get-PimMsBrowserToken -Resource 'graph' -TenantId $TenantId)".Trim() } catch { throw "$deny ($($_.Exception.Message))" }
         if (-not $gaTok) { throw $deny }
         try {
-            Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/v1.0/$Path" `
+            Invoke-RestMethod -Method POST -Uri "https://graph.microsoft.com/beta/$Path" `
                 -Headers @{ Authorization = "Bearer $gaTok"; 'Content-Type' = 'application/json; charset=utf-8' } `
                 -Body ([Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20))) | Out-Null
         } catch {

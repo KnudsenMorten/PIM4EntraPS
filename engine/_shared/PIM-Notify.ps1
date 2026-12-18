@@ -12,6 +12,7 @@
   Render is split from send so it is unit-testable with no network.
 #>
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimEngineStartsWithin -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Wake.ps1') }   # the one text for how soon the engine starts
 
 # The notification BATCH logic (daily summary / tier 0-1 report / approval escalation /
 # ServiceNow intake) lives in PIM-Notifications.ps1 -- load it alongside the sender so
@@ -31,7 +32,7 @@ if ($PSScriptRoot) {
     if (Test-Path -LiteralPath $__pimMailProbe) { . $__pimMailProbe }
     # MAIL-2 (framework §12.11, PIM §100.5): the designed layout (logo, summary, blue audience button, footer) and the
     # per-recipient notification preferences the senders read at send time.
-    foreach ($__pimMail2 in 'PIM-MailLayout.ps1', 'PIM-MailNotifications.ps1', 'PIM-GetStartedReminder.ps1') {
+    foreach ($__pimMail2 in 'PIM-MailLayout.ps1', 'PIM-MailNotifications.ps1', 'PIM-GetStartedReminder.ps1', 'PIM-ReportPdf.ps1') {
         $__pimMail2Path = Join-Path $PSScriptRoot $__pimMail2
         if (Test-Path -LiteralPath $__pimMail2Path) { . $__pimMail2Path }
     }
@@ -214,7 +215,7 @@ function ConvertTo-PimNotifyRendering {
 }
 function Resolve-PimMailSendIdentity {
     <#
-      WHICH principal sends the mail (REQUIREMENTS 65.11, operator decision 2026-09-13).
+      WHICH principal sends the mail (PIM 65.11, operator decision 2026-09-13).
       Hosted (Container Apps / App Service expose IDENTITY_ENDPOINT or MSI_ENDPOINT) -> the host's
       MANAGED IDENTITY, even when an engine SPN is also configured: the scoped Exchange
       'Application Mail.Send' assignment is made for the tick job's managed identity, so sending as
@@ -605,7 +606,7 @@ function Send-PimNotifyMail {
     # read failure leaves the current globals untouched (never disarms a kill switch).
     if (Get-Command Initialize-PimEmailControlsFromStore -ErrorAction SilentlyContinue) { [void](Initialize-PimEmailControlsFromStore) }
 
-    # --- EMAIL CONTROLS (REQUIREMENTS s29) ------------------------------------
+    # --- EMAIL CONTROLS (PIM s29) ------------------------------------
     # 1) Global email KILL SWITCH: when $global:PIM_MailKillSwitch is set, OR the
     #    'alerting.email' feature is disabled/unlicensed, EVERY send is a no-op.
     #    Honoured here so every send path + every job/scheduler is covered at the
@@ -623,7 +624,7 @@ function Send-PimNotifyMail {
         try {
             $q = & $global:PIM_NotifyMailQueue "$Type" $Tokens @("$rcpt" -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) @($Attachments)
             return @{ sent = $false; queued = [bool]$q.queued; queueId = "$($q.id)"; recipient = $rcpt
-                      reason = $(if ($q.queued) { 'queued; the engine sends it at its next run (within about 5 minutes)' } else { "not queued: $($q.reason)" }) }
+                      reason = $(if ($q.queued) { "queued; the engine sends it at its next run ($(Get-PimEngineStartsWithin))" } else { "not queued: $($q.reason)" }) }
         } catch { return @{ sent = $false; queued = $false; recipient = $rcpt; reason = "not queued: $($_.Exception.Message)" } }
     }
     # 2) Override/redirect target -- $global:PIM_MailRedirectAllTo handled below
@@ -634,7 +635,7 @@ function Send-PimNotifyMail {
         if ($rcpt -and $rcpt -ne $redir) { $Tokens = @{} + $Tokens; $Tokens['RedirectedFrom'] = $rcpt; Write-Host "  [Mail] redirect: '$rcpt' -> $redir" -ForegroundColor DarkYellow }
         $rcpt = $redir
     }
-    # Allowlist (REQUIREMENTS s29): when configured + non-empty, drop any recipient
+    # Allowlist (PIM s29): when configured + non-empty, drop any recipient
     # not on it (after the redirect resolution above). Empty/unset = no restriction.
     # 71.19: -Recipient may name SEVERAL addresses (a sponsor department can have more than one owner, and the operator's
     # rule is that they all get the mail). They are carried as one ';'-joined string so every caller keeps its signature,
@@ -818,7 +819,8 @@ function Send-PimNotifyMail {
         $smtpFromOv = "$($global:PIM_SmtpFromOverride)".Trim()
         if ($smtpFromOv) { $smtpFrom = $smtpFromOv; $smtpConfig = [ordered]@{}; foreach ($__k in @($relay.config.Keys)) { $smtpConfig[$__k] = $relay.config[$__k] }; $smtpConfig['from'] = $smtpFromOv }
         else { $smtpConfig = $relay.config }
-        $sm = Send-PimSmtpMail -Config $smtpConfig -Recipients $rcptList -Subject $r.Subject -BodyHtml $r.BodyHtml -BodyText $r.BodyText -Attachments $Attachments -From $smtpFrom
+        # MAIL-UTF8-1: what leaves PIM is a document that declares UTF-8 ($r.BodyHtml, the rendered content, stays as it is)
+        $sm = Send-PimSmtpMail -Config $smtpConfig -Recipients $rcptList -Subject $r.Subject -BodyHtml (ConvertTo-PimMailHtmlDocument -Html $r.BodyHtml) -BodyText $r.BodyText -Attachments $Attachments -From $smtpFrom
         if (-not $sm.sent) { Write-Warning "  [Mail] send failed ($Type -> $rcpt) via SMTP relay: $($sm.reason)" }
         # a FAILED test of a pending From is not a failure of the From mail goes out as -- no send proof for it
         if (-not $smtpFromOv -or $sm.sent) { Save-PimMailSendProof -Ok ([bool]$sm.sent) -Reason "$($sm.reason)" -Mode 'smtp' -Sender "$smtpFrom" }
@@ -828,7 +830,7 @@ function Send-PimNotifyMail {
     if (-not $sender) { Write-Warning "  [Mail] `$global:PIM_MailSender not set -- rendered only, not sent."; return @{ sent = $false; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = 'no sender' } }
     if (-not $rcpt)   { return @{ sent = $false; subject = $r.Subject; rendered = $r; reason = 'no recipient' } }
     if (-not $rcptList.Count) { $rcptList = @($rcpt) }
-    $body = @{ message = @{ subject = $r.Subject; body = @{ contentType = 'HTML'; content = $r.BodyHtml }
+    $body = @{ message = @{ subject = $r.Subject; body = @{ contentType = 'HTML'; content = (ConvertTo-PimMailHtmlDocument -Html $r.BodyHtml) }
                             toRecipients = @($rcptList | ForEach-Object { @{ emailAddress = @{ address = $_ } } }) }; saveToSentItems = $false }
     $att = @(@($Attachments) | Where-Object { $_ -and $_.bytes -and "$($_.name)".Trim() } | ForEach-Object {
         $ga = @{ '@odata.type' = '#microsoft.graph.fileAttachment'; name = "$($_.name)"; contentType = $(if ("$($_.contentType)".Trim()) { "$($_.contentType)" } else { 'application/octet-stream' })

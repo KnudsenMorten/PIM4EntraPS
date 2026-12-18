@@ -10,7 +10,10 @@
     of the same contract, authenticated by PIM-Rest's one token client (the step process's certificate identity, or
     the signed-in session):
       1. the resource group (created when missing);
-      2. the vault -- reused when it exists (switched to RBAC mode when it is not); a SOFT-DELETED vault of the same
+      2. the vault -- made with PIM's two marks (product=pim-manager, purpose=pim-secrets), reused when it exists. A vault
+         found by name WITHOUT both marks is not PIM's: nothing is changed on it (not its mode, no role assignment) -- it is
+         used when it is in RBAC mode and the grants of 3 and 4 are there already, else the step stops and says what is
+         missing. A vault with both marks is switched to RBAC mode when it is not. A SOFT-DELETED vault of the same
          name is refused with the choices (recover / purge / another name), or hard-purged only with -PurgeSoftDeleted
          (test estates only -- data loss);
       3. 'Key Vault Secrets User' (read) at the vault scope for the bootstrap service principal and/or a managed
@@ -46,6 +49,8 @@ if ($ManagedIdentityObjectId -and $ManagedIdentityObjectId -notmatch $guid) { th
 # The ONE connect path: PIM-Rest (loaded unless the caller already has it -- a test stubs Invoke-PimArm / Invoke-PimGraph).
 if (-not (Get-Command Invoke-PimArm -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Rest.ps1') }
 
+if (-not (Get-Command Test-PimKeyVaultMadeByPim -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-KeyVaultPrivate.ps1') }   # PIM's two marks on a vault, one check
+
 $kvApi = '2023-07-01'; $rgApi = '2021-04-01'; $raApi = '2022-04-01'
 $roleSecretsUser = '4633458b-17de-408a-b874-0445c86b69e6'      # Key Vault Secrets User (built-in)
 $roleSecretsOfficer = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'   # Key Vault Secrets Officer (built-in)
@@ -71,6 +76,8 @@ else {
 # ---- 2. the vault ---------------------------------------------------------------------------------------------------------
 $kvPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.KeyVault/vaults/$VaultName"
 $kv = $null
+$mayChange = $false   # true = made in this run, or it carries both marks
+$notOurs = "The Key Vault '$VaultName' was not made by PIM Manager, so it was not changed: use another name (keyVaultName), or ask the owner of the vault to"
 try { $kv = Invoke-PimArm -Method GET -Path $kvPath -ApiVersion $kvApi } catch { if (-not (Test-PimKvNotFound $_)) { throw } }
 if (-not $kv) {
     # A vault of this name in ANOTHER resource group of the subscription is the same vault (names are global).
@@ -105,9 +112,10 @@ KV $VaultName is in soft-deleted state (location $dLoc). Cannot create a new vau
     $tenantId = "$((Get-PimKvJwtClaims -Token $tok).tid)"; $tok = $null
     if ($tenantId -notmatch $guid) { throw 'New-PimTenantKeyVault: could not read the tenant id from the ARM token.' }
     Write-Host "Creating Key Vault: $VaultName (RBAC + soft-delete + purge protection)"
-    $body = @{ location = $Location; properties = @{ tenantId = $tenantId; sku = @{ family = 'A'; name = 'standard' }
+    $body = @{ location = $Location; tags = @{ product = 'pim-manager'; purpose = 'pim-secrets' }; properties = @{ tenantId = $tenantId; sku = @{ family = 'A'; name = 'standard' }
                enableRbacAuthorization = $true; enableSoftDelete = $true; softDeleteRetentionInDays = 30; enablePurgeProtection = $true } }
     [void](Invoke-PimArm -Method PUT -Path $kvPath -ApiVersion $kvApi -Body $body)
+    $mayChange = $true
     $until = [datetime]::UtcNow.AddSeconds($WaitSeconds)
     while ($true) {
         try { $kv = Invoke-PimArm -Method GET -Path $kvPath -ApiVersion $kvApi } catch { if (-not (Test-PimKvNotFound $_)) { throw }; $kv = $null }
@@ -117,8 +125,11 @@ KV $VaultName is in soft-deleted state (location $dLoc). Cannot create a new vau
         Start-Sleep -Seconds 5
     }
 } else {
+    $mayChange = Test-PimKeyVaultMadeByPim -Vault $kv
     Write-Host "Using existing KV: $VaultName"
     if (-not $kv.properties.enableRbacAuthorization) {
+        # the switch ends every access policy on the vault: never on a vault that is not PIM's
+        if (-not $mayChange) { throw "$notOurs switch it to Azure RBAC." }
         Write-Host "  switching $VaultName to RBAC mode..."
         $kv = Invoke-PimArm -Method PATCH -Path $kvPath -ApiVersion $kvApi -Body @{ properties = @{ enableRbacAuthorization = $true } }
     }
@@ -133,13 +144,17 @@ if ($BootstrapAppId) {
 }
 if ($ManagedIdentityObjectId) { $principals += [pscustomobject]@{ ObjectId = $ManagedIdentityObjectId; Label = "Managed Identity ($ManagedIdentityObjectId)"; Type = 'ServicePrincipal' } }
 
+function Test-PimKvRoleGrant {
+    # READ. Does the principal hold the role at the vault scope already?
+    param([string]$Scope, [string]$PrincipalId, [string]$RoleId)
+    return [bool]@(Invoke-PimArm -Method GET -Path "$Scope/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$PrincipalId'" -ApiVersion $raApi -All |
+                   Where-Object { "$($_.properties.roleDefinitionId)" -match "/roleDefinitions/$RoleId$" }).Count
+}
 function Set-PimKvRoleGrant {
     # Idempotent: the principal's assignments at the vault scope are read first; a present grant is skipped.
     param([string]$Scope, [string]$PrincipalId, [string]$PrincipalType, [string]$RoleId, [string]$RoleName, [string]$Label)
     $defId = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$RoleId"
-    $have = @(Invoke-PimArm -Method GET -Path "$Scope/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$PrincipalId'" -ApiVersion $raApi -All |
-              Where-Object { "$($_.properties.roleDefinitionId)" -match "/roleDefinitions/$RoleId$" })
-    if ($have.Count) { Write-Host "$Label already has '$RoleName' on $VaultName -- skipping"; return $false }
+    if (Test-PimKvRoleGrant -Scope $Scope -PrincipalId $PrincipalId -RoleId $RoleId) { Write-Host "$Label already has '$RoleName' on $VaultName -- skipping"; return $false }
     Write-Host "Granting $Label '$RoleName' on $VaultName"
     $b = @{ properties = @{ roleDefinitionId = $defId; principalId = $PrincipalId } }
     if ($PrincipalType) { $b.properties['principalType'] = $PrincipalType }
@@ -147,13 +162,20 @@ function Set-PimKvRoleGrant {
     return $true
 }
 $kvScope = $kvPath
-foreach ($p in $principals) { [void](Set-PimKvRoleGrant -Scope $kvScope -PrincipalId $p.ObjectId -PrincipalType $p.Type -RoleId $roleSecretsUser -RoleName 'Key Vault Secrets User' -Label $p.Label) }
-
-# ---- 4. the identity running this step: Secrets Officer (RBAC-mode data plane is not implied by Owner) ---------------------
+# the identity running this step (step 4), read before anything is granted
 $c = Get-PimKvJwtClaims -Token (Get-PimRestToken -Resource 'arm')
 $opId = "$($c.oid)"
 $opType = if ("$($c.idtyp)" -eq 'app' -or (-not $c.upn -and -not $c.unique_name -and "$($c.idtyp)" -ne 'user')) { 'ServicePrincipal' } else { 'User' }
 $opLabel = if ($c.upn) { "$($c.upn)" } elseif ($c.appid) { "app $($c.appid)" } else { $opId }
+if (-not $mayChange) {
+    # a role assignment is a change of the vault too: on a vault that is not PIM's every grant must be there already
+    $missing = @(foreach ($p in $principals) { if (-not (Test-PimKvRoleGrant -Scope $kvScope -PrincipalId $p.ObjectId -RoleId $roleSecretsUser)) { "'Key Vault Secrets User' to $($p.Label)" } })
+    if ($opId -match $guid -and -not (Test-PimKvRoleGrant -Scope $kvScope -PrincipalId $opId -RoleId $roleSecretsOfficer)) { $missing += "'Key Vault Secrets Officer' to $opLabel" }
+    if ($missing.Count) { throw "$notOurs give $($missing -join ' and ')." }
+}
+foreach ($p in $principals) { [void](Set-PimKvRoleGrant -Scope $kvScope -PrincipalId $p.ObjectId -PrincipalType $p.Type -RoleId $roleSecretsUser -RoleName 'Key Vault Secrets User' -Label $p.Label) }
+
+# ---- 4. the identity running this step: Secrets Officer (RBAC-mode data plane is not implied by Owner) ---------------------
 if ($opId -match $guid) {
     if (Set-PimKvRoleGrant -Scope $kvScope -PrincipalId $opId -PrincipalType $opType -RoleId $roleSecretsOfficer -RoleName 'Key Vault Secrets Officer' -Label "Operator ($opLabel)") {
         Write-Host '  waiting 10s for RBAC propagation before the secret upload...'

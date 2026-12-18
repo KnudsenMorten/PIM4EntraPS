@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
-  GUARD-1 (framework DOCS/REQUIREMENTS.md, operator 2026-10-04): every protective guard that holds, refuses or skips
+  GUARD-1 (framework, operator 2026-10-04): every protective guard that holds, refuses or skips
   to protect data must be SEEN -- a mail to the admins, a detailed telemetry record (Invardia opens / updates a support
-  ticket from it), the audit trail (guard.trip) and the Guards list on the Jobs page.
+  ticket from it), the audit trail (guard.event.trip) and the Guards list on the Jobs page.
 
 .DESCRIPTION
   Invoke-PimGuardTrip is the ONE call a guard makes when it trips. It NEVER throws (an alert must never turn the safe
   outcome into a failure) and does, each step on its own:
     1. STATE   pim.Settings 'GuardTrips': per guard id -- first / last seen, trip count, last outcome, measured values,
                the action text. The Guards list and the telemetry read it.
-    2. AUDIT   action 'guard.trip' (the engine's or the Manager's audit writer, whichever is loaded).
+    2. AUDIT   action 'guard.event.trip' ('guard.trip' before 3.1.97; a reader counts both) (the engine's or the Manager's audit writer, whichever is loaded).
     3. MAIL    unless the caller already mailed (-CallerMailed): one mail per guard, then at most one per -MailDedupHours
                (24) with "still tripping (N times)"; switchable with the setting GuardAlertMail ('off' = no mail).
     4. TELEMETRY  the next uplink cycle (job 'uplink', hourly) sends every guard whose last trip is newer than its last
@@ -20,6 +20,7 @@
 #>
 #Requires -Version 5.1
 
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 $script:PimGuardSetting = 'GuardTrips'
 $script:PimGuardOutcomes = @('halted', 'refused', 'held', 'skipped', 'warning')
 
@@ -134,7 +135,7 @@ function Select-PimGuardTelemetryDue {
         if (-not $seen) { continue }
         if (-not $sent -or ([datetimeoffset]::Parse($seen, [Globalization.CultureInfo]::InvariantCulture) -gt [datetimeoffset]::Parse($sent, [Globalization.CultureInfo]::InvariantCulture))) { $out += $e }
     }
-    return @($out | Sort-Object { "$($_.lastSeenUtc)" })
+    return @($out | Sort-Object { Get-PimTimeSortKey $_.lastSeenUtc })
 }
 
 function Get-PimGuardLink {
@@ -239,8 +240,8 @@ function Invoke-PimGuardTrip {
         if (-not $Audit) {
             $Audit = { param($e)
                 $after = @{ guardId = $e.guardId; outcome = $e.outcome; severity = $e.severity; area = $e.area; job = $e.job; heldCount = $e.heldCount; tripCount = $e.tripCount; measured = $e.measured; thresholds = $e.thresholds }
-                if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'guard.trip' -Target "$($e.guardId)" -After $after }
-                elseif (Get-Command Write-PimManagerAuditEvent -ErrorAction SilentlyContinue) { Write-PimManagerAuditEvent -Action 'guard.trip' -Target "$($e.guardId)" -Result 'held' -After $after } }
+                if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'guard.event.trip' -Target "$($e.guardId)" -After $after }
+                elseif (Get-Command Write-PimManagerAuditEvent -ErrorAction SilentlyContinue) { Write-PimManagerAuditEvent -Action 'guard.event.trip' -Target "$($e.guardId)" -Result 'held' -After $after } }
         }
         $off = $false; try { $off = ("$(& $GetSetting 'GuardAlertMail')".Trim().Trim('"') -match '^(?i)(off|false|0|no)$') } catch { }
         $u = Update-PimGuardTripState -State (& $GetSetting $script:PimGuardSetting) -GuardId $GuardId -Outcome $Outcome -Area $Area -Job $Job -Title $Title `

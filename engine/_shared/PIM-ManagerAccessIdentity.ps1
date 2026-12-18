@@ -1,13 +1,10 @@
-# PIM-ManagerAccessIdentity.ps1 -- SEC-90 (PIM REQUIREMENTS, SECAUDIT-1, from SI #995).
+# PIM-ManagerAccessIdentity.ps1 -- SEC-90 (SECAUDIT-1, from SI #995).
 #
-# A Manager access entry (pim.Settings['ManagerAccess'].managerAccess[]) used to be matched on its NAME only (the UPN /
-# preferred_username). A renamed or re-used UPN therefore inherited an old entry's role. From here on an entry may also
-# hold the person's Entra OBJECT ID ('objectId'), and when it does, the object id decides:
-#   * entry WITH objectId + a request that carries a verified oid -> match on the oid ONLY (a different person who now
-#     holds the same UPN gets nothing from it; the same person after a UPN rename keeps the role);
-#   * entry WITH objectId + a request with NO oid (the local / break-glass console, an edge that sent no oid claim)
-#     -> match on the name, exactly as before (nobody is locked out by this change);
-#   * entry WITHOUT objectId -> match on the name, exactly as before. Ids are filled in by the Manager from the directory
+# A Manager access entry (pim.Settings['ManagerAccess'].managerAccess[]) may hold the person's Entra OBJECT ID ('objectId'),
+# and when it does, the object id decides:
+#   * entry WITH objectId + a request that carries a verified oid -> match on the oid ONLY;
+#   * entry WITH objectId + a request with NO oid (the local console) -> match on the name;
+#   * entry WITHOUT objectId -> match on the name. Ids are filled in by the Manager from the directory
 #     (Invoke-PimManagerAccessObjectIdBackfill), never typed by a person and never taken from a browser.
 # Every function here is PURE (no I/O) so Test-PimManagerAccessObjectId tests them directly.
 
@@ -77,18 +74,30 @@ function ConvertTo-PimAccessEntryObject {
     return $o
 }
 
+function Get-PimAccessEntrySupportMark {
+    <# PURE. SUPPORT-ADD-PERSON-1 point 5: the entry's mark { atUtc; ticket } when Invardia support added it or raised its role, else $null. #>
+    [CmdletBinding()] param([object]$Entry)
+    $at = Get-PimAccessEntryField -Entry $Entry -Name 'supportAddedUtc'
+    if ($at -is [datetime]) { $at = $at.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+    if (-not "$at".Trim()) { return $null }
+    return [ordered]@{ atUtc = "$at"; ticket = "$(Get-PimAccessEntryField -Entry $Entry -Name 'supportTicket')" }
+}
+
 function Copy-PimManagerAccessObjectIds {
     <#
       PURE. A writer that rebuilds the map from { identity, role } (the Settings page, Set-PimManagerAccess.ps1, the deploy's
       dbinit step) must not DROP the object ids the Manager already bound. For every -After entry with no objectId, the
       objectId of the -Before entry with the SAME identity (case-insensitive) is carried over. A client-supplied objectId on
       an -After entry is never trusted: it is replaced by the stored one, or removed when there is none (-DropUnknown).
+      The mark "added by Invardia support" goes with the entry while its role stays the one support gave; never taken from outside.
       Returns the -After entries (ordered dictionaries), same order.
     #>
     [CmdletBinding()] param([object[]]$Before = @(), [object[]]$After = @(), [switch]$DropUnknown)
-    $byId = @{}; $seedOf = @{}
+    $byId = @{}; $seedOf = @{}; $supOf = @{}
     foreach ($b in @($Before)) {
         $k = "$(Get-PimAccessEntryField -Entry $b -Name 'identity')".Trim().ToLowerInvariant()
+        $sm = Get-PimAccessEntrySupportMark -Entry $b
+        if ($k -and $sm -and -not $supOf.ContainsKey($k)) { $supOf[$k] = @{ role = "$(Get-PimAccessEntryField -Entry $b -Name 'role')"; mark = $sm } }
         $o = Get-PimAccessEntryObjectId -Entry $b
         if ($k -and $o -and -not $byId.ContainsKey($k)) {
             $byId[$k] = $o
@@ -102,6 +111,8 @@ function Copy-PimManagerAccessObjectIds {
         $e = ConvertTo-PimAccessEntryObject -Entry $a
         $k = "$($e['identity'])".Trim().ToLowerInvariant()
         if ($e.Contains('seededBy')) { $e.Remove('seededBy') }; if ($e.Contains('seededUtc')) { $e.Remove('seededUtc') }   # never from outside
+        foreach ($sf in 'supportAddedUtc', 'supportTicket') { if ($e.Contains($sf)) { $e.Remove($sf) } }
+        if ($k -and $supOf.ContainsKey($k) -and $supOf[$k].role -ceq "$($e['role'])") { $e['supportAddedUtc'] = $supOf[$k].mark.atUtc; $e['supportTicket'] = $supOf[$k].mark.ticket }
         if ($k -and $byId.ContainsKey($k)) {
             $e['objectId'] = $byId[$k]
             if ($seedOf.ContainsKey($k)) { $e['seededBy'] = $seedOf[$k].seededBy; if ("$($seedOf[$k].seededUtc)".Trim()) { $e['seededUtc'] = $seedOf[$k].seededUtc } }

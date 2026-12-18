@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 100.68 (a) -- the impact counters on the Dashboard: what PIM Manager has done in this environment,
+  PIM 100.68 (a) -- the impact counters on the Dashboard: what PIM Manager has done in this environment,
   cumulative, from data PIM already stores. Honest numbers only: every counter names its source and how it is counted
   (Get-PimImpactCounterCatalog -> the More info text), and a source that cannot be read shows "n/a", never 0.
 

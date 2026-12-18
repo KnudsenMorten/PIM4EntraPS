@@ -9,7 +9,7 @@
     `. (Join-Path $PSScriptRoot '<helper>.ps1')` inlined at the place it was loaded (resolved against the folder of the
     file that loads it, recursively, once each), plus a header naming the PIM version it was built from, and that version
     stamped into the inlined _PimScriptDoc.ps1 (its BUILD-VERSION line) so the script's first output line names it
-    ("<Script> version <x.y.z> - documentation: <page>", REQUIREMENTS 100.52). Nothing else
+    ("<Script> version <x.y.z> - documentation: <page>", PIM 100.52). Nothing else
     changes -- the script runs exactly as it does from the repository. The built file must parse; a script from
     outside tools\setup must also not dot-source anything. The output folder gets a SHA256SUMS.txt and a README.txt for Invardia.
 
@@ -46,8 +46,8 @@
                                           end with (a variable assigned from Join-Path, then dot-sourced when the file
                                           exists) are replaced by a comment, and any dot-source left fails the build.
       Grant-PimSupportSqlAccess.ps1    -- 100.116 (framework 4.1b): an EXISTING install gives the Invardia Support app its
-                                          standing database access (member of the SQL admin group + its own database user
-                                          in the database owner role); the server's administrator and firewall are put back
+                                          read-only database user (pim_support_read; never a member of the SQL admin group,
+                                          never the database owner role); the server's administrator and firewall are put back
                                           exactly as read. Also built with NO dot-source left.
       Invoke-PimSupportSqlAccessJob.ps1 -- 100.116, decision (31): the same database user on an install whose database is
                                           PRIVATE, given by a one-time job inside the install's own environment (created,
@@ -99,7 +99,7 @@
         package rather than standalone (installers, operator routes), so every script has its page.
       * the built script's comment-based help gets .LINK <doc page> (from the ONE constant) and a .NOTES block with the
         permissions it needs and the changes it makes (from the manifest), so Get-Help -Full / -Online show them.
-      * NOT-SIGNED-WARNING-STALE (2026-11-03; owner: "we will newer sign a script", Invardia DESIGN ch 7): scripts are never
+      * NOT-SIGNED-WARNING-STALE (2026-11-03; owner: "we will newer sign a script"): scripts are never
         signed -- integrity is SHA256SUMS.txt. The build has no signing path, prints no signing warning, and the manifests
         and README.txt carry no signing text.
       * README.txt: one line per script -- name, documentation page, SHA256 -- and the two-line download + run form (verification described apart).
@@ -121,7 +121,9 @@ param(
     [string[]]$HostScripts = @('hybrid-worker-host/New-HybridWorkerHost.ps1', 'hybrid-worker-host/Set-HybridWorkerHostPeering.ps1', 'hybrid-worker-host/Set-HybridWorkerHostEgress.ps1', 'hybrid-worker-host/Join-HybridWorkerHost.ps1'),
     # PACKAGE-CLEAN-WORDLIST (Invardia 2026-11-03): Invardia's machine-local word list (never in the repository). Every word
     # in it is a forbidden name in a published script, like the internal denylist's. Not on this machine = a warning.
-    [string]$WordListPath = 'C:\ProgramData\Invardia\package-clean\words.txt'
+    [string]$WordListPath = 'C:\ProgramData\Invardia\package-clean\words.txt',
+    # PUB-10 (3.1.99): the earlier hand-over the README compares with. Default: the newest lower x.y.z folder beside -OutDir.
+    [string]$PreviousDir = ''
 )
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
@@ -129,6 +131,7 @@ $script:PimPublicScriptWordFile = $WordListPath
 $setup = $PSScriptRoot
 $tools = Split-Path $setup -Parent
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
+. (Join-Path $PSScriptRoot '_PimHandoverCompare.ps1')
 $version = "$(Get-Content -Raw -LiteralPath (Join-Path (Split-Path $tools -Parent) 'VERSION'))".Trim()
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $docDir = Join-Path $setup 'script-docs'
@@ -486,14 +489,14 @@ function Set-PimSupportScriptPublishRequires {
 }
 
 function Test-PimSupportScriptNoOptionalLoads {
-    # PURE. REQUIREMENTS 100.81: a script opts in with a line "# BUILD-NO-OPTIONAL-LOADS" (its OWN text, not a helper's).
+    # PURE. PIM 100.81: a script opts in with a line "# BUILD-NO-OPTIONAL-LOADS" (its OWN text, not a helper's).
     param([AllowNull()][AllowEmptyString()][string]$Text)
     return [regex]::IsMatch("$Text", '(?m)^[ \t]*#[ \t]*BUILD-NO-OPTIONAL-LOADS\b')
 }
 
 function Remove-PimSupportScriptOptionalLoads {
     <#
-      PURE. REQUIREMENTS 100.81 (Set-PimLicense.ps1 as one file). The engine libraries a script inlines end with OPTIONAL
+      PURE. PIM 100.81 (Set-PimLicense.ps1 as one file). The engine libraries a script inlines end with OPTIONAL
       loads of files that sit next to them in the repository:
           $__x = Join-Path $PSScriptRoot 'PIM-Other.ps1'
           if (Test-Path -LiteralPath $__x) { . $__x }
@@ -777,6 +780,8 @@ foreach ($d in $docs) {
 # host's OWN version. Each one is built exactly like a PIM support script (one self-contained file, vetted, help .LINK +
 # .NOTES from its manifest). The top-level SHA256SUMS.txt lists these files too (DLV-04: every file of the hand-over).
 $hostBuilt = New-Object System.Collections.Generic.List[object]
+$prevDir = if ("$PreviousDir".Trim()) { $PreviousDir } else { Get-PimHandoverPreviousDir -OutDir $OutDir -Version $version }
+if ("$PreviousDir".Trim() -and -not (Test-Path -LiteralPath $PreviousDir)) { throw "-PreviousDir $PreviousDir not found" }
 if (@($HostScripts).Count) {
     if (-not $hostVersion) { throw "the hybrid worker host has no version (tools\hybrid-worker-host\VERSION not found or empty) -- nothing handed over" }
     if ($hostVersion -notmatch '^\d+\.\d+\.\d+$') { throw "the hybrid worker host version '$hostVersion' is not x.y.z -- nothing handed over" }
@@ -805,6 +810,12 @@ if (@($HostScripts).Count) {
         $hSums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath $mf).Hash.ToLowerInvariant())  $($b.DocName).doc.json")
     }
     $hFirst = $hostBuilt[0].Name
+    # PUB-10: the host package has its own version; the earlier one's is the first line of its own README. Said in the TOP README
+    # only: an unchanged host package must stay byte-identical in every PIM release (HOST-PACKAGE-VERSION-1)
+    $hPrev = if ($prevDir -and (Test-Path -LiteralPath (Join-Path $prevDir 'hybrid-worker'))) { Join-Path $prevDir 'hybrid-worker' } else { '' }
+    $hPrevV = if ($hPrev) { [regex]::Match([IO.File]::ReadAllText((Join-Path $hPrev 'README.txt')), '^\W*Hybrid worker host (\d+\.\d+\.\d+)').Groups[1].Value } else { '' }
+    $hItems = @(foreach ($x in $hostBuilt) { @{ Name = $x.Name; File = $x.Name; Page = $false }; @{ Name = $x.DocName; File = "$($x.DocName).doc.json"; Page = $true } })
+    $hChange = @(Get-PimHandoverChangeLines -OutDir $hostDir -PreviousDir $hPrev -PreviousVersion $hPrevV -Version $hostVersion -Items $hItems)
     @"
 Hybrid worker host $hostVersion -- the shared host setup scripts for https://invardia.com/support/hybrid-worker/<file>
 The same scripts and parameters for every product's hybrid worker. Each file is self-contained (no other files needed).
@@ -834,6 +845,10 @@ Checksums: SHA256SUMS.txt (every file of this folder).
     Write-Host "built hybrid-worker/ (hybrid worker host $hostVersion, $($hostBuilt.Count) scripts)"
 }
 
+# PUB-10: which scripts and pages are new in behaviour, which only got the version stamp
+$chItems = @(foreach ($x in $built) { @{ Name = $x; File = $x; Page = $false } }) + @(foreach ($x in $docs) { @{ Name = $x.Name; File = "$($x.Name).doc.json"; Page = $true } })
+$prevV = if ($prevDir) { [regex]::Match([IO.File]::ReadAllText((Join-Path $prevDir 'README.txt')), '^\W*PIM Manager (\d+\.\d+\.\d+)').Groups[1].Value } else { '' }
+$change = @(Get-PimHandoverChangeLines -OutDir $OutDir -PreviousDir $prevDir -PreviousVersion $prevV -Version $version -Items $chItems)
 $first = if ($built.Count) { $built[0] } else { 'Initialize-PimSqlAdminGroup.ps1' }
 # This README is PUBLISHED (invardia.com/support/pim/README.txt). Owner 2026-10-28: public text says what the product does and
 # never what it does not check; scripts are never signed (owner 2026-11-03), so it says nothing about signing.
@@ -851,12 +866,14 @@ Optional, for whoever verifies a download (never part of the shown command): its
 Scripts (name, documentation page, SHA256):
 $($lines -join "`r`n")
 
+$($change -join "`r`n")
+
 Launchers (one file each that downloads a larger package, checks its SHA-256 and then runs it):
 $(if ($built -contains 'Start-PimManagerInstall.ps1') { '  Start-PimManagerInstall.ps1 -- installs PIM Manager from the full release package, which is too large to inline. It downloads the package of your update ring from invardia.com, checks its SHA-256 against Invardia''s release manifest for that version, prints what it downloaded and from where, and stops with nothing installed on a mismatch.' } else { '  (none in this build)' })
 
 Manifests: <Script>.doc.json next to each script (framework 12.7) -- the source of each documentation page.
 Checksums: SHA256SUMS.txt (every file of this folder). Rebuilt with every PIM release that changes them (tools/setup/Build-PimSupportScripts.ps1).
-$(if ($hostBuilt.Count) { "The hybrid worker HOST setup (shared by every product, its own version $hostVersion) is published apart: $($script:HybridWorkerHostSupportBaseUrl) (folder hybrid-worker/ of this hand-over)." })
+$(if ($hostBuilt.Count) { "The hybrid worker HOST setup (shared by every product, its own version $hostVersion) is published apart: $($script:HybridWorkerHostSupportBaseUrl) (folder hybrid-worker/ of this hand-over).`r`nHybrid worker host -- $($hChange -join "`r`n")" })
 "@ | Set-Content -LiteralPath (Join-Path $OutDir 'README.txt') -Encoding utf8
 # DLV-04 (framework 0.1 B (3), Invardia's alignment checklist 2026-11-03): SHA256SUMS.txt covers EVERY file of the hand-over --
 # the scripts, the manifests, README.txt and the community launcher copy (community/<name>; community\SHA256SUMS.txt keeps its

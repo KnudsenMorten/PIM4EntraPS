@@ -1,5 +1,5 @@
 <#
-  PIM4EntraPS -- ACTIVE-ASSIGNMENTS SNAPSHOT (REQUIREMENTS §70.1b option 2).
+  PIM4EntraPS -- ACTIVE-ASSIGNMENTS SNAPSHOT (§70.1b option 2).
 
   🔴 WHY THIS FILE EXISTS. The Manager serves every HTTP request on ONE loop. GET
   /api/active-assignments used to read every Entra-role / Azure-RBAC / PIM-for-Groups active
@@ -26,6 +26,8 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
+if (-not (Get-Command Get-PimEngineStartsWithin -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Wake.ps1') }   # the one text for how soon the engine starts
 
 # The job type + the pim.TenantCache kind, named once.
 $script:PimActiveAssignmentsSnapshotJobType   = 'active-assignments-snapshot'
@@ -402,7 +404,7 @@ function Save-PimActiveAssignmentsSnapshotRows {
 
 function Save-PimActiveAssignmentsSnapshotFailure {
     <#
-      TRUST-1 gap 1 (framework TRUST-1 points 1 + 2; PIM REQUIREMENTS TRUST-1-CHECK). A run where EVERY surface that should
+      TRUST-1 gap 1 (framework TRUST-1 points 1 + 2; PIM TRUST-1-CHECK). A run where EVERY surface that should
       be read failed (no row read) never becomes the snapshot: NO generation is written, so the newest COMPLETE generation
       (what the uplink Counts + Security, Get-PimSnapshotAzurePlan and every reader use) stays the previous read. The
       failure stays visible:
@@ -1294,7 +1296,7 @@ function Invoke-PimActiveAssignmentsSnapshot {
     $entraActiveKeys = $null
 
     # ---- 2. Azure roles, ACTIVE + ELIGIBLE (or carried forward) -------------
-    # REQUIREMENTS 67.3: ONE Azure Resource Graph query over REST returns every active role assignment the engine identity can
+    # PIM 67.3: ONE Azure Resource Graph query over REST returns every active role assignment the engine identity can
     # see (management groups, subscriptions, resource groups, resources) with the role name joined in; the per-subscription
     # walk is only its fallback. Eligible: roleEligibilitySchedules per subscription (ARM has no tenant-wide list for them).
     $addAzRow = {
@@ -1487,7 +1489,7 @@ function Invoke-PimActiveAssignmentsSnapshot {
     $pimDynamicSkipped = @($pimGroupsToQuery | Where-Object { @($_.GroupTypes) -contains 'DynamicMembership' }).Count
     if ($pimDynamicSkipped) { $pimGroupsToQuery = @($pimGroupsToQuery | Where-Object { -not (@($_.GroupTypes) -contains 'DynamicMembership') }) }
     $pimGroupsToRead = $pimGroupsToQuery
-    Write-Host ("  [revoke] pim-for-groups: {0} group(s) to read ({1} hold a role; {2} dynamic skipped) -- DELEGATION-SCOPE-1, never every group" -f $pimGroupsToRead.Count, $roleHolders.Count, $pimDynamicSkipped) -ForegroundColor DarkGray
+    Write-Host ("  [revoke] pim-for-groups: {0} group(s) to read ({1} hold a role; {2} dynamic skipped) -- never every group" -f $pimGroupsToRead.Count, $roleHolders.Count, $pimDynamicSkipped) -ForegroundColor DarkGray
 
     # ---- 4. PIM-for-Groups schedules of those groups: ACTIVE + ELIGIBLE ------
     # Graph refuses an unfiltered list ('MissingParameters: GroupId or PrincipalId'): one filtered read per group and kind,
@@ -1515,7 +1517,7 @@ function Invoke-PimActiveAssignmentsSnapshot {
     }
     $script:__gFail = 0; $script:__gFirstErr = $null; $script:__gFailIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     if ($gPaths.Count -gt 0 -and (Get-Command Invoke-PimGraphBatchGet -ErrorAction SilentlyContinue)) {
-        # REQUIREMENTS 67.1: through the engine's shared batch reader (follows @odata.nextLink, re-runs a 429 / 5xx itself).
+        # PIM 67.1: through the engine's shared batch reader (follows @odata.nextLink, re-runs a 429 / 5xx itself).
         $gRes = Invoke-PimGraphBatchGet -Paths @($gPaths.ToArray()) -ProgressLabel '[revoke] pim-for-groups'   # SCHEMA-QUIESCE-LONG-SNAPSHOT: alive every 5 min
         if ($null -ne $gRes -and $gRes -isnot [System.Collections.IList]) { $gRes = @($gRes) }   # 100.31: one answer can arrive unrolled
         for ($i = 0; $i -lt $gPaths.Count; $i++) {
@@ -1530,7 +1532,7 @@ function Invoke-PimActiveAssignmentsSnapshot {
             $requests = New-Object System.Collections.ArrayList
             for ($i = $ofs; $i -le $last; $i++) { [void]$requests.Add(@{ id = "$i"; method = 'GET'; url = $gPaths[$i] }) }
             try {
-                $resp = Invoke-PimGraph -Method POST -Path 'https://graph.microsoft.com/v1.0/$batch' -Body @{ requests = $requests.ToArray() }
+                $resp = Invoke-PimGraph -Method POST -Path 'https://graph.microsoft.com/beta/$batch' -Body @{ requests = $requests.ToArray() }
                 foreach ($br in @($resp.responses)) {
                     if ("$($br.id)" -notmatch '^\d+$') { continue }
                     $pi = [int]$br.id
@@ -2027,7 +2029,7 @@ function Get-PimRevokeCarriedRefusal {
             error = "Whether these rows are current could not be checked ($($Stored.error)) -- nothing was queued. Refresh the page and try again." } }
     }
     if (-not $bad.Count) { return $null }
-    $when = @($bad | ForEach-Object { "$($_.lastReadUtc)" } | Where-Object { $_ } | Sort-Object | Select-Object -First 1)
+    $when = @($bad | ForEach-Object { "$($_.lastReadUtc)" } | Where-Object { $_ } | Sort-Object { Get-PimTimeSortKey $_ } | Select-Object -First 1)
     return [ordered]@{ status = 409; body = [ordered]@{ ok = $false; carried = $true; refusedCount = $bad.Count; refused = $bad.ToArray()
         error = ("{0} row(s) are not from today: they could not be read this time and are shown from the last complete read{1}. Nothing was queued -- revoke them once they are read again." -f $bad.Count, $(if ($when.Count) { " ($($when[0]))" } else { '' })) } }
 }
@@ -2392,7 +2394,7 @@ function Get-PimActiveAssignmentsRefreshState {
             return [pscustomobject]@{ pending = $true; state = 'running'; sinceUtc = (& $iso $l.acquiredUtc) }
         }
     }
-    $q = @(@($Triggers) | Where-Object { $_ -and "$($_.type)" -eq $JobType }) | Sort-Object { "$($_.requestedUtc)" } | Select-Object -First 1
+    $q = @(@($Triggers) | Where-Object { $_ -and "$($_.type)" -eq $JobType }) | Sort-Object { Get-PimTimeSortKey $_.requestedUtc } | Select-Object -First 1
     if ($q) { return [pscustomobject]@{ pending = $true; state = 'queued'; sinceUtc = (& $iso $q.requestedUtc) } }
     return [pscustomobject]@{ pending = $false; state = ''; sinceUtc = '' }
 }
@@ -2484,7 +2486,7 @@ function ConvertTo-PimActiveAssignmentsSnapshotView {
     }
     if (-not $hasEntry) {
         $hint = if ($rsPending -and -not $RefreshQueued) { "No snapshot yet -- a read $rsWord (since $rsSince); not queued again. This page does not wait for it." }
-                elseif ($RefreshQueued) { 'No snapshot yet -- queued. The scheduler builds it within ~5 min; this page does not wait for it.' }
+                elseif ($RefreshQueued) { 'No snapshot yet -- queued. The engine starts it ' + (Get-PimEngineStartsWithin) + '; this page does not wait for it.' }
                 else { "No snapshot yet, and a refresh could NOT be queued ($QueueError). The scheduler job 'active-assignments-snapshot' builds it on its cadence." }
         return [ordered]@{
             ok              = $true
@@ -2529,7 +2531,7 @@ function ConvertTo-PimActiveAssignmentsSnapshotView {
     $asOf = if ($refreshed) { $refreshed.ToString('HH:mm', [System.Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { "$refreshedIso" }
     $hint = "as of $asOf (the scheduler refreshes it every $CadenceMinutes min)"
     if ($rsPending -and -not $RefreshQueued) { $hint += "; a read $rsWord (since $rsSince) -- not queued again" }
-    elseif ($RefreshQueued) { $hint += '; a refresh is queued -- the scheduler picks it up within ~5 min' }
+    elseif ($RefreshQueued) { $hint += '; a refresh is queued -- the engine starts it ' + (Get-PimEngineStartsWithin) }
     elseif ("$QueueError".Trim()) { $hint += "; a refresh could NOT be queued ($QueueError)" }
     if ($stale) { $hint += "; STALE -- older than two cadences, check the 'active-assignments-snapshot' job on the Jobs page" }
     # A stored all-surfaces-failed read stays ok=$false so the Revoke tab shows the actionable error.

@@ -48,7 +48,7 @@ function Invoke-PimManagerAppSettingsExport {
     $script:lastHeartbeat = Get-Date
     $reader = { param($n) Get-PimManagerSetting -Name $n }
     try {
-        $doc = New-PimSettingsExport -Sections @() -Reader $reader -ProductVersion "$(Get-PimSolutionVersion)" -Source "$($script:PimInstanceName)"
+        $doc = New-PimSettingsExport -Sections @() -Reader $reader -ProductVersion "$(if (Get-Command Get-PimShownSolutionVersion -ErrorAction SilentlyContinue) { Get-PimShownSolutionVersion } else { Get-PimSolutionVersion })" -Source "$($script:PimInstanceName)"
         $po = Get-PimManagerAppPersonOnlySettings
         $secs = [ordered]@{}; $poIn = New-Object System.Collections.Generic.List[string]
         foreach ($sp in @(Get-PimManagerAppDictEntries $doc.sections)) {
@@ -206,12 +206,48 @@ function Invoke-PimManagerAppSubmit {
     } catch { Write-JsonResponse -Response $Response -Status 500 -Body @{ ok = $false; error = "$($_.Exception.Message)" }; return 500 }
 }
 
+function Get-PimManagerPersonOnlyChangeKind {
+    <# PURE. LITERAL. The stored kind of a proposal that only a SuperAdmin may approve. Its own kind on purpose: a version before
+       3.1.97 (a rollback) knows nothing of personOnly and would let an Admin approve it; it does not know this kind, so there
+       nobody can approve or execute it. #>
+    return 'app-commit-superadmin'
+}
+
+function Get-PimManagerPersonOnlyDefenderKind { <# PURE. LITERAL. The same for a proposal to create a Defender role that concerns a break-glass group. #> return 'support-defender-role-superadmin' }
+
+function Get-PimManagerSupportAccessAddKind {
+    <# PURE. LITERAL. The stored kind of Invardia support's proposal to add a person on the Access page or raise a role (Invardia ruling
+       2026-12-18, 3.1.99 security review S6-2). It decides who has a right in PIM Manager: a SuperAdmin approves it, always. A version
+       before 3.1.99 (a rollback) does not know this kind, so there nobody can approve or execute it. #>
+    return 'support-access-add-superadmin'
+}
+
 function Test-PimManagerAppChangeRequest {
     # PURE. Is this approval request an application's proposed change (PEOPLE-API-APPROVAL-1)?
     param([AllowNull()][object]$Request)
     if ($null -eq $Request -or $null -eq $Request.detail) { return $false }
     $k = $null; try { $k = $Request.detail.kind } catch { $k = $null }
-    return ("$k" -in @('app-commit', 'support-defender-role') -and "$($Request.requestor)" -like 'app:*')
+    return ("$k" -in @('app-commit', (Get-PimManagerPersonOnlyChangeKind), 'support-defender-role', (Get-PimManagerPersonOnlyDefenderKind), (Get-PimManagerSupportAccessAddKind)) -and "$($Request.requestor)" -like 'app:*')
+}
+
+function Test-PimManagerSupportAccessAddProposal {
+    <#
+      Invardia ruling 2026-12-18 (3.1.99 security review S6-2): a support proposal to add a person is checked again at the moment a
+      person approves it and again when it is carried out: the person on it is one account, a user, with Reader / Admin / SuperAdmin
+      and scope 'all' and the signed request it names (the engine reads the account in this tenant and verifies the signature before it
+      writes; the web app reads no directory, WEB-GRAPH-MIN-1), the support level is setup and a support session of that level is open
+      NOW for the same ticket (Test-PimSupportAccessAddRecheck, the engine's own check). -> @{ ok; status; code; reason }. Never throws.
+    #>
+    param([AllowNull()][object]$Request, [datetime]$NowUtc = [datetime]::UtcNow)
+    $no = { param($c, $w) @{ ok = $false; status = 409; code = $c; reason = $w } }
+    try {
+        $p = $Request.detail.payload; $tk = "$($Request.detail.ticket)".Trim(); if (-not $tk) { $tk = "$($Request.ticket)".Trim() }
+        if (-not (Test-PimGuidText "$($p.requestId)".Trim())) { return (& $no 'proof' 'the proposal names no signed request from Invardia') }
+        if (-not "$($p.principal)".Trim() -or "$($p.principalType)" -cne 'User' -or "$($p.role)" -cnotin @('Reader', 'Admin', 'SuperAdmin') -or "$($p.scope)" -cne 'all') { return (& $no 'target' 'the proposal is not one person with Reader, Admin or SuperAdmin and the scope all') }
+        $rc = Test-PimSupportAccessAddRecheck -Record (Get-PimManagerSetting -Name 'SupportConsentState') -Ticket $tk -NowUtc $NowUtc
+        if (-not $rc.ok) { return (& $no $rc.code $rc.reason) }
+        return @{ ok = $true; status = 200; code = ''; reason = '' }
+    } catch { return (& $no 'error' "the check could not run ($((("$($_.Exception.Message)") -split "`n")[0]))") }
 }
 
 function Test-PimManagerAppChangeApprover {
@@ -225,6 +261,9 @@ function Test-PimManagerAppChangeApprover {
     if ($IsApp -or "$Identity" -like 'app:*') { return (& $no 403 'An application can never approve or execute a request.') }
     if (-not "$Identity".Trim() -or "$Identity" -eq '<unauthenticated>') { return (& $no 403 'Only a signed-in person approves this.') }
     if ("$Role" -notin @('Admin', 'SuperAdmin')) { return (& $no 403 'An Admin or a SuperAdmin approves a proposed change.') }
+    # a support proposal that only a person may decide (Test-PimManagerAppSupportFieldChange): a SuperAdmin only
+    $po = $false; try { $po = ([bool]($Request.detail.personOnly) -or "$($Request.detail.kind)" -in @((Get-PimManagerPersonOnlyChangeKind), (Get-PimManagerPersonOnlyDefenderKind), (Get-PimManagerSupportAccessAddKind))) } catch { $po = $false }
+    if ($po -and "$Role" -ne 'SuperAdmin') { return (& $no 403 'Only a SuperAdmin approves this change: it decides who has a right in PIM Manager, who may approve, who receives an access pass or a notice, or it touches a break-glass account.') }
     if ($Request -and "$($Request.requestor)".Trim().ToLowerInvariant() -eq "$Identity".Trim().ToLowerInvariant()) { return (& $no 403 'The maker of a request never approves it.') }
     return [pscustomobject]@{ allowed = $true; status = 200; reason = '' }
 }
@@ -247,7 +286,27 @@ function Invoke-PimManagerAppChangeExecute {
     $me = Get-PimManagerRole
     $chk = Test-PimManagerAppChangeApprover -Request $req -Identity "$($me.identity)" -Role "$($me.role)" -IsApp ([bool]$script:CurrentRequestApp)
     if (-not $chk.allowed) { return (& $mk $chk.status @{ ok = $false; error = $chk.reason }) }
-    if ("$($req.detail.kind)" -eq 'support-defender-role') {
+    if ("$($req.detail.kind)" -eq (Get-PimManagerSupportAccessAddKind)) {
+        # an approved support proposal to add a person (Invardia ruling 2026-12-18, S6-2): checked AGAIN now, then the engine action
+        # 'support-request' is queued -- the engine verifies the signature, reads the account and checks the session once more
+        $p = $req.detail.payload; $rid = "$($p.requestId)".Trim().ToLowerInvariant()
+        $rc = Test-PimManagerSupportAccessAddProposal -Request $req
+        if (-not $rc.ok) {
+            try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target 'ManagerAccess' -Result 'denied' -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; approver = "$($me.identity)"; ticket = "$($req.ticket)"; requestId = $rid; code = $rc.code; reason = $rc.reason }) } catch { }
+            return (& $mk $rc.status @{ ok = $false; code = $rc.code; error = "$($rc.reason): nothing was changed" })
+        }
+        $qp = [pscustomobject][ordered]@{ type = 'support-request'; requestId = $rid; signinAppId = (Get-PimManagerSigninAppId); approvedBy = "$($me.identity)"; proposalId = $Id }
+        $qa = $null
+        try { $qa = Add-PimManagerCommittedAction -Entity 'PIM-Action-SupportRequest' -Key "support-request|$rid" -Payload $qp -By "$($me.identity)" -Justification "support ticket $($req.ticket), approved proposal ${Id}: add $($p.principal) as $($p.role)" }
+        catch { return (& $mk 500 @{ ok = $false; error = "the engine action could not be queued ($((("$($_.Exception.Message)") -split "`n")[0])): nothing was changed" }) }
+        $exNote = ''
+        try { [void](Set-PimApprovalRequestExecuted -Id $Id) } catch { $exNote = "the proposal could not be marked executed ($((("$($_.Exception.Message)") -split "`n")[0])): it still reads Approved" }
+        try { Write-PimManagerAuditEvent -Action 'api.app.change.executed' -Target 'ManagerAccess' -Result $(if ($exNote) { 'partial' } else { 'ok' }) -After ([ordered]@{ id = $Id; maker = "$($req.requestor)"; approver = "$($me.identity)"; ticket = "$($req.ticket)"; requestId = $rid; principal = "$($p.principal)"; role = "$($p.role)"; queueId = "$($qa.id)"; markExecuted = $(if ($exNote) { $exNote } else { 'ok' }) }) } catch { }
+        $resA = @{ ok = $true; queued = $true; queueId = "$($qa.id)"; note = 'approved: the engine adds the person at its next run, within about 5 minutes, after it has checked the support session again' }
+        if ($exNote) { $resA['warning'] = $exNote }
+        return (& $mk 202 $resA)
+    }
+    if ("$($req.detail.kind)" -in @('support-defender-role', (Get-PimManagerPersonOnlyDefenderKind))) {
         # an approved Support proposal to create a Defender XDR role: the ENGINE action is queued now (its own identity)
         $qd = Add-PimManagerDefenderRoleCreateAction -Payload $req.detail.payload
         if (-not $qd.ok) { return (& $mk 500 @{ ok = $false; error = "the engine action could not be queued: $($qd.reason)" }) }
@@ -306,6 +365,26 @@ function Get-PimManagerSupportLedger {
     return @($ledger | Where-Object { $_ })
 }
 
+function Get-PimManagerSupportRemovedRows {
+    # The assignments that support itself removed in the last 24 hours: @( { atUtc; id; <the columns that matter> } ). $null = the
+    # record cannot be read (then every added assignment waits for a person). THROWS never.
+    try {
+        $v = Get-PimManagerSetting -Name 'SupportRemovedRows'; if (-not $v) { return , @() }
+        $list = if ($v -is [string]) { $v | ConvertFrom-Json } else { $v }; $now = [datetime]::UtcNow
+        return , @(@($list) | Where-Object { $_ } | Where-Object { $t = ConvertTo-PimManagerApiAppUtcText $_.atUtc; -not $t -or ($now - [datetime]::Parse($t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()).TotalHours -lt 24 })
+    } catch { return $null }
+}
+
+function Add-PimManagerSupportRemovedRows {
+    # Recorded BEFORE the removal is saved: without the record a second request could add the same assignment back with more. THROWS
+    # when it cannot be written.
+    param([Parameter(Mandatory)][string]$Base, [object[]]$Rows = @(), [hashtable]$UpnOf = @{})
+    $old = Get-PimManagerSupportRemovedRows; if ($null -eq $old) { throw 'the record of removed assignments cannot be read' }
+    $cols = @('GroupTag', 'RoleDefinitionName', 'AdministrativeUnitTag', 'AzScope', 'AzScopePermission', 'AssignmentType', 'NumOfDaysWhenExpire', 'Permanent', 'AutoExtend', 'ApproverUpns', 'Approvers', 'PolicyTemplate')
+    $new = @(foreach ($r in @($Rows | Where-Object { $_ })) { $o = [ordered]@{ atUtc = [datetime]::UtcNow.ToString('o'); id = (Get-PimManagerAppAssignmentId -Entity $Base -Row $r -UpnOf $UpnOf) }; foreach ($c in $cols) { $o[$c] = (Get-PimManagerAppRowField $r $c) }; [pscustomobject]$o })
+    Set-PimManagerSetting -Name 'SupportRemovedRows' -Value (ConvertTo-Json -InputObject @(@($old) + $new) -Depth 4 -Compress)
+}
+
 function Add-PimManagerSupportLedgerEntry {
     # The Support role's ledger: the hourly rate (tier-2 rows) and the idempotency keys (ticket + fix), kept 30 days.
     param([object[]]$Ledger = @(), [int]$Rows = 0, [int]$Tier = 2, [string]$Ticket = '', [string]$Base = '', [string]$Key = '')
@@ -319,42 +398,104 @@ function Send-PimManagerSupportChangeMail {
     <#
       SUPPORT-DIRECT-GRANT-1 (a): every Support change is mailed to the install's alert recipients -- ONE queued notify request
       ('alert-notice', the engine sends it). A compensating control: no event switch or per-person opt-out applies. Never throws.
-      -Waiting: the change is waiting for the install's approval (SupportFixMode = approve).
+      A change that WAITS for approval is mailed by the engine instead, also to the SuperAdmins (Get-PimManagerSupportProposalMail).
     #>
-    param([string]$Base, [string]$Ticket, [string[]]$Lines = @(), [int]$Count = 0, [string]$Mode = '', [switch]$Waiting)
+    param([string]$Base, [string]$Ticket, [string[]]$Lines = @(), [int]$Count = 0, [string]$Mode = '')
     try {
         $cfg = Get-PimAlertingConfig
         $rc = @(@($cfg.recipients) | Where-Object { "$_".Trim() })
         if (-not $rc.Count) { return [pscustomobject]@{ queued = $false; recipients = 0; reason = 'no alert recipients are configured (Settings > Alerting) -- the change is in the audit trail' } }
         $tc = try { Get-PimManagerTenantContext } catch { @{ tenantName = '' } }
         $tokens = @{
-            AlertTitle = $(if ($Waiting) { "Invardia support asks to change $Base (ticket $Ticket) -- waiting for your approval" } else { "Invardia support changed $Base (ticket $Ticket)" })
-            AlertEvent = 'support-change'; AlertDetail = (@($Lines) -join "`n"); AlertTab = $(if ($Waiting) { 'approvals' } else { 'audit' })
+            AlertTitle = "Invardia support changed $Base (ticket $Ticket)"
+            AlertEvent = 'support-change'; AlertDetail = (@($Lines) -join "`n"); AlertTab = 'audit'
             TenantName = "$($tc.tenantName)"; Instance = "$($script:PimInstanceName)"
-            AlertHeadline = $(if ($Waiting) { "Invardia support proposed the change asked for on support ticket $Ticket. It is waiting for your approval." } else { "Invardia support made the change asked for on support ticket $Ticket." })
-            AlertAction = $(if ($Waiting) { 'Open PIM Manager > Approvals (Proposals from applications) to approve or reject it.' } else { 'Open PIM Manager > Audit to see every row that changed. Reply to the support ticket if this change was not asked for.' })
+            AlertHeadline = "Invardia support made the change asked for on support ticket $Ticket."
+            AlertAction = 'Open PIM Manager > Audit to see every row that changed. Reply to the support ticket if this change was not asked for.'
             WhenUtc = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
-            AlertWho = 'Invardia support'; AlertStatus = $(if ($Waiting) { 'Needs customer''s action' } else { 'Changed' })
-            AlertProblem = "$Count row(s) of $Base ($Mode) on ticket $Ticket"; AlertTodo = $(if ($Waiting) { 'Approve or reject it.' } else { 'Nothing, if you asked for it.' }); AlertFindings = @()
+            AlertWho = 'Invardia support'; AlertStatus = 'Changed'
+            AlertProblem = "$Count row(s) of $Base ($Mode) on ticket $Ticket"; AlertTodo = 'Nothing, if you asked for it.'; AlertFindings = @()
         }
         $q = Add-PimManagerNotifyRequest -MailType 'alert-notice' -Tokens $tokens -Recipients $rc -Event 'support-change'
-        return [pscustomobject]@{ queued = [bool]$q.queued; recipients = $rc.Count; reason = "$($q.reason)"; waiting = [bool]$Waiting }
+        return [pscustomobject]@{ queued = [bool]$q.queued; recipients = $rc.Count; reason = "$($q.reason)" }
     } catch { return [pscustomobject]@{ queued = $false; recipients = 0; reason = "$($_.Exception.Message)" } }
+}
+
+function Get-PimManagerSupportNoSuperAdminMailText { <# PURE. LITERAL. #> return 'No SuperAdmin has a mail address in PIM Manager, so no SuperAdmin got a mail about this request.' }
+
+function Get-PimManagerSupportProposalMail {
+    <#
+      Who the engine mails about a waiting support proposal (Invoke-PimSupportProposalMail, at its next run): the SuperAdmins and
+      the alert recipients. -> @{ queued; recipients; superAdmins; reason }; no SuperAdmin with a mail address is said in reason
+      -- it is the answer support gets. Never throws.
+    #>
+    try {
+        $to = Get-PimSupportProposalRecipients -SuperAdmins @(Get-PimPendingReminderSuperAdmins) -AlertRecipients @((Get-PimAlertingConfig).recipients)
+        return [pscustomobject]@{ queued = [bool]@($to.all).Count; recipients = @($to.all).Count; superAdmins = @($to.superAdmins).Count
+            reason = $(if (@($to.superAdmins).Count) { '' } else { Get-PimManagerSupportNoSuperAdminMailText }) }
+    } catch { return [pscustomobject]@{ queued = $false; recipients = 0; superAdmins = 0; reason = "the mail recipients could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
 function New-PimManagerSupportProposal {
     <#
-      SupportFixMode = approve: the Support call lands in the approval queue as a proposal (maker = the Support app, the ticket on
-      it); an Admin / SuperAdmin person of this install approves (POST /api/app-proposals/decide). Mailed "waiting for approval".
+      SupportFixMode = approve, or a change only a person decides (-PersonOnly, in every mode): the Support call lands in the
+      approval queue as a proposal (maker = the Support app, the ticket on it); an Admin / SuperAdmin person of this install
+      approves, a -PersonOnly one a SuperAdmin only (POST /api/app-proposals/decide). The engine mails the SuperAdmins at its next
+      run, several proposals in one mail. The same request again while it still waits is the SAME proposal (its id): no second
+      one, no second mail.
     #>
-    param([Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][object]$Detail, [Parameter(Mandatory)][string]$Ticket, [string]$Reason = '', [string[]]$Lines = @(), [int]$Count = 0, [string]$Mode = '', [Parameter(Mandatory)]$Response)
+    param([Parameter(Mandatory)][string]$Base, [Parameter(Mandatory)][object]$Detail, [Parameter(Mandatory)][string]$Ticket, [string]$Reason = '', [string[]]$Lines = @(), [int]$Count = 0, [string]$Mode = '', [string]$PersonOnly = '', [string]$Line = '', [Parameter(Mandatory)]$Response)
     $actor = Get-PimManagerAppActor
+    $mail = Get-PimManagerSupportProposalMail
+    $answer = {
+        param($r, $m)
+        $ab = [ordered]@{ ok = $true; queued = $true; id = "$($r.id)"; ticket = $Ticket; adminMail = $m; personOnly = [bool]$PersonOnly
+            note = $(if ($PersonOnly) { "$PersonOnly Waits for approval at the customer: a SuperAdmin of this install approves or rejects it in PIM Manager. Nothing was changed." } else { 'Waits for approval at the customer: queued for your approval (SupportFixMode = approve), an Admin or SuperAdmin of this install approves it in PIM Manager. Nothing was changed.' }) }
+        if ($Line) { $ab['result'] = 'proposed'; $ab['line'] = $Line }   # SUPPORT-ADD-PERSON-1: the intake SUPPORT-CHANGE line of a proposal
+        Write-JsonResponse -Response $Response -Status 202 -Body $ab
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $print = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(("$Ticket|$Base|$([bool]$PersonOnly)|" + (@($Lines) -join "`n") + '|' + (ConvertTo-Json -InputObject $(if ($Detail.Contains('changes')) { @($Detail['changes']) } else { $Detail['payload'] }) -Depth 8 -Compress))))) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+    $open = @(@(Get-PimApprovalRequests) | Where-Object { $_ -and "$($_.status)" -eq 'Pending' -and (Test-PimManagerAppChangeRequest -Request $_) -and "$($_.detail.fingerprint)" -ceq $print } |
+        Where-Object { -not ((Get-Command Test-PimApprovalRequestExpired -ErrorAction SilentlyContinue) -and (Test-PimApprovalRequestExpired -Request $_)) }) | Select-Object -First 1
+    if ($open) { & $answer $open $mail; return 202 }
+    $Detail['fingerprint'] = $print
+    if ($PersonOnly -and "$($Detail['kind'])" -eq 'app-commit') { $Detail['kind'] = (Get-PimManagerPersonOnlyChangeKind); $Detail['personOnly'] = $true }
+    if ($PersonOnly -and "$($Detail['kind'])" -eq 'support-defender-role') { $Detail['kind'] = (Get-PimManagerPersonOnlyDefenderKind); $Detail['personOnly'] = $true }
     $rec = Add-PimApprovalRequest -Requestor "app:$($actor.appId)" -Action 'authoring' -Target ("support-change:{0}:{1}" -f $Base, [guid]::NewGuid().ToString('N').Substring(0, 12)) -Justification "support ticket $Ticket -- $Reason" -Ticket $Ticket -Detail $Detail
-    $mail = Send-PimManagerSupportChangeMail -Base $Base -Ticket $Ticket -Lines $Lines -Count $Count -Mode $Mode -Waiting
-    Write-PimManagerAuditEvent -Action 'support.change.queued' -Target $Base -After ([ordered]@{ app = $actor; ticket = $Ticket; id = "$($rec.id)"; mode = $Mode; rows = $Count; items = @($Lines); fixMode = 'approve' }) -Result 'ok'
-    Write-JsonResponse -Response $Response -Status 202 -Body ([ordered]@{ ok = $true; queued = $true; id = "$($rec.id)"; ticket = $Ticket; adminMail = $mail
-        note = 'queued for your approval (SupportFixMode = approve): an Admin or SuperAdmin of this install approves it in PIM Manager.' })
+    Write-PimManagerAuditEvent -Action 'support.change.queued' -Target $Base -After ([ordered]@{ app = $actor; ticket = $Ticket; id = "$($rec.id)"; mode = $Mode; rows = $Count; items = @($Lines); fixMode = (Get-PimManagerSupportFixMode); personOnly = [bool]$PersonOnly; mailTo = $mail.recipients; mailSuperAdmins = $mail.superAdmins }) -Result 'ok'
+    & $answer $rec $mail
     return 202
+}
+
+function Get-PimManagerSupportConfig {
+    # The whole stored configuration that a support change is judged by: @{ entity = rows }. The lists support may change AND every
+    # list the engine gives access from (Get-PimManagerAppReachLists), also one that support cannot change. THROWS when unreadable.
+    $ents = @(@((Get-PimManagerAppEntityTierMap).Keys) + @((Get-PimManagerAppReachLists).Keys) | ForEach-Object { "$_" } | Select-Object -Unique); $cfg = @{}
+    if (Get-Command Get-PimManagerEntityRowsBulk -ErrorAction SilentlyContinue) { $cfg = Get-PimManagerEntityRowsBulk -Entities $ents } else { foreach ($e in $ents) { $cfg[$e] = @(Get-PimSqlRows -ConnectionString $script:PimSqlCs -Entity $e) } }
+    return $cfg
+}
+
+function Get-PimManagerSupportBreakGlass {
+    # What belongs to the break-glass accounts (Get-PimManagerAppBreakGlassScope) in -Config; -Rows = the rows the change is about.
+    # $null = it could not be read: the caller counts every change as break-glass.
+    param([AllowNull()][hashtable]$Config, [object[]]$Rows = @())
+    $bg = $null   # unreadable = every change counts as break-glass
+    try {
+        if (-not $Config) { throw 'the configuration could not be read' }
+        $rowsOf = { param($e) @($Config[$e]) }
+        $bgIds = @(Get-PimBreakGlassIdentifiers)
+        $bgRows = @{}; foreach ($e in 'Account-Definitions-Admins', 'PIM-Assignments-Admins', 'PIM-Assignments-Groups') { $bgRows[$e] = @(& $rowsOf $e) }
+        $dir = @()
+        $guids = @($bgIds | Where-Object { "$_" -match '^[0-9a-fA-F]{8}-' })
+        if ($guids.Count) {   # only then: the object ids PIM knows (pim.DirectoryPrincipal, filled by the engine) -- one SQL read, no Graph call
+            $upns = @(@($bgRows['Account-Definitions-Admins']) + @($bgRows['PIM-Assignments-Admins']) + @($Rows) | Where-Object { $_ } |
+                ForEach-Object { Get-PimManagerAppRowField $_ 'UserPrincipalName'; Get-PimManagerAppRowField $_ 'Username' } | Where-Object { $_ -match '@' })
+            try { $dir = @(Get-PimDirectoryUserIds -ConnectionString $script:PimSqlCs -Ids $guids -Upns $upns) } catch { $dir = @() }   # unreadable = no id is known
+        }
+        $bg = Get-PimManagerAppBreakGlassScope -Identifiers $bgIds -Admins $bgRows['Account-Definitions-Admins'] -AdminAssignments $bgRows['PIM-Assignments-Admins'] -Nestings $bgRows['PIM-Assignments-Groups'] -Directory $dir -Definitions @(Get-PimManagerAppGroupDefinitionEntities | ForEach-Object { $Config[$_] } | ForEach-Object { $_ })
+    } catch { $bg = $null }
+    return $bg
 }
 
 function Invoke-PimManagerSupportCommit {
@@ -378,12 +519,29 @@ function Invoke-PimManagerSupportCommit {
     if (-not $ch.ok) { Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = "$($ch.reason)" }; return 400 }
     $n = @($ch.changes).Count
     if (-not $n) { Write-JsonResponse -Response $Response -Status 200 -Body ([ordered]@{ ok = $true; alreadyApplied = $true; ticket = $Ticket; note = 'already applied -- the rows are already as asked; nothing was written' }); return 200 }
-    $lines = @(Get-PimManagerAppChangeLines -Changes @($ch.changes) -Base $Base)
-    if ((Get-PimManagerSupportFixMode) -eq 'approve') {
-        $detail = [ordered]@{ kind = 'app-commit'; base = $Base; changes = @($ch.changes); items = $lines; itemCount = $lines.Count; maker = $actor; tier = $tier; support = $true; ticket = $Ticket; idemKey = $IdemKey }
-        return (New-PimManagerSupportProposal -Base $Base -Detail $detail -Ticket $Ticket -Reason $Reason -Lines $lines -Count $n -Mode $Mode -Response $Response)
+    if ($n -gt 200) { Write-JsonResponse -Response $Response -Status 413 -Body @{ ok = $false; error = 'at most 200 changed rows per request. Nothing was changed.' }; return 413 }   # the limit of an application's own proposal
+    # who has a right in PIM Manager, who may approve, who receives an access pass, who is told that a role was used, and
+    # everything about a break-glass account: a person decides. Such a change is never saved here, whatever SupportFixMode says -- it waits as a proposal that only a SuperAdmin approves.
+    $pMap = $null; $pDef = $null
+    try { $pMap = ConvertTo-PimPolicyTemplateMap -Value (Get-PimManagerSetting -Name 'PolicyTemplates'); $pDef = Get-PimPolicyTemplateTypeDefaults -Setting (Get-PimManagerSetting -Name 'PolicyTemplateDefaults') -Map $pMap } catch { $pMap = $null; $pDef = $null }   # unreadable = judged as less strict
+    # the whole configuration as it is NOW and as it would be
+    $cfg = $null; $cfgAfter = $null
+    try {
+        $cfg = Get-PimManagerSupportConfig
+        $cfg[$Base] = @($Current); $cfgAfter = @{}; foreach ($e in @($cfg.Keys)) { $cfgAfter[$e] = $cfg[$e] }; $cfgAfter[$Base] = @($AfterRows)
+    } catch { $cfg = $null; $cfgAfter = $null }   # unreadable = a person decides
+    if ($cfgAfter) {
+        $dupName = Get-PimManagerAppDuplicateGroup -Entity $Base -Changes @($ch.changes) -After $cfgAfter
+        if ($dupName) {
+            Write-PimManagerAuditEvent -Action 'support.change' -Target $Base -After ([ordered]@{ app = $actor; ticket = $Ticket; reason = $dupName; gate = 'duplicate-group' }) -Result 'denied'
+            Write-JsonResponse -Response $Response -Status 409 -Body ([ordered]@{ ok = $false; gate = 'duplicate-group'; error = "Refused: $dupName. Nothing was changed." }); return 409
+        }
     }
-    if ($tier -eq 2) {
+    $bg = Get-PimManagerSupportBreakGlass -Config $cfg -Rows @($ch.changes | ForEach-Object { $_.before; $_.row })   # $null = unreadable = every change counts as break-glass
+    $po = Test-PimManagerAppSupportFieldChange -Entity $Base -Changes @($ch.changes) -PolicyMap $pMap -PolicyDefaults $pDef -BreakGlass $bg -Rows @($Current)
+    if ($po.ok) { $po = Test-PimManagerAppSupportShape -Entity $Base -Changes @($ch.changes) }
+    # the hourly limit comes before the costly part
+    if ($po.ok -and $tier -eq 2 -and (Get-PimManagerSupportFixMode) -ne 'approve') {
         $rate = Test-PimManagerAppSupportRate -Ledger $ledger -Rows $n
         if (-not $rate.allowed) {
             Write-PimManagerAuditEvent -Action 'support.change.held' -Target $Base -After ([ordered]@{ app = $actor; ticket = $Ticket; rows = $n; used = $rate.used; limit = $rate.limit }) -Result 'held'
@@ -391,6 +549,23 @@ function Invoke-PimManagerSupportCommit {
                 error = "Held: support may change at most $($rate.limit) access rows per hour on this install ($($rate.used) used). A SuperAdmin makes this change in PIM Manager. Nothing was saved." })
             return 409
         }
+    }
+    if ($po.ok) {
+        # an added assignment is judged like a changed one, and the result of the whole configuration is the net under it
+        try {
+            $maxDur = 'P365D'; if (Get-Command ConvertTo-PimNormalizedOperationalPolicy -ErrorAction SilentlyContinue) { $maxDur = "$((ConvertTo-PimNormalizedOperationalPolicy -Raw (Get-PimManagerSetting -Name 'OperationalPolicy')).value.expiry.maxEligibilityDuration)" }
+            $po = Test-PimManagerAppSupportAddedRow -Entity $Base -Changes @($ch.changes) -Before $cfg -Removed (Get-PimManagerSupportRemovedRows) -CustomerMax $maxDur -PolicyMap $pMap -PolicyDefaults $pDef
+            if ($po.ok) { $gain = Get-PimManagerAppReachGain -Before $cfg -After $cfgAfter; if ($gain.field) { $po = @{ ok = $false; field = $gain.field; key = $gain.what; reason = (Get-PimManagerAppSupportPersonOnlyText) + $gain.why } } }
+        } catch { $po = @{ ok = $false; field = 'result'; key = ''; reason = (Get-PimManagerAppSupportPersonOnlyText) + ' PIM Manager could not work out who would get what.' } }
+    }
+    $lines = @(Get-PimManagerAppChangeLines -Changes @($ch.changes) -Base $Base)
+    if (-not $po.ok -or (Get-PimManagerSupportFixMode) -eq 'approve') {
+        $detail = [ordered]@{ kind = 'app-commit'; base = $Base; changes = @($ch.changes); items = $lines; itemCount = $lines.Count; maker = $actor; tier = $tier; support = $true; ticket = $Ticket; idemKey = $IdemKey; personOnly = (-not $po.ok); personOnlyField = "$($po.field)" }
+        return (New-PimManagerSupportProposal -Base $Base -Detail $detail -Ticket $Ticket -Reason $Reason -Lines $lines -Count $n -Mode $Mode -PersonOnly "$($po.reason)" -Response $Response)
+    }
+    $goneRows = @($ch.changes | Where-Object { "$($_.op)" -eq 'remove' } | ForEach-Object { $_.before })
+    if ($Base -like 'PIM-Assignments-*' -and $goneRows.Count) {
+        try { Add-PimManagerSupportRemovedRows -Base $Base -Rows $goneRows -UpnOf (Get-PimManagerAppUpnMap -Admins @($cfg['Account-Definitions-Admins'])) } catch { Write-JsonResponse -Response $Response -Status 500 -Body @{ ok = $false; error = "the removal could not be recorded, so nothing was changed: $((("$($_.Exception.Message)") -split "`n")[0])" }; return 500 }
     }
     $body = [pscustomobject]@{ rows = @($AfterRows); baseRowsHash = (Get-PimRowsHash -Rows $Current); justification = "support ticket $Ticket -- $Reason"; ticket = $Ticket }
     $cap = New-PimManagerResponseCapture
@@ -424,7 +599,7 @@ function Invoke-PimManagerSupportDefenderRole {
       ('defender-role-create', Invoke-PimQueueDefenderRoleCreate), never with the Support app's token. Counted in the hourly limit
       (1 row), mailed, audited; SupportFixMode = approve = a proposal; the same ticket + failure again = "already applied".
     #>
-    param([Parameter(Mandatory)][object]$Spec, [Parameter(Mandatory)][string]$Ticket, [string]$Reason = '', [string]$IdemKey = '', [Parameter(Mandatory)]$Response)
+    param([Parameter(Mandatory)][object]$Spec, [Parameter(Mandatory)][string]$Ticket, [string]$Reason = '', [string]$IdemKey = '', [string]$RequestId = '', [Parameter(Mandatory)]$Response)
     $actor = Get-PimManagerAppActor
     $ledger = @(Get-PimManagerSupportLedger)
     if ($IdemKey -and @($ledger | Where-Object { "$($_.key)" -ceq $IdemKey }).Count) {
@@ -432,9 +607,22 @@ function Invoke-PimManagerSupportDefenderRole {
     }
     $payload = New-PimManagerDefenderRoleCreatePayload -Name "$($Spec.name)" -Actions @($Spec.actions) -Ticket $Ticket -RequestedBy "app:$($actor.appId)"
     $line = "create Defender XDR role '$($Spec.name)' with [$(@($Spec.actions) -join '; ')]"
-    if ((Get-PimManagerSupportFixMode) -eq 'approve') {
+    # the role of a break-glass group: a SuperAdmin decides. Judged by every stored row that waits for a role of this name, not by the failure alone.
+    $bgWhy = ''
+    $cfgD = $null; try { $cfgD = Get-PimManagerSupportConfig } catch { $cfgD = $null }
+    $rowsD = @($Spec.row | Where-Object { $_ })
+    if ($cfgD) {
+        $nameOfTag = @{}; foreach ($r in @(Get-PimManagerAppGroupDefinitionEntities | ForEach-Object { $cfgD[$_] } | ForEach-Object { $_ } | Where-Object { $_ })) { $nameOfTag[(Get-PimManagerAppRowField $r 'GroupTag').ToLowerInvariant()] = Get-PimManagerAppRowField $r 'GroupName' }
+        foreach ($r in @(@($cfgD['PIM-Assignments-Workloads']) + @($cfgD['PIM-Assignments-Defender']) | Where-Object { $_ })) {
+            $rn = (Get-PimManagerAppRoleName $r) -replace '(?i)\{GroupName\}', "$($nameOfTag[(Get-PimManagerAppRowField $r 'GroupTag').ToLowerInvariant()])".Replace('$', '$$')
+            if ($rn -ieq "$($Spec.name)") { $rowsD += $r }
+        }
+    }
+    $bgD = Get-PimManagerSupportBreakGlass -Config $cfgD -Rows $rowsD
+    if ($null -eq $bgD -or @($rowsD | Where-Object { Test-PimManagerAppBreakGlassRow -Row $_ -Scope $bgD }).Count) { $bgWhy = (Get-PimManagerAppSupportPersonOnlyText) + ' The role belongs to a break-glass group, or PIM Manager cannot rule that out.' }
+    if ($bgWhy -or (Get-PimManagerSupportFixMode) -eq 'approve') {
         $detail = [ordered]@{ kind = 'support-defender-role'; base = 'DefenderXdrRoles'; payload = $payload; items = @($line); itemCount = 1; maker = $actor; tier = 2; support = $true; ticket = $Ticket; idemKey = $IdemKey }
-        return (New-PimManagerSupportProposal -Base 'Defender XDR roles' -Detail $detail -Ticket $Ticket -Reason $Reason -Lines @($line) -Count 1 -Mode 'fix create-defender-role' -Response $Response)
+        return (New-PimManagerSupportProposal -Base 'Defender XDR roles' -Detail $detail -Ticket $Ticket -Reason $Reason -Lines @($line) -Count 1 -Mode 'fix create-defender-role' -PersonOnly $bgWhy -Response $Response)
     }
     $rate = Test-PimManagerAppSupportRate -Ledger $ledger -Rows 1
     if (-not $rate.allowed) {
@@ -443,7 +631,10 @@ function Invoke-PimManagerSupportDefenderRole {
             error = "Held: support may change at most $($rate.limit) access rows per hour on this install ($($rate.used) used). Nothing was created." })
         return 409
     }
-    $q = Add-PimManagerDefenderRoleCreateAction -Payload $payload
+    # point 6: the engine verifies the signed request itself and works the role out again from it (an approved proposal names no request: that person decided)
+    $keptWhy = ''
+    try { Save-PimSupportChangeEvidence -ConnectionString "$script:PimSqlCs" -CommitId (Get-PimSupportActionCommitId -RequestId $RequestId) -Evidence $script:CurrentSupportEvidence; $payload['requestId'] = $RequestId } catch { $keptWhy = (("$($_.Exception.Message)") -split "`n")[0] }
+    $q = if ($keptWhy) { [pscustomobject]@{ ok = $false; id = ''; reason = "the signed request could not be kept: $keptWhy" } } else { Add-PimManagerDefenderRoleCreateAction -Payload $payload }
     if (-not $q.ok) { Write-JsonResponse -Response $Response -Status 500 -Body @{ ok = $false; error = "the engine action could not be queued: $($q.reason) -- nothing was created" }; return 500 }
     Add-PimManagerSupportLedgerEntry -Ledger $ledger -Rows 1 -Tier 2 -Ticket $Ticket -Base 'DefenderXdrRoles' -Key $IdemKey
     $mail = Send-PimManagerSupportChangeMail -Base 'Defender XDR roles' -Ticket $Ticket -Lines @($line) -Count 1 -Mode 'fix create-defender-role'
@@ -487,19 +678,19 @@ function Test-PimSupportChangeSignedRequest {
     $hdr = ''
     try { if ($null -ne $Request -and $null -ne $Request.Headers) { $hdr = "$($Request.Headers['X-Invardia-Signed-Request'])".Trim() } } catch { $hdr = '' }
     if (-not $hdr) {
-        return @{ ok = $false; code = 'signed-request-required'; reason = "support $Mode refused: no X-Invardia-Signed-Request -- an application change runs only on an Invardia-signed request (SUPPORT-CHANGE-SIGNED-1); nothing was queued" }
+        return @{ ok = $false; code = 'signed-request-required'; reason = "support $Mode refused: no X-Invardia-Signed-Request -- an application change runs only on an Invardia-signed request; nothing was queued" }
     }
     if ($HeaderOnly) { return @{ ok = $true; code = ''; reason = '' } }
     if (-not (Get-Command Test-PimSupportChangeRequest -ErrorAction SilentlyContinue)) {
-        return @{ ok = $false; code = 'signed-request-unverifiable'; reason = "support $Mode refused: the signed-request verifier is not loaded (SUPPORT-CHANGE-SIGNED-1, fails closed); nothing was queued" }
+        return @{ ok = $false; code = 'signed-request-unverifiable'; reason = "support $Mode refused: the signed-request verifier is not loaded (fails closed); nothing was queued" }
     }
     $sv = { param($n) $v = $null; try { $v = Get-PimManagerSetting -Name $n } catch { $v = $null }; $v }
-    # 3.1.92 release review: the updater's record (Get-PimSupportConsentStateSetting, never the engine's) counts only while it is
+    # the updater's record (Get-PimSupportConsentStateSetting, never the engine's) counts only while it is
     # FRESH -- the same 48 h rule as the support read; stale / no time = the level is not known = refused 'consent'
     $lvl = Get-PimSupportChangeRecordedLevel -Record (& $sv 'SupportConsentState')
     $inst = @{ product = (Get-PimSupportChangeProduct); environmentId = "$(& $sv 'InvardiaEnvironmentId')".Trim(); installId = "$(& $sv 'InstallId')".Trim() }
     $bytes = if ($script:CurrentRequestAppBodyBytes -is [byte[]]) { [byte[]]$script:CurrentRequestAppBodyBytes } else { [byte[]]@() }
-    # 3.1.92 release review: the nonce + requestId are claimed in ONE SQL statement each (pim.SignedTokenUse, primary key) --
+    # the nonce + requestId are claimed in ONE SQL statement each (pim.SignedTokenUse, primary key) --
     # never a read-modify-write of a pim.Settings list (two replicas could both have "claimed" it). A store that cannot take
     # it throws -> the verifier refuses 'replay' (fails closed).
     $claim = {
@@ -519,8 +710,8 @@ function Invoke-PimManagerSupportSetting {
         2. a support session open NOW (the updater's record) -- else 403;
         3. SupportFixMode = auto -- 'approve' (the default) holds it for a person (409; settings have no proposal queue);
         4. the value inside the setting's rule (tightening only; AdminDomain a verified domain of this tenant);
-      then the same stored shape the person's route writes, audited (support.setting, tier 3, the session, requestId,
-      requestedBy) and mailed to the alert recipients.
+      then the request goes to the ENGINE (SUPPORT-CHANGE-SIGNED-1 point 6), which verifies the signature itself, stores the same
+      shape the person's route writes, audits it (support.setting.applied) and mails the alert recipients.
     #>
     param([Parameter(Mandatory)][string]$Name, [AllowNull()][object]$Value, [Parameter(Mandatory)][string]$Ticket, [string]$Reason = '',
           [AllowNull()][object]$Signed, [Parameter(Mandatory)]$Response)
@@ -540,44 +731,81 @@ function Invoke-PimManagerSupportSetting {
     if ($Name -eq 'PendingSecondApprover') { $cur = "$(Get-PimManagerSetting -Name 'PendingSecondApprover')".Trim() }
     $chk = Test-PimManagerAppSupportSettable -Name $Name -Value $Value -Current $cur
     if (-not $chk.ok) { return (& $deny ([int]$chk.status) "$($chk.reason)" 'support-settable') }
-    $by = "app:$($actor.appId) (Invardia support, ticket $Ticket)"
-    $now = [datetime]::UtcNow.ToString('o')
-    $before = $null; $after = $null
-    try {
-        switch ($Name) {
-            'AdminDomain' {
-                $want = "$($chk.value)"
-                if ($want) {
-                    $doms = Get-PimManagerTenantDomains
-                    if (-not $doms.known) { return (& $deny 409 "This tenant's verified domains could not be read, so '$want' cannot be checked" 'admin-domain') }
-                    if (-not (@($doms.domains) | Where-Object { "$($_.id)" -ieq $want })) { return (& $deny 400 "'$want' is not a verified domain of this tenant" 'admin-domain') }
-                }
-                $ns = Get-PimManagerNamingSettings; $h = $ns.value
-                $before = "$($h['AdminAccountUpnSuffix'])".Trim()
-                $h['AdminAccountUpnSuffix'] = $(if ($want) { '@' + $want } else { $null })
-                $prevDom = $before.TrimStart('@')
-                if (-not $prevDom) { try { $prevDom = "$(Get-PimTenantDefaultDomain -Domains @((Get-PimManagerTenantDomains).domains))".Trim() } catch { $prevDom = '' } }
-                [void](Update-PimManagerAdminDomainHistory -Previous $prevDom -New $want)   # ACC-1, as the person's route
-                Set-PimManagerSetting -Name 'NamingConventions' -Value $h
-                if ($global:PIM_NamingConventions -is [System.Collections.IDictionary]) { $global:PIM_NamingConventions['AdminAccountUpnSuffix'] = $h['AdminAccountUpnSuffix'] }
-                $after = "$($h['AdminAccountUpnSuffix'])"
-            }
-            'PendingSecondApprover' { $before = $cur; $after = "$($chk.value)"; Set-PimManagerSettingObject -Name 'PendingSecondApprover' -Value $after }
-            'ApprovalSelfApprove' { $before = Get-PimManagerSetting -Name 'ApprovalSelfApprove'; $after = [ordered]@{ enabled = $false; by = $by; atUtc = $now }; Set-PimManagerSettingObject -Name 'ApprovalSelfApprove' -Value $after }
-            'GuardReleaseSecondPerson' { $before = Get-PimManagerSetting -Name 'GuardReleaseSecondPerson'; $after = [ordered]@{ enabled = $true; by = $by; atUtc = $now }; Set-PimManagerSettingObject -Name 'GuardReleaseSecondPerson' -Value $after }
-            'DiscoveryAutoCreate' { $before = Get-PimManagerSetting -Name 'DiscoveryAutoCreate'; $after = @{}; Set-PimManagerSetting -Name 'DiscoveryAutoCreate' -Value $after; $global:PIM_DiscoveryAutoCreate = $after }
-            'DemoMode' { $before = Get-PimManagerSetting -Name 'DemoMode'; $after = 'false'; Set-PimManagerSettingObject -Name 'DemoMode' -Value 'false'; $script:PimDemoConfigCache = $null; $script:PimDemoGroupCache = $null }
-        }
-    } catch {
-        try { Write-PimManagerAuditEvent -Action 'support.setting' -Target $Name -After ([ordered]@{ app = $actor; ticket = $Ticket; error = "$((("$($_.Exception.Message)") -split "`n")[0])" }) -Result 'error' } catch { }
-        Write-JsonResponse -Response $Response -Status 500 -Body @{ ok = $false; error = 'the setting was NOT saved' }; return 500
+    if ($Name -eq 'AdminDomain' -and "$($chk.value)") {
+        $doms = Get-PimManagerTenantDomains
+        if (-not $doms.known) { return (& $deny 409 "This tenant's verified domains could not be read, so '$($chk.value)' cannot be checked" 'admin-domain') }
+        if (-not (@($doms.domains) | Where-Object { "$($_.id)" -ieq "$($chk.value)" })) { return (& $deny 400 "'$($chk.value)' is not a verified domain of this tenant" 'admin-domain') }
     }
-    $line = "support set $Name to '$(if ($after -is [string]) { $after } else { $chk.value })'"
-    $mail = Send-PimManagerSupportChangeMail -Base "setting $Name" -Ticket $Ticket -Lines @($line) -Count 1 -Mode 'setting'
-    Write-PimManagerAuditEvent -Action 'support.setting' -Target $Name -Before $before -After ([ordered]@{ app = $actor; ticket = $Ticket; reason = $Reason; value = $after; tier = 3; settable = 'SUPPORT-SETTABLE-1'
-        session = "open until $($sess.untilUtc)"; requestId = "$(if ($Signed) { $Signed.requestId })"; requestedBy = "$(if ($Signed) { $Signed.requestedBy })"; mailQueued = [bool]$mail.queued }) -Result 'ok'
-    Write-JsonResponse -Response $Response -Status 200 -Body ([ordered]@{ ok = $true; setting = $Name; value = $chk.value; ticket = $Ticket; adminMail = $mail })
-    return 200
+    # SUPPORT-CHANGE-SIGNED-1 point 6: the ENGINE verifies the signed request itself and sets it (Invoke-PimQueueSupportRequest)
+    $q = Add-PimManagerSupportRequestAction -Signed $Signed -Ticket $Ticket -What "set $Name"
+    if (-not $q.ok) { return (& $deny 500 "The setting was not sent to the engine ($($q.reason))" 'queue') }
+    Write-PimManagerAuditEvent -Action 'support.setting' -Target $Name -After ([ordered]@{ app = $actor; ticket = $Ticket; reason = $Reason; value = $chk.value; tier = 3; settable = 'on the list of settings support may change'
+        session = "open until $($sess.untilUtc)"; requestId = "$(if ($Signed) { $Signed.requestId })"; requestedBy = "$(if ($Signed) { $Signed.requestedBy })"; queueId = $q.id }) -Result 'ok'
+    Write-JsonResponse -Response $Response -Status 202 -Body ([ordered]@{ ok = $true; queued = $true; setting = $Name; value = $chk.value; ticket = $Ticket; requestId = "$($Signed.requestId)"; queueId = $q.id
+        note = "The engine checks Invardia's signature and sets it at its next run, within about 5 minutes. Its result is in the audit trail." })
+    return 202
+}
+
+function Add-PimManagerSupportRequestAction {
+    <#
+      SUPPORT-CHANGE-SIGNED-1 point 6: a support request that changes PIM Manager itself goes to the engine. First the evidence (the
+      signed request + the exact body, pim.SupportChangeRequests), then ONE queued action that names the request and nothing to do: the
+      engine reads that from the signed body. -> @{ ok; id; reason }. Never throws.
+    #>
+    param([AllowNull()][object]$Signed, [Parameter(Mandatory)][string]$Ticket, [string]$What = '')
+    try {
+        $rid = "$(if ($Signed) { $Signed.requestId })".Trim().ToLowerInvariant()
+        if (-not $rid -or $null -eq $script:CurrentSupportEvidence) { throw 'the signed request is not at hand' }
+        Save-PimSupportChangeEvidence -ConnectionString "$script:PimSqlCs" -CommitId (Get-PimSupportActionCommitId -RequestId $rid) -Evidence $script:CurrentSupportEvidence
+        $p = [pscustomobject][ordered]@{ type = 'support-request'; requestId = $rid; signinAppId = (Get-PimManagerSigninAppId) }
+        $qa = Add-PimManagerCommittedAction -Entity 'PIM-Action-SupportRequest' -Key "support-request|$rid" -Payload $p -By "$(Get-PimManagerActorName)" -Justification "support ticket ${Ticket}: $What"
+        return [pscustomobject]@{ ok = $true; id = "$($qa.id)"; reason = '' }
+    } catch { return [pscustomobject]@{ ok = $false; id = ''; reason = "$(("$($_.Exception.Message)" -split "`n")[0])" } }
+}
+
+function Invoke-PimManagerSupportAccessAdd {
+    <#
+      SUPPORT-ADD-PERSON-1 (owner decision 5fc9dae0, 2026-12-16), after the signed request verified (action access-add, the customer's
+      level 'setup'): a support session of that level must be open NOW for the SAME ticket. Then it goes to the engine, which verifies the
+      signature itself, reads the account in this tenant, and adds it or raises its role -- never lowers, never removes
+      (Invoke-PimQueueSupportRequest). Invardia ruling 2026-12-18 (3.1.99 security review S6-2): access-add honours the customer's
+      SupportFixMode 'approve'; on the default it becomes a proposal (Get-PimManagerSupportAccessAddKind) that a SuperAdmin approves, checked
+      again when approved and when carried out (Test-PimManagerSupportAccessAddProposal), and once more by the engine before it writes.
+      With 'auto' it goes to the engine at once. The answer carries the SUPPORT-CHANGE line of this step; the engine writes the final one.
+    #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Target, [AllowNull()][object]$Signed, [Parameter(Mandatory)]$Response)
+    $actor = Get-PimManagerAppActor; $rid = "$($Signed.requestId)"; $tk = "$($Signed.ticket)"; $who = "$($Target['principal'])"; $role = "$($Target['role'])"
+    $line = { param($r) Format-PimSupportChangeLine -Stage intake -Action 'access-add' -RequestId $rid -Result $r -Principal $who -Role $role }
+    $deny = {
+        param([int]$st, [string]$why, [string]$res)
+        Write-Host "  [support-change] $why"; Write-Host (& $line $res)
+        $null = Write-PimManagerAuditEvent -Action 'support.access-add' -Target $who -After ([ordered]@{ app = $actor; ticket = $tk; role = $role; reason = $why; requestId = $rid; requestedBy = "$($Signed.requestedBy)" }) -Result 'denied'
+        $null = Write-JsonResponse -Response $Response -Status $st -Body ([ordered]@{ ok = $false; result = $res; error = "$why. Nothing was changed."; line = (& $line $res) })
+        return $st
+    }
+    if ("$($Target['principalType'])" -cne 'User') { return (& $deny 409 "PIM Manager's Access page holds people only, so a group cannot be added" 'group') }
+    if ($role -cnotin @('Reader', 'Admin', 'SuperAdmin') -or "$($Target['scope'])" -cne 'all') { return (& $deny 400 "The role is Reader, Admin or SuperAdmin and the scope is 'all'" 'refused') }
+    $sess = Test-PimManagerAppSupportSessionOpen -Record (Get-PimManagerSetting -Name 'SupportConsentState') -Ticket $tk -Level 'setup'
+    if (-not $sess.open) { return (& $deny 403 "Support may add a person only inside an open support session for the same ticket ($($sess.reason))" 'session') }
+    if ((Get-PimManagerSupportFixMode) -eq 'approve') {
+        # S6-2 ruling: the default 'approve' = a proposal a SuperAdmin of the install approves; the signed request is kept now, the engine
+        # action is queued only when it is approved (Invoke-PimManagerAppChangeExecute)
+        try { Save-PimSupportChangeEvidence -ConnectionString "$script:PimSqlCs" -CommitId (Get-PimSupportActionCommitId -RequestId $rid) -Evidence $script:CurrentSupportEvidence }
+        catch { return (& $deny 500 "The signed request could not be kept ($((("$($_.Exception.Message)") -split "`n")[0]))" 'error') }
+        $ln = "Invardia support asks to add $who as $role in PIM Manager"
+        $pl = [ordered]@{ type = 'support-request'; requestId = "$rid".Trim().ToLowerInvariant(); principal = $who; principalType = "$($Target['principalType'])"; role = $role; scope = "$($Target['scope'])" }
+        $dt = [ordered]@{ kind = (Get-PimManagerSupportAccessAddKind); base = 'ManagerAccess'; payload = $pl; items = @($ln); itemCount = 1; maker = $actor; tier = 3; support = $true; ticket = $tk; personOnly = $true }
+        $null = Write-PimManagerAuditEvent -Action 'support.access-add' -Target $who -After ([ordered]@{ app = $actor; ticket = $tk; role = $role; requestId = $rid; requestedBy = "$($Signed.requestedBy)"; session = "open until $($sess.untilUtc)"; fixMode = 'approve'; result = 'proposed' }) -Result 'ok'
+        Write-Host (& $line 'proposed')
+        return (New-PimManagerSupportProposal -Base 'PIM Manager access' -Detail $dt -Ticket $tk -Reason "add $who as $role" -Lines @($ln) -Count 1 -Mode 'access-add' -PersonOnly (Get-PimManagerAppSupportPersonOnlyText) -Line (& $line 'proposed') -Response $Response)
+    }
+    $q = Add-PimManagerSupportRequestAction -Signed $Signed -Ticket $tk -What "add $who as $role"
+    if (-not $q.ok) { return (& $deny 500 "The request was not sent to the engine ($($q.reason))" 'error') }
+    $null = Write-PimManagerAuditEvent -Action 'support.access-add' -Target $who -After ([ordered]@{ app = $actor; ticket = $tk; role = $role; requestId = $rid; requestedBy = "$($Signed.requestedBy)"; session = "open until $($sess.untilUtc)"; queueId = $q.id }) -Result 'ok'
+    Write-Host (& $line 'accepted')
+    Write-JsonResponse -Response $Response -Status 202 -Body ([ordered]@{ ok = $true; queued = $true; result = 'accepted'; ticket = $tk; requestId = $rid; queueId = $q.id; line = (& $line 'accepted')
+        note = 'The engine adds the person at its next run, within about 5 minutes, and writes the final SUPPORT-CHANGE line.' })
+    return 202
 }
 
 function Invoke-PimManagerSupportRoute {
@@ -586,12 +814,14 @@ function Invoke-PimManagerSupportRoute {
                                                                        offers for THAT failure (Get-PimManagerAppSupportFixCatalog)
       POST /api/support/change { entity, rows, baseRowsHash, reason }  SUPPORT-DIRECT-GRANT-1: a tier-1 / tier-2 change
       POST /api/support/change { setting, value, reason }               SUPPORT-SETTABLE-1: a setting on the closed list only
+      POST /api/support/access-add { principal, principalType, role, scope }  SUPPORT-ADD-PERSON-1: add a person on the Access page
       Every call carries X-Invardia-Signed-Request (SUPPORT-CHANGE-SIGNED-1), verified against THIS call before anything is read.
+      What it changes is carried out by the engine, which verifies the kept request itself (point 6, PIM-SupportChangeEngine.ps1).
       The Support role only (the tag-discovered support app, enrolled by the updater). reason carries SUP-YYYY-NNNNN, else 400.
-      SupportFixMode = approve: every call becomes a proposal a person of the install approves.
+      SupportFixMode = approve: every call becomes a proposal a person of the install approves (access-add too: Invardia ruling 2026-12-18).
     #>
-    param([Parameter(Mandatory)][ValidateSet('fix', 'change')][string]$Mode, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)]$Response)
-    $a = $script:CurrentRequestApp
+    param([Parameter(Mandatory)][ValidateSet('fix', 'change', 'access-add')][string]$Mode, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)]$Response)
+    $a = $script:CurrentRequestApp; $script:CurrentSupportEvidence = $null
     if (-not $a -or "$($a.role)" -cne 'Support') { Write-JsonResponse -Response $Response -Status 403 -Body @{ ok = $false; error = 'This route is for the support application only.' }; return 403 }
     # SUPPORT-CHANGE-SIGNED-1: no signed request = refused before the body is read (nothing queued, nothing changed).
     $refuseSigned = {
@@ -617,10 +847,18 @@ function Invoke-PimManagerSupportRoute {
     # reason goes to the audit the customer sees. A verified request is audited with requestId + requestedBy (point 7).
     $sgAction = 'fix'; $sgTarget = [ordered]@{}
     if ($Mode -eq 'fix') { $sgTarget = [ordered]@{ fixId = "$(Get-PimManagerAppBodyProp $body 'fixId')".Trim(); failureId = "$(Get-PimManagerAppBodyProp $body 'failureId')".Trim(); itemKey = "$(Get-PimManagerAppBodyProp $body 'itemKey')".Trim() } }
+    elseif ($Mode -eq 'access-add') { $sgAction = 'access-add'; foreach ($k in @(Get-PimSupportChangeTargetFields -Action 'access-add')) { $sgTarget[$k] = "$(Get-PimManagerAppBodyProp $body $k)" } }
     else { $sgAction = 'setting'; $sgTarget = [ordered]@{ name = "$(Get-PimManagerAppBodyProp $body $(if ($isSetting) { 'setting' } else { 'entity' }))".Trim() } }
     $sg = Test-PimSupportChangeSignedRequest -Request $Request -Mode $Mode -Action $sgAction -Target $sgTarget -BodyTicket "$ticket"
     if (-not $sg.ok) { & $refuseSigned $sg; return 403 }
     try { Write-PimManagerAuditEvent -Action "support.$Mode.signed" -Target 'support-change-signed' -After ([ordered]@{ app = (Get-PimManagerAppActor); requestId = "$($sg.requestId)"; requestedBy = "$($sg.requestedBy)"; ticket = "$($sg.ticket)"; keyId = "$($sg.keyId)"; action = $sgAction; target = $sgTarget }) -Result 'ok' } catch { }
+    # point 6: what the engine verifies it from -- the request as received and the exact body bytes, kept with the change
+    $sgHeader = ''; try { $sgHeader = "$($Request.Headers[(Get-PimSupportChangeHeaderName)])" } catch { $sgHeader = '' }
+    $script:CurrentSupportEvidence = New-PimSupportChangeEvidence -Header $sgHeader -BodyBytes $script:CurrentRequestAppBodyBytes -AppId "$($a.appId)"
+    if ($Mode -eq 'access-add') {
+        if (-not $script:PimSqlCs) { Write-JsonResponse -Response $Response -Status 409 -Body @{ ok = $false; error = 'no SQL store' }; return 409 }
+        return (Invoke-PimManagerSupportAccessAdd -Target $sgTarget -Signed $sg -Response $Response)
+    }
     if (-not $ticket) { Write-JsonResponse -Response $Response -Status 400 -Body @{ ok = $false; error = 'reason must carry the support ticket id (SUP-YYYY-NNNNN). Nothing was changed.' }; return 400 }
     if (-not $script:PimSqlCs) { Write-JsonResponse -Response $Response -Status 409 -Body @{ ok = $false; error = 'no SQL store' }; return 409 }
     if ($Mode -eq 'fix') {
@@ -643,7 +881,7 @@ function Invoke-PimManagerSupportRoute {
                 Write-PimManagerAuditEvent -Action 'support.fix' -Target 'DefenderXdrRoles' -After ([ordered]@{ app = (Get-PimManagerAppActor); ticket = $ticket; failure = $key; fixId = $fixId; reason = "$($dr.reason)" }) -Result 'denied'
                 Write-JsonResponse -Response $Response -Status ([int]$dr.status) -Body @{ ok = $false; error = "$($dr.reason) -- nothing was created" }; return [int]$dr.status
             }
-            return (Invoke-PimManagerSupportDefenderRole -Spec $dr -Ticket $ticket -Reason $reason -IdemKey $idem -Response $Response)
+            return (Invoke-PimManagerSupportDefenderRole -Spec $dr -Ticket $ticket -Reason $reason -IdemKey $idem -RequestId "$($sg.requestId)" -Response $Response)
         }
         $offered = @(); if (Get-Command Get-PimFailureCatalogFixes -ErrorAction SilentlyContinue) { $offered = @(Get-PimFailureCatalogFixes -Code "$($item.code)") }
         if (-not (Get-PimCsvSpec -BaseName $base)) { $cur = @() }
@@ -683,9 +921,14 @@ function Get-PimManagerAppProposalView {
     param([AllowNull()][object]$Request)
     if (-not (Test-PimManagerAppChangeRequest -Request $Request)) { return $null }
     $d = $Request.detail
-    return [ordered]@{ id = "$($Request.id)"; status = "$($Request.status)"; maker = "$($Request.requestor)"; makerName = "$(if ($d.maker) { $d.maker.name })"; kind = "$($d.kind)"
-        base = "$($d.base)"; items = @($d.items); itemCount = [int]$d.itemCount; justification = "$($Request.justification)"; ticket = "$($Request.ticket)"
-        requestedUtc = "$($Request.requestedUtc)"; approver = "$($Request.approver)"; decidedUtc = "$($Request.decidedUtc)"; support = [bool]$d.support }
+    $status = "$($Request.status)"
+    if ($status -eq 'Pending' -and (Get-Command Test-PimApprovalRequestExpired -ErrorAction SilentlyContinue) -and (Test-PimApprovalRequestExpired -Request $Request)) { $status = 'Expired' }
+    # what is shown is made from the changes that would be saved, never from a stored text: all of them, with the true count
+    $items = @($d.items); $count = [int]$d.itemCount
+    if ("$($d.kind)" -in @('app-commit', (Get-PimManagerPersonOnlyChangeKind)) -and $status -in @('Pending', 'Approved')) { $chg = @($d.changes | Where-Object { $_ }); $items = @(Get-PimManagerAppChangeLines -Changes $chg -Base "$($d.base)"); $count = $chg.Count }
+    return [ordered]@{ id = "$($Request.id)"; status = $status; maker = "$($Request.requestor)"; makerName = "$(if ($d.maker) { $d.maker.name })"; kind = "$($d.kind)"
+        base = "$($d.base)"; items = $items; itemCount = $count; justification = "$($Request.justification)"; ticket = "$($Request.ticket)"
+        requestedUtc = "$($Request.requestedUtc)"; approver = "$($Request.approver)"; decidedUtc = "$($Request.decidedUtc)"; support = [bool]$d.support; personOnly = [bool]$d.personOnly; mailNote = '' }
 }
 
 function Invoke-PimManagerAppProposalsRoute {
@@ -703,6 +946,10 @@ function Invoke-PimManagerAppProposalsRoute {
     if ($Mode -eq 'list') {
         if (-not (Test-PimManagerRoleAtLeast -Minimum 'Reader')) { Write-JsonResponse -Response $Response -Status 403 -Body @{ error = 'A PIM Manager role is required.' }; return 403 }
         $rows = @(@(Get-PimApprovalRequests) | ForEach-Object { Get-PimManagerAppProposalView -Request $_ } | Where-Object { $_ })
+        # a support request nobody could be mailed about: said where it is shown
+        $wait = @($rows | Where-Object { $_.support -and $_.status -eq 'Pending' })
+        if ($wait.Count) { $pm = Get-PimManagerSupportProposalMail; $ms = $null; try { $ms = Get-PimPendingReminderStoreText -Name 'SupportProposalMailState' } catch { $ms = $null }
+            foreach ($w in $wait) { $w.mailNote = $(if (-not $pm.superAdmins) { "$($pm.reason)" } else { Get-PimSupportProposalMailNote -Id "$($w.id)" -State $ms }) } }
         Write-JsonResponse -Response $Response -Status 200 -Body ([ordered]@{ ok = $true; proposals = @($rows); canDecide = [bool](Test-PimManagerRoleAtLeast -Minimum 'Admin') })
         return 200
     }
@@ -723,6 +970,14 @@ function Invoke-PimManagerAppProposalsRoute {
     if ($decision -eq 'approve') {
         $chk = Test-PimManagerAppChangeApprover -Request $req -Identity "$($me.identity)" -Role "$($me.role)" -IsApp ([bool]$script:CurrentRequestApp)
         if (-not $chk.allowed) { Write-JsonResponse -Response $Response -Status ([int]$chk.status) -Body @{ ok = $false; error = "$($chk.reason)" }; return [int]$chk.status }
+        # S6-2 ruling: a support proposal to add a person is checked again at the moment it is approved (level, session of the ticket, the person)
+        if ("$($req.detail.kind)" -eq (Get-PimManagerSupportAccessAddKind)) {
+            $rcA = Test-PimManagerSupportAccessAddProposal -Request $req
+            if (-not $rcA.ok) {
+                try { Write-PimManagerAuditEvent -Action 'approval.request.refused' -Target "$($req.target)" -Result 'denied' -After ([ordered]@{ id = $id; approver = "$($me.identity)"; maker = "$($req.requestor)"; action = 'app-change'; code = $rcA.code; reason = $rcA.reason }) } catch { }
+                Write-JsonResponse -Response $Response -Status ([int]$rcA.status) -Body @{ ok = $false; code = $rcA.code; error = "$($rcA.reason): it was not approved, nothing was changed" }; return [int]$rcA.status
+            }
+        }
     }
     $res = Set-PimApprovalDecision -Id $id -Approver "$($me.identity)" -Decision $decision -Note "$(Get-PimManagerAppBodyProp $body 'note')" -AllowSelfApprove $false
     if (-not $res.ok) { Write-JsonResponse -Response $Response -Status 409 -Body @{ ok = $false; status = "$($res.status)"; error = "$($res.reason)" }; return 409 }

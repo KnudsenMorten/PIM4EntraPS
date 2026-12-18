@@ -34,6 +34,7 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 function Get-PimEngineFactPendingText { return 'the engine has not recorded this yet -- it does on its next run' }
 
@@ -533,7 +534,7 @@ function Invoke-PimEngineAdminImportReads {
     }
     # keep the newest 50 accounts
     $keep = [ordered]@{}
-    foreach ($k in @(@($acc.Keys) | Sort-Object { "$($acc[$_].readUtc)" } -Descending | Select-Object -First 50)) { $keep[$k] = $acc[$k] }
+    foreach ($k in @(@($acc.Keys) | Sort-Object { Get-PimTimeSortKey $acc[$_].readUtc } -Descending | Select-Object -First 50)) { $keep[$k] = $acc[$k] }
     if ($reqs.Count) {
         $cs = Get-PimEngineFactStoreCs
         if ($cs -and (Get-Command Set-PimSqlSetting -ErrorAction SilentlyContinue)) {

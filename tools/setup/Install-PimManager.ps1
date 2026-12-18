@@ -118,12 +118,12 @@
   database, managed identities, the Container Apps environment, the Manager app and its jobs (tick, updater), the Entra
   sign-in app and its members group, the SQL admin group grp-pim-sql-admins. It grants: Microsoft Graph application
   permissions to the engine job identity (the engine set) and the Manager identity (a read-only set); AcrPull, Reader,
-  Contributor (updater, on the resource group) and Reader at the tenant root to the engine; the least-privilege SQL
+  Contributor (updater, on the resource group), Key Vault Secrets Officer on the installation's own Key Vault only (the
+  update identity id-pim-updater) and Reader at the tenant root to the engine; the least-privilege SQL
   model (one database role per component: pim_web, pim_engine, pim_updater + db_ddladmin; a signed access procedure),
   the installer leaving the SQL admin group again at the end; the Invardia Support app's access when named -- at
   every level its own READ-ONLY database user (the read role pim_support_read) and the time-limited support access
-  module ('asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open setup support session (at most
-  8 hours)). The Support app is not
+  module ('asbuilt' and 'troubleshoot' read only; 'setup' admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)). The Support app is not
   made a member of the SQL admin group, a database owner or an owner of PIM's app registrations or groups.
   Logs: a transcript of the run in the temp folder (pim-manager-logs); its path is printed.
 
@@ -218,9 +218,12 @@ param(
     [scriptblock]$SetupHostRule,
     # test seam (PIM 100.156 B, framework 12.23 P5): param([string]$ObjectId, [string]$SqlServer, [string]$ResourceGroup) ->
     # @{ ok; released; reason } -- the signed-in installer leaves the SQL admin group at the end of the install. A real
-    # install: Invoke-PimSqlAdminGroupSetupRelease (_PimSqlAdminGroup.ps1). Not run for an Invardia Support-app session
-    # (PIM never removes the Support app from the group, 100.116) or a managed-tenant install.
+    # install: Invoke-PimSqlAdminGroupSetupRelease (_PimSqlAdminGroup.ps1). Not run for an Invardia Support-app session (the Support
+    # app is never a member -- its end runs the Support-app cleanup, -SupportSqlCleanup below) or a managed-tenant install.
     [scriptblock]$ReleaseSqlAdmin,
+    # test seam (SQLADMIN-SUPPORT-NEVER-1): param([hashtable]$A) -> the close's answer { ok; state; detail } -- the Invardia Support app's
+    # SQL admin group access taken out at every end of a Support-app install. A real install: Invoke-PimSupportAppSqlCleanup.
+    [scriptblock]$SupportSqlCleanup,
     # test seam (INSTALL-1 GAP): param([string]$Sql) -> one scalar from the PIM database, as the installer -- records the trial /
     # Pro install edition (Set-PimInstallEditionSetting). A real install: New-PimInstallIo's database I/O.
     [scriptblock]$StoreSql,
@@ -420,8 +423,27 @@ function Close-InstallHostRule {
         Write-Host "    the database firewall rule '$($t['name'])' this installation opened on $($t['server']) is closed" -ForegroundColor DarkGray
     } catch { Write-Host "    the database firewall rule '$($t['name'])' on $($t['server']) could not be closed now ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next run of this installation closes it" -ForegroundColor Yellow }
 }
+# SQLADMIN-SUPPORT-NEVER-1 (decision 2e3e8e43): an installation run by the Invardia Support app never makes it a member of the SQL
+# admin group, and every way it ends takes out any SQL admin group access the Support app holds -- the normal end, a failed step
+# (Finish), a throw or an interrupted run (the finally at the end). A marker in the state folder is written before anything is
+# changed and removed only when the cleanup is proven; the next run finishes what a stopped run left open, first.
+$pimSupportClean = @{ due = $false; done = $false; marker = ''; appId = ''; result = $null }
+function Invoke-InstallSupportCleanup {
+    if (-not $pimSupportClean.due -or $pimSupportClean.done -or $WhatIfPreference -or $PreflightOnly) { return $pimSupportClean.result }
+    $inv = $null
+    if (-not $SupportSqlCleanup) {
+        try { if (-not (Get-Command New-PimSqlAdminGroupInvokers -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }; $inv = New-PimSqlAdminGroupInvokers -SubscriptionId $cfg.subscriptionId -TenantId $cfg.tenantId } catch { $inv = $null }
+    }
+    $r = Invoke-PimSupportAppSqlCleanup -Graph $(if ($inv) { $inv.Graph }) -Arm $(if ($inv) { $inv.Arm }) -SupportAppId $pimSupportClean.appId -SubscriptionId $cfg.subscriptionId `
+             -ResourceGroup $names.resourceGroup -SqlServerName "$($names.sqlServer)" -MarkerPath $pimSupportClean.marker -RunId "$installId" -Close $SupportSqlCleanup
+    $pimSupportClean.result = $r
+    if ($r.ok) { $pimSupportClean.done = $true }
+    Write-Host "    SQL admin group (Invardia Support app): $($r.detail)" -ForegroundColor $(if ($r.ok) { 'DarkGray' } else { 'Red' })
+    return $r
+}
 function Finish([int]$Code) {
     try { Close-InstallHostRule } catch { Write-Verbose "setup-host rule close failed: $($_.Exception.Message)" }
+    try { $scF = Invoke-InstallSupportCleanup; if ($scF -and -not $scF.ok -and $Code -eq 0) { $Code = 1 } } catch { Write-Host "    the SQL admin group cleanup stopped: $($_.Exception.Message) -- the next run of this installation finishes it" -ForegroundColor Red; if ($Code -eq 0) { $Code = 1 } }
     Remove-Item Env:\PIM_GUIDED_INSTALL_RUN -ErrorAction SilentlyContinue
     $global:LASTEXITCODE = $Code; exit $Code
 }
@@ -634,14 +656,14 @@ Pre 'preflight-rights' {
     # and its Graph app permissions (the 'roles' claim of its own Graph token); the warning was false for it.
     $appRoles = @()
     if ("$($who.supportAppId)".Trim()) {
-        $dir = Get-InstallRest "https://graph.microsoft.com/v1.0/servicePrincipals/$($who.objectId)/transitiveMemberOf/microsoft.graph.directoryRole?`$select=roleTemplateId" 'https://graph.microsoft.com'
+        $dir = Get-InstallRest "https://graph.microsoft.com/beta/servicePrincipals/$($who.objectId)/transitiveMemberOf/microsoft.graph.directoryRole?`$select=roleTemplateId" 'https://graph.microsoft.com'
         $gt = Az-Json @('account', 'get-access-token', '--subscription', $cfg.subscriptionId, '--resource', 'https://graph.microsoft.com')
         try {
             $seg = "$($gt.accessToken)".Split('.')[1].Replace('-', '+').Replace('_', '/'); $seg += '=' * ((4 - $seg.Length % 4) % 4)
             $appRoles = @((([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($seg))) | ConvertFrom-Json).roles)
         } catch { $appRoles = @() }
     } else {
-        $dir = Get-InstallRest 'https://graph.microsoft.com/v1.0/me/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId' 'https://graph.microsoft.com'
+        $dir = Get-InstallRest 'https://graph.microsoft.com/beta/me/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId' 'https://graph.microsoft.com'
     }
     $tpl = @(@($dir.value) | ForEach-Object { "$($_.roleTemplateId)" })
     $isApp = [bool]"$($who.supportAppId)".Trim()
@@ -782,7 +804,7 @@ Pre 'preflight-admins' {
     if (-not $ask.Count -and "$($who.userName)".Trim() -and "$($who.objectId)".Trim() -and -not "$($who.supportAppId)".Trim()) { $ask = @(@{ upn = "$($who.userName)".Trim(); filter = "id eq '$("$($who.objectId)".Trim())'" }) }
     $admins = @(foreach ($a in $ask) {
         if (-not $a.filter) { @{ upn = $a.upn; found = $null; mail = '' }; continue }
-        $r = Get-InstallRest('https://graph.microsoft.com/v1.0/users?$filter=' + [uri]::EscapeDataString($a.filter) + '&$select=id,userPrincipalName,mail') 'https://graph.microsoft.com'
+        $r = Get-InstallRest('https://graph.microsoft.com/beta/users?$filter=' + [uri]::EscapeDataString($a.filter) + '&$select=id,userPrincipalName,mail') 'https://graph.microsoft.com'
         if ($null -eq $r -or -not $r.PSObject.Properties['value']) { @{ upn = $a.upn; found = $null; mail = '' } }
         else {
             $hit = @($r.value | Where-Object { $_ }) | Select-Object -First 1
@@ -800,6 +822,9 @@ Pre 'preflight-admins' {
     $av
 }
 if ($preflightFailed) { Finish 2 }
+# UPDATER-VAULT-RIGHT-1 / NEW-INSTALL-UPDATER-ID-1 (3.1.97): said BEFORE anything starts, in every kind of run (checks only, -WhatIf, real)
+Write-Host '    Rights a new installation gives the update identity id-pim-updater (every right of PIM Manager: https://invardia.com/docs/pim/scripts/Install-PimManager/):' -ForegroundColor Cyan
+foreach ($rl in @(Get-PimInstallGivenRightsLines -KeyVaultName "$($names.keyVault)" -ResourceGroup "$($names.resourceGroup)")) { Write-Host "      - $rl" -ForegroundColor Cyan }
 if ($PreflightOnly) { Write-Host 'preflight passed -- nothing was changed (-PreflightOnly)' -ForegroundColor Green; Finish 0 }
 
 # ================================================================== framework 12.7: -WhatIf = the checks above + this preview
@@ -819,7 +844,7 @@ if ($WhatIfPreference) {
     if ($community) { Write-Host "  What if: '$(Get-PimCommunityConnectQuestion)' -- $(if ($pimConnect -and $pimConnect.connect) { 'yes: the choice is recorded and the install key is claimed from Invardia' } else { 'no (or not answered): the choice is recorded, nothing is sent to Invardia' }) (asked for real without -WhatIf)" -ForegroundColor Yellow }
     else { Write-Host "  What if: no licence step -- the $($cfg.edition) installation is deployed without a licence (the Pro updater included); afterwards $licenceHint" -ForegroundColor Yellow }
     if ("$($cfg.supportAppId)".Trim()) {
-        Write-Host "  What if: give the Invardia Support app $($cfg.supportAppId) '$($cfg.supportAccess)' access (Grant-PimSupportAccess.ps1: at EVERY level its own read-only database user in the read role pim_support_read and the time-limited support access module, with the level as the consent; 'asbuilt' and 'troubleshoot' read only; 'setup' admin rights only inside an open setup support session (at most 8 hours); every level also lets it start the as-built job and read its PDF container. It is not made a member of the SQL admin group, a database owner or an owner of PIM's app registrations or groups)" -ForegroundColor Yellow
+        Write-Host "  What if: give the Invardia Support app $($cfg.supportAppId) '$($cfg.supportAccess)' access (Grant-PimSupportAccess.ps1: at EVERY level its own read-only database user in the read role pim_support_read and the time-limited support access module, with the level as the consent; 'asbuilt' and 'troubleshoot' read only; 'setup' admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active); every level also lets it start the as-built job and read its PDF container. It is not made a member of the SQL admin group, a database owner or an owner of PIM's app registrations or groups)" -ForegroundColor Yellow
     }
     if ($cfg.privateNetwork) { Write-Host '  What if: private network -- when this resource group already holds a PUBLIC PIM Manager, it is first converted to the private network (Convert-PimToPrivate.ps1 underneath, data kept); SQL and the registry get NO public access and no firewall rule; the network hand-off is printed at the end' -ForegroundColor Yellow }
     Write-Host '  What if: run the end-of-install check (Confirm-PimInstall.ps1). It REPAIRS what it can, so it is not run under -WhatIf -- run without -WhatIf to apply.' -ForegroundColor Yellow
@@ -830,6 +855,28 @@ if ($WhatIfPreference) {
 # 2026-10-11: this run IS the install (or its resume) -- the ring gate lets the install deploy the release it fetched even
 # when a previous attempt already created the updater. Step processes inherit it; Finish removes it.
 $env:PIM_GUIDED_INSTALL_RUN = '1'
+
+# SQLADMIN-SUPPORT-NEVER-1: a Support-app install first finishes a cleanup an earlier run left open, then writes its own marker --
+# before anything is created or changed. (Under the legacy offline -Az seam without -SupportSqlCleanup there is no Azure to clean.)
+if ("$($who.supportAppId)".Trim() -and (-not $azSeam -or $SupportSqlCleanup)) {
+    . (Join-Path $here '_PimSupportAppSqlCleanup.ps1')
+    $pimSupportClean.marker = Get-PimSupportAppCleanupMarkerPath -StatePath $StatePath
+    $pimSupportClean.appId = "$($who.supportAppId)".Trim()
+    $invR0 = $null
+    if (-not $SupportSqlCleanup) { try { if (-not (Get-Command New-PimSqlAdminGroupInvokers -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }; $invR0 = New-PimSqlAdminGroupInvokers -SubscriptionId $cfg.subscriptionId -TenantId $cfg.tenantId } catch { $invR0 = $null } }
+    $rs0 = Resume-PimSupportAppSqlCleanup -MarkerPath $pimSupportClean.marker -Graph $(if ($invR0) { $invR0.Graph }) -Arm $(if ($invR0) { $invR0.Arm }) -Close $SupportSqlCleanup `
+               -SupportAppId $pimSupportClean.appId -SubscriptionId $cfg.subscriptionId -SqlServerName "$($names.sqlServer)"
+    if ($rs0.found) { Write-Host "    SQL admin group: $($rs0.detail)" -ForegroundColor $(if ($rs0.ok) { 'DarkGray' } elseif ($rs0.goesOn) { 'Yellow' } else { 'Red' }) }
+    # goesOn: the earlier run stopped before its SQL server existed and the group is clean -- this run creates the server, its end proves the cleanup
+    if (-not $rs0.ok -and -not $rs0.goesOn) {
+        Emit 'prereq' 'failed' "the Invardia Support app's access to the SQL admin group, left by an earlier run, could not be confirmed as removed -- nothing was changed: $($rs0.detail)" "$(Get-PimSupportAppCleanupNextStep -Resumed $rs0) Then resume the installation:" $resumeCmd
+        Finish 1
+    }
+    $mk0 = Write-PimSupportAppCleanupMarker -Path $pimSupportClean.marker -RunId "$installId" -SupportAppId $pimSupportClean.appId -SubscriptionId $cfg.subscriptionId `
+               -ResourceGroup $names.resourceGroup -SqlServerName "$($names.sqlServer)" -State 'due'
+    if (-not $mk0.ok) { Emit 'prereq' 'failed' "nothing was changed: $($mk0.reason)" 'Make the state folder writable, then resume the installation:' $resumeCmd; Finish 1 }
+    $pimSupportClean.due = $true
+}
 
 # ================================================================== 3. deploy
 # APP-IDENTITY INSTALL (2026-10-21): an application is never the default SuperAdmin / portal user -- only the answers name them.
@@ -941,7 +988,10 @@ if (-not $azSeam) {
 # it is meant to be Pro and asks Invardia for its licence on its first tick (Invardia auto-approves a tenant on the 60-day
 # trial). Community records nothing and never asks. Every run, -Resume too (idempotent, read back); never a failed install.
 $editionNote = ''
-if (-not $StoreSql -and -not $azSeam) {
+# SQLADMIN-SUPPORT-NEVER-1: a Support-app installation writes nothing to the store from here (it holds no write right in the database)
+$supSession = [bool]"$($who.supportAppId)".Trim()
+if ($supSession -and -not $community) { $editionNote = ' (a Support-app installation does not record the install edition: the Invardia Support app holds no write right in the database)' }
+if (-not $StoreSql -and -not $azSeam -and -not $supSession) {
     $StoreSql = { param([string]$Sql)
         $Io = New-PimInstallIo -SubscriptionId $cfg.subscriptionId -ResourceGroup $names.resourceGroup -TenantId $cfg.tenantId `
                 -SqlServerFqdn $names.sqlFqdn -SqlDatabase $names.sqlDatabase
@@ -986,10 +1036,22 @@ else {
     Emit 'support-app-access' 'started'
     # INSTALL-LINE-MINIMAL: -Level only when it is not Grant-PimSupportAccess's own default (troubleshoot)
     $grantCmd = "Grant-PimSupportAccess -AppId $($cfg.supportAppId)$(if ("$($cfg.supportAccess)" -ne 'troubleshoot') { " -Level $($cfg.supportAccess)" }) -TenantId $($cfg.tenantId) -SubscriptionId $($cfg.subscriptionId) -ResourceGroup $($names.resourceGroup) -SqlServer $($names.sqlFqdn)"
-    if (-not $GrantSupport) { $GrantSupport = { param([hashtable]$A) & (Join-Path $here 'Grant-PimSupportAccess.ps1') @A | Out-Host; @{ ok = (-not $LASTEXITCODE) } } }
+    # SQLADMIN-SUPPORT-NEVER-1: a Support-app installation gives the read-only database user through the installation's own database
+    # job (Invoke-PimSupportSqlAccessJob.ps1, a one-time job) -- never as a member of the SQL admin group
+    if (-not $GrantSupport) {
+        $GrantSupport = { param([hashtable]$A)
+            $global:LASTEXITCODE = 0
+            if ($A['ViaDatabaseJob']) {
+                & (Join-Path $here 'Invoke-PimSupportSqlAccessJob.ps1') -TenantId $A.TenantId -SubscriptionId $A.SubscriptionId -ResourceGroup $A.ResourceGroup -SupportAppId $A.AppId `
+                    -InstallSupportAccess -ConsentLevel $(if ("$($A.Level)" -eq 'setup') { 'setup' } else { 'troubleshoot' }) | Out-Host
+            } else { & (Join-Path $here 'Grant-PimSupportAccess.ps1') @A | Out-Host }
+            @{ ok = (-not $LASTEXITCODE) } }
+    }
+    $grA = @{ AppId = $cfg.supportAppId; Level = $cfg.supportAccess; TenantId = $cfg.tenantId; SubscriptionId = $cfg.subscriptionId; ResourceGroup = $names.resourceGroup; SqlServer = $names.sqlFqdn }
+    if ($supSession) { $grA['ViaDatabaseJob'] = $true }
     $gr = $null
-    try { $gr = & $GrantSupport @{ AppId = $cfg.supportAppId; Level = $cfg.supportAccess; TenantId = $cfg.tenantId; SubscriptionId = $cfg.subscriptionId; ResourceGroup = $names.resourceGroup; SqlServer = $names.sqlFqdn } } catch { $gr = $null }
-    if ($gr -and $gr.ok) { Emit 'support-app-access' 'ok' "the Invardia Support app has '$($cfg.supportAccess)' access: its own read-only database user$(if ("$($cfg.supportAccess)" -eq 'setup') { ', and admin rights only inside an open setup support session, for at most 8 hours' }). It is not a member of the SQL admin group and not a database owner. You end it by switching the Invardia Support app off in Microsoft Entra ID"; Mark 'support-app-access' }
+    try { $gr = & $GrantSupport $grA } catch { $gr = $null }
+    if ($gr -and $gr.ok) { Emit 'support-app-access' 'ok' "the Invardia Support app has '$($cfg.supportAccess)' access: its own read-only database user$(if ("$($cfg.supportAccess)" -eq 'setup') { ', and admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)' }). It is not a member of the SQL admin group and not a database owner. You end it by switching the Invardia Support app off in Microsoft Entra ID"; Mark 'support-app-access' }
     else { Emit 'support-app-access' 'warning' 'the Invardia Support app could not be given its access with your rights' 'Ask a member of the SQL admin group (a database owner) to run, from the release folder:' $grantCmd }
 }
 
@@ -1068,13 +1130,11 @@ if (-not [bool]$vr.done) {
 if (@($vr.warnings).Count) { Emit 'verify-install' 'warning' "$($vr.sentence)" -Detail ([ordered]@{ lines = $vRows }) }
 else { Emit 'verify-install' 'ok' "$($vr.sentence)" -Detail ([ordered]@{ lines = $vRows }) }
 
-# PIM 100.156 B (framework 12.23 P5): the installer was a member of the SQL admin group only for the length of the install
+# PIM 100.156 B (framework 12.23 P5): the installing PERSON was a member of the SQL admin group only for the length of the install
 # (the deploy keeps it -- -SkipInstallVerify -- because the licence, support and verify steps above still needed SQL). Now
-# it leaves the group again, read back. Never fatal, never an event of its own (the install is complete either way); not
-# for a Support-app session (-ViaSupportApp) too: SECAUDIT-1a (owner 2026-12-04 "all must folow the framework") -- the Support app
-# is never a standing member, so a Support-app install releases its OWN temporary membership at the end (-OwnObjectId = the
-# identity running this, the only case in which Remove-PimSqlAdminGroupMember removes a Support-app member), read back.
-if ("$($script:who.objectId)".Trim()) {
+# it leaves the group again, read back. Never fatal, never an event of its own (the install is complete either way). Not for a
+# Support-app session: it is never a member (SQLADMIN-SUPPORT-NEVER-1, above).
+if ("$($script:who.objectId)".Trim() -and -not "$($script:who.supportAppId)".Trim()) {
     $relR = $null
     try {
         if ($ReleaseSqlAdmin) { $relR = & $ReleaseSqlAdmin "$($script:who.objectId)" "$($names.sqlServer)" "$($names.resourceGroup)" }
@@ -1082,7 +1142,7 @@ if ("$($script:who.objectId)".Trim()) {
             if (-not (Get-Command Invoke-PimSqlAdminGroupSetupRelease -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
             $invR = New-PimSqlAdminGroupInvokers -SubscriptionId $cfg.subscriptionId -TenantId $cfg.tenantId
             $relR = Invoke-PimSqlAdminGroupSetupRelease -Graph $invR.Graph -Arm $invR.Arm -SubscriptionId $cfg.subscriptionId -SqlResourceGroup $names.resourceGroup `
-                        -SqlServerName $names.sqlServer -MemberObjectId "$($script:who.objectId)" -OwnObjectId "$($script:who.objectId)" -Label $(if ("$($script:who.supportAppId)".Trim()) { 'the Invardia Support app (this install''s own session)' } else { 'the signed-in administrator' })
+                        -SqlServerName $names.sqlServer -MemberObjectId "$($script:who.objectId)" -Label 'the signed-in administrator'
         }
     } catch { $relR = @{ ok = $false; reason = "$($_.Exception.Message)" } }
     if ($relR) { Write-Host "    SQL admin group: $($relR.reason)" -ForegroundColor $(if ($relR.ok) { 'DarkGray' } else { 'Yellow' }) }
@@ -1112,7 +1172,7 @@ $outputs = [ordered]@{
     logAnalyticsWorkspaceId = (Az-Text @('monitor', 'log-analytics', 'workspace', 'show', '-g', $names.resourceGroup, '-n', $names.logAnalytics, '--subscription', $cfg.subscriptionId, '--query', 'id', '-o', 'tsv'))
     keyVaultId              = $(if ($pimInstallMem -and $pimInstallMem.Contains('keyVaultId')) { "$($pimInstallMem['keyVaultId'])" } else { '' })   # GUIDED-INSTALL-FRONT: the install's own vault
     runtimeIdentity         = 'mi-container'
-    runtimeIdentityClientId = $(if ($tickPid) { "$((Get-InstallRest "https://graph.microsoft.com/v1.0/servicePrincipals/$tickPid`?`$select=appId" 'https://graph.microsoft.com').appId)" } else { '' })   # never `az ad`: it follows the default account's tenant
+    runtimeIdentityClientId = $(if ($tickPid) { "$((Get-InstallRest "https://graph.microsoft.com/beta/servicePrincipals/$tickPid`?`$select=appId" 'https://graph.microsoft.com').appId)" } else { '' })   # never `az ad`: it follows the default account's tenant
     version                 = $(if (Test-Path -LiteralPath $verFile) { "$(Get-Content -Raw -LiteralPath $verFile)".Trim() } else { '' })
     portalUrl               = $(if ($fqdn) { "https://$fqdn" } else { '' })
 }
@@ -1120,7 +1180,7 @@ Mark 'completed'
 # the end-of-install summary: a Pro / trial environment says what to do next, in the completed line and on the screen
 $doneMsg = $(if ($outputs.portalUrl) { "open the PIM Manager: $($outputs.portalUrl)" } else { 'installation complete' })
 if ($licenceLater) { $doneMsg += " -- next: $licenceHint" }
-# PRIVATE NETWORK (INSTALL-1 item 5, EPS DESIGN section 2b): the network hand-off -- peering, DNS for the PIM Manager and the
+# PRIVATE NETWORK (INSTALL-1 item 5): the network hand-off -- peering, DNS for the PIM Manager and the
 # database, where later scripts run -- on the screen, in the completed event and in network-hand-off.txt in the state folder
 # (named "network notes" in code: the word handoff is reserved for the sign-in tokens, which are never written -- Test-PimInstallHandoff D2)
 $netNotes = @(Get-PimInstallNetworkHandoff -Config $cfg -Names $names -PortalFqdn $fqdn -ReturnRouteState "$global:PimReturnRouteState")
@@ -1130,6 +1190,15 @@ if ($netNotes.Count) {
     $doneDetail = [ordered]@{}
     $doneDetail['networkHandoff'] = @($netNotes)
     try { Set-Content -LiteralPath (Join-Path $StatePath 'network-hand-off.txt') -Value $netNotes -Encoding utf8 } catch { Write-Verbose "network notes file: $($_.Exception.Message)" }
+}
+# SQLADMIN-SUPPORT-NEVER-1 (decision 2e3e8e43): a Support-app install was never a member; any SQL admin group access the Support app
+# holds is taken out now and read back (Invoke-InstallSupportCleanup) -- not proven = STOPPED, the marker stays for the next run.
+if ($pimSupportClean.due) {
+    $scE = Invoke-InstallSupportCleanup
+    if (-not $scE -or -not $scE.ok) {
+        Emit 'health-check' 'failed' "STOPPED at step 'sql-admin-cleanup': the Invardia Support app's access to the SQL admin group could not be confirmed as removed -- $(if ($scE) { $scE.detail })" 'A Privileged Role Administrator removes the Invardia Support app from the SQL admin group (Entra admin center > Groups > grp-pim-sql-admins > Members), then resume the installation:' $resumeCmd
+        Finish 1
+    }
 }
 Emit 'completed' 'completed' $doneMsg -Outputs $outputs -Detail $doneDetail
 if ($netNotes.Count) {
@@ -1141,6 +1210,9 @@ Finish 0
 } finally {
     # REQ 98.4 (b): a way out that did not pass Finish (a throw, an interrupted run) still closes this install's own SQL
     # firewall rule -- while the handed-over sign-in below is still in memory. Nothing to do when Finish already closed it.
+    # SQLADMIN-SUPPORT-NEVER-1: a throw or an interrupted run still takes the Support app's SQL admin group access out (not proven =
+    # the marker stays for the next run). Nothing to do when Finish already did it.
+    if ($pimSupportClean -and $pimSupportClean.due -and -not $pimSupportClean.done -and (Get-Command Invoke-InstallSupportCleanup -ErrorAction SilentlyContinue)) { try { [void](Invoke-InstallSupportCleanup) } catch { Write-Host "    the SQL admin group cleanup stopped: $($_.Exception.Message) -- the next run of this installation finishes it" -ForegroundColor Red } }
     if ($pimInstallMem -and $pimInstallMem.hostRule -and (Get-Command Close-InstallHostRule -ErrorAction SilentlyContinue)) { try { Close-InstallHostRule } catch { Write-Verbose "setup-host rule close failed: $($_.Exception.Message)" } }
     # framework 8.13: the handed-over tokens never outlive this run -- the bootstrap runs this script in ITS session, so a
     # global left behind would sit in the caller's memory after the install returns.

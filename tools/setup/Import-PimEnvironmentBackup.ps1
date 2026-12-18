@@ -16,7 +16,9 @@
        _PimEnvironmentImport.ps1 (tested offline by tests/Test-PimEnvironmentImport.ps1).
     3. Run with -Apply. In order:
        a. every target setting this run will touch is written to -BackupDir FIRST;
-       b. 🔒 the engine is PAUSED (FeatureGates.gates.'scheduler.jobs' = false), so no tick applies half an import;
+       b. 🔒 the engine is PAUSED (FeatureGates.gates.'scheduler.jobs' = false), so no tick applies half an import; this pause is not a
+          person's setting of the switch in PIM Manager, so it does not stop new versions (only 'Scheduled jobs' set off in PIM Manager
+          stops new feature versions; security updates always install);
        c. settings, rows, snapshots, audit rows, then one 'environment.import' audit row (with the source range);
        d. the engine stays PAUSED. You review the result (Manager: the Access / Delegations pages), then switch it back
           on yourself: Settings > Features > Scheduled jobs, or -ResumeEngine. The first runs after that are the
@@ -28,7 +30,7 @@
     The restored backup database (read only).
 .PARAMETER TargetServer / -TargetDatabase / -TargetTenantId / -ClientId / -CertThumbprint
     The running environment's store. Signed in with an Entra token for Azure SQL from PIM-Rest's one token client, in
-    that tenant (no az, no module -- REQUIREMENTS 100.41, framework 12.17): -ClientId + -CertThumbprint = a certificate
+    that tenant (no az, no module -- PIM 100.41, framework 12.17): -ClientId + -CertThumbprint = a certificate
     identity in the store's SQL admin group; without them the Invardia Support app's session, else the person signs in
     in the browser (a member of the store's SQL admin group). Windows PowerShell 5.1 is recommended for the SQL login:
     pwsh 7 dropped the same login twice on the build host.
@@ -92,6 +94,8 @@ function Set-EngineJobs([bool]$On) {
     [void](Invoke-Sql $tgt "MERGE pim.Settings AS t USING (SELECT @n AS Name) s ON t.Name=s.Name WHEN MATCHED THEN UPDATE SET ValueJson=@v, UpdatedUtc=SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, ValueJson, UpdatedUtc) VALUES (@n, @v, SYSUTCDATETIME());" @{ n = 'FeatureGates'; v = $j } -NonQuery)
     $back = "$((Invoke-Sql $tgt "SELECT ValueJson FROM pim.Settings WHERE Name='FeatureGates'").Rows[0].ValueJson)" | ConvertFrom-Json
     if ([bool]$back.gates.'scheduler.jobs' -ne $On) { throw "the engine switch did not read back as $On" }
+    # UPDATES-SWITCH-SECURITY-1: this is no person's setting in PIM Manager -- a person's earlier mark of 'scheduler.jobs' is taken away
+    [void](Invoke-Sql $tgt "UPDATE pim.Settings SET ValueJson = JSON_MODIFY(ValueJson, '$.keys.""scheduler.jobs""', NULL), UpdatedUtc = SYSUTCDATETIME() WHERE Name = 'UpdateSwitchMarks' AND ISJSON(ValueJson) = 1" -NonQuery)
 }
 
 if ($ResumeEngine) {
@@ -143,7 +147,7 @@ $before = [ordered]@{}; foreach ($n in $touched) { $before[$n] = $(if ($tSet.Con
 Say "target settings before the import: $bk" 'DarkGray'
 
 Set-EngineJobs $false
-Say 'engine PAUSED (FeatureGates scheduler.jobs = false) -- it stays paused until you resume it' 'Yellow'
+Say 'engine PAUSED (FeatureGates scheduler.jobs = false) -- it stays paused until you resume it. New versions of PIM Manager are still installed: this pause is not a setting made in PIM Manager' 'Yellow'
 
 if (-not $hasBackups -and $newSnap.Count) {
     # The Manager creates pim.Backups on first use; a target that never used it has none. SAME DDL as

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 70.17 (owner decision 2026-10-29: "Delta + skip if unchanged") -- a TIMER engine-delta job is skipped
+    PIM 70.17 (owner decision 2026-10-29: "Delta + skip if unchanged") -- a TIMER engine-delta job is skipped
     when nothing it could act on has changed since its last clean run.
 
 .DESCRIPTION

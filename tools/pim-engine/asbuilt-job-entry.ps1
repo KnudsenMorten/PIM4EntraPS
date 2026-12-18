@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 100.61 -- the in-container entry point of the as-built job (caj-pim-asbuilt): renders the as-built PDF
+    PIM 100.61 -- the in-container entry point of the as-built job (caj-pim-asbuilt): renders the as-built PDF
     of THIS installation and writes it to https://<PIM storage account>.blob.core.windows.net/asbuilt/<executionName>.pdf.
 
 .DESCRIPTION
-    Framework DOCS/REQUIREMENTS.md 8.12 (replacement contract, owner 2026-10-10): nothing leaves the customer. Invardia support
+    Framework 8.12 (replacement contract, owner 2026-10-10): nothing leaves the customer. Invardia support
     -- with the customer's consent (tools/setup/Grant-PimSupportAccess.ps1) -- starts this job, polls the execution until it
     Succeeded and reads that ONE blob; a lifecycle rule deletes it after 1 day (tools/setup/Deploy-PimAsBuiltJob.ps1).
     The document is the SAME one an admin downloads from the Manager (engine/_shared/PIM-AsBuilt.ps1 is the one generator).

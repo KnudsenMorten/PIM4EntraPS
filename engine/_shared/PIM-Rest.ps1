@@ -296,7 +296,7 @@ function Test-PimClientSecretAllowed {
   if (-not $PSBoundParameters.ContainsKey('SetupSecretSession')) { $SetupSecretSession = $global:PIM_SetupSecretSession }
   if (-not $PSBoundParameters.ContainsKey('RuntimeRole'))        { $RuntimeRole = "$($global:PIM_RuntimeRole)" }
   if (-not $PSBoundParameters.ContainsKey('Hosted'))             { $Hosted = ("$($env:PIM_HOSTED)".Trim() -eq '1') }
-  $tail = ' A client secret is accepted ONLY by the Invardia Support app''s setup sign-in (Connect-PimSetupRest); the PIM runtime runs as its managed identity or an SPN with a certificate (framework IDENTITY-TIERS-1 / SUPPORT-APP-1).'
+  $tail = ' A client secret is accepted ONLY by the Invardia Support app''s setup sign-in (Connect-PimSetupRest); the PIM runtime runs as its managed identity or an SPN with a certificate.'
   if ($Source -eq 'environment') { return @{ ok = $false; reason = ('a client secret in the process environment (AZURE_CLIENT_SECRET) is a runtime-container credential.' + $tail) } }
   if ("$RuntimeRole".Trim())     { return @{ ok = $false; reason = ("this process is the PIM $("$RuntimeRole".Trim()) (a runtime path)." + $tail) } }
   if ([bool]$Hosted)             { return @{ ok = $false; reason = ('this process is a hosted PIM container (PIM_HOSTED=1, a runtime path).' + $tail) } }
@@ -334,7 +334,7 @@ function Assert-PimRuntimeIdentity {
               setupMode = "$($global:PIM_SetupRestMode)"; setupSecretSession = $global:PIM_SetupSecretSession; ownIdentityGiven = [bool]$OwnIdentityGiven }
   $problems = @(Get-PimRuntimeIdentityProblem -Role $Role -Facts $facts)
   if ($problems.Count) {
-    throw ("REFUSED (IDENTITY-TIERS-1 / SUPPORT-APP-1): the PIM $Role runs as its own identity -- its managed identity or an SPN with a certificate -- never a client secret and never the setup / deploy identity. Found: " +
+    throw ("REFUSED: the PIM $Role runs as its own identity -- its managed identity or an SPN with a certificate -- never a client secret and never the setup / deploy identity. Found: " +
            ($problems -join '; ') + '. Remove the secret (and the AZURE_CLIENT_SECRET / PIM_ClientSecret setting) and run it as the managed identity or with a certificate.')
   }
   $global:PIM_RuntimeRole = $Role
@@ -1346,7 +1346,7 @@ function Test-PimAcaWriteApiRefusal {
   $v = if ("$Url" -match '(?i)[?&]api-version=([0-9]{4}-[0-9]{2}-[0-9]{2})') { $Matches[1] } else { '' }
   if ($v -and [string]::CompareOrdinal($v, $min) -ge 0) { return '' }
   $what = ("$Url" -replace '^.*/providers/', '') -replace '\?.*$', ''
-  return "REFUSED (ACA-WRITE-API-1): $("$Method".ToUpperInvariant()) $what at api-version '$v' -- a write of a Container Apps job or app needs api-version $min or newer (an older version drops the scale rule's identity, so the job stops starting)"
+  return "REFUSED: $("$Method".ToUpperInvariant()) $what at api-version '$v' -- a write of a Container Apps job or app needs api-version $min or newer (an older version drops the scale rule's identity, so the job stops starting)"
 }
 function Invoke-PimRest {
   [CmdletBinding()]
@@ -1453,6 +1453,8 @@ function Invoke-PimRest {
         throw "$Method $next -> HTTP $code : (no error body returned by the service)$hintText"
       }
     }
+    # PROGRESS-TICK-1: one more answered call / page of a guarded tick (in memory; PIM-JobLanes.ps1)
+    if ($global:PIM_LeaseHeartbeat -and (Get-Command Add-PimRunReadTick -ErrorAction SilentlyContinue)) { Add-PimRunReadTick }
     if (-not $All) { return $resp }
     if ($null -ne $resp.value) { foreach ($v in $resp.value) { $agg.Add($v) } } else { $agg.Add($resp) }
     $next = $null
@@ -1482,9 +1484,16 @@ function ConvertTo-PimSdkShape {
   }
 }
 
+function Get-PimGraphBase {
+  <# GRAPH-BETA-1: the ONE Microsoft Graph address of the engine -- beta. Tests\Test-PimGraphBeta.ps1 holds the list of the
+     v1.0 addresses still allowed in shipped code; that list may only shrink. #>
+  'https://graph.microsoft.com/beta'
+}
 function Invoke-PimGraph {
   param([string]$Method='GET',[Parameter(Mandatory)][string]$Path,[object]$Body,[switch]$All,[switch]$Beta,[hashtable]$Headers=@{},[switch]$UseManagedIdentity)
-  $base = if ($Beta) { 'https://graph.microsoft.com/beta' } else { 'https://graph.microsoft.com/v1.0' }
+  # GRAPH-BETA-1 (owner 2026-12-18: "use graph beta, so get all migrated over"): EVERY Graph call goes to beta. -Beta is kept so
+  # older callers still bind; it changes nothing any more. Get-PimGraphBase is the one place the address is written.
+  $base = Get-PimGraphBase
   $url = if ($Path -match '^https?://') { $Path } else { "$base$Path" }
   Invoke-PimRest -Method $Method -Url $url -Body $Body -Resource 'graph' -All:$All -Headers $Headers -UseManagedIdentity:$UseManagedIdentity
 }
@@ -1587,7 +1596,7 @@ function Invoke-PimGraphBatchGet {
     }
     $resp = $null
     $script:PimBatchStats.roundTrips++
-    try { $resp = Invoke-PimGraph -Method POST -Path 'https://graph.microsoft.com/v1.0/$batch' -Body @{ requests = $requests.ToArray() } } catch { $resp = $null }
+    try { $resp = Invoke-PimGraph -Method POST -Path 'https://graph.microsoft.com/beta/$batch' -Body @{ requests = $requests.ToArray() } } catch { $resp = $null }
     $subs = $null
     if ($null -ne $resp -and $resp.PSObject -and $resp.PSObject.Properties['responses']) { $subs = @($resp.responses) }
     if ($null -eq $subs) { return [pscustomobject]@{ pending = @(); maxRetryAfter = 0; batched = $false } }   # no batch support -> singles
@@ -1692,7 +1701,7 @@ function Get-PimArmActiveRoleAssignmentsViaArg {
     EVERY Azure RBAC role assignment visible to the engine identity, in ONE Azure Resource Graph query
     (POST /providers/Microsoft.ResourceGraph/resources, paged by $skipToken) -- management groups,
     subscriptions, resource groups and resources alike, with the role NAME joined in the same query.
-    REST only: no Az module (REQUIREMENTS 67.3). Throws when the query fails, so a caller can say so
+    REST only: no Az module (PIM 67.3). Throws when the query fails, so a caller can say so
     and fall back instead of rendering an empty list as "no assignments".
     Output: { Id; Name; Scope; PrincipalId; PrincipalType; RoleDefinitionId (GUID); RoleDefinitionName }.
     -Stream (100.31 SNAPSHOT-OOM, 2026-10-09): emit each row to the pipeline as its page arrives instead of returning
@@ -1858,7 +1867,7 @@ function Split-PimMailRecipients {
 function Get-PimAdminMailRecipientPlan {
   <#
     🔑 71.19 -- THE SPONSOR IS A DEPARTMENT, NOT A PERSON (operator, 2026-09-16: *"the logic is that an admin is linked
-    to a dept (sponsor) and the dept has owners ... change the code, as i think logic is wrong"*; REQUIREMENTS §62:
+    to a dept (sponsor) and the dept has owners ... change the code, as i think logic is wrong"*; §62:
     *"we dont add a manager on the person"*, *"whoever is the actual manager of the dept gets the emails, approvals
     etc"*, *"otherwise you are vulnerable for org changes"*).
 

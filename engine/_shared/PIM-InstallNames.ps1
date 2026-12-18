@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM-InstallNames.ps1 -- framework DOCS/REQUIREMENTS.md §12.11c NAMING (CR5) item 6, PIM REQUIREMENTS 100.149:
+  PIM-InstallNames.ps1 -- framework §12.11c NAMING (CR5) item 6, PIM 100.149:
   EVERY resource / identity name of THIS installation is read from ONE place, never from a literal in code, so the old
   names (every install today) and the standard ones (caj-pim-engine, caj-pim-updater, ... for NEW installs, and for an
   existing install after JOB-RENAME 3.0.68 -- web apps are never renamed) work side by side.

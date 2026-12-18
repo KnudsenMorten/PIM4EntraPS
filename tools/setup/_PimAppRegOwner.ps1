@@ -106,7 +106,7 @@ function Invoke-PimAppRegOwnerAdd {
         if ($p.action -eq 'present') { $r.readBack = $true; continue }
         if ($p.action -ne 'add') { [void]$probs.Add("'$($p.displayName)': $($p.reason)"); continue }
         if ($PlanOnly) { continue }
-        try { [void](& $Graph 'POST' "/applications/$($p.objectId)/owners/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$me" }); $r.added = $true }
+        try { [void](& $Graph 'POST' "/applications/$($p.objectId)/owners/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/beta/directoryObjects/$me" }); $r.added = $true }
         catch {
             $m = ((("$($_.Exception.Message)") -split "`n")[0]).Trim()
             if ($m -match '(?i)already exist') { $r.added = $true }

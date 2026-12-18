@@ -1,0 +1,42 @@
+{
+  "version": "3.1.100",
+  "date": "2026-12-18",
+  "type": "feature",
+  "summary": "Denied access now stays ended, PIM Manager warns when nobody is SuperAdmin, smaller tenants get a smaller engine, and updates use the right key vault.",
+  "new": [
+    {
+      "title": "A warning when nobody is SuperAdmin",
+      "text": "If PIM Manager finds no SuperAdmin in your directory, every page says so and tells you which setting to check and how to fix it."
+    },
+    {
+      "title": "A smaller engine for smaller tenants",
+      "text": "Installations with fewer than 15,000 users, groups and enterprise apps run the engine with 1 CPU and 2 GiB, which lowers the Azure cost. Larger installations keep the bigger size."
+    },
+    {
+      "title": "How the engine starts",
+      "text": "Get Started explains how the engine starts and when a job that has not run starts again, so you can see that nothing is missed."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Denied access stays ended",
+      "text": "When an extension is denied, the access ends on its date and PIM Manager does not give it again by itself. Only a PIM administrator can give it back, on My people."
+    },
+    {
+      "title": "The right key vault for updates",
+      "text": "At an installation with more than one key vault, image updates and the refresh of your own CA certificates use PIM Manager's own key vault, found by its Azure tags, never the first in a list."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "When more than one Log Analytics workspace is in reach, PIM Manager no longer takes the first one for SQL auditing. An image update warning now starts with the error code it got."
+    },
+    {
+      "title": "Support changes PIM cannot confirm",
+      "text": "When PIM Manager cannot confirm a change Invardia support saved, it holds the change and tells you to save it again."
+    },
+    {
+      "title": "A mail when support adds a person",
+      "text": "When Invardia support asks to add a person, a SuperAdmin of your installation approves it first by default. Your administrators get a mail with the ticket number."
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 100.68 (b) -- put the synthetic DEMO DATASET on the internal demo environment (-Enable), or remove it
+    PIM 100.68 (b) -- put the synthetic DEMO DATASET on the internal demo environment (-Enable), or remove it
     completely (-Disable). Plan by default; -Apply to change.
 
 .DESCRIPTION

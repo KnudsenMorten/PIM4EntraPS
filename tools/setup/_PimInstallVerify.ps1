@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  INSTALL-HARDEN-1 (PIM REQUIREMENTS §99, owner 2026-10-08) -- the PURE parts of the END-OF-INSTALL VERIFY and of the
+  INSTALL-HARDEN-1 (PIM §99, owner 2026-10-08) -- the PURE parts of the END-OF-INSTALL VERIFY and of the
   alert-recipient default. Offline-tested in tests/Test-PimInstallVerify.ps1.
 
 .DESCRIPTION
@@ -156,7 +156,7 @@ function ConvertTo-PimAlertingValue {
       event defaults ON, as the Manager does.
     #>
     param([AllowNull()]$Current, [string[]]$Recipients = @(),
-          [string[]]$EventCatalog = @('engine-failure', 'drift', 'expiring-access', 'break-glass', 'sessions-revoked', 'coverage', 'target-missing', 'pending-uncommitted', 'customer-ca-cert'))
+          [string[]]$EventCatalog = @('engine-failure', 'drift', 'expiring-access', 'break-glass', 'sessions-revoked', 'coverage', 'target-missing', 'pending-uncommitted', 'customer-ca-cert', 'sign-in-proof'))
     $cur = $Current
     if ($cur -is [string]) { try { $cur = $cur | ConvertFrom-Json } catch { $cur = $null } }
     $list = { param($v) @(@($v) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }

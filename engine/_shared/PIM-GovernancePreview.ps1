@@ -1,12 +1,12 @@
 # =============================================================================
 # PIM-GovernancePreview.ps1 -- "show the surface, safely OFF" preview gate for the
-# two governance features (REQUIREMENTS s27 approval-gated offboarding + revoke,
+# two governance features (PIM s27 approval-gated offboarding + revoke,
 # and s28 [L2] active-exemptions register on Template Rollout).
 #
 # WHY THIS EXISTS
 # ---------------
 # These two governance surfaces are SECURITY-SENSITIVE (automatic offboarding is
-# operator-PROHIBITED -- 2026-06-15 mass-disable incident, REQUIREMENTS s13/s22).
+# operator-PROHIBITED -- 2026-06-15 mass-disable incident, PIM s13/s22).
 # This gate lets the maintainer SEE both Manager surfaces in a *preview* state --
 # rendered + reachable, but clearly marked "preview -- disabled in Settings" and
 # INERT (no destructive endpoint may act) -- with each feature OFF BY DEFAULT.
@@ -31,7 +31,7 @@
 # WHERE IT LIVES: persisted under pim.Settings key 'GovernancePreview' via the
 # SAME Get-/Set-PimManagerSetting chokepoint every other Manager setting uses, so
 # the GUI boot-injected value == the value the endpoint guard reads (GUI state ==
-# actual behaviour -- the CLAUDE.md invariant). This file holds NO I/O: PURE
+# actual behaviour -- an invariant). This file holds NO I/O: PURE
 # resolver over a raw stored value, PS 5.1-safe (no ?./??, null-guarded,
 # IDictionary-vs-PSCustomObject dual reads).
 # =============================================================================

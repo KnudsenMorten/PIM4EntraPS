@@ -226,7 +226,7 @@ function New-PimRestAdminAccount {
   # the emails, apprvals etc ... otherwise you are vulnerable for org changes."
   # Accountability is carried by the DEPARTMENT, not by a person stamped onto the account:
   #     Owners  ->  SponsorUpn (Roles)  ->  the group's Department contact
-  # (DESIGN.md §1268/§1502, resolved by Get-PimDepartmentOwnerIndex + New-PimRoleGroupOwnerUpns).
+  # (resolved by Get-PimDepartmentOwnerIndex + New-PimRoleGroupOwnerUpns).
   # A directory `manager` link is a POINT-IN-TIME COPY of an org chart. The next reorg, transfer
   # or leaver leaves it pointing at someone who no longer has the authority -- and because it is
   # the link approvals and TAP mail would follow, it fails SILENTLY and it fails on a PRIVILEGED
@@ -237,7 +237,7 @@ function New-PimRestAdminAccount {
   # `ManagerEmail` is still read from the row and still used as a NOTIFICATION ADDRESS (the TAP
   # delivery target); what it must never do is become a directory relationship on the account.
   if ($managerEmail) {
-    Write-Verbose "  manager/`$ref deliberately NOT written for $upn (sponsor is the department, not a person -- BUG-141)"
+    Write-Verbose "  manager/`$ref deliberately NOT written for $upn (sponsor is the department, not a person)"
   }
 
   # 🔴 §70.15 LOG-16 (SEC): this used to hand the plaintext initial password to Write-PimAdminPassword -- which

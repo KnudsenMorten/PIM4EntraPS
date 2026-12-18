@@ -461,7 +461,7 @@ function Complete-PimJobCadenceRun {
 
 function Resolve-PimMspDownlinkSwitch {
     <#
-      🔴 GATE-1 (owner-approved 2026-10-09, PIM REQUIREMENTS §100.3) -- PURE. Does the 'msp.downlink' switch (Settings >
+      🔴 GATE-1 (owner-approved 2026-10-09, PIM §100.3) -- PURE. Does the 'msp.downlink' switch (Settings >
       Features & edition, pim.Settings 'FeatureGates' = { gates: { 'msp.downlink': bool } }) allow the REAL pull
       (downlink-job-entry.ps1) / publish (publish-job-entry.ps1)? It used to gate only the placeholder msp-pull tick job.
         * a STORED false (bool, or the text false/0/no/off) = OFF: no pull / no publish, recorded as 'held' with the reason;
@@ -569,7 +569,7 @@ function Get-PimPublishJobControlViewSql {
       REQ-Y (2026-09-19): the control view also carries the 'License' row -- the signed licence document, which is not a
       secret (anyone may verify it) -- because a managing tenant's publish job refuses without a Pro licence and this view is
       the only part of pim.Settings its identity may read. ManagerAccess and every other row stay out of reach.
-      REQUIREMENTS 77.20 (2026-09-21): and the 'DeploymentRings' row (the name + tag rule of each ring), which the producer
+      PIM 77.20 (2026-09-21): and the 'DeploymentRings' row (the name + tag rule of each ring), which the producer
       signs into the bundle -- configuration, not a secret, read the same way.
       §79.6 (2026-09-25): and the 'DownlinkIntents' row -- the withdrawals / renames / session revokes the operator
       authorised centrally, which the producer signs into the bundle. Keys, who and why; no secret. Without it the job
@@ -684,7 +684,7 @@ function Get-PimBaselinePublishedDefinitionEntities {
              'PIM-Definitions-Departments', 'PIM-Definitions-Processes', 'PIM-Definitions-Projects', 'PIM-Definitions-CrossOrg', 'PIM-Definitions')
 }
 function Get-PimBaselinePublishedEntities {
-    # REQUIREMENTS 68.6 row 35 + 71: admin definitions, tenant-scoped resource bindings and the AU definitions they need.
+    # PIM 68.6 row 35 + 71: admin definitions, tenant-scoped resource bindings and the AU definitions they need.
     return @(@('PIM-Assignments-Admins', 'PIM-Assignments-Groups', 'PIM-Assignments-Roles-Groups', 'Account-Definitions-Admins',
                'PIM-Assignments-Roles-AUs', 'PIM-Assignments-Azure-Resources', 'PIM-Assignments-Workloads', 'PIM-Definitions-AU') +
              @(Get-PimBaselinePublishedDefinitionEntities))

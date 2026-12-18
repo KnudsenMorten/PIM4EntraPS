@@ -3,7 +3,7 @@
 if (-not (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
 #Requires -Version 5.1
 # PIM-WarningOverrides.ps1 -- validator warning override / acknowledgement
-# POST-FILTER (REQUIREMENTS §11 "Warning override/acknowledge").
+# POST-FILTER (§11 "Warning override/acknowledge").
 #
 # WHY this is a post-filter and not a validator-core change:
 #   The validator (tools/pim-manager/_validator.ps1) produces the AUTHORITATIVE

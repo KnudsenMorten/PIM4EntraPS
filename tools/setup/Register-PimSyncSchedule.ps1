@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     PIM4EntraPS -- register the STANDALONE update on a VisualCron / Windows Task Scheduler
-    cadence. This is the unattended host for the update mechanism. (REQUIREMENTS sec.1/sec.6;
+    cadence. This is the unattended host for the update mechanism. (PIM sec.1/sec.6;
     "Update is SEPARATE from the PIM engine + job-scheduler", operator correction 2026-06-18.)
 
 .DESCRIPTION

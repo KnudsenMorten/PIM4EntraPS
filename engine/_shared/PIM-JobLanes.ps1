@@ -1,5 +1,5 @@
 <#
-  PIM4EntraPS -- job LANES: per-area locks instead of one tick-wide lease (REQUIREMENTS §95.2o, operator 2026-10-07).
+  PIM4EntraPS -- job LANES: per-area locks instead of one tick-wide lease (§95.2o, operator 2026-10-07).
 
   Measured on a customer environment 2026-10-07: the whole tick ran under ONE lease, so a 30-minute full reconcile made
   every 5-minute tick skip ("another runner holds the lease"), a "Run now" pressed meanwhile waited the whole time, and a
@@ -27,6 +27,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 $script:PimLocksSettingName      = 'SchedulerLocks'
 $script:PimLocksMemory           = $null     # in-memory lock document (one process: tests, a single local tick)
@@ -716,14 +717,85 @@ function ConvertTo-PimStallScopeId {
     return $s
 }
 
+function Get-PimRunProgressTickMinutes { <# PURE. LITERAL. PROGRESS-TICK-1: a loop that goes on writes its done / total every 3 minutes. #> return 3 }
+
+function Format-PimRunProgress {
+    <# PURE. PROGRESS-TICK-1: the step's own words, 'changes 161 of 266' / 'reads 412 done' (no total known = what it has done, never a
+       guessed total). Product words and numbers only. '' = nothing done yet. #>
+    param([AllowNull()][object]$Done, [AllowNull()][object]$Total = $null, [string]$Unit = 'changes')
+    $d = 0L; if (-not [long]::TryParse("$Done", [ref]$d) -or $d -le 0) { return '' }
+    $u = $(if ("$Unit" -eq 'reads') { 'reads' } else { 'changes' })
+    $t = 0L; if ($null -ne $Total -and [long]::TryParse("$Total", [ref]$t) -and $t -ge $d) { return "$u $d of $t" }
+    return "$u $d done"
+}
+
+function Set-PimRunProgress {
+    <#
+      PROGRESS-TICK-1 (framework UPDATE-SAFETY-1): a long loop says how far it is. Called once per item / per page; costs nothing
+      between two writes: the count is kept in memory and, every Get-PimRunProgressTickMinutes while it MOVES, written as 'progress' +
+      'progressUtc' on this run's locks and as one line in the run's own log. A loop shorter than that writes nothing. A count
+      that does not move writes nothing either, so the stall clock keeps counting.
+      -Unit changes: the items the engine applies (-Total known). -Unit reads: answered calls and pages (no total) -- left
+      out while the changes are moving, they say more. A no-op outside a guarded tick. Never throws. Returns $true when written.
+    #>
+    param([Parameter(Mandatory)][long]$Done, [AllowNull()][object]$Total = $null, [string]$Unit = 'changes', [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $hb = $global:PIM_LeaseHeartbeat
+        if ($null -eq $hb -or -not ($hb.PSObject.Properties['locks'] -and $hb.locks) -or -not "$($hb.owner)".Trim()) { return $false }
+        $now = $NowUtc.ToUniversalTime(); $every = [double](Get-PimRunProgressTickMinutes)
+        $p = $null; if ($hb.PSObject.Properties['progress']) { $p = $hb.progress }
+        if ($null -ne $p -and "$($p.unit)" -ne $Unit) {
+            if ($Unit -eq 'reads' -and ($now - $p.movedUtc).TotalMinutes -lt $every) { return $false }
+            $p = $null
+        }
+        if ($null -eq $p) { $p = [pscustomobject]@{ unit = $Unit; done = 0L; sinceUtc = $now; movedUtc = $now }; $hb | Add-Member -NotePropertyName progress -NotePropertyValue $p -Force }
+        if ($Done -le [long]$p.done) { return $false }
+        $p.done = $Done; $p.movedUtc = $now
+        if (($now - $p.sinceUtc).TotalMinutes -lt $every) { return $false }
+        $text = Format-PimRunProgress -Done $Done -Total $Total -Unit $Unit
+        if (-not $text) { return $false }
+        $p.sinceUtc = $now   # the next write in 3 minutes, also when this one fails (a busy store never slows the loop)
+        $owner = "$($hb.owner)"
+        $ok = Update-PimSchedulerLocks -Mutate {
+            param($m, $c)
+            $ch = $false
+            foreach ($k in @($m.Keys)) {
+                $l = $m[$k]
+                if ("$($l.owner)" -ne $owner) { continue }
+                $n = [ordered]@{}; foreach ($q in $l.PSObject.Properties) { $n[$q.Name] = $q.Value }
+                $n['progress'] = $text
+                $had = Get-PimNoProgressStamp $(if ($n.Contains('progressUtc')) { $n['progressUtc'] })
+                if ($null -eq $had -or $now -gt $had) { $n['progressUtc'] = $now.ToString('o') }
+                $m[$k] = [pscustomobject]$n; $ch = $true
+            }
+            return $ch
+        }
+        Write-Host ("  [progress] {0}{1}" -f $(if ($hb.PSObject.Properties['scope'] -and "$($hb.scope)") { "$($hb.scope): " } else { '' }), $text) -ForegroundColor DarkGray
+        return [bool]$ok
+    } catch { return $false }
+}
+
+function Add-PimRunReadTick {
+    <# PROGRESS-TICK-1: one more answered call / page of this tick (Invoke-PimRest). In memory; never throws. #>
+    param([datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $hb = $global:PIM_LeaseHeartbeat; if ($null -eq $hb) { return }
+        $n = 1L; if ($hb.PSObject.Properties['reads']) { $n = 1L + [long]$hb.reads }
+        $hb | Add-Member -NotePropertyName reads -NotePropertyValue $n -Force
+        [void](Set-PimRunProgress -Done $n -Unit 'reads' -NowUtc $NowUtc)
+    } catch { Write-Verbose "[progress] a read was not counted: $($_.Exception.Message)" }
+}
+
 function Set-PimRunCurrentScope {
     <#
       Called by the engine as it STARTS a scope (Invoke-PimEngine, after the scope gate). Records the scope's StepsOk id on
       this tick's locks ('scope') and in the in-memory heartbeat state -- written at once (one compare-and-set per scope
       change, not at the next renewal: a run that hangs right after a scope start must still name it). Not progress, not a
       renewal, never a stop. A no-op outside a guarded tick (no heartbeat state). Never throws.
+      TELEMETRY-SAME-1 (Pipeline progress): + when this scope started ('scopeStartedUtc') and how many of the run's scopes are
+      done (-Done / -Total: 'scopesDone' / 'scopesTotal'; -1 = not known, left out); the last scope's 'progress' is taken off.
     #>
-    param([AllowNull()][string]$Scope)
+    param([AllowNull()][string]$Scope, [int]$Done = -1, [int]$Total = -1, [datetime]$NowUtc = [datetime]::UtcNow)
     try {
         $hb = $global:PIM_LeaseHeartbeat
         if ($null -eq $hb -or -not ($hb.PSObject.Properties['locks'] -and $hb.locks) -or -not "$($hb.owner)".Trim()) { return $false }
@@ -739,13 +811,16 @@ function Set-PimRunCurrentScope {
                 $l = $m[$k]
                 if ("$($l.owner)" -ne $owner) { continue }
                 $n = [ordered]@{}; foreach ($p in $l.PSObject.Properties) { $n[$p.Name] = $p.Value }
-                $n['scope'] = $id
+                $n['scope'] = $id; $n['scopeStartedUtc'] = $NowUtc.ToUniversalTime().ToString('o')
+                foreach ($x in 'progress', 'scopesDone', 'scopesTotal') { if ($n.Contains($x)) { $n.Remove($x) } }
+                if ($Done -ge 0 -and $Total -ge $Done) { $n['scopesDone'] = $Done; $n['scopesTotal'] = $Total }
                 $m[$k] = [pscustomobject]$n; $ch = $true
             }
             return $ch
         }
         # the in-memory heartbeat state names it too (once it is on the locks)
         if ($ok) { $hb | Add-Member -NotePropertyName scope -NotePropertyValue $id -Force }
+        $hb | Add-Member -NotePropertyName progress -NotePropertyValue $null -Force; $hb | Add-Member -NotePropertyName reads -NotePropertyValue 0L -Force   # a new step counts from 0
         return [bool]$ok
     } catch { return $false }
 }
@@ -1362,7 +1437,7 @@ function Get-PimJobCancelTarget {
     param([Parameter(Mandatory)][string]$Name, [object[]]$History = @(), [string]$TickJobId = '')
     $out = [ordered]@{ ok = $false; code = ''; message = ''; run = $null; execution = ''; jobId = ''; jobName = '' }
     $running = @(@($History) | Where-Object { $_ -and "$($_.name)" -eq "$Name" -and "$($_.status)" -eq 'running' -and -not "$($_.finishedUtc)".Trim() } |
-        Sort-Object { "$($_.startedUtc)" } -Descending)
+        Sort-Object { Get-PimTimeSortKey $_.startedUtc } -Descending)
     if (-not $running.Count) { $out.code = 'not-running'; $out.message = "Nothing is running for $Name right now."; return [pscustomobject]$out }
     $run = $running[0]; $out.run = $run
     $exec = if ($run.PSObject.Properties['execution']) { "$($run.execution)".Trim() } else { '' }

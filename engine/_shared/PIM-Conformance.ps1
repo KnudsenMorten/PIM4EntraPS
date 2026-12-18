@@ -313,7 +313,7 @@ function Get-PimActiveExemptionKeys {
 }
 
 # --- exemption REGISTER (PURE) --------------------------------------------------
-# REQUIREMENTS.md s28 [L2]: exemptions must not be write-only. This builds a
+# PIM s28 [L2]: exemptions must not be write-only. This builds a
 # reviewable list of every stored exemption WITH its per-row state (Active /
 # Expiring / Expired / Invalid), days-remaining and a stable revoke key, so the
 # Manager can show an active-exemptions register and let an operator revoke one
@@ -771,7 +771,7 @@ function Get-PimScopeConformance {
     return [pscustomobject]@{ TenantId = $TenantId; Rows = $rows.ToArray(); Counts = $counts }
 }
 
-# --- FLEET conformance matrix (PURE) -- REQUIREMENTS.md s28 [H8] ----------------
+# --- FLEET conformance matrix (PURE) -- PIM s28 [H8] ----------------
 # The single-tenant cores above answer "how far behind is THIS tenant?". An MSP runs
 # MANY tenants against ONE central set of approved templates and needs the cross-fleet
 # view: one matrix of tenants x templates, each cell carrying behind-by-N + a status,
@@ -915,7 +915,7 @@ function Get-PimFleetConformance {
     }
 }
 
-# --- RING-WIDE rollout plan (PURE) -- REQUIREMENTS.md s28 [H8] ------------------
+# --- RING-WIDE rollout plan (PURE) -- PIM s28 [H8] ------------------
 # "Ring-wide deploy" view: for ONE approved template, which tenants would a deploy to
 # a chosen ring touch, and where does each stand? A deploy to ring R reaches every
 # tenant whose rollout ring is <= R (tenantRing <= entryRing is the per-entry rule, §77.20;

@@ -19,6 +19,36 @@
 # direction explicitly rather than inheriting whatever a failed parse left behind.
 # ---------------------------------------------------------------------------
 
+function Get-PimTimeSortKey {
+    <#
+      PURE. YEAR-END-ORDER-1 (3.1.97): a time as text that SORTS as a time ('yyyy-MM-ddTHH:mm:ss.fffffff', UTC); '' when it is
+      none. Use it wherever times are sorted, compared or pruned. A time read back from the store is a [datetime]
+      (PowerShell 7's ConvertFrom-Json), and "$(...)" of that is MM/dd/yyyy: on 1 January every time of December sorted as
+      newer, and a full run history threw the new year's runs away. Reads every form the stores hold -- a [datetime], ISO text,
+      and that MM/dd/yyyy text -- so nothing stored has to be rewritten.
+    #>
+    param([AllowNull()][object]$Value)
+    $t = Get-PimUtcStamp $Value
+    if ($null -eq $t) { return '' }
+    return $t.ToString('yyyy-MM-ddTHH:mm:ss.fffffff', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-PimReviewTimeKey {
+    <#
+      PURE. YEAR-END-ORDER-1 (3.1.99): where one access review belongs in time, as a Get-PimTimeSortKey text: its own start, else
+      its closing, else its due date. '' when none of the three can be read. -Found: then the moment the review job found it that
+      way (noDateFoundUtc), so a review that started after that decides again.
+    #>
+    param([AllowNull()][object]$Review, [switch]$Found)
+    if ($null -eq $Review) { return '' }
+    foreach ($n in @('startedUtc', 'closedUtc', 'dueUtc') + $(if ($Found) { @('noDateFoundUtc') } else { @() })) {
+        $v = if ($Review -is [System.Collections.IDictionary]) { if ($Review.Contains($n)) { $Review[$n] } else { $null } } elseif ($Review.PSObject.Properties[$n]) { $Review.PSObject.Properties[$n].Value } else { $null }
+        $k = Get-PimTimeSortKey $v
+        if ($k) { return $k }
+    }
+    return ''
+}
+
 function Get-PimUtcStamp {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline)][AllowNull()][object]$Value)

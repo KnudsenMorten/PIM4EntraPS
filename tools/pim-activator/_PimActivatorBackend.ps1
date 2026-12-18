@@ -20,14 +20,14 @@ function Get-PaGraphAccessToken {
     $script:PaGraphToken
 }
 
-# "https://graph.microsoft.com/v1.0/<path>" (or beta) from a v1.0/beta-relative path; absolute URLs (an
+# "https://graph.microsoft.com/beta/<path>" from a relative path (GRAPH-BETA-1); absolute URLs (an
 # @odata.nextLink) pass through, "v1.0/..." / "beta/..." prefixes are honoured.
 function Resolve-PaGraphUri {
     param([Parameter(Mandatory)][string]$Path, [switch]$Beta)
     if ($Path -match '^https?://') { return $Path }
     $rel = $Path.TrimStart('/')
     if ($rel -match '^(v1\.0|beta)/') { return "https://graph.microsoft.com/$rel" }
-    $ver = if ($Beta) { 'beta' } else { 'v1.0' }
+    $ver = 'beta'   # GRAPH-BETA-1: every Graph call is beta; -Beta changes nothing any more (an explicit 'v1.0/...' path is still honoured)
     "https://graph.microsoft.com/$ver/$rel"
 }
 
@@ -183,6 +183,7 @@ function Set-PaOauth2Grant {
     } else {
         Invoke-PaGraph -Method POST -Path '/oauth2PermissionGrants' -Body @{
             clientId = $ClientSpId; consentType = 'AllPrincipals'; resourceId = $ResourceSpId; scope = $Scope
+            startTime = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); expiryTime = '2299-12-31T00:00:00Z'   # GRAPH-BETA-1: Graph beta REQUIRES startTime + expiryTime on a grant create (400 "Missing property: expiryTime", test tenant 2026-12-18; Learn beta: "ignored, but a value is required") -- far future, as the grant never ends
         } | Out-Null
         Write-Host "  created new $Label consent grant" -ForegroundColor DarkGray
     }

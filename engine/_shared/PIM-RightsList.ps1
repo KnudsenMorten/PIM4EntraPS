@@ -21,8 +21,7 @@
         is in the list for that identity, and nothing else.
       * Out of this file by the format: SQL, Exchange RBAC, group memberships, ownership, federated credentials.
         The Invardia Support app holds NO standing membership of PIM's SQL admin group (framework SECAUDIT-1a; the d7a324be
-        standing membership of 2026-12-01 is SUPERSEDED, owner 2026-12-04 "all must folow the framework"): SQL admin only
-        just-in-time, opened by a setup-level support session and fully removed at its close. PIM declares no such row.
+        standing membership of 2026-12-01 is SUPERSEDED, owner 2026-12-04 "all must folow the framework"): database admin rights of its own while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). PIM declares no such row.
 
     PURE: no network, no Azure, no Graph. ASCII only; PS 5.1 + 7; no modules. The JSON is written by its own serializer
     (fixed key order, 2-space indent, LF), so the same input gives byte-identical output on 5.1 and 7.
@@ -291,7 +290,7 @@ function Get-PimRightsListExtraFeatureKeys {
         # Invardia 2026-11-10 (RIGHTS-LIVE-1): an install that pulls with a SHARED registry identity gives its workload
         # identities no AcrPull of their own -- 'always' made that a false MISSING. The heartbeat reports this key (RIGHTS-1.8,
         # optionalComponents): on = the identity pulls with its own AcrPull. Downlink / publish / requests keep their own feature.
-        'own-registry-pull' = 'The identity pulls its image from the install''s registry with its OWN AcrPull (not a shared registry identity); reported on the heartbeat as an optional component (RIGHTS-1.8).'
+        'own-registry-pull' = 'The identity pulls its image from the install''s registry with its OWN AcrPull (not a shared registry identity); reported on the heartbeat as an optional component.'
         # SEC-10 (framework 4 "secrets in Key Vault only"; Invardia ruling 2026-11-11): on once the install's secrets were moved to
         # Key Vault references (tools\setup\Move-PimSecretsToKeyVault.ps1) -- before that no identity holds the right.
         'secrets-in-keyvault' = 'The install''s secrets were moved into its own Key Vault (Move-PimSecretsToKeyVault.ps1): the apps and jobs read them as Key Vault references with their own identity. Not a catalog gate -- the setup step keyvault-secrets-only reports it.'
@@ -343,7 +342,7 @@ function Get-PimRightsAzureTable {
         # admin that is a member (eligible or active) of a role-assignable group -- its accountEnabled needs this role
         (& $r 'engine' 'privileged-authentication-administrator@tenant' 'entra-directory-role' 'Privileged Authentication Administrator' $paa 'tenant' 'directory scope / (active, permanent); the built-in role is only assigned, never changed' 'always' '' 'Disable and re-enable admin accounts that are members of role-assignable groups (Entra protects them; needed for RFA and offboarding)' 'tools\setup\_PimSetupShared.ps1 $script:PimEngineDirectoryRoles / Grant-PimEngineDirectoryRoles (Setup-PimContainers.ps1, Initialize-PimHostingAccess.ps1); the fix: tools\setup\Grant-PimEnginePermissions.ps1 -DirectoryRoles')
         # ---- web (the web app's identity)
-        (& $r 'web' 'reader@install-rg' 'azure-rbac' 'Reader' $reader 'install-rg' 'the PIM resource group only (never the subscription)' 'always' '' 'The System Documentation reads the installation''s own architecture' 'tools\setup\_PimSetupShared.ps1 Get-PimManagerRgReaderScope / Grant-PimManagerRgReader (PIM 100.22 b, RIGHTS-1 B)')
+        (& $r 'web' 'reader@install-rg' 'azure-rbac' 'Reader' $reader 'install-rg' 'the PIM resource group only (never the subscription)' 'always' '' 'The System Documentation reads the installation''s own architecture' 'tools\setup\_PimSetupShared.ps1 Get-PimManagerRgReaderScope / Grant-PimManagerRgReader')
         # SECURE-WEB-1 (framework 12.11f, 2026-11-14): the web identity holds NO job right any more (it was 'Container Apps Jobs
         # Operator' on the engine job: a job start accepts a container override, so the internet-facing app could run a command
         # as the engine). Commit / Run now wait for the next scheduled start of the engine job.
@@ -355,10 +354,10 @@ function Get-PimRightsAzureTable {
         (& $r 'web' 'storage-blob-data-contributor@token-store-container' 'azure-rbac' 'Storage Blob Data Contributor' $sbdc 'resource' 'the token-store container pim-auth-tokens in the install''s storage account only (not the account)' 'always' '' 'Microsoft''s built-in sign-in in front of the web app keeps its sign-in tokens there (the token store)' 'tools\setup\Set-PimManagerEasyAuth.ps1 (the token store: Storage Blob Data Contributor on the container pim-auth-tokens)')
         (& $r 'web' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'own-registry-pull' 'Pulls the web app image' 'tools\setup\Setup-PimContainers.ps1 (AcrPull per workload identity)')
         # ---- updater (the update job's identity)
-        (& $r 'updater' 'contributor@install-rg' 'azure-rbac' 'Contributor' $contrib 'install-rg' 'the PIM resource group only; also on the registry itself when it lives in another resource group' 'always' '' 'Rolls the web app and the jobs to the approved image and builds it in the registry; after a healthy update deletes the images older than the previous release from the install''s own registry (IMAGE-PRUNE); after the roll reads the web identity''s role assignments for its trim (WEB-TRIM-1) -- it removes none with this role (Contributor cannot delete a role assignment), they are reported. Stops a job run that has hung (no progress for a long time) so it does not block the job; also before an update.' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
+        (& $r 'updater' 'contributor@install-rg' 'azure-rbac' 'Contributor' $contrib 'install-rg' 'the PIM resource group only; also on the registry itself when it lives in another resource group' 'always' '' 'Rolls the web app and the jobs to the approved image and builds it in the registry; after a healthy update deletes the images older than the previous release from the install''s own registry (IMAGE-PRUNE); after the roll reads the web identity''s role assignments for its trim -- it removes none with this role (Contributor cannot delete a role assignment), they are reported. Stops a job run that has hung (no progress for a long time) so it does not block the job; also before an update.' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
         (& $r 'updater' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'own-registry-pull' 'Pulls its own image' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
         # ---- downlink (the managed-tenant pull job's identity)
-        (& $r 'downlink' 'reader@downlink-job' 'azure-rbac' 'Reader' $reader 'resource' 'the pull job itself' 'feature' 'msp.downlink' 'Reads the status of its own earlier runs (cadence gate)' 'tools\setup\Deploy-PimDownlinkJob.ps1 (framework 12.24 / PIM 100.166 a), engine\_shared\PIM-JobSelfId.ps1')
+        (& $r 'downlink' 'reader@downlink-job' 'azure-rbac' 'Reader' $reader 'resource' 'the pull job itself' 'feature' 'msp.downlink' 'Reads the status of its own earlier runs (cadence gate)' 'tools\setup\Deploy-PimDownlinkJob.ps1, engine\_shared\PIM-JobSelfId.ps1')
         (& $r 'downlink' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'msp.downlink' 'Pulls the engine image' 'tools\setup\Deploy-PimDownlinkJob.ps1 (post-create grant)')
         # ---- publish (the managing tenant's baseline publish job's identity)
         (& $r 'publish' 'storage-blob-data-contributor@bundle-container' 'azure-rbac' 'Storage Blob Data Contributor' $sbdc 'resource' 'the bundle container only (not the account)' 'feature' 'msp.downlink' 'Writes the signed baseline bundle' 'engine\msp\PIM-BaselinePublish.ps1 Get-PimBaselinePublishJobGrants')
@@ -384,6 +383,15 @@ function Get-PimRightsAzureTable {
         (& $r 'events' 'acrpull@build-registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'PIM''s own build registry (in PIM''s build resource group) only' 'always' '' 'Pulls the events job''s own image' 'internal\ops\jobs\PIM-OpsJobs.ps1 (the job''s registries entry names its own identity); internal\ops\jobs\Deploy-PimOpsJobs.ps1 -AcrPullGranted (granted by Invardia)')
         (& $r 'events' 'storage-queue-data-message-processor@wake-queue' 'azure-rbac' 'Storage Queue Data Message Processor' '8a0f0c08-91a1-4084-bc3d-661d67233fed' 'resource' 'its own wake queue events-pim-manager in Invardia''s queue account only' 'always' '' 'Takes its wake messages off its own queue at the start of every run (GET + DELETE)' 'internal\ops\jobs\PIM-OpsJobs.ps1 Invoke-PimOpsWakeConsume / Get-PimOpsWakeQueue -Job events (granted by Invardia)')
         (& $r 'events' 'storage-queue-data-reader@wake-queue' 'azure-rbac' 'Storage Queue Data Reader' '19e7f393-937e-4f77-808e-94535e297925' 'resource' 'its own wake queue events-pim-manager in Invardia''s queue account only' 'always' '' 'The platform counts its wake messages with the job''s own identity (Event trigger) to start it' 'internal\ops\jobs\PIM-OpsJobs.ps1 Get-PimOpsWakeTrigger -Job events (the azure-queue rule''s identity; granted by Invardia)')
+        # ---- WATCH-JOB-1 / RECURRING-VALUE-1 (3.1.97; owner yes 2026-11-29 for the watch jobs "with their rights and small cost",
+        # back office decision 3c3e8e43 "watch job like SI's (id-pim-watch, rights rows first)"): PIM's monthly deprecation watch
+        # caj-pim-watch runs in Invardia's environment as its OWN identity id-pim-watch (PIM's build resource group). READ ONLY: it
+        # proposes, it never applies. PIM grants it NOTHING: Invardia creates the identity and grants these rights. Its app role on
+        # Invardia's API (Invardia.Watch.pim-manager, WATCH-ROLE-1: POST /api/tasks only) is not a kind of this format, like the
+        # roles of image-patch / events above. No Graph role, no directory role, no Key Vault, no SQL, no customer install.
+        (& $r 'watch' 'acrpull@build-registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'PIM''s own build registry (in PIM''s build resource group) only' 'always' '' 'Pulls the watch job''s own image (the ops jobs image)' 'internal\ops\jobs\PIM-WatchJob.ps1 Get-PimWatchJobPlan (the job''s registries entry names its own identity; granted by Invardia)')
+        (& $r 'watch' 'cognitive-services-openai-user@invardia-openai' 'azure-rbac' 'Cognitive Services OpenAI User' '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd' 'resource' 'Invardia''s shared Azure OpenAI account only' 'always' '' 'The two AI readings of each new retirement notice (deployment chat, keyless)' 'internal\ops\jobs\PIM-WatchJob.ps1 Invoke-PimWatchClassify (granted by Invardia)')
+        (& $r 'watch' 'storage-blob-data-contributor@watch-state' 'azure-rbac' 'Storage Blob Data Contributor' $sbdc 'resource' 'the ONE blob container pim-watch that keeps the job''s own state, not the account' 'always' '' 'Keeps what the job saw, the task not yet confirmed and the record of each month' 'internal\ops\jobs\PIM-WatchJob.ps1 Read-PimWatchBlob / Write-PimWatchBlob (granted by Invardia)')
         # ---- pull (the install's image-pull identity id-pim-pull; id-pim-<token> at an existing install) -- NAMING-PROGRAMME-1:
         # AcrPull on the install's own registry is its ONLY right (it is never a SQL admin group member, never Reader on a job,
         # never a database user: Invardia-agreed 2026-12-12)
@@ -406,10 +414,11 @@ function Get-PimRightsAzureTable {
         $rows += (& $r $id.role 'key-vault-secrets-user@install-vault' 'azure-rbac' (Get-PimSkvRoleName) (Get-PimSkvRoleId) 'resource' 'the install''s own Key Vault' 'feature' (Get-PimSkvFeatureKey) 'Reads its own secrets as Key Vault references (once they were moved into the install''s Key Vault)' 'tools\setup\Move-PimSecretsToKeyVault.ps1 (engine\_shared\PIM-SecretsToKeyVault.ps1 Invoke-PimSkvGrant; Get-PimSkvReaderRoles)')
     }
     # SEC-10 (Invardia decision 2026-11-11): the WRITER -- the install's own updater writes the moved secrets inside its update run
-    # (Invoke-PimSkvUpdaterStep); granted once by the Support-app step (Move-PimSecretsToKeyVault.ps1 -GrantOnly), never by itself
+    # (Invoke-PimSkvUpdaterStep); granted once by the Support-app step (Move-PimSecretsToKeyVault.ps1 -GrantOnly), never by itself.
+    # ALWAYS from 3.1.94 on (Invardia 2026-12-15; owner decision b8d8bc2c): no longer tied to the feature secrets-in-keyvault
     $wr = @($cat | Where-Object { $_.codeRole -eq (Get-PimSkvWriterRole) })[0]
     if (-not $wr) { throw "Get-PimSkvWriterRole names '$(Get-PimSkvWriterRole)', which is no identity of the rights list" }
-    $rows += (& $r $wr.role 'key-vault-secrets-officer@install-vault' 'azure-rbac' (Get-PimSkvOfficerRoleName) (Get-PimSkvOfficerRoleId) 'resource' 'the install''s own Key Vault' 'feature' (Get-PimSkvFeatureKey) 'Writes the install''s secrets into its own Key Vault and switches the apps and jobs to Key Vault references (the update run''s secrets step), and the one copy of the install key the image update job reads, removed with that job; granted once by the Support app' 'engine\_shared\PIM-SecretsToKeyVault.ps1 Invoke-PimSkvUpdaterStep (tools\pim-engine\update-job-entry.ps1 step 2f-ter); granted by tools\setup\Move-PimSecretsToKeyVault.ps1 -GrantOnly')
+    $rows += (& $r $wr.role 'key-vault-secrets-officer@install-vault' 'azure-rbac' (Get-PimSkvOfficerRoleName) (Get-PimSkvOfficerRoleId) 'resource' 'the install''s own Key Vault' 'always' '' 'Writes the install''s secrets into its own Key Vault and switches the apps and jobs to Key Vault references (the update run''s secrets step), and the one copy of the install key the image update job reads, removed with that job; granted by setup at a new install, once by the Support app at an existing one' 'engine\_shared\PIM-SecretsToKeyVault.ps1 Invoke-PimSkvUpdaterStep (tools\pim-engine\update-job-entry.ps1 step 2f-ter); granted by tools\setup\_PimInstallKeyVault.ps1 Invoke-PimInstallUpdaterVaultRight (a new install) or tools\setup\Move-PimSecretsToKeyVault.ps1 -GrantOnly')
     # CUSTOMER-TRUST-LAYER-1 (Invardia ruling 2026-12-09; a NEW RIGHT, owner-approved 1b081f4f, 2026-12-09): Key Vault
     # Secrets User on the ONE vault item customer-trust-ca (never the vault) for each JOB identity that reads the customer CA
     # layer's Key Vault reference -- only while the layer is set up (tools\setup\Set-PimCustomerTrustCa.ps1 gives it, -Remove takes
@@ -486,6 +495,8 @@ function Get-PimRightsIdentityCatalog {
         [ordered]@{ role = 'docs';     codeRole = 'asbuilt';  oldNames = @('id-pim-asbuilt');  graph = '';         when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install' }
         [ordered]@{ role = 'image-patch';   codeRole = 'image-patch';   oldNames = @();        graph = '';              when = 'always';  featureKey = '';          internetFacing = $false; placement = 'invardia-build' }
         [ordered]@{ role = 'events';        codeRole = 'events';        oldNames = @();        graph = '';              when = 'always';  featureKey = '';          internetFacing = $false; placement = 'invardia-build' }
+        # WATCH-JOB-1 (3.1.97, decision 3c3e8e43): the monthly deprecation watch caj-pim-watch, its own identity id-pim-watch
+        [ordered]@{ role = 'watch';         codeRole = 'watch';         oldNames = @();        graph = '';              when = 'always';  featureKey = '';          internetFacing = $false; placement = 'invardia-build' }
         [ordered]@{ role = 'hybrid-worker'; codeRole = 'hybrid-worker'; oldNames = @();        graph = 'hybrid-worker'; when = 'feature'; featureKey = 'hybrid.ad'; internetFacing = $false; placement = 'hybrid-server' }
         # NAMING-PROGRAMME-1 (framework naming-standard.json roles 'pull' / 'sqlsetup', Invardia 2026-12-12; PERMISSIONS-DECLARED-1):
         # the install's two SHARED user-assigned identities, created by the hosting prerequisites (tools\setup\
@@ -529,6 +540,13 @@ function Get-PimRightsOutOfFormatRows {
                     when = 'always'; featureKey = ''
                     feature = 'Reads the installed support SQL version (a constant SHA-256) to report the setup step support-sql (ok / differs / missing) and refresh older support objects'
                     source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitInstallBatches (GRANT to pim_updater; any other grantee taken back)' }
+        # UPDATER-REVOKE-GRANT-IN-SETUP-1 (3.1.97, owner decision 4d0824ec, 2026-12-15): EXECUTE on the ONE signed revoke procedure,
+        # granted by the same support SQL step to the updater's role pim_updater -- never db_owner, never usp_SupportGrant.
+        [ordered]@{ identity = 'updater'; key = 'execute@support-revoke'; kind = 'sql'; role = 'EXECUTE on [pimsupport].[usp_SupportRevoke]'
+                    scope = 'the install''s PIM database (PimPlatform), that one procedure only'
+                    when = 'always'; featureKey = ''
+                    feature = 'Takes back time-limited support access whose end has passed, on every updater run (the 15-minute check too)'
+                    source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitInstallBatches (GRANT to pim_updater, Get-PimSupportJitExecuteGrants)' }
         # PRIVATE-SUPPORT-READ-1 point 3 (owner decision 15f4b90b): the read identity's database user id-pim-support-read and its
         # EXACT rights (engine\_shared\PIM-SupportQueryDeploy.ps1 Get-PimSupportQueryReaderGrants, read back by the database job)
         [ordered]@{ identity = 'support-read'; key = 'select-execute@pimsupportread'; kind = 'sql'; role = 'database user id-pim-support-read: SELECT on the pimsupportread views + EXECUTE on pimsupportread.usp_SupportQueryJournal'

@@ -421,12 +421,12 @@
         }
       },
       "info": {
-        "what": "Runs the install-key job every 6 hours. When this install has a Pro licence for this tenant and no Invardia install key yet, it claims one by sending Invardia the licence file and this tenant's id. The key lets the nightly update take signed Pro releases from Invardia, for its ring, when the update job is deployed with Invardia as its source.",
+        "what": "Lets PIM Manager install new versions from Invardia, Community as well as Pro. With a Pro licence it also claims the install key that those updates need, by sending Invardia the licence file and this tenant's id.",
         "enabled": "On the next 6-hour run, if no key is held, PIM Manager claims one and shows the result under Settings > Licence. Each update is installed only after its signature, release number and archive checksum are checked. A release that asks for a manual step is held. The Invardia support link then also travels with this key.",
-        "disabled": "No install key is claimed. This switch does not stop updates for an install that already holds a key and whose update job uses Invardia. That is decided when the update job is deployed.",
-        "risk": "When on, it sends your licence file and tenant id to invardia.com. A refused claim (key already exists, licence refused) is not retried until the licence changes. Reversible: switching it off stops new claims. A key already claimed stays and keeps working.",
-        "requires": "A Pro licence for this tenant (without one nothing is sent). SuperAdmin to change it. 'Scheduled jobs' on. The update job deployed with Invardia as its update source. Outbound HTTPS to invardia.com.",
-        "recommended": "On for Pro installs that take updates from Invardia. It has no effect on a Community install.",
+        "disabled": "Off = no new feature version is installed. Security updates always install. No install key is claimed. The Updates page shows which version is available. An update that has already started is finished. Microsoft image updates and health checks go on. An off that was stored under the earlier text of this switch counts only once it is set again here: until then this page shows it as 'not set under the current text'.",
+        "risk": "When on, it sends your licence file and tenant id to invardia.com. A refused claim (key already exists, licence refused) is not retried until the licence changes. When off, fixes in new feature versions are not installed either; security updates still are. Reversible: switch it on and the next nightly run installs the available version.",
+        "requires": "Free (Community) and Pro. SuperAdmin to change it. 'Scheduled jobs' on. The update job deployed with Invardia as its update source. Outbound HTTPS to invardia.com.",
+        "recommended": "On. Switch it off only for a short, deliberate pause.",
         "docUrl": "https://invardia.com/docs/pim/settings/FeatureGates.updates.invardia/"
       }
     },
@@ -540,7 +540,7 @@
       "info": {
         "what": "The master switch for the scheduler. Every scheduled job checks it before it runs: engine reconcile runs, the change queue, discovery, digests and reminders, access-request handling, licence checks and requests, the Invardia support link, hybrid AD jobs and the rest. It applies from the next scheduler run.",
         "enabled": "Jobs run on the cadence shown on the Job schedule page. The engine reconciles your definitions into the tenant, which creates, updates and removes accounts, groups and assignments.",
-        "disabled": "Every scheduled job is recorded as 'skipped' with status ok, and nothing runs. The engine does not reconcile, no reminders or digests are sent, access windows are not ended, and licence requests stop.",
+        "disabled": "Every scheduled job is recorded as 'skipped' with status ok, and nothing runs. The engine does not reconcile, no reminders or digests are sent, access windows are not ended, and licence requests stop. New feature versions of PIM Manager are not installed either; security updates always install.",
         "risk": "Switching it on lets the engine write to your tenant on a schedule. Switching it off makes the environment inert while every job still looks green, so missing work (an account not created, an access window not closed) goes unnoticed. Reversible: switch it on and the next scheduler run resumes. Work skipped in between is caught up by the next reconcile.",
         "requires": "Free (Community) and Pro. SuperAdmin to change it. 'Request the licence from Invardia automatically', 'Pro updates from Invardia' and 'Invardia support link' all depend on it.",
         "recommended": "On. Switch it off only for a short, deliberate pause, such as while restoring a configuration backup.",
@@ -1089,6 +1089,26 @@
         "requires": "SuperAdmin role to change; every signed-in role can read it. Free (Community) and Pro.",
         "recommended": "Set it on every environment, e.g. Production and Test (EU), so nobody acts in the wrong one by mistake.",
         "docUrl": "https://invardia.com/docs/pim/settings/EnvironmentName/"
+      }
+    },
+    {
+      "key": "NumberFormatDefault",
+      "label": "Number format (default for everyone)",
+      "where": "Settings > Naming & accounts > Number format (default for everyone)",
+      "route": "/api/settings/number-format",
+      "type": "choice",
+      "default": "Automatic (each browser's language)",
+      "feature": "",
+      "confirmOn": false,
+      "confirmOff": false,
+      "info": {
+        "what": "How numbers (counts, sizes, durations) are written on the pages for people who have not chosen their own format at the top of the page.",
+        "enabled": "When a format is chosen: every person without a choice of their own sees numbers in it the next time a page is loaded. A person's own choice always wins, in that browser.",
+        "disabled": "At the default, Automatic: the language of each browser decides. An English browser on a Danish PC then shows 1,234.5; choose Danish to show 1.234,5.",
+        "risk": "None. Only how numbers look changes. Dates stay yyyy-MM-dd HH:mm, and exports keep plain numbers. Reversible at any time.",
+        "requires": "SuperAdmin role to change; every signed-in role can read it. Free (Community) and Pro.",
+        "recommended": "The format most of your admins read, for example Danish for a Danish team.",
+        "docUrl": "https://invardia.com/docs/pim/settings/NumberFormatDefault/"
       }
     },
     {
@@ -2945,17 +2965,17 @@
         "off": {
           "tone": "lessSafe",
           "title": "Stop renewing access by default?",
-          "body": "When off, access that has no renewal choice of its own ends on its end date.",
-          "note": "Note: many people can lose access on their end dates without anyone acting."
+          "body": "When off, access without its own choice is not renewed: it ends, and PIM gives it again while its line says Assign.",
+          "note": "Note: between the end and the next run, the person is without the access."
         }
       },
       "info": {
         "what": "What a blank AutoExtend cell on a delegation row means. Who decides an extension, first match wins: an access review outcome (Keep extends, Remove does not), then an owner's Deny of that exact end date, then the row's own TRUE / FALSE, and only then this default.",
         "enabled": "When on: a row with a blank AutoExtend value is renewed by the engine before it ends, like a row set to TRUE, unless a review or an owner says otherwise. Silence means extend.",
-        "disabled": "When off: a row with a blank AutoExtend value is NOT renewed. On its end date the membership or role assignment simply ends in your tenant, and the person loses that access.",
-        "risk": "Switching it off can make many people lose access on their end dates without anyone acting -- every row created without an explicit AutoExtend value is affected. Reversible: switch it back on; the next engine run renews what is still live, but an assignment that already ended is only recreated by the engine's normal reconcile of the row.",
+        "disabled": "When off: a row with a blank AutoExtend value is NOT renewed. On its end date the membership or role assignment ends in your tenant. PIM gives it again on a later run as long as the line says Assign; set the line to Remove to take the access away.",
+        "risk": "Switching it off makes access end on its date and be given again by a later run -- every row created without an explicit AutoExtend value is affected, and the person is without the access in between. Reversible: switch it back on; the next engine run renews what is still live.",
         "requires": "SuperAdmin to change it. Free (Community) and Pro. Works together with the lead time above and with access reviews and owner decisions on the same page.",
-        "recommended": "Keep it on, and use explicit AutoExtend=FALSE on rows (or an owner Deny) for access that must end.",
+        "recommended": "Keep it on. For access that must end: an owner or administrator presses Deny, or the line is set to Remove.",
         "docUrl": "https://invardia.com/docs/pim/settings/AutoExtend.DefaultOn/"
       }
     },

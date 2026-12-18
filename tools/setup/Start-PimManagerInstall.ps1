@@ -154,7 +154,9 @@ param(
     [scriptblock]$GetInstallToken,
     [scriptblock]$InvardiaHttp,
     # INSTALL-1 point 4 seam: the ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
-    [scriptblock]$ArmHttp
+    [scriptblock]$ArmHttp,
+    # UPDATE-RETRY-AFTER-1 seam: the wait when Invardia is busy { param($Seconds) }
+    [scriptblock]$InvardiaSleep
 )
 #Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
@@ -281,7 +283,7 @@ try {
         }
         # -Resume (rule 12): the ring is asked which version it serves now; the package of the first run is reused only when
         # it is that version (one sign-in either way, handed to the installer below)
-        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
+        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Sleep $InvardiaSleep -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
         if (-not $pro.ok) { Write-Host "PIM Manager Pro could not be downloaded from Invardia: $($pro.reason). Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
         if ($pro.reused) {
             $tree = $resumeChoice.tree

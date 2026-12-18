@@ -656,7 +656,7 @@ function Get-PimPrivateDnsPlan {
 # ---------------------------------------------------------------------------
 # 3. AZURE RBAC PLAN (pure).   BUG-51.
 #
-# The mirror image of framework DOCS/REQUIREMENTS.md §10.0b -- "Global
+# The mirror image of framework §10.0b -- "Global
 # Administrator is a directory role and grants nothing in Azure". The deploy
 # grants the workload identities their Graph app-roles and stops, so PIM's
 # Azure half sees an empty tenant: `azure-scopes=0 azure-rbac-roles=0`, and ARM

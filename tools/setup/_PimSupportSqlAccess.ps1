@@ -1,13 +1,12 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 100.116 (framework 4.1b) -- the Invardia Support app's STANDING access to the PIM database: its own
+  PIM 100.116 (framework 4.1b) -- the Invardia Support app's STANDING access to the PIM database: its own
   database user, created from the application's CLIENT id in SID form, in the READ role pim_support_read (OPEN-01; before
   OPEN-01 this was the database owner role plus the SQL admin group membership -- both are now only read). Shared by the install (Grant-PimSupportAccess.ps1), the one-time script for existing installs
   (Grant-PimSupportSqlAccess.ps1) and the end-of-install check (Confirm-PimInstall.ps1).
 
   OPEN-01 (framework SECAUDIT-1a, 2026-11-05): the Support app's ONLY standing database right is its own user in the
-  read role pim_support_read (PIM-SupportJit.ps1 Get-PimSupportJitReadOnlyRole); admin rights exist only inside an open
-  support session. A NEW install (Grant-PimSupportAccess.ps1) and its check (Confirm-PimInstall.ps1) use that role, and
+  read role pim_support_read (PIM-SupportJit.ps1 Get-PimSupportJitReadOnlyRole); admin rights exist while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). A NEW install (Grant-PimSupportAccess.ps1) and its check (Confirm-PimInstall.ps1) use that role, and
   so do the one-time script for an existing install (Grant-PimSupportSqlAccess.ps1, Invoke-PimSupportSqlReadOnlyUser
   below) and the job's 'standing' mode. Nothing here adds the Support app to db_owner or to the SQL admin group: the
   write statement takes the read role only (Get-PimSupportSqlUserSql refuses any other), and the group is only READ
@@ -24,7 +23,7 @@
   The user is looked up BY SID, never by name: one SID can exist once in a database, so an earlier grant under another
   name (Grant-PimSupportAccess -Level troubleshoot makes [invardia-support]) is found and reused, never duplicated.
 
-  Two SQL facts this file is written around (measured, PIM REQUIREMENTS 100.116):
+  Two SQL facts this file is written around (measured, PIM 100.116):
     * EXEC('...' + QUOTENAME(@n)) is a syntax error -- the statement is built in a variable first, then run;
     * joining text to a name column of sys.database_principals needs COLLATE DATABASE_DEFAULT.
 
@@ -173,7 +172,9 @@ function Invoke-PimSupportSqlReadOnlyUser {
       Returns { ok; existed; created; userName; inRole; role; consented; legacy; legacyOwner; sessionOpen; problem }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string]$AppId, [string]$DbUserName = (Get-PimSupportSqlUserDefaultName),
-          [ValidateSet('', 'troubleshoot', 'setup')][string]$ConsentLevel = '', [string]$SetBy = '', [switch]$ReadOnly)
+          [ValidateSet('', 'troubleshoot', 'setup')][string]$ConsentLevel = '', [string]$SetBy = '', [switch]$ReadOnly,
+          # CONSENT-KEPT-1: a run opened by the Invardia Support app never changes a recorded consent level (Invoke-PimSupportJitInstall)
+          [switch]$KeepRecordedConsent)
     $role = Get-PimSupportSqlRoleName
     $o = [ordered]@{ ok = $false; existed = $false; created = $false; userName = ''; inRole = $false; role = $role; consented = ''; legacy = @(); legacyOwner = $false; sessionOpen = $false; problem = '' }
     try {
@@ -195,7 +196,7 @@ function Invoke-PimSupportSqlReadOnlyUser {
         }
         $o.consented = $consent
         if (-not $ReadOnly) {
-            $ji = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel $consent -UserName $DbUserName -SetBy $SetBy
+            $ji = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel $consent -UserName $DbUserName -SetBy $SetBy -KeepRecordedConsent:$KeepRecordedConsent
             if (-not $ji.ok) { $o.problem = "the support access step: $(@($ji.problems) -join '; ')" }
             $st = Get-PimSupportJitState -Sql $Sql
         }
@@ -223,7 +224,7 @@ function Get-PimSupportSqlLegacyText {
     param([string[]]$Legacy = @(), [bool]$Member = $false, [string]$GroupName = 'grp-pim-sql-admins', [bool]$SessionOpen = $false)
     $parts = New-Object System.Collections.Generic.List[string]
     foreach ($r in @($Legacy | Where-Object { "$_".Trim() })) {
-        if ($r -eq 'db_owner' -and $SessionOpen) { continue }   # inside an open support session db_owner is the session's
+        if ($r -eq 'db_owner' -and $SessionOpen) { continue }   # while the support access is open, db_owner belongs to it
         $parts.Add("in $r")
     }
     if ($Member) { $parts.Add("a member of the SQL admin group '$GroupName'") }
@@ -249,17 +250,18 @@ function Get-PimSupportSqlAdminGroupMember {
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$SupportAppId, [string]$GroupName = 'grp-pim-sql-admins', [string]$GroupId = '')
     $o = [ordered]@{ state = ''; detail = ''; spObjectId = ''; spName = ''; groupId = '' }
     try {
-        # review round 2 M8: the app id must be a GUID, and the service principal is picked CLIENT-side by its appId (never the
+        # the app id must be a GUID, and the service principal is picked CLIENT-side by its appId (never the
         # first row of whatever the filter answered)
         $aidIn = "$SupportAppId".Trim()
         if ($aidIn -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $o.state = 'refused'; $o.detail = "'$aidIn' is not an application id"; return [pscustomobject]$o }
         $f = [uri]::EscapeDataString("appId eq '$aidIn'")
-        $sp = @((& $Graph 'GET' "/servicePrincipals?`$select=id,appId,displayName&`$filter=$f" $null).value | Where-Object { $_ -and "$($_.appId)" -ieq $aidIn }) | Select-Object -First 1
+        # review 2: an answer WITHOUT a list is a failed read (the page helper throws), never "there is none"
+        $sp = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/servicePrincipals?`$select=id,appId,displayName&`$filter=$f" | Where-Object { $_ -and "$($_.appId)" -ieq $aidIn }) | Select-Object -First 1
         if (-not $sp -or -not "$($sp.id)".Trim()) { $o.state = 'no-sp'; $o.detail = "the application $SupportAppId has no service principal in this tenant"; return [pscustomobject]$o }
         $o.spObjectId = "$($sp.id)".Trim(); $o.spName = "$($sp.displayName)".Trim()
         $gid = ''
         # 33.0 item 5 (2026-10-20): by id first -- the name is configurable and may be renamed; the id never changes.
-        # 3.1.81 review (2): WITH a GroupId the group is read by id ONLY. A failed read is 'refused' (unread) -- never a
+        # WITH a GroupId the group is read by id ONLY. A failed read is 'refused' (unread) -- never a
         # fallback to the name, where a RENAMED group reads 'no-group' and a close would call that "nothing to take back".
         # Only Graph's own "not found" for that id is an answer: the group is gone (no-group).
         if ("$GroupId".Trim()) {
@@ -275,7 +277,7 @@ function Get-PimSupportSqlAdminGroupMember {
         }
         if (-not $gid) {
             $gf = [uri]::EscapeDataString("displayName eq '$($GroupName.Replace("'", "''"))'")
-            $grps = @((& $Graph 'GET' "/groups?`$select=id,displayName&`$filter=$gf" $null).value | Where-Object { $_ })
+            $grps = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/groups?`$select=id,displayName&`$filter=$gf" | Where-Object { $_ })
             if (-not $grps.Count) { $o.state = 'no-group'; $o.detail = "the group '$GroupName' does not exist in this tenant"; return [pscustomobject]$o }
             if ($grps.Count -gt 1) { $o.state = 'refused'; $o.detail = "$($grps.Count) groups are named '$GroupName' -- not changed"; return [pscustomobject]$o }
             $gid = "$($grps[0].id)".Trim()
@@ -291,15 +293,17 @@ function Get-PimSupportSqlAdminGroupMember {
         $sideErr = ''
         try {
             $cmo = & $Graph 'POST' "/servicePrincipals/$($o.spObjectId)/checkMemberObjects" @{ ids = @($gid) }
+            $cmoHas = if ($null -eq $cmo) { $false } elseif ($cmo -is [System.Collections.IDictionary]) { $cmo.Contains('value') } else { [bool]$cmo.PSObject.Properties['value'] }
+            if (-not $cmoHas) { throw 'an answer without a list' }   # never read as "not a member"
             $hit = @(@($cmo.value) | ForEach-Object { "$_".ToLowerInvariant() }) -contains $gid.ToLowerInvariant()
             if ($hit) { $o.state = 'member'; $o.detail = "already a member of '$GroupName' (read from the member's side)"; return [pscustomobject]$o }
             $o.state = 'not-member'; $o.detail = "not a member of '$GroupName' (read from the member's side)"; return [pscustomobject]$o
         } catch { $sideErr = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
-        # review round 3 D5: the list fallback goes through the ONE page helper (the page cap, Graph v1.0 only, a page without
+        # the list fallback goes through the ONE page helper (the page cap, Graph v1.0 only, a page without
         # a list = a failed read)
         $ids = @(Get-PimSupportSqlGraphAll -Graph $Graph -Path "/groups/$gid/members?`$select=id&`$top=999" | ForEach-Object { "$($_.id)".Trim().ToLowerInvariant() })
         if ($ids -contains $o.spObjectId.ToLowerInvariant()) { $o.state = 'member'; $o.detail = "already a member of '$GroupName'"; return [pscustomobject]$o }
-        # review round 3 D7 (as SI): a refusal for lack of rights says WHO can read it
+        # a refusal for lack of rights says WHO can read it
         $needStep = if ($sideErr -match '(?i)\b403\b|Authorization_RequestDenied|Insufficient privileges') { ' -- this identity may not read it: the Support-app step is needed' } else { '' }
         $o.state = 'refused'; $o.detail = "the membership could not be read from the member's side ($sideErr) and the group's member list is no proof of 'not a member'$needStep"
     } catch { $o.state = 'refused'; $o.detail = "the group membership could not be read: $((("$($_.Exception.Message)" -split "`n")[0]).Trim())" }
@@ -308,11 +312,11 @@ function Get-PimSupportSqlAdminGroupMember {
 
 function Get-PimSupportSqlGraphAll {
     <#
-      review round 2 B3 (SI and EPS page every list): GET -Path and every @odata.nextLink -> all the items. THROWS on a page it
+      GET -Path and every @odata.nextLink -> all the items. THROWS on a page it
       cannot read, and on an answer WITHOUT a 'value' (a null / a 204): a list read that is not complete is never "empty".
-      -Graph { param($Method, $Path, $Body) } takes a path RELATIVE to https://graph.microsoft.com/v1.0.
-      review round 3 (as EPS EPS-Graph SEC-AUDIT-1 S10 / SI Get-SIBaselineArmList): a nextLink is followed ONLY when it is
-      https://graph.microsoft.com/v1.0/... -- any other host, scheme or version THROWS and nothing is sent there (the seams add
+      -Graph { param($Method, $Path, $Body) } takes a path RELATIVE to https://graph.microsoft.com/beta.
+      a nextLink is followed ONLY when it is
+      https://graph.microsoft.com/beta/... -- any other host, scheme or version THROWS and nothing is sent there (the seams add
       the bearer token); it is then passed on as the relative path (the seams build "<base><path>"; Graph's own nextLink is
       ABSOLUTE). Returns the items WITHOUT the unary comma: a caller always wraps it in @(...) and pipes item by item.
     #>
@@ -332,20 +336,20 @@ function Get-PimSupportSqlGraphAll {
 }
 
 function ConvertTo-PimSupportSqlGraphNextPath {
-    <# PURE. Graph's @odata.nextLink -> the path relative to v1.0; '' = no next page. Accepted: https://graph.microsoft.com/v1.0/...
+    <# PURE. Graph's @odata.nextLink -> the path relative to v1.0; '' = no next page. Accepted: https://graph.microsoft.com/beta/...
        (Graph's own, absolute) or a path that starts with '/' (already relative). Anything else THROWS -- another host, http://,
        another port, another API version: a bearer token is never sent anywhere but Graph v1.0. #>
     param([AllowNull()][string]$NextLink)
     $nl = "$NextLink".Trim()
     if (-not $nl) { return '' }
-    # review round 4 (B): no path traversal out of /v1.0 -- '/..' or its encoded form '%2e%2e' (any case) is refused
+    # no path traversal out of /beta -- '/..' or its encoded form '%2e%2e' (any case) is refused
     if ($nl -match '(?i)/\.\.|%2e%2e') { throw "a Graph path with '..' ('$nl') -- not followed" }
     if ($nl.StartsWith('/') -and -not $nl.StartsWith('//')) { return $nl }
     $u = $null
     if (-not [uri]::TryCreate($nl, [UriKind]::Absolute, [ref]$u)) { throw "a nextLink that is not an absolute Graph URL ('$nl') -- not followed" }
     if ($u.Scheme -ne 'https' -or $u.Host -ine 'graph.microsoft.com' -or -not $u.IsDefaultPort) { throw "a nextLink to another host ('$($u.Scheme)://$($u.Authority)') -- not followed, nothing sent there" }
-    if ($u.AbsolutePath -notmatch '^/v1\.0/') { throw "a nextLink outside Graph v1.0 ('$($u.AbsolutePath)') -- not followed" }
-    return ($u.PathAndQuery.Substring(5))   # strip '/v1.0'
+    if ($u.AbsolutePath -notmatch '^/beta/') { throw "a nextLink outside Graph beta ('$($u.AbsolutePath)') -- not followed" }
+    return ($u.PathAndQuery.Substring(5))   # strip '/beta' (GRAPH-BETA-1)
 }
 
 function Get-PimSupportSqlGroupSchedules {
@@ -380,7 +384,7 @@ function Get-PimSupportSqlGroupSchedules {
 
 function Remove-PimSupportSqlGroupSchedules {
     <#
-      SECAUDIT-1a + SUPPORT-SQL-JIT-1 (review D 3): take back EVERY PIM-for-Groups assignment / eligibility the Support app holds on
+      SECAUDIT-1a + SUPPORT-SQL-JIT-1: take back EVERY PIM-for-Groups assignment / eligibility the Support app holds on
       the SQL admin group (member AND owner -- an owner could add itself back), then READ BACK. An assignment: adminRemove; when
       that is refused, selfDeactivate (Graph allows it for a service principal -- it works when the caller IS the Support app,
       proven live 2026-12-04). An eligibility: adminRemove. Never throws. Returns @{ ok; removed (count); left (items still
@@ -416,7 +420,7 @@ function Remove-PimSupportSqlGroupSchedules {
         if ($back.ok) { $o.left = @($back.items); $o.readBack = $true } else { $lastErr = "$($back.error)" }
         if ($i -lt [Math]::Max(1, $ReadBackTries) - 1) { & $Sleep $PollSeconds }
     }
-    # review round 2 M7: no read-back worked = NOT "still holds" -- it could not be read back
+    # no read-back worked = NOT "still holds" -- it could not be read back
     if (-not $o.readBack) { $o.detail = "the Support app's PIM-for-Groups assignments could not be read back after the removal ($lastErr)$(if ($errs.Count) { " ($($errs -join '; '))" }) -- NOT proven closed"; return [pscustomobject]$o }
     $o.detail = "the Support app STILL holds $(@($o.left | ForEach-Object { "$($_.kind) $($_.accessId)" }) -join ', ') on the SQL admin group$(if ($errs.Count) { " ($($errs -join '; '))" })"
     return [pscustomobject]$o
@@ -441,7 +445,7 @@ function Test-PimSupportSqlRequestPending {
 
 function Stop-PimSupportSqlGroupRequests {
     <#
-      review round 4 (D): the Support app's PENDING PIM-for-Groups requests on the SQL admin group (assignmentScheduleRequests +
+      the Support app's PENDING PIM-for-Groups requests on the SQL admin group (assignmentScheduleRequests +
       eligibilityScheduleRequests, every page): a request that would GIVE it access later (pending approval / provisioning,
       scheduled, granted but not started) is CANCELLED (POST .../{id}/cancel) and READ BACK. A pending removal is never touched.
       A read refused for lack of rights says the Support-app step is needed -- never "closed". Never throws.
@@ -484,6 +488,131 @@ function Stop-PimSupportSqlGroupRequests {
     return [pscustomobject]$o
 }
 
+function Get-PimSupportSqlNotFoundPattern { <# PURE. LITERAL. Azure's own "there is no such server / resource group / SQL provider here". #> return '(?i)HTTP 404\b|ResourceNotFound|ResourceGroupNotFound|was not found|MissingSubscriptionRegistration' }
+
+function Test-PimSupportSqlWholeSubscriptionRead {
+    <#
+      3.1.99 (review 3): may this identity read EVERY SQL server of the subscription? Azure's list leaves out what the caller may not
+      see, so "in no list" is an answer only then. Read from the caller's own permissions AT the subscription (no new right: everybody
+      may read their own). Never throws. Returns @{ ok; detail }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId)
+    $want = 'Microsoft.Sql/servers/read'
+    try {
+        $next = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/permissions?api-version=2022-04-01"; $n = 0
+        while ($next) {
+            $n++; if ($n -gt 20) { throw 'more than 20 pages' }
+            $pg = & $Arm 'GET' $next $null
+            $hasV = if ($null -eq $pg) { $false } elseif ($pg -is [System.Collections.IDictionary]) { $pg.Contains('value') } else { [bool]$pg.PSObject.Properties['value'] }
+            if (-not $hasV) { throw 'an answer without a list' }
+            foreach ($e in @($pg.value)) {
+                if ($null -eq $e) { continue }
+                $yes = @(@($e.actions) | Where-Object { "$_" -and $want -like "$_" }).Count -gt 0
+                $no = @(@($e.notActions) | Where-Object { "$_" -and $want -like "$_" }).Count -gt 0
+                if ($yes -and -not $no) { return @{ ok = $true; detail = '' } }
+            }
+            $next = Get-PimSupportSqlArmNextPath -NextLink "$($pg.nextLink)"
+        }
+        return @{ ok = $false; detail = "this identity may not read the whole subscription $SubscriptionId, so a SQL server it cannot see is not ruled out" }
+    } catch { return @{ ok = $false; detail = "it could not be read what this identity may read in subscription $SubscriptionId ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+
+function Get-PimSupportSqlArmNextPath {
+    <# PURE. Azure's nextLink -> its path and query; '' = no next page. Anything but https://management.azure.com THROWS. #>
+    param([AllowNull()][AllowEmptyString()][string]$NextLink)
+    $nl = "$NextLink".Trim(); if (-not $nl) { return '' }
+    $u = $null
+    if (-not [uri]::TryCreate($nl, [UriKind]::Absolute, [ref]$u) -or $u.Scheme -ne 'https' -or $u.Host -ine 'management.azure.com' -or -not $u.IsDefaultPort) { throw 'a next page that is not on management.azure.com' }
+    return $u.PathAndQuery
+}
+
+function Get-PimSupportSqlAdminKind {
+    <#
+      3.1.99 (review 3): is the SQL server's administrator a GROUP? Azure may answer without (or with an unknown) principalType; then
+      Microsoft Graph is asked whether that id is a group. Returns @{ kind = group | other | unread; detail }. 'other' only for an
+      explicit User / Application, or when Graph says there is no such group. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [AllowEmptyString()][string]$PrincipalType = '', [Parameter(Mandatory)][string]$Sid)
+    $t = "$PrincipalType".Trim()
+    if ($t -ieq 'Group') { return @{ kind = 'group'; detail = '' } }
+    if ($t -in @('User', 'Application')) { return @{ kind = 'other'; detail = '' } }
+    try {
+        $g = & $Graph 'GET' "/groups/$([uri]::EscapeDataString($Sid))?`$select=id,displayName" $null
+        if ($g -and "$($g.id)".Trim() -ieq $Sid) { return @{ kind = 'group'; detail = '' } }
+        return @{ kind = 'unread'; detail = "Azure does not say what kind of administrator $Sid is, and Microsoft Graph gave no readable answer" }
+    } catch {
+        if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|Request_ResourceNotFound') { return @{ kind = 'other'; detail = '' } }
+        return @{ kind = 'unread'; detail = "Azure does not say what kind of administrator $Sid is, and Microsoft Graph could not be asked: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
+}
+
+function Find-PimSupportSqlServer {
+    <#
+      SQLADMIN-SUPPORT-NEVER-1 review 2: WHERE is the SQL server -SqlServerName? Looked up by its name in every subscription of
+      -SubscriptionIds (the whole list, every page). READ only, never throws. Returns { state; subscriptionId; resourceGroup; detail }:
+        found    in that subscription and resource group
+        absent   EVERY list was read to its end, no server has the name, AND this identity may read every SQL server of those
+                 subscriptions (Test-PimSupportSqlWholeSubscriptionRead) -- Azure leaves out what the caller may not see
+        unread   a list could not be read, or not to its end (a page without a list, a next page that is not Azure's own, too many)
+      -Arm is called positionally: method, path, body.
+    #>
+    param([AllowNull()][scriptblock]$Arm, [AllowEmptyCollection()][AllowEmptyString()][string[]]$SubscriptionIds = @(), [AllowEmptyString()][string]$SqlServerName = '', [int]$MaxPages = 100)
+    $name = ("$SqlServerName".Trim() -replace '^tcp:', '' -replace ',\d+$', '').Split('.')[0].ToLowerInvariant()
+    $subs = @(@($SubscriptionIds) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+    $out = { param($st, $s, $g, $d) [pscustomobject]@{ state = $st; subscriptionId = $s; resourceGroup = $g; detail = $d } }
+    if (-not $Arm -or -not $name -or -not $subs.Count) { return (& $out 'unread' '' '' 'no SQL server name, no subscription or no Azure session') }
+    $bad = ''
+    foreach ($sub in $subs) {
+        $next = "/subscriptions/$sub/providers/Microsoft.Sql/servers?api-version=$(Get-PimSupportSqlArmApi)"; $n = 0
+        try {
+            while ($next) {
+                $n++; if ($n -gt $MaxPages) { throw "more than $MaxPages pages" }
+                $page = $null
+                try { $page = & $Arm 'GET' $next $null }
+                catch { if ("$($_.Exception.Message)" -match 'MissingSubscriptionRegistration') { break }; throw }
+                $has = if ($null -eq $page) { $false } elseif ($page -is [System.Collections.IDictionary]) { $page.Contains('value') } else { [bool]$page.PSObject.Properties['value'] }
+                if (-not $has) { throw 'an answer without a list' }
+                foreach ($s in @($page.value)) {
+                    if ($null -eq $s -or "$($s.name)".Trim().ToLowerInvariant() -ne $name) { continue }
+                    if ("$($s.id)" -notmatch '(?i)/resourceGroups/([^/]+)/') { throw 'the server is listed without its resource group' }
+                    return (& $out 'found' $sub $Matches[1] '')
+                }
+                $next = Get-PimSupportSqlArmNextPath -NextLink "$($page.nextLink)"
+            }
+        } catch { $bad = "the SQL servers of subscription $sub could not be listed: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
+    if ($bad) { return (& $out 'unread' '' '' $bad) }
+    foreach ($sub in $subs) { $wr = Test-PimSupportSqlWholeSubscriptionRead -Arm $Arm -SubscriptionId $sub; if (-not $wr.ok) { return (& $out 'unread' '' '' $wr.detail) } }
+    return (& $out 'absent' '' '' "no SQL server '$name' in the subscription")
+}
+
+function Read-PimSupportSqlServerAdmin {
+    <#
+      SQLADMIN-SUPPORT-NEVER-1 review 2: the Entra administrator of ONE SQL server, read. Never throws. Returns { state; admin; detail }:
+        read      the server names its administrator (-admin: Get-PimSupportSqlAdminSnapshot's shape, its sid filled)
+        notfound  Azure says there is no such server in that resource group
+        unread    the read failed, answered nothing, or no administrator was named by the server or by its administrators list --
+                  a server whose administrator is not SEEN is never counted as read
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name)
+    $p = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Sql/servers/$Name"; $q = "?api-version=$(Get-PimSupportSqlArmApi)"
+    try {
+        $sv = & $Arm 'GET' "$p$q" $null
+        if ($null -eq $sv) { return [pscustomobject]@{ state = 'unread'; admin = $null; detail = 'an empty answer' } }
+        $ad = Get-PimSupportSqlAdminSnapshot -Server $sv
+        if (-not $ad) {
+            $li = & $Arm 'GET' "$p/administrators$q" $null
+            $e1 = @(@($li.value) | Where-Object { $_ -and "$($_.properties.sid)".Trim() }) | Select-Object -First 1
+            if ($e1) { $ad = Get-PimSupportSqlAdminSnapshot -Server ([pscustomobject]@{ properties = [pscustomobject]@{ administrators = $e1.properties } }) }
+        }
+        if (-not $ad) { return [pscustomobject]@{ state = 'unread'; admin = $null; detail = 'the server names no Microsoft Entra administrator' } }
+        return [pscustomobject]@{ state = 'read'; admin = $ad; detail = '' }
+    } catch {
+        $m = (("$($_.Exception.Message)") -split "`n")[0]
+        return [pscustomobject]@{ state = $(if ("$($_.Exception.Message)" -match (Get-PimSupportSqlNotFoundPattern)) { 'notfound' } else { 'unread' }); admin = $null; detail = $m }
+    }
+}
+
 function Invoke-PimSupportSqlAdminGroupClose {
     <#
       SECAUDIT-1a just-in-time CLOSE (owner 2026-12-04 "all must folow the framework"; the close-path bug found live
@@ -494,35 +623,66 @@ function Invoke-PimSupportSqlAdminGroupClose {
       support session (Invoke-PimSupportSqlJobGrant: mode close, or consent close-admin / remove-user).
       Removal: on a ROLE-ASSIGNABLE group the membership is a PIM-for-Groups assignment (adminRemove); otherwise, or when that
       is refused, members/$ref. Never throws.
-      3.1.82 review D (3): the close ALSO reads the Support app's PIM-for-Groups assignments (assignmentSchedules +
+      the close ALSO reads the Support app's PIM-for-Groups assignments (assignmentSchedules +
       assignmentScheduleInstances, member AND owner) and eligibilities on the group and takes every one back
       (Remove-PimSupportSqlGroupSchedules: adminRemove, else selfDeactivate; read back), and a plain OWNER entry (owners/$ref,
-      read back) -- an owner could add itself back. Review C (7): 'no-group' found only by the default NAME (the server's
+      read back). 'no-group' found only by the default NAME (the server's
       administrator not read) = unread.
       Returns { ok; state = not-member | removed | still-member | no-group | no-sp | unread; spObjectId; groupId; detail;
-        schedules; owner }. ok = $true only when the Support app is proven to hold NO membership, assignment, eligibility or
-        ownership of the group now (not-member, removed, no-group, no-sp).
+        schedules; owner; groupState; groupClean; serverRead }. ok = $true only when the Support app is proven to hold NO membership, assignment, eligibility or
+        ownership of the group now (not-member, removed, no-group, no-sp) AND the SQL server's own administrator was SEEN and is
+        somebody else (review 2; state 'server-admin' = it is the Support app, 'unread' = not seen).
+      The server: read in its resource group; "not found" there = looked up by name in the subscription(s) (Find-PimSupportSqlServer)
+      and read where it is. Not found in a COMPLETE list is an answer ONLY for -InstallCleanup (the end of an installation that
+      stopped before its server existed), and only while no SQL admin group exists either. A support session's close names the
+      server of the install's own database job -- that server exists, so "not found" there is "not checked". No server named = not
+      checked, for every caller.
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$SupportAppId, [string]$GroupName = 'grp-pim-sql-admins',
           [string]$GroupId = '', [int]$ReadBackTries = 6, [int]$PollSeconds = 10, [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds },
           # optional: the SQL server, READ only (its Entra administrator's sid IS the group's id when it is a group); without
           # it, or when the read fails, the group is found by -GroupName
           [scriptblock]$Arm, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [string]$SqlServerName = '',
-          [string]$SqlResourceGroup = '')   # review round 2 M10: the SQL server's own resource group when it is not -ResourceGroup
+          [string]$SqlResourceGroup = '',   # the SQL server's own resource group when it is not -ResourceGroup
+          [string]$SqlSubscriptionId = '',  # the SQL server's own subscription when it is not -SubscriptionId
+          [switch]$InstallCleanup)          # the end of an installation the Support app runs (the only caller for which a server may not exist yet)
     $o = [ordered]@{ ok = $false; state = 'unread'; spObjectId = ''; groupId = ''; detail = ''; schedules = $null; pending = $null; owner = '' }
     $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
-    # review C (7): was the group found through the SQL server's administrator (or a given id)? A 'no-group' found ONLY by the
+    # was the group found through the SQL server's administrator (or a given id)? A 'no-group' found ONLY by the
     # default NAME (no administrator read) is not proof that there is no SQL admin group -- it may have been renamed.
     $adminRead = [bool]"$GroupId".Trim()
-    if (-not "$GroupId".Trim() -and $Arm -and "$SubscriptionId".Trim() -and ("$ResourceGroup".Trim() -or "$SqlResourceGroup".Trim()) -and "$SqlServerName".Trim()) {
-        try {
-            $srv = ("$SqlServerName".Trim() -replace '^tcp:', '' -replace ',\d+$', '').Split('.')[0].ToLowerInvariant()
-            $sv = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$(if ("$SqlResourceGroup".Trim()) { "$SqlResourceGroup".Trim() } else { $ResourceGroup })/providers/Microsoft.Sql/servers/$srv`?api-version=$(Get-PimSupportSqlArmApi)" $null
-            if ($sv) { $adminRead = $true }
-            $ad = Get-PimSupportSqlAdminSnapshot -Server $sv
-            if ($ad -and "$($ad['principalType'])" -ieq 'Group' -and "$($ad['sid'])".Trim()) { $GroupId = "$($ad['sid'])".Trim() }
-        } catch { $GroupId = '' }   # the server may sit in another resource group: the group is then found by its name
+    # SQLADMIN-SUPPORT-NEVER-1 review 1: the SQL server's OWN Entra administrator is read whenever the server is named (also with a
+    # -GroupId) -- the Support app as the server's administrator is SQL admin access too, and the close never calls that "gone".
+    # $srvRead: 'none' = no server named, 'read' = its administrator was SEEN, 'absent' = in no subscription's complete list, 'unread'.
+    $srvRead = 'none'; $srvSid = ''; $srvLogin = ''; $srvWhy = ''; $otherGroup = $false
+    $srv = ("$SqlServerName".Trim() -replace '^tcp:', '' -replace ',\d+$', '').Split('.')[0].ToLowerInvariant()
+    if ($srv) {
+        $srvRead = 'unread'
+        $srvSub = if ("$SqlSubscriptionId".Trim()) { "$SqlSubscriptionId".Trim() } else { "$SubscriptionId".Trim() }
+        $srvRg = if ("$SqlResourceGroup".Trim()) { "$SqlResourceGroup".Trim() } else { "$ResourceGroup".Trim() }
+        if (-not $Arm -or -not $srvSub) { $srvWhy = 'no Azure session or no subscription' }
+        else {
+            $rd = if ($srvRg) { Read-PimSupportSqlServerAdmin -Arm $Arm -SubscriptionId $srvSub -ResourceGroup $srvRg -Name $srv } else { [pscustomobject]@{ state = 'notfound'; admin = $null; detail = '' } }
+            if ("$($rd.state)" -eq 'notfound') {
+                # "not found" in THAT resource group only: the server may sit in another one, or in another subscription
+                $fs = Find-PimSupportSqlServer -Arm $Arm -SubscriptionIds @($srvSub, "$SubscriptionId") -SqlServerName $srv
+                if ("$($fs.state)" -eq 'found') { $rd = Read-PimSupportSqlServerAdmin -Arm $Arm -SubscriptionId $fs.subscriptionId -ResourceGroup $fs.resourceGroup -Name $srv }
+                elseif ("$($fs.state)" -eq 'absent') { $srvRead = 'absent' }
+                else { $rd = $fs }
+            }
+            $srvWhy = "$($rd.detail)"
+            if ("$($rd.state)" -eq 'read') {
+                $srvSid = "$($rd.admin['sid'])".Trim(); $srvLogin = "$($rd.admin['login'])".Trim()
+                # 3.1.99 (review 3): an administrator whose kind is not known is not SEEN -- its group may be the one that counts
+                $ak = Get-PimSupportSqlAdminKind -Graph $Graph -PrincipalType "$($rd.admin['principalType'])" -Sid $srvSid
+                if ("$($ak.kind)" -eq 'unread') { $srvWhy = "$($ak.detail)" } else { $srvRead = 'read'; $adminRead = $true }
+                if ("$($ak.kind)" -eq 'group') {
+                    if (-not "$GroupId".Trim()) { $GroupId = $srvSid } elseif ("$GroupId".Trim() -ine $srvSid) { $otherGroup = $true }
+                }
+            }
+        }
     }
+    $res = & {
     try {
         $g = Get-PimSupportSqlAdminGroupMember -Graph $Graph -SupportAppId $SupportAppId -GroupName $GroupName -GroupId $GroupId
         $o.spObjectId = "$($g.spObjectId)"; $o.groupId = "$($g.groupId)"
@@ -531,8 +691,10 @@ function Invoke-PimSupportSqlAdminGroupClose {
             'member'     { }
             'no-sp'      { $o.ok = $true; $o.state = 'no-sp'; $o.detail = "$($g.detail) -- no SQL admin group access to take back"; return [pscustomobject]$o }
             'no-group'   {
-                if (-not $adminRead) { $o.state = 'unread'; $o.detail = "no group named '$GroupName' was found and the SQL server's administrator was not read -- a renamed SQL admin group cannot be ruled out: NOT proven closed. Give the group's object id (-GroupId), or the SQL server (-SqlServerName with its resource group) so its administrator can be read"; return [pscustomobject]$o }
-                $o.ok = $true; $o.state = 'no-group'; $o.detail = "$($g.detail) -- no SQL admin group access to take back"; return [pscustomobject]$o
+                # an install stopped before its SQL server existed: no group by the name AND the server reads "not found" -- nothing exists
+                # that could give the Support app SQL admin access (data-quality review 1: such a marker must never block the next run)
+                if (-not $adminRead -and $srvRead -ne 'absent') { $o.state = 'unread'; $o.detail = "no group named '$GroupName' was found and the SQL server's administrator was not read -- a renamed SQL admin group cannot be ruled out: NOT proven closed. Give the group's object id (-GroupId), or the SQL server (-SqlServerName with its resource group) so its administrator can be read"; return [pscustomobject]$o }
+                $o.ok = $true; $o.state = 'no-group'; $o.detail = "$($g.detail)$(if ($srvRead -eq 'absent') { ', and the SQL server does not exist (yet)' }) -- no SQL admin group access to take back"; return [pscustomobject]$o
             }
             default      { $o.state = 'unread'; $o.detail = "the Support app's SQL admin group membership could not be read ($($g.detail)) -- NOT proven closed"; return [pscustomobject]$o }
         }
@@ -575,12 +737,12 @@ function Invoke-PimSupportSqlAdminGroupClose {
                 $o.detail = "the Invardia Support app is STILL a member of the SQL admin group after the close$(if ($errs.Count) { " ($($errs -join '; '))" }) -- a Privileged Role Administrator removes it: Grant-PimSupportAccess.ps1 -Remove, or Entra admin center > Groups > $GroupName > Members"
             }
         } else { $parts.Add('the Invardia Support app is not a member of the SQL admin group (read)') }
-        # ---- (b) review D (3), SUPPORT-SQL-JIT-1 "How to check": PIM-for-Groups assignments + eligibilities, member AND owner --
+        # ---- (b) SUPPORT-SQL-JIT-1 "How to check": PIM-for-Groups assignments + eligibilities, member AND owner --
         $sc = Remove-PimSupportSqlGroupSchedules -Graph $Graph -GroupId $gid -SpObjectId $sp -ReadBackTries $ReadBackTries -PollSeconds $PollSeconds -Sleep $Sleep
         $o.schedules = $sc
         if ($sc.ok -and [int]$sc.removed -gt 0) { $removedAny = $true }
         if ($sc.ok) { $parts.Add($sc.detail) }
-        # ---- (b2) review round 4 (D): PENDING requests that would give access later -- cancelled, read back
+        # ---- (b2) PENDING requests that would give access later -- cancelled, read back
         $pq = Stop-PimSupportSqlGroupRequests -Graph $Graph -GroupId $gid -SpObjectId $sp
         $o.pending = $pq
         if ($pq.ok -and [int]$pq.cancelled -gt 0) { $removedAny = $true }
@@ -588,7 +750,7 @@ function Invoke-PimSupportSqlAdminGroupClose {
         # ---- (c) a plain OWNER of the group can add itself back: taken away too, read back
         $ownOk = $true
         try {
-            # review round 2 B3 + M9: the group's /owners (EVERY page) AND the Support app's own ownedObjects (every page) -- an
+            # the group's /owners (EVERY page) AND the Support app's own ownedObjects (every page) -- an
             # owner list read from one side only is never the proof (the member list taught us that a role-assignable group's
             # list can read short)
             $isOwner = {
@@ -611,6 +773,28 @@ function Invoke-PimSupportSqlAdminGroupClose {
         $o.ok = $true; $o.state = $(if ($removedAny) { 'removed' } else { 'not-member' }); $o.detail = ($parts -join '; ')
     } catch { $o.state = 'unread'; $o.detail = "the SQL admin group close stopped: $(& $first $_) -- NOT proven closed" }
     return [pscustomobject]$o
+    }
+    # the group part's OWN result, before the server is judged, and how the server read -- in fields of their own (a caller never
+    # reads the text): groupState + groupClean ($true = the group was found and the member side, schedules, requests and owners
+    # prove no access), serverRead = read | absent | unread | none
+    $res | Add-Member -NotePropertyName groupState -NotePropertyValue "$($res.state)" -Force
+    $res | Add-Member -NotePropertyName groupClean -NotePropertyValue ([bool]($res.ok -and "$($res.state)" -in @('not-member', 'removed'))) -Force
+    $res | Add-Member -NotePropertyName serverRead -NotePropertyValue $srvRead -Force
+    # the server's own administrator: the Support app there (by its service principal's object id or its client id) is NEVER "closed"
+    $sidN = "$srvSid".ToLowerInvariant()
+    $isSrvSup = [bool]($sidN -and ($sidN -eq "$SupportAppId".Trim().ToLowerInvariant() -or ("$($res.spObjectId)".Trim() -and $sidN -eq "$($res.spObjectId)".Trim().ToLowerInvariant())))
+    if ($isSrvSup) {
+        $res.ok = $false; $res.state = 'server-admin'
+        $res.detail = "The Invardia Support app is still the SQL server's own Microsoft Entra administrator ($(if ($srvLogin) { $srvLogin } else { $srvSid })). An Owner of the SQL server must make the SQL admin group its administrator. The next run checks again. ($($res.detail))"
+    } elseif ($res.ok -and ($srvRead -ne 'read' -or $otherGroup) -and -not ($srvRead -eq 'absent' -and $InstallCleanup -and "$($res.state)" -eq 'no-group')) {
+        # review 2: whatever the group says, only a SEEN administrator closes -- 'absent' counts only where the header above says so
+        $was = "$($res.detail)"; $res.ok = $false; $res.state = 'unread'
+        $res.detail = if ($otherGroup) { "The SQL server's administrator is another group than the one that was checked, so it is not certain that the Invardia Support app has no access. Check that group: $srvLogin. ($was)" }
+                      elseif ($srvRead -eq 'none') { "No SQL server was named, so its administrator was not checked and it is not certain that the Invardia Support app has no access. ($was)" }
+                      elseif ($srvRead -eq 'absent') { "The SQL server '$srv' was not found, so its administrator was not checked and it is not certain that the Invardia Support app has no access. Check the server's name and subscription. ($was)" }
+                      else { "The SQL server's administrator could not be read, so it is not certain that the Invardia Support app has no access. The next run checks again. ($(@(@($srvWhy, $was) | Where-Object { $_ }) -join '; '))" }
+    }
+    return $res
 }
 
 function Get-PimSupportSqlAdminSnapshot {
@@ -650,23 +834,29 @@ function Get-PimSupportSqlFixCommand {
 
 function Invoke-PimSupportSqlAccessGrant {
     <#
-      The one-time step for an EXISTING install (PIM REQUIREMENTS 100.116, the method measured at a customer; OPEN-01
+      The one-time step for an EXISTING install (PIM 100.116, the method measured at a customer; OPEN-01
       read-only model, framework SECAUDIT-1a):
         1. read and keep the server's Entra administrator and the Entra-only setting; read the setup-host firewall rule
         2. READ whether the Support app is a member of the SQL admin group -- never added; a membership an earlier version
            gave is a WARNING (reported, left as found)
         3. open the install's own setup-host firewall rule (only when it is not there; a rule of another address stops the run)
-        4. try a database sign-in as this session. Refused, and this session IS the Support app: make the Support app the
-           server's administrator FOR THE STEP (PATCH of the server, the Entra-only setting sent back as read) and wait
-           until a database sign-in answers
+        4. a PERSON's session: a database sign-in as this person. Accepted as a database owner: step 5 runs here; refused (or not
+           an owner): stops with the next step. The Invardia Support app's session ALWAYS goes through the installation's OWN
+           database job (-DatabaseJob: Invoke-PimSupportSqlJobGrant, mode standing -- the same support access step, run by the
+           database job's identity inside the installation), whatever its own sign-in would answer: no owner sign-in is tried
+           and no database step runs as the Support app (review 3.1.97; SI does the same with its job). The server's Entra
+           administrator is NEVER changed (framework SQLADMIN-SUPPORT-NEVER-1, SUPPORT-APP-DB-1 pt 5). No job route
+           (-DatabaseJob not given, or the job cannot be used at this installation): REFUSED, nothing changed, the next step
+           said. -ConsentLevel in the Support app's session: REFUSED (the consent level is the customer's).
         5. the support access step (Invoke-PimSupportSqlReadOnlyUser): the user from the client id in pim_support_read
            only; read back. An earlier db_owner / db_datareader is a WARNING (reported, never kept as "in place")
-        6. finally: put the administrator back EXACTLY as read and read it back; remove the firewall rule this run opened
-           and read that back -- also after a failed step
+        6. finally: remove the firewall rule this run opened and read that back -- also after a failed step
         7. proof: a new database sign-in as the Support app (a Support session only; otherwise "not checked")
       -WhatIfOnly: steps 1 and 2 are READ, the rest is printed. Nothing is written.
-      Never throws. Returns { ok; exit (0 done, 1 not done, 2 the administrator was NOT put back); whatIf; before; after; swapped;
-      restored; ruleOpened; ruleClosed; group; user; proof; warnings; problems }.
+      -DatabaseJob { param([string]$ConsentLevel) } -> the result of Invoke-PimSupportSqlJobGrant (ok; exit; result; warnings;
+      problems; jobCreated; jobRemoved). Called only in the Support app's session, always with '' (the level as recorded).
+      Never throws. Returns { ok; exit (0 done, 1 not done); whatIf; before; after; viaJob; job; ruleOpened; ruleClosed; group;
+      user; proof; warnings; problems }.
     #>
     param(
         [Parameter(Mandatory)][scriptblock]$Arm,
@@ -682,9 +872,8 @@ function Invoke-PimSupportSqlAccessGrant {
         [string]$DbUserName = (Get-PimSupportSqlUserDefaultName),
         [string]$SqlAdminGroupName = 'grp-pim-sql-admins',
         [string]$HostIp = '',
-        [int]$SignInWaitSeconds = 300,
-        [int]$PollSeconds = 20,
-        [int]$ReadBackTries = 36,
+        # SQLADMIN-SUPPORT-NEVER-1: the installation's own database job (see above); $null = no job route in this run
+        [scriptblock]$DatabaseJob,
         [int]$FirewallWaitSeconds = 30,
         [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds },
         # can this machine open a TCP connection to <host>:<port>? (a private server's endpoint, from inside the network)
@@ -703,7 +892,7 @@ function Invoke-PimSupportSqlAccessGrant {
     $srvPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Sql/servers/$srv"
     $warnings = New-Object System.Collections.Generic.List[string]
     $problems = New-Object System.Collections.Generic.List[string]
-    $res = [ordered]@{ ok = $false; exit = 1; whatIf = [bool]$WhatIfOnly; before = $null; after = $null; swapped = $false; restored = $false
+    $res = [ordered]@{ ok = $false; exit = 1; whatIf = [bool]$WhatIfOnly; before = $null; after = $null; viaJob = $false; job = $null
                        ruleOpened = $false; ruleClosed = $false; group = $null; user = $null; proof = @{ state = 'not-checked'; detail = '' }
                        warnings = @(); problems = @() }
     $say = { param([string]$m, [string]$c = 'Gray') Write-Host "  $m" -ForegroundColor $c }
@@ -727,7 +916,7 @@ function Invoke-PimSupportSqlAccessGrant {
     }
     $finish = {
         $res.warnings = @($warnings.ToArray()); $res.problems = @($problems.ToArray())
-        $res.exit = if ($res.swapped -and -not $res.restored) { 2 } elseif ($problems.Count) { 1 } else { 0 }
+        $res.exit = if ($problems.Count) { 1 } else { 0 }
         $res.ok = ($res.exit -eq 0)
         return [pscustomobject]$res
     }
@@ -763,6 +952,11 @@ function Invoke-PimSupportSqlAccessGrant {
         $problems.Add("the firewall rule '$rule' is already on $srv for another address ($ruleBefore) -- another setup run may be using it, so it is not changed. When no install is running: Azure portal > SQL server $srv > Networking > Firewall rules: delete '$rule', then run this script again. Nothing was changed.")
         return (& $finish)
     }
+    # the consent level is the CUSTOMER's (review 3.1.97): the Invardia Support app never sets it from its command line
+    if ($SessionIsSupportApp -and "$ConsentLevel".Trim()) {
+        $problems.Add("the consent level is the customer's: set it in PIM Manager. In the Invardia Support app's session -ConsentLevel is not taken (the level already recorded is used, troubleshoot when none) -- run again without it. Nothing was changed.")
+        return (& $finish)
+    }
     if (-not $WhatIfOnly) {
         if (-not $Sql) { $problems.Add('no database session in this run -- nothing was changed'); return (& $finish) }
         if (-not $private -and -not $ruleBefore -and $ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { $problems.Add("this machine's public address is not known ('$ip') -- pass -SetupHostIp <address>. Nothing was changed."); return (& $finish) }
@@ -787,7 +981,8 @@ function Invoke-PimSupportSqlAccessGrant {
     if ($WhatIfOnly) {
         if ($private) { Write-Host "What if: no firewall rule -- the private server is reached from this machine through its private endpoint" }
         else { Write-Host "What if: open the firewall rule '$rule' on $srv for this machine's public address$(if ("$HostIp".Trim()) { " ($("$HostIp".Trim()))" })$(if ($ruleBefore) { " -- it is already there ($ruleBefore) and would be left as found" }), and remove it at the end" }
-        Write-Host "What if: when the database refuses this sign-in and this run is the Invardia Support app's session: make the Invardia Support app the administrator of $srv for the step, then put $(if ($before) { "'$($before['login'])'" } else { 'the administrator' }) back exactly as read"
+        if ($SessionIsSupportApp) { Write-Host "What if: this run is the Invardia Support app's session: the step runs through the installation's own database job (a one-time job with that job's identity, removed after; the Support app runs no database step as itself)$(if (-not $DatabaseJob) { ' -- no database job route in this run, so it would stop instead' }); the administrator of $srv$(if ($before) { " ('$($before['login'])')" }) is never changed" }
+        else { Write-Host "What if: this run is a person's session: the step runs with this sign-in when it is a database owner (a member of the SQL admin group), else it stops; the administrator of $srv$(if ($before) { " ('$($before['login'])')" }) is never changed" }
         Write-Host "What if: in the database $SqlDatabase, install the support access step with consent '$(if ($ConsentLevel) { $ConsentLevel } else { 'as recorded, else troubleshoot' })': the user [$DbUserName] from the Support app's client id (SID $sid) when no user has that id, in $role only (read-only); no database owner role and no SQL admin group membership is given"
         return (& $finish)
     }
@@ -804,74 +999,62 @@ function Invoke-PimSupportSqlAccessGrant {
         } catch { $problems.Add("the firewall rule '$rule' could not be opened: $(& $first $_)") }
     } else { & $say "firewall rule '$rule' ($ruleBefore) was already there -- used and left exactly as found" 'DarkGray' }
 
-    # the support access step needs a database OWNER sign-in (it creates a role, signs procedures): this session's own right
+    # the support access step needs a database OWNER sign-in (it creates a role, signs procedures): a PERSON's own right.
+    # SQLADMIN-SUPPORT-NEVER-1 (review 3.1.97): the Invardia Support app NEVER runs that SQL as itself -- not even when the database
+    # would accept it (a legacy db_owner, a legacy membership of the admin group, an open time-limited db_owner): in its session the
+    # step ALWAYS runs through the installation's own database job, and no owner sign-in is even tried.
     $ownerSql = "SELECT CASE WHEN IS_ROLEMEMBER(N'db_owner') = 1 OR USER_NAME() = N'dbo' THEN 1 ELSE 0 END"
     try {
         if (-not $problems.Count) {
             try {
-                # ---- 4. a database sign-in as this session; the Support app as administrator for the step when refused
                 $direct = $false; $why = ''
-                try { $direct = ("$(& $Sql $ownerSql)".Trim() -eq '1'); if (-not $direct) { $why = "this sign-in is not a database owner in $SqlDatabase" } }
-                catch { $direct = $false; $why = & $first $_ }
-                if ($direct) { & $say "database sign-in: accepted with the database owner right -- the server's administrator is not touched" 'Green' }
-                elseif (-not $SessionIsSupportApp) {
-                    $problems.Add("the database refused this sign-in ($why). Sign in as a member of '$SqlAdminGroupName' (or the server's administrator), or have Invardia support run this script in its Support session. The server's administrator was not touched.")
-                } elseif (-not $before) {
-                    $problems.Add("the database refused the sign-in ($why) and the server's Entra administrator could not be read in full -- it could not be put back afterwards, so it is not changed.")
-                } else {
-                    $swapLogin = if ($res.group -and "$($res.group.spName)".Trim()) { "$($res.group.spName)".Trim() } else { 'Invardia Support' }
-                    $swap = [ordered]@{ administratorType = 'ActiveDirectory'; principalType = 'Application'; login = $swapLogin; sid = "$SupportAppId".Trim().ToLowerInvariant(); tenantId = "$TenantId".Trim().ToLowerInvariant() }
-                    if ($null -ne $adOnlyBefore) { $swap['azureADOnlyAuthentication'] = [bool]$adOnlyBefore } elseif ($before.Contains('azureADOnlyAuthentication')) { $swap['azureADOnlyAuthentication'] = [bool]$before['azureADOnlyAuthentication'] }
-                    & $say "the database refused the sign-in ($why) -- making the Invardia Support app the administrator of $srv FOR THIS STEP (was '$($before['login'])')" 'Yellow'
-                    $res.swapped = $true     # set BEFORE the call: a call that fails half-way is still put back
-                    [void](& $Arm 'PATCH' "$srvPath`?api-version=$api" @{ properties = @{ administrators = $swap } })
-                    $tries = [Math]::Max(1, [int][Math]::Ceiling($SignInWaitSeconds / [double][Math]::Max(1, $PollSeconds)))
-                    $in = $false; $last = ''
-                    for ($i = 1; $i -le $tries; $i++) {
-                        try { [void](& $Sql 'SELECT 1'); $in = $true; break } catch { $last = & $first $_ }
-                        & $Sleep $PollSeconds
+                if ($SessionIsSupportApp) {
+                    # ---- 4. the Support app's session: the installation's OWN database job does the step
+                    if (-not $DatabaseJob) {
+                        $problems.Add("this run is the Invardia Support app's session. The Support app never runs the database step as itself and is never made the server's administrator or a member of '$SqlAdminGroupName'; the step runs only through the installation's own database job, and that route is not part of this run. Run Invoke-PimSupportSqlAccessJob.ps1 for this installation, or have a member of '$SqlAdminGroupName' run this script. Nothing was changed in the database; the server's administrator was not touched.")
+                    } else {
+                        & $say "the Invardia Support app's session: the step runs through the installation's own database job (the Support app runs no database step as itself; the server's administrator is not touched)" 'Yellow'
+                        $res.viaJob = $true
+                        $j = $null; $jWhy = ''
+                        # the consent level is the customer's: never one from the Support app's command line (refused above) -- '' = as recorded
+                        try { $j = & $DatabaseJob '' } catch { $j = $null; $jWhy = & $first $_ }
+                        $res.job = $j
+                        if ($j -and $j.ok) {
+                            $jr = $j.result
+                            $jState = if ($jr) { "$($jr.state)" } else { '' }
+                            $u = [ordered]@{ ok = $true; userName = $(if ($jr -and "$($jr.userName)".Trim()) { "$($jr.userName)".Trim() } else { $DbUserName }); created = ($jState -eq 'created'); existed = ($jState -eq 'in-place')
+                                             consented = $(if ($jr) { "$($jr.consented)" } else { '' }); legacy = @(if ($jr) { @($jr.legacy) }); legacyOwner = [bool]($jr -and $jr.legacyOwner); sessionOpen = [bool]($jr -and $jr.sessionOpen); problem = '' }
+                            $res.user = [pscustomobject]$u
+                            foreach ($jw in @($j.warnings)) { if ("$jw".Trim()) { $warnings.Add("the database job: $jw") } }
+                            & $say "database user [$($u.userName)] (the Support app's client id, SID $sid): $(if ($u.created) { 'created' } elseif ($u.existed) { 'was already there' } else { 'in place' }) by the installation's own database job, in $role only (read back by the job); support access consent '$($u.consented)'$(if ("$($u.consented)" -eq 'setup') { ' -- admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)' })" 'Green'
+                            $lt = Get-PimSupportSqlLegacyText -Legacy @($u.legacy) -SessionOpen ([bool]$u.sessionOpen)
+                            if ($lt) { $warnings.Add($lt) }
+                        } else {
+                            $jp = if ($j) { (@($j.problems) | Where-Object { "$_".Trim() }) -join '; ' } else { $jWhy }
+                            if (-not "$jp".Trim()) { $jp = 'it did not report success' }
+                            $problems.Add("the installation's own database job could not do the step: $jp. In the Invardia Support app's session the step runs only through that job (the Support app is never made the server's administrator or a member of '$SqlAdminGroupName', and runs no database step as itself), so nothing else is tried. Next step: fix what is named above and run Invoke-PimSupportSqlAccessJob.ps1 for this installation, or have a member of '$SqlAdminGroupName' run this script. The server's administrator was not touched.")
+                        }
                     }
-                    if ($in) { & $say 'database sign-in as the Invardia Support app: accepted' 'Green' }
-                    else { $problems.Add("the database did not accept the Invardia Support app's sign-in within $SignInWaitSeconds seconds ($last) -- the user was not created. Run the script again in a few minutes.") }
+                } else {
+                    # ---- 4. a PERSON's session: a database sign-in with this person's own right (a member of the SQL admin group)
+                    try { $direct = ("$(& $Sql $ownerSql)".Trim() -eq '1'); if (-not $direct) { $why = "this sign-in is not a database owner in $SqlDatabase" } }
+                    catch { $direct = $false; $why = & $first $_ }
+                    if ($direct) { & $say "database sign-in: accepted with the database owner right -- the server's administrator is not touched" 'Green' }
+                    else { $problems.Add("the database refused this sign-in ($why). Sign in as a member of '$SqlAdminGroupName' (or the server's administrator), or have Invardia support run this script in its Support session (the step then runs through the installation's own database job). The server's administrator was not touched.") }
                 }
-                # ---- 5. the read-only user (OPEN-01): the support access step, read back; an earlier db_owner is REPORTED
-                if (-not $problems.Count) {
+                # ---- 5. the read-only user (OPEN-01): the support access step in THIS session (a database owner), read back
+                if (-not $problems.Count -and $direct) {
                     $u = Invoke-PimSupportSqlReadOnlyUser -Sql $Sql -AppId $SupportAppId -DbUserName $DbUserName -ConsentLevel $ConsentLevel -SetBy 'Grant-PimSupportSqlAccess (existing installation)'
                     $res.user = $u
-                    if ($u.ok) { & $say "database user [$($u.userName)] (the Support app's client id, SID $sid): $(if ($u.created) { 'created' } elseif ($u.existed) { 'was already there' } else { 'in place' }), in $role only (read back); support access consent '$($u.consented)'$(if ("$($u.consented)" -eq 'setup') { ' -- admin rights only inside an open setup support session, for at most 8 hours' })" 'Green' }
+                    if ($u.ok) { & $say "database user [$($u.userName)] (the Support app's client id, SID $sid): $(if ($u.created) { 'created' } elseif ($u.existed) { 'was already there' } else { 'in place' }), in $role only (read back); support access consent '$($u.consented)'$(if ("$($u.consented)" -eq 'setup') { ' -- admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)' })" 'Green' }
                     else { $problems.Add("the database user was not put in place: $($u.problem)") }
                     $lt = Get-PimSupportSqlLegacyText -Legacy @($u.legacy) -SessionOpen ([bool]$u.sessionOpen)
                     if ($lt) { $warnings.Add($lt) }
                 }
             } catch { $problems.Add("the step stopped: $(& $first $_)") }
-            finally {
-                # ---- 6a. the administrator back EXACTLY as read, and read back -- also after a failed step
-                if ($res.swapped) {
-                    $body = @{ properties = @{ administrators = $before } }
-                    $sent = $false; $sendErr = ''
-                    foreach ($n in 1..3) {
-                        try { [void](& $Arm 'PATCH' "$srvPath`?api-version=$api" $body); $sent = $true; break } catch { $sendErr = & $first $_; & $Sleep 5 }
-                    }
-                    $diff = @('not read back')
-                    for ($i = 0; $i -lt [Math]::Max(1, $ReadBackTries); $i++) {
-                        try {
-                            $nowAdmin = Get-PimSupportSqlAdminSnapshot -Server (& $get $srvPath)
-                            $diff = @(Compare-PimSupportSqlAdmin -Want $before -Have $nowAdmin)
-                            if (-not $diff.Count -and $null -ne $adOnlyBefore) { $ao = & $adOnly; if ($ao -ne $adOnlyBefore) { $diff = @("Entra-only sign-in is '$ao', was '$adOnlyBefore'") } }
-                        } catch { $diff = @("read-back failed: $(& $first $_)") }
-                        if (-not $diff.Count) { break }
-                        & $Sleep 5
-                    }
-                    if (-not $diff.Count) { $res.restored = $true; & $say "restored: the administrator of $srv is '$($before['login'])' again, exactly as read (read back)" 'Green' }
-                    else {
-                        $problems.Add("THE ADMINISTRATOR OF $srv WAS NOT PUT BACK ($($diff -join '; ')$(if (-not $sent) { "; the request failed: $sendErr" })). Put it back by hand NOW: Azure portal > SQL server $srv > Microsoft Entra ID > Set admin: '$($before['login'])' (id $($before['sid']))$(if ($null -ne $adOnlyBefore) { "; 'Support only Microsoft Entra authentication' = $(if ($adOnlyBefore) { 'on' } else { 'off' })" }).")
-                    }
-                }
-            }
-            # ---- 7. proof: a NEW database sign-in as the Support app, after the administrator is back
+            # ---- 7. proof: a NEW database sign-in as the Support app
             if ($res.user -and $res.user.ok) {
                 if (-not $SessionIsSupportApp) { $res.proof = @{ state = 'not-checked'; detail = 'this run is not the Invardia Support app''s session, so a sign-in as the Support app was not tried; the evidence is the user and its role, read back' } }
-                elseif ($res.swapped -and -not $res.restored) { $res.proof = @{ state = 'not-checked'; detail = 'the administrator was not put back, so a sign-in now proves nothing' } }
                 else {
                     try { $as = "$(& $Sql 'SELECT USER_NAME()')".Trim(); $res.proof = @{ state = 'proven'; detail = "a new database sign-in as the Invardia Support app answered (database user: $as)" } }
                     catch {

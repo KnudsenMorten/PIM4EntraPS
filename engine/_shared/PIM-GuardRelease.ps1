@@ -8,8 +8,8 @@
       guard id, the scope and the sorted item keys the guard held). A changed plan has a different hash and needs a new
       release.
     * ONE RUN (consumed by the first apply run that uses it) or UNTIL a time -- at most 24 h; it expires by itself.
-    * SuperAdmin only, a reason of at least 10 characters, audited (AUDIT-1 'guard.release', 'guard.release.approve',
-      'guard.release.revoke', and 'guard.release.used' when the engine consumes it).
+    * SuperAdmin only, a reason of at least 10 characters, audited (AUDIT-1 'guard.release.approve'; 'guard.release.request'
+      while it waits for the second person; 'guard.release' before 3.1.97; 'guard.release.revoke', and 'guard.release.used' when the engine consumes it).
     * Optional second person (framework CONFIG-1.5, PIM D5): setting 'GuardReleaseSecondPerson' { enabled } -- default OFF,
       the same model as 'ApprovalSelfApprove'. When ON a release is created PENDING and a DIFFERENT SuperAdmin approves it.
 
@@ -43,6 +43,7 @@
 #Requires -Version 5.1
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 # PIM 100.119: the limit of a guard (a count inside a floor and a ceiling) -- its own file, loaded here when it is not yet.
 if (-not (Get-Command Get-PimGuardLimit -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-GuardLimits.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-GuardLimits.ps1') }
@@ -300,6 +301,14 @@ function New-PimGuardRelease {
     }
 }
 
+function Get-PimGuardReleaseAuditAction {
+    <# PURE. GUARD-1: the audit action of a release just made. Active = it releases the hold: guard.release.approve. Pending =
+       nothing is released yet: guard.release.request (the second person's yes is then the one guard.release.approve). #>
+    param([AllowNull()][object]$Release)
+    if ($null -ne $Release -and "$($Release.status)" -eq 'pending') { return 'guard.release.request' }
+    return 'guard.release.approve'
+}
+
 function Approve-PimGuardRelease {
     <# PURE. The second person approves a PENDING release. THROWS: not SuperAdmin, the same person, not pending (or expired). #>
     param([Parameter(Mandatory)][object]$Release, [Parameter(Mandatory)][string]$By, [string]$Role = '', [datetime]$NowUtc = [datetime]::UtcNow)
@@ -520,8 +529,136 @@ function Clear-PimGuardHold {
         $all = @(Get-PimGuardHolds -Fresh)
         $u = Update-PimGuardHoldList -Holds $all -GuardId $GuardId -Scope $Scope -RunKind $RunKind -Clear
         if ($u.changed) { Save-PimGuardHoldList -Holds @($u.holds) }
+        if ($u.changed -and (Test-PimLeaverHold -Hold ([pscustomobject]@{ guardId = $GuardId; scope = $Scope }))) { [void](Send-PimLeaverHoldMail -PruneOnly) }   # released or solved: those people are forgotten
         return [bool]$u.changed
     } catch { return $false }
+}
+
+# ---- LEAVER-HOLD-MAIL-1 (3.1.97): ADMINS WHO SHOULD BE DISABLED AND STILL HAVE THEIR RIGHTS BECAUSE A GUARD HOLDS THEM ----------------
+# They are not only people who left: somebody can also have set them to Disabled. The reason stands beside the name where PIM knows it.
+# The guards are unchanged. What was missing: the hold was mailed as "a safety check held back accounts in 'Admins'", with no number, no
+# name and no link. Now one sentence says how many people it is, names them and links to the release -- at once when the hold starts.
+function Get-PimLeaverHoldMailStateName { <# PURE. LITERAL. { mailed = @(names); sentUtc } #> return 'LeaverHoldMail' }
+
+function Test-PimLeaverHold {
+    <# PURE. Is this hold a list of admins to be disabled or offboarded? (the account-disable guard; the removal budget of an offboarding) #>
+    param([AllowNull()][object]$Hold)
+    if ($null -eq $Hold) { return $false }
+    $id = "$($Hold.guardId)".Trim().ToLowerInvariant()
+    return ($id -eq 'engine.disable-guard' -or ($id -eq 'engine.remove-budget' -and "$($Hold.scope)".Trim() -ieq 'AdminOffboarding'))
+}
+
+function Get-PimLeaverHoldSummary {
+    <# PURE. The PEOPLE behind the holds, each once (the same person is often in two holds): { count; names; guardId; sinceUtc }. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Holds = @())
+    $names = New-Object System.Collections.Generic.List[string]; $gid = ''; $since = ''
+    foreach ($h in @($Holds)) {
+        if (-not (Test-PimLeaverHold -Hold $h)) { continue }
+        $any = $false
+        foreach ($k in @($h.items)) {
+            $n = (("$k".Trim() -split '\|')[-1]).Trim().ToLowerInvariant()   # 'x@y' | 'disable|x@y' | 'offboard|x@y'
+            if ($n) { $any = $true; if (-not $names.Contains($n)) { $names.Add($n) } }
+        }
+        if ($any -and (-not $gid -or "$($h.guardId)" -ieq 'engine.disable-guard')) { $gid = "$($h.guardId)".Trim().ToLowerInvariant() }
+        if ($any -and "$($h.firstSeenUtc)" -and (-not $since -or (Get-PimTimeSortKey $h.firstSeenUtc) -lt (Get-PimTimeSortKey $since))) { $since = "$($h.firstSeenUtc)" }
+    }
+    $names.Sort([StringComparer]::OrdinalIgnoreCase)
+    return [pscustomobject]@{ count = $names.Count; names = $names.ToArray(); guardId = $gid; sinceUtc = $since }
+}
+
+function Get-PimLeaverHoldSentence {
+    <# PURE. 'Four admins who should be disabled still have their rights' / 'One admin who should be disabled still has their rights' ('' for none). #>
+    param([int]$Count)
+    if ($Count -le 0) { return '' }
+    if ($Count -eq 1) { return 'One admin who should be disabled still has their rights' }
+    $w = @('', '', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve')
+    return ("{0} admins who should be disabled still have their rights" -f $(if ($Count -lt $w.Count) { $w[$Count] } else { "$Count" }))
+}
+
+function Get-PimLeaverHoldReasonText {
+    <# PURE. The engine's own reason for one admin in plain words; '' = not known (the mail then shows the name alone, never a guess). #>
+    param([AllowNull()][AllowEmptyString()][string]$Reason)
+    $t = "$Reason".Trim()
+    if ($t -match '^(?:AutoDisableDate|OffboardDate \(legacy name for AutoDisableDate\)) (\d{4}-\d{2}-\d{2})\b.* reached$') { return "auto-disable date $($Matches[1]) reached" }
+    if ($t -match '^AccountStatus=Removed\b') { return 'removed from PIM Manager' }
+    if ($t -match '^AccountStatus=(Disabled|Revoked|Deleted)\b') { return "set to $($Matches[1])" }
+    if ($t -match '^Lifecycle=Retire\b') { return 'set to Retire' }
+    return ''
+}
+
+function Get-PimLeaverHoldMailPlan {
+    <#
+      PURE. Is a mail due now? { send; state; changed }. Due when somebody is held who was not in an earlier mail -- the first mail at once,
+      after that at most ONE A DAY, with everybody who is still held in it. The same people on the next run, or fewer of them: no mail.
+      Somebody who is no longer held is forgotten, so a new hold of the same person is mailed again -- but the time of the last mail stays,
+      also when nobody is held any more: a hold that comes and goes is one mail a day, not one each time. The pages show every hold at once.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Names = @(), [AllowNull()][string]$StateText, [datetime]$NowUtc = [datetime]::UtcNow)
+    $old = @(); $sent = $null
+    if ("$StateText".Trim()) {
+        try {
+            $s = "$StateText" | ConvertFrom-Json; if ($s -is [string]) { $s = $s | ConvertFrom-Json }
+            $old = @(@($s.mailed) | Where-Object { "$_".Trim() } | ForEach-Object { "$_" })
+            if ($s.sentUtc -is [datetime]) { $sent = $s.sentUtc.ToUniversalTime() } elseif ("$($s.sentUtc)".Trim()) { $sent = ([datetimeoffset]::Parse("$($s.sentUtc)", [Globalization.CultureInfo]::InvariantCulture)).UtcDateTime }
+        } catch { $old = @(); $sent = $null }
+    }
+    $now = $NowUtc.ToUniversalTime()
+    $keep = @($old | Where-Object { @($Names) -contains $_ })
+    $new = @(@($Names) | Where-Object { $_ -and $old -notcontains $_ })
+    if ($sent -and ($sent - $now).TotalMinutes -gt 5) { $sent = $null }   # a time ahead of now would silence it for ever
+    $send = [bool]($new.Count -and (-not $sent -or ($now - $sent).TotalHours -ge 24))
+    $mailed = if ($send) { @($Names) } else { $keep }
+    $at = if ($send) { $now } else { $sent }
+    return [pscustomobject]@{ send = $send; changed = [bool]($send -or $keep.Count -ne $old.Count)
+        state = [pscustomobject][ordered]@{ mailed = @($mailed); sentUtc = $(if ($at) { $at.ToString('o') } else { '' }) } }
+}
+
+function Send-PimLeaverHoldMail {
+    <#
+      The one mail to the SuperAdmins (and the alert recipients). Returns @{ handled; sent; count; status }. handled = the holds name people,
+      so this mail speaks for them (also when it was sent before); $false = nothing known here, the caller sends its own words.
+      The state is claimed BEFORE the mail (compare-and-set: two runs at once send one); a mail that did not go out gives it back, so the
+      next run tries again. -PruneOnly: forget the people who are no longer held, send nothing. NEVER throws.
+      -Reasons: the engine's reason per person, key (as in the hold) -> reason; somebody without one is named without one.
+    #>
+    param([datetime]$NowUtc = [datetime]::UtcNow, [int]$Limit = 0, [switch]$PruneOnly, [AllowNull()][System.Collections.IDictionary]$Reasons)
+    $res = [pscustomobject]@{ handled = $false; sent = $false; count = 0; status = '' }
+    try {
+        $sum = Get-PimLeaverHoldSummary -Holds @(Get-PimGuardHolds -Fresh)
+        $res.count = $sum.count
+        if (-not $sum.count -and -not $PruneOnly) { return $res }
+        $res.handled = $true
+        $name = Get-PimLeaverHoldMailStateName
+        $was = Get-PimGuardStoreText -Name $name
+        $plan = Get-PimLeaverHoldMailPlan -Names @($sum.names) -StateText $was -NowUtc $NowUtc
+        $json = ConvertTo-Json -InputObject $plan.state -Depth 4 -Compress
+        if ($PruneOnly -or -not $plan.send) {
+            $res.status = 'already-mailed'
+            # a prune never marks anybody as mailed: state.mailed holds only people of an earlier mail (send = not claimed here)
+            if ($plan.changed -and -not $plan.send) { [void](Set-PimGuardStoreText -Name $name -Json $json -Expected $was -Cas) }
+            return $res
+        }
+        if (-not (Get-Command Send-PimSafetyAlert -ErrorAction SilentlyContinue)) { $res.handled = $false; $res.status = 'no-mailer'; return $res }
+        if ((Set-PimGuardStoreText -Name $name -Json $json -Expected $was -Cas) -ne 1) { $res.status = 'another run mails it'; return $res }
+        $say = Get-PimLeaverHoldSentence -Count $sum.count
+        $enc = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }
+        $base = if (Get-Command Get-PimPortalBaseUrl -ErrorAction SilentlyContinue) { "$(Get-PimPortalBaseUrl)" } else { '' }
+        $link = if (Get-Command Get-PimGuardLink -ErrorAction SilentlyContinue) { "$(Get-PimGuardLink -Entry @{ guardId = $sum.guardId; outcome = 'halted' } -ManagerUrl $base)" } else { '' }
+        $why = @{}
+        if ($Reasons) { foreach ($k in @($Reasons.Keys)) { $w = Get-PimLeaverHoldReasonText -Reason "$($Reasons[$k])"; if ($w) { $why[(("$k".Trim() -split '\|')[-1]).Trim().ToLowerInvariant()] = $w } } }
+        $shown = @($sum.names | Select-Object -First 25 | ForEach-Object { & $enc $(if ($why.ContainsKey("$_")) { "$_ ($($why["$_"]))" } else { "$_" }) })
+        $list = ($shown -join '<br>') + $(if ($sum.count -gt $shown.Count) { "<br>and $($sum.count - $shown.Count) more" } else { '' })
+        $one = ($sum.count -eq 1)
+        $detail = "$list<br><br>" + $(if ($Limit -gt 0) { "PIM Manager stops when one run would take out more than $Limit $(if ($Limit -eq 1) { 'person' } else { 'people' }), so a mistake in a list can never lock many people out at once. " } else { '' }) +
+                  $(if ($one) { 'Check the name. If this admin should be disabled, release the list. If not, correct this admin first.' } else { 'Check the names. If all of them should be disabled, release the list. If one is wrong, correct that admin first.' })
+        $act = if ($link) { "Release it here: <a href=`"$(& $enc $link)`">$(& $enc $link)</a>" } else { 'Release it in PIM Manager, under Operations &gt; Guards.' }
+        $sa = if (Get-Command Get-PimPendingReminderSuperAdmins -ErrorAction SilentlyContinue) { @(Get-PimPendingReminderSuperAdmins | Where-Object { "$_" -match '@' -and (-not (Get-Command Test-PimCustomerRecipient -ErrorAction SilentlyContinue) -or (Test-PimCustomerRecipient $_)) }) } else { @() }
+        $r = Send-PimSafetyAlert -Title $say -Headline "$say." -Detail $detail -Action $act -Tab 'guards' -DebounceMinutes 0 -SwallowScope 'leaver-hold-mail' -AlsoTo $sa `
+                -Who 'Customer' -Status 'Held back' -Problem $say -Todo $(if ($link) { "Release it here: $link" } else { 'Release it in PIM Manager, under Operations > Guards' })
+        $res.status = "$($r.status)"; $res.sent = ($res.status -in @('sent', 'partial'))
+        if (-not $res.sent) { [void](Set-PimGuardStoreText -Name $name -Json $(if ("$was".Trim()) { "$was" } else { '{"mailed":[],"sentUtc":""}' }) -Expected $json -Cas) }
+    } catch { $res.status = "failed: $($_.Exception.Message)"; try { Write-Warning "[engine] the mail about the held admins was not sent: $($_.Exception.Message)" } catch { } }
+    return $res
 }
 
 function Use-PimGuardRelease {
@@ -1085,10 +1222,10 @@ function Get-PimGuardsView {
         $isNever = ($id -in $never)
         $hs = @(@($Holds) | Where-Object { $_ -and "$($_.guardId)".Trim().ToLowerInvariant() -eq $id })
         $tr = @(@($Trips) | Where-Object { $_ -and ("$($_.guardId)" -eq $id -or "$($_.guardId)".StartsWith("$id.")) })
-        $last = @($tr | Sort-Object { "$($_.lastSeenUtc)" } -Descending | Select-Object -First 1)
+        $last = @($tr | Sort-Object { Get-PimTimeSortKey $_.lastSeenUtc } -Descending | Select-Object -First 1)
         $lastUtc = if ($last.Count) { "$($last[0].lastSeenUtc)" } else { '' }
         $stop = $null
-        if ($LastStops -and $LastStops.ContainsKey($id)) { $stop = $LastStops[$id]; if ("$($stop.atUtc)" -and (-not $lastUtc -or "$($stop.atUtc)" -gt $lastUtc)) { $lastUtc = "$($stop.atUtc)" } }
+        if ($LastStops -and $LastStops.ContainsKey($id)) { $stop = $LastStops[$id]; if ("$($stop.atUtc)" -and (-not $lastUtc -or (Get-PimTimeSortKey $stop.atUtc) -gt (Get-PimTimeSortKey $lastUtc))) { $lastUtc = "$($stop.atUtc)" } }
         $lim = $null
         if (-not $isNever -and (Get-Command Get-PimGuardLimitState -ErrorAction SilentlyContinue)) { try { $lim = Get-PimGuardLimitState -GuardId $id -Fresh } catch { $lim = $null } }
         # CODE REVIEW 2 FIXES 2026-10-13 (owner decision 59: "Show it, keep 0 possible"): the EFFECTIVE number in this process
@@ -1097,7 +1234,7 @@ function Get-PimGuardsView {
             $eff = $null; try { $eff = Get-PimGuardEffectiveLimit -GuardId $id } catch { $eff = $null }
             if ($eff) {
                 $lim | Add-Member -NotePropertyName effective -NotePropertyValue ([int]$eff.effective) -Force
-                $lim | Add-Member -NotePropertyName effectiveNote -NotePropertyValue "$($eff.note)" -Force
+                $lim | Add-Member -NotePropertyName effectiveNote -NotePropertyValue "$(if ($eff.PSObject.Properties['settingNote']) { $eff.settingNote } else { $eff.note })" -Force
                 $lim | Add-Member -NotePropertyName serverSetting -NotePropertyValue "$($eff.knob)" -Force
                 $lim | Add-Member -NotePropertyName serverSettingValue -NotePropertyValue "$($eff.knobValue)" -Force
                 $lim | Add-Member -NotePropertyName lowered -NotePropertyValue ([bool]$eff.lowered) -Force
@@ -1115,8 +1252,8 @@ function Get-PimGuardsView {
             releasable = $releasable; exemption = $ex; limit = $lim
             state = $(if ($hs.Count) { 'holding' } else { 'clear' }); holds = @($hs)
             lastTripUtc = $lastUtc; tripCount = $(if ($last.Count) { [int]("0$($last[0].tripCount)" -replace '[^0-9]', '') } else { 0 }); lastStop = $stop
-            releases = @($rel | Where-Object { "$($_.guardId)" -eq $id } | Sort-Object { "$($_.createdUtc)" } -Descending)
-            approvals = @($(if ($isNever) { @() } else { @($apr | Where-Object { "$($_.guardId)" -eq $id } | Sort-Object { "$($_.approvedUtc)" } -Descending) }))
+            releases = @($rel | Where-Object { "$($_.guardId)" -eq $id } | Sort-Object { Get-PimTimeSortKey $_.createdUtc } -Descending)
+            approvals = @($(if ($isNever) { @() } else { @($apr | Where-Object { "$($_.guardId)" -eq $id } | Sort-Object { Get-PimTimeSortKey $_.approvedUtc } -Descending) }))
         }
     }
     return @($cat)

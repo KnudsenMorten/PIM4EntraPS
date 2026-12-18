@@ -23,12 +23,32 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+. (Join-Path $PSScriptRoot 'PIM-MailCount.ps1')   # MAIL-COUNT-TRUE-1 (a plain line, so the support-script build inlines it; pure, harmless twice)
 
 function Get-PimCustomerTrustStateSettingName { <# PURE. LITERAL. The pim.Settings row of the recorded fact. #> return 'CustomerTrustState' }
 function Get-PimCustomerTrustAlertSettingName { <# PURE. LITERAL. The pim.Settings row of the open expiry warnings. #> return 'CustomerTrustAlerts' }
 function Get-PimCustomerTrustAlertEvent { <# PURE. LITERAL. The Alerting event the warnings are mailed under. #> return 'customer-ca-cert' }
 function Get-PimCustomerTrustThresholds { <# PURE. LITERAL. Days before expiry a warning fires (0 = at expiry). #> return @(30, 14, 7, 0) }
 function Get-PimCustomerTrustSecretName { <# PURE. LITERAL. The vault secret (the shared helper's SecretName). #> return 'customer-trust-ca' }
+function Get-PimCtWeakAuditAction { <# PURE. LITERAL. The audit action of an accepted-weak customer root (CUSTOMER-TRUST-LAYER-1 v7 point 4). #> return 'customertrust.accepted-weak' }
+
+function Get-PimCtWeakText {
+    <#
+      PURE. LITERAL. CUSTOMER-TRUST-LAYER-1 v7 point 4 (owner 2026-12-09: "it is customer responsibility so we cannot req things
+      if we can make it work"): the framework's shared texts for a customer root CA accepted with a weaker key, WORD FOR WORD
+      (the framework's customer trust Text set):
+        CT-SCRIPT-WEAK      setup / script output, one per warning of the shared helper ({warning} = the helper's Warnings[] item)
+        CT-SCRIPT-WEAK-END  setup / script output, once after an accepted write
+        CT-GUI-WEAK         the Manager's card (Support > About), one per accepted-weak certificate ({subject}, {bits})
+    #>
+    param([Parameter(Mandatory)][ValidateSet('CT-SCRIPT-WEAK', 'CT-SCRIPT-WEAK-END', 'CT-GUI-WEAK')][string]$Id,
+          [AllowEmptyString()][string]$Warning = '', [AllowEmptyString()][string]$Subject = '', [int]$Bits = 0)
+    switch ($Id) {
+        'CT-SCRIPT-WEAK'     { return "WARNING: $Warning" }
+        'CT-SCRIPT-WEAK-END' { return "The certificate was accepted on your company's responsibility: its key is weaker than recommended (2048 bits or more). Ask your firewall team to reissue the CA with at least 2048 bits when you can." }
+        'CT-GUI-WEAK'        { return "Accepted on your company's responsibility: '$Subject' has a $Bits-bit RSA key (2048 bits or more is recommended)." }
+    }
+}
 
 function Test-PimUplinkTrustLayerOn {
     <#
@@ -109,7 +129,11 @@ function ConvertTo-PimCustomerTrustFact {
             $sj = ("$(Get-PimCtField $c 'subject')" -replace '[\r\n\t]+', ' ').Trim()
             if ($sj.Length -gt 256) { $sj = $sj.Substring(0, 256) }
             if (-not $sj) { $sj = '?' }
-            $certs.Add([ordered]@{ subject = $sj; thumbprint = $tp; notAfter = (Format-PimCtUtc $na) })
+            $ce = [ordered]@{ subject = $sj; thumbprint = $tp; notAfter = (Format-PimCtUtc $na) }
+            # CUSTOMER-TRUST-LAYER-1 v7 point 4: a root accepted with a weaker key carries its key size (LOCAL only -- the
+            # heartbeat field keeps the agreed keys, New-PimUplinkTrustLayerField drops it). Only 1024..2047 is a weak root.
+            $wb = 0; if ([int]::TryParse("$(Get-PimCtField $c 'weakBits')", [ref]$wb) -and $wb -ge 1024 -and $wb -lt 2048) { $ce['weakBits'] = [int]$wb }
+            $certs.Add($ce)
         }
         foreach ($n in @(Get-PimCtField $f 'notMounted')) {
             $s = "$n".Trim()
@@ -118,13 +142,13 @@ function ConvertTo-PimCustomerTrustFact {
         $iv = 0; if ([int]::TryParse("$(Get-PimCtField $f 'invalidBlocks')", [ref]$iv)) { $inv = [Math]::Max(0, [Math]::Min(100, $iv)) }
     }
     $o = [ordered]@{ enabled = [bool]$enabled; certs = [object[]]@($certs.ToArray()); notMounted = [string[]]@($nm.ToArray()); invalidBlocks = [int]$inv; readUtc = (Format-PimCtUtc $read) }
-    # fix round 1: the secret is SET but this run could not read it -- kept LOCALLY (pim.Settings, the GUI) as unreadable + the
+    # the secret is SET but this run could not read it -- kept LOCALLY (pim.Settings, the GUI) as unreadable + the
     # reason; the heartbeat field carries only the agreed keys (New-PimUplinkTrustLayerField drops these two)
     if ($enabled -and "$(Get-PimCtField $f 'unreadable')" -match '^(?i)(true|1)$') {
         $why = ("$(Get-PimCtField $f 'unreadableReason')" -replace '[\r\n\t]+', ' ').Trim(); if ($why.Length -gt 200) { $why = $why.Substring(0, 200) }
         $o['unreadable'] = $true; $o['unreadableReason'] = $why
     }
-    # fix round 2 (review B): the vault secret was DELETED OUTSIDE setup while PIM apps / jobs still referenced it -- the updater
+    # the vault secret was DELETED OUTSIDE setup while PIM apps / jobs still referenced it -- the updater
     # took the layer off them so they start (removedOutside + the names it cleaned); kept LOCALLY like unreadable (the heartbeat
     # field carries only the agreed keys). Never a plain "off": the expiry warnings stay open, its own warning fires.
     if (-not $enabled -and "$(Get-PimCtField $f 'removedOutside')" -match '^(?i)(true|1)$') {
@@ -144,7 +168,10 @@ function New-PimUplinkTrustLayerField {
     param([AllowNull()][object]$Fact, [bool]$On = (Test-PimUplinkTrustLayerOn))
     if (-not $On) { return $null }
     $o = ConvertTo-PimCustomerTrustFact -Fact $Fact
-    if ($null -ne $o) { foreach ($k in @('unreadable', 'unreadableReason', 'removedOutside', 'removedNames')) { $o.Remove($k) } }   # the agreed keys only (Invardia's TrustLayer contract)
+    if ($null -ne $o) {
+        foreach ($k in @('unreadable', 'unreadableReason', 'removedOutside', 'removedNames')) { $o.Remove($k) }   # the agreed keys only (Invardia's TrustLayer contract)
+        foreach ($c in @($o.certs)) { if ($c -is [System.Collections.IDictionary] -and $c.Contains('weakBits')) { $c.Remove('weakBits') } }   # v7: local only
+    }
     return $o
 }
 
@@ -204,7 +231,7 @@ function Get-PimCustomerTrustExpiryDecision {
             $next[$c.thumbprint] = $entry
         }
     }
-    # fix round 2 (review B): the secret was deleted OUTSIDE setup -- the expiry warnings are NEVER closed on that path (nobody
+    # the secret was deleted OUTSIDE setup -- the expiry warnings are NEVER closed on that path (nobody
     # renewed anything; the certificate is simply gone), they stay open as they were
     $ro = [bool](-not $f.enabled -and $f.Contains('removedOutside'))
     if ($ro) { foreach ($k in @($prev.Keys)) { $next[$k] = $prev[$k] } }
@@ -213,7 +240,7 @@ function Get-PimCustomerTrustExpiryDecision {
     # blocks). Each fires ONCE when it opens and CLOSES by itself when it is fixed (or the layer is taken off).
     $prevC = ConvertTo-PimCtConditionState $State
     $nextC = @{}
-    # fix round 1: the secret is set but this run could NOT read it -- its own warning (the not-mounted list is then only a
+    # the secret is set but this run could NOT read it -- its own warning (the not-mounted list is then only a
     # placeholder that keeps the card from showing green, so it does not fire)
     $unr = [bool]($f.enabled -and $f.Contains('unreadable'))
     if ($unr) {
@@ -253,7 +280,7 @@ function ConvertTo-PimCtConditionState {
 
 function Get-PimCustomerTrustAlertText {
     <#
-      PURE. The words of ONE warning (customer-visible): @{ title; headline; problem; todo; detail }. Fix round 1 (review A) --
+      PURE. The words of ONE warning (customer-visible): @{ title; headline; problem; todo; detail }.
       every value from the customer's certificate (its subject), from Azure (app / job names) or from an error (the reason) is
       HTML-ENCODED exactly once in every field that goes into a mail as HTML, and left plain where the mail template encodes it:
         title           fixed words only (no customer value)
@@ -311,6 +338,7 @@ function Invoke-PimCustomerTrustCheckJob {
         if (-not $GetSetting) { $GetSetting = { param($n) Get-PimSqlSettingRaw -ConnectionString $script:PimCtJobCs -Name $n } }
         if (-not $SetSetting) { $SetSetting = { param($n, $j) Set-PimSqlSetting -ConnectionString $script:PimCtJobCs -Name $n -ValueJson $j } }
     }
+    $script:PimCtMailCount = New-PimMailCount
     if (-not $Send) {
         $Send = { param($fireItem, $text)
             if (-not (Get-Command Send-PimJobAlertViaNotify -ErrorAction SilentlyContinue)) { return $false }
@@ -319,8 +347,10 @@ function Invoke-PimCustomerTrustCheckJob {
                 $am = Get-PimAlertMailArgs -Command 'Send-PimJobAlertViaNotify' -Who 'Customer' -Status "Needs customer's action" -Problem $text.problem -Todo $text.todo `
                         -Findings @(@{ kind = 'Customer CA certificate'; name = $(if ("$($fireItem.thumbprint)") { "{0} (SHA-256 {1}), expires {2}" -f $fireItem.subject, $fireItem.thumbprint, $fireItem.notAfter } else { "$($fireItem.subject)" }) })
             }
-            return [bool](Send-PimJobAlertViaNotify -Event (Get-PimCustomerTrustAlertEvent) -Title $text.title -Detail $text.detail -LinkTab 'support' -DebounceMinutes 0 `
-                            -Headline $text.headline -Action $text.todo @am)
+            # MAIL-COUNT-TRUE-1: only a mail that went out counts; anything else is tried again next run
+            $mc = Send-PimJobAlertCounted -Alert (@{ Event = (Get-PimCustomerTrustAlertEvent); Title = $text.title; Detail = $text.detail; LinkTab = 'support'; DebounceMinutes = 0; Headline = $text.headline; Action = $text.todo } + $am)
+            Add-PimMailCount -Count $script:PimCtMailCount -More $mc
+            return ([int]$mc.sent -gt 0)
         }
     }
     $fact = & $GetSetting (Get-PimCustomerTrustStateSettingName)
@@ -328,7 +358,7 @@ function Invoke-PimCustomerTrustCheckJob {
     $d = Get-PimCustomerTrustExpiryDecision -Fact $fact -State $state -NowUtc $NowUtc
     $sent = 0
     if (-not $WhatIf) {
-        # fix round 1 (review B): a warning counts as FIRED only when its send succeeded; a failed or throwing send puts the entry
+        # a warning counts as FIRED only when its send succeeded; a failed or throwing send puts the entry
         # back as it was, so the next run tries it again
         $prevCerts = ConvertTo-PimCtAlertState $state; $prevConds = ConvertTo-PimCtConditionState $state
         foreach ($fi in @($d.fire)) {
@@ -348,8 +378,8 @@ function Invoke-PimCustomerTrustCheckJob {
     }
     $set = ConvertTo-PimCustomerTrustFact -Fact $fact
     $what = if ($null -eq $set) { 'not read yet' } elseif ($set.enabled) { "set, $(@($set.certs).Count) certificate(s)" } else { 'not set' }
-    return [pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf; fired = @($d.fire).Count; sent = $sent; closed = @($d.closed).Count
-        detail = ("trust-check: customer CA certificates {0}; {1} warning(s) due, {2} closed" -f $what, @($d.fire).Count, @($d.closed).Count) }
+    return (Complete-PimJobMailResult -Job 'trust-check' -WarnOnly -Count $script:PimCtMailCount -Result ([pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf; fired = @($d.fire).Count; sent = $sent; closed = @($d.closed).Count
+        detail = ("trust-check: customer CA certificates {0}; {1} warning(s) due, {2} closed" -f $what, @($d.fire).Count, @($d.closed).Count) }))
 }
 
 function ConvertTo-PimCustomerTrustView {
@@ -365,7 +395,10 @@ function ConvertTo-PimCustomerTrustView {
     if ($null -eq $f) { return [ordered]@{ ok = $true; known = $false; set = $false; readUtc = ''; certs = @(); notMounted = @(); invalidBlocks = 0; alerts = @(); note = 'Not read yet: the update check records it.'; how = $how } }
     $certs = @(foreach ($c in @($f.certs)) {
         $days = [int][Math]::Floor(((ConvertTo-PimCtUtc $c.notAfter) - $now).TotalDays)
-        [ordered]@{ subject = $c.subject; thumbprint = $c.thumbprint; notAfter = $c.notAfter; daysLeft = $days; status = $(if ($days -lt 0) { 'expired' } elseif ($days -le 30) { 'expiring' } else { 'ok' }) }
+        $cv = [ordered]@{ subject = $c.subject; thumbprint = $c.thumbprint; notAfter = $c.notAfter; daysLeft = $days; status = $(if ($days -lt 0) { 'expired' } elseif ($days -le 30) { 'expiring' } else { 'ok' }) }
+        # CUSTOMER-TRUST-LAYER-1 v7 point 4: an accepted-weak root shows CT-GUI-WEAK, word for word; any other certificate none
+        if ($c.Contains('weakBits')) { $cv['weakBits'] = [int]$c.weakBits; $cv['weak'] = (Get-PimCtWeakText -Id 'CT-GUI-WEAK' -Subject "$($c.subject)" -Bits ([int]$c.weakBits)) }
+        $cv
     })
     $st = ConvertTo-PimCtAlertState $Alerts
     $al = @(foreach ($k in @($st.Keys | Sort-Object)) {
@@ -410,7 +443,7 @@ function Get-PimCtSetupGuard {
 }
 function Assert-PimCtSetupCanKeep {
     <#
-      5.1-safe. Fix round 1 (both reviews): a setup / deploy script that CANNOT carry the customer CA layer into its writes (Windows
+      5.1-safe. a setup / deploy script that CANNOT carry the customer CA layer into its writes (Windows
       PowerShell 5.1, or the PowerShell 7 library not loaded) must not write an app / job that carries it. Call it at the START of
       the script, after sign-in, BEFORE any write: -Arm { param($Method, $Path, $Body) } (ARM GET; the path carries its
       api-version), the install's resource group. When the layer is on any of its apps / jobs and the carry cannot run, it THROWS
@@ -431,7 +464,7 @@ function Assert-PimCtSetupCanKeep {
             $guard++; $r = $null; $err = $null
             try { $r = & $Arm 'GET' $next $null } catch { $err = "$($_.Exception.Message)" }
             if ($err) {
-                # fix round 2 (review A): ONLY the resource group not existing yet counts as "no layer" -- ResourceGroupNotFound, or a
+                # ONLY the resource group not existing yet counts as "no layer" -- ResourceGroupNotFound, or a
                 # bare HTTP 404 on this RG-scoped list that names no other cause; anything else (a wrong subscription, no right, a
                 # throttle) stops the run (fail closed)
                 $rgGone = ($err -match 'ResourceGroupNotFound') -or ($err -match '\b404\b' -and $err -notmatch '(?i)subscription|[a-z]+NotFound|authoriz|forbidden|denied')
@@ -448,7 +481,7 @@ function Assert-PimCtSetupCanKeep {
 }
 function Add-PimCtLayerToResource {
     <#
-      5.1-safe entry for a deploy script's FULL-body write of a PIM job / app (fix round 1, both reviews): -Resource is the body
+      5.1-safe entry for a deploy script's FULL-body write of a PIM job / app: -Resource is the body
       (@{ properties = @{ configuration; template } ... }). PowerShell 7 with engine\_shared\PIM-CustomerTrust.ps1 loaded: the
       layer the resource carries NOW rides into -Resource.properties (Add-PimCtLayerToJobWrite; it throws REFUSED when it cannot).
       Otherwise (5.1, or the library not loaded): Assert-PimCtSetupCanKeep -- throws REFUSED when the layer is on any PIM app / job.

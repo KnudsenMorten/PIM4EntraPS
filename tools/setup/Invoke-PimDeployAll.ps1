@@ -3,7 +3,7 @@
     Deploy or update the whole of PIM Manager in your own Azure subscription in one run: the hosting resources, the container image, the containers and their identities, the database schema, the mail sender, sign-in, the code, the nightly updater and the first administrators -- then verify it. Without -Apply it only prints the plan.
     PIM4EntraPS -- ONE-SHOT "deploy everything" orchestrator: stand up OR update the WHOLE
     solution end-to-end for a target customer/environment, then PROVE it with the test-tenant
-    validation. REQUIREMENTS.md sec.3 (Setup / Deploy) -- the "one-shot deploy everything" item.
+    validation. PIM sec.3 (Setup / Deploy) -- the "one-shot deploy everything" item.
 
 .DESCRIPTION
     A SINGLE entry that runs the full deploy IN ORDER, idempotently (safe to re-run -- a re-run
@@ -43,7 +43,7 @@
       -Apply         : run the needed steps in order (idempotent); verify; rollback on failure.
       -ValidateOnly  : run ONLY the test-tenant validation (smoke + deploy-validation tests).
 
-    Parameterised for ANY tenant -- NO hardcoded tenant/sub/SQL/RG/KV (per CLAUDE.md). Cert-auth,
+    Parameterised for ANY tenant -- NO hardcoded tenant/sub/SQL/RG/KV. Cert-auth,
     unattended-capable. The live deploy+validate against a real test tenant is the RELEASE GATE;
     this script delivers the orchestration -- it does not claim live-verified by itself.
 
@@ -52,7 +52,7 @@
     INFRA is Setup-PimContainers (hosted) or Setup-PimVM (VM / local).
 
 .PARAMETER TenantId / SubscriptionId
-    Target tenant + subscription (no defaults -- pass your own, per CLAUDE.md).
+    Target tenant + subscription (no defaults -- pass your own).
 
 .PARAMETER ResourceGroup / VnetName / VnetResourceGroup / AcrName / EnvName
     Hosted infra targets (Setup-PimContainers). Required for a hosted INFRA stand-up.
@@ -176,7 +176,7 @@ param(
     # ~3 vCPU / 6 GiB running 24/7, materially more per environment per month (never measured; do not quote a figure). This orchestrator could
     # not pass anything else, so "deploy everything" SILENTLY deployed the expensive shape --
     # including to a production tenant -- overriding the operator-approved on-demand design that
-    # framework DOCS/REQUIREMENTS.md §10.0d records. Found 2026-08-09 while deploying PIM §34,
+    # framework §10.0d records. Found 2026-08-09 while deploying PIM §34,
     # before the apply, by checking the SKUs rather than trusting the orchestrator.
     #
     # The defaults here are the APPROVED shape, not the historical one, because this script is the
@@ -376,7 +376,7 @@ param(
     # their own naming standard. The hub is still named, so the private DNS zone is created and
     # linked -- omitting the hub entirely would lose that too. See Setup-PimContainers -SkipPeering.
     [switch]$SkipPeering,
-    # PRIVATE NETWORK (framework INSTALL-1 item 5, EPS DESIGN §2b; both inert unless given): the customer's CENTRAL
+    # PRIVATE NETWORK (framework INSTALL-1 item 5; both inert unless given): the customer's CENTRAL
     # privatelink zones (a resource group id, any subscription) -- USED by the prereq step, never created or written (no zone,
     # no virtual network link); and -SkipZoneLinkToHub: the hub stays named (the peering hand-off) but the environment's
     # private zone is linked to the spoke only (the install's -LinkZonesToHub is off by default).
@@ -486,6 +486,9 @@ param(
     # it a member again before its first SQL step. -KeepSetupIdentityInSqlAdminGroup: for a caller that still needs SQL
     # after this script and releases it itself (the guided install, Install-PimManager, after its licence / support steps).
     [switch]$KeepSetupIdentityInSqlAdminGroup,
+    # SQLADMIN-SUPPORT-NEVER-1 review 1: the CALLER (the guided install, the MSP build) runs the Support-app SQL admin group cleanup
+    # and its marker itself -- without it, a deploy run as the Invardia Support app owns that cleanup
+    [switch]$CallerOwnsSupportCleanup,
     # §53 -- the nightly updater installed by the `updater` step.
     [string]$UpdateJobName  = 'ca-pim-update',
     [string]$UpdateCron     = '0 3 * * *',   # UTC; stagger across an estate so 100 do not roll at once
@@ -574,7 +577,7 @@ param(
     # --- guided install (§95.2): a per-step event callback, see .PARAMETER OnStep ---
     [scriptblock]$OnStep,
 
-    # --- INSTALL-HARDEN-1 (PIM REQUIREMENTS §99, owner 2026-10-08) ---
+    # --- INSTALL-HARDEN-1 (PIM §99, owner 2026-10-08) ---
     # Who gets the alerts ('alerting' step): these addresses, else the -ManagerSuperAdmins' mailboxes. A non-empty stored
     # list is never overwritten.
     [string[]]$AlertRecipients = @(),
@@ -588,7 +591,7 @@ param(
     [string]$InvardiaInstallToken = '',
     [string]$InvardiaInstallEventsUrl = 'https://invardia.com/api/install/events',
     [scriptblock]$InvardiaInstallHttp,
-    # --- framework 8.6 "SINGLE-TENANT enrollment too" (PIM REQUIREMENTS 99, owner 2026-10-08) ---
+    # --- framework 8.6 "SINGLE-TENANT enrollment too" (PIM 99, owner 2026-10-08) ---
     # An Invardia ENROLLMENT KEY (ek-...): with -Apply the deploy CLAIMS this tenant FIRST (before anything is touched) --
     # Invardia creates the environment under the customer and signs its licence (asynchronously; asked again until ready,
     # at most -EnrollmentTimeoutSeconds) -- and the 'licence' step (after 'features') registers that licence and stores
@@ -736,11 +739,21 @@ trap {
     Restore-PimCallerAzContext
     # IMP-49 t: a run that dies still closes the setup-host window it opened (best effort, never masking $_).
     if (Get-Command Close-PimSetupHostWindow -ErrorAction SilentlyContinue) { try { Close-PimSetupHostWindow } catch { } }
+    # SQLADMIN-SUPPORT-NEVER-1 review 1: a run as the Invardia Support app that dies still takes out its SQL admin group access
+    # (best effort; not proven = the marker stays for the next run)
+    if ($script:PimSupportCleanupOwn -and (Get-Command Invoke-PimSupportAppSqlCleanup -ErrorAction SilentlyContinue)) {
+        try {
+            $scT = Invoke-PimSupportAppSqlCleanup -Graph $(if ($script:PimSupportCleanupInv) { $script:PimSupportCleanupInv.Graph }) -Arm $(if ($script:PimSupportCleanupInv) { $script:PimSupportCleanupInv.Arm }) `
+                       -SupportAppId $script:PimSignedInAppId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName ("$SqlServerFqdn".Trim() -split '\.')[0] `
+                       -SqlSubscriptionId "$($script:PimSupportCleanupSql.sub)" -SqlResourceGroup "$($script:PimSupportCleanupSql.rg)" -GroupName $SqlAdminGroupName -MarkerPath $script:PimSupportCleanupMarker -RunId 'deploy'
+            Write-Host "  SQL admin group (Invardia Support app): $($scT.detail)" -ForegroundColor $(if ($scT.ok) { 'DarkGray' } else { 'Red' })
+        } catch { Write-Host "  the SQL admin group cleanup stopped: $((("$($_.Exception.Message)") -split "`n")[0]) -- the next run finishes it (its marker)" -ForegroundColor Red }
+    }
     Clear-PimEphemeralPem
     throw $_
 }
 $here    = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-# 🔒 REQUIREMENTS 100.41 / framework 12.17 NO-AZ: THIS script invokes no az. Its fact probes and reads go over ARM / Graph /
+# 🔒 PIM 100.41 / framework 12.17 NO-AZ: THIS script invokes no az. Its fact probes and reads go over ARM / Graph /
 # the registry's data plane through engine\_shared\PIM-ArmSetup.ps1, with the token from PIM-Rest's ONE client (the deploy
 # identity's certificate or secret, or the signed-in person). NO-AZ-SHIPPED-SETUP-1 (3.1.93): the guarded az shadow
 # (_PimAz.ps1) is gone -- no shipped file invokes az (tests/Test-PimNoAzWholeTree.ps1 is the gate).
@@ -816,6 +829,14 @@ if (-not $PSBoundParameters.ContainsKey('SqlPrivateEndpoint') -and $Exposure -eq
     $SqlPrivateEndpoint = $true
     Write-Host '    sql: private endpoint ON (from -Exposure internal; SQL is PaaS, so disabling its public endpoint makes it reachable from nowhere without one). Override with -SqlPrivateEndpoint:$false.' -ForegroundColor DarkGray
 }
+# SQLADMIN-SUPPORT-NEVER-1 (decision 2e3e8e43): a deploy run as the Invardia Support app never makes it a member of the SQL admin
+# group -- its database work goes through the install's own database job, exactly as on private SQL (the network stays public).
+# Known from the Support session of this window now, and from the sign-in below.
+$script:PimSupportAppSession = [bool]($UseSignedInAccount -and $global:InvardiaSupportState -is [hashtable] -and "$($global:InvardiaSupportState.TenantId)".Trim() -and "$($global:InvardiaSupportState.TenantId)".Trim() -ieq "$TenantId".Trim())
+# review 1 (MSP build in certificate mode): the SQL admin application IS the Invardia Support app (its client id = -SupportAppId) --
+# the same: never a member, the database job does the database work
+if ("$SqlAdminClientId".Trim() -and "$SupportAppId".Trim() -and "$SqlAdminClientId".Trim() -ieq "$SupportAppId".Trim()) { $script:PimSupportAppSession = $true }
+$script:PimSqlViaJob = [bool]($SqlPrivateEndpoint -or $script:PimSupportAppSession)
 
 if (-not $PSBoundParameters.ContainsKey('AcrSku') -or -not "$AcrSku".Trim()) {
     $AcrSku = $(if ($Exposure -eq 'internal') { 'Premium' } else { 'Basic' })
@@ -854,7 +875,7 @@ if ($script:PimEnrolling) {
     if (-not $enrolWhy -and ("$TenantId".Trim() -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -or "$SubscriptionId".Trim() -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')) { $enrolWhy = 'an enrollment needs -TenantId and -SubscriptionId (GUIDs): Invardia links this tenant and subscription to your company' }
     # The licence step stores the licence + the new install key from THIS host: a store it cannot reach would leave the claimed
     # key nowhere (and the previous one is dead the moment Invardia answers). Refused before the claim, not after it.
-    if (-not $enrolWhy -and (-not "$SqlServerFqdn".Trim() -or $SqlPrivateEndpoint)) { $enrolWhy = 'an enrollment stores the licence and the install key from this machine, so it needs -SqlServerFqdn on a store this machine reaches (not a private SQL endpoint). Install with the licence file instead (Set-PimLicense.ps1 from inside the network).' }
+    if (-not $enrolWhy -and (-not "$SqlServerFqdn".Trim() -or $script:PimSqlViaJob)) { $enrolWhy = 'an enrollment stores the licence and the install key from this machine, so it needs -SqlServerFqdn on a store this machine reaches (not a private SQL endpoint). Install with the licence file instead (Set-PimLicense.ps1 from inside the network).' }
     if (Get-Command Get-PimEnrollmentKeyMask -ErrorAction SilentlyContinue) { Write-Host ("    enrollment key: {0} -- sent only in the claim to {1}, never written to a log, the store, the deploy profile or telemetry" -f (Get-PimEnrollmentKeyMask -Key $script:PimEnrolKey), $(if ($enrolBase) { $enrolBase } else { 'Invardia' })) -ForegroundColor DarkGray }
     if (-not $enrolWhy -and $applyGate) {
         Write-Host '==> enroll: claiming this tenant at Invardia (environment, licence, install key)' -ForegroundColor Cyan
@@ -930,9 +951,33 @@ if ($UseSignedInAccount) {
         # APP-IDENTITY INSTALL (2026-10-21): the signed-in principal may be the Invardia Support APP (no person) -- the SQL
         # steps recognise it as a direct admin by its object id or its client id.
         $script:PimSignedInAppId = "$($who.supportAppId)".Trim()
+        if ($script:PimSignedInAppId) { $script:PimSupportAppSession = $true; $script:PimSqlViaJob = $true }
         Set-PimSignedInGlobals -TenantId $TenantId
         Write-Host "    deploy identity: the SIGNED-IN user $($who.userName) ($($who.objectId)) -- no deploy application, no certificate" -ForegroundColor DarkGray
     }
+}
+# SQLADMIN-SUPPORT-NEVER-1 (decision 2e3e8e43): a deploy run as the Invardia Support app that owns its own end (the guided install
+# owns it for the runs it starts) first FINISHES a cleanup an earlier run left open (its marker), then writes this run's marker
+# before anything is changed -- a run that is stopped before its end leaves the marker, and the next run takes the Support app's SQL
+# admin group access out first. The end of this run takes it out (Invoke-PimSupportAppSqlCleanup, read back) and removes the marker.
+$script:PimSupportCleanupOwn = [bool]($Apply -and -not $StepRunner -and -not $ValidateOnly -and $script:PimSupportAppSession -and "$script:PimSignedInAppId".Trim() -and
+                                      -not $CallerOwnsSupportCleanup -and "$SubscriptionId".Trim() -and "$ResourceGroup".Trim())
+$script:PimSupportCleanupMarker = ''; $script:PimSupportCleanupInv = $null; $script:PimSupportCleanupSql = @{ sub = "$SqlSubscriptionId".Trim(); rg = '' }
+if ($script:PimSupportCleanupOwn) {
+    $script:PimSupportCleanupOwn = $false   # owned only once this run's own marker is written (below): a refused run has nothing to clean
+    . "$here\_PimSupportAppSqlCleanup.ps1"
+    if (-not (Get-Command New-PimSqlAdminGroupInvokers -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
+    $script:PimSupportCleanupMarker = Get-PimSupportAppCleanupMarkerPath -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    try { $script:PimSupportCleanupInv = New-PimSqlAdminGroupInvokers -SubscriptionId $SubscriptionId -TenantId $TenantId } catch { $script:PimSupportCleanupInv = $null; Write-Host "    the Microsoft Graph session for the SQL admin group cleanup could not be opened: $((("$($_.Exception.Message)") -split "`n")[0])" -ForegroundColor Yellow }
+    # review 2: no -SqlServerFqdn = refused before the marker; the server (it may sit in another resource group or in -SqlSubscriptionId)
+    # is looked up before the marker, and where it is goes INTO the marker
+    $stC = Start-PimSupportAppSqlCleanup -MarkerPath $script:PimSupportCleanupMarker -RunId ("deploy-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ')) -SupportAppId $script:PimSignedInAppId `
+               -Graph $(if ($script:PimSupportCleanupInv) { $script:PimSupportCleanupInv.Graph }) -Arm $(if ($script:PimSupportCleanupInv) { $script:PimSupportCleanupInv.Arm }) `
+               -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServer "$SqlServerFqdn" -SqlSubscriptionId "$SqlSubscriptionId" -GroupName $SqlAdminGroupName
+    if ($stC.resumed -and $stC.resumed.found) { Write-Host "    SQL admin group: $($stC.resumed.detail)" -ForegroundColor $(if ($stC.resumed.ok) { 'DarkGray' } elseif ($stC.resumed.goesOn) { 'Yellow' } else { 'Red' }) }
+    if (-not $stC.ok) { throw "Invoke-PimDeployAll: REFUSED (nothing was changed) -- $($stC.reason)" }
+    $script:PimSupportCleanupSql = @{ sub = $stC.sqlSubscriptionId; rg = $stC.sqlResourceGroup }
+    $script:PimSupportCleanupOwn = $true
 }
 $script:PimSetupAppSqlChecked = $false
 $script:PimSetupAppSqlOid = ''
@@ -943,7 +988,7 @@ function Confirm-PimSetupAppSqlAdminMember {
     # the Graph rights for a role-assignable group could not have been released either, so it is still a member (or the
     # server's single admin). Once per run; public SQL only (private SQL is administered from inside the network).
     if ($UseSignedInAccount -or $StepRunner -or $script:PimSetupAppSqlChecked) { return }
-    if (-not "$SqlServerFqdn".Trim() -or $SqlPrivateEndpoint -or -not "$SqlAdminClientId".Trim() -or -not "$TenantId".Trim()) { return }
+    if (-not "$SqlServerFqdn".Trim() -or $script:PimSqlViaJob -or -not "$SqlAdminClientId".Trim() -or -not "$TenantId".Trim()) { return }   # review 1: never the Support app
     $script:PimSetupAppSqlChecked = $true
     try {
         if (-not (Get-Command Invoke-PimSqlAdminGroupStep -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
@@ -957,7 +1002,7 @@ function Confirm-PimSetupAppSqlAdminMember {
         $r = Invoke-PimSqlAdminGroupStep -Graph $inv.Graph -Arm $inv.Arm -TenantId $inv.TenantId -SubscriptionId $subG -ResourceGroup $ResourceGroup `
                 -SqlResourceGroup $sqlRg -SqlServerName $srv -GroupName $SqlAdminGroupName -UpdateJobName '' -NoDiscovery -Mode membersOnly `
                 -ExtraMembers @([pscustomobject]@{ objectId = "$oid"; label = "SQL admin application $SqlAdminClientId (this deploy)" })
-        if (@($r.added).Count) { $global:PIM_SetupSqlAdminJustAdded = $true; Info "SQL admin group: this deploy's SQL admin application is a member again for this run (framework 12.23 P5)" }
+        if (@($r.added).Count) { $global:PIM_SetupSqlAdminJustAdded = $true; Info "SQL admin group: this deploy's SQL admin application is a member again for this run" }
     } catch { Write-Verbose "SQL admin group membership of the deploy application not ensured: $($_.Exception.Message)" }
 }
 function Confirm-PimSignedInSqlAccess {
@@ -967,7 +1012,7 @@ function Confirm-PimSignedInSqlAccess {
     param([string]$Step = '')
     if (-not $UseSignedInAccount) { Confirm-PimSetupAppSqlAdminMember }
     if (-not $UseSignedInAccount -or $StepRunner -or $script:PimSignedInSqlChecked) { return '' }
-    if (-not "$SqlServerFqdn".Trim() -or $SqlPrivateEndpoint) { return '' }
+    if (-not "$SqlServerFqdn".Trim() -or $script:PimSqlViaJob) { return '' }
     # NO-PERSON-DB-ADMIN D1 (framework 12.23 / SEC-08): on an EXISTING install (the database job exists, or could not be read)
     # the person is added ONLY for a step that still connects as the person (D2 open: infra / schema / code / licence) and
     # really runs -- never for a step that goes through the database job. A refusal here is the guard: those steps branch to
@@ -984,6 +1029,7 @@ function Confirm-PimSignedInSqlAccess {
     } catch { $script:PimSignedInSqlChecked = $false; return "the signed-in user's SQL admin group membership could not be ensured: $($_.Exception.Message)" }
 }
 
+$script:PimSuppliedIds = @(@("$AdminAppId", "$SqlAdminClientId") | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)   # the CALLER's applications (an identity created below is this run's own)
 if (-not "$AdminAppId".Trim() -and -not $ValidateOnly -and -not $StepRunner -and -not $UseSignedInAccount) {
     Step '0. deploy identity'
     if (-not "$TenantId".Trim() -or -not "$SubscriptionId".Trim()) {
@@ -1053,6 +1099,28 @@ if (-not $StepRunner -and ("$SubscriptionId".Trim() -or "$TenantId".Trim())) {
             $ctGuardArm = { param($m, $p, $b) Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' }
             [void](Assert-PimCtSetupCanKeep -Arm $ctGuardArm -SubscriptionId "$SubscriptionId".Trim() -ResourceGroup "$ResourceGroup".Trim())
         }
+    }
+}
+
+# SQLADMIN-SUPPORT-NEVER-1 review 2: a deploy that runs with an APPLICATION's certificate or secret makes that application the new SQL
+# server's administrator. So before any resource is created the caller's own application(s) are read (tag, name, known id): the
+# Invardia Support app is refused. One that cannot be READ is refused only when it would become the administrator of a NEW public SQL
+# server (3.1.99, review 3): a redeploy of an existing server makes nobody its administrator, the group step never adds a member it
+# cannot prove, and with the database job no application administers it. An MSP build has checked its identity itself, at its start.
+if ($Apply -and -not $StepRunner -and -not $ValidateOnly -and -not $UseSignedInAccount -and -not $CallerOwnsSupportCleanup -and @($script:PimSuppliedIds).Count) {
+    if (-not (Get-Command Get-PimSetupAppSupportRefusal -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
+    foreach ($cidS in @($script:PimSuppliedIds)) {
+        $rfS = Get-PimSetupAppSupportRefusal -Graph { param([string]$Method = 'GET', [string]$Path, [object]$Body) Invoke-PimSetupGraph -Method $Method -Path $Path } -AppId $cidS -SupportAppId "$SupportAppId"
+        if (-not $rfS.refuse) { continue }
+        if (-not $rfS.checked) {
+            $exS = $script:PimSqlViaJob
+            if (-not $exS -and "$SqlServerFqdn".Trim()) {
+                if (-not (Get-Command Find-PimSupportSqlServer -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSupportSqlAccess.ps1') }
+                $exS = ("$((Find-PimSupportSqlServer -Arm { param($m, $p, $b) Invoke-PimSetupRest -Method $m -Url "https://management.azure.com$p" -Resource 'arm' } -SubscriptionIds @("$(if ("$SqlSubscriptionId".Trim()) { $SqlSubscriptionId } else { $SubscriptionId })") -SqlServerName "$SqlServerFqdn").state)" -eq 'found')
+            }
+            if ($exS) { Warn "the deploy identity $cidS could not be read in Microsoft Graph ($($rfS.reason)) -- going on: the SQL server exists already, and an identity that cannot be read is never added to its admin group"; continue }
+        }
+        throw "Invoke-PimDeployAll: REFUSED (no resource was created) -- $($rfS.reason)"
     }
 }
 
@@ -1448,7 +1516,7 @@ function Test-HostingPrereqsPresent {
                 # 🪤 The admin is checked by SID, not by existence. A server whose admin is the deploy
                 # SPN looks identically "administered" to one whose admin is the identity, and only
                 # the second one can be reached from inside the VNet.
-                if ($SqlPrivateEndpoint) {
+                if ($script:PimSqlViaJob) {
                     # NAMING-PROGRAMME-1: id-pim-sqlsetup first (a new install), then the old id-pim-sql-<token> (an existing one)
                     $sqlUamiObj  = Resolve-PimDeployInstallIdentity -Role sqlsetup
                     $sqlUamiName = if ($sqlUamiObj) { "$($sqlUamiObj.name)" } else { (@(Get-PimInstallIdentityCandidates -Role sqlsetup -Token (Get-PimDeployInstallToken)) -join "' / '") }
@@ -1681,7 +1749,7 @@ function Test-SchemaConformant {
     # 🪤 A PRIVATE SQL SERVER CANNOT BE PROBED FROM HERE EITHER, and trying costs the full connect
     # timeout ON EVERY DEPLOY before answering "unknown" -- the same answer this line gives for
     # free. The schema step itself is owned by the in-cloud bootstrap in this topology.
-    if ($SqlPrivateEndpoint) { return $null }
+    if ($script:PimSqlViaJob) { return $null }
     if (-not (Test-PimSqlHostResolvable)) { return $null }
     try {
         $upd = Join-Path $here 'Invoke-PimUpdate.ps1'
@@ -1801,7 +1869,7 @@ Write-Host ""
 # really runs. It does NOT exist (a brand-new install) -> the time-boxed window: added, removed at the end, read back. A read
 # that failed is never taken as "absent". Pure decision: _PimDbAdminWindow.ps1 (Get-PimDeployDbAdminPlan).
 # =================================================================================================
-if ($UseSignedInAccount -and -not $StepRunner -and -not $ValidateOnly -and "$SqlServerFqdn".Trim() -and -not $SqlPrivateEndpoint) {
+if ($UseSignedInAccount -and -not $StepRunner -and -not $ValidateOnly -and "$SqlServerFqdn".Trim() -and -not $script:PimSqlViaJob) {
     $dbState = 'unknown'
     if ("$SubscriptionId".Trim() -and "$ResourceGroup".Trim() -and (Test-PimDeployRest)) {
         $dbCands = @("$DbInitJobName".Trim())
@@ -1905,11 +1973,17 @@ function Get-PimDeployFirstAdminInstaller {
 function Get-PimDeployFirstAdminVaultId {
     # FIRST-SUPERADMIN-1: the install's own vault -- -KeyVaultName, else kv-pim-<token> (-PrereqToken, else the SQL server's
     # sql-pim-<token>). '' when no name can be had.
+    $n = Get-PimDeployOwnVaultName
+    if (-not $n -or -not "$SubscriptionId".Trim() -or -not "$ResourceGroup".Trim()) { return '' }
+    return "/subscriptions/$("$SubscriptionId".Trim())/resourceGroups/$("$ResourceGroup".Trim())/providers/Microsoft.KeyVault/vaults/$n"
+}
+
+function Get-PimDeployOwnVaultName {
+    # the NAME of the install's own vault (Get-PimDeployFirstAdminVaultId), without needing the subscription or resource group to be known
     $tok = "$PrereqToken".Trim(); if (-not $tok -and "$SqlServerFqdn" -match '^(?i)sql-pim-([a-z0-9]+)\.') { $tok = $Matches[1] }
     $n = "$KeyVaultName".Trim().ToLowerInvariant()
     if (-not $n -and $tok) { $n = "kv-pim-$(("$tok".ToLowerInvariant()) -replace '[^a-z0-9]', '')"; if ($n.Length -gt 24) { $n = $n.Substring(0, 24).TrimEnd('-') } }
-    if (-not $n -or -not "$SubscriptionId".Trim() -or -not "$ResourceGroup".Trim()) { return '' }
-    return "/subscriptions/$("$SubscriptionId".Trim())/resourceGroups/$("$ResourceGroup".Trim())/providers/Microsoft.KeyVault/vaults/$n"
+    return $n
 }
 
 function Invoke-PimDeployFirstAdminPublic {
@@ -1965,7 +2039,7 @@ function Invoke-PimDeployFirstAdminRecovery {
     $readable = [bool]($Store -and $Store.ok); $has = $false
     if ($readable) { try { $has = Test-PimFirstAdminHasSuperAdmin -Entries @(ConvertTo-PimFirstAdminAccessEntries -Raw $Store.value) } catch { $readable = $false } }
     if ($readable -and $has) { return @{ ok = $true; ran = $false; detail = 'first SuperAdmin: a SuperAdmin exists -- nothing written' } }
-    if (-not $SqlPrivateEndpoint) {
+    if (-not $script:PimSqlViaJob) {
         if ($readable) { return @{ ok = $false; ran = $false; detail = 'first SuperAdmin: the store holds NO SuperAdmin -- NOBODY can administer this environment yet. The installing person re-runs the installer, or an operator grants one with tools/setup/Set-PimManagerAccess.ps1' } }
         return @{ ok = $true; ran = $false; detail = 'first SuperAdmin: the store could not be read from here -- nothing written' }
     }
@@ -2016,15 +2090,15 @@ function Get-PimDeployAllStepChanges {
                          "Entra ID: Microsoft Graph application permissions with admin consent (the engine set) -> '$EngineAppDisplayName' @ tenant") }
         'prereq'     { @("Azure: resource group $rg, virtual network + subnet, container registry $AcrName ($AcrSku), Log Analytics workspace, managed identity, Azure SQL server $sql + database $SqlDatabase",
                          "Azure: AcrPull -> the pull identity @ registry $AcrName",
-                         "Entra ID: group $SqlAdminGroupName (role-assignable) as the SQL server's Entra admin; members: the environment identities (never the Invardia Support app: SQL admin only just-in-time, SECAUDIT-1a)",
+                         "Entra ID: group $SqlAdminGroupName (role-assignable) as the SQL server's Entra admin; members: the environment identities (never the Invardia Support app: it has its own database user)",
                          "Azure SQL: firewall rule AllowSetupHost for this host's public IP (removed at the end of the run)") }
         'image'      { @("Azure: build + push image $ImageRepo`:$(Get-EffectiveImageTag) in registry $AcrName (az acr build from this folder's source)") }
         'infra'      { @("Azure: Container Apps environment $EnvName ($Exposure), app $ManagerApp, job $TickJobName ($TickCron), bootstrap job $DbInitJobName",
                          "Entra ID: Microsoft Graph application permissions -> $TickJobName identity (the engine set) and $ManagerApp identity (the read-only set) @ tenant",
                          "Azure: $(@($AzureRbacRoles) -join ', ') -> $TickJobName identity @ $(if ("$AzureRbacManagementGroupId".Trim()) { "management group $AzureRbacManagementGroupId" } else { $sub })",
                          "Azure: Reader$(if ($EngineAzureRootUserAccessAdmin) { ' + User Access Administrator' }) -> $TickJobName identity @ tenant root management group$(if ($SkipEngineAzureRootAccess) { ' (skipped: -SkipEngineAzureRootAccess)' })",
-                         "Azure: Reader -> $ManagerApp identity @ resource group $rg only (the System Documentation reads the architecture; PIM 100.22 b)",
-                         "Azure SQL: the least-privilege model @ $SqlDatabase (framework 12.23): a signed access procedure + one role per component; database users for $ManagerApp (pim_web) and $TickJobName (pim_engine), the updater pim_updater + db_ddladmin -- no db_datareader / db_datawriter") }
+                         "Azure: Reader -> $ManagerApp identity @ resource group $rg only (the System Documentation reads the architecture)",
+                         "Azure SQL: the least-privilege model @ ${SqlDatabase}: a signed access procedure + one role per component; database users for $ManagerApp (pim_web) and $TickJobName (pim_engine), the updater pim_updater + db_ddladmin -- no db_datareader / db_datawriter") }
         'sqlaccess'  { @("Azure: subnet service endpoint Microsoft.Sql + a virtual network rule on $sql (Azure-services firewall rule verified)") }
         'schema'     { @("Azure SQL: idempotent schema upgrade of $SqlDatabase (never destructive)") }
         'mailsender' { @("Exchange Online: the shared sender mailbox$(if ("$MailSender".Trim()) { " $MailSender" }) + an Exchange RBAC send right scoped to that one mailbox for the Manager and tick identities") }
@@ -2033,7 +2107,11 @@ function Get-PimDeployAllStepChanges {
                          "Entra ID: sign-in restricted (assignment required) to $(if (@($EasyAuthAllowedPrincipals).Count) { @($EasyAuthAllowedPrincipals) -join ', ' } elseif ($EasyAuthAllowAllTenantUsers) { 'a members-only dynamic group' } else { 'the principals already assigned' })") }
         'code'       { @("Azure: roll $ManagerApp (and the jobs) to image $(Get-EffectiveImageTag)") }
         # the ring the step really writes (framework INSTALL-1 point 4): explicit = that ring; not given = the job's recorded ring, a new job 3
-        'updater'    { @("Azure: job $UpdateJobName ($UpdateCron, ring $(if ($script:PimDeployRingExplicit) { $UpdateRing } else { 'kept, or 3 on a new job' })) with Contributor -> its identity @ $rg (and the registry), AcrPull @ registry, membership of $SqlAdminGroupName") }
+        'updater'    { @("Azure: job $UpdateJobName ($UpdateCron, ring $(if ($script:PimDeployRingExplicit) { $UpdateRing } else { 'kept, or 3 on a new job' })) signing in as id-pim-updater when it is new (an existing job keeps its identity)",
+                         "Azure: Contributor -> id-pim-updater @ $rg, and @ registry $AcrName only when it is in another resource group; AcrPull -> id-pim-updater @ registry $AcrName only when no image-pull identity is used",
+                         "Azure: Key Vault Secrets Officer -> id-pim-updater @ PIM's own Key Vault $(Get-PimDeployOwnVaultName) only (given here when the vault is there, else by the step that makes it)",
+                         "Entra ID: Microsoft Graph GroupMember.Read.All, Application.Read.All, Application.ReadWrite.OwnedBy, User.ReadBasic.All -> id-pim-updater @ tenant",
+                         "Azure SQL: database user id-pim-updater in pim_updater + db_ddladmin (not db_owner) @ $SqlDatabase") }
         'access'     { @("Azure SQL: pim.Settings ManagerAccess SuperAdmin: the person running this deploy, bound to their object id$(if ("$FirstSuperAdminUpn".Trim()) { " (an Invardia Support-app deploy: the named administrator $("$FirstSuperAdminUpn".Trim()), looked up in the directory -- a Member, enabled account -- and bound to ITS object id)" }) (only when no SuperAdmin exists$(if ("$ManagerSuperAdmins".Trim()) { "; named, NOT seeded here: $ManagerSuperAdmins" }))",
                          "Key Vault (private SQL): ONE secret pim-first-superadmin (48 h) + Key Vault Secrets Officer on that secret -> the database job's identity, both removed after the job used it") }
         'alerting'   { @("Azure SQL: pim.Settings Alerting recipients (only when the stored list is empty)") }
@@ -2086,7 +2164,7 @@ function Get-PimSetupHostRuleIp([hashtable]$T) {
 }
 function Open-PimSetupHostWindow {
     $applicable = [bool]($hosted -and $applyGate -and -not $ValidateOnly -and -not $StepRunner -and "$SqlServerFqdn".Trim() -and
-                         -not $SqlPrivateEndpoint -and -not $PrereqSkipSql -and (Test-PimDeployRest))
+                         -not $script:PimSqlViaJob -and -not $PrereqSkipSql -and (Test-PimDeployRest))
     $t = $(if ($applicable) { Get-PimSetupHostSqlTarget } else { $null })
     if ($applicable -and -not $t) { $applicable = $false }
     $ruleIp = $(if ($t -and $t.exists) { Get-PimSetupHostRuleIp $t } else { '' })
@@ -2346,7 +2424,7 @@ function Invoke-DefaultStepRunner {
                     -PrivateEndpointSubnetName $PrivateEndpointSubnetName `
                     -PrivateEndpointSubnetAddressPrefix $PrivateEndpointSubnetAddressPrefix `
                     -AcrAgentPoolName $AcrAgentPoolName `
-                    -SqlPrivateEndpoint:$SqlPrivateEndpoint `
+                    -SqlPrivateEndpoint:$SqlPrivateEndpoint -SqlAdminViaJob:([bool]$script:PimSupportAppSession) `
                     -PrivateDnsResourceGroup $PrivateDnsResourceGroup | Out-Host
                 } finally { Restore-PimCallerAzContext }
                 $ok = (-not $LASTEXITCODE) -or ($LASTEXITCODE -eq 0)
@@ -2495,7 +2573,7 @@ function Invoke-DefaultStepRunner {
                 # Say it at the FRONT DOOR, before anything is created -- not three scripts deep
                 # where it reads as a detail of the container setup.
                 Warn ("no -HubVnetName/-HubVnetResourceGroup: the PIM spoke VNet will be left ISOLATED and the " +
-                      "Manager unreachable from any client. The deploy will still report success (BUG-49). " +
+                      "Manager unreachable from any client. The deploy will still report success. " +
                       "If this environment is meant to be reachable without peering, deploy it with " +
                       "-Exposure external -- that choice is IMMUTABLE after the environment is created.")
             }
@@ -2532,8 +2610,8 @@ function Invoke-DefaultStepRunner {
                     # halves disagreeing about which identity administers the database would be a
                     # deploy that looks complete and a Manager that cannot log in.
                     $dbInit = @{}
-                    if ($SqlPrivateEndpoint) {
-                        $dbInit['UseInCloudDbInit'] = $true
+                    if ($script:PimSqlViaJob) {
+                        if ($SqlPrivateEndpoint) { $dbInit['UseInCloudDbInit'] = $true } else { $dbInit['DatabaseViaJob'] = $true }   # SQLADMIN-SUPPORT-NEVER-1: a Support-app deploy keeps public SQL, the database job does the database work
                         # The same list the host-side `features` step would have used -- forwarded
                         # rather than re-defaulted, so both topologies enable the same features.
                         if (@($FeatureGates).Count)        { $dbInit['FeatureGates']        = @($FeatureGates) }
@@ -2752,7 +2830,7 @@ function Invoke-DefaultStepRunner {
                     }
                 }
                 if ($engineForMail) { $mailArgs['EngineAppId'] = $engineForMail }
-                # 🔒 REQUIREMENTS 65.11 (operator decision 2026-09-13): the HOSTED engine sends as its
+                # 🔒 PIM 65.11 (operator decision 2026-09-13): the HOSTED engine sends as its
                 # MANAGED IDENTITY, so the scoped Exchange assignment must name that identity -- the tick
                 # job's (engine mail: TAP delivery, reminders, alerts, and every notice the web app queues).
                 # Picked by the same rule the token call uses (PIM_ManagedIdentityClientId -> that
@@ -2826,7 +2904,7 @@ function Invoke-DefaultStepRunner {
             # which reads like a database problem and is a routing one. The gates are applied by the
             # bootstrap job, on the connection it already holds, and verified there before the
             # deploy was allowed past infra.
-            if ($SqlPrivateEndpoint) {
+            if ($script:PimSqlViaJob) {
                 return @{ ok=$true; ran=$false; detail=(
                     'feature gates applied IN-CLOUD by the bootstrap job (private SQL -- this host has no route). ' +
                     'The job merged them over what was persisted and read them back before the deploy continued.') }
@@ -2952,7 +3030,7 @@ function Invoke-DefaultStepRunner {
                 # 🪤 This is a SKIP, not a silent pass: say which component owns the work, because a
                 # step that prints nothing is indistinguishable from a step that did nothing (the
                 # BUG-50 lesson this very step exists to carry).
-                if ($SqlPrivateEndpoint) {
+                if ($script:PimSqlViaJob) {
                     return @{ ok=$true; ran=$false; detail=(
                         'schema applied IN-CLOUD by the bootstrap job (private SQL -- this host has no route). ' +
                         'The job verified the pim schema before the deploy was allowed to continue.') }
@@ -3071,7 +3149,8 @@ function Invoke-DefaultStepRunner {
                 # NO-PERSON-DB-ADMIN D2: an EXISTING install whose roll is governed by an update ring -- the schema step owns the
                 # database work (the database job, or its own window), so this roll opens NO store connection (-StoreViaDatabaseJob) and the
                 # signed-in person is not added. With no ring the plan kept 'code' in the window (the edition read).
-                $codeNoStore = (Test-PimDbAdminJobRoute -Plan $script:PimDbAdminPlan -Step 'code')
+                # SQLADMIN-SUPPORT-NEVER-1: a Support-app deploy on public SQL rolls without a store connection too (it holds no write right in the database)
+                $codeNoStore = [bool]((Test-PimDbAdminJobRoute -Plan $script:PimDbAdminPlan -Step 'code') -or ($script:PimSqlViaJob -and -not $SqlPrivateEndpoint))
                 if (-not $codeNoStore) {
                     $whyC = Confirm-PimSignedInSqlAccess -Step 'code'
                     if ($whyC) { return @{ ok=$false; ran=$true; detail="code: $whyC" } }
@@ -3150,6 +3229,8 @@ function Invoke-DefaultStepRunner {
                     $upArgs['UpdateSource'] = 'InvardiaCommunity'
                 }
                 if ("$RegistryIdentityResourceId".Trim()) { $upArgs['RegistryIdentityResourceId'] = $RegistryIdentityResourceId }
+                # 3.1.97: the one vault the updater's identity gets a right on, by NAME (never "the one vault of the resource group")
+                if (Get-PimDeployOwnVaultName) { $upArgs['KeyVaultName'] = Get-PimDeployOwnVaultName }
                 # 2026-09-13 -- the updater copies the Manager's PIM_SqlServer / PIM_SqlDatabase, and its
                 # identity needs a contained database user for the schema step: the same SQL-admin SPN
                 # and the same private-SQL route (the in-cloud bootstrap job) the INFRA step uses.
@@ -3167,12 +3248,12 @@ function Invoke-DefaultStepRunner {
                         if ($why) { return @{ ok=$false; ran=$true; detail="updater: $why" } }
                     }
                 }
-                if ($SqlPrivateEndpoint -or $updViaJob) { $upArgs['SqlPrivate']             = $true }
+                if ($script:PimSqlViaJob -or $updViaJob) { $upArgs['SqlPrivate']             = $true }
                 if ("$script:PimDbJobName".Trim())    { $upArgs['DbInitJobName']          = "$script:PimDbJobName".Trim() }
                 try { & $upj @upArgs | Out-Host }
                 catch { return @{ ok=$false; ran=$true; detail="nightly updater NOT installed: $($_.Exception.Message)" } }
                 $ok = (-not $LASTEXITCODE) -or ($LASTEXITCODE -eq 0)
-                $ringTxt = if ($script:PimDeployRingExplicit) { "ring $UpdateRing (as configured)" } else { 'ring kept (or ring 3 on a new updater, framework INSTALL-1 point 4 -- pass -UpdateRing to decide it)' }
+                $ringTxt = if ($script:PimDeployRingExplicit) { "ring $UpdateRing (as configured)" } else { 'ring kept (or ring 3 on a new updater -- pass -UpdateRing to decide it)' }
                 # PIM 100.61 (framework 8.12): the as-built job caj-pim-asbuilt (manual trigger) + the PIM storage account's
                 # 'asbuilt' container with its 1-day lifecycle rule -- same image, installed with the updater. Best effort: a
                 # failure is REPORTED in this step's detail and never fails a working environment's deploy. Private SQL: this
@@ -3183,9 +3264,9 @@ function Invoke-DefaultStepRunner {
                     $abArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; EnvName = $EnvName; AcrName = $AcrName; ImageRepo = $ImageRepo
                                  ImageTag = $tag; ManagerApp = $ManagerApp; SqlServerFqdn = "$SqlServerFqdn".Trim(); SqlDatabase = $SqlDatabase }
                     if ("$RegistryIdentityResourceId".Trim()) { $abArgs['RegistryIdentityResourceId'] = $RegistryIdentityResourceId }
-                    if ($SqlPrivateEndpoint -or $updViaJob) { $abArgs['SkipSqlGrant'] = $true }   # D1: no person SQL on an existing install
+                    if ($script:PimSqlViaJob -or $updViaJob) { $abArgs['SkipSqlGrant'] = $true }   # D1: no person SQL on an existing install
                     $global:LASTEXITCODE = 0
-                    try { & $abj @abArgs | Out-Host; $abDetail = "; as-built job caj-pim-asbuilt installed$(if ($SqlPrivateEndpoint) { ' (private SQL: the in-cloud updater creates its view + database user on its next run -- it is inside the network)' })" }
+                    try { & $abj @abArgs | Out-Host; $abDetail = "; as-built job caj-pim-asbuilt installed$(if ($script:PimSqlViaJob) { ' (private SQL: the in-cloud updater creates its view + database user on its next run -- it is inside the network)' })" }
                     catch { $abDetail = "; as-built job NOT installed: $($_.Exception.Message) (re-run tools/setup/Deploy-PimAsBuiltJob.ps1)" }
                     $global:LASTEXITCODE = 0
                 }
@@ -3195,7 +3276,7 @@ function Invoke-DefaultStepRunner {
                 $wkj = Join-Path $here 'Deploy-PimWakeJob.ps1'
                 if ($ok -and (Test-Path -LiteralPath $wkj)) {
                     $wkArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; TickJobName = $TickJobName; ManagerApp = $ManagerApp }
-                    if ("$SqlServerFqdn".Trim() -and "$TenantId".Trim() -and -not $SqlPrivateEndpoint -and -not $updViaJob) {
+                    if ("$SqlServerFqdn".Trim() -and "$TenantId".Trim() -and -not $script:PimSqlViaJob -and -not $updViaJob) {
                         $wkArgs['SqlServerFqdn'] = "$SqlServerFqdn".Trim(); $wkArgs['SqlDatabase'] = $SqlDatabase; $wkArgs['TenantId'] = $TenantId
                         if ($UseSignedInAccount) { $wkArgs['UseSignedInAccount'] = $true }
                     }
@@ -3211,7 +3292,7 @@ function Invoke-DefaultStepRunner {
                 $sqj = Join-Path $here 'Deploy-PimSupportQueryJob.ps1'
                 if ($ok -and (Test-Path -LiteralPath $sqj)) {
                     $sqArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; TickJobName = $TickJobName }
-                    if ("$SqlServerFqdn".Trim() -and "$TenantId".Trim() -and -not $SqlPrivateEndpoint -and -not $updViaJob) {
+                    if ("$SqlServerFqdn".Trim() -and "$TenantId".Trim() -and -not $script:PimSqlViaJob -and -not $updViaJob) {
                         $sqArgs['SqlServerFqdn'] = "$SqlServerFqdn".Trim(); $sqArgs['SqlDatabase'] = $SqlDatabase; $sqArgs['TenantId'] = $TenantId
                         if ($UseSignedInAccount) { $sqArgs['UseSignedInAccount'] = $true }
                     }
@@ -3284,7 +3365,7 @@ function Invoke-DefaultStepRunner {
             # the recovery (B): the same installing person gets a fresh secret + one empty-body job run; anyone else nothing.
             # 🔑 "Another component did it" is still never claimed from the outside: the vault is READ back (secret gone =
             # used; still there = not used, said).
-            if ($SqlPrivateEndpoint) {
+            if ($script:PimSqlViaJob) {
                 $faR = Invoke-PimDeployFirstAdminRecovery -Installer $faMe -Store (Read-PimDeployStoreSetting -Name 'ManagerAccess')
                 return @{ ok=$faR.ok; ran=$faR.ran; detail=$faR.detail }
             }
@@ -3330,7 +3411,7 @@ function Invoke-DefaultStepRunner {
             # end-of-install verify's 'alerting' line is what refuses "done".
             $ar = Join-Path $here 'Set-PimAlertRecipients.ps1'
             if (-not "$SqlServerFqdn".Trim()) { return @{ ok=$true; ran=$false; detail='WARNING: no -SqlServerFqdn -- alert recipients not set' } }
-            if ($SqlPrivateEndpoint) { return @{ ok=$true; ran=$false; detail='WARNING: private SQL -- this host has no route; set them in PIM Manager > Settings > Alerting' } }
+            if ($script:PimSqlViaJob) { return @{ ok=$true; ran=$false; detail='WARNING: private SQL -- this host has no route; set them in PIM Manager > Settings > Alerting' } }
             # NO-PERSON-DB-ADMIN D1: an EXISTING install -- the person is not made a database admin to write one settings row
             # (when a D2 step of this run already opened the window, the step runs as before -- the person is a member anyway)
             if ((Test-PimDbAdminJobRoute -Plan $script:PimDbAdminPlan -Step 'alerting') -and -not $script:PimSignedInSqlChecked) { return @{ ok=$true; ran=$false; detail='an existing install: alert recipients are not written from here (no database admin rights for the signed-in person) -- an existing list is kept; change it in PIM Manager > Settings > Alerting' } }
@@ -3357,7 +3438,7 @@ function Invoke-DefaultStepRunner {
             # store), and -- when this run opened 'AllowSetupHost' -- removes it itself and reads that back, so the
             # 'SQL setup host rule closed' line is a fact, not a promise.
             $cv = Join-Path $here 'Confirm-PimInstall.ps1'
-            if ($SqlPrivateEndpoint) { return @{ ok=$true; ran=$false; detail='WARNING: private SQL -- this host has no route to the store; run tools\setup\Confirm-PimInstall.ps1 from inside the network' } }
+            if ($script:PimSqlViaJob) { return @{ ok=$true; ran=$false; detail='WARNING: private SQL -- this host has no route to the store; run tools\setup\Confirm-PimInstall.ps1 from inside the network' } }
             # NO-PERSON-DB-ADMIN D1: an EXISTING install -- the check reads the store, and the person is not made a database admin for it
             if ((Test-PimDbAdminJobRoute -Plan $script:PimDbAdminPlan -Step 'verify-install') -and -not $script:PimSignedInSqlChecked) { return @{ ok=$true; ran=$false; detail='WARNING: an existing install -- the end-of-install check reads the store and the signed-in person is not made a database admin for it; run tools\setup\Confirm-PimInstall.ps1 through the Invardia Support app' } }
             $cvArgs = @{ Role = 'Single'; TenantId = $TenantId; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; SqlServerFqdn = $SqlServerFqdn; SqlDatabase = $SqlDatabase
@@ -3913,13 +3994,13 @@ if ($needRollback -and $codeRan) {
 
 # =============================================================================
 # PIM 100.156 B (framework 12.23 P5) -- THE SETUP IDENTITY LEAVES THE SQL ADMIN GROUP.
-# Its standing member is the Invardia Support app only; this run's SQL identity (the signed-in person, or the SQL admin
+# Its standing member is the database job's identity only; this run's SQL identity (the signed-in person, or the SQL admin
 # application) was a member only for the length of the install. Public SQL only (on private SQL this host never was one).
 # Never fatal: a refusal is printed with what to do. -KeepSetupIdentityInSqlAdminGroup: the caller releases it itself.
 # =============================================================================
 # A caller that runs its own end-of-install steps (-SkipInstallVerify: the guided install, the MSP build) still needs SQL
 # after this script, so it owns the release too.
-if ($Apply -and -not $StepRunner -and $hosted -and -not $KeepSetupIdentityInSqlAdminGroup -and -not $SkipInstallVerify -and "$SqlServerFqdn".Trim() -and -not $SqlPrivateEndpoint -and "$TenantId".Trim()) {
+if ($Apply -and -not $StepRunner -and $hosted -and -not $KeepSetupIdentityInSqlAdminGroup -and -not $SkipInstallVerify -and "$SqlServerFqdn".Trim() -and -not $script:PimSqlViaJob -and "$TenantId".Trim()) {
     $relOid = $(if ($UseSignedInAccount) { "$script:PimSignedInOid" } else { "$script:PimSetupAppSqlOid" })
     try {
         if (-not (Get-Command Invoke-PimSqlAdminGroupSetupRelease -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
@@ -3938,6 +4019,18 @@ if ($Apply -and -not $StepRunner -and $hosted -and -not $KeepSetupIdentityInSqlA
     } catch {
         if ($UseSignedInAccount -and -not "$script:PimSignedInAppId".Trim()) { $script:PimDbAdminRelease = Get-PimDbAdminReleaseVerdict -Release $null -ErrorText "$($_.Exception.Message)" }
         else { Warn "SQL admin group: the setup identity was not released ($($_.Exception.Message)) -- remove it from '$SqlAdminGroupName' as a Privileged Role Administrator." }
+    }
+}
+# SQLADMIN-SUPPORT-NEVER-1: the end of a Support-app deploy -- any SQL admin group access the Support app holds is taken out and read
+# back; proven = the marker goes, not proven = the marker stays for the next run and this run is not a success.
+if ($script:PimSupportCleanupOwn) {
+    $scC = Invoke-PimSupportAppSqlCleanup -Graph $(if ($script:PimSupportCleanupInv) { $script:PimSupportCleanupInv.Graph }) -Arm $(if ($script:PimSupportCleanupInv) { $script:PimSupportCleanupInv.Arm }) `
+               -SupportAppId $script:PimSignedInAppId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SqlServerName ("$SqlServerFqdn".Trim() -split '\.')[0] `
+               -SqlSubscriptionId "$($script:PimSupportCleanupSql.sub)" -SqlResourceGroup "$($script:PimSupportCleanupSql.rg)" -GroupName $SqlAdminGroupName -MarkerPath $script:PimSupportCleanupMarker -RunId 'deploy'
+    Step "SQL admin group (Invardia Support app): $($scC.detail)"
+    if (-not $scC.ok) {
+        Write-Host "  [sql-admin-cleanup] the Invardia Support app's access could not be confirmed as removed: $($scC.detail) -- the next run takes it out first; a Privileged Role Administrator can remove it now (Entra admin center > Groups > $SqlAdminGroupName > Members)." -ForegroundColor Red
+        $outcomes.Add([pscustomobject]@{ key = 'sql-admin-cleanup'; ran = $true; ok = $false }) | Out-Null
     }
 }
 # NO-PERSON-DB-ADMIN D1: the SIGNED-IN PERSON's removal is never a warning -- refused, not checked or not read back = the run

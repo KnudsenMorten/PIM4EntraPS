@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM-SettingDelta.ps1 -- PIM REQUIREMENTS OPEN-19, framework section 12.16 CONVERGE-DEFAULTS (a changed install default reaches
+  PIM-SettingDelta.ps1 -- PIM OPEN-19, framework section 12.16 CONVERGE-DEFAULTS (a changed install default reaches
   EXISTING installs the customer did not change).
 
   THE GAP (Invardia 2026-11, verified in code 2026-11-06): a Manager settings PAGE posts every field of its form, and the

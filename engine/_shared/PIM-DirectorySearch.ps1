@@ -1,5 +1,5 @@
 <#
-  PIM-DirectorySearch.ps1 -- REQUIREMENTS §35.8
+  PIM-DirectorySearch.ps1 -- §35.8
 
   PURE core for the directory-people lookup that every people-picker in the
   Manager needs and that NONE of them had.

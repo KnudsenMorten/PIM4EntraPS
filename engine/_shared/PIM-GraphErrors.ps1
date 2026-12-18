@@ -3,6 +3,7 @@
   What a Microsoft Graph error means, where more than one library has to agree on it. Loaded by PIM-ActiveAssignments.ps1 and
   PIM-LastPrivileged.ps1. PURE, ASCII only.
 #>
+
 #Requires -Version 5.1
 
 function Test-PimGroupNotPimOnboardedError {

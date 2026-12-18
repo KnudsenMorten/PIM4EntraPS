@@ -31,7 +31,7 @@
     Connection auth is passwordless: Managed Identity (Azure SQL, via
     $global:PIM_SqlAccessToken) or Integrated (Express). No secret in any file.
 
-    REST-migration note (REQUIREMENTS.md §19): this script is already pure
+    REST-migration note (§19): this script is already pure
     SQL-data-plane -- it makes NO Microsoft.Graph or Az.* SDK calls. It uses
     SqlServer/ADO.NET via PIM-SqlStore.ps1 (Initialize-PimSqlStore /
     Merge-PimSqlEntityRows -- add/update by key -- / Set-PimSqlEntityRowsTransactional

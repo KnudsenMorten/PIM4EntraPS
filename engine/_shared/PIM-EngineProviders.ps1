@@ -619,6 +619,7 @@ function Update-PimAdminsDisableDecision {
             }
         } elseif (-not $Context['__pimWhatIf'] -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) { [void](Clear-PimGuardHold -GuardId 'engine.disable-guard' -Scope 'Admins') }
         if (-not $decision.allowed) {
+            $decision | Add-Member -NotePropertyName people -NotePropertyValue $cand -Force   # LEAVER-HOLD-MAIL-1: the reason per admin, for the mail
             if (Get-Command Write-PimDisableAbortAlert -ErrorAction SilentlyContinue) { Write-PimDisableAbortAlert -Scope 'Admins (AccountStatus / AutoDisableDate)' -Decision $decision }
             else { Write-Host ("[engine] Admins: explicit disables ABORTED [{0}] -- {1}" -f $decision.tripped, $decision.reason) -ForegroundColor Red }
         } else {
@@ -912,7 +913,7 @@ function New-PimAdminsProvider {
             if ($prefixes.Count -eq 0 -and $suffixes.Count -eq 0) {
                 throw ("Admins scope: no admin naming prefix is configured (`$global:PIM_NamingConventions.AdminAccountPatterns), " +
                        "so the live set cannot be limited to admin accounts. REFUSING to scan the whole user population -- " +
-                       "that is what disabled 53 production users on 2026-06-15 (REQUIREMENTS s33 BUG-12).")
+                       "that could disable people who are not administrators.")
             }
             # Server-side filter, one startswith per configured prefix, unioned + deduped
             # by id. Also keeps the LEAN-context promise: never bulk-list a big tenant.
@@ -1252,7 +1253,11 @@ function New-PimAdminsProvider {
                 if (-not "$mgr".Trim()) { Write-Host "  [Admins] $upn -- no new-admin notice: $($__np.reason)" -ForegroundColor DarkYellow }
                 $toks = @{ UserPrincipalName=$upn; DisplayName=$disp; Date=([datetime]::UtcNow.ToString('yyyy-MM-dd'))
                     TierLevel=(Get-PimRowProp -Row $item.desired -Names @('TargetUsage','Purpose')); Company=(Get-PimRowProp -Row $item.desired -Names @('Company')); ManagerEmail=(Get-PimRowProp -Row $item.desired -Names @('ManagerEmail')) }
-                try { Send-PimNotifyMail -Type 'new-admin' -Tokens $toks -Recipient $mgr | Out-Null } catch { Write-Verbose "new-admin mail ($upn): $($_.Exception.Message)" }
+                # MAIL-COUNT-TRUE-1: a refused notice is said in the run, never silent (the account itself is made)
+                if ("$mgr".Trim()) {
+                    $__nm = $null; try { $__nm = Send-PimNotifyMail -Type 'new-admin' -Tokens $toks -Recipient $mgr } catch { $__nm = @{ sent = $false; reason = "$($_.Exception.Message)" } }
+                    if ("$($__nm.sent)" -notmatch '(?i)^true$') { Write-Warning "  [Admins] $upn -- the new-admin notice did NOT go out: $($__nm.reason)" }
+                }
             }
             # Mailbox forwarding where the account HAS a mailbox -- best-effort, gated OFF by default
             # ($global:PIM_AdminMailboxForwarding), never fails the create.
@@ -1448,7 +1453,7 @@ function Get-PimEntraRoleKey {
 }
 
 # ===========================================================================
-# v1 -> v2 ASSIGNMENT PARITY (REQUIREMENTS 68.6 rows 24-26), shared by the five assignment
+# v1 -> v2 ASSIGNMENT PARITY (PIM 68.6 rows 24-26), shared by the five assignment
 # scopes (EntraRoles, RolesAUs, AdminMembers, GroupMembers, AzRes).
 #
 # What v1 (PIM-Functions.psm1, the *-From-file-CSV assigners + Assign-Roles-AdministrativeUnits-
@@ -1573,6 +1578,7 @@ function Get-PimAssignmentMaintenance {
     $w = Get-PimLiveScheduleWindow -Live $Live
     if (-not $w.known)     { return [pscustomobject]@{ action = 'none'; reason = 'live schedule not read'; daysLeft = $null } }
     if (-not $w.parseable) { return [pscustomobject]@{ action = 'none'; reason = 'live expiry unparseable (v1: NoAction)'; daysLeft = $null } }
+    $script:PimAccessEndSeen[(Get-PimAutoExtendRowKey -Row $Desired).ToLowerInvariant()] = @{ end = $w.endUtc; permanent = [bool]$w.permanent }   # DENY-ENDS-ACCESS-1
     if ($w.permanent) {
         if ($intent.updateExisting -and -not $intent.permanent) {
             return [pscustomobject]@{ action = 'update'; reason = "permanence: live is permanent, the row asks for $($intent.days) day(s)"; daysLeft = $null }
@@ -1586,6 +1592,9 @@ function Get-PimAssignmentMaintenance {
     if ("$(Get-PimRowProp -Row $Desired -Names @('Action'))".Trim() -notmatch '^(?i)remove$') {
         try { Add-PimAutoExtendOutlookItem -Row $Desired -EndUtc $w.endUtc -NowUtc $now -Decision $ae -Context $aeCtx } catch { }
     }
+    # DENY-ENDS-ACCESS-1: a Deny also stops the renewal of an UpdateExisting line; decisions that could not be read: nothing is written now
+    if ($aeCtx.unreadable) { return [pscustomobject]@{ action = 'none'; reason = 'the decisions could not be read -- nothing is extended in this run'; daysLeft = $daysLeft } }
+    if ($ae.source -eq 'owner-deny') { return [pscustomobject]@{ action = 'none'; reason = $ae.reason; daysLeft = $daysLeft } }
     if ($daysLeft -le $WithinDays -and $ae.extend -and $gain -gt 1) {
         return [pscustomobject]@{ action = 'extend'; reason = "AutoExtend ($($ae.source): $($ae.reason)): $daysLeft day(s) left"; daysLeft = $daysLeft }
     }
@@ -2741,7 +2750,7 @@ function Get-PimAdminUpnDomain {
 }
 function Get-PimAdminDomainHistory {
     <#
-      🔴 ACC-1 (owner-approved 2026-10-09, PIM REQUIREMENTS §100.3): the admin account domains this tenant USED BEFORE the
+      🔴 ACC-1 (owner-approved 2026-10-09, PIM §100.3): the admin account domains this tenant USED BEFORE the
       current one -- pim.Settings 'AdminDomainHistory' (a list, newest first), written by the Manager's Settings > Admin
       account domain save whenever the domain changes. $global:PIM_AdminDomainHistory is the test seam. Every value is a
       bare domain (no '@'), de-duplicated.
@@ -2829,7 +2838,7 @@ function Resolve-PimPrincipalId {
     # NOTE (2026-08-09): a bare name can never match /users/{key}, so this first call always
     # 404s for the MSP master->slave case and writes a TerminatingError into the log of an
     # otherwise SUCCESSFUL run -- noise that caused a real misdiagnosis (see the retracted
-    # BUG-35 in docs/REQUIREMENTS.md §33.9). Composing the UPN first was tried and REVERTED:
+    # BUG-35 in §33.9). Composing the UPN first was tried and REVERTED:
     # tests/Test-PimPrincipalResolveUpnFallback.ps1 deliberately pins this order
     # ("direct bare lookup tried first, then the UPN"), the behaviour is already correct, and
     # the only gain was tidier logs. Not worth overruling a deliberate assertion.
@@ -3679,7 +3688,7 @@ function New-PimGroupsProvider {
         KeyOf = { param($r) Get-PimRowProp -Row $r -Names @('GroupName', 'DisplayName', 'displayName') }
         # 68.6 row 27 (c): was existence-only, so an edited GroupDescription never reached Entra.
         # The ONLY property an update writes is description -- a group is NEVER renamed (the name is
-        # the key, and REQUIREMENTS forbids renaming a PIM group).
+        # the key, and a PIM group is never renamed for its description).
         Equal = { param($d, $l) (Get-PimGroupDescriptionPatch -Desired $d -Live $l).Count -eq 0 }
         ApplyUpdate = {
             param($item, $ctx)
@@ -3799,7 +3808,7 @@ function New-PimGroupsProvider {
                     # later. A 404 on a group created milliseconds ago is replication, not a fault: say so
                     # plainly. (No waiting here -- BUG-18 keeps the create paths free of sleep/retry; the
                     # reconcile pass right after this scope is the retry.)
-                    try { Invoke-PimGraph -Method POST -Path "/directory/administrativeUnits/$($au.Id)/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/groups/$($g.id)" } | Out-Null }
+                    try { Invoke-PimGraph -Method POST -Path "/directory/administrativeUnits/$($au.Id)/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/beta/groups/$($g.id)" } | Out-Null }
                     catch {
                         $auErr = "$($_.Exception.Message)"
                         if ($auErr -match '(?i)\b404\b|Request_ResourceNotFound') { Write-Host "    [engine] Groups: '$gn' is not replicated yet for the AU attach (404) -- the AdministrativeUnitMembers scope attaches it to '$auName' in this run." -ForegroundColor DarkGray }
@@ -3908,7 +3917,7 @@ function New-PimAuMembersProvider {
             # NOT create still fails immediately -- that is a real missing object.
             Invoke-PimAuReplicationRetry -Context $ctx -AuId "$($d.auId)" -What 'AdministrativeUnitMembers attach' -Action {
                 Invoke-PimGraph -Method POST -Path "/directory/administrativeUnits/$($d.auId)/members/`$ref" `
-                    -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/groups/$($d.groupId)" }
+                    -Body @{ '@odata.id' = "https://graph.microsoft.com/beta/groups/$($d.groupId)" }
             }
         }
     }
@@ -5141,7 +5150,7 @@ function Repair-PimWriteLockedPolicy {
                        "Approver-notification recipient list as the policy's 'activation custom approvers' and then " +
                        'refuses every per-rule PATCH. REMOVING those recipients (' + ($lost -join ', ') + ') is the only ' +
                        'way to unlock it, and they CANNOT be restored -- approver notification falls back to Entra default ' +
-                       'routing. See BUG-56.')
+                       'routing.')
     }
     if (-not $send.Count) { return $false }
     Set-PimPolicyRuleSet -PolicyId $PolicyId -Rules $send.ToArray()
@@ -5279,6 +5288,18 @@ function Get-PimGroupPolicyDesiredFacets {
     }
     $f
 }
+function Get-PimApproverUserId {
+    # PURE. GRAPH-BETA-1: the user id of ONE approver (a subjectSet). v1.0 names it userId; Graph beta may name a single user
+    # 'id' (the beta singleUser). Both are read, userId first. A group approver (groupMembers) or any other subject gives '',
+    # so the approver list is never filled with a group id.
+    param([AllowNull()][object]$Approver)
+    if ($null -eq $Approver) { return '' }
+    $u = "$($Approver.userId)".Trim()
+    if ($u) { return $u }
+    $t = "$($Approver.'@odata.type')".Trim()
+    if ($t -and $t -notmatch '(?i)singleUser$') { return '' }
+    return "$($Approver.id)".Trim()
+}
 function Get-PimGroupPolicyLiveFacets {
     # PURE: the comparable snapshot a LIVE policy currently HAS, from its expanded rules
     # collection (the array under roleManagementPolicies/{id}?$expand=rules). Keyed by rule
@@ -5304,7 +5325,7 @@ function Get-PimGroupPolicyLiveFacets {
             if ($r.setting) {
                 $required = [bool]$r.setting.isApprovalRequired
                 foreach ($st in @($r.setting.approvalStages)) {
-                    foreach ($a in @($st.primaryApprovers)) { if ($a.userId) { $approverIds += "$($a.userId)" } }
+                    foreach ($a in @($st.primaryApprovers)) { $u = Get-PimApproverUserId $a; if ($u) { $approverIds += $u } }   # GRAPH-BETA-1: userId or id
                 }
             }
             $f[$id] = "appr|required=$($required.ToString().ToLowerInvariant())|approvers=$(ConvertTo-PimSortedList $approverIds)"
@@ -5384,7 +5405,7 @@ function Get-PimEnginePolicyTemplates {
     }
     $out = @{}
     $haveResolver = [bool](Get-Command Resolve-PimPolicyTemplateKey -ErrorAction SilentlyContinue)
-    # 🔴 OPPOL-1 (owner-approved 2026-10-09, PIM REQUIREMENTS §100.3): the Settings > Operational policy FLOORS
+    # 🔴 OPPOL-1 (owner-approved 2026-10-09, PIM §100.3): the Settings > Operational policy FLOORS
     # (Require MFA on activation, max activation duration, max eligibility duration) are applied HERE -- the one template
     # accessor every policy provider (GroupsPolicies, EntraRolePolicies, AzResPolicies) reads -- so the plan, the policy
     # mass-change guard and the apply all see the same floored template, on the defined objects only. Before this nothing
@@ -5758,7 +5779,7 @@ function Invoke-PimGroupPolicyDriftUpdate {
 # PIM-Functions.psm1 -- a v1 function (Graph SDK cmdlets, a policy-state FILE, a file write for
 # appliedGroups) called only by the v1 CSV engine. In v2 nothing read the record, so break-glass did
 # nothing at the one moment somebody relied on it, and the approval requirement was never restored
-# either (DESIGN §17.9 promises both).
+# either (the product promises both).
 #
 # The v2 consumer, SQL-only, three parts:
 #   1. Get-PimGroupsPolicyDesiredSet folds an ACTIVE override into DESIRED state: an approval-protected
@@ -7307,7 +7328,7 @@ function Write-PimPolicyMassHoldAlert {
             Write-PimAuditEvent -Action "$($spec.Audit).held" -Target $spec.Provider -After @{ planHash = $Hold.planHash; changes = $Hold.changes; checked = $Hold.checked; weakening = $Hold.weakening; tripped = @($Hold.tripped) } | Out-Null
         }
     } catch { Write-Warning "  [engine] $($spec.Provider): the mass-change hold was NOT written to the audit trail: $($_.Exception.Message)" }
-    # GUARD-1: state + audit 'guard.trip' + telemetry. The hold mails below (once per hold), so it counts as the guard's mail.
+    # GUARD-1: state + audit 'guard.event.trip' + telemetry. The hold mails below (once per hold), so it counts as the guard's mail.
     if (Get-Command Invoke-PimGuardTrip -ErrorAction SilentlyContinue) {
         $gm = @{}; foreach ($k in 'changes', 'checked', 'weakening') { if ($Hold.PSObject.Properties[$k]) { $gm[$k] = $Hold.$k } }
         [void](Invoke-PimGuardTrip -GuardId ("engine.policy-mass-change." + "$($spec.Provider)".ToLowerInvariant()) -Outcome held -Area "$($spec.Provider)" -Job 'engine' -CallerMailed `
@@ -8832,7 +8853,7 @@ function New-PimGroupOwnersProvider {
             }
             $ok = $false
             for ($t = 0; $t -lt 4 -and -not $ok; $t++) {
-                try { Invoke-PimGraph -Method POST -Path "/groups/$gid/owners/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$oid" } | Out-Null; $ok = $true }
+                try { Invoke-PimGraph -Method POST -Path "/groups/$gid/owners/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/beta/directoryObjects/$oid" } | Out-Null; $ok = $true }
                 catch { $em = "$($_.Exception.Message)"; if ($em -match '(?i)already exist|references already exist') { throw }  else { Start-Sleep -Seconds 3 } }   # exists -> let core validate-skip; else replication, retry
             }
             if (-not $ok) { throw "GroupOwners: owner add failed after retries ($oid -> $gn)" }
@@ -8886,7 +8907,7 @@ function New-PimEntraRolesDirectProvider {
             $rows = @($all | Where-Object { -not (Test-PimRowIsRemove $_) } | ForEach-Object { & $stamp $_ })
             if (@($rows).Count) {
                 # DEPRECATION nudge: v2 is group-centric; direct role assignment to a user is a v1 holdover.
-                Write-Host ("  [EntraRolesDirect] {0} DIRECT (v1-style) role assignment(s) to user principals -- supported, but the group model is preferred (assign the role to a PIM group + make the admin a member). See DESIGN 'PIM v1 direct assignments'." -f @($rows).Count) -ForegroundColor DarkYellow
+                Write-Host ("  [EntraRolesDirect] {0} DIRECT (v1-style) role assignment(s) to user principals -- supported, but the group model is preferred (assign the role to a PIM group + make the admin a member)." -f @($rows).Count) -ForegroundColor DarkYellow
             }
             @($rows)
         }
@@ -9041,7 +9062,7 @@ function Get-PimOffboardingPlan {
 # default in either direction. This is in addition to the existing -Mode Full -Prune +
 # OffboardCleanupMode=Enforce gates. Self-contained here because the REST engine does not
 # load PIM-Functions.psm1. Automatic offboarding stays prohibited in production until an
-# approval flow exists (docs/REQUIREMENTS.md) -- protected env keeps it off by default.
+# approval flow exists -- protected env keeps it off by default.
 #
 # 📌 2026-09-12 (#12): the flag is ALSO read from the environment and from pim.Settings
 # (Get-PimAdminLifecycleSetting). v1 took it from a *.custom.ps1 FILE, which v2 never loads -- so a
@@ -9478,6 +9499,7 @@ function New-PimOffboardingProvider {
             # BLAST RADIUS, decided once for the whole pass (v1 10997-11009 budgeted the sweep).
             $destructive = @($live | Where-Object { -not $_.complete -and -not $_.blocked -and (@($_.steps | Where-Object { $_ -ne 'notice' }).Count -gt 0) })
             $toDisable = @($destructive | Where-Object { $_.steps -contains 'disable' }).Count
+            $__obWhy = @{}; foreach ($__d in $destructive) { $__obWhy["$($__d.UserPrincipalName)"] = "$($__d.reason)" }   # LEAVER-HOLD-MAIL-1: the reason per admin
             # The administrator check first, then the two limits, each on the WHOLE list and whatever the others say: every hold stands on Operations >
             # Guards beside the others, with its own release, in any order. No release is spent before somebody is really offboarded
             # (Complete-PimGuardRelease in ApplyUpdate), so one check never uses up what was given for another.
@@ -9504,6 +9526,7 @@ function New-PimOffboardingProvider {
                         } elseif (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue) { [void](Clear-PimGuardHold -GuardId 'engine.remove-budget' -Scope 'AdminOffboarding' -RunKind 'admin-offboarding') }
                     }
                     if (-not $rb.allowed) {
+                        $rb | Add-Member -NotePropertyName people -NotePropertyValue $__obWhy -Force
                         if (Get-Command Write-PimRemoveBudgetAlert -ErrorAction SilentlyContinue) { Write-PimRemoveBudgetAlert -Decision $rb }
                         $ctx['offboardBlocked'] = "removal budget: $($rb.reason)"
                     }
@@ -9529,6 +9552,7 @@ function New-PimOffboardingProvider {
                         } elseif ($dec.allowed -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) { [void](Clear-PimGuardHold -GuardId 'engine.disable-guard' -Scope 'AdminOffboarding' -RunKind 'admin-offboarding') }
                     }
                     if (-not $dec.allowed) {
+                        $dec | Add-Member -NotePropertyName people -NotePropertyValue $__obWhy -Force
                         # one alert is enough when the budget above has already sent one for the same list
                         if (-not $ctx['offboardBlocked'] -and (Get-Command Write-PimDisableAbortAlert -ErrorAction SilentlyContinue)) { Write-PimDisableAbortAlert -Scope 'AdminOffboarding' -Decision $dec }
                         $ctx['offboardBlocked'] = ((@("$($ctx['offboardBlocked'])", "account-disable circuit breaker [$($dec.tripped)]: $($dec.reason)") | Where-Object { $_ }) -join '; ')
@@ -9890,7 +9914,7 @@ function New-PimGroupRetirementProvider {
 }
 
 # ===========================================================================
-# Workload-RBAC providers: Defender XDR + Intune (REQUIREMENTS §7). Group-centric,
+# Workload-RBAC providers: Defender XDR + Intune (§7). Group-centric,
 # existence-based, idempotent, REST-only over Microsoft Graph (cert app-only).
 #
 # Both delegate a NATIVE workload RBAC role to a PIM GROUP (the principal is always
@@ -9907,7 +9931,7 @@ function New-PimGroupRetirementProvider {
 # a create/remove is applied. -Mode Full reconciles create/update only; removal of a
 # live-not-desired assignment needs -Prune (the engine's standard destructive gate).
 #
-# Each provider's RBAC prerequisite (REQUIREMENTS §7 "each connector enables its RBAC
+# Each provider's RBAC prerequisite (§7 "each connector enables its RBAC
 # prerequisite"): Defender XDR needs Microsoft 365 Defender Unified RBAC activated and
 # the engine SPN granted the Graph role-management.defender scope; Intune RBAC is on by
 # default and needs DeviceManagementRBAC.ReadWrite.All.
@@ -10430,7 +10454,7 @@ function New-PimIntuneRolesProvider {
                 displayName      = $disp
                 description      = 'PIM4EntraPS engine'
                 members          = @($gid)
-                roleDefinition   = @{ '@odata.id' = "https://graph.microsoft.com/v1.0/deviceManagement/roleDefinitions/$rid" }
+                roleDefinition   = @{ '@odata.id' = "https://graph.microsoft.com/beta/deviceManagement/roleDefinitions/$rid" }
                 roleScopeTagIds  = $scopeTags
             }
             if ($allScope) { $body['scopeType'] = 'allDevicesAndLicensedUsers' } else { $body['scopeType'] = 'resourceScope'; $body['resourceScopes'] = @() }
@@ -10693,7 +10717,7 @@ function New-PimEntraAppRoleProvider {
 foreach ($__pimWlFile in @('PIM-WorkloadConnectors.ps1', 'PIM-WorkloadMap.ps1', 'PIM-WorkloadRoles.ps1', 'PIM-WorkloadPrereqs.ps1', 'PIM-CustomWorkloads.ps1')) {   # 100.17: + custom (group-only) workloads
     if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot $__pimWlFile))) { . (Join-Path $PSScriptRoot $__pimWlFile) }
 }
-# Entra Access Package support (docs/REQUIREMENTS.md): the provider and the member-reconciliation guard. Inert until a package is defined.
+# Entra Access Package support: the provider and the member-reconciliation guard. Inert until a package is defined.
 if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-AccessPackages.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-AccessPackages.ps1') }
 
 function Get-PimWorkloadDesiredBindings {
@@ -10897,11 +10921,11 @@ function New-PimWorkloadConnectorsProvider {
 
 # ===========================================================================
 # HybridAdProvisioning scope (order 95) -- on-prem AD account + gMSA/sMSA support
-# (REQUIREMENTS § 6). CLOUD-ONLY ENGINE CONSTRAINT: this provider is a PLANNER. It
+# (§ 6). CLOUD-ONLY ENGINE CONSTRAINT: this provider is a PLANNER. It
 # computes WHAT on-prem AD objects should exist for the AD-platform admin rows and
 # emits a work package -- it NEVER imports the ActiveDirectory module or writes to a
 # DC from the cloud engine. The actual on-prem write is a HYBRID-WORKER step
-# (Invoke-PimHybridAdApply -Apply on a domain-joined host), flagged [ ] in DESIGN.
+# (Invoke-PimHybridAdApply -Apply on a domain-joined host).
 #
 # It is read-only at collection time: GetLive returns @() (the cloud engine has no DC
 # line-of-sight), so the diff is always "all desired AD rows = create-or-update intent",

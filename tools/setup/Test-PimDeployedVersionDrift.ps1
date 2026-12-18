@@ -31,8 +31,7 @@
     structurally incapable of noticing.
 
     So this MUST run on a SCHEDULE, never from the deploy path. Wiring it into a deploy
-    would reproduce the exact blind spot it exists to close. (CLAUDE.md rule 7b puts
-    Check-PublishHealth on the same footing -- run it periodically.)
+    would reproduce the exact blind spot it exists to close.
 
     BUG-09 note: it also catches a deploy that silently rolled a SUBSET. A run that
     reports success while skipping apps leaves precisely this state.
@@ -77,7 +76,7 @@ param(
     [string[]]$Apps = @(),
     # 🔴 EVERY az CALL BELOW USED TO RUN AGAINST THE AMBIENT DEFAULT CONTEXT, and on a machine
     # logged into more than one directory that is a coin flip. On the build host it lands on a DIFFERENT
-    # COMPANY'S subscription (CLAUDE.md: "often the DEFAULT context"), so this gate -- whose entire
+    # COMPANY'S subscription (often the DEFAULT context), so this gate -- whose entire
     # job is to notice that nothing was deployed -- would query the wrong tenant, find none of the
     # apps, and report CANNOT CHECK. Right answer, wrong reason, and one `az account set` away from
     # being a confidently wrong answer instead. Measured 2026-08-30: it could not report on the

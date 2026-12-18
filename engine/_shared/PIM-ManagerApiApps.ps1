@@ -1,5 +1,5 @@
 <#
-  PIM-ManagerApiApps.ps1 -- SCRIPT / SERVICE SIGN-IN for the PIM Manager REST API (PIM REQUIREMENTS 93.4 / 93.5, framework
+  PIM-ManagerApiApps.ps1 -- SCRIPT / SERVICE SIGN-IN for the PIM Manager REST API (PIM 93.4 / 93.5, framework
   APIDOC-1 "Who may call": "A product REST API offers script / service sign-in mapped to a product role").
 
   🔒 THE OWNER, binding (2026-11-01): "dont expose ways a hacker can gain access to customer". This IS a new way in, so
@@ -47,6 +47,7 @@ function Get-PimManagerAppSupportBodyKeys {
     if ($Path -eq '/api/support/fix') { return @('failureId', 'itemKey', 'fixId', 'reason') }
     if ($Path -eq '/api/support/change') { return @('entity', 'rows', 'baseRowsHash', 'reason') }
     if ($Path -eq '/api/support/change:setting') { return @('setting', 'value', 'reason') }   # SUPPORT-SETTABLE-1: the setting form
+    if ($Path -eq '/api/support/access-add') { return @('principal', 'principalType', 'role', 'scope') }   # SUPPORT-ADD-PERSON-1: the body IS the signed target
     return @()
 }
 
@@ -78,7 +79,9 @@ function Get-PimManagerAppSupportNeverSettable {
     <# PURE. LITERAL. SUPPORT-SETTABLE-1: settings that may NEVER be on the support-settable list (a test enforces it):
        anything that widens the Support app's own reach, changes who signs in, or the owner dropped. #>
     return @('InvardiaConnect', 'SupportFixMode', 'ManagerApiApps', 'ManagerApiAppsChange', 'ManagerAccess', 'Scenario', 'BreakGlassAccounts', 'Approvers',
-             'Departments', 'DepartmentOwnersGetReader', 'FeatureGates', 'HybridAd', 'RfaSettings', 'Edition', 'License', 'SmtpRelayPassword', 'SupportConsentState', 'SupportChangeNonces')
+             'Departments', 'DepartmentOwnersGetReader', 'FeatureGates', 'HybridAd', 'RfaSettings', 'Edition', 'License', 'SmtpRelayPassword', 'SupportConsentState', 'SupportChangeNonces', 'SupportChangeHeld',
+             # who is told: an alert, a mail or a job that support could switch off or send elsewhere
+             'Alerting', 'EmailControls', 'MailNotifications', 'MailTemplates', 'MailboxSetup', 'PendingReminders', 'JobSchedule', 'DriftAlertCadence', 'BreakGlassAccountsChange')
 }
 
 function Test-PimManagerAppSupportSettable {
@@ -90,7 +93,7 @@ function Test-PimManagerAppSupportSettable {
     param([string]$Name = '', [AllowNull()][object]$Value, [AllowNull()][object]$Current)
     $list = Get-PimManagerAppSupportSettableList
     if (-not $Name -or -not $list.Contains($Name) -or (Get-PimManagerAppSupportNeverSettable) -contains $Name) {
-        return @{ ok = $false; status = 403; reason = "'$Name' is not a setting support may change (SUPPORT-SETTABLE-1) -- a person of this install changes it"; value = $null }
+        return @{ ok = $false; status = 403; reason = "'$Name' is not a setting support may change -- a person of this install changes it"; value = $null }
     }
     $r = $list[$Name]
     $txt = if ($Value -is [bool]) { if ($Value) { 'on' } else { 'off' } } else { "$Value".Trim().ToLowerInvariant() }
@@ -107,7 +110,7 @@ function Test-PimManagerAppSupportSettable {
         }
         'rank' {
             $rk = @($r.rank); $i = [array]::IndexOf($rk, $txt)
-            # 3.1.92 release review (fails CLOSED): a current value never set ('') is the setting's documented default, the first
+            # fails CLOSED: a current value never set ('') is the setting's documented default, the first
             # rank; a stored value that is NOT on the rank (unknown) is never read as the loosest -- support cannot know which way
             # is stricter, so the change is held for a person (409)
             $curTxt = "$Current".Trim().ToLowerInvariant()
@@ -126,8 +129,9 @@ function Test-PimManagerAppSupportSessionOpen {
       PURE. SUPPORT-SETTABLE-1: is a support session open NOW, per the updater's record (pim.Settings SupportConsentState: its
       'session' is "open until <ISO UTC> ..." or 'closed'; written by the updater only, from Invardia's answer)? Missing,
       unreadable, closed or ended = $false (fails closed). -> @{ open; untilUtc; reason }.
+      -Ticket / -Level (SUPPORT-ADD-PERSON-1 point 3): also a session in the record's own list, not closed, not ended, of THAT ticket and level.
     #>
-    param([AllowNull()][object]$Record, [datetime]$NowUtc = ([datetime]::UtcNow))
+    param([AllowNull()][object]$Record, [datetime]$NowUtc = ([datetime]::UtcNow), [string]$Ticket = '', [string]$Level = '')
     $rec = $Record
     if ($rec -is [string]) { try { $rec = $rec | ConvertFrom-Json } catch { $rec = $null } }
     $s = ''
@@ -137,6 +141,13 @@ function Test-PimManagerAppSupportSessionOpen {
     $u = [DateTimeOffset]::MinValue
     if (-not [DateTimeOffset]::TryParse($m.Groups[1].Value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$u)) { return @{ open = $false; untilUtc = ''; reason = 'the support session end cannot be read' } }
     if ($u.UtcDateTime -le $NowUtc.ToUniversalTime()) { return @{ open = $false; untilUtc = $m.Groups[1].Value; reason = "the support session ended at $($m.Groups[1].Value)" } }
+    if ($Ticket -or $Level) {
+        $mine = @(@($(if ($rec -is [System.Collections.IDictionary]) { $rec['sessions'] } elseif ($rec.PSObject.Properties['sessions']) { $rec.sessions })) | Where-Object {
+            $x = $_; if (-not $x -or "$($x.closedUtc)".Trim()) { return $false }
+            $xe = if ($x.untilUtc -is [datetime]) { $x.untilUtc.ToUniversalTime() } else { $xo = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse("$($x.untilUtc)", [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$xo)) { $xo.UtcDateTime } else { [datetime]::MinValue } }
+            $xe -gt $NowUtc.ToUniversalTime() -and (-not $Ticket -or "$($x.ticket)".Trim() -ieq $Ticket.Trim()) -and (-not $Level -or "$($x.level)".Trim() -ieq $Level.Trim()) })
+        if (-not $mine.Count) { return @{ open = $false; untilUtc = $m.Groups[1].Value; reason = "the open support session is not one of ticket $Ticket$(if ($Level) { " with the level $Level" })" } }
+    }
     return @{ open = $true; untilUtc = $m.Groups[1].Value; reason = '' }
 }       # the application role a calling app must hold (Entra app role)
 function Get-PimManagerApiAppRoles { @('Reader', 'Admin', 'Support') }   # never SuperAdmin. Support = SUPPORT-FIX-API-1 (framework 12.30): the tag-discovered support app only
@@ -428,6 +439,7 @@ function Get-PimManagerAppTierMap {
         # ===== TIER 1: settings an Admin application may change (the handler's own SuperAdmin gate is met by an Admin app on THESE routes only) =====
         (& $e 'PUT'    '^/api/settings/(?:naming|filters)$'        1 'setting'   'Admin' 'naming conventions and filters (the admin account domain inside naming stays person-only, refused by the handler)')
         (& $e 'PUT'    '^/api/settings/environment-name$'          1 'setting'   'Admin' 'the display name of this environment')
+        (& $e 'PUT'    '^/api/settings/number-format$'             1 'setting'   'Admin' 'the number format for people who have not chosen one')
         (& $e 'PUT'    '^/api/settings/hide-names$'                1 'setting'   'Admin' 'how names are shown in the page')
         (& $e 'PUT'    '^/api/settings/portal-branding$'           1 'setting'   'Admin' 'company name and support address shown in the portal')
         (& $e 'PUT'    '^/api/settings/pending-reminders$'         1 'setting'   'Admin' 'reminders about uncommitted changes')
@@ -465,9 +477,10 @@ function Get-PimManagerAppTierMap {
         # ===== entity writes: the tier of the ENTITY decides (Get-PimManagerAppEntityTier) =====
         (& $e 'PUT'    ('^/api/(?:csv|data)/(?:' + $stage + ')$')  1 'commit'    'Admin' 'commit a tier-1 entity through the same commit path and guards as a person')
         (& $e 'PUT'    ('^/api/pending/(?:' + $stage + ')$')       1 'stage'     'Admin' 'stage a tier-1 entity')
-        (& $e 'POST'   ('^/api/approvals/app-submit/(?:' + $submit + ')$') 2 'submit' 'Admin' 'PEOPLE-API-APPROVAL-1: propose a tier-2 change; a person approves and executes it')
-        (& $e 'POST'   '^/api/support/fix$'                        2 'support-fix'    'Support' 'SUPPORT-FIX-API-1 (12.30): only a fix the failure catalog offers for that failure, on a SUP ticket')
-        (& $e 'POST'   '^/api/support/change$'                     2 'support-change' 'Support' 'SUPPORT-DIRECT-GRANT-1: a tier-1/2 change on a SUP ticket, mailed to the admins, rate limited')
+        (& $e 'POST'   ('^/api/approvals/app-submit/(?:' + $submit + ')$') 2 'submit' 'Admin' 'propose a tier-2 change; a person approves and executes it')
+        (& $e 'POST'   '^/api/support/fix$'                        2 'support-fix'    'Support' 'only a fix the failure catalog offers for that failure, on a SUP ticket')
+        (& $e 'POST'   '^/api/support/change$'                     2 'support-change' 'Support' 'a tier-1/2 change on a SUP ticket, mailed to the admins, rate limited')
+        (& $e 'POST'   '^/api/support/access-add$'                 2 'support-access-add' 'Support' 'add an account of this tenant on the Access page, or raise its role; level setup + an open session for the same ticket; carried out by the engine')
         (& $e 'PUT'    '^/api/(?:csv|data)/[\w\.-]+$'              'entity' 'commit' '' 'a commit of any other entity: its tier decides (tier 2 = propose through app-submit, tier 3 = person only)')
         (& $e 'PUT'    '^/api/pending/[\w\.-]+$'                   'entity' 'stage'  '' 'staging any other entity: its tier decides')
         (& $e 'POST'   '^/api/diff/[\w\.-]+$'                      'entity' 'page'   '' 'the page preview of a commit')
@@ -475,7 +488,7 @@ function Get-PimManagerAppTierMap {
         (& $e 'PUT'    '^/api/settings/api-applications$'          3 'security' '' 'API-application enrolment: which applications may use the API (the listed-applications store)')
         (& $e 'ANY'    '^/api/settings/api-applications/request(?:/[\w\.-]+)?$' 3 'security' '' 'API-application enrolment requests and decisions (a second SuperAdmin)')
         (& $e 'PUT'    '^/api/settings/breakglass-accounts$'       3 'security' '' 'break-glass accounts')
-        (& $e 'POST'   '^/api/signed-requests/mode$'               3 'security' '' 'signed requests: the request-signing mode (off / observe / enforce) -- ENFORCE-NO-LOCKOUT-1, SuperAdmin only')
+        (& $e 'POST'   '^/api/signed-requests/mode$'               3 'security' '' 'signed requests: the request-signing mode (off / observe / enforce) -- SuperAdmin only')
         (& $e 'ANY'    '^/api/settings/breakglass-accounts/request(?:/[\w\.-]+)?$' 3 'security' '' 'break-glass change requests and decisions')
         (& $e 'PUT'    '^/api/license$'                            3 'security' '' 'licence')
         (& $e 'PUT'    '^/api/settings/edition$'                   3 'security' '' 'edition')
@@ -627,6 +640,7 @@ function Get-PimManagerAppSettingDirectionMap {
         (& $r '^/api/settings/naming$'                  'NamingConventions'        'free'  'free'     'free' 'free')
         (& $r '^/api/settings/filters$'                 'Filters'                  'free'  'free'     'free' 'free')
         (& $r '^/api/settings/environment-name$'          'EnvironmentName'          'free'  'free'     'free' 'free')
+        (& $r '^/api/settings/number-format$'             'NumberFormatDefault'      'free'  'free'     'free' 'free')
         (& $r '^/api/settings/hide-names$'                'HideNames'                'free'  'free'     'free' 'free')
         (& $r '^/api/settings/portal-branding$'           ''                         'free'  'free'     'free' 'free')
         (& $r '^/api/settings/pending-reminders$'         'PendingReminders'         'on-ok' 'free'     'free' 'free')
@@ -903,7 +917,7 @@ function Get-PimManagerAppImportRefusal {
 
 function Get-PimManagerAppExportReadOnlyNames {
     # PURE. The settings an application export shows READ-ONLY beside the copyable sections (what a person sees in Settings).
-    return @('EnvironmentName', 'CompanyName', 'SupportEmail', 'PendingReminders', 'ActivatorTargets', 'MailNotifications', 'ManagementReport', 'DriftAlertCadence',
+    return @('EnvironmentName', 'NumberFormatDefault', 'CompanyName', 'SupportEmail', 'PendingReminders', 'ActivatorTargets', 'MailNotifications', 'ManagementReport', 'DriftAlertCadence',
              'AuditRetentionMonths', 'ConfigBackupRetentionDays', 'ApprovalSelfApprove', 'PendingSecondApprover', 'GuardReleaseSecondPerson', 'DepartmentOwnersGetReader',
              'AutoExtendPolicy', 'Scenario', 'Edition', 'DemoMode')
 }
@@ -967,12 +981,34 @@ function Merge-PimManagerAppRowChanges {
 }
 
 function Get-PimManagerAppChangeLines {
-    # PURE. Short readable lines for the approver / the mail (capped at 200, each <= 200 chars).
+    # PURE. One readable line per change for the approver / the mail: what is added, changed (from what to what) or removed.
+    # NOTHING is left out or cut: who approves sees all of it. The changes that touch what only a person decides come first, and
+    # in a line those columns come first (marked with *).
     param([object[]]$Changes = @(), [string]$Base = '')
-    @(@($Changes) | Select-Object -First 200 | ForEach-Object {
-        $l = "{0} {1} {2}" -f "$($_.op)", $Base, "$($_.key)"
-        if ($l.Length -gt 200) { $l.Substring(0, 197) + '...' } else { $l }
-    })
+    $flat = { param($v) ("$v" -replace '\s+', ' ').Trim() }
+    $rule = $null; $map = Get-PimManagerAppSupportPersonOnlyFields; foreach ($k in $map.Keys) { if ("$k" -ieq "$Base") { $rule = $map[$k] } }
+    $mark = @(@(if ($rule) { @($rule.set) + @($rule.owner) + @($rule.name) }) + @('PolicyTemplate') + @(if ($Base -eq 'Account-Definitions-Admins') { 'UserName', 'DisplayName' }) +
+        @(if ($Base -like 'PIM-Assignments-*') { 'Username', 'GroupTag', 'TargetGroupTag', 'SourceGroupTag', 'AssignmentType', 'Permanent', 'NumOfDaysWhenExpire', 'AutoExtend' }) | Where-Object { $_ })
+    $first = New-Object System.Collections.Generic.List[string]; $rest = New-Object System.Collections.Generic.List[string]
+    foreach ($c in @($Changes)) {
+        $l = "{0} {1} {2}" -f "$($c.op)", $Base, "$($c.key)"
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($o in @($c.before, $c.row)) {
+            if ($null -eq $o) { continue }
+            foreach ($n in @(if ($o -is [System.Collections.IDictionary]) { $o.Keys } else { $o.PSObject.Properties | ForEach-Object { $_.Name } })) { if (-not @($names | Where-Object { $_ -ieq "$n" }).Count) { $names.Add("$n") } }
+        }
+        $p1 = New-Object System.Collections.Generic.List[string]; $p2 = New-Object System.Collections.Generic.List[string]; $po = $false
+        foreach ($n in $names) {
+            $was = Get-PimManagerAppRowField $c.before $n; $now = Get-PimManagerAppRowField $c.row $n
+            if ($was -ceq $now) { continue }
+            $txt = if ("$($c.op)" -eq 'modify') { "$n from '$(& $flat $was)' to '$(& $flat $now)'" } else { "$n '$(& $flat $(if ("$($c.op)" -eq 'remove') { $was } else { $now }))'" }
+            if ($mark -contains $n) { $p1.Add("* $txt"); if ($n -notin @('UserName', 'DisplayName', 'GroupTag', 'TargetGroupTag', 'SourceGroupTag')) { $po = $true } } else { $p2.Add($txt) }
+        }
+        $parts = @($p1.ToArray()) + @($p2.ToArray())
+        if ($parts.Count) { $l = $l + ': ' + ($parts -join ', ') }
+        if ($po) { $first.Add($l) } else { $rest.Add($l) }
+    }
+    return @(@($first.ToArray()) + @($rest.ToArray()))
 }
 
 function Test-PimManagerAppSupportTicket {
@@ -981,6 +1017,592 @@ function Test-PimManagerAppSupportTicket {
     $m = [regex]::Match("$Reason", '\bSUP-(\d{4})-(\d{5})\b')
     if ($m.Success) { return $m.Value }
     return ''
+}
+
+function Get-PimManagerAppSupportPersonOnlyText { <# PURE. LITERAL. The one plain reason. #> return 'Only a person at your organization can change this.' }
+
+function Get-PimManagerAppSupportPersonOnlyFields {
+    <#
+      PURE. LITERAL. The columns that decide who has a right inside PIM Manager, who may approve, who receives an admin's
+      access pass or sign-in code, or who is told when a role is used. Support may PROPOSE such a change; a SuperAdmin of the
+      install decides it, whatever SupportFixMode says.
+      Per entity: set = the columns; owner = those of them whose ROW may not be removed either (the owner would lose the right,
+      the notice would stop); name = the columns that name the owned thing (a rename hands it to something else).
+        department   its owners (the older spellings too), their delegated Azure scope, who approves a request (RfaMode)
+        group        its owners, and the department whose owners manage it; its NAME (the name is the group in the tenant) and its
+                     tier (a support change is judged by it)
+        admin        WHO it is (the sign-in name and every other name of the account: another one would send one person's pass to
+                     the recipients of another), where the access pass and the access-request code go, the department whose owners manage the admin,
+                     RfaMode, until when an access request keeps the account on, the level
+        assignment   who approves an activation and who gets the notice that the role was used
+        package      who approves a request, who reviews the members and what happens without an answer, what it gives, to whom and
+                     for how long
+    #>
+    $group = @{ set = @('Owners', 'SponsorUpn', 'Department', 'DepartmentTag', 'ReviewCycle', 'GroupName', 'PreviousGroupName', 'TierLevel', 'Tier'); owner = @('Owners', 'SponsorUpn'); name = @() }
+    $asg = { param([string[]]$Name) @{ set = @('ApproverUpns', 'Approvers', 'NotifyUpns'); owner = @('ApproverUpns', 'Approvers', 'NotifyUpns'); name = $Name } }
+    $o = [ordered]@{
+        'PIM-Definitions-Departments' = @{ set = @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail', 'SponsorUpn', 'AzureScopes', 'AzureScope', 'RfaMode', 'RfaDurations', 'GroupName', 'PreviousGroupName', 'TierLevel', 'Tier')
+                                           owner = @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail', 'SponsorUpn', 'AzureScopes', 'AzureScope'); name = @('Department', 'DepartmentName', 'Name') }
+        'Account-Definitions-Admins'  = @{ set = @('UserPrincipalName', 'UPN', 'ObjectId', 'EntraObjectId', 'Mail', 'MailNickname', 'Alias', 'MailForwardAddress', 'ForwardMailsToContact', 'ContactEmail', 'RfaWindowEndUtc', 'ManagerEmail', 'Department', 'RfaMode', 'Level', 'TierLevel', 'Tier'); owner = @(); name = @() }
+    }
+    foreach ($e in @('PIM-Definitions-Roles', 'PIM-Definitions-Tasks', 'PIM-Definitions-Services', 'PIM-Definitions-Processes', 'PIM-Definitions-Resources',
+                     'PIM-Definitions-Organization', 'PIM-Definitions-Projects', 'PIM-Definitions-CrossOrg')) { $o[$e] = $group }
+    $o['PIM-Assignments-Roles-Groups'] = & $asg @('RoleDefinitionName')
+    $o['PIM-Assignments-Roles-AUs'] = & $asg @('RoleDefinitionName', 'AdministrativeUnitTag')
+    $o['PIM-Assignments-Azure-Resources'] = & $asg @('AzScope', 'AzScopePermission')
+    $o['AccessPackage'] = @{ set = @('Approval', 'ApprovalStage1', 'ApprovalStage2', 'Reviewers', 'ReviewCadence', 'ReviewNoResponse', 'RequestScope', 'RequestGroupTag', 'DirectGroupTags', 'RequireJustification', 'AllowExtension', 'MaxDays'); owner = @(); name = @() }
+    return $o
+}
+
+function Get-PimManagerAppRowField {
+    # PURE. One column of a row (hashtable or object), the name in any letter case; '' when it is not there.
+    param([AllowNull()][object]$Row, [string]$Name)
+    if ($null -eq $Row) { return '' }
+    if ($Row -is [System.Collections.IDictionary]) { foreach ($k in @($Row.Keys)) { if ("$k" -ieq $Name) { return "$($Row[$k])".Trim() } }; return '' }
+    foreach ($p in $Row.PSObject.Properties) { if ($p.Name -ieq $Name) { return "$($p.Value)".Trim() } }
+    return ''
+}
+
+function Test-PimManagerAppPolicyTemplateLooser {
+    <#
+      PURE. Does -After ask less than -Before? Both are template references of one -Kind; blank = the kind's default (-Defaults).
+      Less = the approval is gone or differs, a check at activation (MFA, justification, ticket) is gone, the Conditional Access
+      context is gone or differs, a duration is longer, an end date is no longer required, or the notices go to other people or
+      stop -- for members and for owners. A template that cannot be read counts as less (fails closed).
+    #>
+    param([AllowNull()][hashtable]$Map, [AllowNull()][object]$Defaults, [string]$Kind = 'group', [string]$Before = '', [string]$After = '')
+    if (-not $Map -or -not $Map.Count -or -not (Get-Command Get-PimPolicyTemplateEffectiveRules -ErrorAction SilentlyContinue)) { return $true }
+    $def = ''; if ($null -ne $Defaults) { $def = Get-PimManagerAppRowField -Row $Defaults -Name $Kind }
+    $rb = $null; $ra = $null
+    try { $bi = $(if ($Before) { $Before } else { $def }); $ai = $(if ($After) { $After } else { $def })
+        if (-not $bi -or -not $ai) { return $true }
+        $rb = Get-PimPolicyTemplateEffectiveRules -Map $Map -Id $bi; $ra = Get-PimPolicyTemplateEffectiveRules -Map $Map -Id $ai } catch { return $true }
+    if ($null -eq $rb -or $null -eq $ra) { return $true }
+    $get = { param($node, [string[]]$path) $n = $node; foreach ($p in $path) { $n = Get-PimPolicyTplProp $n $p; if ($null -eq $n) { return $null } }; return , $n }
+    $json = { param($v) if ($null -eq $v) { '' } else { ConvertTo-Json -InputObject $v -Depth 8 -Compress } }
+    $span = { param($v) try { [System.Xml.XmlConvert]::ToTimeSpan("$v") } catch { $null } }
+    # a part of a template that is not judged below may ask less: any difference in it counts
+    $judged = @('Approval', 'AuthenticationContext', 'AuthenticationContext_EndUser_Assignment', 'Notification', 'Enablement', 'Expiration', 'Owner', 'Member_Enablement_EndUser_Assignment_enabledRules')
+    foreach ($two in @(@{ b = $rb; a = $ra }, @{ b = (Get-PimPolicyTplProp $rb 'Owner'); a = (Get-PimPolicyTplProp $ra 'Owner') })) {
+        $parts = @(foreach ($side in 'b', 'a') { if ($null -ne $two[$side]) { Get-PimPolicyTplKeys $two[$side] } })
+        foreach ($k in @($parts | Where-Object { "$_" -and -not "$_".StartsWith('_') -and $judged -notcontains "$_" } | Select-Object -Unique)) { if ((& $json (Get-PimPolicyTplProp $two.b $k)) -cne (& $json (Get-PimPolicyTplProp $two.a $k))) { return $true } }
+    }
+    foreach ($k in @('Approval', 'AuthenticationContext', 'AuthenticationContext_EndUser_Assignment')) {
+        $was = & $json (& $get $rb @($k)); if ($was -and $was -cne (& $json (& $get $ra @($k)))) { return $true }
+    }
+    foreach ($sec in @('', 'Owner')) {
+        $sb = $(if ($sec) { & $get $rb @($sec) } else { $rb }); $sa = $(if ($sec) { & $get $ra @($sec) } else { $ra })
+        $nb = @(& $get $sb @('Notification') | ForEach-Object { $_ } | Where-Object { $_ }); $na = @(& $get $sa @('Notification') | ForEach-Object { $_ } | Where-Object { $_ })
+        if ((@($nb | ForEach-Object { ConvertTo-PimManagerAppRowText $_ }) -join '|') -cne (@($na | ForEach-Object { ConvertTo-PimManagerAppRowText $_ }) -join '|')) { return $true }
+        if ($null -eq $sb) { continue }
+        if ($null -eq $sa) { return $true }
+        foreach ($w in @('EndUser_Assignment', 'Admin_Assignment', 'Admin_Eligibility')) {
+            $cb = @(& $get $sb @('Enablement', $w) | ForEach-Object { $_ } | Where-Object { "$_".Trim() }); $ca = @(& $get $sa @('Enablement', $w) | ForEach-Object { $_ } | ForEach-Object { "$_" })
+            if (@($cb | Where-Object { $ca -notcontains "$_" }).Count) { return $true }
+            $xb = & $get $sb @('Expiration', $w); $xa = & $get $sa @('Expiration', $w)
+            if ($null -eq $xb) { continue }
+            if ($null -eq $xa) { return $true }
+            $db = & $span (Get-PimPolicyTplProp $xb 'maximumDuration'); $da = & $span (Get-PimPolicyTplProp $xa 'maximumDuration')
+            if ($null -ne $db -and ($null -eq $da -or $da -gt $db)) { return $true }
+            if ([bool](Get-PimPolicyTplProp $xb 'isExpirationRequired') -and -not [bool](Get-PimPolicyTplProp $xa 'isExpirationRequired')) { return $true }
+        }
+        $lg = 'Member_Enablement_EndUser_Assignment_enabledRules'
+        $lb = @(& $get $sb @($lg) | ForEach-Object { $_ } | Where-Object { "$_".Trim() }); $la = @(& $get $sa @($lg) | ForEach-Object { $_ } | ForEach-Object { "$_" })
+        if (@($lb | Where-Object { $la -notcontains "$_" }).Count) { return $true }
+    }
+    return $false
+}
+
+function Get-PimManagerAppBreakGlassScope {
+    <#
+      PURE. What of the stored rows belongs to the break-glass accounts (-Identifiers, Get-PimBreakGlassIdentifiers).
+      -> @{ all; names; tags; unresolved; maybeTags; upnOf; idByUpn; groupNames; maybeNames }. A group is known by its tag AND by its
+      name (-Definitions): another row with the name of a break-glass group is that same group in the tenant. names = the accounts as the rows name them (sign-in name,
+      admin name); tags = every group they are in, and every group those groups get their permissions from (a nesting row:
+      TargetGroupTag is the member, SourceGroupTag the group it is in). all = $true only when the list could not be read: every
+      change counts.
+      An account listed by object id is found through -Directory (@{ id; upn }, from pim.DirectoryPrincipal). unresolved = the ids
+      that match no account of the rows (not stored, or stored under a name the rows do not have); then every account whose own id
+      is unknown may be the one: it counts, and so do its groups (maybeTags). upnOf = admin name -> sign-in name.
+    #>
+    param([AllowNull()][string[]]$Identifiers, [object[]]$Admins = @(), [object[]]$AdminAssignments = @(), [object[]]$Nestings = @(), [object[]]$Directory = @(), [object[]]$Definitions = @())
+    $ids = @(@($Identifiers) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    $names = @{}; $all = $false; $upnOf = @{}; $upnById = @{}; $idByUpn = @{}; $wanted = @{}; $unres = @(); $matched = @{}
+    foreach ($d in @($Directory | Where-Object { $_ })) { $di = "$($d.id)".Trim().ToLowerInvariant(); $du = "$($d.upn)".Trim().ToLowerInvariant(); if ($di -and $du) { $upnById[$di] = $du; $idByUpn[$du] = $di } }
+    foreach ($a in @($Admins | Where-Object { $_ })) { $au = (Get-PimManagerAppRowField $a 'UserPrincipalName').ToLowerInvariant(); $an = (Get-PimManagerAppRowField $a 'UserName').ToLowerInvariant(); if ($au -and $an) { $upnOf[$an] = $au } }
+    foreach ($i in $ids) {
+        if ($i.StartsWith('<')) { $all = $true; continue }   # the unreadable marker
+        if ($i -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { $u = "$($upnById[$i])"; $wanted[$i] = $u; if (-not $u) { continue } } else { $u = $i }
+        $names[$u] = $true; $names[($u -split '@')[0]] = $true
+    }
+    foreach ($a in @($Admins | Where-Object { $_ })) {
+        $own = @('UserPrincipalName', 'UserName' | ForEach-Object { (Get-PimManagerAppRowField $a $_).ToLowerInvariant() } | Where-Object { $_ })
+        if (@($own | Where-Object { $names.ContainsKey($_) }).Count) { foreach ($n in $own) { $names[$n] = $true; $matched[$n] = $true } }
+    }
+    foreach ($r in @($AdminAssignments | Where-Object { $_ })) { $n = (Get-PimManagerAppRowField $r 'Username').ToLowerInvariant(); if ($n -and $names.ContainsKey($n)) { $matched[$n] = $true } }
+    foreach ($i in @($wanted.Keys)) { if (-not $wanted[$i] -or -not $matched.ContainsKey($wanted[$i])) { $unres += $i } }
+    $defRows = @(foreach ($r in @($Definitions | Where-Object { $_ })) { $t = (Get-PimManagerAppRowField $r 'GroupTag').ToLowerInvariant(); $g = @(@((Get-PimManagerAppRowField $r 'GroupName')) + @((Get-PimManagerAppRowField $r 'PreviousGroupName') -split '\|') | ForEach-Object { Get-PimManagerAppNameKey $_ } | Where-Object { $_ }); if ($t -and $g.Count) { @{ tag = $t; names = $g } } })
+    $closure = {
+        param([hashtable]$Set, [hashtable]$GroupSet)
+        do {
+            $n0 = $Set.Count + $GroupSet.Count
+            foreach ($r in $defRows) {
+                if ($Set.ContainsKey($r.tag) -or @($r.names | Where-Object { $GroupSet.ContainsKey($_) }).Count) { $Set[$r.tag] = $true; foreach ($g in $r.names) { $GroupSet[$g] = $true } }
+            }
+            foreach ($r in @($Nestings | Where-Object { $_ })) {
+                $m = (Get-PimManagerAppRowField $r 'TargetGroupTag').ToLowerInvariant(); $c = (Get-PimManagerAppRowField $r 'SourceGroupTag').ToLowerInvariant()
+                if ($m -and $c -and $Set.ContainsKey($m)) { $Set[$c] = $true }
+            }
+        } while (($Set.Count + $GroupSet.Count) -gt $n0)
+    }
+    $tags = @{}; $maybe = @{}
+    foreach ($r in @($AdminAssignments | Where-Object { $_ })) {
+        $t = (Get-PimManagerAppRowField $r 'GroupTag').ToLowerInvariant(); if (-not $t) { continue }
+        $acc = Get-PimManagerAppRowAccount -Row $r -UpnOf $upnOf
+        if ($names.ContainsKey((Get-PimManagerAppRowField $r 'Username').ToLowerInvariant()) -or $names.ContainsKey($acc)) { $tags[$t] = $true }
+        elseif ($unres.Count -and $acc -and -not $idByUpn.ContainsKey($acc)) { $maybe[$t] = $true }
+    }
+    $gn = @{}; $mn = @{}
+    & $closure $tags $gn; & $closure $maybe $mn
+    return @{ all = $all; names = $names; tags = $tags; unresolved = @($unres); maybeTags = $maybe; upnOf = $upnOf; idByUpn = $idByUpn; groupNames = $gn; maybeNames = $mn }
+}
+
+function Get-PimManagerAppRowAccount {
+    # PURE. The account a row is about: its sign-in name (through -UpnOf when the row has the admin name only); '' = none.
+    param([AllowNull()][object]$Row, [AllowNull()][hashtable]$UpnOf)
+    $v = (Get-PimManagerAppRowField $Row 'UserPrincipalName').ToLowerInvariant(); if (-not $v) { $v = (Get-PimManagerAppRowField $Row 'Username').ToLowerInvariant() }
+    if ($v -and $UpnOf -and $UpnOf.ContainsKey($v)) { return $UpnOf[$v] }
+    return $v
+}
+
+function Test-PimManagerAppBreakGlassRow {
+    # PURE. Does this row belong to a break-glass account, to one of its groups, or to what such a group may do? -> 'yes', 'maybe'
+    # (an id nobody can match, and this row's account has no known id), 'unreadable' (no list: every row), or ''.
+    param([AllowNull()][object]$Row, [AllowNull()][hashtable]$Scope)
+    if ($null -eq $Row) { return '' }
+    if ($null -eq $Scope -or $Scope.all) { return 'unreadable' }
+    $acc = Get-PimManagerAppRowAccount -Row $Row -UpnOf $Scope.upnOf; $un = (Get-PimManagerAppRowField $Row 'Username').ToLowerInvariant()
+    if (($acc -and $Scope.names.ContainsKey($acc)) -or ($un -and $Scope.names.ContainsKey($un))) { return 'yes' }
+    $tags = @(foreach ($f in 'GroupTag', 'TargetGroupTag', 'SourceGroupTag', 'DirectGroupTags', 'RequestGroupTag') { foreach ($v in @((Get-PimManagerAppRowField $Row $f).ToLowerInvariant() -split '[|,;]')) { if ($v.Trim()) { $v.Trim() } } })
+    $gnames = @(@((Get-PimManagerAppRowField $Row 'GroupName')) + @((Get-PimManagerAppRowField $Row 'PreviousGroupName') -split '\|') | ForEach-Object { Get-PimManagerAppNameKey $_ } | Where-Object { $_ })
+    if (@($tags | Where-Object { $Scope.tags.ContainsKey($_) }).Count -or @($gnames | Where-Object { $Scope.groupNames.ContainsKey($_) }).Count) { return 'yes' }
+    if (@($Scope.unresolved).Count -and (($acc -and -not $Scope.idByUpn.ContainsKey($acc)) -or @($tags | Where-Object { $Scope.maybeTags.ContainsKey($_) }).Count -or @($gnames | Where-Object { $Scope.maybeNames.ContainsKey($_) }).Count)) { return 'maybe' }
+    return ''
+}
+
+function Test-PimManagerAppSupportFieldChange {
+    <#
+      PURE. -Changes (Get-PimManagerAppRowChanges) of -Entity: does one of them touch what only a person decides?
+      -> @{ ok; field; key; reason }. A changed or a newly set person-only column, the removal or the rename of a row that has an
+      owner, the level written in an admin's display name, and a policy template that asks less (-PolicyMap / -PolicyDefaults).
+      An assignment that becomes or is added Active (no activation, so no approval and no MFA), lasts longer, has no end any more or
+      extends itself. An admin entry with the sign-in name of another entry (-Rows, the rows as they are now).
+      Any change that touches a break-glass account, its groups or what they may do (-BreakGlass, Get-PimManagerAppBreakGlassScope;
+      not given = it could not be read = every change counts).
+    #>
+    param([string]$Entity = '', [object[]]$Changes = @(), [AllowNull()][hashtable]$PolicyMap, [AllowNull()][object]$PolicyDefaults, [AllowNull()][hashtable]$BreakGlass, [object[]]$Rows = @())
+    $map = Get-PimManagerAppSupportPersonOnlyFields
+    $rule = $null; foreach ($k in $map.Keys) { if ("$k" -ieq "$Entity") { $rule = $map[$k] } }
+    $kind = ''
+    if ("$Entity" -like 'PIM-Definitions-*' -and $rule) { $kind = 'group' } elseif ("$Entity" -ieq 'PIM-Assignments-Azure-Resources') { $kind = 'azureRole' } elseif ("$Entity" -like 'PIM-Assignments-Roles-*') { $kind = 'directoryRole' }
+    foreach ($c in @($Changes)) {
+        $hit = @(@((Test-PimManagerAppBreakGlassRow -Row $c.before -Scope $BreakGlass), (Test-PimManagerAppBreakGlassRow -Row $c.row -Scope $BreakGlass)) | Where-Object { $_ })
+        if ($hit.Count) {
+            $why = ''
+            if ($hit -contains 'unreadable') { $why = ' PIM Manager could not read the list of break-glass accounts, so every change waits for a person.' }
+            elseif ($hit -notcontains 'yes') { $why = ' A break-glass account is listed by an object id that PIM Manager cannot match, so it cannot rule out that this change is about it.' }
+            return @{ ok = $false; field = 'break-glass'; key = "$($c.key)"; reason = (Get-PimManagerAppSupportPersonOnlyText) + $why }
+        }
+    }
+    $levelOf = { param($v) (@([regex]::Matches("$v", '\b[LT]\d\b') | ForEach-Object { $_.Value }) -join ',') }
+    if ("$Entity" -ieq 'Account-Definitions-Admins') {
+        $idn = { param($r) $u = (Get-PimManagerAppRowField $r 'UserPrincipalName').ToLowerInvariant(); if (-not $u) { $u = (Get-PimManagerAppRowField $r 'UPN').ToLowerInvariant() }; $n = (Get-PimManagerAppRowField $r 'UserName').ToLowerInvariant(); if ($n -match '@' -and -not $u) { $u = $n }; @{ upn = $u; name = $n } }
+        # who has which sign-in name: the rows as they are now and the new ones. An entry without one gets it from its admin name,
+        # so there the part before the @ decides.
+        $byUpn = @{}; $byLocal = @{}; $noUpn = @{}
+        foreach ($r in @(@($Rows) + @($Changes | Where-Object { "$($_.op)" -ne 'remove' } | ForEach-Object { $_.row }) | Where-Object { $_ })) {
+            $e = & $idn $r
+            if ($e.upn) { foreach ($q in @(@($byUpn, $e.upn), @($byLocal, ($e.upn -split '@')[0]))) { if (-not $q[0].ContainsKey($q[1])) { $q[0][$q[1]] = @{} }; $q[0][$q[1]][$e.name] = $true } } elseif ($e.name) { $noUpn[$e.name] = @{ $e.name = $true } }
+        }
+        foreach ($c in @($Changes | Where-Object { "$($_.op)" -ne 'remove' })) {
+            $me = & $idn $c.row; if ("$($c.op)" -eq 'modify') { $old = & $idn $c.before; if ($old.upn -eq $me.upn) { continue } }
+            $found = @(if ($me.upn) { if ($byUpn[$me.upn]) { $byUpn[$me.upn].Keys }; $l = ($me.upn -split '@')[0]; if ($noUpn[$l]) { $noUpn[$l].Keys } } elseif ($byLocal[$me.name]) { $byLocal[$me.name].Keys })
+            $dup = @($found | Where-Object { $_ -ne $me.name } | Sort-Object) | Select-Object -First 1
+            if ($dup) { return @{ ok = $false; field = 'duplicate-sign-in-name'; key = "$($c.key)"; reason = (Get-PimManagerAppSupportPersonOnlyText) + " The admin entry '$dup' already has this sign-in name." } }
+        }
+    }
+    if ("$Entity" -like 'PIM-Assignments-*') {
+        $num = { param($r) $d = 0; [void][int]::TryParse((Get-PimManagerAppRowField $r 'NumOfDaysWhenExpire'), [ref]$d); $d }
+        $on = { param($r, $f) (Get-PimManagerAppRowField $r $f) -match '^(?i)(true|1|yes|y)$' }
+        foreach ($c in @($Changes | Where-Object { "$($_.op)" -ne 'remove' })) {
+            $bad = ''; $tb = Get-PimManagerAppRowField $c.before 'AssignmentType'; $ta = Get-PimManagerAppRowField $c.row 'AssignmentType'
+            if ($ta -ine $tb -and $ta -and $ta -ine 'Eligible') { $bad = 'AssignmentType' }   # blank = eligible, as the engine reads it
+            elseif ("$($c.op)" -eq 'modify') {
+                $db = & $num $c.before; $da = & $num $c.row; $pb = ((& $on $c.before 'Permanent') -or $db -le 0); $pa = ((& $on $c.row 'Permanent') -or $da -le 0)   # no day count = no end
+                if ($pa -and -not $pb) { $bad = $(if (& $on $c.row 'Permanent') { 'Permanent' } else { 'NumOfDaysWhenExpire' }) } elseif (-not $pa -and -not $pb -and $da -gt $db) { $bad = 'NumOfDaysWhenExpire' }
+                elseif ((& $on $c.row 'AutoExtend') -and -not (& $on $c.before 'AutoExtend')) { $bad = 'AutoExtend' }
+            }
+            if ($bad) { return @{ ok = $false; field = $bad; key = "$($c.key)"; reason = (Get-PimManagerAppSupportPersonOnlyText) } }
+        }
+    }
+    if ($rule) {
+        foreach ($c in @($Changes)) {
+            $bad = ''; $removed = ("$($c.op)" -eq 'remove')
+            foreach ($f in @($(if ($removed) { $rule.owner } else { $rule.set }))) {
+                if ((Get-PimManagerAppRowField $c.before $f) -ine (Get-PimManagerAppRowField $c.row $f)) { $bad = $f; break }
+            }
+            if (-not $bad -and -not $removed -and @($rule.name).Count -and @($rule.owner | Where-Object { Get-PimManagerAppRowField $c.row $_ }).Count) {
+                foreach ($f in @($rule.name)) { if ((Get-PimManagerAppRowField $c.before $f) -ine (Get-PimManagerAppRowField $c.row $f)) { $bad = $f; break } }
+            }
+            if (-not $bad -and -not $removed -and "$Entity" -ieq 'Account-Definitions-Admins' -and (& $levelOf (Get-PimManagerAppRowField $c.before 'DisplayName')) -ne (& $levelOf (Get-PimManagerAppRowField $c.row 'DisplayName'))) { $bad = 'DisplayName' }
+            if (-not $bad -and $kind) {   # a removed row: its own template is gone, the standard one is left
+                $tb = Get-PimManagerAppRowField $c.before 'PolicyTemplate'; $ta = Get-PimManagerAppRowField $c.row 'PolicyTemplate'
+                if ($tb -ine $ta -and (Test-PimManagerAppPolicyTemplateLooser -Map $PolicyMap -Defaults $PolicyDefaults -Kind $kind -Before $tb -After $ta)) { $bad = 'PolicyTemplate' }
+            }
+            if ($bad) { return @{ ok = $false; field = $bad; key = "$($c.key)"; reason = (Get-PimManagerAppSupportPersonOnlyText) } }
+        }
+    }
+    return @{ ok = $true; field = ''; key = ''; reason = '' }
+}
+
+function Get-PimManagerAppGroupDefinitionEntities { <# PURE. LITERAL. The entities that define a group. #> return @('PIM-Definitions-Roles', 'PIM-Definitions-Services', 'PIM-Definitions-Organization', 'PIM-Definitions-Tasks', 'PIM-Definitions-Departments', 'PIM-Definitions-Processes', 'PIM-Definitions-Projects', 'PIM-Definitions-CrossOrg', 'PIM-Definitions-Resources') }
+
+function Get-PimManagerAppNameKey { <# PURE. A group name as the directory compares it: trimmed, one form, no letter case. #> param([string]$Name) $n = "$Name"; try { $n = $n.Normalize([Text.NormalizationForm]::FormKC) } catch { $n = "$Name" }; return $n.Trim().ToLowerInvariant() }
+
+function Get-PimManagerAppRowRaw {
+    # PURE. One column of a row exactly as it is written (not trimmed); '' when it is not there.
+    param([AllowNull()][object]$Row, [string]$Name)
+    if ($null -eq $Row) { return '' }
+    if ($Row -is [System.Collections.IDictionary]) { foreach ($k in @($Row.Keys)) { if ("$k" -ieq $Name) { return "$($Row[$k])" } }; return '' }
+    foreach ($p in $Row.PSObject.Properties) { if ($p.Name -ieq $Name) { return "$($p.Value)" } }
+    return ''
+}
+
+function Get-PimManagerAppAssignmentMeasure {
+    # PURE. How much an assignment row gives, as the engine reads it: active (else eligible), no end, days, extends itself.
+    param([AllowNull()][object]$Row)
+    $on = { param($v) "$v" -match '^\s*(?i)(true|1|yes|y)\s*$' }
+    $d = 0; [void][int]::TryParse((Get-PimManagerAppRowField $Row 'NumOfDaysWhenExpire'), [ref]$d)
+    $perm = ((& $on (Get-PimManagerAppRowField $Row 'Permanent')) -or $d -le 0)
+    $t = Get-PimManagerAppRowField $Row 'AssignmentType'
+    return @{ active = [bool]($t -and $t -ine 'Eligible'); perm = [bool]$perm; days = $(if ($perm) { 0 } else { $d }); ext = [bool](& $on (Get-PimManagerAppRowField $Row 'AutoExtend')) }
+}
+
+function Get-PimManagerAppDuplicateGroup {
+    <#
+      PURE. One group, one definition: does a new or changed definition row of -Entity name a group that ANOTHER row (any list,
+      also the same one) already names? The name it has now (GroupName) and the names it takes over (PreviousGroupName: the engine
+      renames that group in place). Two rows of one name drive ONE group in the tenant. -> the sentence, or ''.
+    #>
+    param([string]$Entity = '', [object[]]$Changes = @(), [hashtable]$After = @{})
+    $defs = Get-PimManagerAppGroupDefinitionEntities
+    if ($defs -notcontains $Entity) { return '' }
+    $by = @{}
+    foreach ($e in $defs) { foreach ($r in @($After[$e] | Where-Object { $_ })) { $n = Get-PimManagerAppNameKey (Get-PimManagerAppRowField $r 'GroupName'); $t = (Get-PimManagerAppRowField $r 'GroupTag').ToLowerInvariant(); if ($n) { if (-not $by.ContainsKey($n)) { $by[$n] = @{} }; $by[$n]["$e|$t".ToLowerInvariant()] = $true } } }
+    foreach ($c in @($Changes | Where-Object { "$($_.op)" -ne 'remove' })) {
+        $me = ("$Entity|" + (Get-PimManagerAppRowField $c.row 'GroupTag')).ToLowerInvariant()
+        foreach ($f in 'GroupName', 'PreviousGroupName') {
+            $v = Get-PimManagerAppRowField $c.row $f
+            if ("$($c.op)" -eq 'modify' -and $v -ceq (Get-PimManagerAppRowField $c.before $f)) { continue }
+            foreach ($one in @($v -split '\|' | Where-Object { "$_".Trim() })) {
+                $k = Get-PimManagerAppNameKey $one
+                if ($by.ContainsKey($k) -and @($by[$k].Keys | Where-Object { $_ -cne $me }).Count) { return "another definition already names the group '$($one.Trim())': two definitions of one name are one group in the tenant" }
+            }
+        }
+    }
+    return ''
+}
+
+function Get-PimManagerAppGroupTier {
+    # PURE. The tier of one group definition row: what its tier column states; $null = it states none that can be read. A name or a
+    # tag never makes a group harmless: T0 or T1 in it counts, T2 in it alone states nothing.
+    param([AllowNull()][object]$Row)
+    $n = @(); $said = @()
+    foreach ($f in 'TierLevel', 'Tier') { $v = Get-PimManagerAppRowField $Row $f; if (-not $v) { continue }; if ($v -match '(?i)^(T|Tier\s*)?([0-9])$') { $n += [int]$Matches[2] } else { return $null } }
+    foreach ($f in 'GroupName', 'GroupTag') { foreach ($m in [regex]::Matches((Get-PimManagerAppRowField $Row $f), '(?i)(?<=^|[-_.\s])T([01])(?=[-_.\s]|$)')) { $said += [int]$m.Groups[1].Value } }
+    if (-not ($n.Count + $said.Count)) { return $null }
+    return [int]((@($n) + @($said) | Measure-Object -Minimum).Minimum)
+}
+
+function Get-PimManagerAppReachLists {
+    <#
+      PURE. LITERAL. Every stored list from which the ENGINE gives a role or access, and how the comparison of support's changes reads
+      it: member (an admin in a group), nesting (a group in a group), groupRole (a role of a group), personRole (a role of a person),
+      package (who may request which groups). A test compares this with the engine's own scopes: a list the engine gives
+      access from that is missing here fails there.
+    #>
+    return [ordered]@{
+        'PIM-Assignments-Admins' = 'member'; 'PIM-Assignments-Groups' = 'nesting'
+        'PIM-Assignments-Roles-Groups' = 'groupRole'; 'PIM-Assignments-Roles-AUs' = 'groupRole'; 'PIM-Assignments-Azure-Resources' = 'groupRole'; 'PIM-Assignments-Workloads' = 'groupRole'
+        'PIM-Assignments-Intune' = 'groupRole'; 'PIM-Assignments-Defender' = 'groupRole'; 'PIM-Assignments-AppRole' = 'groupRole'
+        'PIM-Assignments-Roles-Direct' = 'personRole'; 'AccessPackage' = 'package'
+    }
+}
+
+function Get-PimManagerAppRoleName {
+    # PURE. The role a row gives, under every column name the engine reads it from; '' = none.
+    param([AllowNull()][object]$Row)
+    foreach ($f in 'RoleDefinitionName', 'RoleName', 'AzScopePermission', 'AppRole', 'AppRoleValue', 'AppRoleName', 'AppRoleDisplayName', 'AppRoleId', 'RoleDefinitionId') { $v = Get-PimManagerAppRowField $Row $f; if ($v) { return $v } }
+    return ''
+}
+
+function Get-PimManagerAppRoleTier {
+    <#
+      PURE. LITERAL. The tier of one role row, as the product's own tier data has it (the derivation of the create wizard,
+      PIM-PermissionWizard.ps1, and the delivered role packs): an Entra role is tier 0, also in an administrative unit; an Azure role
+      is tier 0 at the root, else tier 1; a workload role (Intune and Defender too) is tier 1. No role is tier 2. The NAME of a role never makes it
+      harmless. $null = a role PIM does not know (no role name, a scope it cannot read, or a role of an application: nobody has
+      ranked those).
+    #>
+    param([string]$Entity = '', [AllowNull()][object]$Row)
+    if ($Entity -in 'PIM-Assignments-Intune', 'PIM-Assignments-Defender') { if (Get-PimManagerAppRoleName $Row) { return 1 }; return $null }
+    if ($Entity -eq 'PIM-Assignments-Roles-Direct') { if (Get-PimManagerAppRoleName $Row) { return 0 }; return $null }
+    if ($Entity -in 'PIM-Assignments-Roles-Groups', 'PIM-Assignments-Roles-AUs') { if (Get-PimManagerAppRowField $Row 'RoleDefinitionName') { return 0 }; return $null }
+    if ($Entity -eq 'PIM-Assignments-Azure-Resources') {
+        $s = Get-PimManagerAppRowField $Row 'AzScope'; if (-not (Get-PimManagerAppRowField $Row 'AzScopePermission') -or -not $s.StartsWith('/')) { return $null }
+        if ($s -eq '/') { return 0 }; return 1
+    }
+    if ($Entity -eq 'PIM-Assignments-Workloads' -and (Get-PimManagerAppRowField $Row 'RoleName') -and (Get-PimManagerAppRowField $Row 'Workload')) { return 1 }
+    return $null
+}
+
+function Test-PimManagerAppRowTakesAway { <# PURE. Does this row ask the engine to REMOVE the access it names? #> param([AllowNull()][object]$Row) return [bool]((Get-PimManagerAppRowField $Row 'Action') -ieq 'Remove') }   # exactly what the engine removes; any other word still GIVES the access
+
+function Get-PimManagerAppReach {
+    <#
+      PURE. What the whole configuration (-Config: entity -> rows) gives, as the engine resolves it: a tag is the name of its
+      group (two tags of one name are ONE group), an admin name is his account, a nesting row makes TargetGroupTag a member of
+      SourceGroupTag. For every admin account that is not disabled:
+        danger    "account|thing": a tier 0 or tier 1 group, or a role of tier 0 or 1 (Get-PimManagerAppRoleTier), whatever the group says
+        unknown   "account|thing": a group with no stated tier or no definition, a role in one, and a role PIM does not know. What such a group leads to
+                  cannot be said: the rows here show only what PIM gives it, and the stored picture of the tenant has its Entra
+                  and Azure roles but not its Defender, Intune or other workload roles. So it never counts as ordinary.
+        decides   "account|thing": he approves the requests of an access package, or reviews its members, through a group
+        standing  "account|thing": reached without any activation (every step of the way is active)
+      -WithDisabled counts the disabled admins too.
+    #>
+    param([hashtable]$Config = @{}, [switch]$WithDisabled)
+    $defs = Get-PimManagerAppGroupDefinitionEntities
+    $nameOf = @{}; $tier = @{}; $upnOf = @{}; $off = @{}
+    foreach ($e in $defs) { foreach ($r in @($Config[$e] | Where-Object { $_ })) {
+        $t = (Get-PimManagerAppRowField $r 'GroupTag').ToLowerInvariant(); $n = Get-PimManagerAppNameKey (Get-PimManagerAppRowField $r 'GroupName'); if (-not $t) { continue }; if (-not $n) { $n = "tag:$t" }
+        if (-not $nameOf.ContainsKey($t)) { $nameOf[$t] = @{} }; $nameOf[$t][$n] = $true
+        $g = Get-PimManagerAppGroupTier $r; if ($null -ne $g -and ($null -eq $tier[$n] -or $tier[$n] -gt $g)) { $tier[$n] = $g } elseif (-not $tier.ContainsKey($n)) { $tier[$n] = $null }
+    } }
+    foreach ($r in @($Config['Account-Definitions-Admins'] | Where-Object { $_ })) {
+        $u = (Get-PimManagerAppRowField $r 'UserPrincipalName').ToLowerInvariant(); $a = (Get-PimManagerAppRowField $r 'UserName').ToLowerInvariant(); if ($u -and $a) { $upnOf[$a] = $u }
+        $isOff = (Get-PimManagerAppRowField $r 'AccountStatus') -match '(?i)^(disabled|revoked|deleted|removed)$'
+        if (-not $isOff -and (Get-Command Test-PimAdminDisablingValue -ErrorAction SilentlyContinue)) { foreach ($f in 'Lifecycle', 'AutoDisableDate', 'OffboardDate') { if (Test-PimAdminDisablingValue -Column $f -Value (Get-PimManagerAppRowField $r $f)) { $isOff = $true } } }
+        if ($isOff -and -not $WithDisabled) { $off[$(if ($u) { $u } else { $a })] = $true }
+    }
+    $groups = { param($tag) $k = "$tag".ToLowerInvariant(); if ($nameOf.ContainsKey($k)) { @($nameOf[$k].Keys) } else { "tag:$k" } }
+    $isActive = { param($r) $t = Get-PimManagerAppRowField $r 'AssignmentType'; [bool]($t -and $t -ine 'Eligible') }
+    $up = @{}; $roles = @{}
+    foreach ($r in @($Config['PIM-Assignments-Groups'] | Where-Object { $_ -and -not (Test-PimManagerAppRowTakesAway $_) })) {
+        foreach ($m in @(& $groups (Get-PimManagerAppRowField $r 'TargetGroupTag'))) { foreach ($c in @(& $groups (Get-PimManagerAppRowField $r 'SourceGroupTag'))) { if (-not $up.ContainsKey($m)) { $up[$m] = [System.Collections.Generic.List[object]]::new() }; $up[$m].Add(@{ to = $c; active = (& $isActive $r) }) } }
+    }
+    # the tag of an administrative unit is the unit it names
+    $auName = @{}; foreach ($r in @($Config['PIM-Definitions-AU'] | Where-Object { $_ })) { $t = (Get-PimManagerAppRowField $r 'AdministrativeUnitTag').ToLowerInvariant(); if ($t) { $auName[$t] = (@(@($auName[$t]) + @(Get-PimManagerAppNameKey (Get-PimManagerAppRowField $r 'AUDisplayName'))) | Where-Object { $_ } | Sort-Object -Unique) -join '+' } }
+    $lists = Get-PimManagerAppReachLists
+    # who may request a package gets its groups; who is named as approver or reviewer by a group decides for others
+    $decide = @{}
+    foreach ($e in @($lists.Keys | Where-Object { $lists[$_] -eq 'package' })) { foreach ($r in @($Config[$e] | Where-Object { $_ -and -not (Test-PimManagerAppRowTakesAway $_) })) {
+        $split = { param($f) @((Get-PimManagerAppRowField $r $f) -split '[|,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+        foreach ($from in @(& $split 'RequestGroupTag')) { foreach ($m in @(& $groups $from)) { foreach ($to in @(& $split 'DirectGroupTags')) { foreach ($c in @(& $groups $to)) { if (-not $up.ContainsKey($m)) { $up[$m] = [System.Collections.Generic.List[object]]::new() }; $up[$m].Add(@{ to = $c; active = $false }) } } } }
+        foreach ($f in 'ApprovalStage1', 'ApprovalStage2', 'Reviewers') { foreach ($t in @(& $split $f | Where-Object { $_ -notmatch '@' })) { foreach ($g in @(& $groups $t)) { if (-not $decide.ContainsKey($g)) { $decide[$g] = @{} }; $decide[$g][("decides:" + (Get-PimManagerAppRowField $r 'AccessPackageName') + "|$f").ToLowerInvariant()] = $true } } }
+    } }
+    foreach ($e in @($lists.Keys | Where-Object { $lists[$_] -eq 'groupRole' })) {
+        foreach ($r in @($Config[$e] | Where-Object { $_ -and -not (Test-PimManagerAppRowTakesAway $_) })) {
+            $rn = Get-PimManagerAppRoleName $r
+            $id = ("role:$e|$rn|" + (@('AdministrativeUnitTag', 'AzScope', 'Workload', 'Scope', 'PermissionScope', 'Resource', 'Permissions', 'DataSources', 'AllowedResourceActions', 'ScopeTags', 'UnitTag', 'ServicePrincipalId', 'ResourceSpId', 'AppId', 'ApplicationId', 'AppDisplayName', 'AppName', 'ResourceDisplayName' | ForEach-Object { Get-PimManagerAppRowField $r $_ }) -join '|') + '|' + $auName[(Get-PimManagerAppRowField $r 'AdministrativeUnitTag').ToLowerInvariant()]).ToLowerInvariant()
+            $rt = Get-PimManagerAppRoleTier -Entity $e -Row $r
+            foreach ($g in @(& $groups (Get-PimManagerAppRowField $r 'GroupTag'))) { if (-not $roles.ContainsKey($g)) { $roles[$g] = [System.Collections.Generic.List[object]]::new() }; $roles[$g].Add(@{ id = $id; active = [bool]($e -in 'PIM-Assignments-Workloads', 'PIM-Assignments-Intune', 'PIM-Assignments-Defender', 'PIM-Assignments-AppRole' -or (& $isActive $r)); bad = [bool](($null -ne $rt -and $rt -le 1) -or ($null -ne $tier[$g] -and $tier[$g] -le 1)); unk = [bool]($null -eq $rt -or $null -eq $tier[$g]) }) }
+        }
+    }
+    # what one group gives (a group is walked once): thing -> @{ danger; unknown; standing }
+    $cache = @{}
+    $walk = {
+        param([string]$Start)
+        if ($cache.ContainsKey($Start)) { return $cache[$Start] }
+        $seen = @{}; $things = @{}; $q = New-Object System.Collections.Generic.Queue[object]; $q.Enqueue(@{ g = $Start; active = $true })
+        while ($q.Count) {
+            $x = $q.Dequeue(); if ($seen.ContainsKey($x.g) -and ($seen[$x.g] -or -not $x.active)) { continue }; $seen[$x.g] = [bool]$x.active
+            $k = "group:$($x.g)"; if (-not $things.ContainsKey($k)) { $things[$k] = @{ danger = $false; unknown = $false; standing = $false } }
+            if ($decide.ContainsKey($x.g)) { foreach ($dk in @($decide[$x.g].Keys)) { $things[$dk] = @{ danger = $false; unknown = $false; standing = $false; decides = $true } } }
+            if ($null -eq $tier[$x.g]) { $things[$k].unknown = $true } elseif ($tier[$x.g] -le 1) { $things[$k].danger = $true }
+            if ($x.active) { $things[$k].standing = $true }
+            foreach ($r in @($roles[$x.g] | Where-Object { $_ })) { if (-not $things.ContainsKey($r.id)) { $things[$r.id] = @{ danger = $false; unknown = $false; standing = $false } }; if ($r.bad) { $things[$r.id].danger = $true }; if ($r.unk) { $things[$r.id].unknown = $true }; if ($x.active -and $r.active) { $things[$r.id].standing = $true } }
+            foreach ($n in @($up[$x.g] | Where-Object { $_ })) { $q.Enqueue(@{ g = $n.to; active = [bool]($x.active -and $n.active) }) }
+        }
+        $cache[$Start] = $things; return $things
+    }
+    $danger = @{}; $unknown = @{}; $standing = @{}; $decides = @{}
+    foreach ($e in @($lists.Keys | Where-Object { $lists[$_] -eq 'personRole' })) { foreach ($r in @($Config[$e] | Where-Object { $_ -and -not (Test-PimManagerAppRowTakesAway $_) })) {
+        $acc = Get-PimManagerAppRowAccount -Row $r -UpnOf $upnOf; if (-not $acc) { $acc = (Get-PimManagerAppRowField $r 'UPN').ToLowerInvariant() }; if (-not $acc -or $off.ContainsKey($acc)) { continue }
+        $k = ("$acc|role:$e|" + (Get-PimManagerAppRoleName $r)).ToLowerInvariant(); if ($null -eq (Get-PimManagerAppRoleTier -Entity $e -Row $r)) { $unknown[$k] = $true } else { $danger[$k] = $true }; if (& $isActive $r) { $standing[$k] = $true }
+    } }
+    foreach ($r in @($Config['PIM-Assignments-Admins'] | Where-Object { $_ -and -not (Test-PimManagerAppRowTakesAway $_) })) {
+        $acc = Get-PimManagerAppRowAccount -Row $r -UpnOf $upnOf; if (-not $acc -or $off.ContainsKey($acc)) { continue }; $act = & $isActive $r
+        foreach ($g in @(& $groups (Get-PimManagerAppRowField $r 'GroupTag'))) { $th = & $walk $g; foreach ($k in @($th.Keys)) { if ($th[$k].danger) { $danger["$acc|$k"] = $true }; if ($th[$k].unknown) { $unknown["$acc|$k"] = $true }; if ($th[$k].decides) { $decides["$acc|$k"] = $true }; if ($act -and $th[$k].standing) { $standing["$acc|$k"] = $true } } }
+    }
+    return @{ danger = $danger; unknown = $unknown; standing = $standing; decides = $decides }
+}
+
+function Get-PimManagerAppReachGain {
+    # PURE. The net under every rule: who has after the change what he did not have before -- tier 0 or 1,
+    # access without activation, or a group PIM cannot say where it leads. Looked at twice: with the disabled admins (a disabled one who gets more) and without them (one who
+    # is switched on again). -> @{ field; what; why }, field '' = nobody.
+    param([hashtable]$Before = @{}, [hashtable]$After = @{})
+    foreach ($all in $true, $false) {
+        $b = Get-PimManagerAppReach -Config $Before -WithDisabled:$all; $a = Get-PimManagerAppReach -Config $After -WithDisabled:$all
+        foreach ($k in @($a.danger.Keys | Sort-Object)) { if (-not $b.danger.ContainsKey($k)) { return @{ field = 'tier 0 or 1'; what = $k; why = ' Somebody would get tier 0 or 1.' } } }
+        foreach ($k in @($a.standing.Keys | Sort-Object)) { if (-not $b.standing.ContainsKey($k)) { return @{ field = 'access without activation'; what = $k; why = ' Somebody would get access without activation.' } } }
+        foreach ($k in @($a.decides.Keys | Sort-Object)) { if (-not $b.decides.ContainsKey($k)) { return @{ field = 'approver or reviewer'; what = $k; why = ' Somebody would decide about the access of others.' } } }
+        foreach ($k in @($a.unknown.Keys | Sort-Object)) { if (-not $b.unknown.ContainsKey($k)) { return @{ field = 'unknown tier'; what = $k; why = ' PIM Manager cannot say what this group leads to: its entry states no tier, or it has a role that PIM Manager does not know.' } } }
+    }
+    return @{ field = ''; what = ''; why = '' }
+}
+
+function Get-PimManagerAppStandardDays {
+    <#
+      PURE. The longest eligible assignment that is standard: the customer's own limit (-CustomerMax, ISO duration of the
+      operational policy) and, for a membership, the limit of the group's policy template when that is shorter. 0 = not known.
+    #>
+    param([string]$CustomerMax = '', [AllowNull()][object]$GroupRow, [AllowNull()][hashtable]$PolicyMap, [AllowNull()][object]$PolicyDefaults)
+    $days = { param($v) try { [int][Math]::Floor([System.Xml.XmlConvert]::ToTimeSpan("$v").TotalDays) } catch { 0 } }
+    $d = & $days $CustomerMax; if ($d -le 0) { return 0 }
+    if ($null -eq $GroupRow) { return $d }
+    $id = Get-PimManagerAppRowField $GroupRow 'PolicyTemplate'; if (-not $id -and $null -ne $PolicyDefaults) { $id = Get-PimManagerAppRowField $PolicyDefaults 'group' }
+    if (-not $PolicyMap -or -not $id) { return 0 }
+    try {
+        $rules = Get-PimPolicyTemplateEffectiveRules -Map $PolicyMap -Id $id; if ($null -eq $rules) { return 0 }
+        $x = Get-PimPolicyTplProp (Get-PimPolicyTplProp $rules 'Expiration') 'Admin_Eligibility'; if ($null -eq $x) { return $d }   # this template sets no limit: the customer's own one counts
+        $g = & $days (Get-PimPolicyTplProp $x 'maximumDuration'); if ($g -gt 0) { return [Math]::Min($d, $g) }
+    } catch { return 0 }
+    return 0
+}
+
+function Get-PimManagerAppUpnMap {
+    # PURE. Admin name -> sign-in name, of the admin rows.
+    param([object[]]$Admins = @())
+    $m = @{}; foreach ($a in @($Admins | Where-Object { $_ })) { $u = (Get-PimManagerAppRowField $a 'UserPrincipalName').ToLowerInvariant(); $n = (Get-PimManagerAppRowField $a 'UserName').ToLowerInvariant(); if ($u -and $n) { $m[$n] = $u } }
+    return $m
+}
+
+function Get-PimManagerAppAssignmentId {
+    # PURE. Who gets what, without how long or how: the same text = the same assignment, also after it was removed and added again.
+    # -UpnOf: admin name -> sign-in name (Get-PimManagerAppUpnMap), so both names of one person are one.
+    param([string]$Entity = '', [AllowNull()][object]$Row, [hashtable]$UpnOf = @{})
+    return ("$Entity|$(Get-PimManagerAppRowAccount -Row $Row -UpnOf $UpnOf)|" + (@('GroupTag', 'TargetGroupTag', 'SourceGroupTag', 'RoleDefinitionName', 'AdministrativeUnitTag', 'AzScope', 'AzScopePermission', 'Workload', 'RoleName', 'Scope', 'Resource' | ForEach-Object { Get-PimManagerAppRowField $Row $_ }) -join '|')).ToLowerInvariant()
+}
+
+function Get-PimManagerAppSupportColumns {
+    <#
+      PURE. LITERAL. The columns that support may change in a row that is there; every other column, also one nobody thought of, is
+      a proposal. The value of some is judged too (time, type, policy, Action, AccountStatus). $null = nothing in this list.
+    #>
+    param([string]$Entity = '')
+    $time = @('AssignmentType', 'NumOfDaysWhenExpire', 'Permanent', 'AutoExtend', 'Action')
+    switch ($Entity) {
+        'PIM-Definitions-AU' { return @('AUDescription') }
+        'AccessPackage' { return @('Notes') }
+        'Account-Definitions-Admins' { return @('FirstName', 'LastName', 'JobTitle', 'UsageLocation', 'AccountStatus') }
+        'PIM-Assignments-Admins' { return $time }
+        'PIM-Assignments-Groups' { return $time }
+        'PIM-Assignments-Roles-Groups' { return @($time + 'PolicyTemplate') }
+        'PIM-Assignments-Roles-AUs' { return @($time + 'PolicyTemplate') }
+        'PIM-Assignments-Azure-Resources' { return @($time + 'PolicyTemplate') }
+        'PIM-Assignments-Workloads' { return @('Notes', 'Action') }
+    }
+    if ((Get-PimManagerAppGroupDefinitionEntities) -contains $Entity) { return @('GroupDescription', 'SponsorNotes', 'PolicyTemplate') }
+    return $null
+}
+
+function Test-PimManagerAppSupportShape {
+    <#
+      PURE. What support may do by itself at all, before any value is judged. Closed: what is not named here is a proposal.
+        a new row       only a membership of an admin (PIM-Assignments-Admins) with nothing but who, which group, how long. A role, for
+                        a group or a person, is never given by support, whatever its name; a group in a group gives roles too
+        a changed row   only the columns of Get-PimManagerAppSupportColumns; Action only to Remove, AccountStatus only to Disabled
+        a removed row   not a unit or a package (their tag or name can come back as something else), not a group that is tier 0 or 1
+                        or states no tier, not an admin whose entry keeps him off, not a row that takes access away
+      -> @{ ok; field; key; reason }.
+    #>
+    param([string]$Entity = '', [object[]]$Changes = @())
+    $no = { param($f, $k, $w = '') @{ ok = $false; field = "$f"; key = "$k"; reason = (Get-PimManagerAppSupportPersonOnlyText) + $w } }
+    $cols = Get-PimManagerAppSupportColumns -Entity $Entity
+    $names = { param($r) if ($null -eq $r) { return }; if ($r -is [System.Collections.IDictionary]) { $r.Keys | ForEach-Object { "$_" } } else { $r.PSObject.Properties | ForEach-Object { $_.Name } } }
+    $roles = @('PIM-Assignments-Roles-Groups', 'PIM-Assignments-Roles-AUs', 'PIM-Assignments-Azure-Resources', 'PIM-Assignments-Workloads', 'PIM-Assignments-Groups') -contains $Entity
+    foreach ($c in @($Changes)) {
+        if ("$($c.op)" -eq 'remove') {
+            if ($Entity -like 'PIM-Assignments-*') { if (Test-PimManagerAppRowTakesAway $c.before) { return (& $no 'Action' $c.key) }; continue }
+            if ($Entity -eq 'Account-Definitions-Admins') {
+                $st = Get-PimManagerAppRowField $c.before 'AccountStatus'; if ($st -and $st -ine 'Enabled') { return (& $no 'AccountStatus' $c.key) }
+                foreach ($f in 'AutoDisableDate', 'OffboardDate', 'Lifecycle') { if (Get-PimManagerAppRowField $c.before $f) { return (& $no $f $c.key) } }
+                continue
+            }
+            if ((Get-PimManagerAppGroupDefinitionEntities) -contains $Entity) {
+                if ((Get-PimManagerAppRowField $c.before 'GroupName') -or (Get-PimManagerAppRowField $c.before 'GroupTag')) { $t = Get-PimManagerAppGroupTier $c.before; if ($null -eq $t -or $t -le 1) { return (& $no 'TierLevel' $c.key) } }
+                continue
+            }
+            return (& $no 'removed entry' $c.key)
+        }
+        if ("$($c.op)" -eq 'add') {
+            if ($Entity -ne 'PIM-Assignments-Admins') { return (& $no 'new entry' $c.key $(if ($roles) { ' Support never gives a role by itself.' } else { '' })) }
+            foreach ($f in @(& $names $c.row)) {
+                if ($f -ieq 'Key' -or -not (Get-PimManagerAppRowField $c.row $f)) { continue }
+                if (@('Username', 'GroupTag', 'AssignmentType', 'NumOfDaysWhenExpire', 'Permanent', 'AutoExtend', 'Action', 'UpdateExisting') -notcontains $f) { return (& $no $f $c.key) }
+            }
+            if (@('', 'Assign') -notcontains (Get-PimManagerAppRowField $c.row 'Action')) { return (& $no 'Action' $c.key) }
+            continue
+        }
+        foreach ($f in @(@(& $names $c.before) + @(& $names $c.row) | Select-Object -Unique)) {
+            $b = Get-PimManagerAppRowField $c.before $f; $a = Get-PimManagerAppRowField $c.row $f
+            if (@('GroupName', 'PreviousGroupName', 'AUDisplayName', 'PreviousAUDisplayName', 'AdministrativeUnitTag') -contains $f) { if ((Get-PimManagerAppRowRaw $c.before $f) -ceq (Get-PimManagerAppRowRaw $c.row $f)) { continue } }
+            elseif ([string]::Equals($b, $a, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($null -eq $cols -or $cols -notcontains $f) { return (& $no $f $c.key) }
+            if ($f -ieq 'Action' -and $a -ine 'Remove') { return (& $no $f $c.key) }
+            if ($f -ieq 'AccountStatus' -and $a -ine 'Disabled') { return (& $no $f $c.key) }
+        }
+    }
+    return @{ ok = $true; field = ''; key = ''; reason = '' }
+}
+
+function Test-PimManagerAppSupportAddedRow {
+    <#
+      PURE. An ADDED membership is judged like a changed one: active, permanent, no end, extends itself, longer than the standard, or
+      longer than the same membership that this request or support in the last 24 hours removed (-Removed, rows with 'id') = a person
+      decides. It also needs an admin who exists and a group with one definition. (Every other new row: Test-PimManagerAppSupportShape.)
+      The groups, admins and removed rows are looked up, not searched per row. -> @{ ok; field; key; reason }.
+    #>
+    param([string]$Entity = '', [object[]]$Changes = @(), [hashtable]$Before = @{}, [AllowNull()][object[]]$Removed, [string]$CustomerMax = '', [AllowNull()][hashtable]$PolicyMap, [AllowNull()][object]$PolicyDefaults)
+    $yes = @{ ok = $true; field = ''; key = ''; reason = '' }
+    $no = { param($f, $k, $w = '') @{ ok = $false; field = "$f"; key = "$k"; reason = (Get-PimManagerAppSupportPersonOnlyText) + $w } }
+    $adds = @($Changes | Where-Object { "$($_.op)" -eq 'add' }); if (-not $adds.Count) { return $yes }
+    if ($Entity -ne 'PIM-Assignments-Admins') { return (& $no 'new entry' $adds[0].key) }
+    $defs = @{}; foreach ($e in Get-PimManagerAppGroupDefinitionEntities) { foreach ($r in @($Before[$e] | Where-Object { $_ })) { $t = (Get-PimManagerAppRowField $r 'GroupTag').ToLowerInvariant(); if ($t) { if ($defs.ContainsKey($t)) { $defs[$t].n++ } else { $defs[$t] = @{ n = 1; row = $r } } } } }
+    $admins = @{}; foreach ($a in @($Before['Account-Definitions-Admins'] | Where-Object { $_ })) { foreach ($f in 'UserName', 'UserPrincipalName') { $v = (Get-PimManagerAppRowField $a $f).ToLowerInvariant(); if ($v) { $admins[$v] = $true } } }
+    $upnOf = Get-PimManagerAppUpnMap -Admins @($Before['Account-Definitions-Admins'])
+    $short = @{}   # id -> the shortest time it had when it was removed
+    $note = { param($id, $r) $m = Get-PimManagerAppAssignmentMeasure $r; if (-not $m.perm -and (-not $short.ContainsKey($id) -or $short[$id] -gt $m.days)) { $short[$id] = $m.days } }
+    foreach ($r in @($Removed | Where-Object { $_ })) { & $note "$($r.id)" $r }
+    foreach ($c in @($Changes | Where-Object { $_.before })) { & $note (Get-PimManagerAppAssignmentId -Entity $Entity -Row $c.before -UpnOf $upnOf) $c.before }
+    $maxOf = @{}
+    foreach ($c in $adds) {
+        $m = Get-PimManagerAppAssignmentMeasure $c.row
+        if ($m.active) { return (& $no 'AssignmentType' $c.key) }
+        if ($m.perm) { return (& $no 'NumOfDaysWhenExpire' $c.key ' A new assignment without an end waits for a person.') }
+        if ($m.ext) { return (& $no 'AutoExtend' $c.key) }
+        if (-not $admins.ContainsKey((Get-PimManagerAppRowField $c.row 'Username').ToLowerInvariant())) { return (& $no 'Username' $c.key ' PIM Manager has no entry for this admin.') }
+        $tag = (Get-PimManagerAppRowField $c.row 'GroupTag').ToLowerInvariant()
+        if (-not $defs.ContainsKey($tag) -or $defs[$tag].n -ne 1) { return (& $no 'GroupTag' $c.key ' PIM Manager has no single definition for this group.') }
+        if (-not $maxOf.ContainsKey($tag)) { $maxOf[$tag] = Get-PimManagerAppStandardDays -CustomerMax $CustomerMax -GroupRow $defs[$tag].row -PolicyMap $PolicyMap -PolicyDefaults $PolicyDefaults }
+        if ($m.days -gt $maxOf[$tag]) { return (& $no 'NumOfDaysWhenExpire' $c.key ' It is longer than the standard time.') }
+        if ($null -eq $Removed) { return (& $no 'removed rows' $c.key ' PIM Manager could not read what support removed in the last 24 hours.') }
+        $id = Get-PimManagerAppAssignmentId -Entity $Entity -Row $c.row -UpnOf $upnOf
+        if ($short.ContainsKey($id) -and $m.days -gt $short[$id]) { return (& $no 'NumOfDaysWhenExpire' $c.key ' Support removed the same assignment less than 24 hours ago, and it was shorter.') }
+    }
+    return $yes
 }
 
 function Get-PimManagerAppSupportRateLimit { 25 }   # SUPPORT-DIRECT-GRANT-1 (c): tier-2 rows per hour per install from the Support role
@@ -1104,7 +1726,7 @@ function Resolve-PimManagerAppDefenderRoleFix {
     if (-not $acts.Count) { return (& $no 409 "PIM's definition lists no permissions for '$name' -- nothing to create") }
     $bad = @($acts | Where-Object { $_ -notmatch '^microsoft\.xdr/[A-Za-z0-9_\-\*/\.]+$' })
     if ($bad.Count) { return (& $no 409 "not Defender XDR permissions: $($bad -join ', ') -- nothing created") }
-    return [pscustomobject]@{ ok = $true; status = 200; reason = 'creates exactly the listed permissions'; name = $name; actions = @($acts) }
+    return [pscustomobject]@{ ok = $true; status = 200; reason = 'creates exactly the listed permissions'; name = $name; actions = @($acts); row = $def[0] }
 }
 
 # ---- SUPPORT-FIX-API-1 enrolment by the UPDATER (PURE) -------------------------------------------------------------------

@@ -104,7 +104,7 @@ function Get-PimDeclaredGraphCapabilities {
         # all -- they are authorised inside each workload's own system -- so they never belonged in
         # this list. They live in Get-PimWorkloadConnectorRequirements, graded optional there.
         @{ role='AccessReview.Read.All';                                capability='Access reviews';                                  tier='mandatory'; connector='access-reviews' }
-        @{ role='AccessReview.ReadWrite.All';                           capability='Access reviews (create the group reviews, BUG-256)'; tier='mandatory'; connector='access-reviews' }
+        @{ role='AccessReview.ReadWrite.All';                           capability='Access reviews (create the group reviews)'; tier='mandatory'; connector='access-reviews' }
         @{ role='AppRoleAssignment.ReadWrite.All';                      capability='Enterprise-application roles';                    tier='mandatory'; connector='entra-approle' }
         @{ role='Application.Read.All';                                 capability='Enterprise-application roles (read target app)';  tier='mandatory'; connector='entra-approle' }
         @{ role='RoleManagement.ReadWrite.Defender';                    capability='Defender XDR roles';                              tier='mandatory'; connector='defender-xdr' }
@@ -311,7 +311,7 @@ function Get-PimRootAzureFixCommand {
 
 function Get-PimEnginePermissionFixCommand {
     <#
-      PURE. REQUIREMENTS 95.2i -- the ONE combined grant for the engine identity: the missing Microsoft Graph application
+      PURE. PIM 95.2i -- the ONE combined grant for the engine identity: the missing Microsoft Graph application
       permissions and/or Reader / User Access Administrator at the tenant root, as the published Grant-PimEnginePermissions
       script (download line + run line). The same command the Manager's fix block builds (pim-manager.html permFixScript)
       -- for surfaces that leave the page as text (the updater's log and its run record). '' when there is nothing to grant.
@@ -327,6 +327,19 @@ function Get-PimEnginePermissionFixCommand {
     if ($roles.Count) { $run += ' -GraphPermissions ' + (@($roles | ForEach-Object { "'$_'" }) -join ',') }
     if ($az.Count) { $scope = Get-PimTenantRootScope -TenantId $tid; $run += ' -AzureRoleAssignments ' + (@($az | ForEach-Object { "'$_@$scope'" }) -join ',') }
     (Get-PimSupportScriptCommand -Script 'Grant-PimEnginePermissions' -Run @($run)) -join "`n"
+}
+
+function Get-PimPermissionUncheckedText {
+    <#
+      PURE. ENGINE-PATH-KNOWN-1 (3.1.99): the one text for a permission check that could not be done -- what it means and what
+      happens next, in plain words. -NotReported: the engine has not reported its identity / permissions yet (it does by itself).
+      -Reason: the technical reason, said last ('' = none).
+    #>
+    param([switch]$NotReported, [string]$Reason = '')
+    $t = 'PIM keeps working. Only this check could not be done, so this page cannot say whether a permission is missing. '
+    if ($NotReported) { return $t + 'The PIM engine has not reported its permissions yet. It does that by itself. Open this page again later.' }
+    $r = "$Reason".Trim().TrimEnd('.')
+    return $t + 'The check runs again each time you open this page.' + $(if ($r) { " Technical reason: $r." } else { '' })
 }
 
 function Get-PimPermissionHealth {
@@ -350,7 +363,7 @@ function Get-PimPermissionHealth {
         [string]$IdentityName        = 'the engine identity',
         [bool]$GraphReadable         = $true,
         # 🔑 MAIL IS A THIRD GRANT MODEL, and it is deliberately NOT a Graph app-role.
-        # `Mail.Send` is withheld on purpose (DESIGN §1359): sending is authorised by a SCOPED
+        # `Mail.Send` is withheld on purpose: sending is authorised by a SCOPED
         # Exchange RBAC assignment pinned to one shared mailbox, and a tenant-wide Mail.Send sitting
         # beside it would REMOVE that restriction rather than add capability -- measured against a
         # decoy mailbox. So this dimension asks two different questions: is a sender configured, and
@@ -392,7 +405,7 @@ function Get-PimPermissionHealth {
             ok = $false; severity = 'warning'; indeterminate = $true
             identity = $IdentityName; missingGraph = @(); brokenCapabilities = @(); azureOk = $null
             headline = 'Permissions could not be checked'
-            detail   = "The portal could not read the app-role assignments of $IdentityName, so it cannot confirm the engine has what it needs. This is NOT a clean bill of health -- it means the check itself failed."
+            detail   = (Get-PimPermissionUncheckedText)
         }
     }
 
@@ -523,7 +536,7 @@ function Get-PimPermissionHealth {
     if ($rootReaderMissing) {
         $detail += "  Discovery cannot see Azure: $IdentityName has no Reader at the tenant root management group ($($azureRoot.scope)), so management groups and subscriptions are not listed. Grant Reader at the tenant root (read-only; the install does this by default) -- run:`n" + (Add-PimSupportScriptDocLines -Text $azureRoot.readerFix) + "`n"
     }
-    # REQUIREMENTS 100.77 + framework 12.10 item 11: the command stays its own two lines (never joined into a ' ; '
+    # PIM 100.77 + framework 12.10 item 11: the command stays its own two lines (never joined into a ' ; '
     # one-liner) and its doc page is ONE plain line under them -- this detail also leaves the page as plain text (the
     # System Documentation, a copied banner).
     if ($rootUaaMissing -and -not $azureNotNeeded) {

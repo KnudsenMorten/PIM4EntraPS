@@ -552,7 +552,7 @@ function Invoke-PimPrereqPowerBI {
         if (-not $m.ok) { $out.Add((New-PimWorkloadPrereqCheck -Id 'powerbi.groupMember' -Status 'notChecked' -Detail "could not read which groups $who is a member of: $($m.error)" -Data $mdata -ManualStep $steps.groupMember)) }
         elseif (@($m.value) -contains $gid) { $out.Add((New-PimWorkloadPrereqCheck -Id 'powerbi.groupMember' -Status 'ok' -Detail "$who is a member of '$gname'" -Data $mdata)) }
         elseif (Test-PimPrereqShould -Ctx $Ctx -Target $gname -Action "add member $($Ctx.engine.displayName)") {
-            $a = Invoke-PimPrereqProbe { Invoke-PimGraph -Method POST -Path "/groups/$gid/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$($Ctx.engine.objectId)" } }
+            $a = Invoke-PimPrereqProbe { Invoke-PimGraph -Method POST -Path "/groups/$gid/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/beta/directoryObjects/$($Ctx.engine.objectId)" } }
             # "already a member" (400, references already exist) is the wanted state -- the read-back decides.
             $sent = ($a.ok -or "$($a.error)" -match '(?i)already exist')
             $seen = $false

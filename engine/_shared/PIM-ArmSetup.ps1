@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     PIM4EntraPS -- what the SETUP / INSTALL scripts need from Azure, over ARM / Graph / data-plane REST.
-    No Azure CLI, no PowerShell module (REQUIREMENTS 100.41, framework DOCS/REQUIREMENTS.md 12.17 NO-AZ).
+    No Azure CLI, no PowerShell module (PIM 100.41, framework 12.17 NO-AZ).
 
 .DESCRIPTION
     🔒 ONE CONNECT PATH. Every call goes through Invoke-PimSetupRest -> Invoke-PimRest (PIM-Rest.ps1): the token comes
@@ -51,7 +51,7 @@ $script:PimSetupApi = @{
     keyVaultData  = '7.4'
     storageData   = '2021-08-06'
 }
-$script:PimSetupGraph = 'https://graph.microsoft.com/v1.0'
+$script:PimSetupGraph = 'https://graph.microsoft.com/beta'
 $global:PimSetupApiPins = $script:PimSetupApi
 
 function Get-PimSetupApiVersion {
@@ -310,7 +310,7 @@ function Invoke-PimSetupGraph {
         [hashtable]$Headers = @{}
     )
     $base = if ($Beta) { 'https://graph.microsoft.com/beta' } else { $script:PimSetupGraph }
-    if (-not $base) { $base = 'https://graph.microsoft.com/v1.0' }
+    if (-not $base) { $base = 'https://graph.microsoft.com/beta' }
     $url = if ($Path -match '^https?://') { $Path } else { "$base$Path" }
     Invoke-PimSetupRest -Method $Method -Url $url -Body $Body -Resource 'graph' -All:$All -NotFoundOk:$NotFoundOk -ErrorAsNull:$ErrorAsNull -Headers $Headers
 }
@@ -1577,7 +1577,7 @@ function Grant-PimGraphAdminConsent {
         if (-not $res) { throw "the API $($rra.resourceAppId) has no service principal in this tenant." }
         $want = @(); $wantRoles = @()
         foreach ($ra in @($rra.resourceAccess | Where-Object { $_ })) {
-            if ("$($ra.type)" -eq 'Scope') { $v = @($res.oauth2PermissionScopes | Where-Object { "$($_.id)" -eq "$($ra.id)" } | ForEach-Object { "$($_.value)" }) | Select-Object -First 1; if ($v) { $want += $v } }
+            if ("$($ra.type)" -eq 'Scope') { $v = @(@(if ($res.oauth2PermissionScopes) { $res.oauth2PermissionScopes } else { $res.publishedPermissionScopes }) | Where-Object { "$($_.id)" -eq "$($ra.id)" } | ForEach-Object { "$($_.value)" }) | Select-Object -First 1; if ($v) { $want += $v } }
             elseif ("$($ra.type)" -eq 'Role') { $wantRoles += "$($ra.id)" }
         }
         if ($want.Count) {
@@ -1588,7 +1588,7 @@ function Grant-PimGraphAdminConsent {
                 $merged = @($have + $want | Select-Object -Unique)
                 if ($merged.Count -ne $have.Count) { [void](Invoke-PimSetupGraph -Method PATCH -Path "/oauth2PermissionGrants/$($g.id)" -Body @{ scope = ($merged -join ' ') }) }
             } else {
-                [void](Invoke-PimSetupGraph -Method POST -Path '/oauth2PermissionGrants' -Body @{ clientId = "$($client.id)"; consentType = 'AllPrincipals'; resourceId = "$($res.id)"; scope = (@($want | Select-Object -Unique) -join ' ') })
+                [void](Invoke-PimSetupGraph -Method POST -Path '/oauth2PermissionGrants' -Body @{ clientId = "$($client.id)"; consentType = 'AllPrincipals'; resourceId = "$($res.id)"; scope = (@($want | Select-Object -Unique) -join ' '); startTime = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); expiryTime = '2299-12-31T00:00:00Z' })   # GRAPH-BETA-1: Graph beta REQUIRES startTime + expiryTime on a grant create (400 "Missing property: expiryTime", test tenant 2026-12-18; Learn beta: "ignored, but a value is required") -- far future, as the grant never ends
             }
             $scopes += $want.Count
         }
@@ -1712,7 +1712,7 @@ function Remove-PimArmAcaJobSecret {
 }
 
 # ======================================================================================================================
-# ---- added for batch 2 (REQUIREMENTS 100.41): storage, private DNS links, SQL VNet rules, Key Vault, ACA host names,
+# ---- added for batch 2 (PIM 100.41): storage, private DNS links, SQL VNet rules, Key Vault, ACA host names,
 #      deletes, app certificates
 # ======================================================================================================================
 
@@ -2016,7 +2016,7 @@ function Test-PimSignInAs {
     catch { $out.error = "$($_.Exception.Message)"; return $out }
     if (-not $out.signedIn -or -not "$GraphProbePath".Trim()) { return $out }
     try {
-        $null = Invoke-RestMethod -Method GET -Uri ("https://graph.microsoft.com/v1.0" + "$GraphProbePath".Trim()) -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 60 -ErrorAction Stop
+        $null = Invoke-RestMethod -Method GET -Uri ("https://graph.microsoft.com/beta" + "$GraphProbePath".Trim()) -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 60 -ErrorAction Stop
         $out.read = $true
     } catch { $out.error = "$($_.Exception.Message)" }
     return $out

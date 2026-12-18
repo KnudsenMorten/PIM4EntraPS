@@ -3,7 +3,7 @@
     Verifies a PIM Manager installation at the end of the install (and any time later): it reads every result an install must leave behind, repairs what can be repaired, prints one table with the fix for each line, and refuses "done" when a required line fails.
 
 .DESCRIPTION
-    INSTALL-HARDEN-1 (PIM REQUIREMENTS §99, owner 2026-10-08) -- the END-OF-INSTALL VERIFY.
+    INSTALL-HARDEN-1 (PIM §99, owner 2026-10-08) -- the END-OF-INSTALL VERIFY.
     -WhatIf (or -NoRepair): every line is read and the table printed; no repair runs (each one is previewed as "What if:").
     The last step of every install path: Invoke-PimDeployAll ('verify-install'), the MSP build Master + Slave
     ('verify-install'), and the guided / trial install (Install-PimManager 'verify-install').
@@ -136,6 +136,7 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 . (Join-Path $here '_PimInstallVerify.ps1')
 # the tenant-root helpers (Get-PimTenantRootScope / Get-PimRootAzureHoldings / Get-PimRootAzureFixCommand), pure
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-DateSafe.ps1')   # Get-PimTimeSortKey: the last job run is picked by time
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-PermissionHealth.ps1')
 # PIM 95.2k: converge engine access -- the planner (pure), the read-back apply, the fix command
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-EngineAzureAccess.ps1')
@@ -214,7 +215,7 @@ function Get-CvResId([string]$Type, [string]$Name, [string]$Child = '', [string]
 function Invoke-CvGraph([string]$Path, [switch]$All) {
     $tok = Get-CvToken 'https://graph.microsoft.com'
     if (-not $tok) { throw 'no Microsoft Graph token for the signed-in identity' }
-    $u = if ($Path -match '^https://') { $Path } else { "https://graph.microsoft.com/v1.0/$Path" }
+    $u = if ($Path -match '^https://') { $Path } else { "https://graph.microsoft.com/beta/$Path" }
     if (-not $All) { return (Invoke-RestMethod -Uri $u -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 60) }
     $items = @()
     while ($u) { $r = Invoke-RestMethod -Uri $u -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 60; $items += @($r.value); $u = "$($r.'@odata.nextLink')" }
@@ -379,7 +380,7 @@ function Get-CvFact([string]$Id) {
             }
             'engine-first-run' {
                 $ex = @(Get-CvArm (Get-CvResId 'Microsoft.App/jobs' $TickJobName 'executions') -All | Where-Object { $_ })
-                $last = @($ex | Sort-Object { "$($_.properties.startTime)" } -Descending) | Select-Object -First 1
+                $last = @($ex | Sort-Object { Get-PimTimeSortKey $_.properties.startTime } -Descending) | Select-Object -First 1
                 return @{ readable = $true; status = "$($last.properties.status)"; at = "$($last.properties.startTime)" }
             }
             'scheduler' {
@@ -398,7 +399,7 @@ function Get-CvFact([string]$Id) {
                 if (-not $StoreRead) {
                     try {
                         $ex = @(Get-CvArm (Get-CvResId 'Microsoft.App/jobs' $TickJobName 'executions') -All | Where-Object { $_ })
-                        $lx = @($ex | Sort-Object { "$($_.properties.startTime)" } -Descending) | Select-Object -First 1
+                        $lx = @($ex | Sort-Object { Get-PimTimeSortKey $_.properties.startTime } -Descending) | Select-Object -First 1
                         $st = "$($lx.properties.status)"; $at = "$($lx.properties.startTime)"
                     } catch { $st = '' }
                 }
@@ -424,7 +425,7 @@ function Get-CvFact([string]$Id) {
                 if (-not $rec.recorded) {
                     $tok = Get-CvToken 'https://graph.microsoft.com'
                     if (-not $tok) { return @{ readable = $false; error = 'no tenant size is recorded on the job, and no Microsoft Graph token to count it' } }
-                    $cnt = Get-PimTenantObjectCounts -GraphGet { param($p) Invoke-RestMethod -Uri ('https://graph.microsoft.com/v1.0' + $p) -Headers @{ Authorization = "Bearer $tok"; ConsistencyLevel = 'eventual' } -TimeoutSec 60 }
+                    $cnt = Get-PimTenantObjectCounts -GraphGet { param($p) Invoke-RestMethod -Uri ('https://graph.microsoft.com/beta' + $p) -Headers @{ Authorization = "Bearer $tok"; ConsistencyLevel = 'eventual' } -TimeoutSec 60 }
                     if (-not $cnt.ok) { return @{ readable = $false; error = "no tenant size is recorded on the job, and counting failed: $($cnt.error)" } }
                     $counts = @{ Users = $cnt.Users; Groups = $cnt.Groups; ServicePrincipals = $cnt.ServicePrincipals }; $from = 'counted now'
                 }
@@ -524,7 +525,7 @@ function Get-CvFact([string]$Id) {
             }
             'msp-first-pull' {
                 $ex = @(Get-CvArm (Get-CvResId 'Microsoft.App/jobs' $DownlinkJobName 'executions') -All | Where-Object { $_ })
-                $last = @($ex | Sort-Object { "$($_.properties.startTime)" } -Descending) | Select-Object -First 1
+                $last = @($ex | Sort-Object { Get-PimTimeSortKey $_.properties.startTime } -Descending) | Select-Object -First 1
                 return @{ readable = $true; status = "$($last.properties.status)"; at = "$($last.properties.startTime)" }
             }
         }
@@ -663,7 +664,7 @@ if ($egDirMiss.Count) {
 if ($eoid) { $fix['engine-graph'] = $fix['engine-graph'].Replace('<engine job object id>', $eoid) }
 $moid = "$(Get-PimFactValue $facts['manager-rg-reader'] 'objectId')"
 if ($moid) { $fix['manager-rg-reader'] = $fix['manager-rg-reader'].Replace('<Manager managed identity object id>', $moid) }
-# REQUIREMENTS 100.77 (owner 2026-10-11): these fix texts leave as PLAIN TEXT -- this window, the install's progress events
+# PIM 100.77 (owner 2026-10-11): these fix texts leave as PLAIN TEXT -- this window, the install's progress events
 # (Invardia's install mails, tickets and "Send to customer"), the managed build's step messages -- where no link can sit
 # next to the command. Each published-script block gets ONE line "What does this script do: <doc page>" UNDER its two
 # lines, outside the block (the block itself is unchanged).

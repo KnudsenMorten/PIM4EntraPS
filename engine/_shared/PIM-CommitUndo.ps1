@@ -1,5 +1,5 @@
 <#
-  CONFIG-1.2 (framework DOCS/REQUIREMENTS.md) / PIM 96.2 -- UNDO A COMMIT, built on the change journal (PIM-CommitJournal.ps1).
+  CONFIG-1.2 (framework) / PIM 96.2 -- UNDO A COMMIT, built on the change journal (PIM-CommitJournal.ps1).
 
   Operator 2026-10-06: "people make mistakes, so we need a way to undo a commit in a undo-way (super user can see all, admin can
   undo his own changes)". Decisions (D3): SuperAdmin sees and undoes EVERY commit; Admin sees and undoes ONLY the commits (rows)

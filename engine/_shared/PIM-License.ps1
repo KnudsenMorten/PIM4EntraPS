@@ -82,7 +82,7 @@ $script:PimProEditionName       = 'Pro'
 # scoped roles -- are core in BOTH editions too; no longer a Pro name. A licence that still lists it is harmless.
 $script:PimProFeatureCatalog = @('AccessReviews', 'ApiApplications', 'ApiReference', 'BrokerApi', 'ConsultantLifecycle', 'Coverage', 'Discovery', 'HybridAd', 'ManagementReport', 'McpServer', 'MspFanout',
     'Revoke', 'Rfa', 'TierReport', 'WorkloadConnectors')
-# PRO-FEATURES-MISSING (PIM REQUIREMENTS §100.32, owner 2026-10-09: "i cannot use any of the features" on a Pro licence issued
+# PRO-FEATURES-MISSING (PIM §100.32, owner 2026-10-09: "i cannot use any of the features" on a Pro licence issued
 # before ConsultantLifecycle / Rfa / BrokerApi / McpServer existed). The SINGLE-TENANT Pro features: the catalog's scope='single'
 # Pro names (Get-PimCatalogProFeatureNames -Scope single). Framework §12.6a LICENCE-FEATURES (owner 2026-10-09): the licence
 # names the EDITION, the product maps edition -> features, no re-signing for a new feature ever. Every Pro licence -- Pro
@@ -586,7 +586,7 @@ Function Get-PimEdition {
 }
 
 # =====================================================================================================================
-# Framework DOCS/REQUIREMENTS.md §12.6 LICENCE-DIMENSION (owner 2026-10-08) -- PIM's half; PIM docs/REQUIREMENTS.md §95.2d.
+# Framework §12.6 LICENCE-DIMENSION (owner 2026-10-08) -- PIM's half; PIM §95.2d.
 # Pro has two dimensions, decided by the SIGNED licence: Pro Business = the payload carries a `limits` object (PIM reads
 # `admins`: the number of managed admin accounts it covers); Pro Enterprise = no `limits`. Community and MSP unchanged.
 # Enforcement is a WARNING, never a stop: from 90% a banner; at/over the cap only a NEW managed admin account is refused
@@ -706,6 +706,28 @@ Function Get-PimAdminLicenceUsage {
     return $out
 }
 
+function Get-PimUplinkLicenceUsageSql {
+    <# PURE. The managed admin rows, only the three values the licence count reads; read-only (pim.Rows by Entity). The names stay in this process: only the count leaves. #>
+    $j = { param($p) "CASE WHEN ISJSON(DataJson) = 1 THEN JSON_VALUE(DataJson, '$.$p') END AS $p" }
+    return "SELECT $(& $j 'UserPrincipalName'), $(& $j 'UserName'), $(& $j 'AccountStatus') FROM pim.Rows WHERE Entity = N'Account-Definitions-Admins'"
+}
+
+function New-PimUplinkLicenceUsageField {
+    <#
+      PURE. LICENCE-USAGE-1 (framework): LicenceUsage { admins; cap; percent; state none|ok|warn|at|over; countedUtc } -- the SAME count and state
+      the licence page shows (Get-PimAdminLicenceUsage). No cap = state none with cap and percent left out. $null (no block) when
+      the licence, the tenant or the rows were not read -- never a count of 0 and never 'none' for something unknown.
+    #>
+    param([AllowNull()][object]$License, [string]$TenantId = '', [AllowNull()][object[]]$Rows, [bool]$RowsRead = $false, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $License -or -not "$TenantId".Trim() -or -not $RowsRead) { return $null }
+    $u = Get-PimAdminLicenceUsage -License $License -TenantId $TenantId -Rows @($Rows) -RowsKnown
+    if ($null -eq $u.count -or "$($u.state)" -notin @('none', 'ok', 'warn', 'at', 'over')) { return $null }
+    $o = [ordered]@{ admins = [int]$u.count }
+    if ($null -ne $u.cap) { $o['cap'] = [int]$u.cap; if ($null -ne $u.percent) { $o['percent'] = [int]$u.percent } }
+    $o['state'] = "$($u.state)"; $o['countedUtc'] = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    return [pscustomobject]$o
+}
+
 Function Test-PimAdminLicenceLimit {
     <#
       PURE. The server-side cap check for a change to Account-Definitions-Admins (the commit, staging, MCP).
@@ -770,12 +792,12 @@ Function Get-PimLicenseContact { "$script:PimLicenseContact" }
 Function Get-PimLicenseRegisterCommand {
     <#
       PURE. The supported way to register an issued licence file (Set-PimLicense.ps1, downloaded from Invardia), with this environment's
-      store server and tenant filled in when known; placeholders otherwise. Never carries a secret -- and never a certificate (97.1, owner 2026-10-08: "we dont support certificates"): -UseSignedInAccount signs the person in through the browser (a member of the store's SQL admin group), or uses the Invardia Support app session open in that window -- no command-line tool, no module (REQUIREMENTS 100.77: no customer-facing text names one).
+      store server and tenant filled in when known; placeholders otherwise. Never carries a secret -- and never a certificate (97.1, owner 2026-10-08: "we dont support certificates"): -UseSignedInAccount signs the person in through the browser (a member of the store's SQL admin group), or uses the Invardia Support app session open in that window -- no command-line tool, no module (PIM 100.77: no customer-facing text names one).
     #>
     param([string]$SqlServer, [string]$TenantId)
     $srv = "$SqlServer".Trim(); if (-not $srv) { $srv = '<server>.database.windows.net' }
     $tid = "$TenantId".Trim();  if (-not $tid) { $tid = '<tenant>' }
-    # REQUIREMENTS 100.81 (owner 2026-10-11, "Yes, publish"): Set-PimLicense.ps1 is a published standalone script, so the
+    # PIM 100.81 (owner 2026-10-11, "Yes, publish"): Set-PimLicense.ps1 is a published standalone script, so the
     # command is the TWO lines every published script shows -- line 1 downloads it from Invardia, line 2 runs it -- and
     # nothing else. The central builder (tools\setup\_PimScriptDoc.ps1) when it is loaded; the same two lines when not.
     $run = ".\Set-PimLicense.ps1 -LicensePath <file> -SqlServer {0} -TenantId {1} -UseSignedInAccount" -f $srv, $tid
@@ -785,7 +807,7 @@ Function Get-PimLicenseRegisterCommand {
 
 Function Get-PimLicenseRegisterText {
     <#
-      PURE. REQUIREMENTS 100.81 + 100.77: the register command for PLAIN TEXT (a job's log line, an API refusal, a mail) --
+      PURE. PIM 100.81 + 100.77: the register command for PLAIN TEXT (a job's log line, an API refusal, a mail) --
       the two command lines on their own lines, then ONE plain line under them, outside the block:
       "What does this script do: <the script's documentation page>". The block itself is Get-PimLicenseRegisterCommand's.
     #>

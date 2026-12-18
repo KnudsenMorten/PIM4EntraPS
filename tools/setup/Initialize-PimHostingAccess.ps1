@@ -129,11 +129,11 @@ if (-not $SkipTickStart) {
     # override, so the web app could run any command as the engine identity. NOTHING is granted; a held one is a SECURITY
     # finding (removed through the Invardia Support app, recorded and read back). Commit / Run now wait for the next
     # scheduled start of the engine job.
-    Step "SECURE-WEB-1: $ManagerApp holds no job right on $TickJobName (check only, nothing is granted)"
+    Step "$ManagerApp holds no job right on $TickJobName (check only, nothing is granted)"
     # 100.41: ARM REST -- Get-PimArmRoleAssignments / New-PimArmRoleAssignment (az role assignment list / create), exact scope.
     $haveRole = { param($oid, $role) try { [bool](@(Get-PimArmRoleAssignments -SubscriptionId $SubscriptionId -PrincipalId $oid -Scope $tickId -Role $role).Count) } catch { $false } }
     if (& $haveRole $mgrOid 'Container Apps Jobs Operator') {
-        Write-Warning "SECURITY (SECURE-WEB-1): $ManagerApp ($mgrOid) still holds 'Container Apps Jobs Operator' on $TickJobName. Remove it through the Invardia Support app (record + read back); PIM grants it no more."
+        Write-Warning "SECURITY: $ManagerApp ($mgrOid) still holds 'Container Apps Jobs Operator' on $TickJobName. Remove it through the Invardia Support app (record + read back); PIM grants it no more."
     } else { Note 'none held (correct)' }
 
     # BUG-268: the tick reads the status of the execution that holds its lease, so a lease left by an execution the
@@ -164,7 +164,7 @@ if (-not $SkipTickStart) {
         }
         $r = Set-PimTickJobIdSetting -TickJobId $tickId -Store $tickStore -Overwrite
         if ($r.action -eq 'set' -and $r.after -ne $tickId) { throw "read-back FAILED: SchedulerTickJobId is '$($r.after)'" }
-        Note 'set and read back (the engine reads its own executions with it; the Manager no longer starts the tick -- SECURE-WEB-1)'
+        Note 'set and read back (the engine reads its own executions with it; the Manager no longer starts the tick)'
     }
 }
 

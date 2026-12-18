@@ -379,7 +379,7 @@ function Get-PimEntraRolesFromTenant {
     # rolePermissions is required by the Manager's per-role permission drill-down
     # (Roadmap #2 / #25). Graph returns it by default on roleDefinitions, but we
     # ask for it explicitly so the $select projection doesn't strip it.
-    $rows = Invoke-PimGraphGetAll -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName,description,isBuiltIn,rolePermissions'
+    $rows = Invoke-PimGraphGetAll -Uri 'https://graph.microsoft.com/beta/roleManagement/directory/roleDefinitions?$select=id,displayName,description,isBuiltIn,rolePermissions'
     $items = foreach ($r in $rows) {
         # Normalize rolePermissions into a plain array of ordered hashtables so
         # ConvertTo-Json -Depth 10 produces stable, friendly JSON regardless of
@@ -407,7 +407,7 @@ function Get-PimEntraRolesFromTenant {
 }
 
 function Get-PimAdministrativeUnitsFromTenant {
-    $rows = Invoke-PimGraphGetAll -Uri 'https://graph.microsoft.com/v1.0/directory/administrativeUnits?$select=id,displayName,description'
+    $rows = Invoke-PimGraphGetAll -Uri 'https://graph.microsoft.com/beta/directory/administrativeUnits?$select=id,displayName,description'
     $items = foreach ($r in $rows) {
         [ordered]@{
             id          = "$($r.id)"
@@ -441,7 +441,7 @@ function Get-PimGroupsFromTenant {
     # Graph filter syntax for startswith requires the property to be filterable;
     # displayName is. Top 999 is the API max per page; paging handles the rest.
     $pfx = (Get-PimTenantSyncGroupPrefix) -replace "'", "''"
-    $uri = 'https://graph.microsoft.com/v1.0/groups?$filter=' +
+    $uri = 'https://graph.microsoft.com/beta/groups?$filter=' +
            [uri]::EscapeDataString("startswith(displayName,'$pfx')") +
            '&$select=id,displayName,description&$top=999'
     $rows = Invoke-PimGraphGetAll -Uri $uri
@@ -655,7 +655,7 @@ function Get-PimAdminAuthMethodsFromTenant {
         $upn = "$($r.UserPrincipalName)".Trim(); if (-not $upn) { $upn = "$($r.UserName)".Trim() }
         if (-not $upn -or "$($r.TargetPlatform)".Trim() -ieq 'AD') { continue }
         try {
-            $methods = Invoke-PimGraphGetAll -Uri ("https://graph.microsoft.com/v1.0/users/{0}/authentication/methods" -f [uri]::EscapeDataString($upn))   # returns ,@(...) -- not wrapped (would nest)
+            $methods = Invoke-PimGraphGetAll -Uri ("https://graph.microsoft.com/beta/users/{0}/authentication/methods" -f [uri]::EscapeDataString($upn))   # returns ,@(...) -- not wrapped (would nest)
         } catch {
             if (Test-PimTenantSyncPermissionError -Message "$($_.Exception.Message)") { throw "PERMISSION: UserAuthenticationMethod.Read.All is not granted to the engine identity ($($_.Exception.Message))" }
             if ("$($_.Exception.Message)" -match '(?i)\b404\b|Request_ResourceNotFound|does not exist') { continue }   # not created yet -- nothing to check
@@ -706,7 +706,7 @@ function Get-PimTenantSyncOwnedGroups {
         $d = $defs[$k]; $gid = $live[$k]
         if (-not $gid) {
             $flt = [uri]::EscapeDataString(("displayName eq '{0}'" -f ($d.name -replace "'", "''")))
-            $hit = Invoke-PimGraphGetAll -Uri ("https://graph.microsoft.com/v1.0/groups?`$filter={0}&`$select=id,displayName" -f $flt)   # assigned, not wrapped (see above)
+            $hit = Invoke-PimGraphGetAll -Uri ("https://graph.microsoft.com/beta/groups?`$filter={0}&`$select=id,displayName" -f $flt)   # assigned, not wrapped (see above)
             if (@($hit).Count) { $gid = "$(@($hit)[0].id)" }
         }
         if (-not $gid) { continue }   # not created yet -- nothing live to read activity for
@@ -731,7 +731,7 @@ function Get-PimGroupActivityFromTenant {
     $batched = @{}
     if ($tagged.Count -and (Get-Command Invoke-PimGraphBatchGet -ErrorAction SilentlyContinue)) {
         $res = Invoke-PimGraphBatchGet -Paths @($tagged | ForEach-Object { "/identityGovernance/privilegedAccess/group/assignmentScheduleRequests?`$filter=groupId eq '$_'&`$select=action,status,createdDateTime" })   # 2.4.542: NOT @(...) -- the function returns ,$results (one array); @() nested it so only slot 0 held an answer and every other group read "no answer"
-        $bad = @(); $transient = 0
+        $bad = @(); $transient = 0; $svcCode = 0   # THROTTLE-TRUE-WORDS-1 (3.1.97): a 5xx answer is not called throttling
         for ($i = 0; $i -lt $tagged.Count; $i++) {
             $r = $res[$i]
             if ($r -and $r.ok) { $batched[$tagged[$i]] = @($r.items); continue }
@@ -741,18 +741,19 @@ function Get-PimGroupActivityFromTenant {
             # status 429/5xx). That is still throttling -- say so, so the refresh keeps the last list (stale) instead of failing.
             $code = if ($r) { [int]"0$($r.status)" } else { 0 }
             if (-not $r -or $msg -match '(?i)no answer' -or $code -eq 429 -or $code -ge 500) { $transient++ }
+            if ($code -ge 500) { $svcCode = $code }
             $bad += "$($tagged[$i]): $msg"
         }
         $unanswered = @{}
         if ($bad.Count) {
-            $what = if ($transient -eq $bad.Count) { 'THROTTLED (HTTP 429) -- ' } else { '' }
+            $what = if ($transient -ne $bad.Count) { '' } elseif ($svcCode) { "A Microsoft service did not answer (HTTP $svcCode): " } else { 'THROTTLED (HTTP 429) -- ' }
             # 2.4.543 (internal 2026-10-09, §100.44): on a busy big tenant SOME groups always stay throttled, so an
             # all-or-nothing read never refreshed. When every failure is throttling and at least one group answered: keep
             # the answered groups, and carry each unanswered group's PREVIOUS value from the cache -- the list converges a
             # little more on every run instead of never. Nothing answered, or a real error = throw as before.
             if ($transient -eq $bad.Count -and $batched.Count -gt 0) {
                 foreach ($gid in $tagged) { if (-not $batched.ContainsKey($gid)) { $unanswered[$gid] = $true } }
-                $script:PimActivityPartial = "{0} of {1} groups read; {2} throttled kept their previous value" -f $batched.Count, $tagged.Count, $unanswered.Count
+                $script:PimActivityPartial = "{0} of {1} groups read; {2} {3} kept their previous value" -f $batched.Count, $tagged.Count, $unanswered.Count, $(if ($svcCode) { 'without an answer' } else { 'throttled' })
             } else {
                 throw ("{0}{1} of {2} group activity read(s) failed: {3}" -f $what, $bad.Count, $tagged.Count, (@($bad | Select-Object -First 3) -join '; '))
             }
@@ -776,7 +777,7 @@ function Get-PimGroupActivityFromTenant {
         if ($batched.ContainsKey($gid)) { $reqs = $batched[$gid] }
         else {
             try {
-                $reqs = Invoke-PimGraphGetAll -Uri ("https://graph.microsoft.com/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests?`$filter=groupId eq '{0}'&`$select=action,status,createdDateTime" -f $gid)   # returns ,@(...) -- wrapping it in @() would NEST the list
+                $reqs = Invoke-PimGraphGetAll -Uri ("https://graph.microsoft.com/beta/identityGovernance/privilegedAccess/group/assignmentScheduleRequests?`$filter=groupId eq '{0}'&`$select=action,status,createdDateTime" -f $gid)   # returns ,@(...) -- wrapping it in @() would NEST the list
             } catch {
                 if (Test-PimTenantSyncPermissionError -Message "$($_.Exception.Message)") { throw "PERMISSION: PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup is not granted to the engine identity ($($_.Exception.Message))" }
                 throw

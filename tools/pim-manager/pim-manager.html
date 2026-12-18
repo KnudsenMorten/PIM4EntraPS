@@ -7,6 +7,129 @@
 <title>PIM Manager (PIM4EntraPS)</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIiB3aWR0aD0iNTEyIiBoZWlnaHQ9IjUxMiI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjEiIHgyPSIxIiB5Mj0iMCI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMUI0RkU0Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMThCNEYyIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHBhdGggZmlsbD0idXJsKCNnKSIgZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjU2LjAwLDgxLjgxIEw0MDEuMTYsMTI1LjM1IEw0MDEuMTYsMjQ0LjM5IEM0MDEuMTYsMzQ2LjAwIDMzNC4zOSw0MDEuMTYgMjU2LjAwLDQzMC4xOSBDMTc3LjYxLDQwMS4xNiAxMTAuODQsMzQ2LjAwIDExMC44NCwyNDQuMzkgTDExMC44NCwxMjUuMzUgWiBNMjAzLjk3LDIwNS4yNyBBMjAuMzIsMjAuMzIgMCAwLDAgMTY4LjY4LDIyNS40NCBMMjM4LjM2LDM0Ny4zNyBBMjAuMzIsMjAuMzIgMCAwLDAgMjczLjY0LDM0Ny4zNyBMMzQzLjMyLDIyNS40NCBBMjAuMzIsMjAuMzIgMCAwLDAgMzA4LjAzLDIwNS4yNyBMMjU2LjAwLDI5Ni4zMyBaIE0yMjkuODcsMTY4LjkwIGEyNi4xMywyNi4xMyAwIDEsMCA1Mi4yNiwwIGEyNi4xMywyNi4xMyAwIDEsMCAtNTIuMjYsMCBaIi8+PC9zdmc+">
 <script>
+  // BRAND-2.5 (framework): the theme -- Auto (follows the operating system) / Light / Dark, remembered per browser. This runs
+  // before anything is drawn: data-theme is set on <html> here, and PIM_THEME.start() right after the style sheet puts the
+  // dark colours in, so nothing flashes. A browser without storage, or with a wrong stored value, gets Auto and no error.
+  // The page writes its colours as plain hex values, in the style sheet and in the HTML its scripts make. The dark theme does
+  // not repeat them one by one: DARK below names, per USE (a surface, a text, a line), which token each light colour becomes.
+  // Only what is SHOWN changes -- the HTML keeps its light colours, so prints, exports, mails and the report frame stay light.
+  // A colour added to the page without a place here fails tests/gui-headless/brand-theme.js.
+  window.PIM_THEME = (function () {
+    var KEY = 'pimTheme', LIGHT_CSS = null;
+    var DARK = {
+      bg: {
+        '--pt-card': '#fff #ffffff',
+        '--pt-alt': '#f6f8fa #fafbfc #fbfcfd #f3f5f7 #f3f6fb #f2f4f7 #f0f2f4 #fafafa',
+        '--pt-strong': '#eaeef2 #f0f3f6 #eef0f3 #eef2f5 #f0f0f0 #eee #eeeeee',
+        '--pt-info-bg': '#ddf4ff #eef6ff #eaf2ff #f0f7ff #f0f8ff #f6fbff #eef4fd #cfe2ff #cfe3fb',
+        '--pt-good-bg': '#dafbe1 #f0fff4 #f6fff8 #f2fbf5 #aceebb',
+        '--pt-warning-bg': '#fff8c5 #fff1d6 #fbe6a2 #fff1e5 #ffe1c2 #fff8f0 #ffd8a8',
+        '--pt-danger-bg': '#ffebe9 #fff5f5 #fff1f0 #fff8f8 #fff8f6 #ffcecb #ffd8d3 #ffccc7',
+        '--pt-purple-bg': '#fbefff', '--pt-teal-bg': '#d8f3f5 #e6f4f5',
+        '--pt-accent-fill': '#0969da'
+      },
+      text: {
+        '--pt-text': '#1a1a1a #1f2328 #111 #000 #0b1633',
+        '--pt-heading': '#24292f',
+        '--pt-muted': '#57606a #6e7681 #6e7781 #8c959f #777 #555 #4a5568',
+        '--pt-accent': '#0969da #1b4fe4',
+        '--pt-link': '#0550ae #0a3069 #0757ba #0860c7',
+        '--pt-danger': '#cf222e #82071e #a40e26 #7d1a1a #b21f28',
+        '--pt-warning': '#9a6700 #7d4e00 #7a4d00 #bf8700 #6b4c00 #54470a #54470d #7a5c00 #4d2d00 #3b2300',
+        '--pt-orange': '#bc4c00 #762c00 #b35900',
+        '--pt-good': '#1a7f37 #116329 #1f883d #2da44e #0a3622',
+        '--pt-purple': '#8250df #6639ba', '--pt-teal': '#1b7c83 #128274', '--pt-pink': '#bf3989'
+      },
+      line: {
+        '--pt-border': '#d0d7de #d1d9e0 #eaeef2 #eef0f3 #f0f2f4 #f0f0f0 #f2f4f7 #f0f3f6 #f3f5f7 #f6f8fa #bbb #eee #cfe3fb #cfe2ff #ddf4ff',
+        '--pt-danger-line': '#ffcecb #ffd8d3 #ffccc7', '--pt-warning-line': '#ffd8a8 #fcb887', '--pt-good-line': '#aceebb'
+      }
+    };
+    var MAP = { bg: {}, text: {}, line: {} };
+    Object.keys(DARK).forEach(function (use) { Object.keys(DARK[use]).forEach(function (tok) {
+      DARK[use][tok].split(' ').forEach(function (hex) { MAP[use][hex] = 'var(' + tok + ')'; }); }); });
+    // PURE. What a CSS property is used for: 'bg' | 'text' | 'line' | '' (not a colour this theme changes).
+    function useOf(prop) {
+      if (/^(background(-color)?|--wn-surface)$/.test(prop)) return 'bg';
+      if (/^(color|--wn-(fg|muted|accent))$/.test(prop)) return 'text';
+      if (/^(border(-[a-z]+)*|outline(-color)?|box-shadow|--wn-line)$/.test(prop)) return 'line';
+      return '';
+    }
+    // PURE. A style sheet's text in its dark colours; the selectors, the sizes and every other property stay as they are.
+    function darken(css) {
+      return String(css).replace(/([{;\s])((?:--)?[a-z][a-z-]*)(\s*:\s*)([^;{}]*#[0-9a-f]{3,6}[^;{}]*)/gi, function (all, pre, prop, colon, value) {
+        var m = MAP[useOf(prop.toLowerCase())];
+        if (!m) return all;
+        return pre + prop + colon + value.replace(/#[0-9a-f]{6}\b|#[0-9a-f]{3}\b/gi, function (h) { return m[h.toLowerCase()] || h; });
+      });
+    }
+    function rgbOf(hex) {
+      var h = hex.slice(1); if (h.length === 3) h = h.replace(/./g, '$&$&');
+      return 'rgb(' + [0, 2, 4].map(function (i) { return parseInt(h.substr(i, 2), 16); }).join(', ') + ')';
+    }
+    // PURE. The same colours for a style="..." written by the page's scripts (as typed, and as the browser rewrites it).
+    function inlineRules() {
+      var out = [];
+      // a 3-digit colour is also the start of a 6-digit one (#fff / #fff8c5): the short ones first, so the long one wins
+      var each = function (use, fn) { Object.keys(MAP[use]).sort(function (a, b) { return a.length - b.length; }).forEach(function (h) { fn(h, MAP[use][h]); }); };
+      var has = function (op, s) { return '[style' + op + '="' + s + '" i]'; };
+      each('bg', function (h, v) {
+        out.push(['background:' + h, 'background: ' + h, 'background-color:' + h, 'background: ' + rgbOf(h), 'background-color: ' + rgbOf(h)]
+          .map(function (s) { return has('*', s); }).join(',') + '{background-color:' + v + '!important}');
+      });
+      each('text', function (h, v) {
+        var sel = [];
+        ['color:' + h, 'color: ' + h, 'color: ' + rgbOf(h)].forEach(function (s) { sel.push(has('^', s), has('*', ';' + s), has('*', ' ' + s)); });
+        out.push(sel.join(',') + '{color:' + v + '!important}');
+      });
+      each('line', function (h, v) {
+        ['', '-top', '-right', '-bottom', '-left'].forEach(function (side) {
+          var sel = [];
+          ['1px solid ', '2px solid ', '3px solid ', '1px dashed ', '1px dotted '].forEach(function (w) {
+            sel.push(has('*', 'border' + side + ':' + w + h), has('*', 'border' + side + ': ' + w + rgbOf(h))); });
+          out.push(sel.join(',') + '{border' + side + '-color:' + v + '!important}');
+        });
+      });
+      // a box with a light line all round and ONE coloured edge keeps that edge
+      ['#0969da', '#1b4fe4', '#bf8700', '#9a6700', '#cf222e', '#1a7f37', '#1f883d', '#8b949e', '#1b7c83', '#bc4c00'].forEach(function (h) {
+        ['-left', '-top', '-bottom'].forEach(function (side) {
+          out.push(['2px', '3px', '4px', '6px'].map(function (w) { return has('*', 'border' + side + ':' + w + ' solid ' + h); }).join(',') + '{border' + side + '-color:' + h + '!important}'); });
+      });
+      return out.join('\n');
+    }
+    function stored() { var v = ''; try { v = window.localStorage.getItem(KEY) || ''; } catch (e) { v = ''; } return (v === 'light' || v === 'dark') ? v : 'auto'; }
+    var pick = stored();   // the choice of this page; kept here too, so it works for this page when the browser stores nothing
+    function systemDark() { try { return !!window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) { return false; } }
+    function shown() { return pick === 'auto' ? (systemDark() ? 'dark' : 'light') : pick; }
+    function paint(theme) {
+      document.documentElement.setAttribute('data-theme', theme);
+      var sheet = document.getElementById('pimStyles') || document.querySelector('head style');
+      if (!sheet) return;   // the first call runs before the style sheet is read
+      var extra = document.getElementById('pimDarkInline');
+      if (theme === 'dark') {
+        if (LIGHT_CSS === null) { LIGHT_CSS = sheet.textContent; sheet.textContent = darken(LIGHT_CSS); }
+        if (!extra) { extra = document.createElement('style'); extra.id = 'pimDarkInline'; extra.textContent = inlineRules(); sheet.parentNode.insertBefore(extra, sheet.nextSibling); }
+      } else {
+        if (LIGHT_CSS !== null) { sheet.textContent = LIGHT_CSS; LIGHT_CSS = null; }
+        if (extra) extra.parentNode.removeChild(extra);
+      }
+    }
+    function apply() { paint(shown()); }
+    function start() {
+      apply();
+      try { var mq = window.matchMedia('(prefers-color-scheme: dark)'); if (mq && mq.addEventListener) mq.addEventListener('change', apply); } catch (e) { }
+      try { window.addEventListener('beforeprint', function () { paint('light'); }); window.addEventListener('afterprint', apply); } catch (e) { }   // paper is light
+    }
+    function set(v) {
+      pick = (v === 'light' || v === 'dark') ? v : 'auto';
+      try { window.localStorage.setItem(KEY, pick); } catch (e) { }
+      apply();
+    }
+    try { document.documentElement.setAttribute('data-theme', shown()); } catch (e) { }
+    return { start: start, set: set, choice: function () { return pick; }, shown: shown, darken: darken, inlineRules: inlineRules, map: MAP, useOf: useOf };
+  })();
+</script>
+<script>
   // Injected by Open-PimManager.ps1: naming-convention values + tenant-list cache snapshot at page load.
   // Tenant lists are re-fetched live via /api/tenant-lists after /api/refresh-tenant-lists.
   // Naming conventions are read from this boot snapshot only; /api/naming-conventions GET exists
@@ -113,7 +236,7 @@
   #tabRight .modeStatic { color:#9a6700; }
 
   /* =====================================================================
-     CISO-friendly consolidated navigation (REQUIREMENTS §26d).
+     CISO-friendly consolidated navigation (§26d).
      A small set of named top-level menu GROUPS sits above the existing flat
      tab strip; each group opens a collapsible dropdown of the original tabs.
      The flat #tabs strip is kept in the DOM (hidden) so every data-tab,
@@ -202,12 +325,12 @@
   .pim-wn-new { display:inline-block; margin-left:6px; padding:0 6px; height:15px; line-height:15px; border-radius:10px;
     background:#1B4FE4; color:#ffffff; border:1px solid #1B4FE4; font-size:10px; font-weight:600; vertical-align:middle; }
   /* WHATS-NEW-1 point 2 (owner 2026-11-29: "red makes peope think something is wrong, standardize across all"): the "New" pill is
-     Invardia brand blue #1B4FE4 with white text -- never red / amber (reserved for problems). PIM Manager has no dark theme;
-     the framework's dark value #4493F8 applies only where a product has one. */
+     Invardia brand blue #1B4FE4 with white text -- never red / amber (reserved for problems); #4493F8 in the
+     dark theme (the rule of html[data-theme="dark"] .pim-wn-new at the end of this sheet). */
   .pim-wn-new[hidden] { display:none; }
   /* WHATS-NEW-1: the shared renderer (tools/pim-manager/whatsnew/whats-new.css, Invardia's, unchanged) themed with PIM
-     Manager's own colours -- ONLY through its --wn-* custom properties. PIM Manager has no dark theme, so this light set
-     also wins over the shared file's dark-scheme defaults (higher specificity). */
+     Manager's own colours -- ONLY through its --wn-* custom properties. This set also wins over the shared file's dark-scheme defaults
+     (higher specificity); in the dark theme PIM_THEME maps its colours like every other colour of this sheet. */
   #whatsnewBody .wn {
     --wn-accent:#0969da; --wn-fg:#1f2328; --wn-muted:#57606a; --wn-line:#d0d7de; --wn-surface:#ffffff;
     --wn-radius:8px; --wn-font:-apple-system, "Segoe UI", Roboto, sans-serif;
@@ -231,7 +354,7 @@
   }
   /* Phone (~360px): nav groups stack one-per-row as full-width accordions and
      every nav item / dropdown menu item is a comfortable tap target, so the
-     whole navigation reads + works on a phone (REQUIREMENTS §26d responsive nav).
+     whole navigation reads + works on a phone (§26d responsive nav).
      The status box wraps under the groups instead of being squeezed off-screen. */
   @media (max-width:560px) {
     body.js-nav-grouped #navGroups { padding:0 4px; }
@@ -296,7 +419,7 @@
   .pill.E { background:#0969da; color:#fff; }
   .pill.A { background:#9a6700; color:#fff; }
   .empty { color:#57606a; font-style:italic; }
-  /* ---- In-context guidance + consistent panel states (REQUIREMENTS §28d) ----
+  /* ---- In-context guidance + consistent panel states (§28d) ----
      A thin, consistent UX layer applied across every tab: a collapsible
      "what-this-is + how-to" guide banner, and uniform loading / empty / error
      renderings so a panel is never blank and never shows a raw error. Behaviour
@@ -1471,7 +1594,27 @@
   table[data-lm-key] th[data-lm-sort="asc"]::after { content:" \25B2"; font-size:9px; color:#0969da; }
   table[data-lm-key] th[data-lm-sort="desc"]::after { content:" \25BC"; font-size:9px; color:#0969da; }
   /* ===== lane listmenu end ===== */
+  /* ===== BRAND-2.5 the dark theme's tokens (PIM_THEME, first script of this page, maps the light colours to them) ===== */
+  html[data-theme="dark"] {
+    color-scheme:dark;
+    --pt-page:#0d1117; --pt-card:#161b22; --pt-alt:#1c2230; --pt-strong:#262c36; --pt-field:#21262d;
+    --pt-border:#30363d; --pt-field-line:#6e7681;
+    --pt-text:#e6edf3; --pt-heading:#f0f6fc; --pt-muted:#9198a1; --pt-accent:#4493f8; --pt-accent-fill:#1f6feb; --pt-link:#79b8ff;
+    --pt-danger:#ff8a80; --pt-warning:#f0b84a; --pt-good:#5fd08f; --pt-orange:#f0a35e; --pt-purple:#c9a6ff; --pt-teal:#56c8d0; --pt-pink:#f778ba;
+    --pt-danger-bg:#3a1717; --pt-warning-bg:#33280f; --pt-good-bg:#12301f; --pt-info-bg:#12283f; --pt-purple-bg:#271b3a; --pt-teal-bg:#0f2e33;
+    --pt-danger-line:#6b2b2b; --pt-warning-line:#6b4a1f; --pt-good-line:#23593a;
+  }
+  html[data-theme="dark"], html[data-theme="dark"] body { background:var(--pt-page); }
+  html[data-theme="dark"] input:not([type=checkbox]):not([type=radio]):not(:disabled), html[data-theme="dark"] select:not(:disabled),
+  html[data-theme="dark"] textarea:not(:disabled) { background-color:var(--pt-field) !important; color:var(--pt-text); border-color:var(--pt-field-line) !important; }
+  html[data-theme="dark"] ::placeholder { color:var(--pt-muted); opacity:1; }
+  html[data-theme="dark"] .pim-wn-new { background:#4493F8; border-color:#4493F8; }
+  html[data-theme="dark"] #pimDemoDataMark { background:var(--pt-card) !important; }
+  #signOutLink { color:#ffffff; text-decoration:underline; margin-left:8px; }
+  html[data-theme="dark"] #signOutLink { color:#ffffff; }
+  /* ===== BRAND-2.5 end ===== */
 </style>
+<script>try { PIM_THEME.start(); } catch (e) { /* the light page stays */ }</script>
 </head>
 <body>
 <div id="app">
@@ -1491,7 +1634,7 @@
         <span class="brand-cap">Environment</span>
         <span class="brand-val"><b id="envNameBadge"></b></span>
       </div>
-      <!-- Global search (REQUIREMENTS §26a): one box that finds any person, group,
+      <!-- Global search (§26a): one box that finds any person, group,
            role, scope or tag across the live delegation model and jumps to it.
            Engine-backed via GET /api/search. Results render in a dropdown below. -->
       <div id="globalSearchGroup" class="brand-group" title="Search people / groups / roles / scopes / tags" style="position:relative">
@@ -1526,10 +1669,21 @@
         <span class="brand-cap" id="instanceLabel">Instance</span>
         <select id="instancePick" title="Switch tenant instance"></select>
       </div>
+      <!-- BRAND-2.5: the theme switcher (PIM_THEME, the first script of this page). -->
+      <div id="themeGroup" class="brand-group" title="Theme: Auto follows your operating system">
+        <span class="brand-cap">Theme</span>
+        <select id="themePick" aria-label="Theme" style="font-size:12px;"><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
+      </div>
+      <!-- BRAND-2.2: the signed-in user and Sign out, last. Hidden on the read-only page (nobody is signed in); the link is
+           hidden where no hosting sign-in is in front (a local Manager). Filled from PIM_ROLE_BOOT. -->
+      <div id="signedInGroup" class="brand-group" style="display:none">
+        <span class="brand-cap">Signed in</span>
+        <span class="brand-val"><b id="signedInName"></b><a id="signOutLink" href="#" style="display:none">Sign out</a></span>
+      </div>
     </div>
   </div>
 
-  <!-- =========== Consolidated CISO-friendly navigation (REQUIREMENTS §26d) ===========
+  <!-- =========== Consolidated CISO-friendly navigation (§26d) ===========
        A small set of named menu GROUPS, built at boot from NAV_GROUPS by
        buildNavGroups(). Each group opens a collapsible dropdown of the original
        tabs; selecting an item calls switchTab() so every existing engine-backed
@@ -1620,7 +1774,7 @@
            difference), drop the duplicate source, and show the signed-in role instead. -->
       mode: <b id="modeLabel"></b>
       &nbsp;|&nbsp; you: <b id="whoRole" title=""></b>
-      &nbsp;|&nbsp; <label title="How numbers are shown in this browser (BRAND-2.6). Dates stay ISO; exports stay machine format.">numbers: <select id="numFmtSel" style="font-size:11px;padding:0 2px;"></select></label>
+      &nbsp;|&nbsp; <label title="How numbers are shown for you (dates stay ISO; exports stay machine format)">Number format: <select id="numFmtSel" style="font-size:11px;padding:0 2px;"></select></label>
       <b id="src" hidden></b>
     </div>
   </div>
@@ -2009,7 +2163,7 @@
   </div>
 
   <!-- =========== Reports tab ("Who can do what" + reverse) =========== -->
-  <!-- REQUIREMENTS §26a. Forward: pick a person -> everything they can reach,
+  <!-- §26a. Forward: pick a person -> everything they can reach,
        with the activation path. Reverse: pick a role -> who can activate it.
        Engine-backed via /api/access-report/who-can + /who-has (Build-PimGraphData
        -> the live delegation model). Printable + exportable (CSV / print). -->
@@ -2280,7 +2434,7 @@
     <!-- Workload delegation: bind PIM groups to workload RBAC roles
          (Defender XDR, Intune, ...) -- stages rows into
          PIM-Assignments-Workloads; the engine applies them via the
-         connector framework (docs/WORKLOAD-CONNECTORS.md). -->
+         connector framework. -->
     <div id="wlPanel" style="flex:0 0 auto; padding:8px 12px; border-bottom:1px solid #d0d7de; background:#ffffff; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
       <span style="font-size:11px; text-transform:uppercase; letter-spacing:.5px; color:#0969da; font-weight:600;">Workload delegation</span>
       <select id="wlWorkload" style="min-width:220px;"><option value="">(pick workload)</option></select>
@@ -2296,7 +2450,7 @@
         <button type="button" id="revViewGraph" data-view="graph" aria-pressed="true" title="Draw the live delegations like the Access map: people, the groups they are in, what those include, and the roles they reach">Graph view</button>
         <button type="button" id="revViewList" data-view="list" aria-pressed="false" title="Show the live delegations as a table">List view</button>
       </span>
-      <button id="revBtnRefresh" class="primary" title="Queues the engine's active-assignments-snapshot job (it starts within ~5 min). PIM Manager itself never reads the tenant here: the page shows the stored read and never waits. Disabled while a read is already queued or running.">Refresh now</button>
+      <button id="revBtnRefresh" class="primary" title="Queues the engine's active-assignments-snapshot job. PIM Manager itself never reads the tenant here: the page shows the stored read and never waits. Disabled while a read is already queued or running.">Refresh now</button>
       <!-- §100.47 (a): said next to the button while a read is already queued / running, so Refresh is never pressed twice. -->
       <span id="revRefreshNote" class="rev-refresh-note" role="status" aria-live="polite" style="display:none;"></span>
       <!-- BUG-97: the counts start as an EM DASH, never 0. This load takes 5-10s, and a
@@ -2446,6 +2600,8 @@
   const PIM_TOKEN = document.querySelector('meta[name=pim-token]').content;
   const PIM_MODE  = document.querySelector('meta[name=pim-mode]').content;  // 'server' | 'static'
 
+  pimShortVersionBadge();   // PUB-8: the header names the minor; the full version is its tooltip
+
   // pendingChanges keyed by csv base name -> { rows: [...], baseline: [...], header: [...], deletes: Set<rowIdx> }
   // Only present once a CSV has been touched in the grid or via a graph-delete action.
   const pendingChanges = {};
@@ -2528,7 +2684,7 @@
   }
 
   // ===================================================================
-  // Supported substitution tokens for the naming-pattern fields (REQUIREMENTS §11
+  // Supported substitution tokens for the naming-pattern fields (§11
   // "GUI must SHOW the supported variables/tokens"). This list is the AUTHORITATIVE
   // mirror of the engine resolver -- it MUST match the tokens that
   // engine/_shared/PIM-Naming.ps1 actually expands via Expand-PimNamePattern
@@ -2566,7 +2722,7 @@
     { token: '{Domain}',     meaning: 'Domain code of a permission group (ID / RES / DAT).', example: 'ID', group: 'Resource group' }
   ];
 
-  // Build a supported-tokens legend/picker (REQUIREMENTS §11). Progressive
+  // Build a supported-tokens legend/picker (§11). Progressive
   // enhancement: the legend is plain static HTML (visible + readable with JS off);
   // the click-to-insert chip carries data-* attributes that a delegated click
   // handler (wired once, JS-only) uses to insert the token at the caret of the
@@ -2689,6 +2845,8 @@
     // .custom naming-conventions file.
     return /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
   })();
+  // ENGINE-START-EXPLAINED-1: the one text for how soon the engine starts (= Get-PimEngineStartsWithin, engine/_shared/PIM-Wake.ps1)
+  const PIM_ENGINE_STARTS = 'usually within a minute, at most about 5 minutes';
   const PIM_GROUP_TAG_HINT = 'Expected shape: alphanumeric tag, optionally suffixed with -L<0-9>-T<0-2>-<CP|WDP|MP|APP|USER>-<ID|RES|DAT>[-S_AD] for permission groups (overridable via PIM_NAMING.PimGroupTagRegex).';
 
   // 🔴 BUG-206 / BUG-209 -- A GROUP NAME COMES FROM THE CONFIGURED PimGroupPattern, NOT A HARD-CODED 'PIM-'.
@@ -2850,8 +3008,28 @@
     el.textContent = role;
     // Reader is the FAIL-CLOSED answer on a hosted deployment, so it is the one worth colouring:
     // it means "nobody granted you", not "something is broken", and the title says where to look.
-    if (role === 'Reader' || role === 'unknown') { el.style.color = '#ffd8a8'; }
+    if (role === 'Reader' || role === 'unknown') { el.style.color = '#9a6700'; }
     el.title = (who ? who + ' — ' : '') + (src ? 'role from ' + src : 'Manager role');
+  })();
+  // BRAND-2.2 + 2.5: who is signed in, Sign out, and the theme switcher. The server sends signOutUrl only when the hosting
+  // sign-in (Easy Auth) is in front of this Manager: its own logout route ends that session and Microsoft's. No such sign-in
+  // (a local Manager) = no link. Only that one same-site path is ever used.
+  (function () {
+    const boot = window.PIM_ROLE_BOOT || {};
+    const group = document.getElementById('signedInGroup'), name = document.getElementById('signedInName'), link = document.getElementById('signOutLink');
+    if (group && name && link) {
+      const who = isStatic ? '' : String(boot.identity || '').trim();
+      name.textContent = who;
+      group.style.display = who ? '' : 'none';
+      const out = who && boot.signOutUrl === '/.auth/logout';
+      if (out) { link.setAttribute('href', '/.auth/logout'); }
+      link.style.display = out ? '' : 'none';
+    }
+    const pick = document.getElementById('themePick');
+    if (pick && window.PIM_THEME) {
+      pick.value = window.PIM_THEME.choice();
+      pick.addEventListener('change', () => window.PIM_THEME.set(pick.value));
+    }
   })();
   // FRESH-STORE BOOTSTRAP BANNER (SQL-only access). There is no implicit SuperAdmin any more: a
   // store with no SQL ManagerAccess and no PIM_SuperAdmins/PIM_Admins makes EVERY sign-in a Reader.
@@ -2871,12 +3049,34 @@
       'or set <code>PIM_SuperAdmins</code> to your identity and restart the Manager.';
     bar.parentElement.insertBefore(div, bar.nextSibling);
   })();
+  // NO-SUPERADMIN-1 (3.1.99): access is configured, but nobody can be SuperAdmin (the server says so, only when it could read both
+  // sources). Everybody sees what to do -- "ask a SuperAdmin" would send them to nobody.
+  (function () {
+    const boot = window.PIM_ROLE_BOOT && window.PIM_ROLE_BOOT.accessBootstrap;
+    if (!boot || boot.noSuperAdmin !== true) { return; }
+    const anchor = document.getElementById('tabRight');
+    const bar = anchor && anchor.parentElement;
+    if (!bar || !bar.parentElement || document.getElementById('noSuperAdminBanner')) { return; }
+    const n = Number(boot.settingNames) || 0;
+    const div = document.createElement('div');
+    div.id = 'noSuperAdminBanner';
+    div.setAttribute('role', 'alert');
+    div.style.cssText = 'margin:6px 12px;padding:8px 12px;border:1px solid #d4a72c;border-left:4px solid #bf8700;border-radius:6px;background:#fff8c5;color:#24292f;font-size:12.5px;';
+    div.innerHTML = '<b>Nobody is SuperAdmin in PIM Manager right now.</b> Until somebody is, nobody can give out roles or approve requests. ' +
+      (n > 0
+        ? 'This installation names ' + (n === 1 ? 'one person' : n + ' people') + ' as SuperAdmin, but PIM Manager has not found ' + (n === 1 ? 'that person' : 'any of them') + ' in your directory. ' +
+          'Check the setting <code>PIM_SuperAdmins</code> on the PIM Manager container app: each name must be the full sign-in name of the person. PIM Manager looks them up again at the next update, normally at night. Or run'
+        : 'Run') +
+      ' the installer again: the person who runs it becomes SuperAdmin.';
+    bar.parentElement.insertBefore(div, bar.nextSibling);
+  })();
   // SIGNIN-SWITCH (3.1.26): signed in, but nobody gave THIS account a role (the server says noGrant). One calm line and a
   // link that signs out of Microsoft's sign-in and back in, where the account picker lets the person choose another account.
   // Not shown on a fresh store (the bootstrap banner above says what to do there). The link is a fixed same-site path.
   (function () {
     const boot = window.PIM_ROLE_BOOT || {};
     if (!boot.noGrant || (boot.accessBootstrap && boot.accessBootstrap.configured === false)) { return; }
+    if (boot.accessBootstrap && boot.accessBootstrap.noSuperAdmin === true) { return; }   // the banner above says what to do
     const anchor = document.getElementById('tabRight');
     const bar = anchor && anchor.parentElement;
     if (!bar || !bar.parentElement || document.getElementById('noAccessBanner')) { return; }
@@ -2963,7 +3163,7 @@
   });
 
   // ===================================================================
-  // CISO-friendly consolidated navigation (REQUIREMENTS §26d)
+  // CISO-friendly consolidated navigation (§26d)
   // -------------------------------------------------------------------
   // The Manager grew to ~20 flat top-level tabs. NAV_GROUPS folds them into a
   // small set of named menu groups a CISO understands, WITHOUT removing any
@@ -2973,7 +3173,7 @@
   // additive, reversible information-architecture overlay.
   //
   // *** PROPOSAL: these group names are pending operator sign-off (the agreed
-  //     names were lost). Rename here + in REQUIREMENTS §26d once confirmed. ***
+  //     names were lost). Rename here + in §26d once confirmed. ***
   //
   // Every entry's `tab` MUST exist as a .tab[data-tab] in #tabs or buildNavGroups
   // drops it AND records it (a missing-tab is surfaced to the alignment check
@@ -3821,7 +4021,7 @@
   }
 
   // ===================================================================
-  // In-context guidance + consistent panel states (REQUIREMENTS §28d).
+  // In-context guidance + consistent panel states (§28d).
   // A thin, consistent UX layer over the existing tabs -- it changes NO
   // behaviour and calls NO endpoints. switchTab() prepends a collapsible
   // "what this is + how to use it" banner (TAB_GUIDANCE) into each panel,
@@ -3865,13 +4065,13 @@
     // REQ-N / REQ-O (managing tenant only)
     msptenants:  { title: 'What this is & how to use it', what: 'The managed tenants this managing tenant replicates to &mdash; name, tenant id, the managing tenant&rsquo;s copy of each tenant&rsquo;s ring, and the tags a replication Target names.', how: ['Edit a row or register a new tenant (SuperAdmin); every save is audited, read back and requests a publish.', 'The ring is only the managing tenant&rsquo;s copy: each managed tenant&rsquo;s own ring decides what its pull accepts.'] },
     replication: { title: 'What this is & how to use it', what: 'Every replicable admin, membership, group, nesting and binding on this managing tenant, and which managed tenants it reaches &mdash; computed on the server by the same plan every tenant runs.', how: ['Pick a tenant to see what it gets, a kind to narrow the list, or show only rows that reach no tenant.', 'Change a row&rsquo;s Replicate / Ring / Target in its wizard or the records grid; Recompute runs the plan again.'] },
-    jobs:        { title: 'What this is & how to use it', what: 'The scheduler job registry and recent runs.', how: ['In-progress jobs sort to the top; open Logs on any row.', '<b>Run now</b> (Admin) starts a job on demand: an engine job is queued for the scheduler and the engine job is started, so it runs in about a minute &mdash; the Manager never runs the engine itself.'] },
+    jobs:        { title: 'What this is & how to use it', what: 'The scheduler job registry and recent runs.', how: ['In-progress jobs sort to the top; open Logs on any row.', '<b>Run now</b> (Admin) starts a job on demand: an engine job is queued and the engine starts ' + PIM_ENGINE_STARTS + ' &mdash; the Manager never runs the engine itself.'] },
     settings:    { title: 'What this is & how to use it', what: 'Admin settings &mdash; naming conventions, imports, AD OU placement and platform options.', how: ['Edit a card and Save; imports pull from Entra or a CSV. Changes persist to the store the engine reads.'] },
     envreport:   { title: 'What this is & how to use it', what: 'System Documentation &mdash; the architecture and security report of THIS environment, read live: every identity by name and id, its permissions marked expected / missing / extra against what PIM Manager declares, the Azure resources and their network exposure, features, data flows, change history and findings with the fix.', how: ['Export PDF prints the report (choose Save as PDF, A4, background graphics on); Export JSON downloads the same data for an audit or a diff.', 'Whatever this Manager may not read is marked not readable, with the reason -- grant it read access and press Read again.', 'Confidential: names and ids only, never a secret value. Admin and SuperAdmin only.'] },
     apiref:      { title: 'What this is & how to use it', what: 'The API and MCP reference of the version that runs here &mdash; every API route and MCP tool your PIM Manager role may call, read from this version&rsquo;s own code.', how: ['Type in the filter to find a route or a tool; the role column says what each needs.', 'A route with no role check of its own is open to every signed-in role; the route still checks the item you ask about.', 'The routine part of this reference is published on invardia.com.'] },
     support:     { title: 'What this is & how to use it', what: 'Support &mdash; version and tenant context, plus a pre-filled issue template.', how: ['No tenant connection needed; use it to file an issue with the context already filled in.'] },
     // SEC-IMAGE-OVERVIEW-1
-    secimagereleases: { title: 'What this is & how to use it', what: 'Security image release overview &mdash; PIM&rsquo;s own security image releases (image-only base-image patches), as Invardia recorded them: when each was detected, when work started, the first time it reached ring 0, 1, 2 and 3, and the hours between those steps.', how: ['Pick the period: 7, 30, 90 or 365 days. Read again asks Invardia once more (otherwise the answer is kept for 5 minutes).', 'A time Invardia did not record shows <b>not recorded</b>. The hours between two steps are shown only when both times are recorded &mdash; never a guess.', 'A row without a version was detected but has no release yet. <b>In progress</b> = still on its way through the rings; <b>Replaced</b> = a newer security release replaced it before ring 3.', 'Read-only. The PIM Manager server asks Invardia with this installation&rsquo;s install key; the key never reaches this page.'] },
+    secimagereleases: { title: 'What this is & how to use it', what: 'Security image release overview &mdash; PIM&rsquo;s own security image releases (image-only base-image patches), as Invardia recorded them: when each was detected, when work started, the first time it reached ring 0, 1, 2 and 3, and the hours between those steps.', how: ['Pick the period: 7, 30, 90 or 365 days. Read again asks Invardia once more (otherwise the answer is kept for 5 minutes).', 'A time Invardia did not record shows <b>not recorded</b>. The hours between two steps are shown only when both times are recorded &mdash; never a guess.', 'The times are for PIM Manager Pro; the line <b>Community</b> under a ring is the same update for the Community edition.', 'An update of Microsoft&rsquo;s image is named by Microsoft and its day. <b>Detected, no release yet</b> = found, not released yet. <b>In progress</b> = still on its way through the rings; <b>Replaced</b> = a newer security release replaced it before ring 3.', 'Read-only. The PIM Manager server asks Invardia with this installation&rsquo;s install key; the key never reaches this page.'] },
     // PIM 100.93
     policysettings: { title: 'What this is & how to use it', what: 'Policy settings &mdash; every policy setting of your tenant, per policy type. PIM Manager never changes a policy on its own: you choose per setting between Microsoft default, PIM Manager recommendation and Keep current.', how: ['Each button shows its own value. Choose, then press <b>Save choices</b> (SuperAdmin) &mdash; nothing is sent before that.', 'Saving changes nothing in your tenant yet: the next policy run plans the change and holds it until a SuperAdmin approves it on Approvals. The same person may approve, as a second step.', 'The quick-selection buttons set every setting at once, after you type the word <b>confirm</b>.'] }
   };
@@ -4623,7 +4823,7 @@
     h += lbl('RFA PIN e-mail',
       '<input class="acctEditFldTop" data-k="contactEmail" type="email" value="' + esc(a.contactEmail || '') + '" placeholder="(the forwarding address)" style="width:230px;">' +
       '<div style="color:#57606a;font-size:10.5px;max-width:240px;">Where the one-time PIN for the RFA portal is sent. Leave blank to use the mail forwarding address. Without either, the account cannot use the portal.</div>');
-    // REQUIREMENTS 68.6 row 35 -- MSP downlink, defined on the admin: sync on/off (ManagementMode),
+    // PIM 68.6 row 35 -- MSP downlink, defined on the admin: sync on/off (ManagementMode),
     // which managed tenants (Ring: 0 dev, 1 test, 2 broad -- §77.20; tags are set on the ring, not here).
     // Only on the managing tenant (operator 2026-09-15): in Single mode there are no managed tenants, and a managed tenant never
     // edits what the managing tenant sends. The server refuses these fields off the managing tenant as well.
@@ -5085,7 +5285,7 @@
 
   function wireAccountGrid(container) {
     try { deptOptions(); } catch (_) { }   // warm the department list before anyone presses Edit
-    const rf = document.getElementById('acctRefresh'); if (rf) rf.onclick = () => renderAccounts();
+    pimReadAgain('acctRefresh', () => renderAccounts());
     // §62.8 -- the per-admin inline editor, in the grid where the admin actually lives.
     const topRow = (upn) => document.getElementById('acctEditTop-' + upn);
     container.querySelectorAll('.acctEditTop').forEach(b => {
@@ -5448,7 +5648,7 @@
       h += stateEmpty('No Entra admin accounts',
                       'Every Entra admin account appears here once it exists (AD-only admins cannot hold a TAP).');
       body.innerHTML = h;
-      const rf = document.getElementById('tapRefresh'); if (rf) rf.onclick = () => renderAccounts();
+      pimReadAgain('tapRefresh', () => renderAccounts());
       return;
     }
 
@@ -5499,7 +5699,7 @@
     h += '<div id="tapMsg" style="margin-top:10px;font-size:12px;"></div>';
     body.innerHTML = h;
 
-    const rf = document.getElementById('tapRefresh'); if (rf) rf.onclick = () => renderAccounts();
+    pimReadAgain('tapRefresh', () => renderAccounts());
     body.querySelectorAll('.tapCheckBtn').forEach(b => { b.onclick = () => checkAdminTap(b.dataset.upn); });
     body.querySelectorAll('.tapResetBtn').forEach(b => { b.onclick = () => resetAdminTap(b.dataset.upn); });
   }
@@ -5582,7 +5782,7 @@
     }
   }
   // ===================================================================
-  // Home / Overview tab (landing) -- REQUIREMENTS §26a/§27 H2.
+  // Home / Overview tab (landing) -- §26a/§27 H2.
   // "What needs my attention" over the live engine/validator/scheduler/audit
   // sources via /api/home (fast) + /api/home?include=heavy (live). Every tile is
   // real-data-or-honest-empty and links to the tab that owns its detail. No tile
@@ -5601,6 +5801,12 @@
     // already carries a zone: trailing Z, or a +hh:mm / -hh:mm offset after the time part
     if (/[zZ]$/.test(s) || /T.*[+\-]\d{2}:?\d{2}$/.test(s)) return s;
     return s + 'Z';
+  }
+  // YEAR-END-ORDER-1 (3.1.97): a time as a number to SORT by. The server sends some times as ISO text and some as MM/dd/yyyy text;
+  // compared as text, 12/31/2026 is "newer" than 01/01/2027. No time or not readable = 0 (the oldest).
+  function pimTimeKey(v) {
+    const n = new Date(pimAsUtc(v)).getTime();
+    return isNaN(n) ? 0 : n;
   }
   // COVERAGE-AFTER-COMMIT-1 (owner 2026-11-16, "and these gaps are old"): the coverage attention line says how old the report
   // is once it is older than 1 hour -- ' (computed 7 h ago)' / ' (computed 3 days ago)'; a fresh, missing or unreadable
@@ -5627,13 +5833,22 @@
     return rel + ' (' + fmtTime(d) + ')';
   }
   // BRAND-2.6 (framework, operator 2026-10-04): every number a PERSON reads follows the VIEWER's regional format -- ONE
-  // formatter, Intl.NumberFormat with the chosen locale. The choice is per browser (the status line's "numbers" picker);
+  // formatter, Intl.NumberFormat with the chosen locale. The choice is per browser (the status line's "Number format" picker);
   // Automatic = the browser language (an English browser on a Danish-region PC says en-US, so the explicit choice exists).
   // Dates stay ISO; CSV / JSON exports and APIs stay invariant.
   const PIM_NUMFMT_KEY = 'pimNumberFormat';
-  const PIM_NUMFMT_CHOICES = [['auto', 'Automatic'], ['da-DK', 'Danish 1.234,5'], ['en-US', 'English US 1,234.5'], ['en-GB', 'English UK 1,234.5'], ['de-DE', 'German 1.234,5']];
-  function pimNumberChoice() { let v = ''; try { v = localStorage.getItem(PIM_NUMFMT_KEY) || ''; } catch (_) { } return PIM_NUMFMT_CHOICES.some(c => c[0] === v) ? v : 'auto'; }
-  function pimNumberLocale() { const c = pimNumberChoice(); if (c !== 'auto') return c; try { return (navigator.languages && navigator.languages[0]) || navigator.language || 'en-US'; } catch (_) { return 'en-US'; } }
+  // The select's first entry, "Default for this install", is what a person has who never chose: the admin-wide default
+  // (Settings > Naming & accounts > Number format, pim.Settings 'NumberFormatDefault', sent with the page), else Automatic.
+  const PIM_NUMFMT_CHOICES = [['auto', 'Automatic'], ['da-DK', 'Danish (1.234,5)'], ['en-US', 'English US (1,234.5)'], ['en-GB', 'English UK (1,234.5)'], ['de-DE', 'German (1.234,5)']];
+  let pimNumberDefault = String((window.PIM_ROLE_BOOT && window.PIM_ROLE_BOOT.numberFormatDefault) || 'auto');
+  function pimNumberKnown(v) { return PIM_NUMFMT_CHOICES.some(c => c[0] === v); }
+  function pimNumberChoice() { let v = ''; try { v = localStorage.getItem(PIM_NUMFMT_KEY) || ''; } catch (_) { } return pimNumberKnown(v) ? v : 'default'; }
+  function pimNumberLocale() {
+    let c = pimNumberChoice();
+    if (c === 'default') c = pimNumberKnown(pimNumberDefault) ? pimNumberDefault : 'auto';
+    if (c !== 'auto') return c;
+    try { return (navigator.languages && navigator.languages[0]) || navigator.language || 'en-US'; } catch (_) { return 'en-US'; }
+  }
   function fmtNum(n, opts) {
     if (n === null || n === undefined || n === '') return '';
     const x = Number(n);
@@ -5702,7 +5917,7 @@
     const sel = document.getElementById('numFmtSel');
     if (!sel || sel.dataset.wired) return;
     sel.dataset.wired = '1';
-    sel.innerHTML = PIM_NUMFMT_CHOICES.map(c => '<option value="' + c[0] + '"' + (c[0] === pimNumberChoice() ? ' selected' : '') + '>' + c[1] + '</option>').join('');
+    sel.innerHTML = [['default', 'Default for this install']].concat(PIM_NUMFMT_CHOICES).map(c => '<option value="' + c[0] + '"' + (c[0] === pimNumberChoice() ? ' selected' : '') + '>' + c[1] + '</option>').join('');
     sel.addEventListener('change', () => {
       try { localStorage.setItem(PIM_NUMFMT_KEY, sel.value); } catch (_) { }
       const act = document.querySelector('#tabs .tab.active');
@@ -5830,7 +6045,7 @@
       '</div>';
   }
 
-  // "What needs my attention" call-out (REQUIREMENTS §26a). Renders the prioritized
+  // "What needs my attention" call-out (§26a). Renders the prioritized
   // list collected from the tiles (red first, then amber); each row deep-links to the
   // owning tab. When nothing needs attention it renders an honest all-clear state
   // (never a blank or dead panel).
@@ -5881,7 +6096,7 @@
     return '<div class="homeGetSupport" style="margin-top:8px;padding-top:6px;border-top:1px solid #eaeef2;font-size:12px;color:#57606a;">Stuck on one of these? ' + getSupportBtnHtml(ctx) + '</div>';
   }
 
-  // Tier / plane legend (REQUIREMENTS §26d / trustworthy-when-sparse). Plain-language
+  // Tier / plane legend (§26d / trustworthy-when-sparse). Plain-language
   // key for the L0-L9 levels and the CP/MP/WDP planes the estate is organized by, so a
   // sparse Home tab is still understandable. Static content (no data dependency).
   // LEVELS-L9 (2026-10-22): L0-L9, the Azure levels following the CAF management-group layer (pimAzureScopeLevel).
@@ -5908,7 +6123,7 @@
       '</div></details>';
   }
 
-  // 🔴 PERMISSION HEALTH BANNER + "Verify permissions" button (REQUIREMENTS §63.6).
+  // 🔴 PERMISSION HEALTH BANNER + "Verify permissions" button (§63.6).
   // Operator, 2026-09-12: *"i need to be informed immediately in the portal of this critical issue.
   // this is a disater that core functionality is not working due to lack of permissions"*.
   // 🪤 It reports THREE independent grant models, because PIM uses three and they fail separately:
@@ -5997,6 +6212,11 @@
     // text around the block (permFixHint), never as comment lines inside it.
     return pimSupportCmd('Grant-PimEnginePermissions', [cmd]);
   }
+  // ENGINE-PATH-KNOWN-1 (3.1.99): the check ran but could not read the engine's rights, and the last update run found nothing
+  // missing either -- "could not be checked", never "all held" and never "missing".
+  function permNotChecked(d) {
+    return !!(d && d.checkDone === false && !(d.missingRequired || []).filter(m => m && typeof m === 'object').length);
+  }
   async function loadPermissionHealth(userAsked) {
     const el = document.getElementById('homePermBanner');
     if (!el) return;
@@ -6010,8 +6230,8 @@
       el.innerHTML = '<div style="border:1px solid #d4a72c;background:#fff8c5;border-radius:6px;padding:10px 12px;font-size:12px;">' +
         '<b>Permissions could not be checked.</b> ' + escapeHtml(e.message) +
         ' <button id="permVerifyBtn" style="margin-left:8px;font-size:12px;">Verify permissions</button></div>';
-      const b0 = document.getElementById('permVerifyBtn'); if (b0) b0.onclick = () => loadPermissionHealth(true);
-      return;
+      pimReadAgain('permVerifyBtn', () => loadPermissionHealth(true));
+      return false;
     }
     const sev = String(d.severity || 'ok');
     const tone = sev === 'error' ? { bg:'#ffebe9', bd:'#cf222e', fg:'#82071e' }
@@ -6057,10 +6277,9 @@
     // When the check could not run (no object id, no roles read, no Azure answer) the facts line used to print
     // "0 Graph role(s). Azure role management: NO. Mail sender: not configured" -- three findings nobody made.
     // Say what is true instead: nothing was checked.
-    const unchecked = !d.objectId && !d.grantedCount && d.azureOk == null;
+    const unchecked = permNotChecked(d) || (!d.objectId && !d.grantedCount && d.azureOk == null);
     if (unchecked) {
-      inner += '<div style="margin-top:6px;font-size:11px;color:#57606a;">Nothing below was checked: the identity\'s ' +
-               'permissions could not be read. Press <b>Verify permissions</b> to try again.</div>';
+      inner += '<div style="margin-top:6px;font-size:11px;color:#57606a;">Press <b>Verify permissions</b> to run the check again.</div>';
     } else {
       inner += '<div style="margin-top:6px;font-size:11px;color:#57606a;">Identity checked: <b>' + escapeHtml(d.identity || '') +
                '</b> (object id <code>' + escapeHtml(d.objectId || '') + '</code>) &mdash; ' + escapeHtml(String(d.grantedCount || 0)) +
@@ -6069,8 +6288,7 @@
     }
     inner += '</div><button id="permVerifyBtn" style="font-size:12px;white-space:nowrap;">Verify permissions</button></div>';
     el.innerHTML = '<div style="border:1px solid ' + tone.bd + ';background:' + tone.bg + ';border-radius:6px;padding:10px 12px;font-size:12px;">' + inner + '</div>';
-    const b = document.getElementById('permVerifyBtn');
-    if (b) b.onclick = () => loadPermissionHealth(true);
+    pimReadAgain('permVerifyBtn', () => loadPermissionHealth(true));
     const cp = document.getElementById('permFixCopy');
     if (cp) cp.onclick = async () => {
       const txt = (document.getElementById('permFixScript') || {}).textContent || '';
@@ -6094,7 +6312,7 @@
     try { d = await api('GET', '/api/home'); }
     catch (e) { body.innerHTML = stateError('Failed to load overview', e.message); return; }
     const t = (d && d.tiles) || {};
-    // "What needs my attention" call-out (REQUIREMENTS §26a). Each entry is sourced
+    // "What needs my attention" call-out (§26a). Each entry is sourced
     // from the SAME tile data below (no separate/duplicate source) so the call-out can
     // never disagree with the tiles. { sev:'red'|'amber', text, tab }.
     const attnItems = [];
@@ -6156,9 +6374,9 @@
       if (j.heldCount > 0 && j.policyHoldCount !== 0) { homeAddAttn('amber', j.heldCount + ' job(s) NEED APPROVAL (a safety breaker held a change set): ' + esc((j.heldJobs || []).map(f => f.name).slice(0, 3).join(', ')) + ' -- a SuperAdmin approves it on Approvals', 'approvals'); }
       if (j.skippedCount > 0) { homeAddAttn('info', j.skippedCount + ' job(s) not scheduled on this deployment (by design): ' + esc((j.skippedJobs || []).map(f => f.name).slice(0, 3).join(', ')), 'jobs'); }
       const lines = [];
-      if (j.lastRun) lines.push('Last: <b>' + esc(j.lastRun.name) + '</b> ' + (j.lastRun.ok ? '<span style="color:#1f883d">ok</span>' : (j.lastRun.status === 'throttled' && !j.lastRun.throttleStuck) ? '<span style="color:#9a6700" title="Microsoft throttled this run; it retries automatically">throttled -- retrying</span>' : '<span style="color:#cf222e">failed</span>') + ' ' + esc(homeFmtWhen(j.lastRun.whenUtc)));
+      if (j.lastRun) lines.push('Last: <b>' + esc(j.lastRun.name) + '</b> ' + (j.lastRun.ok ? '<span style="color:#1f883d">ok</span>' : (j.lastRun.status === 'throttled' && !j.lastRun.throttleStuck) ? '<span style="color:#9a6700" title="' + esc(pimRetryWords(j.lastRun).tip) + '">' + esc(pimRetryWords(j.lastRun).retrying) + '</span>' : '<span style="color:#cf222e">failed</span>') + ' ' + esc(homeFmtWhen(j.lastRun.whenUtc)));
       if (j.nextRun) lines.push('Next: <b>' + esc(j.nextRun.name) + '</b> ' + esc(homeFmtWhen(j.nextRun.whenUtc)) + (j.nextRun.synthesized ? ' (est.)' : ''));
-      // Drift (REQUIREMENTS §26b): the last engine reconcile applied changes -> the
+      // Drift (§26b): the last engine reconcile applied changes -> the
       // live estate had drifted from desired and was corrected; a clean delta = no drift.
       const dr = j.drift;
       if (dr && dr.ok) {
@@ -6405,7 +6623,7 @@
         const exAsOf = exAsOfM ? ('<span style="color:#57606a">as of ' + esc(fmtTime(ex.asOfUtc).slice(11)) +(ex.stale ? ' (stale)' : '') + '</span>') : '';
         if (ex.snapshotMissing) {
           exEl.innerHTML = homeTile({ title: 'Expiring access (14d)', value: '&mdash;', tone: 'neutral', tab: 'revoke',
-            sub: 'no snapshot yet', lines: [ex.refreshQueued ? 'queued &mdash; the scheduler builds it within ~5 min' : 'built by the scheduler job active-assignments-snapshot'] });
+            sub: 'no snapshot yet', lines: [ex.refreshQueued ? 'queued &mdash; the engine starts it ' + PIM_ENGINE_STARTS : 'built by the scheduler job active-assignments-snapshot'] });
         } else if (ex.ok === false) {
           exEl.innerHTML = homeTile({ title: 'Expiring access (14d)', value: 'n/a', tone: 'neutral', tab: 'revoke', sub: esc(ex.note || ex.error || 'unavailable'), lines: exAsOf ? [exAsOf] : [] });
         } else {
@@ -6486,6 +6704,8 @@
             esc(String(c.notAfter || '').substring(0, 10)) + (c.status === 'expired' ? ' (expired)' : ' (' + esc(String(c.daysLeft)) + ' days left)') + '</td>' +
         '</tr>').join('');
       parts.push('<table style="border-collapse:collapse; width:100%; font-size:12px;"><tr style="color:#57606a;"><td>Certificate</td><td>SHA-256 thumbprint</td><td>Expires</td></tr>' + rows + '</table>');
+      // CUSTOMER-TRUST-LAYER-1 v7 point 4: a root accepted with a weaker key -- the server's CT-GUI-WEAK text, word for word
+      (d.certs || []).filter(c => c && c.weak).forEach(c => parts.push('<div class="ctWeak" style="margin-top:6px; color:#9a6700;">' + esc(c.weak) + '</div>'));
       if ((d.notMounted || []).length) parts.push('<div style="margin-top:6px; color:#9a6700;">Set but not mounted on: ' + esc(d.notMounted.join(', ')) + '</div>');
       if (d.invalidBlocks) parts.push('<div style="margin-top:6px; color:#cf222e;">' + esc(String(d.invalidBlocks)) + ' part(s) of the stored certificate file could not be used.</div>');
     }
@@ -6499,8 +6719,7 @@
     const esc = escapeHtml;
 
     // --- live app context (no hard-coded values) ---
-    const versionEl = document.getElementById('versionBadge');
-    const version = (versionEl && versionEl.textContent || '').trim() || 'unknown';
+    const version = pimFullVersion() || 'unknown';
     const mode = (typeof PIM_MODE === 'string' && PIM_MODE) ? PIM_MODE : 'unknown';
     const role = (window.PIM_ROLE_BOOT && window.PIM_ROLE_BOOT.role) || '';
     const identity = (window.PIM_ROLE_BOOT && window.PIM_ROLE_BOOT.identity) || '';
@@ -6598,7 +6817,7 @@
           '<div style="color:#57606a; font-size:11px; margin-top:6px;">Share these with the developer privately (for example inside the sanitized diagnostics bundle) if they are needed.</div>' +
         '</div>' +
 
-        // Diagnostics card (REQUIREMENTS §28 [M9]): connectivity+permission self-check,
+        // Diagnostics card (§28 [M9]): connectivity+permission self-check,
         // health summary, and a sanitized downloadable bundle. Server-backed; in static
         // mode it explains it needs the running Manager.
         '<div id="supportDiag" style="border:1px solid #d0d7de; border-radius:8px; padding:16px; margin-bottom:18px; background:#fff;">' +
@@ -6662,13 +6881,13 @@
             '<td style="padding:3px 0; color:#57606a; vertical-align:top;">' + esc(c.hint || '') + '</td>' +
           '</tr>').join('');
         const h = d.health || {};
-        const lr = h.lastRun ? (esc(h.lastRun.name || '') + ' · ' + esc(fmtTime(h.lastRun.whenUtc)) + ' · ' + (h.lastRun.ok ? 'ok' : ((h.lastRun.status === 'throttled' && !h.lastRun.throttleStuck) ? 'throttled -- retrying' : 'FAILED'))) : '(no run recorded)';
+        const lr = h.lastRun ? (esc(h.lastRun.name || '') + ' · ' + esc(fmtTime(h.lastRun.whenUtc)) + ' · ' + (h.lastRun.ok ? 'ok' : ((h.lastRun.status === 'throttled' && !h.lastRun.throttleStuck) ? pimRetryWords(h.lastRun).retrying : 'FAILED'))) : '(no run recorded)';
         out.innerHTML =
           '<table style="border-collapse:collapse; width:100%; margin-bottom:12px;">' + checkRows + '</table>' +
           '<div style="border-top:1px solid #eaeef2; padding-top:10px; font-size:12px; color:#1a1a1a;">' +
             '<b>Health</b> — store: <b>' + esc(h.storeMode || '?') + '</b> · instance: <b>' + esc(h.instance || '?') + '</b> · ' +
             'tenant cache: <b>' + esc(h.cacheVerdict || '?') + '</b> · last run: ' + lr +
-          '</div>';
+          '</div><div class="pim-checked" role="status" style="margin-top:6px;font-size:12px;color:#57606a;">' + esc(pimCheckedText()) + '</div>';
       };
       if (dlBtn) dlBtn.onclick = async () => {
         const prev = dlBtn.textContent; dlBtn.disabled = true; dlBtn.textContent = 'Preparing…';
@@ -7711,7 +7930,7 @@
       </div>`;
     body.innerHTML = h;
     (document.getElementById('confTpl') || {}).onchange = (e) => { confSel = e.target.value; loadConfMatrix(); };
-    (document.getElementById('confReload') || {}).onclick = renderConformance;
+    pimReadAgain('confReload', () => renderConformance());
     const meta = tpls.find(t => t.templateId === confSel) || {};
     const appr = document.getElementById('confApprove');
     appr.style.display = meta.approved ? 'none' : '';
@@ -7727,7 +7946,7 @@
       if (go) confDeploy(false);
     };
     wireConfViewToggle();
-    loadConfMatrix();
+    return loadConfMatrix();   // false = the matrix could not be read (its error is on the page)
   }
 
   let confLastKeys = [];
@@ -7740,7 +7959,7 @@
     document.getElementById('confLog').textContent = '';
     let c;
     try { c = await api('GET', '/api/conformance?template=' + encodeURIComponent(confSel)); }
-    catch (e) { m.innerHTML = '<div style="color:#cf222e">' + esc(e.message) + '</div>'; return; }
+    catch (e) { m.innerHTML = '<div style="color:#cf222e">' + esc(e.message) + '</div>'; return false; }
     document.getElementById('confMeta').innerHTML = `workload <code>${esc(c.workload)}</code> · v${c.templateVersion} · <b style="color:${c.status==='approved'?'#116329':'#cf222e'}">${esc(c.status)}</b>` + (c.behind>0?` · <span title="The approved template has moved on this many versions since this tenant last had it applied. Deploy brings it up to date." style="border-bottom:1px dotted #57606a;cursor:help;">${c.behind} newer version${c.behind === 1 ? '' : 's'} approved</span>`:'');
     confLastKeys = c.keys || [];
     const col = { UpToDate:'#dafbe1;color:#116329', Gap:'#ffebe9;color:#cf222e', Exempt:'#eaeef2;color:#57606a', DriftExtra:'#fff1e5;color:#bc4c00', OutOfRing:'#f6f8fa;color:#8c959f' };
@@ -7796,7 +8015,7 @@
     loadExemptionRegister();
   }
 
-  // REQUIREMENTS [L2]: the active-exemptions register — every waiver for this
+  // [L2]: the active-exemptions register — every waiver for this
   // template with its state (Active / Expiring soon / Expired / Invalid), days
   // left and a Revoke button, so exemptions can be reviewed + ended instead of
   // accumulating invisibly until they self-lapse. Engine-backed:
@@ -7905,7 +8124,7 @@
   }
 
   // ===================================================================
-  // FLEET conformance (REQUIREMENTS [H8]) -- tenants x templates, behind-by-N,
+  // FLEET conformance ([H8]) -- tenants x templates, behind-by-N,
   // + ring-wide rollout view, so an MSP sees/drives template conformance across
   // the whole fleet from one place. Engine-backed: GET /api/conformance/fleet
   // (the matrix) and GET /api/conformance/ring-plan?template= (the ring waves).
@@ -8038,7 +8257,7 @@
   }
 
   // ===================================================================
-  // Operational-policy card (REQUIREMENTS [M7]) -- expiry defaults, MFA-on-
+  // Operational-policy card ([M7]) -- expiry defaults, MFA-on-
   // activation, connection-sanity. Loads + saves via
   // /api/settings/operational-policy. SuperAdmin edit. Host container
   // (#setOpPolicyBody) is laid out by renderSettings.
@@ -8254,7 +8473,7 @@
     }
     return '';
   }
-  // Framework DOCS/REQUIREMENTS.md §12.6 LICENCE-DIMENSION (owner 2026-10-08): Pro is Pro Business (the signed licence
+  // Framework §12.6 LICENCE-DIMENSION (owner 2026-10-08): Pro is Pro Business (the signed licence
   // carries `limits`, PIM reads `admins`) or Pro Enterprise (no limits). The SERVER decides (GET /api/license: dimension,
   // dimensionText, limits, usage.admins); the page only shows it and mirrors the cap -- the refusal of a NEW admin over
   // the cap is the server's (commit, staging, MCP).
@@ -8546,7 +8765,7 @@
         '<div style="margin-top:6px;"><button class="btn" id="licRegister">Register licence</button> <span id="licImportMsg" style="font-size:12px;"></span></div>' +
         '</div>';
     }
-    // REQUIREMENTS 100.81 (owner 2026-10-11): Set-PimLicense.ps1 is a published script, so d.command is the two lines every
+    // PIM 100.81 (owner 2026-10-11): Set-PimLicense.ps1 is a published script, so d.command is the two lines every
     // published script shows -- line 1 downloads it from Invardia, line 2 runs it (white-space:pre-wrap keeps them on
     // their own lines; Copy takes exactly those two). The doc link sits under the block, outside it (100.77).
     h += '<div style="margin-top:10px;font-size:12px;color:#57606a;">Or register it from PowerShell (a member of the store&rsquo;s SQL admin group signs in in the browser, or the Invardia Support app session open in that window is used) &mdash; line 1 downloads the script from Invardia, line 2 runs it:</div>' +
@@ -8649,7 +8868,7 @@
     renderMspLicenceBanners();   // the same fresh answer for the banners
   }
 
-  // Edition / license card (REQUIREMENTS s30). Set the active edition + grant
+  // Edition / license card (PIM s30). Set the active edition + grant
   // basis; loads via GET /api/settings/edition, saves via PUT. SuperAdmin to edit.
   // ===================================================================
   let PIM_EDITION_CACHE = null;
@@ -8716,14 +8935,14 @@
   }
 
   // ===================================================================
-  // Deployment scenario card (REQUIREMENTS §31.3 c). READ-ONLY summary of the active
+  // Deployment scenario card (§31.3 c). READ-ONLY summary of the active
   // deployment topology (S1-S6) + the runtime knobs it resolves to (hosting / SPN /
   // sync-file / update source / edition). Loads via GET /api/settings/scenario; PUT
   // persists a switch. SuperAdmin to edit. The card never silently changes behaviour:
   // switching the scenario only changes what subsequent resolutions read.
   // ===================================================================
   let PIM_SCENARIO_CACHE = null;
-  // REQUIREMENTS 68.6 row 36 (operator 2026-09-13: "gui must show which mode tenant is running, like
+  // PIM 68.6 row 36 (operator 2026-09-13: "gui must show which mode tenant is running, like
   // single, managing tenant etc"). An always-visible header badge: Single / Managing tenant / Managed tenant (locally
   // hosted) / Managed tenant (centrally hosted) -- named by role and hosting, never by the internal S1-S6 code.
   // Operator 2026-10-04: "i need to have the custom tenant name from the settings to show in the menu so it is easy to see
@@ -8796,6 +9015,8 @@
     attention: { fg: '#9a6700', bg: '#fff8c5', bd: '#d4a72c', word: 'update check needs a look' },
     behind:  { fg: '#9a6700', bg: '#fff8c5', bd: '#d4a72c', word: 'BEHIND its ring' },
     held:    { fg: '#0550ae', bg: '#ddf4ff', bd: '#54aeff', word: 'HELD (frozen)' },
+    // UPDATES-SWITCH-WORKS-1: the customer's own switch -- deliberate, like a hold.
+    'updates-off': { fg: '#0550ae', bg: '#ddf4ff', bd: '#54aeff', word: 'updates are switched off' },
     current: { fg: '#1a7f37', bg: '#dafbe1', bd: '#1a7f37', word: 'up to date' },
     // 2026-10-09: rolled ahead of its ring on purpose -- running the approved version or newer is healthy (green).
     ahead:   { fg: '#1a7f37', bg: '#dafbe1', bd: '#1a7f37', word: 'up to date -- newer than its ring approves' },
@@ -8870,7 +9091,7 @@
     // version two times" -- the version badge left of the edition already shows it). No flag, no colour change, no
     // failed / behind / held / pending / ahead word -- here or in the tooltip. The detail lives on the Jobs page
     // (renderUpdateRingPanelInto), worded calmly; real updater failures still reach Invardia by telemetry.
-    const ver = String(v.runningVersion || '').replace(/^v/i, '');
+    const ver = pimShownVersion(String(v.runningVersion || '').replace(/^v/i, ''));
     const ringPart = (v.recorded && v.ring) ? (v.ringLabel || '') : '';
     // PIM 100.158 (b) / framework 12.11e item 2: while this install runs a wave version the server sends waveLabel
     // ("Ring 2 - Pre-release (<wave>)"); no wave = exactly as before.
@@ -8891,7 +9112,7 @@
       }
       let until = '';
       try { if (v.guardModeUntilUtc) until = fmtTime(v.guardModeUntilUtc); } catch (_) { until = ''; }   // BRAND-2.6/2.10: never the browser's US date
-      gm.title = 'For 24 hours after the update' + (v.guardModeVersion ? ' to ' + v.guardModeVersion : '') +
+      gm.title = 'For 24 hours after the update' + (v.guardModeVersion ? ' to ' + pimShownVersion(v.guardModeVersion) : '') +
         ' PIM shows warnings only' + (until ? ', until ' + until : '') + ': every limit stays as configured and no work is stopped.' +
         '\nCheck that what PIM changes now matches what you expect. Details, and ending it early, are on Operations > Guards.';
       gm.style.display = '';
@@ -8903,6 +9124,26 @@
   // The fuller picture, on the Jobs tab (where "did the scheduled work happen?" already
   // lives). Rendered into a host element so it is drivable headlessly, exactly like the
   // engine-failures panel.
+  // NO-FOURPART-1 (owner 2026-12-15): a version a person reads has three parts (3.1.95.2 -> 3.1.95); display only.
+  function pimShownVersion(x) {
+    if (x == null) return x;
+    return String(x).replace(/(^|[^\d.])(\d+\.\d+\.\d+)\.\d+(?![\d.])/g, '$1$2');
+  }
+  // PUB-8 (3.1.99): the header badge names the MINOR ("v3.1"); the version with its patch is the badge's tooltip. Everything that
+  // COMPARES or REPORTS a version (the new-version bar, Support, What's new) reads the full one here, never the badge's text.
+  function pimFullVersion() {
+    const el = document.getElementById('versionBadge');
+    return String((el && (el.getAttribute('data-full') || el.textContent)) || '').trim();
+  }
+  function pimShortVersionBadge() {
+    const el = document.getElementById('versionBadge');
+    if (!el || el.getAttribute('data-full')) return;
+    const full = String(el.textContent || '').trim(), m = /^(v?)(\d+\.\d+)\.\d+(\.\d+)?$/.exec(full);
+    if (!m) return;   // not a version: shown as it is
+    el.setAttribute('data-full', full);
+    el.title = 'Version ' + full.replace(/^v/i, '');
+    el.textContent = m[1] + m[2];
+  }
   async function renderUpdateRingPanelInto(host) {
     if (!host) return;
     const esc = escapeHtml;
@@ -8950,13 +9191,13 @@
       h += '<table class="updRingTable" style="font-size:12px;border-collapse:collapse;">';
       h += row('Update ring', val(v.ringLabel) + ' <span class="updRingSource" style="color:#8c959f;font-size:11px;">(' + esc(ringSourceWords(v)) + ')</span>');
       if (v.source) h += row('Update source', updSourceHtml(v));
-      h += row('Version running now', val(v.runningVersion) + ' <span style="color:#8c959f;font-size:11px;">(this Manager process)</span>');
-      if (v.installedVersion) h += row('Version installed by the deployment', val(v.installedVersion));
+      h += row('Version running now', val(pimShownVersion(v.runningVersion)) + ' <span style="color:#8c959f;font-size:11px;">(this Manager process)</span>');
+      if (v.installedVersion) h += row('Version installed by the deployment', val(pimShownVersion(v.installedVersion)));
       h += row('Recorded', (v.configuredUtc ? '<b>' + pimUtcHtml(v.configuredUtc) + '</b>' : '<span style="color:#8c959f;">not recorded</span>') +
                ' <span style="color:#8c959f;font-size:11px;">' + esc(ringRecordedAgo(v)) + '</span>');
       h += row('Last update run', '<span class="updRingNoRun" style="color:#57606a;">none yet &mdash; the update job runs on its schedule and records its first run here</span>', 'updRingLastRun');
       h += row('Frozen (hold)', v.held
-               ? '<b class="updRingHeld" style="color:' + PIM_RING_STATE_STYLE.held.fg + ';">yes &mdash; PIM_UPDATE_HOLD is set, so this environment does not move</b>'
+               ? '<b class="updRingHeld" style="color:' + PIM_RING_STATE_STYLE.held.fg + ';">yes &mdash; PIM_UPDATE_HOLD is set: new versions are not installed on schedule. Microsoft image updates and a forced update still are</b>'
                : '<span style="color:#57606a;">no</span>');
       h += '</table>';
       if (v.stale) {
@@ -8971,18 +9212,18 @@
                  (v.ringPending ? ', after the last update run &mdash; not run on it yet' : '') + ')</span>'
                : ''));
       if (v.source) h += row('Update source', updSourceHtml(v));
-      h += row('Version running now', val(v.runningVersion) + ' <span style="color:#8c959f;font-size:11px;">(this Manager process)</span>');
-      h += row('Version this ring approves', (v.approvedVersion ? val(v.approvedVersion) : '<span style="color:#8c959f;">not recorded</span>') +
+      h += row('Version running now', val(pimShownVersion(v.runningVersion)) + ' <span style="color:#8c959f;font-size:11px;">(this Manager process)</span>');
+      h += row('Version this ring approves', (v.approvedVersion ? val(pimShownVersion(v.approvedVersion)) : '<span style="color:#8c959f;">not recorded</span>') +
                (v.approvedReason ? ' <span style="color:#8c959f;font-size:11px;">' + esc(v.approvedReason) + '</span>' : ''), 'updRingApproved');
-      h += row('Last version built here', val(v.lastBuiltVersion));
+      h += row('Last version built here', val(pimShownVersion(v.lastBuiltVersion)));
       h += row('Last update run', (v.lastRunUtc ? '<b>' + pimUtcHtml(v.lastRunUtc) + '</b>' : '<span style="color:#8c959f;">not recorded</span>') +
                ' <span style="color:#8c959f;font-size:11px;">' + esc(ringRecordedAgo(v)) + '</span>' +
                (v.lastOutcome ? ' &middot; outcome <b style="color:' + ((v.failing || v.attention) ? PIM_RING_STATE_STYLE.failing.fg : (v.waiting ? PIM_RING_STATE_STYLE.waiting.fg : '#1a7f37')) + ';">' + esc(waitWord || PIM_RING_OUTCOME_WORD[v.lastOutcome] || v.lastOutcome) + '</b>' : '') +
                (v.lastAction ? ' <span style="color:#57606a;">(' + esc(PIM_RING_ACTION_WORD[v.lastAction] || v.lastAction) + ')</span>' : ''), 'updRingLastRun');
       h += row('Last SUCCESSFUL update', (v.lastSuccessUtc ? '<b>' + pimUtcHtml(v.lastSuccessUtc) + '</b>' : '<span style="color:#8c959f;">none recorded</span>') +
-               (v.lastSuccessVersion ? ' &rarr; <b>' + esc(v.lastSuccessVersion) + '</b>' : ''), 'updRingLastSuccess');
+               (v.lastSuccessVersion ? ' &rarr; <b>' + esc(pimShownVersion(v.lastSuccessVersion)) + '</b>' : ''), 'updRingLastSuccess');
       h += row('Frozen (hold)', v.held
-               ? '<b class="updRingHeld" style="color:' + PIM_RING_STATE_STYLE.held.fg + ';">yes &mdash; PIM_UPDATE_HOLD is set, so this environment does not move</b>'
+               ? '<b class="updRingHeld" style="color:' + PIM_RING_STATE_STYLE.held.fg + ';">yes &mdash; PIM_UPDATE_HOLD is set: new versions are not installed on schedule. Microsoft image updates and a forced update still are</b>'
                : '<span style="color:#57606a;">no</span>');
       h += row('Behind its ring', v.behind
                ? '<b class="updRingBehind" style="color:' + PIM_RING_STATE_STYLE.behind.fg + ';">yes &mdash; the ring approves a newer version than this environment runs</b>'
@@ -9004,8 +9245,7 @@
          'Read-only. The ring is set on the update job when the environment is deployed &mdash; it is not changed from this page.</div>';
     h += '</div>';
     host.innerHTML = h;
-    const rb = document.getElementById('updRingRefresh');
-    if (rb) rb.onclick = () => { PIM_UPDATE_RING_CACHE = null; renderUpdateRingPanelInto(host); try { renderUpdateRingBadge(); } catch (_) {} };
+    pimReadAgain('updRingRefresh', () => { PIM_UPDATE_RING_CACHE = null; const p = renderUpdateRingPanelInto(host); try { renderUpdateRingBadge(); } catch (_) {} return p; });
   }
   async function renderScenarioCard(canEdit) {
     const host = document.getElementById('setScenarioBody');
@@ -9067,7 +9307,7 @@
   }
 
   // ===================================================================
-  // Feature customization card (REQUIREMENTS s29). The per-feature kill switch over
+  // Feature customization card (PIM s29). The per-feature kill switch over
   // the capability catalog, grouped into CHAPTERS. A disabled feature is shown DIMMED
   // with a small "Disabled" label; an unlicensed (Pro) feature shows a "Requires Pro"
   // lock (dimmed, toggle disabled). Nothing is ever hidden -- discoverability. Loads
@@ -9081,6 +9321,13 @@
     try { p = await api('GET', '/api/settings/feature-gates'); }
     catch (ex) { host.innerHTML = '<div style="color:#cf222e">Failed to load feature customization: ' + esc(ex.message) + '</div>'; return; }
     const eff = p.effective || {};
+    // UPDATES-SWITCH-SECURITY-1 (3.1.97): an updates switch stored OFF before the current text counts for nothing until a person
+    // sets it again here -- the save sends it in confirmSwitches and the server writes its mark.
+    const unmarked = Array.isArray(p.updateSwitchUnmarked) ? p.updateSwitchUnmarked.map(String) : [];
+    // data-quality review 3.1.97: the switches or their marks could not be read -> the two update switches say so, never a plain "Disabled"
+    const switchUnread = (p.updateSwitchRead === false);
+    const updateSwitchKeys = ['updates.invardia', 'scheduler.jobs'];
+    const confirmSet = new Set();
     // REQ-Y: the HARD Pro gate (the licence document, not the legacy edition switch below) -- /api/license's verdict.
     let licD = null; try { licD = await fetchLicence(); } catch (_) { licD = null; }
     const hardLocked = (key) => !!(licD && licD.pro && licD.pro[key] && licD.pro[key].state === 'locked');
@@ -9121,6 +9368,8 @@
         else if (isCore) status = `<span style="font-size:10.5px;color:#57606a;">always on</span>`;
         else if (needsPro) status = `<span style="font-size:10.5px;color:#9a6700;">🔒 Requires Pro</span>`;
         else if (autoOn) status = `<span class="featAutoOn" style="font-size:10.5px;color:#116329;" title="On automatically while ${esc((f.autoEnableWhenData || []).join(', '))} hold rows. Tick the box and save to keep it on even without rows.">On: ${Number(f.autoRows) || 0} workload row${(Number(f.autoRows) === 1) ? '' : 's'}</span>`;
+        else if (off && switchUnread && updateSwitchKeys.includes(key)) status = `<span class="featSwitchUnread" data-key="${esc(key)}" style="font-size:10.5px;color:#bc4c00;">Off &mdash; the switch's state could not be read. Reload the page; if it stays, the updater decides on its own read</span>`;
+        else if (off && unmarked.includes(key)) status = `<span class="featUnmarked" data-key="${esc(key)}" style="font-size:10.5px;color:#9a6700;">Off, but not set under the current text &mdash; it does not stop new versions. ${canEdit ? `<a href="#" class="featReconfirm" data-key="${esc(key)}">Set it again</a> to make it count` : 'A SuperAdmin can set it again to make it count'}</span>`;
         else if (off) status = `<span style="font-size:10.5px;color:#57606a;">Disabled</span>`;
         else status = `<span style="font-size:10.5px;color:#116329;">Enabled</span>`;
         h += `<tr${rowStyle} data-feat="${esc(f.key)}">` +
@@ -9149,7 +9398,7 @@
     host.innerHTML = h;
     wireLicenceLinks(host);   // REQ-Y: the "Pro -- contact" links go to Settings > Licence
     if (!canEdit) return;
-    // --- Dependency cross-reference UX (REQUIREMENTS s29) -----------------
+    // --- Dependency cross-reference UX (PIM s29) -----------------
     // The catalog records dependsOn; the toggle now PROMPTS/BLOCKS at toggle
     // time so a customer can't silently create a broken combination:
     //   * Enabling Y whose prerequisite X is off -> prompt to also enable X
@@ -9166,9 +9415,18 @@
     (p.catalog || []).forEach(f => { (f.dependsOn || []).forEach(dep => { (dependents[dep] = dependents[dep] || []).push(f.key); }); });
     const toggleByKey = (k) => document.querySelector('#setFeatureGatesBody .featGateToggle[data-key="' + (window.CSS && CSS.escape ? ptAttrEsc(k) : k) + '"]');
     const isEnabledNow = (k) => { const c = catByKey[k]; if (c && c.tier === 'core') return true; const t = toggleByKey(k); return t ? !!t.checked : !!(eff[k] && eff[k].enabled); };
+    document.querySelectorAll('#setFeatureGatesBody .featReconfirm').forEach(a => {
+      a.onclick = (ev) => {
+        ev.preventDefault();
+        const key = a.dataset.key; confirmSet.add(key);
+        const st = a.closest('.featStatus');
+        if (st) st.innerHTML = '<span class="featPending" style="font-size:10.5px;color:#9a6700;">Off, set again &mdash; press Save to apply</span>';
+      };
+    });
     document.querySelectorAll('#setFeatureGatesBody .featGateToggle:not(:disabled)').forEach(cb => {
       cb.onchange = async () => {
         const key = cb.dataset.key;
+        if (unmarked.includes(key)) confirmSet.add(key);   // a person touched it: what they save is set under the current text
         // The row says at once what ticking did (the value is applied on Save) -- it used to keep saying "Disabled".
         const syncRow = () => {
           const tr = cb.closest('tr'); if (!tr) return;
@@ -9215,20 +9473,21 @@
       const out = {};
       document.querySelectorAll('#setFeatureGatesBody .featGateToggle:not(:disabled)').forEach(cb => { out[cb.dataset.key] = !!cb.checked; });
       try {
-        const saved = await api('PUT', '/api/settings/feature-gates', { value: { gates: out } });
+        const saved = await api('PUT', '/api/settings/feature-gates', { value: { gates: out }, confirmSwitches: Array.from(confirmSet) });
         // COVERAGE-CATALOG-GATE-1: the server switches on what an enabled feature needs and says so (dependencyNote) --
         // shown after the card is drawn again from the read-back.
         const depNote = (saved && saved.dependencyNote) ? String(saved.dependencyNote) : '';
+        const markNote = (saved && Array.isArray(saved.switchMarks) && saved.switchMarks.length) ? ' Your setting of the update switches is recorded.' : '';
         await renderFeatureGatesCard(canEdit);
         const m2 = document.getElementById('featGateMsg');
-        if (m2) { m2.textContent = 'Saved ✓' + (depNote ? ' ' + depNote : ''); m2.style.color = '#116329'; }
+        if (m2) { m2.textContent = 'Saved ✓' + (depNote ? ' ' + depNote : '') + markNote; m2.style.color = '#116329'; }
       }
       catch (ex) { msg.textContent = 'Failed: ' + ex.message; msg.style.color = '#cf222e'; }
     };
   }
 
   // ===================================================================
-  // Email controls card (REQUIREMENTS s29). Global kill switch + redirect + allowlist.
+  // Email controls card (PIM s29). Global kill switch + redirect + allowlist.
   // Loads via GET /api/settings/email-controls, saves via PUT. SuperAdmin to edit.
   // ===================================================================
   // NO-SILENT-ACTION-1 pt 3: put the STORED email controls (the save's answer) into the card's controls.
@@ -9297,7 +9556,7 @@
     };
   }
 
-  // Alerting card (REQUIREMENTS §27 H2) -- rendered inside Settings and
+  // Alerting card (§27 H2) -- rendered inside Settings and
   // deep-linked from Home. Loads + saves via /api/alerting; sends a test via
   // /api/alerting/test through the real notify path. Admin+ editable. The host
   // container (#setAlertingBody) is laid out by renderSettings.
@@ -9404,6 +9663,7 @@
     'coverage': 'New gaps, orphan groups or unmanaged privileged groups (Discovery & gaps)',
     'target-missing': 'Delegations whose Azure resource or role no longer exists (daily target check)',
     'pending-uncommitted': 'Changes staged or queued more than a day ago and never committed (daily pending check)',
+    'sign-in-proof': 'A change without a sign-in proof (on observe at most one mail a day, on enforce at most one an hour)',
     'customer-ca-cert': "Your company's CA certificate for the firewall: expires in 30, 14 or 7 days, has expired, is not on every app and job, or cannot be read",
   };
   // 2026-10-07 (operator: "Configuration drift detected should be a biweekly report by default, controllable in the
@@ -9535,7 +9795,7 @@
         (can ? '<td>' + (r.kind !== 'transactional' && r.recipientList !== 'superAdmins' ? '<button class="btn-sec rptSave">Save</button>' : '') + '</td>' : '') + '</tr>';
     });
     h += '</table><div id="rptMsg" style="margin-top:6px;font-size:12px;"></div>';
-    h += '<div style="margin-top:6px;font-size:11.5px;color:#57606a;">Alerts are switched on or off for everyone in <b>Alerting</b> above; per person in <b>Notifications</b>. The cadence is the job schedule (SuperAdmin). &ldquo;PDF attached&rdquo; adds the print-ready report (open it and print / Save as PDF; page numbers, date and tenant on every page).</div>';
+    h += '<div style="margin-top:6px;font-size:11.5px;color:#57606a;">Alerts are switched on or off for everyone in <b>Alerting</b> above; per person in <b>Notifications</b>. The cadence is the job schedule (SuperAdmin). &ldquo;PDF attached&rdquo; adds the whole report as a PDF file (environment, date and page numbers on every page).</div>';
     host.innerHTML = h;
     if (!can) return;
     host.querySelectorAll('.rptSave').forEach(b => b.onclick = async () => {
@@ -9578,7 +9838,7 @@
         const a = document.createElement('a'); a.href = url; a.download = m ? m[1] : 'pim-manager-asbuilt.pdf';
         document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
         msg.textContent = 'Downloaded'; msg.style.color = '#116329';
-      } catch (e) { msg.textContent = 'The as-built PDF could not be made: ' + e.message; msg.style.color = '#cf222e'; }
+      } catch (e) { msg.textContent = 'The installation documentation could not be made: ' + e.message; msg.style.color = '#cf222e'; }
       finally { btn.disabled = false; }
     };
   }
@@ -9623,7 +9883,7 @@
     const q = v => '"' + String(v) + '"';
     if (tab === 'approvals') {
       const r = params.get('request'), h = params.get('hold');
-      if (ok(r)) { PIM_DEEP_FOCUS_APPR_ALL = true; return '.appr-card[data-request-id=' + q(r) + ']'; }
+      if (ok(r)) { PIM_DEEP_FOCUS_APPR_ALL = true; return '.appr-card[data-request-id=' + q(r) + '],.appPropItem[data-request-id=' + q(r) + ']'; }
       if (ok(h)) return '.apprPolicyHold[data-code=' + q(h) + ']';
     }
     if (tab === 'guards') {
@@ -9767,7 +10027,7 @@
     (document.getElementById('alertTest') || {}).onclick = async () => {
       const msg = document.getElementById('alertMsg');
       msg.textContent = 'Sending test…'; msg.style.color = '#57606a';
-      try { const r = await api('POST', '/api/alerting/test'); msg.textContent = r.note || (r.ok ? 'Queued ✓ -- the engine sends it at its next run (within about 5 minutes)' : 'Not queued'); msg.style.color = r.ok ? '#116329' : '#bc4c00'; renderAlertFeed(); }
+      try { const r = await api('POST', '/api/alerting/test'); msg.textContent = r.note || (r.ok ? 'Queued ✓ -- the engine sends it at its next run (' + PIM_ENGINE_STARTS + ')' : 'Not queued'); msg.style.color = r.ok ? '#116329' : '#bc4c00'; renderAlertFeed(); }
       catch (e) { msg.textContent = 'Failed: ' + e.message; msg.style.color = '#cf222e'; }
     };
   }
@@ -9823,7 +10083,7 @@
   // id); this only MOVES each rendered section into its category and shows one category at a time, chosen from a bar.
   // A section no rule claims lands in "Other", so nothing can disappear. The last category is remembered per browser.
   const SETTINGS_CATEGORIES = [
-    { key: 'naming',    label: 'Naming & accounts',      match: ['setEnvNameHost', 'setAdminDomainHost', 'setGroupNamingCard', /admin name prefixes/i, /naming conventions/i, /naming words/i, /^filters/i] },
+    { key: 'naming',    label: 'Naming & accounts',      match: ['setEnvNameHost', 'setAdminDomainHost', 'setNumberFormatHost', 'setGroupNamingCard', /admin name prefixes/i, /naming conventions/i, /naming words/i, /^filters/i] },
     { key: 'features',  label: 'Features & edition',     match: ['setFeaturesCard', 'setDemoModeHost', 'setAiChatHost','setGovPreviewCard', 'setLicenceCard', 'setEditionCard', 'setScenarioCard', 'setFeatureGatesCard', 'setWebAppAlwaysOnHost'] },   // WEBAPP-ONDEMAND-1: PIM Manager website 24x7 / on demand
     { key: 'approvals', label: 'Approvals & policy',     match: ['setSelfApproveHost', 'setGroupRetirementHost', 'setOpPolicyCard'] },   // PIM 100.117: Group deletion
     { key: 'automation', label: 'Automation',            match: ['setAutomationHost'] },   // §100.49: auto-extend policy
@@ -9862,7 +10122,7 @@
     if (present.indexOf(cur) < 0) cur = present[0];
     const bar = document.createElement('div');
     bar.id = 'settingsCatBar';
-    bar.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px;position:sticky;top:0;z-index:5;background:var(--bg, #fff);padding:6px 0;border-bottom:1px solid #d0d7de;';
+    bar.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px;position:sticky;top:0;z-index:5;background:var(--pt-page, #fff);padding:6px 0;border-bottom:1px solid var(--pt-border, #d0d7de);';
     present.forEach(k => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'btn-sec settingsCatBtn'; b.dataset.cat = k;
@@ -9923,6 +10183,7 @@
     // REQ-T: this tenant's Admin account domain (a dropdown of its verified domains), first, beside the naming it belongs to.
     // Operator 2026-10-04: this environment's own name ("Test (EU)"), shown in the header left of Mode and in the browser tab.
     h += `<div id="setEnvNameHost"><div style="color:#57606a;font-size:12px;">Loading environment name…</div></div>`;
+    h += `<div id="setNumberFormatHost"><div style="color:#57606a;font-size:12px;">Loading number format…</div></div>`;
     // 100.67 (b): hide the company + environment name on the Dashboard, the Counters overview and in exports (on by default).
     h += `<div id="setAdminDomainHost"><div style="color:#57606a;font-size:12px;">Loading admin account domain…</div></div>`;
     // s98 demo mode: a live demo environment where visitors in the demo guest group can look and stage, never save.
@@ -10184,7 +10445,7 @@
 
     // REQ-D (2026-09-19): 'Departments & owners' moved to its OWN page under Access (renderDepartmentsPage), and the
     // 'Approvers / owners' directory is gone -- nothing ever read it (approvals and mail resolve department -> owners).
-    // --- Operational policy (REQUIREMENTS [M7]): expiry defaults, MFA-on- ------
+    // --- Operational policy ([M7]): expiry defaults, MFA-on- ------
     // activation, connection-sanity. Persisted to the SAME store the engine/jobs
     // read (pim.Settings 'OperationalPolicy'). SuperAdmin-only edit, like the
     // rest of Settings. Self-contained card; loads + saves via
@@ -10205,7 +10466,7 @@
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">Two governance surfaces ship in a <b>preview</b> state: their tab is shown so you can review it, but it is <b>disabled by default</b> and takes <b>no action</b> while off (the screen shows a &ldquo;preview &mdash; disabled&rdquo; banner and the server refuses any change). Turning one on lets it work normally &mdash; every existing safety gate (the account-disable circuit breaker, break-glass protection, and the rule that offboarding is never automatic) stays enforced either way. A change takes effect on the next reload.</div>` +
          `<div id="setGovPreviewBody"><div style="color:#57606a;font-size:12px;">Loading governance preview&hellip;</div></div></div>`;
 
-    // --- Edition / License (REQUIREMENTS s30): which edition is active + what it
+    // --- Edition / License (PIM s30): which edition is active + what it
     // unlocks. Set the edition + record the grant basis. SuperAdmin to change.
     // --- REQ-Y: Licence -- the installed licence in plain words, how to register a licence file (the command + Copy) and
     // whom to contact. Read-only, every role. managing tenant / managed tenant mode REQUIRES a Pro licence (the jobs refuse).
@@ -10221,7 +10482,7 @@
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">Choose the active edition for this tenant. <b>Community</b> includes every essential PIM feature for free &mdash; it is never gated. <b>Pro</b> covers the advanced integrations. <b>The Pro features listed under Licence above are enforced:</b> each one is allowed only while an installed Pro licence covers that feature and this tenant, and a feature that is not covered is refused with the reason (this includes managing tenant / managed tenant mode). The edition you pick here records the commercial basis; what is actually unlocked is decided by the installed <b>licence</b>, not by this dropdown.</div>` +
          `<div id="setEditionBody"><div style="color:#57606a;font-size:12px;">Loading edition&hellip;</div></div></div>`;
 
-    // --- Deployment scenario (REQUIREMENTS §31): which of the six supported
+    // --- Deployment scenario (§31): which of the six supported
     // topologies (S1-S6) this install is. READ-ONLY summary of the active topology +
     // what each runtime knob (hosting / SPN model / sync-file / update source /
     // edition) resolves to. SuperAdmin can switch the active scenario; switching only
@@ -10230,7 +10491,7 @@
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">The deployment <b>topology</b> this install runs as &mdash; single-tenant or managing tenant/managed, internal or community, central or local hosting. The summary below shows the active scenario and what each runtime setting (hosting store, service-principal model, sync-file location, update source, edition) resolves to. Changing it persists the active scenario; the engine, jobs and deploy apply it on their next run (this card never changes behaviour on its own).</div>` +
          `<div id="setScenarioBody"><div style="color:#57606a;font-size:12px;">Loading deployment scenario&hellip;</div></div></div>`;
 
-    // --- Feature customization (REQUIREMENTS s29): per-feature kill switch over the
+    // --- Feature customization (PIM s29): per-feature kill switch over the
     // capability catalog, grouped into chapters. Disabled = dimmed; unlicensed = lock.
     h += `<div class="set-card" id="setFeatureGatesCard"><h3 style="margin:0 0 4px;font-size:14px;">Feature customization</h3>` +
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">Enable or disable each advanced capability per customer. A disabled feature is completely inert &mdash; the engine, scheduled jobs and integrations all skip it (no writes, no emails) no matter how they are triggered. Newly-shipped advanced features start <b>off</b> so an upgrade never springs a new behaviour on a customer. Core features are always on and shown for reference. Items needing Pro are locked until the edition above covers them.</div>` +
@@ -10241,7 +10502,7 @@
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">How every PIM mail leaves this environment: a <b>shared mailbox</b> (Exchange Online, sent by PIM's own identity, the send right scoped to that one mailbox) or your <b>SMTP relay</b> (the password is kept in the environment's Key Vault). A test mail proves the choice.</div>` +
          `<div id="setMailTransportBody"><div style="color:#57606a;font-size:12px;">Loading mail sending&hellip;</div></div></div>`;
 
-    // --- Email controls (REQUIREMENTS s29): global kill switch + redirect + allowlist.
+    // --- Email controls (PIM s29): global kill switch + redirect + allowlist.
     h += `<div class="set-card" id="setEmailControlsCard"><h3 style="margin:0 0 4px;font-size:14px;">Email controls</h3>` +
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">A global <b>email kill switch</b> stops every outbound email instantly (every alert, digest and notification becomes a no-op). Optionally redirect <b>all</b> mail to one address (for testing), or restrict sending to an allowlist of addresses. Honoured by every send path and every scheduled job.</div>` +
          `<div id="setEmailControlsBody"><div style="color:#57606a;font-size:12px;">Loading email controls&hellip;</div></div></div>`;
@@ -10250,7 +10511,7 @@
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">Core activation/expiry defaults, whether MFA is required on activation, and the connection-sanity timeouts used to validate the tenant/SQL connection. These persist to the same settings store the engine and scheduled jobs read.</div>` +
          `<div id="setOpPolicyBody"><div style="color:#57606a;font-size:12px;">Loading operational policy&hellip;</div></div></div>`;
 
-    // --- Alerting (REQUIREMENTS §27 H2): recipients + which events fire --------
+    // --- Alerting (§27 H2): recipients + which events fire --------
     // Admin+ editable (own role gate; not SuperAdmin-only like the rest of
     // Settings). Rendered as a self-contained card whose contents load + save via
     // /api/alerting; the host container is always present so the Home tab can
@@ -10285,9 +10546,9 @@
     // CONFIG-1.3: how long configuration backups are kept (ConfigBackupRetentionDays, default 90; SuperAdmin changes it).
     h += `<div id="setConfigBackupHost" class="set-card" style="margin-top:18px;"></div>`;
     // §100.61: the as-built document -- a PDF of how THIS installation is configured, rendered inside the environment. Admin+.
-    h += `<div class="set-card" id="setAsBuiltCard" style="margin-top:18px;"><h3 style="margin:0 0 4px;font-size:14px;">As-built document</h3>` +
+    h += `<div class="set-card" id="setAsBuiltCard" style="margin-top:18px;"><h3 style="margin:0 0 4px;font-size:14px;">Installation documentation</h3>` +
          `<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">A PDF that describes how this PIM Manager installation is configured: version, update ring, edition, network, endpoints, the administration model, reviews and alerting, and the answer to each design-configurator question. It is made here, inside your environment, and nothing is sent anywhere. Values that cannot be read from the installation are left out, never guessed. It never contains secrets, people, user names or object ids.</div>` +
-         `<div><button class="btn-sec" id="asBuiltPdfBtn">Download as-built PDF</button> <span id="asBuiltMsg" style="font-size:12px;"></span></div></div>`;
+         `<div><button class="btn-sec" id="asBuiltPdfBtn">Download the PDF</button> <span id="asBuiltMsg" style="font-size:12px;"></span></div></div>`;
 
     body.innerHTML = h;
     try { groupSettingsIntoCategories(body); } catch (e) { console.warn('settings categories', e); }   // operator: "restructure into categories"
@@ -10300,6 +10561,7 @@
     renderTemplateFileSection(document.getElementById('setTemplateFileHost'));
     renderConfigBackupRetentionCard(document.getElementById('setConfigBackupHost'));
     renderEnvironmentNameSection(document.getElementById('setEnvNameHost'));
+    renderNumberFormatSection(document.getElementById('setNumberFormatHost'));
     renderDemoModeSection(document.getElementById('setDemoModeHost'));
     renderAiChatSettingsSection(document.getElementById('setAiChatHost'));   // MANAGER-CHAT-1
     renderAdminDomainSection(document.getElementById('setAdminDomainHost'));
@@ -10634,7 +10896,7 @@
   let ER_DATA = null;
   let ER_MARK = 'erArrA';
   function erEsc(s) { return escapeHtml(s == null ? '' : String(s)); }
-  // REQUIREMENTS 100.77: the report is a document people send on (PDF) -- a fix's command block gets ONE plain line
+  // PIM 100.77: the report is a document people send on (PDF) -- a fix's command block gets ONE plain line
   // "What does this script do: <doc page>" UNDER it, outside the <pre> (pimScriptDocLinesOf, the script-docs helpers).
   function erFixDocLines(fix) { return pimScriptDocLinesOf(fix).map(l => '<div class="muted small fixdoc">' + erEsc(l) + '</div>').join(''); }
   // BRAND-2.10: the viewer's local time with the zone named (fmtTime), like every other time the page shows.
@@ -10985,27 +11247,29 @@
       const nr = (t) => t === SECIMG_NOT_RECORDED ? '<span class="secImgNR" style="color:#8c959f;font-style:italic;">' + SECIMG_NOT_RECORDED + '</span>' : esc(t);
       const html = rows.map((r, ri) => {
         const ver = (r.version === null || r.version === undefined || String(r.version).trim() === '')
-          ? '<span class="secImgNoRelease" style="color:#57606a;font-style:italic;">detected, no release yet</span>' : '<b>' + esc(String(r.version)) + '</b>';
+          ? '<span class="secImgNoRelease" style="color:#57606a;font-style:italic;">detected, no release yet</span>' : '<b>' + esc(String(r.versionLabel || pimShownVersion(r.version))) + '</b>';
         const cells = SECIMG_STEPS.map((s, i) => {
           const gap = i === 0 ? '' : '<div class="secImgGap" data-gap="' + i + '" style="font-size:11px;color:#57606a;">' +
             (secImgGapHours(r, i) === null ? 'hours: ' + nr(SECIMG_NOT_RECORDED) : '+' + esc(secImgGapText(r, i)) + ' after ' + esc(SECIMG_STEPS[i - 1][1].toLowerCase())) + '</div>';
-          return '<td data-step="' + s[0] + '" style="padding:6px 8px;border-bottom:1px solid #eaeef2;vertical-align:top;white-space:nowrap;"><div class="secImgAt">' + nr(secImgTime(r[s[0]])) + '</div>' + gap + '</td>';
+          const com = (r.community && i >= 2) ? '<div class="secImgCom" style="font-size:11px;color:#57606a;">Community: ' + nr(secImgTime(r.community[s[0]])) + '</div>' : '';
+          return '<td data-step="' + s[0] + '" style="padding:6px 8px;border-bottom:1px solid #eaeef2;vertical-align:top;white-space:nowrap;"><div class="secImgAt">' + nr(secImgTime(r[s[0]])) + '</div>' + gap + com + '</td>';
         }).join('');
         return '<tr class="secImgRow" data-row="' + ri + '"><td style="padding:6px 8px;border-bottom:1px solid #eaeef2;vertical-align:top;">' + ver + '</td>' + cells +
           '<td class="secImgStatus" style="padding:6px 8px;border-bottom:1px solid #eaeef2;vertical-align:top;font-size:12px;">' + esc(secImgStatus(r)) + '</td></tr>';
       }).join('');
       content.innerHTML = '<div style="font-size:12px;color:#57606a;margin-bottom:6px;">' + rows.length + ' security image release(s), newest first. Times are in your local time; the hours are from the step before.</div>' +
         '<div style="overflow:auto;"><table id="secImgTable" style="border-collapse:collapse;width:100%;font-size:12.5px;"><thead><tr>' +
-        th('Version') + SECIMG_STEPS.map(s => th(s[1])).join('') + th('Status') + '</tr></thead><tbody>' + html + '</tbody></table></div>';
+        th('Update') + SECIMG_STEPS.map(s => th(s[1])).join('') + th('Status') + '</tr></thead><tbody>' + html + '</tbody></table></div>';
     }
     pimExportSet('secimagereleases', 'Security image release overview', () => {
       const R = (SECIMG_DATA && Array.isArray(SECIMG_DATA.rows)) ? SECIMG_DATA.rows : [];
-      const cols = [['Version', r => (r.version === null || r.version === undefined) ? 'detected, no release yet' : r.version]];
+      const cols = [['Update', r => (r.version === null || r.version === undefined) ? 'detected, no release yet' : (r.versionLabel || pimShownVersion(r.version))]];
       SECIMG_STEPS.forEach((s, i) => {
         // the export keeps the stored ISO value (it ends in Z); the header names no zone -- no display path appends one (BRAND-2.10)
         cols.push([s[1], r => secImgRecorded(r[s[0]]) ? r[s[0]] : SECIMG_NOT_RECORDED]);
         if (i > 0) cols.push(['Hours ' + SECIMG_STEPS[i - 1][1].toLowerCase() + ' to ' + s[1].toLowerCase(), r => { const h = secImgGapHours(r, i); return h === null ? SECIMG_NOT_RECORDED : h; }]);
       });
+      if (R.some(r => r && r.community)) SECIMG_STEPS.slice(2).forEach(s => cols.push(['Community ' + s[1].toLowerCase(), r => (r.community && secImgRecorded(r.community[s[0]])) ? r.community[s[0]] : SECIMG_NOT_RECORDED]));
       cols.push(['In progress', r => r.inProgress ? 'yes' : 'no'], ['Replaced', r => r.replaced ? 'yes' : 'no']);
       return [pimExportRows('Security image releases (last ' + SECIMG_DAYS + ' days)', cols, R)];
     });
@@ -12026,16 +12290,20 @@
     let d = null;
     try { d = await api('GET', '/api/app-proposals'); } catch (e) { host.innerHTML = stateError('Could not load the proposals from applications', e.message); return; }
     const list = (d && Array.isArray(d.proposals)) ? d.proposals : [];
+    const appPropLines = a => a.map(x => '<li>' + esc(String(x)) + '</li>').join('');
     const pend = list.filter(p => p.status === 'Pending' || p.status === 'Approved');
     let h = '<div class="set-card"><h3 style="margin:0 0 6px 0;font-size:14px;">Proposals from applications</h3>' +
       '<div style="font-size:12px;color:#57606a;margin-bottom:8px;">Changes that scripts or Invardia support proposed. Nothing is saved until an Admin or SuperAdmin approves it.</div>';
     if (!pend.length) h += '<div style="font-size:12px;color:#57606a;">No proposal is waiting.</div>';
     pend.forEach(p => {
-      h += '<div class="appPropItem" style="border:1px solid #d0d7de;border-radius:6px;padding:8px;margin-bottom:8px;">' +
+      h += '<div class="appPropItem" data-request-id="' + esc(p.id) + '" style="border:1px solid #d0d7de;border-radius:6px;padding:8px;margin-bottom:8px;">' +
         '<div style="font-size:13px;"><b>' + esc(p.base || '') + '</b> &mdash; ' + esc(String(p.itemCount || 0)) + ' change(s) from <b>' + esc(p.makerName || p.maker || '') + '</b>' +
         (p.ticket ? ' (ticket ' + esc(p.ticket) + ')' : '') + ' &mdash; ' + esc(p.status) + '</div>' +
         '<div style="font-size:12px;color:#57606a;">' + esc(p.justification || '') + '</div>' +
-        '<ul style="margin:4px 0 6px 18px;padding:0;font-size:12px;">' + (p.items || []).slice(0, 50).map(x => '<li>' + esc(String(x)) + '</li>').join('') + '</ul>';
+        '<ul style="margin:4px 0 6px 18px;padding:0;font-size:12px;">' + appPropLines((p.items || []).slice(0, 50)) + '</ul>' +
+        ((p.items || []).length > 50 ? '<details class="appPropMore" style="font-size:12px;margin-bottom:6px;"><summary>Show the other ' + (p.items.length - 50) + ' of ' + p.items.length + ' changes</summary><ul style="margin:4px 0 6px 18px;padding:0;">' + appPropLines(p.items.slice(50)) + '</ul></details>' : '') +
+        (p.personOnly ? '<div style="font-size:12px;margin-bottom:6px;">Only a SuperAdmin can approve this one. A * marks what decides who has access.</div>' : '') +
+        (p.mailNote ? '<div style="font-size:12px;margin-bottom:6px;color:#9a6700;">' + esc(p.mailNote) + '</div>' : '');
       if (d.canDecide) {
         if (p.status === 'Pending') h += '<button class="appPropBtn" data-id="' + esc(p.id) + '" data-d="approve">Approve</button> <button class="appPropBtn" data-id="' + esc(p.id) + '" data-d="deny">Reject</button>';
         else h += '<button class="appPropBtn" data-id="' + esc(p.id) + '" data-d="execute">Save it now</button>';
@@ -12260,7 +12528,7 @@
 
     // Wire toolbar.
     const sf = document.getElementById('apprStatusFilter'); if (sf) sf.onchange = drawApprovals;
-    const rf = document.getElementById('apprRefresh'); if (rf) rf.onclick = renderApprovals;
+    pimReadAgain('apprRefresh', () => renderApprovals());
     const rb = document.getElementById('apprRaiseBtn'); const form = document.getElementById('apprRaiseForm');
     if (rb && form) rb.onclick = () => { form.style.display = form.style.display === 'none' ? 'block' : 'none'; };
     const cancel = document.getElementById('apprNewCancel'); if (cancel && form) cancel.onclick = () => { form.style.display = 'none'; };
@@ -12421,7 +12689,7 @@
     h.push('<h2 style="margin:0 0 4px; font-size:18px;" id="aeTitle">Upcoming automatic extensions</h2>');
     h.push('<div style="color:#57606a; font-size:13px; margin-bottom:8px;">These permissions end in the coming weeks. PIM extends each one automatically <b>' +
       escapeHtml(String(d.leadDays || 14)) + ' days before it ends</b>. <b>If it should be extended, do nothing.</b> Choose <b>Deny</b> only when one should end on its date.' +
-      (d.defaultOn === false ? ' <span style="color:#9a6700;">Rows without an AutoExtend value are NOT extended (Settings).</span>' : '') + '</div>');
+      (d.defaultOn === false ? ' <span style="color:#9a6700;">Rows without an AutoExtend value are not extended (Settings). PIM gives such access again after it ends, as long as its line says Assign.</span>' : '') + '</div>');
     if (d.isAdmin) h.push('<label style="font-size:12px; display:block; margin-bottom:8px;"><input type="checkbox" id="aeAllChk"' + (aeState.all ? ' checked' : '') + '> Show every department (you are a PIM administrator)</label>');
     if (aeState.msg) h.push('<div id="aeMsg" style="background:#dafbe1; color:#116329; padding:8px 10px; border-radius:6px; margin-bottom:8px;">' + escapeHtml(aeState.msg) + '</div>');
     if (aeState.err) h.push('<div id="aeErr" style="background:#ffebe9; color:#cf222e; padding:8px 10px; border-radius:6px; margin-bottom:8px;">' + escapeHtml(aeState.err) + '</div>');
@@ -12436,9 +12704,9 @@
       items.forEach((it, i) => {
         const review = String(it.source || '').indexOf('review-') === 0;
         let st, act;
-        if (review) { st = it.willExtend ? '<span style="color:#116329;">kept in the access review</span>' : '<span style="color:#cf222e;">removed in the access review</span>'; act = ''; }
+        if (review) { st = it.willExtend ? '<span style="color:#116329;">kept in the access review</span>' : '<span style="color:#cf222e;">removed in the access review</span>' + (it.reviewNoDate && it.reason ? '<div class="ae-nodate" style="font-size:11px; color:#57606a; max-width:420px;">' + escapeHtml(it.reason) + '</div>' : ''); act = ''; }
         else if (it.decision === 'deny') { st = '<span style="color:#cf222e;">denied by ' + escapeHtml(it.decidedBy || '') + '</span>' + (it.decisionReason ? '<div style="font-size:11px; color:#57606a;">' + escapeHtml(it.decisionReason) + '</div>' : ''); act = '<button class="btn" data-ae-clear="' + i + '">Undo</button>'; }
-        else if (!it.willExtend) { st = '<span style="color:#9a6700;">not extended (' + escapeHtml(it.reason || it.source || '') + ')</span>'; act = ''; }
+        else if (!it.willExtend) { st = '<span style="color:#9a6700;">not extended (' + escapeHtml(it.reason || it.source || '') + ')</span><div style="font-size:11px; color:#57606a;">PIM gives it again after it ends, as long as its line says Assign. To take it away, set the line to Remove.</div>'; act = ''; }
         else {
           st = it.decision === 'approve' ? '<span style="color:#116329;">approved by ' + escapeHtml(it.decidedBy || '') + '</span>' : '<span style="color:#57606a;">will be extended</span>';
           act = (it.decision === 'approve' ? '' : '<button class="btn" data-ae-approve="' + i + '" title="Confirm it -- it is extended either way">Approve</button> ') +
@@ -12450,6 +12718,16 @@
           '<td style="padding:4px 8px;">' + escapeHtml(it.endDate || '') + '</td><td style="padding:4px 8px;">' + escapeHtml(it.extendOnUtc || '') + '</td>' +
           '<td style="padding:4px 8px;">' + st + ' ' + act + '</td></tr>');
       });
+      h.push('</tbody></table>');
+    }
+    // DENY-ENDS-ACCESS-1: what a Deny has ended, who denied it, and -- for a PIM administrator -- the way back
+    const ended = d.ended || [];
+    if (d.endedRead === false) h.push('<div id="aeEndedUnread" style="color:#9a6700; font-size:12px; margin-bottom:10px;">The list of ended access could not be read. Please reload the page.</div>');
+    if (ended.length) {
+      h.push('<h3 style="margin:6px 0 4px; font-size:15px;">Ended, and not given again</h3><div id="aeEndedHow" style="font-size:12px; color:#57606a; margin-bottom:4px;">Only a PIM administrator can give it back, with Give access again.</div><table class="grid" id="aeEndedTable" style="border-collapse:collapse; font-size:13px; margin-bottom:10px;"><tbody>');
+      ended.forEach((it, i) => h.push('<tr data-ae-ended="' + escapeHtml(it.key) + '"><td style="padding:4px 8px;"><b>' + escapeHtml(it.principal || '') + '</b></td><td style="padding:4px 8px;">' + escapeHtml(it.target || '') +
+        (it.type ? ' <span style="color:#57606a;">(' + escapeHtml(it.type) + ')</span>' : '') + '</td><td style="padding:4px 8px;">' + escapeHtml(it.department || '') + '</td><td style="padding:4px 8px;">ended on ' + escapeHtml(it.endDate || '') + ', denied by ' + escapeHtml(it.deniedBy || '') +
+        (it.reason ? '<div style="font-size:11px; color:#57606a;">' + escapeHtml(it.reason) + '</div>' : '') + '</td><td style="padding:4px 8px;">' + (d.isAdmin ? '<button class="btn" data-ae-give="' + i + '">Give access again</button>' : '') + '</td></tr>'));
       h.push('</tbody></table>');
     }
     // §100.49 (owner 2026-10-10: "is this a global setting found under my people that should go into settings - or is this
@@ -12474,6 +12752,13 @@
       catch (e) { aeState.err = (it.principal || '') + ': ' + (e.message || String(e)); }
       renderOwnerAutoExtend();
     };
+    host.querySelectorAll('[data-ae-give]').forEach(b => b.onclick = async () => {
+      const it = ended[+b.dataset.aeGive]; if (!it || !window.confirm('Give ' + (it.principal || '') + ' this access again?\n\n' + (it.target || '') + '\n\nIt ended on ' + (it.endDate || '') + ', denied by ' + (it.deniedBy || '') + '. Your name is recorded.')) return;
+      aeState.msg = ''; aeState.err = '';
+      try { const r = await api('POST', '/api/autoextend/decide', { key: it.key, decision: 'give' }); aeState.msg = (it.principal || '') + ': ' + ((r && r.note) || 'given again'); }
+      catch (e) { aeState.err = (it.principal || '') + ': ' + (e.message || String(e)); }
+      renderOwnerAutoExtend();
+    });
     host.querySelectorAll('[data-ae-approve]').forEach(b => b.onclick = () => decide(+b.dataset.aeApprove, 'approve'));
     host.querySelectorAll('[data-ae-deny]').forEach(b => b.onclick = () => decide(+b.dataset.aeDeny, 'deny'));
     host.querySelectorAll('[data-ae-clear]').forEach(b => b.onclick = () => decide(+b.dataset.aeClear, 'clear'));
@@ -12483,7 +12768,7 @@
     const n = Number(d && d.leadDays) || 14;
     const on = !(d && d.defaultOn === false);
     return 'PIM extends permissions automatically <b>' + escapeHtml(String(n)) + '</b> day' + (n === 1 ? '' : 's') + ' before they end (set by your administrator)' +
-      (on ? '.' : ' -- only rows set to extend; rows without an AutoExtend value end on their date.');
+      (on ? '.' : ' -- only rows set to extend. Other rows are not extended, but PIM gives the access again after it ends, as long as the line says Assign.');
   }
   // §100.49: Settings > Automation -- the ONE place the global auto-extend policy is edited (SuperAdmin; others read it).
   // Labels and "More info" come from the settings catalog (AutoExtend.LeadDays / AutoExtend.DefaultOn).
@@ -12910,7 +13195,7 @@
       const seenKey = 'pimRfaKeysRetiredSeen';
       let seen = ''; try { seen = localStorage.getItem(seenKey) || ''; } catch (_) { seen = ''; }
       if (seen && seen === String(n.retiredUtc || '')) return;
-      const last = (n.keys || []).map(k => k.lastUsedUtc).filter(Boolean).sort().pop();
+      const last = (n.keys || []).map(k => k.lastUsedUtc).filter(Boolean).sort((a, b) => pimTimeKey(a) - pimTimeKey(b)).pop();
       box.innerHTML = escapeHtml(n.text || 'API keys were removed; callers use Entra tokens.') + ' <span style="color:#57606a;">(' + escapeHtml(String(n.count)) + (n.count === 1 ? ' key' : ' keys') + (last ? ', last used ' + escapeHtml(fmtTime(last)) : '') + ')</span> ' +
         '<a href="#" id="rfaKeyNoticeDoc">How to authenticate</a> <button id="rfaKeyNoticeOk" style="margin-left:8px;">OK</button>';
       box.style.display = 'block';
@@ -13463,7 +13748,7 @@
         ((PIM_ROLE === 'Admin' || PIM_ROLE === 'SuperAdmin') ? `<button id="arRemindersBtn" title="Email reviewers of every review that is due/overdue with pending decisions">Send reminders</button>` : '') +
         exportBarHtml('ar') + `<button id="arRefresh">Refresh</button></span>` +
       `</div>`);
-    // Capture the filtered rows for export (REQUIREMENTS §26a -- export everywhere).
+    // Capture the filtered rows for export (§26a -- export everywhere).
     const _arExportRows = rows;
 
     // Table.
@@ -13508,9 +13793,9 @@
     const s = document.getElementById('arSearch'); if (s) { s.oninput = drawAccessReviews; }
     const sf = document.getElementById('arStatusFilter'); if (sf) { sf.onchange = drawAccessReviews; }
     const po = document.getElementById('arPimOnly'); if (po) { po.onchange = drawAccessReviews; }
-    const rf = document.getElementById('arRefresh'); if (rf) { rf.onclick = () => renderAccessReviews(true); }
+    pimReadAgain('arRefresh', () => renderAccessReviews(true));
     const rb = document.getElementById('arRemindersBtn'); if (rb) { rb.onclick = () => sendAccessReviewReminders(rb); }
-    // Export the filtered access-review list (REQUIREMENTS §26a -- export everywhere).
+    // Export the filtered access-review list (§26a -- export everywhere).
     wireExportBar('ar', () => ({
       filename: 'access-reviews.csv', title: 'Access Reviews', subtitle: (arRecorded(_arSource) ? ('read by the engine' + (_arAt ? ' ' + fmtTime(_arAt) : '')) : ('unavailable: ' + _arNote)),
       headers: ['Review', 'Scope / target', 'Reviewers', 'Recurrence', 'Status', 'Due', 'Pending', 'Approved', 'Denied'],
@@ -13548,7 +13833,7 @@
   // Element ids, classes, endpoints and role gates are unchanged.
   // ===================================================================
 
-  // ----- Drift: live vs desired -- its own page (REQUIREMENTS §28 [M5]) -----------------------------------------------
+  // ----- Drift: live vs desired -- its own page (§28 [M5]) -----------------------------------------------
   // 🔴 GET /api/drift used to run the whole engine plan inside the Manager request (one request at a time -> every page
   // froze for minutes), so it hid behind a "slow" button and answered with a flat key list. The scheduler job
   // 'drift-snapshot' now runs the plan every 240 min (4 h) and stores it; this page reads the stored result the moment it opens.
@@ -15105,8 +15390,9 @@
         ph.push('<div style="font-size:11.5px;color:#9a6700;margin-bottom:6px;">Environment variables (<code>PIM_SuperAdmins</code> / <code>PIM_Admins</code> / <code>PIM_DelegatedAdmins</code>) also grant roles on this deployment; they apply in addition to this map.</div>');
       }
       ph.push('<table class="grid" id="govAccTbl" style="font-size:12px;"><thead><tr><th>Identity</th><th>Role</th><th></th></tr></thead><tbody>');
-      const rowHtml = (id, role) => `<tr><td><input class="govAccId" value="${esc(id||'')}" style="width:280px;"></td><td><select class="govAccRole">${roles.map(r=>`<option${r===(role||'Reader')?' selected':''}>${esc(r)}</option>`).join('')}</select></td><td><button class="govAccDel" title="remove">&times;</button></td></tr>`;
-      for (const e of (am.entries||[])) ph.push(rowHtml(e.identity, e.role));
+      const supMark = (m) => m ? `<div class="govAccSup" style="font-size:11.5px;color:#57606a;">Added by Invardia support${m.atUtc ? ' on ' + esc(String(m.atUtc).slice(0, 10)) : ''}${m.ticket ? ', ticket ' + esc(m.ticket) : ''}</div>` : '';   // SUPPORT-ADD-PERSON-1
+      const rowHtml = (id, role, sup) => `<tr><td><input class="govAccId" value="${esc(id||'')}" style="width:280px;">${supMark(sup)}</td><td><select class="govAccRole">${roles.map(r=>`<option${r===(role||'Reader')?' selected':''}>${esc(r)}</option>`).join('')}</select></td><td><button class="govAccDel" title="remove">&times;</button></td></tr>`;
+      for (const e of (am.entries||[])) ph.push(rowHtml(e.identity, e.role, e.addedBySupport));
       { const ents = (am.entries || []); pimExportSet('manageraccess', 'Manager access & roles', () => [pimExportRows('Role mapping', [['Identity', 'identity'], ['Role', 'role']], ents)]); }   // 100.67
       if (!(am.entries||[]).length) ph.push(rowHtml((am.you&&am.you.identity)||'', 'SuperAdmin'));
       ph.push('</tbody></table>');
@@ -15488,7 +15774,7 @@
         emField('Reason (goes to the audit trail and the owners’ mail)', `<input type="text" id="govEmReason" placeholder="e.g. SEV1 incident #1234" style="min-width:220px;"${off}>`) +
         `<button id="govEmActivate"${off} style="background:#cf222e;color:#fff;border:1px solid #cf222e;border-radius:5px;padding:6px 12px;cursor:pointer;${ppMissing ? 'opacity:.5;cursor:not-allowed;' : ''}">Disable approval</button>` +
         `<span id="govEmStatus" style="color:#57606a;font-size:11.5px;"></span></div>` +
-        `<div style="color:#57606a;font-size:11px;margin-top:4px;">Nothing is in effect when you press the button: the engine applies it within about a minute. Watch "Engine-applied so far" fill in above.</div>`);
+        `<div style="color:#57606a;font-size:11px;margin-top:4px;">Nothing is in effect when you press the button: the engine starts ${PIM_ENGINE_STARTS}, and applies it then. Watch "Engine-applied so far" fill in above.</div>`);
     } else {
       h.push('<div style="margin-top:6px;color:#57606a;font-size:12px;">Inactive. Activation requires the SuperAdmin role + the emergency passphrase.</div>');
     }
@@ -15843,6 +16129,35 @@
     };
   }
 
+  // BRAND-2.6: the admin-wide default of the number format (pim.Settings 'NumberFormatDefault'). It applies to a person who has
+  // not chosen a format in the status line; a person's own choice always wins. SuperAdmin to change.
+  async function renderNumberFormatSection(host) {
+    if (!host) return;
+    const esc = escapeHtml;
+    let d = null, err = '';
+    try { d = await api('GET', '/api/settings/number-format'); } catch (e) { err = String((e && e.message) || e); }
+    let h = '<div class="set-card" id="setNumberFormat"><h3 style="margin:0 0 4px;font-size:14px;">Number format (default for everyone)</h3>' +
+            '<div style="color:#57606a;font-size:11.5px;margin-bottom:8px;">How numbers are written for people who have not chosen their own format. Each person can still choose their own at the top of the page. Exports are not affected.</div>';
+    if (err || !d) { host.innerHTML = h + '<div style="color:#cf222e;font-size:12px;">Could not read the number format: ' + esc(err || 'no answer') + '</div></div>'; return; }
+    const now = pimNumberKnown(String(d.value || '')) ? String(d.value) : 'auto';
+    h += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><select id="setNumberFormatPick"' + (d.canWrite ? '' : ' disabled') + '>' +
+         PIM_NUMFMT_CHOICES.map(c => '<option value="' + c[0] + '"' + (c[0] === now ? ' selected' : '') + '>' + esc(c[1]) + '</option>').join('') + '</select>' + settingInfoBtn('NumberFormatDefault') +
+         (d.canWrite ? '<button id="setNumberFormatSave">Save</button>' : '<span style="font-size:11px;color:#57606a;">(SuperAdmin required to change)</span>') +
+         '<span id="setNumberFormatMsg" style="font-size:12px;"></span></div>';
+    host.innerHTML = h + '</div>';
+    const btn = document.getElementById('setNumberFormatSave');
+    if (btn) btn.onclick = async () => {
+      const msg = document.getElementById('setNumberFormatMsg');
+      btn.disabled = true;
+      try {
+        const r = await api('PUT', '/api/settings/number-format', { value: document.getElementById('setNumberFormatPick').value });
+        pimNumberDefault = String((r && r.value) || 'auto');
+        if (msg) { msg.style.color = '#1a7f37'; msg.textContent = 'Saved.'; }
+      } catch (e) { if (msg) { msg.style.color = '#cf222e'; msg.textContent = String((e && e.message) || e); } }
+      btn.disabled = false;
+    };
+  }
+
   // s98 DEMO MODE (Settings > Features & edition): on / off and the demo guest group. SuperAdmin to change. While it is on,
   // members of that group can look at every page and stage changes, and the server refuses every save they try.
   async function renderDemoModeSection(host) {
@@ -16105,8 +16420,7 @@
                     '. Grant the app <code>Domain.Read.All</code> or <code>Organization.Read.All</code>, then Re-read.</span>') + '</div>';
     host.innerHTML = h + '</div>';
     pimSearchableSelect(document.getElementById('setAdminDomainSel'), { type: 'domain', label: 'Admin account domain' });   // WIZARD-1
-    const rel = document.getElementById('setAdminDomainReload');
-    if (rel) rel.onclick = async () => { rel.disabled = true; window.PIM_ADMIN_DOMAIN = null; await renderAdminDomainSection(host); };
+    if (document.getElementById('setAdminDomainReload')) pimReadAgain('setAdminDomainReload', async () => { window.PIM_ADMIN_DOMAIN = null; await renderAdminDomainSection(host); });
     const btn = document.getElementById('setAdminDomainSave');
     if (btn) btn.onclick = async () => {
       const msg = document.getElementById('setAdminDomainMsg');
@@ -16339,7 +16653,7 @@
       eh.push('<div style="font-size:12px;font-weight:600;color:#24292f;margin-bottom:4px;">Editing <code>' + esc(type) + '</code> mail template' +
         (tpl.source === 'store' ? ' <span style="color:#0969da;">(customized &mdash; saved here)</span>' : ' <span style="color:#57606a;">(shipped default)</span>') + '</div>');
       eh.push('<div style="color:#57606a;font-size:11px;margin-bottom:6px;">Subject comes from the leading <code>&lt;!-- subject: ... --&gt;</code> line. Tokens like <code>{{UserName}}</code> are filled by the engine at send time; unknown <code>{{tokens}}</code> render empty.</div>');
-      // Supported-tokens legend (REQUIREMENTS §11): the tokens this template type
+      // Supported-tokens legend (§11): the tokens this template type
       // supports are exactly the {{...}} placeholders the SHIPPED default carries
       // (the engine fills the ones it is given for this notification; others render
       // empty). Derived from tpl.shipped (+ any extra already in the effective body)
@@ -16432,7 +16746,7 @@
       `<span style="color:#57606a;font-size:11px;margin-left:6px;">append-only &mdash; ${fmtNum(totalAll)} event(s) in the ${esc(windowLabel)} (${data.monthsTotal || 0} month(s) on file), newest first. Before/after shown per change.</span>` +
       `<span style="flex:1 1 auto;"></span>` +
       (data.scoped ? '' : `<button id="auditExportAll" class="ghost" style="font-size:12px;margin-right:6px;" title="Download the ENTIRE filtered trail (every match, not just this page) as CSV, with before/after">Export full trail (CSV)</button>` +
-      `<button id="auditEvidencePrint" class="ghost" style="font-size:12px;margin-right:6px;" title="A print-friendly page of the ENTIRE filtered trail, with the filter, the time range, who printed it and when (AUDIT-1.4). The print is recorded in the audit trail.">Print as evidence</button>`) +
+      `<button id="auditEvidencePrint" class="ghost" style="font-size:12px;margin-right:6px;" title="A print-friendly page of the ENTIRE filtered trail, with the filter, the time range, who printed it and when. The print is recorded in the audit trail.">Print as evidence</button>`) +
       exportBarHtml('audit') + `</div>`);
     // AUDIT-1.3: how long the trail keeps its rows (filled by auditRetentionLoad below; SuperAdmin may change it).
     h.push('<div id="auditRetention" style="color:#57606a;font-size:11.5px;margin:-4px 0 8px;"></div>');
@@ -16511,7 +16825,7 @@
     const ps = document.getElementById('auditPageSize'); if (ps) ps.onchange = () => { auditState.pageSize = parseInt(ps.value, 10) || 50; auditState.page = 1; renderAudit(); };
     const pv = document.getElementById('auditPrev'); if (pv) pv.onclick = () => { if (auditState.page > 1) { auditState.page--; renderAudit(); } };
     const nx = document.getElementById('auditNext'); if (nx) nx.onclick = () => { if (auditState.page < (data.pageCount || 1)) { auditState.page++; renderAudit(); } };
-    // Export THIS PAGE (client-side, fast) -- REQUIREMENTS §26a export everywhere.
+    // Export THIS PAGE (client-side, fast) -- §26a export everywhere.
     // Now includes the before/after Change column ([H6]).
     wireExportBar('audit', () => ({
       filename: 'audit-' + (auditState.category || 'all') + '.csv',
@@ -16789,7 +17103,7 @@
   }
 
   // ===================================================================
-  // Reusable promise-based modals (REQUIREMENTS [L2]) -- replace the raw
+  // Reusable promise-based modals ([L2]) -- replace the raw
   // browser confirm()/prompt() on the destructive/authoring conformance
   // actions with a consistent in-app modal (same overlay/keyboard/escape
   // behaviour as showAuthoringPreviewModal). Pure DOM, no engine call.
@@ -16835,6 +17149,38 @@
   }
   function pimSettingInfoEntry(key) { return PIM_SETTING_INFO ? (PIM_SETTING_INFO[String(key || '').toLowerCase()] || null) : null; }
   // The button. `key` is the catalog key (e.g. 'EmailControls.KillSwitch', 'FeatureGates.' + f.key).
+  // NO-SILENT-ACTION-1 / ONBOARDING-CHECK-AGAIN-1: a Refresh button whose page can come back exactly as it was. It is disabled
+  // while it reads, and ends with "Checked <local time>" beside it. A page that could not be read shows its own error in
+  // place of the button, so no time is claimed then; run() may also answer false = failed, its error is on the page.
+  function pimCheckedText() { return 'Checked ' + fmtTime(new Date(), { seconds: true }); }
+  function pimReadAgain(id, run) {
+    const b = document.getElementById(id); if (!b) return;
+    b.onclick = async () => {
+      b.disabled = true;
+      let err = '', r;
+      try { r = await run(); } catch (e) { err = String((e && e.message) || e); }
+      const n = document.getElementById(id); if (!n) return;
+      n.disabled = false;
+      let s = document.getElementById(id + 'Checked');
+      if (!s) { s = document.createElement('span'); s.id = id + 'Checked'; s.className = 'pim-checked'; s.setAttribute('role', 'status'); s.style.cssText = 'font-size:12px;margin-left:6px;'; n.insertAdjacentElement('afterend', s); }
+      s.style.color = err ? '#cf222e' : '#57606a';
+      s.textContent = err ? 'Could not be read: ' + err : (r === false ? '' : pimCheckedText());
+    };
+  }
+  // The same for a Get Started step: read, draw the step again, then say when it was checked -- or why it could not be.
+  async function gsCheckAgain(x, read) {
+    let err = '';
+    try { if (read) await read(); } catch (e) { err = gsErrText(e); }
+    GET_STARTED_LAST = null;
+    await x.rerender();
+    const m = document.querySelector('#getStartedBody .gsStep .gsActMsg');
+    if (m) { m.textContent = err ? 'Could not be checked: ' + err : pimCheckedText() + '.'; m.style.color = err ? '#cf222e' : '#57606a'; }
+  }
+  // A shipped text that names one of our own work items (a store keeps its copy of a policy template's text): a person never
+  // reads such an id. PURE.
+  function pimNoInternalIds(s) {
+    return String(s == null ? '' : s).replace(/ \((?:BUG|SEC|REQ|IMP)-[\w.]+\)/g, '').replace(/\b(?:BUG|SEC|REQ|IMP)-[\w.]+,? ?/g, '');
+  }
   function settingInfoBtn(key) {
     pimSettingInfoBind();
     return '<button type="button" class="pim-info-btn" data-info-key="' + escapeHtml(String(key || '')) + '" aria-expanded="false" title="What this setting does, and what changes when you switch it">More info</button>';
@@ -17591,6 +17937,7 @@
         const rdr = !permRootReaderMissing(p), uaa = !permRootUaaNeededMissing(p);
         // ADMIN-DISABLE-PROTECTED-1 (b): the engine's Entra role Privileged Authentication Administrator is required too
         const dirMiss = permDirRolesMissing(p);
+        if (permNotChecked(p)) return { done: false, note: 'could not be checked -- PIM keeps working' };
         return { done: !!p.objectId && miss === 0 && az && rdr && uaa && !dirMiss.length, note: p.objectId ? (miss ? miss + ' permission(s) missing' : !az ? 'no Azure role-management right' : !rdr ? 'no Reader at the tenant root -- Discovery cannot see Azure' : !uaa ? 'no User Access Administrator at the tenant root (Azure delegations are defined)' : dirMiss.length ? 'the Entra role ' + dirMiss.join(', ') + ' is missing -- PIM cannot disable admins in role-assignable groups' : 'all required permissions held') : 'not checked yet' };
       } },
     // GS-AZURE-WORKLOADS (owner 2026-11-10, at a customer: "i am missing the onboarding for azure in the get started"): two
@@ -17699,6 +18046,7 @@
     c.confirm = (gs && gs.confirmations) || {};
     c.policyChoices = (gs && gs.policyChoices && typeof gs.policyChoices === 'object') ? gs.policyChoices : null;   // PIM 100.93: { known, waiting, needsReview }
     c.signedRequests = (gs && gs.signedRequestsAlert && typeof gs.signedRequestsAlert === 'object') ? gs.signedRequestsAlert : null;   // ENFORCE-NO-LOCKOUT-1: { shown, mode, reason }
+    c.signedChanged = (gs && gs.signedRequestsChanged) || null;   // MODE-CHANGED-OUTSIDE-1: { shown, text }
     c.jobList =Array.isArray(jobs && jobs.jobs) ? jobs.jobs : [];
     c.discoveryJob = c.jobList.find(j => j && (j.type === 'discovery' || j.name === 'discovery')) || null;
     c.fullJob = c.jobList.find(j => j && j.type === 'engine-full') || c.jobList.find(j => j && j.name === 'full-reconcile') || null;
@@ -17757,7 +18105,7 @@
   }
   // WHO NEEDS WHAT: each identity by display name + object id (GET /api/permissions-health -> whoNeedsWhat, from the engine
   // identity the permission check resolved and the web app's own identity -- never a new Graph call from the page).
-  const GS_WHO_UNKNOWN = 'not known yet -- the engine records it on its next run';
+  const GS_WHO_UNKNOWN = 'not known yet -- it is shown here when the engine has reported it';
   function gsWhoList(c) {
     const p = (c && c.perm) || {};
     if (Array.isArray(p.whoNeedsWhat) && p.whoNeedsWhat.length) return p.whoNeedsWhat;
@@ -17809,6 +18157,13 @@
       '<b>! Signed requests are on enforce, but no sign-in token arrives, so every change is refused.</b> ' +
       'Turn the sign-in\'s token store back on.' +
       '</div>';
+  }
+  // MODE-CHANGED-OUTSIDE-1 (3.1.97): the sign-in proof setting was changed, not by PIM Manager. Gone when it is saved here again.
+  function gsSignedChangedHtml(c) {
+    const s = (c && c.signedChanged) || null;
+    if (!s || s.shown !== true || !s.text) return '';
+    return '<div class="gsSignedChanged" role="alert" style="margin:0 0 10px;padding:8px 10px;border:1px solid ' + pimSevColour('amber', 'line') + ';background:' + pimSevColour('amber', 'soft') + ';color:' + pimSevColour('amber', 'fg') + ';border-radius:6px;font-size:12.5px;">' +
+      '<b>! ' + escapeHtml(s.text) + '</b> ' + escapeHtml(s.todo || 'Look in the database\'s audit log in Azure, if it is on.') + '</div>';
   }
   function gsPolicyHoldCount(c) {
     const j = (c && c.jobs) || {};
@@ -17944,7 +18299,7 @@
     GET_STARTED_LAST = null;
     await renderGetStarted(GS_CUR);
   }
-  // ---- MAIL-1 (framework 12.3; PIM REQUIREMENTS 97.1; owner 2026-10-08: "2 options: shared mailbox or smtp relay" / "we
+  // ---- MAIL-1 (framework 12.3; PIM 97.1; owner 2026-10-08: "2 options: shared mailbox or smtp relay" / "we
   //      dont use certificates here, either interactive login or secret"). ONE form, used by Get Started > Mail sender AND
   //      Settings > Mail & alerting > Mail sending, writing through ONE route (PUT /api/settings/mail). The commands it prints
   //      download scripts that ARE published (https://invardia.com/support/pim/...) and sign in in the BROWSER -- never a
@@ -18293,7 +18648,7 @@
   // "test queued" at once and the page re-reads the mail check (bounded: 8 x 15 s) until the engine's proof lands.
   function mailTestMessage(r) {
     // SECURE-WEB-1 (3.1.26): PIM Manager sends no mail itself -- the test mail IS the engine's, queued (the note says so)
-    const a = (r && r.note) || ((r && r.ok) ? 'Queued; the engine sends it at its next run (within about 5 minutes).' : 'Not queued.');
+    const a = (r && r.note) || ((r && r.ok) ? 'Queued; the engine sends it at its next run (' + PIM_ENGINE_STARTS + ').' : 'Not queued.');
     const e = r && !r.queued && r.engineTest && r.engineTest.note ? ' ' + r.engineTest.note : '';
     return a + e;
   }
@@ -18358,7 +18713,10 @@
         } finally { if (tb.isConnected) tb.disabled = false; }
       };
     }
-    const rb = form.querySelector('.gsAction[data-act="recheck"]'); if (rb) rb.onclick = () => renderMailTransportCard();
+    const rb = form.querySelector('.gsAction[data-act="recheck"]'); if (rb) rb.onclick = async () => {
+      rb.disabled = true; await renderMailTransportCard();
+      const m2 = document.querySelector('#setMailTransportBody .gsActMsg'); if (m2) { m2.textContent = pimCheckedText() + '.'; m2.style.color = '#57606a'; }
+    };
     // MAIL-NAMING: the two shared-mailbox sub-steps, the same functions as Get Started
     const mbs = form.querySelector('.mbxSaveBtn'), mbc = form.querySelector('.mbxCheckBtn');
     if (!canWrite) { if (mbs) mbs.disabled = true; if (mbc) mbc.disabled = true; }
@@ -19262,7 +19620,8 @@
         const d = c.perm || {};
         const miss = (d.missingRequired || []).filter(m => m && typeof m === 'object');
         let h = gsWhoNeedsWhatHtml(c);   // GS-WHO-NEEDS-WHAT: which identity gets which right, by name + object id
-        if (!d.objectId) h += '<div class="gs-facts">The engine identity could not be read yet' + (d.detail ? ': ' + escapeHtml(String(d.detail)) : '.') + '</div>';
+        if (permNotChecked(d)) h += '<div class="gs-facts gsPermUnchecked">' + escapeHtml(String(d.detail || 'PIM keeps working. Only this check could not be done.')) + '</div>';   // ENGINE-PATH-KNOWN-1: never "every required permission is held" when nothing was read
+        else if (!d.objectId) h += '<div class="gs-facts">The engine identity is not known yet' + (d.detail ? '. ' + escapeHtml(String(d.detail)) : '.') + '</div>';
         else h += '<div class="gs-facts">Engine identity: <b>' + escapeHtml(String(d.identity || d.objectId)) + '</b> -- ' + (miss.length ? '<b style="color:#cf222e;">' + miss.length + ' permission(s) missing</b>' : 'every required permission is held') + '.</div>';
         if (miss.length) {
           h += '<table class="set-table gsPermMissing"><tr><th>Missing permission</th><th>What it blocks</th></tr>' +
@@ -19276,7 +19635,7 @@
         return h + '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="recheck">Check again</button> <span class="gsActMsg"></span></div>';
       },
       actions: {
-        recheck: async (x) => { x.say('Checking the engine identity...'); try { await api('GET', '/api/permissions-health?refresh=1'); } catch (_) { } GET_STARTED_LAST = null; await x.rerender(); }
+        recheck: async (x) => { x.say('Checking the engine identity...'); await gsCheckAgain(x, () => api('GET', '/api/permissions-health?refresh=1')); }
       }
     },
     // GS-AZURE-WORKLOADS (owner 2026-11-10): the Azure scopes PIM manages and, per scope, whether the ENGINE identity holds User
@@ -19350,7 +19709,7 @@
           '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="recheck">Check again</button> <span class="gsActMsg"></span></div>';
         return h;
       },
-      actions: { recheck: async (x) => { GET_STARTED_LAST = null; await x.rerender(); } }
+      actions: { recheck: async (x) => { x.say('Checking...'); await gsCheckAgain(x); } }
     },
     workloads: {
       body: (c) => {
@@ -19434,7 +19793,7 @@
           }
           catch (e) { const b = e && e.body; x.say('Not sent: ' + ((b && b.error) || gsErrText(e)), true); }
         },
-        recheck: async (x) => { x.say('Checking every mail prerequisite again...'); try { await api('GET', '/api/settings/mail?refresh=1'); } catch (_) { } GET_STARTED_LAST = null; await x.rerender(); }
+        recheck: async (x) => { x.say('Checking every mail prerequisite again...'); await gsCheckAgain(x, () => api('GET', '/api/settings/mail?refresh=1')); }
       }
     },
     departments: {
@@ -19696,7 +20055,7 @@
         test: async (x) => {
           if (!(await x.saveFirst())) return;
           x.say('Sending a test alert...');
-          try { const r = await api('POST', '/api/alerting/test'); x.say((r && r.note) || ((r && r.ok) ? 'Queued; the engine sends it at its next run (within about 5 minutes).' : 'Not queued.'), !(r && r.ok)); }
+          try { const r = await api('POST', '/api/alerting/test'); x.say((r && r.note) || ((r && r.ok) ? 'Queued; the engine sends it at its next run (' + PIM_ENGINE_STARTS + ').' : 'Not queued.'), !(r && r.ok)); }
           catch (e) { x.say('Not sent: ' + gsErrText(e), true); }
         }
       }
@@ -19788,7 +20147,7 @@
           // followed while the step is on screen (the Jobs page keeps the outcome after the person moved on)
           pimRunAndFollow(j.name, (t, bad) => x.say(t + ((!bad && /^Done/.test(t)) ? ' This step turns done when you check again.' : ''), bad), () => !!(card && card.isConnected));
         },
-        recheck: async (x) => { GET_STARTED_LAST = null; await x.rerender(); }
+        recheck: async (x) => { x.say('Checking...'); await gsCheckAgain(x); }
       }
     },
     activator: {
@@ -19856,6 +20215,11 @@
       if (id && /^[a-z0-9-]{1,40}$/.test(String(id)) && GET_STARTED_STEPS.some(s => s.id === id)) { const p = document.getElementById('getstartedTab'); if (p && p.classList.contains('active')) renderGetStarted(id); else { GS_OPEN_AT = id; switchTab('getstarted'); } }
     } catch (_) { }
   });
+  // LEAVER-HOLD-MAIL-1: admins who should be disabled and still have their rights (a guard holds the list) -- said here too, with the release.
+  function gsLeaversHtml() {
+    const i = attentionItems().find(x => x.id === 'guard-holds' && x.leaversText);
+    return i ? '<div class="gsLeavers" role="alert" style="margin:0 0 10px;padding:8px 12px;border:1px solid ' + pimSevColour('red', 'line') + ';background:' + pimSevColour('red', 'soft') + ';border-radius:6px;font-size:13px;"><b>' + escapeHtml(i.leaversText) + '.</b> <button type="button" class="gsLeaversOpen">Release it here</button></div>' : '';
+  }
   async function renderGetStarted(stepId, opts) {
     const host = document.getElementById('getStartedBody'); if (!host) return;
     if (!isServer) { host.innerHTML = '<div style="padding:20px;color:#57606a;">Get Started needs the server -- it reads and saves this environment&rsquo;s settings.</div>'; return; }
@@ -19888,7 +20252,7 @@
       '<h2 style="margin:6px 0 4px;">Get Started</h2>' +
       '<div style="display:flex;justify-content:space-between;font-size:12px;color:#57606a;"><span class="gsCount">' + done + ' of ' + total + ' steps done</span><span>' + pct + '%</span></div>' +
       '<div style="height:8px;background:#eaeef2;border-radius:4px;margin:4px 0 12px;"><div class="gsBar" style="height:8px;width:' + pct + '%;background:#0969da;border-radius:4px;"></div></div>' +
-      gsSignedReqAlertHtml(c) +
+      '<div class="gsLeaversHost"></div>' + gsSignedReqAlertHtml(c) + gsSignedChangedHtml(c) +
       '<div class="gsPills">' + steps.map(pill).join('') + '</div>' + pimSecurityPackLinkHtml() +
       (openReq.length ? '<div class="gsSetupNote" style="font-size:12px;color:#57606a;margin:0 0 8px;">The installation is complete. An amber step is a setup choice only you can make for your organisation (who, which roles, where mail goes) -- not an installation failure.</div>' : '') +
       (staged ? '<div class="gsStaged">' + staged + ' change(s) are saved on this page but not committed yet -- nothing reaches the tenant until they are committed. <button type="button" class="gsCommitNow primary">Commit now</button></div>' : '') +
@@ -19945,6 +20309,9 @@
     card.querySelector('.gsExit').onclick = () => go('exit');
     card.querySelector('.gsPrev').onclick = () => { if (!busy && idx > 0) renderGetStarted(steps[idx - 1].id); };   // saves nothing
     host.querySelectorAll('.gsPill').forEach(b => b.onclick = () => renderGetStarted(b.dataset.step));
+    const lvh = host.querySelector('.gsLeaversHost');
+    const lvPaint = () => { if (!lvh || !lvh.isConnected) return; lvh.innerHTML = gsLeaversHtml(); const lb = lvh.querySelector('.gsLeaversOpen'); if (lb) lb.onclick = () => { try { switchTab('guards'); } catch (_) { } }; };
+    lvPaint(); try { refreshAttention().then(lvPaint, () => { }); } catch (_) { }   // never holds the page back
     const cn = host.querySelector('.gsCommitNow'); if (cn) cn.onclick = () => gsCommitNow();
     card.querySelectorAll('.gsCopy').forEach(b => b.onclick = () => { const el = document.getElementById(b.dataset.src); try { navigator.clipboard.writeText(el ? el.textContent : ''); sharedToast('Copied'); } catch (_) { } });
     const ctx = {
@@ -20076,12 +20443,62 @@
     const appsNote = !p.found ? (p.readError ? 'could not read the apps' : 'PROD app missing')
       : !p.redirectOk ? 'sign-in addresses missing' : ('PROD ready' + (t.found ? (t.redirectOk ? ', TEST ready' : ', TEST: sign-in addresses missing') : ', no TEST app'));
     return [
-      { id: 'apps', title: 'Entra apps', required: true, done: appsDone, note: appsNote },
-      { id: 'catalog', title: 'Settings', required: true, done: !!(p.appId || (ACT.built && ACT.built.ok)), note: ACT.built ? 'built for ' + actLabel(ACT.built.channel) : 'defaults from this environment' },
+      { id: 'apps', title: 'Entra apps', required: true, reads: true, done: appsDone, note: appsNote },
+      { id: 'catalog', title: 'Settings', required: true, reads: true, done: !!(p.appId || (ACT.built && ACT.built.ok)), note: ACT.built ? 'built for ' + actLabel(ACT.built.channel) : 'defaults from this environment' },
       { id: 'intune', title: 'Intune remediation', required: false, done: false, manual: true, note: 'with Intune: run the command (the Manager does not read Intune)' },
       { id: 'edge', title: 'Edge for Business', required: true, done: false, manual: true, note: 'set in the Microsoft 365 admin center (no API)' },
       { id: 'servers', title: 'PCs & servers without Intune', required: false, done: false, manual: true, note: 'no Intune? run the script on each PC or server' },
     ];
+  }
+  // ONBOARDING-CHECK-AGAIN-1 (owner 2026-12-17: "button is not working, does nothing"): a step with reads:true is one PIM can
+  // read; only there is a Check again. It ends with a line, always: when it was checked, what was found, and how old PIM's
+  // own read of the tenant is -- or the error. The apps come from the ENGINE's record (the web app reads no directory), so an
+  // Admin's press also asks the engine for a new read, and the same line changes when that read is in.
+  function actCheckHtml() {
+    const c = ACT.check; if (!c) return '';
+    const at = fmtTime(new Date(c.at), { seconds: true });
+    return (c.err ? '<span style="color:#cf222e;">Checked ' + escapeHtml(at) + ': ' + escapeHtml(c.err) + '</span>'
+      : 'Checked ' + escapeHtml(at) + ': ' + escapeHtml(c.found) + '.' + (c.same ? ' Nothing has changed.' : '') + (c.readUtc ? ' PIM last read the tenant ' + escapeHtml(fmtTime(c.readUtc)) + '.' : '')) +
+      (c.follow ? ' <span class="actCheckFollow"' + (c.followBad ? ' style="color:#cf222e;"' : '') + '>New read of the tenant: ' + escapeHtml(c.follow) + '</span>' : '');
+  }
+  // the record's read time is left out when two reads are compared (a string, so the page's brace checks read it as one)
+  const ACT_CHECKED_RX = new RegExp('"checkedUtc":"[^"]*"', 'g');
+  function actCheckPaint() {
+    const el = ACT.host && ACT.host.querySelector('.actReMsg'); if (el) el.innerHTML = actCheckHtml(); const b = ACT.host && ACT.host.querySelector('.actRe'); if (b) b.disabled = !!ACT.checking;
+  }
+  // One read of PIM's record of the apps, put into words. Never throws; a failed read keeps the page as it was.
+  async function actReadAgain(stepId) {
+    const was = JSON.stringify((ACT.d && ACT.d.apps) || {}).replace(ACT_CHECKED_RX, '');
+    const c = { at: Date.now(), found: '', err: '', same: false, failed: false, readUtc: '', follow: (ACT.check && ACT.check.follow) || '', followBad: !!(ACT.check && ACT.check.followBad) };
+    try {
+      const d = await api('GET', '/api/activator');
+      ACT.d = d;
+      const p = (d.apps || {}).Released || {};
+      c.at = Date.now(); c.readUtc = p.checkedUtc || '';
+      if (p.readError && !p.found) c.err = 'the apps could not be read: ' + p.readError;
+      else { c.found = actSteps()[0].note; c.same = JSON.stringify(d.apps || {}).replace(ACT_CHECKED_RX, '') === was; }
+    } catch (e) { c.at = Date.now(); c.failed = true; c.err = 'could not be read: ' + String((e && e.message) || e); }
+    ACT.check = c;
+    // drawn again only when something changed, and a text being typed in the step is kept
+    if (!c.err && !c.same && ACT.step === stepId && ACT.host && ACT.host.isConnected) {
+      const ta = document.getElementById('actTenants'), typed = ta ? ta.value : null;
+      await renderActivator(stepId);
+      const tb = document.getElementById('actTenants'); if (tb && typed !== null) tb.value = typed;
+    } else actCheckPaint();
+  }
+  async function actCheckAgain(stepId) {
+    if (ACT.checking) return;
+    ACT.checking = true; ACT.check = null; actCheckPaint();
+    const msg = ACT.host && ACT.host.querySelector('.actReMsg'); if (msg) msg.textContent = 'Checking...';
+    try {
+      await actReadAgain(stepId);
+      if (!ACT.check.failed && roleAtLeast('Admin')) {
+        const host = ACT.host;
+        await pimRunAndFollow('tenant-cache', (t, bad) => { if (ACT.check) { ACT.check.follow = t; ACT.check.followBad = !!bad; actCheckPaint(); } }, () => !!(host && host.isConnected && ACT.host === host));
+        if (ACT.check && !ACT.check.followBad) await actReadAgain(stepId);
+      }
+    } catch (e) { if (ACT.check) { ACT.check.follow = String((e && e.message) || e); ACT.check.followBad = true; } }
+    finally { ACT.checking = false; actCheckPaint(); }
   }
   async function renderActivator(stepId, hostEl) {
     // 97.1: Get Started's "PIM Activator" step shows these same steps inside its card (hostEl). One copy on the page at a
@@ -20090,6 +20507,7 @@
     if (!host) return;
     if (ACT.host && ACT.host !== host && ACT.host.isConnected) ACT.host.innerHTML = '';
     ACT.host = host;
+    if (!stepId && !ACT.checking) ACT.check = null;
     if (!ACT.d || !stepId) {
       host.innerHTML = '<div style="padding:16px;color:#57606a;">Reading the PIM Activator setup of this tenant&hellip;</div>';
       try { ACT.d = await api('GET', '/api/activator'); } catch (e) { host.innerHTML = '<div style="color:#cf222e;padding:12px;">Could not read the Activator setup: ' + escapeHtml(e.message) + '</div>'; return; }
@@ -20097,15 +20515,16 @@
     const d = ACT.d, steps = actSteps();
     let idx = steps.findIndex(s => s.id === (stepId || ACT.step));
     if (idx < 0) idx = Math.max(0, steps.findIndex(s => s.required && !s.done && !s.manual));
-    const cur = steps[idx]; ACT.step = cur.id;
-    const done = steps.filter(s => s.done).length, total = steps.length, pct = Math.round(100 * done / total);
+    const cur = steps[idx]; if (ACT.step !== cur.id && !ACT.checking) ACT.check = null; ACT.step = cur.id;
+    // the progress counts the steps PIM can check; the others are the person's own, and PIM never asks for a tick
+    const total = steps.length, checked = steps.filter(s => s.reads), done = checked.filter(s => s.done).length, own = total - checked.length, pct = Math.round(100 * done / checked.length);
     const pill = (s, i) => '<button class="actPill act-pill' + (i === idx ? ' cur' : s.done ? ' done' : s.manual ? ' manual' : s.required ? ' open' : '') + '" data-step="' + s.id + '">' +
       (s.done ? '&#10003; ' : s.manual ? '&#9998; ' : s.required ? '<b>!</b> ' : '') + (i + 1) + '. ' + escapeHtml(s.title) + (s.required ? '' : ' <span style="opacity:.75;">(optional)</span>') + '</button>';
     host.innerHTML =
       '<div class="act-head"><div><div class="act-title">Client onboarding &middot; PIM Activator</div>' +
         '<div class="act-sub">The browser extension your admins activate PIM with, in tenant <code>' + escapeHtml(d.tenantId || '') + '</code>. Edge is installed by <b>Edge for Business</b>, the <b>Intune remediation</b> gives it its settings (Edge and Chrome). ' +
         'This page writes nothing to your tenant: each step gives you the command to run, filled in for this environment.</div></div></div>' +
-      '<div class="act-prog"><span>' + done + ' of ' + total + ' steps done</span><span>' + pct + '%</span></div>' +
+      '<div class="act-prog"><span>' + done + ' of ' + checked.length + ' checked steps done. ' + own + ' steps you run yourself.</span><span>' + pct + '%</span></div>' +
       '<div class="act-bar"><div style="width:' + pct + '%;"></div></div>' +
       '<div class="act-pills">' + steps.map(pill).join('') + '</div>' +
       '<div class="act-card"><div class="act-kicker">STEP ' + (idx + 1) + ' OF ' + total + (cur.required ? '' : ' &middot; OPTIONAL') + '</div>' +
@@ -20114,11 +20533,12 @@
         '<div id="actStepBody"></div>' +
         '<div class="act-nav"><button class="actBack btn-sec"' + (idx === 0 ? ' disabled' : '') + '>&larr; Back</button>' +
           '<button class="actNext primary"' + (idx === total - 1 ? ' disabled' : '') + '>Next &rarr;</button>' +
-          '<button class="actRe ghost" style="margin-left:auto;">Check again</button></div></div>';
+          (cur.reads ? '<span class="actReMsg" role="status" style="margin-left:auto;font-size:12px;color:#57606a;text-align:right;"></span><button class="actRe ghost">Check again</button>' : '') + '</div></div>';
     host.querySelectorAll('.actPill').forEach(b => b.onclick = () => renderActivator(b.dataset.step));
     host.querySelector('.actBack').onclick = () => renderActivator(steps[Math.max(0, idx - 1)].id);
     host.querySelector('.actNext').onclick = () => renderActivator(steps[Math.min(total - 1, idx + 1)].id);
-    host.querySelector('.actRe').onclick = () => { ACT.d = null; renderActivator(cur.id); };
+    const re = host.querySelector('.actRe'); if (re) re.onclick = () => actCheckAgain(cur.id);
+    actCheckPaint();
     const body = document.getElementById('actStepBody');
     ({ apps: actStepApps, catalog: actStepCatalog, intune: actStepIntune, edge: actStepEdge, servers: actStepServers })[cur.id](body, d);
     actWireCopy(host);
@@ -21298,6 +21718,14 @@
     else v = Math.round(a / 86400) + 'd';
     return fut ? ('in ' + v) : (v + ' ago');
   }
+  // THROTTLE-TRUE-WORDS-1 (3.1.97): ONE place for the words of a run Microsoft ended (status 'throttled'): "throttled" only for a
+  // rate limit; transientKind 'service' = a Microsoft service that did not answer. Same amber, same "stuck", true words.
+  function pimRetryWords(x) {
+    const svc = !!(x && x.transientKind === 'service');
+    const word = svc ? 'no answer from Microsoft' : 'throttled';
+    return { retrying: word + ', retrying', stuck: word + ', stuck', badge: svc ? 'NO ANSWER FROM MICROSOFT' : 'THROTTLED',
+      tip: svc ? 'A Microsoft service did not answer; the run is tried again by itself.' : 'Microsoft throttled this run; it retries automatically.' };
+  }
   function esc0(s) { return escapeHtml(s == null ? '' : String(s)); }
   // §80.2: where a hybrid AD job actually runs -- the hybrid worker, live / plan-only / not seen. A stopped worker must be
   // visible here, not discovered when someone notices AD admins or memberships are missing.
@@ -21354,10 +21782,10 @@
     // row it counts as failing (unackedFailureCount) and is shown red.
     else if (j.status === 'interrupted' && !((Number(j.unackedFailureCount) || 0) > 0)) { bg = '#eaeef2'; fg = '#57606a'; label = 'interrupted -- runs again'; }
     else if (j.status === 'interrupted') { bg = '#ffebe9'; fg = '#cf222e'; label = 'interrupted again'; }
-    // §100.45: Microsoft throttled the last run -- normal, retried automatically: amber "retrying", never red. Red only once
-    // the throttled streak is STUCK (PIM is not handling it; that is also when the one alert mail goes out).
-    else if (j.status === 'throttled' && !j.throttleStuck) { bg = '#fff1d6'; fg = '#9a6700'; label = 'throttled -- retrying'; }
-    else if (j.status === 'throttled') { bg = '#ffebe9'; fg = '#cf222e'; label = 'throttled -- stuck'; }
+    // §100.45: Microsoft throttled the last run (or a Microsoft service did not answer: pimRetryWords) -- normal, retried
+    // automatically: amber "retrying", never red. Red only once the streak is STUCK (PIM is not handling it; that is also when the one alert mail goes out).
+    else if (j.status === 'throttled' && !j.throttleStuck) { bg = '#fff1d6'; fg = '#9a6700'; label = pimRetryWords(j).retrying; }
+    else if (j.status === 'throttled') { bg = '#ffebe9'; fg = '#cf222e'; label = pimRetryWords(j).stuck; }
     // PIM 100.75: the run did its work but declared a WARNING (the uplink: telemetry not delivered) -- amber, never red.
     else if (j.status === 'warning') { bg = '#fff1d6'; fg = '#9a6700'; label = 'warning'; }
     // PIM 100.166 b: a person stopped the last run on purpose -- grey, never red: final, not a failure; the next turn runs it.
@@ -21382,7 +21810,7 @@
   // viewer's local time -- never "overdue", never UTC.
   function jobStuckText(j) {
     const since = j && (j.stuckSinceUtc || j.lastRunUtc);
-    return 'Has not run since ' + (since ? fmtTime(since) : 'it was set up') + ' - PIM Manager will start it again';
+    return 'Has not run since ' + (since ? fmtTime(since) : 'it was set up') + '. It starts again at the next scheduled run. If this stays, contact support.';
   }
   // PIM 100.48: what the "Needs attention" banner and the menu number count -- a job whose latest run FAILED, or one that is
   // genuinely stuck. A run that is merely a few minutes late, waiting, queued or switched off never counts.
@@ -21541,7 +21969,7 @@
   async function renderRecentCommitsInto(host, kind) {
     const esc = escapeHtml;
     const rows = await fetchRecentCommitRows(kind);
-    rows.sort((a, b) => String(b.when).localeCompare(String(a.when)));
+    rows.sort((a, b) => pimTimeKey(b.when) - pimTimeKey(a.when));
     const tone = { committed: '#0969da', applying: '#8250df', applied: '#1a7f37', failed: '#cf222e', ok: '#1a7f37', error: '#cf222e' };
     if (!rows.length) { host.innerHTML = '<div style="color:#57606a;font-size:12.5px;padding:18px 0;">Nothing committed recently.</div>'; return; }
     host.innerHTML = '<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:12px;">' +
@@ -21763,7 +22191,7 @@
   // into the retired Queue tab's hidden #queueBody -- so after "Commit selected" on Pending changes
   // the visible list never updated, and the entry still looked uncommitted.
   function wireQueue(host) {
-    const rerender = function () { renderQueueInto(host || document.getElementById('saveQueueHost')); try { refreshQueueBadge(); } catch (_) {} };
+    const rerender = function () { const p = renderQueueInto(host || document.getElementById('saveQueueHost')); try { refreshQueueBadge(); } catch (_) {} return p; };
     // The per-entry "Remove from queue" (2026-10-07): the same server path as "Discard selected" (/api/queue/discard,
     // reason required, audited), for ONE entry.
     document.querySelectorAll('.queueRemoveBtn').forEach(function (b) {
@@ -21848,7 +22276,7 @@
     };
     boxes().forEach(function (b) { b.addEventListener('change', sync); });
     if (all) all.addEventListener('change', function () { boxes().forEach(function (b) { b.checked = all.checked; }); sync(); });
-    if (refresh) refresh.addEventListener('click', rerender);
+    if (refresh) pimReadAgain('queueRefresh', () => rerender());
     // §70.11: show / hide the discarded history rows (hidden by default).
     const showDiscarded = document.getElementById('queueShowDiscarded');
     // Ticking the box now REFETCHES (the discarded rows were never sent), so the handler has to be
@@ -22101,7 +22529,7 @@
     const rels = Array.isArray(d.releases) ? d.releases : [];
     // PIM 100.119 (6): the approvals given in the commit popup, newest first (every guard's, from its catalog row).
     const apprs = []; cat.forEach(g => asList(g.approvals).forEach(a => { if (a) apprs.push(a); }));
-    apprs.sort((a, b) => String(b.approvedUtc || '').localeCompare(String(a.approvedUtc || '')));
+    apprs.sort((a, b) => pimTimeKey(b.approvedUtc) - pimTimeKey(a.approvedUtc));
     const limitText = g => g.limit ? (g.limit.value + ' ' + (g.limit.unit || '') + ' (can be set from ' + g.limit.floor + ' to ' + g.limit.ceiling + '; default ' + g.limit.default + ')') : 'no limit to set';
     const exemptionText = g => ({ 'locked': 'none -- locked', 'commit': 'a SuperAdmin approves the exact list in the commit popup', 'release': 'a SuperAdmin releases the exact held list on this page',
       'commit+release': 'a SuperAdmin approves the exact list in the commit popup, or releases a held list on this page', 'approvals': 'approved on the Approvals page', 'none': 'none needed' })[g.exemption] || '';
@@ -22114,7 +22542,7 @@
         ['Holds now', g => asList(g.holds).map(h => (h.scope || '') + ' ' + (h.count != null ? h.count : asList(h.items).length) + ' item(s)').join('; ')]], cat),
       pimExportRows('Approvals at commit', [['Guard', 'guardId'], ['List', a => a.scope || a.base || ''], ['Items', 'count'], ['State', a => a.state || a.status], ['Approved by', 'approvedBy'], ['When', 'approvedUtc'], ['Reason', 'reason'], ['Ends', 'expiresUtc']], apprs),
       pimExportRows('Releases', [['Guard', 'guardId'], ['Scope', 'scope'], ['How long', r => r.mode === 'until' ? 'until ' + fmtTime(r.expiresUtc) : 'one run'], ['State', r => r.state || r.status],
-        ['By', 'createdBy'], ['Approved by', 'approvedBy'], ['Reason', 'reason']], rels.slice().sort((a, b) => String(b.createdUtc || '').localeCompare(String(a.createdUtc || ''))))]);
+        ['By', 'createdBy'], ['Approved by', 'approvedBy'], ['Reason', 'reason']], rels.slice().sort((a, b) => pimTimeKey(b.createdUtc) - pimTimeKey(a.createdUtc)))]);
     const can = !!d.canRelease && roleAtLeast('SuperAdmin');
     const me = String(d.me || '').toLowerCase();
     const short = h => String(h || '').slice(0, 12);
@@ -22250,7 +22678,7 @@
         '<td style="padding:4px 8px;vertical-align:top;max-width:320px;">' + escapeHtml(a.reason || '') + '</td>' +
         '<td style="padding:4px 8px;vertical-align:top;white-space:nowrap;">' + acts + '</td></tr>';
     }).join('');
-    const relRows = rels.slice().sort((a, b) => String(b.createdUtc || '').localeCompare(String(a.createdUtc || ''))).map(r => {
+    const relRows = rels.slice().sort((a, b) => pimTimeKey(b.createdUtc) - pimTimeKey(a.createdUtc)).map(r => {
       const st = r.state || r.status || '';
       const live = st === 'pending' || st === 'active';
       const mine = String(r.createdBy || '').toLowerCase() === me;
@@ -22266,7 +22694,8 @@
     }).join('');
     const never = cat.filter(g => g.never);
     // CR4 GUARD-STRICT (framework 12.11b items 3 + 4): one calm line while Strict is active; a SuperAdmin may end it early
-    // with a reason (recorded). The rows below already show "In effect now" for every halved limit.
+    // with a reason (recorded). Strict changes no limit, so the rows below say nothing about it; "In effect now" stands there
+    // only when a server setting lowers a limit.
     const st = d.strict || null;
     let strictHtml = '';
     if (st && st.active) {
@@ -22419,8 +22848,8 @@
       label = 'waiting for a free slot' + at;
       tip = 'The most runs that may go side by side are running. This one starts as soon as one of them finishes.';
     } else if (j.queued) {
-      label = 'queued -- starts within a minute' + at;
-      tip = 'Run now was pressed; the scheduler starts it on its next pass.';
+      label = 'queued -- starts ' + PIM_ENGINE_STARTS + at;
+      tip = 'Run now was pressed; the engine starts it at its next run.';
     } else {
       return '';
     }
@@ -22494,7 +22923,7 @@
     if (stuckN > 0 || failing > 0 || held > 0) {
       const parts = [];
       if (failing > 0) parts.push('<b style="color:#cf222e;">' + failing + ' failing</b> (the latest run failed -- clears by itself when a later run succeeds)');
-      if (stuckN > 0) parts.push('<b style="color:#9a6700;">' + stuckN + ' not running</b> (has not run for a long time -- PIM Manager will start it again)');
+      if (stuckN > 0) parts.push('<b style="color:#9a6700;">' + stuckN + ' not running</b> (no run for a long time -- it starts again at the next scheduled run; if this stays, contact support)');
       if (held > 0) parts.push('<b style="color:#9a6700;">' + held + ' need approval</b> (a safety breaker held a change set -- approve the plan named in the job result)');
       const attnRed = (failing > 0);
       h.push('<div style="padding:10px 12px;margin-bottom:12px;border:1px solid ' + (attnRed ? '#cf6679' : '#d4a72c') + ';background:' + (attnRed ? '#ffebe9' : '#fff8c5') + ';border-radius:6px;color:' + (attnRed ? '#7d1a1a' : '#7d4e00') + ';font-size:12px;">' +
@@ -22735,7 +23164,7 @@
       rows: jobs.map(j => [
         j.name || '', j.type || '', j.scope || '', j.cadence || '',
         (j.enabled ? 'yes' : 'no'),
-        (j.inProgress ? 'running' : (j.neverRun ? 'never run' : (j.status === 'held' ? (j.heldResolved ? 'held earlier -- nothing waits now' : (j.approvedPending ? 'approved -- applies next run' : (j.heldRetry ? 'waits, tries again' : 'needs approval'))) : (j.status === 'interrupted' ? 'interrupted' : j.status === 'cancelled' ? 'cancelled' : j.status === 'throttled' ? (j.throttleStuck ? 'throttled -- stuck' : 'throttled -- retrying') : j.status === 'warning' ? 'warning' : (j.lastOk === false ? 'failed' : (j.lastOk === true ? 'ok' : 'unknown')))))),
+        (j.inProgress ? 'running' : (j.neverRun ? 'never run' : (j.status === 'held' ? (j.heldResolved ? 'held earlier -- nothing waits now' : (j.approvedPending ? 'approved -- applies next run' : (j.heldRetry ? 'waits, tries again' : 'needs approval'))) : (j.status === 'interrupted' ? 'interrupted' : j.status === 'cancelled' ? 'cancelled' : j.status === 'throttled' ? (j.throttleStuck ? pimRetryWords(j).stuck : pimRetryWords(j).retrying) : j.status === 'warning' ? 'warning' : (j.lastOk === false ? 'failed' : (j.lastOk === true ? 'ok' : 'unknown')))))),
         (j.neverRun ? '' : (j.lastRunUtc || '')),
         (j.lastResult || ''),
         (j.lastOk === true ? 'true' : (j.lastOk === false ? 'false' : '')),
@@ -22750,7 +23179,7 @@
     // §71.43 -- fill the update-ring panel now that its host exists. Never awaited into the
     // Jobs render: a store that is slow to answer must not hold up the jobs list.
     try { renderUpdateRingPanelInto(document.getElementById('jobsUpdateRing')); } catch (_) {}
-    const rf = document.getElementById('jobsRefresh'); if (rf) rf.onclick = () => renderJobs();
+    pimReadAgain('jobsRefresh', () => renderJobs());
     // "where can i trigger the definitions sync under jobs ?" -- not here: take them to the page
     // that owns it (Job schedule -> Managed-tenant pull -> Run pull now).
     document.querySelectorAll('.jobsGoSchedule').forEach(a => {
@@ -22835,7 +23264,7 @@
     const moved = after && ((String(j.lastRunId || '') !== String(b.lastRunId || '')) || (String(j.lastRunUtc || '') !== String(b.lastRunUtc || '')));
     if (!moved) {
       return { state: 'queued', final: false, bad: false,
-        text: j.waitingFor ? ('Queued -- starts when ' + j.waitingFor + ' has finished.') : 'Queued -- waiting for the engine to start it (about a minute).' };
+        text: j.waitingFor ? ('Queued -- starts when ' + j.waitingFor + ' has finished.') : 'Queued -- the engine starts it ' + PIM_ENGINE_STARTS + '.' };
     }
     const res = String(j.lastResult || '').trim();
     if (j.featureOff || String(j.lastStatus || '') === 'skipped' || /disabled -- skipped|switched off under Features|^skipped -- /i.test(res)) {
@@ -23076,7 +23505,7 @@
         : (r.status === 'interrupted')
         ? ('<span class="histInterrupted" style="color:#57606a;font-weight:600;" title="An update restart or a platform stop cut this run short -- not a failure; the next run decides.">INTERRUPTED</span>' + (histOpen.has(r.runId) ? ' <span style="color:#cf222e;">(again -- counts as failing)</span>' : ''))
         : (r.status === 'throttled')
-        ? ('<span class="histThrottled" style="color:#9a6700;font-weight:600;" title="Microsoft throttled this run; it retries automatically. Not a failure.">THROTTLED &mdash; retrying</span>' + (r.throttleStuck ? ' <span style="color:#cf222e;">(stuck -- not completed for a long time)</span>' : ''))
+        ? ('<span class="histThrottled" style="color:#9a6700;font-weight:600;" title="' + esc0(pimRetryWords(r).tip + ' Not a failure.') + '">' + esc0(pimRetryWords(r).badge) + ', retrying</span>' + (r.throttleStuck ? ' <span style="color:#cf222e;">(stuck, not completed for a long time)</span>' : ''))
         : (r.status === 'warning')
         ? '<span class="histWarning" style="color:#9a6700;font-weight:600;" title="The run did its work but needs a look -- the reason is in the result. Not a failure.">WARNING</span>'
         : (r.status === 'cancelled')
@@ -23118,7 +23547,7 @@
     (runs || []).forEach(r => { const k = String(r.name || ''); (byJob[k] = byJob[k] || []).push(r); });
     const open = new Set();
     Object.keys(byJob).forEach(k => {
-      const list = byJob[k].slice().sort((a, b) => String(b.startedUtc || '').localeCompare(String(a.startedUtc || '')));
+      const list = byJob[k].slice().sort((a, b) => pimTimeKey(b.startedUtc) - pimTimeKey(a.startedUtc));
       // §95.2o: an interrupted run (update restart, platform stop) is stepped over -- unless two come in a row at the head
       const intr = [];
       let failedAny = false;
@@ -23223,7 +23652,7 @@
     if (fi) fi.onchange = () => { engineLogsState.filter = fi.value; renderEngineLogs(); };
     const fo = document.getElementById('engLogFailOnly');
     if (fo) fo.onchange = () => { engineLogsState.failuresOnly = fo.checked; renderEngineLogs(); };
-    const rf = document.getElementById('engLogRefresh'); if (rf) rf.onclick = () => renderEngineLogs();
+    pimReadAgain('engLogRefresh', () => renderEngineLogs());
     body.querySelectorAll('.engLogOpen').forEach(b => { b.onclick = () => openJobLog(b.dataset.runid, b.dataset.name, false); });
   }
 
@@ -23521,7 +23950,7 @@
       try {
         await api('POST', spec.approveUrl, spec.graph ? { provider: spec.provider, planHash: hash } : { planHash: hash });
         // operator 2026-09-21: "i dont understand this ... plan + 24h ?" -- no bare hash; say what happens next in words.
-        if (msg) { msg.textContent = 'Approved. The engine makes exactly these changes on its next run (within about 5 minutes). If that run finds a different set of changes, or has not run within ' + (hold.approvalValidHours || 24) + ' hours, it asks you again.'; msg.style.color = '#1a7f37'; }
+        if (msg) { msg.textContent = 'Approved. The engine makes exactly these changes on its next run (' + PIM_ENGINE_STARTS + '). If that run finds a different set of changes, or has not run within ' + (hold.approvalValidHours || 24) + ' hours, it asks you again.'; msg.style.color = '#1a7f37'; }
       } catch (e) {
         btn.disabled = false;
         if (msg) { msg.textContent = 'Not approved: ' + (e.message || e); msg.style.color = '#cf222e'; }
@@ -23757,7 +24186,7 @@
     const close = document.getElementById('jobLogClose'); if (close) close.onclick = closeJobLog;
     const cp = document.getElementById('jobLogCopy'); if (cp) cp.onclick = copyJobLog;
     const sup = document.getElementById('jobLogSupport'); if (sup) sup.onclick = () => openGetSupport({ kind: 'job', page: 'jobs', jobName: sup.dataset.job || '', runId: sup.dataset.runId || '' });
-    const rf = document.getElementById('jobLogRefresh'); if (rf) rf.onclick = () => { if (window._jobLogRunId) loadJobLog(window._jobLogRunId); };
+    pimReadAgain('jobLogRefresh', async () => window._jobLogRunId ? ((await loadJobLog(window._jobLogRunId)) ? true : false) : false);
     const tail = document.getElementById('jobLogTail'); if (tail) tail.onchange = () => setJobLogTail(tail.checked);
     const ov = document.getElementById('jobLogOverlay'); if (ov) ov.onclick = (e) => { if (e.target === ov) closeJobLog(); };
   })();
@@ -23917,7 +24346,7 @@
     if (_staleShown) return;
     _staleShown = true;
     const signin = (kind === 'signin');
-    const pageVer = String(((document.getElementById('versionBadge') || {}).textContent) || '').trim();
+    const pageVer = pimFullVersion();
     const newVer = String(serverVersion || '').trim();
     const updated = !signin && newVer && pageVer && newVer !== pageVer && /^v?\d/.test(newVer);
     try {
@@ -24384,7 +24813,7 @@
         blankLabel: 'Default (Settings -- ON) -- extended before it ends',
         options: [
           { value: 'TRUE', label: 'TRUE -- extend it before it ends' },
-          { value: 'FALSE', label: 'FALSE -- let it end (never extended)' } ],
+          { value: 'FALSE', label: 'FALSE -- not extended (given again after it ends, until the line says Remove)' } ],
         validate: (v) => v === '' || /^(true|false|1|0|yes|no|y|n)$/i.test(v)
       };
     }
@@ -25020,7 +25449,7 @@
     const lines = ['Invoke-WebRequest ' + pimSupportScriptBase() + f + ' -OutFile ' + f];
     return lines.concat(runs.length ? runs : ['.\\' + f]).join('\n');
   }
-  // REQUIREMENTS 100.77 (owner 2026-10-11, "Yes, outside block"): where a command block leaves the page as PLAIN TEXT or a
+  // PIM 100.77 (owner 2026-10-11, "Yes, outside block"): where a command block leaves the page as PLAIN TEXT or a
   // document (the System Documentation / its PDF), no link can sit next to it -- ONE plain line goes UNDER the block, outside
   // it: "What does this script do: <doc page>". Mirrors Get-PimSupportScriptDocLine / Add-PimSupportScriptDocLines in
   // tools/setup/_PimScriptDoc.ps1. The block itself is never changed (download line + run line(s)); the caller renders
@@ -25061,7 +25490,7 @@
   }
 
   // ===================================================================
-  // Export everywhere (REQUIREMENTS §26a): shared CSV + print helpers.
+  // Export everywhere (§26a): shared CSV + print helpers.
   // Used by the Reports tab and wired into the existing operational views
   // (delegation map / validations / access reviews / audit). Every export
   // is INJECTION-SAFE: a CSV cell that begins with = + - @ (or a tab/CR)
@@ -25397,7 +25826,7 @@
     host.innerHTML = '<div style="color:#57606a;font-size:12px;">Loading impact counters&hellip;</div>';
     let d;
     try { d = await api('GET', '/api/impact'); }
-    catch (e) { host.innerHTML = '<div style="color:#cf222e;font-size:12px;">Impact counters could not be read: ' + esc((e && e.message) || e) + '</div>'; return; }
+    catch (e) { host.innerHTML = '<div style="color:#cf222e;font-size:12px;">Impact counters could not be read: ' + esc((e && e.message) || e) + '</div>'; return false; }
     PIM_IMPACT = d;
     if (d && d.demoData) { try { pimDemoMarkSet(true); } catch (_) { } }
     const since = d && d.sinceUtc ? String(d.sinceUtc).slice(0, 10) : '';
@@ -25413,7 +25842,7 @@
   // PIM 100.157 (owner 2026-10-15: "pim must also ship docs inside the gui"): Settings > Documentation -- the pages SHIPPED
   // with this version (tools/pim-manager/manual), rendered to HTML by the Manager (GET /api/docs, /api/docs/page), so a
   // private-network install reads them with no route to the internet. The published set is one link away.
-  // WHATS-NEW-1 (framework REQUIREMENTS "## WHATS-NEW-1", owner 2026-11-13: "all solutions have a whats new which is human
+  // WHATS-NEW-1 (framework "## WHATS-NEW-1", owner 2026-11-13: "all solutions have a whats new which is human
   // friendly info from release notes" / "all must have same"): Settings > What's new -- one card per release, newest first,
   // drawn by Invardia's ONE shared renderer (tools/pim-manager/whatsnew/whats-new.js + whats-new.css, embedded UNCHANGED and
   // served read-only by the Manager under /app/whats-new/). PIM builds no layout of its own: only its colours are mapped to
@@ -25435,7 +25864,7 @@
     document.head.appendChild(l);
   }
   function pimWhatsNewRunningVersion() {
-    return String(((document.getElementById('versionBadge') || {}).textContent) || '').trim().replace(/^v/i, '');
+    return pimFullVersion().replace(/^v/i, '');
   }
   function pimWhatsNewApplyBadge(show) {
     window.PIM_WN_NEW = !!show;
@@ -25602,9 +26031,9 @@
       '<div style="display:flex;gap:12px;align-items:center;"><button id="impactRefresh" style="font-size:12px;">Refresh</button></div></div>' +
       '<div id="impactHost"></div>';
     pimApplyNameMask('impact');
-    const rb = document.getElementById('impactRefresh'); if (rb) rb.onclick = () => renderImpactPage();
+    pimReadAgain('impactRefresh', () => renderImpactPage());
     pimExportSet('impact', 'Counters overview', () => [pimImpactExportSection()].filter(Boolean));
-    await loadImpactInto(document.getElementById('impactHost'), { compact: false });
+    return loadImpactInto(document.getElementById('impactHost'), { compact: false });
   }
   function pimDemoMarkSet(on) {
     let m = document.getElementById('pimDemoDataMark');
@@ -25623,7 +26052,7 @@
   }
 
   // ===================================================================
-  // Global search (REQUIREMENTS §26a): one box -> any object.
+  // Global search (§26a): one box -> any object.
   // Engine-backed via GET /api/search over the live delegation model.
   // A hit jumps to the owning tab; a person/role hit also pre-loads the
   // matching "who can do what" report so the operator lands on evidence.
@@ -25691,7 +26120,7 @@
 
   // ===================================================================
   // Reports tab -- "Who can do what" (forward) + reverse.
-  // REQUIREMENTS §26a. Engine-backed via /api/access-report/who-can and
+  // §26a. Engine-backed via /api/access-report/who-can and
   // /api/access-report/who-has. Printable + exportable (the shared bar).
   // reportState carries the active mode + last result so export reflects it.
   // ===================================================================
@@ -28101,13 +28530,20 @@
       renderGrid(base);
     };
     (document.getElementById('gridShowRemoved') || {}).onclick = (ev) => { if (ev) ev.preventDefault(); pimGridSetShowRemoved(!pimGridShowRemoved()); renderGrid(base); };
-    (document.getElementById('btnReloadGrid') || {}).onclick = async () => {
-      delete pendingChanges[base];
+    // ONBOARDING-CHECK-AGAIN-1: Reload drops this table's staged edits, so it asks first when there are any; it reads before it
+    // drops (a failed read loses nothing) and ends with "Checked <local time>" beside the button.
+    pimReadAgain('btnReloadGrid', async () => {
+      if (isDirty(base)) {
+        const go = await pimConfirm({ title: 'Reload this table?', danger: true, okLabel: 'Discard and reload',
+          body: 'You have staged edits in this table that are not committed. Reload reads the stored rows again and discards those edits.' });
+        if (!go) return false;
+      }
       const fresh = await loadCsv(base, true);
+      delete pendingChanges[base];
       ensurePending(base, fresh.header, fresh.rows);
       markBadges();
-      renderGrid(base);
-    };
+      if (currentGridBase === base) renderGrid(base);
+    });
   }
 
   // ===================================================================
@@ -29609,7 +30045,7 @@
     //   * an explicit entry here saying WHY there is no button and WHAT to do instead.
     // An absent button is now a recorded decision the operator can read, not silence.
     const V_NO_FIX = {
-      'PIM-APR-001':    'Nobody can approve this. Add an owner on the definition row (Owners / SponsorUpn) — or, on an Entra role row (REQ-L), the approvers in its ApproverUpns column — who that should be is a decision only you can make.',
+      'PIM-APR-001':    'Nobody can approve this. Add an owner on the definition row (Owners / SponsorUpn) — or, on an Entra role row, the approvers in its ApproverUpns column — who that should be is a decision only you can make.',
       'PIM-AUTH-001':   'Nothing is wrong with your data: the auth-methods tenant cache is missing. Grant UserAuthenticationMethod.Read.All to the engine SPN, then refresh the tenant cache.',
       'PIM-AUTH-002':   'This is a fact about the ACCOUNT in Entra, not about a field here. The admin must register a phishing-resistant method (FIDO2 / Windows Hello / certificate).',
       'PIM-DOMAIN-001': 'The domain must exist and be verified in the tenant. Add it in Entra ID, or correct the UPN suffix on the row.',
@@ -29996,7 +30432,7 @@
   }
 
   // Export the CURRENT validation findings (the filtered set the operator sees).
-  // REQUIREMENTS §26a -- export everywhere. Static, in-memory; no fetch.
+  // §26a -- export everywhere. Static, in-memory; no fetch.
   function validateExportData() {
     const rows = (VAL_STATE._lastFiltered || []).map(v => [
       v.Severity || '', v.Code || '', v.Csv || '', (v.Row != null ? (Number(v.Row) + 1) : ''),
@@ -32176,7 +32612,7 @@
     if (!s) return '';
     return String(s).trim().replace(/\s+/g, '-').replace(/[^A-Za-z0-9\.\-]/g, '');
   }
-  // Admin-type -> name PREFIX and environment -> name SUFFIX (REQUIREMENTS §17).
+  // Admin-type -> name PREFIX and environment -> name SUFFIX (§17).
   // Read from the live naming convention (PIM_NAMING, kept in sync with the engine
   // via the Settings naming panel) so the GUI preview matches what the engine writes.
   // internal-adminuser = NO prefix; external-adminuser = 'x-'; external-guest = 'g-'.
@@ -32519,7 +32955,7 @@
   }
 
   // ===================================================================
-  // Engine-authoritative derivation (REQUIREMENTS §11: GUI must drive the
+  // Engine-authoritative derivation (§11: GUI must drive the
   // SERVER reversed-wizard brain, not its own client-side copy, so the two
   // can't drift). Calls POST /api/wizard/derive (Get-PimWizardDerivation).
   // Returns the engine derivation object, or null in static mode / on error
@@ -33486,7 +33922,7 @@
       h.push(ptEditorHtml(t, canEdit));
       if ((t.otherRules || []).length) h.push('<div class="pt-other" style="font-size:12px;margin-top:6px;"><b>Also carries</b><ul style="margin:4px 0 0 18px;">' + t.otherRules.map(o => '<li><code>' + esc(o.key) + '</code>: ' + esc(o.value) + '</li>').join('') + '</ul></div>');
       if (t.upgradeAvailable) h.push('<div style="font-size:12px;margin-top:6px;color:#9a6700;">This template was customised in the store, so the newer shipped version was not applied. It would change: ' + esc((t.upgradeChanges || []).join(', ') || 'annotations only') + '.</div>');
-      if (t.description) h.push('<details style="font-size:11.5px;margin-top:6px;color:#57606a;"><summary>The template’s own description</summary><div style="white-space:pre-wrap;">' + esc(t.description) + '</div></details>');
+      if (t.description) h.push('<details style="font-size:11.5px;margin-top:6px;color:#57606a;"><summary>The template’s own description</summary><div style="white-space:pre-wrap;">' + esc(pimNoInternalIds(t.description)) + '</div></details>');
       const rows = u.rows || [];
       const bd = u.byDefault || {};
       // 2026-09-21 (operator: "i must see exactly where the policy is linked in the used by"): EVERY delegation that
@@ -33661,7 +34097,7 @@
   // ===================================================================
   // Wizard 0: Create Resource Delegation (TARGET-FIRST / reversed)
   // ===================================================================
-  // The reversed Create flow (REQUIREMENTS §11): pick the delegation TARGET
+  // The reversed Create flow (§11): pick the delegation TARGET
   // first (Entra ID / an Azure scope / a workload), then the role(s) in scope --
   // and the ENGINE auto-derives the group naming, level, tier and plane via
   // POST /api/wizard/derive (Get-PimWizardDerivation). The opposite of the
@@ -34894,7 +35330,7 @@
       // AdminType drives the name PREFIX (internal = none, external-adminuser = x-,
       // external-guest = g-); Environment drives the name SUFFIX (entra = -ID, ad = -AD).
       adminType: adminTypeKey(''), environment: envKey(''),   // the tenant's AdminTypeDefault / EnvironmentDefault (2026-09-21)
-      // local-vs-MSP authoring flag (REQUIREMENTS §4): 'local' = this admin is
+      // local-vs-MSP authoring flag (§4): 'local' = this admin is
       // owned/managed in THIS tenant; 'msp' = managed centrally from the MSP and
       // rolled out per-ring. Drives the ManagementMode column the engine reads.
       managementMode:'local',
@@ -36530,7 +36966,7 @@
               'This creates a time-boxed ' + dimNoun() + ' <b>' + escapeHtml(tag) + '</b> in 1 row of <b>PIM-Definitions-Roles</b>' +
               (s.permSel.size  ? ', nests <b>' + s.permSel.size + '</b> permission group(s)' : '') +
               (s.adminSel.size ? ', and assigns <b>' + s.adminSel.size + '</b> admin(s)' : '') +
-              '. All assignment rows get a <b>' + s.lifetimeDays + '-day</b> expiry and <b>AutoExtend=FALSE</b> so the access disappears unless renewed. ' +
+              '. All assignment rows get a <b>' + s.lifetimeDays + '-day</b> expiry and <b>AutoExtend=FALSE</b>: the access is not extended. PIM gives it again after it ends, until you set the line to Remove. ' +
               'No tenant changes happen until you click <b>Commit all</b> under Pending changes.',
               impact
             ));
@@ -37484,7 +37920,7 @@
       b.disabled = busy;
       b.title = REV.refreshPending
         ? 'A read of the tenant is already ' + (REV.refreshState === 'running' ? 'running' : 'queued') + ' -- the page updates by itself when it is ready. Refresh asks for a new read only when none is under way.'
-        : 'Queues the engine\'s active-assignments-snapshot job (it starts within ~5 min). PIM Manager itself never reads the tenant here: the page shows the stored read and never waits. Disabled while a read is already queued or running.';
+        : 'Queues the engine\'s active-assignments-snapshot job (it starts ' + PIM_ENGINE_STARTS + '). PIM Manager itself never reads the tenant here: the page shows the stored read and never waits. Disabled while a read is already queued or running.';
     }
     if (n) {
       if (REV.refreshPending) {
@@ -42406,7 +42842,7 @@
   }
 
   // =====================================================================================================================
-  // MAP-SCALE (REQUIREMENTS 101.1 + 101.2, owner 2026-11-16: "think of it as a large enterprise install with many admins,
+  // MAP-SCALE (PIM 101.1 + 101.2, owner 2026-11-16: "think of it as a large enterprise install with many admins,
   // many roles, many permission groups, like for azure some can have 500 delegation groups").
   //   101.1 find fast: chips per column (type / tier / staged), scope groups (management group > subscription > resource
   //         group) with counts, collapsed by default in a column of more than 60 boxes, remembered per viewer.
@@ -42977,7 +43413,7 @@
   }
 
   // =====================================================================================================================
-  // MAP-IMPACT (REQUIREMENTS 101.3 + 101.4, owner 2026-11-16: "think as an admin, what does he need to delegate or remove
+  // MAP-IMPACT (PIM 101.3 + 101.4, owner 2026-11-16: "think as an admin, what does he need to delegate or remove
   // permissions and show quick overview ... large enterprise install with many admins, many roles, many permission groups").
   //   101.3 the impact of a give (mapImpact: the permissions the far end reaches, Tier-0 / L0 marked) -- one line after a
   //         small give, ONE question before a give that reaches Tier-0 / L0 or more than 25 permissions (in mapStageLink, so
@@ -43455,7 +43891,7 @@
   (document.getElementById('mapMatrixBtn') || {}).onclick = () => mapMatrixOn();
 
   // Export the WHOLE delegation map (every admin -> every reachable target, with
-  // the path) -- REQUIREMENTS §26a "export everywhere" for the delegation map.
+  // the path) -- §26a "export everywhere" for the delegation map.
   // Traverses the SAME engine-backed map model the board renders.
   function mapExportData() {
     const m = MAP.model || buildMapModel();
@@ -43512,7 +43948,7 @@
   // ===================================================================
   // Initial UI prep
   // ===================================================================
-  // Build the CISO-friendly consolidated nav (REQUIREMENTS §26d) from the flat
+  // Build the CISO-friendly consolidated nav (§26d) from the flat
   // strip. If it wires nothing (structural problem), the flat strip stays
   // visible -- the Manager is never left navigation-less. After build, keep the
   // grouped nav's badges in sync with the flat strip via a MutationObserver
@@ -43545,7 +43981,7 @@
     obs.observe(strip, { attributes: true, childList: true, characterData: true, subtree: true });
   })();
 
-  // Home is the landing tab (REQUIREMENTS §26a/§27 H2). The Delegation Map is
+  // Home is the landing tab (§26a/§27 H2). The Delegation Map is
   // still prepped so it is instant when the operator switches to it. (Must run
   // after ALL let/const declarations above; see the TDZ note at the old
   // buildGraph() call site.)
@@ -43560,7 +43996,7 @@
   renderHome();
   renderAccessMap();
   renderGridList();
-  initGlobalSearch();   // header global search (REQUIREMENTS §26a)
+  initGlobalSearch();   // header global search (§26a)
   // §79.3: a mail's "Open in PIM Manager" link is /?tab=<page>. Open that page -- only a tab that exists (the value is
   // matched against the real tab keys, never evaluated), else the page opens as usual on Home.
   try {
@@ -44392,7 +44828,7 @@
     if (!PIM_GSTATES) {
       host.innerHTML = head + reload + '<div id="grpStatesError" data-state="unknown" style="color:#cf222e;margin-top:4px;">The state of the groups is <b>not known</b>: ' +
         esc(String(PIM_GSTATES_ERR || 'no answer')) + ' Nothing is assumed about any group.</div>';
-      const rb0 = document.getElementById('grpStatesReload'); if (rb0) rb0.onclick = () => { pimStatesOverviewOpen(true); };
+      pimReadAgain('grpStatesReload', async () => { await pimStatesOverviewOpen(true); return !!PIM_GSTATES; });
       return;
     }
     const st = PIM_GSTATES;
@@ -44440,7 +44876,7 @@
       '<span id="grpStatesSelCount" style="color:#57606a;">' + nSel + ' selected</span></div></details>';
     h += '<div id="grpStatesMsg" style="margin-top:4px;color:#1a7f37;">' + esc(String(PIM_GSTATES_MSG || '')) + '</div>';
     host.innerHTML = h;
-    const rb = document.getElementById('grpStatesReload'); if (rb) rb.onclick = () => { PIM_GSTATES_MSG = ''; pimStatesOverviewOpen(true); };
+    pimReadAgain('grpStatesReload', async () => { PIM_GSTATES_MSG = ''; await pimStatesOverviewOpen(true); return !!PIM_GSTATES; });
     const dt = document.getElementById('grpStatesDetails'); if (dt) dt.ontoggle = () => { PIM_GSTATES_OPEN = !!dt.open; };
     host.querySelectorAll('a.grp-state-filter').forEach(a => { a.onclick = ev => { ev.preventDefault(); PIM_GSTATES_FILTER = a.getAttribute('data-filter') || ''; PIM_GSTATES_OPEN = true; pimStatesOverviewRender(); }; });
     host.querySelectorAll('input.grp-state-pick').forEach(cb => { cb.onchange = () => {

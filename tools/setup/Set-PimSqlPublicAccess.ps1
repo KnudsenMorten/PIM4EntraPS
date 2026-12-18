@@ -6,7 +6,7 @@
 .DESCRIPTION
     Turns the public network access of the PIM Manager's Azure SQL server off (-Disable) or back on (-Enable), over Azure Resource Manager REST. -Disable is refused unless the server has at least one private endpoint connection in the state Approved, because without one the PIM Manager and the engine could no longer reach their database. It reads the server and its private endpoint connections, prints the plan, and changes nothing unless -Apply is given; after the change it reads the server back.
 
-    REQUIREMENTS 100.64 (c): the last step of a conversion to private (the guide convert-external-to-private.md, Step 7;
+    PIM 100.64 (c): the last step of a conversion to private (the guide convert-external-to-private.md, Step 7;
     Convert-PimToPrivate.ps1 -SqlPrivate calls it last). It replaces "turn it off in the portal".
       * -Disable: PATCH properties.publicNetworkAccess = 'Disabled'. REFUSED (exit 1, nothing changed) unless a private
         endpoint connection of the server is Approved (pending, rejected or disconnected connections do not count). With

@@ -396,6 +396,10 @@ function Invoke-PimSignedInSqlAdminMembership {
           [object]$Invokers)
     # Loaded on demand through a variable path: Build-PimSupportScripts.ps1 inlines the literal dot-source-of-a-Join-Path
     # lines, and a standalone script that inlines THIS file (Initialize-PimMailSender.ps1) never calls this function.
+    # SQLADMIN-SUPPORT-NEVER-1 (decision 2e3e8e43): the Invardia Support app is never made a member -- not even for one run
+    if ("$AppId".Trim()) {
+        return @{ ok = $false; blocked = $false; added = $false; reason = 'the Invardia Support app is never made a member of the SQL admin group -- this database step runs through the installation''s database job' }
+    }
     if (-not (Get-Command Invoke-PimSqlAdminGroupStep -ErrorAction SilentlyContinue)) { $__sag = Join-Path $PSScriptRoot '_PimSqlAdminGroup.ps1'; . $__sag }
     $inv = if ($Invokers) { $Invokers } else { New-PimSqlAdminGroupInvokers -SubscriptionId $SubscriptionId -TenantId $TenantId }
     $srv = ("$SqlServerName".Trim() -split '\.')[0]

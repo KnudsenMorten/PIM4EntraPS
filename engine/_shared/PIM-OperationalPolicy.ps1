@@ -1,5 +1,5 @@
 # =============================================================================
-# PIM-OperationalPolicy.ps1 -- operational-policy settings (REQUIREMENTS [M7]).
+# PIM-OperationalPolicy.ps1 -- operational-policy settings ([M7]).
 #
 # The Settings > Operational policy card: three FLOORS the engine applies on top of
 # every policy template it writes to Entra (Groups / Entra roles / Azure roles):
@@ -9,7 +9,7 @@
 #   * maxEligibilityDuration  -- the longest eligible assignment the engine lets a
 #                                template allow (only where the template requires an end)
 #
-# OPPOL-1 (owner-approved fix 2026-10-09, PIM REQUIREMENTS §100.3): these values used to be
+# OPPOL-1 (owner-approved fix 2026-10-09, PIM §100.3): these values used to be
 # stored and shown but applied by NOTHING -- "Require MFA on activation" switched off removed no MFA
 # and switched on added none. They are now applied through the ONE engine template accessor
 # (Get-PimEnginePolicyTemplates, PIM-EngineProviders.ps1), so every policy provider -- with its

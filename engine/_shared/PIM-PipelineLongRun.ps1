@@ -185,9 +185,100 @@ function ConvertTo-PimLongRunStep {
 function Get-PimPipelineStates { <# PURE. LITERAL. Invardia's closed list of Pipeline.state (SI's spec, the same for PIM). #> return @('running', 'idle', 'failed', 'succeeded', 'stopped') }
 function Get-PimPipelineFieldNames {
     <# PURE. LITERAL. The Pipeline keys PIM sends -- a subset of Invardia's spec (runId, state, startedUtc, step, stepSinceUtc,
-       lastEndedUtc, nextStartUtc, stepsDone, stepsTotal, longRun, ...). nextStartUtc / stepsDone / stepsTotal are NOT sent:
-       PIM does not know them truthfully for an engine run, and a key is never invented. #>
-    return @('runId', 'state', 'startedUtc', 'step', 'stepSinceUtc', 'lastEndedUtc', 'longRun', 'stalledSteps')
+       lastEndedUtc, nextStartUtc, stepsDone, stepsTotal, longRun, ...). nextStartUtc is NOT sent: PIM does not know it
+       truthfully for an engine run, and a key is never invented. stepsDone / stepsTotal / runningSteps / estimatedEndUtc /
+       estimateConfidence (3.1.99, PROGRESS-TICK-1 + TELEMETRY-SAME-1): only what the run's locks say (Get-PimPipelineProgress). #>
+    return @('runId', 'state', 'startedUtc', 'step', 'stepSinceUtc', 'lastEndedUtc', 'stepsDone', 'stepsTotal', 'runningSteps', 'estimatedEndUtc', 'estimateConfidence', 'longRun', 'stalledSteps', 'normalRunMinutes')
+}
+
+function Get-PimPipelineNormalRunMinutes {
+    <# PURE. HEARTBEAT-FIELDS v15 (live item SI-RUN-PROGRESS-STORE-1, 2026-12-16): how long a NORMAL run of this install takes -- the longest of the
+       newest 5 FULL engine runs that ended ok, whole minutes 1..10080; $null = none recorded = not known (left out, never 0). #>
+    param([AllowNull()][object[]]$Runs)
+    $ok = @(@($Runs) | Where-Object { $null -ne $_ -and "$($_.type)" -eq 'engine-full' -and "$($_.status)" -match '^(?i)(completed|succeeded|ok)$' -and (Test-PimLongRunCompleted -Run $_) } | ForEach-Object {
+        $s = ConvertTo-PimLongRunUtc $_.startedUtc; $e = ConvertTo-PimLongRunUtc $_.finishedUtc
+        if ($null -ne $s -and $null -ne $e -and $e -gt $s) { [pscustomobject]@{ end = $e; min = ($e - $s).TotalMinutes } } } | Sort-Object end -Descending | Select-Object -First 5)
+    if (-not $ok.Count) { return $null }
+    $m = [int][math]::Max(1, [math]::Round([double]($ok | Measure-Object min -Maximum).Maximum))
+    if ($m -gt 10080) { return $null }
+    return $m
+}
+
+function Test-PimPipelineProgressOn {
+    <# PURE. PIM_UPLINK_PROGRESS = 0/false/off/no leaves the progress keys out (rollback switch); anything else = on (Invardia accepts them since 2026-11-11). #>
+    param([AllowNull()][string]$Value)
+    return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
+}
+
+function Get-PimLongRunStepMap {
+    <#
+      PURE. PROGRESS-TICK-1: the scheduler's lock map -> @{ runId = { scope; scopeStartedUtc; done; total; progress; progressUtc } } for
+      every run whose locks name the engine scope it is on (Set-PimRunCurrentScope / Set-PimRunProgress write them). All locks
+      of a run carry the same; the newest progress mark wins. A run without a scope is not listed.
+    #>
+    param([AllowNull()][object]$Map)
+    $out = @{}
+    if ($null -eq $Map) { return $out }
+    $entries = @(); if ($Map -is [System.Collections.IDictionary]) { $entries = @($Map.Values) } else { $entries = @($Map.PSObject.Properties | ForEach-Object { $_.Value }) }
+    foreach ($l in $entries) {
+        if ($null -eq $l) { continue }
+        $get = { param($k) if ($l -is [System.Collections.IDictionary]) { if ($l.Contains($k)) { $l[$k] } else { $null } } elseif ($l.PSObject.Properties[$k]) { $l.$k } else { $null } }
+        $rid = "$(& $get 'runId')".Trim(); $sc = ConvertTo-PimStallSlug (& $get 'scope')
+        if (-not $rid -or -not $sc) { continue }
+        $pu = ConvertTo-PimLongRunUtc (& $get 'progressUtc')
+        if ($out.ContainsKey($rid) -and ($null -eq $pu -or ($null -ne $out[$rid].progressUtc -and $pu -le $out[$rid].progressUtc))) { continue }
+        $n = { param($v) $x = 0; if ($null -ne $v -and "$v".Trim() -and [int]::TryParse("$v", [ref]$x) -and $x -ge 0) { $x } else { $null } }
+        $pt = "$(& $get 'progress')".Trim(); if ($pt -notmatch '^[A-Za-z0-9 .,:%()/_-]{1,80}$') { $pt = '' }
+        $out[$rid] = [pscustomobject]@{ scope = $sc; scopeStartedUtc = (ConvertTo-PimLongRunUtc (& $get 'scopeStartedUtc')); done = (& $n (& $get 'scopesDone')); total = (& $n (& $get 'scopesTotal'))
+                                        progress = $pt; progressUtc = $pu }
+    }
+    return $out
+}
+
+function Get-PimPipelineProgress {
+    <#
+      PURE. The progress keys of the run going now, each ONLY when it is known (an ordered dictionary, possibly empty):
+        stepsDone / stepsTotal   the engine scopes done and in the run (its locks)
+        runningSteps  [ { step = the scope; sinceUtc; prevMin + endUtc = the same scope in the job's last run that timed it; estimate
+                      known (that end is ahead) | overdue (it has passed) | unknown (never timed); lastProgressUtc; progress } ]
+        estimatedEndUtc + estimateConfidence   start + the job's usual length (-UsualSeconds): known while it is ahead; once it
+                      has passed 'overdue' with no end time -- a time that has passed is no estimate; no usual = both left out
+      -Step: the run's entry of Get-PimLongRunStepMap ($null = its locks name no scope).
+    #>
+    param([Parameter(Mandatory)][object]$Run, [AllowNull()][object[]]$Runs, [AllowNull()][object]$Step = $null, [AllowNull()][object]$UsualSeconds = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $iso = { param($d) $d.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+    $o = [ordered]@{}
+    if ($null -ne $Step) {
+        if ($null -ne $Step.done -and $null -ne $Step.total -and $Step.total -gt 0 -and $Step.done -le $Step.total) { $o['stepsDone'] = [int]$Step.done; $o['stepsTotal'] = [int]$Step.total }
+        $it = [ordered]@{ step = "$($Step.scope)" }
+        if ($null -ne $Step.scopeStartedUtc) { $it['sinceUtc'] = (& $iso $Step.scopeStartedUtc) }
+        $prevSec = $null; $prevEnd = $null
+        foreach ($r in @($Runs)) {
+            if ($null -eq $r -or "$($r.name)" -ne "$($Run.name)" -or -not $r.PSObject.Properties['stepTimes']) { continue }
+            $e = ConvertTo-PimLongRunUtc $r.finishedUtc
+            if ($null -eq $e -or ($null -ne $prevEnd -and $e -le $prevEnd)) { continue }
+            $hit = @(@($r.stepTimes) | Where-Object { $null -ne $_ -and "$($_.result)" -eq 'ok' -and (ConvertTo-PimStallSlug $_.step) -eq "$($Step.scope)" }) | Select-Object -First 1
+            if ($hit) { $prevSec = [int]$hit.sec; $prevEnd = $e }
+        }
+        $est = 'unknown'
+        if ($null -ne $prevSec) {
+            $it['prevMin'] = [int][math]::Max(1, [math]::Ceiling($prevSec / 60.0))
+            if ($null -ne $Step.scopeStartedUtc) {
+                $end = $Step.scopeStartedUtc.AddSeconds($prevSec)
+                if ($end -gt $now) { $est = 'known'; $it['endUtc'] = (& $iso $end) } else { $est = 'overdue' }
+            }
+        }
+        $it['estimate'] = $est
+        if ($null -ne $Step.progressUtc) { $it['lastProgressUtc'] = (& $iso $Step.progressUtc) }
+        if ("$($Step.progress)") { $it['progress'] = "$($Step.progress)" }
+        $o['runningSteps'] = [object[]]@([pscustomobject]$it)
+    }
+    $st = ConvertTo-PimLongRunUtc $Run.startedUtc
+    if ($null -ne $st -and $null -ne $UsualSeconds -and [int]$UsualSeconds -gt 0) {
+        $runEnd = $st.AddSeconds([int]$UsualSeconds)
+        if ($runEnd -gt $now) { $o['estimatedEndUtc'] = (& $iso $runEnd); $o['estimateConfidence'] = 'known' } else { $o['estimateConfidence'] = 'overdue' }
+    }
+    return $o
 }
 
 function Get-PimStallTriggers { <# PURE. LITERAL. STALL-1: the closed list of stall triggers. #> return @('no-progress', 'over-2x-usual') }
@@ -284,10 +375,12 @@ function New-PimUplinkPipelineField {
       -Progress    @{ runId = [datetime] last progress } (Get-PimLongRunProgressMap); $null = not readable
       -Stalled     STALL-1: New-PimUplinkStalledFields' object ({ stalledSteps }) -- the key is added, in any state, while
                    a run is stalled; $null = none stalled = left out
+      -StepMap     3.1.99: Get-PimLongRunStepMap of the same locks -> + stepsDone, stepsTotal, runningSteps, estimatedEndUtc,
+                   estimateConfidence of the run going now (Get-PimPipelineProgress); $null = not read / switched off = none
       'state' is always present; only Get-PimPipelineFieldNames keys are ever sent; times ISO-8601 UTC to the second.
     #>
     param([AllowNull()][object[]]$Runs, [AllowNull()][object]$UpdateState = $null, [AllowNull()][hashtable]$Progress = $null,
-          [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][object]$Stalled = $null)
+          [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][object]$Stalled = $null, [AllowNull()][hashtable]$StepMap = $null)
     $now = $NowUtc.ToUniversalTime()
     $iso = { param($d) $d.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
     $addStall = { param($o)
@@ -314,7 +407,7 @@ function New-PimUplinkPipelineField {
         $lr = Get-PimLongRunVerdict -Run $r -UsualSeconds $usual -LastProgressUtc $prog -NewerWaiting (Get-PimLongRunNewerWaiting -ApprovedVersion $approved -RunVersion $rv) -NowUtc $now
         $ratio = $(if ($null -ne $lr) { [double]$lr.ratio } else { -0.5 })
         $st = ConvertTo-PimLongRunUtc $r.startedUtc
-        if ($null -eq $best -or $ratio -gt $bestRatio -or ($ratio -eq $bestRatio -and $st -lt $bestStart)) { $best = [pscustomobject]@{ run = $r; longRun = $lr }; $bestRatio = $ratio; $bestStart = $st }
+        if ($null -eq $best -or $ratio -gt $bestRatio -or ($ratio -eq $bestRatio -and $st -lt $bestStart)) { $best = [pscustomobject]@{ run = $r; longRun = $lr; usual = $usual }; $bestRatio = $ratio; $bestStart = $st }
     }
     $r = $best.run
     $step = ConvertTo-PimLongRunStep -Run $r
@@ -323,6 +416,11 @@ function New-PimUplinkPipelineField {
     # the whole engine run is ONE step: the step started when the run did
     if ($step) { $out['step'] = $step; $out['stepSinceUtc'] = (& $iso $st) }
     if ($null -ne $last) { $out['lastEndedUtc'] = (& $iso $last.endUtc) }
+    if ($null -ne $StepMap) {
+        $rid = "$($r.runId)".Trim(); $sm = $null; if ($rid -and $StepMap.ContainsKey($rid)) { $sm = $StepMap[$rid] }
+        $pg = Get-PimPipelineProgress -Run $r -Runs $Runs -Step $sm -UsualSeconds $best.usual -NowUtc $now
+        foreach ($k in @($pg.Keys)) { $out[$k] = $pg[$k] }
+    }
     if ($null -ne $best.longRun) { $out['longRun'] = $best.longRun }
     return (& $addStall $out)
 }

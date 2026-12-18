@@ -118,8 +118,10 @@ function ConvertTo-PimSecImageBool {
 function ConvertTo-PimSecImageReleaseRows {
     <#
       PURE. Invardia's answer (the parsed 200 body, or its rows array) -> the rows the page shows, newest first:
-        version (string | null), versionLabel ('detected, no release yet' when the version is null), product,
+        version (three parts | null), versionLabel ('detected, no release yet' when the version is null; "Microsoft security
+               update (<day>)" for an image-only release), product,
         detectedAt, startedAt, ring0At, ring1At, ring2At, ring3At   (ISO UTC, or null = "not recorded"),
+        community: { ring0At .. ring3At } (the Community release of the same version) | null when Invardia sends none,
         steps: [ { from, to, fromLabel, toLabel, hours } ] x5 -- detected -> started -> ring 0 -> 1 -> 2 -> 3; hours is null
                unless BOTH ends are recorded (a missing step is never bridged: started null = both neighbouring gaps null),
         newestRing (0..3 | null), inProgress, replaced (bool).
@@ -152,6 +154,19 @@ function ConvertTo-PimSecImageReleaseRows {
             if ($null -eq $at) { continue }
             if ($null -eq $ring[$n] -or $at -lt $ring[$n]) { $ring[$n] = $at }
         }
+        # SEC-RELEASE-TIMELINE-1 point 5 (Invardia 2026-12-16): the same release's Community rings, the same shape. $null = Invardia sent
+        # no such list (an older answer): nothing is shown for it, never "not recorded"
+        $comIn = Get-PimSecImageField $r 'communityRings'; $com = $null
+        if ($null -ne $comIn) {
+            $com = [ordered]@{ ring0At = $null; ring1At = $null; ring2At = $null; ring3At = $null }
+            foreach ($e in @($comIn)) {
+                if ($null -eq $e -or $e -is [string] -or $e -is [ValueType]) { continue }
+                $n = ConvertTo-PimSecImageRingNumber (Get-PimSecImageField $e 'ring'); $at = ConvertTo-PimSecImageUtc (Get-PimSecImageField $e 'at')
+                if ($null -eq $n -or $null -eq $at) { continue }
+                $was = ConvertTo-PimSecImageUtc $com["ring${n}At"]
+                if ($null -eq $was -or $at -lt $was) { $com["ring${n}At"] = ConvertTo-PimSecImageIso $at }
+            }
+        }
         $seq = @(
             @{ k = 'detected'; label = 'Detected';     at = $det }
             @{ k = 'started';  label = 'Work started'; at = $sta }
@@ -166,9 +181,16 @@ function ConvertTo-PimSecImageReleaseRows {
         })
         $nr = ConvertTo-PimSecImageRingNumber (Get-PimSecImageField $r 'newestRing')
         $first = @($seq | Where-Object { $null -ne $_.at } | Select-Object -First 1)
+        # SEC-LANGUAGE-1 (3.1.99): an image-only release (a four-part number at Invardia) is Microsoft's update, named by Microsoft and
+        # its day -- the internal number never leaves this function; 'version' keeps the three-part version it was made for
+        $lab = $(if ($null -eq $ver) { $script:PimSecImageNoRelease } else { $ver }); $verOut = $ver
+        if ("$ver" -match '^(\d+\.\d+\.\d+)\.\d+$') {
+            $verOut = $Matches[1]
+            $lab = 'Microsoft security update' + $(if ($first.Count) { ' (' + ([datetime]$first[0].at).ToUniversalTime().ToString('d MMM yyyy', [Globalization.CultureInfo]::InvariantCulture) + ')' } else { '' })
+        }
         $row = [ordered]@{
-            version      = $ver
-            versionLabel = $(if ($null -eq $ver) { $script:PimSecImageNoRelease } else { $ver })
+            version      = $verOut
+            versionLabel = $lab
             product      = "$(Get-PimSecImageField $r 'product')".Trim()
             detectedAt   = (ConvertTo-PimSecImageIso $det)
             startedAt    = (ConvertTo-PimSecImageIso $sta)
@@ -176,6 +198,7 @@ function ConvertTo-PimSecImageReleaseRows {
             ring1At      = (ConvertTo-PimSecImageIso $ring[1])
             ring2At      = (ConvertTo-PimSecImageIso $ring[2])
             ring3At      = (ConvertTo-PimSecImageIso $ring[3])
+            community    = $com
             steps        = $steps
             newestRing   = $nr
             inProgress   = (ConvertTo-PimSecImageBool (Get-PimSecImageField $r 'inProgress'))

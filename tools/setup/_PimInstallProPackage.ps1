@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     PRO-PACKAGE-FROM-INVARDIA (2026-11-03; framework INSTALL-1 "github should be for community only" / "pro installs from
-    invardia"; Invardia DESIGN ch 8 "BINDING SPEC - Pro installs download the Pro package from Invardia"): the Pro copy of
+    invardia"): the Pro copy of
     Start-PimManagerInstall.ps1 takes the PIM Manager package from Invardia, never from GitHub.
 
 .DESCRIPTION
@@ -27,6 +27,7 @@
 #Requires -Version 5.1
 
 . (Join-Path $PSScriptRoot '../../engine/_shared/InvardiaUpdate.verify.ps1')
+. (Join-Path $PSScriptRoot '../../engine/_shared/PIM-InvardiaRetry.ps1')   # UPDATE-RETRY-AFTER-1: one implementation, the updater's
 . (Join-Path $PSScriptRoot '_PimLoopbackAnswer.ps1')
 . (Join-Path $PSScriptRoot '../../engine/_shared/PIM-InstallNames.ps1')   # 3.1.84: the updater job by every name it carries (pure; inlined)
 
@@ -148,8 +149,8 @@ function ConvertFrom-PimInstallProPackageAnswer {
 }
 
 function Invoke-PimInstallProHttp {
-    <# The real seam: one GET with the bearer token, 60 s, @{ status; body; error }. A non-2xx is a status, never a throw;
-       the error text never carries the token. #>
+    <# The real seam: one GET with the bearer token, 60 s, @{ status; body; error; retryAfter }. A non-2xx is a status, never a
+       throw; the error text never carries the token; retryAfter = the Retry-After header as sent ('' = none). #>
     param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Token)
     try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.ServicePointManager]::SecurityProtocol } catch { }
     try {
@@ -160,8 +161,28 @@ function Invoke-PimInstallProHttp {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
         $b = $null; try { $t = "$($_.ErrorDetails.Message)".Trim(); if ($t.StartsWith('{')) { $b = $t | ConvertFrom-Json } } catch { $b = $null }
         $e = ((("$($_.Exception.Message)") -split "`n")[0]); if ($e.Contains($Token)) { $e = 'the request failed' }
-        return @{ status = $code; body = $b; error = $e }
+        $ra = ''; try { $ra = Get-PimInvardiaRetryAfterHeader -Response $_.Exception.Response } catch { $ra = '' }
+        return @{ status = $code; body = $b; error = $e; retryAfter = $ra }
     }
+}
+
+function Invoke-PimInstallProAsk {
+    <#
+      UPDATE-RETRY-AFTER-1 for the installer. One call to Invardia (-Call { } -> @{ status; body; error; retryAfter }): on 503 /
+      429 it waits the seconds the answer names (30 when it names none) and asks again, three attempts in all. Above 120 s, or a
+      value that cannot be read = given up at once. -Once = one attempt. -Sleep { param($Seconds) } is the seam.
+      Returns the last answer with giveUp ('' | 'attempts' | 'slow-down' | 'no-retry').
+      The names are this function's own: the blocks run below Invoke-PimInvardiaRetry, which has a -Call and a -Sleep too.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Call, [scriptblock]$Sleep, [switch]$Once)
+    $ipaCall = $Call; $ipaSleep = $Sleep
+    $ipaWait = { param($ipaSec)
+        Write-Host "Invardia is busy. Trying again in $ipaSec seconds."
+        if ($ipaSleep) { $null = & $ipaSleep $ipaSec } else { Start-Sleep -Seconds $ipaSec } }
+    $ipaR = Invoke-PimInvardiaRetry -Retry (-not $Once) -Sleep $ipaWait -What 'the install package' -Call { & $ipaCall }
+    $ipaA = $ipaR.answer
+    $ipaSt = 0; try { $ipaSt = [int](Get-PimInvardiaAnswerField $ipaA 'status') } catch { $ipaSt = 0 }
+    return @{ status = $ipaSt; body = (Get-PimInvardiaAnswerField $ipaA 'body'); error = "$(Get-PimInvardiaAnswerField $ipaA 'error')"; giveUp = "$($ipaR.giveUp)"; attempts = [int]$ipaR.attempts }
 }
 
 function Get-PimInstallJwtClaims {
@@ -233,7 +254,7 @@ function Get-PimInstallResumeLine {
 
 function Get-PimInstallResumeChoice {
     <#
-      FRAMEWORK INSTALLER RULE 12 (2026-11-04, "-Resume never reuses a different package"; PIM REQUIREMENTS OPEN-24). PURE.
+      FRAMEWORK INSTALLER RULE 12 (2026-11-04, "-Resume never reuses a different package"; PIM OPEN-24). PURE.
       On -Resume the launcher reuses the release folder it downloaded before ONLY when that folder is still there, really
       holds the version its note says, was downloaded by the SAME edition (the note's 'edition' = this copy's
       $script:PimInstallChannel; a note without one -- an older launcher -- is never trusted), and -- when the version this
@@ -279,6 +300,7 @@ function Get-PimInstallProPackage {
         -GetToken { param($TenantId) } -> @{ token; expiresOn } (or a token string)   default: Get-PimInstallSignInToken
         -Http     { param($Url, $Token) } -> @{ status; body; error }                 default: Invoke-PimInstallProHttp
         -Download { param($Url, $OutFile) }                                         the launcher's own download
+        -Sleep    { param($Seconds) }   the waits of UPDATE-RETRY-AFTER-1 (both asks and the download)   default: Start-Sleep
       -ResumeFrom (framework installer rule 12, -Resume): @{ version; edition; tree } of the release downloaded before (the
       launcher's Get-PimInstallResumeChoice with folderOk). When it is the Pro package of exactly the version the ring serves
       now, nothing is downloaded (reused = $true); otherwise its ONE line is printed and the package the ring serves now is
@@ -292,7 +314,7 @@ function Get-PimInstallProPackage {
           [hashtable]$ResumeFrom,
           # INSTALL-1 point 4: { param($Token) } -> Resolve-PimInstallPackageRing's answer, asked AFTER the one sign-in and
           # BEFORE Invardia is asked; its ring replaces -Ring (none = -Ring as given)
-          [scriptblock]$ResolveRing)
+          [scriptblock]$ResolveRing, [scriptblock]$Sleep)
     $res = @{ ok = $false; reused = $false; line = ''; reason = ''; dir = ''; zip = ''; version = ''; sha256 = ''; size = 0; token = ''; expiresOn = 0; ring = $Ring; ringSource = '' }
     $tid = "$TenantId".Trim().ToLowerInvariant()
     if ($tid -notmatch $script:PimInstallGuidRx) { $res.reason = 'PIM Manager Pro is downloaded for a tenant: give -TenantId (the tenant id, a GUID)'; return $res }
@@ -309,14 +331,18 @@ function Get-PimInstallProPackage {
     #    that route cannot answer (unreachable, 5xx, an answer without a ring) is the install's own ring read (-ResolveRing:
     #    its updater job through ARM; a new install = 3; an unreadable ring stops -- never ring 3 by default) and the
     #    package asked for that ring. A refusal (401 / 403 / 404 ...) is a refusal, never a fallback.
-    $a = $null; $p = $null
+    #    UPDATE-RETRY-AFTER-1: a 503 / 429 waits as the answer says, three attempts. "Come back later" (over 120 s, or not
+    #    readable) ends the command at once: no second route is tried. Three times busy = the second route is asked ONCE.
+    $a = $null; $p = $null; $proOnce = $false
     if ($ResolveRing) {
-        try { $a = & $Http (Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring -1 -TenantId $tid) $token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
+        $proUrl = Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring -1 -TenantId $tid
+        $a = Invoke-PimInstallProAsk -Sleep $Sleep -Call { & $Http $proUrl $token }
         $p = ConvertFrom-PimInstallProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring 3
         if ($p.ok -and [int]$p.ring -ge 0) {
             $Ring = [int]$p.ring; $res.ring = $Ring; $res.ringSource = $(if ("$($p.ringSource)".Trim()) { "$($p.ringSource)".Trim() } else { 'record' })
             Write-Host $(if ($res.ringSource -eq 'new') { "Update ring $Ring (a new installation)" } else { "Update ring $Ring (this installation's ring, as Invardia records it)" })
-        } elseif ($p.ok -or [int]$a.status -eq 0 -or [int]$a.status -ge 500) {
+        } elseif ($a.giveUp -ne 'slow-down' -and ($p.ok -or [int]$a.status -eq 0 -or [int]$a.status -ge 500)) {
+            $proOnce = ($a.giveUp -eq 'attempts')
             $rr = $null
             try { $rr = & $ResolveRing $token } catch { $rr = @{ ok = $false; reason = "this installation's update ring could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
             if (-not $rr -or -not $rr.ok) { $res.reason = "$($rr.reason)"; return $res }
@@ -326,7 +352,8 @@ function Get-PimInstallProPackage {
         } else { $res.reason = $p.reason; return $res }
     }
     if (-not $p) {
-        try { $a = & $Http (Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring $Ring -TenantId $tid) $token } catch { $a = @{ status = 0; body = $null; error = 'the request failed' } }
+        $proUrl = Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring $Ring -TenantId $tid
+        $a = Invoke-PimInstallProAsk -Sleep $Sleep -Once:$proOnce -Call { & $Http $proUrl $token }
         $p = ConvertFrom-PimInstallProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring $Ring
     }
     if (-not $p.ok) { $res.reason = $p.reason; return $res }
@@ -346,7 +373,17 @@ function Get-PimInstallProPackage {
     [void][IO.Directory]::CreateDirectory($dir)
     $zip = Join-Path $dir 'release.zip'
     Write-Host "PIM Manager Pro $($v.version) (ring $Ring, signed by Invardia) -- downloading into $dir"
-    try { & $Download "$($v.downloadUrl)" $zip } catch { Write-Verbose "download: $((("$($_.Exception.Message)") -split "`n")[0] -replace '\?\S+', '?***')" }
+    # the link is Invardia's own archive route, so it waits as the two asks above; every other failure is final as before
+    $proLink = "$($v.downloadUrl)"
+    $null = Invoke-PimInstallProAsk -Sleep $Sleep -Call {
+        try { $null = & $Download $proLink $zip; @{ status = 200 } }
+        catch {
+            Write-Verbose "download: $((("$($_.Exception.Message)") -split "`n")[0] -replace '\?\S+', '?***')"
+            $dlR = $null; try { $dlR = $_.Exception.Response } catch { $dlR = $null }
+            $dlS = 0; try { if ($dlR) { $dlS = [int]$dlR.StatusCode } } catch { $dlS = 0 }
+            @{ status = $dlS; error = 'the download failed'; retryAfter = (Get-PimInvardiaRetryAfterHeader -Response $dlR) }
+        }
+    }
     $chk = if (Test-Path -LiteralPath $zip -PathType Leaf) { Test-InvardiaArchiveFile -Path $zip -ExpectedSha256 $v.sha256 -ExpectedSize $v.size } else { @{ ok = $false; reason = 'the download did not complete' } }
     if (-not $chk.ok) { try { [IO.Directory]::Delete($dir, $true) } catch { }; $res.reason = "$($chk.reason) -- nothing was installed, the folder is removed"; return $res }
     $res.ok = $true; $res.dir = $dir; $res.zip = $zip; $res.version = "$($v.version)"; $res.sha256 = $v.sha256; $res.size = $v.size

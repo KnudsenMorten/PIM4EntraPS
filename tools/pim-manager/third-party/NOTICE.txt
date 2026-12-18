@@ -1,4 +1,4 @@
-PIM Manager -- third-party components bundled in the container image (PIM REQUIREMENTS 100.61, the as-built PDF)
+PIM Manager -- third-party components bundled in the container image (PIM 100.61, the as-built PDF)
 
 PDFsharp + MigraDoc 6.2.4 (NuGet package PDFsharp-MigraDoc, pinned in tools/pim-manager/Dockerfile stage 'pdflib';
 restored from nuget.org like the SQL driver)

@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM-PendingReminders.ps1 -- PIM REQUIREMENTS 100.57 (owner 2026-10-10, via Invardia: "customer must also get a reminder to
+  PIM-PendingReminders.ps1 -- PIM 100.57 (owner 2026-10-10, via Invardia: "customer must also get a reminder to
   super admins if there are pending actions they have to do in get started or approvals ... this comes from the solution,
   not invardia").
 
@@ -204,6 +204,9 @@ function Get-PimPendingReminderItems {
         if ($gid -notmatch '^[a-z0-9][a-z0-9.-]{0,99}$') { continue }
         $plan = "$(& $f $g 'planHash')"; $short = if ($plan.Length -gt 12) { $plan.Substring(0, 12) } else { $plan }
         $q = "guard=$gid" + $(if ($sc -match '^[A-Za-z0-9._-]{1,80}$') { "&scope=$sc" } else { '' })
+        # LEAVER-HOLD-MAIL-1: a hold of admins who should be disabled says how many people it is
+        $lvn = if (Get-Command Get-PimLeaverHoldSummary -ErrorAction SilentlyContinue) { [int](Get-PimLeaverHoldSummary -Holds @($g)).count } else { 0 }
+        if ($lvn) { & $add "guard:$gid|$sc|$short" 'approval' 'Guards' (Get-PimLeaverHoldSentence -Count $lvn) 'They keep them until a SuperAdmin releases this list' 'guards' $q 'Release it' (& $f $g 'firstSeenUtc'); continue }
         & $add "guard:$gid|$sc|$short" 'approval' 'Guards' ("Guard holding a plan: {0}{1}" -f $gid, $(if ($sc) { " / $sc" } else { '' })) `
             ("{0} item(s) held -- the engine skips them until a SuperAdmin releases this plan or it changes" -f "$(& $f $g 'count')") 'guards' $q 'Review and release' (& $f $g 'firstSeenUtc')
     }
@@ -226,6 +229,18 @@ function Get-PimPendingReminderItems {
             'A second administrator must commit them (second approver)' 'save' '' 'Review and commit' (& $f $s 'oldestUtc')
     }
     return @($out.ToArray())
+}
+
+function Get-PimPendingReminderOptionalSteps {
+    <#
+      PURE. MAIL-2 item 8 (3.1.99, MAIL-2-GAPS-1): the OPTIONAL Get Started steps still open -- not required, not done, not skipped.
+      They are LISTED in a mail that goes out for a required step; they never are an item, so they never send a mail, never
+      count in the waiting numbers and never keep the reminder going.
+    #>
+    param([AllowNull()][object]$GetStartedStatus)
+    if ($null -eq $GetStartedStatus) { return @() }
+    return @((ConvertTo-PimGetStartedStatus $GetStartedStatus).steps | Where-Object { -not $_.required -and -not $_.done -and -not $_.deferred } |
+        ForEach-Object { [pscustomobject]@{ id = $_.id; title = $(if ($_.title) { $_.title } else { $_.id }); what = $(if ($_.what) { $_.what } else { $_.note }) } })
 }
 
 $script:PimPendingReminderPolicyStepName = 'PendingRemindersPolicyStep'
@@ -417,7 +432,8 @@ function Get-PimPendingReminderGroups {
 function ConvertTo-PimPendingReminderHtml {
     # PURE. The reminder as a designed mail (MAIL-2 layout): tiles first, then one section per group, each item a card with
     # how long it has waited and its own blue button straight to that entry.
-    param([object[]]$Items = @(), [string]$PortalBase = '', [hashtable]$Environment = @{}, [hashtable]$Config = $null)
+    # -Optional (Get-PimPendingReminderOptionalSteps): a short list after the Get Started steps, only when such a step is in this mail.
+    param([object[]]$Items = @(), [string]$PortalBase = '', [hashtable]$Environment = @{}, [hashtable]$Config = $null, [object[]]$Optional = @())
     $cfg = if ($Config) { $Config } else { Get-PimPendingReminderDefaults }
     $b = Get-PimMailBrand; $enc = { param($v) ConvertTo-PimMailText $v }
     $list = @($Items | Where-Object { $_ })
@@ -445,6 +461,13 @@ function ConvertTo-PimPendingReminderHtml {
             '</div>'
         }
         $body += New-PimMailSection -Title ("{0} ({1})" -f $g.name, @($g.items).Count) -Html (@($cards) -join '')
+        if ($g.name -eq 'Get Started' -and $gs -and @($Optional | Where-Object { $_ }).Count) {
+            $or = @($Optional | Where-Object { $_ } | ForEach-Object {
+                $ol = Get-PimPendingReminderLink -Base $PortalBase -Tab 'getstarted' -Query "step=$($_.id)"
+                [pscustomobject]@{ title = $(if ($ol) { '<a href="' + (& $enc $ol) + '" style="color:' + $b.accent + ';">' + (& $enc $_.title) + '</a>' } else { & $enc $_.title }); what = $_.what } })
+            $body += New-PimMailSection -Title 'Optional steps' -Note 'You can do these when you want. They never send this mail on their own.' `
+                -Html (New-PimMailTable -Columns @(@{ key = 'title'; label = 'Step'; html = $true; topic = $true }, @{ key = 'what'; label = 'What it gives you' }) -Rows $or)
+        }
     }
     $homeUrl = (Get-PimAudienceLink -Type 'home' -Base $PortalBase -LinkTab 'home').url -replace '/\?tab=home$', '/'
     $notif = (Get-PimAudienceLink -Type 'settings' -Base $PortalBase -LinkTab 'settings' -Query 'section=notifications').url
@@ -457,7 +480,7 @@ function ConvertTo-PimPendingReminderHtml {
 
 function ConvertTo-PimPendingReminderText {
     # PURE. The plain-text version (the sample in the docs, the log, a client that shows text only).
-    param([object[]]$Items = @(), [hashtable]$Config = $null, [string]$EnvironmentName = '')
+    param([object[]]$Items = @(), [hashtable]$Config = $null, [string]$EnvironmentName = '', [object[]]$Optional = @())
     $cfg = if ($Config) { $Config } else { Get-PimPendingReminderDefaults }
     $list = @($Items | Where-Object { $_ })
     $sb = New-Object System.Text.StringBuilder
@@ -471,6 +494,11 @@ function ConvertTo-PimPendingReminderText {
             [void]$sb.AppendLine(("  * {0}{1}" -f $it.title, $wait))
             if ("$($it.detail)".Trim()) { [void]$sb.AppendLine(("    {0}" -f $it.detail)) }
             if ("$($it.link)".Trim()) { [void]$sb.AppendLine(("    {0}: {1}" -f $it.linkLabel, $it.link)) }
+        }
+        if ($g.name -eq 'Get Started' -and @($Optional | Where-Object { $_ }).Count) {
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('Optional steps (you can do these when you want; they never send this mail on their own)')
+            foreach ($o in @($Optional | Where-Object { $_ })) { [void]$sb.AppendLine(("  * {0}{1}" -f $o.title, $(if ("$($o.what)".Trim()) { " -- $($o.what)" } else { '' }))) }
         }
     }
     [void]$sb.AppendLine('')
@@ -740,6 +768,175 @@ function Get-PimPendingReminderSuperAdmins {
     return @($out.ToArray() | Select-Object -Unique)
 }
 
+# ---- A CHANGE INVARDIA SUPPORT ASKS FOR: mailed at the next tick, not after the reminder's hours -------------------------
+$script:PimSupportProposalMailStateName = 'SupportProposalMailState'
+
+function Get-PimSupportProposalRecipients {
+    # PURE. The mail about a waiting support request: every SuperAdmin with a mail address, and the alert recipients. Customer
+    # addresses only (Test-PimCustomerRecipient), each once. -> @{ superAdmins; all }.
+    param([string[]]$SuperAdmins = @(), [string[]]$AlertRecipients = @())
+    $clean = { param($list) @(@($list) | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { Test-PimCustomerRecipient $_ } | Select-Object -Unique) }
+    $sa = @(& $clean $SuperAdmins)
+    return [pscustomobject]@{ superAdmins = $sa; all = @(@($sa) + @(& $clean $AlertRecipients) | Select-Object -Unique) }
+}
+
+function Get-PimSupportProposalMailMaxTries { <# PURE. LITERAL. #> return 10 }
+function Get-PimSupportProposalMailGapMinutes { <# PURE. LITERAL. At most one mail per person in this time (Invardia 2026-12-15). #> return 240 }
+
+function ConvertTo-PimSupportProposalMailState {
+    # PURE. The stored state with every part present: mailed (a SuperAdmin got it), alerted (the alert recipients got it), tries,
+    # failed (given up), expired (ended without an answer: 'new' until a mail said it, then 'told'); each id -> text.
+    param([AllowNull()][object]$State)
+    $st = ConvertFrom-PimPendingReminderJson $State
+    $o = [ordered]@{}
+    foreach ($part in 'mailed', 'alerted', 'tries', 'failed', 'expired') {
+        $m = [ordered]@{}; $src = Get-PimPendingReminderField $st $part
+        $names = @(if ($src -is [System.Collections.IDictionary]) { $src.Keys } elseif ($src -and -not ($src -is [string])) { $src.PSObject.Properties | ForEach-Object { $_.Name } })
+        foreach ($n in $names) { $v = Get-PimPendingReminderField $src "$n"; $m["$n"] = $(if ($v -is [datetime]) { $v.ToUniversalTime().ToString('o') } else { "$v" }) }
+        $o[$part] = $m
+    }
+    # lastSentUtc = the last try; lastMailUtc = the last mail a SuperAdmin got (without any SuperAdmin: an alert recipient);
+    # lastAlertUtc = the last mail the alert recipients got
+    foreach ($part in 'lastSentUtc', 'lastMailUtc', 'lastAlertUtc') { $last = ConvertTo-PimPendingReminderUtc (Get-PimPendingReminderField $st $part); $o[$part] = $(if ($last) { $last.ToString('o') } else { '' }) }
+    return $o
+}
+
+function Get-PimSupportProposalMailNote {
+    # PURE. What the Approvals page says about the mail of one waiting request; '' = a SuperAdmin got it, or it goes out soon.
+    param([string]$Id, [AllowNull()][object]$State)
+    $st = ConvertTo-PimSupportProposalMailState $State
+    if ($st['failed'].Contains($Id)) { return 'The mail about this request could not be sent to any SuperAdmin. PIM Manager stopped trying.' }
+    if ($st['tries'].Contains($Id) -and -not $st['mailed'].Contains($Id)) { return 'The mail about this request could not be sent to any SuperAdmin yet. PIM Manager tries again.' }
+    return ''
+}
+
+function Get-PimSupportProposalMailPlan {
+    <#
+      PURE. Which waiting support requests still have to be mailed, and is it time? -Requests = the stored approval requests.
+      An open one = Pending, made by a support call (detail.support), younger than -TtlHours. The first is mailed at once; while
+      support files more, at most one mail per -GapMinutes (4 hours) goes out and it carries ALL that no SuperAdmin got yet. A mail
+      that did not go out is no mail: it is tried again after -RetryMinutes.
+      expiredNew = requests that ended without an answer in the last 7 days and were not recorded yet; expiredTell = those the
+      next mail still has to name. state = the stored state without the ids that no longer matter; nothing is marked as sent here.
+      -> @{ send; items; expiredNew; expiredTell; state; stateChanged }.
+    #>
+    param([object[]]$Requests = @(), [AllowNull()][object]$State, [datetime]$NowUtc = [datetime]::UtcNow, [int]$TtlHours = 72, [int]$GapMinutes = (Get-PimSupportProposalMailGapMinutes), [int]$RetryMinutes = 30)
+    $now = $NowUtc.ToUniversalTime(); $f = { param($o, $n) Get-PimPendingReminderField $o $n }
+    $was = ConvertTo-PimSupportProposalMailState $State; $before = ConvertTo-Json -InputObject $was -Depth 5 -Compress
+    $due = { param($name, $min) $at = ConvertTo-PimPendingReminderUtc $was[$name]; (-not $at -or ($now - $at).TotalMinutes -ge $min -or ($at - $now).TotalMinutes -gt 5) }   # a time ahead of now silences nothing
+    $next = ConvertTo-PimSupportProposalMailState $null; foreach ($part in 'lastSentUtc', 'lastMailUtc', 'lastAlertUtc') { $next[$part] = $was[$part] }
+    $new = [System.Collections.Generic.List[object]]::new(); $expNew = [System.Collections.Generic.List[object]]::new(); $expTell = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in @($Requests)) {
+        if ($null -eq $r) { continue }
+        $stat = "$(& $f $r 'status')"; if ($stat -notin @('Pending', 'Expired')) { continue }
+        $d = & $f $r 'detail'; if ("$(& $f $d 'support')" -notmatch '(?i)^true$') { continue }
+        $id = "$(& $f $r 'id')"; if ($id -notmatch '^[A-Za-z0-9._-]{1,80}$') { continue }
+        $t = ConvertTo-PimPendingReminderUtc (& $f $r 'requestedUtc'); if (-not $t) { continue }
+        $item = [pscustomobject]@{ id = $id; base = "$(& $f $d 'base')"; ticket = "$(& $f $r 'ticket')"; target = "$(& $f $r 'target')"; lines = @(& $f $d 'items' | ForEach-Object { $_ } | ForEach-Object { "$_" })
+            personOnly = ("$(& $f $d 'personOnly')" -match '(?i)^true$'); untilUtc = $t.AddHours($TtlHours); alerted = [bool]$was['alerted'].Contains($id) }
+        if ($stat -eq 'Expired' -or $now -ge $item.untilUtc) {
+            if (($now - $item.untilUtc).TotalDays -gt 7) { continue }
+            if ($was['expired'].Contains($id)) { $next['expired'][$id] = $was['expired'][$id] } else { $next['expired'][$id] = 'new'; $expNew.Add($item) }
+            if ("$($next['expired'][$id])" -ne 'told') { $expTell.Add($item) }
+            continue
+        }
+        foreach ($part in 'mailed', 'alerted', 'tries', 'failed') { if ($was[$part].Contains($id)) { $next[$part][$id] = $was[$part][$id] } }
+        if (-not $was['mailed'].Contains($id) -and -not $was['failed'].Contains($id)) { $new.Add($item) }
+    }
+    return [pscustomobject]@{ send = [bool]($new.Count -gt 0 -and (& $due 'lastMailUtc' $GapMinutes) -and (& $due 'lastSentUtc' $RetryMinutes)); alertsDue = [bool](& $due 'lastAlertUtc' $GapMinutes); items = @($new.ToArray())
+        expiredNew = @($expNew.ToArray()); expiredTell = @($expTell.ToArray()); state = $next; stateChanged = ((ConvertTo-Json -InputObject $next -Depth 5 -Compress) -cne $before) }
+}
+
+function ConvertTo-PimSupportProposalMailTokens {
+    # PURE. ONE 'alert-notice' mail for all -Items: per request the ticket, what would change from what to what, who may approve
+    # it, until when, and its own link. The button opens the request (one) or the Approvals page (several).
+    # -Expired: requests that ended without an answer -- one line each.
+    param([object[]]$Items = @(), [string]$PortalBase = '', [string]$TenantName = '', [object[]]$Expired = @())
+    $n = @($Items).Count; $one = ($n -eq 1)
+    $until = @($Items | ForEach-Object { $_.untilUtc } | Sort-Object)[0]
+    $find = @(foreach ($i in @($Items)) {
+        $show = @($i.lines | Select-Object -First 25); if (@($i.lines).Count -gt 25) { $show += "and $(@($i.lines).Count - 25) more, shown in PIM Manager" }
+        $url = Get-PimPendingReminderLink -Base $PortalBase -Tab 'approvals' -Query "request=$($i.id)"
+        @{ kind = 'Support ticket'; name = "$($i.ticket) ($($i.base))"
+           about = @($show) + @($(if ($i.personOnly) { 'Only a SuperAdmin can approve it.' } else { 'A SuperAdmin or an Admin can approve it.' }), "It waits until $($i.untilUtc.ToString('yyyy-MM-dd HH:mm')) UTC; without an answer nothing changes.") + @($(if ($url) { "Open it: $url" })) }
+    }) + @(foreach ($x in @($Expired | Where-Object { $_ })) { @{ kind = 'Ended without an answer'; name = "$($x.ticket) ($($x.base)), on $($x.untilUtc.ToString('yyyy-MM-dd HH:mm')) UTC. Nothing was changed." } })
+    $t = @{
+        AlertTitle = $(if ($one) { "Invardia support asks to change $($Items[0].base) (ticket $($Items[0].ticket)) -- waiting for your approval" } else { "Invardia support asks for $n changes -- waiting for your approval" })
+        AlertEvent = 'support-change'; AlertTab = 'approvals'; AlertDetail = ''; TenantName = $TenantName
+        AlertWho = 'Customer'; AlertStatus = 'Needs customer''s action'
+        AlertProblem = $(if ($one) { "Invardia support asks to change $($Items[0].base) on ticket $($Items[0].ticket)" } else { "Invardia support asks for $n changes" })
+        AlertTodo = $(if ($one) { 'Open PIM Manager and approve or reject it' } else { 'Open PIM Manager and approve or reject each of them' })
+        AlertDeadline = "$($until.ToString('yyyy-MM-dd HH:mm')) UTC"; AlertFindings = $find
+    }
+    if ($one) { $t['PortalQuery'] = "request=$($Items[0].id)" }
+    return $t
+}
+
+function Invoke-PimSupportProposalMail {
+    <#
+      The tick's step for support requests that wait (main instance only). The SuperAdmins get the mail whatever their reminder
+      settings say (a person must know that support asks for a change). A request counts as mailed only when ONE SuperAdmin got it:
+      a mail to an alert recipient is not enough. Until then it is tried again every 30 minutes, at most
+      Get-PimSupportProposalMailMaxTries times (an alert recipient who got it is not mailed again); the Approvals page says so.
+      With no SuperAdmin address at all the alert recipients are enough (the page says that too). A request that ends without an
+      answer gets an audit row, and one line in the next mail. The try is CLAIMED by compare-and-set first, so two runs never both
+      mail. -> @{ sent; held; failed; detail }. NEVER throws.
+    #>
+    param([datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf)
+    $no = { param($d, $x = 0) [pscustomobject]@{ sent = 0; held = 0; failed = $x; detail = $d } }
+    try {
+        $reqs = @(ConvertFrom-PimPendingReminderJson (Get-PimPendingReminderStoreText -Name 'ApprovalRequests') | ForEach-Object { $_ })
+        $raw = Get-PimPendingReminderStoreText -Name $script:PimSupportProposalMailStateName
+        $ttl = 72; if (Get-Command Get-PimApprovalRequestTtlHours -ErrorAction SilentlyContinue) { try { $ttl = [int](Get-PimApprovalRequestTtlHours) } catch { $ttl = 72 } }
+        $plan = Get-PimSupportProposalMailPlan -Requests $reqs -State $raw -NowUtc $NowUtc -TtlHours $ttl
+        $st = $plan.state; $nowTxt = $NowUtc.ToUniversalTime().ToString('o')
+        $json = { ConvertTo-Json -InputObject $st -Depth 5 -Compress }
+        $audit = {
+            if (-not (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue)) { return }
+            foreach ($x in @($plan.expiredNew)) {
+                try { $null = Write-PimAuditEvent -Action 'approval.request.expired' -Target $(if ($x.target) { $x.target } else { $x.id }) -After @{ id = $x.id; ticket = $x.ticket; base = $x.base; untilUtc = $x.untilUtc.ToString('o') } }
+                catch { Write-Warning "  [audit] the end of support request $($x.id) was not recorded: $($_.Exception.Message)" }
+            }
+        }
+        $to = $null
+        if ($plan.send) {
+            if (Get-Command Initialize-PimEmailControlsFromStore -ErrorAction SilentlyContinue) { try { [void](Initialize-PimEmailControlsFromStore) } catch { } }
+            $alerts = if (Get-Command Get-PimDigestRecipients -ErrorAction SilentlyContinue) { @((Get-PimDigestRecipients -Kind 'alerts').recipients) } else { @() }
+            $to = Get-PimSupportProposalRecipients -SuperAdmins @(Get-PimPendingReminderSuperAdmins) -AlertRecipients $alerts
+        }
+        if (-not $plan.send -or -not @($to.all).Count) {
+            if ($plan.stateChanged -and -not $WhatIf -and [int](Set-PimPendingReminderStoreText -Name $script:PimSupportProposalMailStateName -Json (& $json) -Expected $raw -Cas) -eq 1) { & $audit }
+            return (& $no $(if ($plan.send) { 'not sent -- no SuperAdmin and no alert recipient has a mail address; the request is on the Approvals page' } elseif ($plan.items.Count) { "$($plan.items.Count) support request(s) wait for the next mail" } else { 'no support request to mail' }))
+        }
+        if ($WhatIf) { return (& $no "whatif -- would mail $($plan.items.Count) support request(s) to $(@($to.all).Count)") }
+        $st['lastSentUtc'] = $nowTxt
+        foreach ($i in @($plan.items)) { $n = 0; [void][int]::TryParse("$($st['tries'][$i.id])", [ref]$n); $st['tries'][$i.id] = "$($n + 1)" }
+        $claimed = & $json
+        if ([int](Set-PimPendingReminderStoreText -Name $script:PimSupportProposalMailStateName -Json $claimed -Expected $raw -Cas) -ne 1) { return (& $no 'not sent -- another scheduler run already took it') }
+        & $audit
+        $base = if (Get-Command Get-PimPortalBaseUrl -ErrorAction SilentlyContinue) { Get-PimPortalBaseUrl } else { '' }
+        $sent = 0; $sentSa = 0; $held = 0; $asked = 0; $fail = New-Object System.Collections.Generic.List[string]
+        foreach ($a in @($to.all)) {
+            $isSa = (@($to.superAdmins) -contains $a)
+            if (-not $isSa -and -not $plan.alertsDue) { continue }   # an alert recipient too gets at most one mail in 4 hours
+            $mine = @($plan.items | Where-Object { $isSa -or -not $_.alerted }); if (-not $mine.Count) { continue }
+            $asked++; $res = $null
+            try { $res = Send-PimNotifyMail -Type 'alert-notice' -Tokens (ConvertTo-PimSupportProposalMailTokens -Items $mine -PortalBase $base -Expired $plan.expiredTell) -Recipient $a } catch { $res = @{ sent = $false; reason = "$($_.Exception.Message)" } }
+            if ("$($res.sent)" -match '(?i)^true$') { $sent++; if ($isSa) { $sentSa++ } else { $st['lastAlertUtc'] = $nowTxt; foreach ($i in $mine) { $st['alerted'][$i.id] = $nowTxt } } }
+            elseif (((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($res.reason)")) -or "$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender')) { $held++ }
+            else { $fail.Add("${a}: $($res.reason)") }
+        }
+        $done = ($sentSa -gt 0 -or ($sent -gt 0 -and -not @($to.superAdmins).Count)); $gaveUp = 0
+        foreach ($i in @($plan.items)) {
+            if ($done) { $st['mailed'][$i.id] = $nowTxt } elseif ([int]"$($st['tries'][$i.id])" -ge (Get-PimSupportProposalMailMaxTries)) { $st['failed'][$i.id] = $nowTxt; $gaveUp++ }
+        }
+        if ($done) { $st['lastMailUtc'] = $nowTxt; foreach ($x in @($plan.expiredTell)) { $st['expired'][$x.id] = 'told' } }
+        [void](Set-PimPendingReminderStoreText -Name $script:PimSupportProposalMailStateName -Json (& $json) -Expected $claimed -Cas)
+        return [pscustomobject]@{ sent = $sent; held = $held; failed = $fail.Count
+            detail = "$($plan.items.Count) support request(s) mailed to $sent of $asked, SuperAdmins: $sentSa of $(@($to.superAdmins).Count)$(if ($held) { ", held $held" })$(if ($fail.Count) { ', FAILED: ' + ($fail.ToArray() -join '; ') })$(if ($gaveUp) { ", gave up on $gaveUp" })" }
+    } catch { return (& $no "not sent -- the support requests could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" 1) }
+}
+
 function Invoke-PimPendingReminder {
     <#
       The tick's step (Invoke-PimSchedulerTick, every run of the main instance). Reads the setting, the state, what waits,
@@ -786,9 +983,10 @@ function Invoke-PimPendingReminder {
         if ($claim -ne 1) { return [pscustomobject]@{ sent = 0; planned = $true; held = 0; failed = 0; detail = 'not sent -- another scheduler run already took this reminder cycle'; plan = $plan } }
         $envI = if (Get-Command Get-PimMailEnvironmentInfo -ErrorAction SilentlyContinue) { Get-PimMailEnvironmentInfo -PortalBase $base } else { @{} }
         $sent = 0; $held = New-Object System.Collections.Generic.List[string]; $fail = New-Object System.Collections.Generic.List[string]
+        $optSteps = @(Get-PimPendingReminderOptionalSteps -GetStartedStatus $gsRaw)
         $sentParts = [ordered]@{ 'get-started' = 0; 'pending-approvals' = 0 }   # PIM 100.88: which part really went out, to how many
         foreach ($r in $to) {
-            $tokens = @{ ReportHtml = (ConvertTo-PimPendingReminderHtml -Items @($r.items) -PortalBase $base -Environment $envI -Config $cfg); ItemCount = "$(@($r.items).Count)"
+            $tokens = @{ ReportHtml = (ConvertTo-PimPendingReminderHtml -Items @($r.items) -PortalBase $base -Environment $envI -Config $cfg -Optional $optSteps); ItemCount = "$(@($r.items).Count)"
                          ItemList = ((@($r.items | Select-Object -First 6 | ForEach-Object { $_.title })) -join '; '); PortalTab = $(if (@($r.items | Where-Object { $_.kind -ne 'get-started' }).Count) { 'approvals' } else { 'getstarted' }) }
             $res = $null
             try { $res = Send-PimNotifyMail -Type 'pending-actions-reminder' -Tokens $tokens -Recipient $r.address } catch { $res = @{ sent = $false; reason = "$($_.Exception.Message)" } }

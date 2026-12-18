@@ -39,6 +39,7 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 function Get-PimDbInitMembershipRenewDays { <# PURE. A time-limited membership is renewed when it ends within this many days (a literal). #> return 30 }
 function Get-PimDbInitMembershipDurations { <# PURE. The durations asked when the policy refuses a permanent assignment and its maximum is not readable (a literal ladder). #> return @('P365D', 'P180D', 'P90D', 'P30D', 'P14D', 'P7D', 'P1D') }
@@ -76,7 +77,7 @@ function Get-PimDbInitTokenWait {
     $until = $added.AddHours((Get-PimDbInitTokenWaitHours))
     if ($now -ge $until -or $added -gt $now.AddMinutes(5)) { return $o }
     $o.window = $true; $o.untilUtc = Format-PimDbInitUtc $until
-    $why = "waiting for the token to refresh: the database job identity was added to the SQL admin group at $(Format-PimDbInitUtc $added); its token can keep the old group claims until $($o.untilUtc) (framework 4.5 G3a)"
+    $why = "waiting for the token to refresh: the database job identity was added to the SQL admin group at $(Format-PimDbInitUtc $added); its token can keep the old group claims until $($o.untilUtc)"
     $last = ConvertTo-PimDbInitUtc $LastWaitUtc
     if ($null -eq $Problems -and $last -and $now -lt $last.AddMinutes((Get-PimDbInitTokenRetryMinutes))) {
         $o.hold = $true; $o.reason = "$why -- not started again before $(Format-PimDbInitUtc $last.AddMinutes((Get-PimDbInitTokenRetryMinutes)))"
@@ -179,7 +180,7 @@ function New-PimDbInitPimRequestBody {
     param([Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$GroupId,
           [ValidateSet('adminAssign', 'adminExtend', 'adminRenew')][string]$Action = 'adminAssign',
           [AllowEmptyString()][string]$Duration = '', [datetime]$NowUtc = [datetime]::UtcNow,
-          [string]$Justification = 'PIM Manager update: the database job identity in the SQL admin group (framework 4.5 point 5)')
+          [string]$Justification = 'PIM Manager update: the database job identity in the SQL admin group')
     $exp = if ("$Duration".Trim()) { @{ type = 'afterDuration'; duration = "$Duration".Trim() } } else { @{ type = 'noExpiration' } }
     return @{ accessId = 'member'; principalId = $PrincipalId; groupId = $GroupId; action = $Action; justification = $Justification
               scheduleInfo = @{ startDateTime = $NowUtc.ToUniversalTime().ToString('o'); expiration = $exp } }
@@ -304,11 +305,9 @@ function Get-PimDbInitJobRunProof {
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobPath, [string]$PrincipalId = '')
     try {
         $ex = & $Arm 'GET' "$("$JobPath".TrimEnd('/'))/executions?api-version=2025-01-01" $null
-        $last = @(@((Get-PimDbInitObjField $ex 'value')) | Where-Object { $_ } | Sort-Object { "$(Get-PimDbInitObjField (Get-PimDbInitObjField $_ 'properties') 'startTime')" } -Descending)[0]
-        if (-not $last) { return $null }
-        $p = Get-PimDbInitObjField $last 'properties'
-        if ("$(Get-PimDbInitObjField $p 'status')" -ne 'Succeeded') { return $null }
-        return [ordered]@{ source = 'job-run'; principalId = "$PrincipalId".Trim(); groupId = ''; via = "$(Get-PimDbInitObjField $last 'name')"; endUtc = ''; atUtc = "$(Get-PimDbInitObjField $p 'startTime')" }
+        $lr = Get-PimDbInitLastRun -Executions @((Get-PimDbInitObjField $ex 'value'))   # no readable start, or still running: no proof
+        if (-not $lr.proven) { return $null }
+        return [ordered]@{ source = 'job-run'; principalId = "$PrincipalId".Trim(); groupId = ''; via = "$($lr.run.name)"; endUtc = ''; atUtc = "$($lr.run.startTime)" }
     } catch { return $null }
 }
 
@@ -505,7 +504,7 @@ function Invoke-PimDbInitMembershipEnsure {
             if ($roleAsg -eq $true) { $gn = "$gn (role-assignable)" }
             $directErr = ''; $wrote = $false
             try {
-                [void](& $Graph 'POST' "/groups/$GroupId/members/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$PrincipalId" })
+                [void](& $Graph 'POST' "/groups/$GroupId/members/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/beta/directoryObjects/$PrincipalId" })
                 $wrote = $true
             } catch {
                 $directErr = Get-PimDbInitGraphError $_
@@ -579,7 +578,7 @@ function Invoke-PimDbInitMembershipEnsure {
         # (a) a direct member add
         $directErr = ''; $wrote = $false
         try {
-            [void](& $Graph 'POST' "/groups/$GroupId/members/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$PrincipalId" })
+            [void](& $Graph 'POST' "/groups/$GroupId/members/`$ref" @{ '@odata.id' = "https://graph.microsoft.com/beta/directoryObjects/$PrincipalId" })
             $o.via = 'direct'; $wrote = $true
         } catch {
             $directErr = Get-PimDbInitGraphError $_

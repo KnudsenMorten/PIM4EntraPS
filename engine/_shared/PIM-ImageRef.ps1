@@ -166,13 +166,13 @@ function Test-PimImageDeployed {
         $seen = if ($r.digest) { "digest $($r.digest)" } elseif ($r.tag) { "tag '$($r.tag)' and NO digest" } else { "'$Running'" }
         return [pscustomobject]@{ ok=$false; pinned=$true
             reason = ("expected digest $($e.digest) but the platform reports $seen -- the update reported success and did " +
-                      "NOT take effect (BUG-40). Do not treat this deploy as done.") }
+                      "NOT take effect. Do not treat this deploy as done.") }
     }
 
     if ($r.tag -and $e.tag -and $r.tag -eq $e.tag) {
         return [pscustomobject]@{ ok=$true; pinned=$false
             reason = ("running tag '$($e.tag)' -- WEAK check: a tag is mutable, so this proves the field was set, NOT that " +
-                      "the running content is the content just built (BUG-40). Deploy by digest to make this conclusive.") }
+                      "the running content is the content just built. Deploy by digest to make this conclusive.") }
     }
     return [pscustomobject]@{ ok=$false; pinned=$false
         reason = "expected '$Expected' but the platform reports '$Running'" }

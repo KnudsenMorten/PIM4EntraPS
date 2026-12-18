@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 100.31 / framework DOCS/REQUIREMENTS.md 12.15 TENANT-SIZING-1 -- PIM's engine jobs are sized for
+    PIM 100.31 / framework 12.15 TENANT-SIZING-1 -- PIM's engine jobs are sized for
     the tenant, by the ONE rule every product uses (SI ships it as Get-SITenantSizedJobResources; mirrored here, never
     imported -- isolation beats DRY between solutions).
 
@@ -10,17 +10,19 @@
     "Exception of type 'System.OutOfMemoryException' was thrown." The job had the size every tenant got.
 
     THE RULE (per job, on that job's object count; Azure Container Apps Consumption pairs only):
-        any size (0 - 14,999) -> 2.0 CPU / 4.0Gi   (the FLOOR -- OPEN-27, framework section 0 "SIZING: NEW INSTALLS START AT
-                                                   THE LEARNED SIZES", owner 2026-11-04: the tick at 0.5 / 1 on 6 installs,
-                                                   one ran out of memory at that size; a new install never starts small)
+        0 - 14,999 objects    -> 1.0 CPU / 2.0Gi   (the FLOOR -- ENGINE-SIZE-1, owner 2026-12-17: "yes, set 1 cpu for all small
+                                                   customers, test ring first"; it changes OPEN-27 of 2026-11-04, 2 / 4)
+        (2.0 CPU / 4.0Gi)                          no tenant size asks for it: the step UP after a run ran out of memory at 1 / 2
         >= 15,000             -> 4.0 CPU / 8.0Gi   (the largest Consumption pair -- the cap)
-      (Before 3.0.50: < 5,000 objects kept the tick at 0.5 CPU / 1.0Gi, and 2 / 4 started at 5,000.)
+      (Before 3.0.50: < 5,000 objects kept the tick at 0.5 CPU / 1.0Gi, and 2 / 4 started at 5,000. 3.0.50 - 3.1.97: 2 / 4.)
       Other PIM jobs (pull / publish, db-init, support SQL, as-built, the updater) are not sized here: 0.5 CPU / 1.0Gi.
       * THE RUN LIMIT IS NOT SIZED (framework 12.24 JOB-RUN-LIMIT, owner 2026-10-15: *"job limit must be ... 7 days ... we
         can not limit cap session runtime"*): every job's replicaTimeout is Azure's maximum, $script:PimJobRunLimitSeconds
         (604,800 s = 7 days), at every band, on every update, whatever was set before. PIM_Bootstrap_ReplicaTimeout_<Job> is
         ignored with a note. A dead run is found by its lease / execution status, never by the timeout.
-      * It only ever RAISES: never below the job's default, never below what the job already runs.
+      * It RAISES; it lowers in ONE case, ONCE: an existing install's engine at exactly the old product size 2 / 4 goes to 1 / 2 when
+        every condition of Get-PimEngineLowerDecision is known and true (ENGINE-SIZE-1). Anything unknown = left as it is, and said.
+        After that it never goes down again: a job that was raised, by PIM or by a person, stays raised.
       * A size the customer set wins: PIM_Bootstrap_Cpu_<Job> / PIM_Bootstrap_Memory_<Job>
         (<Job> as Get-PimJobSettingSuffix spells it: ca-pim-tick -> Tick). An invalid value is ignored with a note.
       * PIM's engine jobs (ca-pim-tick, and the active-assignments snapshot that runs INSIDE the tick) count
@@ -28,9 +30,11 @@
       * Counts: Microsoft Graph $count (ConsistencyLevel: eventual), read at install and on every update; when that read
         fails, the counts RECORDED on the job (its pim-sizing-* tags) stand.
       * SELF-CORRECT: a job whose execution ran out of memory or hit its time limit since it was last sized is raised ONE
-        band by the next update (its replicaTimeout is already the 7-day maximum).
+        band (its replicaTimeout is already the 7-day maximum): by the next update AND by the updater's 15-minute check
+        (Invoke-PimJobSizingUpdate -GuardOnly). The job's own executions count too (Get-PimJobExecutionEvidence): a container that
+        is killed for memory writes no record of its own.
 
-    THE MANAGER WEB APP AND THE DATABASE (owner 2026-10-12, framework 12.15 "CHANGED FOR PIM", PIM REQUIREMENTS 100.114):
+    THE MANAGER WEB APP AND THE DATABASE (owner 2026-10-12, framework 12.15 "CHANGED FOR PIM", PIM 100.114):
     the rule above sized JOBS only -- the product's web app was sized by nothing. Two product defaults, defined HERE and
     read by every creator (the installer) and by the updater (framework 12.16 CONVERGE-DEFAULTS):
         the Manager web app (ca-pim-manager)  4.0 CPU / 8.0Gi   ($script:PimManagerAppSizeDefault)
@@ -73,14 +77,16 @@ $script:PimJobRunLimitExceptions = @(
     [ordered]@{ job = 'caj-pim-supportsql'; mode = 'grant'; modeEnv = 'PIM_SUPPORTSQL_MODE'; kind = 'support-window'; scope = 'install'; limitSeconds = @(); maxSeconds = 32400
         reason = 'time-limited support SQL access (Mode grant): the one-time job holds until the end of its window (1-8 h) and then takes the access back itself; its limit is the window + 1 h, so a stuck job ends soon after the window instead of holding (and billing) for 7 days. Every other mode of this job carries 604,800 s.' }
     [ordered]@{ job = 'caj-pim-image-patch'; mode = ''; kind = 'image-build-timer'; scope = 'ops'; limitSeconds = @(7200); maxSeconds = 7200
-        reason = 'the image-only security patch job (SEC-PATCH-PIPELINE-1): woken every 15 min only while an image-patch task is open plus one safety start a day; maxExecutions 1 so an earlier run makes the next wake wait; 7,200 s covers a publish / promote step, never cuts one mid-build. Processes no customer data.' }
+        reason = 'the image-only security patch job: woken every 15 min only while an image-patch task is open plus one safety start a day; maxExecutions 1 so an earlier run makes the next wake wait; 7,200 s covers a publish / promote step, never cuts one mid-build. Processes no customer data.' }
     [ordered]@{ job = 'caj-pim-support-query'; mode = ''; kind = 'framework-hard-timeout'; scope = 'install'; limitSeconds = @(900); maxSeconds = 900
-        reason = 'PRIVATE-SUPPORT-READ-1 point 3: hard job timeout 120 s inline / 15 min export, the execution is stopped after it' }
+        reason = 'hard job timeout 120 s inline / 15 min export, the execution is stopped after it' }
 )
 $script:PimJobSizeDefaults = @{
-    # OPEN-27 (owner 2026-11-04, framework section 0 SIZING): the tick starts at 2 CPU / 4 GiB at ANY tenant size (was 0.5 / 1).
-    Tick = @{ Cpu = '2.0'; Memory = '4.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
+    # ENGINE-SIZE-1 (owner 2026-12-17): 1 CPU / 2 GiB. SUPERSEDED: OPEN-27's 2 / 4 (owner 2026-11-04), before that 0.5 / 1.
+    Tick = @{ Cpu = '1.0'; Memory = '2.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
 }
+# the product size of 3.0.50 - 3.1.97: the ONE size an update may lower (Get-PimEngineLowerDecision)
+$script:PimEngineOldDefault = @{ Cpu = 2.0; MemoryGi = 4.0 }
 # THE MANAGER WEB APP'S DEFAULT SIZE. Owner 2026-10-12: "4 CPU / 8 GB at all ring 1+2 installs" -- "lets give everyone a
 # good experience for now" -- "we can always lower it". Why: at 0.5 CPU / 1 GiB the Manager ran out of memory reading a
 # large tenant's stored snapshot (100.112). A person lowers it (PIM_Bootstrap_Cpu_Manager / _Memory_Manager); automation never.
@@ -96,10 +102,12 @@ $script:PimSqlMaxSizeBytesDefault = [int64]268435456000     # 250 GB
 # yellow + the run record UpdateState.setupFacts sqlTier), its 250 GB max size still set (included in every Standard tier).
 # New installs are created at S3 / 250 GB either way (New-PimHostingPrerequisites).
 $script:PimSqlTierUpdaterRaiseEnabled = $true
-# The bands, in order. Band 0 = the job's default. Band 1 starts at 0 objects: the floor for every tenant (OPEN-27).
+# The bands, in order. Band 1 starts at 0 objects: the floor for every tenant. MinObjects -1 = no tenant size asks for the band; it is
+# only a step UP (Step-PimJobSize: 1 / 2 -> 2 / 4 -> 4 / 8), so one run out of memory never doubles the cost twice.
 $script:PimJobSizeBands = @(
-    [pscustomobject]@{ Band = 1; MinObjects = 0;     Cpu = '2.0'; Memory = '4.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
-    [pscustomobject]@{ Band = 2; MinObjects = 15000; Cpu = '4.0'; Memory = '8.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
+    [pscustomobject]@{ Band = 1; MinObjects = 0;     Cpu = '1.0'; Memory = '2.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
+    [pscustomobject]@{ Band = 2; MinObjects = -1;    Cpu = '2.0'; Memory = '4.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
+    [pscustomobject]@{ Band = 3; MinObjects = 15000; Cpu = '4.0'; Memory = '8.0Gi'; ReplicaTimeout = $script:PimJobRunLimitSeconds }
 )
 $script:PimJobSizeMaxCpu = 4.0
 $script:PimJobSizeMaxMemoryGi = 8.0
@@ -163,13 +171,13 @@ function Get-PimTenantSizedJobResources {
     <#
       PURE. A PIM engine job's size for THIS tenant -- the framework 12.15 rule (SI: Get-SITenantSizedJobResources).
       -Counts: Users, Groups, ServicePrincipals ($count). Returns @{ Cpu; Memory; ReplicaTimeout; Band; Objects } --
-      since OPEN-27 (3.0.50) band 1 (2.0 / 4.0Gi) is the floor at ANY size (no counts = 0 objects = the floor), band 2 from
-      15,000. $null only if no band is defined.
+      band 1 (1.0 / 2.0Gi, ENGINE-SIZE-1) is the floor at ANY size (no counts = 0 objects = the floor), band 3 from 15,000; band 2 is
+      a step, never a tenant's size. $null only if no band is defined.
     #>
     param([string]$Job = 'ca-pim-tick', [AllowNull()]$Counts)
     $n = Get-PimTenantObjectTotal -Counts $Counts
     $hit = $null
-    foreach ($b in $script:PimJobSizeBands) { if ($n -ge $b.MinObjects) { $hit = $b } }
+    foreach ($b in $script:PimJobSizeBands) { if ($b.MinObjects -ge 0 -and $n -ge $b.MinObjects) { $hit = $b } }
     if (-not $hit) { return $null }
     return [pscustomobject]@{ Cpu = $hit.Cpu; Memory = $hit.Memory; ReplicaTimeout = $hit.ReplicaTimeout; Band = $hit.Band; Objects = $n }
 }
@@ -503,6 +511,108 @@ function Get-PimJobSelfCorrection {
         reason = ("{0} run(s) ran out of {1} since the job was last sized (latest: '{2}' at {3})" -f $ev.Count, $(if ($kind -eq 'memory') { 'memory' } else { 'time' }), $first.name, $first.startedUtc) }
 }
 
+function Get-PimJobExecutionEvidence {
+    <#
+      PURE. ENGINE-SIZE-1: what Azure itself says of the job's executions (-Executions = its ARM list), as run records for
+      Get-PimJobSelfCorrection. A container that is killed for memory writes nothing, and the engine's own clean-up can only say
+      "no cause was recorded" when it may not read its execution. Evidence, per execution that Azure calls Failed:
+        a container that ended with exit code 137 (killed)                                          -> out of memory
+        a run of THAT execution in -Runs that never reported back (still 'running', or closed as 'interrupted' with no known cause) -> the
+                                                                                                       container stopped, as 'crashed'
+      An execution that failed because a job in it failed has finished records: no evidence. Stopped (an update, a person) = none.
+    #>
+    param([object[]]$Executions = @(), [object[]]$Runs = @())
+    foreach ($x in @($Executions | Where-Object { $_ -and "$($_.properties.status)" -eq 'Failed' -and "$($_.properties.startTime)".Trim() })) {
+        $st = $x.properties.startTime; $at = $(if ($st -is [datetime]) { $st.ToUniversalTime().ToString('o') } else { "$st" })
+        $codes = @($x.properties.detailedStatus.replicas | Where-Object { $_ } | ForEach-Object { $_.containers } | Where-Object { $_ } | ForEach-Object { "$($_.code)" })
+        $lost = @($Runs | Where-Object { $_ -and "$($_.execution)".Trim() -and "$($_.execution)" -ieq "$($x.name)" -and ("$($_.status)" -eq 'running' -or ("$($_.status)" -eq 'interrupted' -and "$($_.interruptedCause)" -in '', 'unknown')) })
+        if ($codes -contains '137') { [pscustomobject]@{ name = "$($x.name)"; ok = $false; status = 'failed'; startedUtc = $at; detail = 'the container was stopped with exit code 137 (out of memory)' } }
+        elseif ($lost.Count) { [pscustomobject]@{ name = "$($lost[0].name)"; ok = $false; status = 'failed'; startedUtc = $at; detail = "the execution '$($x.name)' ended in Failed before its run reported back -- its container stopped (out of memory or a crash)" } }
+    }
+}
+
+function Get-PimEngineLowerDecision {
+    <#
+      PURE. ENGINE-SIZE-1 (owner 2026-12-17): may an update lower this engine job from the old product size 2 / 4 to 1 / 2? ONLY when every
+      line below is known and true; anything else leaves the job as it is, with the reason. -> @{ lower; reason; quiet } (quiet = it
+      is not at the old size at all: nothing to say).
+        the size       exactly 2 CPU / 4 GiB, and the size recorded at its last sizing says the same (else somebody changed it by hand)
+        the record     the last sizing was the product's own ('default' / 'tenant-size'); raised after a run ran out of memory or time,
+                       kept because it was bigger, lowered before, or not recorded = no
+        no pin         no size the customer set: the updater's own variables, and every pim-* / invardia-* tag that is an override or a pin
+        the tenant     users, groups and service principals are all known, their sum is above 0 and below 15,000
+        the runs       the run history was read and holds no run, however old, that ran out of memory or time
+      It can never happen twice: after it the record says 'lowered'.
+    #>
+    param([AllowNull()]$Current, [AllowNull()]$Tags, [AllowNull()]$Counts, [hashtable]$Settings = @{}, [object[]]$Runs = @(), [bool]$RunsRead = $false, [string]$Job = 'ca-pim-tick')
+    $no = { param($w, [bool]$q = $false) [pscustomobject]@{ lower = $false; reason = $w; quiet = $q } }
+    $cc = ConvertTo-PimJobCpu $Current.Cpu; $cm = ConvertTo-PimJobMemoryGi $Current.Memory
+    if ($null -eq $cc -or $null -eq $cm) { return (& $no 'its size could not be read') }
+    if ($cc -ne $script:PimEngineOldDefault.Cpu -or $cm -ne $script:PimEngineOldDefault.MemoryGi) { return (& $no 'it does not run the old product size' $true) }
+    foreach ($k in @($Settings.Keys)) { if ("$k" -match "^(?i)PIM_Bootstrap_(Cpu|Memory)_$([regex]::Escape((Get-PimJobSettingSuffix -Job $Job)))$") { return (& $no "a size is set for this installation ($k)") } }
+    foreach ($t in @(Get-PimSizingTagPairs -Tags $Tags)) { if ($t.name -match '^(?i)(pim|invardia)-.*-(override|pin)$' -and $t.value) { return (& $no "a size is set for this installation (tag $($t.name))") } }
+    $rec = ConvertFrom-PimTenantSizingTags -Tags $Tags -Job $Job
+    if (-not $rec.source -or -not $rec.size) { return (& $no 'it is not recorded how it got its size') }
+    if ($rec.source -eq 'self-correct') { return (& $no 'it was raised after a run ran out of memory or time: it stays raised') }
+    if ($rec.source -cnotin 'default', 'tenant-size') { return (& $no "its size is not the product's own (recorded: $($rec.source))") }
+    $was = @("$($rec.size)" -split '/')
+    if ((ConvertTo-PimJobCpu $was[0]) -ne $cc -or (ConvertTo-PimJobMemoryGi $was[1]) -ne $cm) { return (& $no "it was changed outside PIM Manager since its last sizing (recorded: $($rec.size))") }
+    $g = { param($k) if ($Counts -is [System.Collections.IDictionary]) { $Counts[$k] } elseif ($Counts) { $Counts.$k } }
+    foreach ($k in 'Users', 'Groups', 'ServicePrincipals') { $n = 0L; if ($null -eq (& $g $k) -or -not [long]::TryParse("$(& $g $k)", [ref]$n) -or $n -lt 0) { return (& $no 'the size of the tenant is not known') } }
+    $total = Get-PimTenantObjectTotal -Counts $Counts
+    if ($total -le 0) { return (& $no 'the size of the tenant is not known') }
+    $next = @($script:PimJobSizeBands | Where-Object { $_.MinObjects -gt 0 } | Sort-Object MinObjects)[0].MinObjects
+    if ($total -ge $next) { return (& $no ('the tenant has {0:N0} objects (1 CPU / 2 GiB is for tenants under {1:N0})' -f $total, $next)) }
+    if (-not $RunsRead) { return (& $no 'the run history could not be read') }
+    $ev = Get-PimJobSelfCorrection -Runs $Runs -SinceUtc $null
+    if ($ev.raise) { return (& $no "a run ran out of $(if ($ev.kind -eq 'memory') { 'memory' } else { 'time' }) before ($($ev.evidence[0].name), $($ev.evidence[0].startedUtc))") }
+    return [pscustomobject]@{ lower = $true; quiet = $false; reason = ('{0:N0} objects, the old product size, nothing set for this installation, no run out of memory' -f $total) }
+}
+
+function Get-PimSizingTagPairs {
+    <# PURE. A resource's tags as { name; value }, from an ARM object or a dictionary. #>
+    param([AllowNull()]$Tags)
+    if ($null -eq $Tags) { return }
+    if ($Tags -is [System.Collections.IDictionary]) { foreach ($k in @($Tags.Keys)) { [pscustomobject]@{ name = "$k"; value = "$($Tags[$k])".Trim() } } }
+    else { foreach ($p in @($Tags.PSObject.Properties)) { [pscustomobject]@{ name = "$($p.Name)"; value = "$($p.Value)".Trim() } } }
+}
+
+function Get-PimNeutralSizingOverride {
+    <#
+      PURE. Framework SIZING-1 method a: the neutral tag invardia-sizing-override = 'Cpu:1.0+Memory:2Gi' on the ENGINE job. -> @{ present; ok;
+      settings (as PIM_Bootstrap_*_<Job>); note }. Malformed = present, not ok: said, never half-applied -- and the job is not lowered.
+    #>
+    param([AllowNull()]$Tags, [string]$Job = 'ca-pim-tick')
+    $v = "$(@(Get-PimSizingTagPairs -Tags $Tags | Where-Object { $_.name -ieq 'invardia-sizing-override' })[0].value)"
+    if (-not $v) { return [pscustomobject]@{ present = $false; ok = $false; settings = @{}; note = '' } }
+    if ($v -cmatch '^Cpu:(\d(?:\.\d{1,2})?)\+Memory:(\d(?:\.\d)?)Gi$') {
+        $c = [double](ConvertTo-PimJobCpu $Matches[1]); $m = [double](ConvertTo-PimJobMemoryGi $Matches[2])
+        if ($c -ge 0.25 -and $c -le 4 -and (($c * 4) % 1) -eq 0 -and $m -ge 0.5 -and $m -le 8 -and (($m * 2) % 1) -eq 0) {
+            $s = Get-PimJobSettingSuffix -Job $Job
+            return [pscustomobject]@{ present = $true; ok = $true; note = ''; settings = @{ "PIM_Bootstrap_Cpu_$s" = (Format-PimJobCpu $c); "PIM_Bootstrap_Memory_$s" = (Format-PimJobMemory $m) } }
+        }
+    }
+    return [pscustomobject]@{ present = $true; ok = $false; settings = @{}; note = "the tag invardia-sizing-override = '$v' is not a size (for example Cpu:1.0+Memory:2Gi) -- ignored" }
+}
+
+function Test-PimEngineSizePinned {
+    <# PURE. Is the engine's size set for this installation (framework SIZING-1 method b / d: Sizing.items[].overridePinned)? A valid neutral tag, or
+       the override recorded on the job. Malformed = not pinned. #>
+    param([AllowNull()]$Tags, [string]$Job = 'ca-pim-tick')
+    if ((Get-PimNeutralSizingOverride -Tags $Tags -Job $Job).ok) { return $true }
+    return [bool]((Get-PimContainerJobResources -Job $Job -Settings (ConvertFrom-PimTenantSizingTags -Tags $Tags -Job $Job).settings).Source -eq 'customer')
+}
+
+function Resolve-PimJobSizingSource {
+    <# PURE. How the job got its size, for the record on it: a run that only KEEPS the recorded size keeps the recorded reason too. Else setup,
+       run again on an existing installation, would write 'kept' over 'default' (then it is never lowered) or over 'self-correct'. #>
+    param([Parameter(Mandatory)][object]$Size, [AllowNull()][object]$Recorded)
+    if ("$($Size.Source)" -ne 'kept' -or -not $Recorded -or -not "$($Recorded.source)".Trim()) { return "$($Size.Source)" }
+    $was = @("$($Recorded.size)" -split '/')
+    if ($was.Count -ge 2 -and (ConvertTo-PimJobCpu $was[0]) -eq (ConvertTo-PimJobCpu $Size.Cpu) -and (ConvertTo-PimJobMemoryGi $was[1]) -eq (ConvertTo-PimJobMemoryGi $Size.Memory)) { return "$($Recorded.source)" }
+    return 'kept'
+}
+
 function Step-PimJobSize {
     <# PURE. One band up (capped at 4 CPU / 8 GiB); the replicaTimeout is always the 7-day run limit (framework 12.24). #>
     param([Parameter(Mandatory)][double]$Cpu, [Parameter(Mandatory)][double]$MemoryGi, [int]$ReplicaTimeout = 0)
@@ -520,14 +630,15 @@ function Get-PimContainerJobResources {
       PURE. THE ONE DECISION: a PIM engine job's CPU, memory and replicaTimeout.
         1. the job's default (-DefaultReplicaTimeout = the install's -TickReplicaTimeout)
         2. the tenant tier for -Counts (raise only)
-        3. -Current: what the job runs now -- never lowered (an update never shrinks a job someone raised)
+        3. -Current: what the job runs now -- never lowered (an update never shrinks a job someone raised), except with -Lower: the
+           one decision of Get-PimEngineLowerDecision (ENGINE-SIZE-1), made only by the updater
         4. -SelfCorrect (Get-PimJobSelfCorrection): one band + one timeout step up
         5. the customer's PIM_Bootstrap_Cpu/Memory/ReplicaTimeout_<Job> (-Settings: name -> value; env, the update job's env,
            or the override RECORDED on the job) WINS, also downwards. Invalid -> ignored with a note.
       Capped at 4.0 CPU / 8.0Gi. Returns @{ Cpu; Memory; ReplicaTimeout; Band; Objects; Source; Notes; Override }.
     #>
     param([string]$Job = 'ca-pim-tick', [AllowNull()]$Counts, [hashtable]$Settings = @{}, [AllowNull()]$Current, [AllowNull()]$SelfCorrect,
-          [int]$DefaultReplicaTimeout = 0)
+          [int]$DefaultReplicaTimeout = 0, [AllowNull()]$Lower = $null)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $notes = New-Object System.Collections.Generic.List[string]
     $d = Get-PimJobDefaultSize -Job $Job -DefaultReplicaTimeout $DefaultReplicaTimeout
@@ -545,7 +656,10 @@ function Get-PimContainerJobResources {
     if ($null -ne $Current) {
         $gc = { param($n) if ($Current -is [System.Collections.IDictionary]) { if ($Current.Contains($n)) { $Current[$n] } } elseif ($Current.PSObject.Properties[$n]) { $Current.$n } }
         $cc = ConvertTo-PimJobCpu (& $gc 'Cpu'); $cm = ConvertTo-PimJobMemoryGi (& $gc 'Memory'); $ct = 0; [void][int]::TryParse("$(& $gc 'ReplicaTimeout')", [ref]$ct)
-        if ($null -ne $cc -and $null -ne $cm -and ($cm -gt $mem -or $cc -gt $cpu)) { $cpu = [Math]::Max($cpu, $cc); $mem = [Math]::Max($mem, $cm); $source = 'kept'; $notes.Add(('the job already runs {0} CPU / {1} -- kept (never lowered)' -f (Format-PimJobCpu $cc), (Format-PimJobMemory $cm))) }
+        if ($Lower -and [bool]$Lower.lower -and -not ($SelfCorrect -and [bool]$SelfCorrect.raise) -and $null -ne $cc -and $null -ne $cm -and $cm -gt $mem -and $cc -gt $cpu) {
+            $source = 'lowered'; $notes.Add(('the product size is smaller now: {0} CPU / {1} -> {2} CPU / {3} ({4})' -f (Format-PimJobCpu $cc), (Format-PimJobMemory $cm), (Format-PimJobCpu $cpu), (Format-PimJobMemory $mem), $Lower.reason))
+        }
+        elseif ($null -ne $cc -and $null -ne $cm -and ($cm -gt $mem -or $cc -gt $cpu)) { $cpu = [Math]::Max($cpu, $cc); $mem = [Math]::Max($mem, $cm); $source = 'kept'; $notes.Add(('the job already runs {0} CPU / {1} -- kept (never lowered)' -f (Format-PimJobCpu $cc), (Format-PimJobMemory $cm))) }
         if ($ct -gt $to) { $to = $ct }
     }
     if ($SelfCorrect -and [bool]$SelfCorrect.raise) {
@@ -611,7 +725,7 @@ function Test-PimJobUndersized {
     <#
       PURE. Is the job below the tier for its RECORDED object count? @{ undersized; objects; want; have; command; reason }.
       want = the tier (Get-PimTenantSizedJobResources); a job at or above it in CPU, memory AND replicaTimeout is sized.
-      OPEN-27 (3.0.50): the floor (2.0 CPU / 4.0Gi) holds at ANY size -- a small tenant, or no recorded count, at 0.5 / 1 IS
+      The floor (1.0 CPU / 2.0Gi, ENGINE-SIZE-1) holds at ANY size -- a small tenant, or no recorded count, at 0.5 / 1 IS
       undersized. A customer's own smaller size (PIM_Bootstrap_*_Tick, recorded on the job: -Settings) is NOT flagged.
     #>
     param([AllowNull()]$Counts, [AllowNull()][object]$Cpu, [AllowNull()][object]$Memory, [int]$ReplicaTimeout = 0,
@@ -676,6 +790,18 @@ function ConvertFrom-PimTenantSizingTags {
     }
     return [pscustomobject]@{ recorded = $recorded; counts = $counts; objects = $(if ($recorded) { Get-PimTenantObjectTotal -Counts $counts } else { $null })
         size = (& $gt "${p}size"); source = (& $gt "${p}source"); counted = (& $gt "${p}counted"); sizedUtc = (& $gt "${p}utc"); settings = $settings }
+}
+
+function Get-PimRecordedCountsExact {
+    <# PURE. The three counts recorded on the job, $null when one of them is missing: ConvertFrom-PimTenantSizingTags reads a missing one as 0,
+       which is right for a raise and wrong for going down. #>
+    param([AllowNull()]$Tags)
+    $p = @(Get-PimSizingTagPairs -Tags $Tags); $o = @{}
+    foreach ($k in @(@('Users', 'users'), @('Groups', 'groups'), @('ServicePrincipals', 'sps'))) {
+        $n = 0L; $v = "$(@($p | Where-Object { $_.name -ieq "pim-sizing-$($k[1])" })[0].value)"
+        if (-not [long]::TryParse($v, [ref]$n)) { return $null }; $o[$k[0]] = $n
+    }
+    return $o
 }
 
 function Get-PimTenantObjectCounts {
@@ -746,7 +872,7 @@ function Resolve-PimSqlServiceObjective {
 
 function Get-PimSqlTierPlan {
     <#
-      PURE. The SQL main database's tier + max size (PIM REQUIREMENTS 100.31 / 100.37 / 100.114; owner 2026-10-12: "S3 at
+      PURE. The SQL main database's tier + max size (PIM 100.31 / 100.37 / 100.114; owner 2026-10-12: "S3 at
       every ring 1+2 install" -- PIM's database is S3 (Standard) with a 250 GB max size, for every edition; the earlier
       S0 default and the "Pro = S2" rule before it are gone).
       TIER, raise only:  Basic, S0, S1, S2 -> S3 (-Target; default = the product default).  S3 and every higher Standard
@@ -820,8 +946,12 @@ function Invoke-PimJobSizingUpdate {
         evidence -- -Runs (pim.Settings JobRunHistory) since the job was last sized: a run that ran out of memory or time
                     raises the job one band + one timeout step (Get-PimJobSelfCorrection)
         settings -- -Environment (the update job's env: PIM_Bootstrap_*_<Job>) over the override recorded on the job
+        lower    -- ONCE, from the old product size to the new one (Get-PimEngineLowerDecision); -RunsRead says the history was read
       Writes ONLY when the size changes: one PATCH of the job (resources of its containers + configuration.replicaTimeout),
-      then the sizing tags (Merge). Returns @{ ok; changed; size; detail; log[] }.
+      then the sizing tags (Merge), then the jobs of -FollowJobs (the wake job runs the same engine) get the same size.
+      -GuardOnly (the updater's 15-minute check): only a raise after a run ran out of memory or time; nothing is counted, nothing is lowered,
+      nothing else is written. With -CheckOnly it writes nothing at all: needed = $true says that a raise is due.
+      Returns @{ ok; changed; size; detail; log[]; lower; from; raised ('' | memory | timeout); job; needed }.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$JobName = 'ca-pim-tick',
           [Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Graph, [object[]]$Runs = @(), [hashtable]$Environment = @{},
@@ -831,7 +961,8 @@ function Invoke-PimJobSizingUpdate {
           [AllowNull()][object]$StoredCounts = $null,
           # 100.50: the job PATCH and the tags PATCH wait out "HTTP 409 ContainerAppsJobOperationInProgress" (the tick roll
           # one step earlier is still provisioning) through Invoke-PimArmBusyRetry (PIM-ArmContainerApps.ps1). -Sleep: test seam.
-          [int[]]$BusyWaits = @(20, 20, 20, 20, 20, 20), [scriptblock]$Sleep)
+          [int[]]$BusyWaits = @(20, 20, 20, 20, 20, 20), [scriptblock]$Sleep,
+          [bool]$RunsRead = $false, [switch]$GuardOnly, [switch]$CheckOnly, [string[]]$FollowJobs = @())
     $log = New-Object System.Collections.Generic.List[string]
     $jobWho = $(if ($JobName -eq 'ca-pim-tick') { 'the tick job' } else { "the job $JobName" })
     $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName"
@@ -843,7 +974,11 @@ function Invoke-PimJobSizingUpdate {
         $cur = @{ Cpu = "$($r0.cpu)"; Memory = "$($r0.memory)"; ReplicaTimeout = "$($job.properties.configuration.replicaTimeout)" }
         $rec = ConvertFrom-PimTenantSizingTags -Tags $job.tags -Job $JobName
         $counts = $null; $countSrc = 'none'
-        if ($Graph) {
+        $from = '{0} CPU / {1}' -f $cur.Cpu, $cur.Memory
+        if ($GuardOnly -and (ConvertTo-PimJobCpu $cur.Cpu) -ge $script:PimJobSizeMaxCpu -and (ConvertTo-PimJobMemoryGi $cur.Memory) -ge $script:PimJobSizeMaxMemoryGi) {
+            return [pscustomobject]@{ ok = $true; changed = $false; size = $null; detail = "$JobName runs the largest size"; log = @(); lower = $null; from = $from; raised = ''; job = $job }
+        }
+        if ($Graph -and -not $GuardOnly) {
             $cnt = Get-PimTenantObjectCounts -GraphGet $Graph
             if ($cnt.ok) { $counts = @{ Users = $cnt.Users; Groups = $cnt.Groups; ServicePrincipals = $cnt.ServicePrincipals }; $countSrc = 'graph' }
             elseif ("$($cnt.error)" -match '\b403\b|Authorization_RequestDenied|Insufficient privileges') { $log.Add('the updater identity may not count tenant objects (Graph 403) -- using the counts the engine recorded') }
@@ -854,9 +989,26 @@ function Invoke-PimJobSizingUpdate {
             $log.Add("counts recorded by the engine ($($StoredCounts.recordedUtc)): $($counts.Users) users, $($counts.Groups) groups, $($counts.ServicePrincipals) service principals")
         }
         if (-not $counts -and $rec.recorded) { $counts = $rec.counts; $countSrc = 'recorded'; $log.Add("using the counts recorded on the job ($($rec.sizedUtc))") }
-        $sc = Get-PimJobSelfCorrection -Runs $Runs -SinceUtc $rec.sizedUtc
-        $settings = Get-PimJobSizingSettings -Environment $Environment -Recorded $rec.settings
-        $size = Get-PimContainerJobResources -Job $JobName -Counts $counts -Current $cur -SelfCorrect $sc -Settings $settings
+        # ENGINE-SIZE-1: the job's own executions as well -- a container killed for memory leaves no record. Not readable = said, no guess.
+        $evidence = @($Runs)
+        foreach ($ej in @(@($JobName) + @($FollowJobs) | Where-Object { "$_".Trim() } | Select-Object -Unique)) {
+            try { $evidence += @(Get-PimJobExecutionEvidence -Executions @((& $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$ej/executions?api-version=$($script:PimTenantSizingAcaApi)" $null).value) -Runs $Runs) }
+            catch { if ($ej -ieq $JobName) { $log.Add("the executions of $ej could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- only the run history counts") } }
+        }
+        $sc = Get-PimJobSelfCorrection -Runs $evidence -SinceUtc $rec.sizedUtc
+        if ($GuardOnly -and -not $sc.raise) { return [pscustomobject]@{ ok = $true; changed = $false; size = $null; detail = "$JobName`: $($sc.reason)"; log = @($log.ToArray()); lower = $null; from = $from; raised = ''; job = $job } }
+        if ($CheckOnly) { return [pscustomobject]@{ ok = $true; changed = $false; size = $null; needed = [bool]$sc.raise; detail = "$JobName`: $($sc.reason)"; log = @($log.ToArray()); lower = $null; from = $from; raised = ''; job = $job } }
+        $neutral = Get-PimNeutralSizingOverride -Tags $job.tags -Job $JobName
+        if ($neutral.note) { $log.Add($neutral.note) }
+        $settings = Get-PimJobSizingSettings -Environment $Environment -Recorded $(if ($neutral.ok) { $neutral.settings } else { $rec.settings })
+        $lower = $null
+        if (-not $GuardOnly) {
+            $lower = Get-PimEngineLowerDecision -Current $cur -Tags $job.tags -Counts $(if ($countSrc -eq 'recorded') { Get-PimRecordedCountsExact -Tags $job.tags } else { $counts }) -Settings $settings -Runs $evidence -RunsRead $RunsRead -Job $JobName
+            if (-not $lower.lower -and -not $lower.quiet) { $log.Add("the engine keeps 2 CPU / 4 GiB (the product size for a small tenant is 1 / 2): $($lower.reason)") }
+        }
+        $size = Get-PimContainerJobResources -Job $JobName -Counts $counts -Current $cur -SelfCorrect $sc -Settings $settings -Lower $lower
+        $size.Source = Resolve-PimJobSizingSource -Size $size -Recorded $rec
+        $raised = $(if ($size.Source -eq 'self-correct') { $sc.kind } else { '' })
         foreach ($n in @($size.Notes)) { $log.Add($n) }
         $same = ((ConvertTo-PimJobCpu $cur.Cpu) -eq (ConvertTo-PimJobCpu $size.Cpu) -and (ConvertTo-PimJobMemoryGi $cur.Memory) -eq (ConvertTo-PimJobMemoryGi $size.Memory) -and "$($cur.ReplicaTimeout)" -eq "$($size.ReplicaTimeout)")
         $tags = Get-PimTenantSizingTags -Counts $counts -Size $size -CountSource $countSrc -NowUtc $NowUtc
@@ -864,7 +1016,7 @@ function Invoke-PimJobSizingUpdate {
             # Unchanged: the tags are refreshed only when nothing is recorded yet, so the self-correct window ('pim-sizing-utc')
             # keeps meaning "since the job was last RESIZED" and old evidence is not counted twice.
             if (-not $rec.recorded -and $counts) { try { [void](Invoke-PimArmBusyRetry -Waits $BusyWaits -Sleep $Sleep -Write { & $Arm 'PATCH' "$path/providers/Microsoft.Resources/tags/default?api-version=2021-04-01" @{ operation = 'Merge'; properties = @{ tags = $tags } } }) } catch { $log.Add("tags not recorded: $($_.Exception.Message)") } }
-            return [pscustomobject]@{ ok = $true; changed = $false; size = $size; selfCorrect = $sc
+            return [pscustomobject]@{ ok = $true; changed = $false; size = $size; selfCorrect = $sc; lower = $lower; from = $from; raised = ''; job = $job
                 detail = ("{0}: {1} CPU / {2}, replicaTimeout {3} s -- unchanged ({4}; counts: {5})" -f $JobName, $size.Cpu, $size.Memory, $size.ReplicaTimeout, $size.Source, $countSrc); log = @($log.ToArray()) }
         }
         # The PATCH body from a job object: its containers' resources + configuration.replicaTimeout, configuration WITHOUT its
@@ -889,7 +1041,19 @@ function Invoke-PimJobSizingUpdate {
             $jw = $job; if ($sizeTry.n -gt 1) { $fresh = & $Arm 'GET' "$path`?api-version=$($script:PimTenantSizingAcaApi)" $null; if ($fresh) { $jw = $fresh } }
             & $Arm 'PATCH' "$path`?api-version=$($script:PimTenantSizingAcaApi)" (& $sizeBody $jw) })
         try { [void](Invoke-PimArmBusyRetry -Waits $BusyWaits -Sleep $Sleep -Write { & $Arm 'PATCH' "$path/providers/Microsoft.Resources/tags/default?api-version=2021-04-01" @{ operation = 'Merge'; properties = @{ tags = $tags } } }) } catch { $log.Add("tags not recorded: $($_.Exception.Message)") }
-        return [pscustomobject]@{ ok = $true; changed = $true; size = $size; selfCorrect = $sc
+        # the wake job runs the same engine: the same size, at once (the converge step reads it again; a 404 = this installation has none)
+        foreach ($fj in @($FollowJobs | Where-Object { "$_".Trim() -and "$_" -ine $JobName })) {
+            $fp = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$fj`?api-version=$($script:PimTenantSizingAcaApi)"
+            try {
+                $fo = & $Arm 'GET' $fp $null; if (-not $fo) { continue }
+                $fr = @($fo.properties.template.containers)[0].resources
+                if ((ConvertTo-PimJobCpu $fr.cpu) -eq (ConvertTo-PimJobCpu $size.Cpu) -and (ConvertTo-PimJobMemoryGi $fr.memory) -eq (ConvertTo-PimJobMemoryGi $size.Memory)) { continue }
+                # read again right before each write: a template read earlier must never put an older image back
+                [void](Invoke-PimArmBusyRetry -Waits $BusyWaits -Sleep $Sleep -Write { $fw = & $Arm 'GET' $fp $null; & $Arm 'PATCH' $fp (& $sizeBody $fw) })
+                $log.Add("$fj follows: $($size.Cpu) CPU / $($size.Memory)")
+            } catch { if ("$($_.Exception.Message)" -notmatch '\b404\b|NotFound') { $log.Add("$fj does not follow yet ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next update retries") } }
+        }
+        return [pscustomobject]@{ ok = $true; changed = $true; size = $size; selfCorrect = $sc; lower = $lower; from = $from; raised = $raised; job = $job
             detail = ("{0}: {1} CPU / {2}, replicaTimeout {3} s -> {4} CPU / {5}, replicaTimeout {6} s ({7}; counts: {8})" -f $JobName, $cur.Cpu, $cur.Memory, $cur.ReplicaTimeout, $size.Cpu, $size.Memory, $size.ReplicaTimeout, $size.Source, $countSrc)
             log = @($log.ToArray()) }
     } catch {
@@ -1018,7 +1182,7 @@ function Invoke-PimJobRunLimitUpdate {
         if ($cur -ge $limit) { $same.Add($name); continue }
         # 3.1.92 release review F: exempt ONLY when the job is a declared install exception AND its live mode / limit fit it
         # (caj-pim-supportsql in mode grant); any other mode is raised to 604,800 s like every job
-        if ($exemptNames -contains $name.ToLowerInvariant() -and $cur -gt 0 -and (Test-PimJobRunLimitFits -Job $name -Seconds $cur -Mode (Get-PimJobRunLimitJobMode -Job $j)).ok) { $exempt.Add($name); $log.Add(("{0}: replicaTimeout {1} s kept -- a declared run-limit exception (JOB-RUN-LIMIT-FIX-1)" -f $name, $cur)); continue }
+        if ($exemptNames -contains $name.ToLowerInvariant() -and $cur -gt 0 -and (Test-PimJobRunLimitFits -Job $name -Seconds $cur -Mode (Get-PimJobRunLimitJobMode -Job $j)).ok) { $exempt.Add($name); $log.Add(("{0}: replicaTimeout {1} s kept -- a declared run-limit exception" -f $name, $cur)); continue }
         $path = "$base/$name`?api-version=$($script:PimTenantSizingAcaApi)"
         $body = {
             param($jo)

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  REQUIREMENTS 95.2c / 100.15 -- ONE rule for "is this PIM group role-assignable?" (operator approved 2026-10-07,
+  PIM 95.2c / 100.15 -- ONE rule for "is this PIM group role-assignable?" (operator approved 2026-10-07,
   "Tier 0 only"). Used by the engine's group create (PIM-EngineProviders.ps1, Groups provider), the Manager's
   validator (tools/pim-manager/_validator.ps1, PIM-RA-003..006) and mirrored 1:1 by the page's
   pimRoleAssignableDefault() (tools/pim-manager/pim-manager.html) -- tests/Test-PimRoleAssignableDefault.ps1 runs both

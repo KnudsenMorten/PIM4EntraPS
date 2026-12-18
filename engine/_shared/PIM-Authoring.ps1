@@ -50,7 +50,7 @@ function Split-PimList {
 }
 
 # ---------------------------------------------------------------------------
-# 1. BULK-ATTACH WIZARD (REQUIREMENTS §23 "Bulk attach wizard", ROADMAP #4)
+# 1. BULK-ATTACH WIZARD (§23 "Bulk attach wizard", ROADMAP #4)
 #    Pick N Entra roles + N Azure scopes (+ N AUs) and attach them all to one
 #    role/org/task GroupTag in a single action. Returns the row sets to append
 #    to PIM-Assignments-Roles-Groups / -Azure-Resources / -Roles-AUs.
@@ -111,7 +111,7 @@ function New-PimBulkAttachRows {
 }
 
 # ---------------------------------------------------------------------------
-# 2. CLONE (REQUIREMENTS §23 ROADMAP #3/#5)
+# 2. CLONE (§23 ROADMAP #3/#5)
 #    (a) Copy-PimDefinitionRows  -- clone any row(s) to N new GroupTags
 #        (cross-entity: a role-group / permission-group / definition row template
 #         applied to multiple new target tags at once).
@@ -180,7 +180,7 @@ function Copy-PimAzureRbacToRole {
 }
 
 # ---------------------------------------------------------------------------
-# 3. AU WIZARD (REQUIREMENTS §23 ROADMAP #8)
+# 3. AU WIZARD (§23 ROADMAP #8)
 #    Create a new Administrative Unit definition row (+ optional roles-AU rows
 #    binding permission groups to entra roles scoped to that AU).
 # ---------------------------------------------------------------------------
@@ -224,7 +224,7 @@ function New-PimAuRows {
 }
 
 # ---------------------------------------------------------------------------
-# 4. ADMIN CSV IMPORT (REQUIREMENTS §23 ROADMAP #9)
+# 4. ADMIN CSV IMPORT (§23 ROADMAP #9)
 #    Parse a pasted/uploaded list (FirstName/LastName/Initials [+ optional
 #    Department/UserName]) and expand each row against a chosen admin template's
 #    prefill into a full Account-Definitions-Admins row. Pure: takes the template
@@ -318,7 +318,7 @@ function New-PimAdminRowsFromImport {
 }
 
 # ---------------------------------------------------------------------------
-# 5. REPLACE-MODE ADMIN MOVE (REQUIREMENTS §23 ROADMAP #27)
+# 5. REPLACE-MODE ADMIN MOVE (§23 ROADMAP #27)
 #    Transactional (all-or-nothing within one Commit) move of an admin from one
 #    role-group to another: REMOVE every PIM-Assignments-Admins row for
 #    (admin -> FromTag) and ADD the matching (admin -> ToTag) rows. Returns the
@@ -386,7 +386,7 @@ function New-PimAdminMovePlan {
 }
 
 # ---------------------------------------------------------------------------
-# 6. MULTI-SELECT DELETE (REQUIREMENTS §23 "Multi-select delete of assignments")
+# 6. MULTI-SELECT DELETE (§23 "Multi-select delete of assignments")
 #    Remove rows by 0-based index from a row set. Idempotent + bounds-safe.
 # ---------------------------------------------------------------------------
 function Remove-PimRowsByIndex {
@@ -407,7 +407,7 @@ function Remove-PimRowsByIndex {
 }
 
 # ---------------------------------------------------------------------------
-# 7. ROLE-PERMISSION DRILL-DOWN (REQUIREMENTS §23 ROADMAP #2/#25)
+# 7. ROLE-PERMISSION DRILL-DOWN (§23 ROADMAP #2/#25)
 #    Pure formatter: given a Graph roleDefinition object (or its rolePermissions
 #    array), flatten allowedResourceActions into a clean, sorted list grouped by
 #    resource namespace -- for the side panel + CSV export. The live fetch is the
@@ -450,7 +450,7 @@ function Format-PimRolePermissions {
 }
 
 # ---------------------------------------------------------------------------
-# 7a. SEARCH-BY-ACTION (REQUIREMENTS §28 [H9a])
+# 7a. SEARCH-BY-ACTION (§28 [H9a])
 #     The INVERSE of Format-PimRolePermissions: given the operation an admin
 #     needs to delegate (a resourceAction, e.g. 'microsoft.directory/users/
 #     password/update'), find WHICH directory roles grant it -- ranked
@@ -608,7 +608,7 @@ function Find-PimRolesByAction {
 }
 
 # ---------------------------------------------------------------------------
-# 7b. ROLE LOOKUP MATCHING + COMPARE (REQUIREMENTS §28 [H9])
+# 7b. ROLE LOOKUP MATCHING + COMPARE (§28 [H9])
 #     Pure, offline, PS 5.1-safe helpers behind the Role Lookup tab:
 #       Get-PimStringSimilarity  -- 0..1 closeness of two short strings
 #                                   (case-insensitive Levenshtein ratio).
@@ -757,7 +757,7 @@ function Compare-PimReachSets {
 }
 
 # ---------------------------------------------------------------------------
-# 8. AUDIT TO LOG ANALYTICS (REQUIREMENTS §23 ROADMAP #26)
+# 8. AUDIT TO LOG ANALYTICS (§23 ROADMAP #26)
 #    Pure builder: turn a PIM audit event into the flat record AzLogDcrIngestPS
 #    sends to a DCR/Log Analytics custom table. The actual Send-... call is done
 #    by the engine when $global:PIM_AuditLogAnalytics is enabled; this shaping is
@@ -791,7 +791,7 @@ function ConvertTo-PimLaAuditRecord {
 }
 
 # ---------------------------------------------------------------------------
-# 9. AUTHORING PREVIEW / DIFF BEFORE COMMIT (REQUIREMENTS §28 [M3])
+# 9. AUTHORING PREVIEW / DIFF BEFORE COMMIT (§28 [M3])
 #    Every authoring action -- Move admin, clone-azure-role, clone-au,
 #    delete-rows, bulk-attach, import-admins, etc. -- COMPUTES a new row set.
 #    Before that set is staged into pending (let alone committed), the operator

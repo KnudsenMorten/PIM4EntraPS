@@ -265,7 +265,7 @@ Everything about PIM Manager is at **[invardia.com/docs/pim-manager](https://inv
 | `templates/` | Shipped PIM, policy, mail and admin templates |
 | `workloads/` | Workload connector definitions (Intune, Defender XDR, Azure RBAC and more) |
 | `sql/` | The database schema |
-| `docs/` | The feature catalog, the design notes, the security pack and images; the full documentation is at invardia.com |
+| `docs/` | The feature catalog, the security pack and images; the full documentation is at invardia.com |
 
 Community questions and bugs: [GitHub issues](https://github.com/KnudsenMorten/PIM4EntraPS/issues).
 

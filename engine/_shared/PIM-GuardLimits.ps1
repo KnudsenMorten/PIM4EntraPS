@@ -136,10 +136,9 @@ function Get-PimGuardEffectiveLimit {
 }
 
 # =====================================================================================================================
-# GUARD-STRICT -- framework DOCS/REQUIREMENTS.md §12.11b (CR4, owner + Thomas approved 2026-10-14; PIM REQUIREMENTS
-# 100.144): for 24 h after a release that changed ENGINE code, every guard with a number uses HALF its configured value:
-# effective = max(1, floor(configured x 0.5)). It never raises anything, never lowers what a SuperAdmin approved for one
-# run (an approval / release exempts its exact items and never reads the limit), and a SuperAdmin may end it early with a
+# GUARD-STRICT -- framework §12.11b (CR4, owner + Thomas approved 2026-10-14; PIM
+# 100.144): for 24 h after a release that changed ENGINE code, the Manager WARNS a SuperAdmin to check that its changes
+# are what they expect. v2 (owner 2026-12-09): no limit is changed and nothing is held. A SuperAdmin may end it early with a
 # reason (audited). pim.Settings 'GuardStrict' = { sinceUtc; untilUtc; version; fingerprint; previousFingerprint;
 # endedBy; endedUtc; endedReason }. It STARTS only when the ENGINE JOB itself sees its engine code change (pim.Settings
 # 'EngineFingerprint', Update-PimGuardStrictFromEngine): an install with no stored fingerprint only records it -- no
@@ -341,6 +340,7 @@ function Add-PimGuardStrictToEffective {
       ⛔ SUPERSEDED (CR4 2026-10-14): "while Strict is active a guard uses half its configured value". NEVER throws.
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Effective)
+    $Effective['settingNote'] = "$($Effective['note'])"   # about a server setting only, without the Strict warning (the Guards page says that once)
     $Effective['strict'] = $false; $Effective['strictUntilUtc'] = ''; $Effective['strictVersion'] = ''
     try {
         if ((Get-PimGuardStrictGuardIds) -contains "$($Effective['guardId'])".ToLowerInvariant()) {
@@ -357,8 +357,7 @@ function Add-PimGuardStrictToEffective {
 
 function Get-PimGuardStrictTripText {
     <#
-      The calm sentence a trip mail adds while Strict halved this guard's limit (framework §12.11b item 4: "a strict trip
-      behaves like any trip ... worded calmly with strict + configured + effective"); '' when Strict did not lower it.
+      The text a trip mail would add for Strict: always '' (v2: Strict never lowers a limit, so it never causes a trip).
       Also @{ strict; configured; effective } for the trip record's Thresholds. NEVER throws.
     #>
     param([Parameter(Mandatory)][string]$GuardId)
@@ -383,7 +382,7 @@ function Get-PimBulkRevokeLimit {
 }
 
 function Get-PimAdminDeleteLimit {
-    <# Admin account deletes per engine run (engine.admin-delete), EFFECTIVE (CR4: half while Strict). NEVER throws; the
+    <# Admin account deletes per engine run (engine.admin-delete), EFFECTIVE (a server setting may lower it). NEVER throws; the
        literal default 5 on any failure. #>
     try { $e = Get-PimGuardEffectiveLimit -GuardId 'engine.admin-delete'; if ($e) { return [int]$e.effective } } catch { }
     try { return [int](Get-PimGuardLimit -GuardId 'engine.admin-delete' -Fallback 5) } catch { return 5 }

@@ -14,8 +14,8 @@
     adding a fresh certificate only when the current one is missing or expiring. Safe to put in
     front of every deploy.
 
-    🔒 CERTIFICATE, NEVER A SECRET. A real customer tenant authenticates with a certificate
-    (repo-root CLAUDE.md). The private key stays in the caller's certificate store; the PEM written
+    🔒 CERTIFICATE, NEVER A SECRET. A real customer tenant authenticates with a certificate.
+    The private key stays in the caller's certificate store; the PEM written
     (-AdminCertPem) holds the same key -- protect it accordingly and
     delete it when the engagement ends.
 

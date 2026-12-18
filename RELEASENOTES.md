@@ -13,6 +13,33 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.100 -- 2026-12-18
+
+Type: Feature update
+
+- New: If PIM Manager finds no SuperAdmin in your directory, every page says so and tells you which setting to check and how to fix it.
+- New: Installations with fewer than 15,000 users, groups and enterprise apps run the engine with 1 CPU and 2 GiB, which lowers the Azure cost. Larger installations keep the bigger size.
+- New: Get Started explains how the engine starts and when a job that has not run starts again, so you can see that nothing is missed.
+- Fix: When an extension is denied, the access ends on its date and PIM Manager does not give it again by itself. Only a PIM administrator can give it back, on My people.
+- Fix: At an installation with more than one key vault, image updates and the refresh of your own CA certificates use PIM Manager's own key vault, found by its Azure tags, never the first in a list.
+- Fix: When more than one Log Analytics workspace is in reach, PIM Manager no longer takes the first one for SQL auditing. An image update warning now starts with the error code it got.
+- Fix: When PIM Manager cannot confirm a change Invardia support saved, it holds the change and tells you to save it again.
+- Fix: When Invardia support asks to add a person, a SuperAdmin of your installation approves it first by default. Your administrators get a mail with the ticket number.
+
+## 3.1.97 -- 2026-12-17
+
+Type: Feature update
+
+- New: PIM Manager never makes the Invardia Support app a member of the SQL admin group, also not during an installation that the app runs. The database steps of such an installation run through the installation's own database job. If an installation stops half way, run it again from the same computer and folder; it then removes anything it gave.
+- New: On a new installation, the updater gets only the database rights it needs to apply each release. An existing installation keeps the rights it has.
+- New: Every version you read in PIM Manager has three numbers: in the header, on the Jobs page, in the reports and on the documentation page.
+- Fix: From 1 January, PIM Manager would have treated new job runs and access reviews as older than those of December. It now goes by the real date. Nothing had gone wrong yet: the fault would first have shown in January.
+- Fix: If the setting that proves sign-in requests cannot be read, PIM Manager waits with its changes, tells you on Get Started and in a mail, and never treats the setting as switched off. Contact Invardia support when you see it.
+- Fix: When updates from Invardia are switched off, PIM Manager installs no new feature version until you switch them on again. Security updates always install. If you switched it off before, it takes effect only when you set it again.
+- Fix: A trial installation that Invardia support sets up no longer records its edition by itself. The licence request starts when you add a licence.
+- Fix: The documents no longer name a time limit for security updates, and they say that the local administrators of the servers that run the hybrid worker are not managed by PIM Manager.
+- Setup: A deployment that signs in with a certificate or a client secret must be allowed to read applications in Microsoft Graph (Application.Read.All). If it is not, the setup stops before it creates any resource and says so.
+
 ## 3.1.96 -- 2026-12-16
 
 Type: Security update

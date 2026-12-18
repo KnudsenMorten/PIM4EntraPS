@@ -12,6 +12,8 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Send-PimJobAlertCounted -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailCount.ps1') }   # MAIL-COUNT-TRUE-1
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 $script:PimPendingCheckAlertEvent = 'pending-uncommitted'
 
 function Get-PimPendingCheckFindings {
@@ -30,7 +32,7 @@ function Get-PimPendingCheckFindings {
         $entry = if ($bases -is [System.Collections.IDictionary]) { $bases[$b] } else { $bases.$b }
         $old = @(@($entry.changes) | Where-Object { $_ -and (& $age $_.atUtc) -ge $MinAgeHours })
         if (-not $old.Count) { continue }
-        $oldest = @($old | Sort-Object { "$($_.atUtc)" } | Select-Object -First 1)[0]
+        $oldest = @($old | Sort-Object { Get-PimTimeSortKey $_.atUtc } | Select-Object -First 1)[0]
         $out.Add([pscustomobject]@{ source = 'staged'; entity = "$b"; count = $old.Count; by = @($old | ForEach-Object { "$($_.by)" } | Where-Object { $_ } | Sort-Object -Unique)
                                     oldestUtc = "$($oldest.atUtc)"; ageHours = (& $age $oldest.atUtc) })
     }
@@ -45,6 +47,7 @@ function Get-PimPendingCheckFindings {
 
 function Invoke-PimPendingCheckJob {
     param([object]$Job, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf, [double]$MinAgeHours = 24)
+    $mailN = New-PimMailCount
     $cs = $null
     if (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null } }
     if (-not $cs) { throw '[pending-check] no SQL store -- the shared pending changes and the queue cannot be read' }
@@ -65,11 +68,13 @@ function Invoke-PimPendingCheckJob {
             -Problem ("{0} change(s) were started more than {1} hours ago and never committed: they have not reached the tenant" -f $n, $MinAgeHours) `
             -Todo 'Open Pending changes and commit what should go through, discard what should not' `
             -Findings @($f | ForEach-Object { @{ kind = $(if ($_.source -eq 'staged') { 'Staged, not committed' } else { 'Queued, not committed' }); name = ("{0}: {1} change(s) by {2}, the oldest {3} h old" -f $_.entity, $_.count, (@($_.by) -join ', '), [math]::Floor([double]$_.ageHours)) } }) }
-        try { [void](Send-PimJobAlertViaNotify -Event $script:PimPendingCheckAlertEvent -Title ("{0} change(s) waiting to be committed" -f $n) -Detail $detail -LinkTab 'save' -DebounceMinutes 1380 `
-                        -Headline 'Changes were staged or queued but never committed.' -Action 'Open Pending changes: commit what should go through, discard what should not.' @am) } catch { Write-Warning "[pending-check] the alert could not be sent: $($_.Exception.Message)" }
+        $mailN = Send-PimJobAlertCounted -Alert (@{ Event = $script:PimPendingCheckAlertEvent; Title = ("{0} change(s) waiting to be committed" -f $n); Detail = $detail; LinkTab = 'save'; DebounceMinutes = 1380
+                        Headline = 'Changes were staged or queued but never committed.'; Action = 'Open Pending changes: commit what should go through, discard what should not.' } + $am)
+        if ($mailN.failed -or $mailN.held) { Write-Warning "[pending-check] the alert could not be sent: $($mailN.reason)" }
     }
     $staged = @($f | Where-Object { $_.source -eq 'staged' } | Measure-Object -Property count -Sum).Sum
     $queued = @($f | Where-Object { $_.source -eq 'queued' } | Measure-Object -Property count -Sum).Sum
-    [pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf
-        detail = ("pending-check: {0} staged change(s) and {1} queued action(s) older than {2} h, never committed" -f [int]$staged, [int]$queued, $MinAgeHours) }
+    # MAIL-COUNT-TRUE-1: a refused mail fails the run, a held one makes it amber
+    Complete-PimJobMailResult -Job 'pending-check' -Count $mailN -Result ([pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf
+        detail = ("pending-check: {0} staged change(s) and {1} queued action(s) older than {2} h, never committed" -f [int]$staged, [int]$queued, $MinAgeHours) })
 }

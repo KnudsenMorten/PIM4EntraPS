@@ -1,13 +1,12 @@
 ﻿# IMP-02: the locale-safe stamp reader. Loaded defensively so this file stays correct
 # when a test dot-sources it on its own (PIM-Functions.psm1 also loads it up front).
-if (-not (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
 # §100.46: Write-PimLogOnce / Write-PimStartupLine (quiet only in the tick; everywhere else they print as before).
 if (-not (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-LogOnce.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-LogOnce.ps1') }
 <#
   PIM4EntraPS -- scheduler / job runner.
 
-  The always-on container's job engine (see docs/ARCHITECTURE-HOSTING.md "Execution
-  model"). A PURE due-calculation core (fully testable, time injected) + a pluggable
+  The always-on container's job engine. A PURE due-calculation core (fully testable, time injected) + a pluggable
   handler registry + a thin loop the container runs. Drives the existing job logic
   (lifecycle reminders/escalations, change-queue apply, engine Full/Delta, MSP pull).
   No PowerShell modules; single-runner via a SQL/state lease.
@@ -23,6 +22,7 @@ if (-not (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue) -and (Test
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Send-PimJobAlertCounted -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailCount.ps1') }   # MAIL-COUNT-TRUE-1
 
 # Job types. The on-demand TRIGGER fires on COMMIT ONLY (Request-PimCommit), or when the
 # monitor detects an already-COMMITTED change in SQL -> 'engine-delta' recomputes +
@@ -34,7 +34,7 @@ Set-StrictMode -Off
 # VisualCron / Task Scheduler (tools/setup/Register-PimSyncSchedule.ps1) or the bootstrap
 # post-sync deploy hook (sync/_SyncDeploy.ps1) -- owns code+schema+GUI updates. Do NOT re-add a
 # 'sync-automateit' / 'update' job type here; that re-couples the update to the scheduler.
-# See docs/REQUIREMENTS.md "Update is SEPARATE from the PIM engine + job-scheduler".
+# The rule: the update is SEPARATE from the PIM engine + job-scheduler.
 $script:PimJobTypes    = @('emergency-override','queue-apply','engine-delta','engine-full','msp-pull','reminders','escalations','discovery','scheduled-creation','daily-summary','tier-report','servicenow-intake','tenant-cache','verify-convergence','hybrid-ad-apply','active-assignments-snapshot','drift-snapshot')
 # 🔒 TICK-ONLY job types: their REAL handler is registered only by tools/pim-scheduler/Start-PimScheduler.ps1 (the
 # Manager initialises the same defaults, which are placeholders). "Run now" in the Manager QUEUES these for the tick
@@ -1009,7 +1009,7 @@ function Get-PimNextRunAfterRun {
     # otherwise a job will start before it is finished ... sample: job take 8 min to complete and cadence is 5 min").
     # The cadence is the REST between two runs: next = FINISHED + interval. A job that runs 8 minutes on a 5-minute cadence
     # starts at T, ends at T+8, and is next due at T+13 -- never at T+5 while it is still running, and never back to back.
-    # (Framework contract DOCS/REQUIREMENTS.md SCHED-1 -- the same rule in every solution's scheduler.)
+    # (Framework contract SCHED-1 -- the same rule in every solution's scheduler.)
     if ($null -ne $FinishedUtc) { return Get-PimNextRunUtc -Job $Job -FromUtc ([datetime]$FinishedUtc) }
     $fromSlot  = Get-PimNextRunUtc -Job $Job -FromUtc $ScheduledUtc
     $fromStart = (Get-PimNextRunUtc -Job $Job -FromUtc $StartedUtc).AddSeconds(-$ToleranceSeconds)
@@ -1492,23 +1492,23 @@ function Initialize-PimDefaultJobHandlers {
             return [pscustomobject]@{ ran=$false; nothingDue=$true; whatIf=[bool]$whatIf; calendar=$cal
                 detail=("nothing due -- {0} lifecycle date(s) in SQL, none within {1} days (rows read: {2}){3}" -f @($src.items).Count, $horizon, $readTxt, $bad) }
         }
-        $alert = 'not-sent'
+        $alert = 'not-sent'; $mc = New-PimMailCount
         $lines = @(@($upcoming + $overdue) | Sort-Object { [int]$_.daysLeft } | Select-Object -First 12 | ForEach-Object {
             $it = $_.item
             "{0} {1}: {2} ({3} day(s))" -f "$($it.Kind)", "$($it.UserName)", ([datetime]$_.expiryUtc).ToUniversalTime().ToString('yyyy-MM-dd'), [int]$_.daysLeft })
         if ($whatIf) { $alert = 'whatif' }
         elseif (Get-Command Send-PimJobAlertViaNotify -ErrorAction SilentlyContinue) {
-            $sent = $false
             # PIM 100.105: the alert table's rows -- the product works; the customer extends what is still needed. One row per date.
             $am = @{}; if (Get-Command Get-PimAlertMailArgs -ErrorAction SilentlyContinue) { $am = Get-PimAlertMailArgs -Command 'Send-PimJobAlertViaNotify' -Who 'Customer' -Status "Needs customer's action" `
                 -Problem ("{0} access date(s) end within {1} days or have passed" -f ($upcoming.Count + $overdue.Count), $horizon) `
                 -Todo 'Open the Accounts page and extend the dates that are still needed; the rest ends on its date' `
                 -Findings @(@($upcoming + $overdue) | Sort-Object { [int]$_.daysLeft } | Select-Object -First 12 | ForEach-Object { @{ kind = $(if ([int]$_.daysLeft -lt 0) { 'Date has passed' } else { 'Ends soon' }); name = ("{0} {1}: {2} ({3} day(s))" -f "$($_.item.Kind)", "$($_.item.UserName)", ([datetime]$_.expiryUtc).ToUniversalTime().ToString('yyyy-MM-dd'), [int]$_.daysLeft) } }) }
-            try { $sent = [bool](Send-PimJobAlertViaNotify -Event 'expiring-access' -Title ("{0} access lifecycle date(s) due within {1} days" -f ($upcoming.Count + $overdue.Count), $horizon) -Detail ($lines -join '; ') -DebounceMinutes 1440 -LinkTab 'accounts' @am) } catch { $sent = $false }
-            $alert = if ($sent) { 'raised' } else { 'not-raised (event off, no recipients, or debounced)' }
+            # MAIL-COUNT-TRUE-1: what went out, not "handled"
+            $mc = Send-PimJobAlertCounted -Alert (@{ Event = 'expiring-access'; Title = ("{0} access lifecycle date(s) due within {1} days" -f ($upcoming.Count + $overdue.Count), $horizon); Detail = ($lines -join '; '); DebounceMinutes = 1440; LinkTab = 'accounts' } + $am)
+            $alert = if ($mc.sent) { 'raised' } elseif ($mc.repeat) { 'raised earlier' } elseif ($mc.off) { 'switched off' } else { 'NOT raised' }
         }
-        return [pscustomobject]@{ ran=$true; whatIf=[bool]$whatIf; calendar=$cal; upcoming=$upcoming.Count; overdue=$overdue.Count
-            detail=("upcoming={0} overdue={1} renew={2} alert={3} -- from SQL ({4}){5}" -f $upcoming.Count, $overdue.Count, $renewals.Count, $alert, $readTxt, $bad) }
+        return (Complete-PimJobMailResult -Job 'reminders' -Count $mc -Result ([pscustomobject]@{ ran=$true; whatIf=[bool]$whatIf; calendar=$cal; upcoming=$upcoming.Count; overdue=$overdue.Count
+            detail=("upcoming={0} overdue={1} renew={2} alert={3} -- from SQL ({4}){5}" -f $upcoming.Count, $overdue.Count, $renewals.Count, $alert, $readTxt, $bad) }))
     }
     Register-PimJobHandler -Type 'escalations' -Handler {
         param($job,$now,$whatIf)
@@ -1997,20 +1997,20 @@ function Initialize-PimDefaultJobHandlers {
         }
         $base = if (Get-Command Get-PimPortalBaseUrl -ErrorAction SilentlyContinue) { Get-PimPortalBaseUrl } else { '' }
         $envI = if (Get-Command Get-PimMailEnvironmentInfo -ErrorAction SilentlyContinue) { Get-PimMailEnvironmentInfo -PortalBase $base } else { @{} }
-        # MAIL-2 item 3: 'PDF attached' -> the print-ready report rides along (an HTML document that prints to PDF with
-        # page numbers, date and tenant -- no PDF renderer ships in the image, PIM §100.5).
-        $att = @()
+        # MAIL-2 item 3: 'PDF attached' -> the report as a PDF (PIM-ReportPdf.ps1: page numbers, date and environment on every page).
+        # SUPERSEDED (3.1.97): a print-ready HTML page was attached.
+        $att = @(); $pdfNote = ''
         $prefs = if (Get-Command Get-PimMailNotificationPrefsFromStore -ErrorAction SilentlyContinue) { Get-PimMailNotificationPrefsFromStore } else { $null }
         if ($prefs -and "$($prefs.reports['daily-summary'].attach)" -eq 'pdf') {
-            $doc = ConvertTo-PimDailyChangesHtml -Report $rep -Audience 'manager' -PortalBase $base -Environment $envI -Print
-            $att = @(@{ name = ('daily-changes-{0}.html' -f $now.ToUniversalTime().ToString('yyyy-MM-dd')); contentType = 'text/html'; bytes = [System.Text.Encoding]::UTF8.GetBytes($doc) })
+            $pdf = New-PimReportPdfAttachment -Payload (Get-PimDailyChangesPdfPayload -Report $rep) -BaseName 'daily-changes' -Environment $envI -HomeUrl $base -NowUtc $now
+            $att = @($pdf.attachments); if ($pdf.note) { $pdfNote = "; $($pdf.note)" }
         }
         $dcRep = $rep; $dcTl = $tl; $dcBase = $base; $dcEnv = $envI
         # no GetNewClosure: a closure is bound to a new module scope and cannot see functions loaded into PIM-Functions.psm1;
         # the block runs inside Send-PimDigestJobMail, which this handler calls, so the dc* variables resolve by scope.
         $tfa = { param($aud) ConvertTo-PimDailyChangesTokens -Report $dcRep -TenantLabel $dcTl -Audience $aud -PortalBase $dcBase -Environment $dcEnv }
         return (Send-PimDigestJobMail -Type 'daily-summary' -WhatIf:$whatIf -Result $sum -Tokens (& $tfa 'manager') -TokensForAudience $tfa -Attachments $att `
-                    -What ("changes={0} risky={1} people={2} (admins={3} delegations={4} removals={5}; {6} audit event(s) from {7})" -f $rep.total, @($rep.risky).Count, $rep.actorCount, @($sum.admins).Count, @($sum.delegations).Count, @($sum.removals).Count, @($src.events).Count, $src.source))
+                    -What ("changes={0} risky={1} people={2} (admins={3} delegations={4} removals={5}; {6} audit event(s) from {7}{8})" -f $rep.total, @($rep.risky).Count, $rep.actorCount, @($sum.admins).Count, @($sum.delegations).Count, @($sum.removals).Count, @($src.events).Count, $src.source, $pdfNote))
     }
     # §100.57: the Get Started reminder (MAIL-2 item 8) is no longer sent by this job -- it is part of the pending-actions
     # reminder the TICK sends (PIM-PendingReminders.ps1, Invoke-PimPendingReminder), so a Get Started step is never mailed
@@ -2048,8 +2048,8 @@ function Initialize-PimDefaultJobHandlers {
         }
         $rep = @(Get-PimTierZeroOneReport -Assignments $rows)
         $t0 = @($rep | Where-Object { [int]$_.highestTier -eq 0 }).Count
-        # MAIL-2: the designed report per audience, and the print-ready copy when the report is set to 'PDF attached'.
-        $trTfa = $null; $trAtt = @()
+        # MAIL-2: the designed report per audience, and the report as a PDF when it is set to 'PDF attached'.
+        $trTfa = $null; $trAtt = @(); $trNote = ''
         if (Get-Command ConvertTo-PimTierReportDesignedTokens -ErrorAction SilentlyContinue) {
             $trRep = $rep; $trTl = "$($global:PIM_TenantLabel)"; $trNow = $now
             $trBase = if (Get-Command Get-PimPortalBaseUrl -ErrorAction SilentlyContinue) { Get-PimPortalBaseUrl } else { '' }
@@ -2057,15 +2057,15 @@ function Initialize-PimDefaultJobHandlers {
             $trTfa = { param($aud) ConvertTo-PimTierReportDesignedTokens -Report $trRep -TenantLabel $trTl -Audience $aud -PortalBase $trBase -Environment $trEnv -NowUtc $trNow }
             $trPrefs = if (Get-Command Get-PimMailNotificationPrefsFromStore -ErrorAction SilentlyContinue) { Get-PimMailNotificationPrefsFromStore } else { $null }
             if ($trPrefs -and "$($trPrefs.reports['tier-report'].attach)" -eq 'pdf') {
-                $trDoc = (ConvertTo-PimTierReportDesignedTokens -Report $trRep -TenantLabel $trTl -Audience 'manager' -PortalBase $trBase -Environment $trEnv -NowUtc $trNow -Print).ReportHtml
-                $trAtt = @(@{ name = ('tier-report-{0}.html' -f $now.ToUniversalTime().ToString('yyyy-MM-dd')); contentType = 'text/html'; bytes = [System.Text.Encoding]::UTF8.GetBytes($trDoc) })
+                $trPdf = New-PimReportPdfAttachment -Payload (Get-PimTierReportPdfPayload -Report $trRep) -BaseName 'tier-report' -Environment $trEnv -HomeUrl $trBase -NowUtc $trNow
+                $trAtt = @($trPdf.attachments); if ($trPdf.note) { $trNote = "; $($trPdf.note)" }
             }
         }
         $trTokens = if ($trTfa) { & $trTfa 'manager' } else { ConvertTo-PimTierReportTokens -Report $rep -TenantLabel "$($global:PIM_TenantLabel)" }
         $trArgs = @{}; if ($trTfa) { $trArgs['TokensForAudience'] = $trTfa; $trArgs['Attachments'] = $trAtt }
         return (Send-PimDigestJobMail -Type 'tier-report' -WhatIf:$whatIf -Result $rep @trArgs `
                     -Tokens $trTokens `
-                    -What ("users={0} (T0={1} T1={2}) from {3}{4}" -f $rep.Count, $t0, ($rep.Count - $t0), $srcTxt, $liveTxt))
+                    -What ("users={0} (T0={1} T1={2}) from {3}{4}{5}" -f $rep.Count, $t0, ($rep.Count - $t0), $srcTxt, $liveTxt, $trNote))
     }
     # (4) ServiceNow intake poll -- read the store-and-forward drop store, route each
     # pending record (approve -> approval request/mail; auto-apply -> change queue). The
@@ -2178,7 +2178,7 @@ function Register-PimDiscoveryHandler {
       over Get-PimRoleCatalogDelta) -- a different shape from the scope sweep -- so when
       a -GetLiveRoles seam is supplied the Entra-scope job catalogs new built-in roles;
       with no -GetLiveRoles seam it degrades to a clear "scope not wired" no-op (kept
-      explicit rather than silently doing nothing). REQUIREMENTS §8.
+      explicit rather than silently doing nothing). §8.
     #>
     param(
         [Parameter(Mandatory)][scriptblock]$GetDiscovered,
@@ -2296,7 +2296,7 @@ function Register-PimDiscoveryHandler {
 }
 
 # Map a scheduled job TYPE to the PIM-FeatureCatalog feature key it belongs to, so
-# the scheduler gate (REQUIREMENTS s29) covers "gates everywhere, not just GUI":
+# the scheduler gate (PIM s29) covers "gates everywhere, not just GUI":
 # a disabled feature performs no work no matter how it is triggered (incl. schedule).
 # COVERAGE-CATALOG-GATE-1 (owner 2026-12-04): the WORKLOAD role-catalog jobs (discovery-defender / discovery-intune) are
 # type 'discovery' but they only READ the Intune / Defender XDR role catalogs the Coverage page needs. They belong to the
@@ -2559,6 +2559,8 @@ function Invoke-PimScheduledJob {
     # (Write-PimEngineChangeAudit) and the run record uses it as its runId, so "which run made this
     # change" and "what did this run change" are the same lookup.
     $corr = if ("$CorrelationId".Trim()) { "$CorrelationId" } else { [guid]::NewGuid().ToString('N') }
+    # a queued action can run BETWEEN the scopes of an engine run: that run's id and name come back afterwards ('finally')
+    $prevCorr = "$($global:PIM_JobCorrelationId)"; $prevJobName = "$($global:PIM_JobName)"
     $global:PIM_JobCorrelationId = $corr; $global:PIM_JobName = "$($Job.name)"
     # 🔑 THE RUN'S OWN OUTPUT (operator, 2026-09-14: "when i click logs i expected a real logs with entries"). The Logs
     # button showed only a summary built from the handler's return value; everything the engine prints -- the per-scope
@@ -2587,7 +2589,7 @@ function Invoke-PimScheduledJob {
         Complete-PimJobOutputCapture -Capture $cap
         return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$false; detail="error: $($_.Exception.Message)"; stack=$__stack; ranUtc=$NowUtc.ToString('o'); correlationId=$corr }
     } finally {
-        $global:PIM_JobCorrelationId = ''; $global:PIM_JobName = ''
+        $global:PIM_JobCorrelationId = $prevCorr; $global:PIM_JobName = $prevJobName
     }
 }
 
@@ -2871,7 +2873,7 @@ function Get-PimJobRunHistory {
     if ($null -eq $all) { $all = @($script:PimRunHistory) }
     $all = @(@($all) | Where-Object { $_ })
     if ("$Name".Trim()) { $all = @($all | Where-Object { "$($_.name)" -eq "$Name" }) }
-    return @($all | Sort-Object { "$($_.startedUtc)" } -Descending)
+    return @($all | Sort-Object { Get-PimTimeSortKey $_.startedUtc } -Descending)
 }
 function Update-PimJobRunHistory {
     <#
@@ -3003,7 +3005,7 @@ function Select-PimJobRunHistoryKept {
     # PURE. The records to keep, newest first: $script:PimRunHistoryMax per scheduled job name, $script:PimRunHistoryAdHocMax
     # in total over the trigger-only names. A 'running' record is always kept (it is replaced by runId when it finishes).
     param([object[]]$Runs = @())
-    $sorted = @(@($Runs) | Where-Object { $_ } | Sort-Object { "$($_.startedUtc)" } -Descending)
+    $sorted = @(@($Runs) | Where-Object { $_ } | Sort-Object { Get-PimTimeSortKey $_.startedUtc } -Descending)
     $scheduled = @{}
     foreach ($r in $sorted) { if (-not ($r.PSObject.Properties['trigger'] -and [bool]$r.trigger)) { $scheduled["$($r.name)"] = $true } }
     $kept = New-Object System.Collections.Generic.List[object]
@@ -3037,7 +3039,7 @@ function Get-PimJobRunLog {
     return [pscustomobject]@{ runId="$RunId"; name="$($rec.name)"; type="$($rec.type)"; status="$($rec.status)"; startedUtc="$($rec.startedUtc)"; finishedUtc="$($rec.finishedUtc)"; ok=[bool]$rec.ok; log=$log; outputLines=$lineCount }
 }
 # ---- [M6] failure history + overdue detection + acknowledge (pure core) -----
-# These three are the Jobs-tab gaps called out in REQUIREMENTS.md s28 [M6]:
+# These three are the Jobs-tab gaps called out in PIM s28 [M6]:
 #   * failure history  -- recent runs per job with pass/fail/when (not just the last)
 #   * overdue detection -- a job that SHOULD have fired by now but did not
 #   * acknowledge/clear -- mute a known failure so the operator can clear the signal
@@ -3063,7 +3065,7 @@ function Get-PimRunFailureHistory {
     if ("$Name".Trim()) { $list = @($list | Where-Object { "$($_.name)" -eq "$Name" }) }
     # Only FINISHED runs count toward history (a 'running' placeholder is not a result).
     $finished = @($list | Where-Object { "$($_.status)" -ne 'running' -and "$($_.finishedUtc)".Trim() })
-    $sorted = @($finished | Sort-Object { "$($_.startedUtc)" } -Descending)
+    $sorted = @($finished | Sort-Object { Get-PimTimeSortKey $_.startedUtc } -Descending)
     if ($Take -gt 0) { $recent = @($sorted | Select-Object -First $Take) } else { $recent = $sorted }
     $shaped = New-Object System.Collections.Generic.List[object]
     foreach ($r in $recent) {
@@ -3080,6 +3082,7 @@ function Get-PimRunFailureHistory {
             interrupted  = ("$($r.status)" -eq 'interrupted')
             throttled    = ("$($r.status)" -eq 'throttled')
             throttleStuck = [bool]("$($r.status)" -eq 'throttled' -and $r.PSObject.Properties['throttleStuck'] -and [bool]$r.throttleStuck)
+            transientKind = $(if ("$($r.status)" -eq 'throttled' -and $r.PSObject.Properties['transientKind']) { "$($r.transientKind)" } else { '' })   # THROTTLE-TRUE-WORDS-1
             status       = "$($r.status)"
             detail       = "$($r.detail)"
             startedUtc   = "$($r.startedUtc)"
@@ -3427,7 +3430,7 @@ function Get-PimJobsStatus {
         $lastRunId = $(if ($last) { "$($last.runId)" } else { '' })
         $lastAcked = ($lastRunId -and ($acks -contains $lastRunId))
         $finishedRuns = @($runs | Where-Object { "$($_.status)" -ne 'running' -and "$($_.finishedUtc)".Trim() })
-        $recentWindow = @($finishedRuns | Sort-Object { "$($_.startedUtc)" } -Descending | Select-Object -First 10)
+        $recentWindow = @($finishedRuns | Sort-Object { Get-PimTimeSortKey $_.startedUtc } -Descending | Select-Object -First 10)
         # §95.2o: an interrupted run (update restart, platform stop) is not a failed run; two in a row at the head are (below).
         # §100.45: a THROTTLED run (Microsoft rate-limited it, nothing applied, retried by the next run) is not a failed run --
         # amber, never red -- until its streak is STUCK (throttleStuck: PIM is not handling it), then it is failing.
@@ -3632,6 +3635,7 @@ function Get-PimJobsStatus {
             # §100.45: throttled runs in the recent window, and whether the latest run's throttled streak is STUCK
             throttledCount     = $throttledRuns.Count
             throttleStuck      = [bool]($last -and "$($last.status)" -eq 'throttled' -and $last.PSObject.Properties['throttleStuck'] -and [bool]$last.throttleStuck)
+            transientKind      = $(if ($last -and "$($last.status)" -eq 'throttled' -and $last.PSObject.Properties['transientKind']) { "$($last.transientKind)" } else { '' })   # throttled | service
             healedBy          = $(if ($healedBy) { "$($healedBy.name)" } else { '' })
             healedAtUtc        = $(if ($healedBy) { "$($healedBy.startedUtc)" } else { '' })
         })
@@ -3724,31 +3728,37 @@ function Set-PimRunThrottleState {
       §100.45 (owner 2026-10-10: "did you not fix this across all jobs" / "maybe even have a throttle category ... it is not
       to alert me about, except if you cannot handle it, but this is normal"). THE ONE PLACE, for EVERY job: both completion
       paths (Write-PimJobRunRecord and Invoke-PimJobForceStart) pass their finished record through here before it is stored.
-      A 'failed' record whose every cause is Microsoft throttling / a Microsoft-side outage / a timeout and which applied
-      nothing (Test-PimRunFailureTransient) becomes status 'throttled' -- ok stays $false (the run did not do its work) --
+      A 'failed' record whose every cause is Microsoft throttling or a Microsoft service that did not answer and which applied
+      nothing (Get-PimRunTransientKind) becomes status 'throttled' -- ok stays $false (the run did not do its work) --
       and carries its streak (Get-PimThrottleStreak): throttleCount, throttleSinceUtc, throttleStuck, throttleAlert.
+      THROTTLE-TRUE-WORDS-1 (3.1.97): transientKind = throttled (a rate limit) | service (a Microsoft service did not answer) and
+      throttleStreakKind (+ mixed) choose the WORDS here, in the mail and on the page; PIM's own database is neither: 'failed'.
       Anything else is returned unchanged. Never throws: a fault here leaves the record 'failed' (it alerts as before).
       -Previous is for tests; otherwise the job's previous run that says something about its health is read from history.
     #>
     param([Parameter(Mandatory)][object]$Run, [object]$Previous, [switch]$PreviousGiven)
     try {
         if ("$($Run.status)" -ne 'failed') { return $Run }
-        if (-not (Get-Command Test-PimRunFailureTransient -ErrorAction SilentlyContinue)) { return $Run }
-        if (-not (Test-PimRunFailureTransient -Text "$($Run.detail)")) { return $Run }
+        if (-not (Get-Command Get-PimRunTransientKind -ErrorAction SilentlyContinue)) { return $Run }
+        $trKind = "$(Get-PimRunTransientKind -Text "$($Run.detail)")"
+        if (-not $trKind) { return $Run }
         $prev = $Previous
         if (-not $PreviousGiven -and $null -eq $prev) {
             $prev = @(Get-PimJobRunHistory -Name "$($Run.name)" | Where-Object {
                 "$($_.runId)" -ne "$($Run.runId)" -and "$($_.finishedUtc)".Trim() -and "$($_.status)" -notin @('running', 'skipped', 'unimplemented', 'interrupted', 'cancelled') }) | Select-Object -First 1
         }
+        $Run | Add-Member -NotePropertyName transientKind -NotePropertyValue $trKind -Force
         $thr = if (Get-Command Get-PimThrottleAlertThresholds -ErrorAction SilentlyContinue) { Get-PimThrottleAlertThresholds } else { [pscustomobject]@{ afterRuns = 12; afterHours = 6 } }
-        $s = if (Get-Command Get-PimThrottleStreak -ErrorAction SilentlyContinue) { Get-PimThrottleStreak -Previous $prev -Run $Run -AfterRuns $thr.afterRuns -AfterHours $thr.afterHours } else { [pscustomobject]@{ count = 1; sinceUtc = "$($Run.startedUtc)"; stuck = $false; alert = $false } }
+        $s = if (Get-Command Get-PimThrottleStreak -ErrorAction SilentlyContinue) { Get-PimThrottleStreak -Previous $prev -Run $Run -AfterRuns $thr.afterRuns -AfterHours $thr.afterHours } else { [pscustomobject]@{ count = 1; sinceUtc = "$($Run.startedUtc)"; stuck = $false; alert = $false; kind = $trKind } }
         $Run | Add-Member -NotePropertyName status -NotePropertyValue 'throttled' -Force
         $Run | Add-Member -NotePropertyName throttled -NotePropertyValue $true -Force
         $Run | Add-Member -NotePropertyName throttleCount -NotePropertyValue ([int]$s.count) -Force
         $Run | Add-Member -NotePropertyName throttleSinceUtc -NotePropertyValue "$($s.sinceUtc)" -Force
         $Run | Add-Member -NotePropertyName throttleStuck -NotePropertyValue ([bool]$s.stuck) -Force
         $Run | Add-Member -NotePropertyName throttleAlert -NotePropertyValue ([bool]$s.alert) -Force
-        $Run | Add-Member -NotePropertyName detail -NotePropertyValue ("Microsoft throttled this run; it retries automatically ($([int]$s.count) in a row). " + "$($Run.detail)") -Force
+        $Run | Add-Member -NotePropertyName throttleStreakKind -NotePropertyValue "$($s.kind)" -Force
+        $trWords = if ($trKind -eq 'service') { "A Microsoft service did not answer; the run is tried again by itself ($([int]$s.count) in a row). " } else { "Microsoft throttled this run; it retries automatically ($([int]$s.count) in a row). " }
+        $Run | Add-Member -NotePropertyName detail -NotePropertyValue ($trWords + "$($Run.detail)") -Force
     } catch { Write-Verbose "[scheduler] throttle classification skipped: $($_.Exception.Message)" }
     return $Run
 }
@@ -5023,7 +5033,15 @@ function Invoke-PimTickJobRun {
             $Job | Add-Member -NotePropertyName lastFinishedUtc -NotePropertyValue ($jobEnd.ToString('o')) -Force
             if ($lockOn) { try { [void](Save-PimSchedulerJobStamps -Jobs @($Job) -RanNames @($name) -NowUtc $jobEnd) } catch { Write-Warning "[scheduler] the stamps of '$name' were not saved: $($_.Exception.Message)" } }
         }
-        if ($isTrig -and "$TriggerKey".Trim()) {
+        # 3.1.97: a run that held its changes (the sign-in proof setting could not be read) did NOT do what was asked: the trigger
+        # stays queued -- a person's choice may live in it alone. Not again in this process for 4 minutes (Test-PimTriggerKept).
+        $keepTrig = $false
+        if ($isTrig -and "$TriggerKey".Trim() -and -not $WhatIf -and (Get-Command Get-PimSignedRunHeld -ErrorAction SilentlyContinue)) { $keepTrig = ([int](Get-PimSignedRunHeld -RunId $runId) -gt 0) }
+        if ($keepTrig) {
+            if ($script:PimTriggersKept -isnot [hashtable]) { $script:PimTriggersKept = @{} }
+            $script:PimTriggersKept["$TriggerKey"] = [datetime]::UtcNow
+            Write-Host "[scheduler] ${name}: its trigger stays queued, the sign-in proof setting could not be read" -ForegroundColor DarkYellow
+        } elseif ($isTrig -and "$TriggerKey".Trim()) {
             # BUG-275: the removal is one compare-and-set, so a trigger queued while it is written survives.
             [void](Update-PimJobTriggerList -Mutate { param($cur) @($cur) | Where-Object { "$($_.type)|$($_.scope)|$($_.requestedUtc)" -ne $TriggerKey } })
         }
@@ -5037,6 +5055,13 @@ function Invoke-PimTickJobRun {
             else { [void](Remove-PimAreaLocks -Owner $Owner -RunId $runId) }
         }
     }
+}
+
+function Test-PimTriggerKept {
+    # Did this process run this trigger less than 4 minutes ago and keep it (Invoke-PimTickJobRun)? Then the next tick takes it.
+    param([string]$TriggerKey)
+    if ($script:PimTriggersKept -isnot [hashtable] -or -not $script:PimTriggersKept.ContainsKey("$TriggerKey")) { return $false }
+    return (([datetime]::UtcNow - $script:PimTriggersKept["$TriggerKey"]).TotalMinutes -lt 4)
 }
 
 function Invoke-PimSchedulerTriggerDrain {
@@ -5069,6 +5094,7 @@ function Invoke-PimSchedulerTriggerDrain {
         # 🔴 §70.19: only what actually ran is removed (type + scope + requestedUtc), never the whole list -- a "Run now"
         # pressed while these run must survive.
         $key = "$($tg.type)|$($tg.scope)|$($tg.requestedUtc)"
+        if (Test-PimTriggerKept -TriggerKey $key) { continue }
         $o = Invoke-PimTickJobRun -Job $tjob -Kind trigger -TriggerKey $key -Reason "$($tg.reason)" -TickNowUtc $now -WallStart $drainWall -WhatIf:$WhatIf `
                 -Owner $(if ($tc) { $tc.owner } else { '' }) -UseLocks:([bool]($tc -and $tc.useLocks)) -LeaseTtlMinutes $(if ($tc) { $tc.ttl } else { 15 }) `
                 -History $(if ($tc) { @($tc.history) } else { @() }) -TimeLimitSeconds $(if ($tc) { $tc.limit } else { 0 }) -ExecWallStart $(if ($tc) { $tc.wall } else { $drainWall })
@@ -5353,6 +5379,15 @@ function Invoke-PimSchedulerTick {
                 $__pm = "[scheduler] pending-reminder: $($prr.detail)"
                 if (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue) { Write-PimLogOnce -Key 'sched.pending-reminder' -Message $__pm -ForegroundColor DarkGray } else { Write-Verbose $__pm }
             }
+        }
+    }
+    # (d2) a change that Invardia support asks for and that waits for approval: mailed to the SuperAdmins at the next tick, all
+    # new ones in one mail (PIM-PendingReminders.ps1). It never breaks the tick.
+    if (-not $secondary -and (Get-Command Invoke-PimSupportProposalMail -ErrorAction SilentlyContinue)) {
+        $spm = $null
+        try { $spm = Invoke-PimSupportProposalMail -NowUtc $now -WhatIf:$WhatIf } catch { $spm = [pscustomobject]@{ sent = 0; held = 0; failed = 1; detail = "failed: $($_.Exception.Message)" } }
+        if ($spm -and ([int]$spm.sent -gt 0 -or [int]$spm.held -gt 0 -or [int]$spm.failed -gt 0)) {
+            $results.Add([pscustomobject]@{ name = 'support-request-mail'; type = 'support-request-mail'; ok = ([int]$spm.failed -eq 0); ran = ([int]$spm.sent -gt 0); detail = "$($spm.detail)" })
         }
     }
     # (e) framework 8.15 ENROLL-SIGNAL (PIM 100.74): on a MANAGING tenant every tick of the MAIN instance asks Invardia

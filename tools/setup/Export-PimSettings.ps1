@@ -5,7 +5,7 @@
     identity or access settings.
 
 .DESCRIPTION
-    Settings as code (REQUIREMENTS 77.13 REQ-NAMING-IAC and 72.4, operator: "i need to be able to export / import naming
+    Settings as code (PIM 77.13 REQ-NAMING-IAC and 72.4, operator: "i need to be able to export / import naming
     conventions using the scripts for IaC purpose to baseline a tenant" / "We need a way to set settings using scripts
     (IaC)"). The file can be kept in source control, reviewed, and applied deliberately with Import-PimSettings.ps1.
 

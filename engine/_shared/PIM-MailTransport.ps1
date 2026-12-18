@@ -1,5 +1,5 @@
 <#
-  PIM4EntraPS -- the MAIL TRANSPORT (framework DOCS/REQUIREMENTS.md 12.3 MAIL-1; owner 2026-10-08: "remember i need to have
+  PIM4EntraPS -- the MAIL TRANSPORT (framework 12.3 MAIL-1; owner 2026-10-08: "remember i need to have
   2 options: shared mailbox or smtp relay solution"). ONE setting decides how every mail of this environment leaves:
 
     pim.Settings 'MailMode'  = none | sharedMailbox | smtp     (absent = sharedMailbox, the default of every install)
@@ -365,7 +365,7 @@ function Get-PimMailTestFingerprint {
 
 function Get-PimMailSenderShown {
     <#
-      PURE (INSTALL-FIX, REQUIREMENTS 100.25 item 4). What a person SEES as the mail sender. MailSender stays the mailbox's
+      PURE (INSTALL-FIX, PIM 100.25 item 4). What a person SEES as the mail sender. MailSender stays the mailbox's
       UPN -- the key Microsoft Graph sends by (BUG-296), often on the tenant's initial domain -- but the customer chose the PRIMARY
       SMTP address (name@their domain). -Record = pim.Settings 'MailSenderAddress' { sender; address } as the mail-sender setup
       (Initialize-PimMailSender, Get Started > Mail sender step 2) stored it; it counts only while its 'sender' is still -Sender.

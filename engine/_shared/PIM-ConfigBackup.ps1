@@ -1,5 +1,5 @@
 <#
-  CONFIG-1.3 / CONFIG-1.4 (framework DOCS/REQUIREMENTS.md) / PIM §96.3 + §96.4 -- CONFIGURATION BACKUP and PICK-WHAT-YOU-RESTORE.
+  CONFIG-1.3 / CONFIG-1.4 (framework) / PIM §96.3 + §96.4 -- CONFIGURATION BACKUP and PICK-WHAT-YOU-RESTORE.
 
   Operator 2026-10-06: "backup the configurations in pim (dept, external companies, delegations, admins, settings and other
   relevant things). save length must be configurable, default 90 days" and "restore the backup, but be able to select what
@@ -59,15 +59,18 @@ function Get-PimConfigBackupSettingDenyList {
         # They are changed on their own pages only.
         identity = @('License', 'Licence', 'LicenceState', 'Edition', 'EditionUpgrade', 'InstallId', 'TelemetryInstallId',
                      'ReconcileRemovalMode', 'EnableAutomaticOffboarding', 'GuardReleaseSecondPerson',
-                     'InstallKeyClaimState', 'SchedulerTickJobId', 'DemoMode', 'DemoGuestGroup')   # s98: a restore never flips demo mode
-        state    = @('UpdateState', 'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
+                     'InstallKeyClaimState', 'SchedulerTickJobId', 'DemoMode', 'DemoGuestGroup',   # s98: a restore never flips demo mode
+                     # ENFORCE-SAFE-WAY-1 (3.1.97): the signed-request mode changes only through POST /api/signed-requests/mode (7 clean
+                     # days before enforce; leaving enforce is mailed)
+                     'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex')
+        state    = @('UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
                      'HybridWorkerHeartbeat', 'HybridAdSyncLive', 'HybridAdSyncLiveWatch', 'RecalcSignature', 'RecalcEntitySignatures',
                      'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'DriftAlertState', 'UplinkState', 'LicenceRequestState',
                      'UnmanagedAdmins', 'AzResPolicyMassHold', 'AzResPolicyMassChangeApproval', 'GroupsPolicyMassHold',
                      'GroupsPolicyMassChangeApproval', 'EntraRolePolicyMassHold', 'EntraRolePolicyMassChangeApproval',   # CODE REVIEW 2 (2026-10-13): a restore never brings back a policy hold or approval
                      'RemoveRowAbsentSeen', 'TenantCacheState', 'RingOrder', 'WorkloadPrereqs', 'CutoverState', 'PendingChanges',
                      'ApprovalRequests', 'GuardTrips', 'AccessReviewCampaigns', 'AccessReviewCycleState', 'AccessReviewReminders',
-                     'AutoExtendDecisions', 'AutoExtendOutlook', 'CompanyReviewCampaigns', 'OwnerReviews', 'RfaRequests',
+                     'AutoExtendDecisions', 'AccessEndState', 'AutoExtendOutlook', 'CompanyReviewCampaigns', 'OwnerReviews', 'RfaRequests',
                      'DiscoveryBaseline', 'DiscoveryRoleBaseline', 'DownlinkIntents', 'DownlinkIntentsApplied', 'DownlinkApplied',
                      'EngineDesiredCounts', 'AdminOffboardState', 'ConformanceTemplateState', 'AccessPackageBindings',
                      'DefenderRoleCreatePending', 'IntakeRequests', 'LifecycleEscalationLog', 'ChangeQueue', 'DesiredState',
@@ -75,7 +78,7 @@ function Get-PimConfigBackupSettingDenyList {
                      # PIM 100.119 B1: the guards' own records. An old copy written over the live one would make a consumed or
                      # revoked approval / release ACTIVE again (used = []), and move a limit with no 'guard.limit' audit.
                      # A limit is set by a SuperAdmin on the Guards page, never by a restore.
-                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'GuardLimits',
+                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'SupportProposalMailState', 'GuardLimits',
                      # review 1 fixes 2026-10-13 (decision 54): a restored delete pin would make a tombstone ACTIVE again
                      'AdminDeletePins',
                      # PIM 100.123: the AD clean-up / server-group approvals and the worker's own records -- an old approval restored would be usable again

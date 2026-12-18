@@ -36,6 +36,8 @@ if (-not (Get-Command Set-PimManagedKeyConfirmations -ErrorAction SilentlyContin
 if (-not (Get-Command Resolve-PimJournalCommitForKey -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-CommitJournal.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-CommitJournal.ps1') }
 # Framework §12.11f item 2 / PIM 100.144a: the signed-request check before each change (inert while the mode is off).
 if (-not (Get-Command Test-PimEngineSignedRequest -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-SignedRequests.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-SignedRequests.ps1') }
+# SUPPORT-CHANGE-SIGNED-1 point 6: the engine's own check of what Invardia support saved, before it is carried out (in every mode).
+if (-not (Get-Command Test-PimEngineSupportChange -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-SupportChangeEngine.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-SupportChangeEngine.ps1') }
 # 96.5: the daily reconcile's removal of PIM-managed leftovers (ENFORCE by default since 2.4.517; report-only when the setting says report) is planned inside the scope pass.
 if (-not (Get-Command Get-PimReconcileRemovalPlan -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-ReconcileRemoval.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-ReconcileRemoval.ps1') }
 
@@ -79,7 +81,7 @@ function Compare-PimDesiredVsLive {
         [Parameter(Mandatory)][scriptblock]$KeyOf,   # row -> natural key string
         [Parameter(Mandatory)][scriptblock]$Equal,   # (desired,live) -> bool
         [switch]$Prune,                              # remove live not in desired (Full)
-        # v1 parity (REQUIREMENTS 68.6 rows 24-25). Both are OPTIONAL and additive: a caller that
+        # v1 parity (PIM 68.6 rows 24-25). Both are OPTIONAL and additive: a caller that
         # passes neither gets exactly the old diff.
         #   -RemoveRows : rows explicitly marked Action=Remove. Each one removes EXACTLY the live
         #                 item whose key it produces -- a TARGETED removal, not a prune -- in every
@@ -365,7 +367,7 @@ function Resolve-PimEngineScope {
 
 # ---- default desired/live helpers -----------------------------------------
 function Get-PimCentralAdminEntityName {
-    # REQUIREMENTS 68.6 row 35: central admins imported from a managing tenant live in their OWN entity,
+    # PIM 68.6 row 35: central admins imported from a managing tenant live in their OWN entity,
     # separate from the managed tenant's Account-Definitions-Admins. Identical literal in PIM-Downlink.ps1
     # Invoke-PimDownlinkAdminApply (tests/Test-PimDownlink.ps1 asserts they match).
     'Account-Definitions-Admins-Central'
@@ -913,7 +915,7 @@ function Invoke-PimEngineScope {
     $p = Get-PimEngineProvider -Scope $Scope
     if (-not $p) { return [pscustomobject]@{ scope=$Scope; ok=$false; detail="no provider for scope '$Scope'" } }
 
-    # --- FEATURE GATE (REQUIREMENTS s29/s30) ----------------------------------
+    # --- FEATURE GATE (PIM s29/s30) ----------------------------------
     # A provider that maps to a CUSTOMIZABLE capability carries a `feature` key (a
     # PIM-FeatureCatalog key). When that feature is disabled (kill switch off) or
     # unlicensed for the active edition, the scope NO-OPs: no diff, no writes, no
@@ -1497,6 +1499,21 @@ function Invoke-PimEngineScope {
         foreach ($__w in @($__apHr.warnings)) { try { [void]$Context['__pimScopeWarnings'].Add("$__w") } catch { } }
     }
 
+    # DENY-ENDS-ACCESS-1: access whose extension a person denied is not given again (PIM-AccessEnd.ps1). In a plan too, so it is no drift.
+    $__accessEnd = @{ held = @(); unreadable = '' }
+    if (Get-Command Split-PimAccessEndCreates -ErrorAction SilentlyContinue) {
+        $__accessEnd = Split-PimAccessEndCreates -Scope $Scope -Entity "$($p.entity)" -Create @($diff.create) -Update @($diff.update) -WhatIf:$WhatIf
+        $diff = [pscustomobject]@{ create = @($__accessEnd.create); update = @($__accessEnd.update); remove = @($diff.remove); nochange = @($diff.nochange) }
+        foreach ($__h in @($__accessEnd.held)) {
+            $__hm = ("    [ended] {0} NOT given again: {1}" -f $__h.item.key, $__h.reason)
+            if (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue) { Write-PimLogOnce -Key "engine.ended|$Scope|$($__h.item.key)" -Message $__hm -ForegroundColor DarkYellow } else { Write-Host $__hm -ForegroundColor DarkYellow }
+        }
+        if ($__accessEnd.unreadable) {
+            $__um = "[engine] ${Scope}: the decisions about ended access could not be read after three tries ($($__accessEnd.unreadable)) -- $(@($__accessEnd.held).Count) time-limited access(es) were NOT given in this run; the next run tries again."
+            Write-Warning $__um; try { [void]$Context['__pimScopeWarnings'].Add($__um) } catch { }
+        }
+    }
+
     # Progress logging (the old engine logged every step; customers expect to see it).
     $tag = if ($WhatIf) { 'PLAN' } else { 'APPLY' }
     $__sum = ("[engine] {0,-20} {1} {2}  desired={3} live={4}  create={5} update={6} remove={7} nochange={8}" -f `
@@ -1543,6 +1560,7 @@ function Invoke-PimEngineScope {
             }
         } catch { Write-Verbose ("applied outcome of {0} not recorded: {1}" -f $oItem.key, $_.Exception.Message) }
     }
+    $global:PIM_SupportChangeRun = $null   # what Invardia support saved is read once, after this scope's rows (Test-PimEngineSupportChange)
     $do = {
         param($op,$item,$handlerName)
         $entity = if ($p.entity) { "$($p.entity)" } else { "$Scope" }
@@ -1562,12 +1580,41 @@ function Invoke-PimEngineScope {
             Write-Host ("    [s] {0} (skipped -- the scheduler lease was lost to another runner; that run applies it)" -f $item.key) -ForegroundColor DarkYellow
             return
         }
+        # PROGRESS-TICK-1: item n of the scope's changes -- every 3 minutes on the run's locks (the heartbeat) and in its log
+        if (-not $WhatIf -and (Get-Command Set-PimRunProgress -ErrorAction SilentlyContinue)) { $__prg.done++; [void](Set-PimRunProgress -Done $__prg.done -Total $__prg.total) }
+
+        # SUPPORT-CHANGE-SIGNED-1 point 6 -- a change that comes from a row the Invardia Support app saved itself: the engine verifies
+        # Invardia's signature over it first, in EVERY signed-request mode. Not verified = this change waits, the rest goes on.
+        if (-not $WhatIf -and (Get-Command Get-PimSupportChangeRun -ErrorAction SilentlyContinue)) {
+            $__scV = $null
+            try {
+                $__scSt = Get-PimSupportChangeRun
+                if ($__scSt.rows.Count -or $__scSt.error) {
+                    $__scRow = if ($op -eq 'Remove') { if ($item.PSObject.Properties['row'] -and $null -ne $item.row) { $item.row } elseif ($item.PSObject.Properties['live']) { $item.live } else { $null } } elseif ($item.PSObject.Properties['desired']) { $item.desired } else { $null }
+                    $__scV = Test-PimEngineSupportChange -Commit (Resolve-PimEngineChangeCommit -Entity $entity -Op $op -Row $__scRow) -Refs @(@(Get-PimEngineItemStoreRefs -Entity $entity -Row $__scRow) + @(Get-PimEngineItemDerivedOrigins -Row $__scRow))
+                }
+            } catch { $__scV = @{ ok = $false; reason = "the check could not run ($((("$($_.Exception.Message)") -split "`n")[0]))"; commitId = ''; new = $false } }
+            if ($__scV -and -not $__scV.ok) {
+                $script:__skipped++
+                Write-Host ("    [support-change] {0} {1}: waits, {2}" -f $op, $item.key, $__scV.reason) -ForegroundColor Red
+                & $watchAdd $op $item 'waiting' ("held: Invardia support saved this change, but PIM could not confirm it ($($__scV.reason)). Save it again in PIM Manager, or ask Invardia support to send it again.")
+                if ($__scV.new) { Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'refused' -ErrorMessage ("support change not confirmed (commit $($__scV.commitId)): $($__scV.reason)") }
+                return
+            }
+        }
         # framework §12.11f item 2 / PIM 100.144a -- SIGNED REQUESTS, right before the handler acts. Mode off (the default):
         # nothing is resolved, read or checked. OBSERVE: the change is applied as today; a commit that does not verify is
         # logged "would have refused: <reason>", carried on the change's audit row and counted. ENFORCE (only when set):
         # that change is held -- not applied -- with the reason. Plans (-WhatIf) are never checked.
         if (-not $WhatIf -and (Get-Command Test-PimEngineSignedRequest -ErrorAction SilentlyContinue)) {
             $__srState = Initialize-PimSignedRequestRun
+            # ENFORCE-SAFE-WAY-1 (3.1.97): the mode could not be read -- this change waits, the run goes on, nothing is judged
+            if ("$($__srState.mode)" -eq 'unreadable') {
+                $script:__skipped++; $__srState.held = 1 + [int]$__srState.held
+                Write-Host ("    [signed-request] {0} {1}: waits, {2}" -f $op, $item.key, (Get-PimSignedModeHeldText)) -ForegroundColor DarkYellow
+                & $watchAdd $op $item 'waiting' (Get-PimSignedModeHeldText)
+                return
+            }
             if ("$($__srState.mode)" -ne 'off') {
                 $__srRow = if ($op -eq 'Remove') { if ($item.PSObject.Properties['row'] -and $null -ne $item.row) { $item.row } elseif ($item.PSObject.Properties['live']) { $item.live } else { $null } } elseif ($item.PSObject.Properties['desired']) { $item.desired } else { $null }
                 $__srCommit = $null; try { $__srCommit = Resolve-PimEngineChangeCommit -Entity $entity -Op $op -Row $__srRow } catch { $__srCommit = $null }
@@ -1763,6 +1810,7 @@ function Invoke-PimEngineScope {
             catch { Write-Warning ("    [engine] could not classify the held item {0}: {1}" -f $__it.key, $_.Exception.Message) }
         }
     }
+    foreach ($__h in @($__accessEnd.held)) { & $watchAdd 'Create' $__h.item 'held' $__h.reason }   # a commit that waits for such a line is told why
     # 100.122 F6: every row that names a duplicated group / AU is a FAILURE ITEM the customer sees (never a silent skip,
     # never a create that fails later with another text). A plan (WhatIf) only shows it.
     foreach ($__dq in $__dupHeld) {
@@ -1780,6 +1828,7 @@ function Invoke-PimEngineScope {
             catch { Write-Warning ("    [engine] could not classify the held item {0}: {1}" -f $__dKey, $_.Exception.Message) }
         }
     }
+    $__prg = @{ done = 0L; total = [long](@($diff.create).Count + @($diff.update).Count + @($diff.remove).Count) }
     try {
         foreach ($i in $diff.create) { & $do 'Create' $i 'ApplyCreate' }
         foreach ($i in $diff.update) { & $do 'Update' $i 'ApplyUpdate' }
@@ -1936,6 +1985,7 @@ function Invoke-PimEngineScope {
         managedLive=$__managedLive                # drift read only: the live identities the engine matched to a definition
         create=$diff.create.Count; update=$diff.update.Count; remove=$diff.remove.Count; nochange=$diff.nochange.Count
         desiredCount=@($desired).Count; liveCount=@($live).Count   # PIM 100.72 (6): the run's key numbers (anomaly detection)
+        decisionsUnreadable=[bool]$__accessEnd.unreadable; endedHeld=@($__accessEnd.held).Count   # DENY-ENDS-ACCESS-1
         ledgerUnreadable=[bool]$__ledgerUnreadable                 # PIM 100.72 (4): telemetry, not a guard -- the tick marks the run 'warning'
         applied=$script:__applied; skipped=$script:__skipped; errors=$script:__errors; plan=$plan.ToArray(); ok=($script:__errors -eq 0)
         disableAborted=$script:__disableAborted
@@ -2121,7 +2171,7 @@ function Get-PimEngineQueueChanges {
 }
 
 function Invoke-PimEngineDiscoverySweep {
-    # End-of-run discovery sweep (REQUIREMENTS §8): enumerate Azure scopes + Power BI
+    # End-of-run discovery sweep (§8): enumerate Azure scopes + Power BI
     # workspaces (LIVE, best-effort), reconcile against the existing definitions, and run
     # each reconcile plan through the per-resource-type AUTO-CREATE policy
     # ($global:PIM_DiscoveryAutoCreate; default 'flag' for every type). Emits
@@ -2134,7 +2184,7 @@ function Invoke-PimEngineDiscoverySweep {
     [CmdletBinding()]
     param([switch]$WhatIf, [string]$ConnectionString)
     if (-not (Get-Command Resolve-PimDiscoveryPolicyPlan -ErrorAction SilentlyContinue)) { return }
-    # --- FEATURE GATE (REQUIREMENTS s29) -- discovery sweep is an advanced feature.
+    # --- FEATURE GATE (PIM s29) -- discovery sweep is an advanced feature.
     # Disabled/unlicensed => the whole sweep no-ops (no enumeration, no auto-create).
     if ((Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue) -and -not (Test-PimFeatureAvailable -Key 'discovery.sweep')) {
         return
@@ -2313,6 +2363,13 @@ function Invoke-PimEngine {
     # ADOPT-BY-NAME-SQUAT: the adopted-group record is read fresh for every run (an administrator may have adopted a group
     # in the Manager since the last one; the scheduler process lives across runs).
     $global:PIM_GroupPinState = $null
+    # a run without an id reads the sign-in proof setting once, here at its start (a run with one: Initialize-PimSignedRequestRun)
+    if (-not "$($global:PIM_JobCorrelationId)".Trim()) { $global:PIM_SignedRequestRun = $null }
+    # MODE-CHANGED-OUTSIDE-1 (3.1.97): once per run, before anything is planned; never a plan
+    if (-not $WhatIf -and (Get-Command Invoke-PimSignedModeWatch -ErrorAction SilentlyContinue)) {
+        $__mwRun = "$($global:PIM_JobCorrelationId)".Trim()
+        if (-not $__mwRun -or $__mwRun -ne "$script:PimSignedModeWatchRun") { $script:PimSignedModeWatchRun = $__mwRun; [void](Invoke-PimSignedModeWatch) }
+    }
     if ($FromQueue -and -not $PSBoundParameters.ContainsKey('Changes')) { $Changes = Get-PimEngineQueueChanges }
     $useChanges = ($FromQueue -or $PSBoundParameters.ContainsKey('Changes'))
     $common = @{ Mode = $Mode; WhatIf = $WhatIf; Prune = $Prune; Context = $Context }
@@ -2384,7 +2441,7 @@ function Invoke-PimEngine {
         }
         # STALL-1: the scope this run starts now, on its locks -- a stall report then names the step exactly as this job's
         # OK report lists it in StepsOk (PIM-JobLanes.ps1 Set-PimRunCurrentScope; a no-op outside a tick, never a stop)
-        if (-not $WhatIf -and (Get-Command Set-PimRunCurrentScope -ErrorAction SilentlyContinue)) { [void](Set-PimRunCurrentScope -Scope "$s") }
+        if (-not $WhatIf -and (Get-Command Set-PimRunCurrentScope -ErrorAction SilentlyContinue)) { [void](Set-PimRunCurrentScope -Scope "$s" -Done $__iScope -Total $__nScopes) }
         # TELEMETRY-SAME-1 (3.1.70): when the scope started and how long it took -- the run record's stepTimes (Get-PimEngineRunSteps
         # -> Add-PimRunStepFields), which the heartbeat sends as LastRun.steps. Additive keys only; a stamp that fails is skipped.
         $__scStart = [datetime]::UtcNow
@@ -2403,7 +2460,10 @@ function Invoke-PimEngine {
         # §70.22: a scheduler tick sets this so committed queue actions (TAP re-issue, revoke) are applied between the
         # scopes of a long multi-scope run instead of after it. Never on the last scope, never in a plan; output discarded.
         if ($__iScope -lt $__nScopes -and -not $WhatIf -and $global:PIM_BetweenScopesHook -is [scriptblock]) {
+            # this run's signed-request state (its mode, what it held, its log lines) is its own: put away, and back afterwards
+            $__srRun = $global:PIM_SignedRequestRun; $global:PIM_SignedRequestRun = $null
             try { $null = @(& $global:PIM_BetweenScopesHook) } catch { Write-Verbose "between-scopes hook: $($_.Exception.Message)" }
+            finally { $global:PIM_SignedRequestRun = $__srRun }
         }
     }
     # ADMIN-DELETE-ORDER: a delete still held here (AdminMembers was not checked / did not run) is made now -- never dropped.

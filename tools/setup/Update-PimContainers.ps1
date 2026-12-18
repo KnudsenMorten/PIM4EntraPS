@@ -5,7 +5,7 @@
 .DESCRIPTION
     One image (pim-manager:<tag>) runs every worker. This builds a new tag in ACR (unless
     -SkipBuild) and rolls each container app to it over ARM REST (read-modify-write of the app
-    template -- no az CLI, REQUIREMENTS 100.41), which creates a NEW REVISION and shifts traffic
+    template -- no az CLI, PIM 100.41), which creates a NEW REVISION and shifts traffic
     with no downtime (min-1 replica). Apps pull via their AcrPull managed identity, so no registry
     creds are needed at update time. -SubscriptionId (or PIM_SUBSCRIPTION_ID) is required.
 
@@ -66,7 +66,7 @@ param(
     # reactivate would have produced. So: reactivate when the revision survives (cheaper, keeps
     # the revision history honest), fall back to the image when it does not.
     [string]$RollbackImage,
-    # 3.1.71 review K1: WHO pins the traffic on a -Rollback -- written into the pim-rollback-pin marker tag. The setup passes
+    # WHO pins the traffic on a -Rollback -- written into the pim-rollback-pin marker tag. The setup passes
     # 'setup', the updater 'update', the sync 'sync'; a person running this by hand is 'operator' (the default).
     [ValidateSet('operator', 'setup', 'update', 'sync')][string]$RollbackBy = 'operator',
     [switch]$SkipSmoke,   # opt OUT of the post-deploy GUI smoke gate (NOT recommended)
@@ -114,8 +114,8 @@ param(
 
     # 🔴 EVERY az CALL IN THIS SCRIPT USED TO RUN AGAINST THE AMBIENT DEFAULT CONTEXT, and this is
     # the script that WRITES. On a machine logged into more than one directory the default is a
-    # coin flip -- on the build host it is frequently a DIFFERENT COMPANY'S subscription (CLAUDE.md: "often
-    # the DEFAULT context"), which is how `az containerapp update` could be aimed at somebody
+    # coin flip -- on the build host it is frequently a DIFFERENT COMPANY'S subscription (often
+    # the DEFAULT context), which is how `az containerapp update` could be aimed at somebody
     # else's tenant by an operator who passed exactly the right -ResourceGroup and -AcrName.
     # Same family as SEC-12 and the TEST-09 drift gate: an ambient identity standing in for an
     # explicit one. Every invocation below is scoped with @subArgs.
@@ -187,7 +187,7 @@ $script:PimBaselineTagName = 'pim-policy-baseline'
 
 function Get-PimShippedBaseline {
     # What the image ABOUT TO BE ROLLED wants, read from the tree it is built from.
-    # 🪤 Honest limitation, stated where it is relied on: with -SkipBuild and an arbitrary older
+    # With -SkipBuild and an arbitrary older
     # -ImageTag the local tree is NOT necessarily that image's content, so the comparison is
     # "what this tree would ship" vs "what the target last recorded". In every normal path the
     # image was just built from this tree in the same run, which is when the gate matters.
@@ -447,7 +447,7 @@ function Invoke-ManagerSmokeGate {
     # TEST-05: -AsReleaseGate makes a self-skip a FAILURE. On a DEPLOY there is no such
     # thing as "the gate couldn't run, carry on": without an Easy Auth audience the smoke
     # used to skip the whole live-HTTP layer and still exit 0, so the two assertions
-    # CLAUDE.md §7a names as the gate (GET / = 200, /api/active-assignments = 200) had
+    # that are the gate (GET / = 200, /api/active-assignments = 200) had
     # never actually been enforced on a deploy. Ad-hoc runs keep the honest skip.
     # Hand the gate everything this script already knows. -ResourceGroup in particular was the
     # difference between "the gate ran" and "the gate could not find the app": the smoke's own
@@ -658,7 +658,7 @@ if ($Rollback -or "$RollbackImage".Trim()) {   # §53.6: EITHER anchor puts us i
             catch { throw "Update-PimContainers: revision activate FAILED ($($_.Exception.Message)) for $app -> $rev." }
             # `ingress traffic set --revision-weight <rev>=100`: read-modify-write of configuration.ingress.traffic.
             # Best-effort, as before (single-revision mode serves the active revision anyway).
-            # FIXED 2026-11-26 (3.1.71 review K1): the SAME write adds the rollback pin MARKER, the tag
+            # the SAME write adds the rollback pin MARKER, the tag
             #   pim-rollback-pin = <the app's latestRevisionName at pin time>|<utc>|<who: -RollbackBy>
             # (format: engine/_shared/PIM-RevisionMode.ps1 New-PimRollbackPinTagValue). The revision check honours the
             # pin only while that tag names the CURRENT latest revision; the next roll (a new revision) releases it.
@@ -913,7 +913,7 @@ if ($script:PimShippedBaseline -and $script:PimShippedBaseline.count -gt 0) {
     elseif ($verdict.changed -and -not $verdict.allowed) {
         throw ("Update-PimContainers: REFUSING TO ROLL -- $($verdict.reason). " +
                "Rolling this image changes what the engine WANTS, not just how it works: within one tick interval it " +
-               "will start converging every managed scope onto the new baseline (BUG-55 -- this is how 217 of 325 " +
+               "will start converging every managed scope onto the new baseline (this is how 217 of 325 " +
                "production group policies were rewritten overnight). " +
                "If that is the point of this deploy, re-run with -AcceptBaselineChange. If it is NOT, the templates in " +
                "your tree differ from the deployed baseline and you should find out why before shipping. " +
@@ -943,8 +943,8 @@ if ($script:PimShippedBaseline -and $script:PimShippedBaseline.count -gt 0) {
 # running hash therefore never equalled the pulled one, GuiUpdateRequired was always True, and every
 # host-side update rebuilt an identical image. The file set is now defined ONCE
 # (Get-PimSolutionContentHash, PIM-UpdateLifecycle.ps1) and all three call it: agreement by construction.
-# 🪤 With -SkipBuild and an OLDER -ImageTag the local tree is not that image's content (the same honest
-# limitation as the baseline gate above); the detector still compares VERSION as well, so an older image
+# 🪤 With -SkipBuild and an OLDER -ImageTag the local tree is not that image's content (as at the
+# baseline gate above); the detector still compares VERSION as well, so an older image
 # with a newer tree's hash is re-rolled on version, never skipped.
 # 🔴 THE BUG-55 POLICY-BASELINE GATE COULD NEVER RUN. It is guarded by
 # `Get-Command Get-PimPolicyBaselineFingerprint`, defined in PIM-PolicyBaseline.ps1, which this

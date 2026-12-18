@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SECAUDIT-1a 4a (framework, owner-decided; PIM REQUIREMENTS 104.8 / 104.9) -- the DATABASE JOB's half: "remove, then prove,
+    SECAUDIT-1a 4a (framework, owner-decided; PIM 104.8 / 104.9) -- the DATABASE JOB's half: "remove, then prove,
     else restore". The Invardia Support app's LEGACY standing db_owner is taken away, then ONE just-in-time add + take-back is
     proved through the SAME signed procedures the support SQL access job uses; if any proof step fails, exactly what was
     removed is put back. Loaded ONLY by tools\pim-engine\dbinit-job-entry.ps1 (the in-network database job, its identity in

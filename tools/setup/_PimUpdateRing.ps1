@@ -47,7 +47,7 @@ $script:PimUpdateRingHere = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Pa
 $script:PimUpdateRingShared = Join-Path (Split-Path -Parent (Split-Path -Parent $script:PimUpdateRingHere)) 'engine\_shared'
 . (Join-Path $script:PimUpdateRingShared 'PIM-UpdateSource.ps1')        # Get-PimUnsignedUpdateSourceRemovedReason (UPDATE-SIGNED-ONLY-1)
 . (Join-Path $script:PimUpdateRingShared 'PIM-ArmContainerApps.ps1')    # Set-PimAcaJobEnvValue (ARM read-modify-write)
-# BUG-297 (REQUIREMENTS 100.25 / 100.38, 2026-10-09): the licence functions -- loaded HERE, AT FILE SCOPE, ALWAYS. Get-PimEnvironmentEdition
+# BUG-297 (PIM 100.25 / 100.38, 2026-10-09): the licence functions -- loaded HERE, AT FILE SCOPE, ALWAYS. Get-PimEnvironmentEdition
 # loaded PIM-License.ps1 only "if Get-PimLicense is not loaded yet", INSIDE the function. When a PARENT script had already
 # loaded it, nothing was loaded and the parent's Get-PimLicense ran in THIS script, where its $script: trusted signing
 # certificates do not exist -- every stored licence read Invalid and a Pro environment read 'community' (the 71.32 /
@@ -158,7 +158,7 @@ function Resolve-PimUpdateRingSetting {
                'REFUSING to guess one -- pass -UpdateRing explicitly.')
     }
     return [pscustomobject]@{ ring = $Requested; source = 'default'; changed = $true
-        message = "no ring on this updater -- a new install gets ring $Requested (framework INSTALL-1 point 4; internal and test environments pass -UpdateRing 0-2)" }
+        message = "no ring on this updater -- a new install gets ring $Requested (internal and test environments pass -UpdateRing 0-2)" }
 }
 
 function Resolve-PimUpdateRingSourceTemplate {
@@ -174,7 +174,7 @@ function Resolve-PimUpdateRingSourceTemplate {
     elseif ("$Existing".Trim()) { $url = "$Existing".Trim(); $origin = 'kept from the existing updater' }
     if (-not $url) {
         throw ("REFUSING to deploy an updater with a ring but NO SOURCE. The in-cloud updater takes its ring's version only " +
-               "from Invardia's signed release (UPDATE-SIGNED-ONLY-1); without a source nothing controls what this environment " +
+               "from Invardia's signed release; without a source nothing controls what this environment " +
                "takes. Re-run tools/setup/Deploy-PimUpdateJob.ps1 with -UpdateSource Invardia (Pro) or InvardiaCommunity (Community).")
     }
     if ($url -notmatch '^https://') { throw "Resolve-PimUpdateRingSourceTemplate: the source template must be https:// ($origin)." }
@@ -382,7 +382,7 @@ function Get-PimRingApprovedVersion {
 
 function Get-PimUpdateSourceReport {
     <#
-      INSTALL-FIX (REQUIREMENTS 100.25 item 2, 2026-10-09): what the updater install prints about the version source.
+      INSTALL-FIX (PIM 100.25 item 2, 2026-10-09): what the updater install prints about the version source.
       An updater fed by INVARDIA (PIM_UPDATE_SOURCE=invardia / invardia-community, or Invardia's address --
       Test-PimInvardiaUpdateSource): Invardia's signed manifest per ring decides; line "update source: Invardia (ring N)",
       level ok.
@@ -921,12 +921,14 @@ function Merge-PimDbInitPrincipals {
       is set on the one merged in (a different role list counts as a change).
     #>
     param([AllowEmptyString()][string]$Json, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$AppId, [string[]]$Roles = @())
-    $list = New-Object System.Collections.Generic.List[object]
+    $list = [System.Collections.Generic.List[object]]::new(); $pruned = $false
     if ("$Json".Trim()) {
         $parsed = $null
         try { $parsed = ("$Json" | ConvertFrom-Json) } catch { throw "Merge-PimDbInitPrincipals: PIM_DBINIT_PRINCIPALS is not valid JSON -- refusing to overwrite it: $($_.Exception.Message)" }
         foreach ($p in @($parsed)) {
             if ($p -and "$($p.name)".Trim()) {
+                # UPDATER-OLD-USER-OWNER-1 (3.1.97): id-pim-updater takes the place of the old updater user, which the job would make again
+                if ($Name -ieq 'id-pim-updater' -and "$($p.name)".Trim() -ieq 'ca-pim-update') { $pruned = $true; continue }
                 $e = [ordered]@{ name = "$($p.name)"; appId = "$($p.appId)" }
                 $pr = @($p.roles | Where-Object { "$_".Trim() } | ForEach-Object { "$_" })
                 if ($pr.Count) { $e['roles'] = $pr }
@@ -939,7 +941,7 @@ function Merge-PimDbInitPrincipals {
     $changed = $true
     $hit = @($list | Where-Object { "$($_.name)" -ieq $Name })
     $sameRoles = { param($e) $have = @(if ($e.Contains('roles')) { $e['roles'] }); (@($have | Sort-Object) -join ',') -eq (@($want | Sort-Object) -join ',') }
-    if ($hit.Count -and "$($hit[0].appId)" -ieq $AppId -and (-not $want.Count -or (& $sameRoles $hit[0]))) { $changed = $false }
+    if ($hit.Count -and "$($hit[0].appId)" -ieq $AppId -and (-not $want.Count -or (& $sameRoles $hit[0]))) { $changed = $pruned }
     elseif ($hit.Count) { $hit[0].appId = $AppId; if ($want.Count) { $hit[0]['roles'] = $want } }
     else { $e = [ordered]@{ name = $Name; appId = $AppId }; if ($want.Count) { $e['roles'] = $want }; [void]$list.Add($e) }
     $out = ConvertTo-Json -Compress -Depth 5 -InputObject @($list.ToArray())

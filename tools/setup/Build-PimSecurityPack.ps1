@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build PIM Manager's CISO / security review pack (framework REQUIREMENTS 12.10 SECURITY-PACK-1) and hand it over to
+    Build PIM Manager's CISO / security review pack (framework 12.10 SECURITY-PACK-1) and hand it over to
     Invardia: security-pack.json + security-pack.md + a print-designed security-pack.html.
 
 .DESCRIPTION
@@ -111,6 +111,23 @@ function ConvertTo-PimSpHtmlBlock([string]$md) {
     return $out.ToString()
 }
 
+# SECURITY-PACK-1 content 1 (3.1.99): the drawings of chapter 1. They are SVG files next to the JSON (docs\security-pack\diagram-*.svg),
+# drawn into the HTML (so into the PDF) and linked from the Markdown. NOT a field of security-pack.json: Invardia's import refuses a
+# field it does not know.
+$script:PimSpDiagrams = @(
+    @{ chapter = 'architecture'; file = 'diagram-components.svg'; title = 'The parts of PIM Manager and what they connect to' }
+    @{ chapter = 'architecture'; file = 'diagram-network.svg';    title = 'The three network options' }
+)
+function Read-PimSpDiagram([string]$Dir, [string]$File) {
+    # The SVG text. Refused: missing, not an SVG, or one that carries code or loads something (the pack is one closed document).
+    $p = Join-Path $Dir $File
+    if (-not (Test-Path -LiteralPath $p)) { throw "the security pack's drawing $File is missing in $Dir" }
+    $s = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8).Trim()
+    if ($s -notmatch '^<svg\b' -or $s -notmatch '</svg>$') { throw "$File is not an SVG drawing" }
+    if ($s -match '(?i)<script|<foreignObject|\bon\w+\s*=|(?:href|src)\s*=|url\((?!#)') { throw "$File carries code or loads something from outside -- refused" }
+    return $s
+}
+
 function ConvertTo-PimSpMdCell([string]$s) { return ("$s" -replace '\|', '\|' -replace "`r?`n", ' ') }
 
 function ConvertTo-PimSecurityPackMarkdown {
@@ -132,6 +149,9 @@ function ConvertTo-PimSecurityPackMarkdown {
         [void]$sb.AppendLine('')
         [void]$sb.AppendLine(("$($c.body)").TrimEnd())
         [void]$sb.AppendLine('')
+        foreach ($d in @($script:PimSpDiagrams | Where-Object { $_.chapter -eq "$($c.id)" })) {
+            [void]$sb.AppendLine("**$($d.title)**"); [void]$sb.AppendLine(''); [void]$sb.AppendLine("![$($d.title)]($($d.file))"); [void]$sb.AppendLine('')
+        }
         foreach ($t in @($c.tables)) {
             if (-not $t) { continue }
             # DOC-NAMES-1 point 6 (framework, Invardia 2026-11-20): the ONE naming table (id 'names') sits between markers, so a
@@ -184,6 +204,7 @@ h1 { font-size:30px; margin:0 0 8px; } h2 { font-size:21px; margin:32px 0 10px; 
 table { border-collapse:collapse; width:100%; font-size:12.5px; }
 th, td { border:1px solid var(--line); padding:5px 7px; text-align:left; vertical-align:top; }
 th { background:var(--soft); }
+figure { margin:14px 0 20px; } figure svg { width:100%; height:auto; border:1px solid var(--line); border-radius:6px; } figcaption { font-weight:600; font-size:12.5px; padding:4px 0; }
 caption { text-align:left; font-weight:600; padding:4px 0; }
 footer { color:var(--muted); font-size:12px; border-top:1px solid var(--line); margin-top:32px; padding-top:10px; }
 @page { size:A4; margin:18mm 14mm 18mm 14mm;
@@ -196,7 +217,7 @@ footer { color:var(--muted); font-size:12px; border-top:1px solid var(--line); m
   .cover { min-height:250mm; page-break-after:always; border:none; }
   .toc { page-break-after:always; }
   h2 { page-break-before:always; border-top:none; } h2, h3 { page-break-after:avoid; }
-  table { font-size:8.5pt; } tr, .note { page-break-inside:avoid; } .tablewrap { overflow:visible; }
+  table { font-size:8.5pt; } tr, .note { page-break-inside:avoid; } figure { page-break-inside:avoid; } .tablewrap { overflow:visible; }
   a { color:inherit; text-decoration:none; }
 }
 </style>
@@ -219,6 +240,10 @@ footer { color:var(--muted); font-size:12px; border-top:1px solid var(--line); m
     foreach ($c in @($Pack.chapters)) {
         [void]$sb.Append("<section id=`"$(& $h $c.id)`">`n<h2>$(& $h $c.number). $(& $h $c.title)</h2>`n")
         [void]$sb.Append((ConvertTo-PimSpHtmlBlock $c.body))
+        foreach ($d in @($script:PimSpDiagrams | Where-Object { $_.chapter -eq "$($c.id)" })) {
+            $svg = (Read-PimSpDiagram -Dir $SourceDir -File $d.file) -replace "`r`n", "`n" -replace 'url\(#a\)', "url(#$([IO.Path]::GetFileNameWithoutExtension($d.file))-a)" -replace '<marker id="a"', "<marker id=`"$([IO.Path]::GetFileNameWithoutExtension($d.file))-a`""
+            [void]$sb.Append("<figure><figcaption>$(& $h $d.title)</figcaption>`n$svg</figure>`n")
+        }
         foreach ($t in @($c.tables)) {
             if (-not $t) { continue }
             [void]$sb.Append("<div class=`"tablewrap`"$(if ("$($t.id)" -eq 'names') { ' id="names"' })><table>")
@@ -263,6 +288,7 @@ if (-not $NoHandover) {
     [IO.File]::WriteAllText((Join-Path $OutDir 'security-pack.json'), $outJson, $utf8)
     [IO.File]::WriteAllText((Join-Path $OutDir 'security-pack.md'), $md, $utf8)
     [IO.File]::WriteAllText((Join-Path $OutDir 'security-pack.html'), $html, $utf8)
+    foreach ($d in $script:PimSpDiagrams) { [IO.File]::WriteAllText((Join-Path $OutDir $d.file), (Read-PimSpDiagram -Dir $SourceDir -File $d.file) + "`n", $utf8) }   # the Markdown links them
     # 100.30: the folder's ONE SHA256SUMS.txt over EVERY file in it (settings docs + setup catalog share the folder).
     . (Join-Path $PSScriptRoot '_PimHandoverSums.ps1')
     [void](Write-PimHandoverSums -Dir $OutDir)

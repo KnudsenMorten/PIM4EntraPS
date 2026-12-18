@@ -37,6 +37,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Send-PimJobAlertCounted -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailCount.ps1') }   # MAIL-COUNT-TRUE-1
 
 $script:PimDriftSnapshotJobType   = 'drift-snapshot'
 $script:PimDriftSnapshotCacheKind = 'drift'
@@ -934,6 +935,7 @@ function Invoke-PimDriftSnapshotJob {
         }
         $__due = Test-PimDriftAlertDue -Cadence $__cad -LastMailUtc $__last -NowUtc $NowUtc
         if (-not $__settling -and -not $__due) { Write-Host ("[$type] drift found; the $__cad drift mail was last sent {0} -- the next one waits for the cadence" -f $__last) -ForegroundColor DarkGray }
+        $driftMail = $null
         if (-not $__settling -and $__due) { try {
             # PIM 100.105: the alert table's rows -- the tenant differs from what PIM Manager defines; one row per item
             # (kind = missing / changed / extra / warning, name = area and item). $title / $detail stay as they were.
@@ -946,8 +948,10 @@ function Invoke-PimDriftSnapshotJob {
                 [void](Send-PimManagerAlert -Event 'drift' -Title $title -Detail $detail -LinkTab 'drift' -DebounceMinutes 0 @am)
             } elseif (Get-Command Send-PimJobAlertViaNotify -ErrorAction SilentlyContinue) {
                 $am = @{}; if (Get-Command Get-PimAlertMailArgs -ErrorAction SilentlyContinue) { $am = Get-PimAlertMailArgs -Command 'Send-PimJobAlertViaNotify' @__words }
-                [void](Send-PimJobAlertViaNotify -Event 'drift' -Title $title -Detail $detail -LinkTab 'drift' -DebounceMinutes 0 @am)
+                $driftMail = Send-PimJobAlertCounted -Alert (@{ Event = 'drift'; Title = $title; Detail = $detail; LinkTab = 'drift'; DebounceMinutes = 0 } + $am)
             }
+            # MAIL-COUNT-TRUE-1: refused for everybody = not mailed: the cadence does not start, the next drift run mails it
+            if ($null -ne $driftMail -and $driftMail.failed -and -not $driftMail.sent) { throw "the mail was refused: $($driftMail.reason)" }
             if (Get-Command Set-PimSetting -ErrorAction SilentlyContinue) { Set-PimSetting -Name 'DriftAlertState' -Value ([pscustomobject]@{ lastMailUtc = $NowUtc.ToUniversalTime().ToString('o'); cadence = $__cad; total = $mailTotal }) }
         } catch { Write-Warning "[$type] the drift alert could not be raised: $($_.Exception.Message)" }
             # OPEN-17 / framework 8.19: the same finding for Invardia (pim.drift.found, warning), at the same point and cadence as
@@ -981,6 +985,7 @@ function Invoke-PimDriftSnapshotJob {
         $out | Add-Member -NotePropertyName 'warningSummary' -NotePropertyValue ("drift partial: $heldTxt") -Force
         $out.detail = "$($out.detail) | not every area was checked: $heldTxt"
     }
+    if ($null -ne $driftMail) { $out = Complete-PimJobMailResult -Job "$type" -WarnOnly -Count $driftMail -Result $out }
     return $out
 }
 

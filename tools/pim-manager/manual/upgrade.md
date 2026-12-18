@@ -11,7 +11,8 @@ Every mail subject now starts with the environment's name and, when it matters, 
 ## Strict mode
 
 The first version with Strict mode only records the engine's fingerprint. Strict starts at the **next** update that
-changes the engine, for 24 hours (see [Guards and Strict mode](guards)).
+changes the engine, for 24 hours. It only warns; the limits stay as you set them (see
+[Guards and Strict mode](guards)).
 
 ## Install names
 

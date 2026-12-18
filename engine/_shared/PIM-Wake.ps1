@@ -28,6 +28,12 @@ function Get-PimWakeQueueName { return 'pim-wake' }
 function Get-PimWakeJobName { return 'caj-pim-wake' }
 function Get-PimWakeSettingName { return 'WakeQueue' }
 function Get-PimWakeMaxAgeMinutes { return 15 }
+function Get-PimEngineStartsWithin {
+    <# PURE. LITERAL. ENGINE-START-EXPLAINED-1: THE ONE text for how soon the engine starts after a change or Run now. The queue starts it within a
+       minute (Azure looks at the queue every 30 s); without it, or when the message is lost, the schedule starts it every 5 minutes. The page
+       carries the same words once (PIM_ENGINE_STARTS in pim-manager.html; tests/Test-PimWake.ps1 compares the two). #>
+    return 'usually within a minute, at most about 5 minutes'
+}
 function Get-PimWakeAcaApiVersion { return '2025-01-01' }   # the first Container Apps jobs api that takes an identity on a scale rule
 function Get-PimWakeEntryPath { return '/app/PIM4EntraPS/tools/pim-engine/wake-job-entry.ps1' }
 function Get-PimWakeAllowList {
@@ -343,6 +349,10 @@ function Get-PimWakeJobDrift {
     if ("$(Get-PimWakeField $cfg 'triggerType')" -ne 'Event') { $why.Add("trigger $(Get-PimWakeField $cfg 'triggerType') -> Event") }
     if ("$(Get-PimWakeField $c0 'image')" -ne "$($want.image)") { $why.Add("image -> $($want.image)") }
     if ((@(Get-PimWakeField $c0 'args') -join ' ') -ne (@($want.args) -join ' ')) { $why.Add('entry -> the wake entry') }
+    # ENGINE-SIZE-1: it runs the engine, so it has the engine's size -- compared as numbers ('2Gi' = '2.0Gi')
+    $sz = { param($r) $c = 0.0; $m = 0.0; $iv = [Globalization.CultureInfo]::InvariantCulture; [void][double]::TryParse("$(Get-PimWakeField $r 'cpu')", [Globalization.NumberStyles]::Float, $iv, [ref]$c); [void][double]::TryParse(("$(Get-PimWakeField $r 'memory')" -replace '(?i)\s*gi$', ''), [Globalization.NumberStyles]::Float, $iv, [ref]$m); '{0}/{1}' -f $c.ToString($iv), $m.ToString($iv) }
+    $szHave = & $sz (Get-PimWakeField $c0 'resources'); $szWant = & $sz $want.resources
+    if ($szHave -ne $szWant) { $why.Add("size $szHave -> $szWant (the engine's)") }
     $rule = @(Get-PimWakeField (Get-PimWakeField (Get-PimWakeField $cfg 'eventTriggerConfig') 'scale') 'rules')[0]
     $md = Get-PimWakeField $rule 'metadata'
     $wr = $Spec.resource.properties.configuration.eventTriggerConfig.scale.rules[0]
@@ -386,7 +396,8 @@ function Invoke-PimWakeConverge {
     $add = { param($id, $level, $text) $lines.Add([pscustomobject]@{ id = $id; level = $level; text = $text }) }
     $get = { param($p) try { & $Arm 'GET' $p $null } catch { $null } }
     $state = 'unknown'; $rights = 'unknown'; $acct = ''; $jobImage = ''
-    $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+    # never $rg: a caller's script block (-BeforeWrite) runs below this function and would read THIS value where it means the group's name
+    $rgIdPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
     $aca = "api-version=$(Get-PimWakeAcaApiVersion)"; $st = 'api-version=2023-01-01'; $az = 'api-version=2022-04-01'
     $jn = Get-PimWakeJobName; $qn = Get-PimWakeQueueName
     $finish = {
@@ -396,16 +407,16 @@ function Invoke-PimWakeConverge {
     }
     try {
         # ---- 1. the engine job -------------------------------------------------------------------------------------------
-        $eng = & $get "$rg/providers/Microsoft.App/jobs/$EngineJob`?$aca"
+        $eng = & $get "$rgIdPath/providers/Microsoft.App/jobs/$EngineJob`?$aca"
         if (-not $eng) { & $add 'wake' 'warn' "wake: the engine job '$EngineJob' could not be read -- the wake queue and job were not converged (Commit / Run now wait for the next scheduled start)"; $state = 'missing'; return (& $finish) }
         # ---- 2. the storage account --------------------------------------------------------------------------------------
         $acct = "$StorageAccount".Trim()
         if (-not $acct -and "$AsBuiltJob".Trim()) {
-            $ab = & $get "$rg/providers/Microsoft.App/jobs/$("$AsBuiltJob".Trim())`?$aca"
+            $ab = & $get "$rgIdPath/providers/Microsoft.App/jobs/$("$AsBuiltJob".Trim())`?$aca"
             foreach ($c in @(Get-PimWakeField (Get-PimWakeField (Get-PimWakeField $ab 'properties') 'template') 'containers')) { foreach ($e in @(Get-PimWakeField $c 'env')) { if ("$(Get-PimWakeField $e 'name')" -eq 'PIM_ASBUILT_STORAGE') { $acct = "$(Get-PimWakeField $e 'value')".Trim() } } }
         }
         if (-not (Test-PimWakeStorageAccountName $acct)) { $acct = Get-PimWakeDefaultStorageAccountName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
-        $saPath = "$rg/providers/Microsoft.Storage/storageAccounts/$acct"
+        $saPath = "$rgIdPath/providers/Microsoft.Storage/storageAccounts/$acct"
         $sa = & $get "$saPath`?$st"
         if (-not $sa) { & $add 'wake-storage' 'warn' "wake: the storage account $acct does not exist yet (the as-built step creates it) -- the wake queue waits for it"; $state = 'missing'; return (& $finish) }
         if ((Get-PimWakeField (Get-PimWakeField $sa 'properties') 'allowSharedKeyAccess') -ne $false) { & $add 'wake-storage' 'warn' "wake: the storage account $acct allows shared-key access -- the wake queue is created only on an Entra-only account (the as-built step hardens it)"; $state = 'missing'; return (& $finish) }
@@ -421,7 +432,7 @@ function Invoke-PimWakeConverge {
         # ---- 4. the job --------------------------------------------------------------------------------------------------
         $spec = Get-PimWakeJobSpec -EngineJob $eng -StorageAccount $acct -Image $Image
         if (-not $spec.ok) { & $add 'wake-job' 'warn' "wake: job $jn not converged -- $($spec.reason); Commit / Run now wait for the next scheduled start"; $state = 'missing'; return (& $finish) }
-        $job = & $get "$rg/providers/Microsoft.App/jobs/$jn`?$aca"
+        $job = & $get "$rgIdPath/providers/Microsoft.App/jobs/$jn`?$aca"
         $why = if ($job) { @(Get-PimWakeJobDrift -Job $job -Spec $spec) } else { @() }
         if (-not $job -or $why.Count) {
             $body = $spec.resource
@@ -429,9 +440,9 @@ function Invoke-PimWakeConverge {
                 try { $body = & $BeforeWrite $jn $spec.resource }
                 catch { & $add 'wake-job' 'warn' "wake: job $jn not updated -- $((("$($_.Exception.Message)") -split "`n")[0])"; $state = 'missing'; return (& $finish) }
             }
-            try { [void](& $Arm 'PUT' "$rg/providers/Microsoft.App/jobs/$jn`?$aca" $body) }
+            try { [void](& $Arm 'PUT' "$rgIdPath/providers/Microsoft.App/jobs/$jn`?$aca" $body) }
             catch { & $add 'wake-job' 'warn' "wake: job $jn not $(if ($job) { 'updated' } else { 'created' }): $((("$($_.Exception.Message)") -split "`n")[0]) -- the next run retries"; $state = 'missing'; return (& $finish) }
-            $back = & $get "$rg/providers/Microsoft.App/jobs/$jn`?$aca"
+            $back = & $get "$rgIdPath/providers/Microsoft.App/jobs/$jn`?$aca"
             $left = if ($back) { @(Get-PimWakeJobDrift -Job $back -Spec $spec) } else { @('not readable') }
             if ($left.Count) { & $add 'wake-job' 'warn' "wake: job $jn written but does not read back as planned ($($left -join '; ')) -- the next run retries"; $state = 'missing'; return (& $finish) }
             & $add 'wake-job' 'changed' "wake: job $jn $(if ($job) { "updated ($($why -join '; '))" } else { 'created' }) -- event trigger on $acct/$qn, image $($spec.image), as the engine identity; read back"
@@ -439,7 +450,7 @@ function Invoke-PimWakeConverge {
         $jobImage = "$($spec.image)"; $state = 'ok'
         # ---- 5. the rights on the wake queue ONLY ------------------------------------------------------------------------
         $ids = Get-PimWakeRoleIds
-        $mgr = & $get "$rg/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2025-01-01"
+        $mgr = & $get "$rgIdPath/providers/Microsoft.App/containerApps/$ManagerApp`?api-version=2025-01-01"
         $web = Get-PimWakeSignIn -Resource $mgr
         $need = @(
             @{ who = 'web'; oid = "$($web.principalId)"; role = 'Storage Queue Data Message Sender'; id = $ids.Sender; why = 'the Manager puts the wake message on it' }

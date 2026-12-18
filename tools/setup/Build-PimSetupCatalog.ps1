@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Hand PIM Manager's UPLINK-SETUP closed lists over to Invardia: setup-catalog.json = { product, version, steps[],
-    findings[], controls[] } (framework DOCS/REQUIREMENTS.md 8.7, PIM REQUIREMENTS 100.10).
+    findings[], controls[] } (framework 8.7, PIM 100.10).
 
 .DESCRIPTION
     Invardia accepts a Kind=setup uplink report only with ids from the product's closed lists (data/setup/pim-manager.json);

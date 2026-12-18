@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  PIM Manager -- CUSTOM WORKLOADS (REQUIREMENTS 100.17 CUSTOM-WORKLOAD).
+  PIM Manager -- CUSTOM WORKLOADS (PIM 100.17 CUSTOM-WORKLOAD).
 
   Owner 2026-10-09: "i want to make a custom workload permission group for SAP, but when i click resource delegation, i
   cannot choose to make custom. Iether I must be able to define workloads somewhere (preferred), where i can create the

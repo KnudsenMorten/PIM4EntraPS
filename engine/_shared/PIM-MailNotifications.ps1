@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
-  PIM-MailNotifications.ps1 -- WHO gets WHICH report or alert, and WHERE its button leads (framework DOCS/REQUIREMENTS.md
-  §12.11 MAIL-2 items 1, 2, 5, 6; PIM REQUIREMENTS §100.5).
+  PIM-MailNotifications.ps1 -- WHO gets WHICH report or alert, and WHERE its button leads (framework
+  §12.11 MAIL-2 items 1, 2, 5, 6; PIM §100.5).
 
   * The CATALOG of every report and alert PIM sends (Get-PimMailReportCatalog) -- the Notifications page, the
     Settings > Reports view and the senders all read this one list.
@@ -49,6 +49,7 @@ function Get-PimMailReportCatalog {
             plain = 'To the SuperAdmins while something waits on them (first after 4 hours, then daily): held policy change sets, approval requests, access requests, guard holds and releases, a break-glass change, staged changes -- each with a button to that entry. Stops by itself.' }
         [pscustomobject]@{ type = 'engine-failure'; kind = 'alert'; label = 'Engine / job run failure'; job = ''; recipientList = 'recipients'; severity = 'critical'; plain = 'A run of the engine or a scheduled job failed.' }
         [pscustomobject]@{ type = 'break-glass'; kind = 'alert'; label = 'Break-glass / emergency override used'; job = ''; recipientList = 'recipients'; severity = 'critical'; plain = 'Somebody used the emergency override or a break-glass account.' }
+        [pscustomobject]@{ type = 'sign-in-proof'; kind = 'alert'; label = 'Change without a sign-in proof'; job = ''; recipientList = 'recipients'; severity = 'critical'; plain = 'A change arrived without a sign-in proof. On observe at most one mail a day, on enforce at most one an hour.' }
         [pscustomobject]@{ type = 'drift'; kind = 'alert'; label = 'Configuration drift detected'; job = 'drift-snapshot'; recipientList = 'recipients'; severity = 'warning'; plain = 'Live access differs from what is defined.' }
         # MAIL-SEV-1 (owner 2026-11-14): coverage, target-missing and sessions-revoked are INFORMATION mails (no action is needed)
         [pscustomobject]@{ type = 'coverage'; kind = 'alert'; label = 'New gaps, orphans or unmanaged privileged groups'; job = ''; recipientList = 'recipients'; severity = 'info'; plain = 'The coverage check found something new that nobody manages yet.' }

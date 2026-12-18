@@ -5,7 +5,7 @@
   device-code flow). Companion to Install-PimEngineAppRegistration.ps1.
 
 .DESCRIPTION
-  The engine needs a fixed set of Graph app roles (see DESIGN.md §7). When new releases add a
+  The engine needs a fixed set of Graph app roles. When new releases add a
   permission, or a tenant's engine SPN was created elsewhere, the SPN can fall behind. This
   script reads the engine SPN's current Graph app-role assignments and grants only the missing
   ones. It authenticates as an ADMIN SPN (one that can write appRoleAssignments -- e.g. a
@@ -44,8 +44,7 @@ param(
     # scoped access in its own right, and a tenant-wide consent alongside it keeps winning. So the
     # engine's send right comes from the scoped RBAC assignment that Initialize-PimMailSender.ps1
     # creates (New-ServicePrincipal + New-ManagementScope + New-ManagementRoleAssignment -App), and
-    # adding Mail.Send back here would silently widen it to send-as-ANY-mailbox tenant-wide.
-    # See docs/REQUIREMENTS.md IMP-06e.
+    # adding Mail.Send back here would silently widen it to send-as-ANY-mailbox tenant-wide (IMP-06e).
     # 🔴 BUG-181 -- NO LIST HERE ANY MORE. This was a literal copy of the engine's role set whose own comment said "THIS
     # LIST AND THE MI MAP MUST NOT DRIFT" -- and it had drifted: no RoleManagement.ReadWrite.Directory (70.16: creating a
     # role-assignable ROLE-* group needs it), no UserAuthenticationMethod.ReadWrite.All (TAPs), no Domain.Read.All (the

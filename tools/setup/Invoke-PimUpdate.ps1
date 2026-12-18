@@ -2,7 +2,7 @@
 .SYNOPSIS
     PIM4EntraPS -- FULL update-lifecycle automation: after PIM code is pulled, one coherent flow
     of detect -> build -> deploy -> verify -> notify -> ensure health monitoring.
-    REQUIREMENTS.md sec.1 (Hosting/Runtime) + sec.2 (Containers) + sec.5 (SQL/Data) + sec.20.
+    PIM sec.1 (Hosting/Runtime) + sec.2 (Containers) + sec.5 (SQL/Data) + sec.20.
 
 .DESCRIPTION
     ONE script handles updates from BOTH pull paths:
@@ -662,8 +662,8 @@ try {
         if ($missing.Count) {
             throw ("hosted deploy target not configured: supply " + ($missing -join ' and ') + ". " +
                    'These are per-customer infrastructure names and have NO default -- a default would ' +
-                   "point at somebody else's estate (docs/REQUIREMENTS.md sec.33 BUG-28). On the " +
-                   'sync-driven path they come from the customer manifest Args (PLAT-02).')
+                   "point at somebody else's estate. On the " +
+                   'sync-driven path they come from the customer manifest Args.')
         }
     }
 
@@ -856,7 +856,7 @@ try {
     # so the Manager re-resolves its store with its pim_web grants in place. A failure FAILS this step: an install whose
     # web app holds no broad role and no model cannot read its own store.
     if ($InstallSqlAccessModel -and "$SqlConnectionString".Trim() -and $PSCmdlet.ShouldProcess('deployed DB', 'install the least-privilege access model')) {
-        Step '   SQL least-privilege access model (signed procedure + component roles; framework 12.23)'
+        Step '   SQL least-privilege access model (signed procedure + component roles)'
         if (-not (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-InstallNames.ps1') }
         if (-not (Get-Command Invoke-PimSqlAccessInstall -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-SqlAccess.ps1') }
         $accTok = Get-PimSqlAccessToken -ConnString $SqlConnectionString
@@ -1043,7 +1043,7 @@ try {
                 if ($PSCmdlet.ShouldProcess($ManagerApp, "rollback to $($verdict.rollback.revision)")) {
                     # §53.6: the image anchor rides along, and is used only if the revision is gone.
                     $rbArgs = @{}; if ("$prevImage".Trim()) { $rbArgs['RollbackImage'] = "$prevImage".Trim() }; if ("$SubscriptionId".Trim()) { $rbArgs['SubscriptionId'] = "$SubscriptionId".Trim() }
-                    & $roller -Rollback $verdict.rollback.revision -ResourceGroup $ResourceGroup -AcrName $AcrName -ImageRepo $ImageRepo -Apps $Apps -RollbackBy update @rbArgs   # 3.1.71 review K1: the pin marker
+                    & $roller -Rollback $verdict.rollback.revision -ResourceGroup $ResourceGroup -AcrName $AcrName -ImageRepo $ImageRepo -Apps $Apps -RollbackBy update @rbArgs   # the pin marker
                 }
             } else {
                 $errDetail += " -- NO rollback target captured; MANUAL rollback required"
@@ -1063,7 +1063,7 @@ catch {
         try {
             $roller = Join-Path $here 'Update-PimContainers.ps1'
             $rbArgs = @{}; if ("$prevImage".Trim()) { $rbArgs['RollbackImage'] = "$prevImage".Trim() }; if ("$SubscriptionId".Trim()) { $rbArgs['SubscriptionId'] = "$SubscriptionId".Trim() }
-            & $roller -Rollback "$prevRev".Trim() -ResourceGroup $ResourceGroup -AcrName $AcrName -ImageRepo $ImageRepo -Apps $Apps -RollbackBy update @rbArgs   # 3.1.71 review K1: the pin marker
+            & $roller -Rollback "$prevRev".Trim() -ResourceGroup $ResourceGroup -AcrName $AcrName -ImageRepo $ImageRepo -Apps $Apps -RollbackBy update @rbArgs   # the pin marker
             $outcome = 'rolledback'
         } catch { Warn "auto-rollback also failed: $($_.Exception.Message)" }
     }

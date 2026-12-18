@@ -131,7 +131,7 @@ if (-not "$StableIdentifierUri".Trim()) { $StableIdentifierUri = "api://$TenantI
 # One comma-separated string (what crosses `pwsh -File`) or an array -- either way, one entry per principal.
 $AllowedPrincipals = @(@($AllowedPrincipals) | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $here = Split-Path -Parent $PSCommandPath
-# REQUIREMENTS 100.41 / framework 12.17 NO-AZ: every Azure + Graph call below is REST through PIM-Rest's ONE token client
+# PIM 100.41 / framework 12.17 NO-AZ: every Azure + Graph call below is REST through PIM-Rest's ONE token client
 # (PIM-ArmSetup.ps1 wrappers). No az CLI, no module.
 $sharedDir = Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'engine\_shared'
 if (-not (Get-Command Invoke-PimRest -ErrorAction SilentlyContinue)) { . (Join-Path $sharedDir 'PIM-Rest.ps1') }
@@ -382,7 +382,7 @@ function Test-PimEaGraphRefusal([string]$Text) {
 }
 function Get-PimEaAssignedPrincipalIds {
     # The principals assigned to the Manager's enterprise application ($spOid), @() when unreadable.
-    $r = Invoke-PimSetupGraph -Path "https://graph.microsoft.com/v1.0/servicePrincipals/$spOid/appRoleAssignedTo" -All -ErrorAsNull
+    $r = Invoke-PimSetupGraph -Path "https://graph.microsoft.com/beta/servicePrincipals/$spOid/appRoleAssignedTo" -All -ErrorAsNull
     return @(@($r) | Where-Object { $_ } | ForEach-Object { "$($_.principalId)".Trim() } | Where-Object { $_ })
 }
 function Get-PimEaDeployAppId {
@@ -681,11 +681,11 @@ if ($PSCmdlet.ShouldProcess($App, 'secretless sign-in: web identity, federated c
     $regObj = Get-PimGraphApplication -Id $appId -ErrorAsNull
     $regOid = "$($regObj.id)".Trim()
     if (-not $regOid) { $result.reason = "the app registration $appId could not be read"; Write-ResultFile; throw "Set-PimManagerEasyAuth: $($result.reason)" }
-    $readFics = { @(@((Invoke-PimSetupGraph -Path "https://graph.microsoft.com/v1.0/applications/$regOid/federatedIdentityCredentials" -ErrorAsNull).value) | Where-Object { $_ }) }
+    $readFics = { @(@((Invoke-PimSetupGraph -Path "https://graph.microsoft.com/beta/applications/$regOid/federatedIdentityCredentials" -ErrorAsNull).value) | Where-Object { $_ }) }
     $ficOk = Test-PimBuiltinAuthFicPresent -Fics @(& $readFics) -PrincipalId $wi.principalId -TenantId $TenantId
     if (-not $ficOk) {
         $ficBody = Get-PimBuiltinAuthFicBody -TenantId $TenantId -PrincipalId $wi.principalId -Name $script:PimBa.ficName
-        try { [void](Invoke-PimSetupGraph -Method POST -Path "https://graph.microsoft.com/v1.0/applications/$regOid/federatedIdentityCredentials" -Body $ficBody) }
+        try { [void](Invoke-PimSetupGraph -Method POST -Path "https://graph.microsoft.com/beta/applications/$regOid/federatedIdentityCredentials" -Body $ficBody) }
         catch { Write-Host "    Graph refused the federated credential: $($_.Exception.Message)" -ForegroundColor DarkYellow; Test-PimEaGraphRefusal "$($_.Exception.Message)" }
         foreach ($wait in @(0, 3, 6, 12, 20, 30)) {
             if ($wait) { Start-Sleep -Seconds $wait }
@@ -820,7 +820,7 @@ if (-not $WhatIfPreference -and "$appId".Trim()) {
         # Every grant this client holds, filtered here (no $filter in the URL -- one call shape, nothing to encode).
         # 🪤 "could NOT read" is not "absent" (BUG-166's lesson): an unreadable answer returns ok=$false and is never
         # planned as a create.
-        $r = Invoke-PimSetupGraph -Path "https://graph.microsoft.com/v1.0/servicePrincipals/$clientSp/oauth2PermissionGrants" -ErrorAsNull
+        $r = Invoke-PimSetupGraph -Path "https://graph.microsoft.com/beta/servicePrincipals/$clientSp/oauth2PermissionGrants" -ErrorAsNull
         if ($null -eq $r) { return @{ ok = $false; grant = $null } }
         $v = @(@($r.value) | Where-Object { $_ })
         return @{ ok = $true; grant = (@($v | Where-Object { $_.consentType -eq 'AllPrincipals' -and $_.resourceId -eq $graphSp }) | Select-Object -First 1) }
@@ -850,11 +850,11 @@ if (-not $WhatIfPreference -and "$appId".Trim()) {
                 Note "consent already in place (tenant-wide): $($rd.grant.scope)"
             } else {
                 if ($plan.Action -eq 'create') {
-                    $method = 'POST'; $uri = 'https://graph.microsoft.com/v1.0/oauth2PermissionGrants'
-                    $body = @{ clientId = $clientSp; consentType = 'AllPrincipals'; resourceId = $graphSp; scope = $plan.Scope }
+                    $method = 'POST'; $uri = 'https://graph.microsoft.com/beta/oauth2PermissionGrants'
+                    $body = @{ clientId = $clientSp; consentType = 'AllPrincipals'; resourceId = $graphSp; scope = $plan.Scope; startTime = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); expiryTime = '2299-12-31T00:00:00Z' }   # GRAPH-BETA-1: Graph beta REQUIRES startTime + expiryTime on a grant create (400 "Missing property: expiryTime", test tenant 2026-12-18; Learn beta: "ignored, but a value is required") -- far future, as the grant never ends
                 } else {
                     # PATCH to the UNION -- never narrow a grant someone else widened.
-                    $method = 'PATCH'; $uri = "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$($rd.grant.id)"
+                    $method = 'PATCH'; $uri = "https://graph.microsoft.com/beta/oauth2PermissionGrants/$($rd.grant.id)"
                     $body = @{ scope = $plan.Scope }
                 }
                 # The JSON body goes straight to Graph (REST) -- no temp file, no shell quoting in between.
@@ -954,7 +954,7 @@ if (-not $WhatIfPreference) {
     Note "verified: enabled=$enabled audiences=$($aud -join ',') issuer=$iss credential=$($script:PimBa.secretName) token store=id-pim-web picker=on"
 
     # ---- 6b. ONLY NOW the Manager container: verify the signed token itself; the opt-in front out of the template ----------
-    # Order (Invardia review 2026-11-14, must-fix): the platform sign-in is ON and read back FIRST; only then is a sign-in
+    # Order: the platform sign-in is ON and read back FIRST; only then is a sign-in
     # front still in the template removed -- never a window where nothing but the Manager's own check stands in front of it.
     Step 'the Manager verifies the signed token itself (PIM_HOSTED_AUTH_LAYER=easyauth, signed token required)'
     $caM = Get-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $App
@@ -1059,7 +1059,7 @@ if (-not $WhatIfPreference) {
     $regP = Get-PimGraphApplication -Id $appId -ErrorAsNull
     $cp = Get-PimBuiltinAuthSecretCleanupPlan -PasswordCredentials @($regP.passwordCredentials)
     foreach ($r in @($cp.remove)) {
-        try { [void](Invoke-PimSetupGraph -Method POST -Path "https://graph.microsoft.com/v1.0/applications/$($regP.id)/removePassword" -Body @{ keyId = "$($r.keyId)" }) }
+        try { [void](Invoke-PimSetupGraph -Method POST -Path "https://graph.microsoft.com/beta/applications/$($regP.id)/removePassword" -Body @{ keyId = "$($r.keyId)" }) }
         catch { Warn "the client secret '$($r.name)' was not removed yet ($($_.Exception.Message)) -- sign-in is not affected; a re-run removes it" }
     }
     if (@($cp.remove).Count) {
@@ -1088,7 +1088,7 @@ function Resolve-PimManagerMembersGroup {
     if (-not $gid) {
         Step "create the dynamic group '$MembersGroupName' -- every enabled MEMBER account, never a guest"
         $grpWhy = ''
-        try { $gid = "$((Invoke-PimSetupGraph -Method POST -Path 'https://graph.microsoft.com/v1.0/groups' -Body $spec.body).id)".Trim() }
+        try { $gid = "$((Invoke-PimSetupGraph -Method POST -Path 'https://graph.microsoft.com/beta/groups' -Body $spec.body).id)".Trim() }
         catch { $gid = ''; $grpWhy = "$($_.Exception.Message)".Trim(); Test-PimEaGraphRefusal $grpWhy }
         if (-not $gid) {
             throw ("could not create the dynamic group '$MembersGroupName': $grpWhy. The deploy identity needs " +
@@ -1099,7 +1099,7 @@ function Resolve-PimManagerMembersGroup {
     $g = $null
     foreach ($wait in @(0, 3, 6, 12, 20, 30)) {
         if ($wait) { Start-Sleep -Seconds $wait }
-        $g = Invoke-PimSetupGraph -Path "https://graph.microsoft.com/v1.0/groups/$gid" -ErrorAsNull
+        $g = Invoke-PimSetupGraph -Path "https://graph.microsoft.com/beta/groups/$gid" -ErrorAsNull
         if ($g) { break }
     }
     $v = Test-PimManagerMembersGroup -Group $g -Rule $spec.rule
@@ -1178,7 +1178,7 @@ if (-not $WhatIfPreference -and "$spOid".Trim()) {
             # read-back failing afterwards as the only evidence -- which reads as "the grant did not stick"
             # and says nothing about why. Keep whatever Graph answered and report it alongside the missing principal.
             try {
-                [void](Invoke-PimSetupGraph -Method POST -Path "https://graph.microsoft.com/v1.0/servicePrincipals/$spOid/appRoleAssignedTo" `
+                [void](Invoke-PimSetupGraph -Method POST -Path "https://graph.microsoft.com/beta/servicePrincipals/$spOid/appRoleAssignedTo" `
                            -Body ([ordered]@{ principalId = $r.id; resourceId = $spOid; appRoleId = '00000000-0000-0000-0000-000000000000' }))
             } catch {
                 $script:PimEaAssignErrors["$($r.input)"] = "$($_.Exception.Message)".Trim()

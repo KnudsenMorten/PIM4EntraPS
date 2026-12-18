@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 100.40 (f) / framework 12.16 CONVERGE-DEFAULTS for SETTINGS PAGES -- a page saved once no longer
+    PIM 100.40 (f) / framework 12.16 CONVERGE-DEFAULTS for SETTINGS PAGES -- a page saved once no longer
     freezes every product default. A settings row stores only what a PERSON set; a read is the product default with the
     person-set keys laid over it, so a later product default change reaches every install whose page was saved.
 
@@ -42,6 +42,7 @@ function Get-PimAlertEventDefaults {
     [ordered]@{
         'engine-failure' = $true; 'drift' = $true; 'expiring-access' = $true; 'break-glass' = $true; 'sessions-revoked' = $true
         'coverage' = $true; 'target-missing' = $true; 'pending-uncommitted' = $true; 'customer-ca-cert' = $true
+        'sign-in-proof' = $true   # 3.1.97: a change without a sign-in proof -- its own switch, never the break-glass one
     }
 }
 

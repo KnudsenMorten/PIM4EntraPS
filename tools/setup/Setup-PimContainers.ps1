@@ -157,11 +157,15 @@ param(
     # The digest to deploy, when the caller already knows it. A private registry cannot be queried
     # from outside its VNet, so the build publishes what it pushed rather than making this step ask.
     [string]$ImageDigest,
-    # ---- IN-CLOUD DATABASE BOOTSTRAP (DESIGN.md §27) --------------------------------------------
+    # ---- IN-CLOUD DATABASE BOOTSTRAP --------------------------------------------
     # Create the contained users from a one-shot job INSIDE the environment instead of from this
     # host. Required when SQL has no public endpoint, because then this host has no route at all --
     # disabling public access does not create a private path, it removes the only one.
     [switch]$UseInCloudDbInit,
+    # SQLADMIN-SUPPORT-NEVER-1: the database users, schema and access model are made by the in-cloud database job as with
+    # -UseInCloudDbInit, but the SQL server keeps its public endpoint (the network steps are those of public SQL). Set when the
+    # deploy runs as the Invardia Support app, which is never a member of the SQL admin group.
+    [switch]$DatabaseViaJob,
     # The feature baseline, carried by the same in-cloud job. Set-PimFeatureBaseline applies these
     # over a SQL connection from the DEPLOY HOST, which a private store does not have -- and that
     # step HALTS the deploy, so unlike the mail sender it cannot simply degrade. Defaults match
@@ -228,7 +232,7 @@ param(
 
     # --- on-prem/AD DNS (hub clients resolve the env FQDN here); blank = skip ---
     [string]$DnsServer      = '',
-    # --- persistent-SQL enforcement (REQUIREMENTS S5): disable serverless auto-pause ---
+    # --- persistent-SQL enforcement (PIM S5): disable serverless auto-pause ---
     [string]$SqlResourceGroup,                            # RG of the SQL server (for auto-pause assert)
     [switch]$SkipPersistentSqlCheck,
 
@@ -241,7 +245,7 @@ param(
     #               it -- deltas, queue-apply, reminders, discovery, the daily engine-full. A
     #               5-minute cron tick is therefore FASTER than the always-on matrix, and it fits
     #               inside the ACA free grant (180,000 vCPU-seconds per subscription per month),
-    #               so it costs ~$0. Framework DOCS/REQUIREMENTS.md §10.0d.
+    #               so it costs ~$0. Framework §10.0d.
     # ONE job, not one per domain, is deliberate: the single-runner lease (BUG-36) is global, so
     # parallel domain jobs would simply refuse each other. Serialised-and-cheap beats
     # parallel-and-contending, and an overrun tick is skipped, not doubled.
@@ -256,7 +260,7 @@ param(
     # 🔴 100.31 / framework 12.15 TENANT-SIZING-1 (2026-10-09): the tick is SIZED FOR THE TENANT. A ~10.8k-object tenant ran
     # the active-assignments snapshot out of memory at the 0.5 CPU / 1 GiB every tenant got. The users + groups + service
     # principals are counted here ONCE (Graph $count) and the job gets the band for that count (engine/_shared/
-    # PIM-TenantSizing.ps1: < 5,000 default, 5,000-14,999 2 CPU / 4 GiB / 7200 s, >= 15,000 4 CPU / 8 GiB / 14400 s), raise
+    # PIM-TenantSizing.ps1: < 15,000 1 CPU / 2 GiB, >= 15,000 4 CPU / 8 GiB, always the 7-day run limit; ENGINE-SIZE-1), raise
     # only; PIM_Bootstrap_Cpu_Tick / PIM_Bootstrap_Memory_Tick / PIM_Bootstrap_ReplicaTimeout_Tick in this process's
     # environment win. The counts and the size are RECORDED on the job (pim-sizing-* tags) for the updater, the end-of-install
     # check and the System Documentation. -TenantObjectCounts @{ Users; Groups; ServicePrincipals } skips the count (a caller
@@ -608,13 +612,13 @@ if ($PSCmdlet.ShouldProcess($EnvName,'create')) {
                 throw ("Could not read Log Analytics workspace '$LogAnalyticsWorkspaceName' in RG '$lawRg' " +
                        "(customerId='$lawCid', key=$(if ("$lawKey".Trim()) { 'present' } else { 'MISSING' })). " +
                        "Refusing to create the ACA environment without it -- ACA would silently generate a " +
-                       "SECOND workspace and write every log there (BUG-37).")
+                       "SECOND workspace and write every log there.")
             }
             Note "logs -> $LogAnalyticsWorkspaceName ($lawCid)"
         } else {
             Write-Warning ("no -LogAnalyticsWorkspaceName given: ACA will GENERATE its own Log Analytics " +
                            "workspace and write every log there. Any workspace you created for this " +
-                           "environment will sit empty and still be billed (BUG-37).")
+                           "environment will sit empty and still be billed.")
             # What `az containerapp env create` did client-side when no workspace was named: create one beside the
             # environment ("workspace-<rg><random>") and log there. ARM itself will not -- it needs a workspace.
             $genLaw = ('workspace-' + (($ResourceGroup -replace '[^A-Za-z0-9-]', '').ToLowerInvariant()) + ([guid]::NewGuid().ToString('N').Substring(0, 4)))
@@ -661,12 +665,12 @@ if (-not $WhatIfPreference -and "$LogAnalyticsWorkspaceName".Trim()) {
         # place, 8565d575… -> 9b0ed93b…, with no recreate and no downtime.
         # So this now REPAIRS the environment instead of telling the operator to destroy it.
         Write-Warning ("ACA environment '$EnvName' logs to workspace $envCid, NOT the intended " +
-                       "'$LogAnalyticsWorkspaceName' ($wantCid) -- repairing it in place (BUG-37).")
+                       "'$LogAnalyticsWorkspaceName' ($wantCid) -- repairing it in place.")
         $lawKey2 = Get-PimArmLogAnalyticsKey -SubscriptionId $SubscriptionId -ResourceGroup $lawRg2 -Name $LogAnalyticsWorkspaceName
         if (-not "$lawKey2".Trim()) {
             throw ("ACA environment '$EnvName' logs to the WRONG workspace ($envCid) and the shared key for " +
                    "'$LogAnalyticsWorkspaceName' could not be read, so it cannot be repaired. Grant the " +
-                   "deploying identity read on that workspace and re-run (BUG-37).")
+                   "deploying identity read on that workspace and re-run.")
         }
         try {
             [void](Set-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -Properties @{
@@ -677,7 +681,7 @@ if (-not $WhatIfPreference -and "$LogAnalyticsWorkspaceName".Trim()) {
         $envCid2 = "$((Get-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -ErrorAsNull).properties.appLogsConfiguration.logAnalyticsConfiguration.customerId)"
         if ("$envCid2".Trim() -ne "$wantCid".Trim()) {
             throw ("ACA environment '$EnvName' still logs to $envCid2 after the repair (wanted $wantCid). " +
-                   "Do NOT assume the logs moved (BUG-37).")
+                   "Do NOT assume the logs moved.")
         }
         Note "logs REPAIRED -> $LogAnalyticsWorkspaceName ($envCid2)"
     } elseif ("$envCid".Trim()) {
@@ -720,7 +724,7 @@ if ("$HubVnetName".Trim() -and "$HubVnetResourceGroup".Trim() -and $SkipPeering)
     # that ran, and that is exactly how an unreachable environment gets called deployed.
     Write-Warning ("NO HUB VNET GIVEN (-HubVnetName/-HubVnetResourceGroup): the PIM spoke VNet '$VnetName' is " +
                    "left ISOLATED. The ACA environment is --internal-only, so the Manager will have NO ROUTE " +
-                   "from any client and every resource-level check will still report a healthy deploy (BUG-49).")
+                   "from any client and every resource-level check will still report a healthy deploy.")
 }
 else {
     # 🪤 THE SECOND COPY OF THE BUG-49 WARNING. Invoke-PimDeployAll's copy was made conditional on
@@ -866,9 +870,9 @@ function Grant-PimMiSqlHere {
     param([string]$DbUserName,[string]$MiAppId,[string[]]$Roles)
     if (-not $PSBoundParameters.ContainsKey('Roles')) { $Roles = @(Get-PimSetupSqlUserRoles -DbUserName $DbUserName) }
     $script:PimSqlUsersGranted += [pscustomobject]@{ name = $DbUserName; appId = $MiAppId; roles = @($Roles) }
-    if ($UseInCloudDbInit) {
+    if ($UseInCloudDbInit -or $DatabaseViaJob) {
         $script:PimDbInitPrincipals += @{ name = $DbUserName; appId = $MiAppId; roles = @($Roles) }
-        Note "db user '$DbUserName' ($(@($Roles) -join ' + ')) queued for the in-cloud bootstrap (SQL is private; this host has no route)"
+        Note "db user '$DbUserName' ($(@($Roles) -join ' + ')) queued for the in-cloud bootstrap ($(if ($UseInCloudDbInit) { 'SQL is private; this host has no route' } else { 'the database job administers the database' }))"
         return
     }
     # The model goes in BEFORE the first user (public SQL): the roles exist with their grants when a user joins one, and
@@ -893,8 +897,8 @@ function Invoke-PimSqlAccessModelHere {
       this host (Invoke-PimSetupSqlAccessModel). Private SQL: the in-network init job does it (PIM_DBINIT_SQL_ACCESS).
     #>
     param([string]$UpdaterUserName = '', [string]$UpdaterAppId = '')
-    if ($UseInCloudDbInit -or $WhatIfPreference) { return }
-    Step 'SQL least-privilege model: signed access procedure + component roles (framework 12.23)'
+    if ($UseInCloudDbInit -or $DatabaseViaJob -or $WhatIfPreference) { return }
+    Step 'SQL least-privilege model: signed access procedure + component roles'
     $a = @{ SqlServerFqdn = $SqlServerFqdn; SqlDatabase = $SqlDatabase; TenantId = $TenantId; UpdaterUserName = $UpdaterUserName; UpdaterAppId = $UpdaterAppId }
     if ($UseSignedInAccount) { $a['UseSignedInAccount'] = $true }
     else {
@@ -1521,7 +1525,7 @@ foreach ($w in $Workers) {
         }
         # RIGHTS-1 B (owner 2026-11-09): the web app is Reader on its OWN resource group only -- every subscription /
         # tenant-root Azure read comes from what the engine recorded (3.0.69), so no subscription or management-group grant
-        if ($isMgr) { Note "  $($w.name): no subscription / management-group Azure role (RIGHTS-1 B: Reader on its resource group only)" }
+        if ($isMgr) { Note "  $($w.name): no subscription / management-group Azure role (Reader on its resource group only)" }
         else {
             Grant-PimMiAzureRbac -MiObjectId $oid -Name $w.name -SubscriptionId $SubscriptionId `
                 -Roles $wRoles -ManagementGroupId $AzureRbacManagementGroupId -Required:$RequireAzureRbac
@@ -1569,6 +1573,9 @@ if ($WorkerMode -eq 'cron') {
             $jr = @($jo.properties.template.containers)[0].resources
             $tickCur = @{ Cpu = "$($jr.cpu)"; Memory = "$($jr.memory)"; ReplicaTimeout = "$($jo.properties.configuration.replicaTimeout)" }
             $tickRec = ConvertFrom-PimTenantSizingTags -Tags $jo.tags -Job $TickJobName
+            # framework SIZING-1 method a: the neutral tag on the engine job is the size set for this installation
+            $tickNeutral = Get-PimNeutralSizingOverride -Tags $jo.tags -Job $TickJobName
+            if ($tickNeutral.ok) { $tickRec.settings = $tickNeutral.settings } elseif ($tickNeutral.note) { Warn "tick size: $($tickNeutral.note)" }
         } catch { $tickCur = $null; $tickRec = $null }
     }
     $tickCounts = $null; $tickCountSource = 'none'
@@ -1582,6 +1589,7 @@ if ($WorkerMode -eq 'cron') {
     $envSizing = @{}; foreach ($ev in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $envSizing["$($ev.Key)"] = "$($ev.Value)" }
     $tickSize = Get-PimContainerJobResources -Job $TickJobName -Counts $tickCounts -Current $tickCur -DefaultReplicaTimeout $TickReplicaTimeout `
                     -Settings (Get-PimJobSizingSettings -Environment $envSizing -Recorded $(if ($tickRec) { $tickRec.settings } else { @{} }))
+    $tickSize.Source = Resolve-PimJobSizingSource -Size $tickSize -Recorded $tickRec   # ENGINE-SIZE-1: setup run again keeps the recorded reason
     Note ("tick size: {0} CPU / {1}, replicaTimeout {2} s ({3}; counts: {4})" -f $tickSize.Cpu, $tickSize.Memory, $tickSize.ReplicaTimeout, $tickSize.Source, $tickCountSource)
     foreach ($tn in @($tickSize.Notes)) { Note "  $tn" }
     $TickReplicaTimeout = [int]$tickSize.ReplicaTimeout
@@ -1736,7 +1744,7 @@ if ($WorkerMode -eq 'cron') {
 if ("$SupportDbAppId".Trim()) {
     # Not a runtime component (opt-in, PIM_SUPPORT_DB_APPID): its declared read/write/ddl set is kept as it was. The
     # Invardia Support app is not this user and holds NO standing SQL admin group membership (framework SECAUDIT-1a): its
-    # read-only user in pim_support_read, and db_owner only just-in-time inside an open support session.
+    # read-only user in pim_support_read, and db_owner while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active).
     Grant-PimMiSqlHere -DbUserName $SupportDbUserName -MiAppId $SupportDbAppId -Roles @('db_datareader', 'db_datawriter', 'db_ddladmin')
 }
 # 🔴 2026-09-13 -- THE NIGHTLY UPDATER CONNECTS TO THE STORE TOO. Its schema step runs as its own managed
@@ -1762,7 +1770,7 @@ if ($updJob -and "$($updJob.kind)" -eq 'user') {
 } else {
     Note "'$UpdateJobName' is not installed yet -- Deploy-PimUpdateJob grants its database user when it installs it."
 }
-if ($UseInCloudDbInit) { Invoke-PimDbInitJob -Principals $script:PimDbInitPrincipals }
+if ($UseInCloudDbInit -or $DatabaseViaJob) { Invoke-PimDbInitJob -Principals $script:PimDbInitPrincipals }
 elseif (-not $WhatIfPreference -and @($script:PimSqlUsersGranted).Count) {
     # PIM 100.156 B -- the least-privilege model from day one (public SQL; the init job did it above on private SQL).
     $updU = @($script:PimSqlUsersGranted | Where-Object { @($_.roles) -contains 'pim_updater' }) | Select-Object -First 1
@@ -1783,7 +1791,7 @@ if ($script:PimCtLoaded) {
     Warn 'customer CA layer: not checked (it needs PowerShell 7) -- if it is set up, run Set-PimCustomerTrustCa.ps1 again from PowerShell 7'
 }
 
-# --- Persistent SQL compute (REQUIREMENTS S5: no auto-pause / cold starts) -----
+# --- Persistent SQL compute (PIM S5: no auto-pause / cold starts) -----
 # Assert/disable serverless auto-pause on the hosted Azure SQL so /health + the
 # first post-idle request never cold-start. Needs the SQL server's RG + short name.
 if (-not $SkipPersistentSqlCheck) {

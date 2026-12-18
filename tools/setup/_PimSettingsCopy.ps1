@@ -37,10 +37,12 @@ $script:PimSettingsNeverCopy = @(
     'Licence', 'License',
     'EnvironmentName',          # this environment's own display name (operator 2026-10-04) -- names THIS one
     'DemoMode', 'DemoGuestGroup', # s98: who may act here (a live demo); carried elsewhere it would cap that tenant's people
+    'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex',   # ENFORCE-SAFE-WAY-1 (3.1.97): THIS environment's own observe days and mode; set through PIM Manager only
     'AdminDeletePins',   # review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
-    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: who approved what HERE, and this tenant's guard limits (set by its SuperAdmin, audited)
+    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'SupportProposalMailState', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: who approved what HERE, and this tenant's guard limits (set by its SuperAdmin, audited)
     'SecretHandoverPublicKey', 'SecretHandoverPending', 'SecretHandoverResult',   # the sealed hand-over: THIS installation's key, its sealed copy and its result (another installation refuses them anyway)
     'RelaySecretNameMove',      # SECRETS-WRITE 3.1.89: THIS installation's one-time move of a custom-named relay secret (names its own vault's secret)
+    'UpdateSwitchMarks',        # UPDATES-SWITCH-SECURITY-1 (3.1.97): which PERSON set the updates switches HERE (a mark never travels)
     'ReconcileRemovalMode', 'EnableAutomaticOffboarding'   # REVIEW FIXES 2026-10-13: this environment's own protection switches -- set on ITS Settings page (confirmation + the count shown), never carried in from another environment
 )
 
@@ -58,7 +60,7 @@ function Test-PimSettingNeverCopy {
 $script:PimSettingsFileNeverExact = @(
     'BreakGlassAccounts', 'Approvers', 'Scenario', 'RingOrder', 'RingPlan', 'ReleaseWave', 'StorageBackend', 'MailSender',
     'ManagerUrl', 'RfaSettings', 'InvardiaEnvironmentId', 'InstallNames', 'LicenceRequestBaseUrl', 'AdminTapIssuance',
-    'WorkloadPrereqs', 'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'MailSendProof', 'MailReportLastSent', 'PimActivityReadUtc',
+    'WorkloadPrereqs', 'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex', 'MailSendProof', 'MailReportLastSent', 'PimActivityReadUtc',
     'JobAcknowledgements', 'MspMasterName', 'CentralKillSource'
 )
 $script:PimSettingsFileNeverPrefix = @('Msp', 'Ring', 'Update', 'Release', 'Downlink', 'Uplink', 'Licen', 'Install', 'Invardia',

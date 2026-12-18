@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  PIM REQUIREMENTS 100.10 -- PIM's half of framework DOCS/REQUIREMENTS.md 8.7 UPLINK-SETUP: the uplink report Kind=setup
+  PIM 100.10 -- PIM's half of framework 8.7 UPLINK-SETUP: the uplink report Kind=setup
   (Get Started steps, findings, identity permissions and the CONTROL LIST of critical parameters), plus the ring every
   heartbeat / run report carries (8.4 field 'Ring').
 
@@ -216,7 +216,7 @@ function New-PimPermissionSnapshot {
       the engine identity (Get-PimManagerPermissionHealthBody) -- the job that sends the setup report cannot read another
       identity's grants itself. expected = the MANDATORY Graph permissions, missing = those not held (an altRole satisfies),
       extra = granted Graph roles PIM does not name at all. missingIds = permission values only (never a name of a person).
-      REQUIREMENTS 95.2i: granted (the Graph permission values held) + engineObjectId are kept too, so the in-cloud updater
+      PIM 95.2i: granted (the Graph permission values held) + engineObjectId are kept too, so the in-cloud updater
       -- which may not read another identity's grants -- can compare them against what a NEWER version needs after a roll.
       They stay in this environment's store: the uplink report sends only expected / missing / extra / missingIds.
     #>
@@ -240,6 +240,11 @@ function New-PimPermissionSnapshot {
         missingIds = $(if ($Readable) { @($miss) } else { @() }); rootReader = $rr
         granted = $(if ($Readable) { @($have.Keys | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' } | Sort-Object) } else { @() })
         featureOffHeld = $(if ($Readable) { @($offHeld) } else { @() })
+        # HEARTBEAT-FIELDS v3 (3.1.99): the extra rights' names (Graph permission values), and the features that are ON by their rights-list
+        # key -- $null when one feature's state is not known (tier 'optional' with a featureKey): a list that may lack one is never sent
+        extraNames = $(if ($Readable) { , [string[]]@($extra | Where-Object { "$_" -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' } | Sort-Object) } else { $null })
+        featuresOn = $(if ($Readable -and -not @($Required | Where-Object { $_ -and "$($_.featureKey)".Trim() -and "$($_.tier)" -notin @('mandatory', 'not-needed') }).Count) {
+                           , [string[]]@($Required | Where-Object { $_ -and "$($_.featureKey)".Trim() -and "$($_.tier)" -eq 'mandatory' } | ForEach-Object { "$($_.featureKey)".Trim() } | Sort-Object -Unique) } else { $null })
         engineObjectId = "$EngineObjectId".Trim() }
 }
 
@@ -630,6 +635,10 @@ function New-PimSetupReport {
     if ($ps -and $psAt -and ($nowU - $psAt).TotalDays -le 7 -and [bool](Get-PimSetupField $ps 'readable')) {
         $nat = { param($v) $n = 0; if ([int]::TryParse("$v", [ref]$n) -and $n -ge 0 -and $n -le 10000) { $n } else { 0 } }
         $permOut = [ordered]@{ expected = (& $nat (Get-PimSetupField $ps 'expected')); missing = (& $nat (Get-PimSetupField $ps 'missing')); extra = (& $nat (Get-PimSetupField $ps 'extra')) }
+        # HEARTBEAT-FIELDS v3 (live at Invardia since 2026-12-12): extraNames + features, only from a snapshot that recorded them ([] = read, none)
+        $xn = $(if ($ps -is [System.Collections.IDictionary]) { , $ps['extraNames'] } else { , $ps.extraNames }); $fo = $(if ($ps -is [System.Collections.IDictionary]) { , $ps['featuresOn'] } else { , $ps.featuresOn })
+        if ($null -ne $xn) { $permOut['extraNames'] = [string[]]@(@($xn) | ForEach-Object { "$_" } | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' } | Select-Object -First 20) }
+        if ($null -ne $fo) { $permOut['features'] = [string[]]@(@($fo) | ForEach-Object { "$_" } | Where-Object { $_ -cmatch '^[a-z][A-Za-z0-9.-]{0,63}$' } | Select-Object -First 50) }
         $o['Permissions'] = $permOut
         $o['MissingIds'] = @(@(Get-PimSetupField $ps 'missingIds') | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$' } | Select-Object -Unique -First 200)
     }

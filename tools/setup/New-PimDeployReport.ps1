@@ -114,7 +114,7 @@ function Get-ReportArmList([string]$Path, [string]$Kind) {
 Add-Section $sb '1. RUN CONTEXT' {
     "PowerShell : $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
     "OS         : $([System.Environment]::OSVersion.VersionString)"
-    "az CLI     : not used (REST, framework 12.17)"
+    "az CLI     : not used (REST)"
     # IMP-49 c: VERSION is at the SOLUTION root (tools\setup -> tools -> PIM4EntraPS). This read it from
     # tools\, where it never exists, so every report said "unknown".
     $vf = Join-Path (Split-Path (Split-Path $here -Parent) -Parent) 'VERSION'

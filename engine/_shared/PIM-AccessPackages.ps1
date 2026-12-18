@@ -1,5 +1,5 @@
 <#
-  Entra Access Package support -- the ENGINE half (docs/REQUIREMENTS.md "Entra Access Package support", owner 2026-11-09).
+  Entra Access Package support -- the ENGINE half (owner 2026-11-09).
 
   THE MODEL. The access package decides WHO GETS ONTO a delegation; PIM decides HOW IT IS USED (activation, unchanged).
   A package grants ELIGIBLE MEMBERSHIP of one or more DIRECT groups -- never of a permission group, never a role.
@@ -53,7 +53,12 @@ function Get-PimAccessPackageCatalogName { return 'PIM Manager' }
 function Get-PimAccessPackagePolicyName { return 'PIM Manager policy' }
 function Get-PimAccessPackageRightName { return 'EntitlementManagement.ReadWrite.All' }
 function Get-PimAccessPackageBindingSetting { return 'AccessPackageBindings' }
-function Get-PimEntitlementManagementPath { return '/identityGovernance/entitlementManagement' }
+# GRAPH-BETA-1 EXCEPTION (read live 2026-12-18, a test tenant): Graph beta has NO /catalogs, /assignments or /assignmentPolicies
+# under entitlementManagement ("Resource not found for the segment 'catalogs'", 400) -- beta still serves the older access-package
+# API with other names AND other shapes. So entitlement management stays on v1.0, as a FULL address (Invoke-PimGraph passes a
+# full address through; every other Graph call goes to beta). It is on the shrink-only list in tests/Test-PimGraphBeta.ps1.
+# v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
+function Get-PimEntitlementManagementPath { return 'https://graph.microsoft.com/v1.0/identityGovernance/entitlementManagement' }
 
 # ---- the switch and the definition rows ----------------------------------------------------------------------------------
 function Test-PimAccessPackagesEnabled {
@@ -783,7 +788,8 @@ function ConvertFrom-PimAccessPackageLive {
     $groupIds = @($scopes | ForEach-Object { "$($_.scope.originId)" })
     $pol = @(@($Package.assignmentPolicies) | Where-Object { $null -ne $_ -and "$($_.displayName)" -ieq (Get-PimAccessPackagePolicyName) } | Select-Object -First 1)
     $p = if ($pol.Count) { $pol[0] } else { $null }
-    $subjectIds = { param($list) @(@($list) | Where-Object { $null -ne $_ } | ForEach-Object { if ("$($_.userId)".Trim()) { "$($_.userId)" } else { "$($_.groupId)" } }) }
+    # GRAPH-BETA-1: a single user may come as 'id' (the beta singleUser) -- read userId, then groupId, then a singleUser's id
+    $subjectIds = { param($list) @(@($list) | Where-Object { $null -ne $_ } | ForEach-Object { if ("$($_.userId)".Trim()) { "$($_.userId)" } elseif ("$($_.groupId)".Trim()) { "$($_.groupId)" } elseif ("$($_.'@odata.type')" -match '(?i)singleUser$') { "$($_.id)" } else { '' } }) }
     $stages = @(); $reqScope = 'AllMembers'; $reqGroup = ''; $just = $false; $days = 0; $ext = $false; $cad = 'None'; $rev = @(); $nr = 'KeepAccess'
     if ($p) {
         if ("$($p.allowedTargetScope)" -ine 'allMemberUsers') { $reqScope = 'Group'; $t = @(@($p.specificAllowedTargets) | Where-Object { $null -ne $_ } | Select-Object -First 1); if ($t.Count) { $reqGroup = "$($t[0].groupId)" } }
@@ -1057,7 +1063,7 @@ function Update-PimAccessPackageGone {
       confirm it changes nothing. Also how a group removal whose save lost a compare-and-swap converges by itself. -LiveRows: the complete read of this install's packages.
     #>
     param([hashtable]$Context, [object]$State, [hashtable]$LiveIds = @{}, [object[]]$LiveRows = @())
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $rec = $State.record
     $before = [int]$rec.goneSeen.Count
     $changed = $false
@@ -1109,7 +1115,7 @@ function Get-PimAccessPackageLive {
     param([hashtable]$Context)
     if (-not $Context['apActive']) { return @() }
     if ($Context['apUnnamedInvalid']) { $Context['__pimLiveReadError'] = 'an access package row has no usable AccessPackageName, so what is "gone" cannot be told; nothing is compared this run'; return @() }
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $name = (Get-PimAccessPackageCatalogName)
     $state = Get-PimAccessPackageBindingRecord
     if (-not $state.ok) { $Context['__pimLiveReadError'] = "the record of what this install created could not be read: $($state.error)"; return @() }
@@ -1220,7 +1226,7 @@ function Add-PimAccessPackageDriftFindings {
     <# Report-only: one finding per owned group that has members from outside its package. Never fails the scope. #>
     param([hashtable]$Context, [object[]]$LiveRows = @())
     if (-not ($Context['__pimLiveFindings'] -is [System.Collections.Generic.List[object]])) { return 0 }
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $owned = Get-PimSolutionOwnedGroups
     $n = 0
     foreach ($pkg in @($LiveRows)) {
@@ -1249,7 +1255,7 @@ function Get-PimAccessPackageRoleScope {
       Refuses when the catalog lists no eligible member role (the group is not PIM-managed, or the shape is not what the documentation shows).
     #>
     param([string]$CatalogId, [string]$GroupId)
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $read = { @(Invoke-PimGraph -All -Path "$em/catalogs/$CatalogId/resources?`$filter=originId eq '$GroupId'&`$expand=scopes" | Where-Object { $null -ne $_ -and "$($_.originId)" -ieq $GroupId }) }
     $res = @(& $read)
     if (-not $res.Count) {
@@ -1277,7 +1283,7 @@ function New-PimAccessPackageRoleScopeBody {
 
 function Add-PimAccessPackageGroupScope {
     param([string]$CatalogId, [string]$PackageId, [string]$GroupId)
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $rs = Get-PimAccessPackageRoleScope -CatalogId $CatalogId -GroupId $GroupId
     Invoke-PimGraph -Method POST -Path "$em/accessPackages/$PackageId/resourceRoleScopes" -Body (New-PimAccessPackageRoleScopeBody -Resource $rs.resource -Role $rs.role -Scope $rs.scope -GroupId $GroupId) | Out-Null
 }
@@ -1285,7 +1291,7 @@ function Add-PimAccessPackageGroupScope {
 function Get-PimAccessPackageLiveItem {
     <# Read one package back through the expanded read every live row comes from. #>
     param([string]$PackageId, [string]$CatalogId)
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $pkg = Invoke-PimGraph -Path "$em/accessPackages/$PackageId`?`$expand=catalog,resourceRoleScopes(`$expand=role,scope),assignmentPolicies"
     if ($pkg -and "$($pkg.catalog.id)" -ine "$CatalogId") { throw 'AccessPackages: read-back found the package outside PIM''s catalog' }
     return (ConvertFrom-PimAccessPackageLive -Package $pkg)
@@ -1316,7 +1322,7 @@ function Invoke-PimAccessPackageCreate {
     <# ApplyCreate. The intent is saved BEFORE a create, every created id right after it, and the binding only after the read-back. A same-named package this install did not create is refused. #>
     param([Parameter(Mandatory)][object]$Item, [hashtable]$Context)
     $d = $Item.desired
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     if ($Context['apForeignNames'] -is [hashtable] -and $Context['apForeignNames'].ContainsKey("$($d.PackageName)".ToLowerInvariant())) {
         throw "AccessPackages: REFUSED -- a package named '$($d.PackageName)' exists in the catalog that this install did not create; a name match is not ownership. Rename it or the definition."
     }
@@ -1355,7 +1361,7 @@ function Invoke-PimAccessPackageUpdate {
     <# ApplyUpdate. Adds groups and rewrites the policy; NEVER removes a group -- that is a planned, counted removal (Expand-PimAccessPackageRemovals). #>
     param([Parameter(Mandatory)][object]$Item, [hashtable]$Context)
     $d = $Item.desired; $l = $Item.live
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $cid = "$($Context['apCatalogId'])"
     Assert-PimAccessPackageOwned -LiveCatalogId "$($l.CatalogId)" -PackageId "$($l.Id)" -Context $Context -What "package '$($l.PackageName)'"
     $want = @{}; foreach ($g in @($d.GroupIds)) { $want["$g".ToLowerInvariant()] = "$g" }
@@ -1373,7 +1379,7 @@ function Invoke-PimAccessPackageUpdate {
 function Get-PimAccessPackageOpenAssignments {
     <# Assignments of one package that have not ended. THROWS when they cannot be read: a removal plan is never made on a guess. #>
     param([string]$PackageId)
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     return @(Invoke-PimGraph -All -Path "$em/assignments?`$filter=accessPackage/id eq '$PackageId'&`$expand=target" | Where-Object { $null -ne $_ -and "$($_.state)" -ine 'expired' })
 }
 
@@ -1444,7 +1450,7 @@ function Invoke-PimAccessPackageRemove {
     #>
     param([Parameter(Mandatory)][object]$Item, [hashtable]$Context)
     $l = $Item.live
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $what = "package '$($l.PackageName)'"
     if ("$($l.apKind)" -eq 'assignment') {
         Assert-PimAccessPackageOwned -LiveCatalogId "$($l.CatalogId)" -PackageId "$($l.PackageId)" -Context $Context -What $what
@@ -1492,7 +1498,7 @@ function Remove-PimAccessPackageAssignmentsOfPrincipal {
     $state = Get-PimAccessPackageBindingRecord
     if (-not $state.ok) { return [pscustomobject]@{ ended = 0; errors = @("the access package record could not be read: $($state.error)") } }
     if (-not $state.record.packages.Count) { return [pscustomobject]@{ ended = 0; errors = @() } }
-    $em = Get-PimEntitlementManagementPath
+    $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
     $ended = 0; $errors = New-Object System.Collections.Generic.List[string]
     foreach ($k in @($state.record.packages.Keys)) {
         $p = $state.record.packages[$k]

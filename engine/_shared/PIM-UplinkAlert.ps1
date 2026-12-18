@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  OPEN-17 / framework DOCS/REQUIREMENTS.md 8.19 ALERT (owner 2026-11-04 to PIM: "Yes, these three"): a SECURITY FINDING
+  OPEN-17 / framework 8.19 ALERT (owner 2026-11-04 to PIM: "Yes, these three"): a SECURITY FINDING
   reaches Invardia as a Schema 2 Kind 'alert' record -- beside the customer's own alarm (the mail), never instead of it.
 
 .DESCRIPTION

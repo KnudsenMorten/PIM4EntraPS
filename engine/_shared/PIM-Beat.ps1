@@ -74,7 +74,7 @@ function Start-PimBeat {
         if (-not ('PimProcessBeat' -as [type])) { Add-Type -TypeDefinition $script:PimBeatTypeSource -Language CSharp -ErrorAction Stop }
         [PimProcessBeat]::Start($x, $sec)
         $out.started = [bool][PimProcessBeat]::Running
-        $out.reason = "a liveness line every $sec s (QUIESCE-DIED-1)"
+        $out.reason = "a liveness line every $sec s"
     } catch { $out.reason = "the beat could not start ($((("$($_.Exception.Message)") -split "`n")[0])) -- the job goes on" }
     return [pscustomobject]$out
 }

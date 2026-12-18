@@ -77,7 +77,7 @@ $script:PimSqlAdminGroupDefaultName = 'grp-pim-sql-admins'
 $script:PimSqlApi  = '2021-11-01'
 $script:PimMiApi   = '2023-01-31'
 $script:PimJobApi  = '2025-01-01'
-$script:PimGraphBase = 'https://graph.microsoft.com/v1.0'
+$script:PimGraphBase = 'https://graph.microsoft.com/beta'
 
 function Get-PimSqlAdminGroupKeepsUpdater {
     <#
@@ -341,7 +341,7 @@ function Get-PimSqlAdminGroupPlan {
     # admin is still only reported (the access of every member hangs on it; migrating is the operator's one-time step).
     if (-not $blocked -and $Mode -eq 'converge' -and $gid -and -not $adminIsGroup -and $Group -and
         $Group.PSObject.Properties['isAssignableToRole'] -and $null -ne $Group.isAssignableToRole -and -not [bool]$Group.isAssignableToRole) {
-        $blocked = "SEC-32: '$GroupName' ($gid) exists but is NOT role-assignable -- it is NOT made the SQL admin (anyone who can edit a plain group could take the store). Create a role-assignable group (a new name, or delete this one first) as a Privileged Role Administrator; the current admin stays."
+        $blocked = "'$GroupName' ($gid) exists but is NOT role-assignable -- it is NOT made the SQL admin (anyone who can edit a plain group could take the store). Create a role-assignable group (a new name, or delete this one first) as a Privileged Role Administrator; the current admin stays."
         [void]$msgs.Add($blocked)
     }
     $create = ($Mode -eq 'converge' -and -not $gid)
@@ -449,7 +449,10 @@ function Invoke-PimSqlAdminGroup {
         [switch]$PlanOnly,
         [int]$PollSeconds = 5,
         [int]$PollCount = 36,
-        [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds }
+        [scriptblock]$Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds },
+        # SQLADMIN-SUPPORT-NEVER-1 review 1: the Invardia Support app's KNOWN ids (client id / service principal object id) -- a member
+        # with one of them is refused also without the tag or the display name
+        [AllowEmptyCollection()][string[]]$SupportIds = @()
     )
     $problems = New-Object System.Collections.Generic.List[string]
     $notes    = New-Object System.Collections.Generic.List[string]
@@ -579,7 +582,7 @@ function Invoke-PimSqlAdminGroup {
             $g = & $Graph -Method POST -Path '/groups' -Body ([ordered]@{
                     displayName = $GroupName; mailEnabled = $false; mailNickname = $nick; securityEnabled = $true
                     isAssignableToRole = $true
-                    description = 'PIM4EntraPS: Entra admin of the environment SQL server (managed identities + Invardia Support app). Role-assignable: tier 0.' })
+                    description = 'PIM4EntraPS: Entra admin of the environment SQL server (the database job identity). Role-assignable: tier 0.' })
             $gid = "$($g.id)".Trim()
             if (-not $gid) { throw 'the create returned no id' }
             $created = $true
@@ -605,6 +608,14 @@ function Invoke-PimSqlAdminGroup {
     $added = New-Object System.Collections.Generic.List[object]
     foreach ($m in @($plan.add)) {
         if ("$($m.objectId)" -ieq $gid) { continue }   # Graph fact 4, re-checked against a freshly created id
+        # SQLADMIN-SUPPORT-NEVER-1 (decision 2e3e8e43): the Invardia Support app is NEVER added -- also not for the length of an
+        # installation. A member that cannot be proven NOT to be it is not added either (its database work goes through the
+        # installation's own database job).
+        $isSup = Test-PimSqlAdminMemberIsSupportApp -Graph $Graph -ObjectId "$($m.objectId)" -KnownIds $SupportIds
+        if ($isSup -ne $false) {
+            & $fail "add $($m.label) ($($m.objectId)) to '$GroupName'" $(if ($isSup) { 'it is the Invardia Support app, which is never a member of the SQL admin group (its database work goes through the installation''s database job)' } else { 'it could not be proven not to be the Invardia Support app (the read failed) -- not added; run again' })
+            continue
+        }
         $ok = $false; $last = ''
         foreach ($d in @(0, 5, 10, 20)) {
             if ($d) { & $Sleep $d }
@@ -721,6 +732,8 @@ function Invoke-PimSqlAdminGroupStep {
         [string]$SetupIdentityAppId,
         [AllowEmptyCollection()][object[]]$ExtraMembers = @(),
         [AllowEmptyCollection()][string[]]$ExtraMemberObjectIds = @(),
+        # review 1: more ids of the Invardia Support app the caller knows (the signed-in Support app's client id) -- refused as members
+        [AllowEmptyCollection()][string[]]$RefuseIds = @(),
         [ValidateSet('converge', 'membersOnly')][string]$Mode = 'converge',
         [switch]$NoDiscovery,
         [switch]$DoNotKeepCurrentAdmin,
@@ -756,8 +769,8 @@ function Invoke-PimSqlAdminGroupStep {
         # NAMING-PROGRAMME-1 (Invardia-agreed 2026-12-12, point 1b): it is NEVER added either, also not when named: the image-pull
         # identity (id-pim-pull; id-pim-<token> at an existing install) holds AcrPull on the registry and nothing else. A
         # membership it already holds is NOT removed here (RIGHTS-1 point 4: report, never remove) -- the note says so.
-        if ("$EnvironmentIdentityName".Trim()) { [void]$resolveNotes.Add("-EnvironmentIdentityName '$("$EnvironmentIdentityName".Trim())' is NOT added: the image-pull identity only pulls the image (AcrPull on the registry, its only right; NAMING-PROGRAMME-1). A membership it already holds is reported, never removed here.") }
-        else { [void]$resolveNotes.Add('the image-pull identity (id-pim-pull / id-pim-<token>) is not a member (it only pulls the image; framework 12.23 P5)') }
+        if ("$EnvironmentIdentityName".Trim()) { [void]$resolveNotes.Add("-EnvironmentIdentityName '$("$EnvironmentIdentityName".Trim())' is NOT added: the image-pull identity only pulls the image (AcrPull on the registry, its only right). A membership it already holds is reported, never removed here.") }
+        else { [void]$resolveNotes.Add('the image-pull identity (id-pim-pull / id-pim-<token>) is not a member (it only pulls the image)') }
         # The SQL setup identity: -SqlAdminIdentityName when named; else the standard id-pim-sqlsetup (a new install) FIRST, then
         # the ONE old id-pim-sql-<token> (an existing install, renamed only by the programme's rename run).
         if ("$SqlAdminIdentityName".Trim()) { & $pick $SqlAdminIdentityName '' '' 'SQL identity' }
@@ -768,7 +781,7 @@ function Invoke-PimSqlAdminGroupStep {
         }
     }
     if ("$UpdateJobName".Trim() -and -not (Get-PimSqlAdminGroupKeepsUpdater)) {
-        [void]$resolveNotes.Add("$("$UpdateJobName".Trim()) is not a member: the updater reaches the store as its own contained user (db_owner on PIM's database only; owner decision d4a324be)")
+        [void]$resolveNotes.Add("$("$UpdateJobName".Trim()) is not a member: the updater reaches the store as its own contained user (pim_updater and db_ddladmin; an installation made before 3.1.97 may keep db_owner on PIM's database; owner decision d4a324be)")
     } elseif ("$UpdateJobName".Trim()) {
         # CR5 step 2 (PIM 100.149): the updater is ca-pim-update at every install made before the new names and
         # caj-pim-updater at a new one. The named job is read first (as always); only when it is NOT there and the name is
@@ -782,7 +795,7 @@ function Invoke-PimSqlAdminGroupStep {
                 # IDENTITY-MOVE-1 (3.0.67): a MOVED updater (signs in as id-pim-updater) is NEVER put in the SQL admin group --
                 # SEC-09: the database job is the only standing member; its retired system identity is not re-added either.
                 $updSi = Get-PimSignInIdentity -Resource $job
-                if ("$($updSi.kind)" -eq 'user') { Write-Verbose "$UpdateJobName signs in as $($updSi.name): not a SQL admin group member (SEC-09)" }
+                if ("$($updSi.kind)" -eq 'user') { Write-Verbose "$UpdateJobName signs in as $($updSi.name): not a SQL admin group member" }
                 elseif ("$($updSi.principalId)".Trim()) { [void]$members.Add([pscustomobject]@{ objectId = "$($updSi.principalId)".Trim(); label = "updater identity $UpdateJobName" }) }
                 else { [void]$resolveProblems.Add("$UpdateJobName has no identity it signs in as ($($updSi.reason))") }
                 break
@@ -796,8 +809,7 @@ function Invoke-PimSqlAdminGroupStep {
         }
     }
     # OPEN-01 (framework SECAUDIT-1a): the Invardia Support app is NEVER added -- not a standing SQL administrator. Its one
-    # standing database right is the read-only user (Grant-PimSupportAccess / Grant-PimSupportSqlAccess); admin rights only
-    # inside an open support session. Named here, it is said and left out (a membership an earlier version gave is not
+    # standing database right is the read-only user (Grant-PimSupportAccess / Grant-PimSupportSqlAccess); admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). Named here, it is said and left out (a membership an earlier version gave is not
     # removed by THIS step: the support session's close takes it back -- SECAUDIT-1a, owner 2026-12-04 -- or the customer's
     # Grant-PimSupportAccess.ps1 -Remove).
     if ("$SupportObjectId".Trim() -or "$SupportAppId".Trim()) {
@@ -815,7 +827,8 @@ function Invoke-PimSqlAdminGroupStep {
     $sqlRg = if ("$SqlResourceGroup".Trim()) { "$SqlResourceGroup".Trim() } else { $ResourceGroup }
     $r = Invoke-PimSqlAdminGroup -Graph $Graph -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $sqlRg -SqlServerName $SqlServerName `
             -TenantId $TenantId -GroupName $GroupName -GroupObjectId $GroupObjectId -Members @($members.ToArray()) -Mode $Mode `
-            -DoNotKeepCurrentAdmin:$DoNotKeepCurrentAdmin -PlanOnly:$PlanOnly -PollSeconds $PollSeconds -PollCount $PollCount -Sleep $Sleep
+            -DoNotKeepCurrentAdmin:$DoNotKeepCurrentAdmin -PlanOnly:$PlanOnly -PollSeconds $PollSeconds -PollCount $PollCount -Sleep $Sleep `
+            -SupportIds @(@("$SupportAppId", "$SupportObjectId") + @($RefuseIds) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     $allProblems = @(@($resolveProblems.ToArray()) + @($r.problems))
     $r | Add-Member -NotePropertyName members -NotePropertyValue @($members.ToArray()) -Force
     $r.problems = $allProblems
@@ -828,18 +841,47 @@ function Test-PimSqlAdminMemberIsSupportApp {
     <#
       READ-ONLY. Is the directory object -ObjectId the Invardia Support app? $true (its tag 'InvardiaSupport', or a display name
       starting 'Invardia Support' -- apps made before the tag) / $false (not a service principal: 404; or another one) /
-      $null (the read failed -- not proven either way). PIM 100.116: the Support app is never removed by PIM.
+      $null (the read failed -- not proven either way). -KnownIds (SQLADMIN-SUPPORT-NEVER-1 review 1): the Support app's known client id /
+      object id -- a match is $true without a read (by object id) or by the service principal's appId (an untagged, renamed app).
     #>
-    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$ObjectId)
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$ObjectId, [AllowEmptyCollection()][string[]]$KnownIds = @())
+    $known = @(@($KnownIds) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    if ($known -contains "$ObjectId".Trim().ToLowerInvariant()) { return $true }
     try {
         $sp = & $Graph -Method GET -Path ("/servicePrincipals/$("$ObjectId".Trim())" + '?$select=id,appId,displayName,tags')
         if ($null -eq $sp) { return $false }
+        if ("$($sp.appId)".Trim() -and $known -contains "$($sp.appId)".Trim().ToLowerInvariant()) { return $true }
         if (@($sp.tags) -contains 'InvardiaSupport') { return $true }
         return [bool]("$($sp.displayName)" -match '^(?i)Invardia Support')
     } catch {
         if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|Request_ResourceNotFound|does not exist') { return $false }
         return $null
     }
+}
+
+function Get-PimSetupAppSupportRefusal {
+    <#
+      SQLADMIN-SUPPORT-NEVER-1 review 2: may a setup run make the application -AppId the SQL server's administrator? Not when it is the
+      Invardia Support app (its known client id -SupportAppId, its tag 'InvardiaSupport', its display name), and not when that cannot
+      be READ -- the same rule as the MSP build's. One read, through -Graph param($Method, $Path, $Body). Never throws.
+      Returns @{ refuse; checked; by; reason }.
+    #>
+    param([AllowNull()][scriptblock]$Graph, [Parameter(Mandatory)][string]$AppId, [AllowEmptyString()][string]$SupportAppId = '')
+    $id = "$AppId".Trim()
+    $no = { param($by) @{ refuse = $true; checked = $true; by = $by; reason = "The deploy identity $id is the Invardia Support app. It never becomes the administrator of your SQL server. Run this as your own deploy identity, or sign in and use -UseSignedInAccount." } }
+    if ("$SupportAppId".Trim() -and "$SupportAppId".Trim() -ieq $id) { return (& $no 'id') }
+    $sp = $null; $why = 'its service principal was not found'
+    if (-not $Graph) { $why = 'no Microsoft Graph session' }
+    else {
+        try {
+            $ans = & $Graph -Method 'GET' -Path ("/servicePrincipals?`$select=id,appId,displayName,tags&`$filter=" + [uri]::EscapeDataString("appId eq '$id'"))
+            $sp = @(@($ans.value) | Where-Object { $_ -and "$($_.appId)" -ieq $id }) | Select-Object -First 1
+        } catch { $why = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
+    }
+    if (-not $sp) { return @{ refuse = $true; checked = $false; by = 'unread'; reason = "It could not be checked whether the deploy identity $id is the Invardia Support app ($why). Let it read applications in Microsoft Graph, then run again." } }
+    if (@($sp.tags) -contains 'InvardiaSupport') { return (& $no 'tag') }
+    if ("$($sp.displayName)" -match '^(?i)Invardia Support') { return (& $no 'display name') }
+    return @{ refuse = $false; checked = $true; by = ''; reason = '' }
 }
 
 function Get-PimSqlAdminMembershipVerdict {
@@ -880,8 +922,10 @@ function Remove-PimSqlAdminGroupMember {
         absent group / not a member -> ok, nothing written
       -OwnObjectId (OPEN-01 item 4, waits for the owner's decision; only Initialize-PimSqlAdminGroup -ReleaseOwnMembership
       passes it): the object id of the identity RUNNING this. Only when it EQUALS -MemberObjectId may a member that is the
-      Invardia Support app be removed -- a build releasing its OWN temporary membership. Any other Support-app member is
-      never removed (100.116), with or without it.
+      Invardia Support app be removed -- a build releasing its OWN temporary membership. Any other Support-app member is not
+      removed by THIS generic step: the Support app is never a member (SQLADMIN-SUPPORT-NEVER-1), and any access it holds is taken
+      out by the ONE reviewed close (Invoke-PimSupportSqlAdminGroupClose: a support session's close, the end of an installation it
+      runs, or Grant-PimSupportAccess.ps1 -Remove).
     #>
     param(
         [Parameter(Mandatory)][scriptblock]$Graph,
@@ -917,9 +961,9 @@ function Remove-PimSqlAdminGroupMember {
         if ($verdict -eq $false) { $out.ok = $true; return [pscustomobject]$out }
         if ($null -eq $verdict) { $out.problem = "$Label ($oid): the membership of '$GroupName' could not be read from the member's side (checkMemberGroups) -- a member list that does not name it is no proof; nothing was removed"; return [pscustomobject]$out }
         $out.wasMember = $true
-        # PIM 100.116: this generic removal never takes the Invardia Support app out (that is the customer's
-        # Grant-PimSupportAccess.ps1 -Remove, or the support session's own close -- SECAUDIT-1a: it holds no standing
-        # membership, the just-in-time close removes what its open added). A member that is not a service principal
+        # This generic removal never takes the Invardia Support app out: that is the ONE reviewed close (the customer's
+        # Grant-PimSupportAccess.ps1 -Remove, a support session's close, the end of an installation it runs -- it is never a
+        # member, SQLADMIN-SUPPORT-NEVER-1). A member that is not a service principal
         # (a person) answers 404 here; anything that cannot be PROVEN not to be the Support app is left a member.
         $isSupport = Test-PimSqlAdminMemberIsSupportApp -Graph $Graph -ObjectId $oid
         $ownMembership = [bool]((Test-PimSqlAdminGuid "$OwnObjectId".Trim()) -and "$OwnObjectId".Trim() -ieq $oid)
@@ -975,7 +1019,7 @@ function Get-PimSqlAdminGroupSetupReleasePlan {
     if ($sid -and $sid -ieq $oid) { return [pscustomobject]@{ release = $false; reason = 'the setup identity IS the SQL server''s Entra admin (the SQL admin group could not be made the admin) -- it is not removed; a Privileged Role Administrator converges the server onto the group (Initialize-PimSqlAdminGroup.ps1)' } }
     if (-not "$GroupId".Trim()) { return [pscustomobject]@{ release = $false; reason = 'there is no SQL admin group -- nothing to release' } }
     if (-not $sid -or $sid -ine "$GroupId".Trim()) { return [pscustomobject]@{ release = $false; reason = 'the SQL admin group is not the server''s Entra admin -- membership grants nothing, nothing to release' } }
-    return [pscustomobject]@{ release = $true; reason = 'the setup identity leaves the SQL admin group (framework 12.23 P5: setup identities only for the length of an install)' }
+    return [pscustomobject]@{ release = $true; reason = 'the setup identity leaves the SQL admin group (setup identities only for the length of an install)' }
 }
 
 function Invoke-PimSqlAdminGroupSetupRelease {
@@ -1123,7 +1167,7 @@ function New-PimSqlAdminGroupInvokers {
         }.GetNewClosure()
     }
     return [pscustomobject]@{
-        Graph = (& $mk 'https://graph.microsoft.com/v1.0' $graphTok)
+        Graph = (& $mk 'https://graph.microsoft.com/beta' $graphTok)
         Arm   = (& $mk 'https://management.azure.com' $armTok)
         TenantId = $want
     }

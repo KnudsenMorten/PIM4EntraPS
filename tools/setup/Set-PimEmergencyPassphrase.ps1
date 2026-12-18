@@ -186,7 +186,7 @@ function Write-ResultFile { if ("$OutFile".Trim()) { try { $result | ConvertTo-J
 function Fail($m) { $result.reason = $m; Write-ResultFile; Write-Host "RESULT: FAILED -- $m" -ForegroundColor Red; exit 1 }
 function Note($m, $c = 'Gray') { Write-Host "  $m" -ForegroundColor $c }
 
-Write-Host "=== PIM emergency override passphrase -> the PIM database (REQ-F, SECURE-WEB-1) ===" -ForegroundColor Cyan
+Write-Host "=== PIM emergency override passphrase -> the PIM database ===" -ForegroundColor Cyan
 foreach ($p in @(@{ n = 'SubscriptionId'; v = $SubscriptionId }, @{ n = 'ResourceGroup'; v = $ResourceGroup }, @{ n = 'TenantId'; v = $TenantId })) {
     if (-not "$($p.v)".Trim()) { Fail "-$($p.n) is required" }
 }

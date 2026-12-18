@@ -1,5 +1,5 @@
 # =================================================================================================
-# PIM-Docs.ps1 -- the documentation SHIPPED inside each release (PIM REQUIREMENTS 100.157; owner 2026-10-15: "pim must also
+# PIM-Docs.ps1 -- the documentation SHIPPED inside each release (PIM 100.157; owner 2026-10-15: "pim must also
 # ship docs inside the gui"). Source: tools/pim-manager/manual/ -- index.json ([{ page; title; summary }] in reading order)
 # + one <page>.md each. The Manager renders a page to HTML with PowerShell 7's IN-BOX ConvertFrom-Markdown (no module), and
 # the HTML is sanitised before it reaches the browser: the pages are ours, but a rendering that could ever carry script is

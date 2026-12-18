@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
-  PIM-GetStartedReminder.ps1 -- framework DOCS/REQUIREMENTS.md §12.11 MAIL-2 item 8 (owner 2026-10-09: "not completed get
-  started must be alerted daily by mail to alert emails" / "to customer it"); PIM REQUIREMENTS §100.5.
+  PIM-GetStartedReminder.ps1 -- framework §12.11 MAIL-2 item 8 (owner 2026-10-09: "not completed get
+  started must be alerted daily by mail to alert emails" / "to customer it"); PIM §100.5.
 
   While any REQUIRED Get Started step is open, ONE mail a day goes to this environment's alert recipients: the open steps,
   why each matters, a blue button straight to that step (?tab=getstarted&step=<id>) and a doc link. Optional steps are
@@ -18,7 +18,7 @@
 Set-StrictMode -Off
 
 function Get-PimGetStartedDocUrl {
-    # The doc link for a step. No per-step doc pages are published yet (PIM REQUIREMENTS §100.5 records the gap), so every
+    # The doc link for a step. No per-step doc pages are published yet (PIM §100.5 records the gap), so every
     # step links the product's documentation page.
     param([string]$StepId)
     return 'https://invardia.com/products/pim-manager/'

@@ -3,7 +3,7 @@
   Gives the Invardia Support app its read-only database user on a PIM Manager installation whose database is private (public network access off), from inside: a one-time job in the installation's own environment runs the support access step (the user from the application's client id, in the read role pim_support_read only), the result is read back, and the job is removed. Nothing is opened; -WhatIf shows it first. With -SupportHours the database owner role is given for that many hours only (never above the level you consented to): the job stays, takes the role back at the end by itself, and the read-only access stays.
 
 .DESCRIPTION
-  PIM REQUIREMENTS 100.116 (framework 4.1b). On an installation with a public database, Grant-PimSupportSqlAccess.ps1
+  PIM 100.116 (framework 4.1b). On an installation with a public database, Grant-PimSupportSqlAccess.ps1
   does this from the machine it runs on. A PRIVATE database has no route from outside, and none is made for this: no
   firewall rule, no public access, no jump host. The grant runs inside the installation's own network instead, and
   you -- the customer -- start it.
@@ -46,7 +46,11 @@
   functions. No SQL admin group membership is given by this script.
 
   Admin rights: consent 'setup' lets a support session (-SupportHours, at most 8) add the database owner role until its
-  end; consent 'troubleshoot' is read-only. Outside a session the Support app reads only.
+  end; consent 'troubleshoot' is read-only. Otherwise the Support app reads only.
+
+  The consent level is the customer's. In the Invardia Support app's own session a level is recorded only when none is
+  recorded yet for the installation (its first install); a recorded level is never changed there -- a different one is
+  refused ("the consent level is the customer's: set it in PIM Manager") and nothing is changed. Your own sign-in may change it.
 
   Sign-in: your own browser sign-in (or the Invardia Support app's session open in this window). No Azure CLI, no
   PowerShell module, no secret on the command line. Every token is pinned to -TenantId.
@@ -179,7 +183,7 @@ function Get-SsjLogLines {
     return @($out.ToArray())
 }
 if (-not $Arm) { $Arm = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-SsjRest -Base 'https://management.azure.com' -Resource 'https://management.azure.com' -Method $Method -Path $Path -Body $Body } }
-if (-not $Graph) { $Graph = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-SsjRest -Base 'https://graph.microsoft.com/v1.0' -Resource 'https://graph.microsoft.com' -Method $Method -Path $Path -Body $Body } }
+if (-not $Graph) { $Graph = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-SsjRest -Base 'https://graph.microsoft.com/beta' -Resource 'https://graph.microsoft.com' -Method $Method -Path $Path -Body $Body } }
 if (-not $Logs) { $Logs = { param([string]$WorkspaceId, [string]$Execution) Get-SsjLogLines -WorkspaceId $WorkspaceId -Execution $Execution } }
 
 # ---- which step: the standing access (as before), the support-session install, open, or close ------------------------
@@ -209,7 +213,10 @@ if (-not $PSBoundParameters.ContainsKey('TemplateJobName')) {
 }
 $ja = @{ Arm = $Arm; Graph = $Graph; Logs = $Logs; SubscriptionId = $sub; ResourceGroup = $ResourceGroup; SupportAppId = $app; TemplateJobName = $TemplateJobName; JobName = $JobName
          DbUserName = $DbUserName; SqlIdentityClientId = $SqlIdentityClientId; TimeoutSeconds = $TimeoutSeconds; PollSeconds = $PollSeconds; LogWaitSeconds = $LogWaitSeconds; WhatIfOnly = $whatIfOnly
-         Mode = $mode; SupportHours = $SupportHours; Level = $Level; ConsentLevel = $ConsentLevel; Reason = $Reason; TicketNumber = $TicketNumber; OpenedBy = $openedBy }
+         Mode = $mode; SupportHours = $SupportHours; Level = $Level; ConsentLevel = $ConsentLevel; Reason = $Reason; TicketNumber = $TicketNumber; OpenedBy = $openedBy
+         # CONSENT-KEPT-1 (security review 3.1.97): in the Invardia Support app's session the job records a consent level ONLY when none is
+         # recorded yet (the first install) and never changes a recorded one -- a different level is refused before anything is written
+         SupportSession = [bool]$sessionApp }
 if ($Sleep) { $ja['Sleep'] = $Sleep }
 $r = Invoke-PimSupportSqlJobGrant @ja
 

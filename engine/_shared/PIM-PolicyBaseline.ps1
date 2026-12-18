@@ -214,7 +214,7 @@ function Compare-PimPolicyBaseline {
 
     if (-not "$RecordedHash".Trim()) {
         $v.unknown = $true
-        $v.reason  = "no policy baseline recorded on the target yet -- cannot tell whether this image changes desired state (first roll after the BUG-55 gate shipped, or a resource deployed before it)"
+        $v.reason  = "no policy baseline recorded on the target yet -- cannot tell whether this image changes desired state (first roll since this check exists, or a resource deployed before it)"
         return $v
     }
     if ("$RecordedHash".Trim() -eq "$($cur.hash)".Trim()) {

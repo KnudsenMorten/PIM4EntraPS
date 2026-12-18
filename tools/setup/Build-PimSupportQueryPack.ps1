@@ -37,7 +37,7 @@ function Get-PimSupportQueryPackDefinition {
     $byName = @([ordered]@{ column = 'Name'; op = '='; param = 'name' })
     $byNameOrder = @([ordered]@{ column = 'Name' })
     # 3.1.92 (PRIVATE-SUPPORT-READ-1 3d/3e): run history, failing items and alerts are metadata columns, never ValueJson
-    # fix round 2: the scheduler state and the update facts are metadata columns too (MetaValue only for allow-listed keys)
+    # the scheduler state and the update facts are metadata columns too (MetaValue only for allow-listed keys)
     $metaCols = @('Name', 'EntryKey', 'SubKey', 'ValueType', 'ValueLength', 'MetaValue', 'UpdatedUtc')
     $runCols = @('Name', 'RunId', 'JobName', 'JobType', 'JobScope', 'Status', 'Ok', 'Held', 'HeldCount', 'Warning', 'WarningKind', 'StartedUtc', 'FinishedUtc', 'DurationMs', 'Version', 'UpdatedUtc')
     return @(

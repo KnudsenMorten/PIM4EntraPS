@@ -35,6 +35,7 @@ Set-StrictMode -Off
 . (Join-Path $PSScriptRoot 'vendor\customer-trust\CustomerTrust.ps1')   # Invardia's shared helper (never edited here)
 . (Join-Path $PSScriptRoot 'PIM-CustomerTrustState.ps1')                 # the setting names, the fact shape, Get-PimCtField
 . (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')                   # SECRETS-WRITE: the one guard before every secret write (pure; no grant code)
+. (Join-Path $PSScriptRoot 'PIM-KeyVaultPrivate.ps1')   # PIM's two Azure tags on a vault, one check (VAULT-CHOICE-BY-MARKS-1)
 
 # ---------------------------------------------------------------------------------------------------- small reads (own copies)
 # Deliberately NOT PIM-SecretsToKeyVault.ps1 / PIM-IdentitySplit.ps1: the published setup script carries this file, and it
@@ -48,6 +49,7 @@ function Get-PimCtRoleOfName {
         '^ca-pim-(manager|web)$'            { return 'web' }
         '^ca-pim-tick$|^ca(j)?-pim-engine$' { return 'engine' }
         '^ca-pim-update$|^caj-pim-updater$' { return 'updater' }
+        '^caj-pim-image-patch$'             { return 'updater' }   # the shared image-update job runs as the updater's identity
         '^ca(j)?-pim-downlink(-s\d+)?$'     { return 'downlink' }
         '^ca(j)?-pim-publish$'              { return 'publish' }
         '^ca-pim-rfa$|^ca-pim-requests$'    { return 'requests' }
@@ -86,8 +88,7 @@ function Get-PimCtResourceIdentity {
 
 function Invoke-PimCtGet {
     <#
-      A GET through a seam; the object ITSELF absent -> $null. Any other error throws. Advisory (Invardia's scoped read of fix
-      round 2): "absent" is ONLY SecretNotFound / ResourceNotFound for the object on -Path, or a bare 404 that names no other
+      A GET through a seam; the object ITSELF absent -> $null. Any other error throws. "Absent" is ONLY SecretNotFound / ResourceNotFound for the object on -Path, or a bare 404 that names no other
       cause -- a SubscriptionNotFound / ResourceGroupNotFound (a wrong subscription, a missing resource group), a 403 or a throttle
       is NOT "absent" and throws, so a caller never strips a layer on it (consistent with Assert-PimCtSetupCanKeep).
     #>
@@ -136,11 +137,29 @@ function Get-PimCtVaultChoice {
     <#
       PURE. The install's OWN vault: -VaultName when given (it must be in the install's resource group), else the ONE vault of
       the resource group. @{ ok; name; id; uri; reason }. Azure RBAC authorization only (the read check reads role assignments).
+      -ByMarks (VAULT-CHOICE-BY-MARKS-1, the updater's customer CA refresh): no name given and exactly ONE vault carries PIM's own
+      two marks (Test-PimKeyVaultMadeByPim, the one check) = that vault, whatever other vaults are there; more than one marked =
+      refused; none marked = the rule above, unchanged. -LayerHosts: the vault hosts the apps' / jobs' customer-trust-ca references
+      read from now (Get-PimCtLayerHosts). The marked vault is NOT taken when the layer is read from another vault: the refresh
+      would find the secret absent there and take a working layer off -- refused instead, said (name it with PIM_KeyVaultName).
     #>
-    param([AllowEmptyCollection()][object[]]$Vaults = @(), [AllowEmptyString()][string]$VaultName = '')
+    param([AllowEmptyCollection()][object[]]$Vaults = @(), [AllowEmptyString()][string]$VaultName = '', [switch]$ByMarks,
+          [AllowEmptyCollection()][string[]]$LayerHosts = @())
     $vs = @($Vaults | Where-Object { $null -ne $_ })
     $out = @{ ok = $false; name = ''; id = ''; uri = ''; reason = '' }
     $pick = $null
+    if ($ByMarks -and -not "$VaultName".Trim() -and $vs.Count) {
+        if (-not (Get-Command Test-PimKeyVaultMadeByPim -ErrorAction SilentlyContinue)) { $out.reason = 'the check of PIM Manager''s own mark on a key vault is not loaded (PIM-KeyVaultPrivate.ps1) -- no vault is chosen'; return $out }
+        $marked = @($vs | Where-Object { Test-PimKeyVaultMadeByPim -Vault $_ })
+        if ($marked.Count -gt 1) { $out.reason = "the install's resource group has $($marked.Count) key vaults with PIM Manager's own mark -- name the install's own one with PIM_KeyVaultName"; return $out }
+        if ($marked.Count -eq 1) {
+            $mName = "$(Get-PimCtField $marked[0] 'name')".ToLowerInvariant()
+            $mHost = "$(([uri]"$(if ("$(Get-PimCtField (Get-PimCtField $marked[0] 'properties') 'vaultUri')".Trim()) { "$(Get-PimCtField (Get-PimCtField $marked[0] 'properties') 'vaultUri')".Trim() } else { "https://$mName.vault.azure.net/" })").Host)".ToLowerInvariant()
+            $other = @(@($LayerHosts) | Where-Object { "$_".Trim() -and "$_".Trim().ToLowerInvariant() -ne $mHost } | Select-Object -Unique)
+            if ($other.Count) { $out.reason = "the customer CA layer is read from $($other -join ', '), not from $mName (the vault with PIM Manager's own mark) -- name the vault with PIM_KeyVaultName; nothing is changed"; return $out }
+            $VaultName = $mName
+        }
+    }
     if ("$VaultName".Trim()) {
         $pick = @($vs | Where-Object { "$(Get-PimCtField $_ 'name')" -ieq "$VaultName".Trim() })[0]
         if (-not $pick) { $out.reason = "key vault '$VaultName' is not in the install's resource group -- only the install's own vault is used"; return $out }
@@ -157,9 +176,44 @@ function Get-PimCtVaultChoice {
     return $out
 }
 
+function Get-PimCtLayerHosts {
+    <# PURE. The vault hosts (lower case) the customer-trust-ca Key Vault references of these apps / jobs read from, each once. #>
+    param([AllowEmptyCollection()][object[]]$Resources = @())
+    $sn = Get-PimCustomerTrustSecretName
+    return @(foreach ($r in @($Resources | Where-Object { $null -ne $_ })) {
+        foreach ($s in @(Get-PimCtField (Get-PimCtField (Get-PimCtField $r 'properties') 'configuration') 'secrets')) {
+            if ($s -and "$(Get-PimCtField $s 'name')" -ceq $sn -and "$(Get-PimCtField $s 'keyVaultUrl')" -match '(?i)^https://([a-z0-9.-]+)/') { $Matches[1].ToLowerInvariant() }
+        }
+    }) | Select-Object -Unique
+}
+
 function Get-PimCustomerTrustPinnedVersion {
     <# PURE. LITERAL. THE ONE PIN: the shared helper version PIM is built on (tests/Test-PimCustomerTrust.ps1 checks VERSION). #>
-    return '1.0.5'
+    return '1.0.6'
+}
+function Get-PimCtWeakRoots {
+    <#
+      PURE. CUSTOMER-TRUST-LAYER-1 v7 point 4 (helper 1.0.6): the certificates of a bundle the shared helper ACCEPTED WITH A
+      WARNING -- a self-signed root CA with an RSA key of 1024..2047 bits, the customer's responsibility. One item per such
+      certificate: @{ subject; thumbprint (SHA-256); bits; warning }. The decision is the helper's alone (its AcceptedWeak);
+      PIM only adds the key size. An intermediate under 2048 bits or any key under 1024 bits is never here (the helper refuses
+      it). -AllowExpired: the updater's read of a stored bundle (an expired root keeps its mark). Never the PEM.
+    #>
+    param([AllowEmptyString()][string]$Pem, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$AllowExpired)
+    if (-not "$Pem".Trim()) { return @() }
+    $t = Test-CustomerTrustPem -Pem $Pem -Now ([DateTimeOffset]$NowUtc) -AllowExpired:$AllowExpired
+    $weak = @(@($t.Certs) | Where-Object { $_ -and $_.PSObject.Properties['AcceptedWeak'] -and $_.AcceptedWeak })
+    if (-not $weak.Count) { return @() }
+    $bits = @{}
+    foreach ($b in @((ConvertFrom-CustomerTrustPemBlock -Pem $Pem).Blocks)) {
+        if (-not $b.Cert) { continue }
+        $pub = $null
+        try { $pub = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($b.Cert) } catch { $pub = $null }
+        if ($pub) { $bits[(Get-CustomerTrustThumbprint -Certificate $b.Cert)] = Get-CustomerTrustKeySize $pub; $pub.Dispose() }
+    }
+    return @(foreach ($c in $weak) {
+        [ordered]@{ subject = (ConvertTo-CustomerTrustSubject "$($c.Subject)"); thumbprint = "$($c.Thumbprint)"; bits = [int]$bits["$($c.Thumbprint)"]; warning = "$($c.Warning)" }
+    })
 }
 function Get-PimCtApi { <# PURE. LITERAL. #> return @{ aca = '2025-01-01'; kv = '2023-07-01'; auth = '2022-04-01'; kvData = '7.4' } }
 function Get-PimCtReadRoleIds {
@@ -199,7 +253,7 @@ function Get-PimCtValueRouteRoles {
       PURE. LITERAL. Invardia ruling 2026-12-09: the identities of INTERNET-FACING apps (Get-PimRightsIdentityCatalog
       internetFacing: web = the Manager, requests = the RFA broker) hold no Key Vault edge (SECURE-WEB-1 / SECURITY-BASELINE-1),
       so their apps take the VALUE route: the checked PEM as a Container Apps secret value, never a Key Vault reference.
-      Fix round 1 (Invardia decision, all four products): the UPDATER job takes the value route too -- it always STARTS even when
+      The UPDATER job takes the value route too -- it always STARTS even when
       the vault secret or its read right is gone; at run time it reads the bundle through the Key Vault API with its own
       one-secret read right and refreshes the values (Sync-PimCustomerTrustValueRoute).
     #>
@@ -208,18 +262,17 @@ function Get-PimCtValueRouteRoles {
 function Get-PimCtInternetFacingRoles { <# PURE. LITERAL. Never given any Key Vault right. #> return @('web', 'requests') }
 function Get-PimCtGrantRoles {
     <#
-      PURE. LITERAL. The ALLOW-LIST (fix round 1, review B): the ONLY identities that may get Key Vault Secrets User on the one
+      PURE. LITERAL. The ALLOW-LIST: the ONLY identities that may get Key Vault Secrets User on the one
       secret -- exactly the roles of engine\_shared\PIM-RightsList.ps1 'key-vault-secrets-user@customer-trust-secret' (engine,
       updater, downlink, publish, dbinit, docs = code role asbuilt). Any other role (mcp, a future app) gets NO grant and is
       reported.
     #>
     return @('engine', 'updater', 'downlink', 'publish', 'dbinit', 'asbuilt')
 }
-# THE ONE SWITCH (fix round 1, review A) for the one-secret read right (a NEW RIGHT). Owner decision 1b081f4f-def3-f111-b1a0-00224884baf1
-# (byOwner, 2026-12-09): "Yes - read only that one certificate, only while the customer has the layer". Scope exactly as approved:
-# Key Vault Secrets User on the vault item customer-trust-ca only, only while the layer is set up, removed by -Remove, the allow-listed
-# job roles only (Get-PimCtGrantRoles), the web / request identities never. Set to $false, nothing grants it: Set-PimCustomerTrustCa.ps1
-# refuses at the grant step (writes nothing; -WhatIf still shows the whole plan) and the setup keep step grants nothing.
+# THE ONE SWITCH for the one-secret read right: Key Vault Secrets User on the vault item customer-trust-ca only, only while the
+# layer is set up, removed by -Remove, the allow-listed job roles only (Get-PimCtGrantRoles), the web / request identities
+# never. Set to $false, nothing grants it: Set-PimCustomerTrustCa.ps1 refuses at the grant step (writes nothing; -WhatIf still
+# shows the whole plan) and the setup keep step grants nothing.
 $script:PimCtItemReadApproved = $true
 function Test-PimCtItemReadApproved { return [bool]$script:PimCtItemReadApproved }
 function Get-PimCtItemReadWaitText { <# PURE. LITERAL. #> return "the read right waits for the owner's decision" }
@@ -398,7 +451,7 @@ function Get-PimCustomerTrustPlan {
                 $row.state = 'add-value'; $row.reason = 'internet-facing: the certificate is set on the app as a value (its identity gets no Key Vault right)'
                 $rows.Add([pscustomobject]$row); continue
             }
-            # fix round 1 (Invardia decision): the UPDATER job takes the value route too (it always starts); it still reads the vault
+            # the UPDATER job takes the value route too (it always starts); it still reads the vault
             # bundle at run time with its own one-secret read right
             if (@(Get-PimCtValueRouteRoles) -contains $idn.role) {
                 $row.state = 'add-value'; $row.reason = 'the certificate is set on the job as a value (it always starts); it reads the vault bundle at run time'
@@ -567,7 +620,7 @@ function Get-PimCtRemovedTagName { <# PURE. LITERAL. The vault tag -Remove leave
 
 function Set-PimCtRemovedMarker {
     <#
-      Advisory 3 to fix round 2 -- THE AUDITED REMOVAL MARKER. Set-PimCustomerTrustCa.ps1 has no store access, so -Remove leaves
+      THE AUDITED REMOVAL MARKER. Set-PimCustomerTrustCa.ps1 has no store access, so -Remove leaves
       its record where the updater reads it anyway: the tag pim-customer-trust-removed = removed-<UTC time> on the install's Key Vault
       (one ARM PATCH of the vault's tags, the other tags kept; the Azure activity log records who wrote it, and the script's
       transcript says so). -On $false (a later Add) takes it off. The updater: the marker + the secret absent = the layer is off
@@ -595,7 +648,7 @@ function Set-PimCtRemovedMarker {
 
 function Get-PimCtSecretPresence {
     <#
-      The UPDATER's read of the secret (advisory to fix round 2): @{ exists; error }. Absent ONLY when the secret itself is not
+      The UPDATER's read of the secret: @{ exists; error }. Absent ONLY when the secret itself is not
       there (Test-PimCtAbsentError); any other error = exists $true + the error -- the caller then strips NOTHING and records
       the fact UNREADABLE with the reason.
     #>
@@ -651,14 +704,14 @@ function Invoke-PimCustomerTrustInstall {
               the removal marker written and read back (the one order for every product, framework 2026-12-13: a failed
               disable leaves no marker -- never half a removal).
       Returns @{ ok; whatIf; exit (0 done / 1 not done); lines[ @{ level = info|plan|changed|warn|error; text } ]; rows;
-                 results; certs; stopCode ('' | 'CT-SCRIPT-RECOVER') }.
+                 results; certs; weak (Get-PimCtWeakRoots: the roots accepted with a weaker key); stopCode ('' | 'CT-SCRIPT-RECOVER') }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Kv,
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [AllowEmptyString()][string]$VaultName = '',
           [AllowEmptyString()][string]$Pem = '', [switch]$Remove, [switch]$WhatIfOnly, [scriptblock]$Sleep, [datetime]$NowUtc = [datetime]::UtcNow)
     $L = New-Object System.Collections.Generic.List[object]
     $say = { param($lv, $t) $L.Add([pscustomobject]@{ level = $lv; text = "$t" }) }
-    $res = @{ ok = $false; whatIf = [bool]$WhatIfOnly; exit = 1; lines = $L; rows = @(); results = @(); certs = @() }
+    $res = @{ ok = $false; whatIf = [bool]$WhatIfOnly; exit = 1; lines = $L; rows = @(); results = @(); certs = @(); weak = @() }
     $action = if ($Remove) { 'Remove' } else { 'Add' }
     $K = Get-CustomerTrustConstant
     & $say 'info' "shared helper customer-trust $($K.Version) (PIM is built on $(Get-PimCustomerTrustPinnedVersion))"
@@ -673,6 +726,11 @@ function Invoke-PimCustomerTrustInstall {
             return $res
         }
         $norm = "$($t.NormalizedPem)"
+        # CUSTOMER-TRUST-LAYER-1 v7 point 4 (helper 1.0.6): a self-signed root CA with an RSA key of 1024..2047 bits is ACCEPTED
+        # WITH A WARNING, the customer's responsibility -- each of the helper's Warnings[] as CT-SCRIPT-WEAK, word for word
+        # (also in a preview); CT-SCRIPT-WEAK-END after the write. The install's updater audits it as accepted-weak.
+        $res['weak'] = @(Get-PimCtWeakRoots -Pem $norm -NowUtc $NowUtc)
+        foreach ($wl in @($t.Warnings)) { & $say 'warn' (Get-PimCtWeakText -Id 'CT-SCRIPT-WEAK' -Warning "$wl") }
     }
     $inst = Read-PimCtInstall -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
     $vault = Get-PimCtVaultChoice -Vaults @($inst.vaults) -VaultName $VaultName
@@ -713,7 +771,7 @@ function Invoke-PimCustomerTrustInstall {
             & $say 'error' 'NOT DONE: this install has no PIM app or job the layer could reach. Nothing was written.'
             return $res
         }
-        # fix round 1 (review A): the one-secret read right waits for the owner's decision -- refused at the grant step, BEFORE
+        # the one-secret read right waits for the owner's decision -- refused at the grant step, BEFORE
         # anything is written (no secret, no right, no app / job change)
         if ($grantRows.Count -and -not (Test-PimCtItemReadApproved)) {
             foreach ($r in $grantRows) { & $say 'error' ("REFUSED: {0} {1} needs Key Vault Secrets User on the one secret {2} -- {3}." -f $r.kind, $r.name, $K.SecretName, (Get-PimCtItemReadWaitText)) }
@@ -755,7 +813,7 @@ function Invoke-PimCustomerTrustInstall {
         }
         $norm = $null
         foreach ($r in @($rows | Where-Object { $_.state -eq 'kept' })) { & $say 'info' ("{0} {1}: already on (kept)" -f $r.kind, $r.name) }
-        # advisory 3: set up again = the earlier audited removal record no longer applies
+        # set up again = the earlier audited removal record no longer applies
         if ($vault.removedMarker) {
             $mk = $null
             try { $mk = Set-PimCtRemovedMarker -Arm $Arm -VaultId $vault.id -On $false } catch { $mk = @{ ok = $false; detail = "the earlier removal record could not be taken off: $((("$($_.Exception.Message)") -split "`n")[0])" } }
@@ -775,7 +833,7 @@ function Invoke-PimCustomerTrustInstall {
             & $say 'error' "NOT DONE: the secret $($K.SecretName) is kept, because an app or job still carries the layer (disabling it would stop that app's next start). Run -Remove again."
             $res.results = @($results.ToArray()); return $res
         }
-        # fix round 1 (reviews A + B): the one-secret read rights of PIM's OWN identities are removed ALWAYS -- also when the
+        # the one-secret read rights of PIM's OWN identities are removed ALWAYS -- also when the
         # secret is already gone; another principal's assignment at that item is never touched
         $ir = $null
         $pids = @($rows | ForEach-Object { "$($_.principalId)" } | Where-Object { $_.Trim() } | Sort-Object -Unique)
@@ -791,7 +849,7 @@ function Invoke-PimCustomerTrustInstall {
             & $say $(if ($d.ok) { 'changed' } else { 'error' }) "the secret: $($d.detail)"
             if (-not $d.ok) { $results.Add(@{ name = 'secret'; ok = $false; detail = $d.detail }); $res.results = @($results.ToArray()); return $res }
         } else { & $say 'info' "the secret $($K.SecretName) was not set$(if ($secretState -eq 'disabled') { ' (already disabled)' }) -- nothing to disable" }
-        # advisory 3: the AUDITED removal record the updater reads -- the install's next fact is "off" (readable), the "deleted
+        # the AUDITED removal record the updater reads -- the install's next fact is "off" (readable), the "deleted
         # outside setup" record is cleared and its warning closes. Written only AFTER the disable was read back (above).
         $mk = $null
         try { $mk = Set-PimCtRemovedMarker -Arm $Arm -VaultId $vault.id -On $true -NowUtc $NowUtc } catch { $mk = @{ ok = $false; detail = "the removal could not be recorded: $((("$($_.Exception.Message)") -split "`n")[0])" } }
@@ -802,6 +860,8 @@ function Invoke-PimCustomerTrustInstall {
     $failed = @($results | Where-Object { -not $_.ok })
     $res.ok = ($failed.Count -eq 0)
     $res.exit = $(if ($res.ok) { 0 } else { 1 })
+    # CUSTOMER-TRUST-LAYER-1 v7 point 4: the written bundle holds a root accepted with a weaker key -- CT-SCRIPT-WEAK-END, word for word
+    if ($action -eq 'Add' -and $res.ok -and @($res['weak']).Count) { & $say 'warn' (Get-PimCtWeakText -Id 'CT-SCRIPT-WEAK-END') }
     return $res
 }
 
@@ -870,7 +930,7 @@ function Invoke-PimCustomerTrustKeep {
             }
             if ($WhatIfOnly) { $out.lines.Add("customer CA layer: What if: put it back on $($r.name)"); continue }
             if ($r.state -eq 'grant-add') {
-                # fix round 1 (review A): the one-secret read right waits for the owner's decision -- the keep step grants NOTHING then
+                # the one-secret read right waits for the owner's decision -- the keep step grants NOTHING then
                 if (-not (Test-PimCtItemReadApproved)) { $out.lines.Add("customer CA layer: $($r.name) not added -- $(Get-PimCtItemReadWaitText)"); continue }
                 $g = $null
                 try { $g = Add-PimCtItemRead -Arm $Arm -VaultId $vault.id -SubscriptionId $SubscriptionId -Row $r } catch { $g = @{ ok = $false; created = $false; detail = "the right could not be given: $((("$($_.Exception.Message)") -split "`n")[0])" } }
@@ -895,7 +955,7 @@ function Save-PimCustomerTrustFact {
       shared helper's Get-CustomerTrustHeartbeat -> pim.Settings 'CustomerTrustState', written when it changed or is 6 h old.
       The PEM: -ReadPem { } (the vault bundle through the updater's own one-secret read) -- used in memory only, never stored or
       printed. -SecretExists: from ARM ($false = not set -> enabled false).
-      Fix round 1 (both reviews): the secret EXISTS but the bundle could NOT be read (-ReadError) = the fact is recorded as
+      the secret EXISTS but the bundle could NOT be read (-ReadError) = the fact is recorded as
       UNREADABLE with the reason, NEVER the old green: enabled true, the last known certificates (their expiry stays watched),
       every PIM app / job listed as not checked (notMounted), unreadable + unreadableReason (local only; the heartbeat field
       carries the agreed keys). Resources: every PIM app / job (Name, Properties). Returns @{ written; reason }.
@@ -904,12 +964,15 @@ function Save-PimCustomerTrustFact {
           # the value-route resources PIM's own check (Test-PimTrustWebValue: value + SHA-256 + structure) found mounted; the
           # helper's check expects a Key Vault reference, so these are handed to it in the reference shape
           [AllowEmptyCollection()][string[]]$ValueMounted = @(), [AllowEmptyString()][string]$ReadError = '',
-          # fix round 2 (review B): the apps / jobs Sync-PimCustomerTrustValueRoute took the layer off because the secret was deleted
+          # the apps / jobs Sync-PimCustomerTrustValueRoute took the layer off because the secret was deleted
           # OUTSIDE setup -- recorded as removedOutside (+ the names), never a plain "off"; it stays until the layer is set up again
           [AllowEmptyCollection()][string[]]$RemovedOutside = @(),
-          # advisory 3: the audited removal record on the vault (Get-PimCtVaultChoice .removedMarker). Set + the secret absent = the
+          # the audited removal record on the vault (Get-PimCtVaultChoice .removedMarker). Set + the secret absent = the
           # layer is off by Set-PimCustomerTrustCa.ps1 -Remove -> the "deleted outside setup" record is CLEARED (a plain, readable off)
-          [AllowEmptyString()][string]$RemovalMarker = '')
+          [AllowEmptyString()][string]$RemovalMarker = '',
+          # CUSTOMER-TRUST-LAYER-1 v7 point 4: { param($Record) } -- PIM's audit trail (the updater: Write-PimSqlAuditEvent). Called
+          # ONCE per root newly accepted with a weaker key (not weak in the previous fact): Record = @{ action; target; after; result }
+          [scriptblock]$Audit)
     if (-not $SetSetting) { return @{ written = $false; reason = 'no store' } }
     $prev = $null
     if ($GetSetting) { try { $prev = ConvertTo-PimCustomerTrustFact -Fact (& $GetSetting (Get-PimCustomerTrustStateSettingName)) } catch { $prev = $null } }
@@ -930,9 +993,29 @@ function Save-PimCustomerTrustFact {
         if ($pp -and @($ValueMounted | Where-Object { "$_" -ieq $nm }).Count) { $pp = ConvertTo-PimCtShapeAsReference -Properties $pp }
         @{ Name = $nm; Properties = $pp; Route = 'Env' } })
     $hb = Get-CustomerTrustHeartbeat -Pem $pem -Resources $res -Now ([DateTimeOffset]$NowUtc)
+    $weakRoots = @(); try { $weakRoots = @(Get-PimCtWeakRoots -Pem $pem -NowUtc $NowUtc -AllowExpired) } catch { $weakRoots = @() }
     $pem = $null
+    # v7 point 4: each root the helper accepted with a weaker key carries its key size in the LOCAL fact (the GUI's CT-GUI-WEAK)
+    if ($hb -and @($weakRoots).Count) {
+        foreach ($hc in @($hb.certs)) {
+            $wr = @($weakRoots | Where-Object { "$($_.thumbprint)" -eq "$(Get-PimCtField $hc 'thumbprint')" } | Select-Object -First 1)
+            if ($wr.Count -and $hc -is [System.Collections.IDictionary]) { $hc['weakBits'] = [int]$wr[0].bits }
+        }
+    }
     $fact = ConvertTo-PimCustomerTrustFact -Fact $hb
     if ($null -eq $fact) { return @{ written = $false; reason = 'not recorded: the value is not the agreed shape' } }
+    # v7 point 4 -- THE AUDIT: a root newly accepted with a weaker key (not weak in the previous fact) is recorded once in PIM's
+    # audit trail as accepted-weak: subject, SHA-256 thumbprint, key size, the customer's responsibility. A failed write is said.
+    $auditNote = ''
+    $prevWeak = @(if ($prev -and $prev.enabled) { @($prev.certs) | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('weakBits') } | ForEach-Object { "$($_.thumbprint)" } })
+    foreach ($fc in @($fact.certs | Where-Object { $_.Contains('weakBits') -and $prevWeak -notcontains "$($_.thumbprint)" })) {
+        $rec = @{ action = (Get-PimCtWeakAuditAction); target = "customer CA certificate $($fc.subject)"; result = 'accepted-weak'
+                  after = [ordered]@{ subject = "$($fc.subject)"; thumbprint = "$($fc.thumbprint)"; keyType = 'RSA'; keyBits = [int]$fc.weakBits; notAfter = "$($fc.notAfter)"
+                                      acceptedAs = "the customer's responsibility" } }
+        if (-not $Audit) { $auditNote += "; accepted-weak root $($fc.subject) ($($fc.weakBits)-bit) NOT audited: no audit trail in this run"; continue }
+        try { & $Audit $rec; $auditNote += "; audited: accepted-weak root $($fc.subject) ($($fc.weakBits)-bit RSA, the customer's responsibility)" }
+        catch { $auditNote += "; accepted-weak root $($fc.subject) NOT audited: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
     if (-not $SecretExists -and "$RemovalMarker".Trim()) { $RemovedOutside = @(); $prev = $(if ($prev -and $prev.Contains('removedOutside')) { $null } else { $prev }) }
     if (-not $SecretExists) {
         $ro = @(@($RemovedOutside) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
@@ -946,7 +1029,7 @@ function Save-PimCustomerTrustFact {
         if (($a | ConvertTo-Json -Depth 6 -Compress) -ceq ($b | ConvertTo-Json -Depth 6 -Compress) -and $age -lt 360) { return @{ written = $false; reason = 'unchanged' } }
     }
     & $SetSetting (Get-PimCustomerTrustStateSettingName) ([pscustomobject]$fact | ConvertTo-Json -Depth 6 -Compress)
-    return @{ written = $true; reason = $(if ($fact.enabled) { "recorded: $(@($fact.certs).Count) certificate(s), not mounted on $(@($fact.notMounted).Count)" } elseif ($fact.Contains('removedOutside')) { "recorded: DELETED OUTSIDE SETUP -- the layer was taken off $(@($fact.removedNames) -join ', ') so they start" } else { 'recorded: not set' }) }
+    return @{ written = $true; reason = $(if ($fact.enabled) { "recorded: $(@($fact.certs).Count) certificate(s), not mounted on $(@($fact.notMounted).Count)$auditNote" } elseif ($fact.Contains('removedOutside')) { "recorded: DELETED OUTSIDE SETUP -- the layer was taken off $(@($fact.removedNames) -join ', ') so they start" } else { 'recorded: not set' }) }
 }
 
 function Sync-PimCustomerTrustValueRoute {
@@ -955,10 +1038,10 @@ function Sync-PimCustomerTrustValueRoute {
         -SecretExists + -Pem read:  each carries the value with the vault bundle's SHA-256 and the whole layer -- written only
                                     when it differs (a renewed certificate refreshes every one of them), read back
         -SecretExists, NO -Pem:     the bundle could not be read this run (-ReadError) -- NOTHING is changed anywhere, one line
-                                    (fix round 1, both reviews: a failed / denied read never strips the layer)
+                                    (a failed / denied read never strips the layer)
         secret ABSENT (ARM says):   EVERY PIM app / job that still carries any part of it (the value route AND the Key Vault
                                     reference of the engine / downlink / publish / dbinit / as-built jobs, which would not
-                                    start) has it taken off with the same Remove path, read back -- fix round 2 (review B):
+                                    start) has it taken off with the same Remove path, read back:
                                     the secret was deleted OUTSIDE setup (-Remove cleans every app / job first); those names
                                     are returned in removedOutside[] so the fact is not a plain "off"
       -Install: Read-PimCtInstall. Returns @{ lines[]; mounted[] (names value-mounted now); unreadable; removedOutside[] }.
@@ -966,7 +1049,7 @@ function Sync-PimCustomerTrustValueRoute {
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][hashtable]$Install, [Parameter(Mandatory)][bool]$SecretExists,
           [AllowEmptyString()][string]$Pem = '', [AllowEmptyString()][string]$VaultName = '', [AllowEmptyString()][string]$ReadError = '', [scriptblock]$Sleep,
-          # advisory 2: the install vault's id -- when the secret was deleted outside setup, PIM's own one-secret read rights go too
+          # the install vault's id -- when the secret was deleted outside setup, PIM's own one-secret read rights go too
           [AllowEmptyString()][string]$VaultId = '')
     $out = @{ lines = (New-Object System.Collections.Generic.List[string]); mounted = (New-Object System.Collections.Generic.List[string]); unreadable = $false
               removedOutside = (New-Object System.Collections.Generic.List[string]); rightsRemoved = $false }
@@ -1002,7 +1085,7 @@ function Sync-PimCustomerTrustValueRoute {
             } catch { $out.lines.Add("customer CA layer: $($row.name) not checked -- $((("$($_.Exception.Message)") -split "`n")[0])") }
         }
     }
-    # advisory 2 (Invardia's scoped read of fix round 2): deleted outside setup = PIM's OWN one-secret read rights are removed too
+    # deleted outside setup = PIM's OWN one-secret read rights are removed too
     # (Remove-PimCtItemReads: PIM principals only, read back), so a secret re-created by hand never silently gets them back
     if ($out.removedOutside.Count -and "$VaultId".Trim()) {
         $ir = $null
@@ -1015,7 +1098,7 @@ function Sync-PimCustomerTrustValueRoute {
 
 function Add-PimCtLayerToJobWrite {
     <#
-      Fix round 1 (both reviews): a deploy script that writes a job / app with a FULL body built from code calls this BEFORE the
+      a deploy script that writes a job / app with a FULL body built from code calls this BEFORE the
       write. -Properties: the body's properties. The resource AS IT IS NOW (ARM GET):
         no layer                      -> -Properties unchanged
         the layer, Key Vault route    -> the SAME reference (URL + identity) carried into -Properties (Add-PimCustomerTrustToBody)

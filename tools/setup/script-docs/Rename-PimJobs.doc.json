@@ -81,7 +81,7 @@
       "action": "remove",
       "object": "ONLY with -DeleteOld, after the proof and the switch read back: the OLD job (its system-assigned identity goes with it); its full spec and job-scoped role assignments are written to the rollback record first, then the delete is read back (404)",
       "scope": "the old job",
-      "why": "Owner decision 2026-11-09: the renamed install keeps no old job.",
+      "why": "The renamed install keeps no old job.",
       "undo": "Re-create the job from the rollback record (PUT with the recorded spec and trigger, then its role assignments); secret values are re-entered, and a re-created job has a new system identity."
     },
     {

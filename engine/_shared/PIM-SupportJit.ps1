@@ -7,13 +7,14 @@
 #     no product role has DML on it, ALTER on the schema is DENIED to public. Never from the request, never from a table the
 #     engine identity can update. The level granted = the LOWER of the requested and the consented level.
 #     read / troubleshoot / setup = the STANDING read-only user in pim_support_read (SELECT on the schemas pim + platform only);
-#     setup also = db_owner while a support session is open (at most 8 h); none = no Support database user at all.
+#     setup also = db_owner while a support session is open or a support ticket is active: each opening is closed after 8 h at
+#     the latest, and opened again while a ticket is active; none = no Support database user at all.
 #     v4 (framework SHARED-METHOD-1 pick 6, 2026-12-08): troubleshoot = READ-ONLY, never db_owner -- db_owner ONLY for
-#     consent setup AND a setup support session (at most 8 h); a troubleshoot session or a session above the consent never.
+#     consent setup AND a setup support session (one opening: closed after 8 h at the latest); a troubleshoot session or a session above the consent never.
 #     WHO DECIDES (framework "SUPPORT ACCESS" point 2): the UPDATER, from Invardia's consent channel, and the in-network
 #     database job applies it -- never the engine (it only sweeps an ended grant).
 #   * MARKERS: [pimsupport].[GrantMarker], ONE row per database per ROLE ADDED, written in the SAME transaction as the role
-#     add: role, added, expires (maxUntil, at most 8 h after the open), pre-existing (the role was already held), the grant id.
+#     add: role, added, expires (maxUntil, 8 h after this opening at the latest), pre-existing (the role was already held), the grant id.
 #     One OPEN marker per user + role (a filtered unique index); a new open moves its end later, never earlier. A table,
 #     not an extended property: one row per role, a history that stays after the revoke (RevokedUtc / RevokedBy /
 #     LastError / Attempts), and readable by a signed procedure without any right on the user itself.
@@ -41,7 +42,7 @@ Set-StrictMode -Off
 
 function Get-PimSupportJitSchemaName { <# PURE. The schema of the support-access objects (a literal). #> return 'pimsupport' }
 # v2 (OPEN-01, Invardia consent channel 2026-11-04): levels none | troubleshoot | setup, the read-only role pim_support_read,
-# at most 8 hours, an exact end (@UntilUtc). A new mark re-creates (and re-signs) every procedure of an install on v1.
+# one opening ends after 8 hours at the latest, an exact end (@UntilUtc). A new mark re-creates (and re-signs) every procedure of an install on v1.
 # v3 -- SUPERSEDED by v4 (kept as history only; the v3 rule is NOT in force): usp_SupportGrant took @SessionLevel and, under
 # consent troubleshoot OR setup, a support session at or BELOW the consent opened db_owner. v4 withdrew that for troubleshoot.
 # v4 (framework SHARED-METHOD-1 pick 6, settled 2026-12-08: "Troubleshoot = READ-ONLY (PIM), never db_owner"): @SessionLevel
@@ -61,7 +62,7 @@ function Get-PimSupportJitProcedureNames { <# PURE. The three signed procedures 
 # SUPPORT-SQL-VERSION-1 (3.1.93, Invardia ruling 2026-12-13, one way for all products): a FOURTH signed procedure that answers
 # ONLY the release's SHA-256 of the support SQL text (a constant: no parameter, no table). EXECUTE for the updater's role only.
 function Get-PimSupportJitSqlVersionProcedureName { <# PURE. The version procedure (a literal). #> return 'usp_SupportSqlVersion' }
-function Get-PimSupportJitAdminRole { <# PURE. The role a setup-level grant adds inside an open support session (a literal). #> return 'db_owner' }
+function Get-PimSupportJitAdminRole { <# PURE. The role a setup-level grant adds while the support access is open (a literal). #> return 'db_owner' }
 # framework "SUPPORT ACCESS" point 1: the standing read role is <product>_support_read -- SELECT on the product schemas only
 function Get-PimSupportJitReadOnlyRole { <# PURE. The standing read-only role (a literal). #> return 'pim_support_read' }
 function Get-PimSupportJitReadSchemas { <# PURE. The ONLY schemas the read role may SELECT from (literals). #> return @('pim', 'platform') }
@@ -75,7 +76,7 @@ function ConvertTo-PimSupportJitLevel {
     <#
       PURE. A level as this module uses it: none | read | troubleshoot | setup. v5 (SUPPORT-CONSENT-READ-SPLIT-1): read is
       its own level (Read only = the standing read-only user, never admin) -- no longer folded into troubleshoot. The v1 word
-      owner is MAPPED, never widened: owner -> setup (admin only inside an open setup session). Anything else -> ''.
+      owner is MAPPED, never widened: owner -> setup (admin only while a setup access is open). Anything else -> ''.
     #>
     param([AllowNull()][string]$Level)
     $l = "$Level".Trim().ToLowerInvariant()
@@ -122,6 +123,14 @@ function Format-PimSupportJitUtc {
     # PURE. A time as the heartbeat and the audit carry it: yyyy-MM-ddTHH:mm:ssZ (UTC, invariant culture).
     param([Parameter(Mandatory)][datetime]$Utc)
     return $Utc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-PimSupportGrantAuditAction {
+    <# PURE. SUPPORT-EXTEND-AUDIT-1 (3.1.99): the audit action of one usp_SupportGrant answer. A grant that was already open and only got a
+       later end is support.access.extend; everything else (a new grant, a failed one) is support.access.open, as before. #>
+    param([AllowNull()]$Grant)
+    if ($Grant -and [bool]$Grant.ok -and [bool]$Grant.extended) { return 'support.access.extend' }
+    return 'support.access.open'
 }
 
 function ConvertFrom-PimSupportJitUtc {
@@ -252,6 +261,7 @@ function Get-PimSupportJitProcedureText {
     #>
     param([Parameter(Mandatory)][ValidateSet('usp_SupportGrant', 'usp_SupportRevoke', 'usp_SupportState')][string]$Name)
     $s = Get-PimSupportJitSchemaName; $m = Get-PimSupportJitVersionMark
+    $tin = (@(Get-PimSupportJitTokenTables) | ForEach-Object { "N'$_'" }) -join ', '
     $t = @{}
     $t['usp_SupportGrant'] = @"
 CREATE OR ALTER PROCEDURE [$s].[usp_SupportGrant]
@@ -447,6 +457,17 @@ BEGIN
                    CONVERT(NVARCHAR(20), (SELECT MIN(AddedUtc) FROM [$s].[GrantMarker] WHERE RevokedUtc IS NULL), 126) + N'Z' AS jitOpenedUtc,
                    (SELECT COUNT(*) FROM [$s].[GrantMarker] WHERE AddedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())) AS opened24h,
                    (SELECT COUNT(*) FROM [$s].[GrantMarker] WHERE RevokedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())) AS closed24h,
+                   -- 3.1.96: what an updater without db_owner cannot read itself -- the token tables and how many the read role is kept out
+                   -- of, its own right on the close procedure, and who is in db_owner (names; me = the caller)
+                   (SELECT COUNT(*) FROM sys.objects tt WHERE tt.schema_id = SCHEMA_ID(N'pim') AND tt.type = 'U' AND tt.name IN ($tin)) AS tokenTables,
+                   (SELECT COUNT(*) FROM sys.database_permissions td WHERE td.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_support_read') AND td.class = 1 AND td.permission_name = N'SELECT'
+                       AND td.state = 'D' AND OBJECT_SCHEMA_NAME(td.major_id) = N'pim' AND OBJECT_NAME(td.major_id) IN ($tin)) AS tokenDenies,
+                   CASE WHEN DATABASE_PRINCIPAL_ID(N'pim_updater') IS NULL THEN NULL
+                        WHEN EXISTS (SELECT 1 FROM sys.database_permissions ur WHERE ur.class = 1 AND ur.major_id = OBJECT_ID(N'[$s].[usp_SupportRevoke]') AND ur.permission_name = N'EXECUTE'
+                                        AND ur.state IN ('G', 'W') AND ur.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_updater')) THEN 1 ELSE 0 END AS updaterMayRevoke,
+                   (SELECT op.name AS name, op.type AS type, CASE WHEN op.sid = @sid THEN 1 ELSE 0 END AS support, CASE WHEN op.principal_id = DATABASE_PRINCIPAL_ID() THEN 1 ELSE 0 END AS me
+                      FROM sys.database_role_members om JOIN sys.database_principals og ON og.principal_id = om.role_principal_id JOIN sys.database_principals op ON op.principal_id = om.member_principal_id
+                     WHERE og.name = N'db_owner' ORDER BY op.name FOR JSON PATH) AS dbOwners,
                    -- real SQL (test VM 2026-11-02): the schema deny does not stop a DDL-admin member from making a NEW object in this
                    -- schema. Such an object is never signed and nobody may run it -- but it is REPORTED, never left unseen.
                    (SELECT COUNT(*) FROM sys.objects o WHERE o.schema_id = SCHEMA_ID(N'$s') AND o.type IN ('U', 'V', 'P', 'PC', 'FN', 'IF', 'TF', 'TR', 'SN')
@@ -457,15 +478,64 @@ END
     return $t[$Name]
 }
 
+function Get-PimSupportJitExecuteGrants {
+    <#
+      PURE. Who may EXECUTE which support procedure, one GRANT per line -- the ONE list. It is part of the support SQL text
+      (Get-PimSupportJitSqlText), so a right added here changes the support SQL version and reaches every existing install through
+      the refresh (SUPPORT-OBJECTS-REFRESH-1). usp_SupportGrant is granted to nobody: only the owner-level job opens.
+      UPDATER-REVOKE-GRANT-IN-SETUP-1 (3.1.97, owner decision 4d0824ec): the updater also runs the signed revoke (its sweep of ended
+      support grants, PIM-UpdaterSupportSweep.ps1) -- that one procedure, through its role pim_updater, never through db_owner.
+    #>
+    $s = Get-PimSupportJitSchemaName; $vp = Get-PimSupportJitSqlVersionProcedureName
+    return @(@(
+        @('pim_engine', 'usp_SupportRevoke'), @('pim_engine', 'usp_SupportState'),
+        @('pim_web', 'usp_SupportRevoke'), @('pim_web', 'usp_SupportState'),
+        @('pim_updater', 'usp_SupportRevoke'), @('pim_updater', 'usp_SupportState'),
+        # SUPPORT-SQL-VERSION-1: the version procedure -- the UPDATER only (framework naming-standard.json id-pim-updater sql rights)
+        @('pim_updater', $vp)
+    ) | ForEach-Object { "IF DATABASE_PRINCIPAL_ID(N'$($_[0])') IS NOT NULL GRANT EXECUTE ON OBJECT::[$s].[$($_[1])] TO [$($_[0])];" })
+}
+
+function Get-PimSupportJitRightsLines {
+    <#
+      PURE. EVERY right the install step sets or takes back on the support objects, one statement each -- what the last two install batches
+      run AND part of the hashed support SQL text, so a change of any of them reaches every install (3.1.97 review).
+        objects  the three procedures, the two tables, the schema: ALTER denied to public; their EXECUTE grants; the engine's v1 right
+                 on the open taken back (framework "SUPPORT ACCESS" point 2)
+        version  the version procedure: ALTER denied to public, EXECUTE for the updater's role only -- any other grantee's is taken back
+    #>
+    param([Parameter(Mandatory)][ValidateSet('objects', 'version')][string]$Part)
+    $s = Get-PimSupportJitSchemaName; $vp = Get-PimSupportJitSqlVersionProcedureName
+    $grants = @(Get-PimSupportJitExecuteGrants)
+    if ($Part -eq 'objects') {
+        return @(@(@(Get-PimSupportJitProcedureNames) + @('Consent', 'GrantMarker') | ForEach-Object { "DENY ALTER ON OBJECT::[$s].[$_] TO [public];" }) +
+                 @("DENY ALTER ON SCHEMA::[$s] TO [public];") + @($grants | Where-Object { -not $_.Contains("[$vp]") }) +
+                 @("IF DATABASE_PRINCIPAL_ID(N'pim_engine') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'[$s].[usp_SupportGrant]') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_engine')) REVOKE EXECUTE ON OBJECT::[$s].[usp_SupportGrant] FROM [pim_engine];"))
+    }
+    # the version procedure is made in the SAME batch: its rights run as dynamic SQL, after it is there
+    return @(@("EXEC(N'DENY ALTER ON OBJECT::[$s].[$vp] TO [public];');") +
+             @($grants | Where-Object { $_.Contains("[$vp]") } | ForEach-Object { "EXEC(N'$($_.Replace("'", "''"))');" }) + @(@"
+DECLARE @vx NVARCHAR(400);
+DECLARE vx CURSOR LOCAL FAST_FORWARD FOR
+    SELECT N'REVOKE EXECUTE ON OBJECT::[$s].[$vp] FROM ' + QUOTENAME(USER_NAME(dp.grantee_principal_id)) + N';'
+      FROM sys.database_permissions dp
+     WHERE dp.class = 1 AND dp.major_id = OBJECT_ID(N'[$s].[$vp]') AND dp.permission_name = N'EXECUTE' AND dp.state IN ('G', 'W')
+       AND dp.grantee_principal_id <> ISNULL(DATABASE_PRINCIPAL_ID(N'pim_updater'), -1);
+OPEN vx; FETCH NEXT FROM vx INTO @vx;
+WHILE @@FETCH_STATUS = 0 BEGIN EXEC sys.sp_executesql @vx; FETCH NEXT FROM vx INTO @vx; END
+CLOSE vx; DEALLOCATE vx;
+"@))
+}
+
 function Get-PimSupportJitSqlText {
     <#
       PURE. SUPPORT-SQL-VERSION-1: THE support SQL text whose SHA-256 is this release's support SQL version -- the schema + the two
-      tables with their migrations (Get-PimSupportJitTableSql), the read role (Get-PimSupportJitReadRoleSql) and the three signed
-      procedures (Get-PimSupportJitProcedureText, in Get-PimSupportJitProcedureNames order), each with LF line ends (the same
-      text whatever line ends the file was checked out with), joined by one LF. The version procedure itself is NOT part of it
-      (it carries the hash).
+      tables with their migrations (Get-PimSupportJitTableSql), the read role (Get-PimSupportJitReadRoleSql), the three signed
+      procedures (Get-PimSupportJitProcedureText, in Get-PimSupportJitProcedureNames order) and, from 3.1.97, every right the step
+      sets or takes back (Get-PimSupportJitRightsLines), each with LF line ends (the same text whatever line ends the file was checked
+      out with), joined by one LF. The version procedure itself is NOT part of it (it carries the hash).
     #>
-    $parts = @((Get-PimSupportJitTableSql), (Get-PimSupportJitReadRoleSql)) + @(Get-PimSupportJitProcedureNames | ForEach-Object { Get-PimSupportJitProcedureText -Name $_ })
+    $parts = @((Get-PimSupportJitTableSql), (Get-PimSupportJitReadRoleSql)) + @(Get-PimSupportJitProcedureNames | ForEach-Object { Get-PimSupportJitProcedureText -Name $_ }) + @(Get-PimSupportJitRightsLines -Part objects) + @(Get-PimSupportJitRightsLines -Part version)
     return ((@($parts) | ForEach-Object { "$_".Replace("`r`n", "`n").Replace("`r", "`n") }) -join "`n")
 }
 
@@ -500,19 +570,25 @@ function Get-PimSupportJitInstallBatches {
         2 the consent (the customer's level for this Support app), written here and nowhere else
         3 the STANDING read-only user of the Support app (4a: before any admin right is made just-in-time)
         4 the three procedures (only when missing or another version -- re-creating one drops its signature)
-        5 SIGN when any is unsigned: earlier signers out, a NEW certificate (random password made inside SQL, never
-          returned), its user a db_owner member, ADD SIGNATURE to all three, the private key REMOVED
-        6 ALTER on the procedures and on the schema DENIED to public; EXECUTE for the engine role (revoke, state: the
-          heartbeat sweeps), the web role (revoke, state: the Manager sweeps) and the updater role (state: it decides from
-          Invardia's consent channel). v2 (OPEN-01): the ENGINE no longer opens anything -- its EXECUTE on the grant
+        5 the rights on them (Get-PimSupportJitRightsLines): ALTER on the procedures and on the schema DENIED to public; EXECUTE for the engine role (revoke, state: the
+          heartbeat sweeps), the web role (revoke, state: the Manager sweeps) and the updater role (revoke: it sweeps too; state: it
+          decides from Invardia's consent channel). v2 (OPEN-01): the ENGINE no longer opens anything -- its EXECUTE on the grant
           procedure is taken back; only this owner-level job path opens (framework "SUPPORT ACCESS" point 2).
+        6 LAST, ALL OR NOTHING (one transaction, 3.1.97 review): SIGN when any is unsigned or the version is not this release's --
+          earlier signers out (3.1.98: every signature an earlier signer made is dropped before its certificate), a NEW certificate (random password made inside SQL, never returned), its user a db_owner member, the
+          version procedure made, ADD SIGNATURE to all four, the private key REMOVED, the version procedure's rights. So the version
+          answers this release only when everything before it and the signing is in place; a failure anywhere leaves the old answer,
+          which the updater reads as 'differs' and tries again.
       v2 (OPEN-01): the read role pim_support_read (SELECT on pim + platform, nothing else) is made in batch 1; a v1 consent
       (read / owner) is MAPPED to troubleshoot / setup, never widened, and the v1 read-only role db_datareader is taken away
       from the Support user once it is in pim_support_read. Consent none: every open grant is closed (the signed revoke)
       and the Support user is REMOVED (no Support database user at all).
     #>
+    # -KeepRecordedConsent (CONSENT-KEPT-1, security review 3.1.97): a run opened by the Invardia Support app -- the consent row is
+    # INSERTED when there is none, never UPDATED (the consent level is the customer's; Invoke-PimSupportJitInstall refuses a different
+    # level before any batch runs)
     param([Parameter(Mandatory)][string]$SupportAppId, [Parameter(Mandatory)][ValidateSet('none', 'troubleshoot', 'setup', 'read', 'owner')][string]$ConsentLevel,
-          [string]$UserName = 'invardia-support', [string]$SetBy = '')
+          [string]$UserName = 'invardia-support', [string]$SetBy = '', [switch]$KeepRecordedConsent)
     $g = [guid]::Empty
     if (-not [guid]::TryParse("$SupportAppId".Trim(), [ref]$g) -or $g -eq [guid]::Empty) { throw "Get-PimSupportJitInstallBatches: '$SupportAppId' is not an application (client) id." }
     if (-not (Test-PimSupportJitUserName -Name $UserName)) { throw "Get-PimSupportJitInstallBatches: '$UserName' is not a safe database user name." }
@@ -527,8 +603,7 @@ function Get-PimSupportJitInstallBatches {
     [void]$b.Add(@"
 MERGE [$s].[Consent] AS t
 USING (SELECT CAST(1 AS TINYINT) AS Id, CAST('$g' AS UNIQUEIDENTIFIER) AS SupportAppId, $(ConvertTo-PimSupportJitSqlText -Text $UserName) AS UserName, N'$ConsentLevel' AS ConsentLevel) AS v ON t.Id = v.Id
-WHEN MATCHED THEN UPDATE SET SupportAppId = v.SupportAppId, UserName = v.UserName, ConsentLevel = v.ConsentLevel, SetUtc = SYSUTCDATETIME(), SetBy = $by
-WHEN NOT MATCHED THEN INSERT (Id, SupportAppId, UserName, ConsentLevel, SetUtc, SetBy) VALUES (v.Id, v.SupportAppId, v.UserName, v.ConsentLevel, SYSUTCDATETIME(), $by);
+$(if (-not $KeepRecordedConsent) { "WHEN MATCHED THEN UPDATE SET SupportAppId = v.SupportAppId, UserName = v.UserName, ConsentLevel = v.ConsentLevel, SetUtc = SYSUTCDATETIME(), SetBy = $by`n" })WHEN NOT MATCHED THEN INSERT (Id, SupportAppId, UserName, ConsentLevel, SetUtc, SetBy) VALUES (v.Id, v.SupportAppId, v.UserName, v.ConsentLevel, SYSUTCDATETIME(), $by);
 "@)
     if ($ConsentLevel -ne 'none') {
         $q = '[' + "$UserName".Replace(']', ']]') + ']'
@@ -555,21 +630,39 @@ IF OBJECT_ID(N'[$s].[$p]') IS NULL OR ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'[$s].
 "@)
     }
     $vtxt = (Get-PimSupportJitSqlVersionProcedureText -Hash $h).Replace("'", "''")
-    [void]$b.Add(@"
-IF OBJECT_ID(N'[$s].[$vp]') IS NULL OR ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'[$s].[$vp]')), N'') NOT LIKE N'%$h%'
-    EXEC sys.sp_executesql N'$vtxt';
-"@)
+    [void]$b.Add((@(Get-PimSupportJitRightsLines -Part objects) -join "`n"))
     $procs = @($procs) + @($vp)     # signed, ALTER denied: all four
     $unsigned = @($procs | ForEach-Object { "NOT EXISTS (SELECT 1 FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(N'[$s].[$_]') AND c.name LIKE N'$pfx%')" }) -join "`n   OR "
     $signLines = @($procs | ForEach-Object { "    SET @s = N'ADD SIGNATURE TO [$s].[$_] BY CERTIFICATE ' + QUOTENAME(@cert) + N' WITH PASSWORD = ' + QUOTENAME(@pw, '''') + N';'; EXEC sys.sp_executesql @s;" }) -join "`n"
+    $verRights = @(Get-PimSupportJitRightsLines -Part version) -join "`n"
     [void]$b.Add(@"
-IF $unsigned
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
+IF ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'[$s].[$vp]')), N'') NOT LIKE N'%$h%'
+   OR $unsigned
 BEGIN
-    DECLARE @old SYSNAME, @s NVARCHAR(MAX);
+    DECLARE @old SYSNAME, @s NVARCHAR(MAX), @tp VARBINARY(32), @sig NVARCHAR(MAX);
     DECLARE oldc CURSOR LOCAL FAST_FORWARD FOR SELECT name FROM sys.certificates WHERE name LIKE N'$pfx%';
     OPEN oldc; FETCH NEXT FROM oldc INTO @old;
     WHILE @@FETCH_STATUS = 0
     BEGIN
+        -- 3.1.98 (SIGNER-DROP-1, live 2026-12-18): EVERY signature the earlier signer made goes FIRST -- on an install that is
+        -- still signed by it (the version procedure is not re-created until below; any object of any schema), DROP CERTIFICATE
+        -- is otherwise refused ("one or more entities are either signed or encrypted using it") and the whole step rolls back
+        SET @tp = (SELECT thumbprint FROM sys.certificates WHERE name = @old);
+        DECLARE sigc CURSOR LOCAL STATIC FOR
+            SELECT N'DROP ' + CASE WHEN cp.crypt_type = 'CPVC' THEN N'COUNTER ' ELSE N'' END + N'SIGNATURE FROM '
+                 + QUOTENAME(OBJECT_SCHEMA_NAME(cp.major_id)) + N'.' + QUOTENAME(OBJECT_NAME(cp.major_id))
+                 + N' BY CERTIFICATE ' + QUOTENAME(@old) + N';'
+              FROM sys.crypt_properties cp
+             WHERE cp.class = 1 AND cp.thumbprint = @tp AND cp.crypt_type IN ('SPVC', 'CPVC');
+        OPEN sigc; FETCH NEXT FROM sigc INTO @sig;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            EXEC sys.sp_executesql @sig;
+            FETCH NEXT FROM sigc INTO @sig;
+        END
+        CLOSE sigc; DEALLOCATE sigc;
         -- an EARLIER signer of these procedures only (its certificate name): its user leaves db_owner and goes with it
         IF DATABASE_PRINCIPAL_ID(@old) IS NOT NULL
         BEGIN
@@ -587,33 +680,14 @@ BEGIN
     EXEC sys.sp_executesql @s;
     SET @s = N'CREATE USER ' + QUOTENAME(@cert) + N' FROM CERTIFICATE ' + QUOTENAME(@cert) + N';'; EXEC sys.sp_executesql @s;
     SET @s = N'ALTER ROLE [db_owner] ADD MEMBER ' + QUOTENAME(@cert) + N';'; EXEC sys.sp_executesql @s;
+    EXEC sys.sp_executesql N'$vtxt';
 $signLines
     SET @s = N'ALTER CERTIFICATE ' + QUOTENAME(@cert) + N' REMOVE PRIVATE KEY;'; EXEC sys.sp_executesql @s;
 END
+$verRights
+COMMIT TRANSACTION;
+SET XACT_ABORT OFF;
 "@)
-    $deny = @($procs + @('Consent', 'GrantMarker') | ForEach-Object { "DENY ALTER ON OBJECT::[$s].[$_] TO [public];" }) + @("DENY ALTER ON SCHEMA::[$s] TO [public];")
-    $exec = @(
-        @('pim_engine', 'usp_SupportRevoke'), @('pim_engine', 'usp_SupportState'),
-        @('pim_web', 'usp_SupportRevoke'), @('pim_web', 'usp_SupportState'),
-        @('pim_updater', 'usp_SupportState'),
-        # SUPPORT-SQL-VERSION-1: the version procedure -- the UPDATER only (framework naming-standard.json id-pim-updater sql rights)
-        @('pim_updater', $vp)
-    ) | ForEach-Object { "IF DATABASE_PRINCIPAL_ID(N'$($_[0])') IS NOT NULL GRANT EXECUTE ON OBJECT::[$s].[$($_[1])] TO [$($_[0])];" }
-    # v2: the engine never opens anything (framework "SUPPORT ACCESS" point 2) -- a v1 grant of EXECUTE on the open is taken back
-    $unexec = @("IF DATABASE_PRINCIPAL_ID(N'pim_engine') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'[$s].[usp_SupportGrant]') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'pim_engine')) REVOKE EXECUTE ON OBJECT::[$s].[usp_SupportGrant] FROM [pim_engine];")
-    # SUPPORT-SQL-VERSION-1: EXECUTE on the version procedure stays the updater's ONLY -- any other grantee's EXECUTE is taken back
-    $unexec += @"
-DECLARE @vx NVARCHAR(400);
-DECLARE vx CURSOR LOCAL FAST_FORWARD FOR
-    SELECT N'REVOKE EXECUTE ON OBJECT::[$s].[$vp] FROM ' + QUOTENAME(USER_NAME(dp.grantee_principal_id)) + N';'
-      FROM sys.database_permissions dp
-     WHERE dp.class = 1 AND dp.major_id = OBJECT_ID(N'[$s].[$vp]') AND dp.permission_name = N'EXECUTE' AND dp.state IN ('G', 'W')
-       AND dp.grantee_principal_id <> ISNULL(DATABASE_PRINCIPAL_ID(N'pim_updater'), -1);
-OPEN vx; FETCH NEXT FROM vx INTO @vx;
-WHILE @@FETCH_STATUS = 0 BEGIN EXEC sys.sp_executesql @vx; FETCH NEXT FROM vx INTO @vx; END
-CLOSE vx; DEALLOCATE vx;
-"@
-    [void]$b.Add((@($deny) + @($exec) + @($unexec)) -join "`n")
     if ($ConsentLevel -eq 'none') {
         # consent none: NO Support database user at all -- every open grant closed through the signed revoke (only roles a
         # grant added; the Support app's sessions ended), then the user removed (its role memberships go with it)
@@ -907,20 +981,48 @@ function Test-PimSupportJitNeedsLook {
     return $false
 }
 
+function Get-PimSupportJitRecordedConsentSql {
+    <# PURE. CONSENT-KEPT-1: the consent level recorded for this installation, as one value -- '' when none is recorded yet (no table,
+       no row). Reads only; the table is named through sp_executesql so a database without it answers '' instead of failing. #>
+    $s = Get-PimSupportJitSchemaName
+    return "IF OBJECT_ID(N'[$s].[Consent]') IS NULL SELECT CAST(N'' AS NVARCHAR(20)) ELSE EXEC sys.sp_executesql N'SELECT ISNULL((SELECT TOP 1 ConsentLevel FROM [$s].[Consent] WHERE Id = 1), N'''')';"
+}
+
+function Test-PimSupportJitConsentKept {
+    <# PURE. CONSENT-KEPT-1 (security review 3.1.97): may a run opened by the Invardia Support app record -Asked? Only when nothing is
+       recorded yet (-Recorded '') or it is the level already recorded -- it never changes a recorded level.
+       -> @{ refused; recorded; asked }. #>
+    param([AllowEmptyString()][AllowNull()][string]$Recorded = '', [AllowEmptyString()][AllowNull()][string]$Asked = '')
+    $r = "$Recorded".Trim().ToLowerInvariant(); if ($r) { $rl = ConvertTo-PimSupportJitLevel $r; if ($rl) { $r = $rl } }
+    $a = "$Asked".Trim().ToLowerInvariant(); if ($a) { $al = ConvertTo-PimSupportJitLevel $a; if ($al) { $a = $al } }
+    return @{ refused = [bool]($r -and $a -ne $r); recorded = $r; asked = $a }
+}
+
 function Invoke-PimSupportJitInstall {
     <#
       THE SUPPORT-SESSION STEP: run Get-PimSupportJitInstallBatches through -Sql (an OWNER-LEVEL sign-in) and READ IT BACK
       (Get-PimSupportJitInstallFactsSql). Never throws. Returns { ok; consented; procedures; problems }. ok only when every
       procedure is current, signed by the signer, its private key removed, the signer a db_owner member and ALTER denied.
     #>
+    # -KeepRecordedConsent (CONSENT-KEPT-1): a run opened by the Invardia Support app -- the recorded consent level is READ first; a
+    # different one asked is REFUSED before anything runs ("the consent level is the customer's"), and the consent row is insert-only
     param([Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][string]$SupportAppId, [Parameter(Mandatory)][ValidateSet('none', 'troubleshoot', 'setup', 'read', 'owner')][string]$ConsentLevel,
-          [string]$UserName = 'invardia-support', [string]$SetBy = '')
+          [string]$UserName = 'invardia-support', [string]$SetBy = '', [switch]$KeepRecordedConsent)
     $ConsentLevel = ConvertTo-PimSupportJitLevel $ConsentLevel     # v1 owner -> setup, never widened; v5: read recorded as read
     $problems = New-Object System.Collections.Generic.List[string]
-    $o = [ordered]@{ ok = $false; consented = ''; procedures = @(); readOnly = $false; userExists = $false; sqlVersion = ''; problems = @() }
+    $o = [ordered]@{ ok = $false; consented = ''; procedures = @(); readOnly = $false; userExists = $false; sqlVersion = ''; problems = @(); consentKept = $false }
+    if ($KeepRecordedConsent) {
+        $rec = $null
+        try { $rec = "$(& $Sql (Get-PimSupportJitRecordedConsentSql))" } catch { $rec = $null; $problems.Add("the recorded consent level could not be read ($(Get-PimSupportJitFirstLine $_)) -- nothing was changed") }
+        if ($null -ne $rec) {
+            $kc = Test-PimSupportJitConsentKept -Recorded $rec -Asked $ConsentLevel
+            if ($kc.refused) { $o.consented = $kc.recorded; $o.consentKept = $true; $problems.Add("the consent level is the customer's: set it in PIM Manager. This installation recorded '$($kc.recorded)'; the Invardia Support app never changes it (asked: '$($kc.asked)') -- nothing was changed") }
+        }
+        if ($problems.Count) { $o.problems = @($problems.ToArray()); return [pscustomobject]$o }
+    }
     try {
         $i = 0
-        foreach ($bt in @(Get-PimSupportJitInstallBatches -SupportAppId $SupportAppId -ConsentLevel $ConsentLevel -UserName $UserName -SetBy $SetBy)) {
+        foreach ($bt in @(Get-PimSupportJitInstallBatches -SupportAppId $SupportAppId -ConsentLevel $ConsentLevel -UserName $UserName -SetBy $SetBy -KeepRecordedConsent:$KeepRecordedConsent)) {
             $i++
             try { [void](& $Sql $bt) } catch { $problems.Add("step $i of the installation was refused: $(Get-PimSupportJitFirstLine $_)"); break }
         }
@@ -956,7 +1058,7 @@ function Invoke-PimSupportJitInstall {
             if ([int]$f.readRoleOther -gt 0) { $problems.Add("the read role $ro holds $([int]$f.readRoleOther) right(s) beyond SELECT on the product schemas") }
             # 3.1.92 release review: every token table that exists carries the read role's DENY SELECT (a fact an older read-back
             # does not return is not judged here)
-            if ($f.PSObject.Properties['tokenTables'] -and [int]$f.readRoleTokenDenies -lt [int]$f.tokenTables) { $problems.Add("the read role $ro is not denied SELECT on pim's token tables ($([int]$f.readRoleTokenDenies) of $([int]$f.tokenTables): $((Get-PimSupportJitTokenTables) -join ', '))") }
+            if ($f.PSObject.Properties['tokenTables'] -and [int]$f.readRoleTokenDenies -lt [int]$f.tokenTables) { $problems.Add("database check 1: $([int]$f.readRoleTokenDenies) of $([int]$f.tokenTables) in place. Run the support access step again; if it stays, Invardia support corrects it") }
             if ([int]$f.engineMayOpen -eq 1) { $problems.Add('the engine may still open the support access (EXECUTE on usp_SupportGrant)') }
             if ($ConsentLevel -eq 'none' -and $o.userExists) { $problems.Add('consent none, but the Support app''s database user is still there') }
             if ($ConsentLevel -ne 'none' -and -not $o.readOnly) { $problems.Add("the Support app's database user is not in $ro") }

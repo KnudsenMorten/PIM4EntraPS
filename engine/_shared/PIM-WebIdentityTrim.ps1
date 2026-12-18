@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    WEB-TRIM-1 (REQUIREMENTS 102, owner 2026-11-16 "Auto-remove excess") -- on EVERY update the updater trims the
+    WEB-TRIM-1 (PIM 102, owner 2026-11-16 "Auto-remove excess") -- on EVERY update the updater trims the
     INTERNET-FACING web identity (id-pim-web, the user-assigned identity the Manager signs in as) to its APPROVED set.
     REMOVALS ONLY: it never adds, never grants, never touches another identity.
 
@@ -42,13 +42,13 @@
     identity) = nothing done. An identity also attached to another app or job of the install = nothing done (shared).
 
     THE DATABASE HALF (coordinator addition 2026-11-16; Invoke-PimSqlLeastPrivilegeCheck) -- REPORT ONLY in this release:
-      * the Support app's database user in db_owner OUTSIDE an open support session (no open time-limited grant marker,
+      * the Support app's database user in db_owner with NO open support access (no open time-limited grant marker,
         [pimsupport].[usp_SupportState]) = REPORTED (warning, one mail, one fix request). The updater cannot remove it with
         what it holds: only a db_owner member changes db_owner membership (the updater is pim_updater + db_ddladmin), the
         update path sends no security statement (tests\Test-PimSqlAccess.ps1 L2), and the signed revoke removes only a
         db_owner its own grant added. State unreadable = not judged (fail closed).
       * database users of identities that no longer exist (the pre-move system identities, an old id-pim-<role>) = LISTED in
-        the run detail and ONCE in the admin mail; never removed here (that is a later release, after review).
+        the run detail and ONCE in the admin mail; never removed here.
 
     PURE core + Invoke-PimWebIdentityTrim with seams (-Arm, -Graph, -Store, -QueueMail, -FixRequest): no modules, no az.
     ASCII only; PS 5.1 + 7.
@@ -433,8 +433,8 @@ function Invoke-PimSqlLeastPrivilegeCheck {
       The DATABASE half of the step -- REPORT ONLY, it changes NOTHING in the database (coordinator, 2026-11-16).
       Every read goes through the updater's own database user and the SIGNED read procedures it already holds EXECUTE on
       (the update path sends no security statement -- tests\Test-PimSqlAccess.ps1 L2):
-        (a) the Support app's database user in db_owner OUTSIDE an open support session: [pimsupport].[usp_SupportState]
-            (inOwner, jitOpen = an open time-limited grant marker, at most 8 h) -- a held db_owner without an open marker is
+        (a) the Support app's database user in db_owner with NO open support access: [pimsupport].[usp_SupportState]
+            (inOwner, jitOpen = an open time-limited grant marker; one opening ends after 8 h at the latest) -- a held db_owner without an open marker is
             REPORTED (run warning, one admin mail, one fix request). NOT removed: only a db_owner member can change db_owner
             membership (the updater is pim_updater + db_ddladmin), the update path carries no security statement, and the
             signed revoke procedure removes only a db_owner ITS OWN grant added -- a standing one is outside it. Without the
@@ -452,7 +452,7 @@ function Invoke-PimSqlLeastPrivilegeCheck {
     $lines = New-Object System.Collections.Generic.List[object]
     $short = { param($e) ((("$($e.Exception.Message)") -split "`n")[0]).Trim() }
     $why = 'not removed: the updater''s database user (pim_updater + db_ddladmin) cannot change db_owner membership, the update path sends no security statement, and the signed revoke removes only a db_owner its own support grant added'
-    # ---- (a) the Support app's user in db_owner outside an open support session
+    # ---- (a) the Support app's user in db_owner with no open support access
     $st = $null
     try {
         $raw = & $SqlScalar 'EXEC [pimsupport].[usp_SupportState];' @{}

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    INSTALL-HARDEN-1 item 5 (PIM REQUIREMENTS §99, owner 2026-10-08) -- the install sets WHO GETS THE ALERTS:
+    INSTALL-HARDEN-1 item 5 (PIM §99, owner 2026-10-08) -- the install sets WHO GETS THE ALERTS:
     pim.Settings['Alerting'].recipients, in the shape the PIM Manager's PUT /api/alerting writes.
 
 .DESCRIPTION
@@ -13,7 +13,7 @@
     Written, READ BACK, audited ('settings.alerting.save', like the Manager).
     Exit codes: 0 set or kept; 2 nothing could be set (no address, no mailbox -- the GUI path is printed); 1 failed.
 
-    Identity: -UseSignedInAccount (the signed-in user or the Invardia Support app, a member of the SQL admin group), or a
+    Identity: -UseSignedInAccount (the signed-in user, a member of the SQL admin group; the Invardia Support app is never one), or a
     certificate identity (-ClientId / -CertThumbprint). Graph is read with the same identity through PIM-Rest's token client
     (pinned to -TenantId; no az CLI).
 
@@ -67,7 +67,7 @@ if (-not $Graph) {
         param($path)
         $tok = ''; try { $tok = "$(Get-PimRestToken -Resource 'graph' -TenantId $TenantId)".Trim() } catch { $tok = '' }
         if (-not $tok) { throw "no Microsoft Graph token for tenant $TenantId from the signed-in identity" }
-        Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/$path" -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 30
+        Invoke-RestMethod -Uri "https://graph.microsoft.com/beta/$path" -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 30
     }
 }
 

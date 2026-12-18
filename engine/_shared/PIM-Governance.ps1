@@ -1,4 +1,4 @@
-﻿# PIM4EntraPS -- lifecycle / governance pure helpers (REQUIREMENTS § 13).
+﻿# PIM4EntraPS -- lifecycle / governance pure helpers (§ 13).
 #
 # Dot-sourced by engine/_shared/PIM-Functions.psm1 AND standalone by the
 # pim-manager + the scheduler, so the GUI, the validator, the engine and the
@@ -28,6 +28,7 @@
 # reader) so this file stays testable without a tenant.
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 # SECURE-WEB-1 (3.1.26): the break-glass verifier (PBKDF2 in the PIM database; the web reads no Key Vault)
 if (-not (Get-Command New-PimEmergencyVerifier -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-EmergencyVerifier.ps1') }
@@ -680,7 +681,7 @@ function Get-PimAccessReviewDecision {
 
     .DESCRIPTION
         PURE. The opt-in column (default 'AutoExtend') is the extra config column
-        from REQUIREMENTS § 13. When truthy -> action 'auto-extend', no owner
+        from § 13. When truthy -> action 'auto-extend', no owner
         approval needed. Otherwise -> 'owner-approval', the named owners (pipe-
         joined Owners column, then Department fallback) must approve, and until
         they do the engine must NOT silently re-add (see New-PimReviewFeedbackRecord).
@@ -754,13 +755,16 @@ function Test-PimReviewSuppressesReAdd {
         before re-adding a user it found in the desired set.
     #>
     param([Parameter(Mandatory)][string]$Key, [object[]]$Feedback = @())
-    $rec = @(@($Feedback) | Where-Object { "$($_.key)" -ieq "$Key" } | Sort-Object { "$($_.decidedUtc)" } | Select-Object -Last 1)
+    $all = @(@($Feedback) | Where-Object { $_ -and "$($_.key)" -ieq "$Key" })
+    # a denial whose time cannot be read may be the newest decision: on doubt the access is not added again
+    if (@($all | Where-Object { [bool]$_.suppressReAdd -and -not (Get-PimTimeSortKey $_.decidedUtc) }).Count) { return $true }
+    $rec = @($all | Sort-Object { Get-PimTimeSortKey $_.decidedUtc } | Select-Object -Last 1)
     if ($rec.Count -eq 0) { return $false }
     return [bool]$rec[0].suppressReAdd
 }
 
 # ===========================================================================
-# 5. DRIFT DETECTION + GATED REMEDIATION (REQUIREMENTS §28 [M5], §26c)
+# 5. DRIFT DETECTION + GATED REMEDIATION (§28 [M5], §26c)
 # ===========================================================================
 #
 # General Governance drift view: compare the LIVE estate against the DESIRED

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    PIM REQUIREMENTS 95.2i -- after a roll, the in-cloud updater CHECKS the engine identity's rights against what THIS
+    PIM 95.2i -- after a roll, the in-cloud updater CHECKS the engine identity's rights against what THIS
     version needs, and reports what is missing with the exact fix command. It never grants anything.
 
 .DESCRIPTION

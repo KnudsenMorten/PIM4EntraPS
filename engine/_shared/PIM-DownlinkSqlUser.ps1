@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    G3A-COPY-LEFTOVER (PIM REQUIREMENTS 100.156 B, framework 12.23 P5; Invardia 2026-11-07) -- the managed-tenant PULL JOB's
+    G3A-COPY-LEFTOVER (PIM 100.156 B, framework 12.23 P5; Invardia 2026-11-07) -- the managed-tenant PULL JOB's
     OWN least-privilege database user, converged by the in-cloud UPDATER at installs deployed before 100.156 B.
 
 .DESCRIPTION

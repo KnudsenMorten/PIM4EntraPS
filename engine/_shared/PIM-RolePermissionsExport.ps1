@@ -1,5 +1,5 @@
 # PIM-RolePermissionsExport.ps1 -- pure CSV export of the Role Lookup surfaces
-# (REQUIREMENTS.md s28 [L5] "copy/export of role permissions for least-privilege
+# (PIM s28 [L5] "copy/export of role permissions for least-privilege
 #  tickets" + [H5] "export/print on operational views").
 #
 # The Role Lookup tab answers four read-only questions and, until now, NONE of its

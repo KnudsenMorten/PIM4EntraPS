@@ -11,12 +11,19 @@
     CLAUDE.md, docs/REQUIREMENTS.md, docs/TESTS.md and tests/ (live harness values) rode along. The images were always clean
     (the Manager Dockerfile deletes tests/ internal/ docs/ before its final stage); the PACKAGE was not.
 
-    THE RULE IS THE PUBLIC PUBLISH'S STRIP (.github/scripts/publish-stage.ps1 + solution.publish.json), copied here per the
-    solution-isolation rule (never widen the shared stage script for one solution):
-      * a FILE named CLAUDE.md, REQUIREMENTS.md or TESTS.md, at any depth;
-      * a FOLDER named internal, logs, staging, demo or output (any case), at any depth;
+    THE RULE covers the public publish's strip (.github/scripts/publish-stage.ps1 + solution.publish.json), copied here per the
+    solution-isolation rule (never widen the shared stage script for one solution), and DESIGN-NOT-SHIPPED-1 (3.1.97): an
+    internal document never ships, wherever it sits and however its name is written:
+      * a FILE named DESIGN.md, REQUIREMENTS.md, TESTS.md, SUPPORT-FIX-CATALOG.md, CLAUDE.md or conformance*.txt (any case), at any depth;
+      * a FOLDER named internal, tests, logs, staging, demo or output (any case), at any depth;
       * an internal-only launcher (*.internal-vm.* / *.internal-azure.*);
-      * PIM's own excludePaths + top-level strip: tests/ and solution.publish.json at the solution root.
+      * solution.publish.json at the solution root;
+      * a test file (*.Tests.ps1), at any depth;
+      * in docs/ only what is on the allow list ships: FEATURES.md, img/ and security-pack/. A new document is internal until
+        it is added here on purpose;
+      * the vendor's own release tools that nothing in the product calls (the list below).
+    An archive inside the package is refused too: nobody can see what is in it.
+    The packer leaves them out (the pathspecs); the check step REFUSES a zip that still carries one and names the file.
     Nothing an install or the updater needs is among them: the Manager image deletes tests/ internal/ output/ itself, the
     installer and the updater run only engine/, tools/, sql/, config/, templates/, workloads/, vendor/ and VERSION, and every
     read of tests\live\* in shipped code is behind a Test-Path (the public Community release has never carried tests/).
@@ -29,11 +36,17 @@
 #>
 #Requires -Version 5.1
 
-$script:PimReleaseStripFileNames = @('CLAUDE.md', 'REQUIREMENTS.md', 'TESTS.md')
-$script:PimReleaseStripDirNames = @('internal', 'logs', 'staging', 'demo', 'output')
+$script:PimReleaseStripFileNames = @('CLAUDE.md', 'REQUIREMENTS.md', 'TESTS.md', 'DESIGN.md', 'SUPPORT-FIX-CATALOG.md', 'conformance*.txt', '*.Tests.ps1')   # wildcards allowed
+$script:PimReleaseStripDirNames = @('internal', 'tests', 'logs', 'staging', 'demo', 'output')
 $script:PimReleaseSolutionPrefix = 'SOLUTIONS/PIM4EntraPS'
-# solution-root items PIM's own publish removes (solution.publish.json excludePaths 'tests' + the stage's top-level strip)
-$script:PimReleaseSolutionRootStrip = @('tests', 'solution.publish.json')
+# a file at the solution root only (the stage's top-level strip)
+$script:PimReleaseSolutionRootStrip = @('solution.publish.json')
+# the vendor's own release tools (solution-relative): nothing that ships calls them
+$script:PimReleaseVendorOnly = @('tools/setup/Release-PimFix.ps1', 'tools/setup/Invoke-PimNightlySuite.ps1', 'tools/setup/Register-PimFastReleaseTasks.ps1', 'tools/setup/Push-PimBacklog.ps1', 'tools/setup/Pim-Backlog.ps1', 'tools/setup/Publish-PimInvardiaRelease.ps1', 'tools/setup/Publish-PimInvardiaReleaseNotes.ps1', 'tools/setup/Send-PimInvardiaReleaseReview.ps1')
+# what docs/ may carry: a file name, or a folder with its '/'
+$script:PimReleaseDocsAllowed = @('FEATURES.md', 'img/', 'security-pack/')
+# an archive by its name; the check step also looks at the first bytes of every file
+$script:PimReleaseArchiveExt = @('.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.cab', '.nupkg', '.crx', '.bacpac', '.jar')
 
 function Get-PimReleaseExcludePathspecs {
     <#
@@ -45,18 +58,47 @@ function Get-PimReleaseExcludePathspecs {
     $p = "$SolutionPrefix".Trim().TrimEnd('/')
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($d in $script:PimReleaseStripDirNames) { $out.Add(":(exclude,glob,icase)**/$d/**") }
-    foreach ($f in $script:PimReleaseStripFileNames) { $out.Add(":(exclude,glob)**/$f") }
+    foreach ($f in $script:PimReleaseStripFileNames) { $out.Add(":(exclude,glob,icase)**/$f") }
     $out.Add(':(exclude,glob)**/*.internal-vm.*')
     $out.Add(':(exclude,glob)**/*.internal-azure.*')
-    $out.Add(":(exclude,glob)$p/tests/**")
-    $out.Add(":(exclude)$p/solution.publish.json")
+    foreach ($f in $script:PimReleaseSolutionRootStrip + $script:PimReleaseVendorOnly) { $out.Add(":(exclude,icase)$p/$f") }
     return $out.ToArray()
+}
+
+function Get-PimReleaseDocsExcludes {
+    <#
+      PURE. A pathspec cannot say "only these", so the packer lists the tag's files under docs/ (-Names, repo-relative) and gets
+      one exclude for each that is not on the allow list.
+    #>
+    param([AllowEmptyCollection()][AllowEmptyString()][string[]]$Names = @(), [string]$SolutionPrefix = $script:PimReleaseSolutionPrefix)
+    return @(@($Names) | Where-Object { "$_".Trim() -and -not (Test-PimReleaseDocsAllowed -Path $_ -SolutionPrefix $SolutionPrefix) } | ForEach-Object { ":(exclude,literal)$_" })
+}
+
+function Test-PimReleaseDocsAllowed {
+    <# PURE. $true for a path outside the solution's docs/ folder, and for one inside it that is on the allow list. #>
+    param([AllowEmptyString()][string]$Path, [string]$SolutionPrefix = $script:PimReleaseSolutionPrefix)
+    $p = "$Path".Replace('\', '/').TrimStart('/'); $s = "$SolutionPrefix".Trim().TrimEnd('/')
+    $docs = $(if ($s) { "$s/docs/" } else { 'docs/' })
+    if (-not $p.StartsWith($docs, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $rel = $p.Substring($docs.Length)
+    if (-not $rel) { return $true }   # the docs folder entry itself
+    foreach ($a in $script:PimReleaseDocsAllowed) { if ($a.EndsWith('/')) { if ($rel.StartsWith($a, [StringComparison]::OrdinalIgnoreCase)) { return $true } } elseif ($rel -ieq $a) { return $true } }
+    return $false
+}
+
+function Test-PimReleaseArchive {
+    <# PURE. Is this entry an archive: by its name, or by its first bytes (-Head: zip, gzip, 7z, rar, crx)? #>
+    param([AllowEmptyString()][string]$Name, [AllowNull()][byte[]]$Head)
+    if ($script:PimReleaseArchiveExt -contains [IO.Path]::GetExtension("$Name").ToLowerInvariant()) { return $true }
+    if ($null -eq $Head -or $Head.Length -lt 4) { return $false }
+    $hex = ([BitConverter]::ToString($Head, 0, 4)).Replace('-', '')
+    return ($hex -in @('504B0304', '377ABCAF', '52617221', '43723234') -or $hex.StartsWith('1F8B'))
 }
 
 function Test-PimReleaseInternalPath {
     <#
       PURE. -Path is one archive entry, repo-relative ('SOLUTIONS/PIM4EntraPS/internal/X.md', '.dockerignore'); '\' or '/'.
-      $true when the public strip would remove it. A folder entry ('.../internal/') counts too.
+      $true when it must never ship (the rule at the top). A folder entry ('.../internal/') counts too.
     #>
     param([AllowEmptyString()][string]$Path, [string]$SolutionPrefix = $script:PimReleaseSolutionPrefix)
     $p = "$Path".Replace('\', '/').TrimStart('/')
@@ -67,19 +109,11 @@ function Test-PimReleaseInternalPath {
     $dirSegs = if ($isDir) { $segs } elseif ($segs.Count -gt 1) { $segs[0..($segs.Count - 2)] } else { @() }
     foreach ($s in $dirSegs) { if ($script:PimReleaseStripDirNames -contains $s.ToLowerInvariant()) { return $true } }
     $leaf = $segs[-1]
-    if (-not $isDir -and ($script:PimReleaseStripFileNames -ccontains $leaf)) { return $true }
+    if (-not $isDir) { foreach ($f in $script:PimReleaseStripFileNames) { if ($leaf -like $f) { return $true } } }   # -like: any case, wildcards
     if (-not $isDir -and $leaf -match '\.internal-(vm|azure)\.') { return $true }
-    $pre = "$SolutionPrefix".Trim().TrimEnd('/') + '/'
-    if ($p.StartsWith($pre, [StringComparison]::OrdinalIgnoreCase)) {
-        $rel = $p.Substring($pre.Length)
-        $first = @($rel -split '/')[0]
-        if ($first -and ($script:PimReleaseSolutionRootStrip -contains $first.ToLowerInvariant())) {
-            # tests/ is a folder; solution.publish.json is a file at the solution root only
-            if ($first -ieq 'tests' -and ($rel -match '^(?i)tests(/|$)')) { return $true }
-            if ($first -ieq 'solution.publish.json' -and $rel -ieq 'solution.publish.json') { return $true }
-        }
-    }
-    return $false
+    $pre = "$SolutionPrefix".Trim().TrimEnd('/'); if ($pre) { $pre += '/' }   # '' = the public tree, where the solution IS the root
+    if ($p.StartsWith($pre, [StringComparison]::OrdinalIgnoreCase) -and (($script:PimReleaseSolutionRootStrip + $script:PimReleaseVendorOnly) -contains $p.Substring($pre.Length))) { return $true }
+    return (-not (Test-PimReleaseDocsAllowed -Path $p -SolutionPrefix $SolutionPrefix))
 }
 
 function Get-PimReleaseInternalEntries {
@@ -122,7 +156,18 @@ function Test-PimReleaseZip {
         $leak = @(Get-PimReleaseInternalEntries -Names $names -StripTop $top)
         if ($leak.Count) {
             $res.leaked = $leak
-            $res.reason = ("REFUSED: the release zip carries {0} internal-only path(s) (e.g. {1}) -- the internal notes, the backlog, the test document and the test suite never leave the repository" -f $leak.Count, (@($leak | Select-Object -First 3) -join ', '))
+            $res.reason = ("REFUSED: the release zip carries {0} internal-only path(s): {1}{2} -- the internal documents, the internal notes and the test suite never leave the repository" -f $leak.Count, (@($leak | Select-Object -First 10) -join ', '), $(if ($leak.Count -gt 10) { " and $($leak.Count - 10) more" } else { '' }))
+            return $res
+        }
+        $arc = @(foreach ($e in $z.Entries) {
+            if ($e.FullName.EndsWith('/')) { continue }
+            $head = New-Object byte[] 4; $got = 0; $st = $e.Open()
+            try { while ($got -lt 4) { $k = $st.Read($head, $got, 4 - $got); if ($k -le 0) { break }; $got += $k } } finally { $st.Dispose() }
+            if (Test-PimReleaseArchive -Name $e.FullName -Head $(if ($got -eq 4) { $head } else { $null })) { $e.FullName }
+        })
+        if ($arc.Count) {
+            $res.leaked = $arc
+            $res.reason = ("REFUSED: the release zip carries {0} archive(s) inside: {1} -- what is in them cannot be checked" -f $arc.Count, (@($arc | Select-Object -First 10) -join ', '))
             return $res
         }
     } finally { $z.Dispose() }

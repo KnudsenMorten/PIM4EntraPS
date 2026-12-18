@@ -17,7 +17,7 @@
   through Complete-PimUpdateTrack -Retry). No statement -> no field (as before).
   Stage ids (stable, every product): check, download, verify, build, apply, migrate, health, then done (completed) |
   failed (the failed stage is the last event) | rollback (rolled back to the last good image, then done completed
-  "rolled back"). PIM changes the schema BEFORE it rolls (additive-only, DESIGN "schema before containers"), so its
+  "rolled back"). PIM changes the schema BEFORE it rolls (additive-only, "schema before containers"), so its
   order is check -> download -> verify -> build -> migrate -> apply -> health -> done.
 
   The run is opened LAZILY: 'check' starts when the update decision starts, but the open call needs the target version,
@@ -200,8 +200,11 @@ function Add-PimUpdateTrackEvent {
 
 function Test-PimUpdateTrackDue {
     <# PURE. Does THIS run move a version? The plan builds or rolls, to a plain target version that is NOT the running one.
-       Only then is a run opened at Invardia; anything else (none, ahead, held, same version) reports nothing. #>
-    param([AllowNull()][string]$PlanAction, [AllowNull()][string]$TargetVersion, [AllowNull()][string]$RunningVersion)
+       Only then is a run opened at Invardia; anything else (none, ahead, held, same version) reports nothing.
+       -HeldStep: this run does the running version's OWN database step again, which a running job had held up. That is work
+       (UPDATE-TRACK: "an update that failed and is tried again"), so its run is opened although the version stays. #>
+    param([AllowNull()][string]$PlanAction, [AllowNull()][string]$TargetVersion, [AllowNull()][string]$RunningVersion, [bool]$HeldStep = $false)
+    if ($HeldStep) { return (Test-PimUpdateTrackVersion "$RunningVersion".Trim()) }
     if ("$PlanAction".Trim() -notin @('build', 'roll')) { return $false }
     $t = "$TargetVersion".Trim()
     if (-not (Test-PimUpdateTrackVersion $t)) { return $false }
@@ -284,7 +287,7 @@ function Complete-PimUpdateTrack {
           # BUILD-TRANSIENT-1: the run's retry statement (New-PimUpdateBuildRetryInfo) -> 'retry' on a failed BUILD stage
           [AllowNull()][object]$Retry = $null)
     if (-not $Track -or -not $Track.enabled -or $Track.stopped -or $Track.finished) { return $false }
-    # NEVER OPENS A RUN ITSELF (coordinator review 2026-11-06): a run that was not opened moved no version -- nothing to
+    # NEVER OPENS A RUN ITSELF: a run that was not opened moved no version -- nothing to
     # do, ahead, held, or stopped before an update was known to be due -- and reports NOTHING (no noise at Invardia).
     if (-not $Track.opened) { $Track.buffer.Clear(); $Track.current = ''; $Track.finished = $true; return $false }
     try {

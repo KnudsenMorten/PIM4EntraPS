@@ -51,7 +51,7 @@ if (-not (Get-Command Get-PimRoleAssignableFacts -ErrorAction SilentlyContinue) 
 $_dateExprLib = Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-DateExpression.ps1'
 if (Test-Path -LiteralPath $_dateExprLib) { . $_dateExprLib }
 
-# Warning override / acknowledgement POST-FILTER (REQUIREMENTS §11). Loaded
+# Warning override / acknowledgement POST-FILTER (§11). Loaded
 # here so the single hook below (one call before the validator returns) can
 # downgrade operator-acknowledged warnings to 'acknowledged' without touching
 # any rule's emit logic. Guarded: missing file -> no overrides applied.
@@ -159,7 +159,7 @@ function New-PimViolation {
         [Parameter(Mandatory)][string]$Message,
         [string]$Suggestion,
         # Stable per-instance identity for the warning-override post-filter
-        # (REQUIREMENTS §11): the override key is Code + Subject + Target. The
+        # (§11): the override key is Code + Subject + Target. The
         # rules an operator most often overrules (PIM-DUP-001, PIM-ORPHAN-001)
         # stamp these; other rules leave them blank and scope by Csv/Row.
         [string]$Subject,
@@ -359,7 +359,7 @@ function Invoke-PimPreflightValidation {
     # which is the convention the Manager's own wizards produce -- therefore drew a false
     # PIM-NAME-001 warning. Measured 2026-09-12: the operator's internal environment reported
     # 755 warnings, the great majority of them this rule firing on correctly-named groups.
-    # 🔑 ONE PREDICATE, NOT TWO. The same lesson is already written into REQUIREMENTS §1188 for the
+    # 🔑 ONE PREDICATE, NOT TWO. The same lesson is already written into §1188 for the
     # mail-forward sentinel -- "Keep validator + engine on the ONE shared predicate
     # (Test-PimMailForwardAddressIsReal)". A second, privately-maintained copy of a rule does not
     # stay in step; it just decides which of the two is wrong. So when the engine's predicate is
@@ -535,6 +535,13 @@ function Invoke-PimPreflightValidation {
                         [void]$violations.Add((New-PimViolation -Severity 'error' -Code 'PIM-DEFDUP-002' -Csv $db -Row $i -Column 'GroupName' -Subject $gnD -Target $firstN.Csv `
                             -Message "GroupName '$gnD' is defined twice under two tags: '$($firstN.Tag)' in $($firstN.Csv) (row $($firstN.Row + 1)) and '$tag' here$ownTxt. The engine adopts the existing Entra group by name, so both tags would drive ONE group." `
                             -Suggestion "Remove one of the two definitions. If one belongs to the managing tenant, keep it and extend that group locally (add members, roles or nesting to it)."))
+                    } elseif ($dupNameSeen.ContainsKey($nk) -and $dupNameSeen[$nk].Csv -eq $db -and $dupNameSeen[$nk].Tag.ToLowerInvariant() -ne $key) {
+                        # two rows of ONE list: an installation can have these today (nothing refused them), so a person is warned;
+                        # a support change that makes one is refused (Get-PimManagerAppDuplicateGroup)
+                        $firstN = $dupNameSeen[$nk]
+                        [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-DEFDUP-003' -Csv $db -Row $i -Column 'GroupName' -Subject $gnD -Target $firstN.Csv `
+                            -Message "GroupName '$gnD' is defined twice in this list: '$($firstN.Tag)' (row $($firstN.Row + 1)) and '$tag' here$ownTxt. In Entra ID both rows are ONE group: who is given the one tag also gets what the other tag gives." `
+                            -Suggestion "Remove one of the two rows, or give one of them its own group name."))
                     } elseif (-not $dupNameSeen.ContainsKey($nk)) { $dupNameSeen[$nk] = @{ Csv = $db; Row = $i; Tag = "$tag" } }
                 }
             }
@@ -1692,7 +1699,7 @@ function Invoke-PimPreflightValidation {
     # ------------------------------------------------------------------
     # PIM-MAIL-001 (71.19) -- WHO RECEIVES AN ADMIN'S MAIL IS THE SPONSOR DEPARTMENT, NOT A PERSON.
     # Operator 2026-09-16: "the logic is that an admin is linked to a dept (sponsor) and the dept has owners";
-    # REQUIREMENTS §62: "we dont add a manager on the person ... whoever is the actual manager of the dept gets the
+    # §62: "we dont add a manager on the person ... whoever is the actual manager of the dept gets the
     # emails ... otherwise you are vulnerable for org changes". The engine resolves an admin's recipient as
     # per-admin override -> sponsor department owners -> ManagerEmail (legacy), and REFUSES to issue a TAP it cannot
     # deliver. Everything this rule reports is therefore an admin who will end up without a credential, or one whose
@@ -1761,7 +1768,7 @@ function Invoke-PimPreflightValidation {
     }
 
     # ------------------------------------------------------------------
-    # PIM-MSP-001 / PIM-MSP-002 (REQUIREMENTS 68.6 row 35): the per-admin MSP downlink definition.
+    # PIM-MSP-001 / PIM-MSP-002 (PIM 68.6 row 35): the per-admin MSP downlink definition.
     #   001 = ManagementMode=msp but no valid Ring -> the admin reaches NO slave (the downlink
     #         treats a missing ring as not eligible), which is almost never the intent.
     #   002 = Target is malformed, or names a tag no managed tenant carries. The unknown-tag half is
@@ -1799,7 +1806,7 @@ function Invoke-PimPreflightValidation {
     }
 
     # ------------------------------------------------------------------
-    # PIM-MSP-003 / 004 / 005 + PIM-MSP-002 on every replicable entity (REQUIREMENTS §71, framework
+    # PIM-MSP-003 / 004 / 005 + PIM-MSP-002 on every replicable entity (§71, framework
     # MSP-4 SURFACE). One rule, shared with the wizard, the grid and the Manager's PUT gate
     # (Test-PimReplicationRowFields), so the three can never disagree about what is acceptable.
     #   003 ERROR   = Replicate is not No/Yes/Follow, is Follow on an admin, or DISAGREES with the admin's
@@ -2368,7 +2375,7 @@ function Invoke-PimPreflightValidation {
     # ------------------------------------------------------------------
     # PIM-ROLE-OWNER-001: a role / org / task definition row should name an
     # accountable sponsor/owner (Owners or SponsorUpn) -- required for
-    # validation/audit/renewal (REQUIREMENTS §13 "Role sponsor/owner",
+    # validation/audit/renewal (§13 "Role sponsor/owner",
     # §23 "Admin metadata fields" Sponsor). Severity INFO (never blocks Save):
     # a role with no owner has nobody to recertify it.
     # ------------------------------------------------------------------
@@ -2393,7 +2400,7 @@ function Invoke-PimPreflightValidation {
 
     # ------------------------------------------------------------------
     # PIM-AUTH-001 / PIM-AUTH-002: each admin must have the required strong
-    # auth methods (REQUIREMENTS §23 "Auth-method validator", ROADMAP #13).
+    # auth methods (§23 "Auth-method validator", ROADMAP #13).
     # The live methods come from an optional 'auth-methods' tenant cache
     # (upn-lower -> @(method-types)); when that cache is absent the check
     # degrades to a single info (no live data) instead of breaking. The
@@ -2453,7 +2460,7 @@ function Invoke-PimPreflightValidation {
 
     # ------------------------------------------------------------------
     # PIM-ORPHAN-AZ-001: an Azure-RBAC assignment whose AzScope no longer
-    # exists in the tenant (REQUIREMENTS §23 "Orphaned-Azure-scope validator",
+    # exists in the tenant (§23 "Orphaned-Azure-scope validator",
     # ROADMAP #19). Only runs when an azure-scopes cache is present; otherwise
     # skips (no false positives without live truth). Scope match is a prefix
     # match (a row at .../resourceGroups/x is valid if its subscription scope
@@ -2539,7 +2546,7 @@ function Invoke-PimPreflightValidation {
 
     # ------------------------------------------------------------------
     # PIM-STALE-003: a PIM permission/role group that has not been activated
-    # in N days (REQUIREMENTS §23 "Stale-group detection", ROADMAP #20).
+    # in N days (§23 "Stale-group detection", ROADMAP #20).
     # Activity comes from an optional 'pim-activity' tenant cache
     # (groupTag-lower -> lastActivatedUtc ISO string). When absent, skip.
     # Threshold = $global:PIM_StaleGroupDays (default 90).
@@ -2570,7 +2577,7 @@ function Invoke-PimPreflightValidation {
     }
 
     # ------------------------------------------------------------------
-    # WARNING OVERRIDE POST-FILTER (REQUIREMENTS §11). THE single hook: apply
+    # WARNING OVERRIDE POST-FILTER (§11). THE single hook: apply
     # the operator's acknowledgements over the produced finding set. Matched
     # warnings are DOWNGRADED to 'acknowledged' (kept + annotated, never
     # dropped); expired overrides resurface their finding as active. Guarded so

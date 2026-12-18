@@ -1,6 +1,6 @@
 # =================================================================================================
 # PIM-SupportConsent.ps1 -- OPEN-01: time-limited support database access driven by INVARDIA'S CONSENT CHANNEL
-# (framework "SUPPORT ACCESS" points 1 + 2 -- referenced, not restated; PIM REQUIREMENTS "CONSENT CHANNEL").
+# (framework "SUPPORT ACCESS" points 1 + 2 -- referenced, not restated; PIM "CONSENT CHANNEL").
 #
 #   GET <base>/api/support/consent   header x-invardia-install-key
 #   -> { environmentId, product, supportConsent: { level: troubleshoot | setup | none, appId? },
@@ -70,7 +70,7 @@ function ConvertTo-PimSupportModuleMarkNumber {
 # literal fails the suite. The signed procedure [pimsupport].[usp_SupportSqlVersion] answers the INSTALLED one (EXECUTE: the
 # updater's role only). ok = equal; differs = older (or other) objects -> the refresh (SUPPORT-OBJECTS-REFRESH-1); missing = no
 # such procedure (an install before 3.1.93); unknown = not read.
-function Get-PimSupportConsentSqlHash { <# PURE. LITERAL. = Get-PimSupportJitSqlHash of this release. #> return 'a2b153ea9ddad5dcd3fd601d981aed8215ee1a44d82f2e60fec2df9370793658' }
+function Get-PimSupportConsentSqlHash { <# PURE. LITERAL. = Get-PimSupportJitSqlHash of this release. #> return '12623a06d71b3fe431ce2485dcdac798986897f5c3f4a949c5956395436b3c70' }
 function Get-PimSupportConsentSqlVersionCall { <# PURE. The ONE read of the version procedure (a literal). #> return 'EXEC [pimsupport].[usp_SupportSqlVersion];' }
 function Get-PimSupportConsentSqlVersion {
     <#
@@ -111,6 +111,29 @@ function ConvertFrom-PimSupportConsentUtc {
     return $null
 }
 
+function ConvertFrom-PimSupportStoredUtc {
+    <#
+      PURE. A time from PIM's OWN stored record (pim.Settings SupportConsentState) -> a UTC [datetime], or $null. Everything
+      ConvertFrom-PimSupportConsentUtc reads, plus the one text PIM itself wrote by mistake until 3.1.97: 'MM/dd/yyyy HH:mm:ss' (a
+      [datetime] put into a text: always that order, whatever the culture; UTC, the updater runs in a container). Any other text =
+      $null: not guessed. Never for a time from Invardia or from the database.
+    #>
+    param([AllowNull()]$Value)
+    $d = ConvertFrom-PimSupportConsentUtc $Value
+    if ($null -ne $d) { return $d }
+    $t = "$Value".Trim(); $o = [DateTimeOffset]::MinValue
+    if ($t -match '^\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}$' -and [DateTimeOffset]::TryParseExact($t, 'MM/dd/yyyy HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$o)) { return $o.UtcDateTime }
+    return $null
+}
+
+function ConvertTo-PimSupportStoredUtcText {
+    # PURE. A stored time as yyyy-MM-ddTHH:mm:ssZ; '' for none; a text that is no time stays as it is (kept, never guessed).
+    param([AllowNull()]$Value)
+    $d = ConvertFrom-PimSupportStoredUtc $Value
+    if ($null -ne $d) { return (Format-PimSupportConsentUtc $d) }
+    return "$Value"
+}
+
 function Format-PimSupportConsentUtc {
     # PURE. yyyy-MM-ddTHH:mm:ssZ (invariant), '' for $null.
     param([AllowNull()]$Utc)
@@ -148,13 +171,13 @@ function ConvertFrom-PimSupportConsentAnswer {
       consent none, the word kept in unknownLevel.
     #>
     param([AllowNull()]$Body)
-    $o = [ordered]@{ ok = $false; consent = ''; unknownLevel = ''; appId = ''; sessionId = ''; environmentId = ''; session = [ordered]@{ state = ''; open = $false; level = ''; maxUntil = $null; reason = ''; ticketNumber = ''; openedBy = '' }; problem = '' }
+    $o = [ordered]@{ ok = $false; consent = ''; unknownLevel = ''; appId = ''; sessionId = ''; environmentId = ''; activity = ''; session = [ordered]@{ state = ''; open = $false; level = ''; maxUntil = $null; reason = ''; ticketNumber = ''; openedBy = '' }; problem = '' }
     try {
         if ($null -eq $Body -or $Body -is [string] -or $Body -is [array]) { $o.problem = 'the answer is not an object'; return [pscustomobject]$o }
         $sc = $Body.supportConsent
         if ($null -eq $sc) { $o.problem = 'the answer carries no supportConsent'; return [pscustomobject]$o }
         $lv = "$($sc.level)".Trim().ToLowerInvariant()
-        # SUPPORT-ACCESS-1 (framework 2026-12-04, PIM 3.1.81 review, agreed with Invardia): a MISSING or EMPTY level is DOUBT --
+        # SUPPORT-ACCESS-1 (framework): a MISSING or EMPTY level is DOUBT --
         # nothing changes (one malformed answer must never strip read access fleet-wide). Only an unrecognised WORD is none.
         if (-not $lv) { $o.problem = 'the answer carries no consent level'; return [pscustomobject]$o }
         # SUPPORT-ACCESS-1 pt 2 (2026-12-04): "Unknown level values = 'none'" -- a level WORD PIM does not know takes access
@@ -175,6 +198,13 @@ function ConvertFrom-PimSupportConsentAnswer {
         $st = if ($null -eq $sp) { 'closed' } else { "$($sp.state)".Trim().ToLowerInvariant() }
         if ($st -notin @('open', 'closed')) { $o.problem = "the support session state '$st' is not open or closed"; return [pscustomobject]$o }
         $o.session.state = $st
+        # shown in the log and kept in the record, never decided on: the last activity by a person (a time), or what Invardia names instead
+        foreach ($av in @($(if ($null -ne $sp) { $sp.activityAtUtc }), $sc.activityAtUtc)) {
+            if ($o.activity -or -not "$av".Trim()) { continue }
+            $ad = ConvertFrom-PimSupportConsentUtc $av
+            $o.activity = if ($null -ne $ad) { Format-PimSupportConsentUtc $ad } else { (("$av" -replace '[^A-Za-z0-9 ._:#-]', ' ') -replace '\s+', ' ').Trim() }
+            if ($o.activity.Length -gt 60) { $o.activity = $o.activity.Substring(0, 60) }
+        }
         if ($st -eq 'open') {
             $mu = ConvertFrom-PimSupportConsentUtc $sp.maxUntil
             if (-not $mu) { $o.problem = 'the open support session has no readable end (maxUntil)'; return [pscustomobject]$o }
@@ -256,7 +286,10 @@ function ConvertFrom-PimSupportConsentState {
     #>
     param([AllowNull()]$Raw)
     $o = [ordered]@{ installed = $true; read = $false; consented = ''; appId = ''; userExists = $null; readOnly = $null; legacyReader = $null; inOwner = $null
-                     jitOpen = $null; jitUntil = ''; jitOpenedUtc = ''; expiredOpen = 0; moduleMark = ''; problem = '' }
+                     jitOpen = $null; jitUntil = ''; jitOpenedUtc = ''; expiredOpen = 0; moduleMark = ''; problem = ''
+                     # 3.1.97 (an older procedure sends none: '' / $null = not judged): what is missing of the rights the support SQL sets,
+                     # how many token tables there are / the read role is kept out of, and the members of db_owner
+                     rightsMissing = ''; tokenTables = $null; tokenDenies = $null; dbOwners = $null; dbOwnersOther = $null }
     $t = "$Raw".Trim()
     if (-not $t.StartsWith('{')) { $o.problem = 'the database did not answer the support access state'; return [pscustomobject]$o }
     try { $a = $t | ConvertFrom-Json } catch { $o.problem = 'the support access state is not JSON'; return [pscustomobject]$o }
@@ -270,9 +303,30 @@ function ConvertFrom-PimSupportConsentState {
     $om = 0; if ($a.PSObject.Properties['openMarkers']) { $om = [int]$a.openMarkers }
     $o.jitOpen = ($om -gt 0)
     if ($a.PSObject.Properties['expiredOpen']) { $o.expiredOpen = [int]$a.expiredOpen }
+    $gone = @()
+    if ($a.PSObject.Properties['updaterMayRevoke'] -and "$($a.updaterMayRevoke)" -eq '0') { $gone += 'the updater''s right to run the support-grant sweep (EXECUTE on [pimsupport].[usp_SupportRevoke])' }
+    if ($a.PSObject.Properties['tokenTables'] -and $a.PSObject.Properties['tokenDenies']) {
+        $o.tokenTables = [int]$a.tokenTables; $o.tokenDenies = [int]$a.tokenDenies
+        if ($o.tokenDenies -lt $o.tokenTables) { $gone += "database check 1 ($($o.tokenDenies) of $($o.tokenTables) in place)" }
+    }
+    $o.rightsMissing = $gone -join '; '
+    if ($a.PSObject.Properties['dbOwners']) {
+        # expected: dbo, the updater's own user (the caller), the support signer, the Support user while its access is open (the rule of
+        # Get-PimDbOwnerReport, PIM-UpdaterOldUser.ps1); everyone else is reported by name, never removed
+        $mem = @($a.dbOwners | Where-Object { $_ -and "$($_.name)" })
+        $o.dbOwners = @($mem | ForEach-Object { "$($_.name)" })
+        $o.dbOwnersOther = @($mem | Where-Object { -not ("$($_.name)" -ceq 'dbo' -or "$($_.me)" -eq '1' -or ("$($_.type)".Trim() -ceq 'C' -and "$($_.name)" -clike 'pimsupport_signer*') -or ("$($_.support)" -eq '1' -and $o.jitOpen)) } | ForEach-Object { "$($_.name)" })
+    }
     if ($o.jitOpen) { $o.jitUntil = Format-PimSupportConsentUtc (ConvertFrom-PimSupportConsentUtc (Join-PimSupportConsentZ $a.jitUntil)) }
     if ($o.jitOpen -and $a.PSObject.Properties['jitOpenedUtc']) { $o.jitOpenedUtc = Format-PimSupportConsentUtc (ConvertFrom-PimSupportConsentUtc (Join-PimSupportConsentZ $a.jitOpenedUtc)) }
     return [pscustomobject]$o
+}
+
+function Format-PimSupportConsentOwners {
+    <# PURE. The members of db_owner as one line, the ones that are not expected first. #>
+    param([string[]]$Owners = @(), [string[]]$Other = @())
+    $oth = @($Other | Where-Object { $_ }); $all = @($Owners | Where-Object { $_ })
+    return "$(if ($oth.Count) { "NOT expected in db_owner: $($oth -join ', '); " })members of db_owner: $(if ($all.Count) { $all -join ', ' } else { 'none' })"
 }
 
 function Join-PimSupportConsentZ {
@@ -308,6 +362,18 @@ function Get-PimSupportConsentDbState {
     }
 }
 
+function Get-PimSupportConsentHeldBy {
+    <# PURE. SUPPORT-REASON-TICKET-1 (3.1.99): what keeps the support access open, for the reason a person reads. Invardia sends a sessionId
+       only while a support SESSION is open; an open answer without one is held by a TICKET. With both, the ticket is named too (its end
+       can be later than the session's, and Invardia sends the later one). Words only: nothing is decided on it. #>
+    param([AllowNull()]$Answer)
+    $s = if ($Answer) { $Answer.session } else { $null }
+    $lv = if ($s) { "$($s.level)".Trim() } else { '' }; $tk = if ($s) { "$($s.ticketNumber)".Trim() } else { '' }
+    $hasSession = [bool]($Answer -and $Answer.PSObject.Properties['sessionId'] -and "$($Answer.sessionId)".Trim())
+    if (-not $hasSession -and $tk) { return "active support ticket $tk ($lv)" }
+    return "open $lv support session$(if ($tk) { " (ticket $tk)" })"
+}
+
 function Get-PimSupportConsentDecision {
     <#
       PURE. (Invardia's answer, the database's state) -> the ONE action: nothing | ensure-read-user | remove-user |
@@ -319,7 +385,8 @@ function Get-PimSupportConsentDecision {
         * none -> no Support database user at all: remove-user while one is there (or the step is not set up here)
         * read / troubleshoot -> the standing read-only user only; NEVER an admin access (an open one is closed) --
           framework SHARED-METHOD-1 pick 6 (2026-12-08): "Troubleshoot = READ-ONLY (PIM), never db_owner"
-        * setup -> the read-only user, and db_owner ONLY while Invardia's session is open AND its level is setup, ending at
+        * setup -> the read-only user, and db_owner while Invardia reports an open session of level setup (a support session, or an
+          active ticket: Invardia then opens the next one by itself), each ending at
           the earlier of maxUntil and 8 h after the open (an open past maxUntil is closed even if Invardia still says open).
           A troubleshoot session, a session above the consent or a session without a level never opens it (an open one is
           closed).
@@ -340,7 +407,7 @@ function Get-PimSupportConsentDecision {
         return (& $fin)
     }
     $d.consent = "$($Answer.consent)"
-    if ($Answer.PSObject.Properties['unknownLevel'] -and "$($Answer.unknownLevel)") { $d.note = "Invardia sent the consent level '$($Answer.unknownLevel)', which this version does not know -- applied as none (SUPPORT-ACCESS-1)" }
+    if ($Answer.PSObject.Properties['unknownLevel'] -and "$($Answer.unknownLevel)") { $d.note = "Invardia sent the consent level '$($Answer.unknownLevel)', which this version does not know -- applied as none" }
     $sess = $Answer.session
     $d.session = if ($sess -and $sess.open) { "open until $(Format-PimSupportConsentUtc $sess.maxUntil)$(if ($sess.level) { " ($($sess.level))" })" } else { 'closed' }
     if (-not $State -or (-not $State.read -and $State.installed -ne $false)) {
@@ -350,7 +417,7 @@ function Get-PimSupportConsentDecision {
     $installed = ($State.installed -ne $false)
     $v2 = ($installed -and $null -ne $State.userExists)
     $d.appId = if ("$($Answer.appId)") { "$($Answer.appId)" } elseif ("$($State.appId)") { "$($State.appId)" } else { '' }
-    if ($installed -and $State.inOwner -and -not $State.jitOpen) { $d.note = ((@("$($d.note)") + @('the Support user holds db_owner outside any support session (not given by a grant) -- not taken here; the OPEN-01 step removes the standing access')) | Where-Object { $_ }) -join '; ' }   # appended, never overwrites the unknown-level note (review 3.1.81)
+    if ($installed -and $State.inOwner -and -not $State.jitOpen) { $d.note = ((@("$($d.note)") + @('the Support user holds db_owner outside any support session (not given by a grant) -- not taken here; the support access step removes the standing access')) | Where-Object { $_ }) -join '; ' }   # appended, never overwrites the unknown-level note
 
     if ($d.consent -eq 'none') {
         if ($installed -and $v2 -and $State.userExists -eq $false -and -not $State.jitOpen) { $d.reason = 'consent none: no Support database user -- as agreed'; return (& $fin) }
@@ -367,7 +434,7 @@ function Get-PimSupportConsentDecision {
         # is opened only on the current module, on the next run -- never through the old procedures.
         if ($admin -and $installed -and -not $v2 -and -not $State.jitOpen) {
             $d.action = 'ensure-read-user'
-            $d.reason = "consent $($d.consent) and an open $sessLevel support session, but this install runs an earlier support access module -- the current one is installed first (read-only user); the admin access opens on the next run"
+            $d.reason = "consent $($d.consent) and an $(Get-PimSupportConsentHeldBy -Answer $Answer), but this install runs an earlier support access module -- the current one is installed first (read-only user); the admin access opens on the next run"
             return (Test-PimSupportConsentRetry -Decision $d -Last $Last -NowUtc $now -RetryMinutes $RetryMinutes)
         }
         if ($admin) {
@@ -376,7 +443,7 @@ function Get-PimSupportConsentDecision {
             if ($State.jitOpen -and $openedAt) { $cap = $openedAt.AddHours((Get-PimSupportConsentMaxHours)) }     # 8 h from the OPEN, also when extended
             $until = [datetime]$sess.maxUntil; if ($until -gt $cap) { $until = $cap }
             if ($until -le $now) {
-                # the 8 hours from the open are used up while Invardia's session runs on: closed, never longer
+                # the 8 hours from this opening are used up while Invardia's session runs on: closed (a new session opens it again)
                 if ($State.jitOpen) { $d.action = 'close-admin'; $d.reason = "the admin access reached $(Get-PimSupportConsentMaxHours) h after its open -- closed (never longer)" }
                 else { $d.reason = 'the admin access reached its cap' }
                 return (Test-PimSupportConsentRetry -Decision $d -Last $Last -NowUtc $now -RetryMinutes $RetryMinutes)
@@ -386,10 +453,10 @@ function Get-PimSupportConsentDecision {
             if ($State.jitOpen -and $State.inOwner -and $cur) {
                 if ($cur -gt $until.AddSeconds(60)) { $d.action = 'close-admin'; $d.reason = "Invardia's session now ends at $($d.untilUtc), before the open grant ($(Format-PimSupportConsentUtc $cur)) -- closed; the next run opens it to the new end" }
                 elseif ($cur -lt $until.AddSeconds(-60)) { $d.action = 'open-admin'; $d.reason = "Invardia's session runs to $($d.untilUtc) -- the open grant (to $(Format-PimSupportConsentUtc $cur)) is extended, at most $(Get-PimSupportConsentMaxHours) h after its open" }
-                else { $d.reason = "consent $($d.consent), $sessLevel support session open: admin until $(Format-PimSupportConsentUtc $cur) as Invardia's session says" }
+                else { $d.reason = "consent $($d.consent), $(Get-PimSupportConsentHeldBy -Answer $Answer): admin until $(Format-PimSupportConsentUtc $cur) as Invardia's session says" }
             } else {
                 $d.action = 'open-admin'
-                $d.reason = "consent $($d.consent) and an open $sessLevel support session$(if ($sess.ticketNumber) { " (ticket $($sess.ticketNumber))" }): db_owner until $($d.untilUtc)"
+                $d.reason = "consent $($d.consent) and an $(Get-PimSupportConsentHeldBy -Answer $Answer): db_owner until $($d.untilUtc)"
             }
         } else {
             $why = if (-not ($sess -and $sess.open)) { 'the support session is closed' } elseif (-not $open) { "the support session ended at $(Format-PimSupportConsentUtc $sess.maxUntil)" } elseif ($d.consent -ne 'setup') { "consent $($d.consent) never gives an admin access (read only)" } elseif (-not $sessLevel) { 'the support session names no level (troubleshoot or setup)' } else { "a $sessLevel support session is read only -- only a setup session opens the admin access" }
@@ -411,11 +478,12 @@ function Test-PimSupportConsentRetry {
     # PURE. The same action that FAILED less than -RetryMinutes ago is not started again (said in the reason).
     param([Parameter(Mandatory)]$Decision, [AllowNull()]$Last, [datetime]$NowUtc, [int]$RetryMinutes)
     $d = $Decision
-    # merge review 2026-11-04: TAKING ACCESS AWAY is never paused -- a failed close-admin / remove-user is tried again on the
+    # TAKING ACCESS AWAY is never paused -- a failed close-admin / remove-user is tried again on the
     # very next run, so an ended session's db_owner never outlives it by the retry pause. Only giving access backs off.
     if ("$($d.action)" -in @('close-admin', 'remove-user')) { return [pscustomobject]$d }
     if ("$($d.action)" -ne 'nothing' -and $Last -and "$($Last.action)" -eq "$($d.action)" -and "$($Last.result)" -eq 'failed') {
-        $at = ConvertFrom-PimSupportConsentUtc "$($Last.atUtc)"
+        # the value itself, never "$(...)" of it: that text was unreadable, so this pause never held (3.1.97 and older)
+        $at = ConvertFrom-PimSupportStoredUtc $Last.atUtc
         if ($at -and $NowUtc -lt $at.AddMinutes($RetryMinutes)) {
             $d.reason = "$($d.reason) -- NOT started again yet: the same action failed at $(Format-PimSupportConsentUtc $at) ($("$($Last.detail)".Trim())); next try after $(Format-PimSupportConsentUtc $at.AddMinutes($RetryMinutes))"
             $d.action = 'nothing'
@@ -458,9 +526,12 @@ function Get-PimSupportConsentRefreshDecision {
     if ($hN -lt 0 -or $rN -le 0 -or $hN -gt $rN) { return (& $fin) }
     $sqlState = if ($SqlVersion -and $SqlVersion.PSObject.Properties['state']) { "$($SqlVersion.state)".Trim().ToLowerInvariant() } else { '' }
     $sqlOld = ($hN -eq $rN -and $sqlState -in @('differs', 'missing'))
-    if ($hN -eq $rN -and -not $sqlOld) { return (& $fin) }
+    # 3.1.97 review: the version can be this release's while a right it sets is gone (taken away later, or a token table made after it) --
+    # the state procedure says so, and the same install step sets it again
+    $rightsGone = if ($hN -eq $rN -and $State.PSObject.Properties['rightsMissing']) { "$($State.rightsMissing)".Trim() } else { '' }
+    if ($hN -eq $rN -and -not $sqlOld -and -not $rightsGone) { return (& $fin) }
     $haveTxt = if ($have) { "'$have'" } else { 'no mark (before v6)' }
-    $why = if ($hN -lt $rN) { "the support SQL objects are older ($haveTxt, this version '$RunningMark')" } else { "the support SQL objects are not this release's (support-sql $sqlState, the same mark '$RunningMark')" }
+    $why = if ($hN -lt $rN) { "the support SQL objects are older ($haveTxt, this version '$RunningMark')" } elseif (-not $sqlOld) { "the support SQL is this release's, but missing: $rightsGone" } else { "the support SQL objects are not this release's (support-sql $sqlState, the same mark '$RunningMark')" }
     if ($State.jitOpen) { & $noteAdd "$why -- refreshed after the open admin access closes"; return (& $fin) }
     if (-not "$($d['appId'])") { & $noteAdd "$why, but no Support app is known -- not refreshed"; return (& $fin) }
     $lastAt = $null; $lastFailAt = $null
@@ -468,10 +539,10 @@ function Get-PimSupportConsentRefreshDecision {
         $lr = $null; $lres = ''; $lat = $null
         if ($Last -is [System.Collections.IDictionary]) { if ($Last.Contains('refreshUtc')) { $lr = $Last['refreshUtc'] }; if ($Last.Contains('result')) { $lres = "$($Last['result'])" }; if ($Last.Contains('atUtc')) { $lat = $Last['atUtc'] } }
         elseif ($Last -isnot [string]) { if ($Last.PSObject.Properties['refreshUtc']) { $lr = $Last.refreshUtc }; if ($Last.PSObject.Properties['result']) { $lres = "$($Last.result)" }; if ($Last.PSObject.Properties['atUtc']) { $lat = $Last.atUtc } }
-        $lastAt = ConvertFrom-PimSupportConsentUtc $lr
+        $lastAt = ConvertFrom-PimSupportStoredUtc $lr
         # a consent job that FAILED within the retry window (any action -- the base decision paused it to 'nothing') is not
         # started again through the refresh either
-        if ($lres -eq 'failed') { $lastFailAt = ConvertFrom-PimSupportConsentUtc $lat; if ($lastFailAt -and (-not $lastAt -or $lastFailAt -gt $lastAt)) { $lastAt = $lastFailAt } }
+        if ($lres -eq 'failed') { $lastFailAt = ConvertFrom-PimSupportStoredUtc $lat; if ($lastFailAt -and (-not $lastAt -or $lastFailAt -gt $lastAt)) { $lastAt = $lastFailAt } }
     }
     $now = $NowUtc.ToUniversalTime()
     if ($lastAt -and $lastAt -le $now -and $now -lt $lastAt.AddMinutes($RetryMinutes)) {
@@ -482,7 +553,7 @@ function Get-PimSupportConsentRefreshDecision {
     $d['refresh'] = $true
     $d['sqlRefresh'] = [bool]$sqlOld
     $d['untilUtc'] = ''
-    $d['reason'] = "$why -- the consent job's install step brings them to this version; consent $($d['consent']) unchanged (SUPPORT-OBJECTS-REFRESH-1$(if ($sqlOld) { ', SUPPORT-SQL-VERSION-1' }))"
+    $d['reason'] = "$why -- the consent job's install step brings them to this version; consent $($d['consent']) unchanged"
     return (& $fin)
 }
 
@@ -501,7 +572,7 @@ function Get-PimSupportConsentCloseProof {
                                   re-checked on the next run (Get-PimSupportConsentCloseRecheck)
         SQL admin group the job's group close (a Graph read): still-member = failed; a close that could not read it = pending
                         (re-checked by running the close again, at most once per -RetryMinutes); a state that was read = proven.
-                        3.1.93 review B-3: NO state (the job did not start, stopped, or was skipped) = pending too, never 'ok';
+                        NO state (the job did not start, stopped, or was skipped) = pending too, never 'ok';
                         'not-checked' only when the job SAYS the group was not its to check (groupExpected = $false)
       A one-time job left in the resource group stays a failure (it carries the SQL admin identity). Every other job problem
       (no log line, an execution that ended otherwise) is REPORTED in the detail but proves nothing either way.
@@ -556,7 +627,7 @@ function Get-PimSupportConsentCloseAction {
 
 function Get-PimSupportConsentCloseRecheck {
     <#
-      PURE. SUPPORT-CLOSE-PROOF-1: a run AFTER a close that was not proven yet. 3.1.93 review B-3: driven by the CARRIED proof
+      PURE. SUPPORT-CLOSE-PROOF-1: a run AFTER a close that was not proven yet. Driven by the CARRIED proof
       (-Last.closeProof 'pending' + closeProofAction), not by the last record's action / result -- a skipped close run or another
       action in between (e.g. an objects refresh) never loses it; only a proven / failed close or a new admin open ends it.
       Only when this run's own decision is 'nothing' (a decided action runs and is judged by itself), and not while an admin
@@ -573,7 +644,7 @@ function Get-PimSupportConsentCloseRecheck {
     $g = { param($n) if ($null -eq $Last -or $Last -is [string]) { return $null }; if ($Last -is [System.Collections.IDictionary]) { if ($Last.Contains($n)) { return $Last[$n] }; return $null }; if ($Last.PSObject.Properties[$n]) { return $Last.$n }; return $null }
     $la = Get-PimSupportConsentCloseAction -Last $Last
     if ("$($d['action'])" -ne 'nothing' -or "$(& $g 'closeProof')" -ne 'pending' -or -not $la) { return [pscustomobject]$d }
-    # re-review 2026-12-15: judged against TODAY's consent. Not read = nothing is re-checked now (the proof stays pending). Consent
+    # judged against TODAY's consent. Not read = nothing is re-checked now (the proof stays pending). Consent
     # given back since a remove-user = the user is allowed again: only the ADMIN access is still to be proven closed -> close-admin
     # (a remove-user would set the consent to none and drop the user Invardia's consent allows).
     if (-not "$($d['consent'])".Trim()) { return [pscustomobject]$d }
@@ -584,17 +655,61 @@ function Get-PimSupportConsentCloseRecheck {
         if ($se -and $se -gt $NowUtc.ToUniversalTime()) { return [pscustomobject]$d }   # a session past its end is not open, whatever the answer says
     }
     if ("$(& $g 'closeProofGroup')" -eq 'pending') {
-        $at = ConvertFrom-PimSupportConsentUtc "$(& $g 'closeCheckedUtc')"
+        $at = ConvertFrom-PimSupportStoredUtc (& $g 'closeCheckedUtc')
         $now = $NowUtc.ToUniversalTime()
         if (-not $at -or $now -ge $at.AddMinutes($RetryMinutes)) {
             $d['action'] = $la; $d['recheck'] = 'job'; $d['untilUtc'] = ''
-            $d['reason'] = "the close at $(& $g 'atUtc') is not proven yet (the SQL admin group could not be read) -- the close runs again to prove it (SUPPORT-CLOSE-PROOF-1)"
+            $d['reason'] = "the close at $(ConvertTo-PimSupportStoredUtcText (& $g 'atUtc')) is not proven yet (the SQL admin group could not be read) -- the close runs again to prove it"
             return [pscustomobject]$d
         }
         $d['note'] = ((@("$($d['note'])", "the close is not proven yet (the SQL admin group could not be read); it runs again after $(Format-PimSupportConsentUtc $at.AddMinutes($RetryMinutes))")) | Where-Object { "$_".Trim() }) -join '; '
     }
     $d['recheck'] = 'db'
     return [pscustomobject]$d
+}
+
+function Repair-PimSupportSessionList {
+    <#
+      PURE. HEARTBEAT-TRUTH-1 (3.1.99): the stored sessions (-Previous: the record) with every time as ISO UTC text, ready to be
+      written again. Until 3.1.97 the second write turned each time into 'MM/dd/yyyy HH:mm:ss'; that text is read back (the same
+      moment, to the second). Nothing is guessed: another text stays as it is and is counted as unreadable.
+      A closedUtc AFTER the session's own end was never that session's close: with an unreadable end, a later session's close was written
+      on every session that had ended by itself. When it really ended is not known, so closedUtc goes back to $null (still open, or
+      ended by itself at untilUtc), closedEstimatedUtc = untilUtc says the end is ESTIMATED, and closedUtcRemoved keeps the time
+      that was taken out. Running it again changes nothing.
+      Returns @{ sessions = [object[]]; repaired; estimated; unreadable } (sessions changed / found in this call).
+    #>
+    param([AllowNull()]$Previous)
+    $out = @{ sessions = @(); repaired = 0; estimated = 0; unreadable = 0 }
+    $prev = $null
+    if ($Previous -is [System.Collections.IDictionary]) { if ($Previous.Contains('sessions')) { $prev = $Previous['sessions'] } }
+    elseif ($Previous -and $Previous -isnot [string] -and $Previous.PSObject.Properties['sessions']) { $prev = $Previous.sessions }
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in @($prev)) {
+        if ($null -eq $s) { continue }
+        $g = { param($n) if ($s -is [System.Collections.IDictionary]) { if ($s.Contains($n)) { $s[$n] } } elseif ($s.PSObject.Properties[$n]) { $s.$n } }
+        $e = [pscustomobject][ordered]@{ openedUtc = ''; untilUtc = ''; closedUtc = $null; level = "$(& $g 'level')"; reason = "$(& $g 'reason')"; ticket = "$(& $g 'ticket')"; openedBy = "$(& $g 'openedBy')" }
+        $fixed = $false; $bad = $false
+        foreach ($k in 'openedUtc', 'untilUtc', 'closedUtc') {
+            $raw = & $g $k; $txt = ConvertTo-PimSupportStoredUtcText $raw
+            if (-not $txt.Trim()) { continue }
+            $e.$k = $txt
+            if ($null -eq (ConvertFrom-PimSupportConsentUtc $txt)) { $bad = $true } elseif ($raw -is [string] -and $null -eq (ConvertFrom-PimSupportConsentUtc $raw)) { $fixed = $true }
+        }
+        # carried: what an earlier run already marked; else judged now
+        $est = ConvertFrom-PimSupportStoredUtc (& $g 'closedEstimatedUtc'); $was = "$(ConvertTo-PimSupportStoredUtcText (& $g 'closedUtcRemoved'))"
+        $end = ConvertFrom-PimSupportConsentUtc $e.untilUtc; $cl = ConvertFrom-PimSupportConsentUtc $e.closedUtc
+        if ($null -ne $end -and $null -ne $cl -and $cl -gt $end) { $was = $e.closedUtc; $e.closedUtc = $null; $est = $end; $out.estimated++ }
+        if ($null -ne $est) { $e | Add-Member -NotePropertyName 'closedEstimatedUtc' -NotePropertyValue (Format-PimSupportConsentUtc $est) -Force }
+        if ($was) { $e | Add-Member -NotePropertyName 'closedUtcRemoved' -NotePropertyValue $was -Force }
+        # SUPPORT-SESSIONID-1: the id the session was opened for is kept as it was recorded (lowercase guid); none / malformed = left out
+        $sidPrev = ConvertTo-PimSupportSessionId (& $g 'sessionId')
+        if ($sidPrev) { $e | Add-Member -NotePropertyName 'sessionId' -NotePropertyValue $sidPrev -Force }
+        if ($fixed) { $out.repaired++ }; if ($bad) { $out.unreadable++ }
+        $list.Add($e)
+    }
+    $out.sessions = $list.ToArray()
+    return $out
 }
 
 function Update-PimSupportSessionList {
@@ -607,22 +722,11 @@ function Update-PimSupportSessionList {
         close-admin / remove-user -> every entry still open gets closedUtc = now
     #>
     param([AllowNull()]$Previous, [AllowNull()]$Decision, [AllowNull()]$Answer, [string]$Result = '', [bool]$WasOpen = $false, [datetime]$NowUtc = [datetime]::UtcNow, [bool]$AdminClosed = $false)
-    $list = New-Object System.Collections.Generic.List[object]
-    $prev = $null
-    if ($Previous -is [System.Collections.IDictionary]) { if ($Previous.Contains('sessions')) { $prev = $Previous['sessions'] } }
-    elseif ($Previous -and $Previous -isnot [string] -and $Previous.PSObject.Properties['sessions']) { $prev = $Previous.sessions }
-    foreach ($s in @($prev)) {
-        if ($null -eq $s) { continue }
-        $e = [pscustomobject][ordered]@{ openedUtc = "$($s.openedUtc)"; untilUtc = "$($s.untilUtc)"; closedUtc = $(if ("$($s.closedUtc)") { "$($s.closedUtc)" } else { $null })
-                                         level = "$($s.level)"; reason = "$($s.reason)"; ticket = "$($s.ticket)"; openedBy = "$($s.openedBy)" }
-        # SUPPORT-SESSIONID-1: the id the session was opened for is kept as it was recorded (lowercase guid); none / malformed = left out
-        $sidPrev = ''; if ($s -is [System.Collections.IDictionary]) { if ($s.Contains('sessionId')) { $sidPrev = ConvertTo-PimSupportSessionId $s['sessionId'] } } elseif ($s.PSObject.Properties['sessionId']) { $sidPrev = ConvertTo-PimSupportSessionId $s.sessionId }
-        if ($sidPrev) { $e | Add-Member -NotePropertyName 'sessionId' -NotePropertyValue $sidPrev -Force }
-        $list.Add($e)
-    }
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in @((Repair-PimSupportSessionList -Previous $Previous).sessions)) { $list.Add($e) }   # every time as ISO, never as it was read
     $act = if ($Decision) { "$($Decision.action)" } else { '' }
     if ($Result -eq 'ok' -and $act -eq 'open-admin') {
-        $openNow = @($list | Where-Object { -not $_.closedUtc }) | Select-Object -First 1
+        $openNow = @($list | Where-Object { -not $_.closedUtc -and -not $_.PSObject.Properties['closedEstimatedUtc'] }) | Select-Object -First 1
         if ($WasOpen -and $openNow) { $openNow.untilUtc = "$($Decision.untilUtc)" }
         else {
             $sess = if ($Answer) { $Answer.session } else { $null }
@@ -639,12 +743,14 @@ function Update-PimSupportSessionList {
     }
     # a close is recorded when the run succeeded OR the read-back shows the admin access closed (a later step, e.g. the SQL
     # admin group, may still fail -- that does not keep the session "open"). Only sessions whose end is still ahead are closed
-    # now: one that reached its end closed by itself and keeps closedUtc $null (review 3.1.81).
+    # now: one that reached its end closed by itself and keeps closedUtc $null
     if ($act -in @('close-admin', 'remove-user') -and ($Result -eq 'ok' -or $AdminClosed)) {
         foreach ($s in $list) {
             if ($s.closedUtc) { continue }
-            $end = ConvertFrom-PimSupportConsentUtc "$($s.untilUtc)"
+            $end = ConvertFrom-PimSupportConsentUtc $s.untilUtc
             if ($end -and $end -le $NowUtc.ToUniversalTime()) { continue }
+            # an end that is there but cannot be read: whether this session was still open is not known, so no close time is made up for it
+            if (-not $end -and "$($s.untilUtc)".Trim()) { continue }
             $s.closedUtc = (Format-PimSupportConsentUtc $NowUtc)
         }
     }
@@ -665,8 +771,9 @@ function Invoke-PimSupportConsentStep {
     param([scriptblock]$Http, [string]$BaseUrl = '', [AllowEmptyString()][AllowNull()][string]$InstallKey = '', [AllowNull()][scriptblock]$Sql,
           [AllowNull()][scriptblock]$StartJob, [AllowNull()][scriptblock]$GetLast, [AllowNull()][scriptblock]$SetLast,
           [datetime]$NowUtc = [datetime]::UtcNow, [int]$RetryDelaySec = 5, [scriptblock]$Sleep)
-    # SUPPORT-SQL-JIT-1: answer + appId are handed on to the updater's SQL admin group step (PIM-SupportSqlGroupJit.ps1), and
-    # the record carries that step's last record (sqlGroup) forward unchanged -- this step never reads or changes it.
+    # SUPPORT-SQL-JIT-1: answer + appId are handed on to the caller (the updater's SQL admin group step was retired with its library;
+    # support database access is the SQL-level JIT of the support SQL access job), and the record carries an earlier record's
+    # sqlGroup forward unchanged -- this step never reads or changes it.
     $out = [ordered]@{ ok = $true; action = 'nothing'; started = $false; jobOk = $null; line = ''; record = $null; answer = $null; appId = '' }
     try {
         $last = $null; if ($GetLast) { try { $last = & $GetLast; if ($last -is [string] -and "$last".Trim().StartsWith('{')) { $last = "$last" | ConvertFrom-Json } } catch { $last = $null } }
@@ -710,7 +817,7 @@ function Invoke-PimSupportConsentStep {
                     $res = "$($closeProof.result)"; $detail = "$($closeProof.detail)"
                 }
                 elseif ($res -eq 'skipped' -and "$($dec.action)" -in @('close-admin', 'remove-user')) {
-                    # 3.1.93 review B-3: a due close that did not run proves nothing -- it stays pending (closeRan stays false: the
+                    # a due close that did not run proves nothing -- it stays pending (closeRan stays false: the
                     # next run may start it at once), whatever the next run decides
                     $closeProof = [pscustomobject]@{ result = 'pending'; db = 'pending'; group = 'pending'; detail = '' }
                 }
@@ -732,6 +839,7 @@ function Invoke-PimSupportConsentStep {
                 if ($res -ne 'skipped' -and $after -and $after.read -and $after.installed -ne $false) {
                     $sv = Get-PimSupportConsentSqlVersion -Sql $Sql
                     if ($res -eq 'ok' -and $dec.refresh -and "$($sv.state)" -in @('differs', 'missing')) { $res = 'failed'; $detail = "read back: support-sql still $($sv.state) -- $($sv.detail)" }
+                    elseif ($res -eq 'ok' -and $dec.refresh -and $after.PSObject.Properties['rightsMissing'] -and "$($after.rightsMissing)") { $res = 'failed'; $detail = "read back: still missing: $($after.rightsMissing)" }
                 }
             }
         } elseif ($dec.recheck -eq 'db') {
@@ -743,7 +851,7 @@ function Invoke-PimSupportConsentStep {
             if ($lastGroup -eq 'pending' -and $closeProof.result -eq 'ok') { $closeProof = [pscustomobject]@{ result = 'pending'; db = $closeProof.db; group = 'pending'; detail = "$($closeProof.detail); the SQL admin group is still not proven" } }
             elseif ($lastGroup -and $lastGroup -ne 'pending') { $closeProof.group = $lastGroup }
             $res = "$($closeProof.result)"
-            $detail = "re-check of the close of $(if ($last -isnot [string] -and $last) { if ($last -is [System.Collections.IDictionary]) { "$($last['atUtc'])" } else { "$($last.atUtc)" } }): $($closeProof.detail)"
+            $detail = "re-check of the close of $(if ($last -isnot [string] -and $last) { if ($last -is [System.Collections.IDictionary]) { ConvertTo-PimSupportStoredUtcText $last['atUtc'] } else { ConvertTo-PimSupportStoredUtcText $last.atUtc } }): $($closeProof.detail)"
         }
         $out.ok = ($res -ne 'failed')
         $stateText = if ($after -and $after.read) { "read-only $(if ($after.readOnly) { 'yes' } else { 'no' }), admin $(if ($after.jitOpen) { "open until $($after.jitUntil)" } else { 'closed' })" } else { 'state not read' }
@@ -761,8 +869,8 @@ function Invoke-PimSupportConsentStep {
         # SUPPORT-OBJECTS-REFRESH-1: when a refresh was STARTED (refreshUtc, carried forward otherwise -- the hourly clock) and the
         # module mark this run read back (for the heartbeat / support)
         $rfPrev = ''
-        if ($last -is [System.Collections.IDictionary]) { if ($last.Contains('refreshUtc')) { $rfPrev = "$($last['refreshUtc'])" } }
-        elseif ($last -and $last -isnot [string] -and $last.PSObject.Properties['refreshUtc']) { $rfPrev = "$($last.refreshUtc)" }
+        if ($last -is [System.Collections.IDictionary]) { if ($last.Contains('refreshUtc')) { $rfPrev = ConvertTo-PimSupportStoredUtcText $last['refreshUtc'] } }
+        elseif ($last -and $last -isnot [string] -and $last.PSObject.Properties['refreshUtc']) { $rfPrev = ConvertTo-PimSupportStoredUtcText $last.refreshUtc }
         $out.record | Add-Member -NotePropertyName 'refresh' -NotePropertyValue ([bool]$dec.refresh) -Force
         $out.record | Add-Member -NotePropertyName 'refreshUtc' -NotePropertyValue $(if ($dec.refresh -and $out.started) { Format-PimSupportConsentUtc $NowUtc } else { $rfPrev }) -Force
         $out.record | Add-Member -NotePropertyName 'moduleMark' -NotePropertyValue $(if ($after -and $after.read -and $after.PSObject.Properties['moduleMark']) { "$($after.moduleMark)" } else { '' }) -Force
@@ -770,6 +878,16 @@ function Invoke-PimSupportConsentStep {
         $out.record | Add-Member -NotePropertyName 'supportSql' -NotePropertyValue "$($sv.state)" -Force
         $out.record | Add-Member -NotePropertyName 'supportSqlDetail' -NotePropertyValue "$($sv.detail)" -Force
         $out.record | Add-Member -NotePropertyName 'supportSqlHash' -NotePropertyValue "$($sv.installed)" -Force
+        # 3.1.97: what the support SQL should have set and is not there, and EVERY member of db_owner by name at every install (reported,
+        # never removed) -- not read (no support access here, or an older procedure) = the keys are left out
+        if ($after -and $after.read -and $after.PSObject.Properties['rightsMissing']) {
+            $out.record | Add-Member -NotePropertyName 'supportSqlRightsMissing' -NotePropertyValue "$($after.rightsMissing)" -Force
+            if ($null -ne $after.dbOwners) {
+                $out.record | Add-Member -NotePropertyName 'dbOwners' -NotePropertyValue @($after.dbOwners) -Force
+                $out.record | Add-Member -NotePropertyName 'dbOwnersOther' -NotePropertyValue @($after.dbOwnersOther) -Force
+                if ($dec.action -ne 'nothing' -or @($after.dbOwnersOther).Count) { $out.line += "; $(Format-PimSupportConsentOwners -Owners @($after.dbOwners) -Other @($after.dbOwnersOther))" }
+            }
+        }
         # SUPPORT-CLOSE-PROOF-1: how the last close was proven (the database read; the SQL admin group) and when a close job last
         # ran (the hourly clock of a group re-check) -- carried forward while no close runs
         $cpKeys = @('closeProof', 'closeProofDb', 'closeProofGroup', 'closeProofAction', 'closeCheckedUtc')
@@ -778,7 +896,7 @@ function Invoke-PimSupportConsentStep {
             $v0 = ''
             if ($last -is [System.Collections.IDictionary]) { if ($last.Contains($k)) { $v0 = "$($last[$k])" } }
             elseif ($last -and $last -isnot [string] -and $last.PSObject.Properties[$k]) { $v0 = "$($last.$k)" }
-            $cpPrev[$k] = $v0
+            $cpPrev[$k] = $(if ($k -eq 'closeCheckedUtc') { ConvertTo-PimSupportStoredUtcText $(if ($last -is [System.Collections.IDictionary]) { $last[$k] } elseif ($last -and $last -isnot [string] -and $last.PSObject.Properties[$k]) { $last.$k }) } else { $v0 })
         }
         if ($closeProof) {
             $cpPrev['closeProof'] = "$($closeProof.result)"; $cpPrev['closeProofDb'] = "$($closeProof.db)"; $cpPrev['closeProofGroup'] = "$($closeProof.group)"
@@ -795,12 +913,37 @@ function Invoke-PimSupportConsentStep {
         # SUPPORT-ACCESS-1 pt 3 (2026-12-04): the support sessions THIS job opened, newest first, at most 20 -- the heartbeat
         # sends them as SupportSessions. Kept in the same record (the updater is its only writer).
         $out.record | Add-Member -NotePropertyName 'sessions' -NotePropertyValue @(Update-PimSupportSessionList -Previous $last -Decision $(if ($dec.recheck -eq 'db') { [pscustomobject]@{ action = $recAction } } else { $dec }) -Answer $rd.answer -Result $res -WasOpen ([bool]($st -and $st.read -and $st.jitOpen)) -NowUtc $NowUtc -AdminClosed ([bool]($after -and $after.read -and -not $after.jitOpen))) -Force
+        # HEARTBEAT-TRUTH-1: what the repair of the stored times did is said once (a repaired list has nothing left to repair); a time
+        # that cannot be read is said on every run, until somebody looks at it
+        if ($rd.answer -and $rd.answer.PSObject.Properties['activity'] -and "$($rd.answer.activity)") {
+            $out.line += "; last activity of a person at Invardia: $($rd.answer.activity)"
+            $out.record | Add-Member -NotePropertyName 'activity' -NotePropertyValue "$($rd.answer.activity)" -Force
+        }
+        $rpS = Repair-PimSupportSessionList -Previous $last
+        if ($rpS.repaired) { $out.line += "; support sessions: the stored times of $($rpS.repaired) are written as UTC again" }
+        if ($rpS.estimated) { $out.line += "; $($rpS.estimated) support session(s) had a close time later than their own end: taken out, the end is marked as estimated" }
+        if ($rpS.unreadable) { $out.line += "; NOTE: $($rpS.unreadable) support session(s) have a stored time that cannot be read -- kept as it is, not sent to Invardia" }
         if ($SetLast) { try { & $SetLast $out.record } catch { $out.line += " (not recorded: $((("$($_.Exception.Message)") -split "`n")[0]))" } }
     } catch {
         $out.ok = $false
         $out.line = "support consent: the check stopped ($((("$($_.Exception.Message)") -split "`n")[0])) -- nothing changes; the update continues"
     }
     return [pscustomobject]$out
+}
+
+function Get-PimSupportConsentOldUpdaterJob {
+    <#
+      UPDATER-OLD-USER-OWNER-1 (3.1.97): the state of the OLD updater job ca-pim-update for the consent job's last step --
+      self (it IS this updater job) | gone (Azure answers 404) | there | unknown (not readable). READ ONLY; never throws. The step
+      (engine/_shared/PIM-UpdaterOldUser.ps1, run by the job as the SQL admin identity) changes something only on gone / self.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [AllowEmptyString()][string]$SelfJob = '')
+    $old = 'ca-pim-update'
+    if ("$SelfJob".Trim() -ieq $old) { return 'self' }
+    try { $j = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${old}?api-version=2025-01-01" $null }
+    catch { if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|ResourceNotFound') { return 'gone' }; return 'unknown' }
+    if ($j) { return 'there' }
+    return 'unknown'
 }
 
 function Invoke-PimSupportConsentJob {
@@ -812,10 +955,14 @@ function Invoke-PimSupportConsentJob {
       @{ skipped = $true } (never removed under it). Returns @{ ok; skipped; reason; status; problems[] }.
       -Graph (optional, SECAUDIT-1a close path 2026-12-04): Microsoft Graph for the CLOSE only -- on close-admin / remove-user
       the job builder also takes back a SQL admin group membership of the Support app and reads it back (-AdminGroupGraph).
+      -UpdaterAppId / -UpdaterOldJob (UPDATER-OLD-USER-OWNER-1): the app id THIS updater signs in to the database with (its own token)
+      and Get-PimSupportConsentOldUpdaterJob's answer -- handed to the job, whose last step reports db_owner and takes the old
+      updater user out of it. Not given = that step does not run.
     #>
     param([Parameter(Mandatory)]$Decision, [AllowNull()]$Answer, [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId,
           [Parameter(Mandatory)][string]$ResourceGroup, [string]$TemplateJobName = 'ca-pim-dbinit', [int]$BusyMinutes = 30, [int]$TimeoutSeconds = 600,
-          [int]$PollSeconds = 10, [scriptblock]$Sleep, [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][scriptblock]$Graph)
+          [int]$PollSeconds = 10, [scriptblock]$Sleep, [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][scriptblock]$Graph,
+          [AllowEmptyString()][string]$UpdaterAppId = '', [AllowEmptyString()][string]$UpdaterOldJob = '')
     $jn = Get-PimSupportConsentJobName
     try {
         if (-not (Get-Command Invoke-PimSupportSqlJobGrant -ErrorAction SilentlyContinue)) { return @{ ok = $false; skipped = $false; reason = ''; status = ''; problems = @('the support SQL job builder is not loaded') } }
@@ -836,7 +983,7 @@ function Invoke-PimSupportConsentJob {
         try { [void](& $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/${TemplateJobName}?api-version=2025-01-01" $null) }
         catch { if ("$($_.Exception.Message)" -match '(?i)HTTP 404\b|ResourceNotFound|NotFound') { $tplMissing = $true } }
         if ($tplMissing) {
-            return @{ ok = $true; skipped = $true; notReady = $true; reason = "not ready yet: this installation has no job '$TemplateJobName' yet -- the updater's full run creates it (OPEN-06), and the next run after that applies the consent"; status = ''; problems = @() }
+            return @{ ok = $true; skipped = $true; notReady = $true; reason = "not ready yet: this installation has no job '$TemplateJobName' yet -- the updater's full run creates it, and the next run after that applies the consent"; status = ''; problems = @() }
         }
         $sess = if ($Answer) { $Answer.session } else { $null }
         $by = if ($sess -and "$($sess.openedBy)") { "Invardia: $($sess.openedBy)" } else { 'Invardia consent channel' }
@@ -845,12 +992,13 @@ function Invoke-PimSupportConsentJob {
                 UntilUtc = "$($Decision.untilUtc)"; SessionLevel = $(if ("$($Decision.action)" -eq 'open-admin' -and $sess) { "$($sess.level)" } else { '' }); Reason = $(if ($sess) { "$($sess.reason)" } else { '' }); TicketNumber = $(if ($sess) { "$($sess.ticketNumber)" } else { '' }); OpenedBy = $by
                 TimeoutSeconds = $TimeoutSeconds; PollSeconds = $PollSeconds; LogWaitSeconds = 0; NowUtc = $NowUtc }
         if ($Sleep) { $a['Sleep'] = $Sleep }
+        if ("$UpdaterOldJob".Trim()) { $a['UpdaterAppId'] = "$UpdaterAppId"; $a['UpdaterOldJob'] = "$UpdaterOldJob" }
         # SECAUDIT-1a: the close takes back EVERYTHING the open gave -- also a SQL admin group membership (read back)
         if ($Graph -and "$($Decision.action)" -in @('close-admin', 'remove-user')) { $a['AdminGroupGraph'] = $Graph }
         $r = Invoke-PimSupportSqlJobGrant @a
         # SUPPORT-CLOSE-PROOF-1: the SQL admin group close's own state (not-member | removed | still-member | no-group | no-sp |
         # unread; '' = not run) goes with the answer -- the step judges the close by its database read + this, never by a log
         $sag = ''; try { if ($r.sqlAdminGroup) { $sag = "$($r.sqlAdminGroup.state)" } } catch { $sag = '' }
-        return @{ ok = [bool]$r.ok; skipped = $false; reason = ''; status = "$($r.status)"; sqlAdminGroup = $sag; groupExpected = [bool]$a.ContainsKey('AdminGroupGraph'); problems = @(@($r.problems) | ForEach-Object { (("$_" -split "`n")[0]).Trim() }) }
+        return @{ ok = [bool]$r.ok; skipped = $false; reason = ''; status = "$($r.status)"; sqlAdminGroup = $sag; groupExpected = [bool]("$($Decision.action)" -in @('close-admin', 'remove-user')); problems = @(@($r.problems) | ForEach-Object { (("$_" -split "`n")[0]).Trim() }) }
     } catch { return @{ ok = $false; skipped = $false; reason = ''; status = ''; problems = @("the support SQL job stopped: $((("$($_.Exception.Message)") -split "`n")[0])") } }
 }

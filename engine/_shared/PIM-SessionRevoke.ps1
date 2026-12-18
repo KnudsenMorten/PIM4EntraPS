@@ -1,17 +1,12 @@
 ﻿<#
-  PIM-SessionRevoke.ps1 -- REQUIREMENTS §35.2
+  PIM-SessionRevoke.ps1 -- §35.2
 
   PURE decision core for "revoke this admin's sign-in sessions" as a STANDALONE
   action (Graph: POST /users/{id}/revokeSignInSessions).
 
   WHY THIS FILE EXISTS
   --------------------
-  The Graph call already existed, in exactly ONE place: inside the offboarding
-  sequence (engine/_shared/PIM-Functions.psm1). That made the ONLY way to kill a
-  compromised admin's live tokens "offboard them" -- so the proportionate
-  response to a suspected token theft did not exist, and the operator's single
-  option was the irreversible one. Availability of a proportionate action is
-  itself a safety property (§35.2).
+  Ending somebody's sign-in sessions is its own action, separate from offboarding (§35.2).
 
   WHAT THIS IS, AND IS NOT
   ------------------------

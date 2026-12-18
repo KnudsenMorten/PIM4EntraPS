@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     PIM4EntraPS -- sync-automateit: controlled container auto-update with safe roll +
-    post-update health check + auto-rollback. (REQUIREMENTS sec.1/sec.2/sec.6)
+    post-update health check + auto-rollback. (PIM sec.1/sec.2/sec.6)
 
 .DESCRIPTION
     The container-side of the "sync-automateit" mechanism. One controlled path that:

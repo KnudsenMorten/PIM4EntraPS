@@ -16,12 +16,12 @@
         defined -- User Access Administrator at each defined scope (UAA-QUIET, owner 2026-11-10);
       * Exchange: the scoped send right on the shared mailbox, for the ENGINE only (since 3.1.52 only the engine sends; the
         web app holds no mail right -- SECURE-WEB-1), only in shared-mailbox mode.
-    An identity whose id is not known yet says so ("not known yet -- the engine records it on its next run"), never blank.
+    An identity whose id is not known yet says so ("not known yet -- it is shown here when the engine has reported it"), never blank.
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
 
-function Get-PimWhoNeedsWhatUnknownText { 'not known yet -- the engine records it on its next run' }
+function Get-PimWhoNeedsWhatUnknownText { 'not known yet -- it is shown here when the engine has reported it' }
 
 function Format-PimIdentityLabel {
     <# PURE. "Engine identity id-pim-engine (object id 242d...)"; an unknown name / id says so, never blank. #>

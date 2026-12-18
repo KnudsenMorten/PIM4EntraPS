@@ -638,7 +638,7 @@ foreach ($root in $policyRoots) {
                 $gH = @{ Authorization = "Bearer $gTok" }
                 if ($gTok) {
                     try {
-                        $orgResp = Invoke-RestMethod -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization' -Headers $gH -ErrorAction Stop
+                        $orgResp = Invoke-RestMethod -Method GET -Uri 'https://graph.microsoft.com/beta/organization' -Headers $gH -ErrorAction Stop
                         $org = @($orgResp.value)[0]
                         # BUG-220: select the app DETERMINISTICALLY -- by -ClientId, else by
                         # EXACT display name, and refuse when that is not unique. It used to
@@ -647,7 +647,7 @@ foreach ($root in $policyRoots) {
                         # 'PIM Activator (old)' registration could get the wrong clientId
                         # baked into every admin's browser.
                         $appFilter = if ($ClientId) { "appId eq '$ClientId'" } else { "displayName eq '$($AppDisplayName -replace "'", "''")'" }
-                        $appResp = Invoke-RestMethod -Method GET -Uri ("https://graph.microsoft.com/v1.0/applications?`$filter={0}&`$select=appId,displayName" -f [uri]::EscapeDataString($appFilter)) -Headers $gH -ErrorAction Stop
+                        $appResp = Invoke-RestMethod -Method GET -Uri ("https://graph.microsoft.com/beta/applications?`$filter={0}&`$select=appId,displayName" -f [uri]::EscapeDataString($appFilter)) -Headers $gH -ErrorAction Stop
                         $pick = Select-PaActivatorApp -Apps @($appResp.value) -ClientId $ClientId -DisplayName $AppDisplayName
                         $app = $pick.App
                         if (-not $org -or -not $app) {
