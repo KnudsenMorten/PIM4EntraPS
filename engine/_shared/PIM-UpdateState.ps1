@@ -466,6 +466,36 @@ function Format-PimShownVersion {
     return ([regex]::Replace("$Value", '(?<![\d.])(\d+\.\d+\.\d+)\.\d+(?![\d.])', '$1'))
 }
 
+function Get-PimImageJobView {
+    <#
+      PURE. IMAGE-JOB-SHOWN-1: what the Updates page says about the job that installs Microsoft's security updates, from the stored record
+      (UpdateState.imageUpdate, written by the updater) -> @{ state ok | attention | missing | unknown; lastRunUtc; lastRunStatus; result;
+      detail; checkedUtc }. No record = unknown, never "fine". The page reads nothing in Azure.
+    #>
+    param([AllowNull()][object]$Record)
+    $o = [ordered]@{ state = 'unknown'; lastRunUtc = ''; lastRunStatus = ''; result = ''; detail = ''; checkedUtc = '' }
+    $iso = { param($v) if ($v -is [datetime]) { $v.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } else { "$v" } }
+    $r = $(if ($null -ne $Record -and $Record -isnot [string]) { Get-PimUpdateStateField -Object $Record -Key 'imageUpdate' })
+    $key = $(if ($r -and $r -isnot [string]) { "$(Get-PimUpdateStateField -Object $r -Key 'key')" } else { '' })
+    if (-not $key) { return [pscustomobject]$o }
+    $o.checkedUtc = (& $iso (Get-PimUpdateStateField -Object $r -Key 'readUtc'))
+    $o.detail = "$(Get-PimUpdateStateField -Object $r -Key 'imageUpdateWarning')"
+    if (-not $o.detail) { $o.detail = "$(Get-PimUpdateStateField -Object $r -Key 'imageUpdateError')" }
+    if ($key.StartsWith('none|')) { $o.state = 'missing'; return [pscustomobject]$o }
+    if ($key.StartsWith('unread|')) { return [pscustomobject]$o }   # unknown, with the reason
+    $o.result = "$(Get-PimUpdateStateField -Object $r -Key 'imageUpdateResult')"
+    if ($o.result -eq 'failed' -and -not "$($o.detail)".Trim()) { $o.detail = 'no reason was recorded' }   # given up (shared tool 1.2.5): never shown as fine
+    $lr = Get-PimUpdateStateField -Object $r -Key 'lastRun'
+    if ($lr -and $lr -isnot [string]) { $o.lastRunUtc = (& $iso (Get-PimUpdateStateField -Object $lr -Key 'startedUtc')); $o.lastRunStatus = "$(Get-PimUpdateStateField -Object $lr -Key 'status')" }
+    # it starts every 15 minutes: more than an hour between its newest run and the moment that was read = it stands still
+    if (-not $o.detail -and $o.lastRunUtc) {
+        $rd = [datetimeoffset]::MinValue; $st0 = [datetimeoffset]::MinValue; $iv = [Globalization.CultureInfo]::InvariantCulture; $au = [Globalization.DateTimeStyles]::AssumeUniversal
+        if ([datetimeoffset]::TryParse((& $iso (Get-PimUpdateStateField -Object $lr -Key 'readUtc')), $iv, $au, [ref]$rd) -and [datetimeoffset]::TryParse($o.lastRunUtc, $iv, $au, [ref]$st0) -and ($rd - $st0).TotalMinutes -gt $(if ($o.lastRunStatus -eq 'running') { 120 } else { 60 })) { $o.detail = $(if ($o.lastRunStatus -eq 'running') { 'its last run has not ended for more than two hours' } else { 'it has not run for more than an hour' }) }
+    }
+    $o.state = $(if ($o.detail -or $o.lastRunStatus -eq 'failed') { 'attention' } else { 'ok' })
+    return [pscustomobject]$o
+}
+
 function ConvertTo-PimShownUpdateView {
     <# PURE. NO-FOURPART-1: the update view a person reads (GET /api/update-ring, the environment report) with every version field cut
        by Format-PimShownVersion, and each of THOSE values cut where a text (message, headline, approvedReason, lastError) repeats it

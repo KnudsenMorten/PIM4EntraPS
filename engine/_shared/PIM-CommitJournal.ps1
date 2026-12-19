@@ -35,15 +35,16 @@ CREATE TABLE pim.CommitJournal (
     Source        NVARCHAR(40)  NOT NULL,
     UndoOf        NVARCHAR(64)  NULL
 );
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_CommitJournal_Commit')
-CREATE INDEX IX_pim_CommitJournal_Commit ON pim.CommitJournal (CommitId);
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_CommitJournal_Key')
-CREATE INDEX IX_pim_CommitJournal_Key ON pim.CommitJournal (Entity, [Key], CommittedUtc);
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_CommitJournal_Who')
-CREATE INDEX IX_pim_CommitJournal_Who ON pim.CommitJournal (InitiatedBy, CommittedUtc);
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_pim_CommitJournal_When')
-CREATE INDEX IX_pim_CommitJournal_When ON pim.CommitJournal (CommittedUtc) INCLUDE (CommitId, InitiatedBy, ApprovedBy);
 "@
+}
+
+function Get-PimCommitJournalIndexDdl {
+    <# PURE. The journal's indexes, each a statement of its own (BUG-JOURNAL-WARN-1): they only make reads faster, so one that cannot
+       be built (it took longer than 30 s; SQL then undoes it) never stands in the way of the table, the trigger or a write. #>
+    $on = [ordered]@{ 'IX_pim_CommitJournal_Commit' = '(CommitId)'; 'IX_pim_CommitJournal_Key' = '(Entity, [Key], CommittedUtc)'; 'IX_pim_CommitJournal_Who' = '(InitiatedBy, CommittedUtc)'
+                      'IX_pim_CommitJournal_When' = '(CommittedUtc) INCLUDE (CommitId, InitiatedBy, ApprovedBy)' }
+    $o = [ordered]@{}; foreach ($n in $on.Keys) { $o[$n] = "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = '$n') CREATE INDEX $n ON pim.CommitJournal $($on[$n]);" }
+    return $o
 }
 
 function Get-PimCommitJournalTriggerSql {
@@ -60,13 +61,19 @@ END
 }
 
 function Initialize-PimCommitJournal {
-    <# Creates the table + the append-only trigger. Never throws (a store must still open); a store without the journal
-       then refuses every write, which is the decided failure direction. Returns @{ ok; detail }. #>
+    <# Creates the table + the append-only trigger, then the indexes. Never throws (a store must still open); a store without the journal
+       then refuses every write, which is the decided failure direction. A missing index only makes the history slower: said as that,
+       tried again at the next start of the store. Returns @{ ok; detail }. #>
     param([Parameter(Mandatory)][string]$ConnectionString)
     try {
         [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimCommitJournalDdl))
         [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimCommitJournalTriggerSql))
-        return [pscustomobject]@{ ok = $true; detail = 'journal + append-only trigger in place' }
+        $ix = Get-PimCommitJournalIndexDdl; $late = @()
+        foreach ($n in $ix.Keys) {
+            try { [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $ix[$n]) }
+            catch { $late += $n; Write-Warning "[journal] the index $n on pim.CommitJournal could not be built now -- changes are saved as before, only the change history is slower; it is tried again at the next start: $($_.Exception.Message)"; break }
+        }
+        return [pscustomobject]@{ ok = $true; detail = "journal + append-only trigger in place$(if ($late.Count) { "; index $($late -join ', ') not built yet" })" }
     } catch {
         $m = "$($_.Exception.Message)"
         Write-Warning "[journal] pim.CommitJournal could not be created -- every store write will be refused until it exists: $m"

@@ -366,6 +366,7 @@ function Get-PimSetupSecretPlainCount {
                 if ($null -eq $e -or "$(Get-PimSetupStepField $e 'secretRef')".Trim()) { continue }
                 $v = "$(Get-PimSetupStepField $e 'value')"
                 if (-not $v.Trim()) { continue }
+                if ((Get-Command Test-PimSkvImageListSetting -ErrorAction SilentlyContinue) -and (Test-PimSkvImageListSetting -Name "$(Get-PimSetupStepField $e 'name')" -Value $v)) { continue }   # BUG-SKV-IMAGEMAP-1
                 if ((Test-PimSetupSecretEnvName -Name "$(Get-PimSetupStepField $e 'name')") -or (Test-PimSetupStepSecretText -Text $v)) { $envN++ }
             }
         }

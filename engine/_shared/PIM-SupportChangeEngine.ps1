@@ -118,7 +118,7 @@ function Test-PimSupportChangeEvidence {
       the same transaction as its write). Never throws: a check that cannot run is a refusal.
     #>
     param([AllowNull()][object]$Evidence, [Parameter(Mandatory)][string]$CommitId, [Parameter(Mandatory)][hashtable]$Install, [string]$ConnectionString = '', [datetime]$NowUtc = [datetime]::UtcNow, [switch]$NoClaim)
-    $o = @{ ok = $false; reason = ''; first = $false; parsed = $null; requestId = ''; requestedBy = ''; ticket = ''; nonce = '' }
+    $o = @{ ok = $false; reason = ''; first = $false; parsed = $null; requestId = ''; requestedBy = ''; ticket = ''; nonce = ''; statedReason = '' }
     try {
         if ($null -eq $Evidence) { $o.reason = 'no signed request from Invardia is kept for it'; return $o }
         $got = ConvertTo-PimSupportUtc $Evidence.ReceivedUtc
@@ -132,7 +132,7 @@ function Test-PimSupportChangeEvidence {
         $note = { param($n, $r, $x) $held.nonce = "$n"; $held.requestId = "$r"; $held.exp = $x; return $true }
         $v = Test-PimSupportChangeRequest -Header "$($Evidence.SignedRequest)" -BodyBytes $bytes -Action $ask.action -Target $ask.target -Install $Install.ids -ConsentLevel 'setup' -BodyTicket $ask.ticket -NowUtc $got -ClaimNonce $note
         if (-not $v.ok) { $o.reason = "Invardia's signature on it does not verify: $($v.reason)"; return $o }
-        $o.requestId = "$($v.requestId)"; $o.requestedBy = "$($v.requestedBy)"; $o.ticket = "$($v.ticket)"; $o.nonce = "$($held.nonce)"; $o.parsed = $ask
+        $o.requestId = "$($v.requestId)"; $o.requestedBy = "$($v.requestedBy)"; $o.ticket = "$($v.ticket)"; $o.nonce = "$($held.nonce)"; $o.statedReason = "$($v.statedReason)"; $o.parsed = $ask
         # d. whose request is it?
         $by = Get-PimSupportChangeUse -ConnectionString $ConnectionString -Nonce $held.nonce -RequestId $held.requestId
         if ($by -and $by -cne $CommitId) { $o.reason = 'its signed request was already used for another change'; return $o }
@@ -455,7 +455,8 @@ function Write-PimSupportAccessAddRefusedAudit {
 
 function Send-PimSupportChangeAppliedMail {
     <# The customer's mail about what support changed: the alert recipients, for an added person also every SuperAdmin. Names are HTML-encoded. Never throws; -> the status. #>
-    param([Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][string]$Detail, [string]$Ticket = '', [string[]]$SuperAdmins = @(), [scriptblock]$Send = $null)
+    param([Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][string]$Detail, [string]$Ticket = '', [string[]]$SuperAdmins = @(), [scriptblock]$Send = $null, [string]$Reason = '')
+    if ("$Reason".Trim()) { $Detail = "$Detail Reason given by support: $("$Reason".Trim())" }   # signed by Invardia; encoded with the rest below
     $a = @{ Title = $Title; Headline = "Invardia support made the change asked for on support ticket $Ticket."; Detail = [System.Net.WebUtility]::HtmlEncode($Detail); Event = 'support-change'; Tab = 'audit'
             Action = 'Open PIM Manager > Audit to see it. Reply to the support ticket if nobody in your organization asked for this.'; Who = 'Invardia support'; Status = 'Changed'; Problem = $Detail; Todo = 'Nothing, if you asked for it.'
             DebounceMinutes = 0; SwallowScope = 'support-change-mail'; AlsoTo = @($SuperAdmins | Where-Object { "$_" -match '@' }) }
@@ -500,7 +501,7 @@ function Invoke-PimQueueSupportRequest {
         $use = @{ nonce = $v.nonce; requestId = $v.requestId; commitId = $cid }
         $by = "Invardia support (ticket $($v.ticket))"; $aud = @{ actor = 'Invardia support'; before = $null; after = $null; action = ''; target = '' }
         $read = { param($n) $raw = Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name $n; @{ raw = "$raw"; value = $(if ("$raw".Trim()) { "$raw" | ConvertFrom-Json } else { $null }) } }
-        $common = [ordered]@{ ticket = $v.ticket; requestId = $v.requestId; requestedBy = $v.requestedBy }
+        $common = [ordered]@{ ticket = $v.ticket; requestId = $v.requestId; requestedBy = $v.requestedBy; reason = $v.statedReason }
 
         if ($v.parsed.kind -eq 'setting') {
             $name = "$($v.parsed.target['name'])"; $script:__srWho = $name
@@ -520,7 +521,7 @@ function Invoke-PimQueueSupportRequest {
             $aud.action = 'support.setting.applied'; $aud.target = $name; $aud.before = $(if ($raws[$need[0]]) { $raws[$need[0]] } else { $null }); $common['value'] = $chk.value; $aud.after = ConvertTo-Json -InputObject $common -Depth 6 -Compress
             $sv = Save-PimSupportChangeApplied -ConnectionString $ConnectionString -Use $use -Writes $writes -Audit $aud
             if (-not $sv.ok) { return (& $end $(if ($sv.why -eq 'used') { 'already' } else { 'waits' }) $(if ($sv.why -eq 'used') { 'this request was carried out before -- nothing was written again' } else { 'the setting was changed by somebody else at that moment -- nothing was written, it is tried again' }) ($sv.why -eq 'used') ($sv.why -ne 'used')) }
-            $m = Send-PimSupportChangeAppliedMail -Title "Invardia support changed $name (ticket $($v.ticket))" -Detail "$name is now '$($chk.value)'." -Ticket $v.ticket -Send $SendMail
+            $m = Send-PimSupportChangeAppliedMail -Title "Invardia support changed $name (ticket $($v.ticket))" -Detail "$name is now '$($chk.value)'." -Ticket $v.ticket -Reason $v.statedReason -Send $SendMail
             return (& $end 'applied' "$name set to '$($chk.value)' (mail: $m)" $true $false $sv.auditId)
         }
 
@@ -547,7 +548,7 @@ function Invoke-PimQueueSupportRequest {
         # minutes, a retry or an approval ago). Refused = final, audited, nothing written; the run goes on.
         $rc = Test-PimSupportAccessAddRecheck -Record (Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'SupportConsentState') -Ticket $v.ticket -NowUtc $NowUtc
         if (-not $rc.ok) {
-            Write-PimSupportAccessAddRefusedAudit -Target $who.upn -After ([ordered]@{ ticket = $v.ticket; requestId = $v.requestId; requestedBy = $v.requestedBy; person = $who.upn; objectId = $who.id; role = $role; result = 'refused'; code = $rc.code; reason = $rc.reason })
+            Write-PimSupportAccessAddRefusedAudit -Target $who.upn -After ([ordered]@{ ticket = $v.ticket; requestId = $v.requestId; requestedBy = $v.requestedBy; person = $who.upn; objectId = $who.id; role = $role; statedReason = $v.statedReason; result = 'refused'; code = $rc.code; reason = $rc.reason })
             return (& $end 'refused' "$($rc.reason): nothing was changed")
         }
         # a proposal a SuperAdmin of the install approved (SupportFixMode approve, Invardia ruling 2026-12-18): who, in the audit row
@@ -556,7 +557,7 @@ function Invoke-PimQueueSupportRequest {
         if (-not $sv.ok) { return (& $end $(if ($sv.why -eq 'used') { 'already' } else { 'waits' }) $(if ($sv.why -eq 'used') { 'this request was carried out before -- nothing was written again' } else { 'the Access page was saved by somebody else at that moment -- nothing was written, it is tried again' }) ($sv.why -eq 'used') ($sv.why -ne 'used')) }
         if ($plan.result -eq 'already') { return (& $end 'already' "$($who.upn) already has the role $role -- nothing was changed" $true $false $sv.auditId $pub) }
         $sa = @($plan.list | Where-Object { "$($_['role'])" -eq 'SuperAdmin' } | ForEach-Object { if ("$($_['mail'])".Trim()) { "$($_['mail'])" } else { "$($_['identity'])" } })
-        $m = Send-PimSupportChangeAppliedMail -Title "Invardia support $(if ($plan.result -eq 'raised') { 'raised' } else { 'added' }) $($who.upn) (ticket $($v.ticket))" -Ticket $v.ticket -SuperAdmins $sa -Send $SendMail `
+        $m = Send-PimSupportChangeAppliedMail -Title "Invardia support $(if ($plan.result -eq 'raised') { 'raised' } else { 'added' }) $($who.upn) (ticket $($v.ticket))" -Ticket $v.ticket -SuperAdmins $sa -Reason $v.statedReason -Send $SendMail `
                 -Detail $(if ($plan.result -eq 'raised') { "$($who.upn) is now $role in PIM Manager (was $($plan.was))." } else { "$($who.upn) can now use PIM Manager as $role." })
         $si = ''
         if ($role -eq 'SuperAdmin' -and "$(& $g 'signinAppId')".Trim()) {

@@ -13,6 +13,27 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.102 -- 2026-12-19
+
+Type: Feature update
+
+- New: The Updates page shows whether the job that installs Microsoft's security updates is set up, when it last ran and how it ended. If something is wrong, the reason stands below it.
+- New: If reports to Invardia are switched on, the job that installs Microsoft's security updates reports its own result. It asks your setting at every run and sends nothing when reports are off.
+- Fix: To find the owners of its groups, the engine loaded every group in your tenant with all its owners. It now reads only the groups PIM Manager defines.
+- Fix: An update switch stored as off now always counts. The page says who switched it off, or that this is not known.
+- Fix: In a private network, PIM Manager now names the DNS record that is missing for its key vault, with zone and record.
+- Fix: At an installation with more than one key vault, moving secrets into the key vault stopped. PIM Manager now uses its own vault, found by its Azure tags.
+- Fix: When Invardia support saves a change, the reason it gave is now in the change log and in the mail.
+
+## 3.1.101 -- 2026-12-19
+
+Type: Fix-only
+
+- Fix: In a rare case the image update job stayed on its old version after an update. It now follows every new version.
+- Fix: When the image update job could not be moved, the update still said that every job was on the new version. It now names that job and tries again every 15 minutes.
+- Fix: After three failed runs the image update job went back to its earlier image, also when the new image was fine. It now stays on an image that has already proven itself.
+- Fix: A nightly update could make the engine smaller. With many groups and owners in the tenant, it could then run out of memory. An update no longer makes the engine smaller by itself.
+
 ## 3.1.100 -- 2026-12-18
 
 Type: Feature update

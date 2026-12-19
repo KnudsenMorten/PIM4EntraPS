@@ -21,6 +21,8 @@
 #>
 #Requires -Version 5.1
 
+$script:PimReleaseEvidenceLoaded = $true   # a statement before the first function: without one, Get-Help takes the text above as that function's help
+
 function Get-PimReleaseEvidenceStateName { <# PURE. LITERAL. #> return 'ReleaseEvidenceState' }
 function Get-PimReleaseEvidenceWindowHours { <# PURE. LITERAL. #> return 24 }
 

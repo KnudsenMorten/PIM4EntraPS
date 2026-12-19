@@ -339,6 +339,18 @@ function Get-PimWakeJobSpec {
     return @{ ok = $true; reason = ''; resource = $resource; image = $img; identity = @{ principalId = "$($si.principalId)"; clientId = "$($si.clientId)"; resourceId = "$($si.resourceId)" } }
 }
 
+function Get-PimWakeKeptSize {
+    <# PURE. WAKE-NEVER-LOWER-1 (3.1.102): the size the wake job keeps when it is bigger than the engine's (-Want), else $null = the engine's
+       size. A size set for the installation on the engine (Test-PimEngineSizePinned) wins, also downwards. #>
+    param($Job, $EngineJob, [string]$EngineJobName = 'ca-pim-tick', [Parameter(Mandatory)]$Want)
+    if (-not (Get-Command ConvertTo-PimJobMemoryGi -ErrorAction SilentlyContinue)) { return $null }
+    $r = Get-PimWakeField (@(Get-PimWakeField (Get-PimWakeField (Get-PimWakeField $Job 'properties') 'template') 'containers')[0]) 'resources'
+    $hc = ConvertTo-PimJobCpu "$(Get-PimWakeField $r 'cpu')"; $hm = ConvertTo-PimJobMemoryGi "$(Get-PimWakeField $r 'memory')"; $wc = ConvertTo-PimJobCpu "$(Get-PimWakeField $Want 'cpu')"; $wm = ConvertTo-PimJobMemoryGi "$(Get-PimWakeField $Want 'memory')"
+    if ($null -eq $hc -or $null -eq $hm -or $null -eq $wc -or $null -eq $wm -or ($hc -le $wc -and $hm -le $wm)) { return $null }
+    if (Test-PimEngineSizePinned -Tags (Get-PimWakeField $EngineJob 'tags') -Job $EngineJobName) { return $null }
+    return [ordered]@{ cpu = [double][Math]::Max($hc, $wc); memory = (Format-PimJobMemory ([Math]::Max($hm, $wm))) }
+}
+
 function Get-PimWakeJobDrift {
     <# PURE. What differs between the wake job as it is (-Job, ARM GET) and the spec (Get-PimWakeJobSpec) -- @() = current. #>
     param($Job, [Parameter(Mandatory)][hashtable]$Spec)
@@ -433,6 +445,7 @@ function Invoke-PimWakeConverge {
         $spec = Get-PimWakeJobSpec -EngineJob $eng -StorageAccount $acct -Image $Image
         if (-not $spec.ok) { & $add 'wake-job' 'warn' "wake: job $jn not converged -- $($spec.reason); Commit / Run now wait for the next scheduled start"; $state = 'missing'; return (& $finish) }
         $job = & $get "$rgIdPath/providers/Microsoft.App/jobs/$jn`?$aca"
+        if ($job) { $keep = Get-PimWakeKeptSize -Job $job -EngineJob $eng -EngineJobName $EngineJob -Want $spec.resource.properties.template.containers[0].resources; if ($keep) { $spec.resource.properties.template.containers[0].resources = $keep; & $add 'wake-job' 'info' "wake: job $jn keeps its bigger size $($keep.cpu) CPU / $($keep.memory)" } }
         $why = if ($job) { @(Get-PimWakeJobDrift -Job $job -Spec $spec) } else { @() }
         if (-not $job -or $why.Count) {
             $body = $spec.resource

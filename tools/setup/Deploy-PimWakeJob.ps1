@@ -43,6 +43,7 @@ $here = $PSScriptRoot
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)
 if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-Rest.ps1') }
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmSetup.ps1') }
+. (Join-Path $solRoot 'engine\_shared\PIM-TenantSizing.ps1')   # WAKE-NEVER-LOWER-1: the sizes as numbers, and whether the engine's is set for the installation
 . (Join-Path $solRoot 'engine\_shared\PIM-Wake.ps1')
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Note($m) { Write-Host "    $m" -ForegroundColor DarkGray }

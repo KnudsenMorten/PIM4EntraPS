@@ -31,6 +31,8 @@
 #Requires -Version 5.1
 Set-StrictMode -Off
 
+# the check of PIM Manager's own two marks on a vault (Get-PimSkvVaultChoice -ByMarks)
+if (-not (Get-Command Test-PimKeyVaultMadeByPim -ErrorAction SilentlyContinue)) { $__pimSkvKvp = Join-Path $PSScriptRoot 'PIM-KeyVaultPrivate.ps1'; if (Test-Path -LiteralPath $__pimSkvKvp) { . $__pimSkvKvp } }
 . (Join-Path $PSScriptRoot 'PIM-SecretWriteGuard.ps1')   # SECRETS-WRITE: the one guard before every secret write (own vault + declared names)
 
 # the identity standard (Get-PimIdentityRoleOf / Get-PimIdentityRoleWords) and the updater's quiesce rule
@@ -166,6 +168,21 @@ function Test-PimSkvSecretText {
     $t = "$Text"
     if (-not $t) { return $false }
     return [bool]($t -match '(?i)(\bsig=|\bsv=\d|SharedAccessSignature|AccountKey=|password\s*[=:]|pwd\s*=|client_secret|secret\s*[=:]|\bBearer\s+[A-Za-z0-9._-]{8,}|\beyJ[A-Za-z0-9_-]{10,}|-----BEGIN|\binv-[A-Za-z0-9_-]{20,})')
+}
+
+function Test-PimSkvImageListSetting {
+    <#
+      PURE. Is this setting the image-update job's own IMAGE LIST (BUG-SKV-IMAGEMAP-1)? It is base64 JSON, so it starts with "eyJ" as
+      a token does, but it holds no secret. $true ONLY for the setting IU_IMAGE_MAP whose whole value decodes to the list's own
+      schema and whose decoded text does not look like a secret. Every other setting of that job (IU_INSTALL_KEY!) is judged as ever.
+    #>
+    param([AllowNull()][string]$Name, [AllowNull()][string]$Value)
+    if ("$Name".Trim() -cne 'IU_IMAGE_MAP') { return $false }
+    try {
+        $t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("$Value".Trim()))
+        if ("$(Get-PimSkvField ($t | ConvertFrom-Json -ErrorAction Stop) 'schema')" -notmatch '^invardia\.image-map/\d+$') { return $false }
+        return -not (Test-PimSkvSecretText -Text $t)
+    } catch { return $false }
 }
 
 function Get-PimSkvVaultScope {
@@ -304,6 +321,7 @@ function Get-PimSkvResourcePlan {
             if ($null -eq $e -or "$(Get-PimSkvField $e 'secretRef')".Trim()) { continue }
             $en = "$(Get-PimSkvField $e 'name')"; $ev = "$(Get-PimSkvField $e 'value')"
             if (-not $ev.Trim()) { continue }
+            if (Test-PimSkvImageListSetting -Name $en -Value $ev) { continue }
             if (-not ((Test-PimSkvSecretEnvName -Name $en) -or (Test-PimSkvSecretText -Text $ev))) { continue }
             $base = ConvertTo-PimSkvAcaSecretName -Name $en; $an = $base; $i = 2
             while ($taken.ContainsKey($an)) { $an = "$base-kv$(if ($i -gt 2) { $i - 1 })"; $i++ }
@@ -366,11 +384,11 @@ function Get-PimSkvVaultChoice {
     <#
       PURE. The install's OWN vault: -VaultName when given (it must be one of the resource group's vaults), else the ONE vault
       of the resource group. @{ ok; name; id; uri; rbac; reason }. A vault outside the resource group is never used.
-      -ByMarks (VAULT-CHOICE-BY-MARKS-1, the shared image job's copy of the install key): no name given and exactly ONE vault of
+      -ByMarks (VAULT-CHOICE-BY-MARKS-1): no name given and exactly ONE vault of
       the resource group carries PIM's own two marks (Test-PimKeyVaultMadeByPim, PIM-KeyVaultPrivate.ps1) = that vault, whatever
       other vaults are there; a vault without the marks is then never chosen. More than one marked = refused, said. None marked =
-      the rule above, unchanged (an older install's one vault may not carry the marks). Without -ByMarks nothing changes: the
-      secrets move and the secret hand-over keep the rule above until that is decided on its own.
+      the rule above, unchanged (an older install's one vault may not carry the marks). Since 3.1.102 (BUG-SKV-TWO-VAULTS-1) the
+      secrets move and the secret hand-over choose this way too; a caller without -ByMarks keeps the rule above.
     #>
     param([AllowEmptyCollection()][object[]]$Vaults = @(), [AllowEmptyString()][string]$VaultName = '', [switch]$ByMarks)
     $vs = @($Vaults | Where-Object { $null -ne $_ })
@@ -406,7 +424,8 @@ function Get-PimSkvOwnVault {
       (Invardia 2026-12-15: by the resource id setup stored, never by a name pattern, never "the first in the list").
         1. the resource id setup stored on a PIM job (the setting PIM_KeyVaultId, the database job);
         2. none stored: the vault PIM's own Key Vault secret references point at, its address resolved to the ONE vault of this
-           resource group that has exactly that address (the customer CA layer's reference is no proof).
+           resource group that has exactly that address (the customer CA layer's reference is no proof);
+        3. neither: the ONE vault that carries both marks PIM sets only on a vault it made (Test-PimKeyVaultMadeByPim).
       Read only from PIM's own apps and jobs (they run the Manager's image repository). Nothing, or more than one = NOT proven;
       being the only vault in the group is no proof. Usable at all = Get-PimSkvVaultChoice's answer.
       -> @{ ok; name; id; proof; reason; others[] (every other vault's name) }
@@ -440,8 +459,14 @@ function Get-PimSkvOwnVault {
     } else {
         $hit = @($vs | Where-Object { $h = & $hostOf (Get-PimSkvField (Get-PimSkvField $_ 'properties') 'vaultUri'); $h -and $urls -contains $h })
         if ($hit.Count -gt 1) { $o.reason = "PIM's secrets are read from $($hit.Count) Key Vaults of this resource group"; return $o }
-        if (-not $hit.Count) { $o.reason = 'setup stored no Key Vault, and no secret of PIM is read from one in this resource group'; return $o }
-        $o.proof = 'PIM''s own secrets are read from it'
+        if ($hit.Count) { $o.proof = 'PIM''s own secrets are read from it' }
+        else {
+            # 3. nothing stored and nothing read: the ONE vault that carries both marks PIM sets only on a vault it made (Invardia 2026-12-19)
+            $hit = @($vs | Where-Object { Test-PimKeyVaultMadeByPim -Vault $_ })
+            if ($hit.Count -gt 1) { $o.reason = "$($hit.Count) Key Vaults of this resource group carry PIM Manager's own mark"; return $o }
+            if (-not $hit.Count) { $o.reason = 'setup stored no Key Vault, no secret of PIM is read from one in this resource group, and none carries PIM Manager''s own mark'; return $o }
+            $o.proof = 'it carries PIM Manager''s own two marks'
+        }
     }
     $ch = Get-PimSkvVaultChoice -Vaults $vs -VaultName "$(Get-PimSkvField $hit[0] 'name')"
     if (-not $ch.ok) { $o.proof = ''; $o.reason = "$($ch.reason)"; return $o }
@@ -460,7 +485,7 @@ function Get-PimSkvPlan {
           # -WithWriter: also plan the WRITER's (the updater's) Key Vault Secrets Officer at the vault (plan.writer); -WriterJob names
           # the updater job (default: the job whose role is updater and that wears id-pim-updater)
           [switch]$WithWriter, [AllowEmptyString()][string]$WriterJob = '')
-    $v = Get-PimSkvVaultChoice -Vaults @($Install.vaults) -VaultName $VaultName
+    $v = Get-PimSkvVaultChoice -Vaults @($Install.vaults) -VaultName $VaultName -ByMarks   # BUG-SKV-TWO-VAULTS-1
     $plan = [ordered]@{ subscriptionId = $SubscriptionId; resourceGroup = $ResourceGroup; vault = $v; refusal = ''; resources = @(); grants = @(); writer = $null; counts = @{ secrets = 0; grants = 0; switches = 0; refused = 0; stay = 0 } }
     if (-not $v.ok) { $plan.refusal = $v.reason; return $plan }
     $scope = Assert-PimSkvVaultScope -Scope (Get-PimSkvVaultScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $v.name) -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $v.name
@@ -1040,7 +1065,7 @@ function Invoke-PimSkvUpdaterStep {
     $plan = $null; $err = ''
     try {
         $inst = Read-PimSkvInstall -Arm $armNoGrant -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
-        $ch = Get-PimSkvVaultChoice -Vaults @($inst.vaults)
+        $ch = Get-PimSkvVaultChoice -Vaults @($inst.vaults) -ByMarks   # BUG-SKV-TWO-VAULTS-1: the same choice as the plan below
         $asg = @()
         if ($ch.ok) { $asg = @(Read-PimSkvVaultAssignments -Arm $armNoGrant -Scope (Get-PimSkvVaultScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $ch.name)) }
         $plan = Get-PimSkvPlan -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Install $inst -Assignments $asg -WithWriter -WriterJob $SelfJob

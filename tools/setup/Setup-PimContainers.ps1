@@ -1547,7 +1547,10 @@ if ($WorkerMode -eq 'cron') {
     Step "Scheduled tick Job '$TickJobName' (cron '$TickCron' UTC)"
     $jobExists = $false
     if (-not $WhatIfPreference) {
-        $jn = "$((Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $TickJobName -ErrorAsNull).name)"
+        # SIZE-READ-FAILS-1 (3.1.102): only "not found" means there is no job. Any other answer stops here: taken for "no job" or "no size", it
+        # made an existing engine the default size again
+        try { $jn = "$((Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $TickJobName).name)" }
+        catch { throw "the job $TickJobName could not be read, so nothing was changed on it ($((("$($_.Exception.Message)") -split "`n")[0])) -- run the same command again" }
         if ("$jn".Trim()) { $jobExists = $true }
     }
     # 🪤 THE COMMAND IS A REAL ARRAY IN THE RESOURCE BODY, never a `--command`. `az ... --command pwsh -NoProfile -File <x>
@@ -1569,14 +1572,15 @@ if ($WorkerMode -eq 'cron') {
     $tickCur = $null; $tickRec = $null
     if ($jobExists) {
         try {
-            $jo = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $TickJobName -ErrorAsNull
+            $jo = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $TickJobName
             $jr = @($jo.properties.template.containers)[0].resources
+            if ($null -eq (ConvertTo-PimJobCpu $jr.cpu) -or $null -eq (ConvertTo-PimJobMemoryGi $jr.memory)) { throw 'its answer names no size' }
             $tickCur = @{ Cpu = "$($jr.cpu)"; Memory = "$($jr.memory)"; ReplicaTimeout = "$($jo.properties.configuration.replicaTimeout)" }
             $tickRec = ConvertFrom-PimTenantSizingTags -Tags $jo.tags -Job $TickJobName
             # framework SIZING-1 method a: the neutral tag on the engine job is the size set for this installation
             $tickNeutral = Get-PimNeutralSizingOverride -Tags $jo.tags -Job $TickJobName
             if ($tickNeutral.ok) { $tickRec.settings = $tickNeutral.settings } elseif ($tickNeutral.note) { Warn "tick size: $($tickNeutral.note)" }
-        } catch { $tickCur = $null; $tickRec = $null }
+        } catch { throw "the size of $TickJobName could not be read, so nothing was changed on it ($((("$($_.Exception.Message)") -split "`n")[0])) -- run the same command again" }
     }
     $tickCounts = $null; $tickCountSource = 'none'
     if ($TenantObjectCounts) { $tickCounts = $TenantObjectCounts; $tickCountSource = 'caller' }

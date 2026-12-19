@@ -20,9 +20,10 @@
         can not limit cap session runtime"*): every job's replicaTimeout is Azure's maximum, $script:PimJobRunLimitSeconds
         (604,800 s = 7 days), at every band, on every update, whatever was set before. PIM_Bootstrap_ReplicaTimeout_<Job> is
         ignored with a note. A dead run is found by its lease / execution status, never by the timeout.
-      * It RAISES; it lowers in ONE case, ONCE: an existing install's engine at exactly the old product size 2 / 4 goes to 1 / 2 when
-        every condition of Get-PimEngineLowerDecision is known and true (ENGINE-SIZE-1). Anything unknown = left as it is, and said.
-        After that it never goes down again: a job that was raised, by PIM or by a person, stays raised.
+      * The nightly update and the 15-minute check do not make the engine smaller by themselves (ENGINE-NEVER-LOWER-1, 3.1.101); only a size
+        set for the installation can. 3.1.100 lowered in ONE case, once: an engine at exactly the old product size 2 / 4
+        went to 1 / 2 when every condition of Get-PimEngineLowerDecision was true. That decision is kept and switched off
+        (Test-PimEngineMayLower). A job that was raised, by PIM or by a person, stays raised.
       * A size the customer set wins: PIM_Bootstrap_Cpu_<Job> / PIM_Bootstrap_Memory_<Job>
         (<Job> as Get-PimJobSettingSuffix spells it: ca-pim-tick -> Tick). An invalid value is ignored with a note.
       * PIM's engine jobs (ca-pim-tick, and the active-assignments snapshot that runs INSIDE the tick) count
@@ -531,9 +532,17 @@ function Get-PimJobExecutionEvidence {
     }
 }
 
+function Test-PimEngineMayLower {
+    <# PURE. LITERAL. 3.1.101: $false -- no nightly update makes the engine smaller by itself. At a customer four runs had ended for memory with exit code
+       139 inside executions Azure calls Succeeded; the check below could not see them and halved the engine (2026-12-19). It may lower again
+       when a run that did not end normally is seen whatever its code, also when Azure ran it again. #>
+    return $false
+}
+
 function Get-PimEngineLowerDecision {
     <#
-      PURE. ENGINE-SIZE-1 (owner 2026-12-17): may an update lower this engine job from the old product size 2 / 4 to 1 / 2? ONLY when every
+      PURE. ENGINE-SIZE-1 (owner 2026-12-17): may an update lower this engine job from the old product size 2 / 4 to 1 / 2? NO since 3.1.101
+      (Test-PimEngineMayLower is $false). With that switch on: ONLY when every
       line below is known and true; anything else leaves the job as it is, with the reason. -> @{ lower; reason; quiet } (quiet = it
       is not at the old size at all: nothing to say).
         the size       exactly 2 CPU / 4 GiB, and the size recorded at its last sizing says the same (else somebody changed it by hand)
@@ -566,6 +575,7 @@ function Get-PimEngineLowerDecision {
     if (-not $RunsRead) { return (& $no 'the run history could not be read') }
     $ev = Get-PimJobSelfCorrection -Runs $Runs -SinceUtc $null
     if ($ev.raise) { return (& $no "a run ran out of $(if ($ev.kind -eq 'memory') { 'memory' } else { 'time' }) before ($($ev.evidence[0].name), $($ev.evidence[0].startedUtc))") }
+    if (-not (Test-PimEngineMayLower)) { return (& $no 'no nightly update makes the engine smaller') }   # last: a reason of its own above is said first
     return [pscustomobject]@{ lower = $true; quiet = $false; reason = ('{0:N0} objects, the old product size, nothing set for this installation, no run out of memory' -f $total) }
 }
 
@@ -621,8 +631,9 @@ function Step-PimJobSize {
     $c = $Cpu; $m = $MemoryGi
     if ($next) { $c = [Math]::Max($Cpu, [double]$next.Cpu); $m = [Math]::Max($MemoryGi, (ConvertTo-PimJobMemoryGi $next.Memory)) }
     $t = [int]$script:PimJobRunLimitSeconds
-    return [pscustomobject]@{ Cpu = [Math]::Min($c, $script:PimJobSizeMaxCpu); MemoryGi = [Math]::Min($m, $script:PimJobSizeMaxMemoryGi); ReplicaTimeout = $t
-                              Band = (Get-PimJobBandOf -Cpu ([Math]::Min($c, $script:PimJobSizeMaxCpu)) -MemoryGi ([Math]::Min($m, $script:PimJobSizeMaxMemoryGi))) }
+    # the product's largest size caps what PIM asks for, never what the job already has (a job on a dedicated workload profile)
+    $c = [Math]::Min($c, [Math]::Max($Cpu, $script:PimJobSizeMaxCpu)); $m = [Math]::Min($m, [Math]::Max($MemoryGi, $script:PimJobSizeMaxMemoryGi))
+    return [pscustomobject]@{ Cpu = $c; MemoryGi = $m; ReplicaTimeout = $t; Band = (Get-PimJobBandOf -Cpu $c -MemoryGi $m) }
 }
 
 function Get-PimContainerJobResources {
@@ -667,7 +678,8 @@ function Get-PimContainerJobResources {
         $notes.Add(('self-correct: {0} -> {1} CPU / {2}, replicaTimeout {3} s' -f $SelfCorrect.reason, (Format-PimJobCpu $s.Cpu), (Format-PimJobMemory $s.MemoryGi), $s.ReplicaTimeout))
         $cpu = $s.Cpu; $mem = $s.MemoryGi; $to = $s.ReplicaTimeout; $source = 'self-correct'
     }
-    $cpu = [Math]::Min($cpu, $script:PimJobSizeMaxCpu); $mem = [Math]::Min($mem, $script:PimJobSizeMaxMemoryGi)
+    # capped at the product's largest size, never below what the job runs now
+    $cpu = [Math]::Min($cpu, [Math]::Max([double]$(if ($null -ne $Current -and $null -ne $cc) { $cc } else { 0 }), $script:PimJobSizeMaxCpu)); $mem = [Math]::Min($mem, [Math]::Max([double]$(if ($null -ne $Current -and $null -ne $cm) { $cm } else { 0 }), $script:PimJobSizeMaxMemoryGi))
 
     # 5. the customer's own size wins
     $sfx = Get-PimJobSettingSuffix -Job $Job
@@ -946,7 +958,7 @@ function Invoke-PimJobSizingUpdate {
         evidence -- -Runs (pim.Settings JobRunHistory) since the job was last sized: a run that ran out of memory or time
                     raises the job one band + one timeout step (Get-PimJobSelfCorrection)
         settings -- -Environment (the update job's env: PIM_Bootstrap_*_<Job>) over the override recorded on the job
-        lower    -- ONCE, from the old product size to the new one (Get-PimEngineLowerDecision); -RunsRead says the history was read
+        lower    -- switched off since 3.1.101; else ONCE, from the old product size to the new one (Get-PimEngineLowerDecision); -RunsRead says the history was read
       Writes ONLY when the size changes: one PATCH of the job (resources of its containers + configuration.replicaTimeout),
       then the sizing tags (Merge), then the jobs of -FollowJobs (the wake job runs the same engine) get the same size.
       -GuardOnly (the updater's 15-minute check): only a raise after a run ran out of memory or time; nothing is counted, nothing is lowered,
@@ -975,6 +987,10 @@ function Invoke-PimJobSizingUpdate {
         $rec = ConvertFrom-PimTenantSizingTags -Tags $job.tags -Job $JobName
         $counts = $null; $countSrc = 'none'
         $from = '{0} CPU / {1}' -f $cur.Cpu, $cur.Memory
+        # REL101-M4: an answer without a readable size is no size: the product's default written over it could make the job smaller
+        if ($null -eq (ConvertTo-PimJobCpu $cur.Cpu) -or $null -eq (ConvertTo-PimJobMemoryGi $cur.Memory)) {
+            return [pscustomobject]@{ ok = $false; changed = $false; size = $null; detail = "the size $JobName has now could not be read ('$($cur.Cpu)' CPU / '$($cur.Memory)'), so nothing was changed on it"; log = @(); lower = $null; from = ''; raised = ''; job = $job }
+        }
         if ($GuardOnly -and (ConvertTo-PimJobCpu $cur.Cpu) -ge $script:PimJobSizeMaxCpu -and (ConvertTo-PimJobMemoryGi $cur.Memory) -ge $script:PimJobSizeMaxMemoryGi) {
             return [pscustomobject]@{ ok = $true; changed = $false; size = $null; detail = "$JobName runs the largest size"; log = @(); lower = $null; from = $from; raised = ''; job = $job }
         }
@@ -1047,7 +1063,11 @@ function Invoke-PimJobSizingUpdate {
             try {
                 $fo = & $Arm 'GET' $fp $null; if (-not $fo) { continue }
                 $fr = @($fo.properties.template.containers)[0].resources
-                if ((ConvertTo-PimJobCpu $fr.cpu) -eq (ConvertTo-PimJobCpu $size.Cpu) -and (ConvertTo-PimJobMemoryGi $fr.memory) -eq (ConvertTo-PimJobMemoryGi $size.Memory)) { continue }
+                $fc = ConvertTo-PimJobCpu $fr.cpu; $fm = ConvertTo-PimJobMemoryGi $fr.memory; $sc1 = ConvertTo-PimJobCpu $size.Cpu; $sm1 = ConvertTo-PimJobMemoryGi $size.Memory
+                if ($null -eq $fc -or $null -eq $fm) { $log.Add("$fj does not follow yet (the size it has now could not be read) -- the next update retries"); continue }
+                if ($fc -eq $sc1 -and $fm -eq $sm1) { continue }
+                # WAKE-NEVER-LOWER-1 (3.1.102): it follows upwards; downwards only to a size that was set for the installation (or the switched-off lowering)
+                if ($size.Source -notin 'customer', 'lowered' -and ($fc -gt $sc1 -or $fm -gt $sm1)) { $log.Add("$fj keeps its bigger size ($($fr.cpu) CPU / $($fr.memory))"); continue }
                 # read again right before each write: a template read earlier must never put an older image back
                 [void](Invoke-PimArmBusyRetry -Waits $BusyWaits -Sleep $Sleep -Write { $fw = & $Arm 'GET' $fp $null; & $Arm 'PATCH' $fp (& $sizeBody $fw) })
                 $log.Add("$fj follows: $($size.Cpu) CPU / $($size.Memory)")

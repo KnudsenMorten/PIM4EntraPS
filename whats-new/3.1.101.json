@@ -1,0 +1,25 @@
+{
+  "version": "3.1.101",
+  "date": "2026-12-19",
+  "type": "fix-only",
+  "summary": "The image update job follows every new version and says when it could not.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The image update job follows every version",
+      "text": "In a rare case the image update job stayed on its old version after an update. It now follows every new version."
+    },
+    {
+      "title": "The update says which job is missing",
+      "text": "When the image update job could not be moved, the update still said that every job was on the new version. It now names that job and tries again every 15 minutes."
+    },
+    {
+      "title": "No needless step back",
+      "text": "After three failed runs the image update job went back to its earlier image, also when the new image was fine. It now stays on an image that has already proven itself."
+    },
+    {
+      "title": "The engine keeps its size",
+      "text": "A nightly update could make the engine smaller. With many groups and owners in the tenant, it could then run out of memory. An update no longer makes the engine smaller by itself."
+    }
+  ]
+}

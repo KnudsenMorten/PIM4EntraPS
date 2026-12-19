@@ -3055,6 +3055,20 @@ function Get-PimUplinkFirstOfModel {
     return ($mine -ne $theirs)
 }
 
+function Test-PimUplinkWholeFullRun {
+    <#
+      PURE. LASTRUN-FULL-1 (Invardia 2026-12-19): did this run do the WHOLE full reconcile? The daily job's type (engine-full) over
+      scope All, whoever started it, ended 'complete', with no failed step and no scope left unchecked. Anything else = $false: a
+      delta, the drift check, a run over some scopes, a run that stopped half way.
+    #>
+    param([AllowNull()][object]$Run)
+    if ($null -eq $Run -or "$($Run.type)".Trim() -ne 'engine-full' -or "$($Run.scope)".Trim() -ine 'All') { return $false }
+    if ($null -eq (Get-PimUplinkFinishedEngineRunEnd -Run $Run) -or (ConvertTo-PimUplinkLastRunResult -Run $Run) -ne 'complete') { return $false }
+    if ($Run.PSObject.Properties['ran'] -and $null -ne $Run.ran -and -not [bool]$Run.ran) { return $false }
+    foreach ($f in 'failedSteps', 'notCheckedScopes') { if ($Run.PSObject.Properties[$f] -and @(@($Run.$f) | Where-Object { "$_".Trim() }).Count) { return $false } }
+    return $true
+}
+
 function New-PimUplinkLastRunField {
     <#
       PURE. LastRun = the LAST FINISHED engine run (engine-delta / engine-full / msp-pull) of the run history -- the same run
@@ -3126,6 +3140,7 @@ function New-PimUplinkLastRunField {
 }
 
 function Get-PimUplinkLastRunByVersionMax   { <# PURE. LITERAL. LastRunByVersion: at most 5 items (framework HEARTBEAT-FIELDS). #> return 5 }
+function Test-PimUplinkLastFullLive { <# PURE. LITERAL. LASTFULL-STEPS-1: does Invardia's server read LastRunByVersion[].lastFull? Not yet: it drops the field and names it. Sent from the version after it says live. #> return $false }
 function Get-PimUplinkLastRunByVersionHours { <# PURE. LITERAL. Only runs that ENDED in the last 24 h (framework HEARTBEAT-FIELDS). #> return 24 }
 
 function New-PimUplinkLastRunByVersionField {
@@ -3144,12 +3159,16 @@ function New-PimUplinkLastRunByVersionField {
                       skip), a status that maps to no result, a run without a recorded version (never the installed version), a
                       run that ended more than 24 h ago or in the future
         order         newest version first (numeric x.y.z[.w]; a version that does not parse sorts last), then newest end first
+        lastFull      LASTRUN-FULL-1 (Invardia 2026-12-19): on the item, { runId, startedUtc, endedUtc, totalSec } of the newest WHOLE
+                      full-reconcile on that version that ended in the window (Test-PimUplinkWholeFullRun); none = no key. The item's
+                      own run is the newest of ANY kind, so a delta minutes later would hide that the full run was done
         limits        one item per version (ordinal), at most 5
       None counted = $null (the field is left out).
     #>
     param([AllowNull()][object[]]$Runs, [datetime]$NowUtc = [datetime]::UtcNow)
     $now = $NowUtc.ToUniversalTime(); $since = $now.AddHours(-(Get-PimUplinkLastRunByVersionHours))
     $pick = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    $pickFull = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     foreach ($r in @($Runs)) {
         if ($null -eq $r) { continue }
         $e = Get-PimUplinkFinishedEngineRunEnd -Run $r
@@ -3161,6 +3180,7 @@ function New-PimUplinkLastRunByVersionField {
         $v = Get-PimUplinkRunVersion -Run $r
         if (-not $v) { continue }
         if (-not $pick.ContainsKey($v) -or $e -gt $pick[$v].end) { $pick[$v] = [pscustomobject]@{ run = $r; end = $e } }
+        if ((-not $pickFull.ContainsKey($v) -or $e -gt $pickFull[$v].end) -and (Test-PimUplinkWholeFullRun -Run $r)) { $pickFull[$v] = [pscustomobject]@{ run = $r; end = $e } }
     }
     if ($pick.Count -eq 0) { return $null }
     $rows = foreach ($k in @($pick.Keys)) {
@@ -3176,6 +3196,10 @@ function New-PimUplinkLastRunByVersionField {
         if ($null -eq $full -or "$($full.result)" -notin (Get-PimUplinkLastRunResults) -or "$($full.version)" -cne $row.version) { continue }
         $o = [ordered]@{}
         foreach ($p in $full.PSObject.Properties) { if ($p.Name -ne 'steps') { $o[$p.Name] = $p.Value } }
+        if ((Test-PimUplinkLastFullLive) -and $pickFull.ContainsKey($row.version)) {
+            $lf = New-PimUplinkLastRunField -Runs $Runs -Run $pickFull[$row.version].run
+            if ($null -ne $lf) { $o['lastFull'] = [pscustomobject][ordered]@{ runId = $lf.runId; startedUtc = $lf.startedUtc; endedUtc = $lf.endedUtc; totalSec = $lf.totalSec } }
+        }
         $items.Add([pscustomobject]$o)
     }
     if ($items.Count -eq 0) { return $null }

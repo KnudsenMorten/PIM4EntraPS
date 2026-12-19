@@ -8775,7 +8775,7 @@ function New-PimAccessReviewsProvider {
 # GroupOwners scope -- attach each group's resolved owners (Owners/SponsorUpn/Department).
 # Separate from Groups create so it (a) tolerates replication of a just-created group
 # (retry), (b) is re-runnable -- repairs missing owners on EXISTING groups (Groups itself
-# is existence-based nochange and would never re-add them). Proper diff via $expand=owners.
+# is existence-based nochange and would never re-add them). Proper diff: Read-PimDefinedGroupOwners (PIM-GroupOwnerEligibility.ps1).
 # ---------------------------------------------------------------------------
 function New-PimGroupOwnersProvider {
     @{
@@ -8820,16 +8820,13 @@ function New-PimGroupOwnersProvider {
             $live = New-Object System.Collections.Generic.List[object]
             # OWNER 2026-11-04 ("never touch non-pim groups - or never mention them"): ONLY the groups PIM's definitions name are
             # read -- the owners of any other group in the tenant are never compared, reported, alerted or shown
-            $definedNames = Get-PimGroupOwnersDefinedGroupNames
-            try {
-                foreach ($grp in @(Invoke-PimGraph -Path "/groups?`$select=id,displayName&`$expand=owners" -All)) {
-                    $gn = "$($grp.displayName)"; if (-not $gn) { continue }
-                    if (-not $definedNames.ContainsKey($gn.ToLowerInvariant())) { continue }
-                    foreach ($o in @($grp.owners)) { if ($o.id) { $live.Add([pscustomobject]@{ GroupName = $gn; OwnerId = "$($o.id)" }) } }
-                }
-            } catch {
-                $ctx['__pimLiveIncomplete'] = "GroupOwners: the owners preload failed"   # 2026-09-20, see AdministrativeUnitMembers
-                Write-Warning "  [GroupOwners] owners preload failed: $($_.Exception.Message)"
+            # OWNERS-READ-1 (3.1.102): and no other group is loaded. A read that fails = the scope is NOT CHECKED: an empty list would
+            # look like "no owners" and make the engine add owners that are there
+            try { foreach ($o in @(Read-PimDefinedGroupOwners -Names @((Get-PimGroupOwnersDefinedGroupNames).Keys))) { $live.Add([pscustomobject]@{ GroupName = $o.GroupName; OwnerId = $o.OwnerId }) } }
+            catch {
+                $ctx['__pimLiveReadError'] = "GroupOwners: the owners read failed ($($_.Exception.Message))"
+                Write-Warning "  [GroupOwners] owners read failed: $($_.Exception.Message)"
+                return @()
             }
             $live.ToArray()
         }

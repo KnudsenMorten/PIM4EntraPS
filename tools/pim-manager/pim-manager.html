@@ -9144,6 +9144,27 @@
     el.title = 'Version ' + full.replace(/^v/i, '');
     el.textContent = m[1] + m[2];
   }
+  // IMAGE-JOB-SHOWN-1: the job that installs Microsoft's security updates -- is it there, its last run, its result, and why not.
+  const PIM_IMAGE_RESULT_WORD = {
+    applied: 'the newest Microsoft image is installed', 'nothing-new': 'nothing new from Microsoft', 'nothing-to-move': 'nothing new from Microsoft',
+    building: 'a newer Microsoft image is being installed', waiting: 'waiting; the next check goes on',   // a proof, a roll or an earlier run: there may be nothing new
+    'rolled-back': 'the new image did not work here, so the previous one runs again', retry: 'the next check tries again',
+    failed: 'did not complete', 'auth-failed': 'did not complete; the next check tries again'
+  };
+  function imageJobHtml(j) {
+    const esc = escapeHtml, amber = PIM_RING_STATE_STYLE.attention.fg;
+    if (j.state === 'unknown') return j.detail ? '<b class="updRingImageJob-unknown" style="color:' + amber + ';">could not be read</b><div class="updRingImageWhy" style="color:' + amber + ';">' + esc(String(j.detail)) + '</div>' : '<span style="color:#8c959f;">not recorded yet</span>';
+    const word = j.state === 'missing' ? 'not set up at this installation' : 'set up';
+    let t = '<b class="updRingImageJob-' + esc(j.state) + '" style="color:' + (j.state === 'ok' ? '#1a7f37' : amber) + ';">' + word + '</b>';
+    if (j.state !== 'missing') {
+      const run = { ok: 'completed', running: 'running now', failed: 'did not complete' }[j.lastRunStatus] || '';
+      t += j.lastRunUtc ? ' &middot; last run <b>' + pimUtcHtml(j.lastRunUtc) + '</b>' + (run ? ' (' + run + ')' : '') : ' &middot; last run not recorded';
+      if (PIM_IMAGE_RESULT_WORD[j.result]) t += ' &middot; ' + esc(PIM_IMAGE_RESULT_WORD[j.result]);
+    }
+    if (j.detail) t += '<div class="updRingImageWhy" style="color:' + amber + ';">' + esc(String(j.detail)) + '</div>';
+    if (j.checkedUtc) t += '<div style="color:#8c959f;font-size:11px;">checked ' + pimUtcHtml(j.checkedUtc) + '</div>';
+    return t;
+  }
   async function renderUpdateRingPanelInto(host) {
     if (!host) return;
     const esc = escapeHtml;
@@ -9225,6 +9246,7 @@
       h += row('Frozen (hold)', v.held
                ? '<b class="updRingHeld" style="color:' + PIM_RING_STATE_STYLE.held.fg + ';">yes &mdash; PIM_UPDATE_HOLD is set: new versions are not installed on schedule. Microsoft image updates and a forced update still are</b>'
                : '<span style="color:#57606a;">no</span>');
+      if (v.imageJob) h += row('Microsoft\'s security updates', imageJobHtml(v.imageJob), 'updRingImageJob');
       h += row('Behind its ring', v.behind
                ? '<b class="updRingBehind" style="color:' + PIM_RING_STATE_STYLE.behind.fg + ';">yes &mdash; the ring approves a newer version than this environment runs</b>'
                : '<span style="color:#57606a;">' + (v.approvedVersion ? 'no' : 'cannot be compared &mdash; no approved version was recorded') + '</span>');
@@ -9321,9 +9343,10 @@
     try { p = await api('GET', '/api/settings/feature-gates'); }
     catch (ex) { host.innerHTML = '<div style="color:#cf222e">Failed to load feature customization: ' + esc(ex.message) + '</div>'; return; }
     const eff = p.effective || {};
-    // UPDATES-SWITCH-SECURITY-1 (3.1.97): an updates switch stored OFF before the current text counts for nothing until a person
-    // sets it again here -- the save sends it in confirmSwitches and the server writes its mark.
+    // UPDATE-1 (3.1.102): an updates switch stored OFF always counts. The page says who set it and when, or that it is not known;
+    // a switch a person touches is sent in confirmSwitches and the server writes who and when.
     const unmarked = Array.isArray(p.updateSwitchUnmarked) ? p.updateSwitchUnmarked.map(String) : [];
+    const switchSetBy = (p.updateSwitchSetBy && typeof p.updateSwitchSetBy === 'object') ? p.updateSwitchSetBy : {};
     // data-quality review 3.1.97: the switches or their marks could not be read -> the two update switches say so, never a plain "Disabled"
     const switchUnread = (p.updateSwitchRead === false);
     const updateSwitchKeys = ['updates.invardia', 'scheduler.jobs'];
@@ -9369,7 +9392,9 @@
         else if (needsPro) status = `<span style="font-size:10.5px;color:#9a6700;">🔒 Requires Pro</span>`;
         else if (autoOn) status = `<span class="featAutoOn" style="font-size:10.5px;color:#116329;" title="On automatically while ${esc((f.autoEnableWhenData || []).join(', '))} hold rows. Tick the box and save to keep it on even without rows.">On: ${Number(f.autoRows) || 0} workload row${(Number(f.autoRows) === 1) ? '' : 's'}</span>`;
         else if (off && switchUnread && updateSwitchKeys.includes(key)) status = `<span class="featSwitchUnread" data-key="${esc(key)}" style="font-size:10.5px;color:#bc4c00;">Off &mdash; the switch's state could not be read. Reload the page; if it stays, the updater decides on its own read</span>`;
-        else if (off && unmarked.includes(key)) status = `<span class="featUnmarked" data-key="${esc(key)}" style="font-size:10.5px;color:#9a6700;">Off, but not set under the current text &mdash; it does not stop new versions. ${canEdit ? `<a href="#" class="featReconfirm" data-key="${esc(key)}">Set it again</a> to make it count` : 'A SuperAdmin can set it again to make it count'}</span>`;
+        else if (off && unmarked.includes(key)) status = `<span class="featUnmarked" data-key="${esc(key)}" style="font-size:10.5px;color:#9a6700;">Off &mdash; it is not known who switched it off</span>`;
+        else if (off && switchSetBy[key] && switchSetBy[key].by) status = `<span class="featSetBy" data-key="${esc(key)}" style="font-size:10.5px;color:#57606a;">Off &mdash; set by ${esc(String(switchSetBy[key].by))}${switchSetBy[key].atUtc ? ' on ' + esc(String(switchSetBy[key].atUtc).slice(0, 10)) : ''}</span>`;
+        else if (off && switchSetBy[key]) status = `<span class="featUnmarked" data-key="${esc(key)}" style="font-size:10.5px;color:#9a6700;">Off &mdash; it is not known who switched it off</span>`;
         else if (off) status = `<span style="font-size:10.5px;color:#57606a;">Disabled</span>`;
         else status = `<span style="font-size:10.5px;color:#116329;">Enabled</span>`;
         h += `<tr${rowStyle} data-feat="${esc(f.key)}">` +
@@ -9415,18 +9440,10 @@
     (p.catalog || []).forEach(f => { (f.dependsOn || []).forEach(dep => { (dependents[dep] = dependents[dep] || []).push(f.key); }); });
     const toggleByKey = (k) => document.querySelector('#setFeatureGatesBody .featGateToggle[data-key="' + (window.CSS && CSS.escape ? ptAttrEsc(k) : k) + '"]');
     const isEnabledNow = (k) => { const c = catByKey[k]; if (c && c.tier === 'core') return true; const t = toggleByKey(k); return t ? !!t.checked : !!(eff[k] && eff[k].enabled); };
-    document.querySelectorAll('#setFeatureGatesBody .featReconfirm').forEach(a => {
-      a.onclick = (ev) => {
-        ev.preventDefault();
-        const key = a.dataset.key; confirmSet.add(key);
-        const st = a.closest('.featStatus');
-        if (st) st.innerHTML = '<span class="featPending" style="font-size:10.5px;color:#9a6700;">Off, set again &mdash; press Save to apply</span>';
-      };
-    });
     document.querySelectorAll('#setFeatureGatesBody .featGateToggle:not(:disabled)').forEach(cb => {
       cb.onchange = async () => {
         const key = cb.dataset.key;
-        if (unmarked.includes(key)) confirmSet.add(key);   // a person touched it: what they save is set under the current text
+        if (unmarked.includes(key)) confirmSet.add(key);   // a person touched it: what they save says who and when
         // The row says at once what ticking did (the value is applied on Save) -- it used to keep saying "Disabled".
         const syncRow = () => {
           const tr = cb.closest('tr'); if (!tr) return;

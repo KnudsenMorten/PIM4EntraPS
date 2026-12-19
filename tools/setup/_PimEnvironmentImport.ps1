@@ -41,6 +41,7 @@ $script:PimImportNeverCopyExact = @(
     'DemoMode', 'DemoGuestGroup',   # s98: a live demo's own switch -- an import never turns another environment into a demo
     'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex',   # ENFORCE-SAFE-WAY-1 (3.1.97): the target's own observe days and mode
     'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited',   # 3.1.97: which update began or was ordered HERE
+    'SecurityReleaseTaken',   # UPDATE-1.6 (g) (3.1.102): which versions THIS installation took as security releases
     'UpdateSwitchMarks',   # UPDATES-SWITCH-SECURITY-1 (3.1.97): which person set the updates switches HERE, under which text
     'LogRepeatSeen',    # §100.46: which repeating log lines THIS environment already printed (runtime state)
     'AdminDeletePins',   # review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's

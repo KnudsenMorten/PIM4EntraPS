@@ -56,11 +56,16 @@ function Get-PimIuCron {
     return '7,22,37,52 * * * *'
 }
 function Get-PimIuEnvNames { <# PURE. LITERAL. The job's own settings (the shared tool's names). #>
-    return @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_SUBSCRIPTION', 'IU_RESOURCE_GROUP', 'IU_SELF_JOB', 'IU_REGISTRY', 'IU_CLIENT_ID', 'IU_ACR_AGENT_POOL', 'IU_INSTALL_KEY') }
+    return @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_SUBSCRIPTION', 'IU_RESOURCE_GROUP', 'IU_SELF_JOB', 'IU_REGISTRY', 'IU_CLIENT_ID', 'IU_ACR_AGENT_POOL', 'IU_REPORT', 'IU_INSTALL_KEY') + @(Get-PimIuReportEnvNames) }
+function Get-PimIuReportEnvNames { <# PURE. LITERAL. What the job needs to ask the customer's switch itself: the file the tool runs (PIM's own, never another) and
+    the store it reads. Server and database under PIM's own names: the tool never looks at them. No secret. #>
+    return @('IU_REPORT_HOOK', 'PIM_SqlServer', 'PIM_SqlDatabase') }
+function Get-PimIuReportHookPath { <# PURE. LITERAL. The file inside PIM's image the shared tool asks before it reports (from 1.2.5). #> return '/app/PIM4EntraPS/tools/pim-engine/image-report-hook.ps1' }
 
-function Get-PimIuForeignEnvNames { <# PURE. LITERAL. Settings not PIM's own that the job may keep: the customer CA layer's (PIM-CustomerTrust.ps1). Everything else is
+function Get-PimIuForeignEnvNames { <# PURE. LITERAL. Settings not PIM's own that the job may keep: the customer CA layer's (PIM-CustomerTrust.ps1) and
+    the tool's own random start, IU_START_JITTER_SEC (1.2.4: not set = the tool's default, 0 = none). Everything else is
     removed -- IU_ARCHIVE_HOOK / IU_STEP_HOOK name files the tool would RUN. #>
-    return @('SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS') }
+    return @('SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'IU_START_JITTER_SEC') }
 
 function Get-PimIuToolVersion {
     <# The vendored tool's VERSION ('' when unreadable). #>
@@ -202,11 +207,27 @@ function Resolve-PimIuKeyReference {
     } catch {
         $kw = Protect-PimSkvText -Text (Get-PimIuFirstLine $_) -Values @($Key)
         $kh = $(if ($kw -match '(?i)\b40[13]\b|Forbidden|Unauthorized') { "the updater's identity needs $(Get-PimSkvOfficerRoleName) on that vault, given once by the Support app" } else { 'the next check tries again' })
+        # PRIVATE-NAME-CHECK-1: the vault's name is not known here = one record is missing in the customer's own zone; said with zone and record
+        if ("$kw" -match '(?i)name or service not known|no such host is known' -and (Get-Command Get-PimPrivateNameTask -ErrorAction SilentlyContinue)) { return (& $no "$(Get-PimPrivateNameTask -VaultName "$($ch.name)"); then the image update job is made by itself") }
         return (& $no "the install key could not be put in the install's own Key Vault ($kw) -- $kh")
     }
 }
 
 # ---- the job --------------------------------------------------------------------------------------------------------------------
+function Get-PimIuReportHook {
+    <# PURE. IMAGE-STATUS-15MIN-1 point 5: what the job asks the customer's switch with, itself, at every run -> $null | @{ path; server;
+       database }. The shared tool (from 1.2.5) then asks only that file and ignores IU_REPORT, which PIM therefore keeps 'off' always:
+       an older tool knows no such file, so it reports nothing (Invardia 2026-12-19). The store is not known this run (-Server /
+       -Database) = what the job has; not known at all = no file, no report. #>
+    param([AllowNull()][object]$Job, [AllowEmptyString()][string]$Server = '', [AllowEmptyString()][string]$Database = '')
+    $srv = "$Server".Trim(); $db = "$Database".Trim()
+    if (-not $srv -or -not $db) {
+        $have = @{}; foreach ($e in @(@(@($(if ($Job) { $Job.properties.template.containers })) | Where-Object { $_ })[0].env)) { if ($e) { $have["$($e.name)"] = "$($e.value)".Trim() } }
+        $srv = "$($have['PIM_SqlServer'])"; $db = "$($have['PIM_SqlDatabase'])"
+    }
+    if ($srv -notmatch '^[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})?\.database\.windows\.net$' -or $db -notmatch '^[A-Za-z0-9_-]{1,128}$') { return $null }
+    return @{ path = (Get-PimIuReportHookPath); server = $srv; database = $db }
+}
 function New-PimIuJobSpec {
     <#
       PURE. The job's ARM body, derived from the updater's job (-UpdaterJob, its ARM GET): the same environment, workload profile,
@@ -217,7 +238,7 @@ function New-PimIuJobSpec {
     #>
     param([Parameter(Mandatory)][object]$UpdaterJob, [Parameter(Mandatory)][hashtable]$Identity, [Parameter(Mandatory)][hashtable]$KeyReference,
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$MapJson,
-          [Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$Channel, [Parameter(Mandatory)][string]$RegistryName, [AllowEmptyString()][string]$AgentPool = '', [string]$JobName = (Get-PimIuDefaultJobName))
+          [Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$Channel, [Parameter(Mandatory)][string]$RegistryName, [AllowEmptyString()][string]$AgentPool = '', [AllowNull()][hashtable]$ReportHook = $null, [string]$JobName = (Get-PimIuDefaultJobName))
     $no = { param($why) return @{ ok = $false; reason = $why; resource = $null } }
     $props = $UpdaterJob.properties
     $envId = "$($props.environmentId)".Trim(); if (-not $envId) { $envId = "$($props.managedEnvironmentId)".Trim() }
@@ -238,6 +259,8 @@ function New-PimIuJobSpec {
     foreach ($p in @(@('IU_IMAGE_MAP', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($MapJson))), @('IU_STAGE', $Stage), @('IU_CHANNEL', $Channel), @('IU_SUBSCRIPTION', $SubscriptionId),
                      @('IU_RESOURCE_GROUP', $ResourceGroup), @('IU_SELF_JOB', $JobName), @('IU_REGISTRY', $RegistryName), @('IU_CLIENT_ID', "$($Identity.clientId)"))) { $iuEnv.Add([ordered]@{ name = $p[0]; value = "$($p[1])" }) }
     if ("$AgentPool".Trim()) { $iuEnv.Add([ordered]@{ name = 'IU_ACR_AGENT_POOL'; value = "$AgentPool".Trim() }) }
+    $iuEnv.Add([ordered]@{ name = 'IU_REPORT'; value = 'off' })   # always: the hook alone decides (Get-PimIuReportHook)
+    if ($ReportHook) { foreach ($p in @(@('IU_REPORT_HOOK', $ReportHook.path), @('PIM_SqlServer', $ReportHook.server), @('PIM_SqlDatabase', $ReportHook.database))) { $iuEnv.Add([ordered]@{ name = $p[0]; value = "$($p[1])" }) } }
     $iuEnv.Add([ordered]@{ name = 'IU_INSTALL_KEY'; secretRef = (Get-PimIuSecretName) })
     $config = [ordered]@{
         triggerType = 'Schedule'; replicaTimeout = 604800; replicaRetryLimit = 0
@@ -388,7 +411,9 @@ function Get-PimIuJobPatch {
         if ($tpl.PSObject.Properties['initContainers']) { $tpl.initContainers = @() }
         $bp['template'] = $tpl
     }
-    $explained = @('image', 'IU_IMAGE_DIGEST', 'IU_STAGE', 'IU_CHANNEL', 'IU_IMAGE_MAP', 'IU_ACR_AGENT_POOL', 'install key reference', 'registry pull')
+    # what the job asks the switch with: new on it, or no longer for it = PIM's own change; another value = somebody changed it
+    $ownMove = @(@(Get-PimIuReportEnvNames) + @('IU_REPORT') | Where-Object { -not "$($have[$_])" -or -not "$($want[$_])" })
+    $explained = @($ownMove) + @('image', 'IU_IMAGE_DIGEST', 'IU_STAGE', 'IU_CHANNEL', 'IU_IMAGE_MAP', 'IU_ACR_AGENT_POOL', 'install key reference', 'registry pull')
     return @{ changed = @($ch.ToArray()); body = $(if ($ch.Count) { $body } else { $null }); refused = $refused; waits = $waits; needs = $needs; corrected = @(@(if ($foreignImage) { "image $($c0Image)" }) + @(@($ch) | Where-Object { $_ -notin $explained } | Select-Object -Unique)) }
 }
 function Get-PimIuBusyReason {
@@ -429,7 +454,8 @@ function Get-PimIuUnfinished {
     <#
       PURE. Is the shared job in an unfinished step? -> @{ why ('' = no); stuck }. stuck = PIM has seen this very step (-Record, the
       stored imageUpdate record: phaseKey + phaseSinceUtc) for -Hours and no execution of the job runs now: nothing waits for it any
-      more. Executions that cannot be read ($null), or a record that does not say since when = not stuck (keep waiting).
+      more. A PROOF has no limit of its own (shared tool 1.2.5: 30 hours per image group, one after another): it is stuck only when, on
+      top of that, no run of the job has succeeded for -Hours -- a run that goes on waiting for the proof ends well. Executions that cannot be read ($null), or a record that does not say since when = not stuck (keep waiting).
     #>
     param([AllowNull()][object]$Job, [AllowNull()][object[]]$Executions, [AllowNull()][object]$Record, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Hours = 24)
     $k = Get-PimIuPhaseKey -Job $Job
@@ -438,7 +464,11 @@ function Get-PimIuUnfinished {
     if ($null -eq $Executions -or (Get-PimIuBusyReason -Job ([pscustomobject]@{ tags = $null }) -Executions $Executions -NowUtc $NowUtc)) { return $o }
     if ($Record -and "$($Record.phaseKey)" -ceq $k) {
         $since = ConvertTo-PimIuUtc -Value $Record.phaseSinceUtc
-        if ($since -and ($NowUtc.ToUniversalTime() - $since).TotalHours -ge $Hours) { $o.stuck = $true }
+        $o.stuck = [bool]($since -and ($NowUtc.ToUniversalTime() - $since).TotalHours -ge $Hours)
+        if ($o.stuck -and ($k -split '\|')[0] -eq 'proving') {
+            $good = @($Executions | Where-Object { $_ -and "$($_.properties.status)" -eq 'Succeeded' } | ForEach-Object { ConvertTo-PimIuUtc -Value $_.properties.startTime } | Where-Object { $_ -and ($NowUtc.ToUniversalTime() - $_).TotalHours -lt $Hours })
+            if ($good.Count) { $o.stuck = $false }
+        }
     }
     return $o
 }
@@ -536,9 +566,28 @@ function Remove-PimIuCopiedKey {
 # ---- IU-SELF-PUTBACK-1: the job's OWN image (shared tool 1.1.0, IMAGE-JOB-SELF-SWAP-1) ---------------------------------------------
 # From tool 1.1.0 the job swaps its OWN image last, after every other resource was swapped and proven; its next execution checks
 # itself first and rolls itself back when it can. When it cannot, the PRODUCT's updater puts it back on the released image: the
-# fallback below. The tool's own record of it is the tag invardia-iu-self "<seq>|<state>|<time>[|<base repo>|<built>]".
+# fallback below. The tool's own record of it is the tag invardia-iu-self "<seq>|<state>|<time>[|...]": read by position, whatever follows (1.2.3 adds a short digest mark).
 function Get-PimIuSelfTagNames { <# PURE. LITERAL. The shared tool's own tags of its self-swap ($script:IuTag Self / SelfWarn / Seq). #>
     return [ordered]@{ self = 'invardia-iu-self'; warn = 'invardia-iu-selfwarn'; seq = 'invardia-iu-seq' } }
+
+function Get-PimIuPutBackTag { <# PURE. LITERAL. PUT-BACK-FINISH-1: PIM's OWN tag on the job: the image that broke it, written with the 'back' record BEFORE the
+    released image goes on (Get-PimIuImageMark). While the job still runs exactly that image the put-back has not landed: the next check finishes it. #> return 'pim-iu-putback' }
+function Get-PimIuImageMark {
+    <# PURE. A short fingerprint of an image reference (16 hex of its SHA-256), for a tag: no digest ever stands in a tag
+       (Set-PimIuResourceTags refuses one). '' for no image. #>
+    param([AllowNull()][AllowEmptyString()][string]$Image)
+    $i = "$Image".Trim(); if (-not $i) { return '' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($i))[0..7] | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+}
+
+function Test-PimIuPutBackMark {
+    <# PURE. Does PIM's own tag name -Image as the one that broke the job in set -Seq? "<set>-<mark>" (BUG-IU-PUTBACK-MARK-1: the mark of
+       one set says nothing about a later one, where the same image may be the good one); "<mark>" alone = written by 3.1.101, any set. #>
+    param([AllowNull()][object]$Job, [AllowEmptyString()][string]$Image, [long]$Seq)
+    $v = Get-PimIuTagValue -Tags $(if ($Job) { $Job.tags }) -Name (Get-PimIuPutBackTag); $m = Get-PimIuImageMark -Image $Image
+    return [bool]($v -and $m -and ($v -ceq "$Seq-$m" -or $v -ceq $m))
+}
 
 function ConvertFrom-PimIuSelfTag {
     <# PURE. invardia-iu-self -> @{ seq; state } or $null (none / malformed); the same shape the tool reads (ConvertFrom-IuSelfTag). #>
@@ -573,13 +622,16 @@ function Get-PimIuPutBack {
         * no execution of the job runs (an image write never cancels one -- the owner rule), its executions were read, and no write
           of the job is pending (its provisioningState is not in progress);
         * the job's own record (invardia-iu-self) says 'broken' (its new image failed its self-check and it could not put itself
-          back), OR its last -Failures (3) finished executions on the image it runs now -- since that change -- all failed;
+          back), OR it says 'swapped' (its new image has not passed its self-check yet) and its last -Failures (3) finished
+          executions on the image it runs now -- since that change -- all failed, OR a put-back of PIM has not landed: it still runs
+          the very image PIM wrote down as the one that broke it (Get-PimIuPutBackTag). Any other record ('ok', 'failed', 'back',
+          none) = not put back (BUG-IU-PUTBACK-ANY-1, Invardia ruling 2026-12-18); three failed runs are then in failing;
         * -ReleasedImage (by digest) is given and the job does not already run it. Not given = the trigger is checked alone (the
           caller reads the released image only then).
       seq = the set the tool's 'back' record is written for: its own record's, else the job's invardia-iu-seq, else 0.
     #>
     param([AllowNull()][object]$Job, [AllowNull()][object[]]$Executions, [AllowEmptyString()][string]$ReleasedImage = '', [int]$Failures = 3, [datetime]$NowUtc = [datetime]::UtcNow)
-    $o = @{ go = $false; trigger = $false; why = ''; seq = 0L; failures = 0 }
+    $o = @{ go = $false; trigger = $false; why = ''; seq = 0L; failures = 0; failing = ''; pending = ''; allFailed = $false }
     if (-not $Job) { $o.why = 'there is no job'; return $o }
     $tn = Get-PimIuSelfTagNames
     $rec = ConvertFrom-PimIuSelfTag -Value (Get-PimIuTagValue -Tags $Job.tags -Name $tn.self)
@@ -589,7 +641,7 @@ function Get-PimIuPutBack {
     $run = Get-PimIuBusyReason -Job ([pscustomobject]@{ tags = $null }) -Executions $Executions -NowUtc $NowUtc
     if ($run) { $o.why = $run; return $o }
     $ps = "$($Job.properties.provisioningState)".Trim()
-    if ($ps -and $ps -notin 'Succeeded', 'Failed', 'Canceled') { $o.why = "a write of the job is still pending ($ps)"; return $o }
+    if ($ps -and $ps -notin 'Succeeded', 'Failed', 'Canceled') { $o.why = "a write of the job is still pending ($ps)"; if ($rec -and $rec.state -in 'broken', 'back', 'swapped') { $o.pending = $o.why }; return $o }
     $img = Get-PimIuJobImage -Job $Job
     if (-not $img) { $o.why = 'its image could not be read'; return $o }
     # its finished executions on the image it runs NOW (= since that change), newest first
@@ -597,10 +649,13 @@ function Get-PimIuPutBack {
     $onIt = @(@($Executions | Where-Object { $_ -and "$($_.properties.status)" -notin 'Running', 'Processing' -and @(@($_.properties.template.containers) | Where-Object { $_ -and "$($_.image)".Trim() -ceq $img }).Count }) | Sort-Object -Property @{ Expression = { & $at $_ } } -Descending | Select-Object -First $Failures)
     $bad = @($onIt | Where-Object { "$($_.properties.status)" -in 'Failed', 'Degraded' })
     $o.failures = $bad.Count
-    $failed = ($onIt.Count -ge $Failures -and $bad.Count -eq $onIt.Count)
+    $failed = ($onIt.Count -ge $Failures -and $bad.Count -eq $onIt.Count); $o.allFailed = $failed
     $broken = ($rec -and $rec.state -eq 'broken')
-    if (-not $broken -and -not $failed) { $o.why = 'its own image is not broken and fewer than ' + $Failures + ' executions in a row failed on it'; return $o }
-    $o.why = $(if ($broken) { 'its own new image failed its self-check and it could not put itself back' } else { "its last $Failures executions on its own image failed" })
+    $open = [bool]($rec -and $rec.state -eq 'back' -and (Test-PimIuPutBackMark -Job $Job -Image $img -Seq $rec.seq))
+    # BUG-IU-PUTBACK-ANY-1 (Invardia ruling 2026-12-18): the failed runs count only while the new image is unproven -- but they are SAID
+    if ($failed -and -not $broken -and -not $open -and -not ($rec -and $rec.state -eq 'swapped')) { $o.failing = "its last $Failures runs failed"; $o.why = "$($o.failing), but its record does not say that its own image broke"; return $o }
+    if (-not $broken -and -not $failed -and -not $open) { $o.why = 'its own image is not broken and fewer than ' + $Failures + ' executions in a row failed on it'; return $o }
+    $o.why = $(if ($broken) { 'its own new image failed its self-check and it could not put itself back' } elseif ($open) { 'an earlier put-back did not land, it still runs the image that broke it' } else { "its last $Failures executions on its own image failed" })
     $o.trigger = $true
     if ("$ReleasedImage".Trim()) {
         $rd = if ("$ReleasedImage" -match '@(sha256:[0-9a-fA-F]{64})$') { $Matches[1].ToLowerInvariant() } else { '' }
@@ -616,14 +671,17 @@ function Test-PimIuSelfHold {
     <# PURE. IU-SELF-PUTBACK-1: does the job keep the image it was put back on (by itself or by the updater), instead of following
        the Manager's image? While its own record says 'broken' or 'back' and it was made / moved for the code that runs (-Code;
        not known = held): the Manager then runs the very image that broke the job. A new code version, or a newer set that moves
-       it again (its record is then 'swapped' / 'ok'), ends the hold. #>
-    param([AllowNull()][object]$Job, [AllowEmptyString()][string]$Code = '')
+       it again (its record is then 'swapped' / 'ok'), ends the hold. No code version tag on the job = not held: nothing says it
+       was made for this code, and a hold would keep it off every new release (BUG-IU-HOLD-NOTAG-1) -- except from the very image
+       PIM wrote down as the one that broke it (-Want, Get-PimIuPutBackTag): never back onto that one. #>
+    param([AllowNull()][object]$Job, [AllowEmptyString()][string]$Code = '', [AllowEmptyString()][string]$Want = '')
     if (-not $Job) { return $false }
     $rec = ConvertFrom-PimIuSelfTag -Value (Get-PimIuTagValue -Tags $Job.tags -Name (Get-PimIuSelfTagNames).self)
     if (-not $rec -or $rec.state -notin 'broken', 'back') { return $false }
     $c = ConvertTo-PimIuCodeVersion -Value $Code
     $jc = Get-PimIuTagValue -Tags $Job.tags -Name (Get-PimIuTagNames).code
-    return (-not $c -or -not $jc -or $jc -ceq $c)
+    if (-not $c -or ($jc -and $jc -ceq $c)) { return $true }
+    return [bool](-not $jc -and "$Want".Trim() -and (Test-PimIuPutBackMark -Job $Job -Image $Want -Seq $rec.seq))
 }
 
 function Invoke-PimIuConverge {
@@ -634,23 +692,24 @@ function Invoke-PimIuConverge {
         -Manager        the Manager app as read; -ManagerImage its image now; -RunningCode the code it runs
         -Image          the image the job shall run (default: the Manager's)
         -Record         the stored imageUpdate record (since when the job is in its step); -CodeUnread: what proves the code was not readable
+        -SqlServer, -SqlDatabase   the store, so that the job can ask the customer's report switch itself (Get-PimIuReportHook)
         -KeyState       'present' (-Key) | 'none' (this install has no key, or said no) | 'unknown' (the store was not read)
       -> @{ state (ok | changed | waiting | none | removed | error); detail (one line, no value); lines[]; job (as last read);
             corrected[] (what somebody changed, put right now); refused (what could not be put right, and why);
             waits[] (settings that wait for its running step); tagsOk } -- tagsOk = every resource's code version tag is right now. The shared job builds the code that tag names, so
       the updater keeps its mid-roll marker (the shared job waits) until it is. putBack = the released image (by digest) the job
       was put back on this run (IU-SELF-PUTBACK-1, Get-PimIuPutBack), else ''. -ResolveDigest: an image by tag -> its digest
-      (the install's registry; a seam for the tests).
+      (the install's registry; a seam for the tests). held = why it keeps another image than the install's on purpose, else ''.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$UpdaterJobName,
           [Parameter(Mandatory)][AllowEmptyString()][string]$ManagerImage, [AllowEmptyString()][string]$RunningCode = '', [AllowEmptyString()][string]$Image = '',
           [AllowEmptyString()][string]$Ring = '', [AllowEmptyString()][string]$Source = '', [ValidateSet('present', 'none', 'unknown')][string]$KeyState = 'unknown', [AllowEmptyString()][string]$Key = '',
           [AllowEmptyString()][string]$AgentPool = '', [Parameter(Mandatory)][scriptblock]$Kv, [AllowEmptyString()][string]$BaseMapText = (Get-PimIuBaseMapText),
-          [AllowNull()][object]$Record = $null, [switch]$CodeUnread, [datetime]$NowUtc = [datetime]::UtcNow, [int[]]$Waits = @(20, 20, 20), [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
+          [AllowNull()][object]$Record = $null, [switch]$CodeUnread, [AllowEmptyString()][string]$SqlServer = '', [AllowEmptyString()][string]$SqlDatabase = '', [datetime]$NowUtc = [datetime]::UtcNow, [int[]]$Waits = @(20, 20, 20), [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
           [scriptblock]$ResolveDigest = { param($i) if (-not (Get-Command Resolve-PimRegistryImage -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-RunningImages.ps1') }; "$((Resolve-PimRegistryImage -Image $i).digest)" })
     $jn = Get-PimIuDefaultJobName
     $L = [System.Collections.Generic.List[object]]::new()
-    $res = [ordered]@{ state = 'error'; detail = ''; lines = @(); job = $null; tagsOk = $false; corrected = @(); refused = ''; waits = @(); putBack = '' }
+    $res = [ordered]@{ state = 'error'; detail = ''; lines = @(); job = $null; tagsOk = $false; corrected = @(); refused = ''; waits = @(); putBack = ''; held = ''; lastRun = $null }
     $say = { param($text, $level = 'info') $L.Add([pscustomobject]@{ text = $text; level = $level }) }
     $end = { param($state, $detail, $level = 'info') $res.state = $state; $res.detail = $detail; & $say "$jn`: $detail" $level; $res.lines = $L.ToArray(); return [pscustomobject]$res }   # an ARRAY: @() around a New-Object List[object] throws in the caller (PS-LIST-1)
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"; $jp = "$rg/providers/Microsoft.App/jobs/$jn"; $api = $script:PimAcaApi
@@ -665,8 +724,9 @@ function Invoke-PimIuConverge {
         $res.job = $cur
         # ---- the tags: written whether or not the job can be made (the job reads them from its first run)
         $ex = $null; if ($cur) { try { $ex = @(Invoke-PimArm -Method GET -Path "$jp/executions" -ApiVersion $api -All | Where-Object { $_ }) } catch { $ex = $null } }
+        $res.lastRun = Get-PimIuLastRun -Executions $ex -NowUtc $NowUtc
         $unf = Get-PimIuUnfinished -Job $cur -Executions $ex -Record $Record -NowUtc $NowUtc
-        if ($unf.stuck) { & $say "$($unf.why) for more than 24 hours and it does not run -- not waited for any more" 'warn' }
+        if ($unf.stuck) { & $say "$($unf.why) for too long and it does not run -- not waited for any more" 'warn' }
         # the job's OWN code tag is the code it was made / moved for (Get-PimIuBusyReason reads it): written only below, never by the plan
         $tp = Get-PimIuTagPlan -Resources @($rows | Where-Object { -not ($_.kind -eq 'job' -and $_.name -ieq $jn) }) -ManagerImage $ManagerImage -ManagerCode $code -Leave:([bool]($unf.why -and -not $unf.stuck)) -KeepUnproven:$CodeUnread
         if (@($tp.left).Count) { & $say "the code version tag of $(@($tp.left) -join ', ') is left as it is -- $(if ($unf.why -and -not $unf.stuck) { $unf.why } else { 'what proves the code could not be read' }); the next check looks again" }
@@ -737,13 +797,15 @@ function Invoke-PimIuConverge {
         #      on it failed -> the RELEASED image, by digest. Its 'back' record is written FIRST (a failed write = no image write): the
         #      tool then never moves itself again on that set and skips its self-check. Never while an execution runs or a write of
         #      the job is pending; never when it runs the released image already (Get-PimIuPutBack).
-        $putBack = ''
+        $putBack = ''; $pbOpen = ''   # pbOpen: what is still wrong with the job -- the check then never ends as "ok" (review D7)
         if ($cur) {
             $pb = Get-PimIuPutBack -Job $cur -Executions $ex -NowUtc $NowUtc
+            if ($pb.failing) { $pbOpen = "$($pb.failing) -- its record does not say that its image broke, so it is not put back; its run log says why" }
             if ($pb.trigger) {
                 $relRef = Get-PimIuReleasedRef -ManagerImage $ManagerImage -Code $code; $relDg = ''; $relErr = ''
                 if ($relRef) { try { $relDg = "$(& $ResolveDigest $relRef)".Trim().ToLowerInvariant() } catch { $relErr = Get-PimIuFirstLine $_ } }
                 if ($relDg -notmatch '^sha256:[0-9a-f]{64}$') {
+                    $pbOpen = "$($pb.why); it must be put back on the released image, which could not be read"
                     & $say "$jn`: $($pb.why) -- NOT put back: the released image $(if ($relRef) { "$code could not be read in the registry$(if ($relErr) { " ($relErr)" })" } else { 'is not known (the code that runs is not proven)' }); the next check tries again" 'warn'
                 } else {
                     $relImg = "$(Get-PimAcaImageRepo -Image $relRef)@$relDg"
@@ -751,17 +813,19 @@ function Invoke-PimIuConverge {
                     if ($pb.go) {
                         $stn = Get-PimIuSelfTagNames
                         $bt = Set-PimIuResourceTags -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind job -Name $jn -Waits $Waits -Sleep $Sleep -Tags ([ordered]@{
+                                (Get-PimIuPutBackTag) = "$($pb.seq)-$(Get-PimIuImageMark -Image (Get-PimIuJobImage -Job $cur))"
                                 ($stn.self) = "$($pb.seq)|back|$($NowUtc.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture))"
-                                ($stn.warn) = "$($pb.why) - the product updater put it back on its released image $code; moved again with the next set" })
-                        if (-not $bt.ok) { & $say "$jn`: $($pb.why) -- NOT put back: its record could not be written first ($($bt.detail)); the next check tries again" 'warn' }
+                                ($stn.warn) = "$(if ($pb.why -like 'an earlier put-back*') { 'its own new image broke' } else { $pb.why }) - the product updater put it back on its released image $code; moved again with the next set" })
+                        if (-not $bt.ok) { $pbOpen = "$($pb.why); it must be put back, but its record could not be written"; & $say "$jn`: $($pb.why) -- NOT put back: its record could not be written first ($($bt.detail)); the next check tries again" 'warn' }
                         else { $putBack = $relImg; $want = $relImg; $busy = ''; $defer = @() }
                     }
+                    elseif ($pb.allFailed) { $pbOpen = "its last 3 runs failed and it already runs the released image $code, so there is nothing to put back; its run log says why" }
                 }
             }
             # the image it was put back on stays while the Manager runs the very image that broke it (Test-PimIuSelfHold)
-            if (-not $putBack -and $defer -notcontains 'image' -and (Test-PimIuSelfHold -Job $cur -Code $code)) {
+            if (-not $putBack -and $defer -notcontains 'image' -and (Test-PimIuSelfHold -Job $cur -Code $code -Want $want)) {
                 $defer = @(@($defer) + @('image'))
-                if ((Get-PimIuJobImage -Job $cur) -cne $want) { & $say "$jn`: keeps the image it was put back on (its own new image broke) -- it moves again with a newer set or code version" }
+                if ((Get-PimIuJobImage -Job $cur) -cne $want) { $res.held = 'its own newer image broke'; & $say "$jn`: keeps the image it was put back on (its own new image broke) -- it moves again with a newer set or code version" }
             }
         }
         $kr = Resolve-PimIuKeyReference -UpdaterJob $upd -IdentityId $id.resourceId -Key "$Key".Trim() -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kv $Kv -Sleep $Sleep
@@ -772,7 +836,7 @@ function Invoke-PimIuConverge {
             if ("$($cs0.keyVaultUrl)" -and "$($cs0.identity)") { $krWhy = "$($kr.reason)"; $kr = @{ ok = $true; url = "$($cs0.keyVaultUrl)"; identity = "$($cs0.identity)"; reason = '' } }
         }
         if (-not $kr.ok) { return (& $end 'none' "not set up -- $($kr.reason)" 'warn') }
-        $spec = New-PimIuJobSpec -UpdaterJob $upd -Identity $id -KeyReference $kr -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Image $want -MapJson $map.json -Stage $stage -Channel $channel -RegistryName "$($reg.name)" -AgentPool $AgentPool
+        $spec = New-PimIuJobSpec -ReportHook (Get-PimIuReportHook -Job $cur -Server $SqlServer -Database $SqlDatabase) -UpdaterJob $upd -Identity $id -KeyReference $kr -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Image $want -MapJson $map.json -Stage $stage -Channel $channel -RegistryName "$($reg.name)" -AgentPool $AgentPool
         if (-not $spec.ok) { return (& $end 'none' "not set up -- $($spec.reason)" 'warn') }
         # ---- make it, or put right what differs
         if (-not $cur) {
@@ -803,8 +867,10 @@ function Invoke-PimIuConverge {
         }
         if (-not $what.Count) {
             if ($res.refused) { return (& $end 'error' "not put right -- $($res.refused)" 'warn') }
+            if ($pbOpen) { return (& $end 'error' $pbOpen 'warn') }   # before the wait: an unfinished step never hides it
             if ($busy) { return (& $end 'waiting' "not moved now -- $busy$(if (@($res.waits).Count) { " (waits: $(@($res.waits) -join ', '))" }); the next check looks again") }
-            return (& $end 'ok' "as set ($stage), on the image the install runs")
+            if ($cur -and $pb.pending) { return (& $end 'waiting' "not checked to the end -- $($pb.pending); the next check looks again") }
+            return (& $end 'ok' "as set ($stage), $(if ($res.held) { 'on the image it was put back on' } else { 'on the image the install runs' })")
         }
         $back = Invoke-PimArm -Method GET -Path $jp -ApiVersion $api
         $res.job = $back
@@ -814,6 +880,7 @@ function Invoke-PimIuConverge {
         if ($putBack) { $res.putBack = $putBack; & $say "$jn`: $($pb.why) -- put back on the released image $code by its digest (read back); no execution was stopped" 'changed' }
         if ("$trustPem".Trim() -and (Read-PimIuTrustValue -JobPath $jp -ApiVersion $api) -cne $trustPem) { return (& $end 'error' "$($what -join ', ') written but the customer's certificate does not read back as it was -- the updater's certificate step puts it back on its next run" 'warn') }
         if ($res.refused) { return (& $end 'error' "put right: $($what -join ', '); NOT put right -- $($res.refused)" 'warn') }
+        if ($pbOpen -and -not ($pb.failing -and $what -contains 'image')) { return (& $end 'error' "put right: $($what -join ', '); $pbOpen" 'warn') }   # the failed runs were the old image's
         return (& $end 'changed' "$(if ($cur) { "put right: $($what -join ', ')$(if (@($res.waits).Count) { "; waits for its running step: $(@($res.waits) -join ', ')" })" } else { 'made: every 15 minutes' }) ($stage, as id-pim-updater) -- read back" 'changed')
     } catch {
         return (& $end 'error' "not checked to the end ($(Protect-PimSkvText -Text (Get-PimIuFirstLine $_) -Values @($Key))) -- the next run tries again" 'warn')
@@ -831,11 +898,12 @@ function Get-PimIuHeartbeat {
     param([AllowNull()][object]$Job, [AllowEmptyString()][string]$Key = '', [AllowEmptyCollection()][object[]]$Existing = @(), [string]$ToolPath = (Join-Path (Get-PimIuVendorPath) 'Invoke-SharedImageUpdate.ps1'))
     $script:PimIuBaseWhy = ''
     if (-not $Job -or -not "$($env:IDENTITY_ENDPOINT)") { return $null }
-    $names = @((Get-PimIuEnvNames) + @('IU_ARCHIVE_HOOK', 'IU_STEP_HOOK', 'IU_INSTALL_KEY_SECRET', 'IU_INVARDIA_URL', 'IU_HARD_STOP_MINUTES'))
+    $own = @(Get-PimIuEnvNames | Where-Object { $_ -notin (Get-PimIuReportEnvNames) })   # this process keeps its own store; the hook is never run here
+    $names = @($own + @('IU_REPORT_HOOK', 'IU_ARCHIVE_HOOK', 'IU_STEP_HOOK', 'IU_INSTALL_KEY_SECRET', 'IU_INVARDIA_URL', 'IU_HARD_STOP_MINUTES'))
     $saved = @{}; foreach ($k in $names) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
     try {
         foreach ($k in $names) { [Environment]::SetEnvironmentVariable($k, $null) }
-        foreach ($e in @(@($Job.properties.template.containers)[0].env)) { if ($e -and (Get-PimIuEnvNames) -ccontains "$($e.name)" -and "$($e.value)") { [Environment]::SetEnvironmentVariable("$($e.name)", "$($e.value)") } }
+        foreach ($e in @(@($Job.properties.template.containers)[0].env)) { if ($e -and $own -ccontains "$($e.name)" -and "$($e.value)") { [Environment]::SetEnvironmentVariable("$($e.name)", "$($e.value)") } }
         if ("$Key".Trim()) { [Environment]::SetEnvironmentVariable('IU_INSTALL_KEY', "$Key".Trim()) }
         . $ToolPath -Library
         [void](Initialize-IuConfig)
@@ -868,6 +936,17 @@ function Merge-PimIuImageBase {
         $c
     })
 }
+function Get-PimIuLastRun {
+    <# PURE. IMAGE-JOB-SHOWN-1: the job's newest execution (-Executions, as read) -> @{ startedUtc; status running | ok | failed }, or $null
+       (none, or not read: never a guess). #>
+    param([AllowNull()][object[]]$Executions, [datetime]$NowUtc = [datetime]::UtcNow)
+    $n = @(@($Executions) | Where-Object { $_ -and (ConvertTo-PimIuUtc -Value $_.properties.startTime) } | Sort-Object -Property @{ Expression = { ConvertTo-PimIuUtc -Value $_.properties.startTime } } -Descending)[0]
+    if (-not $n) { return $null }
+    $st = switch ("$($n.properties.status)") { 'Succeeded' { 'ok' } { $_ -in 'Running', 'Processing' } { 'running' } { $_ -in 'Failed', 'Degraded' } { 'failed' } default { '' } }
+    if (-not $st) { return $null }
+    return [ordered]@{ startedUtc = (ConvertTo-PimIuUtc -Value $n.properties.startTime).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture); status = $st; readUtc = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+}
+
 function ConvertTo-PimIuStateRecord {
     <#
       PURE. UpdateState.imageUpdate: the shared job's own fields (-Heartbeat, Get-IuHeartbeat's answer) under Invardia's names,
@@ -879,7 +958,7 @@ function ConvertTo-PimIuStateRecord {
     #>
     param([AllowNull()][object]$Heartbeat, [AllowEmptyString()][string]$StateKey = '', [AllowEmptyString()][string]$Note = '', [datetime]$NowUtc = [datetime]::UtcNow,
           [AllowEmptyCollection()][string[]]$Corrected = @(), [AllowNull()][object]$Previous = $null, [AllowEmptyString()][string]$Refused = '',
-          [AllowEmptyCollection()][string[]]$Waits = @(), [AllowEmptyString()][string]$PhaseKey = '')
+          [AllowEmptyCollection()][string[]]$Waits = @(), [AllowEmptyString()][string]$PhaseKey = '', [AllowNull()][object]$LastRun = $null)
     $o = [ordered]@{ key = $StateKey; readUtc = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
     foreach ($k in 'imageUpdatePhase', 'imageUpdateResult', 'imageUpdateSequence', 'imageUpdateError', 'imageUpdateWarning', 'imageUpdateTool') {
         $v = if ($Heartbeat -is [System.Collections.IDictionary]) { $Heartbeat[$k] } elseif ($Heartbeat) { $Heartbeat.$k } else { $null }
@@ -905,6 +984,7 @@ function ConvertTo-PimIuStateRecord {
         if (-not $ps) { $ps = $NowUtc.ToUniversalTime() }
         $o['phaseKey'] = $PhaseKey; $o['phaseSinceUtc'] = $ps.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
     }
+    if ($LastRun) { $o['lastRun'] = $LastRun }   # IMAGE-JOB-SHOWN-1: for PIM's own page only, never in the heartbeat
     if ($Refused) { $o['refused'] = $Refused; $o['imageUpdateWarning'] = (@("the image update job could not be put right: $Refused", "$($o['imageUpdateWarning'])") | Where-Object { $_ }) -join ' | ' }
     if ($o.Contains('imageUpdateWarning')) { $o['imageUpdateWarning'] = Format-PimIuStatusFirst -Text "$($o['imageUpdateWarning'])" }
     return $o
@@ -915,6 +995,13 @@ function Format-PimIuStatusFirst {
        HTTP status at the end of a long reason was never seen. Every HTTP status the text names ('HTTP 403', in order, each once) goes
        FIRST: 'HTTP 403: <text>'. A text that already starts with them, or names none, is returned as it is. #>
     param([AllowEmptyString()][string]$Text = '')
+    # PRIVATE-NAME-CHECK-1: the fixed words Invardia matches go before everything else, once
+    $dns = [regex]::Match("$Text", 'private DNS record missing: \S+ \S+')
+    if ($dns.Success) {
+        if ($dns.Index -eq 0) { return "$Text" }
+        $rest = ("$Text".Remove($dns.Index, $dns.Length) -replace '\s+--\s+--\s+', ' -- ').Trim()
+        return "$($dns.Value) -- $rest"
+    }
     $codes = @([regex]::Matches("$Text", '(?i)\bHTTP\s*:?\s*([1-5]\d\d)\b') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
     if (-not $codes.Count) { return "$Text" }
     $head = (@($codes | ForEach-Object { "HTTP $_" }) -join ', ')
@@ -924,8 +1011,8 @@ function Format-PimIuStatusFirst {
 
 function Get-PimIuStateKey {
     <# PURE. What the heartbeat says about the job, as one string: its phase, result and set (its own tags), or why there is none. #>
-    param([AllowNull()][object]$Job, [AllowEmptyString()][string]$Note = '')
-    if (-not $Job) { return "none|$Note" }
+    param([AllowNull()][object]$Job, [AllowEmptyString()][string]$Note = '', [bool]$Unread = $false)
+    if (-not $Job) { return "$(if ($Unread) { 'unread' } else { 'none' })|$Note" }   # unread = the check could not read it: never "there is none"
     $k = (@('phase', 'result', 'seq', 'open' | ForEach-Object { Get-PimIuTagValue -Tags $Job.tags -Name "invardia-iu-$_" }) -join '|')
     if ($Note) { $k += "|note|$Note" }   # a note while the job stands (it waits, it could not be checked) is a change of state too
     return $k

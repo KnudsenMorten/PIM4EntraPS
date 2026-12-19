@@ -246,29 +246,62 @@ function Get-PimGroupOwnersDefinedGroupNames {
     return $set
 }
 
+function Read-PimDefinedGroupOwners {
+    <#
+      OWNERS-READ-1 (3.1.102). The directory owners of the groups -Names (the groups PIM's own definitions name) and of no other group:
+      first the group ids (the run's own group list, else one lookup by name), then each group's owners, ids only, in batches.
+      No name = no read. Until 3.1.101 every group of the tenant was loaded with its complete owner objects and dropped afterwards: at a
+      customer with 4,000 groups, none of them PIM's, the engine ran out of 4 GiB on it.
+      THROWS when any read fails: a short list must never look like "no owners" (the callers then leave the scope NOT CHECKED). A group
+      that is gone (404) has no owners; one that does not exist yet is simply not there. Two groups of one name: both are read, as before.
+      -> rows { GroupName (as it is in the tenant); groupId; OwnerId; ODataType }.
+    #>
+    param([AllowEmptyCollection()][string[]]$Names = @())
+    $want = @($Names | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+    if (-not $want.Count) { return @() }
+    $read = {
+        param([string[]]$Paths)
+        if (-not $Paths.Count) { return @() }
+        if ((Get-Command Invoke-PimGraphBatchGet -ErrorAction SilentlyContinue) -and (Test-PimGraphBatchReadsEnabled)) { $rs = Invoke-PimGraphBatchGet -Paths $Paths; return $rs }   # it returns its list in ONE piece: never @() around the call
+        foreach ($x in $Paths) { try { [pscustomobject]@{ path = $x; ok = $true; status = 200; items = @(Invoke-PimGraph -Path $x -All); error = $null } } catch { [pscustomobject]@{ path = $x; ok = $false; status = 0; items = @(); error = "$($_.Exception.Message)" } } }
+    }
+    $byName = @{}; foreach ($g in @($Global:Groups_All_ID)) { if ($null -eq $g) { continue }; $k = "$($g.DisplayName)".ToLowerInvariant(); if (-not $k -or -not "$($g.Id)") { continue }; if (-not $byName.ContainsKey($k)) { $byName[$k] = @() }; if (@($byName[$k] | ForEach-Object id) -notcontains "$($g.Id)") { $byName[$k] += [pscustomobject]@{ id = "$($g.Id)"; name = "$($g.DisplayName)" } } }
+    $groups = [System.Collections.Generic.List[object]]::new(); $ask = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in $want) { if ($byName.ContainsKey($n.ToLowerInvariant())) { foreach ($g in $byName[$n.ToLowerInvariant()]) { $groups.Add($g) } } else { $ask.Add($n) } }
+    $found = @(& $read @($ask | ForEach-Object { "/groups?`$filter=displayName eq '$([uri]::EscapeDataString(($_ -replace "'", "''")))'&`$select=id,displayName" }))
+    for ($i = 0; $i -lt $ask.Count; $i++) {
+        $r = $(if ($i -lt $found.Count) { $found[$i] })
+        if ($null -eq $r -or -not $r.ok) { throw "the group '$($ask[$i])' could not be looked up ($($r.error))" }
+        foreach ($g in @($r.items | Where-Object { $_ -and "$($_.id)" })) { $groups.Add([pscustomobject]@{ id = "$($g.id)"; name = "$($g.displayName)" }) }
+    }
+    $gs = @($groups.ToArray()); if (-not $gs.Count) { return @() }
+    $own = @(& $read @($gs | ForEach-Object { "/groups/$($_.id)/owners?`$select=id" }))
+    if ($own.Count -ne $gs.Count) { throw "the owners of $($gs.Count) group(s) were asked for and $($own.Count) answer(s) came" }
+    for ($i = 0; $i -lt $gs.Count; $i++) {
+        $r = $own[$i]
+        if ($null -eq $r -or -not $r.ok) {
+            if ($r -and ("$($r.status)" -eq '404' -or "$($r.error)" -match '\b404\b|Request_ResourceNotFound')) { continue }
+            throw "the owners of the group '$($gs[$i].name)' could not be read ($($r.error))"
+        }
+        foreach ($o in @($r.items)) {
+            if (-not $o -or -not "$($o.id)") { continue }
+            [pscustomobject]@{ GroupName = $gs[$i].name; groupId = $gs[$i].id; OwnerId = "$($o.id)"; ODataType = $(if ($o.PSObject.Properties['@odata.type']) { "$($o.'@odata.type')" } else { '' }) }
+        }
+    }
+}
+
 function Get-PimGroupOwnersEligibleLive {
     <#
-      GetLive of the GroupOwners scope with GroupOwnersEligible ON. The SAME directory-owner read as before (every group,
-      $expand=owners, now with each owner's type), plus the PIM owner schedules of the groups the definitions name, merged
+      GetLive of the GroupOwners scope with GroupOwnersEligible ON. The directory owners of the defined groups
+      (Read-PimDefinedGroupOwners, with each owner's type), plus the PIM owner schedules of the groups the definitions name, merged
       into one row per group + owner (Merge-PimGroupOwnerLive). Then the migration plan is made and listed.
       FAIL CLOSED: either read failing = the scope is NOT CHECKED (__pimLiveReadError) -- a short read would hide a
       permanent owner, and an eligibility would be created for a planned move while the migration switch is off.
     #>
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $dir = New-Object System.Collections.Generic.List[object]
-    $definedNames = Get-PimGroupOwnersDefinedGroupNames   # owner 2026-11-04: never a group PIM does not define
-    try {
-        foreach ($grp in @(Invoke-PimGraph -Path "/groups?`$select=id,displayName&`$expand=owners" -All)) {
-            $gn = "$($grp.displayName)"; if (-not $gn) { continue }
-            if (-not $definedNames.ContainsKey($gn.ToLowerInvariant())) { continue }
-            foreach ($o in @($grp.owners)) {
-                if ($o -and $o.id) {
-                    $t = if ($o.PSObject.Properties['@odata.type']) { "$($o.'@odata.type')" } else { '' }
-                    $dir.Add([pscustomobject]@{ GroupName = $gn; groupId = "$($grp.id)"; OwnerId = "$($o.id)"; ODataType = $t })
-                }
-            }
-        }
-    } catch {
+    # owner 2026-11-04: never a group PIM does not define; OWNERS-READ-1: and no other group is even read
+    try { foreach ($o in @(Read-PimDefinedGroupOwners -Names @((Get-PimGroupOwnersDefinedGroupNames).Keys))) { $dir.Add($o) } } catch {
         $Ctx['__pimLiveReadError'] = "GroupOwners: the owners read failed ($($_.Exception.Message))"
         return @()
     }

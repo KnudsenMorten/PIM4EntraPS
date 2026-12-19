@@ -59,6 +59,29 @@ function Test-PimKeyVaultMadeByPim {
     return ("$($t['product'])" -ceq 'pim-manager' -and "$($t['purpose'])" -ceq 'pim-secrets')
 }
 
+function Get-PimPrivateNameState {
+    <# PRIVATE-NAME-CHECK-1. How a vault's name resolves from HERE (only meaningful inside the install's own network): private (its private
+       endpoint answers), public (no private zone is linked), unknown (the name does not exist here = a zone of this name IS linked and
+       lacks the record), unread (no answer at all). -Lookup { param($host) addresses } is the seam; it throws as .NET does. #>
+    param([Parameter(Mandatory)][string]$HostName, [scriptblock]$Lookup = { param($h) [System.Net.Dns]::GetHostAddresses($h) | ForEach-Object { "$_" } })
+    try { $a = @(& $Lookup $HostName | Where-Object { "$_".Trim() }) }
+    catch {
+        $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
+        if ("$($e.SocketErrorCode)" -in 'HostNotFound', 'NoData' -or "$($e.Message)" -match '(?i)name or service not known|no such host is known|name does not resolve') { return 'unknown' }
+        return 'unread'
+    }
+    if (-not $a.Count) { return 'unknown' }
+    if (@($a | Where-Object { "$_" -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|f[cd][0-9a-f]{2}:)' }).Count) { return 'private' }
+    return 'public'
+}
+
+function Get-PimPrivateNameTask {
+    <# PURE. The one sentence for the customer's network people: which zone needs which record. -Address: the endpoint's ('' = not read).
+       Its first words are FIXED, "private DNS record missing: <zone> <record name>": Invardia matches them (agreed 2026-12-19). #>
+    param([Parameter(Mandatory)][string]$VaultName, [AllowEmptyString()][string]$Address = '')
+    return "private DNS record missing: $script:PimKvRule11Zone $VaultName -- CUSTOMER TASK: the zone $script:PimKvRule11Zone that your network uses needs one A record: $VaultName$(if ("$Address".Trim()) { " -> $("$Address".Trim())" } else { ' -> the private address of its endpoint' })"
+}
+
 function Invoke-PimKeyVaultRule11 {
     <#
       THIN. -VaultId /subscriptions/../resourceGroups/../providers/Microsoft.KeyVault/vaults/<name>; -SqlServerName the install's
@@ -74,9 +97,11 @@ function Invoke-PimKeyVaultRule11 {
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId, [string]$SqlServerName = '',
           [scriptblock]$Sleep, [int]$ReadBackTries = 6,
           # the caller made this vault in this very run: whatever it came with (a vault back from its deleted state) gets the shape
-          [switch]$Made, [switch]$Proven)
+          [switch]$Made, [switch]$Proven,
+          # PRIVATE-NAME-CHECK-1: { param($host) private | public | unknown | unread } -- only a caller that runs INSIDE the install's network
+          [AllowNull()][scriptblock]$NameState = $null)
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
-    $res = @{ ok = $false; changed = $false; notOwn = $false; reason = ''; customerTask = ''; lines = [System.Collections.Generic.List[object]]::new() }   # never New-Object: both callers read @($r.lines), which throws on that (PS-LIST-1)
+    $res = @{ ok = $false; changed = $false; notOwn = $false; reason = ''; customerTask = ''; missingRecord = $null; lines = [System.Collections.Generic.List[object]]::new() }   # never New-Object: both callers read @($r.lines), which throws on that (PS-LIST-1)
     $add = { param($lvl, $t) $res.lines.Add(@{ level = $lvl; text = $t }) | Out-Null; if ($lvl -eq 'changed') { $res.changed = $true } }
     $vid = "$VaultId".Trim().TrimEnd('/')
     $vName = ($vid -split '/')[-1]
@@ -145,6 +170,20 @@ function Invoke-PimKeyVaultRule11 {
         }
         $vnetId = ("$($pe.properties.subnet.id)".Trim() -replace '(?i)/subnets/[^/]+$', '')
 
+        # ---- 2b. PRIVATE-NAME-CHECK-1: the name as this network sees it decides whether a zone is needed at all. A network takes ONE zone of
+        #      a name: where the customer's own is linked, PIM makes no second one and no link -- it says which record is missing
+        $peAddr = { try { $ni = "$(@($pe.properties.networkInterfaces)[0].id)"; if ($ni) { $no = & $Arm 'GET' "$ni`?$script:PimKvNetApi" $null; "$(@($no.properties.ipConfigurations)[0].properties.privateIPAddress)".Trim() } } catch { '' } }
+        $noRecord = { $res.missingRecord = [ordered]@{ zone = $script:PimKvRule11Zone; record = $vName }; $res.customerTask = Get-PimPrivateNameTask -VaultName $vName -Address "$(& $peAddr)"; & $add 'warn' $res.customerTask; $res.ok = $true }
+        if ($NameState) {
+            $ns = "$(& $NameState "$vName.vault.azure.net")"
+            if ($ns -eq 'private') { & $add 'ok' "the name of $vName is known in this network (its private endpoint)"; $res.ok = $true; return $res }
+            if ($ns -notin 'public', 'unknown') { & $add 'warn' "whether the name of $vName is known in this network could not be read -- no zone, no link and no record is changed"; $res.ok = $true; return $res }
+            if ($ns -eq 'unknown' -and $vnetId) {
+                # unknown + PIM's own zone linked = only the registration is missing (made below); else the customer's zone lacks it
+                $mine = & $Arm 'GET' "$rg/providers/Microsoft.Network/privateDnsZones/$script:PimKvRule11Zone/virtualNetworkLinks`?$script:PimKvDnsApi" $null
+                if (-not @(@($mine.value) | Where-Object { $_ -and "$($_.properties.virtualNetwork.id)" -ieq $vnetId }).Count) { & $noRecord; return $res }
+            }
+        }
         # ---- 3. the zone: the SQL endpoint's zone resource group (central = used, never created), else this resource group --
         $zoneRg = $rg
         if ($sqlPe) {
@@ -163,7 +202,7 @@ function Invoke-PimKeyVaultRule11 {
         if (-not $z) {
             if (-not $own) {
                 $res.customerTask = $(if ($zRefused) { "the central zone $script:PimKvRule11Zone in $(($zoneRg -split '/')[-1]) may not be read by this sign-in (refused)" } else { "the central zone $script:PimKvRule11Zone is not in $(($zoneRg -split '/')[-1])" }) +
-                    " -- CUSTOMER TASK: the network team creates / links it and registers $peName in it (PIM never writes a central zone)"
+                    " -- CUSTOMER TASK: the network team creates / links it and registers $peName in it: one A record, $vName -> $(if ($pa = "$(& $peAddr)") { $pa } else { 'the private address of that endpoint' }) (PIM never writes a central zone)"
                 & $add 'warn' $res.customerTask
                 $res.ok = $true
                 return $res
@@ -174,7 +213,9 @@ function Invoke-PimKeyVaultRule11 {
         if ($own -and $vnetId) {
             $links = & $Arm 'GET' "$zonePath/virtualNetworkLinks`?$script:PimKvDnsApi" $null
             if (-not @(@($links.value) | Where-Object { $_ -and "$($_.properties.virtualNetwork.id)" -ieq $vnetId }).Count) {
-                [void](& $Arm 'PUT' "$zonePath/virtualNetworkLinks/link-$(($vnetId -split '/')[-1])`?$script:PimKvDnsApi" @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $vnetId }; registrationEnabled = $false } })
+                try { [void](& $Arm 'PUT' "$zonePath/virtualNetworkLinks/link-$(($vnetId -split '/')[-1])`?$script:PimKvDnsApi" @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $vnetId }; registrationEnabled = $false } }) }
+                # Azure refuses a second zone of one name on a network: the customer's own is linked, so the record belongs there
+                catch { if ("$($_.Exception.Message)" -match '(?i)overlapping|already linked|multiple zones') { & $noRecord; return $res }; throw }
                 & $add 'changed' "$script:PimKvRule11Zone linked to $(($vnetId -split '/')[-1])"
             }
         }

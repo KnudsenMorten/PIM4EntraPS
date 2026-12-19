@@ -42,6 +42,7 @@ $script:PimSettingsNeverCopy = @(
     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'SupportProposalMailState', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: who approved what HERE, and this tenant's guard limits (set by its SuperAdmin, audited)
     'SecretHandoverPublicKey', 'SecretHandoverPending', 'SecretHandoverResult',   # the sealed hand-over: THIS installation's key, its sealed copy and its result (another installation refuses them anyway)
     'RelaySecretNameMove',      # SECRETS-WRITE 3.1.89: THIS installation's one-time move of a custom-named relay secret (names its own vault's secret)
+    'SecurityReleaseTaken',     # UPDATE-1.6 (g) (3.1.102): which versions THIS installation took as security releases
     'UpdateSwitchMarks',        # UPDATES-SWITCH-SECURITY-1 (3.1.97): which PERSON set the updates switches HERE (a mark never travels)
     'ReconcileRemovalMode', 'EnableAutomaticOffboarding'   # REVIEW FIXES 2026-10-13: this environment's own protection switches -- set on ITS Settings page (confirmation + the count shown), never carried in from another environment
 )

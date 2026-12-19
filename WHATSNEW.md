@@ -1,5 +1,37 @@
 # What's new in PIM Manager
 
+## 3.1.102 · 2026-12-19 · Feature update
+
+The engine needs far less memory in large tenants, and the Updates page shows how Microsoft's security updates are doing.
+
+### New features
+
+- **Microsoft's security updates on the Updates page** - The Updates page shows whether the job that installs Microsoft's security updates is set up, when it last ran and how it ended. If something is wrong, the reason stands below it.
+- **The image update job asks your report setting** - If reports to Invardia are switched on, the job that installs Microsoft's security updates reports its own result. It asks your setting at every run and sends nothing when reports are off.
+
+### Fixes
+
+- **Far less memory in large tenants** - To find the owners of its groups, the engine loaded every group in your tenant with all its owners. It now reads only the groups PIM Manager defines.
+- **An update switch that is off always counts** - An update switch stored as off now always counts. The page says who switched it off, or that this is not known.
+- **A missing private DNS record is named** - In a private network, PIM Manager now names the DNS record that is missing for its key vault, with zone and record.
+- **More than one key vault** - At an installation with more than one key vault, moving secrets into the key vault stopped. PIM Manager now uses its own vault, found by its Azure tags.
+- **The reason for a support change** - When Invardia support saves a change, the reason it gave is now in the change log and in the mail.
+
+## 3.1.101 · 2026-12-19 · Fix-only
+
+The image update job follows every new version and says when it could not.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **The image update job follows every version** - In a rare case the image update job stayed on its old version after an update. It now follows every new version.
+- **The update says which job is missing** - When the image update job could not be moved, the update still said that every job was on the new version. It now names that job and tries again every 15 minutes.
+- **No needless step back** - After three failed runs the image update job went back to its earlier image, also when the new image was fine. It now stays on an image that has already proven itself.
+- **The engine keeps its size** - A nightly update could make the engine smaller. With many groups and owners in the tenant, it could then run out of memory. An update no longer makes the engine smaller by itself.
+
 ## 3.1.100 · 2026-12-18 · Feature update
 
 Denied access now stays ended, PIM Manager warns when nobody is SuperAdmin, smaller tenants get a smaller engine, and updates use the right key vault.

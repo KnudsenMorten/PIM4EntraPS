@@ -7857,8 +7857,8 @@ function Set-PimFeatureGates {
     $overrides = ConvertTo-PimFeatureGateOverrides -Raw $Gates -Stored $storedGates
     $newStored = [ordered]@{ gates = $overrides }
     $newStoredJson = ($newStored | ConvertTo-Json -Depth 6 -Compress)
-    # UPDATES-SWITCH-SECURITY-1: a person's setting of the updates switches is MARKED in its own row (never inside FeatureGates): only a
-    # marked OFF stops a new feature version. Written only here, only for a switch set in this save (a valid mark of a switch this save
+    # UPDATES-SWITCH-SECURITY-1: a person's setting of the updates switches is MARKED in its own row (never inside FeatureGates): who and
+    # when. Every stored OFF counts, marked or not (UPDATE-1, 2026-12-19). Written only here, only for a switch set in this save (a valid mark of a switch this save
     # leaves alone is carried on). The MARK is written FIRST and carries the fingerprint of the value written next (data-quality review
     # 3.1.97): a failed value write leaves a mark that matches nothing (it counts for nothing); a failed mark write stops the save --
     # nothing is saved and the page says so, so a person's OFF is never stored unmarked in silence.
@@ -7882,21 +7882,21 @@ function Set-PimFeatureGates {
     }
     if (Get-Command Get-PimUpdateSwitchState -ErrorAction SilentlyContinue) {
         $ms = Get-PimManagerUpdateSwitchMarkState
-        $out['updateSwitchUnmarked'] = @($ms.unmarked); $out['updateSwitchRead'] = [bool]$ms.read
+        $out['updateSwitchUnmarked'] = @($ms.unmarked); $out['updateSwitchSetBy'] = $ms.setBy; $out['updateSwitchRead'] = [bool]$ms.read
     }
     return $out
 }
 
 function Get-PimManagerUpdateSwitchMarkState {
-    # UPDATES-SWITCH-SECURITY-1: @{ read; unmarked } -- the updates switches stored OFF without a person's valid mark under the current
-    # text (they do not stop a new version; the page shows "not set under the current text"). read $false = the switches or their marks
-    # could not be read: the page says "the switch's state could not be read" (data-quality review 3.1.97), never a plain "Disabled".
+    # UPDATE-1 (Invardia ruling 2026-12-19): @{ read; unmarked; setBy } -- of the updates switches stored OFF: who set it and when (setBy), or
+    # not known (unmarked; also when the marks could not be read). Every one of them counts. read $false = the switches themselves could
+    # not be read: the page says "the switch's state could not be read", never a plain "Disabled".
     try {
         # a read through the setting itself (never a captured variable: the reader has its own $raw)
         $st = Get-PimUpdateSwitchState -Read { Get-PimManagerSetting -Name 'FeatureGates' } -ReadMarks { Get-PimManagerSetting -Name (Get-PimUpdateSwitchMarkSetting) } -Sleep { param($s) }
-        if (-not $st.read) { return @{ read = $false; unmarked = @() } }
-        return @{ read = $true; unmarked = @($st.unmarked) }
-    } catch { return @{ read = $false; unmarked = @() } }
+        if (-not $st.read) { return @{ read = $false; unmarked = @(); setBy = @{} } }
+        return @{ read = $true; unmarked = @($st.unmarked); setBy = $st.setBy }
+    } catch { return @{ read = $false; unmarked = @(); setBy = @{} } }
 }
 
 function Get-PimEditionConfig {
@@ -21117,10 +21117,10 @@ function Handle-Request {
             $script:lastHeartbeat = Get-Date
             try {
                 $fgOut = Get-PimFeatureGates
-                # UPDATES-SWITCH-SECURITY-1: the updates switches stored off that were not set under the current text (the page says so)
+                # UPDATE-1: of the updates switches stored off: who set them, or not known (the page says so)
                 if (Get-Command Get-PimUpdateSwitchState -ErrorAction SilentlyContinue) {
                     $fgMs = Get-PimManagerUpdateSwitchMarkState
-                    $fgOut['updateSwitchUnmarked'] = @($fgMs.unmarked); $fgOut['updateSwitchRead'] = [bool]$fgMs.read
+                    $fgOut['updateSwitchUnmarked'] = @($fgMs.unmarked); $fgOut['updateSwitchSetBy'] = $fgMs.setBy; $fgOut['updateSwitchRead'] = [bool]$fgMs.read
                 }
                 Write-JsonResponse -Response $resp -Status 200 -Body $fgOut; return 200
             }
@@ -21276,6 +21276,8 @@ function Handle-Request {
                     $body.message = 'The update state could not be read: this Manager has no SQL store wired, ' +
                                     'so the ring this environment is on is not known here.'
                 }
+                # IMAGE-JOB-SHOWN-1: the job that installs Microsoft's security updates, from the same stored record
+                if (Get-Command Get-PimImageJobView -ErrorAction SilentlyContinue) { $body['imageJob'] = Get-PimImageJobView -Record $rec }
                 # CR4 GUARD-STRICT (framework §12.11b item 4): the header shows "Guard mode: Strict" to SuperAdmins
                 $body['guardMode'] = 'normal'; $body['guardModeUntilUtc'] = ''; $body['guardModeVersion'] = ''
                 try {

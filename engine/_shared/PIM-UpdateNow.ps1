@@ -677,15 +677,14 @@ function Get-PimUpdateNowPatchDecision {
 # UPDATES-SWITCH-SECURITY-1 (3.1.97 fix, Invardia's ruling, owner: "security updates are NOT controlled by the solutions"):
 #   1. the switch stops FEATURE versions only. A release whose VERIFIED signed manifest says lane = security (and an image-only
 #      x.y.z.N of the running release, as before) is never stopped by it -- nor by 'Scheduled jobs' off as far as that gates a move.
-#   2. only an OFF a person set under the CURRENT text counts: PIM Manager's save writes a separate row (pim.Settings
-#      'UpdateSwitchMarks', never inside FeatureGates) when a person sets the switch. An OFF stored before (no mark, or a mark of an
-#      older text) does NOT stop a version move -- PIM Manager shows it as "not set under the current text". Nothing here rewrites
-#      a stored value.
+#   2. EVERY stored OFF counts (UPDATE-1, Invardia's ruling 2026-12-19; the exception for an OFF of an older text is gone). PIM
+#      Manager's save writes a separate row (pim.Settings 'UpdateSwitchMarks', never inside FeatureGates) when a person sets the
+#      switch: it says WHO and WHEN, and nothing else. No mark that fits = not known who. Nothing here rewrites a stored value.
 function Get-PimUpdateLaneField { <# PURE. LITERAL. The signed manifest's optional field that names the release's lane. #> return 'lane' }
 function Get-PimUpdateSecurityLane { <# PURE. LITERAL. Its value for a security release; absent or anything else = a feature release. #> return 'security' }
 function Get-PimUpdateSwitchMarkSetting { <# PURE. LITERAL. The pim.Settings row the marks are kept in. #> return 'UpdateSwitchMarks' }
-function Get-PimUpdateSwitchTextVersion { <# PURE. LITERAL. The text a mark must be set under to count (2 = 3.1.97's). #> return 2 }
-function Get-PimUpdateSwitchMarkKeys { <# PURE. LITERAL. The switches whose OFF stops a feature version only when marked. #> return @('updates.invardia', 'scheduler.jobs') }
+function Get-PimUpdateSwitchTextVersion { <# PURE. LITERAL. The text a mark must be set under to say who set the OFF (2 = 3.1.97's). #> return 2 }
+function Get-PimUpdateSwitchMarkKeys { <# PURE. LITERAL. The switches whose OFF stops a feature version; a mark says who set it. #> return @('updates.invardia', 'scheduler.jobs') }
 
 function Get-PimUpdateManifestLane {
     <#
@@ -736,7 +735,7 @@ function Get-PimUpdateSwitchGatesStamp {
 function Test-PimUpdateSwitchMarked {
     <#
       PURE. Was -Key's OFF set by a person under the current text, and is it still what is stored? -Marks = the stored
-      'UpdateSwitchMarks' (object or JSON); -Stored = the stored 'FeatureGates' (object or JSON). Counts only when the mark is OFF,
+      'UpdateSwitchMarks' (object or JSON); -Stored = the stored 'FeatureGates' (object or JSON). It fits only when the mark is OFF,
       of the current text, AND carries the fingerprint of the FeatureGates stored now (Get-PimUpdateSwitchGatesStamp): a write of
       FeatureGates by any other writer since then = not marked.
     #>
@@ -754,8 +753,8 @@ function Test-PimUpdateSwitchMarked {
 function New-PimUpdateSwitchMarks {
     <#
       PURE. PIM Manager's save of the switches -> the new 'UpdateSwitchMarks' row. A key is MARKED when a person set it in this save:
-      its saved value differs from the value before, or the page sent it in -Confirm (the "set it again" of a switch shown as "not set
-      under the current text"). The mark records the value set, the text version, who, when, and the fingerprint of the FeatureGates
+      its saved value differs from the value before, or the page sent it in -Confirm (a switch a person touched whose setter was
+      not known). The mark records the value set, the text version, who, when, and the fingerprint of the FeatureGates
       this save writes (-StoredAfter). A mark that was VALID before this save (its fingerprint = the FeatureGates stored before,
       -StoredBefore) and whose switch this save does not change is carried on with the new fingerprint (a person's save of another
       switch keeps it); a mark that was already stale stays stale. -> @{ changed ($true = write the row); marks; keys (marked now) }.
@@ -801,13 +800,13 @@ function Get-PimUpdateSwitchState {
       deployment turns it on, and an installation is never frozen by a value that was never set. THE ONE READER, for a forced update
       too. (For the jobs themselves a missing 'scheduler.jobs' stays what the catalog says: off.) PIM Manager stores a person's OFF as
       false (ConvertTo-PimFeatureGateOverrides).
-      UPDATES-SWITCH-SECURITY-1: -ReadMarks { } returns the stored 'UpdateSwitchMarks'. A stored OFF counts (in off) only when it is
-      MARKED (Test-PimUpdateSwitchMarked); an unmarked OFF is in unmarked and does not stop a version move. No -ReadMarks = no mark.
-      Marks not readable while a switch is stored off = read $false (fail safe, as for the switches).
-      -> @{ read; off; unmarked = @(keys); reason }.
+      Every stored OFF counts, whenever and by whomever it was stored (UPDATE-1, Invardia ruling 2026-12-19). -ReadMarks { } returns the
+      stored 'UpdateSwitchMarks': a key with a valid mark (Test-PimUpdateSwitchMarked) is in setBy (who, when); one without, or with
+      marks that cannot be read, is in unmarked = not known who set it. It counts all the same.
+      -> @{ read; off; unmarked = @(keys); setBy = @{ key = @{ by; atUtc } }; reason }.
     #>
     param([AllowNull()][scriptblock]$Read, [AllowNull()][scriptblock]$ReadMarks, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
-    $out = @{ read = $false; off = @(); unmarked = @(); reason = '' }
+    $out = @{ read = $false; off = @(); unmarked = @(); setBy = @{}; reason = '' }
     if (-not $Read) { $out.reason = 'no store'; return $out }
     $raw = $null
     foreach ($try in 1, 2) {
@@ -829,19 +828,16 @@ function Get-PimUpdateSwitchState {
         elseif ("$v".Trim() -notmatch '^(?i)(true|1)$') { $out.read = $false; $out.off = @(); $out.reason = "the stored value of '$k' is not readable"; return $out }
     }
     if (-not @($out.off).Count) { return $out }
-    # UPDATES-SWITCH-SECURITY-1: only a MARKED off counts (a person set it under the current text)
+    # UPDATE-1 (Invardia ruling 2026-12-19): EVERY stored off counts. The marks only say who set it; not marked, or the marks not
+    # readable, = not known who. They never change what counts.
     $marks = $null
-    if ($ReadMarks) {
-        $mOk = $false; $mWhy = ''
-        foreach ($try in 1, 2) {
-            try { $marks = & $ReadMarks; $mOk = $true; break }
-            catch { $mWhy = ((("$($_.Exception.Message)") -split "`n")[0]).Trim(); if ($try -eq 1) { & $Sleep 5 } }
-        }
-        if (-not $mOk) { $out.read = $false; $out.off = @(); $out.reason = "the marks of the stored switches are not readable ($mWhy)"; return $out }
+    if ($ReadMarks) { foreach ($try in 1, 2) { try { $marks = & $ReadMarks; break } catch { $marks = $null; if ($try -eq 1) { & $Sleep 5 } } } }
+    foreach ($k in @($out.off)) {
+        if (-not (Test-PimUpdateSwitchMarked -Marks $marks -Key $k -Stored $raw)) { $out.unmarked += $k; continue }
+        $mo = $marks; if ($mo -is [string]) { $mo = $mo | ConvertFrom-Json }
+        $mk = Get-PimUpdateNowField (Get-PimUpdateNowField $mo 'keys') $k; $at = Get-PimUpdateNowField $mk 'atUtc'
+        $out.setBy[$k] = @{ by = "$(Get-PimUpdateNowField $mk 'by')".Trim(); atUtc = $(if ($at -is [datetime]) { $at.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { "$at" }) }
     }
-    $counted = @(); $un = @()
-    foreach ($k in @($out.off)) { if (Test-PimUpdateSwitchMarked -Marks $marks -Key $k -Stored $raw) { $counted += $k } else { $un += $k } }
-    $out.off = @($counted); $out.unmarked = @($un)
     return $out
 }
 
@@ -852,6 +848,23 @@ function Get-PimUpdateCodeVersion {
     return ''
 }
 
+function Get-PimSecurityTakenSetting { <# PURE. LITERAL. The setting that names the versions this installation took as security releases: { versions: [ { version; sequence; atUtc } ] }, newest first, at most five. #> return 'SecurityReleaseTaken' }
+function Get-PimSecurityTakenVersion {
+    <# PURE. The versions in that setting as stored (text, or already an object), newest first; none, or not readable = nothing: then
+       nothing passes on it. #>
+    param([AllowNull()][object]$Stored)
+    $o = $Stored; if ($o -is [string]) { if (-not $o.Trim()) { return }; try { $o = $o | ConvertFrom-Json } catch { return } }
+    if ($null -eq $o -or $o -is [string]) { return }
+    foreach ($x in @(Get-PimUpdateNowField $o 'versions')) { if ($null -ne $x -and $x -isnot [string]) { $c = Get-PimUpdateCodeVersion "$(Get-PimUpdateNowField $x 'version')"; if ($c) { $c } } }
+}
+function Add-PimSecurityTakenVersion {
+    <# PURE. That setting with -Version in front (once, at most five) -> the JSON to store; a stored value that cannot be read starts anew. #>
+    param([AllowNull()][object]$Stored, [Parameter(Mandatory)][string]$Version, [int]$Sequence = 0, [datetime]$NowUtc = [datetime]::UtcNow)
+    $c = Get-PimUpdateCodeVersion $Version; $o = $Stored; if ($o -is [string]) { try { $o = $o | ConvertFrom-Json } catch { $o = $null } }
+    $old = @(@($(if ($null -ne $o -and $o -isnot [string]) { Get-PimUpdateNowField $o 'versions' })) | Where-Object { $null -ne $_ -and $_ -isnot [string] -and (Get-PimUpdateCodeVersion "$(Get-PimUpdateNowField $_ 'version')") -and (Get-PimUpdateCodeVersion "$(Get-PimUpdateNowField $_ 'version')") -ne $c })
+    $all = @(@([pscustomobject][ordered]@{ version = $c; sequence = $Sequence; atUtc = $NowUtc.ToUniversalTime().ToString('o') }) + $old | Select-Object -First 5)
+    return (ConvertTo-Json -InputObject ([ordered]@{ versions = $all }) -Depth 4 -Compress)
+}
 function Get-PimUpdateSwitchDecision {
     <#
       PURE. May THIS run move the installation to the code version -TargetVersion?
@@ -861,13 +874,17 @@ function Get-PimUpdateSwitchDecision {
         -BegunVersion  an update to that version had started on the database here and its run never ended
         -Lane          'security' | 'feature' (Get-PimUpdateManifestLane, from the VERIFIED manifest of -TargetVersion only)
       -> @{ stop; reason ('' | 'off' | 'unreadable'); begun; line; text }
-      Never stopped: a security release (-Lane security, UPDATES-SWITCH-SECURITY-1), the same code (the rest of an update already
+        -SignedRollback  the VERIFIED manifest of -TargetVersion carries "rollback": true (never the operator's own step down)
+        -SecurityTaken   the versions this installation took as security releases (pim.Settings SecurityReleaseTaken; none = none known)
+      Never stopped: a security release (-Lane security, UPDATES-SWITCH-SECURITY-1), the SIGNED step back from a security release that runs
+      here (UPDATE-1.6 (g): what came past the switch must be able to go back past it), the same code (the rest of an update already
       rolled, a follow-up run, a Microsoft image, an image-only x.y.z.N), an older version (the caller's 'ahead' rule), an update
       already begun. Begun = its database step had started; only built or only approved is not begun, and a run that ended failed or
       was rolled back is over.
     #>
     param([Parameter(Mandatory)][hashtable]$State, [AllowEmptyString()][string]$TargetVersion = '', [AllowEmptyString()][string]$RunningVersion = '',
-          [bool]$Forced = $false, [bool]$Rollback = $false, [AllowEmptyString()][string]$BegunVersion = '', [AllowEmptyString()][string]$Lane = '')
+          [bool]$Forced = $false, [bool]$Rollback = $false, [AllowEmptyString()][string]$BegunVersion = '', [AllowEmptyString()][string]$Lane = '',
+          [bool]$SignedRollback = $false, [AllowEmptyCollection()][string[]]$SecurityTaken = @())
     $out = @{ stop = $false; reason = ''; begun = $false; line = ''; text = '' }
     $tv = "$TargetVersion".Trim()
     if (-not $tv -or $Forced) { return $out }
@@ -875,7 +892,9 @@ function Get-PimUpdateSwitchDecision {
     $tc = Get-PimUpdateCodeVersion $tv; $rc = Get-PimUpdateCodeVersion $RunningVersion
     if ($tc -and $rc) {
         if ($tc -eq $rc) { return $out }
-        if ((Compare-PimUpdateNowVersion -A $tc -B $rc) -lt 0 -and -not $Rollback) { return $out }
+        $down = ((Compare-PimUpdateNowVersion -A $tc -B $rc) -lt 0)
+        if ($down -and -not $Rollback) { return $out }
+        if ($down -and $SignedRollback -and @($SecurityTaken | ForEach-Object { Get-PimUpdateCodeVersion $_ }) -ccontains $rc) { $out.line = "version $tc is the signed step back from the security release $rc -- the updates switch never stops it"; return $out }
     }
     if ($State.read -and -not @($State.off).Count) { return $out }
     if ($tc) { $tv = $tc }   # the text names the release, never a Microsoft image's own number

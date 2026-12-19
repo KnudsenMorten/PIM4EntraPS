@@ -65,7 +65,11 @@ function Invoke-PimInvardiaManifestPull {
           [bool]$Retry = $true, [scriptblock]$Sleep,
           # IMAGE-PATCH-FOR-RUNNING-CODE-1 (owner decision 5e2fac03, 2026-12-07): the code version this install RUNS (read from its
           # running image, never guessed). A valid x.y.z / x.y.z.N goes in the body as `runningVersion`; anything else = left out.
-          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '')
+          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '',
+          # SEC-LANE-OFFER-1 (agreed with Invardia 2026-12-19): the customer has switched updates off -> `featureUpdatesOff: true` in the
+          # body (never sent as false). Invardia then answers with the newest release on the ring that is signed as a security release and
+          # newer than runningVersion, or the signed step back from one; nothing for it = 204 (UPDATE-1.6 (g)). Test-PimFeatureUpdatesOffLive.
+          [bool]$FeatureUpdatesOff = $false)
     # UPD-RETRY (2026-11-03) + UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04): a 503 / 429 waits Retry-After (30 s when
     # missing) and asks again, 3 attempts in all; a Retry-After above 120 s gives up THIS check at once. No answer (0) and a
     # 502 / 504 keep PIM's earlier retry (30 s, the same 3 attempts). The PIM wrapper only -- the verifier stays
@@ -76,8 +80,9 @@ function Invoke-PimInvardiaManifestPull {
     $__pimPullInner = $Http
     $__pimPullLast = @{ ans = $null }
     $__pimPullRun = ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion
+    $__pimPullOff = $FeatureUpdatesOff
     $__pimPullSeam = { param($m, $u, $b, $h)
-        if ($__pimPullRun -and $b -is [System.Collections.IDictionary]) { $b2 = [ordered]@{}; foreach ($k in $b.Keys) { $b2[$k] = $b[$k] }; $b2['runningVersion'] = $__pimPullRun; $b = $b2 }
+        if (($__pimPullRun -or $__pimPullOff) -and $b -is [System.Collections.IDictionary]) { $b2 = [ordered]@{}; foreach ($k in $b.Keys) { $b2[$k] = $b[$k] }; if ($__pimPullRun) { $b2['runningVersion'] = $__pimPullRun }; if ($__pimPullOff) { $b2['featureUpdatesOff'] = $true }; $b = $b2 }
         $a = & $__pimPullInner $m $u $b $h; $__pimPullLast.ans = $a; $a }
     $rr = Invoke-PimInvardiaRetry -Retry $Retry -RetryNoAnswer $true -Sleep $Sleep -What 'the manifest pull' -Call {
         $__pimPullLast.ans = $null
@@ -316,6 +321,12 @@ function Invoke-PimInvardiaHeadHttp {
     }
 }
 
+function Test-PimFeatureUpdatesOffLive {
+    <# PURE. LITERAL. SEC-LANE-OFFER-1: may the pull tell Invardia that updates are switched off here (featureUpdatesOff)? NO until 3.1.103:
+       with the field Invardia answers 204 when no security release waits (UPDATE-1.6 (g)), and this run, an update that had begun and the
+       on-premises worker must first know that answer. Until then the pull asks as always, and the switch decides on what is offered. #>
+    return $false
+}
 function Invoke-PimInvardiaUpdateHead {
     <#
       One POST, never throws: @{ status; body; error }. -Http { param($Method, $Url, $Body, $Headers) } (default
@@ -970,7 +981,9 @@ function Invoke-PimInvardiaCommunityPull {
     # -RunningVersion (IMAGE-PATCH-FOR-RUNNING-CODE-1): the running code version -> ?runningVersion=<x.y.z[.N]>; unknown /
     # malformed = no query (the URL exactly as before). The anonymous read only SERVES a patch Invardia already made.
     param([scriptblock]$Http, [string]$BaseUrl = '', [Parameter(Mandatory)][int]$Ring, [bool]$Retry = $false, [scriptblock]$Sleep,
-          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '')
+          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '',
+          # SEC-LANE-OFFER-1: updates switched off here -> &featureUpdatesOff=true beside runningVersion (the same answer rule as for Pro)
+          [bool]$FeatureUpdatesOff = $false)
     if ($Ring -notin (Get-PimCommunityChannelRings)) {
         return @{ status = 0; body = $null; reason = "the Community channel serves rings 2 and 3 only (this environment is on ring $Ring)" }
     }
@@ -979,6 +992,7 @@ function Invoke-PimInvardiaCommunityPull {
     $url = "$base/api/updates/$($script:PimInvardiaProduct)/community/$Ring"
     $cRun = ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion
     if ($cRun) { $url = "$url`?runningVersion=$([uri]::EscapeDataString($cRun))" }
+    if ($FeatureUpdatesOff) { $url = "$url$(if ($cRun) { '&' } else { '?' })featureUpdatesOff=true" }
     $rr = Invoke-PimInvardiaRetry -Retry $Retry -RetryNoAnswer $true -Sleep $Sleep -What 'the Community pull' -Call {
         try { if ($Http) { & $Http $url } else { Invoke-PimInvardiaCommunityHttp -Url $url } }
         catch { @{ status = 0; body = $null; error = ((("$($_.Exception.Message)") -split "`n")[0]) } }
@@ -1078,7 +1092,8 @@ function Get-PimInvardiaCommunityTarget {
           # SEC-LANE-HOLD-1: the environment is HELD -- take only an image-only patch of the running version (Select-PimInvardiaRingOrPatch)
           [switch]$SecurityOnly,
           # UPDATES-SWITCH-WORKS-1: { param($Version) } $false = this version is not installed in this run -- named, its archive not fetched
-          [AllowNull()][scriptblock]$FetchWhen = $null)
+          [AllowNull()][scriptblock]$FetchWhen = $null,
+          [bool]$FeatureUpdatesOff = $false)   # SEC-LANE-OFFER-1: the customer has switched updates off (a stored OFF that was READ)
     $res = @{ ok = $false; version = ''; sequence = 0; hold = $false; reason = ''; contextPath = ''; ahead = $false; attention = $false; noKey = $false
               wave = ''; manifestVersion = ''; served = $false; busy = $false; imagePatch = $false; patchOf = ''; manifest = $null }
     $ringN = -1
@@ -1086,7 +1101,7 @@ function Get-PimInvardiaCommunityTarget {
         $res.reason = "this Community environment has no Community ring (PIM_UPDATE_RING = '$Ring', expected 2 or 3) -- nothing is pulled"; return $res
     }
     $pRun = ConvertTo-PimInvardiaRunningVersion -Version $PatchRunningVersion
-    $p = Invoke-PimInvardiaCommunityPull -Http $Http -BaseUrl $BaseUrl -Ring $ringN -Retry $Retry -Sleep $Sleep -RunningVersion $pRun
+    $p = Invoke-PimInvardiaCommunityPull -Http $Http -BaseUrl $BaseUrl -Ring $ringN -Retry $Retry -Sleep $Sleep -RunningVersion $(if ($pRun) { $pRun } elseif ($FeatureUpdatesOff) { $RunningVersion } else { '' }) -FeatureUpdatesOff $FeatureUpdatesOff
     $res.busy = [bool]$p.busy
     if ($p.status -eq 204) { $res.ok = $true; $res.served = $true; $res.reason = $p.reason; return $res }
     if ($p.status -ne 200) { $res.reason = $p.reason; return $res }
@@ -1162,11 +1177,12 @@ function Get-PimHybridWorkerUpdateTarget {
     # UPDATES-SWITCH-WORKS-1 (3.1.97): the customer's updates switch stops the worker's own code too. It still follows the version the
     # installation itself runs (UpdateState.runningVersion: an update that was finished there is finished here). Not read = no new version.
     if (-not (Get-Command Get-PimUpdateSwitchState -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-UpdateNow.ps1') }
-    # UPDATES-SWITCH-SECURITY-1: only a MARKED off counts; a security release (lane of the VERIFIED manifest) is never stopped
+    # every stored off counts (UPDATE-1); a security release (lane of the VERIFIED manifest) is never stopped
     $hwSw = Get-PimUpdateSwitchState -Read { & $GetSetting 'FeatureGates' } -ReadMarks { & $GetSetting (Get-PimUpdateSwitchMarkSetting) } -Sleep { param($s) }
     $hwInst = "$(Get-PimInvardiaAnswerField $us 'runningVersion')".Trim()
     $hwStop = { param($v, $vm) (Get-PimUpdateSwitchDecision -State $hwSw -TargetVersion "$v" -RunningVersion $run -BegunVersion $hwInst -Lane (Get-PimUpdateManifestLane -Verified $vm -Version "$v")).stop }
     $a['FetchWhen'] = { param($v, $vm) -not (& $hwStop $v $vm) }
+    $a['FeatureUpdatesOff'] = [bool]((Test-PimFeatureUpdatesOffLive) -and $hwSw.read -and @($hwSw.off).Count)   # SEC-LANE-OFFER-1
     $t = Get-PimInvardiaUpdateTarget @a
     if ($t.ok -and "$($t.version)" -and -not $t.ahead) {
         $hwD = Get-PimUpdateSwitchDecision -State $hwSw -TargetVersion "$($t.version)" -RunningVersion $run -BegunVersion $hwInst -Lane (Get-PimUpdateManifestLane -Verified $t.manifest -Version "$($t.version)")
@@ -1336,7 +1352,9 @@ function Get-PimInvardiaUpdateTarget {
           # SEC-LANE-HOLD-1: the environment is HELD -- take only an image-only patch of the running version (Select-PimInvardiaRingOrPatch)
           [switch]$SecurityOnly,
           # UPDATES-SWITCH-WORKS-1: { param($Version) } $false = this version is not installed in this run -- named, its archive not fetched
-          [AllowNull()][scriptblock]$FetchWhen = $null)
+          [AllowNull()][scriptblock]$FetchWhen = $null,
+          # SEC-LANE-OFFER-1: the customer has switched updates off (a stored OFF that was READ; not readable = not said)
+          [bool]$FeatureUpdatesOff = $false)
     # PIM 100.158 / framework 12.11e CR3: wave = the wave name from the SIGNED manifest ('' = served outside any wave);
     # manifestVersion = the version that signed manifest names (also on a hold / ahead / already-built answer). served = a
     # manifest (or a 204 "nothing released") was VERIFIED this run -- only then is the wave recorded.
@@ -1353,7 +1371,8 @@ function Get-PimInvardiaUpdateTarget {
         $res.reason = "this environment has no update ring (PIM_UPDATE_RING = '$Ring', expected 0-3) -- PIM decides the ring, so a Pro pull without one is not made"; return $res
     }
     $pRun = ConvertTo-PimInvardiaRunningVersion -Version $PatchRunningVersion
-    $p = Invoke-PimInvardiaManifestPull -Http $Http -BaseUrl $BaseUrl -InstallKey $InstallKey -LicenceText $LicenceText -Ring $ringN -InstallId $InstallId -Retry $Retry -Sleep $Sleep -RunningVersion $pRun
+    # SEC-LANE-OFFER-1: the security release is chosen against the version that runs, so it goes with the switch (the hybrid worker asks for no image patch)
+    $p = Invoke-PimInvardiaManifestPull -Http $Http -BaseUrl $BaseUrl -InstallKey $InstallKey -LicenceText $LicenceText -Ring $ringN -InstallId $InstallId -Retry $Retry -Sleep $Sleep -RunningVersion $(if ($pRun) { $pRun } elseif ($FeatureUpdatesOff) { $RunningVersion } else { '' }) -FeatureUpdatesOff $FeatureUpdatesOff
     if ($p.status -eq 204) { $res.ok = $true; $res.served = $true; $res.reason = $p.reason; return $res }
     if ($p.status -ne 200) { $res.busy = [bool]$p.busy; $res.reason = $p.reason; return $res }
     $v = Test-PimInvardiaManifest -Response $p.body -TrustedKeys $TrustedKeys -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Ring $ringN

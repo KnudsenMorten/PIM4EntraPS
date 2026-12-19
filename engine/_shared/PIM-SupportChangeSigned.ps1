@@ -130,7 +130,7 @@ function Test-PimSupportChangeRequest {
     param([AllowNull()][string]$Header, [AllowNull()][byte[]]$BodyBytes, [string]$Action = '', [AllowNull()][System.Collections.IDictionary]$Target,
           [AllowNull()][System.Collections.IDictionary]$Install, [AllowNull()][string]$ConsentLevel = '', [AllowNull()][string]$BodyTicket = '',
           [datetime]$NowUtc = ([datetime]::UtcNow), [AllowNull()][scriptblock]$ClaimNonce)
-    $r = @{ ok = $false; code = ''; reason = ''; requestId = ''; requestedBy = ''; ticket = ''; keyId = ''; nonce = '' }
+    $r = @{ ok = $false; code = ''; reason = ''; requestId = ''; requestedBy = ''; ticket = ''; keyId = ''; nonce = ''; statedReason = '' }   # statedReason = the signed 'reason': why support does it
     $no = { param($c, $why) $r.code = "signed-request-$c"; $r.reason = "support change refused ($c): $why -- nothing was changed"; return $r }
     try {
         $h = "$Header".Trim()
@@ -169,7 +169,7 @@ function Test-PimSupportChangeRequest {
                 -not [DateTimeOffset]::TryParse($e[$f], [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) { return (& $no 'schema' "$f is not an ISO UTC time") }
             $times[$f] = $dto.UtcDateTime
         }
-        $r.requestId = $g.ToString('D'); $r.requestedBy = "$($e['requestedBy'])"; $r.ticket = "$($e['ticket'])"; $r.nonce = "$($e['nonce'])"
+        $r.requestId = $g.ToString('D'); $r.requestedBy = "$($e['requestedBy'])"; $r.ticket = "$($e['ticket'])"; $r.nonce = "$($e['nonce'])"; $r.statedReason = "$($e['reason'])".Trim()
         # ---- 3. its OWN product, environment, install
         $ip = "$(if ($Install) { $Install['product'] })"; $ie = "$(if ($Install) { $Install['environmentId'] })".Trim(); $ii = "$(if ($Install) { $Install['installId'] })".Trim()
         if (-not $ip -or $e['product'] -cne $ip) { return (& $no 'scope' 'the request names another product') }

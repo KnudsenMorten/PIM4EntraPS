@@ -16,10 +16,14 @@
   everything is no good cycle and no anomalous one: it changes neither the state nor the count. Nothing but the store
   checked = NO record (Invardia shows Unknown after 48 hours) -- a product never sends "Unknown", and Healthy would be a guess.
   notCheckedSources (DATAHEALTH-NAMED-1) goes only with PIM_UPLINK_HEALTHNAMES = 1: off until Invardia says it is live.
+  MARGINS are fixed (framework HEALTH, clarified 2026-12-19): active assignments 3 %, convergence and drift 5 %, each at least 5 records.
+  store and coverage are not judged by a margin: their margin is null.
   COST: four small reads of pim.TenantCache / pim.ActiveAssignmentSnapshots / pim.ManagedKeys a day. The only write is the state.
   PS 5.1 + 7; no module. Needs PIM-Uplink.ps1 (its readers).
 #>
 #Requires -Version 5.1
+
+$script:PimDataHealthLoaded = $true   # a statement before the first function: without one, Get-Help takes the text above as that function's help
 
 function Get-PimDataHealthStateName { <# PURE. LITERAL. #> return 'DataHealthState' }
 function Get-PimDataHealthMaxAgeHours { <# PURE. LITERAL. An older read is not checked (newest-over-36h). #> return 36 }
@@ -46,12 +50,13 @@ function Get-PimDataHealthSql {
 }
 
 function Get-PimDataHealthVerdict {
-    <# PURE. One checked source -> the framework's item. Anomalous = missing + different over the margin (percent of sampled, at least -Minimum). #>
+    <# PURE. One checked source -> the framework's item. Anomalous = missing + different over the margin (percent of sampled, at least -Minimum).
+       Neither given = not judged by a margin (store: it answered; coverage: which sources were read): margin null says so. #>
     param([Parameter(Mandatory)][string]$Source, [long]$Sampled, [long]$Missing = 0, [long]$Different = 0, [int]$Percent = 0, [int]$Minimum = 0)
     $s = [math]::Max(0L, $Sampled); $m = [math]::Max(0L, $Missing); $d = [math]::Max(0L, $Different)
     $allowed = [math]::Max([double]$Minimum, $s * $Percent / 100.0)
     return [pscustomobject][ordered]@{ source = $Source; sampled = $s; found = [math]::Max(0L, $s - $m); missing = $m; fieldMismatches = $d
-                                       margin = [pscustomobject][ordered]@{ percent = $Percent; minimum = $Minimum }; verdict = $(if (($m + $d) -gt $allowed) { 'anomalous' } else { 'ok' }) }
+                                       margin = $(if ($Percent -or $Minimum) { [pscustomobject][ordered]@{ percent = $Percent; minimum = $Minimum } } else { $null }); verdict = $(if (($m + $d) -gt $allowed) { 'anomalous' } else { 'ok' }) }
 }
 
 function Get-PimDataHealthFacts {

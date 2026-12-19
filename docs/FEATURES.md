@@ -321,8 +321,8 @@ deployment is a supported choice) and no credentials lying around.
 - **A new installation starts at the right size.** ✅ 2026-11-06 — New installations start at the sizes the fleet has
   learned instead of starting small and being raised later.
   *(Changed December 2026: the engine job runs at 1 CPU / 2 GiB in a tenant with fewer than 15,000 users, groups and
-  enterprise apps, and at 4 CPU / 8 GiB from there. It was 2 CPU / 4 GiB. An existing installation goes to the
-  smaller size once, by itself, at an update. A size you set yourself stays. If the engine runs out of memory, it gets the
+  enterprise apps, and at 4 CPU / 8 GiB from there. It was 2 CPU / 4 GiB. No
+  nightly update makes the engine of an existing installation smaller by itself. A size you set yourself stays. If the engine runs out of memory, it gets the
   next size by itself within about 15 minutes and keeps it.)*
 - **Database users and grants are kept up to date, even while a job runs.** ✅ 2026-11-07 — The database setup job can run
   its safe part (database users, role membership and grants, only ever added) while a PIM job is running. Every other step

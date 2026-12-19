@@ -19,7 +19,8 @@ before and after, who initiated it and who approved it, in the same transaction 
   undo any commit; an Admin their own.
 - **Snapshots:** a snapshot is taken before every apply.
 - **Configuration backups:** on a schedule, kept 90 days by default (1 to 3650). A restore shows a plan first and lets you
-  pick what to restore.
+  pick what to restore. To keep this exact version while you restore, set the update hold as well (see
+  [Your controls](release-and-updates)).
 
 ## Chat in the Manager (Pro)
 

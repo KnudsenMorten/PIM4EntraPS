@@ -168,7 +168,7 @@ try {
             Say "  the Key Vault $skvOwn does not carry PIM Manager's own mark -- it is used because it was given with -VaultName" 'Yellow'
         }
     }
-    $skvChoice = Get-PimSkvVaultChoice -Vaults @($skvInstall.vaults) -VaultName $VaultName
+    $skvChoice = Get-PimSkvVaultChoice -Vaults @($skvInstall.vaults) -VaultName $VaultName -ByMarks
     $skvAssign = @()
     if ($skvChoice.ok) { $skvAssign = @(Read-PimSkvVaultAssignments -Arm $Arm -Scope (Get-PimSkvVaultScope -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $skvChoice.name)) }
     $plan = Get-PimSkvPlan -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Install $skvInstall -VaultName $VaultName -Assignments $skvAssign -Only $Only -WithWriter:$GrantOnly

@@ -1,0 +1,38 @@
+{
+  "version": "3.1.102",
+  "date": "2026-12-19",
+  "type": "feature",
+  "summary": "The engine needs far less memory in large tenants, and the Updates page shows how Microsoft's security updates are doing.",
+  "new": [
+    {
+      "title": "Microsoft's security updates on the Updates page",
+      "text": "The Updates page shows whether the job that installs Microsoft's security updates is set up, when it last ran and how it ended. If something is wrong, the reason stands below it."
+    },
+    {
+      "title": "The image update job asks your report setting",
+      "text": "If reports to Invardia are switched on, the job that installs Microsoft's security updates reports its own result. It asks your setting at every run and sends nothing when reports are off."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Far less memory in large tenants",
+      "text": "To find the owners of its groups, the engine loaded every group in your tenant with all its owners. It now reads only the groups PIM Manager defines."
+    },
+    {
+      "title": "An update switch that is off always counts",
+      "text": "An update switch stored as off now always counts. The page says who switched it off, or that this is not known."
+    },
+    {
+      "title": "A missing private DNS record is named",
+      "text": "In a private network, PIM Manager now names the DNS record that is missing for its key vault, with zone and record."
+    },
+    {
+      "title": "More than one key vault",
+      "text": "At an installation with more than one key vault, moving secrets into the key vault stopped. PIM Manager now uses its own vault, found by its Azure tags."
+    },
+    {
+      "title": "The reason for a support change",
+      "text": "When Invardia support saves a change, the reason it gave is now in the change log and in the mail."
+    }
+  ]
+}
