@@ -481,6 +481,15 @@
             ],
             [
               "Engine",
+              "Graph application",
+              "PrivilegedAccess-CustomExt.Read.All",
+              "Tenant",
+              "Read the PIM custom extensions and the role and group settings that use them (read only)",
+              "The custom extensions list on the Policy templates page",
+              "Yes (optional: without it only that list says it was not read)"
+            ],
+            [
+              "Engine",
               "Azure RBAC",
               "Reader",
               "Tenant root management group",
@@ -792,6 +801,15 @@
               "The PIM database",
               "Apply schema changes during an update",
               "Schema updates",
+              "No"
+            ],
+            [
+              "Updater",
+              "SQL",
+              "SELECT on [pim].[Settings] (read only; part of the role pim_updater)",
+              "The PIM database, that one table",
+              "The image-update job signs in as the updater and reads your report setting at every run, so it reports to Invardia only while you allow it",
+              "Image update reports (without it the job reports that it could not read the setting)",
               "No"
             ],
             [

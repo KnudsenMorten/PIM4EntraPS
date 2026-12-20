@@ -150,6 +150,62 @@ $script:PimFailureRules = @(
        remedy = 'Nothing to do -- PIM Manager 3.0.59 no longer starts that part in the Community edition; the job then reports "not part of this edition" instead of failing.'
        retryable = $false; severity = 'info'
        fixes = @() }
+    # TELEMETRY-LIVE-1219 / MAILS-TRUE-1 (3.1.103, framework UPLINK-CAUSES 2026-12-19, Invardia live 18:36Z): the decided run
+    # classes. Ahead of RUN-EXECUTION-FAILED: the tag the run's own verdict writes wins over the older text rule.
+    #   job-time-limit -- PIM's own limit on a run (the execution time limit, the updater's wait for a build); the clock
+    #                     starts when the SCRIPT starts (Get-PimInterruptedRunVerdict measures from scriptStartedUtc)
+    #   ended-unknown  -- a run that ended without a reason from Azure (closed by the NEXT check, sent once)
+    #   platform-quota -- the Azure quota of the customer's own subscription is used up (the customer acts)
+    @{ code = 'JOB-TIME-LIMIT'
+       match = { param($m, $row) $m -match '(?i)\[JOB-TIME-LIMIT\]|stopped at the execution time limit|\bbuild (Running|Queued|Started|Waiting) after \d+\s*s\b' }
+       title = 'A run reached its time limit before it finished'
+       cause = 'PIM Manager gives each run a fixed time. This run was still working when that time was up, so it was stopped (or, for an update, the build was still running when the update stopped waiting for it). Nothing half-done was applied.'
+       remedy = 'Nothing to do for you: the run starts again on its next turn, and Invardia support looks at it if it repeats.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'ENDED-UNKNOWN'
+       match = { param($m, $row) $m -match '(?i)\[ENDED-UNKNOWN\]' }
+       title = 'A run ended without a reason'
+       cause = 'The run stopped before it reported back, and Azure gave no reason (no out-of-memory, no time limit, no stop by a person or an update). Nothing it had not written yet was changed.'
+       remedy = 'Nothing to do for you: the job runs again on its next turn, and Invardia support looks at it if it repeats.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'PLATFORM-QUOTA'
+       match = { param($m, $row) $m -match '(?i)\[PLATFORM-QUOTA\]|QuotaExceeded\b|\bexceed(s|ed|ing)? (the |its |your |approved )?([A-Za-z0-9]+ ){0,3}quota\b|\bquota (was |has been |is )?(exceeded|reached|used up)\b|\binsufficient quota\b' }
+       title = 'An Azure quota of your subscription is used up'
+       cause = 'Azure refused to start or create a part of PIM Manager because a quota of your own Azure subscription (for example the cores or the apps of a region) is used up. Nothing was changed.'
+       remedy = 'Raise the quota in the Azure portal (Subscriptions, Usage + quotas) or free some of it; PIM Manager tries again on its next run.'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+    # every warning carries a class and a code (MAILS-TRUE-1: the 162 snapshot warnings went out with none)
+    @{ code = 'AA-PARTIAL-READ'
+       match = { param($m, $row) $m -match '(?i)\[AA-PARTIAL-READ\]' }
+       title = 'Part of the active assignments could not be read this time'
+       cause = 'The active-assignments view reads several parts (Entra roles, Azure roles, PIM for Groups, app permissions). One part could not be read this run; its last result is kept and shown with its date. Nothing was changed.'
+       remedy = 'Nothing to do: the next run reads it again. If the same part is not read for a week, Invardia support is told.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'UPDATE-WAITING'
+       match = { param($m, $row) $m -match '(?i)\[UPDATE-WAITING\]' }
+       title = 'The update waits'
+       cause = 'The update did not go ahead this run because something it needs is busy or not ready yet (for example a job that is still running). Nothing was changed; PIM Manager keeps running on its current version.'
+       remedy = 'Nothing to do: the next update run goes on by itself.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'UPDATE-ATTENTION'
+       match = { param($m, $row) $m -match '(?i)\[UPDATE-ATTENTION\]' }
+       title = 'The update needs a decision'
+       cause = 'The update stopped before it changed anything, because a decision is needed first (the message says which). PIM Manager keeps running on its current version.'
+       remedy = 'Read the message of the update run in the Manager and make the decision it names; the next update run then goes on.'
+       retryable = $false; severity = 'environment'
+       fixes = @() }
+    @{ code = 'RUN-WARNING'
+       match = { param($m, $row) $m -match '(?i)\[RUN-WARNING\]' }
+       title = 'A run finished with a warning'
+       cause = 'The run finished, but it said that something was not as it should be (the message says what). It has no more specific class yet.'
+       remedy = 'Nothing to do for you unless the message of the run in the Manager asks for it.'
+       retryable = $true; severity = 'info'
+       fixes = @() }
     @{ code = 'RUN-EXECUTION-FAILED'
        match = { param($m, $row) $m -match '(?i)ended in Failed while this run' }
        title = 'The scheduled execution stopped while the job was running'
@@ -188,6 +244,24 @@ $script:PimFailureRules = @(
        title = 'The new version was built, but the registry did not accept it'
        cause = 'The update built the new version of PIM Manager in this installation''s container registry, but the registry refused or dropped the upload of the finished image (a network fault or a temporary error on Azure''s side). The updater tried a second time and that failed too. Nothing was rolled: PIM Manager keeps running on its current version.'
        remedy = 'Nothing to do at first: the next update run builds again. If the same failure is reported on several runs in a row, contact Invardia support.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+
+    # MAILS-TRUE-1 (3.1.103): the image build's own failures had no rule, so all 44 went out as UNCLASSIFIED / pim-gen-0001
+    # (Invardia 2026-12-19: 7 failed runs, each sent again at every check). A build that failed on a passing registry fault
+    # (both tries) is retried by the next update run (TRANSIENT-RETRY-1); any other build failure is its own class.
+    @{ code = 'UPDATE-BUILD-TRANSIENT'
+       match = { param($m, $row) $m -match '(?i)a passing registry fault' }
+       title = 'The new version could not be built this time: the registry did not answer'
+       cause = 'The update builds the new version of PIM Manager in this installation''s container registry. The registry (or the registry the base image comes from) did not answer in time, also on the second try. Nothing was rolled: PIM Manager keeps running on its current version.'
+       remedy = 'Nothing to do for you: the next update run builds again by itself.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+    @{ code = 'UPDATE-BUILD-FAILED'
+       match = { param($m, $row) $m -match '(?i)\bbuild (Failed|Error|Canceled|Cancelled|Timeout|TimedOut) after \d+\s*s\b' }
+       title = 'The new version could not be built'
+       cause = 'The update tried to build the new version of PIM Manager in this installation''s container registry, and the build did not finish. Nothing was rolled: PIM Manager keeps running on its current version.'
+       remedy = 'Nothing to do for you: the next update run tries again, and Invardia support looks at it.'
        retryable = $true; severity = 'transient'
        fixes = @() }
 
@@ -235,7 +309,10 @@ $script:PimFailureRules = @(
     # whatever HTTP status or Graph text the same message happens to quote is not. The interrupted-execution text
     # ("out of memory or a crash", PIM-JobLanes) is a guess, not evidence, and is deliberately NOT matched.
     @{ code = 'ENGINE-OUT-OF-MEMORY'
-       match = { param($m, $row) $m -match '(?i)System\.OutOfMemoryException|OutOfMemoryException|Insufficient memory to continue|\bOOMKilled\b|exit code 137\b' }
+       # TELEMETRY-LIVE-1219 (Invardia ruling 2026-12-19): too-large ONLY on evidence -- the exception TYPE in the cause (the scheduler
+       # writes it, Get-PimJobErrorDetail) or Azure's own out of memory (OOMKilled / exit code 137); .NET's bare message, a stop or a
+       # timeout is never read as memory
+       match = { param($m, $row) $m -match '(?i)\bSystem\.OutOfMemoryException\b|\bOutOfMemoryException\b|\bOOMKilled\b|exit code 137\b' }
        title = 'The engine job ran out of memory'
        cause = 'The scheduled engine job ran out of memory while it ran, so it was stopped and its work is not done. The update job raises the engine one size by itself: it looks every 15 minutes and reads this failure.'
        remedy = 'the engine job ran out of memory -- the update job raises it to the next size by itself within about 15 minutes (1 CPU / 2 GiB, then 2 / 4, then 4 / 8; 4 / 8 from 15,000 objects; the run limit stays 7 days); to do it now, Invardia support raises it with you'
@@ -1030,6 +1107,18 @@ function Get-PimFailureCodeTable {
         ,@('JOB-FAILED-REPORTS',               'pim-job-0103',   'unclassified',      'product',  '',      '3.1.93')
         ,@('JOB-FAILED-UPDATES',               'pim-job-0104',   'unclassified',      'product',  '',      '3.1.93')
         ,@('JOB-FAILED-MAINTENANCE',           'pim-job-0105',   'unclassified',      'product',  '',      '3.1.93')
+        # 3.1.103 TELEMETRY-LIVE-1219 / MAILS-TRUE-1 (framework UPLINK-CAUSES 2026-12-19): the decided run classes, the image
+        # build's own failures, and a class for every warning. job-time-limit: support acts (PIM's own limit -- no customer
+        # setting changes it; the framework names the customer for a product whose limit IS the customer's).
+        ,@('JOB-TIME-LIMIT',                   'pim-eng-0110',   'platform-timeout',  'support',  '',      '3.1.103')
+        ,@('ENDED-UNKNOWN',                    'pim-eng-0111',   'platform-timeout',  'support',  '',      '3.1.103')
+        ,@('PLATFORM-QUOTA',                   'pim-eng-0112',   'customer-config',   'customer', '',      '3.1.103')
+        ,@('RUN-WARNING',                      'pim-eng-0113',   'unclassified',      'nobody',   '',      '3.1.103')
+        ,@('AA-PARTIAL-READ',                  'pim-src-0105',   'upstream-error',    'nobody',   '',      '3.1.103')
+        ,@('UPDATE-BUILD-TRANSIENT',           'pim-upd-0112',   'upstream-error',    'nobody',   '',      '3.1.103')
+        ,@('UPDATE-BUILD-FAILED',              'pim-upd-0113',   'upstream-error',    'support',  '',      '3.1.103')
+        ,@('UPDATE-WAITING',                   'pim-upd-0114',   'held-for-approval', 'nobody',   '',      '3.1.103')
+        ,@('UPDATE-ATTENTION',                 'pim-upd-0115',   'held-for-approval', 'customer', '',      '3.1.103')
         # the generic code of each CauseClass (framework 8.16: "an unknown failure gets the generic code of its CauseClass")
         ,@('UNCLASSIFIED',                     'pim-gen-0001',   'unclassified',      'product',  '',      '2.4.638')
         ,@('GENERIC:customer-config',          'pim-gen-0002',   'customer-config',   'customer', '',      '2.4.638')
@@ -1328,6 +1417,18 @@ function Get-PimFailureSolutionCatalog {
             steps = @('If the message appears only once, nothing is needed: a licence read failed and the next update run tries again.',
                       'If it stays, contact Invardia support (invardia.com/support) to have the Pro licence installed for this installation.')
             after = 'The next update run fetches the Pro update, and the status turns OK by itself. Nothing has to be acknowledged.' }
+        # 3.1.103 TELEMETRY-LIVE-1219 (framework UPLINK-CAUSES platform-quota: action customer) -- words approved by Invardia 2026-12-19
+        'PLATFORM-QUOTA' = @{ short = 'an Azure quota of your subscription is used up'
+            what = 'Azure refused to start or create a part of PIM Manager because a quota of your own Azure subscription is used up: {item}.'
+            affected = 'Only that part: it did not start this time. Nothing was changed; everything else keeps running.'
+            steps = @('In the Azure portal open Subscriptions, then Usage + quotas, and raise the quota the message names (or free some of it).')
+            after = 'PIM Manager tries again on its next run, and the status turns OK by itself. Nothing has to be acknowledged.' }
+        # 3.1.103 MAILS-TRUE-1: an update that stopped on a decision (the message says which) -- words approved by Invardia 2026-12-19
+        'UPDATE-ATTENTION' = @{ short = 'the update needs a decision'
+            what = 'The update stopped before it changed anything, because a decision is needed first: {item}.'
+            affected = 'Only the update: nothing was fetched or changed. PIM Manager keeps running on its current version.'
+            steps = @('Read the message of the update run in the Manager and make the decision it names.')
+            after = 'The next update run goes on by itself, and the status turns OK. Nothing has to be acknowledged.' }
         'POWERBI-ENGINE-NOT-IN-WORKSPACE' = @{ short = 'PIM Manager is not in the Power BI workspace yet'
             what = 'PIM Manager cannot give the Power BI workspace role yet, because its identity is not in that workspace: {item}.'
             affected = 'Only these Power BI workspace roles: nothing was given or taken away in Power BI. Everything else is applied.'

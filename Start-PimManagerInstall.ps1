@@ -1,4 +1,4 @@
-﻿# PIM Manager 3.1.102 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, ../../engine/_shared/pim-invardiaretry.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1)
+﻿# PIM Manager 3.1.103 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, ../../engine/_shared/pim-invardiaretry.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1)
 
 # BUILD-NO-OPTIONAL-LOADS
 
@@ -78,7 +78,7 @@
            then the installer's: login.microsoftonline.com, management.azure.com, graph.microsoft.com,
            *.database.windows.net (port 1433), *.azurecr.io, outlook.office365.com (mail sender)
 
-    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.102; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
+    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.103; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
     The person running it needs:
       - Owner [azureRbac, the target subscription] -- The installer it runs (Install-PimManager) creates the resource group and its resources and assigns Azure roles to the identities it creates (Contributor + User Access Administrator is the equivalent); its check stops before anything is created without it.
       - Privileged Role Administrator [entraRole, tenant] -- For the installer: Microsoft Graph application permissions for PIM Manager's identities and the SQL admin group. Without it the installation continues and ends with the command for the right person.
@@ -212,7 +212,7 @@ $script:PimSupportScriptSumsUrl = 'https://invardia.com/support/pim/SHA256SUMS.t
 # can troubleshoot better"). Build-PimSupportScripts.ps1 rewrites the NEXT line in a standalone file to the version it was
 # built from (the marker comment is what it looks for); in the repository it stays empty and Get-PimScriptVersion reads
 # the solution's VERSION file next to this helper (tools\setup\..\..\VERSION).
-$script:PimScriptDocVersion = '3.1.102'   # BUILD-VERSION stamped by Build-PimSupportScripts
+$script:PimScriptDocVersion = '3.1.103'   # BUILD-VERSION stamped by Build-PimSupportScripts
 $script:PimScriptDocHelperDir = "$PSScriptRoot"
 
 # --- HYBRID-WORKER-1 (owner 2026-11-29; Invardia decision B): the SHARED hybrid worker host scripts (tools\hybrid-worker-host)

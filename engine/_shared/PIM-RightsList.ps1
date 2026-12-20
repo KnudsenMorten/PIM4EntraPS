@@ -177,6 +177,12 @@ function Get-PimRightsGraphRowWhen {
         $fr = Get-PimGraphFeatureRights
         if ($fr.Contains($Role)) { return @{ when = 'feature'; featureKey = "$($fr[$Role])" } }
     }
+    # PIM-CUSTOM-EXT-1 (3.1.104): an OPTIONAL read right of the engine set -- granted, but never MISSING for an install (one
+    # read-only view says "not read" without it): when=feature on its declared key (Get-PimGraphOptionalReadRights)
+    if ($Identity -in @('engine', 'downlink') -and (Get-Command Get-PimGraphOptionalReadRights -ErrorAction SilentlyContinue)) {
+        $or = Get-PimGraphOptionalReadRights
+        if ($or.Contains($Role)) { return @{ when = 'feature'; featureKey = "$($or[$Role])" } }
+    }
     if ($Identity -eq 'hybrid-worker') {
         $opt = @(); try { $opt = @((Get-PimRightsHybridWorkerGraphSet).optional) } catch { $opt = @() }
         # another optional role gets a key nobody declared, so tests\Test-PimRightsList.ps1 A5 fails until it is declared
@@ -266,6 +272,8 @@ function Get-PimRightsGraphPurpose {
         'Application.Read.All'                                 = 'Reads the target application of an enterprise-application role'
         'RoleManagement.ReadWrite.Defender'                    = 'Defender XDR role delegations (granted only while the workload connectors feature is on)'
         'DeviceManagementRBAC.ReadWrite.All'                   = 'Intune role and scope-tag delegations (granted only while the workload connectors feature is on)'
+        # PIM-CUSTOM-EXT-1 (3.1.104): optional, read only
+        'PrivilegedAccess-CustomExt.Read.All'                  = 'Reads Microsoft''s PIM custom extensions for the Policy templates page (read only; optional: without it that list says it was not read)'
     }
     if ($all.ContainsKey($Role)) { return $all[$Role] }
     return ''
@@ -301,6 +309,9 @@ function Get-PimRightsListExtraFeatureKeys {
         'customer-trust-layer' = 'Invardia support set up the customer''s CA certificate for a firewall that inspects TLS (Set-PimCustomerTrustCa.ps1): the jobs read the one Key Vault secret customer-trust-ca. Off by default; the heartbeat field TrustLayer reports it.'
         # NAMING-PROGRAMME-1: the private-SQL setup identity holds its rights only at an install made with -SqlPrivateEndpoint
         'private-sql' = 'The install''s SQL server is private (New-PimHostingPrerequisites.ps1 -SqlPrivateEndpoint): the SQL setup identity administers the database from inside the network. Not a catalog gate -- an install choice.'
+        # PIM-CUSTOM-EXT-1 (3.1.104, owner 2026-12-19): an optional READ right (engine\_shared\PIM-GraphFeatureRights.ps1
+        # Get-PimGraphOptionalReadRights). Granted with the engine set; never missing for an install.
+        'pim-custom-extensions' = 'Optional read right: the daily job custom-extensions lists Microsoft''s PIM custom extensions and the role and group settings that use them (Policy templates page, read only). Without it only that list says it was not read. Not a catalog gate.'
         'hybrid-mail-send' ='The customer granted the hybrid worker Mail.Send (Grant-PimHybridWorkerAccess.ps1 -GrantMailSend) so it can mail the initial password of a new AD admin account; not granted by default.'
         'azure-rbac' ='Azure resource role delegations (the workload connector id, engine\_shared\PIM-PermissionHealth.ps1 Get-PimWorkloadConnectorRequirements). Free and not a catalog gate: the engine needs User Access Administrator only where the store defines Azure scopes (engine\_shared\PIM-EngineAzureAccess.ps1, 95.2k)'
     }
@@ -547,6 +558,14 @@ function Get-PimRightsOutOfFormatRows {
                     when = 'always'; featureKey = ''
                     feature = 'Takes back time-limited support access whose end has passed, on every updater run (the 15-minute check too)'
                     source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitInstallBatches (GRANT to pim_updater, Get-PimSupportJitExecuteGrants)' }
+        # RIGHTS-NO-GAPS-1 (3.1.103, Invardia's rights run 2026-12-19, owner "add needed"; IMAGE-STATUS-15MIN-1 point 5): the shared
+        # image-update job runs as the updater's identity and its report hook reads the customer's report switch at every run. A
+        # missing grant is a rights gap the hook now names ("could not read", never "off"); Invardia grants it at every install.
+        [ordered]@{ identity = 'updater'; key = 'select@pim-settings'; kind = 'sql'; role = 'SELECT on [pim].[Settings]'
+                    scope = 'the install''s PIM database (PimPlatform), that one table only; read only'
+                    when = 'always'; featureKey = ''
+                    feature = 'The shared image update job (it runs as the updater''s identity) reads the customer''s report switch (FeatureGates, telemetry.uplink) at every run, so it reports to Invardia only while the customer allows it'
+                    source = 'tools\pim-engine\image-report-hook.ps1 (one SELECT of pim.Settings FeatureGates)' }
         # PRIVATE-SUPPORT-READ-1 point 3 (owner decision 15f4b90b): the read identity's database user id-pim-support-read and its
         # EXACT rights (engine\_shared\PIM-SupportQueryDeploy.ps1 Get-PimSupportQueryReaderGrants, read back by the database job)
         [ordered]@{ identity = 'support-read'; key = 'select-execute@pimsupportread'; kind = 'sql'; role = 'database user id-pim-support-read: SELECT on the pimsupportread views + EXECUTE on pimsupportread.usp_SupportQueryJournal'

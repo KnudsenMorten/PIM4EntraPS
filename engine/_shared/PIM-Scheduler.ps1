@@ -58,6 +58,12 @@ $script:PimTickOnlyJobTypes += 'pending-check'
 # expiry, once per threshold, from the updater's recorded fact (PIM-CustomerTrustState.ps1). Reports only. Not set = nothing.
 $script:PimJobTypes += 'trust-check'
 $script:PimTickOnlyJobTypes += 'trust-check'
+# AZ-PIM-ONLY-1 (3.1.104, design agreed with Invardia 2026-12-19): 'azure-pim-only' reads, once a day, whether each subscription
+# the store defines is in Microsoft's PIM-only mode (Azure Policy, Audit or Deny) and whether Deny would refuse the engine's right
+# there; stores it in pim.Settings 'AzurePimOnlyMode' (PIM-AzurePimOnlyMode.ps1). READ ONLY. Every edition (it warns about
+# something that can stop PIM Manager itself). Tick-only like 'target-check' (ARM): Run now QUEUES it.
+$script:PimJobTypes += 'azure-pim-only'
+$script:PimTickOnlyJobTypes += 'azure-pim-only'
 # §95.2 (2026-10-04): 'licence-request' asks Invardia for this install's licence and installs the signed file (PIM-LicenceRequest.ps1).
 # Inert unless the feature 'licence.autoRequest' is ON (ON by default since the owner's decision 2026-10-05; switchable).
 $script:PimJobTypes += 'licence-request'
@@ -88,6 +94,11 @@ $script:PimTickOnlyJobTypes += 'workload-prereqs'
 # (engine/_shared/PIM-PolicyChoices.ps1). Read-only towards the tenant. Tick-only: Run now QUEUES it.
 $script:PimJobTypes += 'policy-defaults'
 $script:PimTickOnlyJobTypes += 'policy-defaults'
+# PIM-CUSTOM-EXT-1 (3.1.104, ENTRA-PIM-NEW-2026-12 feature 5): 'custom-extensions' reads Microsoft's PIM custom extensions and which
+# Entra role / PIM for Groups policies use them, into pim.Settings 'PimCustomExtensions' (engine/_shared/PIM-CustomExtensions.ps1).
+# Read-only towards the tenant; a missing right is said, never a failed run. Tick-only: Run now QUEUES it.
+$script:PimJobTypes += 'custom-extensions'
+$script:PimTickOnlyJobTypes += 'custom-extensions'
 # AUDIT-1.3 (2026-10-05): 'audit-retention' deletes audit rows older than AuditRetentionMonths (min 13; unset = keep every
 # row, which is the default) through the append-only trigger's one door, and records audit.retention (PIM-AuditRetention.ps1).
 $script:PimJobTypes += 'audit-retention'
@@ -495,6 +506,9 @@ function Get-PimDefaultJobSchedule {
         # §79.1: daily -- do the delegations still point at Azure resources and roles that exist? Reports only (§74); cadence
         # and on/off on the Jobs page (the schedule is SuperAdmin), mail under Alerting > 'target-missing'.
         [pscustomobject]@{ name='target-check'; type='target-check'; intervalMinutes=1440; enabled=$true }
+        # AZ-PIM-ONLY-1: daily -- Microsoft's PIM-only mode per defined subscription (read only; the Discovery & gaps panel and
+        # the Home warning read what it stores). Every edition.
+        [pscustomobject]@{ name='azure-pim-only'; type='azure-pim-only'; intervalMinutes=1440; enabled=$true }
         # §79.2: daily -- staged changes / queued actions older than a day that nobody committed. On/off + cadence on the Jobs
         # page (SuperAdmin schedule); mail under Alerting > 'pending-uncommitted'.
         [pscustomobject]@{ name='pending-check'; type='pending-check'; intervalMinutes=1440; enabled=$true }
@@ -513,6 +527,8 @@ function Get-PimDefaultJobSchedule {
         [pscustomobject]@{ name='workload-prereqs'; type='workload-prereqs'; intervalMinutes=1440; enabled=$true }
         # PIM 100.93: daily -- checks the shipped Microsoft-default table against this tenant's untouched policies (read-only).
         [pscustomobject]@{ name='policy-defaults'; type='policy-defaults'; intervalMinutes=1440; enabled=$true }
+        # PIM-CUSTOM-EXT-1: daily -- Microsoft's PIM custom extensions and the policies that use them (read-only).
+        [pscustomobject]@{ name='custom-extensions'; type='custom-extensions'; intervalMinutes=1440; enabled=$true }
         [pscustomobject]@{ name='audit-retention'; type='audit-retention'; intervalMinutes=1440; enabled=$true }
         # CONFIG-1.3: daily (SCHED-1: the cadence counts from the job's finish); "Back up now" on Backups & restore runs one on demand.
         [pscustomobject]@{ name='config-backup'; type='config-backup'; intervalMinutes=1440; enabled=$true }
@@ -1804,6 +1820,14 @@ function Initialize-PimDefaultJobHandlers {
             detail='unimplemented:policy-defaults (wired by Start-PimScheduler; the Manager only queues it)'
             whatIf=[bool]$whatIf }
     }
+    Register-PimJobHandler -Type 'custom-extensions' -Handler {
+        param($job,$now,$whatIf)
+        # PIM-CUSTOM-EXT-1: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimCustomExtensionsJob) --
+        # it reads Graph as the engine, which never runs on the Manager's request loop.
+        [pscustomobject]@{ ran=$false; unimplemented=$true
+            detail='unimplemented:custom-extensions (wired by Start-PimScheduler; the Manager only queues it)'
+            whatIf=[bool]$whatIf }
+    }
     Register-PimJobHandler -Type 'workload-prereqs' -Handler {
         param($job,$now,$whatIf)
         # §97.1: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimWorkloadPrereqSelfCheckJob) --
@@ -1845,6 +1869,14 @@ function Initialize-PimDefaultJobHandlers {
         # CUSTOMER-TRUST-LAYER-1: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimCustomerTrustCheckJob).
         [pscustomobject]@{ ran=$false; unimplemented=$true
             detail='unimplemented:trust-check (wired by Start-PimScheduler)'
+            whatIf=[bool]$whatIf }
+    }
+    Register-PimJobHandler -Type 'azure-pim-only' -Handler {
+        param($job,$now,$whatIf)
+        # AZ-PIM-ONLY-1: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimAzPimOnlyJob,
+        # engine/_shared/PIM-AzurePimOnlyMode.ps1) -- it reads ARM, which never runs on the Manager's request loop.
+        [pscustomobject]@{ ran=$false; unimplemented=$true
+            detail='unimplemented:azure-pim-only (wired by Start-PimScheduler)'
             whatIf=[bool]$whatIf }
     }
     Register-PimJobHandler -Type 'target-check' -Handler {
@@ -1925,12 +1957,12 @@ function Initialize-PimDefaultJobHandlers {
         # §70.1b option 2: an ASSIGNMENT REVOKE that was actually applied makes the stored active-assignments
         # snapshot stale -- queue one refresh (deduped) so the Revoke tab catches up on a following tick instead of
         # waiting out the 2-hour cadence. Only revokes: a TAP reset or a session revoke changes no assignment.
-        $revokesApplied = @(@($act.results) | Where-Object { $_ -and "$($_.outcome)" -eq 'applied' -and "$($_.type)" -in @('entra-role-revoke','group-assignment-revoke','azure-rbac-revoke') }).Count
+        $revokesApplied = @(@($act.results) | Where-Object { $_ -and "$($_.outcome)" -eq 'applied' -and "$($_.type)" -in @('entra-role-revoke','group-assignment-revoke','azure-rbac-revoke','make-eligible','make-eligible-undo') }).Count
         # DELEGATION-SCOPE-1 split cadence (owner 2026-11-11): the snapshot reads Azure only nightly -- PIM changing an Azure
         # assignment (a committed PIM-Assignments-Azure-Resources row, an applied Azure revoke) sets the 'refresh Azure' mark
         # so the next runs read Azure again (Request-PimActiveAssignmentsAzureRefresh), and queues one snapshot run.
         $azChanged = @(@($ds.results) | Where-Object { $_ -and "$($_.outcome)" -eq 'applied' -and "$($_.entity)" -eq 'PIM-Assignments-Azure-Resources' }).Count +
-                     @(@($act.results) | Where-Object { $_ -and "$($_.outcome)" -eq 'applied' -and "$($_.type)" -eq 'azure-rbac-revoke' }).Count
+                     @(@($act.results) | Where-Object { $_ -and "$($_.outcome)" -eq 'applied' -and ("$($_.type)" -eq 'azure-rbac-revoke' -or ("$($_.type)" -in @('make-eligible', 'make-eligible-undo') -and "$($_.kind)" -eq 'azure-rbac')) }).Count
         if ($azChanged -gt 0 -and (Get-Command Request-PimActiveAssignmentsAzureRefresh -ErrorAction SilentlyContinue)) {
             $azm = Request-PimActiveAssignmentsAzureRefresh -ConnectionString $cs -Reason "queue-apply:azure-changes-applied=$azChanged"
             if (-not $azm.ok) { Write-Warning "[scheduler] could not set the 'refresh Azure' mark after $azChanged Azure change(s): $($azm.error)" }
@@ -2587,7 +2619,9 @@ function Invoke-PimScheduledJob {
         $__stack = @(ConvertTo-PimErrorStackLines -StackTrace "$($_.ScriptStackTrace)")
         foreach ($__sl in $__stack) { $cap.lines.Add("  $__sl") }
         Complete-PimJobOutputCapture -Capture $cap
-        return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$false; detail="error: $($_.Exception.Message)"; stack=$__stack; ranUtc=$NowUtc.ToString('o'); correlationId=$corr }
+        # TELEMETRY-LIVE-1219 (Invardia ruling 2026-12-19): an in-process out-of-memory names its EXCEPTION TYPE in the cause --
+        # the only evidence too-large is used on (Get-PimJobErrorDetail); a stop or a timeout never is
+        return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$false; detail=(Get-PimJobErrorDetail -Exception $_.Exception); stack=$__stack; ranUtc=$NowUtc.ToString('o'); correlationId=$corr }
     } finally {
         $global:PIM_JobCorrelationId = $prevCorr; $global:PIM_JobName = $prevJobName
     }
@@ -3955,6 +3989,8 @@ function Write-PimJobRunRecord {
         warning     = [bool]$warnR
         warningKind = $(if ($warnR -and $inner.PSObject.Properties['warningKind']) { "$($inner.warningKind)" } else { '' })
         warningSummary = $(if ($warnR -and $inner.PSObject.Properties['warningSummary']) { "$($inner.warningSummary)" } else { '' })
+        # MAILS-TRUE-1 (3.1.103): the class the handler gave its warning (e.g. AA-PARTIAL-READ) -- the run report's class and code
+        warningClass = $(if ($warnR -and $inner.PSObject.Properties['warningClass']) { "$($inner.warningClass)" } else { '' })
         # TRUST-1 round 4 item 9 (additive): the handler's own word that its DATA is not whole (trusted = $false) -- $null when it says nothing
         trusted = $(if ($Result.ok -and $inner -and $inner.PSObject.Properties['trusted'] -and $null -ne $inner.trusted) { [bool]$inner.trusted } else { $null })
         detail      = "$($Result.detail)"
@@ -4029,6 +4065,8 @@ function Write-PimJobRunningRecord {
             version = $runVer; execution = (Get-PimSchedulerExecutionName); instance = (Get-PimSchedulerInstance)
             areas = @($Areas)
             startedUtc = $StartedUtc.ToUniversalTime().ToString('o'); finishedUtc = ''; durationMs = 0
+            # TELEMETRY-LIVE-1219 (3.1.103): when THIS execution's script started -- job-time-limit's clock (Get-PimInterruptedRunVerdict)
+            scriptStartedUtc = (Get-PimSchedulerScriptStartUtc)
             log = ("[{0}] job '{1}' started by the scheduler{2}" -f $StartedUtc.ToUniversalTime().ToString('o'), "$($Job.name)", $(if ($scope) { " scope=$scope" } else { '' }))
         }
         if ("$ModelMark".Trim()) { $runRec | Add-Member -NotePropertyName modelMark -NotePropertyValue "$ModelMark".Trim() -Force }
@@ -4210,6 +4248,7 @@ function Invoke-PimJobForceStart {
         warning     = [bool]$warnF
         warningKind = $(if ($warnF -and $inner.PSObject.Properties['warningKind']) { "$($inner.warningKind)" } else { '' })
         warningSummary = $(if ($warnF -and $inner.PSObject.Properties['warningSummary']) { "$($inner.warningSummary)" } else { '' })
+        warningClass = $(if ($warnF -and $inner.PSObject.Properties['warningClass']) { "$($inner.warningClass)" } else { '' })   # MAILS-TRUE-1
         trusted = $(if ($res.ok -and $inner -and $inner.PSObject.Properties['trusted'] -and $null -ne $inner.trusted) { [bool]$inner.trusted } else { $null })   # TRUST-1 round 4 item 9
         detail      = "$($res.detail)"
         trigger     = $true
@@ -4554,6 +4593,27 @@ $script:PimLeaseDeadStatuses = @('Succeeded', 'Failed', 'Stopped')
 function Get-PimSchedulerExecutionName {
     # The Container Apps job execution this process runs in ('' outside ACA).
     "$([System.Environment]::GetEnvironmentVariable('CONTAINER_APP_JOB_EXECUTION_NAME'))".Trim()
+}
+
+function Get-PimJobErrorDetail {
+    <#
+      PURE. A failed job run's cause: "error: <message>". TELEMETRY-LIVE-1219 (Invardia ruling 2026-12-19: too-large also for an
+      in-process OutOfMemoryException PIM measured, ONLY when the record carries that evidence): when the exception or one it
+      wraps is an OutOfMemoryException, its TYPE is written into the cause ("error: [System.OutOfMemoryException] <message>"),
+      because .NET's own message ("Insufficient memory to continue ...") does not name it. Nothing else is ever called memory.
+    #>
+    param([AllowNull()][object]$Exception)
+    $msg = "$($Exception.Message)"
+    $ex = $Exception; $oom = $null
+    for ($i = 0; $ex -and $i -lt 8; $i++) { if ($ex -is [System.OutOfMemoryException]) { $oom = $ex; break }; $ex = $ex.InnerException }
+    if ($oom -and $msg -notmatch 'System\.OutOfMemoryException') { return "error: [$($oom.GetType().FullName)] $msg" }
+    return "error: $msg"
+}
+
+function Get-PimSchedulerScriptStartUtc {
+    # TELEMETRY-LIVE-1219 (3.1.103, framework UPLINK-CAUSES job-time-limit: "its clock starts when the SCRIPT starts"): when
+    # this process started, ISO UTC; '' when it cannot be read (the verdict then keeps the run's own start). Never throws.
+    try { return [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToString('o') } catch { return '' }
 }
 
 function Test-PimSchedulerLeaseHolderGone {

@@ -262,6 +262,10 @@ if (Test-Path -LiteralPath $_policyTplCatalogLib) { . $_policyTplCatalogLib }
 # run's live read from pim.Settings and never calls the tenant for this.
 $_policyChoicesLib = Join-Path $solutionRoot 'engine\_shared\PIM-PolicyChoices.ps1'
 if (Test-Path -LiteralPath $_policyChoicesLib) { . $_policyChoicesLib }
+# PIM-CUSTOM-EXT-1 (3.1.104): Microsoft's PIM custom extensions, as the engine's daily job stored them -- GET /api/custom-extensions.
+# The Manager only READS pim.Settings 'PimCustomExtensions'; it never calls the tenant for this.
+$_customExtLib = Join-Path $solutionRoot 'engine\_shared\PIM-CustomExtensions.ps1'
+if (Test-Path -LiteralPath $_customExtLib) { . $_customExtLib }
 
 # Safe, reversible commits for Review & Save (engine/_shared/PIM-CommitBackup.ps1,
 # REQUIREMENTS.md s28 [M1]) -- timestamped backup before every commit, all-or-
@@ -456,6 +460,10 @@ $_managerApiAppsLib = Join-Path $solutionRoot 'engine\_shared\PIM-ManagerApiApps
 . $_managerApiAppsLib
 $_approvalGateLib =Join-Path $solutionRoot 'engine\_shared\PIM-ApprovalGate.ps1'
 if (Test-Path -LiteralPath $_approvalGateLib) { . $_approvalGateLib }
+# MAKE-ELIGIBLE-1 (3.1.104): the planner of POST /api/make-eligible (engine/_shared/PIM-MakeEligible.ps1; the engine half runs in
+# the queue drain). Without it the route answers 503 and stages nothing.
+$_makeEligibleLib = Join-Path $solutionRoot 'engine\_shared\PIM-MakeEligible.ps1'
+if (Test-Path -LiteralPath $_makeEligibleLib) { . $_makeEligibleLib }
 
 # Maker/checker SECOND-PERSON approval on SENSITIVE authoring/onboarding
 # (engine/_shared/PIM-SensitiveAuthoring.ps1, REQUIREMENTS s28 [M4]). PURE classifier
@@ -583,6 +591,10 @@ if (Test-Path -LiteralPath $_uplinkAlertLib) { . $_uplinkAlertLib }
 # CUSTOMER-TRUST-LAYER-1: the READ-ONLY view of the customer CA layer (GET /api/customer-trust; no write route, no switch).
 $_ctStateLib = Join-Path $solutionRoot 'engine\_shared\PIM-CustomerTrustState.ps1'
 if (Test-Path -LiteralPath $_ctStateLib) { . $_ctStateLib }
+# AZ-PIM-ONLY-1: the READ-ONLY view of Microsoft's PIM-only mode the scheduler's 'azure-pim-only' job stored (GET /api/azure-pim-only,
+# the Discovery & gaps panel, the Home warning). The Manager never reads Azure for it and never changes the policy.
+$_pimOnlyLib = Join-Path $solutionRoot 'engine\_shared\PIM-AzurePimOnlyMode.ps1'
+if (Test-Path -LiteralPath $_pimOnlyLib) { . $_pimOnlyLib }
 # PRIVATE-NO-TLS-HOSTLIST-SURFACES (3.1.88): the installer's host lines + the Get Started step view (GET /api/get-started/network)
 $_tlsInspLib = Join-Path $solutionRoot 'engine\_shared\PIM-TlsInspection.ps1'
 if (Test-Path -LiteralPath $_tlsInspLib) { . $_tlsInspLib }
@@ -3195,7 +3207,8 @@ function Get-PimAuditCategory {
         # §70.15 LOG-01/LOG-14: the engine's own change events (Write-PimEngineChangeAudit) -- a membership or
         # role assignment the engine MADE is a delegation; an account change is an account; the rest is engine.
         '^engine\.(groupmembers|adminmembers|entraroles|rolesaus|entrarolesdirect|azres|groupowners|administrativeunitmembers|workloadconnectors|defenderxdrroles|intuneroles|entraapprole)\.' { return 'delegations' }
-        '^queue\.action\.(entra-role-revoke|group-assignment-revoke|azure-rbac-revoke)\.' { return 'delegations' }
+        '^queue\.action\.(entra-role-revoke|group-assignment-revoke|azure-rbac-revoke|make-eligible|make-eligible-undo)\.' { return 'delegations' }
+        '^make-eligible\.' { return 'delegations' }
         '^queue\.action\.' { return 'accounts' }
         '^engine\.(admins|admintap|adminoffboarding)\.' { return 'accounts' }
         '^(membership\.|group\.|local\.apply|msp\.fanout|cutover\.|revoke\.)' { return 'delegations' }
@@ -9246,7 +9259,7 @@ function Test-PimManagerProRoutePath {
         'rfa'               = @('/api/rfa/*', '/api/company-review*')
         'reviews-discovery' = @('/api/access-review-campaigns', '/api/access-review-campaigns/decide', '/api/access-review-rules', '/api/discovery-inbox', '/api/discovery-decisions', '/api/discovered-resources', '/api/discovery-baseline')
         'downlink'          = @('/api/downlink', '/api/downlink/reach', '/api/downlink/policy', '/api/downlink/run', '/api/discovery-policy', '/api/downlink-intents')
-        'revoke'            = @('/api/revoke')
+        'revoke'            = @('/api/revoke', '/api/make-eligible', '/api/make-eligible/undo')
         'coverage'          = @('/api/coverage', '/api/coverage/check', '/api/coverage/ignore')
     }
     $pats = if ($Group -eq '*') { @($all.Values | ForEach-Object { $_ }) } else { $all[$Group] }   # '*' = any group
@@ -11366,6 +11379,14 @@ function Get-PimManagerHealthNotices {
                 text = ("{0} existing (office) account{1} hold{2} {3} delegation{4} above L4-L5 ({5}{6}) -- allowed; consider a dedicated admin account for that level (Admin accounts)." -f $__exw.Count, $(if ($__exw.Count -eq 1) { '' } else { 's' }), $(if ($__exw.Count -eq 1) { 's' } else { '' }), $__n, $(if ($__n -eq 1) { '' } else { 's' }), $__who, $(if ($__exw.Count -gt 3) { ', ...' } else { '' })) })
         }
     } catch { }
+    # AZ-PIM-ONLY-1 (c): Deny in Microsoft's PIM-only mode would refuse the engine's right on a subscription -- one amber line per such
+    # subscription (a warning: no number, no mail of its own), from what the daily 'azure-pim-only' job stored. Every edition (Community
+    # sees only this; Pro also the panel on Discovery & gaps). Not read / not known adds nothing here.
+    try {
+        if (Get-Command Get-PimAzPimOnlyNotice -ErrorAction SilentlyContinue) {
+            foreach ($__po in @(Get-PimAzPimOnlyNotice -Record (Get-PimManagerSettingObject -Name (Get-PimAzPimOnlySettingName)))) { if ($__po) { $out.Add($__po) } }
+        }
+    } catch { }
     # PIM 100.10: the CONTROL LIST (critical parameters) -- the same evaluation the uplink setup report sends to Invardia.
     try { foreach ($n in @(Get-PimManagerSetupControlNotices)) { if ($n) { $out.Add($n) } } } catch { }
     return @($out.ToArray())
@@ -13268,7 +13289,7 @@ function Test-PimActiveAssignmentsResponseCacheClearingRequest {
     # a revoke (the queue), and any change of the break-glass list (the ownKind marks).
     param([string]$Method, [string]$Path)
     if ("$Method" -eq 'GET') { return $false }
-    if ("$Path" -eq '/api/revoke') { return $true }
+    if ("$Path" -eq '/api/revoke' -or "$Path" -like '/api/make-eligible*') { return $true }
     if ("$Path" -like '/api/settings/breakglass-accounts*') { return $true }
     return $false
 }
@@ -13500,7 +13521,8 @@ function Get-PimTrustQueueCommitRefusal {
         if ($null -eq $e -or -not $want.ContainsKey("$($e.id)".Trim().ToLowerInvariant())) { continue }
         $p = $e.payload; if ($p -is [string]) { try { $p = $p | ConvertFrom-Json } catch { $p = $null } }
         $pv = { param($n) if ($null -eq $p) { '' } elseif ($p -is [System.Collections.IDictionary]) { "$($p[$n])" } elseif ($p.PSObject.Properties[$n]) { "$($p.$n)" } else { '' } }
-        if ("$($e.entity)" -eq 'PIM-Action-Revoke') {
+        # MAKE-ELIGIBLE-1: a staged make-eligible carries its source row too -- checked the same way as a staged revoke
+        if ("$($e.entity)" -in @('PIM-Action-Revoke', 'PIM-Action-MakeEligible')) {
             $src = (& $pv 'sourceRowId').Trim()
             if ($src.Contains('|')) { $drKeys.Add($src) } elseif ($src) { $aaIds.Add($src) }
             else {
@@ -20805,6 +20827,26 @@ function Handle-Request {
             }
         }
 
+        # PIM-CUSTOM-EXT-1 (3.1.104, ENTRA-PIM-NEW-2026-12 feature 5): Microsoft's PIM custom extensions and the role / group
+        # policies that use them -- READ ONLY, from what the engine's daily job 'custom-extensions' stored (pim.Settings
+        # 'PimCustomExtensions'). No tenant call here; no write route exists. Admin+ (like the policy settings view).
+        if ($path -eq '/api/custom-extensions' -and $method -eq 'GET') {
+            $script:lastHeartbeat = Get-Date
+            if (-not (Test-PimManagerRoleAtLeast -Minimum 'Admin')) { Write-JsonResponse -Response $resp -Status 403 -Body @{ error = 'Admin role required to see the custom extensions.' }; return 403 }
+            if (-not (Get-Command ConvertTo-PimCustomExtView -ErrorAction SilentlyContinue)) { Write-JsonResponse -Response $resp -Status 500 -Body @{ error = 'The custom extensions library is not part of this installation.' }; return 500 }
+            try {
+                $ceCs = Get-PimManagerSettingCs
+                $ceRaw = Get-PimSqlSetting -ConnectionString $ceCs -Name (Get-PimCustomExtSettingName)
+                $ceView = ConvertTo-PimCustomExtView -Stored $ceRaw
+                $ceView['job'] = 'custom-extensions'
+                Write-JsonResponse -Response $resp -Status 200 -Body $ceView
+                return 200
+            } catch {
+                Write-JsonResponse -Response $resp -Status 500 -Body @{ error = "$($_.Exception.Message)" }
+                return 500
+            }
+        }
+
         # -------------------------------------------------------------------
         # PIM 100.93 (owner 2026-10-12: "we will newer force a policy chg on a customer ... customer must choose per setting
         # and select use ms default, use recommendation, keep current ... it must still be approved as guard") -- the POLICY
@@ -25376,6 +25418,19 @@ function Handle-Request {
         #   GET  /api/groups/adopt-held                       -> { items: [ { name; liveId; pinnedId; reason; seenUtc } ] } (Reader+)
         #   POST /api/groups/adopt { name; objectId }         -> pins the group (pim.Settings 'GroupObjectPins'), Admin+, audited
         # The group is read in Entra first (it must still carry the name); nothing is written to the tenant.
+        # AZ-PIM-ONLY-1 (b) -- GET /api/azure-pim-only (any role, read-only, EVERY edition): Microsoft's PIM-only mode per subscription
+        # as the scheduler's daily 'azure-pim-only' job stored it (pim.Settings 'AzurePimOnlyMode'). The Manager never reads Azure here.
+        if ($path -eq '/api/azure-pim-only' -and $method -eq 'GET') {
+            $script:lastHeartbeat = Get-Date
+            try {
+                $poRec = Get-PimManagerSettingObject -Name (Get-PimAzPimOnlySettingName)
+                Write-JsonResponse -Response $resp -Status 200 -Body (Get-PimAzPimOnlyPanel -Record $poRec)
+                return 200
+            } catch {
+                Write-JsonResponse -Response $resp -Status 503 -Body @{ ok = $false; rows = @(); error = "the stored PIM-only mode result could not be read: $($_.Exception.Message)" }
+                return 503
+            }
+        }
         if ($path -eq '/api/groups/adopt-held' -and $method -eq 'GET') {
             $script:lastHeartbeat = Get-Date
             try {

@@ -138,6 +138,78 @@ function Get-PimUplinkRunOutcome {
     return 'ok'
 }
 
+function Get-PimUplinkWarningClass {
+    <#
+      PURE. MAILS-TRUE-1 / TELEMETRY-LIVE-1219 point 1 (3.1.103): the class of a WARNING run report -- never none.
+        1. the class the run declared itself (warningClass, e.g. AA-PARTIAL-READ, UPDATE-WAITING, UPDATE-BUILD-TRANSIENT)
+        2. the first catalogue class the run's text names in brackets ([ENDED-UNKNOWN], [AA-SOURCE-STALE] ...)
+        3. an interruption nothing explains: ENDED-UNKNOWN (framework UPLINK-CAUSES: the one name for a run that ended
+           without a reason from Azure); any other declared warning: RUN-WARNING (a warning PIM has not given its own class)
+    #>
+    param([AllowNull()][object]$Run, [string]$Kind = 'warning', [string]$NoteText = '')
+    $shape = '^[A-Z][A-Z0-9]*(-[A-Z0-9]+)+$'
+    if ($Run -and $Run.PSObject.Properties['warningClass']) { $wc = "$($Run.warningClass)".Trim().ToUpperInvariant(); if ($wc -match $shape) { return $wc } }
+    $known = @{}
+    if (Get-Command Get-PimFailureCatalogCodes -ErrorAction SilentlyContinue) { try { foreach ($c in @(Get-PimFailureCatalogCodes)) { $known["$c"] = $true } } catch { } }
+    $det = ''; if ($Run -and $Run.PSObject.Properties['detail']) { $det = "$($Run.detail)" }
+    foreach ($m in [regex]::Matches("$NoteText $det", '\[([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\]')) {
+        $c = $m.Groups[1].Value
+        if ($c -ne 'UNCLASSIFIED' -and ($known.Count -eq 0 -or $known.ContainsKey($c))) { return $c }
+    }
+    if ("$Kind".Trim().ToLowerInvariant() -eq 'interrupted') { return 'ENDED-UNKNOWN' }
+    return 'RUN-WARNING'
+}
+
+function Get-PimUplinkSecondUtc {
+    <#
+      PURE. MAILS-TRUE-1 / TELEMETRY-LIVE-1219 (3.1.103, "the repeat"): a run's finish time or a stored watermark as a UTC
+      [datetime] cut to the WHOLE second, or $null. Both sides of every watermark compare go through this. Why: the updater's run
+      time is ISO text with 7 decimals, while its stored watermark came back from ConvertFrom-Json as a [datetime] and was turned
+      into text without the fraction -- so the run was always "later" than its own watermark and went out again at every check.
+      Never [datetime]"...Z" (that is LOCAL time): ConvertTo-PimUplinkUtc reads text, a [datetime] or a [datetimeoffset].
+    #>
+    param([AllowNull()][object]$Value)
+    $u = ConvertTo-PimUplinkUtc $Value
+    if ($null -eq $u) { return $null }
+    return [datetime]::new($u.Ticks - ($u.Ticks % [TimeSpan]::TicksPerSecond), [DateTimeKind]::Utc)
+}
+
+function ConvertTo-PimUplinkMarkText {
+    <# PURE. A watermark as stored: 'yyyy-MM-ddTHH:mm:ssZ' (whole second, UTC), or '' when it cannot be read. #>
+    param([AllowNull()][object]$Value)
+    $s = Get-PimUplinkSecondUtc $Value
+    if ($null -eq $s) { return '' }
+    return $s.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertTo-PimUplinkFullMarkText {
+    <#
+      PURE. Review 3.1.103 D7: a watermark at FULL precision, 'yyyy-MM-ddTHH:mm:ss.fffffffZ' (UTC), or '' when it cannot be read.
+      Kept beside the whole-second mark (jobMarksFull next to jobMarks): a second run of a job that ended LATER in the same second
+      as the one sent is not lost, and the run that was sent is not sent again (the same ticks are not later than themselves).
+    #>
+    param([AllowNull()][object]$Value)
+    $u = ConvertTo-PimUplinkUtc $Value
+    if ($null -eq $u) { return '' }
+    return $u.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Test-PimUplinkRunAfterMark {
+    <#
+      PURE. Review 3.1.103 D7: did a run that finished at -FinishedUtc finish AFTER its job's watermark? -FullMark (full precision,
+      when stored) compares at full ticks; else -WholeMark compares at whole seconds (the marks stored before the full mark existed,
+      MAILS-TRUE-1 "the repeat"). No mark at all = after.
+    #>
+    param([AllowNull()][object]$FinishedUtc, [AllowNull()][object]$WholeMark, [AllowNull()][object]$FullMark)
+    $fin = ConvertTo-PimUplinkUtc $FinishedUtc
+    if ($null -eq $fin) { return $false }
+    $full = $null; if ($null -ne $FullMark -and "$FullMark".Trim()) { $full = ConvertTo-PimUplinkUtc $FullMark }
+    if ($full) { return ($fin.Ticks -gt $full.Ticks) }
+    $whole = Get-PimUplinkSecondUtc $WholeMark
+    if ($whole) { return ((Get-PimUplinkSecondUtc $fin) -gt $whole) }
+    return $true
+}
+
 function Get-PimUplinkRunPlan {
     <#
       PURE. From the job run history (any order) and the watermarks, ALL run reports due, failures first, then oldest first:
@@ -149,8 +221,11 @@ function Get-PimUplinkRunPlan {
     param([object[]]$Runs = @(), [AllowNull()][object]$SinceUtc, [hashtable]$SinceByJob = @{},
           # RUN-MONITOR-STALE-1 (framework, Invardia LIVE 2026-11-15): never a run that ended before this (the cycle passes now - 24 h);
           # a full backlog drain waits for Invardia's confirmed suppression of old replayed runs
-          [AllowNull()][object]$NotBeforeUtc = $null)
-    $since = $null; try { if ($SinceUtc) { $since = ([datetime]$SinceUtc).ToUniversalTime() } } catch { $since = $null }
+          [AllowNull()][object]$NotBeforeUtc = $null,
+          # review 3.1.103 D7: the full-precision watermark per job (jobMarksFull); where it is there, it decides at full ticks
+          [hashtable]$SinceByJobFull = @{})
+    $since = $null; try { if ($SinceUtc) { $since = ConvertTo-PimUplinkUtc $SinceUtc } } catch { $since = $null }
+    $sinceSec = Get-PimUplinkSecondUtc $since   # MAILS-TRUE-1 "the repeat": watermarks compare at whole seconds
     $notBefore = $null; try { if ($NotBeforeUtc) { $notBefore = ([datetime]$NotBeforeUtc).ToUniversalTime() } } catch { $notBefore = $null }
     $byJob = [ordered]@{}
     $newest = $since
@@ -169,13 +244,17 @@ function Get-PimUplinkRunPlan {
         for ($k = 1; $k -lt $seq.Count; $k++) { if ((& $isNoResult $seq[$k]) -and (& $isNoResult $seq[$k - 1])) { $noResultTwice["$($seq[$k].runId)"] = $true } }
     }
     foreach ($r in @($Runs | Where-Object { $_ })) {
-        $fin = $null; try { if ("$($r.finishedUtc)") { $fin = ([datetime]"$($r.finishedUtc)").ToUniversalTime() } } catch { $fin = $null }
+        # MAILS-TRUE-1 "the repeat" (3.1.103): the finish time through ConvertTo-PimUplinkUtc (a [datetime] from ConvertFrom-Json
+        # is taken as it is, never printed and parsed back), and the watermark compare at WHOLE seconds on both sides.
+        $fin = $null; try { $fin = ConvertTo-PimUplinkUtc $r.finishedUtc } catch { $fin = $null }
         if (-not $fin) { continue }
         $job = Get-PimUplinkJobId -Run $r
         if (-not $job -or $job -eq 'pim-uplink') { continue }
-        $js = $since
-        if ($SinceByJob -and $SinceByJob.ContainsKey($job)) { try { $js = ([datetime]"$($SinceByJob[$job])").ToUniversalTime() } catch { } }
-        if ($js -and $fin -le $js) { continue }
+        $js = $sinceSec
+        if ($SinceByJob -and $SinceByJob.ContainsKey($job)) { $jm = Get-PimUplinkSecondUtc $SinceByJob[$job]; if ($jm) { $js = $jm } }
+        $jf = $null; if ($SinceByJobFull -and $SinceByJobFull.ContainsKey($job)) { $jf = $SinceByJobFull[$job] }
+        # review 3.1.103 D7: the full-precision mark (when stored) at full ticks, else the whole-second one
+        if (($js -or $jf) -and -not (Test-PimUplinkRunAfterMark -FinishedUtc $fin -WholeMark $js -FullMark $jf)) { continue }
         if ($notBefore -and $fin -lt $notBefore) { continue }   # RUN-MONITOR-STALE-1: older than 24 h = history, never sent
         $out = Get-PimUplinkRunOutcome -Run $r
         if (-not $out) { continue }
@@ -184,7 +263,7 @@ function Get-PimUplinkRunPlan {
         if (-not $byJob.Contains($job)) { $byJob[$job] = @{ job = $job; latest = $r; latestFin = $fin; failed = $null; held = $false; throttled = $null; noResult = $null; forceCancelled = $null; count = 0 } }
         $e = $byJob[$job]; $e.count++
         if ($fin -gt $e.latestFin) { $e.latest = $r; $e.latestFin = $fin }
-        if ($out -eq 'failed' -and (-not $e.failed -or $fin -gt ([datetime]"$($e.failed.finishedUtc)").ToUniversalTime())) { $e.failed = $r }
+        if ($out -eq 'failed' -and (-not $e.failed -or $fin -gt (ConvertTo-PimUplinkUtc $e.failed.finishedUtc))) { $e.failed = $r }
         if ($out -eq 'warning') {
             $e.held = $true
             # PIM 100.99: WHICH kind of warning (for Outcome / ActionBy) -- the one that needs a person wins, then the newest.
@@ -193,9 +272,9 @@ function Get-PimUplinkRunPlan {
             if ($stx -eq 'warning') { $wk = 'warning'; $rank = 3 } elseif ($stx -eq 'throttled') { $wk = 'throttled'; $rank = 2 } elseif ($stx -eq 'interrupted') { $wk = 'interrupted'; $rank = 1 }
             if (-not $e.ContainsKey('kindRank') -or $rank -gt [int]$e.kindRank -or ($rank -eq [int]$e.kindRank -and $fin -gt $e.kindFin)) { $e.kind = $wk; $e.kindRank = $rank; $e.kindRun = $r; $e.kindFin = $fin }
         }
-        if ("$($r.status)".Trim().ToLowerInvariant() -eq 'throttled' -and (-not $e.throttled -or $fin -gt ([datetime]"$($e.throttled.finishedUtc)").ToUniversalTime())) { $e.throttled = $r }
-        if ($out -eq 'warning' -and (& $isNoResult $r) -and (-not $e.noResult -or $fin -gt ([datetime]"$($e.noResult.finishedUtc)").ToUniversalTime())) { $e.noResult = $r }
-        if ($out -eq 'warning' -and (& $isForce $r) -and (-not $e.forceCancelled -or $fin -gt ([datetime]"$($e.forceCancelled.finishedUtc)").ToUniversalTime())) { $e.forceCancelled = $r }
+        if ("$($r.status)".Trim().ToLowerInvariant() -eq 'throttled' -and (-not $e.throttled -or $fin -gt (ConvertTo-PimUplinkUtc $e.throttled.finishedUtc))) { $e.throttled = $r }
+        if ($out -eq 'warning' -and (& $isNoResult $r) -and (-not $e.noResult -or $fin -gt (ConvertTo-PimUplinkUtc $e.noResult.finishedUtc))) { $e.noResult = $r }
+        if ($out -eq 'warning' -and (& $isForce $r) -and (-not $e.forceCancelled -or $fin -gt (ConvertTo-PimUplinkUtc $e.forceCancelled.finishedUtc))) { $e.forceCancelled = $r }
     }
     $reports = New-Object System.Collections.Generic.List[object]
     # Failures first (they matter most when the rate limit leaves some for the next cycle), then the oldest first.
@@ -232,6 +311,9 @@ function Get-PimUplinkRunPlan {
                 if ($kr.PSObject.Properties['warningSummary'] -and "$($kr.warningSummary)".Trim()) { $note = "$($kr.warningSummary)" } else { $note = "$($kr.detail)" }
             } elseif ($kind -in @('held', 'throttled')) { $note = "$($kr.detail)" }
         }
+        # MAILS-TRUE-1 / TELEMETRY-LIVE-1219 point 1 (3.1.103): EVERY warning carries a class, so it carries a code too (the 162
+        # snapshot warnings went out with neither, and Invardia skipped them as 'no-class'). A held run keeps its hold classes.
+        if ($outcome -eq 'warning' -and -not $cls -and $kind -in @('warning', 'interrupted')) { $cls = Get-PimUplinkWarningClass -Run $e.kindRun -Kind $kind -NoteText $note }
         $ua = ''; if ($src.PSObject.Properties['updateAction']) { $ua = "$($src.updateAction)" }
         # 2.4.646 (Invardia StepsOk): the providers of the reported run that ran clean, and -- on a FAILED report only -- the
         # first that failed (Invardia keys a step ticket on Job + FailedStep + ErrorClass and resolves it on an ok run whose
@@ -239,12 +321,17 @@ function Get-PimUplinkRunPlan {
         $sok = @(); if ($src.PSObject.Properties['stepsOk']) { $sok = @(@($src.stepsOk) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() }) }
         $fst = ''; if ($outcome -eq 'failed' -and $src.PSObject.Properties['failedSteps']) { $fst = "$(@(@($src.failedSteps) | Where-Object { "$_".Trim() })[0])".Trim() }
         # RUN-MONITOR-STALE-1: EndedUtc = the reported run's OWN end (the failing run's for a failure), never the send time
-        $endedUtc = $e.latestFin.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); try { if ("$($src.finishedUtc)".Trim()) { $endedUtc = ([datetime]"$($src.finishedUtc)").ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } } catch { }
+        $endedUtc = $e.latestFin.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); try { $srcEnd = ConvertTo-PimUplinkUtc $src.finishedUtc; if ($srcEnd) { $endedUtc = $srcEnd.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } } catch { }
         $rpt = @{ job = $e.job; outcome = $outcome; durationMs = $dur; errorText = $txt; errorClass = $cls; finishedUtc = $e.latestFin.ToString('o'); endedUtc = $endedUtc; runCount = $e.count
                   kind = $kind; noteText = $note; warningKind = $wkind; updateAction = $ua; stepsOk = $sok; failedStep = $fst }
         if ($trueCls) { $rpt['causeClass'] = $trueCls }
+        # MAILS-TRUE-1 "the repeat": the reported run's OWN id (Invardia RunId, RUN_ID_PATTERN) where the run names one for it
+        # (the updater's run record), so Invardia can drop a repeat of the same run
+        if ($src.PSObject.Properties['reportRunId'] -and "$($src.reportRunId)".Trim() -match '^[A-Za-z0-9._:-]{1,80}$') { $rpt['runId'] = "$($src.reportRunId)".Trim() }
         # BUILD-TRANSIENT-1: the failing run's TRANSIENT-RETRY-1 statement (the updater's run only), with the failure it explains
         if ($outcome -eq 'failed' -and $src.PSObject.Properties['retry'] -and $null -ne $src.retry) { $rpt['retry'] = $src.retry }
+        # TRANSIENT-RETRY-1 (3.1.103): a RETRIED try is a warning that carries its Retry statement (only the last try is failed)
+        elseif ($outcome -eq 'warning' -and $kind -eq 'warning' -and $e.kindRun -and $e.kindRun.PSObject.Properties['retry'] -and $null -ne $e.kindRun.retry) { $rpt['retry'] = $e.kindRun.retry }
         [void]$reports.Add($rpt)
     }
     $wm = $null; if ($newest) { $wm = ([datetime]$newest).ToString('o') }
@@ -410,20 +497,22 @@ function Get-PimUplinkBacklog {
       The same filter as Get-PimUplinkRunPlan: not reportable (skipped / running / cancelled ...) and the uplink job itself
       never count. No previous cycle (the first one) = 0 / null: nothing was due yet.
     #>
-    param([object[]]$Runs = @(), [AllowNull()][object]$SinceUtc, [hashtable]$SinceByJob = @{}, [AllowNull()][object]$PreviousCycleUtc, [datetime]$NowUtc = [datetime]::UtcNow)
-    $since = $null; try { if ("$SinceUtc") { $since = ([datetime]"$SinceUtc").ToUniversalTime() } } catch { $since = $null }
-    if ($SinceUtc -is [datetime]) { $since = ([datetime]$SinceUtc).ToUniversalTime() }
+    param([object[]]$Runs = @(), [AllowNull()][object]$SinceUtc, [hashtable]$SinceByJob = @{}, [AllowNull()][object]$PreviousCycleUtc, [datetime]$NowUtc = [datetime]::UtcNow,
+          [hashtable]$SinceByJobFull = @{})   # review 3.1.103 D7: the full-precision marks (jobMarksFull), as Get-PimUplinkRunPlan
+    $since = ConvertTo-PimUplinkUtc $SinceUtc
     $prev = $null; try { if ($PreviousCycleUtc -is [datetime]) { $prev = ([datetime]$PreviousCycleUtc).ToUniversalTime() } elseif ("$PreviousCycleUtc".Trim()) { $prev = ([datetime]"$PreviousCycleUtc").ToUniversalTime() } } catch { $prev = $null }
     $n = 0; $oldest = $null
     if ($prev) {
         foreach ($r in @($Runs | Where-Object { $_ })) {
-            $fin = $null; try { if ($r.finishedUtc -is [datetime]) { $fin = ([datetime]$r.finishedUtc).ToUniversalTime() } elseif ("$($r.finishedUtc)".Trim()) { $fin = ([datetime]"$($r.finishedUtc)").ToUniversalTime() } } catch { $fin = $null }
+            $fin = $null; try { $fin = ConvertTo-PimUplinkUtc $r.finishedUtc } catch { $fin = $null }
             if (-not $fin -or $fin -ge $prev) { continue }
             $job = Get-PimUplinkJobId -Run $r
             if (-not $job -or $job -eq 'pim-uplink') { continue }
-            $js = $since
-            if ($SinceByJob -and $SinceByJob.ContainsKey($job)) { try { $js = ([datetime]"$($SinceByJob[$job])").ToUniversalTime() } catch { } }
-            if ($js -and $fin -le $js) { continue }
+            # MAILS-TRUE-1 "the repeat": the same whole-second compare as Get-PimUplinkRunPlan (else a sent run stays pending)
+            $js = Get-PimUplinkSecondUtc $since
+            if ($SinceByJob -and $SinceByJob.ContainsKey($job)) { $jm = Get-PimUplinkSecondUtc $SinceByJob[$job]; if ($jm) { $js = $jm } }
+            $jf = $null; if ($SinceByJobFull -and $SinceByJobFull.ContainsKey($job)) { $jf = $SinceByJobFull[$job] }
+            if (($js -or $jf) -and -not (Test-PimUplinkRunAfterMark -FinishedUtc $fin -WholeMark $js -FullMark $jf)) { continue }   # review 3.1.103 D7
             if (-not (Get-PimUplinkRunOutcome -Run $r)) { continue }
             $n++
             if (-not $oldest -or $fin -lt $oldest) { $oldest = $fin }
@@ -1186,10 +1275,31 @@ function ConvertTo-PimUplinkUpdateRun {
         $o = [pscustomobject]@{ name = 'update'; type = 'update'; status = $status; ok = $ok; held = $false; warning = $warn
             warningKind = $(if ($warn) { 'customer-update' } else { '' }); warningSummary = $(if ($warn) { $err } else { '' })
             detail = $detail; durationMs = ([int64]$dur * 1000); finishedUtc = $ts.ToString('o'); updateAction = $act }
+        # MAILS-TRUE-1 "the repeat": the record's own runId travels as the report's RunId (Invardia can drop a repeat of it)
+        $urid = "$(Get-PimUplinkField $UpdateState 'runId')".Trim()
+        if ($urid -match '^[A-Za-z0-9._:-]{1,80}$') { $o | Add-Member -NotePropertyName 'reportRunId' -NotePropertyValue $urid -Force }
         # BUILD-TRANSIENT-1: a FAILED run that recorded Invardia's TRANSIENT-RETRY-1 statement carries it (the report's Retry).
         if ($status -eq 'failed') {
             $ri = ConvertTo-PimUplinkRetryInfo -Value (Get-PimUplinkField $UpdateState 'retry')
-            if ($null -ne $ri) { $o | Add-Member -NotePropertyName 'retry' -NotePropertyValue $ri -Force }
+            if ($null -ne $ri) {
+                $o | Add-Member -NotePropertyName 'retry' -NotePropertyValue $ri -Force
+                # TELEMETRY-LIVE-1219 / TRANSIENT-RETRY-1 (3.1.103): a RETRIED try (transient, the updater WILL try again) is a
+                # WARNING with its Retry; only the last try (willRetry false) is failed. Its class: what the text says, else the
+                # transient build class.
+                if ($ri.transient -eq $true -and $ri.willRetry -eq $true) {
+                    $o.status = 'warning'; $o.ok = $true; $o.warning = $true; $o.warningKind = 'retry'; $o.warningSummary = $err
+                    $rc = ''; try { $rc = "$(Get-PimUplinkErrorClass -Text $err)" } catch { $rc = '' }
+                    if (-not $rc -or $rc -in @('UNCLASSIFIED', 'CONVERGENCE')) { $rc = 'UPDATE-BUILD-TRANSIENT' }
+                    $o | Add-Member -NotePropertyName 'warningClass' -NotePropertyValue $rc -Force
+                }
+            }
+        }
+        # MAILS-TRUE-1 (3.1.103): every warning has a class -- an update that waits (waiting / skipped) or needs a decision
+        # (attention) says so, unless its text names a more exact one
+        if ($status -eq 'warning' -and -not $o.PSObject.Properties['warningClass']) {
+            $rc = ''; try { $rc = "$(Get-PimUplinkErrorClass -Text $err)" } catch { $rc = '' }
+            if (-not $rc -or $rc -in @('UNCLASSIFIED', 'CONVERGENCE')) { $rc = $(if ($oc -eq 'attention') { 'UPDATE-ATTENTION' } else { 'UPDATE-WAITING' }) }
+            $o | Add-Member -NotePropertyName 'warningClass' -NotePropertyValue $rc -Force
         }
         return $o
     } catch { return $null }
@@ -1216,7 +1326,12 @@ function ConvertTo-PimUplinkRetryInfo {
         $at = 0; $atv = $null; if ([int]::TryParse("$(Get-PimUplinkField $v 'attempt')", [ref]$at) -and $at -ge 1) { $atv = [int]$at }
         $pv = "$(Get-PimUplinkField $v 'priorVersion')".Trim(); if ($pv -notmatch '^[0-9A-Za-z.+-]{1,50}$') { $pv = $null }
         $ph = Get-PimUplinkField $v 'priorHealthy'; if (-not ($ph -is [bool])) { $ph = $null }
-        return [pscustomobject][ordered]@{ transient = [bool]$tr; willRetry = $wr; cause = $ca; attempt = $atv; priorVersion = $pv; priorHealthy = $ph }
+        $o = [ordered]@{ transient = [bool]$tr; willRetry = $wr; cause = $ca; attempt = $atv; priorVersion = $pv; priorHealthy = $ph }
+        # TELEMETRY-LIVE-1219 (3.1.103): RETRY-TRY-1 'of' (tries in all) and RETRY-NEXTTRY-1 'nextTryUtc' (ISO Z), only when recorded
+        $of = 0; if ([int]::TryParse("$(Get-PimUplinkField $v 'of')", [ref]$of) -and $of -ge 1 -and $of -le 1000) { $o['of'] = [int]$of }
+        $nt = ConvertTo-PimUplinkUtc (Get-PimUplinkField $v 'nextTryUtc')
+        if ($null -ne $nt) { $o['nextTryUtc'] = $nt.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+        return [pscustomobject]$o
     } catch { return $null }
 }
 
@@ -4847,8 +4962,19 @@ function Invoke-PimUplinkCycle {
     $floor = if ($state -and $state.PSObject.Properties['runWatermarkUtc'] -and "$($state.runWatermarkUtc)") { $state.runWatermarkUtc } else { $NowUtc.AddHours(-24).ToString('o') }
     $marks = @{}
     if ($state -and $state.PSObject.Properties['jobMarks'] -and $state.jobMarks) {
-        if ($state.jobMarks -is [System.Collections.IDictionary]) { foreach ($k in $state.jobMarks.Keys) { $marks["$k"] = "$($state.jobMarks[$k])" } }
-        else { foreach ($p in $state.jobMarks.PSObject.Properties) { $marks["$($p.Name)"] = "$($p.Value)" } }
+        # MAILS-TRUE-1 "the repeat" (3.1.103): ConvertFrom-Json gives a stored mark back as a [datetime]; "$($p.Value)" printed it
+        # as MM/dd/yyyy HH:mm:ss (fraction cut, local reading). Each mark is read through ConvertTo-PimUplinkUtc instead and kept
+        # as 'yyyy-MM-ddTHH:mm:ssZ' (a mark that cannot be read stays as it was stored).
+        $markText = { param($v) $mt = ConvertTo-PimUplinkMarkText $v; if ($mt) { $mt } else { "$v" } }
+        if ($state.jobMarks -is [System.Collections.IDictionary]) { foreach ($k in $state.jobMarks.Keys) { $marks["$k"] = & $markText $state.jobMarks[$k] } }
+        else { foreach ($p in $state.jobMarks.PSObject.Properties) { $marks["$($p.Name)"] = & $markText $p.Value } }
+    }
+    # review 3.1.103 D7: the full-precision mark per job beside it (jobMarksFull; absent on a state written before = whole seconds)
+    $marksFull = @{}
+    if ($state -and $state.PSObject.Properties['jobMarksFull'] -and $state.jobMarksFull) {
+        $fullText = { param($v) ConvertTo-PimUplinkFullMarkText $v }
+        if ($state.jobMarksFull -is [System.Collections.IDictionary]) { foreach ($k in $state.jobMarksFull.Keys) { $ft = & $fullText $state.jobMarksFull[$k]; if ($ft) { $marksFull["$k"] = $ft } } }
+        else { foreach ($p in $state.jobMarksFull.PSObject.Properties) { $ft = & $fullText $p.Value; if ($ft) { $marksFull["$($p.Name)"] = $ft } } }
     }
     # PIM 100.56: the checked endpoints -- IDENTIFIED only (an anonymous Community install names no host). Best-effort.
     $eps = @(); $mgrBase = ''
@@ -5029,7 +5155,7 @@ function Invoke-PimUplinkCycle {
     if ((Get-PimUplinkConsentAction -State $state -Enabled $true) -eq 'optin') {
         $oi = New-PimUplinkConsentReport -Kind optin -Mode $sender.Mode -Version $Version -Ring $Ring -InstallId $iid -TenantId $TenantId -Now $NowUtc
         $r = & $post $oi
-        if ("$($r.Status)" -eq 'ok') { $sent++; $floor = $NowUtc.ToString('o'); $marks = @{}; $lastHb = $null; $telChanged = $NowUtc }   # HEARTBEAT-V5-FIELDS-1 (a): switched on again
+        if ("$($r.Status)" -eq 'ok') { $sent++; $floor = $NowUtc.ToString('o'); $marks = @{}; $marksFull = @{}; $lastHb = $null; $telChanged = $NowUtc }   # HEARTBEAT-V5-FIELDS-1 (a): switched on again
         else { $failed++; $stopped = $true; $consent = 'off'; $why += "optin: $($r.Reason)" }
     }
     if (-not $stopped -and ($ForceHeartbeat -or $hbVerChanged -or (Get-PimUplinkHeartbeatDue -LastHeartbeatUtc $lastHb -NowUtc $NowUtc -Hours $HeartbeatHours))) {
@@ -5333,7 +5459,7 @@ function Invoke-PimUplinkCycle {
                     $blPrev = $null
                     if ($state -and $state.PSObject.Properties['lastCycleStartUtc'] -and "$($state.lastCycleStartUtc)") { $blPrev = $state.lastCycleStartUtc }
                     elseif ($state -and $state.PSObject.Properties['lastCycleUtc'] -and "$($state.lastCycleUtc)") { $blPrev = $state.lastCycleUtc }
-                    $backlogVal = Get-PimUplinkBacklog -Runs $blRuns -SinceUtc $floor -SinceByJob $marks -PreviousCycleUtc $blPrev -NowUtc $NowUtc
+                    $backlogVal = Get-PimUplinkBacklog -Runs $blRuns -SinceUtc $floor -SinceByJob $marks -SinceByJobFull $marksFull -PreviousCycleUtc $blPrev -NowUtc $NowUtc
                     $hb | Add-Member -NotePropertyName 'UplinkBacklog' -NotePropertyValue $backlogVal -Force; $hbAdd += 'UplinkBacklog'
                 } catch { $backlogVal = $null; try { $hb.PSObject.Properties.Remove('UplinkBacklog') } catch { }; Write-Warning "[uplink] UplinkBacklog could not be built: $($_.Exception.Message)" }
             }
@@ -5512,7 +5638,7 @@ function Invoke-PimUplinkCycle {
     # PIM 100.103 (b): the updater's own run ("nothing to do" included) is one more run -- job 'pim-update', additive.
     $planRuns = @($Runs)
     if ($addState.on -and $null -ne $UpdateRun) { $planRuns = @($planRuns) + @($UpdateRun) }
-    $plan = Get-PimUplinkRunPlan -Runs $planRuns -SinceUtc $floor -SinceByJob $marks -NotBeforeUtc $NowUtc.AddHours(-24)
+    $plan = Get-PimUplinkRunPlan -Runs $planRuns -SinceUtc $floor -SinceByJob $marks -NotBeforeUtc $NowUtc.AddHours(-24) -SinceByJobFull $marksFull
     $left = 0
     foreach ($p in @($plan.reports)) {
         # STOP at the first failure (a 429 says "wait") and when the last round is full: the rest keep their watermark.
@@ -5525,6 +5651,9 @@ function Invoke-PimUplinkCycle {
                  -Counts @{ runs = $p.runCount } -FailedStep $(if ($p.ContainsKey('failedStep')) { "$($p.failedStep)" } else { '' })
         # RUN-MONITOR-STALE-1: the run's own end on EVERY run record, whatever the additive switch or its hold says
         $rec = Add-PimUplinkEndedUtc -Record $rec -EndedUtc $(if ($p.ContainsKey('endedUtc')) { $p.endedUtc })
+        # MAILS-TRUE-1 "the repeat": the run's own id (Invardia takes RunId on an identified Kind 'run' leniently: another shape is
+        # ignored, never refused) -- identified only, like every other field that names a run
+        if ($rec -and $sender.Mode -eq 'identified' -and $p.ContainsKey('runId') -and "$($p.runId)" -match '^[A-Za-z0-9._:-]{1,80}$') { $rec | Add-Member -NotePropertyName 'RunId' -NotePropertyValue "$($p.runId)" -Force }
         # 2.4.646 (Invardia StepsOk, accepted since 2026-10-16, lenient): the providers that ran clean -- identified only (an
         # anonymous record has none; Invardia ignores it there), at most 50, the step id shape.
         if ($rec -and $sender.Mode -eq 'identified' -and $p.ContainsKey('stepsOk')) {
@@ -5573,7 +5702,8 @@ function Invoke-PimUplinkCycle {
                     # BUILD-TRANSIENT-1 / Invardia TRANSIENT-RETRY-1 (identified Kind 'run' only): the updater's own statement that
                     # this failure is a passing infra fault it retries -- Invardia holds the alert while transient, willRetry is
                     # not false and attempt < 3. Additive: a refusal of it strips it like every other additive field.
-                    if ("$($p.outcome)" -eq 'failed' -and $p.ContainsKey('retry') -and $null -ne $p.retry) {
+                    # TRANSIENT-RETRY-1 (3.1.103): a retried try goes as Outcome warning WITH its Retry; only the last try is failed
+                    if ("$($p.outcome)" -in @('failed', 'warning') -and $p.ContainsKey('retry') -and $null -ne $p.retry) {
                         $rec | Add-Member -NotePropertyName 'Retry' -NotePropertyValue $p.retry -Force; $addNames += 'Retry'
                     }
                     if (-not $rec.PSObject.Properties['ErrorText'] -and "$($p.noteText)".Trim()) {
@@ -5603,7 +5733,7 @@ function Invoke-PimUplinkCycle {
             } catch { Write-Warning "[uplink] the causes of $($p.job) could not be built: $($_.Exception.Message)" }
         }
         $r = & $postCause $rec $addNames $addLegacy $runCause
-        if ("$($r.Status)" -eq 'ok') { $sent++; $marks[$p.job] = $p.finishedUtc }
+        if ("$($r.Status)" -eq 'ok') { $sent++; $mk = ConvertTo-PimUplinkMarkText $p.finishedUtc; $marks[$p.job] = $(if ($mk) { $mk } else { $p.finishedUtc }); $mkf = ConvertTo-PimUplinkFullMarkText $p.finishedUtc; if ($mkf) { $marksFull[$p.job] = $mkf } }
         else { $failed++; $stopped = $true; $left++; $why += "$($p.job): $($r.Reason)" }
     }
     # STALL-1 (Invardia decision 2026-11-10): ONE run report per stall (registered by the tick's check, PIM-JobLanes.ps1
@@ -5758,7 +5888,7 @@ function Invoke-PimUplinkCycle {
         if (-not $causeState.refusedNow -and $causeHeld) { $msg += Format-PimUplinkHeldNote -What 'cause fields (Reports / Capabilities / Licences)' -Prefix 'causesRefused' -State $state -RefusedUtc $causePrev }
         if (-not $rcState.refusedNow -and $rcHeld) { $msg += Format-PimUplinkHeldNote -What 'release-control fields (wave / releaseMode)' -Prefix 'releaseControlRefused' -State $state -RefusedUtc $rcPrev }
     } catch { }
-    $newState = [ordered]@{ mode = $sender.Mode; lastHeartbeatUtc = $lastHb; runWatermarkUtc = $floor; jobMarks = [pscustomobject]$marks
+    $newState = [ordered]@{ mode = $sender.Mode; lastHeartbeatUtc = $lastHb; runWatermarkUtc = $floor; jobMarks = [pscustomobject]$marks; jobMarksFull = [pscustomobject]$marksFull
                             consent = $consent; lastCycleUtc = $NowUtc.ToString('o'); lastResult = $msg
                             # UPLINK-ROUNDS-84: when this cycle STARTED (its -NowUtc) -- the next heartbeat's UplinkBacklog
                             # counts the runs that had finished before it and are still unsent

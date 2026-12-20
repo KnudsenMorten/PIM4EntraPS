@@ -2515,6 +2515,15 @@
            blank after a click. -->
       <span class="rev-status" id="revActionStatus" role="status" aria-live="polite"></span>
       <button id="revBtnRevoke" class="rev-danger" disabled title="Tick the assignments to revoke first">Revoke selected</button>
+      <!-- MAKE-ELIGIBLE-1 (3.1.104): standing access PIM does not define is made eligible (SuperAdmin; the server decides). -->
+      <span id="revMeWrap" style="display:none;">
+        <label for="revMeLength" class="rev-label">Eligible for</label>
+        <select id="revMeLength">
+          <option value="P30D">30 days</option><option value="P90D">90 days</option><option value="P180D">180 days</option>
+          <option value="P365D" selected>1 year</option><option value="none">No end date</option>
+        </select>
+        <button id="revBtnMakeEligible" disabled title="Tick the standing assignments to make eligible first">Make eligible</button>
+      </span>
       <button id="revBtnClear">Clear</button>
     </div>
     <!-- §100.47 (a) (owner 2026-10-10): the page starts LOADING -- it reads the stored snapshot the moment it opens.
@@ -14549,10 +14558,35 @@
     body.innerHTML = stateLoading('Loading Discovery & gaps…', 'Reading the result PIM Manager stored at its last read. This does not read the tenant.');
     let d;
     try { d = await api('GET', '/api/coverage'); }
-    catch (e) { body.innerHTML = stateError('Discovery & gaps is unavailable', (e && e.body && e.body.error) || e.message || 'the stored result could not be read'); return; }
-    if (!d || d.supported === false) { body.innerHTML = stateEmpty('Discovery & gaps is not available here', (d && d.error) || 'It needs the hosted Manager and the scheduler.'); return; }
+    catch (e) { body.innerHTML = stateError('Discovery & gaps is unavailable', (e && e.body && e.body.error) || e.message || 'the stored result could not be read'); covRenderPimOnly(body); return; }
+    if (!d || d.supported === false) { body.innerHTML = stateEmpty('Discovery & gaps is not available here', (d && d.error) || 'It needs the hosted Manager and the scheduler.'); covRenderPimOnly(body); return; }
     covRenderPage(body, d, o.note || '');
     covRenderTargetCheck(body, d.targetCheck);
+    covRenderPimOnly(body);
+  }
+  // AZ-PIM-ONLY-1 (b): Microsoft's PIM-only mode in Azure, per subscription PIM Manager manages -- what the daily 'azure-pim-only'
+  // job stored (GET /api/azure-pim-only, every edition). READ ONLY: PIM Manager never changes the policy. The texts come from the
+  // server (Get-PimAzPimOnlyPanel), never written here; the "On. PIM Manager's own assignments are not affected" line stays off
+  // until the live proof (a constant on the server).
+  async function covRenderPimOnly(body) {
+    if (!body) return;
+    let p = null;
+    try { p = await api('GET', '/api/azure-pim-only'); } catch (_) { p = null; }
+    const old = document.getElementById('covPimOnly'); if (old) old.remove();
+    if (!p || !p.ok) return;
+    const rows = asList(p.rows);
+    if (p.read && !rows.length && !asList(p.managementGroups).length && !p.error) return;   // no Azure scope is defined: nothing to show
+    const box = document.createElement('div');
+    box.id = 'covPimOnly';
+    const warn = rows.some(r => r && r.warn);
+    box.style.cssText = 'margin:0 0 12px 0;padding:10px 12px;border:1px solid ' + (warn ? '#bc4c00' : '#d0d7de') + ';border-radius:6px;font-size:12px;';
+    const head = '<b>' + escapeHtml(p.title || '') + '</b>' + (p.read && p.checkedUtc ? ' &mdash; read ' + escapeHtml(fmtTime(p.checkedUtc)) : '');
+    if (!p.read) { box.innerHTML = head + '<div style="margin-top:4px;">' + escapeHtml(p.note || '') + '</div>'; body.insertBefore(box, body.firstChild); return; }
+    const tr = r => '<tr data-state="' + escapeHtml(r.state || '') + '"><td style="word-break:break-all;">' + escapeHtml(r.subscriptionId || '') + '</td><td' + (r.warn ? ' style="color:#bc4c00;font-weight:600;"' : '') + '>' + escapeHtml(r.text || '') + '</td></tr>';
+    box.innerHTML = head +
+      (rows.length ? '<table class="grid" style="font-size:11.5px;margin:6px 0;"><thead><tr><th>Subscription</th><th>State</th></tr></thead><tbody>' + rows.map(tr).join('') + '</tbody></table>' : '') +
+      (p.error ? '<div style="color:#9a6700;">' + escapeHtml(p.error) + '</div>' : '');
+    body.insertBefore(box, body.firstChild);
   }
   // §79.1 (operator 2026-09-25): "make daily check if the actual azure resource exist and role exist and report it if it
   // doesn't exist anymore, so delegation can be removed in pim". The 'target-check' job's result, at the TOP of the page
@@ -14878,7 +14912,7 @@
     let d = null;
     try { d = await api('GET', '/api/coverage'); } catch (_) { d = null; }
     const body = document.getElementById('coverageBody');
-    if (d && body) { covRenderPage(body, d, ''); covRenderTargetCheck(body, d.targetCheck); }
+    if (d && body) { covRenderPage(body, d, ''); covRenderTargetCheck(body, d.targetCheck); covRenderPimOnly(body); }
     say(action === 'ignore'
       ? 'Ignored ' + n + ' gap(s) -- nothing changed in the tenant. Status: Ignored shows them, with Bring back.'
       : 'Brought back ' + n + ' item(s) -- listed as gaps again.', '#1a7f37');
@@ -15146,6 +15180,7 @@
     'tenant-cache':                'Refreshes the lists of roles, administrative units, groups and Azure scopes the pickers and validation use.',
     'verify-convergence':          'Re-reads the tenant and proves that what was committed is actually deployed. Items still missing after the grace window fail this job and raise the failure alert at once; the daily data quality alert lists them too.',
     'policy-defaults':             'Checks the Microsoft default policy values PIM Manager ships against this tenant: it reads policies nobody has changed and notes any difference on the policy settings. It only reads; it changes nothing.',
+    'custom-extensions':           'Reads Microsoft\'s PIM custom extensions and which Entra role and group settings use them, for the Policy templates page. It only reads; it changes nothing.',
     'hybrid-ad-apply':             'Applies on-premises Active Directory changes for hybrid admin accounts.',
     'hybrid-ad-servers':           'Lists the Windows servers in Active Directory for Discovery, and puts each server\'s PIM group into that server\'s local Administrators (adds only; runs on the hybrid worker).',
     'hybrid-ad-groups':            'Mirrors the PIM groups marked for Active Directory to on-premises AD groups (runs on the hybrid worker).',
@@ -15161,6 +15196,7 @@
     'access-review-cycle':         'Starts the access review of each department whose review rule makes it due (Access reviews > Review rules): one review per group of the department, for the reviewers of the rule. Does nothing until a rule is switched on.',
     'workload-prereqs':            'Checks the workload prerequisites (Defender XDR, Intune, Power BI, Azure RBAC, Entra roles) as PIM\'s own identity and shows the result on the templates and Discovery & gaps; a held role assignment is made once they are green. Read-only: it never grants or creates anything.',
     'target-check':                'Checks that the Azure resources, Azure roles and Entra roles your delegations point at still exist, and reports the ones that are gone (Discovery & gaps). It never removes anything -- you decide.',
+    'azure-pim-only':              'Once a day, reads whether Microsoft\'s PIM-only mode is on for each Azure subscription PIM Manager manages. Reads only.',
     'config-backup':               'Backs up the configuration (departments, companies, admins, group definitions, delegations, settings without secrets, break-glass list, job schedule, MSP registry) once a day; an unchanged configuration is recorded as "no change". Old backups are removed after the retention (default 90 days); pinned ones are kept (Operations > Backups & restore).',
     'demo-baseline-restore':       'Live demo only: once a day (02:00 UTC) puts the configuration back to the backup pinned with the note demo-baseline. Does nothing unless demo mode is on and this is the demo environment; a change the mass-change check holds is not restored.',
     'mgmt-report':                 'Pro: builds the monthly management report (PowerPoint) for the last month once, keeps it for download (Reports > Management report) and mails it to its recipients. Does nothing until the monthly report is switched on there.',
@@ -22196,6 +22232,8 @@
           // Commit selected / Commit all (the server marks it not committable there and skips it if sent).
           (e.ownCommittable ? '<div><button class="queueOwnCommitBtn" style="font-size:11px;padding:1px 8px;margin-top:2px;color:#fff;background:#cf222e;border-color:#cf222e;" data-id="' + esc(e.id) + '" data-what="' + esc(e.display || e.key || '') + '" title="Commit ONLY this deletion. The engine deletes the group on its next run (also when group retirement is switched off), within the removal budget and every guard.">Commit this DELETE</button></div>' : '') +
           (discardable ? '<div><button class="queueRemoveBtn btn-sec" style="font-size:11px;padding:1px 8px;margin-top:2px;" data-id="' + esc(e.id) + '" title="Take this entry out of the queue. It is never applied; it stays in the history with your name and reason.">Remove from queue</button></div>' : '') +
+          // MAKE-ELIGIBLE-1 (Invardia ruling 2026-12-19 (3)): an applied "make eligible" can be undone for 30 days (a SuperAdmin; the server decides)
+          (meUndoOffered(e) ? '<div><button class="queueMeUndoBtn btn-sec" style="font-size:11px;padding:1px 8px;margin-top:2px;" data-id="' + esc(e.id) + '" data-what="' + esc(e.display || e.key || '') + '" title="Give the standing access back, with the same scope and end date as before (within 30 days).">Undo: make active again</button></div>' : '') +
         '</td>' +
         '</tr>');
     });
@@ -22207,8 +22245,26 @@
   // 🔴 REFRESH INTO THE HOST THAT IS ON SCREEN. This called renderQueue(), which always renders
   // into the retired Queue tab's hidden #queueBody -- so after "Commit selected" on Pending changes
   // the visible list never updated, and the entry still looked uncommitted.
+  // MAKE-ELIGIBLE-1 (Invardia ruling 2026-12-19 (3)): is the Undo of an applied "make eligible" offered on this row? The server decides again.
+  function meUndoOffered(e) {
+    if (!e || String(e.status || '').toLowerCase() !== 'applied' || String(e.entity || '') !== 'PIM-Action-MakeEligible') return false;
+    if (!((typeof pimRevauditRoleName === 'function') && pimRevauditRoleName() === 'SuperAdmin')) return false;
+    const t = Date.parse(String(e.appliedUtc || '').replace(/(\.\d+)?$/, '') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(e.appliedUtc || '')) ? '' : 'Z'));
+    return !isNaN(t) && (Date.now() - t) < 30 * 24 * 3600 * 1000;
+  }
   function wireQueue(host) {
     const rerender = function () { const p = renderQueueInto(host || document.getElementById('saveQueueHost')); try { refreshQueueBadge(); } catch (_) {} return p; };
+    document.querySelectorAll('.queueMeUndoBtn').forEach(function (b) {
+      b.onclick = async function () {
+        const why = prompt('Make this access active again?\n\n' + (b.dataset.what || '') + '\n\nThe person gets the standing access back, with the same scope and end date as before. It is staged as a pending change; commit it, and the engine applies it on its next run.\n\nJustification (required):', '');
+        if (why === null) return;
+        if (!String(why).trim()) { alert('A justification is required.'); return; }
+        b.disabled = true;
+        try { await api('POST', '/api/make-eligible/undo', { queueId: b.dataset.id, justification: String(why).trim() }); alert('Staged. Commit it under Pending changes.'); }
+        catch (err) { alert('Not undone: ' + ((err && err.body && err.body.error) || (err && err.message) || 'unknown error')); }
+        rerender();
+      };
+    });
     // The per-entry "Remove from queue" (2026-10-07): the same server path as "Discard selected" (/api/queue/discard,
     // reason required, audited), for ONE entry.
     document.querySelectorAll('.queueRemoveBtn').forEach(function (b) {
@@ -31996,14 +32052,14 @@
   // Danger confirm for bulk revoke. When requireCount is a number the OK button
   // stays disabled until the operator types that exact count (the large-batch
   // count-confirmation safety net); requireCount null behaves like showConfirm.
-  function showRevokeConfirm(title, bodyHtml, requireCount) {
+  function showRevokeConfirm(title, bodyHtml, requireCount, okText) {
     return new Promise(resolve => {
       const bg = document.getElementById('modalBg');
       document.getElementById('modalTitle').textContent = title;
       document.getElementById('modalBody').innerHTML = bodyHtml;
       const okBtn = document.getElementById('modalOk');
       const cancelBtn = document.getElementById('modalCancel');
-      okBtn.className = 'danger'; okBtn.textContent = 'Revoke';
+      okBtn.className = 'danger'; okBtn.textContent = okText || 'Revoke';   // MAKE-ELIGIBLE-1: the same dialog says "Make eligible"
       cancelBtn.style.display = '';
       const countInput = document.getElementById('revConfirmCount');
       const gate = (typeof requireCount === 'number');
@@ -33595,6 +33651,57 @@
     try { wlCatalog.items = null; wlCatalog.custom = {}; wlCatalog.error = ''; } catch (_) { }
     try { Object.keys(wlRoleCache).forEach(k => { if (pimIsCustomWorkloadId(k)) delete wlRoleCache[k]; }); } catch (_) { }
   }
+  // ----- PIM-CUSTOM-EXT-1 (3.1.104, ENTRA-PIM-NEW-2026-12 feature 5): Microsoft's PIM custom extensions, READ ONLY ----------
+  // A custom extension lets Microsoft PIM ask the customer's own service whether an activation may go ahead. This panel lists
+  // the extensions and the Entra role / group settings that use them, from what the engine's daily job 'custom-extensions'
+  // stored (GET /api/custom-extensions, Admin+). Nothing here writes, and the panel carries no control.
+  // Texts: PIM's own, final (PIM-CUSTOM-EXT-1).
+  const CE_STAGE = { preApproval: 'Before approval', postApproval: 'After approval, before access is given', grant: 'When access is given', revoke: 'When access is taken away' };
+  const CE_FOR = { entraRoles: 'Entra roles', entraGroups: 'PIM for Groups', azureResources: 'Azure roles', appRoles: 'App roles', applicationAuthorization: 'App authorization' };
+  const CE_USED = { entraRole: 'Entra role', groupMember: 'Group members', groupOwner: 'Group owners' };
+  function customExtList(x) { return Array.isArray(x) ? x : ((x == null || x === '') ? [] : [x]); }
+  function customExtUsedHtml(used) {
+    const L = customExtList(used);
+    if (!L.length) return '<span style="color:#57606a">Not used by a role or group setting PIM Manager reads.</span>';
+    return L.map(u => escapeHtml((CE_USED[u.kind] || u.kind || '') + ': ' + (u.name || u.policyId || '')) + (u.enabled === false ? ' <span style="color:#57606a">(switched off)</span>' : '')).join('<br>');
+  }
+  function customExtPanelHtml(v, err) {
+    const h = ['<h3 style="margin:0 0 6px 0;font-size:15px;">Custom extensions (Microsoft PIM)</h3>',
+      '<div style="color:#57606a;font-size:12px;margin-bottom:8px;">A custom extension lets Microsoft PIM ask your own service whether an activation may go ahead. PIM Manager reads them once a day and only shows them; it changes nothing.</div>'];
+    if (err === 'forbidden') { h.push('<div style="color:#57606a">Only an Admin can see the custom extensions.</div>'); return h.join(''); }
+    if (err) { h.push('<div style="color:#cf222e">Could not load the custom extensions: ' + escapeHtml(err) + '</div>'); return h.join(''); }
+    if (!v || !v.known) { h.push('<div>Not read yet. PIM Manager reads this once a day.</div>'); }
+    else if (v.state !== 'read') { h.push('<div style="color:#9a6700">' + escapeHtml(String(v.why || 'not read').replace(/^not read/, 'Not read')) + '.</div>'); if (/is missing$/.test(String(v.why || ''))) h.push('<div style="color:#57606a;font-size:12px;">PIM Manager works without it; only this list stays empty.</div>'); }
+    const ext = customExtList(v && v.extensions), unk = customExtList(v && v.unknownLinks);
+    if (v && v.known && v.state === 'read' && !ext.length) h.push('<div>No custom extensions in this tenant.</div>');
+    if (ext.length) {
+      h.push('<table class="tbl" style="width:100%;border-collapse:collapse;font-size:12px;margin-top:6px;"><thead><tr><th style="text-align:left">Name</th><th style="text-align:left">When it runs</th><th style="text-align:left">For</th><th style="text-align:left">On</th><th style="text-align:left">Used by</th></tr></thead><tbody>');
+      ext.forEach(e => {
+        const used = (e.appliesTo === 'azureResources') ? '<span style="color:#57606a">Azure roles: not shown. Microsoft does not document how an Azure role setting names its extension.</span>' : customExtUsedHtml(e.usedBy);
+        h.push('<tr style="border-top:1px solid #d0d7de;vertical-align:top"><td><b>' + escapeHtml(e.name || e.id) + '</b>' + (e.description ? '<div style="color:#57606a">' + escapeHtml(e.description) + '</div>' : '') +
+          (customExtList(e.attributes).length ? '<div style="color:#57606a">Asks for: ' + escapeHtml(customExtList(e.attributes).join(', ')) + '</div>' : '') + '</td>' +
+          '<td>' + escapeHtml(CE_STAGE[e.stage] || e.stage || '') + '</td><td>' + escapeHtml(CE_FOR[e.appliesTo] || e.appliesTo || '') + '</td>' +
+          '<td>' + (e.enabled === true ? 'On' : (e.enabled === false ? 'Off' : '&mdash;')) + '</td><td>' + used + '</td></tr>');
+      });
+      h.push('</tbody></table>');
+    }
+    if (unk.length) h.push('<div style="margin-top:8px;color:#9a6700">' + unk.map(u => 'An extension PIM Manager could not read (' + escapeHtml(u.id) + ') is used by: ' + customExtUsedHtml(u.usedBy)).join('<br>') + '</div>');
+    if (v && v.known) {
+      const part = (p, label) => (p && p.state && p.state !== 'read') ? '<div style="color:#9a6700;font-size:12px;">' + label + ': ' + escapeHtml(String(p.why || p.state)) + '</div>' : '';
+      h.push(part(v.entraRoles, 'Entra roles') + part(v.groups, 'Groups'));
+      h.push('<div style="color:#57606a;font-size:12px;margin-top:6px;">Entra roles: every role is read. Groups: the groups whose activation settings PIM Manager manages.' + (v.readUtc ? ' Read ' + escapeHtml(new Date(v.readUtc).toLocaleString()) + '.' : '') + '</div>');
+    }
+    // No button here: the Policy templates page carries no control (tests/gui-headless/policy-templates-page.js 'no-edit-controls');
+    // a new read is Run now on the job custom-extensions (Jobs page).
+    if (v && v.known) h.push('<div style="color:#57606a;font-size:12px;margin-top:4px;">To read again now: Jobs page, custom-extensions, Run now.</div>');
+    return h.join('');
+  }
+  async function renderCustomExtPanel(host) {
+    if (!host || !isServer) return;
+    let v = null, err = '';
+    try { v = await api('GET', '/api/custom-extensions'); } catch (e) { err = (e && e.status === 403) ? 'forbidden' : String((e && e.message) || e); }
+    host.innerHTML = customExtPanelHtml(v, err);
+  }
   async function renderPolicyTemplatesPage() {
     const body = document.getElementById('policytemplatesBody');
     if (!body) return;
@@ -33603,6 +33710,8 @@
     let v = null, err = '';
     try { v = await api('GET', '/api/policy-templates'); } catch (e) { err = String((e && e.message) || e); }
     body.innerHTML = policyTemplatesPageHtml(v, err);
+    body.insertAdjacentHTML('beforeend', '<div id="ptCustomExtHost" style="margin-top:22px;"></div>');   // PIM-CUSTOM-EXT-1 (read only)
+    renderCustomExtPanel(body.querySelector('#ptCustomExtHost'));
     body.querySelectorAll('.pt-jump').forEach(a => { a.onclick = (e) => { e.preventDefault(); const d = body.querySelector('.pt-card[data-id="' + a.dataset.id + '"]'); if (d) { d.open = true; try { d.scrollIntoView({ block: 'start' }); } catch (_) { } } }; });
     body.querySelectorAll('.pt-to-settings').forEach(a => { a.onclick = (e) => { e.preventDefault(); switchTab('policysettings'); }; });   // PIM 100.93
     // 2026-09-19 -- the two SuperAdmin writes on this page (rendered only when the server says canEdit AND this session
@@ -38867,6 +38976,128 @@
     const j = (document.getElementById('revJustify').value || '').trim();
     const n = REV.selected.size;
     btn.disabled = !(n > 0 && j.length > 0);
+    // MAKE-ELIGIBLE-1: shown to a SuperAdmin only (the server refuses anybody else too)
+    const meWrap = document.getElementById('revMeWrap');
+    const meBtn = document.getElementById('revBtnMakeEligible');
+    const isSuper = (typeof pimRevauditRoleName === 'function') && pimRevauditRoleName() === 'SuperAdmin';
+    if (meWrap) meWrap.style.display = isSuper ? '' : 'none';
+    if (meBtn) meBtn.disabled = !(isSuper && n > 0 && j.length > 0);
+  }
+
+  // MAKE-ELIGIBLE-1 (3.1.104): '' when the row CAN be offered for "Make eligible"; otherwise why not (the server decides again).
+  function revMakeEligibleBlockReason(r) {
+    const s = (v) => String(v == null ? '' : v).trim();
+    if (revIsApiPermission(r)) return 'an app\'s API permission is not changed from PIM Manager';
+    if (revRowState(r) === 'eligible') return 'this assignment is eligible already';
+    if (r && r.managed === true) return 'PIM Manager defines this assignment. Change its line to Eligible instead.';
+    const k = s(r && r.principalKind).toLowerCase();
+    if (k === 'deleted') return 'the holder of this assignment no longer exists';
+    if (k && k !== 'user' && k !== 'group') return 'an application or service identity cannot activate access, so its standing access is not made eligible';
+    if (['entra-role', 'azure-rbac', 'pim-for-groups'].indexOf(s(r && r.type)) < 0) return 'only Entra roles, Azure roles and PIM for Groups can be made eligible';
+    return '';
+  }
+
+  async function submitMakeEligible() {
+    const btn = document.getElementById('revBtnMakeEligible');
+    if (btn) btn.disabled = true;
+    setRevStatus('Working...', 'busy');
+    try { await submitMakeEligibleInner(false); }
+    catch (e) {
+      const msg = String((e && e.message) || e || 'unknown error');
+      setRevStatus('Could not stage it: ' + msg, 'err');
+      renderRevPane('Nothing was staged', ['<div class="rev-rs-row err"><span class="rev-rs-status">ERR</span><span class="rev-rs-body">' + escapeHtml(msg) + '</span></div>']);
+    } finally { refreshRevokeButtonState(); }
+  }
+
+  async function submitMakeEligibleInner() {
+    const justification = (document.getElementById('revJustify').value || '').trim();
+    if (!justification) { setRevStatus('Type a justification first -- it is stored with the pending change.', 'warn'); return; }
+    const lenSel = document.getElementById('revMeLength');
+    const length = lenSel ? lenSel.value : 'P365D';
+    const lengthText = lenSel && lenSel.selectedIndex >= 0 ? lenSel.options[lenSel.selectedIndex].text : '1 year';
+    const selected = REV.paged ? revSelectedRows() : REV.rows.filter(r => REV.selected.has(r.id));
+    const refused = []; const rows = [];
+    for (const r of selected) { const why = revMakeEligibleBlockReason(r) || revRowBlockReason(r); if (why) refused.push({ row: r, why: why }); else rows.push(r); }
+    const refusedLines = refused.map(x => revRefusedLine(x.row, x.why));
+    if (!rows.length) { setRevStatus('Nothing could be staged (see below).', 'err'); renderRevPane('Nothing was staged', refusedLines); return; }
+    const rowPayload = rows.map(revRowPayload);
+    setRevStatus('Checking ' + rows.length + ' selected assignment(s) with the server...', 'busy');
+    const plan = await api('POST', '/api/make-eligible', { preview: true, rows: rowPayload, length: length });
+    const srvRefused = (plan && Array.isArray(plan.refused)) ? plan.refused : [];
+    const skipped = (plan && Array.isArray(plan.skipped)) ? plan.skipped : [];
+    const srvLines = srvRefused.map(x => '<div class="rev-rs-row err"><span class="rev-rs-status">REFUSED</span><span class="rev-rs-body">' +
+      escapeHtml((x.principal || x.id || '?') + ' [' + (x.type || '') + ']') + ' -- ' + escapeHtml(x.reason || '') + '</span></div>');
+    const n = (plan && typeof plan.count === 'number') ? plan.count : 0;
+    if (n === 0) {
+      setRevStatus('Nothing could be staged (see below).', 'err');
+      renderRevPane('Nothing was staged', refusedLines.concat(srvLines).concat(skipped.length ? ['<div class="rev-rs-row"><span class="rev-rs-status">i</span><span class="rev-rs-body">' + skipped.length + ' break-glass account(s) skipped (protected).</span></div>'] : []));
+      return;
+    }
+    let extra = '';
+    if (plan.confirmRequired) {
+      extra += '<div style="margin-top:8px;font-size:11.5px;color:#cf222e;">Large batch &mdash; type <b>' + n + '</b> below to confirm:</div>' +
+        '<input id="revConfirmCount" inputmode="numeric" autocomplete="off" style="margin-top:4px;box-sizing:border-box;width:120px;" placeholder="' + n + '">' +
+        '<div id="revConfirmErr" style="color:#cf222e;font-size:11px;margin-top:4px;min-height:13px;"></div>';
+    }
+    if (plan.approvalRequired) {
+      extra += '<div style="margin-top:8px;padding:8px 10px;background:#ffebe9;border:1px solid #cf222e;border-radius:5px;font-size:11.5px;color:#cf222e;">' +
+        '&#9888; This is more than ' + escapeHtml(String(plan.threshold)) + ' assignments. Another SuperAdmin must approve it first.</div>';
+    }
+    if (srvRefused.length + refused.length) {
+      extra += '<div style="margin-top:8px;font-size:11.5px;color:#cf222e;">' + (srvRefused.length + refused.length) + ' selected row(s) cannot be made eligible and are listed below the table with the reason.</div>';
+    }
+    if (skipped.length) {
+      extra += '<div style="margin-top:8px;font-size:11.5px;">' + skipped.length + ' break-glass account(s) will be skipped (protected).</div>';
+    }
+    const ok = await showRevokeConfirm('Make ' + n + ' assignment(s) eligible',
+      '<p>The engine first gives each person the same access as eligible, checks that it is there, and only then removes the standing access. ' +
+      'Nobody is left without access in between. Nothing changes until you commit it under <b>Pending changes</b>.</p>' +
+      '<p style="font-size:11.5px;">Eligible for: <b>' + escapeHtml(lengthText) + '</b></p>' +
+      '<p style="color:#57606a;font-size:11.5px">Justification: <code style="color:#1a1a1a">' + escapeHtml(justification) + '</code></p>' + extra,
+      plan.confirmRequired ? n : null, 'Make eligible');
+    if (!ok) { setRevStatus('Cancelled -- nothing was staged.', 'warn'); return; }
+    // Invardia ruling 2026-12-19 (1): the commit carries the key of exactly the previewed rows + length; the server refuses any other
+    const payload = { rows: rowPayload, length: length, justification: justification, previewKey: String(plan.previewKey || '') };
+    if (plan.confirmRequired) payload.confirmCount = n;
+    setRevStatus('Staging ' + n + ' assignment(s)...', 'busy');
+    let resp;
+    try { resp = await api('POST', '/api/make-eligible', payload); try { refreshQueueBadge(); } catch (_) {} }
+    catch (e) {
+      const ab = (e && e.body) || {};
+      const msg = String(ab.error || (e && e.message) || e);
+      setRevStatus('Nothing was staged -- ' + msg, 'err');
+      const lines = ['<div class="rev-rs-row err"><span class="rev-rs-status">ERR</span><span class="rev-rs-body">' + escapeHtml(msg) + '</span></div>'];
+      if (ab.approvalRequired && !ab.approvalPending) {
+        lines.push('<div class="rev-rs-row" style="background:#fff8f0;"><span class="rev-rs-status">i</span><span class="rev-rs-body">' +
+          '<button id="revMeRaiseAppr">Ask another SuperAdmin to approve</button> <span id="revMeRaiseMsg" style="margin-left:6px;"></span></span></div>');
+      }
+      renderRevPane('Nothing was staged', lines.concat(refusedLines).concat(srvLines));
+      const raise = document.getElementById('revMeRaiseAppr');
+      if (raise) raise.onclick = async () => {
+        const m = document.getElementById('revMeRaiseMsg');
+        raise.disabled = true;
+        try {
+          const r = await api('POST', '/api/make-eligible', Object.assign({}, payload, { raiseApproval: true }));
+          if (m) { m.textContent = 'Asked' + (r && r.approvalId ? ' (' + r.approvalId + ')' : '') + '. When another SuperAdmin has approved it on Approvals, select the same rows and press Make eligible again.'; m.style.color = '#1a7f37'; }
+        } catch (err) {
+          raise.disabled = false;
+          if (m) { m.textContent = 'Could not ask: ' + ((err && err.body && err.body.error) || (err && err.message) || 'unknown error'); m.style.color = '#cf222e'; }
+        }
+      };
+      return;
+    }
+    const results = (resp && Array.isArray(resp.results)) ? resp.results : [];
+    const out = ['<div class="rev-rs-h">Make eligible <span style="color:#bc4c00">QUEUED</span>: ' + (resp && resp.staged || 0) + ' entr' + ((resp && resp.staged) === 1 ? 'y' : 'ies') + ' awaiting commit</div>',
+      '<div class="rev-rs-row" style="background:#fff8f0;"><span class="rev-rs-status">i</span><span class="rev-rs-body"><b>Nothing has changed yet.</b> Commit these entries under <b>Pending changes</b>; the engine then applies them on its next run.</span></div>'];
+    for (const r of results) {
+      const row = (REV.paged ? revRowById(r.id) : REV.rows.find(x => x.id === r.id)) || { principal: '?', role: '?', type: '?' };
+      const label = (row.principal || '') + ' / ' + (row.role || '') + ' [' + (row.type || '') + ']';
+      out.push(r.ok
+        ? '<div class="rev-rs-row ok"><span class="rev-rs-status">' + (r.alreadyQueued ? 'ALREADY QUEUED' : 'QUEUED') + '</span><span class="rev-rs-body">' + escapeHtml(label) + '</span></div>'
+        : '<div class="rev-rs-row err"><span class="rev-rs-status">FAIL</span><span class="rev-rs-body">' + escapeHtml(label) + ' -- ' + escapeHtml(r.error || 'unknown error') + '</span></div>');
+    }
+    setRevStatus('Staged ' + (resp && resp.staged || 0) + ' -- commit them under Pending changes.', 'ok');
+    renderRevPane('Make eligible', out.concat(refusedLines).concat(srvLines));
   }
 
   // BUG-165 -- the status line NEXT TO the button. Every click writes one, every outcome
@@ -39366,6 +39597,8 @@
 
     const btnRev = document.getElementById('revBtnRevoke');
     if (btnRev) btnRev.onclick = submitRevoke;
+    const btnMe = document.getElementById('revBtnMakeEligible');   // MAKE-ELIGIBLE-1
+    if (btnMe) btnMe.onclick = submitMakeEligible;
 
     const btnClr = document.getElementById('revBtnClear');
     if (btnClr) btnClr.onclick = () => { REV.selected.clear(); setRevStatus(''); renderRevokeTable(); };

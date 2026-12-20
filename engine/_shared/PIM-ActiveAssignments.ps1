@@ -2245,6 +2245,9 @@ function Invoke-PimActiveAssignmentsSnapshotJob {
     # TRUST-1: a surface that failed this time = a WARNING run, not trusted (the scheduler records 'warning', never 'completed')
     if ([bool]$entry['partial']) {
         $out | Add-Member -NotePropertyName 'warning' -NotePropertyValue $true; $out | Add-Member -NotePropertyName 'trusted' -NotePropertyValue $false
+        # MAILS-TRUE-1 (3.1.103): the warning names its class, so its run report carries a class and a code (the 162 snapshot
+        # warnings went out with neither); the scheduler records it beside warningSummary
+        $out | Add-Member -NotePropertyName 'warningClass' -NotePropertyValue 'AA-PARTIAL-READ'
         # round 3 item 11: the scheduler records 'warningSummary' (PIM-Scheduler.ps1 Write-PimJobRunRecord)
         # AA-WARN-PLAIN (owner 2026-11-16, on the mail "active assignments partial: not read this time: pim-for-groups; carried
         # ... (0 row(s) ...)"): the mail says in plain words WHAT was not read (all of a part, or N groups of it), WHY (the

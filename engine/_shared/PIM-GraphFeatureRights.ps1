@@ -38,6 +38,19 @@ function Get-PimGraphFeatureRights {
     }
 }
 
+function Get-PimGraphOptionalReadRights {
+    <#
+      PURE. LITERAL. PIM-CUSTOM-EXT-1 (3.1.104): READ rights of the engine set that ONE read-only view needs and nothing else.
+      They ARE granted (the engine set grants them like any read right); without one only that view says "not read: the right
+      <name> is missing". So: in the rights list when=feature with the declared key (never MISSING for an install: RIGHTS-NO-GAPS-1,
+      LIVE-RIGHTS-1), and the workload self-check (entra.engineRoles) leaves them out. Role -> the declared extra featureKey
+      (engine\_shared\PIM-RightsList.ps1 Get-PimRightsListExtraFeatureKeys). Only *.Read.* rights belong here.
+    #>
+    return [ordered]@{
+        'PrivilegedAccess-CustomExt.Read.All' = 'pim-custom-extensions'
+    }
+}
+
 function Get-PimGraphCoreWriteRights {
     <#
       PURE. LITERAL. Every Graph *.ReadWrite.* application permission a PIM grant set holds at EVERY install (not tied to

@@ -82,6 +82,11 @@ deployment is a supported choice) and no credentials lying around.
 - **An update is finished only when everything runs on it.** ✅ 2026-12-15 (3.1) The updater moves itself last, after every other PIM Manager job and app is read back healthy on the new version. If one is not, the update is reported as failed and names it.
 - **Newer Microsoft images arrive by themselves.** ✅ 2026-12-15 (3.1) When Microsoft publishes a newer version of the image PIM Manager runs on, your installation takes it without waiting for a new PIM Manager version. Running jobs are not interrupted, and if PIM Manager does not work on the new image, the previous one is put back.
 - **Image updates are finished and reported.** ✅ 2026-12-15 (3.1) PIM Manager finishes its own part of an image update in every run, and reports which Microsoft image your installation runs on, where that is known.
+- **Switched-off updates stay off.** ✅ 2026-12-18 (3.1) — When updates or scheduled jobs are switched off, no new version is installed, and the Updates page says a version is available.
+- **Every forced update is in the audit log.** ✅ 2026-12-18 (3.1) — Every "update now" and forced update from Invardia is recorded in the audit log.
+- **A smaller engine for smaller tenants.** ✅ 2026-12-18 (3.1) — Smaller tenants run the engine at 1 vCPU and 2 GiB, which lowers the Azure cost; larger tenants keep the bigger size.
+- **Versions shown with three parts.** ✅ 2026-12-18 (3.1) — Versions in PIM Manager are shown with three parts everywhere you read them.
+- **The Invardia support link.** ✅ 2026-11-10 (3.0) — The connection to Invardia is called the "Invardia support link" everywhere, and a single failed delivery no longer mails you a warning.
 
 ## 2. Containers
 - **One image, many roles.** A single configurable engine image runs as manager,
@@ -349,6 +354,15 @@ deployment is a supported choice) and no credentials lying around.
 - **Clearer names for two installation identities.** ✅ 2026-12-12 (3.1) New installations name the image-pull identity and the SQL setup identity for what they do. The pull identity holds only the right to pull images. Existing installations keep their current names and keep working.
 - **Only PIM Manager's own Key Vault is changed.** ✅ 2026-12-15 (3.1) The private-installation Key Vault step changes the network settings only of a Key Vault PIM Manager made itself. Network rules that others added stay as they are. The same release fixes the setup of a new private installation, which stopped at the Key Vault step.
 - **A smaller network block for the app.** ✅ 2026-11-30 (3.1) The installer accepts a /27 or larger for the app's network block, instead of a /23, so a private installation fits in a /24 network your team provides.
+- **Get-Help works for every setup script.** ✅ 2026-12-15 (3.1) — Get-Help now shows the help of every published setup script.
+- **A deleted CA certificate secret stops setup.** ✅ 2026-12-15 (3.1) — Setup stops with a clear message when the CA certificate secret has been soft-deleted, instead of recovering it.
+- **The install link works at once.** ✅ 2026-12-15 (3.1) — The public install link works from the moment a release becomes the latest one.
+- **The Pro installer waits when Invardia is busy.** ✅ 2026-12-18 (3.1) — The Pro installer waits and tries again when Invardia is busy, instead of stopping at once.
+- **The version 1 import asks you to pause the jobs first.** ✅ 2026-12-18 (3.1) — The version 1 import tells you first to switch scheduled jobs off before you import, and to check the preview.
+- **The hybrid worker host can make its own subnet.** ✅ 2026-12-08 (3.1) — The hybrid worker host script can create its own subnet in an existing network, and checks the address ranges and the region before any change.
+- **Removing the custom CA certificate keeps the secret.** ✅ 2026-12-12 (3.1) — Removing the custom CA certificate now disables the stored secret instead of deleting it.
+- **Private installs check their outbound path first.** ✅ 2026-11-04 (3.0) — A private install checks that its network has an outbound path before it creates the build pool, and names the step that is needed if not.
+- **The installer cleans up and checks first.** ✅ by 2026-12-19 (3.1) — The installer closes the SQL setup rule it opened even after a failure, and checks SuperAdmins and alert recipients before it creates anything.
 
 ## 4. MSP
 - **Support sees where your environment lives.** ✅ 2026-10-10 — With an install key, the heartbeat names the
@@ -552,6 +566,9 @@ deployment is a supported choice) and no credentials lying around.
   administrator (or any replicated record) on the managing tenant asks whether the managed tenants should remove it too —
   in all of them, or only the ones you pick. The chosen tenants remove the administrator and their memberships on
   the next sync; the others keep it and report it. A removal never overrides something the managing tenant still publishes.
+- **The managed-tenant setup leaves other Key Vaults alone.** ✅ 2026-12-18 (3.1) — The managed-tenant setup never changes a Key Vault it did not create.
+- **Multi-tenant features stay off on a single tenant.** ✅ 2026-11-25 (3.1) — On a single-tenant install, multi-tenant features show as not used and cannot be switched on.
+- **More actions for central admins on managed tenants.** ✅ by 2026-12-19 (3.1) — Central admins on managed tenants can reset a Temporary Access Pass and revoke sign-in sessions, failing jobs sort to the top, and refused policy changes log what is needed to fix them.
 
 ## 5. SQL / Data
 - **Single source of truth in SQL.** ✅ 2026-09-13 Configuration, settings, access rules,
@@ -588,6 +605,7 @@ deployment is a supported choice) and no credentials lying around.
   database hiccup** (a single blip is reported as a transient warning but the service stays up)
   and only reports unhealthy on a **sustained** outage.
 - **Full database audit.** ✅ 2026-12-05 (3.1) Your PIM database records every statement and who ran it, in your Log Analytics workspace, kept for 90 days. No identity is left out. Existing installations are brought to this by the updater.
+- **Encrypted connections to your own SQL store.** ✅ by 2026-12-19 (3.1) — Connections to an on-premises or hybrid SQL store are always encrypted.
 
 ## 6. Engine — Core
 - **How the engine starts, and why nothing is missed.** The engine runs by itself every 5 minutes. A change you commit,
@@ -662,6 +680,13 @@ deployment is a supported choice) and no credentials lying around.
   names. Everything else in the run was done. A real failure, a removal that did not happen or an unknown error still
   fails the job. "Auto-fix available" is said only where a fix can really run by itself on that installation.
 - **Your last Global Administrator stays.** ✅ 2026-12-16 (3.1) PIM Manager never takes the last Global Administrator of your tenant away by itself, whatever groups the role comes through. The admin run, offboarding, group retirement and nestings use the same check. If it cannot check, the change waits and is tried again. Only the affected change waits: it is shown on Operations > Guards and in a mail, and a SuperAdmin can release exactly that change.
+- **Commit and Run now work right after an update.** ✅ 2026-12-18 (3.1) — After an update, Commit and Run now start the engine right away again.
+- **Throttling only when it is throttling.** ✅ 2026-12-18 (3.1) — A run hit by a Microsoft service that did not answer is described as such; only a real rate limit is called throttling.
+- **Plans show only real changes.** ✅ by 2026-12-19 (3.1) — The engine recognises assignments that already exist, so its plans show only real changes.
+- **No duplicate groups when the directory is slow.** ✅ by 2026-12-19 (3.1) — PIM no longer creates a duplicate group or administrative unit when the directory is slow to show a new one.
+- **A new group's first eligibility is retried.** ✅ by 2026-12-19 (3.1) — A first eligibility on a group created moments earlier is retried as a short directory delay, not reported as a failed run.
+- **A new group's PIM for Groups membership is retried.** ✅ 2026-10-01 (2.4) — A PIM for Groups membership on a group created moments earlier is retried, not reported as a failed run.
+- **An approval hold is never shown as a failure.** ✅ by 2026-12-19 (3.1) — A run with both an approval hold and real errors now reports them separately, so the approval step is never hidden as a failure.
 
 ## 7. Engine — Providers / Connectors
 - **Map one PIM group to many workloads.** Connectors translate your PIM groups into the
@@ -763,6 +788,10 @@ deployment is a supported choice) and no credentials lying around.
   groups its definitions name. Your tenant's other groups and their owners never appear in drift, alerts or pages.
   The one place PIM-enabled groups outside PIM Manager show is the tenant-wide delegations view.
 - **The daily workload check has a time limit.** ✅ 2026-12-15 (3.1) Each workload in the daily workload check has 10 minutes and the whole run 30 minutes, so the check no longer runs for hours. A workload that runs out of time is reported as not checked, and the log shows when each check starts and ends.
+- **Slow workload checks do not hold up the others.** ✅ 2026-12-15 (3.1) — A workload check that takes too long is stopped at its time budget, so the other checks still run.
+- **Hybrid worker servers stay out of management.** ✅ 2026-12-15 (3.1) — Hybrid worker servers are shown as not managed (Tier 0), and their local administrators are never synced.
+- **Defender roles are not held back.** ✅ 2026-11-16 (3.1) — Defender roles are no longer held back by an outdated prerequisite check; the check runs again right after an update.
+- **Your own workloads.** ✅ by 2026-12-19 (3.1) — Define your own workloads (for example SAP) with their roles, or add a quick custom workload straight from the delegation wizard, and export it as a template.
 
 ## 8. Discovery
 - **No orphan warnings before you have imported.** ✅ 2026-11-12 — An installation that has no definitions yet does not mail "left over" warnings for the groups already in your tenant; they show as "not imported yet" on the Discovery & gaps page. Warnings start after your first import.
@@ -825,6 +854,8 @@ deployment is a supported choice) and no credentials lying around.
   and confirm the pattern right in Settings before importing.
 - **Intune and Defender XDR are read with the connector.** ✅ 2026-12-04 (3.1) Discovery and gaps reads your Intune and Defender XDR roles as soon as the Intune + Defender XDR connector is on. Check again reads them first, then refreshes the page.
 - **Findings stay when a source is off.** ✅ 2026-12-15 (3.1) When you switch off a source, its earlier findings in drift and coverage stay listed as not known. They are not shown as fixed just because the source is off.
+- **Switched-off sources are not shown as fixed.** ✅ 2026-12-15 (3.1) — Findings from a source you switched off are kept as "not known" instead of being shown as fixed.
+- **Overview and Discovery agree.** ✅ 2026-11-12 (3.1) — The gap numbers on the Overview now match the Discovery & gaps page.
 
 ## 9. Auth / Identity
 - **The web portal never reads your directory.** ✅ 2026-11-16 — The internet-facing PIM Manager portal makes no
@@ -969,6 +1000,14 @@ deployment is a supported choice) and no credentials lying around.
   never stops or rolls back an update. `PIM_WEB_TRIM=off` on the update job switches it off.
 - **No stored client secrets.** ✅ 2026-12-12 (3.1) PIM Manager's services sign in with certificates or managed identities. The runtime refuses a client secret.
 - **One sign-in, one change.** ✅ 2026-12-13 (3.1) When signed requests are enforced, each change needs its own sign-in token. A token that was already used for another change is refused: the attempt is recorded, not run. Reading is unaffected.
+- **A clear message when there is no SuperAdmin.** ✅ 2026-12-18 (3.1) — When nobody is SuperAdmin, the page says so and explains what to do.
+- **Support access extensions are audited.** ✅ 2026-12-18 (3.1) — An extension of support access is recorded in the audit log with its reason.
+- **An unreadable sign-in proof setting is never "off".** ✅ 2026-12-18 (3.1) — A sign-in proof setting that cannot be read holds changes and tells admins to contact support; it is never treated as off.
+- **Changes to the sign-in proof setting are noticed.** ✅ 2026-12-18 (3.1) — PIM Manager notices when its sign-in proof setting is changed outside PIM Manager, records it and alerts once.
+- **Your sign-in renews itself.** ✅ 2026-11-16 (3.1) — Your PIM Manager sign-in renews itself before it expires, and a workload role deleted after it was applied shows as a warning, not a failure.
+- **Unverified scope means no change.** ✅ by 2026-12-19 (3.1) — A change is refused when PIM Manager cannot verify the delegated admin's scope.
+- **Readers added under the right account.** ✅ 2026-10-10 (2.4) — Alert recipients and department owners whose mail address differs from their sign-in name are added as Readers under the right account.
+- **Department owners can read PIM Manager.** ✅ by 2026-12-19 (3.1) — When you set a department owner, they get Reader access to PIM Manager by default, with an option to create an admin account for them too.
 
 ## 10. Delegation model
 - **Existing accounts get delegations only.** ✅ 2026-11-12 — An administrator of the type "Existing account (office user)" receives PIM delegations, and nothing else: PIM Manager never creates, renames, changes, disables or deletes the account, and the hybrid worker never touches it in Active Directory. PIM Manager also never changes any account it did not create itself.
@@ -1037,6 +1076,8 @@ deployment is a supported choice) and no credentials lying around.
   your environment is ready for it. The classification is fully configurable to match your own
   segmentation, and emergency super-admin access is never locked out.
 - **A membership added outside PIM is shown as what it is.** ✅ 2026-12-05 (3.1) A group membership that was added outside PIM is shown as its own state, instead of a repeated alarm.
+- **A delegation is removed once.** ✅ 2026-10-28 (3.0) — Removing the same delegation twice no longer queues it twice; the page shows "already queued".
+- **A tag in use is refused.** ✅ by 2026-12-19 (3.1) — Creating a definition with a tag that is already in use is refused with a clear fix hint; existing duplicates are shown as a warning.
 
 ## 11. GUI / Manager
 
@@ -2015,6 +2056,32 @@ deployment is a supported choice) and no credentials lying around.
 
 - **A bar says when a setting is switched off.** ✅ 2026-12-08 (3.1) When a page depends on a setting that is switched off, a bar at the top says so and links to that setting.
 - **More pages say when a setting is off.** ✅ 2026-12-11 (3.1) The bar at the top of a page also names automatic offboarding, reminders, group deletion and, on a Community installation, the connection to Invardia, with a link to each setting.
+- **Check again and Refresh always answer.** ✅ 2026-12-18 (3.1) — Check again and Refresh buttons now always say what they found, and Reload asks before throwing away unsaved edits.
+- **A bar names the switched-off setting.** ✅ 2026-12-08 (3.1) — Every page that depends on a switched-off setting shows a bar naming it, with a link to the setting.
+- **A calm "New" badge.** ✅ 2026-11-30 (3.1) — The "New" badge on the What's new menu item is now a calm blue pill instead of red.
+- **Waiting policy choices are calm information.** ✅ 2026-11-12 (3.1) — Waiting policy choices are shown as calm information on the Overview, not as an amber warning.
+- **Validation results always appear.** ✅ by 2026-12-19 (3.1) — Validation results now appear reliably after you run validation.
+- **Browse roles in Role Lookup.** ✅ by 2026-12-19 (3.1) — Role Lookup opens a browsable, searchable list of roles instead of requiring the exact role name.
+- **Validation findings name who and what.** ✅ by 2026-12-19 (3.1) — Validation findings name the admin and group concerned instead of a row number.
+- **Overview times in your time zone.** ✅ by 2026-12-19 (3.1) — Overview timestamps show the correct time in your own time zone.
+- **A tidy Delegation Map footer.** ✅ by 2026-12-19 (3.1) — The Delegation Map footer groups roles into collapsed sections, so it is no longer one long row of role labels.
+- **The batch page asks for names.** ✅ by 2026-12-19 (3.1) — The authoring batch page asks for names instead of tags and shows a running total of staged changes.
+- **Refresh shows its progress.** ✅ by 2026-12-19 (3.1) — Refresh now shows its progress on the button and checks your pending changes again.
+- **Old engine failures leave the banner.** ✅ 2026-10-04 (2.4) — Old engine failures no longer stay on the banner in an installation that defines nothing yet.
+- **Disable an admin and clean up in one step.** ✅ 2026-10-05 (2.4) — Disable an admin and remove all their delegations in one step, and clean up a department or role with all its delegations from All records.
+- **Group actions in one step.** ✅ 2026-10-05 (2.4) — Group actions remove all delegations and either keep or delete the group in one step.
+- **Next run in your local time.** ✅ 2026-10-06 (2.4) — The Job schedule shows the next run time in your local time.
+- **Discovery has its own menu entry.** ✅ 2026-10-06 (2.4) — Discovery has its own plain menu entry.
+- **Discarded changes are hidden by default.** ✅ by 2026-12-19 (3.1) — Pending changes hides discarded entries by default, with an option to show them.
+- **Run now updates its own row.** ✅ by 2026-12-19 (3.1) — Run now on a job now updates that job's own row with the run's result.
+- **Job status heals itself.** ✅ by 2026-12-19 (3.1) — Job status heals itself when a later run succeeds, and the Overview and the Jobs page count failures the same way.
+- **Settings apply at once, copy and better grids.** ✅ by 2026-12-19 (3.1) — Saved settings take effect at once, settings can be copied to another environment, and grids can be sorted, filtered and resized.
+- **A filter per Access map column.** ✅ by 2026-12-19 (3.1) — Each Access map column has its own filter box, access packages can be filtered, and the Workload recon button is gone.
+- **No duplicate admin names.** ✅ 2026-10-02 (2.4) — The New admin wizard refuses a name that is already taken.
+- **The MCP server shows what the Manager shows.** ✅ 2026-11-01 (3.0) — The MCP server offers the same read views as the Manager pages, such as assignments, drift, approvals, reviews and job history.
+- **Act through the MCP server with the same checks.** ✅ 2026-11-01 (3.0) — Approvals, review decisions, job runs and reconcile pause / resume can be done through the MCP server, with the same role checks as the Manager.
+- **Get Started is a step-by-step wizard.** ✅ by 2026-12-19 (3.1) — Get Started is a step-by-step wizard with a real form for each setup step.
+- **External companies save at once.** ✅ by 2026-12-19 (3.1) — On External companies, the row button now saves the change and the list shows it at once, without reloading the page.
 
 ## 12. Notifications / Email
 - **No mail goes out while the sender check fails.** ✅ 2026-12-11 (3.1) When the check of the shared mailbox's send right has failed, PIM Manager does not send the mail, and Get Started shows the fix.
@@ -2051,6 +2118,15 @@ deployment is a supported choice) and no credentials lying around.
 - **Alert mails link to your environment's page.** ✅ 2026-12-12 (3.1) An alert mail ends with "See details and history" and a link to your environment's page in the Invardia portal. When that page is not known yet, the line is left out.
 - **Special characters arrive correctly.** ✅ 2026-12-12 (3.1) Every JSON request PIM Manager sends says it is UTF-8 and is sent as UTF-8, so characters such as æ, ø and å arrive correctly.
 - **Alerts reach every recipient.** ✅ 2026-12-15 (3.1) Alert recipients separated by a vertical bar, a semicolon or a comma are split into separate addresses, never sent as one address.
+- **Real PDF reports and a clearer Get Started mail.** ✅ 2026-12-18 (3.1) — The daily changes report comes as a real PDF when PDF is chosen, and the daily Get Started mail lists open optional steps separately.
+- **Refused mails are not reported as sent.** ✅ 2026-12-18 (3.1) — A job whose mails were refused now shows as failed or as a warning instead of sent.
+- **A new SMTP sender is tested first.** ✅ 2026-11-26 (3.1) — A new SMTP sender address is only used after its test mail has gone through.
+- **A changed SMTP sender shows as waiting.** ✅ 2026-11-26 (3.1) — A changed SMTP sender is shown as waiting until a test mail sent as that address succeeds.
+- **The mail sender setup can run again.** ✅ by 2026-12-19 (3.1) — The mail sender setup script can be run again safely on a tenant that is already configured.
+- **Several managed identities in one value.** ✅ by 2026-12-19 (3.1) — The mail sender setup script accepts several managed identity ids as one comma-separated value.
+- **The Alerting page tells the truth about the sender.** ✅ by 2026-12-19 (3.1) — The Alerting page no longer says no sender mailbox is configured while alerts are being delivered.
+- **Readable policy-hold mails.** ✅ by 2026-12-19 (3.1) — Policy-hold alert mails are readable: they list each policy's setting changes and the approval step, and are sent once.
+- **Real last-sent and next-run times.** ✅ 2026-10-11 (2.4) — Settings > Reports shows the real last-sent and next-run times for the reminder mails.
 
 ## 13. Lifecycle / Governance / Approvals
 - **Scheduled account creation and time-limited access pass.** ✅ 2026-06-14 — Admin
@@ -2205,6 +2281,24 @@ deployment is a supported choice) and no credentials lying around.
   only), the engine finishes it: the admin shows nowhere any more and its Going-live item is done instead of on hold.
   Deleting it again says "already gone" calmly. PIM Manager deletes nothing in Entra ID for this, and never touches an
   existing office account or an admin managed by the managing tenant.
+- **The last admin-role holders are always kept.** ✅ 2026-12-16 (3.1) — Offboarding and group changes never take away the last people who hold an admin role; held changes are shown on Guards and mailed once a day.
+- **One mail when leavers are held.** ✅ 2026-12-18 (3.1) — When the guard holds admins who should be disabled, SuperAdmins and alert recipients get one mail naming them; the same is shown on Overview and Get Started.
+- **Correct order across the year change.** ✅ 2026-12-18 (3.1) — Lists, reviews and requests sort correctly across the year change, and a review without a readable date no longer stops the review job.
+- **Support fixes wait for your approval.** ✅ 2026-11-24 (3.1) — Fixes prepared by support now wait for approval by one of your admins by default.
+- **The policy save message explains the approval.** ✅ 2026-11-12 (3.1) — The policy save message now explains the approval step clearly, and that you can approve it yourself as SuperAdmin.
+- **Policy approvals always have their place.** ✅ 2026-11-12 (3.1) — The Approvals page always shows where policy changes waiting for approval appear, also with the preview off.
+- **Valid sign-in names for new admin accounts.** ✅ by 2026-12-19 (3.1) — New admin accounts are created with a valid sign-in name on a verified domain.
+- **Report-only offboarding is not counted as applied.** ✅ by 2026-12-19 (3.1) — Report-only offboarding runs are no longer counted as applied changes.
+- **A mass-change approval covers its own plan only.** ✅ 2026-09-27 (2.4) — A mass-change approval covers only the plan it was given for, and is cleared once that plan is applied.
+- **Group retirement refuses duplicate names.** ✅ 2026-10-06 (2.4) — Group retirement refuses to act when more than one group has the same name.
+- **An audit trail in plain sentences.** ✅ by 2026-12-19 (3.1) — The audit trail records each committed change in plain sentences: who delegated what to whom.
+- **Clone and Re-add follow your naming.** ✅ by 2026-12-19 (3.1) — Clone and Re-add name groups by your naming pattern, and held policy changes appear on the Approvals page.
+- **See and edit policy templates.** ✅ by 2026-12-19 (3.1) — Policy templates show every setting, can be edited with dropdowns, and list exactly where each template is used.
+- **Approve all held policy changes at once.** ✅ by 2026-12-19 (3.1) — Approve all held policy changes with one button; an approval stays valid unless a new weakening change appears.
+- **Raise the removal budget for one run.** ✅ 2026-10-06 (2.4) — The removal budget can be raised for one run through a guard release, as the drift alert says.
+- **Each change is credited to its author.** ✅ 2026-10-06 (2.4) — The audit credits each applied change to the person whose commit asked for it.
+- **Policy changes in the audit in plain words.** ✅ 2026-10-11 (2.4) — The audit list shows a policy change in plain words (which setting changed, before and after), with the raw record behind an expand.
+- **Held policy changes: one status everywhere.** ✅ 2026-10-11 (2.4) — Held policy change sets show the same status on every page, and a hold clears itself once nothing is held.
 ## 14. Scale / Performance
 - **Built for large tenants.** The solution never bulk-lists hundreds of thousands of users
   or groups. It looks users up on demand and queries only the PIM-managed groups by name
@@ -2236,6 +2330,8 @@ deployment is a supported choice) and no credentials lying around.
   longest the platform allows, so a run on a very large tenant finishes its work instead of being stopped
   after an hour. New installs get it at setup and every update raises existing jobs to it. A run that has
   really stopped is recognised from the platform's own status, never from the clock.
+- **No freezing while live data loads.** ✅ by 2026-12-19 (3.1) — PIM Manager no longer freezes while slow live data loads: it reads results prepared in the background.
+- **Faster large commits.** ✅ by 2026-12-19 (3.1) — Committing large changes is much faster, and the page checks the real result instead of saying "Not saved" after a timeout.
 
 ## 16. PIM Activator (browser extension)
 - **One-click bulk activation.** A browser extension for Edge and Chrome lets an admin pick
@@ -2313,6 +2409,7 @@ deployment is a supported choice) and no credentials lying around.
 - **Settings for Edge and Chrome from one Intune Remediation.** ✅ 2026-09-30 The remediation that writes the
   extension's settings (tenant catalog, limits) now writes them for Google Chrome as well as Edge, and repairs a
   stuck copy in either browser on request.
+- **The PIM Activator is part of PIM Manager.** ✅ by 2026-12-19 (3.1) — The PIM Activator browser extension is branded as part of PIM Manager, and the features page shows it with screenshots.
 
 ## 17. Naming
 - **Naming lives in config, never hardcoded.** All admin, group and resource naming
@@ -2332,6 +2429,9 @@ deployment is a supported choice) and no credentials lying around.
   succeed before anything switches to it. The old job is deleted only after that proof, with a record kept first, and
   an old identity is removed only when nothing uses it any more. It also works when the database has no public access:
   the settings are read and written by a one-time job inside the installation's own network, removed after each run.
+- **A clearer Settings > Naming.** ✅ by 2026-12-19 (3.1) — Settings > Naming is wider, accepts any variable (including {Company}) in admin prefixes and suffixes, and explains every key.
+- **No doubled domain in sign-in names.** ✅ by 2026-12-19 (3.1) — The admin wizard no longer doubles the domain in an admin's sign-in name when an admin UPN suffix is set.
+- **Group names fill every token.** ✅ by 2026-12-19 (3.1) — Group names fill every naming token cleanly, and the former fixed naming values are editable in Settings.
 
 ## 18. Launchers / Structure
 - Everything you run is under `tools/` in the install folder; the installer and the update scripts are in `tools/setup/`.
@@ -2367,6 +2467,8 @@ deployment is a supported choice) and no credentials lying around.
 - **What's new, in plain words.** Settings > What's new shows every release, newest first: a one-line summary, then New
   features and Fixes, with any action you must take shown first; a small "New" label marks it after an update. The same
   text is on invardia.com and in WHATSNEW.md on GitHub.
+- **The update source is documented.** ✅ 2026-12-18 (3.1) — The security pack and the manual describe the one signed update source and the checks around every update.
+- **A cleaner documentation PDF.** ✅ 2026-10-11 (2.4) — The PIM Manager documentation PDF lists only fields it can read, and its tables wrap long keys.
 
 ## 29. Feature customization & editions
 
@@ -2477,6 +2579,8 @@ deployment is a supported choice) and no credentials lying around.
 - **Read-only support reads on a private installation.** ✅ 2026-12-13 (3.1) On a private installation, support can read diagnostic information through a separate read-only identity with only the rights it needs. Every read is recorded in your installation.
 - **Read consent stays read-only.** ✅ 2026-12-13 (3.1) A Read only consent gives support read-only access to the database, never admin access.
 - **Support sessions are confirmed closed.** ✅ 2026-12-15 (3.1) When a support session ends, PIM Manager keeps checking until it has confirmed that the database admin access given for that session is removed.
+- **Community connects to Invardia only on your yes.** ✅ 2026-11-11 (3.1) — A Community install asks whether to connect to Invardia for health reports and updates on request, and sends nothing identifying until you say yes.
+- **The Pro licence arrives by itself.** ✅ 2026-10-04 (2.4) — PIM requests and installs its Pro licence from Invardia automatically; it is on by default and can be switched off.
 
 ### Licensing — what is free and what is paid
 

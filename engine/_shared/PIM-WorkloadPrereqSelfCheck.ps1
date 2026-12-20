@@ -34,6 +34,8 @@ function Get-PimWorkloadPrereqSelfCheckRoot {
     return (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 }
 $script:PimWorkloadPrereqSelfCheckSolRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# PIM-CUSTOM-EXT-1: the optional read rights (pure functions only) -- the context below leaves them out of the required roles
+if (-not (Get-Command Get-PimGraphOptionalReadRights -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-GraphFeatureRights.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-GraphFeatureRights.ps1') }
 
 function Get-PimWorkloadPrereqRoleMapFromSource {
     <#
@@ -151,7 +153,10 @@ function Get-PimWorkloadPrereqSelfCheckIdentity {
 function New-PimWorkloadPrereqSelfCheckContext {
     # The runner context for the read-only self-check: the engine is both the caller and the identity checked.
     param([Parameter(Mandatory)][object]$Identity, [hashtable]$RoleMap = @{}, [object[]]$AzureRows = @(), [string]$PowerBiGroupName = 'grp-pim-powerbi-admin-api')
-    $names = @(@($RoleMap.Keys) | Where-Object { "$_" -and "$_" -ne 'Mail.Send' } | Sort-Object)
+    # PIM-CUSTOM-EXT-1: an OPTIONAL read right (Get-PimGraphOptionalReadRights) is never required here -- without it only its one
+    # read-only view says "not read", so it must not turn entra.engineRoles into 'failed' (RIGHTS-NO-GAPS-1)
+    $opt = @(); if (Get-Command Get-PimGraphOptionalReadRights -ErrorAction SilentlyContinue) { $opt = @((Get-PimGraphOptionalReadRights).Keys) }
+    $names = @(@($RoleMap.Keys) | Where-Object { "$_" -and "$_" -ne 'Mail.Send' -and $opt -notcontains "$_" } | Sort-Object)
     return @{
         tenantId = "$($Identity.tenantId)"; engine = $Identity.engine; callerClaims = $Identity.claims; ranBy = $script:PimWorkloadPrereqSelfCheckActor
         roleMap = $RoleMap; engineRoleNames = $names; tokenRoles = @($Identity.tokenRoles)

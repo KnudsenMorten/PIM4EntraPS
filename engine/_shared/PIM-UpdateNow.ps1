@@ -1545,8 +1545,14 @@ function New-PimUpdateBuildRetryInfo {
     if ($pv -and $pv.targetVersion -and $pv.targetVersion -eq "$TargetVersion".Trim() -and $null -ne $pv.tsUtc -and
         ($NowUtc.ToUniversalTime() - $pv.tsUtc).TotalHours -lt (Get-PimUpdateRetryMaxAgeHours)) { $attempt = [int]$pv.attempt + 1 }
     $ph = $null; if ($PriorHealthy -is [bool]) { $ph = [bool]$PriorHealthy }
-    return [ordered]@{ transient = $true; willRetry = [bool]($QuickRuns -and $attempt -lt (Get-PimUpdateBuildRetryMaxAttempts)); cause = $c; attempt = [int]$attempt
-                       priorVersion = "$PriorVersion".Trim(); priorHealthy = $ph }
+    $wr = [bool]($QuickRuns -and $attempt -lt (Get-PimUpdateBuildRetryMaxAttempts))
+    $o = [ordered]@{ transient = $true; willRetry = $wr; cause = $c; attempt = [int]$attempt
+                     priorVersion = "$PriorVersion".Trim(); priorHealthy = $ph
+                     # TELEMETRY-LIVE-1219 / TRANSIENT-RETRY-1 v2 (3.1.103): how many tries in all (RETRY-TRY-1 'of') ...
+                     of = [int](Get-PimUpdateBuildRetryMaxAttempts) }
+    # ... and when the next one is due (RETRY-NEXTTRY-1 nextTryUtc): the next 15-minute update run -- only when it WILL retry
+    if ($wr) { $o['nextTryUtc'] = $NowUtc.ToUniversalTime().AddMinutes(15).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+    return $o
 }
 
 function Get-PimUpdateRetryDecision {

@@ -515,6 +515,8 @@ function Get-PimManagerAppTierMap {
         (& $e 'POST'   '^/api/job-schedule/run-now$'               3 'security' '' 'a page action (the Run now of the scheduler); an application uses POST /api/jobs/run')
         (& $e 'POST'   '^/api/(?:approvals|approvals/decide|approvals/execute)$' 3 'security' '' 'approval decisions: a PERSON approves; an application can never approve or execute')
         (& $e 'POST'   '^/api/(?:emergency|emergency-restore|revoke|admin-sessions/revoke|backups/restore|config-backups(?:/[\w\.-]+)?)$' 3 'security' '' 'emergency, revoke, restore and backups')
+        # MAKE-ELIGIBLE-1 (3.1.103, Invardia ruling 2026-12-19): a person-ordered one-time action like Revoke -- never an application
+        (& $e 'POST'   '^/api/make-eligible(?:/undo)?$'            3 'security' '' 'make standing access eligible and its undo: a person-ordered action like revoke')
         (& $e 'ANY'    '^/api/guards(?:/.*)?$'                     3 'security' '' 'guards and their release')
         (& $e 'ANY'    '^/api/drift/(?:remediate|group-delete|ignore)$' 3 'security' '' 'drift remediation and ignores')
         (& $e 'ANY'    '^/api/(?:msp|downlink|downlink-intents)(?:/.*)?$' 3 'security' '' 'the managing-tenant link')

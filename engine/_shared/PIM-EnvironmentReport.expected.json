@@ -42,7 +42,8 @@
         { "permission": "AppRoleAssignment.ReadWrite.All", "why": "Enterprise-application role delegations" },
         { "permission": "Application.Read.All", "why": "Read the target application of an enterprise-application role" },
         { "permission": "RoleManagement.ReadWrite.Defender", "required": false, "why": "Defender XDR role delegations -- granted only while the workload connectors feature (Intune + Defender XDR) is on" },
-        { "permission": "DeviceManagementRBAC.ReadWrite.All", "required": false, "why": "Intune role and scope-tag delegations -- granted only while the workload connectors feature (Intune + Defender XDR) is on" }
+        { "permission": "DeviceManagementRBAC.ReadWrite.All", "required": false, "why": "Intune role and scope-tag delegations -- granted only while the workload connectors feature (Intune + Defender XDR) is on" },
+        { "permission": "PrivilegedAccess-CustomExt.Read.All", "required": false, "why": "Reads Microsoft's PIM custom extensions for the Policy templates page (read only) -- optional: without it only that list says it was not read" }
       ],
       "graphForbidden": [ { "permission": "Mail.Send", "why": "Tenant-wide Mail.Send could send as ANY mailbox; sending is scoped to one mailbox with Exchange RBAC for Applications" } ],
       "directoryRoles": [
@@ -109,7 +110,7 @@
       "sql": [
         { "role": "db_owner", "required": false, "why": "Installations made before 3.1.97 only (a new one does not give it: pim_updater + db_ddladmin are enough). Owner decision d4a324be (2026-12-01): the updater's own contained user is db_owner of PIM's database ONLY -- it replaces the standing SQL admin group membership (full server administration). Database scope, nothing at server level" },
         { "role": "db_ddladmin", "required": false, "why": "Applies the store schema before every roll (the updater's DDL is the one schema right a runtime identity keeps). Its own contained user; not needed while the updater is still a member of the SQL admin group" },
-        { "role": "pim_updater", "required": false, "why": "Reads and writes the store's update state, and may EXECUTE the signed access procedure -- the only way it changes database access; it holds no security right of its own" },
+        { "role": "pim_updater", "required": false, "why": "Reads and writes the store's update state, and may EXECUTE the signed access procedure -- the only way it changes database access; it holds no security right of its own. It includes SELECT on [pim].[Settings]: the image-update job runs as this identity and reads the report setting at every run" },
         { "role": "db_datareader", "required": false, "why": "Before the least-privilege cut-over only (an older setup gave it); a new install gives the updater pim_updater + db_ddladmin and nothing else" },
         { "role": "db_datawriter", "required": false, "why": "Before the least-privilege cut-over only (an older setup gave it); a new install gives the updater pim_updater + db_ddladmin and nothing else" }
       ],

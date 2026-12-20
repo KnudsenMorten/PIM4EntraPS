@@ -79,7 +79,7 @@ $script:PimJobGroupByType = @{
     'hybrid-ad-apply' = 'Engine'; 'hybrid-ad-groups' = 'Engine'; 'hybrid-ad-sync' = 'Engine'; 'hybrid-ad-changes' = 'Engine'
     'hybrid-ad-servers' = 'Engine'; 'hybrid-ad-sync-servers' = 'Engine'; 'rfa-sync' = 'Engine'
     'reminders' = 'Reports'; 'escalations' = 'Reports'; 'daily-summary' = 'Reports'; 'tier-report' = 'Reports'
-    'owner-review' = 'Reports'; 'autoextend-report' = 'Reports'; 'mgmt-report' = 'Reports'; 'coverage' = 'Reports'; 'target-check' = 'Reports'; 'pending-check' = 'Reports'; 'trust-check' = 'Reports'; 'workload-prereqs' = 'Reports'; 'policy-defaults' = 'Reports'
+    'owner-review' = 'Reports'; 'autoextend-report' = 'Reports'; 'mgmt-report' = 'Reports'; 'coverage' = 'Reports'; 'target-check' = 'Reports'; 'azure-pim-only' = 'Reports'; 'pending-check' = 'Reports'; 'trust-check' = 'Reports'; 'workload-prereqs' = 'Reports'; 'policy-defaults' = 'Reports'; 'custom-extensions' = 'Reports'
     'licence-request' = 'Updates'; 'licence-check' = 'Updates'; 'uplink' = 'Updates'; 'install-key' = 'Updates'; 'enrolled-tenants' = 'Updates'
 }
 
@@ -1292,13 +1292,20 @@ function Get-PimInterruptedRunVerdict {
             detail = "interrupted: the platform stopped the execution$execTxt (an update roll or a manual stop) while this run (started $at) was in progress; it runs again on its next turn" }
     }
     if ($ps -eq 'Failed') {
-        $ran = if ($null -ne $started) { ($NowUtc.ToUniversalTime() - $started).TotalSeconds } else { 0 }
+        # TELEMETRY-LIVE-1219 / framework UPLINK-CAUSES (3.1.103): job-time-limit's clock starts when the SCRIPT starts (the
+        # execution's process, scriptStartedUtc on the running record), not when this run inside it started; an older record
+        # without it keeps the run's own start
+        $clock = $started
+        if ($Run.PSObject.Properties['scriptStartedUtc']) { $ss = Get-PimUtcStamp $Run.scriptStartedUtc; if ($null -ne $ss -and ($null -eq $clock -or $ss -lt $clock)) { $clock = $ss } }
+        $ran = if ($null -ne $clock) { ($NowUtc.ToUniversalTime() - $clock).TotalSeconds } else { 0 }
         if ($TimeLimitSeconds -gt 0 -and $ran -ge ($TimeLimitSeconds - 60)) {
             return [pscustomobject]@{ status = 'failed'; cause = 'time-limit'
-                detail = ("stopped at the execution time limit ({0} min): the run started {1} and took longer than one execution allows{2}" -f [Math]::Round($TimeLimitSeconds / 60.0), $at, $(if ($exec) { " ('$exec')" } else { '' })) }
+                detail = ("stopped at the execution time limit ({0} min): the run started {1} and took longer than one execution allows{2} [JOB-TIME-LIMIT]" -f [Math]::Round($TimeLimitSeconds / 60.0), $at, $(if ($exec) { " ('$exec')" } else { '' })) }
         }
+        # Azure said Failed and gave no reason: ended-unknown (the ONE name for it, framework UPLINK-CAUSES) -- never too-large
+        # on a guess (too-large only when Azure says out of memory). The words stay, the size check reads them.
         return [pscustomobject]@{ status = 'failed'; cause = 'crashed'
-            detail = "interrupted: the execution$execTxt ended in Failed while this run (started $at) was in progress -- its container stopped (out of memory or a crash); it runs again on its next turn" }
+            detail = "interrupted: the execution$execTxt ended in Failed while this run (started $at) was in progress -- its container stopped (out of memory or a crash); it runs again on its next turn [ENDED-UNKNOWN]" }
     }
     if ($ps -eq 'Succeeded') {
         # PIM 100.143: the [RUN-NO-RESULT] tag is the failure class (PIM-FailureCatalog.ps1) the uplink sends -- never UNCLASSIFIED.
@@ -1311,7 +1318,7 @@ function Get-PimInterruptedRunVerdict {
             detail = "interrupted: the Manager restarted while it ran this job (Run now, started $at); run it again" }
     }
     return [pscustomobject]@{ status = 'interrupted'; cause = 'unknown'
-        detail = "interrupted: the run started $at and its execution ended before it reported back (no cause was recorded). It runs again on its next turn; two interruptions in a row show as failing." }
+        detail = "interrupted: the run started $at and its execution ended before it reported back (no cause was recorded). It runs again on its next turn; two interruptions in a row show as failing. [ENDED-UNKNOWN]" }
 }
 
 # ---- the run-history ring and the scheduler state, by compare-and-set ------------------------------------------------

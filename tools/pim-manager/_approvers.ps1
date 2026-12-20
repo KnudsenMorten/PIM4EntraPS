@@ -28,7 +28,8 @@ function Get-PimApprovalGovernedActions {
     <# PURE. LITERAL. The request kinds whose APPROVER this file decides. CODE REVIEW 1 FIXES 2026-10-13 (lane review1, owner
        decisions 52 + 53): 'admin-delete' -- a sponsor's PROPOSED account delete, approved by "Anyone with permission over him"
        (the delete rule: Test-PimRevauditAdminTarget -Action delete) or a SuperAdmin, never by the proposer. #>
-    @('offboard', 'disable', 'delete', 'revoke', 'admin-delete')
+    # MAKE-ELIGIBLE-1 (3.1.104): 'make-eligible' -- a bulk "make standing access eligible": a DIFFERENT SuperAdmin approves it.
+    @('offboard', 'disable', 'delete', 'revoke', 'admin-delete', 'make-eligible')
 }
 
 function Test-PimApprovalApproverDecision {
@@ -52,6 +53,8 @@ function Test-PimApprovalApproverDecision {
     $isSuper = [bool]$Caller.isSuperAdmin
     if (-not $isSuper -and (Get-Command Test-PimGuardSuperAdminRole -ErrorAction SilentlyContinue)) { $isSuper = [bool](Test-PimGuardSuperAdminRole -Role "$($Caller.role)") }
     if ($isSuper) { return (& $mk $true 'superadmin' 'SuperAdmin' 200) }
+    # MAKE-ELIGIBLE-1: standing access PIM does not define is a SuperAdmin's to change, so only another SuperAdmin approves.
+    if ($act -eq 'make-eligible') { return (& $mk $false 'role' "Only another SuperAdmin approves making standing access eligible -- you are signed in as $($Caller.role)." 403) }
     if ("$($Caller.role)" -ne 'Admin') { return (& $mk $false 'role' "An Admin with permission over the target, or a SuperAdmin, approves this request -- you are signed in as $($Caller.role)." 403) }
     if ($act -eq 'revoke') {
         $rows = @()

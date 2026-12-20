@@ -123,7 +123,9 @@ if (-not (Get-Command Get-PimRevokeGuardPlan -ErrorAction SilentlyContinue)) {
 # CODE REVIEW 1 FIXES 2026-10-13 (decisions 52 + 53): 'admin-delete' -- a sponsor PROPOSES the delete of an admin account
 # (a consultant he sponsors); it is approved by someone with permission over that admin (scope + level), or a SuperAdmin,
 # NEVER by the proposer himself (Open-PimManager.ps1, /api/approvals/decide).
-$script:PimApprovalActions  = @('offboard','revoke','disable','authoring','admin-delete')
+# MAKE-ELIGIBLE-1 (3.1.104): 'make-eligible' -- a bulk "make standing access eligible" over the bulk limit; approved by a
+# DIFFERENT SuperAdmin only (_approvers.ps1), bound to exactly its rows + length by its target (Get-PimMakeEligibleApprovalTarget).
+$script:PimApprovalActions  = @('offboard','revoke','disable','authoring','admin-delete','make-eligible')
 $script:PimApprovalStatuses = @('Pending','Approved','Denied','Executed','Expired')
 # Where approval requests live in the settings/SQL store (one JSON blob: a list).
 $script:PimApprovalSettingName = 'ApprovalRequests'

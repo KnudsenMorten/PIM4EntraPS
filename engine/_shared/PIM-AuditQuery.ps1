@@ -91,7 +91,8 @@ function Get-PimAuditCategoryFallback {
         '^approval\.'                       { return 'approvals' }
         '^(account\.|tap\.)'                { return 'accounts' }
         '^engine\.(groupmembers|adminmembers|entraroles|rolesaus|entrarolesdirect|azres|groupowners|administrativeunitmembers|workloadconnectors|defenderxdrroles|intuneroles|entraapprole)\.' { return 'delegations' }
-        '^queue\.action\.(entra-role-revoke|group-assignment-revoke|azure-rbac-revoke)\.' { return 'delegations' }
+        '^queue\.action\.(entra-role-revoke|group-assignment-revoke|azure-rbac-revoke|make-eligible|make-eligible-undo)\.' { return 'delegations' }
+        '^make-eligible\.' { return 'delegations' }
         '^queue\.action\.' { return 'accounts' }
         '^engine\.(admins|admintap|adminoffboarding)\.' { return 'accounts' }
         '^(membership\.|group\.|local\.apply|msp\.fanout|cutover\.|revoke\.)' { return 'delegations' }

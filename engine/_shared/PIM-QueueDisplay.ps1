@@ -224,6 +224,29 @@ function Format-PimQueueEntryDisplay {
         $tail = @($kind, $at) | Where-Object { "$_".Trim() }
         return ("Remove {0} from {1}{2}" -f $who, $target, $(if ($tail) { ' (' + ($tail -join ', ') + ')' } else { '' }))
     }
+    if ($type -eq 'make-eligible-undo') {
+        # Invardia ruling 2026-12-19 (3): the undo of one make-eligible
+        $who = Get-PimQueuePayloadValue -Payload $p -Name 'principalName'; if (-not $who) { $who = Get-PimQueuePayloadValue -Payload $p -Name 'principal' }
+        if (-not $who) { $who = '(unknown principal)' }
+        $target = Get-PimQueuePayloadValue -Payload $p -Name 'targetName'; if (-not $target) { $target = Get-PimQueuePayloadValue -Payload $p -Name 'role' }
+        if (-not $target) { $target = '(unknown assignment)' }
+        $end = Get-PimQueuePayloadValue -Payload $p -Name 'previousEnd'
+        return ("Undo: give {0} standing access to {1} again ({2}, as before)" -f $who, $target, $(if ($end) { "until $end" } else { 'no end date' }))
+    }
+    if ($type -eq 'make-eligible') {
+        # MAKE-ELIGIBLE-1 (3.1.104): standing access made eligible -- the eligible one first, the standing one removed after it.
+        $who = Get-PimQueuePayloadValue -Payload $p -Name 'principalName'
+        if (-not $who) { $pl = Get-PimQueuePayloadValue -Payload $p -Name 'principal'; if ($pl -and -not (Test-PimQueueLooksLikeId $pl)) { $who = $pl } else { $who = Resolve-PimQueueName -Names $Names -Id (Get-PimQueuePayloadValue -Payload $p -Name 'principalId') } }
+        if (-not $who) { $who = '(unknown principal)' }
+        $target = Get-PimQueuePayloadValue -Payload $p -Name 'targetName'
+        if (-not $target) { $target = Get-PimQueuePayloadValue -Payload $p -Name 'role' }
+        if (-not $target) { $target = '(unknown assignment)' }
+        $kind = Get-PimQueuePayloadValue -Payload $p -Name 'targetKind'
+        $lenK = Get-PimQueuePayloadValue -Payload $p -Name 'length'
+        $lenT = switch ($lenK) { 'P30D' { '30 days' } 'P90D' { '90 days' } 'P180D' { '180 days' } 'P365D' { '1 year' } 'none' { 'no end date' } default { $lenK } }
+        $tail = @($kind, $lenT) | Where-Object { "$_".Trim() }
+        return ("Make {0} eligible for {1}{2}; the standing access is removed after the eligible one is in place" -f $who, $target, $(if ($tail) { ' (' + ($tail -join ', ') + ')' } else { '' }))
+    }
     if ($type -eq 'group-delete') {
         # PIM 100.22 (d): the Drift page's Delete of a whole extra group -- committed on its own.
         $gn = Get-PimQueuePayloadValue -Payload $p -Name 'groupName'; if (-not $gn) { $gn = $key }

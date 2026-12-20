@@ -1,5 +1,22 @@
 # What's new in PIM Manager
 
+## 3.1.103 · 2026-12-20 · Feature update
+
+Three new Microsoft PIM features in PIM Manager, and Invardia's mails about your installation are now true.
+
+### New features
+
+- **PIM-only mode in Azure** - PIM Manager reads once a day whether Microsoft's PIM-only mode is on for each Azure subscription it manages and shows it on Discovery & gaps. Home warns you when Deny would refuse a right the engine still needs there.
+- **Custom extensions** - The Policy templates page lists Microsoft PIM's custom extensions and the role and group settings that use them. PIM Manager only reads them.
+- **Make standing access eligible** - On Delegation overview a SuperAdmin can make many standing role assignments eligible at once, after a preview; above your bulk limit (five unless you changed it), a second SuperAdmin must approve. Each row can be undone for 30 days.
+
+### Fixes
+
+- **A failed update is told once** - A failed update was reported to Invardia again at every check. It is now reported once.
+- **Update reports arrive** - When one report about an update got no answer, the rest were not sent. Each report is now tried again, and the end of an update is sent later if it could not be sent at once.
+- **Every warning says why** - Every warning PIM Manager reports now carries a reason and a code, and a try that will be repeated is reported as a warning, not as a failure.
+- **A held right is not reported missing** - A Reader right given at the top of your tenant was reported as missing. It is now counted.
+
 ## 3.1.102 · 2026-12-19 · Feature update
 
 The engine needs far less memory in large tenants, and the Updates page shows how Microsoft's security updates are doing.

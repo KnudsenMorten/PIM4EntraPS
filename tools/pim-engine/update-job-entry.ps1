@@ -3137,8 +3137,15 @@ try {
     }
     $utKey = Resolve-PimInvardiaInstallKey -GetSetting $utGet
     $utBase = ''; if ($utGet) { try { $utBase = "$(& $utGet 'LicenceRequestBaseUrl')".Trim() } catch { $utBase = '' } }
-    $script:PimUpdTrack = New-PimUpdateTrack -Enabled (Test-PimUpdateTrackOn -Value "$($env:PIM_UPDATE_TRACK)") -InstallKey $utKey -BaseUrl $utBase -Ring $ring -Log { param($l) Say $l 'DarkGray' }
-    if ($script:PimUpdTrack.enabled) { Set-PimUpdTrackStage -Stage 'check' }
+    # UPDATE-TRACK stage rule + late END (TELEMETRY-LIVE-1219, 3.1.103): an END that was not taken is kept in pim.Settings
+    # 'UpdateTrackPendingEnd' and sent at the next start, BEFORE a new run is opened (Submit-PimUpdateTrackLateEnd)
+    $utLoadEnd = $null; $utSaveEnd = $null
+    if ("$utCs".Trim()) {
+        $utLoadEnd = { Get-PimSqlSetting -ConnectionString $utCs -Name $script:PimUpdateTrackPendingEndSetting }
+        $utSaveEnd = { param($v) Set-PimSqlSetting -ConnectionString $utCs -Name $script:PimUpdateTrackPendingEndSetting -ValueJson $(if ($null -eq $v) { '{}' } else { $v | ConvertTo-Json -Depth 4 -Compress }) }
+    }
+    $script:PimUpdTrack = New-PimUpdateTrack -Enabled (Test-PimUpdateTrackOn -Value "$($env:PIM_UPDATE_TRACK)") -InstallKey $utKey -BaseUrl $utBase -Ring $ring -Log { param($l) Say $l 'DarkGray' } -LoadEnd $utLoadEnd -SaveEnd $utSaveEnd
+    if ($script:PimUpdTrack.enabled) { [void](Submit-PimUpdateTrackLateEnd -Track $script:PimUpdTrack); Set-PimUpdTrackStage -Stage 'check' }
     else { Say "update track: not reported -- $($script:PimUpdTrack.why)" 'DarkGray'; $script:PimUpdTrack = $null }
 } catch { $script:PimUpdTrack = $null; Say "update track: not started ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update continues" 'DarkGray' }
 

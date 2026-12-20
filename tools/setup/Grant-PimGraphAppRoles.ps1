@@ -97,8 +97,12 @@ if (-not $PSBoundParameters.ContainsKey('Permissions') -or -not @($PSBoundParame
 }
 $granted = 0; $already = 0; $failed = 0; $invalid = 0
 $postedOk = @()
+# Self-review 3.1.103 point 15: an OPTIONAL right (Get-PimGraphOptionalReadRights) that Graph's service principal does not offer --
+# its name or its id not found -- is skipped with ONE plain line and never fails this run; required rights fail as before.
+$optional = @(Get-PimGraphOptionalRoleNames)
 foreach ($p in $Permissions) {
     $rid = $roleByValue[$p]
+    if ($optional -contains $p -and (-not $rid -or ($engineMap.ContainsKey($p) -and "$($engineMap[$p])" -ne "$rid"))) { Write-Host "  $(Get-PimGraphOptionalSkipLine -Name $p)" -ForegroundColor Yellow; $skipped++; continue }
     if (-not $rid)              { Write-Host "  [FAIL]    $p -- not a Graph application role" -ForegroundColor Yellow; $invalid++; continue }
     # SEC-18's lesson: the map id must BE the live id, or the map grants something else somewhere else. Refuse a mismatch.
     if ($engineMap.ContainsKey($p) -and "$($engineMap[$p])" -ne "$rid") { Write-Host "  [FAIL]    $p -- the engine map id $($engineMap[$p]) is not the live id $rid (fix _PimSetupShared.ps1); NOT granted" -ForegroundColor Red; $invalid++; continue }
@@ -106,7 +110,13 @@ foreach ($p in $Permissions) {
     try {
         Invoke-PimGraph -Method POST -Path "/servicePrincipals/$spid/appRoleAssignments" -Body @{ principalId=$spid; resourceId=$graphSpId; appRoleId=$rid } | Out-Null
         $postedOk += [pscustomobject]@{ role = $p; id = $rid }
-    } catch { Write-Host "  [FAIL]    $p -- $($_.Exception.Message)" -ForegroundColor Red; $failed++ }
+    } catch {
+        # Invardia ruling 2026-12-20: the [SKIP] line names the right AND Graph's own reason (error.code + error.message of the body
+        # Invoke-PimGraph kept for this POST), else the status text -- one line, no token
+        $gErr = $_; $gBody = ''; try { if ($global:PimLastRestError -and "$($global:PimLastRestError.method)" -eq 'POST' -and "$($global:PimLastRestError.url)" -like '*appRoleAssignments*') { $gBody = "$($global:PimLastRestError.body)" } } catch { }
+        if ($optional -contains $p) { Write-Host "  $(Get-PimGraphOptionalSkipLine -Name $p -Why "Graph refused it ($(Get-PimGraphRefusalText -ErrorRecord $gErr -Body $gBody))")" -ForegroundColor Yellow; $skipped++ }
+        else { Write-Host "  [FAIL]    $p -- $($gErr.Exception.Message)" -ForegroundColor Red; $failed++ }
+    }
 }
 if ($postedOk.Count) {
     # read back: [GRANTED] only for a role the engine SPN's assignments now show

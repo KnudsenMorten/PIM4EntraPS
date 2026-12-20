@@ -26,8 +26,17 @@
   target that is not the running one): a run that ends with nothing to do, ahead, held, or before an update was known to be
   due is never opened and sends nothing -- its waiting events are dropped.
 
-  BEST EFFORT, ALWAYS: a failed open / post stops the tracking for this run with ONE log line; the update itself never
-  waits for, fails on or changes because of a report. Every call is bounded (15 s, no retry).
+  BEST EFFORT, ALWAYS: the update itself never waits for, fails on or changes because of a report. Every call is bounded (15 s).
+  STAGE RULE (framework UPDATE-TRACK, Invardia 2026-12-19, TELEMETRY-LIVE-1219 point 4; nine updates lost their end on
+  2026-12-15): a post without an answer (no answer, 408, 425, 429, 5xx) is tried 3 times over about a minute with a random
+  wait between the tries (Invoke-PimUpdateTrackPost); ONE LOST STAGE NEVER STOPS THE REST (one log line, the next stages are
+  still sent; Invardia stores a repeated stage once). A refused open stops the tracking (there is no run to report to).
+  LATE END (UPDATE-END-BY-KEY-1, Invardia 2026-12-19): an END (done / failed / rolled back) that was still not taken is kept in
+  the store (-SaveEnd) and sent at the NEXT start, BEFORE a new run is opened (Submit-PimUpdateTrackLateEnd):
+    POST {base}/api/install/runs/<run id>/end   header X-Invardia-Install-Key
+         { product, outcome: done|failed|rolledback|superseded, message, time [, step, errorClass] }
+    202 = taken once (forgotten) ; 404 / 409 / 401 / 422 (any other refusal) = never sent again unchanged (forgotten, one line)
+    503 / no answer = later (kept for the next start) ; older than 7 days = forgotten (Invardia keeps an end 7 days).
   INERT without an install key (a Community install has none), without a ring 0-3, without a plain running version, or
   with PIM_UPDATE_TRACK = 0/false/off/no on the updater job (ON by default).
   NO SECRETS: the key and the token are only ever headers; every message is one scrubbed line.
@@ -39,6 +48,13 @@ Set-StrictMode -Off
 
 $script:PimUpdateTrackProduct = 'pim-manager'
 $script:PimUpdateTrackDefaultBase = 'https://invardia.com'
+# STAGE RULE: 3 tries, a random wait of 8-20 s between two tries (two waits + three bounded calls = about a minute)
+$script:PimUpdateTrackTries = 3
+$script:PimUpdateTrackWaitMinMs = 8000
+$script:PimUpdateTrackWaitMaxMs = 20000
+# LATE END: the setting that keeps an end not yet taken; Invardia keeps an open run's end UPDATE_END_MAX_DAYS = 7 days
+$script:PimUpdateTrackPendingEndSetting = 'UpdateTrackPendingEnd'
+$script:PimUpdateTrackLateEndMaxDays = 7
 
 function Get-PimUpdateTrackStages { <# PURE. LITERAL. Invardia's closed list of update step ids (core install.ts UPDATE_STEPS). #> return @('check', 'download', 'verify', 'build', 'apply', 'migrate', 'health', 'done', 'failed', 'rollback') }
 
@@ -131,13 +147,50 @@ function Invoke-PimUpdateTrackHttp {
     }
 }
 
+function Test-PimUpdateTrackRetryable {
+    <# PURE. STAGE RULE: "without an answer" = no answer (0), 408, 425, 429 or a 5xx -- tried again. Any other status is an answer. #>
+    param([int]$Status)
+    return [bool]($Status -eq 0 -or $Status -in @(408, 425, 429) -or $Status -ge 500)
+}
+
+function Invoke-PimUpdateTrackPost {
+    <#
+      STAGE RULE: one POST, tried up to 3 times over about a minute (a random wait of 8-20 s between two tries) while there is
+      no answer (Test-PimUpdateTrackRetryable). Returns @{ status; body; error; tries }. Never throws. -Once = a single try.
+    #>
+    param([Parameter(Mandatory)][object]$Track, [string]$Url, [hashtable]$Headers, [string]$BodyJson, [switch]$Once)
+    # A literal floor when the script-level values are empty (loaded in a child scope): 3 tries, 8-20 s.
+    $tries = 0; try { $tries = [int]$script:PimUpdateTrackTries } catch { $tries = 0 }; if ($tries -lt 1) { $tries = 3 }
+    $wMin = 0; try { $wMin = [int]$script:PimUpdateTrackWaitMinMs } catch { $wMin = 0 }; if ($wMin -lt 1) { $wMin = 8000 }
+    $wMax = 0; try { $wMax = [int]$script:PimUpdateTrackWaitMaxMs } catch { $wMax = 0 }; if ($wMax -lt $wMin) { $wMax = 20000 }; if ($wMax -lt $wMin) { $wMax = $wMin }
+    $max = $(if ($Once) { 1 } else { $tries })
+    $r = $null; $st = 0; $n = 0
+    while ($n -lt $max) {
+        $n++
+        try { $r = & $Track.http 'POST' $Url $Headers $BodyJson } catch { $r = @{ status = 0; error = "$($_.Exception.Message)" } }
+        $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
+        if (-not (Test-PimUpdateTrackRetryable -Status $st)) { break }
+        if ($n -lt $max) {
+            $ms = $wMin
+            try { $ms = [int](& $Track.random $wMin $wMax) } catch { }
+            try { & $Track.sleep $ms } catch { }
+        }
+    }
+    $body = $null; $err = ''
+    try { if ($r -is [System.Collections.IDictionary]) { $body = $r['body']; $err = "$($r['error'])" } elseif ($r) { $body = $r.body; $err = "$($r.error)" } } catch { }
+    return @{ status = $st; body = $body; error = $err; tries = $n }
+}
+
 function New-PimUpdateTrack {
     <#
       A tracker for ONE update run. Inert (every call a no-op) unless -Enabled, an install key in Invardia's shape, a ring
       0..3 and a usable base. -Http: TEST seam (Invoke-PimUpdateTrackHttp shape); -Clock: [datetime] UTC; -Log { param($Line) }.
+      STAGE RULE seams: -Sleep { param($Milliseconds) } (default Start-Sleep), -Random { param($Min, $Max) } (default Get-Random).
+      LATE END seams: -LoadEnd { } -> the stored end not yet taken (or $null); -SaveEnd { param($Value) } ($null = forget it).
     #>
     param([bool]$Enabled = $true, [AllowNull()][string]$InstallKey = '', [AllowNull()][string]$BaseUrl = '', [AllowNull()][object]$Ring = $null,
-          [scriptblock]$Http = $null, [scriptblock]$Clock = $null, [scriptblock]$Log = $null)
+          [scriptblock]$Http = $null, [scriptblock]$Clock = $null, [scriptblock]$Log = $null,
+          [scriptblock]$Sleep = $null, [scriptblock]$Random = $null, [scriptblock]$LoadEnd = $null, [scriptblock]$SaveEnd = $null)
     $key = "$InstallKey".Trim(); $base = ConvertTo-PimUpdateTrackBase -BaseUrl $BaseUrl; $rn = ConvertTo-PimUpdateTrackRing -Ring $Ring
     $why = ''
     if (-not $Enabled) { $why = 'switched off (PIM_UPDATE_TRACK)' }
@@ -146,10 +199,14 @@ function New-PimUpdateTrack {
     elseif (-not $base) { $why = 'the Invardia address is not a plain https origin' }
     if (-not $Http) { $Http = { param($m, $u, $h, $b) Invoke-PimUpdateTrackHttp -Method $m -Url $u -Headers $h -BodyJson $b } }
     if (-not $Clock) { $Clock = { [datetime]::UtcNow } }
+    if (-not $Sleep) { $Sleep = { param($ms) Start-Sleep -Milliseconds ([int]$ms) } }
+    if (-not $Random) { $Random = { param($a, $b) Get-Random -Minimum ([int]$a) -Maximum ([int]$b) } }
     return [pscustomobject]@{
         enabled = (-not $why); why = $why; key = $key; base = $base; ring = $rn; http = $Http; clock = $Clock; log = $Log
-        opened = $false; runId = ''; token = ''; eventsUrl = ''; seq = 0; buffer = (New-Object System.Collections.Generic.List[object])
-        current = ''; started = @{}; stopped = $false; finished = $false; sent = 0; fromVersion = ''; toVersion = ''
+        sleep = $Sleep; random = $Random; loadEnd = $LoadEnd; saveEnd = $SaveEnd
+        opened = $false; runId = ''; token = ''; eventsUrl = ''; seq = 0; buffer = [System.Collections.Generic.List[object]]::new()
+        current = ''; started = @{}; stopped = $false; finished = $false; sent = 0; lost = 0; fromVersion = ''; toVersion = ''
+        lateEndTried = $false; lateEndResult = ''; pendingEnd = $null
     }
 }
 
@@ -159,21 +216,114 @@ function Write-PimUpdateTrackLog {
 }
 
 function Stop-PimUpdateTrack {
-    <# One line, then silence: a report that failed never comes back in this run. #>
+    <# One line, then silence. Only for a run that was not opened (or a fault in the tracker itself): a LOST STAGE never stops the track. #>
     param([object]$Track, [string]$Why)
     $Track.stopped = $true; $Track.buffer.Clear()
     Write-PimUpdateTrackLog -Track $Track -Line "stopped ($(Protect-PimUpdateTrackText $Why)) -- the update continues; Invardia shows this run as incomplete"
 }
 
 function Send-PimUpdateTrackEventNow {
+    <# STAGE RULE: 3 tries over about a minute; a stage that is still not taken is LOST (one line) and the next stages are still sent. #>
     param([object]$Track, [object]$Ev)
     $body = $Ev | ConvertTo-Json -Depth 5 -Compress
-    $r = $null
-    try { $r = & $Track.http 'POST' $Track.eventsUrl @{ 'X-Invardia-Install-Token' = $Track.token } $body } catch { $r = @{ status = 0; error = "$($_.Exception.Message)" } }
-    $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
-    if ($st -lt 200 -or $st -ge 300) { Stop-PimUpdateTrack -Track $Track -Why ("event '{0}' answered {1}{2}" -f "$($Ev.step.id)", $st, $(if ("$($r.error)".Trim()) { ": $($r.error)" })); return $false }
+    $r = Invoke-PimUpdateTrackPost -Track $Track -Url $Track.eventsUrl -Headers @{ 'X-Invardia-Install-Token' = $Track.token } -BodyJson $body
+    $st = [int]$r.status
+    if ($st -lt 200 -or $st -ge 300) {
+        $Track.lost = [int]$Track.lost + 1
+        $err = "$($r.error)"; if ($Track.key -and $err.Contains($Track.key)) { $err = 'the request failed' }
+        Write-PimUpdateTrackLog -Track $Track -Line ("event '{0}' ({1}) not taken after {2} tr{3} (answered {4}{5}) -- the next stages are still sent" -f "$($Ev.step.id)", "$($Ev.state)", $r.tries, $(if ([int]$r.tries -eq 1) { 'y' } else { 'ies' }), $st, $(if ($err.Trim()) { ": $(Protect-PimUpdateTrackText $err)" }))
+        return $false
+    }
     $Track.sent = [int]$Track.sent + 1
     return $true
+}
+
+function ConvertTo-PimUpdateTrackLateEnd {
+    <#
+      PURE. A stored late end (as the store gives it back: an object, a hashtable or JSON text) checked and normalised, or $null:
+        @{ runId (Invardia's run id, a GUID); outcome done|failed|rolledback|superseded; message; time (ISO UTC .fffZ);
+           step (failed only); errorClass (failed only); savedUtc }
+      $null for anything else, and for an end older than 7 days (-NowUtc) -- Invardia no longer takes it.
+    #>
+    param([AllowNull()][object]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $v = $Value
+        if ($v -is [string]) { if (-not "$v".Trim()) { return $null }; $v = $v | ConvertFrom-Json -ErrorAction Stop }
+        if ($null -eq $v) { return $null }
+        $f = { param($n) if ($v -is [System.Collections.IDictionary]) { $v[$n] } elseif ($v.PSObject.Properties[$n]) { $v.$n } else { $null } }
+        $toUtc = { param($x) if ($null -eq $x) { return $null }; if ($x -is [datetime]) { if ($x.Kind -eq [DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($x, [DateTimeKind]::Utc) }; return $x.ToUniversalTime() }
+                   $s = "$x".Trim(); if (-not $s) { return $null }; return [datetimeoffset]::Parse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).UtcDateTime }
+        $rid = "$(& $f 'runId')".Trim().ToLowerInvariant()
+        if ($rid -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return $null }
+        $oc = "$(& $f 'outcome')".Trim().ToLowerInvariant()
+        if ($oc -notin @('done', 'failed', 'rolledback', 'superseded')) { return $null }
+        $at = & $toUtc (& $f 'time'); if ($null -eq $at) { return $null }
+        $saved = & $toUtc (& $f 'savedUtc'); if ($null -eq $saved) { $saved = $at }
+        $maxDays = 0.0; try { $maxDays = [double]$script:PimUpdateTrackLateEndMaxDays } catch { $maxDays = 0.0 }; if ($maxDays -le 0) { $maxDays = 7.0 }
+        if (($NowUtc.ToUniversalTime() - $saved).TotalDays -gt $maxDays) { return $null }
+        $o = [ordered]@{ runId = $rid; outcome = $oc; message = (Protect-PimUpdateTrackText "$(& $f 'message')"); time = $at.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) }
+        if ($oc -eq 'failed') {
+            $stp = "$(& $f 'step')".Trim().ToLowerInvariant()
+            if ($stp -and (Get-PimUpdateTrackStages) -contains $stp -and $stp -notin @('done', 'rollback')) { $o['step'] = $stp }
+            $ec = "$(& $f 'errorClass')".Trim(); if ($ec -match '^[A-Za-z][A-Za-z0-9._-]{0,39}$') { $o['errorClass'] = $ec }
+        }
+        $o['savedUtc'] = $saved.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+        return $o
+    } catch { return $null }
+}
+
+function New-PimUpdateTrackLateEndBody {
+    <# PURE. Invardia's late-end body from a checked late end: product, outcome, message, time [, step, errorClass] -- nothing else. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$LateEnd)
+    $b = [ordered]@{ product = $script:PimUpdateTrackProduct; outcome = "$($LateEnd.outcome)"; message = "$($LateEnd.message)"; time = "$($LateEnd.time)" }
+    if ($LateEnd.Contains('step')) { $b['step'] = "$($LateEnd.step)" }
+    if ($LateEnd.Contains('errorClass')) { $b['errorClass'] = "$($LateEnd.errorClass)" }
+    return $b
+}
+
+function Save-PimUpdateTrackLateEnd {
+    <# The store seam (-SaveEnd), never throws. $null = forget the kept end. #>
+    param([object]$Track, [AllowNull()][object]$Value)
+    if (-not $Track -or -not $Track.saveEnd) { return $false }
+    try { [void](& $Track.saveEnd $Value); return $true } catch { Write-PimUpdateTrackLog -Track $Track -Line "the kept end could not be written ($(Protect-PimUpdateTrackText "$($_.Exception.Message)"))"; return $false }
+}
+
+function Submit-PimUpdateTrackLateEnd {
+    <#
+      LATE END (UPDATE-END-BY-KEY-1): send the END a previous run could not deliver, ONCE per tracker and BEFORE a new run is
+      opened (Open-PimUpdateTrack calls it too). Returns none | sent | dropped | later. Never throws.
+        2xx = taken (forgotten) ; 404 / 409 / 401 / 422 and any other refusal = never resent unchanged (forgotten, one line)
+        503 / 5xx / 429 / no answer = later (kept for the next start; ONE try now -- Invardia's 503 says Retry-After 300 s).
+    #>
+    param([Parameter(Mandatory)][object]$Track)
+    if (-not $Track -or -not $Track.enabled) { return 'none' }
+    if ($Track.lateEndTried) { return "$($Track.lateEndResult)" }
+    $Track.lateEndTried = $true; $Track.lateEndResult = 'none'
+    try {
+        if (-not $Track.loadEnd) { return 'none' }
+        $raw = $null; try { $raw = & $Track.loadEnd } catch { $raw = $null }
+        if ($null -eq $raw -or ($raw -is [string] -and -not "$raw".Trim())) { return 'none' }
+        $le = ConvertTo-PimUpdateTrackLateEnd -Value $raw -NowUtc ([datetime](& $Track.clock))
+        if ($null -eq $le) {
+            # an end that cannot be sent (unreadable, or older than Invardia keeps it) is forgotten, never sent in another shape
+            if ("$(try { $raw | ConvertTo-Json -Compress -Depth 4 } catch { '' })" -match '"runId"') { [void](Save-PimUpdateTrackLateEnd -Track $Track -Value $null); Write-PimUpdateTrackLog -Track $Track -Line 'a kept run end was too old or not readable -- forgotten' }
+            return 'none'
+        }
+        $body = New-PimUpdateTrackLateEndBody -LateEnd $le
+        $r = Invoke-PimUpdateTrackPost -Track $Track -Url "$($Track.base)/api/install/runs/$($le.runId)/end" -Headers @{ 'X-Invardia-Install-Key' = $Track.key } -BodyJson ($body | ConvertTo-Json -Compress) -Once
+        $st = [int]$r.status
+        if ($st -ge 200 -and $st -lt 300) {
+            [void](Save-PimUpdateTrackLateEnd -Track $Track -Value $null); $Track.lateEndResult = 'sent'
+            Write-PimUpdateTrackLog -Track $Track -Line ("the end of an earlier update run ({0}) was taken now" -f $le.outcome)
+        } elseif (Test-PimUpdateTrackRetryable -Status $st) {
+            $Track.lateEndResult = 'later'
+            Write-PimUpdateTrackLog -Track $Track -Line ("the end of an earlier update run is kept for the next start (answered {0})" -f $st)
+        } else {
+            [void](Save-PimUpdateTrackLateEnd -Track $Track -Value $null); $Track.lateEndResult = 'dropped'
+            Write-PimUpdateTrackLog -Track $Track -Line ("the end of an earlier update run was not taken (answered {0}) -- forgotten, never sent again" -f $st)
+        }
+    } catch { $Track.lateEndResult = 'later' }
+    return "$($Track.lateEndResult)"
 }
 
 function Add-PimUpdateTrackEvent {
@@ -192,7 +342,7 @@ function Add-PimUpdateTrackEvent {
         $m = Protect-PimUpdateTrackText $Message; if ($m) { $ev['message'] = $m }
         if ($State -eq 'failed' -and "$ErrorClass" -match '^[A-Za-z][A-Za-z0-9._-]{0,39}$') { $ev['errorClass'] = "$ErrorClass" }
         # BUILD-TRANSIENT-1: the retry statement, on a failed BUILD stage only, the object as given (the run report's own)
-        if ($State -eq 'failed' -and $Stage -eq 'build' -and $null -ne $Retry) { $ev['retry'] = $Retry }
+        if ($State -in @('failed', 'warning') -and $Stage -eq 'build' -and $null -ne $Retry) { $ev['retry'] = $Retry }
         if (-not $Track.opened) { $Track.buffer.Add([pscustomobject]$ev); return $true }
         return (Send-PimUpdateTrackEventNow -Track $Track -Ev ([pscustomobject]$ev))
     } catch { Stop-PimUpdateTrack -Track $Track -Why "$($_.Exception.Message)"; return $false }
@@ -222,9 +372,11 @@ function Open-PimUpdateTrack {
     $to = "$ToVersion".Trim(); if (-not $to) { $to = "$FromVersion".Trim() }
     $body = New-PimUpdateTrackOpenBody -Ring $Track.ring -FromVersion $FromVersion -ToVersion $to
     if ($null -eq $body) { Stop-PimUpdateTrack -Track $Track -Why "the versions are not plain versions (from '$FromVersion' to '$to')"; return $false }
-    $r = $null
-    try { $r = & $Track.http 'POST' "$($Track.base)/api/install/runs" @{ 'X-Invardia-Install-Key' = $Track.key } ($body | ConvertTo-Json -Compress) } catch { $r = @{ status = 0; error = "$($_.Exception.Message)" } }
-    $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
+    # LATE END: the end an earlier run could not deliver goes BEFORE a new run is opened (once per tracker)
+    [void](Submit-PimUpdateTrackLateEnd -Track $Track)
+    # STAGE RULE: the open is tried like a stage (3 tries over about a minute while there is no answer)
+    $r = Invoke-PimUpdateTrackPost -Track $Track -Url "$($Track.base)/api/install/runs" -Headers @{ 'X-Invardia-Install-Key' = $Track.key } -BodyJson ($body | ConvertTo-Json -Compress)
+    $st = [int]$r.status
     $get = { param($n) $b = $r.body; if ($null -eq $b) { '' } elseif ($b -is [System.Collections.IDictionary]) { "$($b[$n])" } elseif ($b.PSObject.Properties[$n]) { "$($b.$n)" } else { '' } }
     $tok = "$(& $get 'token')".Trim()
     if ($st -lt 200 -or $st -ge 300 -or -not $tok) {
@@ -238,7 +390,8 @@ function Open-PimUpdateTrack {
     $Track.fromVersion = "$($body.fromVersion)"; $Track.toVersion = "$($body.toVersion)"
     Write-PimUpdateTrackLog -Track $Track -Line ("run opened at Invardia ({0} -> {1}, ring {2})" -f $body.fromVersion, $body.toVersion, $body.ring)
     $waiting = @($Track.buffer.ToArray()); $Track.buffer.Clear()
-    foreach ($e in $waiting) { if (-not (Send-PimUpdateTrackEventNow -Track $Track -Ev $e)) { return $false } }
+    # STAGE RULE: one lost stage never stops the rest -- every waiting event is tried
+    foreach ($e in $waiting) { [void](Send-PimUpdateTrackEventNow -Track $Track -Ev $e) }
     return $true
 }
 
@@ -301,7 +454,14 @@ function Complete-PimUpdateTrack {
                 $ok = Add-PimUpdateTrackEvent -Track $Track -Stage 'done' -State completed -Message $(if ("$Outcome" -eq 'ahead') { 'this environment runs a newer version than its ring approves -- nothing to do' } elseif ($msg) { $msg } else { '' })
             }
             'waiting' { $ok = Add-PimUpdateTrackEvent -Track $Track -Stage $stage -State waiting -Message $msg }
-            'failed'  { $ok = Add-PimUpdateTrackEvent -Track $Track -Stage $stage -State failed -Message $msg -ErrorClass (Get-PimUpdateTrackErrorClass -Stage $stage -ErrorText $ErrorText) -Retry $Retry }
+            'failed'  {
+                # TELEMETRY-LIVE-1219 / TRANSIENT-RETRY-1 (Invardia 2026-12-19): a RETRIED build try (transient, the updater WILL
+                # try again) is a WARNING stage with its retry, as on the run report -- only the last try is failed
+                $rtT = $null; $rtW = $null
+                if ($null -ne $Retry) { try { if ($Retry -is [System.Collections.IDictionary]) { $rtT = $Retry['transient']; $rtW = $Retry['willRetry'] } else { $rtT = $Retry.transient; $rtW = $Retry.willRetry } } catch { } }
+                if ($stage -eq 'build' -and $rtT -eq $true -and $rtW -eq $true) { $plan = [pscustomobject]@{ kind = 'retry' }; $ok = Add-PimUpdateTrackEvent -Track $Track -Stage $stage -State warning -Message $msg -Retry $Retry }
+                else { $ok = Add-PimUpdateTrackEvent -Track $Track -Stage $stage -State failed -Message $msg -ErrorClass (Get-PimUpdateTrackErrorClass -Stage $stage -ErrorText $ErrorText) -Retry $Retry }
+            }
             'rollback' {
                 [void](Add-PimUpdateTrackEvent -Track $Track -Stage $stage -State failed -Message $msg -ErrorClass (Get-PimUpdateTrackErrorClass -Stage $stage -ErrorText $ErrorText))
                 [void](Add-PimUpdateTrackEvent -Track $Track -Stage 'rollback' -State ok -Message 'rolled back to the last good version')
@@ -309,6 +469,18 @@ function Complete-PimUpdateTrack {
             }
         }
         $Track.current = ''; $Track.finished = $true
+        # LATE END: an END that was still not taken after its tries is kept and sent at the next start (before a new run opens).
+        # A 'waiting' stage is no end (the next update run goes on with the run).
+        if (-not $ok -and $plan.kind -in @('done', 'failed', 'rollback') -and "$($Track.runId)" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+            $nowEnd = ([datetime](& $Track.clock)).ToUniversalTime()
+            $leOut = switch ($plan.kind) { 'done' { 'done' } 'failed' { 'failed' } default { 'rolledback' } }
+            $leMsg = $(if ($plan.kind -eq 'rollback') { "rolled back$(if ($msg) { ": $msg" })" } elseif ($plan.kind -eq 'done' -and "$Outcome" -eq 'ahead') { 'this environment runs a newer version than its ring approves -- nothing to do' } else { $msg })
+            $le = [ordered]@{ runId = "$($Track.runId)".ToLowerInvariant(); outcome = $leOut; message = (Protect-PimUpdateTrackText $leMsg); time = $nowEnd.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) }
+            if ($leOut -eq 'failed') { $le['step'] = $stage; $le['errorClass'] = (Get-PimUpdateTrackErrorClass -Stage $stage -ErrorText $ErrorText) }
+            $le['savedUtc'] = $nowEnd.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+            $Track.pendingEnd = $le
+            if (Save-PimUpdateTrackLateEnd -Track $Track -Value ([pscustomobject]$le)) { Write-PimUpdateTrackLog -Track $Track -Line "the end of this run ($leOut) was not taken -- kept, and sent at the next start" }
+        }
         return [bool]$ok
     } catch { Stop-PimUpdateTrack -Track $Track -Why "$($_.Exception.Message)"; return $false }
 }

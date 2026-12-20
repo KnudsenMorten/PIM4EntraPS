@@ -9,6 +9,8 @@
       on    the feature is on, or was never set (its default)
       off   it is switched off
       unknown   it could not be read, for any reason. Only "on" sends, so nothing is sent; the tool's log then does not say "switched off"
+      rights-gap: ...  (3.1.103) the database refused the read: the job's identity lacks SELECT on pim.Settings (or a database user).
+                It names the missing right (RIGHTS-NO-GAPS-1, in PIM's rights list); nothing is sent, and it is never "off"
     It runs in a runspace INSIDE the tool's process. So: nothing but the one value comes out, nothing goes to the error stream, no
     environment variable, working directory or process-wide handler is changed, the connection is closed, and none of PIM's libraries is
     loaded (the job runs close to its memory limit). One token, one query; both end well inside the tool's 30 seconds.
@@ -50,5 +52,13 @@ try {
             }
         }
     }
-} catch { $answer = 'unknown' } finally { if ($cn) { try { $cn.Dispose() } catch { $null = $_ } } }
+} catch {
+    $answer = 'unknown'
+    # FW-1219-NOTICES (f) / RIGHTS-NO-GAPS-1 (3.1.103): "could not read" is told apart from "off". When the database REFUSED the
+    # read (no SELECT on pim.Settings, or no database user for the job's identity), the one answer names the missing right; the
+    # tool sends nothing either way (only "on" sends) and never reads it as "switched off".
+    $why = ''; $ex = $_.Exception
+    for ($i = 0; $ex -and $i -lt 6; $i++) { $why += " $($ex.Message)"; $ex = $ex.InnerException }
+    if ($why -match '(?i)SELECT permission was denied|permission was denied on the object|Login failed for user|Cannot open database') { $answer = 'rights-gap: the image job''s identity needs SELECT on pim.Settings' }
+} finally { if ($cn) { try { $cn.Dispose() } catch { $null = $_ } } }
 $answer

@@ -776,6 +776,26 @@ function Test-PimRevauditQueueEntryIsGroupDelete {
     return ((Get-PimRevauditRowValue $p @('type')) -eq 'group-delete')
 }
 
+function Test-PimRevauditQueueEntryIsMakeEligible {
+    # PURE. MAKE-ELIGIBLE-1: is this queue entry a staged "make standing access eligible" (entity PIM-Action-MakeEligible / type make-eligible)?
+    param([AllowNull()][object]$Entry)
+    if ($null -eq $Entry) { return $false }
+    # (Invardia ruling 2026-12-19 (3): its UNDO is a SuperAdmin's too -- entity PIM-Action-MakeEligibleUndo / type make-eligible-undo)
+    if ("$($Entry.entity)" -in @('PIM-Action-MakeEligible', 'PIM-Action-MakeEligibleUndo')) { return $true }
+    $p = $Entry.payload
+    if ($p -is [string]) { try { $p = $p | ConvertFrom-Json } catch { $p = $null } }
+    return ((Get-PimRevauditRowValue $p @('type')) -in @('make-eligible', 'make-eligible-undo'))
+}
+
+function Get-PimRevauditMakeEligibleReason {
+    # PURE. MAKE-ELIGIBLE-1: '' = allowed; otherwise the reason. Only a SuperAdmin stages and commits it.
+    param([bool]$IsSuperAdmin, [string]$Role = '', [string]$Stage = 'commit')
+    if ($IsSuperAdmin) { return '' }
+    $r = if ("$Role".Trim()) { "$Role".Trim() } else { 'Reader' }
+    $what = if ($Stage -eq 'commit') { 'Nothing was committed' } else { 'Nothing was staged' }
+    return "${what}: only a SuperAdmin can make standing access eligible -- you are signed in as $r."
+}
+
 function Get-PimRevauditGroupDeleteReason {
     # PURE. Decision (30): a whole group that is an EXTRA is not managed by PIM Manager -- deleting it is a SuperAdmin's,
     # at staging and at commit. '' = allowed; otherwise the reason.
@@ -820,6 +840,17 @@ function Test-PimRevauditQueueCommit {
         if ($why) {
             $ref = @($gd | ForEach-Object { [ordered]@{ id = "$($_.id)"; principal = "$(Get-PimRevauditRowValue $_.payload @('groupName'))"; type = 'group-delete'; code = 'not-managed'; reason = $why } })
             return [pscustomobject]@{ allowed = $false; reason = $why; refused = $ref; checked = $gd.Count; needsSuperAdmin = $true }
+        }
+    }
+    # MAKE-ELIGIBLE-1 (3.1.104): standing access PIM does not define is made eligible by a SuperAdmin only -- at staging AND at commit.
+    $meE = @(@($Entries) | Where-Object { $null -ne $_ -and $want.ContainsKey("$($_.id)".Trim().ToLowerInvariant()) -and (Test-PimRevauditQueueEntryIsMakeEligible -Entry $_) })
+    if ($meE.Count) {
+        $role = $null; try { $role = Get-PimManagerRole } catch { $role = $null }
+        $isSuper = $false; try { $isSuper = [bool](Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin') } catch { $isSuper = $false }
+        $why = Get-PimRevauditMakeEligibleReason -IsSuperAdmin $isSuper -Role "$(if ($role) { $role.role })"
+        if ($why) {
+            $ref = @($meE | ForEach-Object { [ordered]@{ id = "$($_.id)"; principal = "$(Get-PimRevauditRowValue $_.payload @('principal'))"; type = 'make-eligible'; code = 'not-managed'; reason = $why } })
+            return [pscustomobject]@{ allowed = $false; reason = $why; refused = $ref; checked = $meE.Count; needsSuperAdmin = $true }
         }
     }
     foreach ($e in @($Entries)) {

@@ -41,6 +41,7 @@ build -> tests -> signed release -> runs at Invardia first -> approved by a pers
   of the base images. Such an update keeps the same code and database, so it is applied at once, without waiting for the
   nightly run and without stopping running jobs; when a check fails, the previous image is put back. An installation
   without an install key gets these updates with its nightly run. After each update only the images still in use are kept.
+- The **Updates** page shows whether the job that installs Microsoft's security updates is set up, when it last ran and how it ended. When something is wrong, the reason stands below it. If reports to Invardia are switched on, this job also reports its own result; it reads your setting at every run and sends nothing when reports are off.
 - **Urgent update.** Invardia can ask one installation to update at once. Its updater uses the same checks as every
   update and installs only the version your ring approves. Normally it waits for running PIM jobs to end and respects a
   hold. Only when Invardia's management orders it, with a recorded reason, does an urgent update stop the running PIM

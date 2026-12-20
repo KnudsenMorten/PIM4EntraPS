@@ -30,6 +30,13 @@ if (-not (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContin
     if (Test-Path -LiteralPath $__qaBgLib) { . $__qaBgLib }
 }
 
+# MAKE-ELIGIBLE-1 (3.1.104): standing access made eligible -- the planner and the engine applier (Invoke-PimQueueMakeEligible).
+# Without the library a 'make-eligible' entry is refused (terminal), never applied half.
+if (-not (Get-Command Invoke-PimQueueMakeEligible -ErrorAction SilentlyContinue)) {
+    $__qaMeLib = Join-Path $PSScriptRoot 'PIM-MakeEligible.ps1'
+    if (Test-Path -LiteralPath $__qaMeLib) { . $__qaMeLib }
+}
+
 # SUPPORT-CHANGE-SIGNED-1 point 6: a support request is verified by the engine before it is carried out; without the library it is refused.
 if (-not (Get-Command Invoke-PimQueueSupportRequest -ErrorAction SilentlyContinue)) {
     $__qaScLib = Join-Path $PSScriptRoot 'PIM-SupportChangeEngine.ps1'
@@ -105,6 +112,15 @@ function Get-PimQueueActionCatalog {
         # the engine verifies it and reads from it what to do (Invoke-PimQueueSupportRequest).
         @{ type='support-request'
            description='Carry out ONE request signed by Invardia: a setting support may change, or a person added (or raised) on the Access page; verified by the engine first'
+           verifiable=$true }
+        # MAKE-ELIGIBLE-1 (3.1.104): standing access PIM does not define becomes eligible -- the eligible one is created and READ
+        # BACK first, the standing one is removed after it through the revoke path (Invoke-PimQueueMakeEligible).
+        @{ type='make-eligible'
+           description='Make ONE standing (active) Entra role, Azure role or PIM for Groups assignment eligible: the eligible assignment is created and read back first, then the standing one is removed (revoke path, read back)'
+           verifiable=$true }
+        # Invardia ruling 2026-12-19 (3): the undo of ONE applied make-eligible, within 30 days (Invoke-PimQueueMakeEligibleUndo).
+        @{ type='make-eligible-undo'
+           description='Undo ONE make-eligible within 30 days: the standing assignment again with the same scope and end date (read back), then the eligible one it made is removed'
            verifiable=$true }
         @{ type='manager-signin-assign'
            description='Assign ONE new SuperAdmin to the PIM Manager sign-in application (assignment required); verified by reading the assignment back; never removes anyone'
@@ -407,7 +423,8 @@ function Get-PimQueueActionBreakGlassTypes {
     # The action types that take access AWAY from a principal. A break-glass account must never lose it
     # through the queue. (tap-reset issues a credential and guest-invite creates an account -- neither
     # removes access, so neither is gated here.)
-    @('entra-role-revoke','group-assignment-revoke','azure-rbac-revoke','session-revoke')
+    # MAKE-ELIGIBLE-1: making a break-glass account's standing access eligible takes its standing access away too.
+    @('entra-role-revoke','group-assignment-revoke','azure-rbac-revoke','session-revoke','make-eligible')
 }
 
 function Get-PimQueueProtectedSqlAdminGroupNames {
@@ -920,7 +937,7 @@ function Invoke-PimQueueAction {
     # REQ-Y (operator 2026-09-19: "revoke is pro", hard): a queued revoke of a current delegation needs a Pro licence at
     # EXECUTION too (the Manager refuses to queue one without it; this covers an entry queued before). Refused before any
     # directory call -- nothing changes -- and terminal: waiting does not produce a licence; re-queue once licensed.
-    if ($type -in @('entra-role-revoke', 'azure-rbac-revoke', 'group-assignment-revoke') -and (Get-Command Test-PimFeatureProLicence -ErrorAction SilentlyContinue)) {
+    if ($type -in @('entra-role-revoke', 'azure-rbac-revoke', 'group-assignment-revoke', 'make-eligible', 'make-eligible-undo') -and (Get-Command Test-PimFeatureProLicence -ErrorAction SilentlyContinue)) {
         $plRev = Test-PimFeatureProLicence -Key 'revoke.current'
         if ($plRev.required -and -not $plRev.ok) {
             return [pscustomobject]@{ ok=$false; terminal=$true; verification='none'; licence=$true
@@ -939,7 +956,8 @@ function Invoke-PimQueueAction {
             else           { Invoke-PimGraph -Method $m -Path $path }
         }
     }
-    $arm   = if ($ArmInvoker)   { $ArmInvoker }   else { { param($m,$path,$body,$all) Invoke-PimArm -Method $m -Path $path -Body $body } }
+    # review 3.1.103 D6: $all = read every page (make-eligible reads its ARM lists whole); no caller passed it before, so unchanged for them
+    $arm   = if ($ArmInvoker)   { $ArmInvoker }   else { { param($m,$path,$body,$all) Invoke-PimArm -Method $m -Path $path -Body $body -All:([bool]$all) } }
 
     # 🔒 BREAK-GLASS, RE-CHECKED AT EXECUTION (the Manager's check at queue time is not enough -- see
     # Get-PimQueueActionBreakGlassRefusal). Before ANY directory call; a refusal changes nothing.
@@ -958,6 +976,32 @@ function Invoke-PimQueueAction {
     try { $exRefusal = Get-PimQueueActionExistingAccountRefusal -Payload $p -ConnectionString $ConnectionString -Graph $graph }
     catch { $exRefusal = [pscustomobject]@{ ok=$false; terminal=$false; verification='none'; existingAccount=$true; detail="$type REFUSED at execution -- nothing was changed: the existing-account check failed ($($_.Exception.Message)). It will be retried." } }
     if ($exRefusal) { return $exRefusal }
+
+    # MAKE-ELIGIBLE-1 (3.1.104): the eligible assignment first (created + read back), then the standing one through the revoke
+    # path below -- a synthetic '<kind>-revoke' entry, so its own guards (break-glass, licence, Support app) run again.
+    # (Distinct variable names: the remover is called from inside Invoke-PimQueueMakeEligible and reads them by scope.)
+    if ($type -eq 'make-eligible') {
+        if (-not (Get-Command Invoke-PimQueueMakeEligible -ErrorAction SilentlyContinue)) {
+            return [pscustomobject]@{ ok=$false; terminal=$true; verification='none'; detail='make-eligible NOT done -- nothing was changed: the make-eligible library (PIM-MakeEligible.ps1) is not loaded in this engine' }
+        }
+        $__meGraph = $graph; $__meArm = $arm; $__meEntry = $Entry; $__meCs = $ConnectionString
+        $__meRemove = { param($rp) Invoke-PimQueueAction -Entry ([pscustomobject]@{ id = "$($__meEntry.id)"; payload = $rp; justification = "$($__meEntry.justification)" }) -GraphInvoker $__meGraph -ArmInvoker $__meArm -ConnectionString $__meCs }
+        # self-review 3.1.103 point 13: what a try made is recorded in THIS entry (payload.meState) before its read-back
+        $__meSave = { param($st) [void](Save-PimMakeEligibleActionState -ConnectionString $__meCs -EntryId "$($__meEntry.id)" -State $st) }
+        try { return (Invoke-PimQueueMakeEligible -Payload $p -Justification "$($Entry.justification)" -Graph $graph -Arm $arm -RemoveActive $__meRemove -ConnectionString $ConnectionString -SaveState $__meSave) }
+        catch { return [pscustomobject]@{ ok=$false; verification='none'; detail="make-eligible: $($_.Exception.Message)" } }
+    }
+    # Invardia ruling 2026-12-19 (3): the UNDO -- active again first (read back), the eligible one the action made removed after it.
+    if ($type -eq 'make-eligible-undo') {
+        if (-not (Get-Command Invoke-PimQueueMakeEligibleUndo -ErrorAction SilentlyContinue)) {
+            return [pscustomobject]@{ ok=$false; terminal=$true; verification='none'; detail='make-eligible-undo NOT done -- nothing was changed: the make-eligible library (PIM-MakeEligible.ps1) is not loaded in this engine' }
+        }
+        $__meGraph = $graph; $__meArm = $arm; $__meEntry = $Entry; $__meCs = $ConnectionString
+        $__meRemove = { param($rp) Invoke-PimQueueAction -Entry ([pscustomobject]@{ id = "$($__meEntry.id)"; payload = $rp; justification = "$($__meEntry.justification)" }) -GraphInvoker $__meGraph -ArmInvoker $__meArm -ConnectionString $__meCs }
+        $__meSave = { param($st) [void](Save-PimMakeEligibleActionState -ConnectionString $__meCs -EntryId "$($__meEntry.id)" -State $st) }
+        try { return (Invoke-PimQueueMakeEligibleUndo -Payload $p -Justification "$($Entry.justification)" -Graph $graph -Arm $arm -RemoveEligible $__meRemove -SaveState $__meSave) }
+        catch { return [pscustomobject]@{ ok=$false; verification='none'; detail="make-eligible-undo: $($_.Exception.Message)" } }
+    }
 
     # 68.6 row 27 (a): v1's revoker removed ELIGIBLE and ACTIVE assignments for Entra roles, Azure
     # resources and PIM for Groups (engine/PIM-Assignment-Revoker/PIM-Assignment-Revoker.ps1:623-781).
@@ -1372,7 +1416,8 @@ UPDATE pim.ChangeQueue
 "@ -Parameters @{ id=$id; v="verification=$($r.verification): $($r.detail)" })
             $applied++
             # `type` lets the scheduler react to WHAT was applied (§70.1b: an applied revoke queues an active-assignments refresh).
-            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; outcome='applied'; verification="$($r.verification)"; detail="$($r.detail)" })
+            # `kind` (MAKE-ELIGIBLE-1): a make-eligible says which assignment kind it changed (an Azure one refreshes the Azure read).
+            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; kind="$($e.payload.kind)"; outcome='applied'; verification="$($r.verification)"; detail="$($r.detail)" })
         } else {
             # `terminal` = retrying cannot help (unknown type, missing field, a TAP that was minted
             # but not delivered). Those go straight to 'failed' rather than burning attempts and

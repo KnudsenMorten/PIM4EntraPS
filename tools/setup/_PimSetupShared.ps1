@@ -453,6 +453,67 @@ $script:PimGraphAppRoles = @{
     # POST /v1.0/groups -> 403 Authorization_RequestDenied from ca-pim-tick, and every delegation on it failed after.
     # Granted to ca-pim-tick 2026-09-13 14:55Z on the operator's order ("ok, add it"); id read from the LIVE Graph SP.
     'RoleManagement.ReadWrite.Directory'       = '9e3f62cf-ca93-4989-b6ce-bf83c28f9fe8'
+    # PIM-CUSTOM-EXT-1 (3.1.104, owner 2026-12-19 "yes, put the first three in 3.1.104"): READ ONLY -- the daily job
+    # 'custom-extensions' lists Microsoft's PIM custom extensions for the Policy templates page. OPTIONAL: without it that list
+    # says "not read: the right ... is missing" and nothing else is affected, so the rights list carries it as when=feature
+    # (engine\_shared\PIM-GraphFeatureRights.ps1 Get-PimGraphOptionalReadRights) and the self-check never calls it missing.
+    # Id verified by Invardia 2026-12-19 against Graph's appRoles: e7ebe2d9-... = "Read Privileged Access (PIM) custom extensions".
+    # Self-review 3.1.103 point 15: where Graph's service principal does not offer it (name or id not found), the grant step SKIPS
+    # this one optional role with one plain line and never fails the install (Test-PimGraphAppRoleOffered, Get-PimGraphOptionalSkipLine).
+    'PrivilegedAccess-CustomExt.Read.All'      = 'e7ebe2d9-6e26-487a-8286-191d623a6904'
+}
+
+function Get-PimGraphOptionalRoleNames {
+    <# PURE. The OPTIONAL read rights of the engine set (engine\_shared\PIM-GraphFeatureRights.ps1 Get-PimGraphOptionalReadRights); @() when not loaded. #>
+    if (-not (Get-Command Get-PimGraphOptionalReadRights -ErrorAction SilentlyContinue)) { return @() }
+    return @((Get-PimGraphOptionalReadRights).Keys | ForEach-Object { "$_" })
+}
+
+function Test-PimGraphAppRoleOffered {
+    <#
+      PURE. Self-review 3.1.103 point 15: does Microsoft Graph's service principal offer this APPLICATION role -- the name AND the
+      id both found on one appRole? -AppRoles = its appRoles as read. $true / $false; $null when the list was not read (empty).
+    #>
+    param([AllowNull()][object[]]$AppRoles, [Parameter(Mandatory)][string]$Name, [string]$Id = '')
+    $all = @($AppRoles | Where-Object { $null -ne $_ })
+    if (-not $all.Count) { return $null }
+    foreach ($a in $all) {
+        if ("$($a.value)" -ceq $Name -and (-not "$Id".Trim() -or "$($a.id)" -ieq "$Id".Trim())) { return $true }
+    }
+    return $false
+}
+
+function Get-PimGraphOptionalSkipLine {
+    <# PURE. The ONE plain line for an optional right that is not granted (point 15). The install goes on. #>
+    param([Parameter(Mandatory)][string]$Name, [string]$Why = 'Microsoft Graph does not offer this right in this tenant')
+    return "[SKIP]    $Name -- optional, not granted: $Why. The install goes on; only its feature says: not read: the right $Name is missing."
+}
+
+function Get-PimGraphRefusalText {
+    <#
+      PURE. Invardia ruling 2026-12-20: the reason GRAPH gave for refusing a grant, for the optional right's [SKIP] line --
+      error.code + error.message from the response body (-Body, else the error record's ErrorDetails.Message), falling back to
+      the status text (Exception.Message) when the body names none. ONE line, at most 300 characters; anything that looks like a
+      bearer token or a JWT is cut out (never a secret in a log line).
+    #>
+    param([AllowNull()][object]$ErrorRecord = $null, [AllowNull()][string]$Body = '')
+    $b = "$Body".Trim()
+    if (-not $b -and $ErrorRecord) { try { if ($ErrorRecord.ErrorDetails) { $b = "$($ErrorRecord.ErrorDetails.Message)".Trim() } } catch { } }
+    $t = ''
+    if ($b) {
+        try {
+            $j = $b | ConvertFrom-Json -ErrorAction Stop
+            $e = $(if ($j.PSObject.Properties['error']) { $j.error } else { $j })
+            $c = "$($e.code)".Trim(); $m = "$($e.message)".Trim()
+            if ($c -and $m) { $t = "${c}: $m" } elseif ($m) { $t = $m } elseif ($c) { $t = $c }
+        } catch { $t = '' }
+    }
+    if (-not $t -and $ErrorRecord) { try { $t = "$($ErrorRecord.Exception.Message)" } catch { $t = '' } }
+    if (-not $t) { $t = 'no reason given' }
+    $t = ($t -replace '(?i)bearer\s+\S+', 'Bearer <removed>') -replace 'eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*', '<removed>'
+    $t = (($t -split "[\r\n]+") | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' '
+    if ($t.Length -gt 300) { $t = $t.Substring(0, 297) + '...' }
+    return $t
 }
 
 # ---------------------------------------------------------------------------
@@ -821,6 +882,13 @@ function Grant-PimMiGraph {
     $say = { param($line, $color) $script:PimMiGraphLastReport.lines.Add($line); Write-Host "    $line" -ForegroundColor $color }
     Write-Host "    role set: $RoleSet ($($declared.Count) app-role(s) declared, $($roles.Count) for this install; features on: $(if (@($EnabledFeatures | Where-Object { "$_".Trim() }).Count) { @($EnabledFeatures | Where-Object { "$_".Trim() }) -join ', ' } else { 'none' }))" -ForegroundColor DarkGray
     foreach ($p in @($plan | Where-Object { $_.action -ne 'grant' })) { & $say $p.line $(if ($p.action -eq 'present') { 'DarkGray' } else { 'Yellow' }) }
+    # Self-review 3.1.103 point 15: an OPTIONAL right that Graph's service principal does not offer (name or id not found) is
+    # skipped with one plain line -- never a failed install. Required rights fail exactly as before.
+    $optNames = @(Get-PimGraphOptionalRoleNames)
+    foreach ($on in @($optNames | Where-Object { $roles.ContainsKey($_) })) {
+        if ("$($roles[$on])" -in $have) { continue }
+        if ((Test-PimGraphAppRoleOffered -AppRoles @($graphSp.appRoles) -Name $on -Id "$($roles[$on])") -eq $false) { & $say (Get-PimGraphOptionalSkipLine -Name $on) 'Yellow'; $roles.Remove($on) }
+    }
 
     $failed = [System.Collections.Generic.List[string]]::new()
     $granted = 0
@@ -833,6 +901,7 @@ function Grant-PimMiGraph {
     # retried with a growing wait (up to ~4 min in total); any other status fails at once, as before (BUG-45).
     $pimGrantWaits = @(10, 20, 30, 45, 60, 75)
     $postedOk = New-Object System.Collections.Generic.List[string]
+    $optRefused = [System.Collections.Generic.List[string]]::new()
     foreach ($r in $roles.GetEnumerator()) {
         if ("$($r.Value)" -in $have) { continue }   # already assigned -- nothing to do
         $attempt = 0
@@ -854,6 +923,8 @@ function Grant-PimMiGraph {
                 # The BODY carries the reason; the exception message carries only the status line.
                 $body = ''
                 try { $body = "$($_.ErrorDetails.Message)" } catch { }
+                # point 15: an OPTIONAL right Graph refuses (e.g. its list was not read above and the role is not offered) is skipped, not a failure
+                if ($optNames -contains "$($r.Key)") { & $say (Get-PimGraphOptionalSkipLine -Name "$($r.Key)" -Why "Graph refused it ($(Get-PimGraphRefusalText -ErrorRecord $_ -Body $body))") 'Yellow'; $optRefused.Add("$($r.Key)"); break }   # Invardia 2026-12-20: Graph's own reason
                 $failed.Add("$($r.Key): $($_.Exception.Message)$(if ("$body".Trim()) { " -- $body" })")
                 $failMsg = "$($_.Exception.Message)"
                 $pItem = @($plan | Where-Object { $_.role -eq $r.Key })[0]
@@ -862,6 +933,7 @@ function Grant-PimMiGraph {
             }
         }
     }
+    foreach ($on in $optRefused) { $roles.Remove($on) }   # not held, not required: the checks below look only at what must be held
     if ($failed.Count) {
         # Re-read before condemning: a role can land and be reported as failed if the write raced a
         # read, and a directory that already has the assignment is a success no matter what the POST

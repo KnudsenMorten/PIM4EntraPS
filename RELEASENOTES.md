@@ -13,6 +13,18 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.103 -- 2026-12-20
+
+Type: Feature update
+
+- New: PIM Manager reads once a day whether Microsoft's PIM-only mode is on for each Azure subscription it manages and shows it on Discovery & gaps. Home warns you when Deny would refuse a right the engine still needs there.
+- New: The Policy templates page lists Microsoft PIM's custom extensions and the role and group settings that use them. PIM Manager only reads them.
+- New: On Delegation overview a SuperAdmin can make many standing role assignments eligible at once, after a preview; above your bulk limit (five unless you changed it), a second SuperAdmin must approve. Each row can be undone for 30 days.
+- Fix: A failed update was reported to Invardia again at every check. It is now reported once.
+- Fix: When one report about an update got no answer, the rest were not sent. Each report is now tried again, and the end of an update is sent later if it could not be sent at once.
+- Fix: Every warning PIM Manager reports now carries a reason and a code, and a try that will be repeated is reported as a warning, not as a failure.
+- Fix: A Reader right given at the top of your tenant was reported as missing. It is now counted.
+
 ## 3.1.102 -- 2026-12-19
 
 Type: Feature update

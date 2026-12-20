@@ -198,6 +198,10 @@ if (Test-Path -LiteralPath "$shared\..\discovery\PIM-DiscoveryInbox.ps1") { . "$
 if (Test-Path -LiteralPath "$shared\..\coverage\PIM-Coverage.ps1") { . "$shared\..\coverage\PIM-Coverage.ps1" }   # §84 Pro: loaded only when present
 # §79.1: job 'target-check' -- do the Azure scopes and roles the delegation rows point at still exist? Reports only.
 . "$shared\PIM-TargetCheck.ps1"
+# AZ-PIM-ONLY-1: job 'azure-pim-only' -- Microsoft's PIM-only mode per defined subscription, read only (every edition). The engine's
+# rights step (95.2k) is loaded for its READ functions only (Read-PimEngineAzureHeld + the plan); nothing here grants anything.
+. "$shared\PIM-AzurePimOnlyMode.ps1"
+if (Test-Path -LiteralPath "$shared\PIM-EngineAzureAccess.ps1") { . "$shared\PIM-EngineAzureAccess.ps1" }
 # §79.2: job 'pending-check' -- staged changes (the shared store, §79.13) and queued actions nobody committed.
 . "$shared\PIM-SharedPending.ps1"
 . "$shared\PIM-PendingCheck.ps1"
@@ -227,6 +231,8 @@ if (Test-Path -LiteralPath "$shared\..\coverage\PIM-Coverage.ps1") { . "$shared\
 # (the same checks a person's Initialize-PimWorkloadPrereqs.ps1 makes, read-only in self-check mode) is loaded HERE, at file scope.
 . "$shared\PIM-WorkloadPrereqSelfCheck.ps1"
 if (Test-Path -LiteralPath "$shared\..\..\tools\setup\_PimWorkloadPrereqRunner.ps1") { . "$shared\..\..\tools\setup\_PimWorkloadPrereqRunner.ps1" }
+# PIM-CUSTOM-EXT-1 (3.1.104): job 'custom-extensions' -- Microsoft's PIM custom extensions (read only).
+. "$shared\PIM-CustomExtensions.ps1"
 if (Test-Path -LiteralPath "$shared\..\msp\PIM-InvardiaEnrollment.ps1") { . "$shared\..\msp\PIM-InvardiaEnrollment.ps1" }   # Pro (MSP): loaded only when present -- the community payload has no engine\msp
 # REQ-AR-2: job 'access-review-cycle' -- the per-department access review campaigns.
 if (Test-Path -LiteralPath "$shared\..\access-reviews\PIM-AccessReviewCycle.ps1") { . "$shared\..\access-reviews\PIM-AccessReviewCycle.ps1" }   # §84 Pro: loaded only when present
@@ -381,6 +387,40 @@ Register-PimJobHandler -Type 'target-check' -Handler {
     Invoke-PimTargetCheckJob -Job $job -NowUtc $now -WhatIf:$whatIf
 }
 Write-PimStartupLine -Message "[scheduler] target check wired (pim.TenantCache/target-check; missing Azure scopes / roles are reported, never removed)" -ForegroundColor Cyan
+# AZ-PIM-ONLY-1: the REAL 'azure-pim-only' handler. Every seam it gets can only GET; a read that fails is 'unknown' with its
+# reason (a good run); only a store that cannot be written / read back fails the run.
+Register-PimJobHandler -Type 'azure-pim-only' -Handler {
+    param($job, $now, $whatIf)
+    $setting = Get-PimAzPimOnlySettingName
+    $rowsOf = {
+        param($e)
+        if ($global:PIM_DesiredResolved -is [hashtable]) { [void]$global:PIM_DesiredResolved.Remove($e) }
+        $got = @(Get-PimDesiredRows -Entity $e | Where-Object { $null -ne $_ })
+        if ($global:PIM_DesiredResolved -is [hashtable] -and $global:PIM_DesiredResolved.ContainsKey($e) -and -not $global:PIM_DesiredResolved[$e] -and (Get-Command Get-PimSqlRows -ErrorAction SilentlyContinue)) { throw "${e}: the store read did not resolve" }
+        $got
+    }
+    $readRows = { @{ assignments = @(& $rowsOf 'PIM-Assignments-Azure-Resources'); definitions = @(& $rowsOf 'PIM-Definitions-Resources') } }
+    $arm = { param($p) Invoke-PimArm -Method 'GET' -Path $p -All }
+    $readHeld = $null
+    if (Get-Command Read-PimEngineAzureHeld -ErrorAction SilentlyContinue) {
+        $readHeld = {
+            param($asg, $defs)
+            $def = Get-PimEngineAzureDefinedScopes -AssignmentRows $asg -DefinitionRows $defs
+            $tok = Get-PimRestToken -Resource 'arm'
+            $pl = "$tok".Split('.')[1]; $pl = $pl.Replace('-', '+').Replace('_', '/'); switch ($pl.Length % 4) { 2 { $pl += '==' } 3 { $pl += '=' } }
+            $cl = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pl)) | ConvertFrom-Json
+            if (-not "$($cl.oid)".Trim()) { throw 'the engine''s own object id could not be read from its token' }
+            $getOnly = { param($m, $p, $b) if ("$m" -ne 'GET') { throw 'azure-pim-only reads only' }; Invoke-PimArm -Method 'GET' -Path $p }
+            $rd = Read-PimEngineAzureHeld -Arm $getOnly -Scopes $def.scopes -EngineObjectId "$($cl.oid)".Trim()
+            @((Get-PimEngineAzureAccessPlan -Scopes $def.scopes -Held $rd.held -TenantId "$($cl.tid)".Trim()).rows)
+        }
+    }
+    $cs = "$($global:PIM_SqlConnectionString)".Trim()
+    $readStored = if ($cs -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue)) { { Get-PimSqlSetting -ConnectionString $global:PIM_SqlConnectionString -Name $setting } } else { { Get-PimSetting -Name $setting } }
+    $writeStored = if ($cs -and (Get-Command Set-PimSqlSetting -ErrorAction SilentlyContinue)) { { param($v) Set-PimSqlSetting -ConnectionString $global:PIM_SqlConnectionString -Name $setting -ValueJson (ConvertTo-Json -InputObject $v -Depth 8 -Compress) } } else { { param($v) Set-PimSetting -Name $setting -Value $v } }
+    Invoke-PimAzPimOnlyJob -Job $job -NowUtc $now -WhatIf:$whatIf -ReadRows $readRows -Arm $arm -ReadHeld $readHeld -ReadStored $readStored -WriteStored $writeStored
+}
+Write-PimStartupLine -Message "[scheduler] PIM-only mode read wired (pim.Settings/AzurePimOnlyMode; read only, daily)" -ForegroundColor Cyan
 # CUSTOMER-TRUST-LAYER-1: the REAL 'trust-check' handler -- warnings at 30 / 14 / 7 days and at expiry, once each; never a write to Azure.
 Register-PimJobHandler -Type 'trust-check' -Handler {
     param($job, $now, $whatIf)
@@ -479,6 +519,13 @@ Register-PimJobHandler -Type 'policy-defaults' -Handler {
     param($job, $now, $whatIf)
     if (-not (Get-Command Invoke-PimPolicyDefaultsJob -ErrorAction SilentlyContinue)) { throw '[policy-defaults] the policy choices library (engine\_shared\PIM-PolicyChoices.ps1) is not in this image -- nothing was read' }
     Invoke-PimPolicyDefaultsJob -Job $job -NowUtc $now -WhatIf:$whatIf
+}
+# PIM-CUSTOM-EXT-1 (3.1.104): the REAL 'custom-extensions' handler -- Microsoft's PIM custom extensions and the policies that use
+# them, read only, into pim.Settings 'PimCustomExtensions'. A missing right is said in the row, never a failed run.
+Register-PimJobHandler -Type 'custom-extensions' -Handler {
+    param($job, $now, $whatIf)
+    if (-not (Get-Command Invoke-PimCustomExtensionsJob -ErrorAction SilentlyContinue)) { throw '[custom-extensions] engine\_shared\PIM-CustomExtensions.ps1 is not in this image -- nothing was read' }
+    Invoke-PimCustomExtensionsJob -Job $job -NowUtc $now -WhatIf:$whatIf
 }
 # §79.2: the REAL 'pending-check' handler -- registered ONLY here, after the defaults (which declare it unimplemented).
 Register-PimJobHandler -Type 'pending-check' -Handler {

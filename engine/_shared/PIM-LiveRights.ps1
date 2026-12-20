@@ -67,7 +67,10 @@ function Compare-PimLiveRights {
       feature / kept row that is not held = nothing to say; held and on no row of any kind = extra.
     #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rights, [AllowNull()][object[]]$Azure, [AllowNull()][object[]]$Graph, [AllowNull()][object[]]$Directory,
-          [string]$SubscriptionId = '', [string]$ResourceGroup = '', [string]$TenantId = '')
+          [string]$SubscriptionId = '', [string]$ResourceGroup = '', [string]$TenantId = '',
+          # RIGHTS-NO-GAPS-1 (3.1.103): the tenant root group's own assignments could not be read -- a tenant-root row that is not
+          # seen is then 'not read', never 'missing' (a false missing is a gap too)
+          [bool]$TenantRootUnread = $false)
     $miss = New-Object System.Collections.Generic.List[string]; $extra = New-Object System.Collections.Generic.List[string]; $unread = New-Object System.Collections.Generic.List[string]
     $isAz = { param($row, $a) (("$($row['roleId'])" -and "$($row['roleId'])" -ieq "$($a.roleId)") -or (-not "$($row['roleId'])" -and (Test-PimRightsRoleNameMatch -Listed "$($row['role'])" -Held "$($a.roleName)"))) -and
         (Test-PimLiveRightsScope -Listed "$($row['scope'])" -Held "$($a.scope)" -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $TenantId) }
@@ -77,7 +80,12 @@ function Compare-PimLiveRights {
         $rows = @($Rights | Where-Object { $_ -and "$($_['kind'])" -in $k.kinds })
         if ($null -eq $k.held) { if (@($rows | Where-Object { "$($_['when'])" -eq 'always' }).Count) { $unread.Add($k.word) }; continue }
         $held = @($k.held | Where-Object { $_ })
-        foreach ($row in $rows) { if ("$($row['when'])" -ne 'always') { continue }; if (-not @($held | Where-Object { & $k.same $row $_ }).Count) { $miss.Add((Get-PimLiveRightsRowName -Row $row)) } }
+        foreach ($row in $rows) {
+            if ("$($row['when'])" -ne 'always') { continue }
+            if (@($held | Where-Object { & $k.same $row $_ }).Count) { continue }
+            if ($TenantRootUnread -and $k.word -eq 'Azure roles' -and "$($row['scope'])" -eq 'tenant-root') { if (-not $unread.Contains('Azure roles at the tenant root')) { $unread.Add('Azure roles at the tenant root') }; continue }
+            $miss.Add((Get-PimLiveRightsRowName -Row $row))
+        }
         foreach ($h in $held) {
             if (@($rows | Where-Object { & $k.same $_ $h }).Count) { continue }
             $n = if ($k.word -eq 'Azure roles') { "$(if ("$($h.roleName)") { $h.roleName } else { "role $($h.roleId)" }) at $(if ("$($h.scope)" -match '^(?i)/subscriptions/[^/]+$') { 'the subscription' } elseif ("$($h.scope)" -match '(?i)/managementGroups/') { 'a management group' } else { ("$($h.scope)".TrimEnd('/') -split '/')[-1] })" } else { "$(if ("$($h.role)") { $h.role } else { "role $($h.roleId)" })$(if ("$($h.resource)" -and "$($h.resourceAppId)" -ne (Get-PimRightsListGraphResource).appId) { " ($($h.resource))" })" }
@@ -125,7 +133,7 @@ function Read-PimLiveRights {
             $me = @($uai | Where-Object { $want -icontains "$($_.name)" })[0]
             if (-not $me) { continue }   # not at this install under its name: the setup step 'identity-names' says so
             $principal = "$($me.properties.principalId)".Trim(); $why = New-Object System.Collections.Generic.List[string]
-            $az = $null; $gr = $null; $dir = $null
+            $az = $null; $gr = $null; $dir = $null; $rootUnread = $false
             if (-not $principal) { $why.Add('the identity names no principal') }
             else {
                 try {
@@ -134,6 +142,31 @@ function Read-PimLiveRights {
                         if (-not $names.ContainsKey($rid)) { $names[$rid] = ''; try { $names[$rid] = "$(@(& $Arm 'GET' "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$rid" '2022-04-01')[0].properties.roleName)" } catch { $names[$rid] = '' } }
                         [pscustomobject]@{ roleId = $rid; roleName = $names[$rid]; scope = "$($a.properties.scope)" } })
                 } catch { $az = $null; $why.Add("Azure: $(Get-PimLiveRightsFirstLine $_)") }
+                # RIGHTS-NO-GAPS-1 (3.1.103, Invardia's rights run 2026-12-19: the engine's Reader at the tenant root was reported
+                # MISSING at 14 installs although it is held, assigned at the tenant-root management group). The resource group's
+                # list is not taken as the last word for a tenant-root row: the tenant root group's OWN assignments of this principal
+                # are read too (GET only). Held there = held for every subscription below it. Refused / failed = 'not read', never missing.
+                $needRoot = @(@($id['rights']) | Where-Object { $_ -and "$($_['kind'])" -eq 'azure-rbac' -and "$($_['scope'])" -eq 'tenant-root' -and "$($_['when'])" -eq 'always' }).Count -gt 0
+                if ($null -ne $az -and $needRoot) {
+                    $tid = "$TenantId".Trim().ToLowerInvariant()
+                    $rootSeen = @($az | Where-Object { $tid -and "$($_.scope)".TrimEnd('/').ToLowerInvariant() -eq "/providers/microsoft.management/managementgroups/$tid" }).Count -gt 0
+                    if (-not $tid) { $rootUnread = $true; $why.Add('Azure at the tenant root: the tenant id is not known') }
+                    elseif (-not $rootSeen) {
+                        try {
+                            $mgAz = @(foreach ($a in @(& $Arm 'GET' "/providers/Microsoft.Management/managementGroups/$tid/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$principal'" '2022-04-01' | Where-Object { $_ })) {
+                                $rid = ("$($a.properties.roleDefinitionId)".TrimEnd('/') -split '/')[-1].ToLowerInvariant()
+                                if (-not $names.ContainsKey($rid)) { $names[$rid] = ''; try { $names[$rid] = "$(@(& $Arm 'GET' "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$rid" '2022-04-01')[0].properties.roleName)" } catch { $names[$rid] = '' } }
+                                [pscustomobject]@{ roleId = $rid; roleName = $names[$rid]; scope = "$($a.properties.scope)" } })
+                            # only what is AT or ABOVE the tenant root applies to this install (an assignment below it, at another
+                            # subscription, gives nothing here); never twice
+                            foreach ($m in $mgAz) {
+                                $ms = "$($m.scope)".TrimEnd('/').ToLowerInvariant()
+                                if ($ms -ne "/providers/microsoft.management/managementgroups/$tid" -and $ms -ne '') { continue }
+                                if (-not @($az | Where-Object { "$($_.roleId)" -eq "$($m.roleId)" -and "$($_.scope)".TrimEnd('/').ToLowerInvariant() -eq $ms }).Count) { $az = @($az) + @($m) }
+                            }
+                        } catch { $rootUnread = $true; $why.Add("Azure at the tenant root: $(Get-PimLiveRightsFirstLine $_)") }
+                    }
+                }
                 if ($gErr) { $why.Add("Graph: $gErr") }
                 else {
                     try { $gr = @(foreach ($a in @(& $Graph "servicePrincipals/$principal/appRoleAssignments" | Where-Object { $_ })) {
@@ -148,7 +181,7 @@ function Read-PimLiveRights {
                     } catch { $dir = $null; $why.Add("Entra roles: $(Get-PimLiveRightsFirstLine $_)") }
                 }
             }
-            $c = Compare-PimLiveRights -Rights @($id['rights']) -Azure $az -Graph $gr -Directory $dir -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $TenantId
+            $c = Compare-PimLiveRights -Rights @($id['rights']) -Azure $az -Graph $gr -Directory $dir -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $TenantId -TenantRootUnread $rootUnread
             $out.Add([pscustomobject][ordered]@{ role = "$($id['role'])"; name = "$($me.name)"; state = $c.state; detail = (Get-PimLiveRightsDetail -Result $c); missing = @($c.missing); extra = @($c.extra); why = ($why.ToArray() -join '; ') })
         }
         $o.identities = @($out.ToArray()); $o.read = $true
