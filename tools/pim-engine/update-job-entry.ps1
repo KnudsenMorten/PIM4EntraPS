@@ -127,6 +127,22 @@ if (Test-Path -LiteralPath $aiChatLib) { . $aiChatLib }
 . (Join-Path $solRoot 'engine\_shared\PIM-SharedImageJob.ps1')   # SHARED-IMAGE-JOB-ADOPT-1: Invardia's shared image-update job caj-pim-image-patch (steps 2-iu, 2e-iu)
 
 function Say($m, $c = 'Gray') { Write-Host ("[update] " + $m) -ForegroundColor $c }
+# UPDATER-TENANT-1 (3.1.104, with BUG-LIVE-RIGHTS-TENANT-1): the updater job carries NO PIM_TenantId, so six checks got an empty
+# tenant (a false "MISSING User Access Administrator" for a root scope, the support-app enrolment's other-tenant refusal skipped,
+# '<tenant id>' in fix commands). ONE answer for the run: PIM_TenantId (env, then global) -> the tenant this job's managed identity
+# signed in to (the token's tid) -> the subscription's tenantId (ARM GET). Only a known value is kept; '' = not known, as before.
+$script:PimUpdaterTenantId = ''
+function Get-PimUpdaterTenantIdOnce {
+    param([string]$SubscriptionId = '')
+    if ("$($script:PimUpdaterTenantId)".Trim()) { return "$($script:PimUpdaterTenantId)" }
+    $t = "$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()
+    if (-not $t) { $t = "$($global:PIM_ManagedIdentityTenantId)".Trim() }
+    if (-not $t -and (Get-Command Resolve-PimUpdaterTenantId -ErrorAction SilentlyContinue)) {
+        $t = Resolve-PimUpdaterTenantId -SubscriptionId $SubscriptionId -Arm { param($m, $p, $b) if ("$m" -ne 'GET') { throw "the tenant read is read only (refused $m)" }; Invoke-PimArm -Method GET -Path $p }
+    }
+    if ($t) { $script:PimUpdaterTenantId = $t }
+    return $t
+}
 # 100.61: the image the as-built converge (2e) left caj-pim-asbuilt on THIS run ('' = it did not converge the job) -- the job
 # roll (2b) skips that job when this equals the target image, instead of PATCHing it a second time (409 OperationInProgress).
 $script:PimAsBuiltJobImageThisRun = ''
@@ -414,7 +430,7 @@ function Invoke-PimUpdaterConvergeStep {
             catch { $eaRows = @{ error = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() } }
         }
         $cv = Invoke-PimUpdateConvergeDefaults -SubscriptionId $sub -ResourceGroup $rg -ManagerApp $managerApp -TickJob $tickJob -UpdaterJob "$selfJob" `
-                  -Arm $armSeam -Store $storeSeam -Graph $graphGet -SqlServer "$($global:PIM_SqlServer)" -TenantId "$($env:PIM_TenantId)" `
+                  -Arm $armSeam -Store $storeSeam -Graph $graphGet -SqlServer "$($global:PIM_SqlServer)" -TenantId (Get-PimUpdaterTenantIdOnce -SubscriptionId $sub) `
                   -AlertRecipientsScript (Join-Path $solRoot 'tools/setup/Set-PimAlertRecipients.ps1') -EngineAzureRows $eaRows
         foreach ($l in @($cv.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
         # FLEET-ASBUILT-REPORT: the "to fix by hand" summary is said after step 2e, so the as-built warnings are counted too.
@@ -452,7 +468,7 @@ function Invoke-PimUpdaterConvergeStep {
                 }
             } catch { Say "  engine permissions: the feature states could not be read ($($_.Exception.Message)) -- feature rights judged as not known" 'Yellow' }
         }
-        $ep = Invoke-PimUpdaterEnginePermissionCheck -SubscriptionId $sub -ResourceGroup $rg -TickJob $tickJob -TenantId ("$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()) `
+        $ep = Invoke-PimUpdaterEnginePermissionCheck -SubscriptionId $sub -ResourceGroup $rg -TickJob $tickJob -TenantId (Get-PimUpdaterTenantIdOnce -SubscriptionId $sub) `
                   -Version $epVer -Arm $armSeam -Graph $epGraph -Store $epStore -AzureDelegationCount $epAzDefs -UpdaterName $selfJob -FeatureOn $epFeat
         foreach ($l in @($ep.lines)) { Say ("  " + $l.text) $(if ($l.level -eq 'warn') { 'Yellow' } else { 'DarkGray' }) }
         if ("$($ep.fix)".Trim()) { foreach ($fl in @("$($ep.fix)" -split "`n")) { Say ("    " + $fl) 'Yellow' } }
@@ -474,7 +490,7 @@ function Invoke-PimUpdaterConvergeStep {
             } catch { $apiAud = '' }
             $apiId = ''; $apiM = [regex]::Match("$apiAud", '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'); if ($apiM.Success) { $apiId = $apiM.Value }
             $apiGraph = { param($p) Invoke-PimGraph -Path ('/' + "$p".TrimStart('/')) }
-            $apiTid = "$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()
+            $apiTid = Get-PimUpdaterTenantIdOnce -SubscriptionId $sub
             $apiHd = Invoke-PimManagerApiHardeningCheck -ConnectionString "$csSize" -Graph $apiGraph -TenantId $apiTid -ApiAppId $apiId
             foreach ($l in @($apiHd.lines)) { Say ("  " + $l) $(if ("$l" -match 'refused|FAILED|not done') { 'Yellow' } else { 'DarkGray' }) }
         }
@@ -867,7 +883,7 @@ function Invoke-PimUpdaterConvergeStep {
             elseif ("$m".ToUpperInvariant() -eq 'PATCH') { Invoke-PimRest -Method PATCH -Url $u -Body $b -Resource 'https://vault.azure.net' -MaxRetry 2 }
             else { Invoke-PimRest -Method GET -Url $u -Resource 'https://vault.azure.net' -MaxRetry 2 } }
         $script:PimSkvResult = Invoke-PimSkvUpdaterStep -Arm $armSeam -Kv $skvKv -SubscriptionId $sub -ResourceGroup $rg -SelfJob "$selfJob" `
-                                   -TenantId ("$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()) -Switch "$($env:PIM_UPDATE_SECRETS_TO_KV)"
+                                   -TenantId (Get-PimUpdaterTenantIdOnce -SubscriptionId $sub) -Switch "$($env:PIM_UPDATE_SECRETS_TO_KV)"
         foreach ($l in @($script:PimSkvResult.lines)) { Say ("secrets to Key Vault: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
         foreach ($rb in @($script:PimSkvResult.rollback)) { Say ("secrets to Key Vault: rollback record (no values) " + ($rb | ConvertTo-Json -Depth 6 -Compress)) 'DarkGray' }
     } catch { Say "  secrets to Key Vault not checked: $($_.Exception.Message)" 'Yellow' }
@@ -905,7 +921,7 @@ function Invoke-PimUpdaterConvergeStep {
                     foreach ($l in @($script:PimRelayMoveResult.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
                 } catch { Say "  relay-secret-name: not checked ($($_.Exception.Message)) -- nothing changed" 'Yellow' }
                 $script:PimShoResult = Invoke-PimShoUpdaterStep -Kv $skvKv -GetSetting $shoGet -SetSetting $shoSet -RemoveSettingIf $shoDel -VaultName $shoVault.name -VaultUri $shoVault.uri -ReaderCheck $shoRead `
-                                           -GrantCommand (Get-PimSkvGrantCommand -TenantId ("$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()) -SubscriptionId $sub -ResourceGroup $rg)
+                                           -GrantCommand (Get-PimSkvGrantCommand -TenantId (Get-PimUpdaterTenantIdOnce -SubscriptionId $sub) -SubscriptionId $sub -ResourceGroup $rg)
                 foreach ($l in @($script:PimShoResult.lines)) { Say ("secret hand-over: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
             } else { Say "  secret hand-over: not run -- $($shoVault.reason)" 'DarkGray' }
         } else { Say '  secret hand-over: not run -- no store connection on this job' 'DarkGray' }
@@ -958,7 +974,7 @@ function Invoke-PimUpdaterConvergeStep {
     try {
         $baArm = { param($m, $p, $b) if ("$m" -ne 'GET') { throw "the built-in sign-in check is read only (refused $m)" }; Invoke-PimArm -Method GET -Path $p }
         $baGraph = { param($m, $p, $b) if ("$m" -ne 'GET') { throw "the built-in sign-in check is read only (refused $m)" }; Invoke-PimGraph -Path ('/' + "$p".TrimStart('/')) }
-        $baTid = "$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()
+        $baTid = Get-PimUpdaterTenantIdOnce -SubscriptionId $sub
         $script:PimBuiltinAuthResult = Invoke-PimBuiltinAuthCheck -Arm $baArm -Graph $baGraph -SubscriptionId $sub -ResourceGroup $rg -ManagerApp $managerApp -TenantId $baTid
         foreach ($l in @($script:PimBuiltinAuthResult.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'warn' { 'Yellow' } default { 'DarkGray' } }) }
         if ("$($script:PimBuiltinAuthResult.state)" -eq 'missing') { $fixByHand++ }
@@ -1023,6 +1039,9 @@ function Invoke-PimUpdaterConvergeStep {
         try {
             $lrVer = [IO.File]::ReadAllText((Join-Path $solRoot 'VERSION')).Trim()
             $lrTid = "$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()
+            # BUG-LIVE-RIGHTS-TENANT-1 (3.1.104): the updater job has no PIM_TenantId -- the tenant its own managed identity signed in to
+            # (the token's tid, PIM-Rest.ps1 Set-PimManagedIdentityHomeTenant); none = Read-PimLiveRights reads the subscription's tenantId
+            if (-not $lrTid) { $lrTid = "$($global:PIM_ManagedIdentityTenantId)".Trim() }
             $lrR = Read-PimLiveRights -SubscriptionId $sub -ResourceGroup $rg -TenantId $lrTid -Version $lrVer `
                        -Arm { param($m, $p, $v) if ($p -match '/roleDefinitions/') { Invoke-PimArm -Method $m -Path $p -ApiVersion $v } else { Invoke-PimArm -Method $m -Path $p -ApiVersion $v -All } } `
                        -Graph { param($p) if (Test-PimLiveRightsListPath -Path $p) { Invoke-PimGraph -All -Path "/$p" } else { Invoke-PimGraph -Path "/$p" } }

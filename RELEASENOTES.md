@@ -13,6 +13,14 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.104 -- 2026-12-20
+
+Type: Security update
+
+- Fix: Some checks of the nightly update ran without your tenant id. They now take it from the identity the update job signs in with, or from your Azure subscription, so each check runs in full.
+- Fix: The rights PIM Manager holds at the top of your tenant showed as not read. They are now read and shown as held or missing.
+- Fix: Some fix commands that PIM Manager shows contained a placeholder instead of your tenant id. They now name it.
+
 ## 3.1.103 -- 2026-12-20
 
 Type: Feature update

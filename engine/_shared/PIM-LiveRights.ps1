@@ -120,6 +120,13 @@ function Read-PimLiveRights {
         $list = Get-PimApprovedRightsList -Version $ver
         $place = @{}; foreach ($c in @(Get-PimRightsIdentityCatalog)) { $place["$($c.role)"] = "$($c.placement)" }
         $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+        # BUG-LIVE-RIGHTS-TENANT-1 (3.1.104): the updater job carries no PIM_TenantId, so every 3.1.103 install read the tenant-root
+        # row as 'the tenant id is not known' (unknown). No tenant id given = the subscription's own tenantId, read ONCE through the
+        # same ARM reader (GET only). Not readable or not a GUID = stays unknown, exactly as before; never a guess.
+        if (-not "$TenantId".Trim()) {
+            try { $TenantId = "$(@(& $Arm 'GET' "/subscriptions/$SubscriptionId" '2022-12-01' | Where-Object { $_ })[0].tenantId)".Trim() } catch { $TenantId = '' }
+            if ("$TenantId" -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $TenantId = '' }
+        }
         $uai = @(& $Arm 'GET' "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities" '2023-01-31' | Where-Object { $_ })
         $names = @{}   # role definition names, read once
         $gSp = $null; $gErr = ''

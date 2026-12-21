@@ -1,5 +1,19 @@
 # What's new in PIM Manager
 
+## 3.1.104 · 2026-12-20 · Security
+
+The update job now knows your tenant in every check it runs.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Every update check knows your tenant** - Some checks of the nightly update ran without your tenant id. They now take it from the identity the update job signs in with, or from your Azure subscription, so each check runs in full.
+- **Rights across your tenant are read** - The rights PIM Manager holds at the top of your tenant showed as not read. They are now read and shown as held or missing.
+- **Fix commands name your tenant** - Some fix commands that PIM Manager shows contained a placeholder instead of your tenant id. They now name it.
+
 ## 3.1.103 · 2026-12-20 · Feature update
 
 Three new Microsoft PIM features in PIM Manager, and Invardia's mails about your installation are now true.

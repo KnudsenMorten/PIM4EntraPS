@@ -1,0 +1,21 @@
+{
+  "version": "3.1.104",
+  "date": "2026-12-20",
+  "type": "security",
+  "summary": "The update job now knows your tenant in every check it runs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Every update check knows your tenant",
+      "text": "Some checks of the nightly update ran without your tenant id. They now take it from the identity the update job signs in with, or from your Azure subscription, so each check runs in full."
+    },
+    {
+      "title": "Rights across your tenant are read",
+      "text": "The rights PIM Manager holds at the top of your tenant showed as not read. They are now read and shown as held or missing."
+    },
+    {
+      "title": "Fix commands name your tenant",
+      "text": "Some fix commands that PIM Manager shows contained a placeholder instead of your tenant id. They now name it."
+    }
+  ]
+}
