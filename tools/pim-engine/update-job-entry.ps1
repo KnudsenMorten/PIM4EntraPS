@@ -1145,6 +1145,13 @@ function Invoke-PimUpdaterEsbStep {
                    -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $esbCs -Name $n } -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $esbCs -Name $n -ValueJson $j } `
                    -AppPath "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/containerApps/$managerApp`?api-version=$script:PimAcaApi"
         foreach ($l in @($esb.lines)) { Say ("  SuperAdmin binding ($When): " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
+        # DATA-PIM-001b: PIM_Admins + PIM_DelegatedAdmins bound the same way into their own record (EnvAdminBinding); the hosted
+        # Manager grants Admin / Delegated from those settings only by the bound object id
+        $eab = Invoke-PimEsbUpdaterStep -Arm { param($m, $p, $b) Invoke-PimArm -Method $m -Path $p } -Graph { param($m, $p, $b) Invoke-PimGraph -Method $m -Path $p } `
+                   -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $esbCs -Name $n } -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $esbCs -Name $n -ValueJson $j } `
+                   -AppPath "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/containerApps/$managerApp`?api-version=$script:PimAcaApi" `
+                   -EnvNames @(Get-PimEabEnvNames) -SettingName (Get-PimEabSettingName) -Label 'Admins and Delegated admins' -LabelOne 'Admin / Delegated admin'
+        foreach ($l in @($eab.lines)) { Say ("  Admin binding ($When): " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
     } catch { Say "  SuperAdmin binding ($When) not checked: $($_.Exception.Message)" 'Yellow' }
 }
 function Invoke-PimUpdaterFirstAdminTrimStep {
@@ -1697,6 +1704,9 @@ function Invoke-PimUpdaterRingFreeSteps {
     }
     Save-PimUpdaterRunningImages -MaxAgeMinutes 360   # SEC-LANE-1
     Save-PimUpdaterRevisions -MaxAgeMinutes 360       # SEC-PATCH-PIPELINE-1 pt 6
+    # DATA-PIM-001b (review C3): the settings' SuperAdmins / Admins / Delegated admins are bound on a run that rolls nothing too
+    # (a no-op once bound; never throws), so nobody named there waits for a later roll to get their role
+    if (Get-Command Invoke-PimUpdaterEsbStep -ErrorAction SilentlyContinue) { Invoke-PimUpdaterEsbStep -When 'no roll' }
 }
 
 # ---- SCHEMA-QUIESCE-818 (framework 8.18; owner 2026-11-05 "it can destroy schema") -- NO DATABASE CHANGE UNDER A RUN -------
@@ -2109,6 +2119,10 @@ $ring = "$($env:PIM_UPDATE_RING)".Trim()
 # UPDATE-1.7). Everything after the version is known -- build, schema, roll, verify, rollback -- is this job's own,
 # unchanged. PIM-InvardiaUpdate.ps1 has the rules.
 $updSource = "$($env:PIM_UPDATE_SOURCE)".Trim().ToLowerInvariant()
+# UPDATER-DOWNGRADE-OVERRIDE-1 (3.1.105, security): the old PIM_UPDATE_ALLOW_DOWNGRADE opt-in is gone. Anyone who can set a variable on
+# the update job could move an install back to an older (weaker) release; only Invardia's SIGNED rollback marker moves it back now.
+# Said on EVERY run that has it set, whatever the update source (review A6/B8).
+if ("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim()) { Say 'downgrade override ignored - only a signed rollback marker moves back' 'Yellow' }
 $script:PimInvardiaContext = ''; $script:PimInvardiaSequence = 0; $script:PimInvardiaApplied = 0; $script:PimInvardiaAhead = $false
 $script:PimInvardiaManifest = $null   # COMMUNITY-IMAGE-PATCH-1 (b): the verified signed manifest of this run's pull (Pro or Community)
 $script:PimInvardiaRollbackMarked = $false   # ROLLBACK-MARKER-1: that signed manifest carries "rollback": true (Test-PimInvardiaSignedRollback)
@@ -2243,7 +2257,7 @@ function Get-PimUpdateNowPatchApproval {
         $b = ''; try { $b = "$(Get-PimSqlSetting -ConnectionString $Cs -Name 'LicenceRequestBaseUrl')".Trim() } catch { }
         $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)", "$($script:PimIuFloor)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
         $dArgs = @{ RunningVersion = "$($script:PimRunningVersion)"; Ring = $ringN; HighestKnownVersion = $(if ($hk.Count) { "$($hk[0])" } else { '' })
-                    AllowDowngrade = ("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1'); AllowMajor = ("$($env:PIM_UPDATE_ALLOW_MAJOR)".Trim() -eq '1') }
+                    AllowMajor = ("$($env:PIM_UPDATE_ALLOW_MAJOR)".Trim() -eq '1') }   # UPDATER-DOWNGRADE-OVERRIDE-1: no setting moves an install back
         if ($updSource -eq 'invardia') {
             $lic = ConvertTo-PimInvardiaLicenceText -Value (Get-PimSqlSetting -ConnectionString $Cs -Name 'License')
             if (-not "$lic".Trim()) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- no licence in the store; not started" } }
@@ -3318,10 +3332,11 @@ if ($updFrozen) {
     # SEC-LANE-OFFER-1: updates off is said, so Invardia offers the newest security release, not only the ring's newest. Not read = not said;
     # this never stops the run (the gate below judges the switch by itself)
     $invSw = @{ read = $false; off = @() }; try { $invSw = Get-PimUpdaterSwitchState } catch { Say "updates switch: not read for the pull ($((("$($_.Exception.Message)") -split "`n")[0])) -- the run goes on" 'Yellow' }
+
     if ($invCommunity) {
         $t = Get-PimInvardiaCommunityTarget -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
                 -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $(if ($lastBuiltGone) { '' } else { $lastBuilt }) -Ring $ring `
-                -HighestKnownVersion $highestKnown -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
+                -HighestKnownVersion $highestKnown -AllowMajor:$allowMajor `
                 -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
                 -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop } `
                 -FeatureUpdatesOff ([bool]((Test-PimFeatureUpdatesOffLive) -and $invSw.read -and @($invSw.off).Count)) `
@@ -3333,7 +3348,7 @@ if ($updFrozen) {
             -InstallKey $invKey -InstallId $invId -LicenceText $licText -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
             -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $(if ($lastBuiltGone) { '' } else { $lastBuilt }) -Ring $ring `
             -UnprovenLegacySequence ([int]$seqRes.unprovenLegacy) -HighestKnownVersion $highestKnown `
-            -AllowDowngrade:("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -AllowMajor:$allowMajor `
+            -AllowMajor:$allowMajor `
             -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
             -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop } `
             -FeatureUpdatesOff ([bool]((Test-PimFeatureUpdatesOffLive) -and $invSw.read -and @($invSw.off).Count)) `
@@ -3424,7 +3439,7 @@ $plan = Get-PimUpdateSourcePlan -TargetVersion $targetVer -SourceUrlTemplate $sr
 # applied to the database, rolled or counted as applied. An update whose database step had already started is finished instead.
 if ($plan.action -ne 'none') {
     # UPDATES-SWITCH-SECURITY-1: the lane only from THIS run's verified signed manifest, and only when it is for the planned version
-    $swGate = Get-PimUpdaterSwitchVerdict -Version "$($plan.version)" -Rollback ([bool]$script:PimInvardiaRollbackMarked -or "$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') `
+    $swGate = Get-PimUpdaterSwitchVerdict -Version "$($plan.version)" -Rollback ([bool]$script:PimInvardiaRollbackMarked) `
                   -Lane (Get-PimUpdateManifestLane -Verified $script:PimInvardiaManifest -Version "$($plan.version)") -SignedRollback ([bool]$script:PimInvardiaRollbackMarked)
     # UPDATE-1.6 (g): a security release is written down BEFORE it goes on, so its signed step back passes the same switch later. It
     # counts only while that version runs; the last five are kept, so a later one that fails its health check does not erase the one that
@@ -3485,14 +3500,14 @@ if ($plan.action -eq 'none') {
 # Checked BEFORE the build: building an older version is the same wasted 20 minutes as rolling to it,
 # and the refusal must name the two versions while nothing has changed yet. The ring still decides
 # WHETHER this environment moves (Sec.60, untouched above); this decides only that it never moves
-# DOWN on its own. PIM_UPDATE_ALLOW_DOWNGRADE=1 is the operator's way back, and it is stated loudly.
+# DOWN on its own. Only Invardia's signed rollback marker is a way back (UPDATER-DOWNGRADE-OVERRIDE-1: no setting on the job is).
 $runningVer = if ($ref) { "$($ref.tag)" } else { '' }
 # SHARED-IMAGE-JOB-ADOPT-1: the running code is not proven (an image by digest) -- measured against the highest code this install is
 # known to have had; a newer release goes on, an older one never does
 if (-not $runningVer -and "$($script:PimIuFloor)") { $runningVer = "$($script:PimIuFloor)"; Say "the code version of the running image is not proven -- the approved release is compared with $runningVer, the highest this install is known to have had" 'Yellow' }
 $dg = Get-PimUpdateDowngradeDecision -TargetVersion "$($plan.version)" -RunningVersion $runningVer `
           -LastBuiltVersion $lastBuilt -LastGoodImage "$($env:PIM_UPDATE_LAST_GOOD)" -Ring $ring `
-          -AllowDowngrade:(("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim() -eq '1') -or [bool]$script:PimInvardiaRollbackMarked) -UpdateJobName $selfJob
+          -AllowDowngrade:([bool]$script:PimInvardiaRollbackMarked) -UpdateJobName $selfJob
 # §95.4 + ROLLBACK-MARKER-1: Invardia's rollback is a NEW, HIGHER, SIGNED sequence naming an older version AND carrying
 # "rollback": true inside the signed bytes -- the owner's deliberate decision, so it may go down. A higher sequence without
 # the mark (the ring's next release after a wave) stays put ('ahead'). Never on a first pull (nothing applied yet = no proof
@@ -4010,8 +4025,8 @@ if (-not $schemaOk) {
 # Manager app. Same decision function as the host-side gate -- Compare-PimPolicyBaseline -- so there
 # is ONE rule, not a second copy that can drift from it.
 # 🔒 A CHANGED BASELINE REFUSES. The operator's way past is PIM_UPDATE_ACCEPT_BASELINE_CHANGE=1 on
-# THIS environment's update job -- deliberate, per environment, and named in the refusal. Same shape
-# as PIM_UPDATE_ALLOW_DOWNGRADE=1 above, for the same reason: an unattended process must not decide
+# THIS environment's update job -- deliberate, per environment, and named in the refusal. The reason:
+# an unattended process must not decide
 # on its own that a desired-state change is acceptable.
 # 🪤 UNKNOWN IS NOT CHANGED. No recording yet (first roll, or a resource older than the gate) and an
 # unreadable archive BOTH mean "cannot tell" -- they warn and PROCEED. Blocking on "cannot tell"

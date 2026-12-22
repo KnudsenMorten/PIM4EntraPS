@@ -1,0 +1,21 @@
+{
+  "version": "3.1.106",
+  "date": "2026-12-22",
+  "type": "security",
+  "summary": "The security fixes of 3.1.105 now reach PIM Manager Community as well.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Roles go to the right person only",
+      "text": "A role now goes only to the person whose Entra account is recorded for it, never to someone else signing in with the same name. Accounts are linked automatically; anyone who briefly sees fewer rights gets them back within minutes."
+    },
+    {
+      "title": "Updates never move back on their own",
+      "text": "An installation now goes back to an older version only when Invardia sends a signed rollback. No setting on the update job can move it back."
+    },
+    {
+      "title": "Admin names come from your settings",
+      "text": "The script that adds an MSP admin now reads the naming rules from your PIM Manager settings only."
+    }
+  ]
+}

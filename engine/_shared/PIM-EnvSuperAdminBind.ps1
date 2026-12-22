@@ -15,6 +15,11 @@
 
 function Get-PimEsbSettingName { <# PURE. LITERAL. #> return 'EnvSuperAdminBinding' }
 function Get-PimEsbEnvName { <# PURE. LITERAL. The Manager's container setting. #> return 'PIM_SuperAdmins' }
+# DATA-PIM-001b (owner-approved finding list, Invardia 2026-12-22): PIM_Admins and PIM_DelegatedAdmins are bound the same way, in
+# their OWN record (the heartbeat's "a SuperAdmin exists" count reads only the SuperAdmin record), and a hosted Manager grants
+# Admin / Delegated from them ONLY by the bound object id -- never by the sign-in name alone.
+function Get-PimEabSettingName { <# PURE. LITERAL. #> return 'EnvAdminBinding' }
+function Get-PimEabEnvNames { <# PURE. LITERAL. The Manager's container settings bound into EnvAdminBinding. #> return @('PIM_Admins', 'PIM_DelegatedAdmins') }
 
 function Get-PimEsbField {
     <# PURE. A field of a hashtable or an object ($null when absent). #>
@@ -51,6 +56,13 @@ function Get-PimEsbLookupPath {
     return ('/users/' + [uri]::EscapeDataString("$Name".Trim()) + '?$select=id,userPrincipalName')
 }
 
+function Get-PimEsbMailLookupPath {
+    <# PURE. DATA-PIM-001b (review A3/B2): a GUEST is named by their home address, which is their MAIL, not their '#EXT#' UPN. The
+       one read by mail (Graph v1.0, relative). The name already passed Test-PimEsbSignInName (no quote can reach the filter). #>
+    param([Parameter(Mandatory)][string]$Name)
+    return ('/users?$filter=' + [uri]::EscapeDataString("mail eq '$("$Name".Trim())'") + '&$select=id,userPrincipalName,mail')
+}
+
 function Resolve-PimEsbAnswer {
     <#
       PURE. One directory answer for -Name -> @{ ok; objectId; code }. ok only when the answer is ONE user with a GUID id and
@@ -65,7 +77,10 @@ function Resolve-PimEsbAnswer {
     if ($hasList) { $list = @($vals | Where-Object { $_ }); if ($list.Count -ne 1) { return @{ ok = $false; objectId = ''; code = $(if ($list.Count) { 'ambiguous' } else { 'not-found' }) } }; $Answer = $list[0] }
     $id = "$(Get-PimEsbField $Answer 'id')".Trim(); $upn = "$(Get-PimEsbField $Answer 'userPrincipalName')".Trim()
     if (-not (Test-PimEsbGuid $id)) { return @{ ok = $false; objectId = ''; code = 'no-id' } }
-    if ($upn -ine "$Name".Trim()) { return @{ ok = $false; objectId = ''; code = 'other-account' } }
+    # DATA-PIM-001b (review A3/B2): a guest found by mail matches on that mail (its UPN is '...#EXT#...')
+    $mail = "$(Get-PimEsbField $Answer 'mail')".Trim()
+    # ...a GUEST account only (its UPN carries '#EXT#'): a member's mail can be set by others, so a member binds on its UPN (review C1)
+    if ($upn -ine "$Name".Trim() -and -not ($mail -and $mail -ieq "$Name".Trim() -and $upn -match '#EXT#')) { return @{ ok = $false; objectId = ''; code = 'other-account' } }
     return @{ ok = $true; objectId = $id.ToLowerInvariant(); code = '' }
 }
 
@@ -77,7 +92,7 @@ function Get-PimEsbPlan {
       when it was not looked up, 'not-a-sign-in-name' for anything that is not user@domain). Names gone from the setting drop
       out. Returns @{ record; changed; toLookUp = @(names that need a lookup) }.
     #>
-    param([AllowEmptyCollection()][string[]]$Names = @(), [AllowNull()][object]$Stored = $null, [hashtable]$Found = @{}, [string]$NowUtc = ([datetime]::UtcNow.ToString('o')))
+    param([AllowEmptyCollection()][string[]]$Names = @(), [AllowNull()][object]$Stored = $null, [hashtable]$Found = @{}, [string]$NowUtc = ([datetime]::UtcNow.ToString('o')), [string]$Source = '')
     $old = @{}; foreach ($e in @(ConvertFrom-PimEsbStored -Stored $Stored)) { $old["$(Get-PimEsbField $e 'identity')".Trim().ToLowerInvariant()] = $e }
     $entries = New-Object System.Collections.Generic.List[object]; $look = New-Object System.Collections.Generic.List[string]
     foreach ($n in @($Names)) {
@@ -95,7 +110,7 @@ function Get-PimEsbPlan {
             else { $entries.Add([ordered]@{ identity = $k; objectId = ''; state = 'unresolved'; code = "$(Get-PimEsbField $f 'code')"; boundUtc = '' }) }
         } else { $look.Add($k); $entries.Add([ordered]@{ identity = $k; objectId = ''; state = 'unresolved'; code = 'not-looked-up'; boundUtc = '' }) }
     }
-    $rec = [ordered]@{ v = 1; source = (Get-PimEsbEnvName); readUtc = $NowUtc; entries = @($entries.ToArray()) }
+    $rec = [ordered]@{ v = 1; source = $(if ("$Source".Trim()) { "$Source".Trim() } else { Get-PimEsbEnvName }); readUtc = $NowUtc; entries = @($entries.ToArray()) }
     $sig = { param($list) (@($list | ForEach-Object { "$(Get-PimEsbField $_ 'identity')|$(Get-PimEsbField $_ 'objectId')|$(Get-PimEsbField $_ 'state')|$(Get-PimEsbField $_ 'code')" }) -join ';') }
     $changed = ((& $sig @($old.Values | Sort-Object { "$(Get-PimEsbField $_ 'identity')" })) -ne (& $sig @($rec.entries | Sort-Object { "$($_.identity)" })))
     return @{ record = $rec; changed = $changed; toLookUp = @($look.ToArray()) }
@@ -132,38 +147,46 @@ function Invoke-PimEsbUpdaterStep {
       changes a role, never writes the Manager app. Returns @{ ok; counts; lines[] (@{ level; text }) } -- names never in a line.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][scriptblock]$GetSetting,
-          [Parameter(Mandatory)][scriptblock]$SetSetting, [Parameter(Mandatory)][string]$AppPath, [string]$NowUtc = ([datetime]::UtcNow.ToString('o')))
+          [Parameter(Mandatory)][scriptblock]$SetSetting, [Parameter(Mandatory)][string]$AppPath, [string]$NowUtc = ([datetime]::UtcNow.ToString('o')),
+          # DATA-PIM-001b: the same step binds PIM_Admins + PIM_DelegatedAdmins into EnvAdminBinding (-EnvNames / -SettingName / -Label)
+          [string[]]$EnvNames = @(Get-PimEsbEnvName), [string]$SettingName = (Get-PimEsbSettingName), [string]$Label = 'SuperAdmins', [string]$LabelOne = 'SuperAdmin')
     $out = [ordered]@{ ok = $false; counts = $null; lines = ([System.Collections.Generic.List[object]]::new()) }
     $say = { param($l, $t) $out.lines.Add([pscustomobject]@{ level = $l; text = $t }) }
     try {
         $app = & $Arm 'GET' $AppPath $null
-        $raw = ''
+        $raws = New-Object System.Collections.Generic.List[string]
         foreach ($c in @(Get-PimEsbField (Get-PimEsbField (Get-PimEsbField $app 'properties') 'template') 'containers')) {
-            foreach ($e in @(Get-PimEsbField $c 'env')) { if ("$(Get-PimEsbField $e 'name')" -ceq (Get-PimEsbEnvName)) { $raw = "$(Get-PimEsbField $e 'value')" } }
+            foreach ($e in @(Get-PimEsbField $c 'env')) { if (@($EnvNames) -ccontains "$(Get-PimEsbField $e 'name')") { $raws.Add("$(Get-PimEsbField $e 'value')") } }
         }
-        $names = @(ConvertTo-PimEsbNames -Raw $raw)
-        $stored = & $GetSetting (Get-PimEsbSettingName)
+        $names = @(ConvertTo-PimEsbNames -Raw (@($raws.ToArray()) -join ';'))
+        $src = (@($EnvNames) -join ',')
+        $stored = & $GetSetting $SettingName
         if (-not $names.Count -and -not @(ConvertFrom-PimEsbStored -Stored $stored).Count) {
             $out.ok = $true; $out.counts = [ordered]@{ viaSetting = 0; bound = 0; unresolved = 0 }
-            & $say 'info' 'SuperAdmins in the Manager setting: none (nothing to bind)'; return $out
+            & $say 'info' "$Label in the Manager setting: none (nothing to bind)"; return $out
         }
-        $plan = Get-PimEsbPlan -Names $names -Stored $stored -NowUtc $NowUtc
+        $plan = Get-PimEsbPlan -Names $names -Stored $stored -NowUtc $NowUtc -Source $src
         $found = @{}
         foreach ($n in @($plan.toLookUp)) {
             $ans = $null
             try { $ans = & $Graph 'GET' (Get-PimEsbLookupPath -Name $n) $null }
             catch { $m = "$($_.Exception.Message)"; $ans = $(if ($m -match '(?i)\b404\b|NotFound|Request_ResourceNotFound') { $null } else { @{ error = 'lookup failed' } }) }
+            # DATA-PIM-001b (review A3/B2): nobody under that UPN -> the same name read as a MAIL (a guest), exactly one user or nothing
+            if ($null -eq $ans) {
+                try { $ans = & $Graph 'GET' (Get-PimEsbMailLookupPath -Name $n) $null }
+                catch { $m2 = "$($_.Exception.Message)"; $ans = $(if ($m2 -match '(?i)\b404\b|NotFound|Request_ResourceNotFound') { $null } else { @{ error = 'lookup failed' } }) }
+            }
             $found[$n] = Resolve-PimEsbAnswer -Name $n -Answer $ans
         }
-        if ($found.Count) { $plan = Get-PimEsbPlan -Names $names -Stored $stored -Found $found -NowUtc $NowUtc }
+        if ($found.Count) { $plan = Get-PimEsbPlan -Names $names -Stored $stored -Found $found -NowUtc $NowUtc -Source $src }
         $counts = Get-PimEsbCounts -Binding $plan.record
         if ($plan.changed) {
-            & $SetSetting (Get-PimEsbSettingName) (ConvertTo-Json -InputObject $plan.record -Depth 6 -Compress)
-            $back = Get-PimEsbCounts -Binding (& $GetSetting (Get-PimEsbSettingName))
-            if ($null -eq $back -or $back.viaSetting -ne $counts.viaSetting -or $back.bound -ne $counts.bound) { & $say 'warn' 'the SuperAdmin binding did not read back -- nobody from the Manager setting is granted until it does'; $out.counts = $back; return $out }
-            & $say 'changed' "SuperAdmins in the Manager setting bound to their Entra object id: $($counts.bound) of $($counts.viaSetting) (read back)"
-        } else { & $say 'info' "SuperAdmins in the Manager setting: $($counts.bound) of $($counts.viaSetting) bound (unchanged)" }
-        if ([int]$counts.unresolved) { & $say 'warn' "$($counts.unresolved) SuperAdmin entr$(if ($counts.unresolved -eq 1) { 'y' } else { 'ies' }) in the Manager setting did not resolve to exactly one user -- NOT granted; a SuperAdmin adds them in PIM Manager > Settings > Manager access & roles, or corrects the setting" }
+            & $SetSetting $SettingName (ConvertTo-Json -InputObject $plan.record -Depth 6 -Compress)
+            $back = Get-PimEsbCounts -Binding (& $GetSetting $SettingName)
+            if ($null -eq $back -or $back.viaSetting -ne $counts.viaSetting -or $back.bound -ne $counts.bound) { & $say 'warn' "the $LabelOne binding did not read back -- nobody from the Manager setting is granted until it does"; $out.counts = $back; return $out }
+            & $say 'changed' "$Label in the Manager setting bound to their Entra object id: $($counts.bound) of $($counts.viaSetting) (read back)"
+        } else { & $say 'info' "$Label in the Manager setting: $($counts.bound) of $($counts.viaSetting) bound (unchanged)" }
+        if ([int]$counts.unresolved) { & $say 'warn' "$($counts.unresolved) $LabelOne entr$(if ($counts.unresolved -eq 1) { 'y' } else { 'ies' }) in the Manager setting did not resolve to exactly one user -- NOT granted; a SuperAdmin adds them in PIM Manager > Settings > Manager access & roles, or corrects the setting" }
         $out.ok = $true; $out.counts = $counts; return $out
-    } catch { & $say 'warn' "the SuperAdmin binding was not checked: $((("$($_.Exception.Message)") -split "`n")[0])"; return $out }
+    } catch { & $say 'warn' "the $LabelOne binding was not checked: $((("$($_.Exception.Message)") -split "`n")[0])"; return $out }
 }

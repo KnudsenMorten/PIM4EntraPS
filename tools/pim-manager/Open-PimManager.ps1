@@ -1905,12 +1905,20 @@ function Get-PimManagerRole {
             $reqOid = if ($script:PimHosted) { "$script:CurrentRequestOid" } else { '' }
             foreach ($e in $entries) {
                 if (-not "$($e.identity)".Trim()) { continue }
-                # FIRST-SUPERADMIN-1 (C): the installer-seeded first SuperAdmin matches a HOSTED request on its verified oid
-                # ONLY -- a request without an oid (an edge that sent none) gets nothing from it, whoever's name it carries.
-                $reqOidOnly = [bool]($script:PimHosted -and (Get-Command Test-PimAccessEntryRequiresObjectId -ErrorAction SilentlyContinue) -and (Test-PimAccessEntryRequiresObjectId -Entry $e))
+                # FIRST-SUPERADMIN-1 (C) + 🔴 DATA-PIM-001b (owner-approved finding list, Invardia 2026-12-22): on a HOSTED Manager
+                # EVERY entry matches on the request's verified oid ONLY. An entry not bound to an object id yet, or a request
+                # without an oid, gets nothing from the sign-in name alone -- a right e-mail with a missing or wrong object id is
+                # refused. The local console (not hosted, the operator's own interactive SQL sign-in) keeps the name match.
+                $reqOidOnly = [bool]$script:PimHosted
                 $mt = Test-PimManagerAccessEntryMatch -Entry $e -Identity $whoLc -ObjectId $reqOid -RequireObjectId:$reqOidOnly
                 if ($mt.needsObjectId) {
-                    Write-Warning ("  [rbac] '{0}' matches the installer-seeded first SuperAdmin by name only -- NOT granted: that entry needs the sign-in's object id, and this request carries none." -f $who)
+                    if (Get-PimAccessEntryObjectId -Entry $e) {
+                        Write-Warning ("  [rbac] '{0}' matches a Manager access entry by name only -- NOT granted: that entry is bound to an object id, and this request carries none." -f $who)
+                    } else {
+                        # SEC-90 backfill: bind it now (after this request) rather than at the next hourly run
+                        $script:PimAccessOidRetryAt = [datetime]::UtcNow
+                        Write-Warning ("  [rbac] '{0}' matches a Manager access entry by name only -- NOT granted until the entry is bound to its Entra object id (asked for now; it applies within minutes)." -f $who)
+                    }
                     continue
                 }
                 if ($mt.conflict) {
@@ -1929,7 +1937,12 @@ function Get-PimManagerRole {
             }
             Write-Host ("  [rbac] SQL ManagerAccess holds {0} entr(y/ies); '{1}' is not one of them -- trying env vars." -f @($entries).Count, $who) -ForegroundColor DarkYellow
         }
-    } catch { Write-Warning "  [rbac] SQL 'ManagerAccess' read failed: $($_.Exception.Message)" }
+    } catch {
+        # 🔴 DATA-PIM-001b (owner-approved finding list, Invardia 2026-12-22): a FAILED read of the authoritative store denies -- it
+        # never falls through to the name lists in the container settings below (fail closed, the same as malformed JSON above).
+        Write-Warning "  [rbac] SQL 'ManagerAccess' read failed -- denying rather than falling back to the settings: $($_.Exception.Message)"
+        return @{ role = 'Reader'; identity = $who; source = 'sql ManagerAccess read FAILED (fail closed)' }
+    }
     $supers = @("$env:PIM_SuperAdmins" -split '[,;]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
     $admins = @("$env:PIM_Admins"      -split '[,;]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
     if ($supers -contains $whoLc) {
@@ -1951,12 +1964,31 @@ function Get-PimManagerRole {
         if ($esbG.grant) { return @{ role = 'SuperAdmin'; identity = $who; source = 'env PIM_SuperAdmins (bound object id)'; matchedBy = 'objectId' } }
         Write-Warning ("  [rbac] '{0}' is named in PIM_SuperAdmins but NOT granted SuperAdmin: {1}." -f $who, $esbG.reason)
     }
-    if ($admins -contains $whoLc) { return @{ role = 'Admin';      identity = $who; source = 'env PIM_Admins' } }
     # Delegated (workload owner): sees ONLY the groups they own. Identity match here;
     # the data layer (Read-PimRows) scopes rows to groups whose Owners include them.
     $delegs = @("$env:PIM_DelegatedAdmins" -split '[,;]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
-    # G1 (2026-11-20): Delegated in both editions -- no licence cap; the ceilings are enforced on every write.
-    if ($delegs -contains $whoLc) { return @{ role = 'Delegated'; identity = $who; source = 'env PIM_DelegatedAdmins' } }
+    # 🔴 DATA-PIM-001b (owner-approved finding list, Invardia 2026-12-22): on a HOSTED Manager the sign-in name alone never grants
+    # Admin or Delegated either. The name must be BOUND by the updater (EnvAdminBinding, step 2d-esb) to an Entra object id and THIS
+    # request's verified oid must be that id (Test-PimEsbGrant) -- the same rule as PIM_SuperAdmins above. Not bound, another object
+    # or no oid = Reader (below). The local console (the operator's own interactive SQL sign-in) keeps the name match.
+    # review D5: a name in BOTH lists is tried as Admin, then as Delegated (one binding record serves both)
+    foreach ($envRole in @(if ($admins -contains $whoLc) { 'Admin' }; if ($delegs -contains $whoLc) { 'Delegated' })) {
+        $envSrc = if ($envRole -eq 'Admin') { 'env PIM_Admins' } else { 'env PIM_DelegatedAdmins' }
+        if (-not $script:PimHosted) { return @{ role = $envRole; identity = $who; source = "$envSrc (local console)" } }
+        $eabBind = $null
+        try {
+            if ($script:PimSqlCs -and (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue) -and (Get-Command Get-PimEabSettingName -ErrorAction SilentlyContinue)) {
+                $eabNow = [datetime]::UtcNow
+                if (-not $script:PimEabCache -or ($eabNow - $script:PimEabCache.at).TotalSeconds -gt 15) { $script:PimEabCache = @{ at = $eabNow; value = (Get-PimSqlSettingRaw -ConnectionString $script:PimSqlCs -Name (Get-PimEabSettingName)) } }
+            }
+            if ($script:PimEabCache) { $eabBind = $script:PimEabCache.value }
+        } catch { $eabBind = $null }
+        # the library missing (never in a built image) = NOT granted, said -- fail closed, never the old name match
+        $eabG = if (Get-Command Test-PimEsbGrant -ErrorAction SilentlyContinue) { Test-PimEsbGrant -Binding $eabBind -Identity $whoLc -ObjectId "$script:CurrentRequestOid" } else { @{ grant = $false; reason = 'the binding check is not loaded' } }
+        # G1 (2026-11-20): Delegated in both editions -- no licence cap; the ceilings are enforced on every write.
+        if ($eabG.grant) { return @{ role = $envRole; identity = $who; source = "$envSrc (bound object id)"; matchedBy = 'objectId' } }
+        Write-Warning ("  [rbac] '{0}' is named in {1} but NOT granted {2}: {3}." -f $who, $envSrc.Substring(4), $envRole, $eabG.reason)
+    }
     if ("$env:PIM_HostedDefaultRole".Trim()) {
         # 🔴 IMP-49 m: a DEFAULT role is what every signed-in tenant user (guests included, SEC-44) gets
         # without being named anywhere. It used to accept Admin/SuperAdmin, which turned one env var into
@@ -6011,6 +6043,20 @@ function Invoke-PimManagerAccessObjectIdBackfill {
         $found = @{}
         foreach ($t in $targets) {
             $r = Resolve-PimManagerDirectoryPrincipal -Kind 'user' -KeyType 'upn' -Key $t
+            # DATA-PIM-001b (review A3/B2): a guest's sign-in name is their home address, not their '#EXT#' UPN -- when the UPN
+            # lookup finds nobody, the address is looked up as a MAIL; it binds only when exactly ONE user carries it
+            if ("$($r.state)" -in @('notfound', 'invalid')) {
+                # review C2: the "exactly one" is judged on a FRESH read of the directory (older than an hour = collected again)
+                $rm = Resolve-PimManagerDirectoryPrincipal -Kind 'user' -KeyType 'mail' -Key $t -MaxAgeHours 1 -Fresh
+                if ("$($rm.state)" -eq 'found') {
+                    # review C1: a GUEST only (the UPN carries '#EXT#'); two users with that mail = nobody is bound
+                    $mu = @($rm.principals | Where-Object { "$($_.mail)".Trim().ToLowerInvariant() -eq "$t".Trim().ToLowerInvariant() })
+                    if (@($mu | Where-Object { "$($_.userPrincipalName)" -notmatch '#EXT#' }).Count) { $mu = @() }
+                    if ($mu.Count -eq 1 -and "$($mu[0].id)".Trim()) { $found["$t".Trim().ToLowerInvariant()] = @{ id = "$($mu[0].id)".Trim(); upn = "$($mu[0].userPrincipalName)".Trim(); mail = "$($mu[0].mail)".Trim() } }
+                    continue
+                }
+                if ("$($rm.state)" -notin @('notfound', 'invalid')) { $script:PimAccessOidRetryAt = $now.AddMinutes(3); continue }
+            }
             if ("$($r.state)" -eq 'found') {
                 $u = @($r.principals)[0]; $k = "$($u.userPrincipalName)".Trim().ToLowerInvariant()
                 if ($k -and "$($u.id)".Trim()) { $found[$k] = @{ id = "$($u.id)".Trim(); upn = "$($u.userPrincipalName)".Trim() } }

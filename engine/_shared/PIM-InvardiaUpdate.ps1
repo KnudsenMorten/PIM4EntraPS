@@ -195,7 +195,7 @@ function Select-PimInvardiaRingOrPatch {
       The ring's version is NOT taken when it is held (manual step / minimum version), a refused major jump, or older than this
       install already runs (ahead) -- only then an ok patch is taken; otherwise the old answer stands, unchanged.
       Point 4 also: at the sequence already applied, a ring manifest whose version is not newer than a running image patch
-      (x.y.z.N) never takes the patch away -- 'ahead', even with PIM_UPDATE_ALLOW_DOWNGRADE.
+      (x.y.z.N) never takes the patch away -- 'ahead', even with -AllowDowngrade.
     #>
     param([Parameter(Mandatory)][hashtable]$Verified, [AllowNull()][hashtable]$Patch, [AllowEmptyString()][string]$RunningVersion = '',
           [AllowEmptyString()][string]$HighestKnownVersion = '', [int]$AppliedSequence = 0, [switch]$AllowDowngrade, [switch]$AllowMajor,
@@ -233,7 +233,7 @@ function Select-PimInvardiaRingOrPatch {
         return @{ outcome = 'ahead'; v = $v; reason = (& $withP $why) }
     }
     # 2026-10-09 (BUG-162 kept): an environment rolled AHEAD of its ring is not moved back and nothing is fetched for it.
-    # Only a SIGNED ROLLBACK or the operator's PIM_UPDATE_ALLOW_DOWNGRADE may go down -- the same rule the update job applies
+    # Only a SIGNED ROLLBACK may go down (UPDATER-DOWNGRADE-OVERRIDE-1: no job setting) -- the same rule the update job applies
     # after this. ROLLBACK-MARKER-1 (ROLLBACK-MARK-1): a signed rollback is "rollback": true INSIDE the verified signed bytes
     # (Test-PimInvardiaSignedRollback) -- a higher sequence alone is NOT one (ring releases and waves share one sequence count).
     $signedRollback = Test-PimInvardiaSignedRollback -Manifest $v.manifest -Sequence $v.sequence -AppliedSequence $AppliedSequence

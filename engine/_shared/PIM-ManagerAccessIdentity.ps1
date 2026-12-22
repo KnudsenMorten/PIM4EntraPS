@@ -38,8 +38,9 @@ function Test-PimManagerAccessEntryMatch {
       Returns @{ match; via ('objectId' | 'identity' | ''); conflict } -- conflict = the NAME matches but the entry is bound
       to a DIFFERENT object id (a re-used UPN): no match, and the caller says so in its log.
     #>
-    # -RequireObjectId (FIRST-SUPERADMIN-1 binding): a BOUND entry matches on the oid ONLY -- a request with no verified oid
-    # gets nothing from it (no name fallback). The hosted Manager passes it for the installer-seeded first SuperAdmin.
+    # -RequireObjectId (FIRST-SUPERADMIN-1 binding; DATA-PIM-001b 2026-12-22 for EVERY hosted grant): the entry matches on the oid
+    # ONLY -- a request with no verified oid, or an entry not bound to an object id yet, gets nothing (no name fallback;
+    # needsObjectId = the name matched). The hosted Manager passes it for every entry; the local console does not.
     [CmdletBinding()] param([object]$Entry, [string]$Identity = '', [string]$ObjectId = '', [switch]$RequireObjectId)
     $eid  = "$(Get-PimAccessEntryField -Entry $Entry -Name 'identity')".Trim().ToLowerInvariant()
     $eoid = Get-PimAccessEntryObjectId -Entry $Entry
@@ -47,10 +48,13 @@ function Test-PimManagerAccessEntryMatch {
     $oid  = if (Test-PimGuidText $ObjectId) { "$ObjectId".Trim().ToLowerInvariant() } else { '' }
     $nameHit = [bool]($eid -and $who -and $eid -eq $who)
     if ($eoid -and $oid) {
+        # review D1 (2026-12-22): an entry bound BY MAIL (a guest) matches only when the sign-in name is the entry's name as well --
+        # so a wrong binding (someone else carrying that mail) gives that other person nothing
+        if ($eoid -eq $oid -and "$(Get-PimAccessEntryField -Entry $Entry -Name 'boundBy')" -ceq 'mail' -and -not $nameHit) { return @{ match = $false; via = ''; conflict = $false } }
         if ($eoid -eq $oid) { return @{ match = $true; via = 'objectId'; conflict = $false } }
         return @{ match = $false; via = ''; conflict = $nameHit }
     }
-    if ($eoid -and $RequireObjectId) { return @{ match = $false; via = ''; conflict = $false; needsObjectId = $nameHit } }
+    if ($RequireObjectId) { return @{ match = $false; via = ''; conflict = $false; needsObjectId = $nameHit } }
     if ($nameHit) { return @{ match = $true; via = 'identity'; conflict = $false } }
     return @{ match = $false; via = ''; conflict = $false }
 }
@@ -93,7 +97,7 @@ function Copy-PimManagerAccessObjectIds {
       Returns the -After entries (ordered dictionaries), same order.
     #>
     [CmdletBinding()] param([object[]]$Before = @(), [object[]]$After = @(), [switch]$DropUnknown)
-    $byId = @{}; $seedOf = @{}; $supOf = @{}
+    $byId = @{}; $seedOf = @{}; $supOf = @{}; $mailOf = @{}
     foreach ($b in @($Before)) {
         $k = "$(Get-PimAccessEntryField -Entry $b -Name 'identity')".Trim().ToLowerInvariant()
         $sm = Get-PimAccessEntrySupportMark -Entry $b
@@ -101,6 +105,7 @@ function Copy-PimManagerAccessObjectIds {
         $o = Get-PimAccessEntryObjectId -Entry $b
         if ($k -and $o -and -not $byId.ContainsKey($k)) {
             $byId[$k] = $o
+            if ("$(Get-PimAccessEntryField -Entry $b -Name 'boundBy')" -ceq 'mail') { $mailOf[$k] = $true }   # review D1: travels with the id
             # FIRST-SUPERADMIN-1: the installer-seeded marker travels with the bound id (the oid-only match stays)
             if (Test-PimAccessEntryRequiresObjectId -Entry $b) { $seedOf[$k] = @{ seededBy = 'first-install'; seededUtc = "$(Get-PimAccessEntryField -Entry $b -Name 'seededUtc')" } }
         }
@@ -111,10 +116,12 @@ function Copy-PimManagerAccessObjectIds {
         $e = ConvertTo-PimAccessEntryObject -Entry $a
         $k = "$($e['identity'])".Trim().ToLowerInvariant()
         if ($e.Contains('seededBy')) { $e.Remove('seededBy') }; if ($e.Contains('seededUtc')) { $e.Remove('seededUtc') }   # never from outside
+        if ($e.Contains('boundBy')) { $e.Remove('boundBy') }   # never from outside
         foreach ($sf in 'supportAddedUtc', 'supportTicket') { if ($e.Contains($sf)) { $e.Remove($sf) } }
         if ($k -and $supOf.ContainsKey($k) -and $supOf[$k].role -ceq "$($e['role'])") { $e['supportAddedUtc'] = $supOf[$k].mark.atUtc; $e['supportTicket'] = $supOf[$k].mark.ticket }
         if ($k -and $byId.ContainsKey($k)) {
             $e['objectId'] = $byId[$k]
+            if ($mailOf.ContainsKey($k)) { $e['boundBy'] = 'mail' }
             if ($seedOf.ContainsKey($k)) { $e['seededBy'] = $seedOf[$k].seededBy; if ("$($seedOf[$k].seededUtc)".Trim()) { $e['seededUtc'] = $seedOf[$k].seededUtc } }
         }
         elseif ($DropUnknown -and $e.Contains('objectId')) { $e.Remove('objectId') }
@@ -157,7 +164,19 @@ function Set-PimManagerAccessObjectIds {
             $f = $Found[$k]
             $fid = "$(Get-PimAccessEntryField -Entry $f -Name 'id')".Trim()
             $fupn = "$(Get-PimAccessEntryField -Entry $f -Name 'upn')".Trim().ToLowerInvariant()
-            if ((Test-PimGuidText $fid) -and $fupn -eq $k) { $e['objectId'] = $fid.ToLowerInvariant(); $bound.Add($id) }
+            # DATA-PIM-001b (review A3/B2, 2026-12-22): a GUEST signs in with their home address (the token's preferred_username),
+            # while the directory's userPrincipalName is '...#EXT#@...'. Such an entry binds when the ONE directory user found by
+            # that address carries it as its mail -- otherwise every guest Admin would stay Reader for good once hosted grants
+            # need the object id.
+            $fmail = "$(Get-PimAccessEntryField -Entry $f -Name 'mail')".Trim().ToLowerInvariant()
+            # ...and ONLY a guest account (its UPN carries '#EXT#'): a member's mail can be set by others (on-prem sync, a user
+            # administrator), so a member is bound on its UPN alone (review C1)
+            $byMail = [bool]($fmail -and $fmail -eq $k -and $fupn -match '#ext#')
+            if ((Test-PimGuidText $fid) -and ($fupn -eq $k -or $byMail)) {
+                $e['objectId'] = $fid.ToLowerInvariant(); $bound.Add($id)
+                # review D1: an entry bound BY MAIL also needs the request's sign-in name to be the entry's name (Test-PimManagerAccessEntryMatch)
+                if ($fupn -ne $k) { $e['boundBy'] = 'mail' }
+            }
         }
         $out.Add($e)
     }

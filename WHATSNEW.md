@@ -1,5 +1,33 @@
 # What's new in PIM Manager
 
+## 3.1.106 · 2026-12-22 · Security
+
+The security fixes of 3.1.105 now reach PIM Manager Community as well.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Roles go to the right person only** - A role now goes only to the person whose Entra account is recorded for it, never to someone else signing in with the same name. Accounts are linked automatically; anyone who briefly sees fewer rights gets them back within minutes.
+- **Updates never move back on their own** - An installation now goes back to an older version only when Invardia sends a signed rollback. No setting on the update job can move it back.
+- **Admin names come from your settings** - The script that adds an MSP admin now reads the naming rules from your PIM Manager settings only.
+
+## 3.1.105 · 2026-12-22 · Security
+
+Stronger checks on who gets a role in PIM Manager and on how updates move.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Roles go to the right person only** - A role now goes only to the person whose Entra account is recorded for it, never to someone else signing in with the same name. Accounts are linked automatically; anyone who briefly sees fewer rights gets them back within minutes.
+- **Updates never move back on their own** - An installation now goes back to an older version only when Invardia sends a signed rollback. No setting on the update job can move it back.
+- **Admin names come from your settings** - The script that adds an MSP admin now reads the naming rules from your PIM Manager settings only.
+
 ## 3.1.104 · 2026-12-20 · Security
 
 The update job now knows your tenant in every check it runs.

@@ -11,7 +11,7 @@ SOLUTIONS/PIM4EntraPS/tools/pim-manager/
 ├── pim-manager.html               ← single-file SPA
 ├── _validator.ps1                 ← pre-flight validation rules (PIM-FK-*, PIM-RA-*, PIM-WL-*, ...)
 ├── _tenantSync.ps1                ← tenant-list cache (entra roles, AUs, PIM groups, azure scopes)
-├── cache/                         ← tenant-list cache (not yet migrated to SQL)
+│                                    (the tenant-list cache is SQL: pim.TenantCache, one row per kind -- there is no cache/ folder)
 └── README.md                      ← this file
 ```
 

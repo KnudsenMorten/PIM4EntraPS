@@ -209,7 +209,8 @@ function Resolve-PimUpdateSourceMode {
 # The updater cannot know which capability an older image lacks -- a file added in a newer version is
 # simply ABSENT, which is why the failure surfaces somewhere else entirely, hours later. So it refuses
 # to move backward and says exactly which two versions and which ring proposed it. A DELIBERATE
-# rollback stays possible: PIM_UPDATE_ALLOW_DOWNGRADE=1 on the update job, off by default, loud when on.
+# rollback goes only through Invardia's SIGNED rollback marker (UPDATER-DOWNGRADE-OVERRIDE-1, 3.1.105: the old
+# PIM_UPDATE_ALLOW_DOWNGRADE opt-in on the job is gone -- a job variable must never move an install to an older release).
 #
 # THE COMPARISON IS AGAINST THE HIGHEST VERSION THIS ENVIRONMENT IS KNOWN TO HAVE REACHED, not just
 # the one running right now. dp998 was already half-rolled when this was found; taking only the running
@@ -274,7 +275,7 @@ function Get-PimUpdateDowngradeDecision {
         -LastGoodImage     PIM_UPDATE_LAST_GOOD (a full image reference)
       The HIGHEST comparable of the three is what the target is measured against.
 
-      REFUSALS (all overridable with -AllowDowngrade, which is PIM_UPDATE_ALLOW_DOWNGRADE=1):
+      REFUSALS (overridable only with -AllowDowngrade, which the update job sets ONLY for Invardia's signed rollback marker):
         * the target is BEHIND that version                        -> backward
         * the target is not a version number while this environment
           has a comparable one                                     -> unknown ("cannot prove it is
@@ -319,13 +320,13 @@ function Get-PimUpdateDowngradeDecision {
 
     $refuse = { param($dir, $head, $why)
         $lead = if ($dir -eq 'backward') { 'REFUSING TO ROLL BACKWARD' } else { 'REFUSING TO ROLL' }
-        $act = ("Have Invardia's signed release for $ringTxt name $from or newer, or -- for a DELIBERATE rollback -- " +
-                "set PIM_UPDATE_ALLOW_DOWNGRADE=1 on $UpdateJobName and run it again.")
+        $act = ("Have Invardia's signed release for $ringTxt name $from or newer; a DELIBERATE rollback is Invardia's signed " +
+                "rollback -- no setting on $UpdateJobName moves this environment back.")
         if ($AllowDowngrade) {
             return [pscustomobject]@{ allowed = $true; direction = $dir; from = $from; fromSource = $fromSrc; to = $toRaw
                 overridden = $true
-                message = "DOWNGRADE ALLOWED by PIM_UPDATE_ALLOW_DOWNGRADE=1: $head"
-                detail  = "$why This is an explicit operator opt-in on $UpdateJobName; nothing else in the update path permits it."
+                message = "DOWNGRADE ALLOWED by Invardia's signed rollback: $head"
+                detail  = "$why Only a signed rollback marker moves an install back; nothing else in the update path permits it."
                 errorText = ''; note = '' }
         }
         [pscustomobject]@{ allowed = $false; direction = $dir; from = $from; fromSource = $fromSrc; to = $toRaw

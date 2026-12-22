@@ -13,6 +13,24 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.106 -- 2026-12-22
+
+Type: Security update
+
+- Fix: A role now goes only to the person whose Entra account is recorded for it, never to someone else signing in with the same name. Accounts are linked automatically; anyone who briefly sees fewer rights gets them back within minutes.
+- Fix: An installation now goes back to an older version only when Invardia sends a signed rollback. No setting on the update job can move it back.
+- Fix: The script that adds an MSP admin now reads the naming rules from your PIM Manager settings only.
+- Security update: the 3.1.105 fixes for PIM Manager Pro and Community (roles only by the recorded Entra account; updates never move back on their own).
+
+## 3.1.105 -- 2026-12-22
+
+Type: Security update
+
+- Fix: PIM Manager now gives a role only to the person whose Entra account is recorded for it, not to anyone who signs in with the same name. People named in Manager access are linked to their Entra account automatically. If someone sees fewer rights after the update, they get them back within a few minutes, once their account is linked.
+- Fix: An installation now goes back to an older version only when Invardia sends a signed rollback. No setting on the update job can move it back.
+- Fix: The script that adds an MSP admin now reads the naming rules from your PIM Manager settings only.
+- Security update: roles go only to the person whose Entra account is recorded; updates never move back on their own.
+
 ## 3.1.104 -- 2026-12-20
 
 Type: Security update
