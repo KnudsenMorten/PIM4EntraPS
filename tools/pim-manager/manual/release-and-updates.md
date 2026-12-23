@@ -44,8 +44,9 @@ build -> tests -> signed release -> runs at Invardia first -> approved by a pers
 - The **Updates** page shows whether the job that installs Microsoft's security updates is set up, when it last ran and how it ended. When something is wrong, the reason stands below it. If reports to Invardia are switched on, this job also reports its own result; it reads your setting at every run and sends nothing when reports are off.
 - **Urgent update.** Invardia can ask one installation to update at once. Its updater uses the same checks as every
   update and installs only the version your ring approves. Normally it waits for running PIM jobs to end and respects a
-  hold. Only when Invardia's management orders it, with a recorded reason, does an urgent update stop the running PIM
-  jobs first (checking that they stopped) and go past a hold. For an urgent update: when **Pro updates from Invardia** or
+  hold. When Invardia's management orders it, with a recorded reason, an urgent update goes first and past a hold, but
+  it never stops a running PIM job: it waits a few minutes for it to end. If a job is still running then, nothing is
+  updated, the result says `NOT updated: <job> still running`, and the next 15-minute check tries again. For an urgent update: when **Pro updates from Invardia** or
   **Scheduled jobs** is off, or the updater job is disabled, nothing updates and Invardia is told at once.
 - Replays are refused (each manifest carries a sequence number). An older version is refused unless the signed release
   marks the rollback or you allow it on your update job.

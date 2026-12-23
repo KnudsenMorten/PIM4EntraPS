@@ -32,8 +32,8 @@
     a mail-mute environment) is RECORDED as the cycle (lastResult = held: <reason>) and never fails the tick. A real
     delivery failure keeps the previous lastSentUtc and retries after one hour.
 
-  RECIPIENTS (the customer's, never Invardia): the SuperAdmins (pim.Settings['ManagerAccess'] role SuperAdmin + env
-    PIM_SuperAdmins) get every item. The alert recipients who are not SuperAdmins keep the Get Started part (MAIL-2 item 8,
+  RECIPIENTS (the customer's, never Invardia): the SuperAdmins (DATA-PIM-001: the active SuperAdmin grants of
+    pim.AccessGrant) get every item. The alert recipients who are not SuperAdmins keep the Get Started part (MAIL-2 item 8,
     owner 2026-10-09: "not completed get started must be alerted daily by mail to alert emails"); with neither, the admin
     who recorded the Get Started status (installer) gets the Get Started part. Per-recipient Notifications: report
     'get-started' switches the Get Started part off, report 'pending-approvals' the approvals part. One mail per recipient.
@@ -50,6 +50,7 @@ Set-StrictMode -Off
 if (-not (Get-Command ConvertTo-PimGetStartedStatus -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GetStartedReminder.ps1') }
 if (-not (Get-Command Get-PimAudienceLink -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailNotifications.ps1') }
 if (-not (Get-Command New-PimMailDocument -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailLayout.ps1') }
+if (-not (Get-Command Get-PimAccessGrantPage -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1') }   # DATA-PIM-001: the SuperAdmins
 if (-not (Get-Command Get-PimGuardReleaseCatalog -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-GuardRelease.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-GuardRelease.ps1') }
 
 $script:PimPendingReminderSettingName = 'PendingReminders'
@@ -752,19 +753,26 @@ function Save-PimPendingReminderLastSent {
 }
 
 function Get-PimPendingReminderSuperAdmins {
-    # The SuperAdmins' mail addresses: pim.Settings['ManagerAccess'] (role SuperAdmin; its 'mail' when recorded, else the
-    # sign-in name) + env PIM_SuperAdmins. NEVER throws.
+    # The SuperAdmins' mail addresses. DATA-PIM-001: the active SuperAdmin grants of pim.AccessGrant (their display name, the
+    # sign-in name the grant was made for; one page) -- never pim.Settings ManagerAccess, never an environment list.
+    # Test seam: $global:PIM_PendingReminderStore['AccessGrant'] = grant rows. NEVER throws.
     $out = New-Object System.Collections.Generic.List[string]
     try {
-        $v = ConvertFrom-PimPendingReminderJson (Get-PimPendingReminderStoreText -Name 'ManagerAccess')
-        if ($v -and -not ($v -is [array]) -and (Get-PimPendingReminderField $v 'managerAccess')) { $v = Get-PimPendingReminderField $v 'managerAccess' }
-        foreach ($e in @($v)) {
-            if (-not $e -or "$(Get-PimPendingReminderField $e 'role')".Trim() -ne 'SuperAdmin') { continue }
-            $m = "$(Get-PimPendingReminderField $e 'mail')".Trim(); if (-not $m) { $m = "$(Get-PimPendingReminderField $e 'identity')".Trim() }
+        $rows = @()
+        if ($global:PIM_PendingReminderStore -is [hashtable]) { $rows = @($global:PIM_PendingReminderStore['AccessGrant']) }
+        else {
+            $cs = Get-PimPendingReminderStoreCs
+            if (-not $cs -or -not (Get-Command Get-PimAccessGrantPage -ErrorAction SilentlyContinue)) { throw 'the access table cannot be read here' }
+            $pg = Get-PimAccessGrantPage -ConnectionString $cs -Role 'SuperAdmin' -ActiveOnly -Top 500
+            if (-not $pg.ok) { throw "$($pg.error)" }
+            $rows = @($pg.rows)
+        }
+        foreach ($r in @($rows)) {
+            if (-not $r -or "$(Get-PimPendingReminderField $r 'Role')".Trim() -ne 'SuperAdmin') { continue }
+            $m = "$(Get-PimPendingReminderField $r 'DisplayName')".Trim()
             if ($m) { $out.Add($m) }
         }
     } catch { Write-Warning "  [Mail] the SuperAdmins could not be read for the pending reminder: $($_.Exception.Message)" }
-    foreach ($x in @("$($env:PIM_SuperAdmins)" -split '[,;\s]+')) { if ("$x".Trim()) { $out.Add("$x".Trim()) } }
     return @($out.ToArray() | Select-Object -Unique)
 }
 
@@ -923,7 +931,7 @@ function Invoke-PimSupportProposalMail {
             $asked++; $res = $null
             try { $res = Send-PimNotifyMail -Type 'alert-notice' -Tokens (ConvertTo-PimSupportProposalMailTokens -Items $mine -PortalBase $base -Expired $plan.expiredTell) -Recipient $a } catch { $res = @{ sent = $false; reason = "$($_.Exception.Message)" } }
             if ("$($res.sent)" -match '(?i)^true$') { $sent++; if ($isSa) { $sentSa++ } else { $st['lastAlertUtc'] = $nowTxt; foreach ($i in $mine) { $st['alerted'][$i.id] = $nowTxt } } }
-            elseif (((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($res.reason)")) -or "$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender')) { $held++ }
+            elseif (((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($res.reason)")) -or "$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender') -or [bool]$res.off) { $held++ }   # R6-01: MailMode none = held
             else { $fail.Add("${a}: $($res.reason)") }
         }
         $done = ($sentSa -gt 0 -or ($sent -gt 0 -and -not @($to.superAdmins).Count)); $gaveUp = 0
@@ -996,7 +1004,7 @@ function Invoke-PimPendingReminder {
                 if (@($r.items | Where-Object { "$($_.kind)" -ne 'get-started' }).Count) { $sentParts['pending-approvals']++ }
             }
             elseif ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($res.reason)")) { $held.Add("$($r.address): $($res.reason)") }
-            elseif ("$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender')) { $held.Add("$($r.address): $($res.reason)") }
+            elseif ([bool]$res.off -or "$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender')) { $held.Add("$($r.address): $($res.reason)") }
             else { $fail.Add("$($r.address): $($res.reason)") }
         }
         # record the outcome; a real delivery failure (nothing sent, nothing held) keeps the previous stamp and retries in an hour

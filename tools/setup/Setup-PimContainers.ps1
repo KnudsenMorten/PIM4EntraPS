@@ -52,7 +52,9 @@ param(
     # Build-PimManagerImage both take a PEM -- which meant a cert-only operator could pass no
     # identity at all and INFRA silently fell back to the AMBIENT az context: the very hole
     # SS34.2c closed for secret-holders. The secret path stays for community/local callers.
-    [string]$AdminCertPem,                             # PEM (key+cert) that `az login --certificate` wants
+    [string]$AdminCertPem,                             # PEM of -AdminAppId (only its CERTIFICATE is read; the key is in the store)
+    # DATA-PIM-008 (a): the deploy identity's Key Vault certificate id (non-exportable key; Key Vault signs the assertion)
+    [string]$AdminKeyVaultCertId,
     [string]$Location       = 'westeurope',            # 100.62: any Azure region (the customer decides; checked before anything is created)
 
     # --- resource group + networking (spoke VNet peered to hub) ---
@@ -452,7 +454,12 @@ if ($AdminSecret -and $AdminCertPem) { throw 'pass EITHER -AdminSecret OR -Admin
 #   * neither                        : the person at the keyboard (PIM-Rest's browser sign-in)
 # Every token is pinned to -TenantId, so the old "default az account is in another tenant" trap (BUG-215) cannot
 # happen: there is no default context any more, and nothing here changes anybody else's.
-if ($AdminAppId -and ($AdminSecret -or $AdminCertPem)) {
+if ("$AdminKeyVaultCertId".Trim() -and ($AdminSecret -or $AdminCertPem)) { throw 'pass ONE of -AdminKeyVaultCertId / -AdminCertPem / -AdminSecret, not several.' }
+if ($AdminAppId -and "$AdminKeyVaultCertId".Trim()) {
+    # DATA-PIM-008 (a): no key on this host -- Key Vault signs every assertion.
+    Step "sign-in (service principal, KEY VAULT certificate) -> tenant $TenantId"
+    $conn = Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId -ClientId $AdminAppId -KeyVaultCertificateId "$AdminKeyVaultCertId".Trim()
+} elseif ($AdminAppId -and ($AdminSecret -or $AdminCertPem)) {
     if ($AdminCertPem) {
         if (-not (Test-Path $AdminCertPem)) { throw "certificate PEM not found: $AdminCertPem" }
         Step "sign-in (service principal, CERTIFICATE) -> tenant $TenantId"

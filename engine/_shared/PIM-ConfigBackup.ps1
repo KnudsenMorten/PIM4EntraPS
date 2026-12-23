@@ -63,7 +63,7 @@ function Get-PimConfigBackupSettingDenyList {
                      # ENFORCE-SAFE-WAY-1 (3.1.97): the signed-request mode changes only through POST /api/signed-requests/mode (7 clean
                      # days before enforce; leaving enforce is mailed)
                      'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex')
-        state    = @('EnvSuperAdminBinding', 'EnvAdminBinding', 'UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken', 'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
+        state    = @('EnvSuperAdminBinding', 'EnvAdminBinding', 'DepartmentOwnerBinding', 'UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken', 'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
                      'HybridWorkerHeartbeat', 'HybridAdSyncLive', 'HybridAdSyncLiveWatch', 'RecalcSignature', 'RecalcEntitySignatures',
                      'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'DriftAlertState', 'UplinkState', 'LicenceRequestState',
                      'UnmanagedAdmins', 'AzResPolicyMassHold', 'AzResPolicyMassChangeApproval', 'GroupsPolicyMassHold',

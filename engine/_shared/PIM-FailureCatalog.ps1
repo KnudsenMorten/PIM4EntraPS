@@ -163,6 +163,16 @@ $script:PimFailureRules = @(
        remedy = 'Nothing to do for you: the run starts again on its next turn, and Invardia support looks at it if it repeats.'
        retryable = $true; severity = 'transient'
        fixes = @() }
+    # PLATFORM-EVENT-NOTICE-1 (framework v1, owner 2026-12-22; 3.1.105): Azure's own record (the Container Apps system log) says
+    # the platform stopped the run -- an eviction, maintenance, an outage. Ahead of ENDED-UNKNOWN: a run with the platform's own
+    # reason is never 'without a reason'. Nobody acts: the job is started again once at once, then on its normal turn.
+    @{ code = 'PLATFORM-EVENT'
+       match = { param($m, $row) $m -match '(?i)\[PLATFORM-EVENT\]' }
+       title = 'Microsoft Azure stopped a run'
+       cause = 'Microsoft Azure, not your setup and not PIM Manager, stopped this run before it finished: it moved the work to other hardware, did planned maintenance, or had a service problem. Azure''s own record says so. What the run had not done yet was not changed.'
+       remedy = 'Nothing to do for you: PIM Manager starts the job again once by itself within a few minutes, and then on its normal turn.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
     @{ code = 'ENDED-UNKNOWN'
        match = { param($m, $row) $m -match '(?i)\[ENDED-UNKNOWN\]' }
        title = 'A run ended without a reason'
@@ -1114,6 +1124,8 @@ function Get-PimFailureCodeTable {
         ,@('ENDED-UNKNOWN',                    'pim-eng-0111',   'platform-timeout',  'support',  '',      '3.1.103')
         ,@('PLATFORM-QUOTA',                   'pim-eng-0112',   'customer-config',   'customer', '',      '3.1.103')
         ,@('RUN-WARNING',                      'pim-eng-0113',   'unclassified',      'nobody',   '',      '3.1.103')
+        # PLATFORM-EVENT-NOTICE-1 (3.1.105): Azure stopped the run (its own record) -- a warning, nobody acts, one automatic retry
+        ,@('PLATFORM-EVENT',                   'pim-eng-0114',   'platform-timeout',  'nobody',   '',      '3.1.105')
         ,@('AA-PARTIAL-READ',                  'pim-src-0105',   'upstream-error',    'nobody',   '',      '3.1.103')
         ,@('UPDATE-BUILD-TRANSIENT',           'pim-upd-0112',   'upstream-error',    'nobody',   '',      '3.1.103')
         ,@('UPDATE-BUILD-FAILED',              'pim-upd-0113',   'upstream-error',    'support',  '',      '3.1.103')
@@ -1955,12 +1967,14 @@ function Test-PimEngineFailuresAreAllTransient {
 
 function Test-PimFailureAutoFixApiOpen {
     <#
-      PURE (reads one environment variable). JOB-ROW-WARN-1 (2026-11-17): can a catalogued fix be applied BY ITSELF on this
-      install? Only through the Support fix route (POST /api/app/support/fix, SUPPORT-FIX-API-1), which answers only while the
-      REST application API is deliberately opened (API-DOOR-1: PIM_API_APPS_OPEN = 1 / true / yes / on -- the same literal
-      rule as Open-PimManager.ps1 Test-PimManagerAppApiOpen). Unset = closed = no fix runs by itself.
+      JOB-ROW-WARN-1 (2026-11-17): can a catalogued fix be applied BY ITSELF on this install? Only through the Support fix
+      route (POST /api/app/support/fix, SUPPORT-FIX-API-1), which answers only while the REST application API is deliberately
+      opened (API-DOOR-1). DATA-PIM-004 (framework DATA-IN-SQL-1): the door is the stored switch ApiAppsOpen (pim.Setting,
+      the same reader as Open-PimManager.ps1 Test-PimManagerAppApiOpen) -- never the environment. Not set, not read in this
+      process, unreadable or the governed-settings library not loaded = closed = no fix runs by itself.
     #>
-    return [bool]("$env:PIM_API_APPS_OPEN".Trim() -match '^(?i)(1|true|yes|on)$')
+    if (-not (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue)) { return $false }
+    try { return ((Get-PimGovernedSettingState -Key 'ApiAppsOpen').value -eq $true) } catch { return $false }
 }
 
 function Test-PimFailureAutoFixRunnable {

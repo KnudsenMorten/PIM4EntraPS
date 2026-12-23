@@ -151,6 +151,11 @@ function Get-PimTenantCacheEntry {
     # (Get-PimTenantCacheReadError), so a caller can tell the two apart instead of treating a failure as "nothing stored".
     if ($null -eq $script:PimTenantCacheReadErrors) { $script:PimTenantCacheReadErrors = @{} }
     $script:PimTenantCacheReadErrors.Remove($Kind)
+    # C5 (3.1.108): inside the Manager's commit validation gate ONE read per kind (the validator asks for some kinds two or
+    # three times). The memo exists only while the gate runs ($null otherwise); a FAILED read is never kept.
+    $memo = $script:PimTenantCacheGateMemo
+    $memoKey = "$Kind|$([bool]$HeaderOnly)"
+    if ($memo -is [hashtable] -and $memo.ContainsKey($memoKey)) { return $memo[$memoKey].value }
     $cs = Get-PimTenantCacheStoreCs
     if ($cs -and (Get-Command Get-PimSqlTenantCache -ErrorAction SilentlyContinue)) {
         try {
@@ -160,6 +165,7 @@ function Get-PimTenantCacheEntry {
                 if (-not (Get-Command Expand-PimSqlActiveAssignmentsEntry -ErrorAction SilentlyContinue)) { throw 'the reader of the stored active-assignment rows is not loaded in this process' }
                 $e = Expand-PimSqlActiveAssignmentsEntry -ConnectionString $cs -Entry $e
             }
+            if ($memo -is [hashtable]) { $memo[$memoKey] = @{ value = $e } }
             return $e
         }
         catch {

@@ -54,6 +54,10 @@ $script:PimSetupApi = @{
 $script:PimSetupGraph = 'https://graph.microsoft.com/beta'
 $global:PimSetupApiPins = $script:PimSetupApi
 
+# DATA-PIM-008 (a): the deploy identity's Key Vault certificate (non-exportable key, assertion signed by Key Vault).
+$pimKvCertLib = Join-Path $PSScriptRoot 'PIM-KeyVaultCert.ps1'
+if (-not (Get-Command Get-PimClientKvCertToken -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $pimKvCertLib)) { . $pimKvCertLib }
+
 function Get-PimSetupApiVersion {
     param([Parameter(Mandatory)][string]$Kind)
     # A caller's CHILD script (`& .\Set-PimSqlNetworkAccess.ps1`) sees these functions but not this file's script scope: the pins are mirrored to global.
@@ -136,8 +140,13 @@ function Connect-PimSetupRest {
         -ClientId + -ClientSecret     -> 'secret'      (the Invardia Support app, an estate test SPN)
         -ClientId + -CertThumbprint   -> 'certificate' (a certificate in CurrentUser\My / LocalMachine\My)
         -ClientId + -CertificatePem   -> 'certificate' (the PEM's certificate, found BY THUMBPRINT in the store -- both
-                                         producers, New-PimDeployIdentity and the MSP build, keep the key there)
+                                         producers, New-PimDeployIdentity and the MSP build, keep the key there; or,
+                                         DATA-PIM-008, a certificate whose thumbprint is registered as a Key Vault one)
+        -ClientId + -KeyVaultCertificateId -> 'keyVaultCertificate' (DATA-PIM-008: the key never leaves the vault; every
+                                         assertion is signed by Key Vault, as the setup session's own identity)
         nothing                       -> 'signedIn'    (the person at the keyboard: PIM-Rest's interactive sign-in)
+      DATA-PIM-008 migration: a LEGACY PEM that still carries a private key keeps working (only its CERTIFICATE block is
+      read, as before) until the next New-PimDeployIdentity run moves the identity to Key Vault; it is warned about.
       -TenantId is pinned for every token; without it the subscription's own tenant is resolved (no token needed).
       Sets only PIM-Rest globals; prints nothing secret; never runs az.
     #>
@@ -147,7 +156,8 @@ function Connect-PimSetupRest {
         [string]$ClientId,
         [string]$ClientSecret,
         [string]$CertThumbprint,
-        [string]$CertificatePem
+        [string]$CertificatePem,
+        [string]$KeyVaultCertificateId
     )
     if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) {
         $rest = Join-Path $PSScriptRoot 'PIM-Rest.ps1'
@@ -160,14 +170,34 @@ function Connect-PimSetupRest {
     $cid = "$ClientId".Trim()
     $sec = "$ClientSecret".Trim()
     $thumb = ("$CertThumbprint" -replace '\s', '').ToUpperInvariant()
+    $kvc = "$KeyVaultCertificateId".Trim().TrimEnd('/')
     if ("$CertificatePem".Trim()) {
         if (-not (Test-Path -LiteralPath $CertificatePem)) { throw "certificate PEM not found: $CertificatePem" }
-        $thumb = Get-PimPemCertificateThumbprint -PemText ([IO.File]::ReadAllText($CertificatePem))
+        $pemText = [IO.File]::ReadAllText($CertificatePem)
+        $thumb = Get-PimPemCertificateThumbprint -PemText $pemText
+        # DATA-PIM-008 migration: a legacy PEM still carries the private key. It keeps working -- the key in the FILE is
+        # never used (only the certificate block names the identity) -- until the next setup run moves it to Key Vault.
+        if (Get-Command Test-PimTextHoldsPrivateKey -ErrorAction SilentlyContinue) {
+            if (Test-PimTextHoldsPrivateKey -Text $pemText) { Write-Warning ("the PEM $CertificatePem still holds a PRIVATE KEY (an older deploy identity). Only its certificate is read; " + 'run New-PimDeployIdentity -KeyVaultName <vault> to move the identity to a non-exportable Key Vault certificate.') }
+        }
+        $pemText = $null
         if (-not $thumb) { throw "the PEM $CertificatePem holds no readable CERTIFICATE block." }
         if (-not (Resolve-PimCertificate -Thumbprint $thumb)) {
-            throw ("the certificate in $CertificatePem (thumbprint $thumb) is not in CurrentUser\My or LocalMachine\My. " +
-                   'Setup signs in with the certificate from the store (no az, no key read from a file): import it there, or pass its thumbprint.')
+            $kvFor = ''
+            if (Get-Command Resolve-PimKvCertificateForThumbprint -ErrorAction SilentlyContinue) { $kvFor = Resolve-PimKvCertificateForThumbprint -Thumbprint $thumb }
+            # registered as a Key Vault certificate / sign-only key: the thumbprint stays the identity, PIM-Rest signs through Key Vault for it
+            if ($kvFor) { }
+            else {
+                throw ("the certificate in $CertificatePem (thumbprint $thumb) is not in CurrentUser\My or LocalMachine\My. " +
+                       'Setup signs in with the certificate from the store (no az, no key read from a file): import it there, or pass its thumbprint.')
+            }
         }
+    }
+    if ($kvc) {
+        if (-not (Get-Command Test-PimKvCertificateId -ErrorAction SilentlyContinue)) { throw 'Connect-PimSetupRest: PIM-KeyVaultCert.ps1 is not loaded -- a Key Vault certificate cannot be used.' }
+        if (-not (Test-PimKvCertificateId -Id $kvc)) { throw "Connect-PimSetupRest: '$KeyVaultCertificateId' is not a Key Vault certificate id (https://<vault>.vault.azure.net/certificates/<name>)." }
+        if ($sec -or $thumb) { throw 'Connect-PimSetupRest: pass ONE credential -- a client secret, a certificate, or a Key Vault certificate.' }
+        if (-not $cid) { throw 'Connect-PimSetupRest: a credential needs its -ClientId.' }
     }
     if ($sec -and $thumb) { throw 'Connect-PimSetupRest: pass EITHER a client secret OR a certificate, not both.' }
     if (($sec -or $thumb) -and -not $cid) { throw 'Connect-PimSetupRest: a credential needs its -ClientId.' }
@@ -175,20 +205,21 @@ function Connect-PimSetupRest {
     # No credential passed, and the Invardia Support app's REST session (Connect-InvardiaSupport.ps1, its REST session) covers
     # this tenant: that app IS the agreed support identity (framework 4.1a) -- PIM-Rest signs in as it with its secret.
     $support = $null
-    if (-not $cid -and -not $sec -and -not $thumb) { $support = Get-PimSupportRestSession -TenantId $tid -SubscriptionId $SubscriptionId }
+    if (-not $cid -and -not $sec -and -not $thumb -and -not $kvc) { $support = Get-PimSupportRestSession -TenantId $tid -SubscriptionId $SubscriptionId }
     if ($support) { $cid = $support.appId; $sec = $support.secret }
 
     $global:PIM_TenantId = $tid
-    if ($cid -and ($sec -or $thumb)) {
+    if ($cid -and ($sec -or $thumb -or $kvc)) {
         $global:PIM_ClientId = $cid
         $global:PIM_ClientSecret = $(if ($sec) { $sec } else { $null })
         $global:PIM_CertThumbprint = $(if ($thumb) { $thumb } else { $null })
+        $global:PIM_KeyVaultCertificateId = $(if ($kvc) { $kvc } else { $null })
         $global:PIM_UseManagedIdentity = $null
         $global:PIM_Interactive = $null
         $global:PIM_InteractiveFallback = $null
-        $mode = $(if ($support) { 'supportApp' } elseif ($sec) { 'secret' } else { 'certificate' })
+        $mode = $(if ($support) { 'supportApp' } elseif ($sec) { 'secret' } elseif ($kvc) { 'keyVaultCertificate' } else { 'certificate' })
     } else {
-        foreach ($n in 'PIM_ClientId', 'PIM_ClientSecret', 'PIM_CertThumbprint', 'PIM_UseManagedIdentity') { Set-Variable -Scope Global -Name $n -Value $null -WhatIf:$false }
+        foreach ($n in 'PIM_ClientId', 'PIM_ClientSecret', 'PIM_CertThumbprint', 'PIM_KeyVaultCertificateId', 'PIM_UseManagedIdentity') { Set-Variable -Scope Global -Name $n -Value $null -WhatIf:$false }
         $global:PIM_NoManagedIdentity = $true
         # The person signs in in the browser (PIM-Rest: auth code + PKCE) -- only where a person can.
         $global:PIM_InteractiveFallback = [bool](Test-PimSetupInteractiveHost)
@@ -2002,6 +2033,24 @@ function Add-PimGraphAppCertificate {
     [void](Invoke-PimSetupGraph -Method PATCH -Path "/applications/$($app.id)" -Body @{ keyCredentials = @($keep) + @($new) })
 }
 
+function Remove-PimGraphAppCertificate {
+    <#
+      DATA-PIM-008 migration only: PATCH keyCredentials WITHOUT the entry -KeyId (the others as Graph returns them, by keyId).
+      Called by New-PimDeployIdentity for this host's OWN older deploy certificate, and only after the Key Vault certificate's
+      sign-in was proven. REFUSES to remove the last credential. Returns $true when an entry was removed, $false when -KeyId
+      was not there.
+    #>
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][string]$KeyId)
+    $app = Get-PimGraphApplication -Id $Id
+    if (-not $app) { throw "application '$Id' not found." }
+    $all = @(@($app.keyCredentials) | Where-Object { $_ })
+    $keep = @($all | Where-Object { "$($_.keyId)" -ne "$KeyId".Trim() } | ForEach-Object { @{ keyId = "$($_.keyId)"; type = "$($_.type)"; usage = "$($_.usage)" } })
+    if ($keep.Count -eq $all.Count) { return $false }
+    if ($keep.Count -eq 0) { throw "refusing to remove the LAST credential of application '$Id'." }
+    [void](Invoke-PimSetupGraph -Method PATCH -Path "/applications/$($app.id)" -Body @{ keyCredentials = @($keep) })
+    return $true
+}
+
 function Test-PimSignInAs {
     <#
       the CLI's service-principal certificate sign-in (APP, tenant T, PEM; + a REST GET -GraphProbePath) in a throwaway profile:
@@ -2009,10 +2058,13 @@ function Test-PimSignInAs {
       named identity (certificate from the store by thumbprint, forced fresh: a cached token predates a grant); the caller's own
       session is untouched. Returns @{ signedIn; read; error }. Test seam: $global:PIM_SetupSignInStub = { param($TenantId, $ClientId, $Thumbprint, $GraphProbePath) @{...} }.
     #>
-    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId, [Parameter(Mandatory)][string]$CertThumbprint, [string]$GraphProbePath)
-    if ($global:PIM_SetupSignInStub) { return (& $global:PIM_SetupSignInStub $TenantId $ClientId $CertThumbprint $GraphProbePath) }
+    # DATA-PIM-008: -KeyVaultCertificateId instead of -CertThumbprint proves the Key Vault certificate (assertion signed by Key Vault).
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId, [string]$CertThumbprint, [string]$GraphProbePath, [string]$KeyVaultCertificateId)
+    if (-not "$CertThumbprint".Trim() -and -not "$KeyVaultCertificateId".Trim()) { throw 'Test-PimSignInAs: give -CertThumbprint or -KeyVaultCertificateId.' }
+    if ($global:PIM_SetupSignInStub) { return (& $global:PIM_SetupSignInStub $TenantId $ClientId $(if ("$KeyVaultCertificateId".Trim()) { "$KeyVaultCertificateId".Trim() } else { $CertThumbprint }) $GraphProbePath) }
     $out = @{ signedIn = $false; read = $false; error = '' }
-    try { $tok = Get-PimRestToken -Resource 'graph' -TenantId $TenantId -ClientId $ClientId -CertThumbprint $CertThumbprint -Force; $out.signedIn = [bool]"$tok".Trim() }
+    $credArg = if ("$KeyVaultCertificateId".Trim()) { @{ KeyVaultCertificateId = "$KeyVaultCertificateId".Trim() } } else { @{ CertThumbprint = $CertThumbprint } }
+    try { $tok = Get-PimRestToken -Resource 'graph' -TenantId $TenantId -ClientId $ClientId @credArg -Force; $out.signedIn = [bool]"$tok".Trim() }
     catch { $out.error = "$($_.Exception.Message)"; return $out }
     if (-not $out.signedIn -or -not "$GraphProbePath".Trim()) { return $out }
     try {

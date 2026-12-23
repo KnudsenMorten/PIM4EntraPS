@@ -1254,6 +1254,7 @@ function Get-PimAlertEventClass {
         'break-glass'       { return 'warning' }       # the emergency override is in use
         'sign-in-proof'     { return 'warning' }       # a change without a sign-in proof (its sender says Information on observe)
         'engine-failure'    { return 'warning' }       # a run problem that is not itself a failure (throttled streak)
+        'setting-change'    { return 'warning' }       # a protection setting was changed: a SuperAdmin checks it was intended
     }
     return 'warning'
 }
@@ -1321,6 +1322,8 @@ function Get-PimMailSeverityCatalog {
         [pscustomobject]@{ kind = 'owner-review';        source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'the owner confirms their people' }
         [pscustomobject]@{ kind = 'autoextend-report';   source = 'alert'; severity = 'Information';   old = 'Warning';       rule = 'permissions will be extended by themselves; nothing to do' }
         [pscustomobject]@{ kind = 'mail-test';           source = 'alert'; severity = 'Information';   old = 'Information';   rule = 'a test mail' }
+        # 3.1.108: a governed protection setting was changed (the Settings page / the break-glass list) -- the SuperAdmins check it
+        [pscustomobject]@{ kind = 'setting-change';      source = 'alert'; severity = 'Warning';       old = 'Warning';       rule = 'a protection setting was changed: a SuperAdmin checks the change was intended (it is in the audit trail)' }
         # 3.1.31 (SUPPORT-DIRECT-GRANT-1): the admin mail for a change Invardia support made or proposed on a ticket
         # (tools\pim-manager\_appapi.ps1, Support route /api/support/change) -- raised since 3.1.31, never catalogued
         [pscustomobject]@{ kind = 'support-change';      source = 'alert'; severity = 'By status';     old = 'By status';     rule = 'a change support made on a ticket = Warning (the admins check it was asked for); a change waiting for the install''s approval (SupportFixMode = approve) = Action needed' }

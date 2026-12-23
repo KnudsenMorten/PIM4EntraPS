@@ -46,6 +46,8 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 # PIM 100.156 B: the access catalog decides each principal's roles (Get-PimSqlComponentAccess) -- loaded BEFORE the plan.
 . (Join-Path $solRoot 'engine/_shared/PIM-InstallNames.ps1')
 . (Join-Path $solRoot 'engine/_shared/PIM-SqlAccess.ps1')
+# DATA-PIM-001: Manager access is a row in pim.AccessGrant, written only through pim.usp_AccessGrantSet (the first-SuperAdmin seed)
+. (Join-Path $solRoot 'engine/_shared/PIM-AccessGrant.ps1')
 # DBINIT-STEP-FILTER (framework 8.18 amended; PIM 3.0.51): the step filter's rules live beside the schema quiesce they extend,
 # and the "no open Support session before a re-sign" read is the support-access module's own state read.
 . (Join-Path $solRoot 'engine/_shared/PIM-SchemaQuiesce.ps1')
@@ -566,62 +568,34 @@ try {
     # 🔴 THE ONE WHERE "NOT APPLIED" MEANS NOBODY CAN ADMINISTER ANYTHING. Set-PimManagerAccess
     # writes pim.Settings['ManagerAccess'] from the DEPLOY HOST, which a private store has no route
     # from -- the fourth thing in this deploy to need moving inside, after the users, the schema and
-    # the feature gates. Without it the Manager falls back to env vars and the named SuperAdmins
-    # simply are not SuperAdmins.
+    # the feature gates. Without it the named SuperAdmins simply are not SuperAdmins (DATA-PIM-001: the
+    # grants are rows in pim.AccessGrant by object id; there is no environment fallback).
     if (-not $failed -and "$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim()) {
         Step 'manager access'
         try {
             $incoming = @("$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim() | ConvertFrom-Json)
-            # 🔒 MERGE, and a read failure FAILS rather than being read as "nothing stored" -- the
-            # host-side script refuses for the same reason ("refusing to overwrite an unread access
-            # model"), and overwriting an operator's access model is not recoverable from here.
-            $stored = @()
-            $all = Get-PimAllSqlSettings -ConnectionString $cs
-            if ($all -and $all.ContainsKey('ManagerAccess')) {
-                $cur = $all['ManagerAccess']
-                if ($cur -is [string]) { $cur = $cur | ConvertFrom-Json }
-                if ($cur) { $stored = @(if ($cur.PSObject.Properties['managerAccess']) { $cur.managerAccess } else { $cur }) }
+            # DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a): every entry becomes ONE grant in pim.AccessGrant, through the
+            # procedure (audited; the last-SuperAdmin guard inside it), by OBJECT ID + this job's own tenant. An entry WITHOUT an
+            # object id is refused -- a name never authorises -- and fails the step (nobody is silently left out).
+            $jobTok = "$(Get-PimRestToken -Resource 'https://database.windows.net/')".Trim()
+            $jobTid = ''; if (Get-Command ConvertFrom-PimFirstAdminJwtPayload -ErrorAction SilentlyContinue) { $jobTid = "$((ConvertFrom-PimFirstAdminJwtPayload -Token $jobTok).tid)".Trim() }
+            if (-not (Test-PimAccessGrantGuid $jobTid)) { throw 'this job''s own tenant id could not be read from its token -- nothing written' }
+            $ordered = @(@($incoming) | Where-Object { $_ } | Sort-Object { -(Get-PimAccessGrantRoleRank "$($_.role)") })
+            foreach ($i in $ordered) {
+                $iid = "$($i.identity)".Trim(); $ioid = "$($i.objectId)".Trim(); $irole = "$($i.role)".Trim()
+                if (-not (Test-PimAccessGrantGuid $ioid)) { Say "access entry '$iid' NOT granted: it carries no Entra object id (a name never authorises)" 'Red'; $failed++; continue }
+                $w = Invoke-PimAccessGrantChange -ConnectionString $cs -Action 'set' -ObjectId $ioid -TenantId $jobTid -Role $irole -DisplayName $iid `
+                         -GrantedBy 'job:dbinit (deploy input)' -Reason 'PIM_DBINIT_MANAGER_ACCESS' -Actor 'job:dbinit' -ActorSource 'job'
+                if (-not $w.ok) { Say "access entry '$iid' NOT granted: $($w.error)" 'Red'; $failed++ }
             }
-            $byId = [ordered]@{}
-            foreach ($s in @($stored))   { if ("$($s.identity)".Trim()) { $byId["$($s.identity)".ToLowerInvariant()] = $s } }
-            foreach ($i in @($incoming)) {
-                if (-not "$($i.identity)".Trim()) { continue }
-                $ik = "$($i.identity)".ToLowerInvariant()
-                $ne = [ordered]@{ identity = "$($i.identity)".Trim(); role = "$($i.role)".Trim() }
-                # SEC-90: keep the Entra object id the Manager bound to this identity (never one from the deploy input)
-                if ($byId.Contains($ik)) { $so = "$($byId[$ik].objectId)".Trim(); if ($so -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $ne['objectId'] = $so.ToLowerInvariant() } }
-                $byId[$ik] = $ne
-            }
-            $final = @($byId.Values)
-
-            # 🔴 NEVER LEAVE THE MODEL WITH NO SUPERADMIN -- the same refusal the host-side script
-            # makes. That locks every human out of the tool that manages privileged access, and from
-            # in here there is no operator to notice.
-            $supers = @($final | Where-Object { "$($_.role)" -eq 'SuperAdmin' })
-            if (-not $supers.Count) {
-                Say 'the resulting access model has NO SuperAdmin -- refusing to write it.' 'Red'; $failed++
-            } else {
-                Set-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess' -Value ([ordered]@{ managerAccess = $final })
-                # Read back: an access model that did not land is a Manager nobody can administer.
-                $back = @()
-                $b2 = Get-PimAllSqlSettings -ConnectionString $cs
-                if ($b2 -and $b2.ContainsKey('ManagerAccess')) {
-                    $bm = $b2['ManagerAccess']
-                    if ($bm -is [string]) { $bm = $bm | ConvertFrom-Json }
-                    if ($bm) { $back = @(if ($bm.PSObject.Properties['managerAccess']) { $bm.managerAccess } else { $bm }) }
-                }
-                $missing = @(@($incoming) | Where-Object { $w = "$($_.identity)".ToLowerInvariant(); -not @($back | Where-Object { "$($_.identity)".ToLowerInvariant() -eq $w }).Count })
-                if (@($missing).Count) {
-                    Say "access entries did NOT land: $((@($missing) | ForEach-Object { $_.identity }) -join ', ')" 'Red'; $failed++
-                } else {
-                    Say ("access verified: $(@($back).Count) entr(y/ies), $(@($back | Where-Object { "$($_.role)" -eq 'SuperAdmin' }).Count) SuperAdmin") 'Green'
-                }
-            }
+            $cnt = Get-PimAccessGrantCounts -ConnectionString $cs
+            if (-not $cnt.ok) { Say "access NOT verified: the access table could not be read back ($($cnt.error))" 'Red'; $failed++ }
+            elseif ([int]$cnt.SuperAdmin -lt 1) { Say 'the access table holds NO SuperAdmin after the step -- nobody can administer this environment' 'Red'; $failed++ }
+            else { Say ("access verified: $($cnt.total) grant(s), $($cnt.SuperAdmin) SuperAdmin (pim.AccessGrant)") 'Green' }
         } catch {
             Say "FAILED manager access: $($_.Exception.Message)" 'Red'; $failed++
         }
-    }
-    # ---- FIRST SUPERADMIN (FIRST-SUPERADMIN-1, Invardia approved 2026-11-20) -------------------------------------------
+    }    # ---- FIRST SUPERADMIN (FIRST-SUPERADMIN-1, Invardia approved 2026-11-20) -------------------------------------------
     # The installer wrote ONE secret 'pim-first-superadmin' in the install's own vault (PIM_KeyVaultId) and gave THIS job's
     # identity Key Vault Secrets Officer on that one secret. Read it, check it (own tenant from this identity's own token,
     # not expired, the oid a GUID), seed ManagerAccess ONLY when it holds no SuperAdmin (never overwritten), DELETE the
@@ -655,8 +629,19 @@ try {
             }
             $fa = Invoke-PimFirstAdminSeedJob -TenantId $faTid `
                       -KvGet { param($n) & $faKv 'GET' $n } -KvDelete { param($n) & $faKv 'DELETE' $n } `
-                      -ReadAccess { Get-PimSqlSettingRaw -ConnectionString $cs -Name 'ManagerAccess' } `
-                      -WriteAccess { param($v) Set-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess' -ValueJson (ConvertTo-Json -InputObject $v -Depth 8 -Compress) } `
+                      -ReadAccess {
+                          # DATA-PIM-001: the active grants of pim.AccessGrant (THROWS when unreadable -- never read as "empty")
+                          $faAll = Get-PimAccessGrantAll -ConnectionString $cs -ActiveOnly
+                          if (-not $faAll.ok) { throw "the access table could not be read: $($faAll.error)" }
+                          [pscustomobject]@{ managerAccess = @($faAll.rows | ForEach-Object { $fe = ConvertTo-PimAccessGrantEntry -Row $_; [pscustomobject]@{ identity = $fe.identity; role = $fe.role; objectId = $fe.objectId } }) }
+                      } `
+                      -WriteGrant {
+                          param($e)
+                          # ONE grant row through the procedure, GrantedBy 'first-install', in this job's OWN tenant (the token's tid)
+                          $fw = Invoke-PimAccessGrantChange -ConnectionString $cs -Action 'set' -ObjectId "$($e.objectId)" -TenantId $faTid -Role 'SuperAdmin' -DisplayName "$($e.identity)" `
+                                    -GrantedBy (Get-PimFirstAdminSeededBy) -Reason 'the first SuperAdmin' -Actor 'job:dbinit' -ActorSource 'job'
+                          if (-not $fw.ok) { throw "the first SuperAdmin grant was not written: $($fw.error)" }
+                      } `
                       -ReadRecord { Get-PimSqlSettingRaw -ConnectionString $cs -Name (Get-PimFirstAdminSettingName) } `
                       -WriteRecord { param($v) Set-PimSqlSetting -ConnectionString $cs -Name (Get-PimFirstAdminSettingName) -ValueJson (ConvertTo-Json -InputObject $v -Depth 6 -Compress) } `
                       -RemoveGrant $faUngrant

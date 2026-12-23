@@ -572,7 +572,9 @@ if ($plans.Contains('Account-Definitions-Admins') -and $plans['Account-Definitio
     $p = $plans['Account-Definitions-Admins']
     $prot = $null
     try {
-        $prot = Get-PimImportProtectedAdmins -ManagerAccess (Get-PimSqlSetting -ConnectionString $ConnectionString -Name 'ManagerAccess') `
+        # DATA-PIM-001: the SuperAdmins are the active grants of pim.AccessGrant (a failed read refuses the admins entity)
+        if (-not (Get-Command Get-PimAccessGrantModel -ErrorAction SilentlyContinue)) { . (Join-Path $shared 'PIM-AccessGrant.ps1') }
+        $prot = Get-PimImportProtectedAdmins -ManagerAccess (Get-PimAccessGrantModel -ConnectionString $ConnectionString) `
                                              -BreakGlass (Get-PimSqlSetting -ConnectionString $ConnectionString -Name 'BreakGlassAccounts')
     } catch {
         throw ("Migrate-PimToSql: could not read who the Manager SuperAdmins / break-glass accounts are ({0}) -- REFUSING to import admins, so an import can never remove the accounts that sign in. Nothing was written." -f $_.Exception.Message)

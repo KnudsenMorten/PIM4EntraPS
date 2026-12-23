@@ -817,7 +817,9 @@ function Get-PimRestToken {
     [string]$Resource = 'graph',
     [string]$TenantId,[string]$ClientId,[string]$ClientSecret,
     [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,[string]$CertThumbprint,
-    [switch]$UseManagedIdentity,[switch]$Interactive,[switch]$Force
+    [switch]$UseManagedIdentity,[switch]$Interactive,[switch]$Force,
+    # DATA-PIM-008: a Key Vault certificate (non-exportable key); the assertion is signed by Key Vault (PIM-KeyVaultCert.ps1)
+    [string]$KeyVaultCertificateId
   )
   $aud = Resolve-PimRestResource -Resource $Resource
 
@@ -835,6 +837,13 @@ function Get-PimRestToken {
   # PIM4EntraPS-Engine cert in LocalMachine\My / CurrentUser\My.
   $thumb  = if ($CertThumbprint) { $CertThumbprint } elseif ($global:PIM_CertThumbprint) { $global:PIM_CertThumbprint } elseif ($env:PIM_CERT_THUMBPRINT) { $env:PIM_CERT_THUMBPRINT } else { $null }
   $cert   = if ($Certificate) { $Certificate } else { Resolve-PimCertificate -Thumbprint $thumb }
+  # DATA-PIM-008: the deploy identity's certificate may live in Key Vault (its key never on this host). Named explicitly
+  # (-KeyVaultCertificateId, or the setup session's global when no other credential was named), or found BY THUMBPRINT when
+  # the store does not hold that certificate but the setup layer registered it as a Key Vault one (ids only, no key material).
+  $kvc = ''
+  if ("$KeyVaultCertificateId".Trim()) { $kvc = "$KeyVaultCertificateId".Trim() }
+  elseif (-not "$sec".Trim() -and -not $cert -and -not "$CertThumbprint".Trim() -and "$($global:PIM_KeyVaultCertificateId)".Trim()) { $kvc = "$($global:PIM_KeyVaultCertificateId)".Trim() }
+  elseif (-not "$sec".Trim() -and -not $cert -and "$thumb".Trim() -and (Get-Command Resolve-PimKvCertificateForThumbprint -ErrorAction SilentlyContinue)) { $kvc = Resolve-PimKvCertificateForThumbprint -Thumbprint $thumb }
 
   # 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1 -- the runtime REFUSES a client secret. Only the Invardia Support app's setup
   # sign-in may use one (Test-PimClientSecretAllowed). Refused before the cache, so a token a setup session cached
@@ -854,7 +863,7 @@ function Get-PimRestToken {
   # HONOUR the request, not the absence of one. Reading $cert here is exactly how a missing cert
   # became "no explicit identity was asked for" and slid onto the (since removed) ambient command-line fallback.
   $explicitIdentity = [bool]("$tenant".Trim()) -and [bool]("$cid".Trim()) -and
-                      ([bool]("$sec".Trim()) -or [bool]("$thumb".Trim()) -or [bool]$Certificate)
+                      ([bool]("$sec".Trim()) -or [bool]("$thumb".Trim()) -or [bool]$Certificate -or [bool]$kvc)
 
   # BUG-22 (2026-08-06): this cache was keyed by the AUDIENCE ALONE -- no tenant, no client
   # id. In any process that touches TWO tenants, the second one silently reused the first
@@ -874,6 +883,7 @@ function Get-PimRestToken {
           elseif ($UseManagedIdentity -or $global:PIM_UseManagedIdentity -or ($env:IDENTITY_ENDPOINT -and -not $cid)) { 'mi' }
           elseif ($sec) { 'secret' }
           elseif ($cert) { "cert:$thumb" }
+          elseif ($kvc) { "kvcert:$kvc" }
           elseif ($global:PIM_TokenProvider -is [scriptblock]) { 'signed-in' }
           else { 'unknown' }
   $key = ("$aud|$tenant|$cid|$mode").ToLowerInvariant()
@@ -915,6 +925,12 @@ function Get-PimRestToken {
       elseif ($tenant -and $cid -and $cert) {
         $res = Get-PimClientCertToken -TenantId $tenant -ClientId $cid -Certificate $cert -Audience $aud
       }
+      elseif ($tenant -and $cid -and $kvc) {
+        if (-not (Get-Command Get-PimClientKvCertToken -ErrorAction SilentlyContinue)) { throw "the Key Vault certificate '$kvc' was named, but PIM-KeyVaultCert.ps1 is not loaded in this process" }
+        # a VERSIONED KEY id (the MSP build's sign-only identity): one sign call, x5t from the thumbprint -- nothing read
+        if ((Test-PimKvSignKeyId -Id $kvc) -and "$thumb".Trim()) { $res = Get-PimClientKvKeyToken -TenantId $tenant -ClientId $cid -KeyId $kvc -Thumbprint $thumb -Audience $aud }
+        else { $res = Get-PimClientKvCertToken -TenantId $tenant -ClientId $cid -CertificateId $kvc -Audience $aud }
+      }
     } catch {
       # 🔴 SEC-12: KEEP the reason. This was Write-Verbose only, so the one fact that explained
       # everything downstream was discarded at the moment it was known.
@@ -946,7 +962,8 @@ function Get-PimRestToken {
   # configured SPN never got a turn") and left the command-line branch here standing (removed since, REQ 100.42).
   # =====================================================================================
   if (-not $res -and $explicitIdentity) {
-    $why = if ("$thumb".Trim() -and -not $cert) {
+    $why = if ($kvc -and $primaryErr) { "Key Vault certificate '$kvc': $primaryErr" }
+           elseif ("$thumb".Trim() -and -not $cert -and -not $kvc) {
              "certificate '$thumb' was not found in CurrentUser\My or LocalMachine\My, or has no usable private key"
            } elseif ($primaryErr) { $primaryErr } else { 'the credential was not accepted' }
     throw ("PIM-Rest: REFUSING to fall back to an ambient identity for '$Resource'. " +
@@ -965,9 +982,10 @@ function Get-PimRestToken {
   # from it first, so no grandchild process opens a silent browser sign-in.
   # 8.13: either shape is read -- the build's own (audience -> token string) or the bootstrap's (audience -> {access_token,
   # expires_on}) -- and a token whose tid is not the requested tenant is never returned (SEC-12).
-  if (-not $res -and "$env:PIM_HANDOFF_TOKENS".Trim() -and -not $explicitIdentity) {
+  $hoRaw = "$env:PIM_HANDOFF_TOKENS"   # read ONCE (DATA-IN-SQL-1 counts environment reads)
+  if (-not $res -and $hoRaw.Trim() -and -not $explicitIdentity) {
     try {
-      $ho = "$env:PIM_HANDOFF_TOKENS" | ConvertFrom-Json
+      $ho = $hoRaw | ConvertFrom-Json
       foreach ($pp in $ho.PSObject.Properties) {
         if ("$($pp.Name)".TrimEnd('/').ToLowerInvariant() -eq "$aud".TrimEnd('/').ToLowerInvariant()) {
           $hv = if ($pp.Value -is [string]) { "$($pp.Value)" } elseif ($pp.Value -and $pp.Value.PSObject.Properties['access_token']) { "$($pp.Value.access_token)" } else { '' }
@@ -1972,15 +1990,15 @@ function Test-PimAdminMailboxForwardingEnabled {
     Opt-in gate for setting Exchange mailbox forwarding on admin accounts. DEFAULT OFF, so rolling an
     image changes nothing until an operator turns it on: it needs an Exchange app permission
     (Exchange.ManageAsApp + an EXO role) whose grant model is still unresolved (§65.11).
-    $global:PIM_AdminMailboxForwarding first, then $env:PIM_AdminMailboxForwarding (SEC-07 order,
-    so a container-app setting is honoured). Only an explicit true/1/yes enables it.
+    The feature setting AdminMailboxForwarding (process variable -> pim.Settings; DATA-PIM-002: never the
+    environment). Only an explicit true/1/yes enables it.
   #>
   [CmdletBinding()]
   param([object]$Override = $null)
   $v = if ($null -ne $Override) { $Override }
-       elseif (Get-Command Get-PimFeatureSetting -ErrorAction SilentlyContinue) { Get-PimFeatureSetting -Name 'AdminMailboxForwarding' }   # PIM 100.121: process -> environment -> store -> off
+       elseif (Get-Command Get-PimFeatureSetting -ErrorAction SilentlyContinue) { Get-PimFeatureSetting -Name 'AdminMailboxForwarding' }   # PIM 100.121 / DATA-PIM-002: process -> store -> off
        elseif ($null -ne $global:PIM_AdminMailboxForwarding -and "$($global:PIM_AdminMailboxForwarding)".Trim()) { $global:PIM_AdminMailboxForwarding }
-       else { $env:PIM_AdminMailboxForwarding }
+       else { $null }   # DATA-PIM-002: never the environment
   return ("$v".Trim() -match '(?i)^(true|1|yes|on)$')
 }
 

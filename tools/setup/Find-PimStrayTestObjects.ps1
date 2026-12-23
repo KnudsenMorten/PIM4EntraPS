@@ -40,13 +40,20 @@
   .\Find-PimStrayTestObjects.ps1 -FailIfFound       # for the scheduled/CI run
 
 .NOTES
+    PERMISSIONS AND CHANGES (from Find-PimStrayTestObjects.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Find-PimStrayTestObjects/)
+    The person running it needs:
+      - A Microsoft Graph identity already connected in this PowerShell session (PIM's REST context: tenant, application + certificate, or interactive) with Group.Read.All, AdministrativeUnit.Read.All, RoleManagement.Read.Directory and GroupMember.Read.All -- or a Global Reader / Directory Readers user [other, the tenant] -- Lists marker-prefixed groups and administrative units, the directory role assignments, and the members and owners of each group. Read-only; with no tenant context the script scans nothing and says so.
+    What it creates, changes or grants:
+      nothing (read-only)
+    -WhatIf: The script is read-only, so -WhatIf changes nothing about the run: it prints 'What if: this script is read-only ...' and then the same report.
+    Undo: Nothing to undo -- the script changes nothing.
   READ-ONLY BY CONSTRUCTION -- it issues GETs only. Cleanup is a separate, deliberate act:
   tests\live\Manage-PimCoreEngineTest.ps1 -Cleanup. Detection and deletion are kept apart on
   purpose: a sweep that could delete would eventually be run by someone who meant only to look.
   -WhatIf is accepted (12.7) and changes nothing: the run is read-only either way.
 
 .LINK
-  https://invardia.com/docs/pim/scripts/Find-PimStrayTestObjects/
+    https://invardia.com/docs/pim/scripts/Find-PimStrayTestObjects/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(

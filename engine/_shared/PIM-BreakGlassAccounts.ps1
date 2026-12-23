@@ -13,7 +13,7 @@
   --------------
   * The list is pim.Settings['BreakGlassAccounts'] -- a JSON ARRAY of UPNs and/or object ids. Both
     containers read the same row, so a change takes effect on both without touching either app.
-  * The legacy global/env value is UNIONED in, so nothing configured today is lost when this ships.
+  * The legacy in-process global is UNIONED in. The env value is no longer read (DATA-PIM-003): the updater imports it once.
   * This file is the ONE definition of Get-PimBreakGlassIdentifiers / Test-PimRowIsBreakGlass. The
     engine files dot-source it instead of defining their own.
 
@@ -77,17 +77,13 @@ function ConvertTo-PimBreakGlassList {
 }
 
 function Get-PimBreakGlassLegacyAccounts {
-    # The pre-IMP-39 sources, unchanged: $global:PIM_BreakGlassAccounts, then env PIM_BREAKGLASS_ACCOUNTS
-    # (SEC-07: through the one safety-knob reader when it is loaded).
+    # The pre-IMP-39 in-process source: $global:PIM_BreakGlassAccounts only (a test, an in-process caller).
+    # DATA-PIM-003 (framework DATA-IN-SQL-1, 2026-12-22): the environment (PIM_BREAKGLASS_ACCOUNTS) is NO LONGER read --
+    # an env value set in production is ignored. The updater imports a list that was set only in an environment into
+    # pim.Settings['BreakGlassAccounts'] ONCE (Import-PimBreakGlassFromEnvironment, audited), so nothing protected today
+    # is lost; the stored list is the one place, with its maker-checker and its audit.
     [CmdletBinding()] param()
-    $raw = $null
-    if (Get-Command Get-PimSafetyKnob -ErrorAction SilentlyContinue) {
-        $raw = Get-PimSafetyKnob -Name 'PIM_BreakGlassAccounts' -EnvName 'PIM_BREAKGLASS_ACCOUNTS'
-    } else {
-        # Same precedence as Get-PimSafetyKnob (global, then env), for a host that loaded only this file.
-        $raw = Get-Variable -Name 'PIM_BreakGlassAccounts' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-        if (-not $raw -and "$env:PIM_BREAKGLASS_ACCOUNTS") { $raw = "$env:PIM_BREAKGLASS_ACCOUNTS" }
-    }
+    $raw = Get-Variable -Name 'PIM_BreakGlassAccounts' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     return @(ConvertTo-PimBreakGlassList -Value $raw)
 }
 
@@ -124,7 +120,7 @@ function Get-PimBreakGlassAccountStatus {
       The full read verdict. Never throws. Returns:
         accounts        union of store + legacy (what the guards protect)
         storeAccounts   the SQL row only (what an editor shows and saves)
-        legacyAccounts  global/env only (shown so an operator can move them into SQL)
+        legacyAccounts  the in-process global only (shown so an operator can move them into SQL; never the environment)
         storeConfigured is a SQL store expected in this process
         storeOk         the SQL row was read (absent row = ok, empty)
         error           why not, when storeOk is $false
@@ -299,4 +295,45 @@ function Test-PimRowIsBreakGlass {
     }
     foreach ($c in $cand) { if ($Identifiers -contains $c) { return $true } }
     return $false
+}
+
+function Import-PimBreakGlassFromEnvironment {
+    <#
+      DATA-PIM-003 / DATA-IN-SQL-1 point 3 -- run by the updater. The list that was set ONLY in an environment
+      (PIM_BREAKGLASS_ACCOUNTS on the Manager app or a job) is added to pim.Settings['BreakGlassAccounts'] ONCE: every entry
+      not yet in the stored list is added (never one removed), written through Set-PimBreakGlassAccountList (audited, a
+      compare-and-set on the list), read back and compared, and recorded in the marker pim.Settings 'EnvImportDone' -- so
+      an entry a SuperAdmin later removes on purpose is never added back. The environment value is ignored from then on.
+      -Sources as Import-PimGovernedSettingsFromEnvironment. NEVER throws. Returns @{ ok; imported; added[]; line }.
+    #>
+    param([object[]]$Sources = @(), [Parameter(Mandatory)][string]$ConnectionString)
+    $envName = 'PIM_BREAKGLASS_ACCOUNTS'
+    $res = [ordered]@{ ok = $true; imported = $false; added = @(); line = '' }
+    try {
+        $hit = Get-PimEnvImportSourceValue -Sources $Sources -Name $envName
+        if (-not $hit.found) { return [pscustomobject]$res }
+        $mk = Read-PimEnvImportMarker -ConnectionString $ConnectionString
+        if ($mk.ContainsKey($envName)) { return [pscustomobject]$res }   # imported before: the stored list decides
+        $s = Get-PimBreakGlassAccountStatus -ConnectionString $ConnectionString -NoCache
+        if (-not $s.storeOk) { throw "the stored list cannot be read: $($s.error)" }
+        $have = @($s.storeAccounts)
+        $envList = @(@(ConvertTo-PimBreakGlassList -Value $hit.value) | Where-Object { Test-PimBreakGlassAccountEntry -Value "$_" })
+        $add = @($envList | Where-Object { $have -notcontains $_ })
+        if ($add.Count) {
+            $next = @($have) + @($add)
+            [void](Set-PimBreakGlassAccountList -ConnectionString $ConnectionString -Accounts $next -Actor 'system:updater' -ActorSource 'env-import' `
+                       -AuditDetail @{ reason = "one-time import of $envName from $($hit.source) (settings live in the database)" } -ExpectedSnapshotHash (Get-PimBreakGlassListHash -Accounts $have))
+            $back = @((Get-PimBreakGlassAccountStatus -ConnectionString $ConnectionString -NoCache).storeAccounts)
+            $miss = @($next | Where-Object { $back -notcontains $_ })
+            if ($miss.Count) { $res.ok = $false; $res.line = "break-glass: the import of $envName read back WITHOUT $($miss -join ', ') -- the next run tries again"; return [pscustomobject]$res }
+            $res.imported = $true; $res.added = @($add)
+        }
+        Add-PimEnvImportMarker -ConnectionString $ConnectionString -Names @($envName)
+        $res.line = ("break-glass: {0} from {1} imported into the stored list once ({2}), audited; the environment value is ignored from now on{3}" -f $envName, $hit.source,
+            $(if ($add.Count) { "added $($add.Count): $($add -join ', ')" } else { 'every entry was already in the list' }),
+            $(if (@($hit.others).Count) { "; NOTE: $(@($hit.others) -join ', ') held another list" } else { '' }))
+    } catch {
+        $res.ok = $false; $res.line = "break-glass: $envName was NOT imported ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next run tries again"
+    }
+    return [pscustomobject]$res
 }

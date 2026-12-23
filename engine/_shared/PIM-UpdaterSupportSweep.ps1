@@ -103,7 +103,7 @@ function Invoke-PimUpdaterSupportSweep {
                 if ($Audit) {
                     $rec = [pscustomobject][ordered]@{ action = 'support.access.revoke'; target = "database user [$($f.userName)]"; source = 'updater'; role = "$($f.role)"; grantId = "$($f.grantId)"
                         expiresUtc = "$($f.expiresUtc)"; preExisting = $null; roleRemoved = $false; sessionsEnded = [int]$a.sessionsEnded; result = 'failed'; detail = "$($f.error)" }
-                    try { & $Audit $rec } catch { }
+                    try { & $Audit $rec } catch { $probs.Add("the audit record of the failed revoke of $($f.role) for database user [$($f.userName)] could not be written") }
                 }
                 $probs.Add("$($f.role) of database user [$($f.userName)] (end $($f.expiresUtc)) could NOT be taken back ($($f.error)) -- the access is still in place")
             }

@@ -26,12 +26,26 @@
   reproducible without state.
 
 .NOTES
+    PERMISSIONS AND CHANGES (from New-PimHostingPrerequisites.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/New-PimHostingPrerequisites/)
+    The person running it needs:
+      - Owner, or Contributor + User Access Administrator [azureRbac, the PIM subscription] -- Registers resource providers, creates the resource group and everything in it, and grants the image-pull identity AcrPull on the registry. Signed in through the browser or the Invardia Support app session (-UseSignedInAccount; no Azure CLI, no modules).
+      - Privileged Role Administrator [entraRole, the tenant] -- Creates the role-assignable SQL admin group (grp-pim-sql-admins) and adds its members.
+    What it creates, changes or grants:
+      - update resource provider registrations: Microsoft.App, Microsoft.ContainerRegistry, Microsoft.OperationalInsights, Microsoft.Network, Microsoft.Sql, Microsoft.Storage, Microsoft.KeyVault, Microsoft.ManagedIdentity, Microsoft.Insights (Azure (subscription)) @ the subscription -- A fresh subscription refuses the creates without them. Undo: Not needed (a registration costs nothing); unregister in the portal if required.
+      - create the resource group, the VNet and the Container Apps subnet (delegated to Microsoft.App/environments), the Log Analytics workspace and the container registry (find-or-create; an existing registry is upgraded to the requested SKU, never downgraded) (Azure (the PIM resource group)) @ the resource group (-ResourceGroupName) -- Everything the container deploy assumes exists. Undo: Delete the resources (or the resource group) -- only when the environment is removed.
+      - create with -AcrPublicAccess false / -SqlPrivateEndpoint: the private-endpoint subnet, the registry's and SQL server's private endpoints, the privatelink.azurecr.io / privatelink.database.windows.net zones linked to the VNet, and the registry build pool (-AcrAgentPoolName) (Azure (private networking)) @ the resource group or -PrivateDnsResourceGroup (same subscription) -- A private registry and database are reachable only through private endpoints; the build pool builds images inside the VNet. Undo: Delete the private endpoints, zones and build pool.
+      - create with -InternalRanges and -FirewallIp, in a network the installation made: route table rt-pim (one route per range, next hop VirtualAppliance -> the firewall, BGP route propagation off) attached to the apps subnet (its other settings kept), and the two answers as tags on the resource group (pim-return-ranges, pim-return-firewall) so the nightly updater can report a missing route (Azure (network)) @ the resource group and the apps subnet -- Behind a hub firewall the replies to your network must go back through the firewall, or they time out. Undo: Detach the route table from the subnet, delete rt-pim and remove the two tags.
+      - grant the image-pull identity id-pim-pull (created; an existing installation keeps its id-pim-<token>) gets AcrPull on the registry, its only right; with private SQL the SQL setup identity id-pim-sqlsetup is created (an existing installation keeps its id-pim-sql-<token>) (Azure (identities)): AcrPull @ the container registry -- The Container Apps pull images with this identity; no registry password is kept. Undo: Remove the role assignment and the identity.
+      - create the SQL server (Entra-only authentication, TLS 1.2) and the database PimPlatform (S0 minimum), the connection policy (-SqlConnectionPolicy), the AllowAzureServices rule only when no subnet path exists, and the temporary AllowSetupHost rule for this host (Azure SQL) @ the resource group -- The PIM store. The setup-host rule is the setup window; Invoke-PimDeployAll removes it at the end of its run. Undo: Delete the AllowSetupHost rule when done (standalone run); the server and database hold the data and are never removed by PIM.
+      - grant the SQL server's Entra admin converges on the role-assignable group grp-pim-sql-admins; members: the environment identities, the SQL identity and the person or identity that runs the deploy; PIM Manager never makes the Invardia Support app a member, also not during an install that you let the Support app run (Entra ID): SQL Entra admin (through the group membership) @ the SQL server -- One admin model for public and private SQL; nobody loses access when the admin moves. Undo: Remove members from the group, or set another Entra admin on the SQL server.
+    -WhatIf: Checks the names, the address plan and the options from the parameters, prints the summary (subscription, location, VNet / subnet, registry / workspace) and one 'What if: would ...' line per step (providers, resource group, VNet, Log Analytics, registry, private endpoints, pull identity with AcrPull, SQL server and database, SQL admin group), then 'RESULT: WHAT-IF'. Nothing is signed in to and nothing is created.
+    Undo: The resources are find-or-create and hold the environment; remove them only together with the environment (delete the resource group, the SQL admin group and the sign-in app registration). After a standalone run, delete the temporary AllowSetupHost SQL firewall rule once the deploy's SQL steps are done.
   Idempotent: every step is find-or-create and safe to re-run.
   -WhatIf: the names, address plan and options are checked and the plan printed; nothing is signed in to and nothing
   is created.
 
 .LINK
-  https://invardia.com/docs/pim/scripts/New-PimHostingPrerequisites/
+    https://invardia.com/docs/pim/scripts/New-PimHostingPrerequisites/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -53,7 +67,9 @@ param(
     # because this script previously made secret auth structurally mandatory and so could not be
     # pointed at a production tenant at all without breaking that rule.
     [string]$AdminSecret,
-    [string]$AdminCertPem,                         # PEM (key+cert) that `az login --certificate` wants
+    [string]$AdminCertPem,                         # PEM of -AdminAppId (only its CERTIFICATE is read; the key is in the store)
+    # DATA-PIM-008 (a): the deploy identity's Key Vault certificate id (non-exportable key; Key Vault signs the assertion)
+    [string]$AdminKeyVaultCertId,
     [string]$Location    = 'swedencentral',        # westeurope/northeurope refuse new resources on FRESH subs
     # 🔴 §52.18 -- S0, NOT Basic. Basic caps the database at 300 CONCURRENT SESSIONS and 5 DTU, and
     # a live environment reaches that: the deploy steps, the Manager, the tick job and an operator's
@@ -350,7 +366,7 @@ if ($WhatIfPreference) {
 
 $signedIn = $null
 if ($UseSignedInAccount) {
-    if ("$AdminAppId".Trim() -or $AdminSecret -or $AdminCertPem) { throw '-UseSignedInAccount cannot be combined with -AdminAppId / -AdminSecret / -AdminCertPem -- pick ONE identity.' }
+    if ("$AdminAppId".Trim() -or $AdminSecret -or $AdminCertPem -or "$AdminKeyVaultCertId".Trim()) { throw '-UseSignedInAccount cannot be combined with -AdminAppId / -AdminSecret / -AdminCertPem / -AdminKeyVaultCertId -- pick ONE identity.' }
     . (Join-Path $PSScriptRoot '_PimSignedIn.ps1')
     $signedIn = Get-PimSignedInIdentity -TenantId $TenantId -SubscriptionId $SubscriptionId
     if (-not $signedIn.ok) { throw "REFUSED: $($signedIn.reason)" }
@@ -358,7 +374,15 @@ if ($UseSignedInAccount) {
     # The person's own tokens, from PIM-Rest's client (browser sign-in where no session token exists). No app identity.
     [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId)
 } else {
-if (-not "$AdminAppId".Trim()) { throw 'give -AdminAppId with -AdminCertPem (or -AdminSecret), or -UseSignedInAccount.' }
+if (-not "$AdminAppId".Trim()) { throw 'give -AdminAppId with -AdminKeyVaultCertId or -AdminCertPem (or -AdminSecret), or -UseSignedInAccount.' }
+if ("$AdminKeyVaultCertId".Trim()) {
+    # DATA-PIM-008 (a): the Key Vault certificate -- no key on this host, Key Vault signs every assertion.
+    if ($AdminSecret -or $AdminCertPem) { throw 'pass ONE of -AdminKeyVaultCertId / -AdminCertPem / -AdminSecret, not several.' }
+    try {
+        Write-Host "  auth         : KEY VAULT CERTIFICATE ($AdminAppId)" -ForegroundColor DarkGray
+        [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId -ClientId $AdminAppId -KeyVaultCertificateId "$AdminKeyVaultCertId".Trim())
+    } catch { throw "sign-in failed for $AdminAppId in ${TenantId}: $($_.Exception.Message)" }
+} else {
 # No az profile, no token cache on disk: PIM-Rest mints every token in THIS process, so a permission granted between two
 # runs always takes effect on the next one (the stale-cached-token trap of the old az sign-in cannot happen here).
 # Exactly one credential. Refusing BOTH is not pedantry: silently preferring one would make a
@@ -375,6 +399,7 @@ try {
         [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId -ClientId $AdminAppId -ClientSecret $AdminSecret)
     }
 } catch { throw "sign-in failed for $AdminAppId in ${TenantId}: $($_.Exception.Message)" }
+}
 }
 # FAIL LOUDLY on a bad sign-in instead of running every step against nothing: the first token is minted HERE, and the
 # subscription must be visible to it (the REST equivalent of the old `az login` exit check + `az account set`).

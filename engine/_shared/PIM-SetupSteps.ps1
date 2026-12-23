@@ -7,6 +7,8 @@
     Shape (Invardia ignores unknown keys; at most 50 entries):
         setupSteps: [ { key; title; state = ok | missing | n/a | unknown; since; how = updater | support-app | customer;
                         checkedAt = <ISO UTC>; detail = <= 200 chars, no secrets } ]
+      + state = wider (RIGHTS-SCOPE-WIDER-1, Invardia wire PIM 3.1.108): key live-rights-wider-<n>, plus { identity = the resource name id-pim-<role>
+        always; role = the role definition GUID; heldScope; approvedScope = full ARM scope ids; principalId = optional GUID }
     RULES
       * one entry per one-time step (the step list below is THE list -- install-steps S1-S16);
       * the state comes from a REAL check: the updater reads its facts on every run (Get-PimSetupStepUpdaterFacts) and
@@ -99,7 +101,22 @@ function Get-PimSetupStepCatalog {
 }
 function Get-PimSetupStepMax { return 50 }
 function Get-PimSetupStepDetailMax { return 200 }
-function Get-PimSetupStepStateList { return @('ok', 'missing', 'n/a', 'unknown', 'waiting-customer') }
+function Get-PimSetupStepStateList { return @('ok', 'missing', 'n/a', 'unknown', 'waiting-customer', 'wider') }
+# RIGHTS-SCOPE-WIDER-1 wire (Invardia, PIM 3.1.108): a 'wider' entry carries exactly these four fields on top of the step fields
+function Get-PimSetupStepWiderFields { return @('identity', 'role', 'heldScope', 'approvedScope', 'principalId') }   # principalId optional
+function Test-PimSetupStepWiderValues {
+    # PURE. The wider fields as Invardia takes them: role = a role definition GUID (never a name); identity = ALWAYS the resource
+    # name id-pim-<role> (a GUID alone = identity-unknown, refused; never a rights-list key); principalId = optional, a GUID when
+    # present (compared, never used); heldScope / approvedScope = full ARM scope ids ('/'...).
+    param([AllowNull()][object]$Entry)
+    $guid = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+    if ("$(Get-PimSetupStepField $Entry 'role')" -notmatch $guid) { return $false }
+    if ("$(Get-PimSetupStepField $Entry 'identity')" -cnotmatch '^id-pim-[a-z0-9-]+$') { return $false }
+    $pr = Get-PimSetupStepField $Entry 'principalId'
+    if ($null -ne $pr -and "$pr" -notmatch $guid) { return $false }
+    foreach ($f in 'heldScope', 'approvedScope') { $s = "$(Get-PimSetupStepField $Entry $f)"; if (-not $s.StartsWith('/') -or $s -match '\s' -or $s.Length -gt 400) { return $false } }
+    return $true
+}
 function Test-PimSetupStepTicketId { <# PURE. A customer ticket id SUP-yyyy-nnnnn (framework WAITING-CUSTOMER, 2026-11-08). #> param([AllowNull()][string]$Id) return [bool]("$Id" -cmatch '^SUP-\d{4}-\d{5}$') }
 function Get-PimSetupStepHowList { return @('updater', 'support-app', 'customer') }
 function Get-PimSetupStepFreshDays { return 7 }
@@ -178,6 +195,9 @@ function Test-PimSetupStepEntry {
     $tk = Get-PimSetupStepField $Entry 'ticket'
     if ("$(Get-PimSetupStepField $Entry 'state')" -ceq 'waiting-customer') { if (-not (Test-PimSetupStepTicketId -Id "$tk")) { return $false } }
     elseif ($null -ne $tk) { return $false }
+    # 'wider' carries its fields, valid (Test-PimSetupStepWiderValues); any other state carries none of them
+    if ("$(Get-PimSetupStepField $Entry 'state')" -ceq 'wider') { if (-not (Test-PimSetupStepWiderValues -Entry $Entry)) { return $false } }
+    elseif (@(Get-PimSetupStepWiderFields | Where-Object { $null -ne (Get-PimSetupStepField $Entry $_) }).Count) { return $false }
     if ("$(Get-PimSetupStepField $Entry 'how')" -cnotin (Get-PimSetupStepHowList)) { return $false }
     if ("$(Get-PimSetupStepField $Entry 'since')" -notmatch '^\d{1,4}\.\d{1,6}\.\d{1,6}$') { return $false }
     if ("$(Get-PimSetupStepField $Entry 'checkedAt')" -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { return $false }
@@ -928,6 +948,24 @@ function New-PimSetupSteps {
         $e = [ordered]@{ key = "live-rights-$xr"; title = "Rights of the identity id-pim-$xr (live read)"; state = "$(Get-PimSetupStepField $x 'state')"; since = '3.1.99'; how = 'support-app'
                          checkedAt = (& $iso $upAt); detail = (ConvertTo-PimSetupStepDetail -Text "$(Get-PimSetupStepField $x 'detail')") }
         if (Test-PimSetupStepEntry -Entry $e) { $out.Add($e) }
+    }
+    # RIGHTS-SCOPE-WIDER-1 wire (Invardia, PIM 3.1.108): one entry per right an identity holds ABOVE its approved place, state
+    # 'wider' with { identity; role; heldScope; approvedScope } (the read of Read-PimLiveRights, carried in liveRights[].wider). The
+    # identities' own live-rights-<role> states above are unchanged. A row not in the exact shape is dropped (never half sent).
+    $wn = 0
+    foreach ($x in @($lrAll | Sort-Object { "$(Get-PimSetupStepField $_ 'role')" })) {
+        foreach ($w in @(Get-PimSetupStepField $x 'wider')) {
+            if ($null -eq $w -or $out.Count -ge (Get-PimSetupStepMax)) { continue }
+            if ("$(Get-PimSetupStepField $w 'state')" -cne 'wider') { continue }
+            $wn++
+            $e = [ordered]@{ key = "live-rights-wider-$wn"; title = 'A right held wider than approved (live read)'; state = 'wider'; since = '3.1.108'; how = 'support-app'
+                             checkedAt = (& $iso $upAt)
+                             detail = (ConvertTo-PimSetupStepDetail -Text "$(Get-PimSetupStepField $w 'identity') holds role $(Get-PimSetupStepField $w 'role') at $(Get-PimSetupStepField $w 'heldScope'); approved: $(Get-PimSetupStepField $w 'approvedScope'). Invardia support removes it.")
+                             identity = "$(Get-PimSetupStepField $w 'identity')"; role = "$(Get-PimSetupStepField $w 'role')"
+                             heldScope = "$(Get-PimSetupStepField $w 'heldScope')"; approvedScope = "$(Get-PimSetupStepField $w 'approvedScope')" }
+            if ("$(Get-PimSetupStepField $w 'principalId')".Trim()) { $e['principalId'] = "$(Get-PimSetupStepField $w 'principalId')".Trim() }
+            if (Test-PimSetupStepEntry -Entry $e) { $out.Add($e) } else { $wn-- }
+        }
     }
     return @($out.ToArray())
 }

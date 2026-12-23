@@ -64,15 +64,15 @@ if (-not (Get-Command Invoke-PimTapCreate -ErrorAction SilentlyContinue)) {
 }
 
 function Get-PimAdminLifecycleSetting {
-    # One reader for the lifecycle knobs: $global:PIM_<Name> -> $env:PIM_<Name> -> pim.Settings
+    # One reader for the lifecycle knobs: $global:PIM_<Name> (in-process) -> pim.Settings
     # (hydrated into $global:PIM_NamingConventions by Import-PimSettingsFromStore) -> default.
+    # DATA-PIM-002 (framework DATA-IN-SQL-1): the process environment is NOT read -- an env value set in production is
+    # ignored; the updater imports an env-only value into pim.Settings once (audited).
     # v1 read these from a *.custom.ps1 FILE. v2 has no files, so an opt-in a v1 customer relied on
     # must be settable where v2 keeps its configuration, or it silently stops applying on migration.
     param([Parameter(Mandatory)][string]$Name, $Default = $null)
     $g = Get-Variable -Name "PIM_$Name" -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     if ($null -ne $g -and "$g".Trim() -ne '') { return $g }
-    $e = [Environment]::GetEnvironmentVariable("PIM_$Name", 'Process')
-    if ($null -ne $e -and "$e".Trim() -ne '') { return $e }
     if ($global:PIM_NamingConventions -is [System.Collections.IDictionary] -and $global:PIM_NamingConventions.Contains($Name)) {
         $s = $global:PIM_NamingConventions[$Name]
         if ($null -ne $s -and "$s".Trim() -ne '') { return $s }
@@ -8691,7 +8691,11 @@ function New-PimAdminTapProvider {
                 Write-Warning "  [AdminTap] $upn -- a TAP WAS MINTED but its issuance could NOT be recorded; a later run could issue another. Check pim.Settings['AdminTapIssuance']."
             }
             Write-PimAdminLifecycleAudit -Action 'tap.create' -Target $upn -After @{ startDateTime = "$($tap.startDateTime)"; lifetimeInMinutes = "$($tap.lifetimeInMinutes)" }
-            # deliver the TAP by mail (best-effort) -- to the admin's manager
+            # deliver the TAP by mail -- to the admin's manager. R6-02 (review round 1): a mail that did not go out makes this
+            # item FAILED (thrown below, after the chat delivery was tried), so the run is not green and the failure is
+            # recorded and alerted like any other -- it used to be only a warning, with the item counted applied.
+            $__tapMailFail = ''
+            if (-not (Get-Command Send-PimNotifyMail -ErrorAction SilentlyContinue)) { $__tapMailFail = 'the mail library is not loaded in this run' }
             if (Get-Command Send-PimNotifyMail -ErrorAction SilentlyContinue) {
                 # $mgr is already resolved above -- the refuse-before-minting guard needs it BEFORE
                 # anything is created, so re-reading it here would be a second source of truth.
@@ -8728,6 +8732,7 @@ function New-PimAdminTapProvider {
                 if ("$($mailRes.sent)" -notmatch '(?i)true') {
                     $why = if ("$($mailRes.reason)".Trim()) { "$($mailRes.reason)" } else { 'the send threw' }
                     Write-Warning "  [AdminTap] $upn -- a TAP WAS MINTED but the mail to '$mgr' did NOT go out: $why. A live credential now exists that nobody received -- delete it, or re-issue from the Manager's Accounts & TAP tab once mail works."
+                    $__tapMailFail = $why
                 }
             }
             # #10: Teams / Slack as well, when a TAP delivery channel is configured (v1 11426-11452).
@@ -8739,6 +8744,11 @@ function New-PimAdminTapProvider {
             if (-not $__cs) { $__cs = [datetime]::UtcNow }
             if ($__cm -gt 0) { $__chatExp = $__cs.AddMinutes($__cm).ToString('yyyy-MM-dd HH:mm:ss') + ' UTC' }
             try { [void](Send-PimAdminTapChatDelivery -UserPrincipalName $upn -Tap $tap -ExpiresUtc $__chatExp) } catch { Write-Warning "  [AdminTap] $upn -- chat delivery threw (provisioning NOT blocked): $($_.Exception.Message)" }
+            # R6-02: the mail failed -> this item FAILS (the run is not green). The issuance is recorded, so the next run does
+            # not mint another; the message carries neither the code nor the recipient's address.
+            if ($__tapMailFail) {
+                throw "AdminTap: a TAP was issued but its mail did NOT go out ($__tapMailFail) -- a live credential exists that nobody received. Delete it, or re-issue it from the Manager's Accounts & TAP tab once mail works."
+            }
             $tap
         }
     }
@@ -9061,7 +9071,7 @@ function Get-PimOffboardingPlan {
 # load PIM-Functions.psm1. Automatic offboarding stays prohibited in production until an
 # approval flow exists -- protected env keeps it off by default.
 #
-# 📌 2026-09-12 (#12): the flag is ALSO read from the environment and from pim.Settings
+# 📌 2026-09-12 (#12): the flag is ALSO read from pim.Settings (DATA-PIM-002: no longer from the environment)
 # (Get-PimAdminLifecycleSetting). v1 took it from a *.custom.ps1 FILE, which v2 never loads -- so a
 # v1 customer who had opted in would have silently lost offboarding on migration. The
 # -Prune + OffboardCleanupMode=Enforce double gate is gone: offboarding is per ADMIN now, runs from
@@ -9104,6 +9114,34 @@ function Get-PimAdminOffboardCandidate {
     return $null
 }
 
+function Test-PimOffboardNoticeFixableRefusal {
+    # R6-05 (review round 1) PURE. A refusal of the offboarding notice that goes away once its cause is fixed: a 403 / access
+    # denied (the mail right not granted yet), the kill switch, the mail feature or MailMode switched off, no sender, a recipient
+    # not on the allow list. Stored as 'held: <utc> <reason>' and tried again (Test-PimOffboardNoticeRetryDue), never 'skipped'
+    # for ever. Anything else (no template, ...) stays 'skipped' as before.
+    param([AllowEmptyString()][AllowNull()][string]$Reason)
+    $r = "$Reason".Trim()
+    if (-not $r) { return $false }
+    if ($r -match '(?i)\b403\b|Forbidden|AccessDenied|Access is denied|Authorization_RequestDenied') { return $true }
+    if ($r -match '(?i)^mail is switched off on purpose') { return $true }
+    return ($r -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender'))
+}
+
+function Test-PimOffboardNoticeRetryDue {
+    # R6-05 (review round 1) PURE. A notice stored 'held: <utc> <reason>' is tried again once a day, for 30 days after it was
+    # first held (the time is re-stamped on every held retry; -FirstHeldUtc keeps the first). An unreadable time = due.
+    param([AllowEmptyString()][AllowNull()][string]$Value, [datetime]$NowUtc = [datetime]::UtcNow, [AllowEmptyString()][AllowNull()][string]$FirstHeldUtc = '')
+    $v = "$Value".Trim()
+    if ($v -notmatch '^held: (\S+)') { return $false }
+    $at = [datetimeoffset]::MinValue
+    if (-not [datetimeoffset]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$at)) { return $true }
+    $first = [datetimeoffset]::MinValue
+    if ("$FirstHeldUtc".Trim() -and [datetimeoffset]::TryParse("$FirstHeldUtc".Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$first)) {
+        if (($NowUtc.ToUniversalTime() - $first.UtcDateTime).TotalDays -ge 30) { return $false }
+    }
+    return (($NowUtc.ToUniversalTime() - $at.UtcDateTime).TotalHours -ge 24)
+}
+
 function Get-PimAdminOffboardSteps {
     # #12 PURE. The steps still OWED for one admin, in v1's order. $State is the admin's record in
     # pim.Settings['AdminOffboardState'] (v1: output/state/offboard-state.json).
@@ -9143,6 +9181,7 @@ function Get-PimAdminOffboardSteps {
     if (-not (& $has 'revokedAtUtc')) { [void]$steps.Add('sessions') }
     if (-not (& $has 'membershipsRemovedUtc')) { [void]$steps.Add('memberships') }
     if (-not (& $has 'noticeSentUtc')) { [void]$steps.Add('notice') }
+    elseif (Test-PimOffboardNoticeRetryDue -Value "$($State['noticeSentUtc'])" -NowUtc $NowUtc -FirstHeldUtc "$($State['noticeHeldFirstUtc'])") { [void]$steps.Add('notice') }   # R6-05
     return [pscustomobject]@{ steps = $steps.ToArray(); note = $note; deleteDueUtc = $dueUtc }
 }
 
@@ -9290,6 +9329,14 @@ function Invoke-PimAdminOffboardSteps {
             try { $res = Send-PimNotifyMail -Type 'offboarding-notice' -Tokens $toks -Recipient $rcpt } catch { $res = @{ sent = $false; reason = "send threw: $($_.Exception.Message)" } }
             if ("$($res.sent)" -match '(?i)true') { $st['noticeSentUtc'] = & $now; [void]$done.Add("notice mailed to $rcpt") }
             elseif ("$($res.reason)" -match '(?i)threw|timeout|429|50\d|temporar') { Write-Warning "  [Offboard] $upn -- offboarding notice to '$rcpt' did NOT go out ($($res.reason)); retried next run." }
+            elseif (Test-PimOffboardNoticeFixableRefusal -Reason "$($res.reason)") {
+                # R6-05 (review round 1): a refusal whose cause can be fixed (403, kill switch, mail off, no sender, allow list) is
+                # HELD and tried again once a day for 30 days (Test-PimOffboardNoticeRetryDue) -- it used to be 'skipped' for ever.
+                $heldAt = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+                if (-not "$($st['noticeHeldFirstUtc'])".Trim()) { $st['noticeHeldFirstUtc'] = $heldAt }
+                $st['noticeSentUtc'] = "held: $heldAt $($res.reason)"
+                Write-Warning "  [Offboard] $upn -- offboarding notice to '$rcpt' held: $($res.reason). Tried again in a day, once the cause is fixed."
+            }
             else {
                 # A refusal that will not change by retrying (kill switch, allowlist, no sender,
                 # no template) is recorded once instead of warned about every hour.
@@ -9421,7 +9468,7 @@ function New-PimOffboardingProvider {
             # line, no Graph read, nothing owed.
             if (-not (Test-PimAutoOffboardingEnabled)) {
                 & $obClear
-                Write-Host ("    [AdminOffboarding] SKIPPED -- automatic offboarding is DISABLED (operator policy): {0} admin row(s) flagged for offboarding/revoke are NOT processed. Set PIM_EnableAutomaticOffboarding=true (global, env or pim.Settings 'EnableAutomaticOffboarding') to opt in." -f $cands.Count) -ForegroundColor DarkYellow
+                Write-Host ("    [AdminOffboarding] SKIPPED -- automatic offboarding is DISABLED (operator policy): {0} admin row(s) flagged for offboarding/revoke are NOT processed. Switch automatic offboarding on under Settings (pim.Settings 'EnableAutomaticOffboarding') to opt in." -f $cands.Count) -ForegroundColor DarkYellow
                 return @($cands | ForEach-Object { & $rec $_ $true 'automatic offboarding disabled' })
             }
             $mode = Get-PimOffboardMode

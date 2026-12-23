@@ -155,7 +155,12 @@ param(
     # BUG-221: the flush refuses to evict cached binaries unless the live CRX's
     # signing key is VERIFIED to match (Test-CrxSigningKey). Pass this only when you
     # know the published CRX is right and the check cannot run (e.g. offline).
-    [switch]$SkipCrxKeyCheck
+    [switch]$SkipCrxKeyCheck,
+    # DATA-PIM-008 (b): the channel's signing key in Key Vault (https://<vault>.vault.azure.net/keys/<name>, non-exportable).
+    # Default: the build host's own record next to where the .pem lived, %USERPROFILE%\.pim-activator\signing-key-id.txt
+    # (Released) / signing-key-id-test.txt (Test) -- never an environment value (DATA-IN-SQL-1). Set = PIM's own CRX3
+    # packer signs through Key Vault; unset = the older msedge + .pem path (until internal\ops\scripts\activator-key-import.ps1).
+    [string]$SigningKeyId
 )
 #Requires -Version 5.1
 
@@ -271,9 +276,24 @@ function Get-TestPackId {
 $PAGES_BASE = 'https://knudsenmorten.github.io/PIM4EntraPS'
 $TEST_KEY_B64 = $null
 $TEST_EXT_ID = 'glldnbmjpdkjemcnficagdhgienfdpoo'
+# DATA-PIM-008 (b): a Key Vault signing key for this channel switches the pack to PIM's own CRX3 packer (no .pem).
+# -SigningKeyId, else the build host's record (the release host only: this script never runs inside an install; no env value).
+$ChannelKvKeyFile = Join-Path "$env:USERPROFILE" $(if ($Channel -eq 'Test') { '.pim-activator\signing-key-id-test.txt' } else { '.pim-activator\signing-key-id.txt' })
+$ChannelKvKeyId = "$(if ("$SigningKeyId".Trim()) { $SigningKeyId } elseif (Test-Path -LiteralPath $ChannelKvKeyFile) { [System.IO.File]::ReadAllText($ChannelKvKeyFile) })".Trim().TrimEnd('/')
+if ($ChannelKvKeyId -and ($Repack -or $PackOnly)) {
+    $__solRoot = Split-Path -Parent (Split-Path -Parent $SCRIPT_DIR)
+    . (Join-Path $__solRoot 'engine\_shared\PIM-Rest.ps1')
+    . (Join-Path $__solRoot 'tools\setup\_PimCrx3.ps1')
+    Write-Step "Signing key: Key Vault $ChannelKvKeyId (non-exportable; no .pem)"
+}
 if ($Channel -eq 'Test') {
     $ChannelKeyPath = "$env:USERPROFILE\.pim-activator\signing-key-test.pem"
-    if ($Repack -or $PackOnly) {
+    if (($Repack -or $PackOnly) -and $ChannelKvKeyId) {
+        # the TEST id and manifest key come from the Key Vault key's public half (refused unless non-exportable)
+        $kvTest = Get-PimCrx3KeyVaultPublicKey -KeyId $ChannelKvKeyId
+        $EXT_ID       = $kvTest.extensionId
+        $TEST_KEY_B64 = [Convert]::ToBase64String([byte[]]$kvTest.spki)
+    } elseif ($Repack -or $PackOnly) {
         $test = Get-TestPackId -KeyPath $ChannelKeyPath
         $EXT_ID      = $test.Id
         $TEST_KEY_B64 = $test.KeyB64
@@ -770,6 +790,17 @@ if ($Repack -or $PackOnly) {
 
     # ---- Repack CRX ---------------------------------------------------------
     Write-Step "Repacking CRX"
+    if ($ChannelKvKeyId) {
+    # DATA-PIM-008 (b): the channel's signing key is a NON-EXPORTABLE Key Vault key -- PIM's own CRX3 packer
+    # (tools\setup\_PimCrx3.ps1) signs through Key Vault; no .pem is read, msedge is not started. The pre-pack guard is the
+    # Key Vault key's own extension id (refused BEFORE signing when it is not $EXT_ID); the post-pack guard below runs as ever.
+        $crxOutput = "$packDir.crx"
+        if (Test-Path $crxOutput) { Remove-Item $crxOutput -Force }
+        Write-Step "Pre-pack guard + pack through Key Vault ($ChannelKvKeyId)"
+        $kvPack = New-PimCrx3FromDirectory -SourceDir $packDir -OutFile $crxOutput -KeyId $ChannelKvKeyId -ExpectedExtensionId $EXT_ID
+        Write-Ok ("CRX packed through Key Vault: {0} bytes, extension id {1} ({2})" -f $kvPack.size, $kvPack.extensionId, $crxOutput)
+    } else {
+    # No Key Vault key id for this channel yet: the older path (msedge with the .pem) until activator-key-import.ps1 has run.
     $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
     if (-not (Test-Path $edgeExe)) {
         $edgeExe = 'C:\Program Files\Microsoft\Edge\Application\msedge.exe'
@@ -859,6 +890,7 @@ if ($Repack -or $PackOnly) {
     # back with fewer profiles than the pre-pack backup, put the backup back now,
     # while Edge is still closed (BUG-221).
     if ($edgeLsBackup) { Restore-PimaLocalStateIfRegressed -UserDataRoot $edgeUserDataRoot -Backup $edgeLsBackup -ExeName 'msedge' -Label 'Edge (post-pack)' }
+    }   # end: the older msedge + .pem path
 
     # Sanity-check CRX magic
     $magic = -join ([System.IO.File]::ReadAllBytes($crxOutput) | Select-Object -First 4 | ForEach-Object { [char]$_ })

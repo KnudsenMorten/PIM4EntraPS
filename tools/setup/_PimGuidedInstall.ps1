@@ -453,6 +453,9 @@ function Get-PimInstallLineArgs {
     if ($iid -and $iid -ine $derivedId) { & $one 'InstallId' $iid }
     # the Invardia Support app: its level only with the app, and only when it is not troubleshoot
     & $one 'SupportAppId' $supportApp
+    # R7-03: a Support-app install is refused without -FirstSuperAdminUpn, so the named first administrator is carried
+    # (a printed resume without it would be refused)
+    & $one 'FirstSuperAdminUpn' (& $str 'FirstSuperAdminUpn')
     $lvl = & $str 'SupportAccess'; if ($supportApp -and $lvl -and -not (& $isDef 'SupportAccess' $lvl)) { & $one 'SupportAccess' $lvl }
     foreach ($n in 'AllowAllMembers', 'EngineAzureRootUserAccessAdmin', 'WebAppAlwaysOn', 'ViaSupportApp', 'ConnectToInvardia', 'NoConnectToInvardia') { if (& $on $n) { & $sw $n } }
     # PRIVATE NETWORK: only the values of a private install that differ from their defaults

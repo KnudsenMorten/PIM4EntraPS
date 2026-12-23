@@ -327,7 +327,10 @@ function New-PimRollHungStopRecord {
     $row = [pscustomobject][ordered]@{ job = "$($Entry.job)"; execution = "$($Entry.execution)"; startUtc = "$($Entry.startUtc)"
         ranMinutes = $Entry.ranMinutes; usualMinutes = $Entry.usualMinutes; stoppedUtc = "$($Entry.stoppedUtc)"
         readBack = "$($Entry.readBack)"; ok = [bool]$Entry.ok; error = "$($Entry.error)"
-        kind = $(if ("$($Entry.kind)".Trim()) { "$($Entry.kind)".Trim() } else { 'hung' }) }   # STUCK-RUN-TELEMETRY-1: hung | never-started
+        kind = $(if ("$($Entry.kind)".Trim()) { "$($Entry.kind)".Trim() } else { 'hung' })   # STUCK-RUN-TELEMETRY-1: hung | never-started
+        # NEVER-STARTED-RESTART-1: what the self-heal did -- the next scan reads these for its once-per-run / per-hour bounds
+        restarted = [bool]$Entry.restarted; restartExecution = "$($Entry.restartExecution)"; restartedUtc = "$($Entry.restartedUtc)"
+        restartOf = "$($Entry.restartOf)"; restartNote = "$($Entry.restartNote)" }
     $keep = New-Object System.Collections.Generic.List[object]; [void]$keep.Add($row)
     foreach ($p in @($Previous | Where-Object { $null -ne $_ })) {
         if ("$($p.job)" -eq $row.job -and "$($p.execution)" -eq $row.execution) { continue }
@@ -350,6 +353,56 @@ function Get-PimRollHungKeep { <# PURE. LITERAL. How many stop records UpdateSta
 # (the log cannot prove the platform even scheduled it), is never "never started" -- nothing is stopped.
 function Get-PimNeverStartedMinutes { <# PURE. LITERAL. Running at least this long with no container start = never started. #> return 10 }
 function Get-PimNeverStartedCode    { <# PURE. LITERAL. The fix request's class when a never-started run was stopped. #> return 'UPDATE-RUN-NEVER-STARTED' }
+
+# NEVER-STARTED-RESTART-1 (support fix request SUP-2026-01221, P4: "job run sits Running 10+ min and never starts, recurs on
+# several installs"; owner: customers want automatic fixes, the product heals itself, no manual acknowledgement). After the
+# never-started run is stopped AND read back Stopped, the 15-minute check starts that job ONCE again (the same empty-body start
+# as every PIM start, ACA-START-OVERRIDE), so the missed run happens now instead of waiting for the next one. Bounds, so it can
+# never loop: (a) at most once per execution; (b) a run that is ITSELF such a restart and also never starts is stopped and
+# reported, never started again (the platform's issue, left); (c) at most Get-PimNeverStartedRestartCap restarts per job in
+# 60 min; (d) only a job whose plain start IS its normal run (Schedule trigger) -- a Manual / Event job's run carries per-run work
+# a plain start would not repeat, so it is reported only; (e) never for a run that started a container (that is the hung path,
+# with its own rules) and never while an update waits (the waiting quiesce passes no -StartJob: pull, never push).
+function Get-PimNeverStartedRestartCap { <# PURE. LITERAL. Restarts of one job in 60 min, at most. #> return 2 }
+
+function Get-PimNeverStartedRestartDecision {
+    <#
+      PURE. Start the job of ONE stopped never-started execution again? -> @{ restart; reason; restartOf; line }.
+        reason = restart | stop-not-confirmed | is-a-restart | already-restarted | not-restartable | cap
+      -Entry: the scan's entry (job, execution, ok). -Restartable: the job names a plain start may run ($null = none).
+      -History: UpdateState hungStops (+ this scan's entries). Restart times counted = restartedUtc of the same job, last 60 min.
+    #>
+    param([Parameter(Mandatory)]$Entry, [AllowNull()][string[]]$Restartable, [AllowNull()][object[]]$History,
+          [datetime]$NowUtc = [datetime]::UtcNow, [int]$Cap = (Get-PimNeverStartedRestartCap))
+    $j = "$($Entry.job)"; $x = "$($Entry.execution)"
+    $out = [ordered]@{ restart = $false; reason = ''; restartOf = ''; line = '' }
+    $hist = @($History | Where-Object { $null -ne $_ })
+    if (-not [bool]$Entry.ok) { $out.reason = 'stop-not-confirmed'; $out.line = "never-started check: $j ($x) was not read back Stopped, so the job is NOT started again"; return [pscustomobject]$out }
+    $of = @($hist | Where-Object { "$($_.job)" -eq $j -and "$($_.restartExecution)" -eq $x })
+    if ($of.Count) {
+        $out.reason = 'is-a-restart'; $out.restartOf = "$($of[0].execution)"
+        $out.line = "never-started check: $j ($x) was itself the updater's one restart of $($out.restartOf) and never started either -- NOT started again (a platform fault, reported and left)"
+        return [pscustomobject]$out
+    }
+    if (@($hist | Where-Object { "$($_.job)" -eq $j -and "$($_.execution)" -eq $x -and ([bool]$_.restarted -or "$($_.restartExecution)".Trim()) }).Count) {
+        $out.reason = 'already-restarted'; $out.line = "never-started check: $j ($x) was restarted once already -- NOT started again"; return [pscustomobject]$out
+    }
+    if (@($Restartable | Where-Object { "$_" -eq $j }).Count -eq 0) {
+        $out.reason = 'not-restartable'; $out.line = "never-started check: $j is not a scheduled job (or its trigger could not be read), so a plain start would not repeat its run -- NOT started again, reported"
+        return [pscustomobject]$out
+    }
+    $n = 0
+    foreach ($h in @($hist | Where-Object { "$($_.job)" -eq $j -and "$($_.restartedUtc)".Trim() })) {
+        $t = ConvertTo-PimSchemaQuiesceUtc $h.restartedUtc
+        if ($null -ne $t -and ($NowUtc.ToUniversalTime() - $t).TotalMinutes -lt 60 -and ($NowUtc.ToUniversalTime() - $t).TotalMinutes -ge -5) { $n++ }
+    }
+    if ($n -ge $Cap) {
+        $out.reason = 'cap'; $out.line = "never-started check: $j was started again $n time(s) in the last 60 min (at most $Cap) -- NOT started again, reported"
+        return [pscustomobject]$out
+    }
+    $out.restart = $true; $out.reason = 'restart'
+    return [pscustomobject]$out
+}
 
 function ConvertTo-PimNeverStartedLog {
     <#
@@ -410,12 +463,19 @@ function Invoke-PimNeverStartedScan {
       past 10x its usual length AND at least 120 min AND no console line since its start) on EVERY scan -- not only while an
       update waits -- and stopped the same way (entry kind 'hung'). The console log is read only for such a candidate. A run that
       logs is never stopped (the owner's long-run rule); an unreadable log = not stopped. Without -ReadLog: exactly as before.
-      Returns @{ checked; found; hung; stopped; stopFailed; reports; lines }. NEVER throws.
+      NEVER-STARTED-RESTART-1: with -StartJob { param($job) } -> the new execution's name (a throw = the start failed) a
+      never-started run that was stopped and read back Stopped has its job started ONCE again, as Get-PimNeverStartedRestartDecision
+      allows (-Restartable: the Schedule-trigger jobs; -History: UpdateState hungStops). A 'hung' entry is never restarted. Without
+      -StartJob: exactly as before (stop + report only). The entry carries restarted / restartExecution / restartedUtc /
+      restartOf / restartNote; a failed start is said and reported, never thrown.
+      Returns @{ checked; found; hung; stopped; stopFailed; restarted; reports; lines }. NEVER throws.
     #>
     param([AllowNull()][string[]]$Jobs, [Parameter(Mandatory)][scriptblock]$ReadExecutions, [Parameter(Mandatory)][scriptblock]$ReadStart,
           [Parameter(Mandatory)][scriptblock]$StopExecution, [scriptblock]$ReportRun = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = (Get-PimNeverStartedMinutes),
-          [AllowNull()][scriptblock]$ReadLog = $null)
-    $res = [ordered]@{ checked = 0; found = 0; hung = 0; stopped = @(); stopFailed = @(); reports = @(); lines = @() }
+          [AllowNull()][scriptblock]$ReadLog = $null, [AllowNull()][scriptblock]$StartJob = $null, [AllowNull()][string[]]$Restartable = $null,
+          [AllowNull()][object[]]$History = $null, [int]$RestartCap = (Get-PimNeverStartedRestartCap))
+    $res = [ordered]@{ checked = 0; found = 0; hung = 0; stopped = @(); stopFailed = @(); restarted = 0; reports = @(); lines = @() }
+    $seen = [System.Collections.Generic.List[object]]::new(); foreach ($h in @($History | Where-Object { $null -ne $_ })) { [void]$seen.Add($h) }
     $stopped = New-Object System.Collections.Generic.List[object]; $failed = New-Object System.Collections.Generic.List[object]
     $reports = New-Object System.Collections.Generic.List[object]; $lines = New-Object System.Collections.Generic.List[string]
     foreach ($j in @($Jobs | Where-Object { "$_".Trim() })) {
@@ -446,16 +506,34 @@ function Invoke-PimNeverStartedScan {
                 $res.hung++; $kind = 'hung'; $usualMin = $hv.usualMinutes
             } else { $res.found++ }
             $entry = [ordered]@{ kind = $kind; job = "$j"; execution = "$($e.name)"; startUtc = "$(ConvertTo-PimSchemaQuiesceUtc $e.startUtc | ForEach-Object { $_.ToString('o') })"
-                                 ranMinutes = $v.ranMinutes; usualMinutes = $usualMin; stoppedUtc = ''; readBack = ''; ok = $false; error = '' }
+                                 ranMinutes = $v.ranMinutes; usualMinutes = $usualMin; stoppedUtc = ''; readBack = ''; ok = $false; error = ''
+                                 restarted = $false; restartExecution = ''; restartedUtc = ''; restartOf = ''; restartNote = '' }
             try {
                 $rb = "$(& $StopExecution "$j" "$($e.name)")".Trim()
                 $entry.readBack = $rb; $entry.stoppedUtc = $NowUtc.ToUniversalTime().ToString('o'); $entry.ok = ($rb -ieq 'Stopped')
                 if (-not $entry.ok) { $entry.error = "read back '$rb', not Stopped" }
             } catch { $entry.error = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() }
-            $eo = [pscustomobject]$entry
             $chk = $(if ($kind -eq 'hung') { 'hung-run check' } else { 'never-started check' })
-            if ($eo.ok) { [void]$stopped.Add($eo); [void]$lines.Add("${chk}: $j ($($e.name)) stopped and read back Stopped") }
-            else { [void]$failed.Add($eo); [void]$lines.Add("${chk}: $j ($($e.name)) could NOT be stopped ($($eo.error)) -- reported") }
+            if ($entry.ok) { [void]$lines.Add("${chk}: $j ($($e.name)) stopped and read back Stopped") }
+            else { [void]$lines.Add("${chk}: $j ($($e.name)) could NOT be stopped ($($entry.error)) -- reported") }
+            # NEVER-STARTED-RESTART-1: never-started only, only after a confirmed stop, only with -StartJob, only as the decision allows
+            if ($kind -eq 'never-started' -and $StartJob) {
+                $d = Get-PimNeverStartedRestartDecision -Entry ([pscustomobject]$entry) -Restartable $Restartable -History @($seen.ToArray()) -NowUtc $NowUtc -Cap $RestartCap
+                $entry.restartOf = "$($d.restartOf)"
+                if ($d.restart) {
+                    try {
+                        $nx = "$(& $StartJob "$j")".Trim()
+                        $entry.restarted = $true; $entry.restartExecution = $nx; $entry.restartedUtc = $NowUtc.ToUniversalTime().ToString('o'); $entry.restartNote = 'restarted'
+                        $res.restarted++
+                        [void]$lines.Add("never-started check: $j started once again$(if ($nx) { " as $nx" }) (self-heal: once per run, at most $RestartCap an hour per job)")
+                    } catch {
+                        $entry.restartNote = "start failed: $(((("$($_.Exception.Message)") -split "`n")[0]).Trim())"
+                        [void]$lines.Add("never-started check: $j could NOT be started again ($($entry.restartNote)) -- reported; its next scheduled run starts it")
+                    }
+                } else { $entry.restartNote = "$($d.reason)"; if ($d.line) { [void]$lines.Add("$($d.line)") } }
+            }
+            $eo = [pscustomobject]$entry; [void]$seen.Add($eo)
+            if ($eo.ok) { [void]$stopped.Add($eo) } else { [void]$failed.Add($eo) }
             if ($ReportRun) { try { [void]$reports.Add((& $ReportRun $eo)) } catch { [void]$reports.Add([pscustomobject]@{ registered = $false; id = ''; reason = "$($_.Exception.Message)" }) } }
         }
     }
@@ -466,7 +544,7 @@ function Invoke-PimNeverStartedScan {
 function Register-PimNeverStartedReport {
     <#
       ONE fix request per never-started execution, through the same register-once run report as ROLL-HUNG-1: job pim-update,
-      item <job>.<execution suffix>.notstarted, since = its start. Stopped -> UPDATE-RUN-NEVER-STARTED; the stop failed ->
+      item <job>.<execution suffix>.notstarted (.restarted / .restart-notstarted: NEVER-STARTED-RESTART-1), since = its start. Stopped -> UPDATE-RUN-NEVER-STARTED; the stop failed ->
       UPDATE-RUN-HUNG-STOP-FAILED ('.held', as ROLL-HUNG-1). NEVER throws. Returns @{ registered; id; reason }.
     #>
     param([Parameter(Mandatory)]$Entry, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [datetime]$NowUtc = [datetime]::UtcNow)
@@ -476,7 +554,11 @@ function Register-PimNeverStartedReport {
         if ("$($Entry.kind)" -eq 'hung') { return (Register-PimRollHungReport -Entry $Entry -GetSetting $GetSetting -SetSetting $SetSetting -NowUtc $NowUtc) }
         $seams = @{}; if ($GetSetting) { $seams['GetSetting'] = $GetSetting }; if ($SetSetting) { $seams['SetSetting'] = $SetSetting }
         if ([bool]$Entry.ok) {
-            $part = ConvertTo-PimRollHungPart -Job "$($Entry.job)" -Execution "$($Entry.execution)" -Suffix 'notstarted'
+            # NEVER-STARTED-RESTART-1: the item says what the self-heal did (same code pim-upd-0109): '.restarted' = stopped and the
+            # job started once again; '.restart-notstarted' = this run was itself that restart and never started either (left);
+            # '.notstarted' = stopped, not started again (no -StartJob, not a scheduled job, the hourly bound, or the start failed)
+            $sfx = $(if ([bool]$Entry.restarted) { 'restarted' } elseif ("$($Entry.restartOf)".Trim()) { 'restart-notstarted' } else { 'notstarted' })
+            $part = ConvertTo-PimRollHungPart -Job "$($Entry.job)" -Execution "$($Entry.execution)" -Suffix $sfx
             return (Register-PimTrustStaleReport -Job (Get-PimRollHungFixJob) -Part $part -Code (Get-PimNeverStartedCode) -SinceUtc "$($Entry.startUtc)" -NowUtc $NowUtc @seams)
         }
         $part = ConvertTo-PimRollHungPart -Job "$($Entry.job)" -Execution "$($Entry.execution)" -Suffix 'held'

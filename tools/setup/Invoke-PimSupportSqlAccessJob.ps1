@@ -35,8 +35,9 @@
     -SupportHours 1-8 [-Level setup|troubleshoot]  opens it: the level given is the LOWER of the level asked and the level you
         consented to; for the database owner role the end is recorded with the role. The job stays and takes the role
         back at the end by itself, then ends the Support app's open database sessions; the read-only access stays.
-        Nothing is taken back before the end, and nothing else has to happen for the access to end. A role the Support
-        app held before is never taken away.
+        Nothing else has to happen for the access to end. The end is the LATEST end: PIM Manager's update check (every 15
+        minutes) takes the database owner role back sooner when Invardia has no setup support session open for this
+        installation. A role the Support app held before is never taken away.
     -CloseSupportAccess  ends every open time-limited access now.
   Every run of the job first takes back any time-limited access whose end has passed, and so do the background jobs of
   PIM Manager on their own schedule; each of them reports what it took back. When the access is opened, the script waits
@@ -232,7 +233,7 @@ elseif ($r.exit -ne 0) {
     $what = switch ("$($r.result.state)") {
         'read-only'    { "the level given is read-only (asked '$($r.result.requested)', consented '$($r.result.consented)') -- nothing was added" }
         'pre-existing' { "the Support app's database user already held db_owner before -- recorded until $($r.result.untilUtc) (UTC) and NOT taken away then" }
-        default        { "the Support app's database user in db_owner until $($r.result.untilUtc) (UTC) (asked '$($r.result.requested)', consented '$($r.result.consented)'), read back by the job; the job takes db_owner back then by itself and the read-only access stays" }
+        default        { "the Support app's database user in db_owner until $($r.result.untilUtc) (UTC) (asked '$($r.result.requested)', consented '$($r.result.consented)'), read back by the job; the job takes db_owner back then by itself at the latest (the update check takes it back sooner when Invardia has no setup support session open) and the read-only access stays" }
     }
     Write-Host "RESULT: PASS$(if (@($r.warnings).Count) { " with $(@($r.warnings).Count) warning(s)" }) -- $what. No firewall rule and no network path was opened." -ForegroundColor Green
 } elseif ($mode -in @('install', 'close')) {

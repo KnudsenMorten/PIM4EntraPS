@@ -26,7 +26,9 @@
                 Control Administrator once the role exists) on the PIM resource group.
   -Remove       takes back everything a grant of this or an earlier version gave: the database user (by the Support app's
                 id, with every role it holds), a membership of the SQL admin group, owner entries on PIM's app
-                registrations and groups, and the as-built assignments.
+                registrations and groups, and the as-built assignments. It also WITHDRAWS the support consent in the
+                database (consent none, every open support access closed first), recorded as your withdrawal and read
+                back, so the installation's updater does not give the access again; a new grant with a level ends it.
 
   No level adds the Support app to the SQL admin group, puts it in db_owner or db_datareader, grants it VIEW DEFINITION
   or makes it an owner of PIM's app registrations or groups. A re-run on an installation where an earlier version gave
@@ -307,10 +309,20 @@ if (-not $Remove) {
 if ($Remove -and $Sql) {
     $u = $DbUserName.Replace(']', ']]')
     try {
-        if ($PSCmdlet.ShouldProcess("$SqlServer/$SqlDatabase", "DROP USER [$DbUserName]")) {
+        if ($PSCmdlet.ShouldProcess("$SqlServer/$SqlDatabase", "withdraw the support consent (none) and DROP USER [$DbUserName]")) {
+            # R8-02 (review round 1): FIRST the consent is WITHDRAWN in the database -- the support access step with consent none (every
+            # open grant closed through the signed revoke, the Support app's sessions ended, its user dropped by SID), recorded as the
+            # CUSTOMER's withdrawal (Get-PimSupportJitWithdrawnBy), so the updater never re-creates the user from Invardia's channel
+            $wd = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel 'none' -UserName $DbUserName -SetBy (Get-PimSupportJitWithdrawnBy)
+            if (-not $wd.ok) { $problems.Add("withdraw the support consent: $(@($wd.problems) -join '; ')") }
             [void](& $Sql (Get-PimSupportSqlUserDropSql -AppId $AppId))
             [void](& $Sql "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$($DbUserName.Replace("'", "''"))') DROP USER [$u];")
-            Say "SQL user [$DbUserName] removed" 'Green'
+            # READ BACK: no user of the Support app's id or of this name, the consent recorded as the customer's withdrawal
+            $rb = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role (Get-PimSupportJitReadOnlyRole) -ReadOnly
+            $rbS = $null; try { $rbS = ConvertFrom-PimSupportJitAnswer (& $Sql "EXEC [$(Get-PimSupportJitSchemaName)].[usp_SupportState];") } catch { $rbS = $null }
+            if ("$($rb.userName)".Trim() -or ($rbS -and "$($rbS.userExists)" -eq '1')) { $problems.Add("SQL user of the Support app: STILL there after the removal (read back)") }
+            elseif (-not $rbS -or "$($rbS.withdrawn)" -ne '1') { $problems.Add("the support consent is not read back as withdrawn by the customer -- the updater may give the access again") }
+            else { Say "SQL user [$DbUserName] removed and the support consent withdrawn (read back: no Support user, consent none by the customer)" 'Green' }
         }
     } catch { $problems.Add("SQL on $SqlServer : $($_.Exception.Message) (the signed-in account must be a member of '$SqlAdminGroupName' or the server's Entra admin)") }
 } elseif ($Remove -and -not $Sql) { $problems.Add('no -SqlServer given -- the SQL part was not done') }

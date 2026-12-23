@@ -68,7 +68,7 @@ function New-PimAlertRecord {
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $ev = "$Event".Trim()
-    $fired = $false; $sent = 0; $recipients = @(); $reason = ''
+    $fired = $false; $sent = 0; $recipients = @(); $reason = ''; $failed = $false
     if ($null -ne $SendResult) {
         # 'fired' is read as text (a record may round-trip through JSON), so "False"/""
         # are NOT truthy -- only an explicit true/1/yes counts as fired.
@@ -76,6 +76,9 @@ function New-PimAlertRecord {
         $sRaw = (Get-PimAlertFeedField -Item $SendResult -Name 'sent')
         if ("$sRaw".Trim() -match '^\d+$') { $sent = [int]$sRaw }
         $reason = (Get-PimAlertFeedField -Item $SendResult -Name 'reason')
+        # The send was TRIED and nothing was delivered for a real fault (not a deliberate hold). Such a record is
+        # proof of the attempt only: the debounce must not count it, or a failed alert is never sent again.
+        $failed = ("$(Get-PimAlertFeedField -Item $SendResult -Name 'failed')".Trim().ToLowerInvariant() -in @('true','1','yes')) -and $sent -eq 0
         $rc = $null
         if ($SendResult -is [System.Collections.IDictionary]) { if ($SendResult.Contains('recipients')) { $rc = $SendResult['recipients'] } }
         elseif ($SendResult.PSObject.Properties['recipients']) { $rc = $SendResult.PSObject.Properties['recipients'].Value }
@@ -94,6 +97,7 @@ function New-PimAlertRecord {
         recipients  = @($recipients)
         sendState   = $sendState
         reason      = "$reason"
+        failed      = [bool]$failed
         whatIf      = [bool]$WhatIf
         tenantName  = "$TenantName"
         instance    = "$Instance"
@@ -132,6 +136,8 @@ function Test-PimAlertDebounced {
         $de = (Get-PimAlertFeedField -Item $r -Name 'detail')
         $k = Get-PimAlertDedupeKey -Event $ev -Title $ti -Detail $de
         if ($k -ne $DedupeKey) { continue }
+        # A send that FAILED is not "already alerted": skip it so the next tick tries again.
+        if ("$(Get-PimAlertFeedField -Item $r -Name 'failed')".Trim().ToLowerInvariant() -in @('true','1','yes')) { continue }
         $tsRaw = (Get-PimAlertFeedField -Item $r -Name 'ts')
         $ts = Get-PimUtcStamp $tsRaw   # IMP-02
         if ($null -eq $ts) { continue }

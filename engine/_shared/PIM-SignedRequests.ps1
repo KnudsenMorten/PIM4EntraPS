@@ -57,6 +57,11 @@ if (-not (Get-Command Invoke-PimTokenValidation -ErrorAction SilentlyContinue)) 
     $__srAuth = Join-Path $PSScriptRoot 'PIM-HostedAuth.ps1'
     if (Test-Path -LiteralPath $__srAuth) { . $__srAuth }
 }
+# DATA-PIM-001: the role of a signer is read from pim.AccessGrant (Find-PimAccessGrant) -- loaded here so the engine has it.
+if (-not (Get-Command Find-PimAccessGrant -ErrorAction SilentlyContinue)) {
+    $__srAg = Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1'
+    if (Test-Path -LiteralPath $__srAg) { . $__srAg }
+}
 
 # =====================================================================================================================
 # THE STORE
@@ -1889,27 +1894,48 @@ function Get-PimOpenIdSigningKeys {
     } catch { return @{ ok = $false; jwks = $null; jwksUri = ''; error = "the signing keys could not be fetched: $($_.Exception.Message)" } }
 }
 
+function Get-PimSignedRequestRoleKey {
+    <# PURE. DATA-PIM-001: the role-map key of a person = "<object id>|<tenant id>" (lower-case); '' when either is not a GUID. #>
+    param([AllowEmptyString()][string]$ObjectId = '', [AllowEmptyString()][string]$TenantId = '')
+    $g = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+    if ("$ObjectId".Trim() -notmatch $g -or "$TenantId".Trim() -notmatch $g) { return '' }
+    return ("$ObjectId".Trim() + '|' + "$TenantId".Trim()).ToLowerInvariant()
+}
+
 function Get-PimSignedRequestRoleMap {
     <#
-      PURE. PIM's own role store as a lookup: identity(lower) -> Reader | Delegated | Admin | SuperAdmin. Source: pim.Settings
-      ManagerAccess ({managerAccess:[{identity,role}]} or a bare list; a JSON string is parsed), then the env lists given
-      (a name already in ManagerAccess keeps its stored role -- the Manager's order). Unknown role words = Reader.
+      PURE. PIM's own role store as a lookup: "<oid>|<tid>" -> Reader | Delegated | Admin | SuperAdmin. DATA-PIM-001 (framework
+      DATA-IN-SQL-1 point 2a): the source is pim.AccessGrant ONLY -- -Grants are its rows (PrincipalObjectId, PrincipalTenantId,
+      Role, ValidFrom / ValidTo); a row outside its validity is no role. Never a name, never an environment list. Unknown role
+      words are skipped (no role).
     #>
-    param([AllowNull()][object]$ManagerAccess, [string]$EnvSuperAdmins = '', [string]$EnvAdmins = '', [string]$EnvDelegated = '')
+    param([AllowNull()][object[]]$Grants = @(), [datetime]$NowUtc = [datetime]::UtcNow)
     $map = @{}
-    $v = $ManagerAccess
-    if ($v -is [string]) { if ("$v".Trim()) { try { $v = $v | ConvertFrom-Json } catch { $v = $null } } else { $v = $null } }
-    if ($null -ne $v -and -not ($v -is [array]) -and $v.PSObject.Properties['managerAccess']) { $v = $v.managerAccess }
-    foreach ($e in @($v)) {
-        if ($null -eq $e) { continue }
-        $id = "$($e.identity)".Trim().ToLowerInvariant(); if (-not $id) { continue }
-        $r = "$($e.role)".Trim(); if ($r -notin @('Reader', 'Admin', 'SuperAdmin', 'Delegated')) { $r = 'Reader' }
-        if (-not $map.ContainsKey($id)) { $map[$id] = $r }
-    }
-    foreach ($pair in @(@{ l = $EnvSuperAdmins; r = 'SuperAdmin' }, @{ l = $EnvAdmins; r = 'Admin' }, @{ l = $EnvDelegated; r = 'Delegated' })) {
-        foreach ($x in @("$($pair.l)" -split '[,;]+')) { $id = $x.Trim().ToLowerInvariant(); if ($id -and -not $map.ContainsKey($id)) { $map[$id] = $pair.r } }
+    foreach ($r in @($Grants)) {
+        if ($null -eq $r) { continue }
+        $k = Get-PimSignedRequestRoleKey -ObjectId "$($r.PrincipalObjectId)" -TenantId "$($r.PrincipalTenantId)"
+        if (-not $k) { continue }
+        $role = "$($r.Role)".Trim(); if ($role -notin @('Reader', 'Admin', 'SuperAdmin', 'Delegated')) { continue }
+        if ($r.ValidFrom -is [datetime] -and [datetime]::SpecifyKind($r.ValidFrom, [DateTimeKind]::Utc) -gt $NowUtc) { continue }
+        if ($r.ValidTo -is [datetime] -and [datetime]::SpecifyKind($r.ValidTo, [DateTimeKind]::Utc) -le $NowUtc) { continue }
+        $map[$k] = $role
     }
     return $map
+}
+
+function Resolve-PimSignedRequestRole {
+    <#
+      DATA-PIM-001: the role of ONE person for the token check -- -RoleMap first (the run's cache, "<oid>|<tid>" keys), else
+      -Lookup param($oid, $tid) -> role ('' = none), cached into -RoleMap. A failed lookup = no role (fail closed).
+    #>
+    param([hashtable]$RoleMap = @{}, [string]$ObjectId = '', [string]$TenantId = '', [scriptblock]$Lookup = $null)
+    $k = Get-PimSignedRequestRoleKey -ObjectId $ObjectId -TenantId $TenantId
+    if (-not $k) { return '' }
+    if ($RoleMap -and $RoleMap.ContainsKey($k)) { return "$($RoleMap[$k])" }
+    if (-not $Lookup) { return '' }
+    $role = ''; try { $role = "$(& $Lookup $ObjectId $TenantId)".Trim() } catch { return '' }
+    if ($RoleMap -ne $null) { $RoleMap[$k] = $role }
+    return $role
 }
 
 function Get-PimSignedRequestTokenUser {
@@ -1925,11 +1951,12 @@ function Test-PimSignedRequestToken {
       PURE. Verifies ONE captured signature for ONE person in ONE position. Checks, in order (the first failure is the reason):
         a token; well-formed; the key set is there; the key id is PUBLISHED (a request older than the published keys fails
         closed); the RS256 signature, issuer + audience (Microsoft.IdentityModel); iat <= captured <= exp (clock skew); the token's
-        user IS -ExpectedUser; that user's role in -RoleMap is one of -AllowedRoles.
+        user IS -ExpectedUser; that person's role -- by the token's OBJECT ID + TENANT ID (DATA-PIM-001; never the name) in -RoleMap,
+        else -RoleLookup -- is one of -AllowedRoles.
       Returns @{ ok; reason; user; kid; role }.
     #>
     param([AllowNull()][object]$Signature, [AllowNull()][object]$Jwks, [string[]]$ExpectedIssuers = @(), [string[]]$ExpectedAudiences = @(),
-          [string]$ExpectedUser = '', [string[]]$AllowedRoles = @('Admin', 'SuperAdmin'), [hashtable]$RoleMap = @{}, [int]$ClockSkewSeconds = 300)
+          [string]$ExpectedUser = '', [string[]]$AllowedRoles = @('Admin', 'SuperAdmin'), [hashtable]$RoleMap = @{}, [int]$ClockSkewSeconds = 300, [scriptblock]$RoleLookup = $null)
     $no = { param($r, $u = '', $k = '') return @{ ok = $false; reason = $r; user = $u; kid = $k; role = '' } }
     if ($null -eq $Signature -or -not "$($Signature.Token)".Trim()) { return (& $no 'no signed token was captured') }
     # SEC-100 interim: claims + SHA-256 only -- not verifiable until the sign-in front forwards the ID token (own count in observe)
@@ -2004,8 +2031,9 @@ function Test-PimSignedRequestToken {
     if ("$ExpectedUser".Trim() -and $user.ToLowerInvariant() -ne "$ExpectedUser".Trim().ToLowerInvariant()) {
         return (& $no "the token is for '$user', the change names '$("$ExpectedUser".Trim())'" $user $kid)
     }
-    $role = ''
-    if ($RoleMap -and $RoleMap.ContainsKey($user.ToLowerInvariant())) { $role = "$($RoleMap[$user.ToLowerInvariant()])" }
+    # DATA-PIM-001: the role is looked up by the VERIFIED token's oid + tid -- the name above only ties the token to the change
+    $tokOid = "$($jwt.payload.oid)".Trim(); $tokTid = "$($jwt.payload.tid)".Trim()
+    $role = Resolve-PimSignedRequestRole -RoleMap $RoleMap -ObjectId $tokOid -TenantId $tokTid -Lookup $RoleLookup
     if ($AllowedRoles -notcontains $role) {
         $has = if ($role) { "holds '$role'" } else { 'holds no role' }
         return @{ ok = $false; reason = ("'$user' $has in PIM's role store; this needs " + (@($AllowedRoles) -join ' / ')); user = $user; kid = $kid; role = $role }
@@ -2275,13 +2303,16 @@ function Initialize-PimSignedRequestRun {
     if (-not $sc.ok) { $st.jwks = $null; $st.keysError = "$($sc.line)"; $st.lines.Add("signed requests: $($sc.line)"); return $st }
     $k = Get-PimOpenIdSigningKeys -TenantId $tid -Fetch $Fetch
     $st.jwks = $k.jwks; $st.keysError = "$($k.error)"
-    $st.roleMap = Get-PimSignedRequestRoleMap -ManagerAccess (Get-PimSignedRequestSettingValue -ConnectionString $cs -Name 'ManagerAccess') `
-                    -EnvSuperAdmins "$env:PIM_SuperAdmins" -EnvAdmins "$env:PIM_Admins" -EnvDelegated "$env:PIM_DelegatedAdmins"
+    # DATA-PIM-001: roles come from pim.AccessGrant, ONE person at a time (by the verified token's oid + tid), cached for the run.
+    # A failed read = no role (fail closed). Never pim.Settings ManagerAccess, never an environment list.
+    $st.roleMap = @{}
+    # NOT a closure (GetNewClosure would hide the engine's script-scope functions): the store is resolved when it is called
+    $st.roleLookup = { param($oid, $tid) if (-not (Get-Command Find-PimAccessGrant -ErrorAction SilentlyContinue)) { return '' }; $f = Find-PimAccessGrant -ConnectionString (Get-PimSignedRequestStoreCs) -ObjectId $oid -TenantId $tid; if ($f.ok -and $f.found) { "$($f.role)" } else { '' } }
     # the newest adoption that VERIFIES (a SuperAdmin's token) -- an older one stays a fallback
     try {
         foreach ($a in @(Get-PimSignedRequestAdoptionRows -ConnectionString $cs)) {
             $v = Test-PimSignedRequestToken -Signature $a -Jwks $st.jwks -ExpectedIssuers $st.issuers -ExpectedAudiences $st.audiences `
-                    -ExpectedUser "$($a.Identity)" -AllowedRoles (Get-PimSignedRequestRolesFor -Position adoption) -RoleMap $st.roleMap
+                    -ExpectedUser "$($a.Identity)" -AllowedRoles (Get-PimSignedRequestRolesFor -Position adoption) -RoleMap $st.roleMap -RoleLookup $st.roleLookup
             if ($v.ok) {
                 $au = $a.CapturedUtc; if ($au -is [datetime]) { $au = [datetime]::SpecifyKind($au, [DateTimeKind]::Utc) } else { $au = [datetime]::MinValue }
                 $st.adoption = @{ commitId = "$($a.CommitId)"; by = "$($v.user)"; adoptedUtc = $au; manifest = (ConvertFrom-PimSignedRequestManifest -Text "$($a.Manifest)") }
@@ -2569,7 +2600,7 @@ function Test-PimEngineSignedRequest {
             $ck = "{0}|{1}|{2}" -f "$($sig.Id)", "$user".ToLowerInvariant(), $position
             if ($State.tokenChecks.ContainsKey($ck)) { return $State.tokenChecks[$ck] }
             $r = Test-PimSignedRequestToken -Signature $sig -Jwks $State.jwks -ExpectedIssuers $State.issuers -ExpectedAudiences $State.audiences `
-                    -ExpectedUser $user -AllowedRoles (Get-PimSignedRequestRolesFor -Position $position) -RoleMap $State.roleMap
+                    -ExpectedUser $user -AllowedRoles (Get-PimSignedRequestRolesFor -Position $position) -RoleMap $State.roleMap -RoleLookup $State.roleLookup
             $State.tokenChecks[$ck] = $r
             return $r
         }   # PLAIN, never .GetNewClosure() (TEST-STALE-3 / Test-PimHybridWorker L19): a closure runs in a new module that

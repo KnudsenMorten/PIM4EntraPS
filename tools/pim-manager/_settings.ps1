@@ -23,20 +23,23 @@
   2 and 3 are PROTECTION SWITCHES: a SuperAdmin only (an Admin is refused with the reason, on the server), every change
   needs the confirmation that says what switching does, and every change is audited. Nothing here changes what the engine
   removes while nobody changes the setting: this file never writes on a read, never writes a blank value to the removal
-  mode (a blank row would make the engine enforce whatever its environment says), and writes the word enforce only on a
-  SuperAdmin's confirmed request.
+  mode, and writes the word enforce only on a SuperAdmin's confirmed request. DATA-PIM-002: no switch or setting here is
+  read from an environment -- neither PIM Manager's nor the engine job's.
 
-  NOT HERE: guard limits and the alert recipient (the Guards page), hybrid Active Directory naming, and every platform /
+  5. THE PROTECTION SETTINGS (GET / PUT /api/settings/protection; DATA-IN-SQL-1, DATA-PIM-003 / 004) -- the governed settings
+     of engine/_shared/PIM-GovernedSettings.ps1 (pim.Setting, written only by pim.usp_SettingSet, audited there). SuperAdmin
+     only; a change that weakens a control needs the confirmation and raises a safety alert. Never read from the environment.
+
+  NOT HERE: guard limits (the Guards page), hybrid Active Directory naming, and every platform /
   hosting value (owner 2026-10-13: Settings carries features and configuration only).
 
-  What PIM Manager cannot know is SAID, not guessed: hosted, the engine job is another container and its environment
-  cannot be read from here. Literals come from functions (a $script: variable is $null in a child scope behind a load
+  What PIM Manager cannot know is SAID, not guessed. Literals come from functions (a $script: variable is $null in a child scope behind a load
   guard). ASCII only. Windows PowerShell 5.1 and pwsh 7.
 #>
 
-# ONE load statement (nothing else runs at load): the feature-settings reader, and for 4. (WEBAPP-ONDEMAND-1 point 2) the
+# ONE load statement (nothing else runs at load): the feature-settings reader, for 5. the governed settings, and for 4. (WEBAPP-ONDEMAND-1 point 2) the
 # 24x7 / on-demand libraries -- each only when it is not loaded yet. The Manager stores the choice; the UPDATER applies it.
-foreach ($__pimSetLib in @(@('Get-PimFeatureSetting', 'PIM-FeatureSettings.ps1'), @('Get-PimWebAppSizingSettingName', 'PIM-WebAppSizing.ps1'), @('Get-PimWebAppAlwaysOnState', 'PIM-WebAppAlwaysOn.ps1'))) {
+foreach ($__pimSetLib in @(@('Get-PimFeatureSetting', 'PIM-FeatureSettings.ps1'), @('Get-PimGovernedSettingState', 'PIM-GovernedSettings.ps1'), @('Get-PimWebAppSizingSettingName', 'PIM-WebAppSizing.ps1'), @('Get-PimWebAppAlwaysOnState', 'PIM-WebAppAlwaysOn.ps1'))) {
     if (-not (Get-Command $__pimSetLib[0] -ErrorAction SilentlyContinue)) {
         $__pimSetPath = Join-Path (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine') (Join-Path '_shared' $__pimSetLib[1])
         if (Test-Path -LiteralPath $__pimSetPath) { . $__pimSetPath }
@@ -96,6 +99,7 @@ function Get-PimManagerSettingsTenantClass {
     $cls = "$TenantClass".Trim().ToLowerInvariant()
     if (-not $cls) {
         $cls = 'unknown'
+        Sync-PimManagerGovernedSettings   # DATA-PIM-003: the test-tenant list is read from the store (15 s cache)
         if (Get-Command Resolve-PimEnvironmentClass -ErrorAction SilentlyContinue) {
             try { $cls = if ((Resolve-PimEnvironmentClass) -eq 'test') { 'test' } else { 'production' } } catch { $cls = 'unknown' }
         }
@@ -117,14 +121,14 @@ function Get-PimManagerFeatureSettingTexts {
         ApprovalRequestTtlHours   = @{ label = 'An approval request expires after'; help = 'A request nobody decided in this time is closed as expired and can no longer be approved.'; readIn = 'manager' }
         BreakGlassChangeTtlHours  = @{ label = 'A change to the emergency access list waits for its second SuperAdmin for at most'; help = 'After this time the request expires and must be raised again.'; readIn = 'manager' }
         OwnerExtendMaxDays        = @{ label = 'Longest extension a department owner may give'; help = 'A department owner cannot move an end date further into the future than this many days from today.'; readIn = 'manager' }
-        RequireGroupOwners        = @{ label = 'Refuse to create a group that has no owner'; help = 'Off: the group is created and the missing owner is reported as a warning on every run.'; readIn = 'engine'; envWins = $true }
-        AccessPackagesEnabled     = @{ label = 'Access packages'; help = 'On: the access packages you create under Access > Access packages are built in Entra ID Governance. Off: nothing is built, and the members of every package group are handed back to the engine.'; readIn = 'engine'; envWins = $true }
+        RequireGroupOwners        = @{ label = 'Refuse to create a group that has no owner'; help = 'Off: the group is created and the missing owner is reported as a warning on every run.'; readIn = 'engine' }
+        AccessPackagesEnabled     = @{ label = 'Access packages'; help = 'On: the access packages you create under Access > Access packages are built in Entra ID Governance. Off: nothing is built, and the members of every package group are handed back to the engine.'; readIn = 'engine' }
         StaleGroupDays            = @{ label = 'Report a group as unused when nobody activated it for'; help = 'Shown as a note by the validation; nothing is removed.'; readIn = 'manager' }
         RequiredAuthMethods       = @{ label = 'Sign-in methods an admin account must have (at least one of them)'; help = 'An admin with none of these is reported as a warning by the validation.'; readIn = 'manager' }
-        TapCreateLeadHours        = @{ label = 'Issue a Temporary Access Pass this long before its start time'; help = 'A pass that starts later than this is issued by a later run.'; readIn = 'engine'; envWins = $true }
-        TapReissueUntilOnboarded  = @{ label = 'Issue a new Temporary Access Pass every time the last one ran out'; help = 'Off: a pass is issued once; a new one is sent with Reset TAP.'; readIn = 'engine'; envWins = $true }
-        AdminMailboxForwarding    = @{ label = 'Manage mail forwarding on the mailboxes of admin accounts'; help = 'On: an admin row that asks for forwarding gets it, and forwarding found on a row that does not ask for it is cleared. Needs the Exchange Online permission for the engine.'; readIn = 'engine'; envWins = $true }
-        DiscoveryNotifyRecipients = @{ label = 'Send a mail about newly discovered resources to'; help = 'One or more addresses, separated by a semicolon. Empty: no mail.'; readIn = 'engine'; envWins = $true }
+        TapCreateLeadHours        = @{ label = 'Issue a Temporary Access Pass this long before its start time'; help = 'A pass that starts later than this is issued by a later run.'; readIn = 'engine' }
+        TapReissueUntilOnboarded  = @{ label = 'Issue a new Temporary Access Pass every time the last one ran out'; help = 'Off: a pass is issued once; a new one is sent with Reset TAP.'; readIn = 'engine' }
+        AdminMailboxForwarding    = @{ label = 'Manage mail forwarding on the mailboxes of admin accounts'; help = 'On: an admin row that asks for forwarding gets it, and forwarding found on a row that does not ask for it is cleared. Needs the Exchange Online permission for the engine.'; readIn = 'engine' }
+        DiscoveryNotifyRecipients = @{ label = 'Send a mail about newly discovered resources to'; help = 'One or more addresses, separated by a semicolon. Empty: no mail.'; readIn = 'engine' }
         IntakeEnabled             = @{ label = 'Read access requests from the ServiceNow drop store'; help = 'Requests become proposals in Pending changes; nothing is applied without a commit.'; readIn = 'engine' }
     }
 }
@@ -201,14 +205,12 @@ function Get-PimManagerFeatureSettingItem {
         try {
             $s = Get-PimFeatureSettingState -Name $name
             $eff = [ordered]@{ value = $s.value; source = "$($s.source)" }
-            if ("$($s.source)" -in @('process', 'environment')) { $note = 'A value set in the environment of PIM Manager itself is in effect and wins over this setting.' }
+            # DATA-PIM-002: no environment is read; only a value set inside this process (a test, a launcher) can win
+            if ("$($s.source)" -eq 'process') { $note = 'A value set inside this PIM Manager process is in effect and wins over this setting.' }
         } catch { $eff = $null }
     } elseif ($readIn -eq 'engine') {
+        # DATA-PIM-002: the engine reads this setting from the store only -- no value on the engine job can win over it
         $note = 'The engine reads this at its next run.'
-        # only where the engine's own reader puts its environment BEFORE the store (not for a name it reads from the store first)
-        if ($texts -and $texts.ContainsKey('envWins') -and $texts['envWins'] -and (Test-PimManagerSettingsHosted -Hosted $Hosted)) {
-            $note += ' A value set in the environment of the engine job wins over this setting; PIM Manager cannot read that environment from here.'
-        }
     }
     if ($stored -eq 'invalid') { $note = ("The stored value is not usable ($err), so the default applies. " + $note).Trim() }
     if ($stored -eq 'unknown') { $note = "The setting could not be read: $err" }
@@ -226,7 +228,7 @@ function Get-PimManagerFeatureSettingItem {
 function Get-PimManagerFeatureSettingsState {
     <# GET /api/settings/feature-settings: the cards and every feature setting shown in Settings. Reads only. #>
     param([scriptblock]$ReadSetting, [Nullable[bool]]$Hosted = $null)
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = [System.Collections.Generic.List[object]]::new()
     foreach ($d in @(Get-PimFeatureSettingCatalog)) {
         if (-not $d.inMenu) { continue }
         $items.Add((Get-PimManagerFeatureSettingItem -Definition $d -ReadSetting $ReadSetting -Hosted $Hosted))
@@ -292,13 +294,8 @@ function Get-PimManagerAutoOffboardingSettingName { 'EnableAutomaticOffboarding'
 function Get-PimManagerAutoOffboardingEnvName     { 'PIM_EnableAutomaticOffboarding' }
 function Get-PimManagerAutoOffboardingJobId       { 'admin-offboarding' }
 function Get-PimManagerAutoOffboardingPlace       { 'Settings > Approvals & policy > Automatic offboarding' }
-# SETTINGS-CLARITY (owner 2026-11-10: "unclear to many including me"): what a card says, behind its More info, when PIM Manager
-# cannot read the engine job's own settings. Plain words -- never the variable's name.
-function Get-PimManagerEngineJobOverrideNote {
-    param([switch]$WhileUnset)
-    if ($WhileUnset) { return 'A value set directly on the engine job applies while nothing is chosen here. PIM Manager cannot read the engine job''s own settings from here.' }
-    return 'A value set directly on the engine job overrides this setting. PIM Manager cannot read the engine job''s own settings from here.'
-}
+# DATA-PIM-002 (framework DATA-IN-SQL-1, 2026-12-22): Get-PimManagerEngineJobOverrideNote is GONE with what it described -- a
+# value set directly on the engine job no longer overrides anything (the engine reads these switches from the store only).
 function ConvertTo-PimManagerSwitchFlag {
     <# PURE. One value -> $true / $false / $null (not set), in the engine's own vocabulary when it is loaded (Test-PimExplicitFlagValue). #>
     param([AllowNull()][object]$Value)
@@ -325,10 +322,11 @@ function Get-PimManagerAutoOffboardingState {
       Everything the card shows:
         stored      'on' | 'off' | 'unset' | 'unknown' (the store could not be read)
         tenantClass 'test' | 'production' | 'unknown'
-        env         @{ known; set; value }   known = the engine runs with this process's environment (not hosted)
-        effective   'on' | 'off' | 'unknown', source 'environment' | 'setting' | 'default' | 'unknown', text (one line)
-      The engine's order is its own process value / environment first, then this setting, then the default of the kind of
-      tenant (Test-PimAutoOffboardingEnabled). Seams: -ReadSetting { param($name) }, -TenantClass, -Hosted, -EnvValue, -NoEnvRead.
+        env         @{ known; set; value }   kept for callers: never set (DATA-PIM-002: no environment is read)
+        effective   'on' | 'off' | 'unknown', source 'setting' | 'default' | 'unknown', text (one line)
+      The engine's order is this setting, then the default of the kind of tenant (Test-PimAutoOffboardingEnabled); its
+      environment is NOT read (DATA-PIM-002). Seams: -ReadSetting { param($name) }, -TenantClass. -Hosted, -EnvValue and
+      -NoEnvRead are accepted for old callers and change nothing.
     #>
     param([scriptblock]$ReadSetting, [string]$TenantClass, [Nullable[bool]]$Hosted = $null, [AllowNull()][object]$EnvValue = $null, [switch]$NoEnvRead)
     $name = Get-PimManagerAutoOffboardingSettingName; $envName = Get-PimManagerAutoOffboardingEnvName
@@ -339,21 +337,8 @@ function Get-PimManagerAutoOffboardingState {
         $stored = if ($null -eq $f) { 'unset' } elseif ($f) { 'on' } else { 'off' }
     } catch { $stored = 'unknown'; $storedErr = "$($_.Exception.Message)" }
     $cls = Get-PimManagerSettingsTenantClass -TenantClass $TenantClass
-    $isHosted = Test-PimManagerSettingsHosted -Hosted $Hosted
-    $ev = $EnvValue
-    if ($null -eq $ev -and -not $NoEnvRead) {
-        $ev = Get-Variable -Name $envName -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-        if ($null -eq $ev -or "$ev".Trim() -eq '') { $ev = [Environment]::GetEnvironmentVariable($envName, 'Process') }
-    }
-    $envSet = ($null -ne $ev -and "$ev".Trim() -ne '')
-    $envKnown = -not $isHosted
     $eff = 'unknown'; $src = 'unknown'; $text = ''
-    if ($envKnown -and $envSet) {
-        $ef = ConvertTo-PimManagerSwitchFlag -Value $ev
-        $eff = if ($ef) { 'on' } else { 'off' }; $src = 'environment'
-        # SETTINGS-CLARITY (owner 2026-11-10): the main text names no environment variable -- env.value / envName carry it
-        $text = "$eff -- set directly on the engine job, which overrides this setting"
-    } elseif ($stored -eq 'unknown') {
+    if ($stored -eq 'unknown') {
         $text = "not known -- the setting could not be read: $storedErr"
     } elseif ($stored -in @('on', 'off')) {
         $eff = $stored; $src = 'setting'; $text = "$stored (set here)"
@@ -364,14 +349,11 @@ function Get-PimManagerAutoOffboardingState {
     } else {
         $text = 'not known -- not set, and whether this is a test or a production tenant could not be read'
     }
-    # SETTINGS-CLARITY: plain words, shown behind the card's More info (never in the main text)
-    $envNote = ''
-    if (-not $envKnown) { $envNote = Get-PimManagerEngineJobOverrideNote }
     return [ordered]@{
         setting = $name; envName = $envName; place = (Get-PimManagerAutoOffboardingPlace); job = (Get-PimManagerAutoOffboardingJobId)
         stored = $stored; storedError = $storedErr; tenantClass = $cls
-        env = [ordered]@{ known = [bool]$envKnown; set = [bool]($envKnown -and $envSet); value = $(if ($envKnown -and $envSet) { "$ev".Trim() } else { '' }) }
-        effective = $eff; source = $src; text = $text; envNote = $envNote
+        env = [ordered]@{ known = $true; set = $false; value = '' }   # DATA-PIM-002: no environment is read
+        effective = $eff; source = $src; text = $text; envNote = ''
         confirmOn = (Get-PimManagerAutoOffboardingConfirmText -Enable $true); confirmOff = (Get-PimManagerAutoOffboardingConfirmText -Enable $false)
     }
 }
@@ -413,7 +395,6 @@ function Invoke-PimManagerAutoOffboardingChange {
         -After ([ordered]@{ stored = "$($after.stored)"; effective = "$($after.effective)" }) -Result 'ok'
     $note = if ($en) { "Automatic offboarding is ON: the job '$(Get-PimManagerAutoOffboardingJobId)' acts on offboarded admin accounts from its next run." }
             else { 'Automatic offboarding is OFF: an offboarded admin account keeps its memberships and eligibilities until this is switched on.' }
-    if ("$($after.source)" -eq 'environment') { $note += " A value set directly on the engine job still decides: $($after.text)." }
     return @{ status = 200; body = [ordered]@{ ok = $true; enabled = [bool]$en; note = $note; state = $after } }
 }
 
@@ -469,10 +450,10 @@ function Get-PimManagerReconcileRemovalState {
       Everything the card shows:
         stored      'enforce' | 'report' | 'unset' (no row) | 'blank' (a row with no value) | 'unknown' (not readable);
                     storedWord = the word in the row when it is neither of the two (the engine reads any other word as report)
-        effective   'enforce' | 'report' | 'unknown', source 'setting' | 'environment' | 'default' | 'unknown', text
+        effective   'enforce' | 'report' | 'unknown', source 'setting' | 'default' | 'unknown', text
       The engine's order (Get-PimReconcileRemovalMode): a row in the store decides, whatever it holds -- a row with no
-      value reads as enforce; only with NO row do the engine's own process value and environment count; then enforce.
-      Seams: -ReadSetting { param($name) }, -ReadReport { }, -Hosted, -EnvValue, -NoEnvRead.
+      value reads as enforce; with NO row, enforce. Its environment is NOT read (DATA-PIM-002).
+      Seams: -ReadSetting { param($name) }, -ReadReport { }. -Hosted, -EnvValue and -NoEnvRead change nothing.
     #>
     param([scriptblock]$ReadSetting, [scriptblock]$ReadReport, [Nullable[bool]]$Hosted = $null, [AllowNull()][object]$EnvValue = $null, [switch]$NoEnvRead)
     $name = Get-PimManagerReconcileRemovalSettingName; $envName = Get-PimManagerReconcileRemovalEnvName
@@ -487,14 +468,6 @@ function Get-PimManagerReconcileRemovalState {
             if ($w.ToLowerInvariant() -notin @('enforce', 'report')) { $word = $w }
         }
     } catch { $stored = 'unknown'; $storedErr = "$($_.Exception.Message)" }
-    $isHosted = Test-PimManagerSettingsHosted -Hosted $Hosted
-    $ev = $EnvValue
-    if ($null -eq $ev -and -not $NoEnvRead) {
-        $ev = Get-Variable -Name $envName -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-        if ($null -eq $ev -or "$ev".Trim() -eq '') { $ev = [Environment]::GetEnvironmentVariable($envName, 'Process') }
-    }
-    $envSet = ($null -ne $ev -and "$ev".Trim() -ne '')
-    $envKnown = -not $isHosted
     $eff = 'unknown'; $src = 'unknown'; $text = ''; $envNote = ''
     if ($stored -eq 'unknown') {
         $text = "not known -- the setting could not be read: $storedErr"
@@ -506,18 +479,14 @@ function Get-PimManagerReconcileRemovalState {
                 elseif ($stored -eq 'enforce') { 'removed (set here)' } else { 'only reported (set here)' }
     } elseif ($stored -eq 'blank') {
         $eff = 'enforce'; $src = 'setting'; $text = 'removed -- the default (the stored value is empty)'
-    } elseif ($envKnown -and $envSet) {
-        $eff = ConvertTo-PimManagerReconcileMode -Value $ev; $src = 'environment'
-        $text = "$(if ($eff -eq 'enforce') { 'removed' } else { 'only reported' }) -- not set here; set directly on the engine job"
     } else {
         $eff = 'enforce'; $src = 'default'; $text = 'removed -- the default'
-        if (-not $envKnown) { $envNote = Get-PimManagerEngineJobOverrideNote -WhileUnset }
     }
     $rep = Get-PimManagerReconcileRemovalLastReport -ReadReport $ReadReport
     return [ordered]@{
         setting = $name; envName = $envName; place = (Get-PimManagerReconcileRemovalPlace); job = (Get-PimManagerReconcileRemovalJobId)
         stored = $stored; storedWord = $word; storedError = $storedErr
-        env = [ordered]@{ known = [bool]$envKnown; set = [bool]($envKnown -and $envSet); value = $(if ($envKnown -and $envSet) { "$ev".Trim() } else { '' }) }
+        env = [ordered]@{ known = $true; set = $false; value = '' }   # DATA-PIM-002: no environment is read
         effective = $eff; source = $src; text = $text; envNote = $envNote
         lastReport = $rep
         confirmEnforce = (Get-PimManagerReconcileRemovalConfirmText -Mode 'enforce' -LastReport $rep)
@@ -528,8 +497,8 @@ function Invoke-PimManagerReconcileRemovalChange {
     <#
       PUT /api/settings/reconcile-removal { mode: 'report' | 'enforce', confirm: true, wouldRemove?: <the count the confirmation showed> }.
       Returns @{ status; body }. SuperAdmin only (403, before anything is read). mode must be exactly one of the two words
-      (400 -- no other word, no blank and no "back to not set" can be written here: a blank row makes the engine remove
-      whatever its environment says). EVERY change needs confirm = true (409 with the sentence). Removing ALSO needs the
+      (400 -- no other word, no blank and no "back to not set" can be written here). EVERY change needs confirm = true (409
+      with the sentence). Removing ALSO needs the
       count the person saw to still be the count of the last daily run (409 with the current sentence otherwise) -- nobody
       agrees to "0 items" while the run would remove 40. Written as the JSON word, read back, audited
       ('settings.reconcile-removal-mode').
@@ -637,11 +606,118 @@ function Invoke-PimManagerWebAppAlwaysOnChange {
 }
 
 # =======================================================================================================================
+# 5. PROTECTION SETTINGS -- THE GOVERNED SETTINGS (DATA-IN-SQL-1 2b; DATA-PIM-003 knobs, DATA-PIM-004 doors)
+# =======================================================================================================================
+# The settings that can silence a control. They live in pim.Setting (engine/_shared/PIM-GovernedSettings.ps1), written only
+# by pim.usp_SettingSet (the audit row is written in the same transaction: who, when, before / after, reason). A SuperAdmin
+# changes them here; a change that weakens a control needs the confirmation that says so, and raises a safety alert. NO
+# second approval (owner 2026-12-22, "all are preapproved"). An environment value is NEVER read for any of them.
+function Get-PimManagerGovernedSettingsPlace { 'Settings > Approvals & policy > Protection settings' }
+function Get-PimManagerSettingsActor {
+    <# Who is changing it, as the audit trail records it: @{ who; source }. -Actor overrides (tests). Never throws. #>
+    param([string]$Actor = '')
+    if ("$Actor".Trim()) { return [pscustomobject]@{ who = "$Actor".Trim(); source = 'test' } }
+    $who = ''; $src = ''
+    try { $r = Get-PimManagerRole; if ($r -and "$($r.identity)".Trim()) { $who = "$($r.identity)".Trim(); $src = "$($r.source)" } } catch { }
+    if (-not $who) { $who = 'unknown (no signed-in principal resolved)'; $src = 'process' }
+    if (Get-Command Get-PimManagerRecordedActor -ErrorAction SilentlyContinue) { try { $who = Get-PimManagerRecordedActor -Who $who } catch { } }
+    return [pscustomobject]@{ who = $who; source = $src }
+}
+function Sync-PimManagerGovernedSettings {
+    <# Refresh the governed settings of THIS process when the cache is older than 15 s (PIM-GovernedSettings.ps1). Never throws. #>
+    try {
+        $cs = ''; try { $cs = "$(Get-PimManagerSettingCs)" } catch { $cs = '' }
+        if ($cs.Trim() -and (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue)) {
+            [void](Get-PimGovernedSettingState -Key 'TestTenantIds' -ConnectionString $cs -MaxAgeSeconds (Get-PimGovernedSettingCacheSeconds))
+        }
+    } catch { }
+}
+function Get-PimManagerGovernedSettingsState {
+    <#
+      GET /api/settings/protection. Reads only. Every governed key with its label, help, the stored value ('set' | 'unset' |
+      'unknown' when the store cannot be read), the shipped default, what a failed read gives, and the finding id.
+      -ReadRows { } -> hashtable Key -> json is the test seam.
+    #>
+    param([scriptblock]$ReadRows)
+    $rows = $null; $err = ''
+    try { $rows = if ($ReadRows) { & $ReadRows } else { Read-PimGovernedSettingRows -ConnectionString (Get-PimManagerSettingCs) } } catch { $rows = $null; $err = "$($_.Exception.Message)" }
+    $fmt = { param($v) if ($null -eq $v) { $null } elseif ($v -is [bool] -or $v -is [int]) { $v } else { , @($v) } }
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($d in @(Get-PimGovernedSettingCatalog)) {
+        $stored = 'unknown'; $val = $null; $serr = $err
+        if ($null -ne $rows) {
+            $stored = 'unset'
+            if ($rows.Contains("$($d.key)")) {
+                $sv = ConvertFrom-PimGovernedSettingJson -Definition $d -Json $rows["$($d.key)"]
+                if (-not $sv.ok) { $stored = 'invalid'; $serr = "$($sv.error)" } elseif ($sv.set) { $stored = 'set'; $val = $sv.value }
+            }
+        }
+        $items.Add([ordered]@{
+            key = "$($d.key)"; kind = "$($d.kind)"; type = "$($d.type)"; label = "$($d.label)"; help = "$($d.help)"
+            stored = $stored; storedError = $serr; value = (& $fmt $val); default = (& $fmt $d.default); failSafe = (& $fmt $d.failSafe)
+            alertOn = "$($d.alertOn)"
+        })
+    }
+    return [ordered]@{ place = (Get-PimManagerGovernedSettingsPlace); settings = @($items.ToArray()); auditAction = (Get-PimGovernedSettingAuditAction) }
+}
+function Invoke-PimManagerGovernedSettingChange {
+    <#
+      PUT /api/settings/protection { key, value } or { key, reset: true }, + reason (text, optional) + confirm. Returns @{ status; body }.
+      SuperAdmin only (403, before anything is read). The key must be a governed setting (400). The value must be of its
+      type (400 with the reason; nothing saved). A change that WEAKENS the control (or any change of a door) needs
+      confirm = true (409 with the sentence). Written through pim.usp_SettingSet (audited there), read back, and the safety
+      alert is raised for a weakening change / a door. Seams: -ReadRows, -Exec { param($sql, $params) }, -Send, -Actor.
+    #>
+    param([AllowNull()][object]$Body, [scriptblock]$ReadRows, [scriptblock]$Exec, [scriptblock]$Send, [string]$Actor = '')
+    if (-not (Test-PimManagerRoleAtLeast -Minimum 'SuperAdmin')) {
+        return @{ status = 403; body = [ordered]@{ ok = $false; error = 'SuperAdmin role required to change a protection setting. Nothing was saved.' } }
+    }
+    $key = "$(Get-PimManagerSettingsBodyValue -Body $Body -Name 'key')".Trim()
+    $d = if ($key) { Get-PimGovernedSettingDefinition -Key $key } else { $null }
+    if ($null -eq $d -or "$($d.key)" -ne $key) { return @{ status = 400; body = [ordered]@{ ok = $false; error = "'$key' is not a protection setting. Nothing was saved." } } }
+    $reset = ((Get-PimManagerSettingsBodyValue -Body $Body -Name 'reset') -is [bool]) -and [bool](Get-PimManagerSettingsBodyValue -Body $Body -Name 'reset')
+    $typed = $null
+    if (-not $reset) {
+        if (-not (Test-PimManagerSettingsBodyHas -Body $Body -Name 'value')) { return @{ status = 400; body = [ordered]@{ ok = $false; error = 'value is required (or reset: true). Nothing was saved.' } } }
+        $c = ConvertTo-PimGovernedSettingValue -Definition $d -Value (Get-PimManagerSettingsBodyValue -Body $Body -Name 'value') -ForWrite
+        if (-not $c.ok) { return @{ status = 400; body = [ordered]@{ ok = $false; error = "$($d.key): $($c.error). Nothing was saved."; errors = [ordered]@{ "$($d.key)" = "$($c.error). Nothing was saved." } } } }
+        if ($c.set) { $typed = $c.value } else { $reset = $true }
+    }
+    $before = Get-PimManagerGovernedSettingsState -ReadRows $ReadRows
+    $bi = @($before.settings | Where-Object { "$($_.key)" -eq "$($d.key)" })[0]
+    if ("$($bi.stored)" -eq 'unknown') { return @{ status = 500; body = [ordered]@{ ok = $false; error = "the setting could not be read, so it was NOT changed: $($bi.storedError)" } } }
+    $bv = $(if ("$($bi.stored)" -eq 'set') { $bi.value } else { $null })
+    $w = Test-PimGovernedSettingWeakens -Definition $d -Before $bv -After $typed
+    $needsConfirm = ($w.weakens -or "$($d.alertOn)" -eq 'change')
+    $cf = Get-PimManagerSettingsBodyValue -Body $Body -Name 'confirm'
+    if ($needsConfirm -and -not (($cf -is [bool]) -and [bool]$cf)) {
+        $text = if ($w.weakens) { "This WEAKENS a protection of PIM Manager ($($w.why)). It is recorded in the audit trail and a safety alert is sent to the alert recipients. Continue?" }
+                else { "Changing '$($d.label)' is recorded in the audit trail and a safety alert is sent to the alert recipients. Continue?" }
+        return @{ status = 409; body = [ordered]@{ ok = $false; needsConfirm = $true; key = "$($d.key)"; weakens = [bool]$w.weakens; confirmText = $text; error = 'This change needs your confirmation. Nothing was saved.' } }
+    }
+    $reason = "$(Get-PimManagerSettingsBodyValue -Body $Body -Name 'reason')".Trim()
+    if (-not $reason) { $reason = "Changed on $(Get-PimManagerGovernedSettingsPlace)" }
+    if ($reason.Length -gt 400) { $reason = $reason.Substring(0, 400) }
+    $who = Get-PimManagerSettingsActor -Actor $Actor
+    $cs = ''; if (-not $Exec) { try { $cs = "$(Get-PimManagerSettingCs)" } catch { $cs = '' } }
+    $r = Set-PimGovernedSetting -Key "$($d.key)" -Value $typed -Reset:$reset -ChangedBy $who.who -Reason $reason -ActorSource "manager:$($who.source)" -ConnectionString $cs -Exec $Exec -Send $Send
+    if (-not $r.ok) { return @{ status = 500; body = [ordered]@{ ok = $false; error = "the setting was NOT saved: $($r.error)" } } }
+    $after = Get-PimManagerGovernedSettingsState -ReadRows $ReadRows
+    $ai = @($after.settings | Where-Object { "$($_.key)" -eq "$($d.key)" })[0]
+    $want = ConvertTo-PimGovernedSettingJson -Definition $d -Value $typed
+    $got = if ("$($ai.stored)" -eq 'set') { ConvertTo-PimGovernedSettingJson -Definition $d -Value $ai.value } else { $null }
+    if ("$want" -cne "$got") { return @{ status = 500; body = [ordered]@{ ok = $false; error = 'the setting was written but does not read back as saved. Treat it as NOT saved.' } } }
+    $note = if ($reset) { 'Back to the default. Recorded in the audit trail.' } else { 'Saved. Recorded in the audit trail.' }
+    if ($r.alert) { $note += " A safety alert was raised ($($r.alert.status))." }
+    return @{ status = 200; body = [ordered]@{ ok = $true; key = "$($d.key)"; changed = [bool]$r.changed; weakens = [bool]$r.weakens; note = $note; setting = $ai } }
+}
+
+# =======================================================================================================================
 # THE ROUTES (called from the one route block in Open-PimManager.ps1)
 # =======================================================================================================================
 function Get-PimManagerSettingsRoutePaths {
-    <# PURE. The four paths this file serves (GET and PUT each). #>
-    @('/api/settings/feature-settings', '/api/settings/auto-offboarding', '/api/settings/reconcile-removal', '/api/settings/webapp-alwayson')
+    <# PURE. The five paths this file serves (GET and PUT each). #>
+    @('/api/settings/feature-settings', '/api/settings/auto-offboarding', '/api/settings/reconcile-removal', '/api/settings/webapp-alwayson', '/api/settings/protection')
 }
 function Invoke-PimManagerSettingsRoute {
     <#
@@ -669,6 +745,10 @@ function Invoke-PimManagerSettingsRoute {
             '/api/settings/webapp-alwayson' {
                 if ($m -eq 'GET') { $s = Get-PimManagerWebAppAlwaysOnState; $s['canWrite'] = $canWrite; return @{ status = 200; body = $s } }
                 if ($m -eq 'PUT') { return (Invoke-PimManagerWebAppAlwaysOnChange -Body $Body) }
+            }
+            '/api/settings/protection' {
+                if ($m -eq 'GET') { $s = Get-PimManagerGovernedSettingsState; $s['canWrite'] = $canWrite; return @{ status = 200; body = $s } }
+                if ($m -eq 'PUT') { $r = Invoke-PimManagerGovernedSettingChange -Body $Body; Sync-PimManagerGovernedSettings; return $r }
             }
         }
     } catch {

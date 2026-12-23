@@ -243,6 +243,9 @@ if (Test-Path -LiteralPath "$shared\..\consultant-lifecycle\PIM-CompanyReviewJob
 . "$shared\PIM-ApprovalGate.ps1"
 # §79.7: job 'owner-review' -- department owners confirm (Keep / Extend / Remove) their people on My people.
 . "$shared\PIM-OwnerPortal.ps1"
+# review round 1: the access review job binds every reviewer to their Entra object id (the lookup rule + the campaign binding)
+. "$shared\PIM-EnvSuperAdminBind.ps1"
+. "$shared\PIM-DeptOwnerBind.ps1"
 # §83: auto-extend governance (lead time, review Keep, owner Deny, default ON) + the monthly 'autoextend-report'.
 . "$shared\PIM-AutoExtend.ps1"
 # MGMT-REPORT (Pro): the monthly management report -- the .pptx writer (no module, no Office) and the report model.
@@ -324,6 +327,14 @@ if ($_schedSqlConfigured) {
         }
         if (-not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) {
             function Set-PimSetting { param([Parameter(Mandatory)][string]$Name, [object]$Value) Set-PimSqlSetting -ConnectionString $global:PIM_SqlConnectionString -Name $Name -Value $Value }
+        }
+        # R2-03 (review round 1): the compare-and-swap half -- the approval queue (Update-PimApprovalRequestStore) writes
+        # through these, so a job's offboard request and the Manager's decision never overwrite each other.
+        if (-not (Get-Command Get-PimSettingRaw -ErrorAction SilentlyContinue)) {
+            function Get-PimSettingRaw { param([Parameter(Mandatory)][string]$Name) Get-PimSqlSettingRaw -ConnectionString $global:PIM_SqlConnectionString -Name $Name }
+        }
+        if (-not (Get-Command Set-PimSettingIfUnchanged -ErrorAction SilentlyContinue)) {
+            function Set-PimSettingIfUnchanged { param([Parameter(Mandatory)][string]$Name, [string]$NewValueJson, [string]$ExpectedValueJson) [int](Set-PimSqlSettingIfUnchanged -ConnectionString $global:PIM_SqlConnectionString -Name $Name -NewValueJson $NewValueJson -ExpectedValueJson $ExpectedValueJson) }
         }
         Write-PimStartupLine -Message "[scheduler] SQL store wired -> $($global:PIM_SqlServer)/$($global:PIM_SqlDatabase) (state + lease persist in pim.Settings)" -ForegroundColor Cyan
         # BUG-45: PROVE the store opens. "Wired" only means a connection string was built -- the
@@ -779,7 +790,10 @@ $engineHandler = {
     # DENY-ENDS-ACCESS-1: no time-limited access was given because the decisions could not be read: amber, with the sentence
     $__decWarn = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['decisionsUnreadable'] -and $_.decisionsUnreadable } | ForEach-Object { "$($_.scope)" })
     if ($__decWarn.Count) { $tail += " | the decisions about ended access could not be read: no time-limited access was given in [$($__decWarn -join ', ')] -- the next run tries again" }
-    New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0 -or $__decWarn.Count -gt 0) }
+    # R3-07: a scope NOT CHECKED (the scope gate waited out its 900 s for another run's area, a soft read failure) makes the run
+    # a WARNING -- it used to be recorded green 'completed' with warning false. A feature switched off is not one.
+    $__ncWarn = @(Get-PimNotCheckedWarnScopes -Results @($res))
+    New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0 -or $__decWarn.Count -gt 0 -or $__ncWarn.Count -gt 0) }
 }
 Register-PimJobHandler -Type 'engine-delta' -Handler $engineHandler
 Register-PimJobHandler -Type 'engine-full'  -Handler $engineHandler

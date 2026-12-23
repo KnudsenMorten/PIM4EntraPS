@@ -12,6 +12,10 @@
 #   3. The HEARTBEAT reports the counts only (Get-PimEsbCounts -> FirstAdminSeed.settingSuperAdmins { viaSetting; bound;
 #      unresolved }) and counts a bound one as "a SuperAdmin exists" (BUG-FAS-ENV-1). Never a name, never an object id.
 # Everything is PURE except Invoke-PimEsbUpdaterStep, whose I/O goes through seams (-Arm, -Graph, -GetSetting, -SetSetting).
+# DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a; 3.1.107): a MIGRATION HELPER ONLY. No grant comes from these records any more:
+# the Manager reads pim.AccessGrant alone (by object id + tenant id). The updater's step 0-ag (Invoke-PimAccessGrantMigration,
+# PIM-AccessGrant.ps1) imports the BOUND entries once and uses this file's directory lookup (Get-PimEsbLookupPath /
+# Get-PimEsbMailLookupPath / Resolve-PimEsbAnswer) to bind unbound ManagerAccess entries. Points 2 and 3 above are history.
 
 function Get-PimEsbSettingName { <# PURE. LITERAL. #> return 'EnvSuperAdminBinding' }
 function Get-PimEsbEnvName { <# PURE. LITERAL. The Manager's container setting. #> return 'PIM_SuperAdmins' }

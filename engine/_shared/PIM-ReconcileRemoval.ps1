@@ -58,12 +58,11 @@ function ConvertTo-PimReconcileRemovalMode {
 }
 
 function Get-PimReconcileRemovalMode {
-    <# The configured mode (pim.Settings / $global:PIM_ReconcileRemovalMode / env PIM_ReconcileRemovalMode), default 'enforce'. #>
+    <# The configured mode (pim.Settings / $global:PIM_ReconcileRemovalMode), default 'enforce'. DATA-PIM-002: never the environment. #>
     $v = $null
     if (Get-Command Get-PimPolicySetting -ErrorAction SilentlyContinue) { try { $v = Get-PimPolicySetting -Name 'ReconcileRemovalMode' -Default $null } catch { $v = $null } }
     elseif ($global:PIM_NamingConventions -is [hashtable] -and $global:PIM_NamingConventions.ContainsKey('ReconcileRemovalMode')) { $v = $global:PIM_NamingConventions['ReconcileRemovalMode'] }
     elseif ($null -ne $global:PIM_ReconcileRemovalMode) { $v = $global:PIM_ReconcileRemovalMode }
-    elseif ("$env:PIM_ReconcileRemovalMode".Trim()) { $v = $env:PIM_ReconcileRemovalMode }
     return (ConvertTo-PimReconcileRemovalMode -Value $v)
 }
 

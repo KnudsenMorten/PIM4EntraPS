@@ -23,6 +23,16 @@
     ./Remove-PimContainerStack.ps1 -SubscriptionId <subscription-id> -ResourceGroup rg-pim            # plan
     ./Remove-PimContainerStack.ps1 -SubscriptionId <subscription-id> -ResourceGroup rg-pim -Apply     # delete
 
+.NOTES
+    PERMISSIONS AND CHANGES (from Remove-PimContainerStack.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Remove-PimContainerStack/)
+    The person running it needs:
+      - Owner, or Contributor + User Access Administrator [azureRbac, the PIM resource group (role assignments: the subscription)] -- Deletes the Container Apps jobs, apps and environment, and the Azure role assignments of their system identities. Signed in through the browser or the Invardia Support app session (no Azure CLI, no modules).
+    What it creates, changes or grants:
+      - remove every Microsoft.App/jobs and Microsoft.App/containerApps resource, then the Microsoft.App/managedEnvironments resource (all listed first) (Azure (the PIM resource group)) @ the resource group given -- The internal/external setting of a Container Apps environment cannot be changed; the stack is rebuilt by the next deploy. Undo: Run Invoke-PimDeployAll.ps1 with the install's parameters (the saved deploy profile): it recreates the environment, the PIM Manager and the jobs and grants the new identities again.
+      - remove the Azure role assignments whose principal is one of those apps' or jobs' system identities (Azure (the subscription)) @ assignments inside the subscription -- They would be orphaned once the identities are deleted. Undo: The next deploy grants the new identities their Azure roles again.
+    -WhatIf: Lists every Container Apps job, app and environment in the resource group with its system identity, and the role assignments of those identities, then prints 'PLAN ONLY: <n> job(s), <n> app(s), <n> environment(s), <n> role assignment(s)'. -WhatIf wins over -Apply ('-WhatIf: plan only -- -Apply is ignored'). Nothing is deleted.
+    Undo: Run Invoke-PimDeployAll.ps1 with the install's parameters: it recreates the Container Apps environment, the PIM Manager and the jobs on the kept SQL database, registry and VNet, and grants the new identities again.
+
 .LINK
     https://invardia.com/docs/pim/scripts/Remove-PimContainerStack/
 #>

@@ -53,6 +53,16 @@
     .\tools\setup\Update-PimCommunity.ps1            # what would change
     .\tools\setup\Update-PimCommunity.ps1 -Apply     # update to the latest release
 
+.NOTES
+    PERMISSIONS AND CHANGES (from Update-PimCommunity.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Update-PimCommunity/)
+    The person running it needs:
+      - The same rights as the original deploy (Invoke-PimDeployAll.ps1): Owner of the PIM resource group or subscription, signed in through the browser (no Azure CLI) [other, the PIM resource group and subscription] -- The update runs the release's deploy with the saved parameters; every step that is already current is skipped, so in practice it rolls the new version and upgrades the schema. The deploy's own page lists each right.
+    What it creates, changes or grants:
+      - create a new folder PIM4EntraPS-<version> next to the current one, holding the verified release -- only with -Apply and when a newer release is approved for the ring (This computer) @ this computer -- The release is unpacked from the archive whose size and SHA-256 match the signed manifest, never from an unchecked download. Undo: Delete the folder; the previous release folder is untouched.
+      - update the PIM Manager / engine containers, the database schema (additive) and any step the deploy finds out of date -- only with -Apply (PIM resource group (via Invoke-PimDeployAll.ps1)) @ this installation -- Rolls the new version. The schema is upgraded additively before the new version starts, and a failed health check rolls the Manager back. Undo: Run the previous release folder's Update-PimCommunity.ps1 -SkipPull -Apply; the deploy rolls that version back in.
+    -WhatIf: Reads the saved profile and reports the version; with -SkipPull reads nothing else ('no pull -- -SkipPull'); runs the deploy as a -WhatIf plan ('DEPLOY-ALL PLAN (WHATIF ...', 'WHATIF / PLAN-ONLY -- no changes made'). -WhatIf wins over -Apply: nothing is downloaded. Nothing is changed.
+    Undo: Run the previous release folder's Update-PimCommunity.ps1 -SkipPull -Apply; the deploy rolls that version back in.
+
 .LINK
     https://invardia.com/docs/pim/scripts/Update-PimCommunity/
 #>

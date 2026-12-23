@@ -43,64 +43,69 @@ Set-StrictMode -Off
 if (-not (Get-Command Write-PimSwallowed -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Swallow.ps1') }
 
 # =============================================================================
-# SEC-07 -- ONE reader for every safety knob.
+# SEC-07 -- ONE reader for every safety knob. DATA-PIM-003 (framework DATA-IN-SQL-1, 2026-12-22): the knobs live in
+# SQL now, in the governed settings table pim.Setting (engine/_shared/PIM-GovernedSettings.ps1), written only by
+# pim.usp_SettingSet (audited: who, when, before / after), changed by a SuperAdmin on Settings > Protection, and a
+# change that weakens a control raises a safety alert.
 #
-# The hosted engine is configured ENTIRELY by container environment variables
-# (Setup-PimContainers.ps1 sets PIM_HOSTED / PIM_StorageBackend / PIM_SqlServer /
-# PIM_SqlDatabase / PIM_TenantId that way, and nothing else supplies these names:
-# Invoke-PimEngineCore hydrates five unrelated globals, does not load the legacy
-# `PIM4EntraPS.custom.ps1`, and Import-PimSettingsFromStore lands pim.Settings in
-# $global:PIM_NamingConventions).
+# THE ENVIRONMENT IS NO LONGER READ. SEC-07 made the knobs honour the container environment because nothing else could
+# set them in a hosted install; the owner's rule (2026-12-22: "all data, settings, configurations, vital data must be in
+# sql") replaces that channel: an environment variable may hold a bootstrap pointer only, and an env value set in
+# production is IGNORED. A value that was set only in an environment is imported into the store ONCE by the updater
+# (Import-PimGovernedSettingsFromEnvironment), audited, and the store decides from then on.
 #
-# Two knobs in THIS file already read the environment -- PIM_TestTenantIds, which
-# decides where destructive features default ON, and PIM_BREAKGLASS_ACCOUNTS. The
-# others did not, so in the deployed fleet an operator could not turn the
-# account-disable feature OFF and could not LOWER a cap: the setting was accepted,
-# reported as available, and silently ignored. That is IMP-01's lesson repeating --
-# a cap that can be neutered is not a cap, and a switch that can be ignored is not a
-# switch. Measured live by the TEST-11 matrix (case D8): with
-# PIM_AccountDisableEnabled=false set as an env var, the guard reported
-# `tripped=mass-disable` (a DIFFERENT guard happening to catch the pass) instead of
-# `feature-off`.
-#
-# Precedence is $global: first, then the environment, then the built-in default --
-# so an in-process caller (the Manager, a test) still wins over ambient config, and
-# nothing that worked before changes.
+# Precedence: $global:<Name> (an in-process value: a test, an in-process caller -- nothing in the product sets it from
+# outside), then the store (hydrated by Import-PimSettingsFromStore), then the shipped default. A FAILED store read gives
+# the SAFE value of each knob (Get-PimGovernedSettingCatalog failSafe):
+#     AccountDisableEnabled  OFF                     DisableMaxCount / RemoveMaxCount  the shipped cap (3 / 5)
+#     TestTenantIds          no test tenant          AlertRecipient                    none (the Alerting recipients only)
+# The break-glass list is NOT a knob any more: it is the stored, audited list (PIM-BreakGlassAccounts.ps1).
 # =============================================================================
+if (-not (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1') }
+
 function Get-PimSafetyKnob {
     <#
-      PURE-ish. Resolve one safety knob: $global:<Name> -> $env:<EnvName|Name> -> $null.
-      $false is a VALUE, not "unset" -- only $null / empty / whitespace fall through,
-      or an explicit opt-OUT would be indistinguishable from no setting at all.
+      Resolve one safety knob: $global:<Name> -> the governed store (pim.Setting) -> $null (the caller's default).
+      $false is a VALUE, not "unset" -- only $null / empty / whitespace fall through, or an explicit opt-OUT would be
+      indistinguishable from no setting at all. A store value comes back in the shape the callers always read: a flag as
+      [bool], a count as [int], a list as ';'-joined text. -EnvName is accepted for old callers and IGNORED: no knob is
+      read from the environment (DATA-PIM-003).
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Name, [string]$EnvName)
     $g = Get-Variable -Name $Name -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     if ($null -ne $g -and "$g".Trim() -ne '') { return $g }
-    $en = if ("$EnvName".Trim()) { "$EnvName".Trim() } else { $Name }
-    $e = [Environment]::GetEnvironmentVariable($en, 'Process')
-    if ($null -ne $e -and "$e".Trim() -ne '') { return $e }
-    return $null
+    if (-not (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue)) { return $null }
+    $d = Get-PimGovernedSettingDefinition -Key $Name
+    if ($null -eq $d) { return $null }
+    $st = $null
+    try { $st = Get-PimGovernedSettingState -Key "$($d.key)" } catch { $st = $null }
+    if ($null -eq $st) { return $null }
+    $v = $st.value
+    if ($null -eq $v) { return $null }
+    if ("$($d.type)" -in @('ids', 'emails')) { $t = (@(@($v) | Where-Object { "$_".Trim() }) -join ';'); if ($t) { return $t }; return $null }
+    return $v
 }
 
-# The complete knob inventory. Test-PimSafetyKnobEnvFallback (tests/Test-PimSafetyKnobs.ps1)
-# asserts that EVERY entry here is honoured from the environment, so a knob cannot be
-# added later without one.
+# The complete knob inventory: the GLOBAL name a test may set, the governed KEY in pim.Setting, what it does.
+# Test-PimSafetyKnobStoreBacked (tests/Test-PimSafetyKnobs.ps1) asserts that EVERY entry here is read from the store and
+# NOT from the environment, so a knob cannot be added later with an environment channel.
 function Get-PimSafetyKnobNames {
     [CmdletBinding()] param()
     @(
-        @{ name = 'PIM_AccountDisableEnabled'; env = 'PIM_AccountDisableEnabled'; what = 'the account-disable opt-in/opt-out' }
-        @{ name = 'PIM_DisableMaxCount';       env = 'PIM_DisableMaxCount';       what = 'G2 blast-radius cap (can only LOWER the limit set on the Guards page)' }
+        @{ name = 'PIM_AccountDisableEnabled'; key = 'AccountDisableEnabled'; what = 'the account-disable opt-in/opt-out' }
+        @{ name = 'PIM_DisableMaxCount';       key = 'DisableMaxCount';       what = 'G2 blast-radius cap (can only LOWER the limit set on the Guards page)' }
         # PIM 100.119 (owner 2026-10-13: counts only, "no percentage anywhere"): PIM_DisableMaxPercent IS GONE with the
         # percentage rule it set. Nothing reads it, so it is not listed -- a knob that does nothing is not advertised.
-        @{ name = 'PIM_RemoveMaxCount';        env = 'PIM_RemoveMaxCount';        what = 'G4 universal removal budget (can only LOWER the limit set on the Guards page)' }
-        # 🔴 71.22 -- PIM_RemoveUnmanagedAdmins IS GONE. It gated a capability that no longer
+        @{ name = 'PIM_RemoveMaxCount';        key = 'RemoveMaxCount';        what = 'G4 universal removal budget (can only LOWER the limit set on the Guards page)' }
+        # 71.22 -- PIM_RemoveUnmanagedAdmins IS GONE. It gated a capability that no longer
         # exists: PIM never disables an account merely because it is absent from the desired set
         # (operator, 2026-09-16). Nothing reads the knob, so listing it would advertise a switch
         # that does nothing -- and a switch that does nothing is how it comes back.
-        @{ name = 'PIM_TestTenantIds';         env = 'PIM_TestTenantIds';         what = 'which tenants classify as test' }
-        @{ name = 'PIM_BreakGlassAccounts';    env = 'PIM_BREAKGLASS_ACCOUNTS';   what = 'accounts that may never be disabled' }
-        @{ name = 'PIM_AlertRecipient';        env = 'PIM_AlertRecipient';        what = 'who is paged when a guard trips' }
+        @{ name = 'PIM_TestTenantIds';         key = 'TestTenantIds';         what = 'which tenants classify as test' }
+        # DATA-PIM-003: PIM_BreakGlassAccounts / env PIM_BREAKGLASS_ACCOUNTS is gone as a knob -- the break-glass list is
+        # pim.Settings['BreakGlassAccounts'] (maker-checker, audited); an env list is imported into it once by the updater.
+        @{ name = 'PIM_AlertRecipient';        key = 'AlertRecipient';        what = 'who is paged when a guard trips' }
     )
 }
 
@@ -136,7 +141,7 @@ function Get-PimTestTenantIds {
     # 'protected' for everything and destructive features default OFF. A test tenant must
     # be named deliberately, never inherited from shipped source.
     #
-    # Configure via $global:PIM_TestTenantIds or $env:PIM_TestTenantIds (string or array;
+    # Configured on Settings > Protection (pim.Setting 'TestTenantIds', DATA-PIM-003) or $global:PIM_TestTenantIds in-process (string or array;
     # comma/semicolon/whitespace separated).
     $v = Get-PimSafetyKnob -Name 'PIM_TestTenantIds'
     if ($null -eq $v) { return @() }
@@ -209,7 +214,7 @@ function Test-PimExplicitFlagValue {
 # SuperAdmin sets them"): the breaker is a COUNT, and only a count -- the percentage dimension and its
 # PIM_DisableMaxPercent knob are removed. The count is the limit a SuperAdmin sets on Operations > Guards
 # (PIM-GuardLimits.ps1, pim.Settings 'GuardLimits', inside its floor and ceiling; default 3). The PIM_DisableMaxCount knob
-# ($global: / environment) can still LOWER it for one process and can no longer raise it: the people who may raise a
+# ($global: / the store, DATA-PIM-003) can still LOWER it and can no longer raise it: the people who may raise a
 # limit are the tenant's SuperAdmins, on the page, audited -- not an environment variable.
 # Every number below is a literal returned by a function, never a $script: variable (BUG-79-6b).
 if (-not (Get-Command Get-PimGuardLimit -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-GuardLimits.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-GuardLimits.ps1') }
@@ -233,7 +238,7 @@ function Get-PimDisableMaxCount {
     $lim = 3
     if (Get-Command Get-PimGuardLimit -ErrorAction SilentlyContinue) { try { $lim = [int](Get-PimGuardLimit -GuardId 'engine.disable-guard' -Fallback 3) } catch { $lim = 3 } }
     if ($lim -lt 1) { $lim = 3 }
-    $v = Get-PimSafetyKnob -Name 'PIM_DisableMaxCount'      # SEC-07: $global: then $env:
+    $v = Get-PimSafetyKnob -Name 'PIM_DisableMaxCount'      # SEC-07 / DATA-PIM-003: $global: then the store
     if ($null -ne $v -and "$v" -match '^\d+$') {
         $req = [int]$v
         if ($req -gt $lim) {
@@ -260,7 +265,7 @@ function Test-PimAccountDisableEnabled {
         $ov = Test-PimExplicitFlagValue -Value $Override
         if ($null -ne $ov) { return [bool]$ov }
     }
-    # SEC-07: $global: then $env:. Before this, an operator's explicit opt-OUT set on the
+    # SEC-07 / DATA-PIM-003: $global: then the store (never the environment). Before SEC-07, an operator's explicit opt-OUT set on the
     # container app was accepted and silently ignored -- the env default decided instead.
     $explicit = Test-PimExplicitFlagValue -Value (Get-PimSafetyKnob -Name 'PIM_AccountDisableEnabled')
     if ($null -ne $explicit) { return [bool]$explicit }
@@ -787,7 +792,7 @@ function Assert-PimAdminPopulationComparable {
 #   * a plan the run already holds is RELEASED on Operations > Guards for one run or until <= 24 h (plan hash).
 # The ceiling of 50 on a release is gone: what is approved is the list itself, not a number.
 # THE BUDGET ITSELF is the limit a SuperAdmin sets on Operations > Guards (PIM-GuardLimits.ps1, pim.Settings 'GuardLimits',
-# inside its floor and ceiling; default 5). The PIM_RemoveMaxCount knob ($global: / environment) can only LOWER it.
+# inside its floor and ceiling; default 5). The PIM_RemoveMaxCount knob ($global: / the store, DATA-PIM-003) can only LOWER it.
 # Every number is a literal returned by a function, never a $script: variable (BUG-79-6b).
 # =============================================================================
 function Get-PimRemoveBudgetDefault { 5 }
@@ -807,7 +812,7 @@ function Get-PimRemoveBudget {
     $lim = 5
     if (Get-Command Get-PimGuardLimit -ErrorAction SilentlyContinue) { try { $lim = [int](Get-PimGuardLimit -GuardId 'engine.remove-budget' -Fallback 5) } catch { $lim = 5 } }
     if ($lim -lt 1) { $lim = 5 }
-    $req = Get-PimSafetyKnob -Name 'PIM_RemoveMaxCount'     # SEC-07: $global: then $env:
+    $req = Get-PimSafetyKnob -Name 'PIM_RemoveMaxCount'     # SEC-07 / DATA-PIM-003: $global: then the store
     if ($null -eq $req -or "$req".Trim() -eq '') { return $lim }
     $n = 0
     if (-not [int]::TryParse("$req".Trim(), [ref]$n)) { return $lim }
@@ -1012,7 +1017,10 @@ function Send-PimSafetyAlert {
         # Record it in the shared alert feed (the proof, and what the debounce reads next tick).
         if ($cs -and (Get-Command New-PimAlertRecord -ErrorAction SilentlyContinue) -and (Get-Command Write-PimAlertFeedSql -ErrorAction SilentlyContinue)) {
             try {
-                $sr = [ordered]@{ event = $Event; fired = $true; sent = $res.sent; recipients = @($to); reason = ($fails -join '; ') }
+                # Nothing delivered for a real fault (not a deliberate mail hold) = 'failed': the debounce then lets the
+                # next tick try again instead of reading this attempt as "already alerted".
+                $realFail = @($fails | Where-Object { -not ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason ("$_" -replace '^[^:]*:\s*', ''))) }).Count
+                $sr = [ordered]@{ event = $Event; fired = $true; sent = $res.sent; recipients = @($to); reason = ($fails -join '; '); failed = ($res.sent -eq 0 -and $realFail -gt 0) }
                 [void](Write-PimAlertFeedSql -ConnectionString $cs -Record (New-PimAlertRecord -Event $Event -Title $Title -Detail $Detail -LinkTab $Tab -SendResult $sr -Instance 'engine'))
             } catch { Write-Warning "[engine] safety alert '$Title' was raised but NOT recorded in the alert feed ($($_.Exception.Message))." }
         }
@@ -1031,7 +1039,7 @@ function Write-PimRemoveBudgetAlert {
     # Loud + EMAILED alert when G4 trips. NEVER throws (an alert failure must not mask the
     # abort). The recipient is CONFIGURED, never hardcoded: a real address in shipped
     # source is exactly what SEC-05 removed. Set $global:PIM_AlertRecipient (or
-    # $env:PIM_AlertRecipient), or the Manager's Alerting recipients.
+    # Settings > Protection, pim.Setting 'AlertRecipient'), or the Manager's Alerting recipients.
     # BUG-184: sent through Send-PimSafetyAlert ('alert-notice', result READ) -- the console says
     # "emailed" only when a mail actually went out. -PassThru returns the send result.
     # -PlanOnly: the run is a PLAN / verify (-WhatIf), which removes nothing whatever the budget says. It is
@@ -1135,8 +1143,8 @@ function Write-PimDisableAbortAlert {
                 -Consequence ("the circuit-breaker trip for '{0}' was NOT written to the audit trail (the console line above is the only record)" -f $Scope)
         }
     }
-    # SEC-07 (same class): the recipient is read $global: then $env: (the containers set it as an ENV
-    # VAR). BUG-184: through Send-PimSafetyAlert, so the send actually uses a template that exists and
+    # SEC-07 (same class): the recipient is read $global: then the store (DATA-PIM-003; never an environment
+    # variable). BUG-184: through Send-PimSafetyAlert, so the send actually uses a template that exists and
     # a failed send is reported under 'disable-abort-alert-mail' ("nobody is being paged").
     # GUARD-STRICT: the trip record says that Strict was on; Strict changes no limit (v2), so the text is empty
     $strictD = if (Get-Command Get-PimGuardStrictTripText -ErrorAction SilentlyContinue) { Get-PimGuardStrictTripText -GuardId 'engine.disable-guard' } else { @{ text = '' } }

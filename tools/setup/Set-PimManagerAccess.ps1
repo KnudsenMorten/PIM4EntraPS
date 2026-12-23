@@ -1,53 +1,48 @@
 ﻿<#
 .SYNOPSIS
-  Sets who may use PIM Manager and at what level (Reader, Admin, SuperAdmin or Delegated) by writing the
-  ManagerAccess setting in the environment's store: it merges with what is stored, refuses a model with no
-  SuperAdmin, and reads the result back.
+  Sets who may use PIM Manager and at what level (Reader, Admin, SuperAdmin or Delegated) by writing grants into the
+  access table pim.AccessGrant through its one procedure: each person by Entra object id, it merges with what is stored,
+  refuses a model with no SuperAdmin, and reads the result back.
 
 .DESCRIPTION
-  DEPLOY-3 / SEC-15 -- install Manager RBAC (Reader / Admin / SuperAdmin / Delegated) into the
-  store. The supported way to say who may use the Manager, and at what level.
+  DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a; 3.1.107). Manager access lives in ONE table, pim.AccessGrant (temporal:
+  every change keeps its history), keyed by the person's Entra OBJECT ID + TENANT ID, written ONLY through the procedure
+  pim.usp_AccessGrantSet (which holds the last-SuperAdmin guard and writes the audit row). A name never authorises: each
+  identity in the input is resolved to exactly one directory user (GET /users/<sign-in name>; a guest by their mail), or the
+  entry names its objectId. The container settings PIM_SuperAdmins / PIM_Admins / PIM_DelegatedAdmins and pim.Settings
+  'ManagerAccess' grant nothing any more.
 
-  §36.3 phase 2 gave portal PROFILES an auditable home in `pim.Settings`. Manager RBAC -- the
-  coarser question of whether you can write at all -- was still set as container app settings
-  (`PIM_SuperAdmins` / `PIM_Admins` / `PIM_DelegatedAdmins`), by hand, with an
-  `az containerapp update` somebody has to remember.
-
-  🪤 Measured on this deployment 2026-08-31: `PIM_SuperAdmins` held exactly ONE identity and
-  nothing in any script had put it there. Adding an administrator meant editing a container.
-  App settings are better than a file -- versioned, access-controlled -- but it left the
-  authorization model with **two homes and only one of them auditable**.
-
-  This writes `pim.Settings['ManagerAccess']`, which `Get-PimManagerRole` now consults FIRST on a
-  hosted deployment. Env vars still work and are checked next, so existing deployments are not
-  stranded; this adds the auditable home rather than swapping one for another.
-
-  🔒 SAME SAFETY RULES AS Set-PimPortalAdmins.ps1, for the same reason -- this is access control:
-    * MERGE by default, keyed on identity. Adding one administrator must never silently revoke
-      the others.
-    * A read failure is FATAL, never "nothing was stored". On this table that difference is an
-      access-control wipe.
-    * Input is validated BEFORE the store is contacted, so bad input cannot half-write.
+  SAME SAFETY RULES AS BEFORE -- this is access control:
+    * MERGE by default, keyed on the person. Adding one administrator never silently revokes the others.
+    * A read failure is FATAL, never "nothing was stored".
+    * Input is validated (and every person resolved) BEFORE anything is written, so bad input cannot half-write.
     * It reads back and compares. A write that is not verified is a hope.
-
-  🔴 AND ONE RULE THIS SCRIPT HAS THAT THE OTHER DOES NOT: it refuses to leave the model with NO
-  SuperAdmin. A store whose every entry is Reader locks every human out of the tool that manages
-  privileged access -- recoverable only by editing the container, which is the thing this exists
-  to stop needing.
+    * It refuses to leave the model with NO SuperAdmin (and the procedure refuses to remove the last one).
 
 .PARAMETER AccessJson
-  Path to a JSON file, or the raw JSON: `{ "managerAccess": [ { "identity": "...", "role": "..." } ] }`
-  role is one of Reader | Admin | SuperAdmin | Delegated.
+  Path to a JSON file, or the raw JSON: `{ "managerAccess": [ { "identity": "...", "role": "...", "objectId": "<optional>" } ] }`
+  role is one of Reader | Admin | SuperAdmin | Delegated. objectId: the person's Entra object id; when absent the identity
+  (a sign-in name) is looked up in the directory and must be exactly one user.
 
-  -WhatIf validates the input, reads the stored model, prints the resulting model and the write it would make, and
+  -WhatIf validates the input, reads the stored grants, prints the resulting model and the writes it would make, and
   writes nothing.
 
 .EXAMPLE
   pwsh -File Set-PimManagerAccess.ps1 -TenantId <t> -SqlServerFqdn <sql-server>.database.windows.net -UseSignedInAccount `
        -AccessJson '{"managerAccess":[{"identity":"a@x.io","role":"SuperAdmin"}]}' -WhatIf
 
+.NOTES
+    PERMISSIONS AND CHANGES (from Set-PimManagerAccess.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Set-PimManagerAccess/)
+    The person running it needs:
+      - Member of the environment's SQL admin group (grp-pim-sql-admins), signed in through the browser or the Invardia Support app session (no Azure CLI) [other, the environment's SQL database] -- The access table lives in the environment's SQL database and is written only through its procedure; only the SQL admin group may run it from outside PIM Manager. With -UseSignedInAccount the signed-in az user is used (asserted to be a user in -TenantId). Alternatively the admin application's certificate (-AdminAppId + -AdminCertThumbprint).
+    What it creates, changes or grants:
+      - update pim.AccessGrant rows through pim.usp_AccessGrantSet (one grant per person: Entra object id + tenant id = Reader, Admin, SuperAdmin, Delegated; each change audited) (Environment SQL database) @ this environment's PIM Manager -- Decides who may use PIM Manager and at what level. Merged with what is stored, keyed on the person; -Replace removes the grants of people not in the input. A model with no SuperAdmin is refused unless -AllowNoSuperAdmin, and the procedure never removes the last SuperAdmin. Undo: Run the script again with the previous entries (and -Replace to drop what was added).
+      - create the result file named by -OutFile (ok, reason, installed / replaced / removed identities) (Local file (only with -OutFile)) @ this computer -- For a caller that runs the script unattended and reads the outcome. Undo: Delete the file.
+    -WhatIf: Validates the input, resolves every person, reads the stored grants, prints the resulting model (entries, SuperAdmin count, what -Replace would remove) and 'What if: Performing the operation "write N grant(s): <identity>=<role>, ..." on target "pim.AccessGrant in <server>/<database>"', then stops: nothing is written.
+    Undo: Run the script again with the previous list and -Replace. The previous list is printed as 'already stored' at the start of every run.
+
 .LINK
-  https://invardia.com/docs/pim/scripts/Set-PimManagerAccess/
+    https://invardia.com/docs/pim/scripts/Set-PimManagerAccess/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -64,7 +59,6 @@ param(
     [switch]$AllowNoSuperAdmin,
     [string]$OutFile
 )
-
 #Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
@@ -72,6 +66,8 @@ $here = Split-Path -Parent $PSCommandPath
 $sol  = Split-Path -Parent (Split-Path -Parent $here)
 . (Join-Path $sol 'engine\_shared\PIM-Rest.ps1')
 . (Join-Path $sol 'engine\_shared\PIM-SqlStore.ps1')
+. (Join-Path $sol 'engine\_shared\PIM-EnvSuperAdminBind.ps1')   # the directory lookup of a sign-in name (exactly one user)
+. (Join-Path $sol 'engine\_shared\PIM-AccessGrant.ps1')        # DATA-PIM-001: pim.AccessGrant + its one procedure
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 $null = Start-PimScriptRun -Script 'Set-PimManagerAccess'
 try {
@@ -82,7 +78,7 @@ function Write-ResultFile { if ("$OutFile".Trim()) { try { $result | ConvertTo-J
 function Fail($m) { $result.reason = $m; Write-ResultFile; Write-Host "RESULT: FAILED -- $m" -ForegroundColor Red; exit 1 }
 function Note($m, $c = 'Gray') { Write-Host "  $m" -ForegroundColor $c }
 
-Write-Host "=== PIM Manager RBAC -> pim.Settings['ManagerAccess'] ===" -ForegroundColor Cyan
+Write-Host "=== PIM Manager RBAC -> pim.AccessGrant (through pim.usp_AccessGrantSet) ===" -ForegroundColor Cyan
 
 # --- parse + validate FIRST -------------------------------------------------
 $raw = $AccessJson
@@ -93,6 +89,7 @@ try {
     $incoming = @(if ($p.PSObject.Properties['managerAccess']) { $p.managerAccess } else { $p })
 } catch { Fail "input is not valid JSON: $($_.Exception.Message)" }
 if (-not $incoming.Count) { Fail 'no entries in the input' }
+if (-not (Test-PimAccessGrantGuid $TenantId)) { Fail "-TenantId '$TenantId' is not a tenant id (a GUID) -- every grant is in the environment's own tenant" }
 foreach ($e in $incoming) {
     if (-not "$($e.identity)".Trim()) { Fail "an entry has no 'identity' -- it would match nobody" }
     if ("$($e.role)".Trim() -notin $VALID) {
@@ -100,16 +97,18 @@ foreach ($e in $incoming) {
         # something. Fail loudly at install time instead of at sign-in time.
         Fail "identity '$($e.identity)' has role '$($e.role)' -- must be one of: $($VALID -join ', ')"
     }
+    if ($e.PSObject.Properties['objectId'] -and "$($e.objectId)".Trim() -and -not (Test-PimAccessGrantGuid "$($e.objectId)")) { Fail "identity '$($e.identity)' has objectId '$($e.objectId)' -- not an Entra object id" }
 }
 Note ("input: " + (($incoming | ForEach-Object { "$($_.identity)=$($_.role)" }) -join ', ')) 'DarkGray'
 
 # --- connect ----------------------------------------------------------------
 $global:PIM_SqlServer   = $SqlServerFqdn
 $global:PIM_SqlDatabase = $SqlDatabase
+$actor = ''
 if ($UseSignedInAccount) {
     if ("$AdminAppId".Trim() -or "$AdminSecret".Trim() -or "$AdminCertThumbprint".Trim()) { Fail '-UseSignedInAccount cannot be combined with -AdminAppId/-AdminSecret/-AdminCertThumbprint' }
     . (Join-Path $here '_PimSignedIn.ps1')
-    try { $who = Connect-PimSignedInSql -TenantId $TenantId; Note "store identity: signed-in user $($who.userName)" 'DarkGray' } catch { Fail "$($_.Exception.Message)" }
+    try { $who = Connect-PimSignedInSql -TenantId $TenantId; $actor = "$($who.userName)"; Note "store identity: signed-in user $($who.userName)" 'DarkGray' } catch { Fail "$($_.Exception.Message)" }
 } else {
 $global:PIM_TenantId    = $TenantId
 $global:PIM_ClientId    = $AdminAppId
@@ -117,73 +116,83 @@ if ("$AdminSecret".Trim())         { $global:PIM_ClientSecret   = $AdminSecret; 
 if ("$AdminCertThumbprint".Trim()) { $global:PIM_CertThumbprint = $AdminCertThumbprint }
 if (-not "$AdminAppId".Trim()) { Fail 'supply -AdminAppId with -AdminCertThumbprint, or -UseSignedInAccount' }
 if (-not "$AdminSecret".Trim() -and -not "$AdminCertThumbprint".Trim()) { Fail 'supply -AdminSecret or -AdminCertThumbprint' }
+$actor = "app:$AdminAppId"
 }
+if (-not $actor) { $actor = 'Set-PimManagerAccess' }
 try { $cs = Get-PimSqlConnectionString -Server $SqlServerFqdn -Database $SqlDatabase }
 catch { Fail "could not build a connection string: $($_.Exception.Message)" }
 
 # --- read what is there (a read failure is FATAL) ---------------------------
 $stored = @()
-try {
-    $cur = Get-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess'
-    if ($cur) {
-        if ($cur -is [string]) { $cur = $cur | ConvertFrom-Json }
-        $stored = @(if ($cur.PSObject.Properties['managerAccess']) { $cur.managerAccess } else { $cur })
+$all = Get-PimAccessGrantAll -ConnectionString $cs
+if (-not $all.ok) { Fail "could not read the access table (pim.AccessGrant): $($all.error)  (refusing to write over an unread access model)" }
+$stored = @($all.rows | ForEach-Object { [pscustomobject](ConvertTo-PimAccessGrantEntry -Row $_) })
+Note ("already stored: " + $(if (@($stored).Count) { (@($stored) | ForEach-Object { "$($_.identity)=$($_.role)" }) -join ', ' } else { '(none)' })) 'DarkGray'
+
+# --- every person to ONE object id (before anything is written) -------------
+$tidL = "$TenantId".Trim().ToLowerInvariant()
+$graph = { param($m, $p, $b) Invoke-PimGraph -Method $m -Path $p }
+$wanted = [System.Collections.Generic.List[object]]::new()
+foreach ($i in $incoming) {
+    $id = "$($i.identity)".Trim()
+    $oid = if ($i.PSObject.Properties['objectId']) { "$($i.objectId)".Trim().ToLowerInvariant() } else { '' }
+    if (-not $oid) {
+        $hit = @($stored | Where-Object { "$($_.identity)" -ieq $id -and "$($_.tenantId)" -eq $tidL })
+        if ($hit.Count -eq 1) { $oid = "$($hit[0].objectId)" }
     }
-} catch { Fail "could not read the existing ManagerAccess setting: $($_.Exception.Message)  (refusing to overwrite an unread access model)" }
-Note ("already stored: " + $(if (@($stored).Count) { (@($stored) | ForEach-Object { "$($_.identity)=$($_.role)" }) -join ', ' } else { '(none -- roles currently come from env vars)' })) 'DarkGray'
+    if (-not $oid) {
+        $ans = $null
+        try { $ans = Resolve-PimAccessGrantBindAnswer -Graph $graph -Name $id } catch { $ans = @{ ok = $false; code = "$($_.Exception.Message)" } }
+        if (-not $ans.ok) { Fail "identity '$id' is not exactly one user in the directory ($($ans.code)) -- a name never authorises; give its objectId" }
+        $oid = "$($ans.objectId)"
+    }
+    $wanted.Add(@{ objectId = $oid; tenantId = $tidL; role = "$($i.role)".Trim(); displayName = $id })
+}
 
 # --- merge / replace --------------------------------------------------------
-$byId = [ordered]@{}
-if (-not $Replace) { foreach ($s in @($stored)) { $byId["$($s.identity)".ToLowerInvariant()] = $s } }
-# SEC-90: the Entra object id the Manager bound to an identity stays with it when its role is re-written here (also with
-# -Replace). Never taken from -AccessJson: the Manager binds ids from the directory itself.
-$storedOid = @{}
-foreach ($s in @($stored)) { $so = "$($s.objectId)".Trim(); if ($so -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $storedOid["$($s.identity)".Trim().ToLowerInvariant()] = $so.ToLowerInvariant() } }
-foreach ($i in $incoming) {
-    $k = "$($i.identity)".ToLowerInvariant()
-    if ($byId.Contains($k)) { $result.replaced += "$($i.identity)" } else { $result.installed += "$($i.identity)" }
-    $byId[$k] = [ordered]@{ identity = "$($i.identity)".Trim(); role = "$($i.role)".Trim() }
-    if ($storedOid.ContainsKey($k.Trim())) { $byId[$k]['objectId'] = $storedOid[$k.Trim()] }
-}
-if ($Replace) {
-    $dropped = @(@($stored) | Where-Object { -not $byId.Contains("$($_.identity)".ToLowerInvariant()) } | ForEach-Object { "$($_.identity)" })
+$curRows = @($stored | ForEach-Object { [pscustomobject]@{ PrincipalObjectId = "$($_.objectId)"; PrincipalTenantId = "$($_.tenantId)"; Role = "$($_.role)"; DisplayName = "$($_.identity)" } })
+$inKeys = @{}; foreach ($w in $wanted) { $inKeys["$($w.tenantId)|$($w.objectId)"] = $true }
+foreach ($w in $wanted) { if (@($curRows | Where-Object { "$($_.PrincipalTenantId)|$($_.PrincipalObjectId)" -eq "$($w.tenantId)|$($w.objectId)" }).Count) { $result.replaced += "$($w.displayName)" } else { $result.installed += "$($w.displayName)" } }
+if (-not $Replace) {
+    foreach ($c in $curRows) { if (-not $inKeys.ContainsKey("$($c.PrincipalTenantId)|$($c.PrincipalObjectId)")) { $wanted.Add(@{ objectId = "$($c.PrincipalObjectId)"; tenantId = "$($c.PrincipalTenantId)"; role = "$($c.Role)"; displayName = "$($c.DisplayName)" }) } }
+} else {
+    $dropped = @($curRows | Where-Object { -not $inKeys.ContainsKey("$($_.PrincipalTenantId)|$($_.PrincipalObjectId)") } | ForEach-Object { "$($_.DisplayName)" })
     $result.removed = $dropped
     if ($dropped.Count) { Note ("-Replace WILL REMOVE: " + ($dropped -join ', ')) 'Yellow' }
 }
-$final = @($byId.Values)
+$plan = Get-PimAccessGrantMapPlan -Wanted @($wanted.ToArray()) -Current $curRows
 
-# 🔴 Never leave the model with no SuperAdmin.
-$supers = @($final | Where-Object { "$($_.role)" -eq 'SuperAdmin' })
-if (-not $supers.Count -and -not $AllowNoSuperAdmin) {
-    Fail ("the resulting model has NO SuperAdmin -- that locks every human out of the tool that manages privileged access, " +
-          "recoverable only by editing the container. Add one, or pass -AllowNoSuperAdmin if the env vars still carry one and you mean it.")
+# Never leave the model with no SuperAdmin.
+if ([int]$plan.superAdminsAfter -lt 1 -and -not $AllowNoSuperAdmin) {
+    Fail ("the resulting model has NO SuperAdmin -- that locks every human out of the tool that manages privileged access. " +
+          "Add one (the procedure also refuses to remove the last one).")
 }
-Note ("resulting model: $($final.Count) entr(y/ies), $($supers.Count) SuperAdmin") 'Gray'
+Note ("resulting model: $($wanted.Count) grant(s), $($plan.superAdminsAfter) SuperAdmin; $(@($plan.changes).Count) change(s)") 'Gray'
 
 # G1 (Invardia 2026-11-20, owner 2026-11-04 core rule): a SCOPED Manager user (role Delegated) is core in BOTH editions --
-# no licence check (it was REQ-Y's Pro gate). The ceilings are enforced by the Manager on every stage and commit.
+# no licence check. The ceilings are enforced by the Manager on every stage and commit.
 
-$model = (@($final) | ForEach-Object { "$($_.identity)=$($_.role)" }) -join ', '
-if (-not $PSCmdlet.ShouldProcess("pim.Settings['ManagerAccess'] in $SqlServerFqdn/$SqlDatabase", "write $($final.Count) entr(y/ies): $model")) {
+$model = (@($plan.changes) | ForEach-Object { "$($_.displayName)=$(if ($_.action -eq 'remove') { '(removed)' } else { $_.role })" }) -join ', '
+if (-not $PSCmdlet.ShouldProcess("pim.AccessGrant in $SqlServerFqdn/$SqlDatabase", "write $(@($plan.changes).Count) grant(s): $model")) {
     $result.ok = $true; $result.reason = 'what-if -- nothing written'; Write-ResultFile; Write-Host "RESULT: WHAT-IF -- nothing written" -ForegroundColor Yellow; exit 0
 }
-Set-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess' -Value ([ordered]@{ managerAccess = $final })
+foreach ($ch in @($plan.changes)) {
+    # each change: the procedure (last-SuperAdmin guard + audit row) and the alert
+    $w = Invoke-PimAccessGrantChange -ConnectionString $cs -Action "$($ch.action)" -ObjectId "$($ch.objectId)" -TenantId "$($ch.tenantId)" -Role "$($ch.role)" -DisplayName "$($ch.displayName)" `
+             -GrantedBy $actor -Reason 'Set-PimManagerAccess.ps1' -Actor $actor -ActorSource 'script:Set-PimManagerAccess'
+    if (-not $w.ok) { Fail "the grant for '$($ch.displayName)' was NOT written: $($w.error)" }
+}
 
 # --- read back --------------------------------------------------------------
-$verified = 0
-try {
-    $back = Get-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess'
-    if ($back -is [string]) { $back = $back | ConvertFrom-Json }
-    $verified = @(if ($back.PSObject.Properties['managerAccess']) { $back.managerAccess } else { $back }).Count
-} catch { Fail "wrote, but could not read back: $($_.Exception.Message)" }
-if ($verified -ne $final.Count) { Fail "read-back mismatch: wrote $($final.Count), store returned $verified" }
+$back = Get-PimAccessGrantAll -ConnectionString $cs
+if (-not $back.ok) { Fail "wrote, but could not read back: $($back.error)" }
+$cmp = Compare-PimAccessGrantImport -Planned @($wanted.ToArray()) -Rows @($back.rows)
+if ($cmp.missing -or $cmp.differ) { Fail "read-back mismatch: $(@($cmp.differences) -join '; ')" }
+$verified = @($back.rows).Count
 
 $result.ok = $true
-$result.reason = "installed $($result.installed.Count), replaced $($result.replaced.Count), removed $($result.removed.Count); store now holds $verified"
+$result.reason = "installed $($result.installed.Count), replaced $($result.replaced.Count), removed $($result.removed.Count); the access table now holds $verified grant(s)"
 Write-ResultFile
 Write-Host "RESULT: OK -- $($result.reason)" -ForegroundColor Green
-Write-Host "  NOTE: the Manager reads this at BOOT. Roll or restart the app for it to take effect." -ForegroundColor DarkGray
-Write-Host "        SQL is consulted FIRST; PIM_SuperAdmins/PIM_Admins env vars still work and are" -ForegroundColor DarkGray
-Write-Host "        checked next, so nothing is stranded mid-migration." -ForegroundColor DarkGray
-exit 0
-} finally { Stop-PimScriptRun -Script 'Set-PimManagerAccess' }
+Write-Host "  NOTE: the Manager reads the access table on every request (cached for 15 seconds) -- no restart is needed." -ForegroundColor DarkGray
+exit 0} finally { Stop-PimScriptRun -Script 'Set-PimManagerAccess' }

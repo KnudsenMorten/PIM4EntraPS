@@ -245,8 +245,13 @@ Function Set-PimLicense {
     # BUG-277: was this environment Community until now? Then record the conversion. The ring gate and the Licence page read
     # this marker until the updater is moved to Invardia's Pro channel (UPGRADE-TO-PRO-PATH-1: the install again with
     # -Edition Pro, or Deploy-PimUpdateJob.ps1 -UpdateSource Invardia -- Get-PimEditionUpgradeState names the command).
+    # The held licence is read with the same trusted signer as the new one (the test seam), so the check below sees it.
     $wasPro = $false
-    try { $prev = Get-PimLicense -Refresh; $wasPro = [bool](Test-PimLicenseIsProForTenant -License $prev -TenantId $TenantId).pro } catch { $wasPro = $false }
+    try { $prev = if ($PublicCertB64) { Get-PimLicense -Refresh -PublicCertB64 $PublicCertB64 } else { Get-PimLicense -Refresh }; $wasPro = [bool](Test-PimLicenseIsProForTenant -License $prev -TenantId $TenantId).pro } catch { $wasPro = $false }
+    # Review round 1: a licence that is not in force today (expired, or not started yet) never replaces one that makes this
+    # environment Pro now -- storing it would switch every Pro feature off until its start date (or for good). It is still
+    # stored where nothing in force is held (the issued document, its status shown in words).
+    if ($wasPro -and "$($chk.Status)" -notin @('Valid', 'Grace')) { throw "licence NOT stored: it is $($chk.Status) ($($chk.Reason)), and the licence held now is in force -- it would switch Pro off" }
     & $__setLic 'License' $LicenseText
     $script:PimLicenseCache = $null
     if (-not $wasPro) {
@@ -758,7 +763,12 @@ Function Test-PimAdminLicenceLimit {
 
 Function Get-PimLicenseStatusText {
     # One-line status for banners / the Manager Governance panel.
+    # Review round 1: the edition verdict (sku + this tenant) decides "Pro", never the licence status alone.
+    # (no -TenantId = the tenant Resolve-PimLicenseTenantId resolves: the managed identity's, else the configured one)
+    param([string]$TenantId)
     $lic = Get-PimLicense
+    $v =Test-PimLicenseIsProForTenant -License $lic -TenantId $TenantId
+    if (-not $v.pro -and "$($lic.Status)" -in @('Valid', 'Grace')) { return "Community (free) -- the licence does not make this environment Pro: $($v.reason)" }
     switch ($lic.Status) {
         'Missing' { 'Community (free) -- no Pro license installed' }
         'Valid'   { "Pro -- $($lic.Customer) -- $($lic.Reason)" }
@@ -1047,7 +1057,11 @@ Function Get-PimLicenseApiBody {
             $awaitingLicence = [bool]($usA -and (@("$($usA.source)", "$($usA.configuredSource)") | Where-Object { "$_".Trim() -ieq 'invardia' }))
         } catch { $awaitingLicence = $false }
     }
+    # Review round 1: a Valid / Grace licence that is not Pro HERE (another tenant, not a Pro sku) never reads "Pro" --
+    # the words follow the same verdict as the edition, the badge and the gates.
+    $proWhy = if (-not $pro -and "$($lic.Status)" -in @('Valid', 'Grace')) { "$((Test-PimLicenseIsProForTenant -License $lic -TenantId $TenantId).reason)" } else { '' }
     $statusText = switch ("$($lic.Status)") {
+        { $proWhy } { "Community (free) -- the licence does not make this environment Pro: $proWhy"; break }
         'Missing' { if ($awaitingLicence) { 'Pro installation -- no licence yet: add your licence here to switch on the Pro features' } else { 'Community (free) -- no Pro licence installed' } }
         'Valid'   { "Pro -- $($lic.Customer) -- valid until $($m.validTo)" }
         'Grace'   { "Pro (grace) -- $($lic.Customer) -- expired $($m.validTo), grace until $($m.graceUntil)" }

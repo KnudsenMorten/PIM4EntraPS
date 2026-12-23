@@ -13,6 +13,18 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.107 -- 2026-12-23
+
+Type: Feature update
+
+- New: When Azure stops one of PIM Manager's runs, for example during platform maintenance, PIM Manager now says so plainly instead of showing a general failure.
+- Fix: Who may use PIM Manager, its safety limits and its sign-in switches now come only from its database, copied once from the earlier settings. People are matched by Entra account; the last SuperAdmin can never be removed.
+- Fix: A bulk change or sensitive edit now goes ahead only for the rows that were approved. Nobody can approve or extend their own request.
+- Fix: An update that fails to start is rolled back, and a run that Azure never starts is started once more. Support access to your database is closed and checked against its real membership.
+- Fix: PIM Manager now reports any right its own identities hold wider than approved, so it can be narrowed.
+- Fix: Older access reviews can be decided again; make eligible keeps the standing assignment when it cannot record the change; the update check waits when asked to; clearer script help and texts.
+- Feature and security update: Azure-stopped runs shown plainly; roles read from the access table by object id; review round-1 security fixes
+
 ## 3.1.106 -- 2026-12-22
 
 Type: Security update

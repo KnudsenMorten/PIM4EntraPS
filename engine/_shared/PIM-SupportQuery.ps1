@@ -370,10 +370,17 @@ function Get-PimSupportQueryInstallState {
     $str = { param($raw) $t = "$raw".Trim(); if ($t.StartsWith('"')) { try { $t = "$($t | ConvertFrom-Json)" } catch { } }; $t.Trim().ToLowerInvariant() }
     $iid = & $str $val['InstallId']; if (Test-PimSupportQueryGuid $iid) { $o.installId = $iid } else { $p.Add('the install id is not recorded') }
     $eid = & $str $val['InvardiaEnvironmentId']; if (Test-PimSupportQueryGuid $eid) { $o.environmentId = $eid } else { $p.Add('the Invardia environment id is not recorded') }
-    $o.consent = Get-PimSupportQueryRecordedConsent -Record $val['SupportConsentState'] -NowUtc $NowUtc
-    if (-not $o.consent) { $p.Add('the recorded support level is not known') }
+    # The level comes from the signed state procedure's 'consented' ([pimsupport].[Consent], written only by the owner-level support
+    # step) -- never from pim.Settings SupportConsentState, which the runtime identities can write (Invardia ruling 2026-12-23).
+    # Not readable / no such word = '' (not known: the helper refuses 'consent').
     $st = "$SupportState".Trim()
-    if ($st.StartsWith('{')) { try { $sj = $st | ConvertFrom-Json; if ($sj.PSObject.Properties['appId'] -and (Test-PimSupportQueryGuid "$($sj.appId)")) { $o.appId = "$($sj.appId)".Trim().ToLowerInvariant() } } catch { } }
+    $sj = $null
+    if ($st.StartsWith('{')) { try { $sj = $st | ConvertFrom-Json } catch { $sj = $null } }
+    if ($sj -and $sj.PSObject.Properties['consented'] -and $sj.consented -is [string] -and "$($sj.consented)".Trim().ToLowerInvariant() -cin @('none', 'read', 'troubleshoot', 'setup')) {
+        $o.consent = ConvertTo-PimSupportQueryConsent "$($sj.consented)"
+    }
+    if (-not $o.consent) { $p.Add('the recorded support level is not known') }
+    if ($sj -and $sj.PSObject.Properties['appId'] -and (Test-PimSupportQueryGuid "$($sj.appId)")) { $o.appId = "$($sj.appId)".Trim().ToLowerInvariant() }
     if (-not $o.appId) { $p.Add('the Support app id is not recorded (the result cannot be posted)') }
     $o.problems = @($p.ToArray())
     return [pscustomobject]$o

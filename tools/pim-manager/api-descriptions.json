@@ -32,6 +32,8 @@
   "GET /api/asbuilt": "The as-built description of this environment.",
   "GET /api/asbuilt/pdf": "The as-built document of this environment, as a PDF.",
   "GET /api/attention": "What waits for a person right now (the counts on the menu).",
+  "GET /api/baseline-signers": "The baseline signers revoked on this managed tenant, and the signer of the baseline it applied last.",
+  "POST /api/baseline-signers": "Revoke a baseline signer on this managed tenant (or take a revoke back); revoking the current signer is done at once, with a warning that every pull stops until another key signs.",
   "GET /api/audit": "The audit trail: who changed what, and when.",
   "GET /api/audit/export": "The audit trail as a download.",
   "POST /api/autoextend/decide": "Extend one upcoming auto-extension or let it end, with a reason.",

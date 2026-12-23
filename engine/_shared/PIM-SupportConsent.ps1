@@ -70,7 +70,7 @@ function ConvertTo-PimSupportModuleMarkNumber {
 # literal fails the suite. The signed procedure [pimsupport].[usp_SupportSqlVersion] answers the INSTALLED one (EXECUTE: the
 # updater's role only). ok = equal; differs = older (or other) objects -> the refresh (SUPPORT-OBJECTS-REFRESH-1); missing = no
 # such procedure (an install before 3.1.93); unknown = not read.
-function Get-PimSupportConsentSqlHash { <# PURE. LITERAL. = Get-PimSupportJitSqlHash of this release. #> return '12623a06d71b3fe431ce2485dcdac798986897f5c3f4a949c5956395436b3c70' }
+function Get-PimSupportConsentSqlHash { <# PURE. LITERAL. = Get-PimSupportJitSqlHash of this release. #> return 'e469ff9c0dbff7dcc4d2b3c4ad10d4f1d0464ae7e8d1ee883f2eb7e2ee401295' }
 function Get-PimSupportConsentSqlVersionCall { <# PURE. The ONE read of the version procedure (a literal). #> return 'EXEC [pimsupport].[usp_SupportSqlVersion];' }
 function Get-PimSupportConsentSqlVersion {
     <#
@@ -300,6 +300,7 @@ function ConvertFrom-PimSupportConsentState {
     $o.consented = ConvertTo-PimSupportConsentLevel "$($a.consented)"; if (-not $o.consented) { $o.consented = "$($a.consented)".Trim().ToLowerInvariant() }
     if ($a.PSObject.Properties['appId']) { $o.appId = "$($a.appId)".Trim().ToLowerInvariant() }
     $o.userExists = & $b 'userExists'; $o.readOnly = & $b 'readOnly'; $o.legacyReader = & $b 'legacyReader'; $o.inOwner = & $b 'inOwner'
+    $o['withdrawn'] = & $b 'withdrawn'   # R8-02: the customer withdrew the support access here ($null = an older procedure, not judged)
     $om = 0; if ($a.PSObject.Properties['openMarkers']) { $om = [int]$a.openMarkers }
     $o.jitOpen = ($om -gt 0)
     if ($a.PSObject.Properties['expiredOpen']) { $o.expiredOpen = [int]$a.expiredOpen }
@@ -308,6 +309,11 @@ function ConvertFrom-PimSupportConsentState {
     if ($a.PSObject.Properties['tokenTables'] -and $a.PSObject.Properties['tokenDenies']) {
         $o.tokenTables = [int]$a.tokenTables; $o.tokenDenies = [int]$a.tokenDenies
         if ($o.tokenDenies -lt $o.tokenTables) { $gone += "database check 1 ($($o.tokenDenies) of $($o.tokenTables) in place)" }
+    }
+    # R8-01 (review round 1): the read role's write denies on the support markers + the consent (a db_owner Support user that takes
+    # one back is found here, and the install step runs again); an older procedure sends neither field -> not judged
+    if ($a.PSObject.Properties['markerDenies'] -and $a.PSObject.Properties['markerDeniesNeeded'] -and [int]$a.markerDenies -lt [int]$a.markerDeniesNeeded) {
+        $gone += "the support markers' write protection ($([int]$a.markerDenies) of $([int]$a.markerDeniesNeeded) in place)"
     }
     $o.rightsMissing = $gone -join '; '
     if ($a.PSObject.Properties['dbOwners']) {
@@ -419,6 +425,20 @@ function Get-PimSupportConsentDecision {
     $d.appId = if ("$($Answer.appId)") { "$($Answer.appId)" } elseif ("$($State.appId)") { "$($State.appId)" } else { '' }
     if ($installed -and $State.inOwner -and -not $State.jitOpen) { $d.note = ((@("$($d.note)") + @('the Support user holds db_owner outside any support session (not given by a grant) -- not taken here; the support access step removes the standing access')) | Where-Object { $_ }) -join '; ' }   # appended, never overwrites the unknown-level note
 
+    # R8-02 (review round 1): the CUSTOMER withdrew the support access on this install (Grant-PimSupportAccess -Remove, recorded in
+    # the database as consent none with its own SetBy). Invardia's channel never re-creates the Support user over it: nothing --
+    # or, should anything be left (a user, an open grant), remove-user (consent none again; the install keeps the withdrawal).
+    # Only a new grant by the customer (Grant-PimSupportAccess with a level) ends it.
+    if ($installed -and $State.withdrawn -eq $true -and $d.consent -ne 'none') {
+        if ($State.jitOpen -or $State.userExists -eq $true) {
+            if (-not $d.appId) { $d.reason = 'the customer withdrew the support access here, but no Support app is known -- nothing to remove'; return (& $fin) }
+            $d.action = 'remove-user'
+            $d.reason = "the customer withdrew the support access here (Grant-PimSupportAccess -Remove), but a Support user or an open grant is there -- removed again; Invardia's consent $($d.consent) is not applied"
+            return (Test-PimSupportConsentRetry -Decision $d -Last $Last -NowUtc $now -RetryMinutes $RetryMinutes)
+        }
+        $d.reason = "the customer withdrew the support access here (Grant-PimSupportAccess -Remove) -- Invardia's consent $($d.consent) is not applied; a new grant by the customer gives it again"
+        return (& $fin)
+    }
     if ($d.consent -eq 'none') {
         if ($installed -and $v2 -and $State.userExists -eq $false -and -not $State.jitOpen) { $d.reason = 'consent none: no Support database user -- as agreed'; return (& $fin) }
         if (-not $d.appId) { $d.reason = 'consent none, and no Support app is known (neither Invardia''s answer nor the database names one) -- nothing to remove'; return (& $fin) }
@@ -441,10 +461,26 @@ function Get-PimSupportConsentDecision {
             $cap = $now.AddHours((Get-PimSupportConsentMaxHours))
             $openedAt = ConvertFrom-PimSupportConsentUtc "$($State.jitOpenedUtc)"
             if ($State.jitOpen -and $openedAt) { $cap = $openedAt.AddHours((Get-PimSupportConsentMaxHours)) }     # 8 h from the OPEN, also when extended
+            # Review round 1: the 8 hours count per support SESSION, not per opening -- after the cap closed it, the next run must
+            # not open it again for the SAME session (sessionId). The cap runs from the FIRST opening this job recorded for that
+            # session. An answer without a sessionId (held by an active ticket) keeps the per-opening cap (reopened while the
+            # ticket is active, as designed).
+            $sidNow = if ($Answer.PSObject.Properties['sessionId']) { ConvertTo-PimSupportSessionId "$($Answer.sessionId)" } else { '' }
+            $sessCapped = $false
+            if ($sidNow) {
+                $firstOpen = $null
+                foreach ($e in @((Repair-PimSupportSessionList -Previous $Last).sessions)) {
+                    if (-not $e.PSObject.Properties['sessionId'] -or "$($e.sessionId)" -ne $sidNow) { continue }
+                    $o = ConvertFrom-PimSupportConsentUtc "$($e.openedUtc)"
+                    if ($o -and (-not $firstOpen -or $o -lt $firstOpen)) { $firstOpen = $o }
+                }
+                if ($firstOpen) { $c2 = $firstOpen.AddHours((Get-PimSupportConsentMaxHours)); if ($c2 -lt $cap) { $cap = $c2; $sessCapped = $true } }
+            }
             $until = [datetime]$sess.maxUntil; if ($until -gt $cap) { $until = $cap }
             if ($until -le $now) {
-                # the 8 hours from this opening are used up while Invardia's session runs on: closed (a new session opens it again)
+                # the 8 hours of this session are used up while Invardia's session runs on: closed (a new session opens it again)
                 if ($State.jitOpen) { $d.action = 'close-admin'; $d.reason = "the admin access reached $(Get-PimSupportConsentMaxHours) h after its open -- closed (never longer)" }
+                elseif ($sessCapped) { $d.reason = "the admin access already had its $(Get-PimSupportConsentMaxHours) h in this support session -- not opened again (a new session opens it)" }
                 else { $d.reason = 'the admin access reached its cap' }
                 return (Test-PimSupportConsentRetry -Decision $d -Last $Last -NowUtc $now -RetryMinutes $RetryMinutes)
             }
@@ -549,7 +585,8 @@ function Get-PimSupportConsentRefreshDecision {
         & $noteAdd "$why -- the last attempt (a refresh, or a consent job that failed) was at $(Format-PimSupportConsentUtc $lastAt); the next refresh after $(Format-PimSupportConsentUtc $lastAt.AddMinutes($RetryMinutes))"
         return (& $fin)
     }
-    $d['action'] = $(if ("$($d['consent'])" -eq 'none') { 'remove-user' } else { 'ensure-read-user' })
+    # R8-02: an install the customer withdrew is refreshed with consent none (remove-user), never with Invardia's level
+    $d['action'] = $(if ("$($d['consent'])" -eq 'none' -or $State.withdrawn -eq $true) { 'remove-user' } else { 'ensure-read-user' })
     $d['refresh'] = $true
     $d['sqlRefresh'] = [bool]$sqlOld
     $d['untilUtc'] = ''
@@ -566,8 +603,10 @@ function Get-PimSupportConsentCloseProof {
       exists) -- never by the job's own log or result line. -Job: the consent job's answer (ok, problems, sqlAdminGroup).
         database part   proven  = read: no open grant AND the Support user holds no db_owner (remove-user: no Support user)
                         open    = read: a grant is still open (remove-user: the user is still there) -> failed
-                        held    = read: no grant open, but the user holds db_owner OUTSIDE any grant (a legacy standing owner,
-                                  never given by a grant -- the legacy-owner step's) -> the job's own result decides, as before
+                        held    = read: no grant open, but the user holds db_owner (IS_ROLEMEMBER, the real membership) -> FAILED
+                                  (R8-01, review round 1: the markers alone never prove a close -- a marker revoked or deleted by
+                                  the Support user itself, or a legacy standing owner, both leave db_owner; the close is proven only
+                                  when the read shows no db_owner; a legacy owner stays the legacy-owner step's to remove)
                         pending = NOT READ (no database session / an error) -> NOT PROVEN YET: result 'pending', never 'failed';
                                   re-checked on the next run (Get-PimSupportConsentCloseRecheck)
         SQL admin group the job's group close (a Graph read): still-member = failed; a close that could not read it = pending
@@ -597,7 +636,7 @@ function Get-PimSupportConsentCloseProof {
     $dbTxt = switch ($db) {
         'proven'  { $(if ("$Action" -eq 'remove-user') { 'proven by the database read: the Support user is gone (no db_owner, no open grant)' } else { 'proven by the database read: no grant is open and the Support user holds no db_owner' }) }
         'open'    { $(if ("$Action" -eq 'remove-user') { 'the database read shows the Support user still there' } else { 'the database read shows an admin access still open' }) }
-        'held'    { 'the database read shows no grant open, but the Support user holds db_owner outside any grant (not given by a grant -- the legacy owner step takes it)' }
+        'held'    { 'NOT CLOSED: the database read shows no grant open, but the Support user STILL holds db_owner (its real membership; a grant marker never proves the close) -- a legacy standing owner is removed by the legacy owner step, any other case is a finding' }
         default   { "NOT PROVEN YET: the database could not be read after the close ($(if ($State -and "$($State.problem)") { "$($State.problem)" } else { 'no state' })) -- re-checked on the next run" }
     }
     $parts = New-Object System.Collections.Generic.List[string]
@@ -606,9 +645,9 @@ function Get-PimSupportConsentCloseProof {
     elseif ($group -eq 'pending') { $parts.Add("SQL admin group NOT PROVEN YET ($(if ($groupProbs.Count) { $groupProbs -join '; ' } else { 'the close did not report its state' })) -- re-checked by the next close run") }
     if ($leftover.Count) { $parts.Add($leftover -join '; ') }
     if ($other.Count) { $parts.Add("the job's own report (not the proof): $($other -join '; ')") }
-    $result = if ($db -eq 'open' -or $group -eq 'open' -or $leftover.Count) { 'failed' }
+    # R8-01 (review round 1): 'held' = the Support user still in db_owner after the close -> failed, whatever the job says
+    $result = if ($db -eq 'open' -or $db -eq 'held' -or $group -eq 'open' -or $leftover.Count) { 'failed' }
               elseif ($db -eq 'pending' -or $group -eq 'pending') { 'pending' }
-              elseif ($db -eq 'held') { $(if ($Job -and $Job.ok) { 'ok' } else { 'failed' }) }
               else { 'ok' }
     return [pscustomobject]@{ result = $result; db = $db; group = $group; detail = ($parts -join '; ') }
 }

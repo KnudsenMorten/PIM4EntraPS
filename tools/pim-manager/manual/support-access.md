@@ -152,3 +152,5 @@ Conditional Access policy can restrict the app to Invardia's support address.
 
 - Switch the Support app off or delete it in Entra ID. The access ends at once.
 - Or run `Grant-PimSupportAccess.ps1 -Remove` to take back the database user, the group membership and the ownerships.
+  It also withdraws the support consent in the database, so your installation does not give the access again. Run the
+  script with a level to give it again.

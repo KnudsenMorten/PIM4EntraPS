@@ -209,6 +209,33 @@ function Get-PimPrincipalObjectIdFromBlob {
     return ''
 }
 
+function Get-PimPrincipalTenantIdFromBlob {
+    # DATA-PIM-001: the Entra TENANT id (tid) in a decoded X-MS-CLIENT-PRINCIPAL claims blob, lower-case, or '' when the blob
+    # carries none (or a value that is not a GUID). Read only AFTER the blob passed the edge-consistency check. A grant in
+    # pim.AccessGrant matches on the object id AND this tenant id.
+    [CmdletBinding()]
+    param([object]$Blob)
+    if ($null -eq $Blob -or -not $Blob.claims) { return '' }
+    foreach ($typ in @('http://schemas.microsoft.com/identity/claims/tenantid', 'tid')) {
+        foreach ($c in @($Blob.claims)) {
+            if ($null -eq $c) { continue }
+            $v = "$($c.val)".Trim()
+            if ("$($c.typ)".Trim() -eq $typ -and $v -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return $v.ToLowerInvariant() }
+        }
+    }
+    return ''
+}
+
+function Get-PimJwtTenantId {
+    # DATA-PIM-001: the tid claim of a VERIFIED token payload, lower-case, or '' (none / not a GUID).
+    [CmdletBinding()]
+    param([object]$Payload)
+    if ($null -eq $Payload) { return '' }
+    $v = "$($Payload.tid)".Trim()
+    if ($v -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return $v.ToLowerInvariant() }
+    return ''
+}
+
 function Get-PimJwtObjectId {
     # SEC-90: the oid claim of a VERIFIED token payload, lower-case, or '' (none / not a GUID).
     [CmdletBinding()]
@@ -321,7 +348,7 @@ function Test-PimEdgeHeadersConsistent {
     # so prefer IT and keep the header only as the fallback for an edge that sends no blob claims.
     $identity = $blobName
     if (-not $identity) { $identity = $name }
-    return @{ trusted = $true; identity = $identity; oid = (Get-PimPrincipalObjectIdFromBlob -Blob $decoded); reason = 'auth-edge headers consistent' }
+    return @{ trusted = $true; identity = $identity; oid = (Get-PimPrincipalObjectIdFromBlob -Blob $decoded); tid = (Get-PimPrincipalTenantIdFromBlob -Blob $decoded); reason = 'auth-edge headers consistent' }
 }
 
 function Get-PimAccessTokenAudiences {
@@ -374,7 +401,7 @@ function Resolve-PimAccessTokenCaller {
     foreach ($c in @('preferred_username', 'upn', 'unique_name')) { $x = "$($pl.$c)".Trim(); if ($x) { $who = $x; break } }
     $oid = Get-PimJwtObjectId -Payload $pl
     if (-not $who -or -not $oid) { return (& $no 'access token names no user (preferred_username / upn and oid)') }
-    return @{ trusted = $true; identity = $who; oid = $oid; reason = 'access token validated by Microsoft.IdentityModel; tenant, person and scope authorised'; kind = 'access'; scopes = @($scp) }
+    return @{ trusted = $true; identity = $who; oid = $oid; tid = (Get-PimJwtTenantId -Payload $pl); reason = 'access token validated by Microsoft.IdentityModel; tenant, person and scope authorised'; kind = 'access'; scopes = @($scp) }
 }
 
 function Get-PimJwtAudienceUnverified {
@@ -434,7 +461,7 @@ function Resolve-PimMcpBearer {
         if ("$($v.reason)" -match '^access token scope ') { $st = 403 }
         return @{ ok = $false; status = $st; identity = ''; reason = ("MCP: " + $v.reason + $(if ($st -eq 403) { " -- request a token for api://<this Manager>/$($want[0])" } else { '' })) }
     }
-    return @{ ok = $true; status = 200; identity = "$($v.identity)"; oid = "$($v.oid)"; reason = 'delegated access token verified'; token = $tok }
+    return @{ ok = $true; status = 200; identity = "$($v.identity)"; oid = "$($v.oid)"; tid = "$($v.tid)"; reason = 'delegated access token verified'; token = $tok }
 }
 
 # ---- the composite decision ---------------------------------------------------
@@ -522,7 +549,7 @@ function Resolve-PimHostedPrincipal {
         [string]$AuthLayer = '',
         # AUTH-MODERN-1 (strict layer): the raw Authorization header (a script's / MCP client's own access token, or nothing),
         # the sign-in's X-MS-TOKEN-AAD-ACCESS-TOKEN, this tenant (tid), the delegated scope, and whether the ID token may still
-        # be used when no access token for this app is present (PIM_HOSTED_ID_TOKEN_FALLBACK, default on)
+        # be used when no access token for this app is present (the stored switch HostedIdTokenFallback, DATA-PIM-004; default on)
         [string]$Authorization = '',
         [string]$AccessToken = '',
         [string]$TenantId = '',
@@ -559,7 +586,7 @@ function Resolve-PimHostedPrincipal {
         return @{ trusted = $false; identity = ''; layer = 'edge-consistency'; reason = $edge.reason }
     }
     if (-not $strict) {
-        return @{ trusted = $true; identity = $edge.identity; oid = "$($edge.oid)"; layer = 'edge-consistency'; reason = $edge.reason }
+        return @{ trusted = $true; identity = $edge.identity; oid = "$($edge.oid)"; tid = "$($edge.tid)"; layer = 'edge-consistency'; reason = $edge.reason }
     }
 
     # LAYER 2 -- AUTH-MODERN-1 (owner 2026-11-15; framework decision c5704c10): every token is validated by Microsoft's
@@ -569,7 +596,7 @@ function Resolve-PimHostedPrincipal {
     # install whose sign-in does not request this app's API scope yet -- the result names the path (tokenPath).
     $tid = "$TenantId".Trim()
     $refuse = { param($why, $pth) return @{ trusted = $false; identity = ''; layer = 'signed-token'; tokenPath = "$pth"; reason = $why } }
-    $path = ''; $tok = ''; $kind = ''; $who = ''; $oid = ''; $note = ''
+    $path = ''; $tok = ''; $kind = ''; $who = ''; $oid = ''; $tidOut = ''; $note = ''
     $ah = "$Authorization".Trim()
     if ($ah) {
         if ($ah -notmatch '^(?i)Bearer\s+(\S+)$') { return (& $refuse 'the Authorization header is not a Bearer access token (only an Entra access token is accepted there) -- refused' 'bearer') }
@@ -577,7 +604,7 @@ function Resolve-PimHostedPrincipal {
         if ($null -eq (Get-PimJwtParts -Token $tok)) { return (& $refuse 'the Authorization bearer is not a signed Entra token (an API key or a page token is never accepted there) -- refused' 'bearer') }
         $v = Resolve-PimAccessTokenCaller -Token $tok -Jwks $Jwks -ExpectedIssuers $ExpectedIssuers -ExpectedAudiences $ExpectedAudiences -TenantId $tid -Scopes $AccessScopes
         if (-not $v.trusted) { return (& $refuse "bearer: $($v.reason)" 'bearer') }
-        $path = 'bearer'; $kind = 'access'; $who = "$($v.identity)"; $oid = "$($v.oid)"
+        $path = 'bearer'; $kind = 'access'; $who = "$($v.identity)"; $oid = "$($v.oid)"; $tidOut = "$($v.tid)"
     } else {
         $at = "$AccessToken".Trim()
         if ($at) {
@@ -587,7 +614,7 @@ function Resolve-PimHostedPrincipal {
                 # an access token FOR THIS APP: it must validate (an expired one is refused; the page renews it)
                 $v = Resolve-PimAccessTokenCaller -Token $at -Jwks $Jwks -ExpectedIssuers $ExpectedIssuers -ExpectedAudiences $ExpectedAudiences -TenantId $tid -Scopes $AccessScopes
                 if (-not $v.trusted) { return (& $refuse "X-MS-TOKEN-AAD-ACCESS-TOKEN: $($v.reason)" 'access-token') }
-                $path = 'access-token'; $kind = 'access'; $tok = $at; $who = "$($v.identity)"; $oid = "$($v.oid)"
+                $path = 'access-token'; $kind = 'access'; $tok = $at; $who = "$($v.identity)"; $oid = "$($v.oid)"; $tidOut = "$($v.tid)"
             } else { $note = "the sign-in's access token is for another resource ($(if ($ta.Count) { $ta -join ',' } else { 'unreadable' })) -- the sign-in does not request this app's API scope yet" }
         } else { $note = 'no access token on the request -- the sign-in does not request this app''s API scope yet' }
     }
@@ -608,6 +635,7 @@ function Resolve-PimHostedPrincipal {
         foreach ($p in @('preferred_username', 'upn', 'email', 'unique_name')) { $x = "$($pl.$p)".Trim(); if ($x) { $who = $x; break } }
         if (-not $who) { return (& $refuse 'verified token carries no username claim' 'id-token-fallback') }
         $oid = Get-PimJwtObjectId -Payload $pl
+        $tidOut = Get-PimJwtTenantId -Payload $pl
         $path = 'id-token-fallback'; $kind = 'id'; $tok = "$SignedToken".Trim()
     }
     # The edge headers must describe the SAME person as the validated token: the object id when both carry one, else the name.
@@ -616,7 +644,7 @@ function Resolve-PimHostedPrincipal {
     } elseif ($edge.identity -and ("$($edge.identity)".ToLowerInvariant() -ne $who.ToLowerInvariant())) {
         return (& $refuse ("header identity ('$($edge.identity)') disagrees with the VERIFIED token identity ('$who') -- rejected") $path)
     }
-    return @{ trusted = $true; identity = $who; oid = $oid; layer = 'signed-token'; tokenPath = $path; tokenKind = $kind; token = $tok
+    return @{ trusted = $true; identity = $who; oid = $oid; tid = $tidOut; layer = 'signed-token'; tokenPath = $path; tokenKind = $kind; token = $tok
               reason = $(if ($path -eq 'id-token-fallback') { "signed ID token validated by Microsoft.IdentityModel -- FALLBACK: $note" } else { "access token validated by Microsoft.IdentityModel ($path)" }) }
 }
 
@@ -681,9 +709,33 @@ function Test-PimHostedAuthPosture {
                       '  ID token only as the reported fallback while the sign-in does not request the API scope.'
                   ) -join [Environment]::NewLine }
     }
+    # R10-05 (review round 1): not only a warning any more -- without the Manager's own check of the signed token the
+    # platform sign-in cannot be verified from inside, so every request is refused (Test-PimHostedEdgeVerifiable).
     return @{ hosted = $true; strict = $false; level = 'edge-consistency'; ok = $false
               message = @(
-                  'HOSTED auth: setup is not complete -- the check of the signed token is not switched on.'
-                  '  Finish the sign-in setup: run Set-PimManagerEasyAuth.ps1, or let the next update do it.'
+                  'HOSTED auth: setup is not complete -- the check of the signed token is not switched on. EVERY REQUEST IS REFUSED (401).'
+                  '  Finish the sign-in setup: run Set-PimManagerEasyAuth.ps1, or let the next update do it'
+                  '  (PIM_HOSTED_REQUIRE_SIGNED_TOKEN=true + PIM_HOSTED_EASYAUTH_AUD). The local break-glass console'
+                  '  (Start-PimEmergency.ps1) still works on the host itself.'
               ) -join [Environment]::NewLine }
+}
+
+function Test-PimHostedEdgeVerifiable {
+    <#
+      PURE. R10-05 (review round 1): may a HOSTED Manager trust ANY request on this auth posture? Only when the Manager itself
+      verifies the signed Entra token (strict: PIM_HOSTED_REQUIRE_SIGNED_TOKEN on, or the signed-token layer). Without it the
+      platform sign-in is not verifiably on: a forged X-MS-CLIENT-PRINCIPAL reaching the app is indistinguishable from the
+      platform's, so every request is refused (fail closed) -- it used to be only a boot warning. The standard install is
+      strict (Get-PimBuiltinAuthManagerEnv) and is not affected; neither is the LOCAL console (-Hosted $false).
+      Returns @{ ok; reason }.
+    #>
+    [CmdletBinding()]
+    param([bool]$Hosted = $false, [string]$AuthLayer = '', [bool]$Strict = $false)
+    if (-not $Hosted) { return @{ ok = $true; reason = 'local mode: the Windows user, loopback only' } }
+    $layer = "$AuthLayer".Trim().ToLowerInvariant()
+    if (-not $layer) { $layer = 'easyauth' }
+    elseif ($layer -notin @('easyauth', 'signed-token', 'none')) { $layer = Get-PimHostedAuthLayer -Value $layer }
+    if ($layer -eq 'none') { return @{ ok = $false; reason = 'no authentication edge is in front of this hosted Manager (auth layer = none)' } }
+    if ($Strict -or $layer -eq 'signed-token') { return @{ ok = $true; reason = 'the Manager verifies the signed token on every request' } }
+    return @{ ok = $false; reason = 'the check of the signed token is not switched on (PIM_HOSTED_REQUIRE_SIGNED_TOKEN), so the platform sign-in cannot be verified -- identity headers are refused (fail closed); finish the sign-in setup (Set-PimManagerEasyAuth.ps1)' }
 }

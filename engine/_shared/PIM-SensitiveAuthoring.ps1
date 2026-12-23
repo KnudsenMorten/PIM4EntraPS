@@ -447,16 +447,63 @@ function Test-PimAuthoringActionSensitive {
     return [bool]((Get-PimAuthoringSensitivity -Action $Action -Base $Base -Rows $Rows -Preview $Preview).sensitive)
 }
 
+function Get-PimAuthoringRowsFingerprint {
+    <#
+      PURE. R2-02 (review round 1): a fingerprint of the rows a sensitive change writes -- the first 16 hex of SHA-256 over
+      every row (-Rows, plus the -Preview's adds / removes / both sides of its modifies) in a canonical text: property names
+      sorted case-blind, 'name=value' with the value trimmed, rows sorted. Row order and property order do not matter; any
+      other row, one row more or less, or another value does.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @(), [AllowNull()][object]$Preview = $null)
+    $canon = {
+        param($r)
+        if ($null -eq $r) { return $null }
+        $pairs = @()
+        if ($r -is [System.Collections.IDictionary]) { foreach ($k in @($r.Keys)) { $pairs += ("{0}={1}" -f "$k".Trim().ToLowerInvariant(), "$($r[$k])".Trim()) } }
+        elseif ($r -is [string] -or $r -is [ValueType]) { $pairs += ("value={0}" -f "$r".Trim()) }
+        else { foreach ($p in @($r.PSObject.Properties)) { $pairs += ("{0}={1}" -f "$($p.Name)".Trim().ToLowerInvariant(), "$($p.Value)".Trim()) } }
+        return ((@($pairs) | Sort-Object) -join [char]0x1f)
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($Rows)) { $c = & $canon $r; if ($null -ne $c) { $lines.Add('row:' + $c) } }
+    if ($null -ne $Preview) {
+        $pv = { param($n) if ($Preview -is [System.Collections.IDictionary]) { if ($Preview.Contains($n)) { $Preview[$n] } } elseif ($Preview.PSObject.Properties[$n]) { $Preview.PSObject.Properties[$n].Value } }
+        foreach ($sect in @('adds', 'removes')) {
+            foreach ($it in @(& $pv $sect)) {
+                if ($null -eq $it) { continue }
+                $row = $it
+                if ($it -is [System.Collections.IDictionary] -and $it.Contains('row')) { $row = $it['row'] }
+                elseif ($it -isnot [System.Collections.IDictionary] -and $it.PSObject.Properties['row']) { $row = $it.row }
+                $c = & $canon $row; if ($null -ne $c) { $lines.Add($sect + ':' + $c) }
+            }
+        }
+        foreach ($it in @(& $pv 'modifies')) {
+            if ($null -eq $it) { continue }
+            foreach ($side in @('before', 'after')) {
+                $sv = $null
+                if ($it -is [System.Collections.IDictionary]) { if ($it.Contains($side)) { $sv = $it[$side] } } elseif ($it.PSObject.Properties[$side]) { $sv = $it.$side }
+                $c = & $canon $sv; if ($null -ne $c) { $lines.Add('modify-' + $side + ':' + $c) }
+            }
+        }
+    }
+    $text = ((@($lines.ToArray()) | Sort-Object) -join "`n")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)) } finally { $sha.Dispose() }
+    return (-join ($hash[0..7] | ForEach-Object { $_.ToString('x2') }))
+}
+
 function Get-PimSensitiveAuthoringTarget {
-    # PURE: the STABLE approval-request target key for a sensitive authoring change,
-    # so the maker's raised request and the commit gate agree on the SAME identity.
-    # Shape: "authoring:<action>:<base>" -- the action + entity the commit affects.
-    # (A per-row key would force one approval per row; the operator approves the
-    # STAGED change set for an action+base, which is what the GUI confirms.)
-    [CmdletBinding()] param([Parameter(Mandatory)][string]$Action, [string]$Base = '')
+    # PURE: the approval-request target key for a sensitive authoring change, so the maker's raised request and the commit
+    # gate agree on the SAME identity.
+    # Shape: "authoring:<action>:<base>#rows-<fingerprint>" -- the action + entity the commit affects, AND the rows it writes.
+    # R2-02 (review round 1): it used to be "authoring:<action>:<base>" only, so one approval released ANY sensitive change
+    # of that action + entity for its 72 hours -- the approver consented to rows that were then swapped for others. Now
+    # the target carries Get-PimAuthoringRowsFingerprint of exactly the rows the commit writes: still ONE approval for the
+    # whole staged change set, but for that change set only (another row = another target; the approval does not apply).
+    [CmdletBinding()] param([Parameter(Mandatory)][string]$Action, [string]$Base = '', [AllowNull()][AllowEmptyCollection()][object[]]$Rows = @(), [AllowNull()][object]$Preview = $null)
     $a = "$Action".Trim().ToLowerInvariant()
     $b = "$Base".Trim()
-    return ("authoring:" + $a + ":" + $b)
+    return ("authoring:" + $a + ":" + $b + "#rows-" + (Get-PimAuthoringRowsFingerprint -Rows $Rows -Preview $Preview))
 }
 
 # ---------------------------------------------------------------------------
@@ -493,7 +540,7 @@ function Test-PimAuthoringCommitAllowed {
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $cls = Get-PimAuthoringSensitivity -Action $Action -Base $Base -Rows $Rows -Preview $Preview
-    $target = Get-PimSensitiveAuthoringTarget -Action $Action -Base $Base
+    $target = Get-PimSensitiveAuthoringTarget -Action $Action -Base $Base -Rows $Rows -Preview $Preview   # R2-02: bound to the rows
 
     # 🔴 BUG-107 -- THE OPT-IN. Maker/checker is a POLICY CHOICE, not a default.
     # This gate shipped unconditionally, so a single-administrator deployment could not commit

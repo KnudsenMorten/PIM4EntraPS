@@ -126,6 +126,14 @@ function Get-PimUplinkRunOutcome {
         # ErrorClass force-cancelled (never failed, never an alert / ticket / fix request; Invardia checks the force order).
         if ($ic -eq 'force-cancelled') { return 'warning' }
         if ($ic -in @('update', 'stopped', 'manager')) { return '' }
+        # PLATFORM-EVENT-NOTICE-1 (framework v1, 3.1.105): Azure stopped it (its own record says so) -- a WARNING of class
+        # PLATFORM-EVENT carrying the plain notice; a job that runs every 15 minutes or more often simply runs again and is not
+        # reported (point 6)
+        if ($ic -eq 'platform') {
+            $piv = 0; if ($Run.PSObject.Properties['intervalMinutes']) { try { $piv = [int]$Run.intervalMinutes } catch { $piv = 0 } }
+            if ($piv -gt 0 -and $piv -le 15) { return '' }
+            return 'warning'
+        }
         return 'warning'
     }
     # §100.45: a THROTTLED run (Microsoft rate-limited it, nothing applied, retried) is normal -- a warning with ErrorClass
@@ -398,7 +406,8 @@ function New-PimStallRunReportRecord {
         if ($cls -eq 'update-run-hung-stopped') { $stxt = "pipeline stuck: a job run sat Running more than 10x its usual length and at least 120 min with no log line since it started; the updater stopped that one run, read back Stopped and rolled: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). Find out why the run hung." }
         if ($cls -eq 'update-run-hung-stop-failed') { $stxt = "pipeline stuck: a job run is hung (more than 10x its usual length, at least 120 min, no log line since it started) and the updater could NOT stop it; the roll stays held: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). Stop it through the Support app and check the updater's rights." }
         # STUCK-RUN-TELEMETRY-1 (3.1.74): the updater's 15-minute run stopped a run the platform never started
-        if ($cls -eq 'update-run-never-started') { $stxt = "pipeline stuck: a job run sat Running at least 10 min that the platform never started (scheduled onto a node, no container created or started -- a pulled image alone is not a start -- and no log line); the updater stopped that one run and read back Stopped: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). A platform fault, not PIM code -- watch for a repeat on this install." }
+        # NEVER-STARTED-RESTART-1 (SUP-2026-01221): the item's last part says what the self-heal did after the stop
+        if ($cls -eq 'update-run-never-started') { $nsDid = $(if ($step -match '\.restarted$') { 'stopped that one run, read back Stopped and started the job once again (self-heal: once per run, at most 2 an hour per job)' } elseif ($step -match '\.restart-notstarted$') { "stopped that one run and read back Stopped; it was itself the updater's one restart of an earlier never-started run, so it was NOT started again (left to the platform)" } else { 'stopped that one run and read back Stopped' }); $stxt = "pipeline stuck: a job run sat Running at least 10 min that the platform never started (scheduled onto a node, no container created or started -- a pulled image alone is not a start -- and no log line); the updater ${nsDid}: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). A platform fault, not PIM code -- watch for a repeat on this install." }
         # DEPLOY-3 (3.1.93, Invardia 2026-12-14): the updater could not move itself to the new version (Register-PimTrustStaleReport)
         if ($cls -eq 'update-self-stamp-deferred') { $stxt = "the updater could not move itself to the new version: job $job, item $step (run started $(Get-PimUplinkField $Entry 'sinceUtc')). The update itself completed and the install is healthy; the update job keeps its previous image and tries again on its next run. Two runs in a row = check the job's write rights / a provisioning lock." }
         return (Add-PimUplinkRunReportCode -Record (New-AitUplinkReport -Kind run @Common -Job $job -Outcome 'warning' -ErrorClass $cls -ErrorText $stxt -FailedStep $step) -ErrorClass $cls)
@@ -2447,6 +2456,27 @@ function ConvertTo-PimUplinkTokenScrubbed {
     })
 }
 
+function ConvertTo-PimUplinkPersonRedacted {
+    <#
+      PURE. R6-09 (review round 1; Invardia ruling: REDACT): no UPN, e-mail address or person name leaves the install in a run
+      record's free text (ErrorText, Solution, Reports.Detail), not even in identified mode -- an object id or a count stays.
+        * every e-mail address / UPN                                  -> [user]
+        * a quoted account name after "user" (user 'adm-x' not found) -> user '[user]'
+        * the subject of a delegation label (Get-PimFailureItemLabel) when it is a person, not a group / principal id:
+          "user <name> -> ...", "<name> -> member of group", "<name> -> Azure role" -> [user] (a "group <name>" or
+          "principal <id>" / "unresolved principal <id>" stays)
+      Over-eager is fine: the text is informational; Invardia keeps the code, the class and the counts.
+    #>
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return "$Text" }
+    $t = [regex]::Replace($Text, "[A-Za-z0-9._%+'\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}", '[user]')
+    $t = [regex]::Replace($t, "(?i)\b(user)\s+'[^'\r\n]{1,200}'", "`$1 '[user]'")
+    $t = [regex]::Replace($t, '(?i)\buser (?!\[user\])[^\r\n;|]{1,200}? -> ', 'user [user] -> ')
+    $tok = '(?!(?i:group|principal|unresolved)\b)[^\s;:|>\[\]()]+'
+    $t = [regex]::Replace($t, "(?<!(?i:\bgroup|\bprincipal|\buser) )(?<![^\s;:|(\[])(?:$tok ){0,3}$tok(?= -> (?i:member of group|Azure role)\b)", '[user]')
+    return $t
+}
+
 function Get-PimUplinkCauseItemMax { <# PURE. framework 8.16: at most 20 Reports items, Detail at most 500 characters. #> return 20 }
 
 function ConvertTo-PimUplinkCauseId {
@@ -2523,7 +2553,8 @@ function New-PimUplinkCauseReports {
                 if ($ef) { $parts.Add((("$($ef.message)" -split "`r?`n")[0]).Trim()) }
             }
             if (-not $parts.Count) { $first = (("$text" -split "`r?`n") | Where-Object { "$_".Trim() } | Select-Object -First 1); if ($first) { $parts.Add("$first".Trim()) } }
-            $d = ''; if ($parts.Count) { $d = & $Redact ($parts -join ' | ') 500 }
+            # R6-09: no UPN / person name in Detail, whatever -Redact the caller passed
+            $d = ''; if ($parts.Count) { $d = & $Redact (ConvertTo-PimUplinkPersonRedacted -Text ($parts -join ' | ')) 500 }
             if ("$d".Trim()) { $it['Detail'] = "$d" }
         }
         $items.Add([pscustomobject]$it)
@@ -3491,15 +3522,6 @@ function New-PimUplinkMailField {
     $mode = ConvertTo-PimUplinkMailMode $mm
     if ($mode -eq 'none') { return [pscustomobject][ordered]@{ mode = 'none'; engine = $null; manager = $null } }
     $pr = ConvertFrom-PimUplinkStoredValue $Proof
-    $one = {
-        param($role)
-        $x = Get-PimUplinkField $pr $role
-        if ($null -eq $x) { return $null }
-        $ok = Get-PimUplinkField $x 'ok'
-        if ($null -eq $ok) { return $null }
-        [pscustomobject][ordered]@{ ok = [bool]("$ok" -match '^(?i)(true|1)$'); atUtc = (ConvertTo-PimUplinkIso (Get-PimUplinkField $x 'at')) }
-    }
-    $o = [ordered]@{ mode = $mode; engine = (& $one 'engine'); manager = (& $one 'manager') }
     $snd = "$MailSender".Trim().Trim('"')   # stored as a JSON string ("x@y") or plain text -- only the address leaves
     $relayDrift = $false
     if ($mode -eq 'smtp') {
@@ -3508,6 +3530,20 @@ function New-PimUplinkMailField {
         if ($rf -and $snd -and $rf -ine $snd) { $relayDrift = $true }
         if ($rf) { $snd = $rf }   # the address mail really goes out as
     }
+    $one = {
+        param($role)
+        $x = Get-PimUplinkField $pr $role
+        if ($null -eq $x) { return $null }
+        $ok = Get-PimUplinkField $x 'ok'
+        if ($null -eq $ok) { return $null }
+        # A proof taken with another mode or another sender says nothing about today's settings (same rule as the
+        # Manager's own check, Get-PimMailSendProofVerdict): not proven = null, never a stale ok or a stale failure.
+        $xm = "$(Get-PimUplinkField $x 'mode')".Trim().Trim('"'); $xs = "$(Get-PimUplinkField $x 'sender')".Trim()
+        if ($xm -and (ConvertTo-PimUplinkMailMode $xm) -ne $mode) { return $null }
+        if ($xs -and $snd -and $xs -ine $snd) { return $null }
+        [pscustomobject][ordered]@{ ok = [bool]("$ok" -match '^(?i)(true|1)$'); atUtc = (ConvertTo-PimUplinkIso (Get-PimUplinkField $x 'at')) }
+    }
+    $o = [ordered]@{ mode = $mode; engine = (& $one 'engine'); manager = (& $one 'manager') }
     if ($snd) { $o['sender'] = $snd }
     $pb = ConvertFrom-PimUplinkStoredValue $Probe
     $rs = "$(Get-PimUplinkField $pb 'restriction')".Trim()
@@ -4413,27 +4449,49 @@ function Get-PimUplinkStateFields {
             # loaded HERE, in this function's scope, when the caller has not
             if (-not (Get-Command Get-PimFirstAdminHeartbeatField -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-FirstAdminSeed.ps1') }
             $__sfFaRecOk = $true; $__sfFaRec = $null; try { $__sfFaRec = & $GetSetting 'FirstAdminSeed' } catch { $__sfFaRecOk = $false }
-            $__sfFaAccOk = $true; $__sfFaAcc = $null; try { $__sfFaAcc = & $GetSetting 'ManagerAccess' } catch { $__sfFaAccOk = $false }
+            # DATA-PIM-001: "a SuperAdmin exists" = an ACTIVE SuperAdmin grant in pim.AccessGrant (one COUNT, read-only; no name, no
+            # object id). No -Query seam or a failed read = not readable (the key is left out). pim.Settings ManagerAccess is not read.
+            $__sfFaAccOk = $false; $__sfFaAcc = $null
+            if ($Query) {
+                try {
+                    $__sfFaN = @(& $Query "SELECT COUNT_BIG(*) AS n FROM pim.AccessGrant WHERE Scope = N'manager' AND Role = N'SuperAdmin' AND ValidFrom <= SYSUTCDATETIME() AND (ValidTo IS NULL OR ValidTo > SYSUTCDATETIME());")
+                    $__sfFaCount = if ($__sfFaN.Count) { [int]"$($__sfFaN[0].n)" } else { 0 }
+                    $__sfFaAcc = [pscustomobject]@{ managerAccess = @(for ($__sfI = 0; $__sfI -lt [Math]::Min($__sfFaCount, 1); $__sfI++) { [pscustomobject]@{ identity = 'access-grant'; role = 'SuperAdmin' } }) }
+                    $__sfFaAccOk = $true
+                } catch { $__sfFaAccOk = $false }
+            }
             # the updater's leftover-grant finding (step 2h-ter, UpdateState.setupFacts.firstAdminGrant) -> the soft key
             # leftoverGrant (true = reported, false = checked and none left, left out when not checked); state is untouched
             $__sfFaGrant = ''; try { $__sfFaGrant = "$(Get-PimUplinkField (Get-PimUplinkField (ConvertFrom-PimUplinkStoredValue $UpdateState) 'setupFacts') 'firstAdminGrant')".Trim() } catch { $__sfFaGrant = '' }
             $__sfV = Get-PimFirstAdminHeartbeatField -Record $__sfFaRec -Access $__sfFaAcc -RecordReadable $__sfFaRecOk -AccessReadable $__sfFaAccOk -LeftoverGrant $__sfFaGrant
-            # ENV-SUPERADMIN-BIND-1 / BUG-FAS-ENV-1: SuperAdmins named in the Manager's PIM_SuperAdmins setting, bound by the
-            # updater (pim.Settings EnvSuperAdminBinding). The soft field settingSuperAdmins { viaSetting; bound; unresolved }
-            # carries COUNTS only; a BOUND one is "a SuperAdmin exists", so 'pending' is not reported for it.
-            if ($null -ne $__sfV) {
-                if (-not (Get-Command Get-PimEsbCounts -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-EnvSuperAdminBind.ps1') }
-                $__sfEsb = $null; try { $__sfEsb = Get-PimEsbCounts -Binding (& $GetSetting (Get-PimEsbSettingName)) } catch { $__sfEsb = $null }
-                if ($null -ne $__sfEsb -and [int]$__sfEsb.viaSetting -gt 0) {
-                    # an OBJECT: $__sfV['x'] = ... throws on it, and the whole field was then left out (3.1.61 - 3.1.97)
-                    $__sfV | Add-Member -NotePropertyName 'settingSuperAdmins' -NotePropertyValue ([pscustomobject]$__sfEsb) -Force
-                    if ("$($__sfV.state)" -ceq 'pending' -and [int]$__sfEsb.bound -gt 0) { $__sfV.state = 'none' }
-                }
-                $out['FirstAdminSeed'] = $__sfV
-            }
+            # DATA-PIM-001: the env SuperAdmin list grants nothing any more (the updater moved its bound names into pim.AccessGrant,
+            # counted above), so the soft field settingSuperAdmins is no longer sent.
+            if ($null -ne $__sfV) { $out['FirstAdminSeed'] = $__sfV }
         } catch { Write-Warning "[uplink] FirstAdminSeed could not be built: $($_.Exception.Message)" }
     }
     return $out
+}
+
+function Get-PimUplinkBundleKindFields {
+    <#
+      PURE. R4-05 (review round 1, Invardia: SOFT heartbeat fields) -- which signed bundle the managed tenant's LAST successful pull
+      read: @{ bundleKind = 'tenant' | 'shared' | 'disabled'; bundleKindAtUtc = ISO-8601 UTC } from pim.Settings 'DownlinkBundleKind'
+      ({ kind; atUtc }, written by the downlink job). $null (= both left out) when the install is not an MSP managed tenant, nothing
+      is recorded, the record does not read, the kind is not one of the three (an unknown value is never sent) or its time is
+      not a time.
+    #>
+    param([AllowNull()][object]$Stored, [AllowEmptyString()][string]$ScenarioRole = '')
+    if ("$ScenarioRole".Trim() -ne 'msp-managed' -or $null -eq $Stored) { return $null }
+    $rec = $Stored
+    if ($rec -is [string]) { if (-not "$rec".Trim()) { return $null }; try { $rec = "$rec" | ConvertFrom-Json } catch { return $null } }
+    $k = ''; $at = $null
+    if ($rec -is [System.Collections.IDictionary]) { $k = "$($rec['kind'])"; $at = $rec['atUtc'] }
+    elseif ($rec.PSObject.Properties['kind']) { $k = "$($rec.kind)"; if ($rec.PSObject.Properties['atUtc']) { $at = $rec.atUtc } }
+    $k = $k.Trim()
+    if ($k -cnotin @('tenant', 'shared', 'disabled')) { return $null }
+    $iso = ConvertTo-PimUplinkIsoSecond -Value $at
+    if (-not $iso) { return $null }
+    return [ordered]@{ bundleKind = $k; bundleKindAtUtc = $iso }
 }
 
 function Add-PimUplinkRuleFields {
@@ -5144,7 +5202,8 @@ function Invoke-PimUplinkCycle {
         return (& $postCause $rec $nm $legacy $cnames)
     }
     $isId = ($sender.Mode -eq 'identified')
-    $redact ={ param($t, $max) $x = "$t".Trim(); if (Get-Command ConvertTo-AitUplinkRedacted -ErrorAction SilentlyContinue) { $x = ConvertTo-AitUplinkRedacted -Text $x }; $x = (ConvertTo-PimUplinkTokenScrubbed -Text $x).Trim(); if ($x.Length -gt $max) { $x = $x.Substring(0, $max - 3) + '...' }; $x }
+    # R6-09 (Invardia ruling: REDACT): no UPN / e-mail / person name in any free text of a record (ConvertTo-PimUplinkPersonRedacted)
+    $redact ={ param($t, $max) $x = "$t".Trim(); if (Get-Command ConvertTo-AitUplinkRedacted -ErrorAction SilentlyContinue) { $x = ConvertTo-AitUplinkRedacted -Text $x }; $x = (ConvertTo-PimUplinkTokenScrubbed -Text (ConvertTo-PimUplinkPersonRedacted -Text $x)).Trim(); if ($x.Length -gt $max) { $x = $x.Substring(0, $max - 3) + '...' }; $x }
     # §11 opt-in: switched back ON after an opt-out -> ONE 'optin' report FIRST. Until it lands nothing else is sent (Invardia
     # still has this environment as opted out), and nothing from the opted-out period is ever sent: the floor restarts NOW.
     $consent = 'on'
@@ -5647,7 +5706,8 @@ function Invoke-PimUplinkCycle {
         # PIM 100.143: a class the plan already knows (RUN-NO-RESULT) wins; otherwise a failure's text is classified.
         $cls = if ($p.ContainsKey('errorClass') -and "$($p.errorClass)") { "$($p.errorClass)" } elseif ($p.outcome -eq 'failed') { Get-PimUplinkErrorClass -Text $p.errorText } else { '' }
         $clsCause = if ($p.ContainsKey('causeClass') -and "$($p.causeClass)") { "$($p.causeClass)" } else { $cls }   # THROTTLE-TRUE-WORDS-1
-        $rec = New-AitUplinkReport -Kind run @common -Job $p.job -Outcome $p.outcome -DurationMs $p.durationMs -ErrorClass $cls -ErrorText $p.errorText `
+        # R6-09: the run's ErrorText carries no UPN / person name (the class above is read from the raw text)
+        $rec = New-AitUplinkReport -Kind run @common -Job $p.job -Outcome $p.outcome -DurationMs $p.durationMs -ErrorClass $cls -ErrorText (ConvertTo-PimUplinkPersonRedacted -Text "$($p.errorText)") `
                  -Counts @{ runs = $p.runCount } -FailedStep $(if ($p.ContainsKey('failedStep')) { "$($p.failedStep)" } else { '' })
         # RUN-MONITOR-STALE-1: the run's own end on EVERY run record, whatever the additive switch or its hold says
         $rec = Add-PimUplinkEndedUtc -Record $rec -EndedUtc $(if ($p.ContainsKey('endedUtc')) { $p.endedUtc })
@@ -5713,7 +5773,8 @@ function Invoke-PimUplinkCycle {
                     if ($solCode -and (Get-Command Get-PimFailureSolution -ErrorAction SilentlyContinue)) {
                         $labels = @(@($EngineFailures) | Where-Object { $null -ne $_ -and "$($_.code)".Trim().ToUpperInvariant() -eq $solCode } |
                                     ForEach-Object { if ("$($_.label)".Trim()) { "$($_.label)".Trim() } else { "$($_.key)".Trim() } } | Where-Object { $_ })
-                        $sol = Get-PimFailureSolution -Code $solCode -Items $labels
+                        # R6-09: a label that names a person (a UPN, a user's name) goes as [user]; group / role labels stay
+                        $sol = Get-PimFailureSolution -Code $solCode -Items @($labels | ForEach-Object { ConvertTo-PimUplinkPersonRedacted -Text "$_" })
                         if ($sol) { $st0 = & $redact "$($sol.text)" 2000; if ($st0) { $rec | Add-Member -NotePropertyName 'Solution' -NotePropertyValue $st0 -Force; $addNames += 'Solution' } }
                     }
                 }
@@ -6326,6 +6387,15 @@ function Invoke-PimUplinkJob {
     if ($rfJobQ -and -not $PostUpdate) {
         if (-not (Get-Command Get-PimReleaseEvidence -ErrorAction SilentlyContinue)) { $reLib = Join-Path $PSScriptRoot 'PIM-ReleaseEvidence.ps1'; if (Test-Path -LiteralPath $reLib) { . $reLib } }
         if (Get-Command Get-PimReleaseEvidence -ErrorAction SilentlyContinue) { $rfJob['ReleaseEvidence'] = { Get-PimReleaseEvidence -GetSetting $rfJobGet -SetSetting $rfJobSet -Query $rfJobQ -Version $rfJobVer -NowUtc $rfJobNow } }
+    }
+
+    # R4-05 (review round 1, Invardia soft fields): which bundle the LAST successful pull of a managed tenant read -- bundleKind +
+    # bundleKindAtUtc, both or neither (Get-PimUplinkBundleKindFields: not managed / nothing recorded / an unknown value = left out)
+    $rfJobBk = $null
+    if ($on -and "$key".Trim()) { try { $rfJobBk = Get-PimUplinkBundleKindFields -Stored (& $rfJobGet 'DownlinkBundleKind') -ScenarioRole $scRole } catch { $rfJobBk = $null } }
+    if ($rfJobBk) {
+        $rfJob['bundleKind'] = { "$($rfJobBk['bundleKind'])" }
+        $rfJob['bundleKindAtUtc'] = { "$($rfJobBk['bundleKindAtUtc'])" }
     }
 
     # FRAMEWORK-RELEASE-1 point 5: the framework release this build is built to, and the shared components it carries
