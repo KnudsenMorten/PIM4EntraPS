@@ -109,68 +109,6 @@
     Run ONLY the test-tenant validation against an already-deployed environment.
 
 .NOTES
-    PERMISSIONS AND CHANGES (from Invoke-PimDeployAll.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Invoke-PimDeployAll/)
-    The person running it needs:
-      - Owner [azureRbac, the target subscription] -- It creates the resource group and every resource in it and assigns Azure roles to the identities it creates (Contributor + User Access Administrator is the equivalent).
-      - User Access Administrator [azureRbac, the target subscription (with Contributor, instead of Owner)] -- Azure role assignments for the managed identities (AcrPull, Reader, Contributor for the updater).
-      - Owner or User Access Administrator at the tenant root management group [azureRbac, tenant root management group (optional)] -- Only for the engine's Reader at the tenant root, so it can see every subscription. Without it the step warns and prints the command for the person who has it (Grant-PimEnginePermissions.ps1).
-      - Privileged Role Administrator [entraRole, tenant] -- Grants the Microsoft Graph application permissions to the engine and Manager identities and adds members to the role-assignable SQL admin group. Global Administrator also works.
-      - Application Administrator [entraRole, tenant] -- Creates the engine app registration and the Manager's sign-in app registration and consents the sign-in scopes. Cloud Application Administrator works for the registrations, not for the consent of Graph application permissions.
-      - Groups Administrator [entraRole, tenant] -- Creates the SQL admin group and the Manager's members-only sign-in group.
-      - Exchange Administrator [exchange, Exchange Online (optional)] -- Only for the mail sender step (shared mailbox + scoped send right). Without it the step is skipped with a warning and the command for the right person.
-      - Signed in as yourself (browser sign-in or the Invardia Support app session; no Azure CLI), or a certificate deploy identity [other, the target tenant + subscription] -- Every call is pinned to -TenantId / -SubscriptionId; a signed-in run (-UseSignedInAccount) refuses a service principal, another tenant and another subscription.
-    What it creates, changes or grants:
-      - create enrollment of this tenant (only with -EnrollmentKey) (Invardia) -- Links the installation to your Invardia account: Invardia creates the environment, signs the licence and issues an install key. Undo: Ask Invardia support to remove the environment.
-      - create deploy identity app registration with a certificate (only when no -AdminAppId and not -UseSignedInAccount; New-PimDeployIdentity.ps1) (Entra ID) -- A one-shot deploy needs an identity that can create the hosting resources unattended. Undo: Delete the app registration 'pim-deploy' and its certificate (Cert:\CurrentUser\My, subject CN=pim-deploy-<tenant>).
-      - grant deploy identity (Azure RBAC): Owner (Network Contributor on the hub virtual network when a hub is named) @ the target subscription (the hub virtual network) -- It builds the resource group and assigns roles inside it; peering needs rights on the hub. Undo: Remove the role assignments of the deploy identity.
-      - grant deploy identity (only with New-PimDeployIdentity -GrantGraph) (Microsoft Graph): Application.ReadWrite.All, Group.Create, GroupMember.ReadWrite.All, DelegatedPermissionGrant.ReadWrite.All (application) @ tenant -- Lets an unattended deploy identity create the sign-in app, converge the SQL admin group and consent the sign-in scopes. Undo: Remove the app role assignments from the deploy identity's service principal (Enterprise applications > Permissions).
-      - create engine app registration + service principal with a certificate credential (step appreg; not with -SkipAppReg) (Entra ID) -- The identity the engine uses outside the containers (and the managing tenant cross-tenant). Undo: Delete the app registration; remove the certificate CN=PIM4EntraPS-Engine from the machine store.
-      - grant engine app service principal (Install-PimEngineAppRegistration -IncludeExchange only; this deploy does NOT pass it) (Exchange Online): Exchange.ManageAsApp (application) + Exchange Administrator activated time-bound through PIM @ tenant -- Only for an engine that manages Exchange; documented because the installer the step runs can do it. Undo: Remove the app role assignment; the PIM activation expires by itself.
-      - grant engine app service principal and the engine job's managed identity (the engine set) (Microsoft Graph): Directory.Read.All, User.ReadWrite.All, Group.ReadWrite.All, RoleEligibilitySchedule.ReadWrite.Directory, RoleEligibilitySchedule.Remove.Directory, RoleAssignmentSchedule.ReadWrite.Directory, RoleAssignmentSchedule.Remove.Directory, RoleManagement.Read.All, RoleManagement.ReadWrite.Directory, RoleManagementPolicy.ReadWrite.Directory, RoleManagementPolicy.ReadWrite.AzureADGroup, PrivilegedEligibilitySchedule.ReadWrite.AzureADGroup, PrivilegedEligibilitySchedule.Remove.AzureADGroup, PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup, PrivilegedAssignmentSchedule.Remove.AzureADGroup, AppRoleAssignment.ReadWrite.All, Application.Read.All, RoleManagement.ReadWrite.Defender, DeviceManagementRBAC.ReadWrite.All, AccessReview.Read.All, AccessReview.ReadWrite.All, AdministrativeUnit.ReadWrite.All, UserAuthenticationMethod.ReadWrite.All, Domain.Read.All, Policy.Read.All, PrivilegedAccess-CustomExt.Read.All (optional, read only) (application permissions, admin consent) @ tenant -- What the engine needs to apply the access you define: role and group assignments (eligible and active), role-assignable groups, administrative units, Temporary Access Passes, Defender and Intune roles, access reviews. PrivilegedAccess-CustomExt.Read.All is optional: it reads the PIM custom extensions for the Policy templates page, and without it only that list says it was not read. Mail.Send is never granted tenant-wide. Undo: Remove the app role assignments (Enterprise applications > the identity > Permissions), or delete the identity.
-      - grant the engine job's managed identity (step infra; Setup-PimContainers.ps1 / Initialize-PimHostingAccess.ps1, Grant-PimEngineDirectoryRoles) (Entra ID): Entra directory role Privileged Authentication Administrator (POST roleManagement/directory/roleAssignments: active, permanent, directory scope /; the built-in role is only assigned, never changed) @ tenant (directory scope /) -- Entra protects admin accounts that are members of role-assignable groups: PIM can disable and re-enable them (offboarding, a disabled admin, the request-for-access portal) only with this role. A refusal never stops the deploy: it is a warning with the exact command, and the end-of-install verify and Get Started > Engine permissions report it. Undo: Entra admin center > Roles & admins > Privileged Authentication Administrator > Assignments > remove the engine identity.
-      - create resource group, virtual network + subnet (delegated to Container Apps), container registry, Log Analytics workspace, user-assigned pull identity, Azure SQL server + database (step prereq; New-PimHostingPrerequisites.ps1) (Azure) -- Everything PIM Manager runs on, in your own subscription. Undo: Delete the resource group (this deletes the database: export it first).
-      - grant the pull identity, the containers and the jobs (Azure RBAC): AcrPull @ the container registry -- The containers pull their image without registry passwords. Undo: Remove the AcrPull role assignments on the registry.
-      - create group grp-pim-sql-admins (role-assignable) as the SQL server's Entra admin, with the environment identities as members; PIM Manager never makes the Invardia Support app a member, also not during an install that you let the Support app run (Entra ID) -- One admin group for the store; role-assignable so a Groups Administrator or User Administrator cannot add themselves to it. Undo: Set another Entra admin on the SQL server, then delete the group.
-      - grant the person running a signed-in deploy (Entra ID): member of grp-pim-sql-admins @ the SQL admin group -- The store steps connect to SQL as that person; Azure SQL is Entra-only. Undo: Remove the person from the group.
-      - create firewall rule AllowSetupHost for this machine's public IP (read from api.ipify.org unless -SetupHostIp) (Azure SQL) -- The schema, settings and access steps connect from this machine. Undo: Removed by the run at its end; otherwise: az sql server firewall-rule delete -n AllowSetupHost.
-      - create container image pim-manager:<version> built in your registry (step image; az acr build from the package's source) (Azure) -- The image is built from the code you downloaded, in your own registry. Undo: Delete the repository in the registry.
-      - create Container Apps environment, the Manager app, the engine job, the database job, their system / user-assigned managed identities (step infra; Setup-PimContainers.ps1) (Azure) -- The runtime: the Manager (GUI) and the engine, on a schedule. Undo: Delete the apps, the jobs and the environment (or the resource group).
-      - grant the engine job's managed identity (the Manager gets Reader only) (Azure RBAC): Reader (the -AzureRbacRoles list) @ the subscription, or -AzureRbacManagementGroupId -- So the engine can see the Azure resources whose roles you manage. Undo: Remove the role assignment.
-      - grant the Manager's managed identity (step infra; Setup-PimContainers.ps1; verified and repaired by the end-of-install check) (Azure RBAC): Reader @ the PIM resource group only -- The System Documentation reads the installation's own architecture (apps, jobs, registry, SQL, Key Vault, network). Undo: Remove the role assignment (the System Documentation then shows the architecture as not readable).
-      - grant the engine job's managed identity (Azure RBAC): Reader (+ User Access Administrator only with -EngineAzureRootUserAccessAdmin) @ tenant root management group -- Discovery across every subscription; User Access Administrator only when the engine must assign the Azure roles you delegate. Undo: Remove the role assignment at the tenant root management group.
-      - grant database users (CREATE USER from each identity's application id) for the Manager, the engine, the updater and the support user (Azure SQL): one least-privilege role per component (ALTER ROLE ... ADD MEMBER): pim_web, pim_engine, pim_updater + db_ddladmin; the declared support user keeps db_datareader, db_datawriter, db_ddladmin @ the PIM database -- Each container reads and writes only what its job needs; only the updater applies the schema. Undo: DROP USER [<name>] in the database.
-      - create the least-privilege access model: a signed access procedure (pim.usp_ApplyAccess) with an in-database certificate (expires 2099, private key removed) and the component roles; skipped on an existing install that the security cut-over has not reached (Azure SQL): the updater may only EXECUTE the procedure @ the PIM database -- Every later update applies its grants through the procedure alone -- nothing routine needs a SQL administrator again. Undo: none needed (it holds no secret and grants only the component roles).
-      - remove the deploy identity's membership of the SQL admin group (at the end of the run; not with -KeepSetupIdentityInSqlAdminGroup) (Microsoft Entra ID): group membership @ the SQL admin group -- A setup identity is a SQL administrator only for the length of an install; it is made a member again by the next run. Undo: a Privileged Role Administrator adds the member again.
-      - update subnet service endpoint Microsoft.Sql + a virtual network rule on the SQL server (step sqlaccess; Set-PimSqlNetworkAccess.ps1) (Azure) -- The containers reach SQL from their own subnet. Undo: Remove the virtual network rule and the service endpoint.
-      - update the PIM schema (step schema; idempotent, never destructive) (Azure SQL) -- Tables and columns the version needs. Undo: Restore the database from its point-in-time backup.
-      - create shared sender mailbox, an Exchange service principal per sending identity (New-ServicePrincipal), a management scope for that one mailbox, filtered on the mailbox's primary SMTP address (New-ManagementScope; an existing scope with that filter is reused, and a scope of the solution's that filters on another address of the mailbox is repaired: its send rights moved with Set-ManagementRoleAssignment, or its filter corrected with Set-ManagementScope), the scoped role assignment 'Application Mail.Send' (New-ManagementRoleAssignment, proven by Test-ServicePrincipalAuthorization InScope = True), a shared mailbox (New-Mailbox) when absent (step mailsender; Initialize-PimMailSender.ps1) (Exchange Online) -- Notification mail is sent by the solution's own identities, from one mailbox only. Undo: Remove-ManagementRoleAssignment, Remove-ManagementScope, then remove the mailbox.
-      - grant the Manager and engine identities (Exchange Online): Application Mail.Send (Exchange RBAC) @ the sender mailbox only (management scope) -- They can send only as that mailbox; a tenant-wide Mail.Send found on them is revoked. Undo: Remove-ManagementRoleAssignment for the identity.
-      - remove a tenant-wide Mail.Send application permission on the sending identities, if one exists (Microsoft Graph) -- A tenant-wide Mail.Send would bypass the mailbox scope. Undo: Grant it again (not recommended).
-      - update pim.Settings feature gates scheduler.jobs, alerting.email, msp.downlink ON (step features) (Azure SQL) -- A deployed engine with its gates off does nothing. Undo: Turn the gates off in Settings or with Set-PimFeatureBaseline.ps1.
-      - create the Manager's sign-in app registration ('PIM4EntraPS Manager'), a federated credential that trusts the Managers web identity (no client secret), and a members-only dynamic group when every member account may sign in (step easyauth; Set-PimManagerEasyAuth.ps1) (Entra ID) -- Sign-in in front of the Manager; nobody reaches it without an Entra sign-in. Undo: Remove Easy Auth from the container app and delete the app registration and the group.
-      - grant the Manager's sign-in app (Microsoft Graph): openid, profile, email, User.Read (delegated, admin consent via oauth2PermissionGrants) @ tenant (all users) -- So people can sign in without a consent prompt. Undo: Remove the consent (Enterprise applications > the app > Permissions).
-      - grant the people / groups in -EasyAuthAllowedPrincipals (or the members-only group) (Entra ID): app role assignment on the sign-in app (appRoleAssignedTo), assignment required @ the Manager's sign-in app -- Only the named people may sign in. Undo: Remove the assignments, or set assignment required off.
-      - update the Manager app and the jobs rolled to the new image (step code) (Azure) -- The new version runs. Undo: Roll back to the previous revision (the deploy does this itself when verify fails).
-      - create nightly updater job ca-pim-update (step updater; Deploy-PimUpdateJob.ps1) and, when the job is new, its own user-assigned identity id-pim-updater; an updater job that is already there keeps its identity (Azure) -- The installation keeps itself up to date on its ring. Undo: Delete the job (Enable-PimSelfUpdate / -SkipUpdater on a re-run).
-      - grant the updater job's managed identity (Azure RBAC): Contributor (+ AcrPull on the registry only when it pulls its own image, Contributor on the registry when it lives in another resource group) @ the PIM resource group (and the registry) -- It rolls the container apps and builds the image of an approved version. Undo: Remove the role assignments; delete the job.
-      - grant the new update identity id-pim-updater (Azure RBAC): Key Vault Secrets Officer @ PIM Manager's own Key Vault only, by its name (-KeyVaultName, else kv-pim-<token>); another vault in the resource group is never used -- So updates can store the installation's secrets there. A run of setup again repairs it; the updater never gives a right itself. Undo: Remove the role assignment on the Key Vault.
-      - grant the engine job's identity (step updater; Deploy-PimUpdateJob.ps1, and Initialize-PimHostingAccess.ps1) (Azure RBAC): Container Apps Jobs Operator + Contributor @ the updater job only -- The engine starts the updater when an update is expedited, and its watchdog puts the updater back on its last good image. Undo: Remove the two role assignments on the updater job.
-      - grant the database job's managed identity (Entra ID): member of grp-pim-sql-admins @ the SQL admin group -- The database job creates the database users and grants. The updater is not a member: it has its own database user. Undo: Remove it from the group.
-      - grant the new update identity id-pim-updater (Azure SQL): the database roles pim_updater + db_ddladmin (not db_owner, not the SQL admin group); pim_updater includes SELECT on [pim].[Settings] (read only), which the image-update job reads as this identity @ the PIM database -- It applies the schema of the version it rolls to. The image-update job signs in as the updater and reads the report setting at every run, so it reports to Invardia only while you allow it. Undo: DROP USER [id-pim-updater].
-      - grant the updater job's managed identity (step updater; Deploy-PimUpdateJob.ps1) (Microsoft Graph): GroupMember.Read.All, Application.Read.All, Application.ReadWrite.OwnedBy, User.ReadBasic.All (application; all read only except Application.ReadWrite.OwnedBy, which writes only the PIM app registrations it owns) @ tenant; used on the SQL admin group only -- The updater keeps the database job's own identity an active member of the SQL admin group through PIM for Groups (permanent where the group policy allows), reads it back before the database job starts and renews a time-limited membership before it ends. Undo: Remove the app role assignments from the updater's managed identity (Enterprise applications > Managed identities > the identity > Permissions).
-      - grant the database job's identity (before its first start; Setup-PimContainers.ps1) (Entra ID): active member of grp-pim-sql-admins (a direct add, else an active PIM-for-Groups member assignment, permanent first; read back before the job starts) @ the SQL admin group -- The in-network database job creates the database users and applies the schema as a member of the SQL admin group; it is not started unless the membership is read back. Undo: Remove the membership (Groups > grp-pim-sql-admins > Members, or Privileged Identity Management > Groups > Assignments).
-      - create the as-built job caj-pim-asbuilt (manual trigger) with its managed identity, the PIM storage account (no shared key, no anonymous access), its private container 'asbuilt' and the lifecycle rule that deletes the PDFs after 1 day (step updater; Deploy-PimAsBuiltJob.ps1, best effort) (Azure) -- The as-built PDF can be produced inside the environment on request. Undo: Delete the job, the container (or the storage account) and the lifecycle rule.
-      - grant the as-built job's managed identity (Azure RBAC): Storage Blob Data Contributor (+ AcrPull on the registry when there is no registry identity to inherit) @ the container 'asbuilt' only (and the registry) -- It writes the as-built PDF. Undo: Remove the role assignment; delete the job.
-      - create the custom role 'PIM Manager as-built runner (<resource group>)': Microsoft.App/jobs/start/action + Microsoft.App/jobs/executions/read, assignable in the PIM resource group (nobody is assigned here) (Azure RBAC) -- Grant-PimSupportAccess.ps1 assigns it to the Invardia Support app on the as-built job only, with the customer's consent. Undo: Delete the role definition (after its assignments).
-      - grant the view pim.vw_AsBuiltSettings and a contained user for the as-built job (from its app id as a SID); pim.Settings AsBuiltInstallFacts (region, network, resource group) (Azure SQL): SELECT on pim.vw_AsBuiltSettings only (people and secrets reduced to counts in SQL) @ the PIM database -- The job reads only what the as-built document needs. Undo: DROP USER [caj-pim-asbuilt]; DROP VIEW pim.vw_AsBuiltSettings.
-      - update pim.Settings ManagerAccess: the person running the install as the first SuperAdmin, bound to their Entra object id (from their own sign-in, only when no SuperAdmin exists; public SQL: step access, private SQL: the database job) + pim.Settings FirstAdminSeed; other -ManagerSuperAdmins are added by that person in Settings (Azure SQL) -- A new environment needs someone who can administer it, and only the person who installed it. Undo: Change the access in Settings > Manager access & roles.
-      - create ONE secret pim-first-superadmin in the installation's own Key Vault (private SQL only; 48 hours; read and deleted by the database job's first run) and the Key Vault itself when missing (Key Vault) -- Hands the first SuperAdmin to the in-network database job without putting a person on the job's definition. Undo: Deleted by the database job; otherwise delete the secret.
-      - grant the database job's identity (Azure RBAC): Key Vault Secrets Officer @ the one secret pim-first-superadmin only -- So the database job can read and delete that one secret. Undo: Removed (and read back) as soon as the secret is gone -- by the job, the installer or the updater.
-      - update pim.Settings Alerting recipients when empty (step alerting; Set-PimAlertRecipients.ps1) (Azure SQL) -- Someone receives the alerts from day one. Undo: Edit them in Settings.
-      - update pim.Settings License + InvardiaInstallKey (step licence, only with an enrollment; Set-PimLicense.ps1) (Azure SQL) -- Registers the licence the enrollment returned. Undo: Remove the licence in Settings > Licence.
-      - create the deploy profile (parameters of a successful -Apply, never a secret) for Update-PimCommunity.ps1, in your profile folder (Local machine) -- So a later update can re-run exactly this deploy. Undo: Delete the profile file printed at the end.
-    -WhatIf: Prints the ordered plan (every step: run, current, not applicable) and, under it, each change a step marked to run would make (object, permission, scope) -- for example '[infra] Microsoft Graph application permissions -> <engine job> identity (the engine set) @ tenant'. Plan-only reads only; -WhatIf wins over -Apply: no Invardia claim, no deploy identity, no firewall window, no step runs.
-    Undo: Delete the resource group (export the database first), the Entra objects it created (engine app registration, the Manager's sign-in app, grp-pim-sql-admins, the members group), the role assignments at the tenant root management group, and the Exchange management role assignment, scope and mailbox. See each change's undo.
     PS 5.1-safe. Pure decision core: engine/_shared/PIM-DeployAll.ps1. Offline tests:
     tests/Test-PimDeployAll.ps1. Live deploy+validate against a test tenant = the release gate.
 
@@ -315,13 +253,6 @@ param(
     # the CLI beside its appid because splitting one credential across two surfaces invites the
     # half-configured deploy.
     [string]$AdminCertPem,
-    # DATA-PIM-008 (a): the deploy identity's Key Vault certificate id (https://<vault>.vault.azure.net/certificates/<name>):
-    # the key is non-exportable and never on this host -- Key Vault signs every client assertion, as YOUR setup sign-in.
-    [string]$AdminKeyVaultCertId,
-    # DATA-PIM-008 (a): with no -AdminAppId, the deploy identity is made with its certificate IN this vault (an existing
-    # vault in the tenant; your sign-in needs Key Vault Certificates Officer + Crypto User on it). Without it the identity is
-    # made as before (store certificate; its PEM now holds the certificate only).
-    [string]$DeployKeyVaultName,
     # --- BUG-68: the PREREQ step's inputs -------------------------------------------------
     # New-PimHostingPrerequisites DERIVES every name from the estate token (the resource group,
     # vnet-pim-<t>, acrpim<t>, the SQL server, id-pim-<t>) while this orchestrator RECEIVES names
@@ -1009,7 +940,7 @@ $script:PimDeployFirstAdminSubject = $null   # FIRST-SUPERADMIN-1: who the first
 $script:PimGatesBound = ($PSBoundParameters.ContainsKey('FeatureGates') -or $PSBoundParameters.ContainsKey('FeatureGatesDisable'))
 if ($UseSignedInAccount) {
     # 71.33 -- one identity per deploy: a signed-in deploy never also carries an application credential.
-    $mixed = @('AdminAppId', 'AdminSecret', 'AdminCertPem', 'AdminKeyVaultCertId', 'SqlAdminClientId', 'SqlAdminClientSecret', 'SqlAdminCertThumbprint') | Where-Object { "$((Get-Variable -Name $_ -ValueOnly))".Trim() }
+    $mixed = @('AdminAppId', 'AdminSecret', 'AdminCertPem', 'SqlAdminClientId', 'SqlAdminClientSecret', 'SqlAdminCertThumbprint') | Where-Object { "$((Get-Variable -Name $_ -ValueOnly))".Trim() }
     if (@($mixed).Count) { throw "Invoke-PimDeployAll: -UseSignedInAccount cannot be combined with -$(@($mixed) -join ', -') -- pick ONE deploy identity." }
     if (-not "$TenantId".Trim() -or -not "$SubscriptionId".Trim()) { throw 'Invoke-PimDeployAll: -UseSignedInAccount needs -TenantId and -SubscriptionId (asserted against the signed-in az account).' }
     . "$here\_PimSignedIn.ps1"
@@ -1115,24 +1046,14 @@ if (-not "$AdminAppId".Trim() -and -not $ValidateOnly -and -not $StepRunner -and
         $hubSub = $(if ("$HubVnetSubscriptionId".Trim()) { $HubVnetSubscriptionId } else { $SubscriptionId })
         $mkArgs['PeerVnetResourceId'] = "/subscriptions/$hubSub/resourceGroups/$HubVnetResourceGroup/providers/Microsoft.Network/virtualNetworks/$HubVnetName"
     }
-    # DATA-PIM-008 (a): the certificate is made in Key Vault (non-exportable) when a vault is named; an older store/PEM
-    # identity of this host is migrated there by New-PimDeployIdentity (old credential removed only after the proof).
-    if ("$DeployKeyVaultName".Trim()) { $mkArgs['KeyVaultName'] = "$DeployKeyVaultName".Trim() }
     $ident = & $mk @mkArgs
     if ($applyGate) {
         if (-not $ident -or -not "$($ident.AppId)".Trim()) { throw 'the deploy identity could not be created.' }
         $AdminAppId   = $ident.AppId
-        if ("$($ident.KeyVaultCertificateId)".Trim()) {
-            # No file at all: every step signs in through Key Vault. The thumbprint (the SQL admin below) is mapped to the
-            # Key Vault certificate by New-PimDeployIdentity for this process and its children (ids only).
-            $AdminKeyVaultCertId = "$($ident.KeyVaultCertificateId)".Trim()
-            $AdminCertPem = ''
-        } else {
         $AdminCertPem = $ident.PemPath
-        # WE created this file, so WE shred it when the run ends -- see Clear-PimEphemeralPem.
+        # WE created this key file, so WE shred it when the run ends -- see Clear-PimEphemeralPem.
         # It is re-derived from the certificate in the store on the next run, in about a second.
         $script:PimEphemeralPem = $ident.PemPath
-        }
         # The SQL Entra admin defaults to the SAME identity unless one was named. It is already the
         # subscription Owner, so making it the server's Entra admin adds no privilege it lacks --
         # and leaving it unset makes the infra step refuse several minutes later.
@@ -1147,18 +1068,6 @@ if (-not "$AdminAppId".Trim() -and -not $ValidateOnly -and -not $StepRunner -and
     }
 }
 
-# DATA-PIM-008 (a): a Key Vault deploy certificate the CALLER named. Read once (refused unless its key is non-exportable),
-# and its thumbprint mapped to it, so the steps that name the same identity by THUMBPRINT (-SqlAdminCertThumbprint) sign
-# through Key Vault too -- in this process and in its children (ids only, never key material).
-if ("$AdminKeyVaultCertId".Trim() -and "$AdminCertPem".Trim()) { throw 'Invoke-PimDeployAll: pass ONE of -AdminKeyVaultCertId / -AdminCertPem, not both.' }
-if ("$AdminKeyVaultCertId".Trim() -and -not $StepRunner -and $applyGate -and (Get-Command Get-PimKvCertificate -ErrorAction SilentlyContinue)) {
-    $kvDeploy = $null
-    try { $kvDeploy = Get-PimKvCertificate -CertificateId "$AdminKeyVaultCertId".Trim() -TenantId "$TenantId".Trim() }
-    catch { throw "Invoke-PimDeployAll: the Key Vault deploy certificate $AdminKeyVaultCertId cannot be used: $($_.Exception.Message)" }
-    Register-PimKvCertificateThumbprint -Thumbprint $kvDeploy.thumbprint -CertificateId (Get-PimKvCertificateVersionless -Id "$AdminKeyVaultCertId".Trim())
-    Info "deploy identity certificate: Key Vault $(Get-PimKvCertificateVersionless -Id "$AdminKeyVaultCertId".Trim()) (key not exportable, thumbprint $($kvDeploy.thumbprint))"
-}
-
 # 100.41 -- the REST session for this script's own probes and reads: the deploy identity (its certificate from the store,
 # found by the PEM's thumbprint, or its secret), else the signed-in person -- PIM-Rest's one token client, no az. Not under
 # the -StepRunner seam (offline suites: no probe runs). Without a subscription or a tenant there is nothing to point it at.
@@ -1167,8 +1076,7 @@ if (-not $StepRunner -and ("$SubscriptionId".Trim() -or "$TenantId".Trim())) {
     if ("$SubscriptionId".Trim()) { $restArgs['SubscriptionId'] = "$SubscriptionId".Trim() }
     if ("$TenantId".Trim())       { $restArgs['TenantId'] = "$TenantId".Trim() }
     $restCred = @{}
-    if (-not $UseSignedInAccount -and "$AdminAppId".Trim() -and "$AdminKeyVaultCertId".Trim()) { $restCred = @{ ClientId = "$AdminAppId".Trim(); KeyVaultCertificateId = "$AdminKeyVaultCertId".Trim() } }
-    elseif (-not $UseSignedInAccount -and "$AdminAppId".Trim() -and "$AdminCertPem".Trim()) { $restCred = @{ ClientId = "$AdminAppId".Trim(); CertificatePem = "$AdminCertPem".Trim() } }
+    if (-not $UseSignedInAccount -and "$AdminAppId".Trim() -and "$AdminCertPem".Trim()) { $restCred = @{ ClientId = "$AdminAppId".Trim(); CertificatePem = "$AdminCertPem".Trim() } }
     elseif (-not $UseSignedInAccount -and "$AdminAppId".Trim() -and "$AdminSecret".Trim()) { $restCred = @{ ClientId = "$AdminAppId".Trim(); ClientSecret = "$AdminSecret" } }
     $restConn = $null
     if ($restCred.Count) {
@@ -2038,26 +1946,10 @@ function Read-PimDeployStoreSetting {
         }
         # the gates compare against the catalog's defaults too (a gate never stored rides its default)
         if ($Name -eq 'FeatureGates' -and -not (Get-Command Resolve-PimFeatureGate -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-FeatureCatalog.ps1') }
-        # DATA-PIM-001: Manager access is the access table pim.AccessGrant (active grants) -- read in the old shape
-        # { managerAccess = [{ identity; role; objectId }] } so every comparison here keeps working; pim.Settings ManagerAccess is not read
-        if ($Name -eq 'ManagerAccess') { return (Read-PimDeployAccessGrantModel -ConnectionString $SqlConnectionString) }
         $v = Get-PimSqlSetting -ConnectionString $SqlConnectionString -Name $Name
         # resolved HERE (the catalog is loaded in this function's scope only): the effective gates, defaults included
         if ($Name -eq 'FeatureGates') { $v = [pscustomobject]@{ gates = (Resolve-PimFeatureGate -Raw $v).gates } }
         return @{ ok = $true; value = $v; reason = '' }
-    } catch { return @{ ok = $false; value = $null; reason = "$((("$($_.Exception.Message)") -split "`n")[0])" } }
-}
-
-function Read-PimDeployAccessGrantModel {
-    # DATA-PIM-001: the ACTIVE grants of pim.AccessGrant as { managerAccess = [{ identity; role; objectId }] }, read page by page.
-    # A failed read = @{ ok = $false; reason } (never "empty"). Returns @{ ok; value; reason }.
-    param([Parameter(Mandatory)][string]$ConnectionString)
-    try {
-        if (-not (Get-Command Get-PimAccessGrantAll -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-AccessGrant.ps1') }
-        $all = Get-PimAccessGrantAll -ConnectionString $ConnectionString -ActiveOnly
-        if (-not $all.ok) { return @{ ok = $false; value = $null; reason = "the access table could not be read: $($all.error)" } }
-        $list = @($all.rows | ForEach-Object { $e = ConvertTo-PimAccessGrantEntry -Row $_; [pscustomobject]@{ identity = $e.identity; role = $e.role; objectId = $e.objectId } })
-        return @{ ok = $true; value = [pscustomobject]@{ managerAccess = $list }; reason = '' }
     } catch { return @{ ok = $false; value = $null; reason = "$((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
@@ -2108,23 +2000,14 @@ function Invoke-PimDeployFirstAdminPublic {
         }
         if ($UseSignedInAccount -and (Get-Command Connect-PimSignedInSql -ErrorAction SilentlyContinue)) { [void](Connect-PimSignedInSql -TenantId $TenantId) }
         $cs = $(if ("$SqlConnectionString".Trim()) { "$SqlConnectionString" } else { Get-PimSqlConnectionString -Server $SqlServerFqdn -Database $SqlDatabase })
-        # DATA-PIM-001: the access table pim.AccessGrant (the schema step created it); a failed read writes nothing
         $entries = $null
-        $agRead = Read-PimDeployAccessGrantModel -ConnectionString $cs
-        if (-not $agRead.ok) { return @{ ok = $false; ran = $true; detail = "first SuperAdmin: the access table could not be read ($($agRead.reason)) -- refusing to write an unread access model" } }
-        $entries = @(ConvertTo-PimFirstAdminAccessEntries -Raw $agRead.value)
+        try { $entries = @(ConvertTo-PimFirstAdminAccessEntries -Raw (Get-PimSqlSettingRaw -ConnectionString $cs -Name 'ManagerAccess')) }
+        catch { return @{ ok = $false; ran = $true; detail = "first SuperAdmin: the access model could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- refusing to write an unread access model" } }
         $seed = @{ objectId = "$($Installer.objectId)"; userPrincipalName = "$($Installer.userPrincipalName)" }
         $plan = Get-PimFirstAdminSeedPlan -Entries $entries -Seed $seed
         if (-not $plan.seed) { return @{ ok = $true; ran = $false; detail = "first SuperAdmin: $($plan.reason) -- nothing written (others are added in PIM Manager > Settings > Manager access & roles)" } }
-        # DATA-PIM-001: ONE grant through pim.usp_AccessGrantSet (GrantedBy 'first-install'; audited by the procedure), in the
-        # installing person's own tenant
-        $faTidW = "$($Installer.tenantId)".Trim(); if (-not $faTidW) { $faTidW = "$TenantId".Trim() }
-        $faW = Invoke-PimAccessGrantChange -ConnectionString $cs -Action 'set' -ObjectId "$($Installer.objectId)" -TenantId $faTidW -Role 'SuperAdmin' `
-                   -DisplayName "$($Installer.userPrincipalName)" -GrantedBy (Get-PimFirstAdminSeededBy) -Reason 'the first SuperAdmin (installer)' `
-                   -Actor $(if ($Installer['namedBy']) { "support-app:$($Installer['namedBy'].appId)" } else { "installer:$($Installer.objectId)" }) -ActorSource 'installer'
-        if (-not $faW.ok) { return @{ ok = $false; ran = $true; detail = "first SuperAdmin: not written ($($faW.error))" } }
-        $agBack = Read-PimDeployAccessGrantModel -ConnectionString $cs
-        $back = @(if ($agBack.ok) { ConvertTo-PimFirstAdminAccessEntries -Raw $agBack.value })
+        Set-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess' -ValueJson (ConvertTo-Json -InputObject ([ordered]@{ managerAccess = @($plan.entries) }) -Depth 8 -Compress)
+        $back = @(ConvertTo-PimFirstAdminAccessEntries -Raw (Get-PimSqlSettingRaw -ConnectionString $cs -Name 'ManagerAccess'))
         if (-not (Test-PimFirstAdminSeedLanded -Entries $back -ObjectId "$($Installer.objectId)")) { return @{ ok = $false; ran = $true; detail = 'first SuperAdmin: written but NOT read back -- nobody can administer this environment yet' } }
         try {
             $rec = New-PimFirstAdminSeedRecord -State 'used' -ObjectId "$($Installer.objectId)" -Reason 'written by the installer (public SQL)' `
@@ -2220,7 +2103,7 @@ function Get-PimDeployAllStepChanges {
         'schema'     { @("Azure SQL: idempotent schema upgrade of $SqlDatabase (never destructive)") }
         'mailsender' { @("Exchange Online: the shared sender mailbox$(if ("$MailSender".Trim()) { " $MailSender" }) + an Exchange RBAC send right scoped to that one mailbox for the Manager and tick identities") }
         'features'   { @("Azure SQL: pim.Settings feature gates ON: $(@($FeatureGates) -join ', ')") }
-        'easyauth'   { @("Entra ID: the Manager's sign-in app registration + a federated credential for the Managers web identity (no client secret), delegated sign-in consent (openid, profile, email, User.Read) @ tenant",
+        'easyauth'   { @("Entra ID: the Manager's sign-in app registration + a client secret held by the container app, delegated sign-in consent (openid, profile, email, User.Read) @ tenant",
                          "Entra ID: sign-in restricted (assignment required) to $(if (@($EasyAuthAllowedPrincipals).Count) { @($EasyAuthAllowedPrincipals) -join ', ' } elseif ($EasyAuthAllowAllTenantUsers) { 'a members-only dynamic group' } else { 'the principals already assigned' })") }
         'code'       { @("Azure: roll $ManagerApp (and the jobs) to image $(Get-EffectiveImageTag)") }
         # the ring the step really writes (framework INSTALL-1 point 4): explicit = that ring; not given = the job's recorded ring, a new job 3
@@ -2496,7 +2379,6 @@ function Invoke-DefaultStepRunner {
             if ($PSCmdlet.ShouldProcess($eff.ResourceGroup, 'create hosting prerequisites (RG, VNet, ACR, Log Analytics, SQL, AcrPull identity)')) {
                 $prqId = @{}
                 if ($UseSignedInAccount)              { $prqId['UseSignedInAccount'] = $true }
-                elseif ($AdminAppId -and "$AdminKeyVaultCertId".Trim()) { $prqId['AdminAppId'] = $AdminAppId; $prqId['AdminKeyVaultCertId'] = "$AdminKeyVaultCertId".Trim() }
                 elseif ($AdminAppId -and $AdminCertPem)   { $prqId['AdminAppId'] = $AdminAppId; $prqId['AdminCertPem'] = $AdminCertPem }
                 elseif ($AdminAppId -and $AdminSecret){ $prqId['AdminAppId'] = $AdminAppId; $prqId['AdminSecret']  = $AdminSecret }
                 else {
@@ -2560,8 +2442,7 @@ function Invoke-DefaultStepRunner {
             if (-not "$AcrName".Trim()) { return @{ ok=$false; ran=$true; detail='IMAGE needs -AcrName (az acr build targets a registry; it does not create one -- that is PREREQ).' } }
             if ($PSCmdlet.ShouldProcess("$AcrName/$ImageRepo", 'build + push the Manager image')) {
                 $bldId = @{}
-                if ($AdminAppId -and "$AdminKeyVaultCertId".Trim()) { $bldId['AdminAppId'] = $AdminAppId; $bldId['AdminKeyVaultCertId'] = "$AdminKeyVaultCertId".Trim() }
-                elseif ($AdminAppId -and $AdminCertPem)    { $bldId['AdminAppId'] = $AdminAppId; $bldId['AdminCertPem'] = $AdminCertPem }
+                if ($AdminAppId -and $AdminCertPem)    { $bldId['AdminAppId'] = $AdminAppId; $bldId['AdminCertPem'] = $AdminCertPem }
                 elseif ($AdminAppId -and $AdminSecret) { $bldId['AdminAppId'] = $AdminAppId; $bldId['AdminSecret']  = $AdminSecret }
                 $global:LASTEXITCODE = 0
                 # A registry with no public access can only be built through an agent pool inside
@@ -2781,8 +2662,7 @@ function Invoke-DefaultStepRunner {
                         }
                     }
                     $deployId = @{}
-                    if ($AdminAppId -and "$AdminKeyVaultCertId".Trim()) { $deployId['AdminAppId'] = $AdminAppId; $deployId['AdminKeyVaultCertId'] = "$AdminKeyVaultCertId".Trim() }
-                    elseif ($AdminAppId -and ($AdminSecret -or $AdminCertPem)) {
+                    if ($AdminAppId -and ($AdminSecret -or $AdminCertPem)) {
                         $deployId['AdminAppId'] = $AdminAppId
                         if ($AdminCertPem) { $deployId['AdminCertPem'] = $AdminCertPem } else { $deployId['AdminSecret'] = $AdminSecret }
                     }
@@ -3492,7 +3372,7 @@ function Invoke-DefaultStepRunner {
             # PUBLIC SQL (item 7): the installer writes the store directly through the person's SQL window -- the same oid
             # binding, only when no SuperAdmin exists (never overwritten), read back, FirstAdminSeed recorded.
             if (-not "$SqlAdminClientId".Trim() -and -not $UseSignedInAccount) {
-                return @{ ok=$true; ran=$false; detail='no -SqlAdminClientId -- cannot write the access table (pim.AccessGrant); grant it with Set-PimManagerAccess.ps1' }
+                return @{ ok=$true; ran=$false; detail='no -SqlAdminClientId -- cannot write pim.Settings ManagerAccess; grant it by hand' }
             }
             if ($PSCmdlet.ShouldProcess("$($faMe.userPrincipalName)", 'seed the first Manager SuperAdmin (bound to the object id)')) {
                 if ($UseSignedInAccount) {

@@ -31,16 +31,6 @@
     # turn public access off; the rollback is the same command with -Enable
     .\tools\setup\Set-PimSqlPublicAccess.ps1 -TenantId <tenant-id> -SubscriptionId <subscription-id> -ResourceGroup rg-pim -ServerName sql-pim -Disable -Apply
 
-.NOTES
-    PERMISSIONS AND CHANGES (from Set-PimSqlPublicAccess.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Set-PimSqlPublicAccess/)
-    The person running it needs:
-      - SQL Server Contributor (or Contributor / Owner) [azureRbac, the PIM SQL server (or its resource group)] -- Reads the server and its private endpoint connections and changes the server's publicNetworkAccess property.
-      - One REST session: a calling script's session, the Invardia Support app session for -TenantId, or your own browser sign-in [other, the target tenant + subscription] -- A session of another tenant than -TenantId is refused. No Azure CLI, no PowerShell modules.
-    What it creates, changes or grants:
-      - update the SQL server's public network access (properties.publicNetworkAccess = Disabled with -Disable, Enabled with -Enable), read back after the change (Azure (the PIM resource group)) @ the one SQL server named by -ServerName -- A private environment reaches its database through the private endpoint only; with public access off the server's firewall and VNet rules no longer apply. Undo: Run the same command with -Enable instead of -Disable (or the reverse).
-    -WhatIf: Reads the server and its private endpoint connections and prints the current public network access, the Approved and not-approved private endpoints, and 'PLAN ONLY -- would set public network access ... -> Disabled' (or the refusal when no private endpoint is Approved, or 'already Disabled -- nothing to do'). -WhatIf wins over -Apply; nothing is changed.
-    Undo: Run the same command with the other switch: -Enable turns public network access back on (the firewall and VNet rules apply again), -Disable turns it off again.
-
 .LINK
     https://invardia.com/docs/pim/scripts/Set-PimSqlPublicAccess/
 #>

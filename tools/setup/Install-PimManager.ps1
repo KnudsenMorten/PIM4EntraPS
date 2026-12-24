@@ -110,41 +110,6 @@
     Hosts: login.microsoftonline.com, management.azure.com, graph.microsoft.com, *.database.windows.net (port 1433),
            *.azurecr.io, outlook.office365.com (mail sender)
 
-    PERMISSIONS AND CHANGES (from Install-PimManager.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Install-PimManager/)
-    The person running it needs:
-      - Owner [azureRbac, the target subscription] -- The deploy creates the resource group and its resources and assigns Azure roles to the identities it creates (Contributor + User Access Administrator is the equivalent). The check 'preflight-rights' refuses without it and prints the az role assignment create --role Owner command for a subscription Owner.
-      - Privileged Role Administrator [entraRole, tenant] -- Microsoft Graph application permissions for the engine and Manager identities, the role-assignable SQL admin group. Global Administrator also works. Without an Entra admin role the install continues with a warning and the command for the right person.
-      - Application Administrator [entraRole, tenant] -- The Manager's sign-in app registration.
-      - Exchange Administrator [exchange, Exchange Online (optional)] -- Only for the mail sender (shared mailbox + its scoped send right). Without it the step is a warning with the command for an Exchange Administrator.
-      - Signed in in the browser as yourself (or the Invardia Support app session opened by Invardia's connect script) [other, the tenant and subscription you name] -- Never a secret or certificate: a service principal, another tenant or another subscription is refused before anything is touched. When the Invardia Support app installs, it needs Owner on the subscription and the Graph application permissions RoleManagement.ReadWrite.Directory, AppRoleAssignment.ReadWrite.All and DelegatedPermissionGrant.ReadWrite.All (granted by Invardia's New-InvardiaSupportApp.ps1, checked here).
-      - Or the Invardia Support app itself (an application, no person) [other, the tenant and the target subscription] -- Install-Invardia -ViaSupportApp runs the install inside a Connect-InvardiaSupport session. The application needs Contributor + User Access Administrator on the subscription and the Microsoft Graph application permissions RoleManagement.ReadWrite.Directory, AppRoleAssignment.ReadWrite.All, Application.ReadWrite.All, DelegatedPermissionGrant.ReadWrite.All, Group.Create, GroupMember.ReadWrite.All and Directory.Read.All (broader ones count: Group.ReadWrite.All, Directory.ReadWrite.All); the preflight names any that is missing. The first administrator then comes only from -FirstSuperAdminUpn (required: without it the install is refused before anything is changed; -SuperAdmins alone seeds nobody); no Exchange role, so mail is set up later.
-    What it creates, changes or grants:
-      - create the whole PIM Manager deployment (Invoke-PimDeployAll.ps1, signed in, external Container Apps): resource group, virtual network, container registry, Log Analytics, Azure SQL server + database, managed identities, Container Apps environment, the Manager app, the engine, database and updater jobs (Azure) -- PIM Manager runs entirely in your own subscription. Undo: Delete the resource group (export the database first). The deploy's own page lists every object: https://invardia.com/docs/pim/scripts/Invoke-PimDeployAll/
-      - create -PrivateNetwork only: the Container Apps environment internal (no public address); Azure SQL with public network access DISABLED and no firewall rule; a Premium registry with public access DISABLED and its agent pool pimpool (the image builds run inside the network, billed while it exists); a subnet for private endpoints; private endpoints for the database and the registry with their privatelink zones in the PIM resource group linked to the PIM network (or, with -PrivateDnsZonesResourceGroupId, registrations in your central zones through the endpoints' DNS zone groups -- no zone or link is written there); the environment's private zone linked to the PIM network; with -PeerToHub the peering with -HubVnetId (rights on both networks checked first, never half made), with -LinkZonesToHub all the installation's own zones linked to the hub (Azure) -- The private network install: PIM Manager, its database and its registry are reached only from your network. Undo: Delete the resource group; remove the peering and the hub links on the hub when they were made.
-      - update -PrivateNetwork on an existing PUBLIC installation: the conversion to the private network (Convert-PimToPrivate.ps1 underneath: safety copy, private registry, the Container Apps part re-created internal, SQL private endpoint, then the public access of the registry and SQL off) (Azure) -- The same two lines convert a public installation; data is kept. Undo: The conversion prints its rollback; Rebuild-PimEnvExternal.ps1 returns the Container Apps part to public.
-      - create -PrivateNetwork only: network-hand-off.txt in the state folder (what your network team peers and links) (Local machine) -- The network hand-off of a private install, also printed at the end. Undo: Delete the file.
-      - grant the engine job identity (engine set) and the Manager identity (read-only set) (Microsoft Graph): Microsoft Graph application permissions -- the engine set (role, group and PIM-for-Groups assignment, role-assignable groups, administrative units, Temporary Access Passes, access reviews, Defender and Intune roles; RoleManagement.ReadWrite.Directory, AppRoleAssignment.ReadWrite.All, ...) and the read-only set; never a tenant-wide Mail.Send @ tenant -- The engine applies the access you define; the Manager only reads. Undo: Remove the app role assignments of the identities (Enterprise applications > Permissions).
-      - grant the update identity id-pim-updater (Microsoft Graph): GroupMember.Read.All, Application.Read.All, Application.ReadWrite.OwnedBy, User.ReadBasic.All (application; all read only except Application.ReadWrite.OwnedBy, which writes only the PIM app registrations it owns) @ tenant -- Each update reads back what the installation needs and keeps its own app registrations right. Undo: Remove the app role assignments of id-pim-updater (Enterprise applications > Permissions).
-      - grant the managed identities (Azure RBAC): AcrPull (registry), Reader (subscription; tenant root management group for the engine), Contributor (the update identity id-pim-updater, on the resource group) @ registry / subscription / tenant root / resource group -- Image pull without passwords, Azure discovery, the nightly update. Undo: Remove the role assignments.
-      - grant the Manager's managed identity (verified and repaired by the end-of-install check) (Azure RBAC): Reader @ the PIM resource group only -- The System Documentation reads the installation's own architecture (apps, jobs, registry, SQL, Key Vault, network). Undo: Remove the role assignment (the System Documentation then shows the architecture as not readable).
-      - create group grp-pim-sql-admins (role-assignable) as the SQL server's Entra admin; you (the person installing) are added as a member (Entra ID) -- The store steps connect to Azure SQL as you; the group is the one admin of the store. Undo: Remove yourself from the group; set another admin and delete it.
-      - grant database users (CREATE USER from each identity's application id) (Azure SQL): one least-privilege role per component: pim_web (the Manager), pim_engine (the engine job), pim_updater + db_ddladmin (the updater) -- no db_datareader / db_datawriter @ the PIM database -- Each container reads and writes only what its job needs; only the updater applies the schema. Undo: DROP USER [<name>].
-      - create the least-privilege access model: a signed access procedure (pim.usp_ApplyAccess) with an in-database certificate (expires 2099, private key removed) and the component roles (Azure SQL): the updater may only EXECUTE the procedure @ the PIM database -- Every later update applies its grants through the procedure alone -- nothing routine needs a SQL administrator again. Undo: none needed (it holds no secret and grants only the component roles).
-      - remove the signed-in installer's membership of the SQL admin group (Microsoft Entra ID): group membership @ the SQL admin group -- The installer is a SQL administrator only for the length of the install; PIM Manager never makes the Invardia Support app a member, also not during an install that you let the Support app run. Undo: a Privileged Role Administrator adds a member again (Microsoft Entra admin center).
-      - create the Manager's sign-in app registration with delegated sign-in consent, assignment required; the portal users from the answers assigned (appRoleAssignedTo), or a members-only group (Entra ID) -- Only the people you named sign in to the Manager. Undo: Delete the app registration and the group.
-      - update pim.Settings: ManagerAccess (the superAdmins, or you), feature gates, alert recipients; for a Trial or Pro installation also InstallEdition (the edition it was installed as) (Azure SQL) -- A new installation has an administrator and working alerts from the start; a Trial or Pro installation asks Invardia for its licence by itself. Undo: Change them in the Manager's Settings.
-      - grant the Invardia Support app (only when -SupportAppId names one; Grant-PimSupportAccess.ps1), every level (Azure SQL): its own database user, created from its client id, in the read role pim_support_read only (SELECT on the product schemas) + the time-limited support access module with -SupportAccess as the consent: 'asbuilt' and 'troubleshoot' read only; 'setup' admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active) @ the PIM database -- Invardia support can read the store to help you; admin rights for a repair exist while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). The Support app is not made a member of the SQL admin group, a database owner or an owner of PIM's app registrations or groups. Undo: Grant-PimSupportAccess.ps1 -Remove (drops the user; its rights go with it).
-      - create the shared sender mailbox + an Exchange RBAC send right (Application Mail.Send) scoped to that one mailbox for the Manager and engine identities (only with Exchange Administrator) (Exchange Online) -- Notification mail is sent by the solution's own identities from one mailbox only. Undo: Remove the management role assignment and scope, then the mailbox.
-      - create the installation's own state file state.json (the completed steps and a note that this installation opened the SQL firewall rule AllowSetupHost -- never a key or a token) and verify-install.json in the state folder (clouddrive/invardia/<install id> in Cloud Shell, else your home folder) (Local machine) -- -Resume with the same parameters continues where a run stopped. Undo: Delete the state folder.
-      - create the installation's own Key Vault (-KeyVaultName, else kv-pim-<token>; Standard, Azure RBAC, soft delete 90 days, purge protection; private on a private installation) -- no key in it (Azure) -- The place PIM keeps the few secrets it has. Undo: Delete the Key Vault with the resource group (purge protection keeps it 90 days).
-      - grant the update identity id-pim-updater (a user-assigned identity in the PIM resource group, created when it is not there) (Azure RBAC): Key Vault Secrets Officer @ the installation's own Key Vault only -- So updates can store the installation's secrets in its own Key Vault. Read back after it is given; the update job never gives a right itself. Undo: Remove the role assignment on the Key Vault (updates then leave the secrets where they are).
-      - create the web identity id-pim-web (when the Manager has none) attached to the Manager, and the blob container pim-auth-tokens in the installation's storage account (shared-key access off; created as stpimab<hash> when none exists) (Azure) -- Microsoft's built-in sign-in signs in with the web identity (no client secret) and keeps the signed sign-in tokens in that container. Undo: Delete the container and detach / delete the identity (sign-in then stops working).
-      - grant the web identity id-pim-web (Azure RBAC): Storage Blob Data Contributor @ the container pim-auth-tokens only -- The token store: nothing else in the account, and no Key Vault role. Undo: Remove the role assignment on the container.
-      - update the Manager's sign-in app registration: a federated credential for id-pim-web (issuer = this tenant, audience api://AzureADTokenExchange), the reply URL https://<fqdn>/.auth/login/aad/callback, ID tokens on, access tokens off; older easyauth* client secrets removed (Entra ID) -- Microsoft's built-in sign-in without a client secret. Undo: Remove the federated credential (sign-in then stops working).
-      - update the Manager app: built-in authentication ON (RedirectToLoginPage, the account picker, the token store, an 8-hour session), the setting override-use-mi-fic-assertion-client-id (the web identity's client id), and the Manager container set to verify the signed token itself (Azure) -- Every new installation signs people in with Microsoft's built-in sign-in (the deploy's easyauth step, read back). Undo: Turn built-in authentication off in the Container App's Authentication blade (the Manager then refuses every request).
-    -WhatIf: Runs the checks (reads only) and then prints what the installation would do, step by step, including the deploy's own plan with every object, permission and scope -- and stops before the first change: no Azure / Entra ID / SQL / Exchange change, no state file. The end-of-install check repairs, so it is named but not run.
-    Undo: Delete the resource group (export the database first), the Entra objects the deploy created (the Manager's sign-in app, grp-pim-sql-admins, the members group), the Reader assignment at the tenant root management group, the Exchange scoped send right and mailbox; Grant-PimSupportAccess.ps1 -Remove takes back the Invardia Support app's access.
-
   PERMISSIONS (the full list, with scope, reason and undo, is on the documentation page and in Install-PimManager.doc.json):
   The person running it needs: Owner (or Contributor + User Access Administrator) on the subscription; in Entra ID
   Privileged Role Administrator (Graph app roles for the managed identities, the role-assignable SQL admin group) and
@@ -163,7 +128,7 @@
   Logs: a transcript of the run in the temp folder (pim-manager-logs); its path is printed.
 
 .LINK
-    https://invardia.com/docs/pim/scripts/Install-PimManager/
+  https://invardia.com/docs/pim/scripts/Install-PimManager/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -476,41 +441,9 @@ function Invoke-InstallSupportCleanup {
     Write-Host "    SQL admin group (Invardia Support app): $($r.detail)" -ForegroundColor $(if ($r.ok) { 'DarkGray' } else { 'Red' })
     return $r
 }
-# PIM 100.156 B (framework 12.23 P5) + R7-01 (review round 1): the installing PERSON is a member of the SQL admin group only for
-# the length of the install. due = the deploy was started (it adds the person); the release runs ONCE: at the end of a good
-# install, and on EVERY other way out -- a failed step (Finish) or a throw / an interrupted run (the finally at the end) -- so a
-# failed install never leaves the person a standing database admin. A -Resume adds the person again (the deploy's prereq step).
-# Never for an Invardia Support-app session (it is never a member: SQLADMIN-SUPPORT-NEVER-1).
-$pimPersonRelease = @{ due = $false; attempted = $false; result = $null }
-function Invoke-InstallPersonSqlRelease {
-    if (-not $pimPersonRelease.due -or $pimPersonRelease.attempted -or $WhatIfPreference -or $PreflightOnly) { return $pimPersonRelease.result }
-    if (-not "$($script:who.objectId)".Trim() -or "$($script:who.supportAppId)".Trim() -or -not $names -or -not "$($names.sqlServer)".Trim()) { return $null }
-    $pimPersonRelease.attempted = $true
-    $relR = $null
-    try {
-        if ($ReleaseSqlAdmin) { $relR = & $ReleaseSqlAdmin "$($script:who.objectId)" "$($names.sqlServer)" "$($names.resourceGroup)" }
-        elseif (-not $azSeam) {
-            if (-not (Get-Command Invoke-PimSqlAdminGroupSetupRelease -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
-            $invR = New-PimSqlAdminGroupInvokers -SubscriptionId $cfg.subscriptionId -TenantId $cfg.tenantId
-            $relR = Invoke-PimSqlAdminGroupSetupRelease -Graph $invR.Graph -Arm $invR.Arm -SubscriptionId $cfg.subscriptionId -SqlResourceGroup $names.resourceGroup `
-                        -SqlServerName $names.sqlServer -MemberObjectId "$($script:who.objectId)" -Label 'the signed-in administrator'
-        }
-    } catch { $relR = @{ ok = $false; reason = "$($_.Exception.Message)" } }
-    $pimPersonRelease.result = $relR
-    if ($relR) { Write-Host "    SQL admin group: $($relR.reason)" -ForegroundColor $(if ($relR.ok) { 'DarkGray' } else { 'Yellow' }) }
-    return $relR
-}
 function Finish([int]$Code) {
     try { Close-InstallHostRule } catch { Write-Verbose "setup-host rule close failed: $($_.Exception.Message)" }
     try { $scF = Invoke-InstallSupportCleanup; if ($scF -and -not $scF.ok -and $Code -eq 0) { $Code = 1 } } catch { Write-Host "    the SQL admin group cleanup stopped: $($_.Exception.Message) -- the next run of this installation finishes it" -ForegroundColor Red; if ($Code -eq 0) { $Code = 1 } }
-    # R7-01: a failed install takes the person out of the SQL admin group too (not read back = said, never silent)
-    try {
-        $prF = Invoke-InstallPersonSqlRelease
-        if ($prF -and -not [bool]$prF.ok) {
-            Write-Host "    your removal from the SQL admin group was not read back (you may still be a database admin) -- an administrator who may change the SQL admin group's members removes you there" -ForegroundColor Red
-            if ($Code -eq 0) { $Code = 1 }
-        }
-    } catch { Write-Host "    your removal from the SQL admin group stopped: $($_.Exception.Message) -- an administrator who may change the SQL admin group's members removes you there" -ForegroundColor Red; if ($Code -eq 0) { $Code = 1 } }
     Remove-Item Env:\PIM_GUIDED_INSTALL_RUN -ErrorAction SilentlyContinue
     $global:LASTEXITCODE = $Code; exit $Code
 }
@@ -649,13 +582,9 @@ Pre 'preflight-signin' {
     # The Invardia Support app is an application -- it must never be that admin. Refused before anything is written.
     # APP-IDENTITY INSTALL (owner via Invardia 2026-10-21): superAdmins / portalUsers come ONLY from the answers -- an
     # application is never "the signed-in admin". A bad ANSWER, so exit 3 (nothing was touched), with the line to add.
-    # R7-03: FIRST-SUPERADMIN-1 (Invardia 2026-11-20) seeds ONLY -FirstSuperAdminUpn on a Support-app install -- a -SuperAdmins
-    # list is never turned into the named admin. A Support-app install without it used to deploy everything, seed nobody and
-    # then fail the end-of-install check (exit 1). It is now refused HERE, before anything is written (exit 3, the line to add).
-    if ("$($script:who.supportAppId)".Trim() -and -not "$FirstSuperAdminUpn".Trim()) {
+    if ("$($script:who.supportAppId)".Trim() -and -not @($cfg.superAdmins | Where-Object { "$_".Trim() }).Count -and -not "$FirstSuperAdminUpn".Trim()) {
         $script:appNoAdmins = $true
-        $hasList = [bool]@($cfg.superAdmins | Where-Object { "$_".Trim() }).Count
-        return @{ state = 'failed'; message = $(if ($hasList) { 'the installation runs as an application (the Invardia Support app): -SuperAdmins alone seeds nobody -- name the customer''s first administrator with -FirstSuperAdminUpn (nothing was changed)' } else { 'the installation runs as an application (the Invardia Support app), so it cannot make the installer the PIM Manager administrator -- name the customer''s first administrator with -FirstSuperAdminUpn (nothing was changed)' }); actionText = 'Name the first administrator with -FirstSuperAdminUpn, then start the installation again:'; actionCommand = '-FirstSuperAdminUpn admin@contoso.com' }
+        return @{ state = 'failed'; message = 'the installation runs as an application (the Invardia Support app), so it cannot make the installer the PIM Manager administrator -- name at least one person in superAdmins'; actionText = 'Name the administrator with -SuperAdmins, then start the installation again:'; actionCommand = '-SuperAdmins admin@contoso.com' }
     }
     @{ state = 'ok'; message = "signed in as $($script:who.userName)" }
 }
@@ -1008,7 +937,6 @@ $onStep = { param($ev) $e = ConvertTo-PimInstallStepEvent -DeployEvent $ev -Inst
 if (-not $Deploy) { $Deploy = { param([hashtable]$DeployArgs, [scriptblock]$OnStep) & (Join-Path $here 'Invoke-PimDeployAll.ps1') @DeployArgs -OnStep $OnStep } }
 $summary = $null
 $global:PimReturnRouteState = ''   # rule 11d: the prereq step sets it ('done' / 'handoff' / 'refused' / 'failed'); read for the hand-off
-$pimPersonRelease.due = $true      # R7-01: from here the deploy may have made the person a member of the SQL admin group
 try { $summary = @(& $Deploy $deployArgs $onStep) | Where-Object { $_ -and $_.PSObject.Properties['status'] } | Select-Object -Last 1 }
 catch { Emit 'verify' 'failed' "the deployment stopped: $($_.Exception.Message)" 'Fix the cause above, then resume the installation:' $resumeCmd; Finish 1 }
 if (-not $summary -or "$($summary.status)" -notin 'success', 'unverified') {
@@ -1207,7 +1135,17 @@ else { Emit 'verify-install' 'ok' "$($vr.sentence)" -Detail ([ordered]@{ lines =
 # it leaves the group again, read back. Never fatal, never an event of its own (the install is complete either way). Not for a
 # Support-app session: it is never a member (SQLADMIN-SUPPORT-NEVER-1, above).
 if ("$($script:who.objectId)".Trim() -and -not "$($script:who.supportAppId)".Trim()) {
-    $relR = Invoke-InstallPersonSqlRelease   # R7-01: the ONE release (Finish / the finally run it on every other way out)
+    $relR = $null
+    try {
+        if ($ReleaseSqlAdmin) { $relR = & $ReleaseSqlAdmin "$($script:who.objectId)" "$($names.sqlServer)" "$($names.resourceGroup)" }
+        elseif (-not $azSeam) {
+            if (-not (Get-Command Invoke-PimSqlAdminGroupSetupRelease -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
+            $invR = New-PimSqlAdminGroupInvokers -SubscriptionId $cfg.subscriptionId -TenantId $cfg.tenantId
+            $relR = Invoke-PimSqlAdminGroupSetupRelease -Graph $invR.Graph -Arm $invR.Arm -SubscriptionId $cfg.subscriptionId -SqlResourceGroup $names.resourceGroup `
+                        -SqlServerName $names.sqlServer -MemberObjectId "$($script:who.objectId)" -Label 'the signed-in administrator'
+        }
+    } catch { $relR = @{ ok = $false; reason = "$($_.Exception.Message)" } }
+    if ($relR) { Write-Host "    SQL admin group: $($relR.reason)" -ForegroundColor $(if ($relR.ok) { 'DarkGray' } else { 'Yellow' }) }
     # NO-PERSON-DB-ADMIN D1 (framework 12.23 / SEC-08): a removal that was refused, could not be checked or is not read back
     # is a HARD STOP naming the step 'sql-admin-release' -- never a silent standing database admin. (Same rule as
     # Invoke-PimDeployAll's own release: _PimDbAdminWindow.ps1 Get-PimDbAdminReleaseVerdict.)
@@ -1276,11 +1214,6 @@ Finish 0
     # the marker stays for the next run). Nothing to do when Finish already did it.
     if ($pimSupportClean -and $pimSupportClean.due -and -not $pimSupportClean.done -and (Get-Command Invoke-InstallSupportCleanup -ErrorAction SilentlyContinue)) { try { [void](Invoke-InstallSupportCleanup) } catch { Write-Host "    the SQL admin group cleanup stopped: $($_.Exception.Message) -- the next run of this installation finishes it" -ForegroundColor Red } }
     if ($pimInstallMem -and $pimInstallMem.hostRule -and (Get-Command Close-InstallHostRule -ErrorAction SilentlyContinue)) { try { Close-InstallHostRule } catch { Write-Verbose "setup-host rule close failed: $($_.Exception.Message)" } }
-    # R7-01: a throw or an interrupted run still takes the installing person out of the SQL admin group (once; said when not read back)
-    if ($pimPersonRelease -and $pimPersonRelease.due -and -not $pimPersonRelease.attempted -and (Get-Command Invoke-InstallPersonSqlRelease -ErrorAction SilentlyContinue)) {
-        try { $prX = Invoke-InstallPersonSqlRelease; if ($prX -and -not [bool]$prX.ok) { Write-Host "    your removal from the SQL admin group was not read back (you may still be a database admin) -- an administrator who may change the SQL admin group's members removes you there" -ForegroundColor Red } }
-        catch { Write-Host "    your removal from the SQL admin group stopped: $($_.Exception.Message)" -ForegroundColor Red }
-    }
     # framework 8.13: the handed-over tokens never outlive this run -- the bootstrap runs this script in ITS session, so a
     # global left behind would sit in the caller's memory after the install returns.
     $global:PimHandoffTokens = $null; $script:handoff = $null; $script:PimHandoffRaw = $null

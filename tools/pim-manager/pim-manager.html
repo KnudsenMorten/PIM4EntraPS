@@ -1761,7 +1761,7 @@
     <div class="tab" data-tab="jobschedule" title="When each scheduled job runs, in plain words — which area it covers, whether it is on, and how often. Mail jobs included.">Job schedule</div>
     <div class="tab" data-tab="settings" title="Configure the Manager — naming conventions, feature customization, operational policy, alerting, permission template packs, email controls, and instances.">Settings</div>
     <!-- §12.8 ENV-REPORT-1: the architecture & security report of this environment (Admin / SuperAdmin), exportable to PDF. -->
-    <div class="tab" data-tab="envreport" title="The architecture and security report of this environment: identities, the permissions PIM Manager holds and declares (each with its reason), Azure resources and network exposure, features, data flows, change history and findings -- read live, exportable to PDF and JSON (Admin / SuperAdmin).">System Documentation</div>
+    <div class="tab" data-tab="envreport" title="The architecture and security report of this environment: identities, permissions (expected / missing / extra), Azure resources and network exposure, features, data flows, change history and findings -- read live, exportable to PDF and JSON (Admin / SuperAdmin).">System Documentation</div>
     <div class="tab" data-tab="support" title="A one-click connectivity and permission self-check (SQL / Graph / ARM) plus a sanitized diagnostics bundle to hand off when you need help.">Support</div>
     <!-- SEC-IMAGE-OVERVIEW-1 (owner 2026-11-25): PIM's own security image releases, read from Invardia by the server (read-only). -->
     <div class="tab" data-tab="secimagereleases" title="PIM's own security image releases (image-only base-image patches): when each was detected, when work started, the first time on ring 0, 1, 2 and 3, and the hours between the recorded steps. A missing time shows &quot;not recorded&quot; -- never a guess.">Security image release overview</div>
@@ -3041,33 +3041,21 @@
     }
   })();
   // FRESH-STORE BOOTSTRAP BANNER (SQL-only access). There is no implicit SuperAdmin any more: a
-  // store with no grant in the access table (pim.AccessGrant, DATA-PIM-001) makes EVERY sign-in a Reader.
+  // store with no SQL ManagerAccess and no PIM_SuperAdmins/PIM_Admins makes EVERY sign-in a Reader.
   // Say that on screen, with the remedy, instead of letting an operator discover it from a 403.
-  // A READ FAILURE is said as one (readOk === false): never shown as "nothing configured". While the access copy has not
-  // completed (transition) the old access list still applies, so the fresh-store banner is not shown either.
   (function () {
     const boot = window.PIM_ROLE_BOOT && window.PIM_ROLE_BOOT.accessBootstrap;
-    if (!boot) { return; }
+    if (!boot || boot.configured) { return; }
     const anchor = document.getElementById('tabRight');
     const bar = anchor && anchor.parentElement;
-    if (boot.readOk === false) {
-      if (!bar || !bar.parentElement || document.getElementById('accessReadFailedBanner')) { return; }
-      const rf = document.createElement('div');
-      rf.id = 'accessReadFailedBanner';
-      rf.setAttribute('role', 'alert');
-      rf.style.cssText = 'margin:6px 12px;padding:8px 12px;border:1px solid #d4a72c;border-left:4px solid #bf8700;border-radius:6px;background:#fff8c5;color:#24292f;font-size:12.5px;';
-      rf.innerHTML = '<b>Manager access could not be read just now &mdash; try again.</b> Nothing was changed.';
-      bar.parentElement.insertBefore(rf, bar.nextSibling);
-      return;
-    }
-    if (boot.configured || boot.transition === true) { return; }
     if (!bar || !bar.parentElement || document.getElementById('accessBootstrapBanner')) { return; }
     const div = document.createElement('div');
     div.id = 'accessBootstrapBanner';
     div.setAttribute('role', 'alert');
     div.style.cssText = 'margin:6px 12px;padding:8px 12px;border:1px solid #d4a72c;border-left:4px solid #bf8700;border-radius:6px;background:#fff8c5;color:#24292f;font-size:12.5px;';
     div.innerHTML = '<b>No Manager access is configured yet &mdash; you are a Reader.</b> ' +
-      'The person who installed PIM Manager runs the installer again to become the first SuperAdmin, or an operator grants one with <code>tools/setup/Set-PimManagerAccess.ps1</code> (' + pimScriptDocLink('Set-PimManagerAccess') + '; stored in SQL, the access table, by the person\'s Entra object id).';
+      'Grant the first SuperAdmin with <code>tools/setup/Set-PimManagerAccess.ps1</code> (' + pimScriptDocLink('Set-PimManagerAccess') + '; stored in SQL, <code>pim.Settings</code> ManagerAccess), ' +
+      'or set <code>PIM_SuperAdmins</code> to your identity and restart the Manager.';
     bar.parentElement.insertBefore(div, bar.nextSibling);
   })();
   // NO-SUPERADMIN-1 (3.1.99): access is configured, but nobody can be SuperAdmin (the server says so, only when it could read both
@@ -3084,7 +3072,11 @@
     div.setAttribute('role', 'alert');
     div.style.cssText = 'margin:6px 12px;padding:8px 12px;border:1px solid #d4a72c;border-left:4px solid #bf8700;border-radius:6px;background:#fff8c5;color:#24292f;font-size:12.5px;';
     div.innerHTML = '<b>Nobody is SuperAdmin in PIM Manager right now.</b> Until somebody is, nobody can give out roles or approve requests. ' +
-      'Run the installer again: the person who runs it becomes SuperAdmin. Or an operator grants one with <code>tools/setup/Set-PimManagerAccess.ps1</code> (stored in SQL, the access table, by the person\'s Entra object id).';
+      (n > 0
+        ? 'This installation names ' + (n === 1 ? 'one person' : n + ' people') + ' as SuperAdmin, but PIM Manager has not found ' + (n === 1 ? 'that person' : 'any of them') + ' in your directory. ' +
+          'Check the setting <code>PIM_SuperAdmins</code> on the PIM Manager container app: each name must be the full sign-in name of the person. PIM Manager looks them up again at the next update, normally at night. Or run'
+        : 'Run') +
+      ' the installer again: the person who runs it becomes SuperAdmin.';
     bar.parentElement.insertBefore(div, bar.nextSibling);
   })();
   // SIGNIN-SWITCH (3.1.26): signed in, but nobody gave THIS account a role (the server says noGrant). One calm line and a
@@ -3634,7 +3626,7 @@
         // SEC-IMAGE-OVERVIEW-1 (owner 2026-11-25, his name: "Security image release overview"): read-only, from Invardia.
         { tab: 'secimagereleases', label: 'Security image release overview', desc: 'PIM\'s own security image releases: detected, work started, the first time on each ring and the hours between -- "not recorded" where a time is missing' },
         // §12.8 ENV-REPORT-1 (owner 2026-10-09: "documentation ... architecture and security info from the customer env ... exportable to pdf").
-        { tab: 'envreport', label: 'System Documentation', desc: 'The architecture and security report of this environment -- identities, the permissions PIM Manager holds and declares, Azure resources, features, data flows, change history and findings. Export PDF / JSON (Admin / SuperAdmin)' },
+        { tab: 'envreport', label: 'System Documentation', desc: 'The architecture and security report of this environment -- identities, permissions (expected / missing / extra), Azure resources, features, data flows, change history and findings. Export PDF / JSON (Admin / SuperAdmin)' },
       ] },
     { id: 'audit', label: 'Settings',
       title: 'Configuration, who may use this Manager, and emergency access',
@@ -4084,7 +4076,7 @@
     replication: { title: 'What this is & how to use it', what: 'Every replicable admin, membership, group, nesting and binding on this managing tenant, and which managed tenants it reaches &mdash; computed on the server by the same plan every tenant runs.', how: ['Pick a tenant to see what it gets, a kind to narrow the list, or show only rows that reach no tenant.', 'Change a row&rsquo;s Replicate / Ring / Target in its wizard or the records grid; Recompute runs the plan again.'] },
     jobs:        { title: 'What this is & how to use it', what: 'The scheduler job registry and recent runs.', how: ['In-progress jobs sort to the top; open Logs on any row.', '<b>Run now</b> (Admin) starts a job on demand: an engine job is queued and the engine starts ' + PIM_ENGINE_STARTS + ' &mdash; the Manager never runs the engine itself.'] },
     settings:    { title: 'What this is & how to use it', what: 'Admin settings &mdash; naming conventions, imports, AD OU placement and platform options.', how: ['Edit a card and Save; imports pull from Entra or a CSV. Changes persist to the store the engine reads.'] },
-    envreport:   { title: 'What this is & how to use it', what: 'System Documentation &mdash; the architecture and security report of THIS environment, read live: every identity PIM Manager uses by name and id, the permissions it holds that PIM Manager declares (each with its reason; a missing or extra permission is shown on the Health page, not here), the Azure resources and their network exposure, features, data flows, change history and findings with the fix.', how: ['Export PDF prints the report (choose Save as PDF, A4, background graphics on); Export JSON downloads the same data for an audit or a diff.', 'Whatever this Manager may not read is marked not readable, with the reason -- grant it read access and press Read again.', 'Confidential: names and ids only, never a secret value. Admin and SuperAdmin only.'] },
+    envreport:   { title: 'What this is & how to use it', what: 'System Documentation &mdash; the architecture and security report of THIS environment, read live: every identity by name and id, its permissions marked expected / missing / extra against what PIM Manager declares, the Azure resources and their network exposure, features, data flows, change history and findings with the fix.', how: ['Export PDF prints the report (choose Save as PDF, A4, background graphics on); Export JSON downloads the same data for an audit or a diff.', 'Whatever this Manager may not read is marked not readable, with the reason -- grant it read access and press Read again.', 'Confidential: names and ids only, never a secret value. Admin and SuperAdmin only.'] },
     apiref:      { title: 'What this is & how to use it', what: 'The API and MCP reference of the version that runs here &mdash; every API route and MCP tool your PIM Manager role may call, read from this version&rsquo;s own code.', how: ['Type in the filter to find a route or a tool; the role column says what each needs.', 'A route with no role check of its own is open to every signed-in role; the route still checks the item you ask about.', 'The routine part of this reference is published on invardia.com.'] },
     support:     { title: 'What this is & how to use it', what: 'Support &mdash; version and tenant context, plus a pre-filled issue template.', how: ['No tenant connection needed; use it to file an issue with the context already filled in.'] },
     // SEC-IMAGE-OVERVIEW-1
@@ -8581,7 +8573,7 @@
   // The Free vs Pro page MIRRORS README.md 'Editions -- what is free and what is paid' word for word (operator 2026-09-26:
   // "free vs pro is already documented ... what goes where"). tests/Test-PimEditionPage.ps1 fails when they drift apart.
   var PIM_EDITION_FREE = ["the full portal — model, review, commit, and see what changed", "eligible, time-boxed access with approval and a complete audit trail", "a second approver for sensitive changes (separation of duties)", "the evidence export — who may hold what, who held it, and who approved", "delegated administration — Manager users limited to a tier, level, service or scope", "Entra ID roles, PIM for Groups, administrative units and Azure RBAC", "Intune and Defender XDR role delegation — PIM Manager adds your groups to Defender roles you create and keep; it never creates, changes or deletes a Defender role, and reports a role that is missing or grants more than defined", "delegation by group — permission groups and tiering, so access is granted by membership rather than by hand", "access packages — a Microsoft Entra access package decides who joins a delegation group, and PIM Manager decides how it is activated; each package gets new groups of its own (names ending in -AP), existing groups are never used or renamed, and nothing happens until you define a package (the tenant needs a Microsoft Entra ID Governance licence)", "existing accounts as administrators — an administrator of the type \"Existing account (office user)\" gets delegations only: PIM Manager never creates, changes, disables or deletes that account", "policy templates — a Standard and a RequireApproval template per kind, renameable, with a default per kind", "drift detection — what exists in the directory versus what your model says", "reports, including standing access and expiring access, and the current delegations list", "administrator accounts and first-time access passes, issued and tracked", "permission templates imported in the portal (Templates > Workload templates)", "updates itself each night to signed releases from Invardia's Community channel, checked and built in your own registry — or by one command you run, with the same checks", "community support (GitHub issues on the public repository)"];
-  var PIM_EDITION_PRO_SINGLE = ["Discovery and gaps — what is and is not delegated through PIM across every workload, and the scheduled jobs that find new roles, groups and resources", "the other workload connectors — Power BI, enterprise-app roles, Azure DevOps, Dataverse, Business Central and Power Platform", "revoking current delegations from the portal (the list itself is free)", "access reviews — campaigns with decisions recorded and enforced", "the tier-impact report — everyone who can reach tier 0, including through nested groups", "the management report — a PowerPoint for management under Reports > Management report: key figures with trends, risk and exceptions, changes and audit, and compliance evidence, on demand or every month by mail (the monthly report is off until you switch it on)", "the access request API — a ticketing system such as ServiceNow switches a disabled admin account on for a set time, reads the request's status or cancels it, and PIM switches the account off again when the time is up", "the consultant company review — external companies confirm their consultants on a cadence; a consultant who left is disabled, and removing the access waits for an internal approver", "the access request portal — a disabled admin signs in with a one-time PIN and asks for the account to be switched on for a set time, approved automatically or by the department; it needs the public portal deployed", "the AI assistant connection — an AI assistant reads every view of the portal and does routine work under the person's own role; closed on every installation (it answers \"not found\") until it is opened for your installation through Invardia support, and then a SuperAdmin switches it on under Settings > Features", "the chat in the Manager — ask questions in plain words and have changes prepared, answered by your own Azure OpenAI deployment without a key, under the person's own role; a change is only prepared, and a person saves it. Off by default: it needs the AI assistant connection opened and switched on, and then its own switch", "API applications — scripts and services use the PIM Manager API with their own application, as Reader or Admin: they manage settings with code, and propose changes to admins and their roles that a person approves; closed on every installation (it answers \"not found\") until it is opened for your installation through Invardia support", "the API and MCP reference in the portal — every route and assistant tool of the version you run, for your role", "PIM for on-premises Active Directory — admin accounts in on-premises AD, PIM groups mirrored to AD groups and just-in-time AD membership for activated PIM groups, applied by a small hybrid worker"];
+  var PIM_EDITION_PRO_SINGLE = ["Discovery and gaps — what is and is not delegated through PIM across every workload, and the scheduled jobs that find new roles, groups and resources", "the other workload connectors — Power BI, enterprise-app roles, Azure DevOps, Dataverse, Business Central and Power Platform", "revoking current delegations from the portal (the list itself is free)", "access reviews — campaigns with decisions recorded and enforced", "the tier-impact report — everyone who can reach tier 0, including through nested groups", "the management report — a PowerPoint for management under Reports > Management report: key figures with trends, risk and exceptions, changes and audit, and compliance evidence, on demand or every month by mail (the monthly report is off until you switch it on)", "the access request API — a ticketing system such as ServiceNow switches a disabled admin account on for a set time, reads the request's status or cancels it, and PIM switches the account off again when the time is up", "the AI assistant connection — an AI assistant reads every view of the portal and does routine work under the person's own role; closed on every installation (it answers \"not found\") until it is opened for your installation through Invardia support, and then a SuperAdmin switches it on under Settings > Features", "the chat in the Manager — ask questions in plain words and have changes prepared, answered by your own Azure OpenAI deployment without a key, under the person's own role; a change is only prepared, and a person saves it. Off by default: it needs the AI assistant connection opened and switched on, and then its own switch", "API applications — scripts and services use the PIM Manager API with their own application, as Reader or Admin: they manage settings with code, and propose changes to admins and their roles that a person approves; closed on every installation (it answers \"not found\") until it is opened for your installation through Invardia support", "the API and MCP reference in the portal — every route and assistant tool of the version you run, for your role", "PIM for on-premises Active Directory — admin accounts in on-premises AD, PIM groups mirrored to AD groups and just-in-time AD membership for activated PIM groups, applied by a small hybrid worker"];
   var PIM_EDITION_PRO_MULTI = ["define once, target many — target tenants by tag and by rollout wave rather than editing each tenant", "signed definition sets, verified on arrival — a tenant applies a definition set only if it verifies against a key that tenant trusts", "see what reaches each tenant and what is held back, per definition", "per-customer rules where one customer must differ", "a read-only preview of exactly what a tenant would receive, before it does", "fleet conformance — which tenants are on which version of which definition set", "rollout waves — reach one wave of customers before the rest", "central accounts whose lifecycle flows down to the tenants they belong to", "removals remain the tenant's call — the provider proposes, the tenant disposes", "controlled release rings for the software itself", "the provider-hosted option — the provider runs the portal and database for the customer", "support with an agreed response time, at portal.invardia.com"];
   var PIM_PRO_WANTED = '';
   function pimProPageLocked(tab) {
@@ -8589,14 +8581,7 @@
     if (!k || typeof isServer === 'undefined' || !isServer) return false;
     const d = PIM_LICENCE_CACHE;
     if (!d || d.loadError || typeof d.status !== 'string' || !d.status) return false;   // no verdict = not locked
-    // Review round 1: MSP follows the server's MSP verdict (sku, tenant, MSP edition), never the licence status alone --
-    // a single-tenant Pro licence, or a licence copied from another tenant, keeps the MSP pages locked.
-    if (k === 'msp') {
-      const m = d.pro ? d.pro['msp.downlink'] : null;
-      if (m && typeof m.state === 'string') return m.state === 'locked';
-      if (typeof d.edition === 'string' && d.edition) return d.edition !== 'Pro';
-      return !(d.status === 'Valid' || d.status === 'Grace');
-    }
+    if (k === 'msp') return !(d.status === 'Valid' || d.status === 'Grace');
     const s = d.pro ? d.pro[k] : null;
     return !!(s && s.state === 'locked');
   }
@@ -8604,9 +8589,6 @@
   // when the licence is Valid or in Grace, the Community logo when it is read and is anything else, the plain logo until then.
   function pimBrandEdition(d) {
     if (!d || d.loadError || typeof d.status !== 'string' || !d.status) return 'plain';
-    // Review round 1: the server's edition verdict (sku AND this tenant) decides when it is there -- a valid licence for
-    // another tenant, or a Community-sku licence, is not Pro here.
-    if (typeof d.edition === 'string' && d.edition) return d.edition === 'Pro' ? 'pro' : 'community';
     return (d.status === 'Valid' || d.status === 'Grace') ? 'pro' : 'community';
   }
   function applyBrandEdition() {
@@ -9206,8 +9188,7 @@
     const st = ringStyle(v.state);
     // SCHEMA-QUIESCE-818: an update that waited for a running PIM job (the database is never changed under a run) is 'waiting'
     // too -- said in its own words, never as the install key.
-    const waitWord = (v.waiting && v.lastAction === 'schema') ? 'waiting for a running PIM job'
-                   : (v.waiting && v.waitReason === 'image-proof') ? 'waiting for the image update' : '';
+    const waitWord = (v.waiting && v.lastAction === 'schema') ? 'waiting for a running PIM job' : '';
     const val = (x) => (x == null || x === '') ? '<span style="color:#8c959f;">not recorded</span>' : '<b>' + esc(String(x)) + '</b>';
     // An unsigned source (a storage container chosen for this environment) is said on the row itself, in red.
     const updSourceHtml = (x) => x.unsignedSource
@@ -9828,7 +9809,7 @@
     let h = '<table class="set-table" id="reportsTable" style="font-size:12px;"><tr><th>Report / alert</th><th>Kind</th><th>Cadence</th><th>On</th><th>Recipients</th><th>Delivery</th><th>Last sent</th><th>Next run</th>' + (can ? '<th></th>' : '') + '</tr>';
     list.forEach((r, i) => {
       const recip = r.kind === 'transactional' ? '<span style="color:#57606a;">' + esc(r.plain || '') + '</span>'
-        : r.recipientList === 'superAdmins' ? (r.recipientsError ? '<span class="rptRecipsError" style="color:#9a6700;">' + esc(r.recipientsError) + '</span>' : esc((r.recipients || []).join(', ') || 'no SuperAdmin with a mail address')) + '<div style="color:#57606a;font-size:11px;">the SuperAdmins (Settings &gt; Manager access &amp; roles)</div>'
+        : r.recipientList === 'superAdmins' ? esc((r.recipients || []).join(', ') || 'no SuperAdmin with a mail address') + '<div style="color:#57606a;font-size:11px;">the SuperAdmins (Settings &gt; Manager access &amp; roles)</div>'
           + ((r.switchedOff || []).length ? '<div style="color:#9a6700;font-size:11px;">switched off by: ' + esc(r.switchedOff.join(', ')) + '</div>' : '')
         : (can ?'<textarea class="rptRecips" rows="2" style="width:230px;font-size:11.5px;font-family:inherit;" placeholder="' + (r.usesFallback ? 'blank = the alert recipients' : 'name@example.com') + '">' + esc((r.ownRecipients || []).join('\n')) + '</textarea>' : esc((r.recipients || []).join(', ')))
           + ((r.switchedOff || []).length ? '<div style="color:#9a6700;font-size:11px;">switched off by: ' + esc(r.switchedOff.join(', ')) + '</div>' : '')
@@ -12482,7 +12463,7 @@
       h.push(`<div id="apprRaiseForm" style="display:none;border:1px solid #d0d7de;border-radius:8px;padding:12px;margin-bottom:14px;background:#f6f8fa;">`);
       h.push(`<div style="font-weight:600;margin-bottom:8px;">Raise an approval request</div>`);
       h.push(`<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">`);
-      h.push(`<label style="font-size:12px;">Action<br><select id="apprNewAction" style="padding:4px 8px;"><option value="offboard">offboard</option><option value="revoke">revoke</option><option value="authoring">authoring (a sensitive Pending changes change)</option></select></label>`);
+      h.push(`<label style="font-size:12px;">Action<br><select id="apprNewAction" style="padding:4px 8px;"><option value="offboard">offboard</option><option value="revoke">revoke</option><option value="disable">disable</option><option value="authoring">authoring (a sensitive Pending changes change)</option></select></label>`);
       h.push(`<label style="font-size:12px;">Target (UPN / principal id / batch label)<br><input id="apprNewTarget" type="text" style="min-width:280px;padding:4px 8px;"></label>`);
       h.push(`<label style="font-size:12px;">Ticket (optional)<br><input id="apprNewTicket" type="text" style="min-width:140px;padding:4px 8px;"></label>`);
       h.push(`</div>`);
@@ -13308,13 +13289,6 @@
       'If someone still needs it, extend the date &mdash; up to ' + escapeHtml(String(d.maxExtendDays || 365)) + ' days from today. Nothing else needs approving.</div>');
     if ((d.departments || []).length) h.push('<div style="font-size:12px; margin-bottom:10px;">You own: <b>' + (d.departments || []).map(escapeHtml).join('</b>, <b>') + '</b></div>');
     if (d.isAdmin) h.push('<label style="font-size:12px; display:block; margin-bottom:10px;"><input type="checkbox" id="ownerAllChk"' + (ownerState.all ? ' checked' : '') + '> Show everyone (you are a PIM administrator)</label>');
-    // Review round 1: department owners not yet linked to their Entra account hold no owner rights until a SuperAdmin fixes the name
-    const notLinked = (d.ownerLinks && d.ownerLinks.hosted && Array.isArray(d.ownerLinks.owners)) ? d.ownerLinks.owners.filter(o => !o.linked) : [];
-    if (d.isAdmin && notLinked.length) {
-      h.push('<div id="ownerNotLinked" style="background:#fff8c5; color:#7d4e00; padding:8px 10px; border-radius:6px; margin-bottom:10px; font-size:12px;"><b>Not yet linked</b> &mdash; ' +
-        'these department owners are not linked to their account, so they cannot act as owners yet. A SuperAdmin corrects the name under Access &rarr; Departments &amp; owners.<ul style="margin:4px 0 0 18px; padding:0;">' +
-        notLinked.map(o => '<li>' + escapeHtml(o.owner) + ' (' + escapeHtml(o.department) + ')' + (o.reason ? ' &mdash; ' + escapeHtml(o.reason) : '') + '</li>').join('') + '</ul></div>');
-    }
     if (ownerState.msg) h.push('<div id="ownerMsg" style="background:#dafbe1; color:#116329; padding:8px 10px; border-radius:6px; margin-bottom:10px;">' + escapeHtml(ownerState.msg) + '</div>');
     if (ownerState.err) h.push('<div id="ownerErr" style="background:#ffebe9; color:#cf222e; padding:8px 10px; border-radius:6px; margin-bottom:10px;">' + escapeHtml(ownerState.err) + '</div>');
     if (!people.length) {
@@ -13531,10 +13505,6 @@
       h.push('<div style="margin:6px 0 2px;font-size:12px;"><b>' + esc(c.department) + '</b> -- ' + (open ? 'open, due ' + esc(fmtTime(c.dueUtc, { dateOnly: true })) : 'closed ' + esc(fmtTime(c.closedUtc, { dateOnly: true })) + ' (' + esc(c.closeReason || '') + ')') +
         ' -- ' + esc(String(c.approvers)) + ' approver(s)' + (Number(c.approvers) === 2 ? ' ' + esc(c.mode) : '') + ' -- ' + esc(asList(c.reviewers).join(', ')) +
         (Number(c.remindersSent) ? ' -- reminders ' + esc(String(c.remindersSent)) + '/' + esc(String(c.reminders)) : '') + '</div>');
-      // Review round 1: reviewers not yet linked to their account cannot decide until a SuperAdmin corrects the name
-      const revNl = asList(c.reviewersNotLinked);
-      if (mode === 'admin' && open && revNl.length) h.push('<div class="ar-not-linked" style="font-size:12px;color:#7d4e00;background:#fff8c5;padding:4px 8px;border-radius:6px;margin:2px 0;"><b>Not yet linked</b> (cannot decide yet): ' +
-        revNl.map(x => esc(x.reviewer) + (x.reason ? ' &mdash; ' + esc(x.reason) : '')).join('; ') + '</div>');
       h.push('<table class="grid" style="font-size:12px;width:100%;"><thead><tr><th>Person</th><th>Access</th><th>State</th><th></th></tr></thead><tbody>');
       for (const it of asList(c.items)) {
         const partial = asList(it.removeAccess);
@@ -15430,9 +15400,9 @@
     const h = [];
     h.push(`<div class="set-card"><h3 style="margin:0 0 4px;font-size:14px;">Manager access &amp; roles${settingInfoBtn('ManagerAccess.RoleMapping')}</h3>` +
       `<div style="font-size:13px;margin-top:4px;">Role: <b>${esc(PIM_ROLE)}</b> &mdash; ${esc((window.PIM_ROLE_BOOT && window.PIM_ROLE_BOOT.identity) || '')} <span style="color:#57606a">(${esc((window.PIM_ROLE_BOOT && window.PIM_ROLE_BOOT.source) || '')})</span></div>` +
-      `<div style="color:#57606a;font-size:11.5px;margin-top:2px;">Reader = view only &middot; Delegated = view only, scoped to the groups you own &middot; Admin = stage/commit + revoke &middot; SuperAdmin = instances, emergency override, maintenance. Roles are stored in SQL (the access table, one grant per person by Entra object id).</div>` +
+      `<div style="color:#57606a;font-size:11.5px;margin-top:2px;">Reader = view only &middot; Delegated = view only, scoped to the groups you own &middot; Admin = stage/commit + revoke &middot; SuperAdmin = instances, emergency override, maintenance. Roles are stored in SQL or env <code>PIM_DelegatedAdmins</code>.</div>` +
       // Manage the delegation / role mapping IN the GUI (SuperAdmin) -- writes the
-      // SAME SQL table (pim.AccessGrant, DATA-PIM-001) the server enforces on every request.
+      // SAME SQL setting (pim.Settings 'ManagerAccess') the server enforces on every request.
       (PIM_ROLE === 'SuperAdmin' ? `<div style="margin-top:6px;"><button id="govAccessManage">Manage delegation / role mapping&hellip;</button> <span id="govAccessHint" style="color:#57606a;font-size:11.5px;"></span></div><div id="govAccessPanel" style="display:none;margin-top:8px;padding:10px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;"></div>` : '') +
       (PIM_ROLE === 'Delegated' ? `<div style="margin-top:6px;padding:6px 10px;background:#ddf4ff;border:1px solid #54aeff;border-radius:6px;font-size:12px;">Delegated workload-owner view &mdash; you only see the PIM groups you own and the assignments that reference them.</div>` : '') +
       // Scoped portal-admin profile (from /api/portal-access) -- shows the
@@ -15468,9 +15438,9 @@
       let am;
       try { am = await api('GET', '/api/access-map'); } catch (e) { panel.innerHTML = '<span style="color:#cf222e;">' + esc(e.message) + '</span>'; return; }
       const roles = am.roles || ['Reader','Delegated','Admin','SuperAdmin'];
-      const ph = ['<div style="font-size:11.5px;color:#57606a;margin-bottom:6px;">Map each person (their sign-in name; PIM looks up their Entra object id in the directory) to a role. At least one <b>SuperAdmin</b> is required. Stored in SQL (the access table, one grant per person) &mdash; every change is recorded in the audit trail and raises an alert; the server enforces it on the next request.</div>'];
+      const ph = ['<div style="font-size:11.5px;color:#57606a;margin-bottom:6px;">Map each identity (Windows user / UPN) to a role. At least one <b>SuperAdmin</b> is required. Stored in SQL (<code>pim.Settings</code> ManagerAccess) &mdash; the server enforces it on the next request.</div>'];
       if (am.envManaged) {
-        ph.push('<div style="font-size:11.5px;color:#9a6700;margin-bottom:6px;">Another source also grants roles on this deployment.</div>');
+        ph.push('<div style="font-size:11.5px;color:#9a6700;margin-bottom:6px;">Environment variables (<code>PIM_SuperAdmins</code> / <code>PIM_Admins</code> / <code>PIM_DelegatedAdmins</code>) also grant roles on this deployment; they apply in addition to this map.</div>');
       }
       ph.push('<table class="grid" id="govAccTbl" style="font-size:12px;"><thead><tr><th>Identity</th><th>Role</th><th></th></tr></thead><tbody>');
       const supMark = (m) => m ? `<div class="govAccSup" style="font-size:11.5px;color:#57606a;">Added by Invardia support${m.atUtc ? ' on ' + esc(String(m.atUtc).slice(0, 10)) : ''}${m.ticket ? ', ticket ' + esc(m.ticket) : ''}</div>` : '';   // SUPPORT-ADD-PERSON-1
@@ -29439,8 +29409,6 @@
         const t = window.prompt(String(e.body.error || 'This commit deletes admin accounts.') + '\n\nType DELETE to commit it:');
         if (t == null || String(t).trim() !== 'DELETE') throw e;
         body.deleteConfirm = 'DELETE';
-        // R1-01: the confirmed resend is a NEW commit (new id) -- under the old id the server replayed its remembered 409.
-        body.clientCommitId = newClientCommitId();
         return await api('PUT', '/api/csv/' + encodeURIComponent(base), body, { timeoutMs: PIM_COMMIT_TIMEOUT_MS });
       }
       if (e && e.status) throw e;   // the server ANSWERED (a refusal / an error): that answer is the outcome
@@ -30715,8 +30683,7 @@
   // 🔴 REQ-APPR-ITEMS-2 -- WHAT AN AUTHORING APPROVAL ACTUALLY COVERS (operator, 2026-09-22:
   // "i dont know what i approve"). The approval target is "authoring:<action>:<base>"
   // (Get-PimSensitiveAuthoringTarget) -- an ACTION and an ENTITY, deliberately not a row key, so
-  // one approval covers the whole staged change set. (R2-02: the target now also ends in
-  // '#rows-<fingerprint>' of exactly that change set -- still one approval, for those rows only.) That is right for the gate and useless for
+  // one approval covers the whole staged change set. That is right for the gate and useless for
   // the approver: "authoring:review-save:PIM-Assignments-Admins" says nothing about WHO gets WHAT.
   // The revoke screen already sends its items; these paths did not, so every request raised from
   // Review & Save or from the Approvals form showed the "does not list its items" warning -- which
@@ -30781,8 +30748,7 @@
   // "authoring:<action>:<base>" -> the base, so a request raised from a refused commit can say
   // what that commit would have written.
   function pimBaseFromApprovalTarget(target) {
-    // R2-02: the target ends in '#rows-<fingerprint>' (bound to the staged rows) -- the base is the part before it
-    const m = String(target || '').match(/^authoring:[^:]*:([^#]+)/);
+    const m = String(target || '').match(/^authoring:[^:]*:(.+)$/);
     return m ? m[1].trim() : '';
   }
 
@@ -39336,8 +39302,7 @@
       confirmExtra +=
         '<div style="margin-top:8px;padding:8px 10px;background:#ffebe9;border:1px solid #cf222e;border-radius:5px;font-size:11.5px;color:#cf222e;">' +
         '&#9888; <b>Approval required.</b> This batch is over the approval threshold. It will be <b>blocked</b> until a maker/checker ' +
-        // R2-01: the approval is bound to exactly these rows (its target is a hash of them) -- another selection needs its own
-        '<b>revoke</b> request for exactly these rows (<code>' + escapeHtml(String(plan.approvalTarget || '')) + '</code>) is raised and approved by a <b>different</b> administrator. ' +
+        '<b>revoke</b> request (batch <code>maintenance-bulk-revoke</code>) is raised and approved by a <b>different</b> administrator. ' +
         'Separation of duties applies &mdash; you cannot approve your own request.<br>' +
         // 🔴 ...and the request carries THESE ROWS (operator, 2026-09-22: "i need to see everything
         // here" / "i dont know what i approve"). Raised by hand on the Approvals tab it was a bare
@@ -39380,8 +39345,6 @@
       rows: rowPayload
     };
     if (plan && plan.confirmRequired) payload.confirmCount = toRevoke;
-    // R2-01: an over-threshold batch names the approval of exactly these rows (the server refuses a commit without it)
-    if (plan && plan.approvalRequired && plan.approvalTarget) payload.approvalTarget = String(plan.approvalTarget);
 
     const pane = document.getElementById('revResultsPane');
     pane.style.display = '';
@@ -44752,85 +44715,14 @@
     const rs = document.getElementById('webAppAlwaysOnReset');
     if (rs) rs.onclick = async function (ev) { ev.preventDefault(); await write({ reset: true }); };
   }
-  // ----- Settings: the PROTECTION SETTINGS (DATA-IN-SQL-1; DATA-PIM-003 knobs, DATA-PIM-004 doors; SuperAdmin) -------------
-  // GET / PUT /api/settings/protection. Stored in SQL only (pim.Setting, audited by its one procedure); an environment value
-  // is never read. A change that weakens a control asks for the confirmation the server sends (409) and raises a safety alert.
-  function governedValueText(it, v) {
-    if (v === null || v === undefined) return 'not set';
-    if (it.type === 'flag' || it.type === 'bool') return v ? 'on' : 'off';
-    if (Array.isArray(v)) return v.length ? v.join('; ') : 'none';
-    return String(v);
-  }
-  async function renderGovernedSettingsSection(host) {
-    if (!host || !isServer) return;
-    const esc = escapeHtml;
-    let st = null; try { st = await api('GET', '/api/settings/protection'); } catch (e) { st = null; }
-    const head = '<div class="set-card" id="setGovernedSettings"><h3 style="margin:0 0 4px;font-size:14px;">Protection settings' + settingInfoBtn('ProtectionSettings') + '</h3>' +
-      '<div style="color:#57606a;font-size:12px;margin-bottom:6px;">Settings that can weaken a protection of PIM Manager. Every change is recorded in the audit trail (who, when, before and after); a change that weakens a protection sends a safety alert.</div>';
-    if (!st || !Array.isArray(st.settings)) { host.innerHTML = head + '<div style="color:#cf222e;font-size:12px;">The protection settings could not be read, so they are not shown and cannot be changed from here right now.</div></div>'; return; }
-    const canWrite = !!st.canWrite;
-    let h = head + '<table style="border-collapse:collapse;font-size:12.5px;width:100%;">';
-    st.settings.forEach(function (it) {
-      const cur = it.stored === 'set' ? it.value : null;
-      let input;
-      if (it.type === 'flag' || it.type === 'bool') {
-        input = '<select class="governedPick" data-key="' + esc(it.key) + '"' + (canWrite ? '' : ' disabled') + '>' +
-          (it.type === 'flag' ? '<option value=""' + (cur === null ? ' selected' : '') + '>not set (default)</option>' : '') +
-          '<option value="true"' + (cur === true || (cur === null && it.type === 'bool' && it.default === true) ? ' selected' : '') + '>on</option>' +
-          '<option value="false"' + (cur === false || (cur === null && it.type === 'bool' && it.default !== true) ? ' selected' : '') + '>off</option></select>';
-      } else {
-        input = '<input type="text" class="governedPick" data-key="' + esc(it.key) + '" style="width:260px;" value="' + esc(cur === null ? '' : (Array.isArray(cur) ? cur.join('; ') : String(cur))) + '" placeholder="not set"' + (canWrite ? '' : ' disabled') + '>';
-      }
-      h += '<tr><td style="padding:3px 10px 3px 0;vertical-align:top;"><b>' + esc(it.label) + '</b><div style="color:#57606a;font-size:11.5px;">' + esc(it.help) + '</div>' +
-        (it.stored === 'unknown' || it.stored === 'invalid' ? '<div style="color:#cf222e;font-size:11.5px;">Could not be read: ' + esc(it.storedError || '') + '</div>' : '') + '</td>' +
-        '<td style="padding:3px 0;vertical-align:top;white-space:nowrap;">' + input +
-        (canWrite ? ' <button type="button" class="btn governedSave" data-key="' + esc(it.key) + '">Save</button>' : '') +
-        '<div style="color:#8c959f;font-size:11px;">Now: ' + esc(governedValueText(it, cur)) + (it.stored === 'set' ? '' : ' (default: ' + esc(governedValueText(it, it.default)) + ')') + '</div></td></tr>';
-    });
-    h += '</table>' + (canWrite ? '' : '<div style="color:#8c959f;font-size:11px;margin-top:4px;">Only a SuperAdmin can change these.</div>') +
-      '<div id="governedSettingsMsg" style="font-size:12px;margin-top:4px;"></div></div>';
-    host.innerHTML = h;
-    if (!canWrite) return;
-    host.querySelectorAll('.governedSave').forEach(function (b) {
-      b.onclick = async function () {
-        const key = b.getAttribute('data-key');
-        const it = st.settings.find(function (x) { return x.key === key; });
-        const el = host.querySelector('.governedPick[data-key="' + key + '"]');
-        if (!it || !el) return;
-        const raw = String(el.value || '').trim();
-        const body = { key: key };
-        if (raw === '') body.reset = true;
-        else if (it.type === 'flag' || it.type === 'bool') body.value = (raw === 'true');
-        else if (it.type === 'count') { if (!/^\d+$/.test(raw)) { laneSettingSay('governedSettingsMsg', it.label + ': a whole number is required. Nothing was saved.', true); return; } body.value = parseInt(raw, 10); }
-        else body.value = raw.split(/[;,\s]+/).filter(function (x) { return x; });
-        const send = async function (b2) {
-          try {
-            const r = await api('PUT', '/api/settings/protection', b2);
-            await renderGovernedSettingsSection(host);
-            laneSettingSay('governedSettingsMsg', (r && r.note) || 'Saved.', false);
-          } catch (e) {
-            const d = e && e.body;
-            if (e && e.status === 409 && d && d.needsConfirm && !b2.confirm) {
-              if (!(await pimConfirm({ title: 'Change a protection setting?', body: String(d.confirmText || ''), okLabel: 'Change it', danger: !!d.weakens }))) { await renderGovernedSettingsSection(host); laneSettingSay('governedSettingsMsg', 'Nothing was saved.', false); return; }
-              b2.confirm = true;
-              return send(b2);
-            }
-            laneSettingSay('governedSettingsMsg', laneSettingErr(e), true);
-          }
-        };
-        await send(body);
-      };
-    });
-  }
   // Called once where the Settings page renders its sections.
   function renderLaneSettingsSections() {
     renderWebAppAlwaysOnSection(document.getElementById('setWebAppAlwaysOnHost'));
     const p = document.getElementById('setProtectSwitchesHost');
     if (p) {
-      p.innerHTML = '<div id="setAutoOffboardingBox"></div><div id="setReconcileRemovalBox"></div><div id="setGovernedSettingsBox"></div>';
+      p.innerHTML = '<div id="setAutoOffboardingBox"></div><div id="setReconcileRemovalBox"></div>';
       renderAutoOffboardingSection(document.getElementById('setAutoOffboardingBox'));
       renderReconcileRemovalSection(document.getElementById('setReconcileRemovalBox'));
-      renderGovernedSettingsSection(document.getElementById('setGovernedSettingsBox'));
     }
     const pol = document.getElementById('setPolicySettingsHost');
     if (pol) pol.innerHTML = '<div id="setPolicySettingsBox"></div>';

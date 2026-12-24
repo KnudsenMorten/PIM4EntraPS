@@ -244,7 +244,7 @@ function Test-PimManagerSupportAccessAddProposal {
         $p = $Request.detail.payload; $tk = "$($Request.detail.ticket)".Trim(); if (-not $tk) { $tk = "$($Request.ticket)".Trim() }
         if (-not (Test-PimGuidText "$($p.requestId)".Trim())) { return (& $no 'proof' 'the proposal names no signed request from Invardia') }
         if (-not "$($p.principal)".Trim() -or "$($p.principalType)" -cne 'User' -or "$($p.role)" -cnotin @('Reader', 'Admin', 'SuperAdmin') -or "$($p.scope)" -cne 'all') { return (& $no 'target' 'the proposal is not one person with Reader, Admin or SuperAdmin and the scope all') }
-        $rc = Test-PimSupportAccessAddRecheck -Record (Get-PimManagerSetting -Name 'SupportConsentState') -Ticket $tk -NowUtc $NowUtc -SupportState (Read-PimSupportChangeState -ConnectionString "$script:PimSqlCs")
+        $rc = Test-PimSupportAccessAddRecheck -Record (Get-PimManagerSetting -Name 'SupportConsentState') -Ticket $tk -NowUtc $NowUtc
         if (-not $rc.ok) { return (& $no $rc.code $rc.reason) }
         return @{ ok = $true; status = 200; code = ''; reason = '' }
     } catch { return (& $no 'error' "the check could not run ($((("$($_.Exception.Message)") -split "`n")[0]))") }
@@ -667,8 +667,8 @@ function Test-PimSupportChangeSignedRequest {
       only on an Invardia-signed request PIM verifies itself -- in every signed-request mode (there is no observe for app
       callers). Gathers this install's facts and calls the verifier (engine/_shared/PIM-SupportChangeSigned.ps1,
       Test-PimSupportChangeRequest): the header, the EXACT body bytes the gate read, this install's product / environment /
-      install ids (pim.Settings InvardiaEnvironmentId + InstallId), the support level (the signed state procedure
-      [pimsupport].[usp_SupportState], i.e. [pimsupport].[Consent]; Invardia ruling 2026-12-23 -- never pim.Settings) and the nonce store (3.1.92:
+      install ids (pim.Settings InvardiaEnvironmentId + InstallId), the recorded support level (pim.Settings
+      SupportConsentState, written by the updater only; 3.1.92: only while fresh, 48 h) and the nonce store (3.1.92:
       pim.SignedTokenUse, one atomic claim per nonce / requestId -- Request-PimSupportChangeNonceClaim).
       -> @{ ok; code (the fixed code the caller gets); reason (the full reason: the audit row only); requestId; requestedBy;
       ticket; keyId }. Fails closed: no verifier loaded = refused.
@@ -685,9 +685,9 @@ function Test-PimSupportChangeSignedRequest {
         return @{ ok = $false; code = 'signed-request-unverifiable'; reason = "support $Mode refused: the signed-request verifier is not loaded (fails closed); nothing was queued" }
     }
     $sv = { param($n) $v = $null; try { $v = Get-PimManagerSetting -Name $n } catch { $v = $null }; $v }
-    # the support level from the signed state procedure ([pimsupport].[Consent], written only by the owner-level support step) --
-    # never pim.Settings SupportConsentState (the runtime identities can write it); not readable = not known = refused 'consent'
-    $lvl = Get-PimSupportChangeStateLevel -State (Read-PimSupportChangeState -ConnectionString "$script:PimSqlCs")
+    # the updater's record (Get-PimSupportConsentStateSetting, never the engine's) counts only while it is
+    # FRESH -- the same 48 h rule as the support read; stale / no time = the level is not known = refused 'consent'
+    $lvl = Get-PimSupportChangeRecordedLevel -Record (& $sv 'SupportConsentState')
     $inst = @{ product = (Get-PimSupportChangeProduct); environmentId = "$(& $sv 'InvardiaEnvironmentId')".Trim(); installId = "$(& $sv 'InstallId')".Trim() }
     $bytes = if ($script:CurrentRequestAppBodyBytes -is [byte[]]) { [byte[]]$script:CurrentRequestAppBodyBytes } else { [byte[]]@() }
     # the nonce + requestId are claimed in ONE SQL statement each (pim.SignedTokenUse, primary key) --

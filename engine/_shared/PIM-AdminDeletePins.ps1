@@ -141,22 +141,6 @@ function Add-PimAdminDeletePin {
     return $Pin
 }
 
-function Undo-PimAdminDeletePin {
-    # R1-02: takes back ONE pin (by id) whose commit did not land -- only while it is still 'approved' (a claimed / deleted /
-    # failed pin is the engine's record and stays). -Restore puts back the older approved / failed pin of the same account
-    # that Add-PimAdminDeletePin replaced. A pin that is not stored (Add found the same decision already) changes nothing.
-    # THROWS when the store cannot be written.
-    param([Parameter(Mandatory)][string]$Id, [AllowNull()][object]$Restore, [string]$ConnectionString = '')
-    [void](Update-PimAdminDeletePins -ConnectionString $ConnectionString -Change {
-        param($pins)
-        $mine = @($pins | Where-Object { "$($_.id)" -eq $Id })
-        if ($mine.Count -eq 0 -or "$($mine[0].status)" -ne 'approved') { return @($pins) }
-        $out = @($pins | Where-Object { "$($_.id)" -ne $Id })
-        if ($null -ne $Restore -and "$($Restore.id)" -and -not @($out | Where-Object { "$($_.id)" -eq "$($Restore.id)" }).Count) { $out = @($out) + @($Restore) }
-        $out
-    }.GetNewClosure())
-}
-
 function Set-PimAdminDeletePinState {
     # Move ONE pin (by id) to -Status, with -ObjectId (a central pin pinned on first sight) and a note. THROWS on failure.
     param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][ValidateSet('claimed', 'deleted', 'failed', 'approved')][string]$Status,

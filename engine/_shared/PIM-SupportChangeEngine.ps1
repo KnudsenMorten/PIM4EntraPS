@@ -24,7 +24,7 @@
 Set-StrictMode -Off
 
 foreach ($__sceL in @(@('Test-PimSupportChangeRequest', 'PIM-SupportChangeSigned.ps1'), @('Get-PimManagerAppSupportSettableList', 'PIM-ManagerApiApps.ps1'), @('Get-PimAccessEntryField', 'PIM-ManagerAccessIdentity.ps1'), @('Get-PimSupportChangeStoreSql', 'PIM-SignedRequests.ps1'),
-                        @('Test-PimLastSuperAdminRemoval', 'PIM-LastPrivileged.ps1'), @('ConvertTo-PimAdminDomainHistory', 'PIM-Naming.ps1'), @('Set-PimAccessGrant', 'PIM-AccessGrant.ps1'))) {
+                        @('Test-PimLastSuperAdminRemoval', 'PIM-LastPrivileged.ps1'), @('ConvertTo-PimAdminDomainHistory', 'PIM-Naming.ps1'))) {
     if (-not (Get-Command $__sceL[0] -ErrorAction SilentlyContinue)) { $__sceP = Join-Path $PSScriptRoot $__sceL[1]; if (Test-Path -LiteralPath $__sceP) { . $__sceP } }
 }
 if ($PSVersionTable.PSVersion -ge [version]'7.2' -and -not (Get-Command Test-SupportChangeSignature -ErrorAction SilentlyContinue)) {
@@ -102,12 +102,11 @@ function Get-PimSupportChangeUse {
 }
 
 function Get-PimSupportChangeInstall {
-    <# This install's own ids and its support level, read by the engine itself. THROWS on a failed read of the ids. The level comes
-       from the signed state procedure ([pimsupport].[Consent]), never from pim.Settings; not readable = '' (refused). #>
+    <# This install's own ids and its recorded support level, read by the engine itself. THROWS on a failed read. #>
     param([string]$ConnectionString = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $r = { param($n) Get-PimSqlSetting -ConnectionString $ConnectionString -Name $n }
     return @{ ids = @{ product = (Get-PimSupportChangeProduct); environmentId = "$(& $r 'InvardiaEnvironmentId')".Trim(); installId = "$(& $r 'InstallId')".Trim() }
-              level = (Get-PimSupportChangeStateLevel -State (Read-PimSupportChangeState -ConnectionString $ConnectionString)) }
+              level = (Get-PimSupportChangeRecordedLevel -Record (& $r 'SupportConsentState') -NowUtc $NowUtc) }
 }
 
 # ---- the checks -------------------------------------------------------------------------------------------------------------------
@@ -436,10 +435,8 @@ function Test-PimSupportAccessAddRecheck {
       the SAME ticket as the signed request (-Ticket). The person is read in this tenant in the same pass (Get-PimSupportAccessPerson).
       Modelled on EPS Test-EpsSupportAccessAddSession. -> @{ ok; code ('' | consent | session); reason }. Fails closed.
     #>
-    # -SupportState: the JSON scalar of [pimsupport].[usp_SupportState] read NOW (Read-PimSupportChangeState) -- the level comes
-    # from it, never from -Record (pim.Settings, writable by the runtime identities); $null / unreadable = refused 'consent'.
-    param([AllowNull()][object]$Record, [AllowEmptyString()][string]$Ticket = '', [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][object]$SupportState = $null)
-    $lv = Get-PimSupportChangeStateLevel -State $SupportState
+    param([AllowNull()][object]$Record, [AllowEmptyString()][string]$Ticket = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $lv = Get-PimSupportChangeRecordedLevel -Record $Record -NowUtc $NowUtc
     if (-not (Test-PimSupportChangeLevel -Level $lv -Action 'access-add')) { return @{ ok = $false; code = 'consent'; reason = "this install's support level is no longer setup ('$lv' now)" } }
     if (-not "$Ticket".Trim()) { return @{ ok = $false; code = 'session'; reason = 'the signed request names no support ticket' } }
     $s = Test-PimManagerAppSupportSessionOpen -Record $Record -NowUtc $NowUtc -Ticket "$Ticket".Trim() -Level 'setup'
@@ -534,10 +531,7 @@ function Invoke-PimQueueSupportRequest {
         $who = Get-PimSupportAccessPerson -Principal "$($t['principal'])" -PrincipalType "$($t['principalType'])" -Graph $call
         if (-not $who.ok) { return (& $end $who.result "$($who.reason) -- nothing was changed" $false ($who.result -eq 'unread')) }
         $script:__srWho = $who.id
-        # DATA-PIM-001: the access list is pim.AccessGrant (active grants by object id); a failed read = no map (nothing written)
-        $map = @{ raw = ''; value = $null }
-        $agAll = Get-PimAccessGrantAll -ConnectionString $ConnectionString -ActiveOnly
-        if ($agAll.ok) { $map.value = [pscustomobject]@{ managerAccess = @($agAll.rows | ForEach-Object { $ce = ConvertTo-PimAccessGrantEntry -Row $_; [pscustomobject]@{ identity = $ce.identity; role = $ce.role; objectId = $ce.objectId } }) } }
+        $map = & $read 'ManagerAccess'
         $plan = Resolve-PimSupportAccessAdd -Map $map.value -Person $who -Role $role -Ticket $v.ticket -NowUtc $NowUtc
         $say = switch ($plan.result) {
             'would-lower'     { "$($who.upn) already has a higher role ($($plan.was)); support never lowers one" }
@@ -549,25 +543,16 @@ function Invoke-PimQueueSupportRequest {
         $common['person'] = $who.upn; $common['objectId'] = $who.id; $common['role'] = $role; $common['was'] = $plan.was; $common['result'] = $plan.result
         $aud.action = 'access.map.support-add'; $aud.target = $who.upn; $aud.after = ConvertTo-Json -InputObject $common -Depth 6 -Compress
         if ($plan.was) { $aud.before = ConvertTo-Json -InputObject ([ordered]@{ identity = $pub.identity; role = $plan.was }) -Compress }
-        # DATA-PIM-001: no settings row is written -- the grant goes through pim.usp_AccessGrantSet (below, after the re-check)
-        $writes = @()
+        $writes = @(if ($plan.result -ne 'already') { @{ name = 'ManagerAccess'; json = (ConvertTo-Json -InputObject ([ordered]@{ managerAccess = @($plan.list) }) -Depth 12 -Compress); expected = $map.raw } })
         # S6-2 finding 1: the level and the open session of the SAME ticket, again NOW, right before the write (the intake check was
         # minutes, a retry or an approval ago). Refused = final, audited, nothing written; the run goes on.
-        $rc = Test-PimSupportAccessAddRecheck -Record (Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'SupportConsentState') -Ticket $v.ticket -NowUtc $NowUtc -SupportState (Read-PimSupportChangeState -ConnectionString $ConnectionString)
+        $rc = Test-PimSupportAccessAddRecheck -Record (Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'SupportConsentState') -Ticket $v.ticket -NowUtc $NowUtc
         if (-not $rc.ok) {
             Write-PimSupportAccessAddRefusedAudit -Target $who.upn -After ([ordered]@{ ticket = $v.ticket; requestId = $v.requestId; requestedBy = $v.requestedBy; person = $who.upn; objectId = $who.id; role = $role; statedReason = $v.statedReason; result = 'refused'; code = $rc.code; reason = $rc.reason })
             return (& $end 'refused' "$($rc.reason): nothing was changed")
         }
         # a proposal a SuperAdmin of the install approved (SupportFixMode approve, Invardia ruling 2026-12-18): who, in the audit row
         if ("$(& $g 'approvedBy')".Trim()) { $common['approvedBy'] = "$(& $g 'approvedBy')".Trim(); $common['proposalId'] = "$(& $g 'proposalId')".Trim(); $aud.after = ConvertTo-Json -InputObject $common -Depth 6 -Compress }
-        # DATA-PIM-001: the grant itself, through the ONE procedure (its own audit row + the alert), in the install's tenant. A
-        # repeat of the same request writes nothing new ('set' of the same role is unchanged).
-        if ($plan.result -ne 'already') {
-            $agTid = "$($global:PIM_TenantId)".Trim(); if (-not $agTid) { $agTid = "$env:PIM_TenantId".Trim() }
-            $agW = Invoke-PimAccessGrantChange -ConnectionString $ConnectionString -Action 'set' -ObjectId $who.id -TenantId $agTid -Role $role -DisplayName $who.upn `
-                       -GrantedBy "support: $by" -Reason "support ticket $($v.ticket): $($v.statedReason)" -Actor 'Invardia support' -ActorSource "support:$($v.requestedBy)" -CorrelationId $cid
-            if (-not $agW.ok) { return (& $end $(if ($agW.code -eq 'last-superadmin') { 'last-superadmin' } else { 'waits' }) "the grant could not be written ($($agW.error)) -- nothing was changed" $false ($agW.code -eq 'sql')) }
-        }
         $sv = Save-PimSupportChangeApplied -ConnectionString $ConnectionString -Use $use -Writes $writes -Audit $aud
         if (-not $sv.ok) { return (& $end $(if ($sv.why -eq 'used') { 'already' } else { 'waits' }) $(if ($sv.why -eq 'used') { 'this request was carried out before -- nothing was written again' } else { 'the Access page was saved by somebody else at that moment -- nothing was written, it is tried again' }) ($sv.why -eq 'used') ($sv.why -ne 'used')) }
         if ($plan.result -eq 'already') { return (& $end 'already' "$($who.upn) already has the role $role -- nothing was changed" $true $false $sv.auditId $pub) }

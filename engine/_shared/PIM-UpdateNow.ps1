@@ -975,72 +975,53 @@ function Get-PimUpdateNowForceDecision {
     return $out
 }
 
-function Get-PimUpdateNowForceWaitSeconds {
-    <# PURE. LITERAL. How long a FORCED update waits for running PIM runs to end: the bound of a 15-minute retry's quiesce
-       (Get-PimUpdateRetryQuiesceWaitMinutes), so a force never holds the slot longer than a retry and the next check is the next try. #>
-    return ((Get-PimUpdateRetryQuiesceWaitMinutes) * 60)
-}
-
-function Wait-PimUpdateNowForceRuns {
+function Stop-PimUpdateNowForceRuns {
     <#
-      UPDATE-NOW v4 (Invardia 2026-12-23; owner: "running jobs will continue to run, as we rip and replace the image"): an
-      update, forced or not, NEVER stops a running run. The old force answer (stop the runs, then update) is gone. A FORCED
-      update skips the window and goes first, then WAITS here for the running PIM runs of -JobIds to end: the executions are read
-      every -PollSeconds until none is Running / Processing, bounded by -MaxWaitSeconds (default Get-PimUpdateNowForceWaitSeconds).
-      Nothing is ever stopped or cancelled: -Arm is only ever called with GET. Still running at the end of the bound = ok $false
-      and the line "NOT updated: <job> still running" -- the update is not started and the next check tries again.
-      A job that does not exist (404) is not here; runs that cannot be read = NOT ok (fail closed). Never the updater's own job
-      (the caller leaves it out). Never throws.
-      -Arm param($Method, $Path) -> the list's items. -Sleep param($s).
-      Returns @{ ok; waited (seconds); hadRunning; stillRunning[] (job names); line }.
+      UPDATE-NOW-FORCE-1 step 1 ("cancel the running engine run ... and confirm it ended"). The SAME stop the updater already
+      uses for a run on another version (PIM-ArmContainerApps.ps1 Stop-PimAcaJobOtherVersionExecutions, PIM 100.166 (b) /
+      framework 12.24): ARM POST <job>/executions/<name>/stop for every execution of -JobIds that is Running / Processing; the
+      scheduler then closes their 'running' records as interrupted by the update (never a failure; they run again on the new
+      code). Then the executions are READ AGAIN until none is Running / Processing (bounded by -MaxWaitSeconds): ok only when
+      every one is confirmed ended. Never the updater's own job (the caller leaves it out). Never throws.
+      -Arm param($Method, $Path) -> GET: the list's items; POST: the answer. -Sleep param($s).
+      Returns @{ ok; stopped[]; failed[]; stillRunning[]; line }.
     #>
     param([string[]]$JobIds = @(), [Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s },
-          [int]$MaxWaitSeconds = -1, [int]$PollSeconds = 15, [string]$ApiVersion = '2025-01-01')
-    $out = @{ ok = $false; waited = 0; hadRunning = $false; stillRunning = @(); line = '' }
-    if ($MaxWaitSeconds -lt 0) { $MaxWaitSeconds = Get-PimUpdateNowForceWaitSeconds }
-    if ($PollSeconds -lt 1) { $PollSeconds = 1 }
-    $ids = @($JobIds | Where-Object { "$_".Trim() })
+          [int]$MaxWaitSeconds = 180, [int]$PollSeconds = 15, [string]$ApiVersion = '2025-01-01')
+    $out = @{ ok = $false; stopped = @(); failed = @(); stillRunning = @(); line = '' }
     $live = { param($jid)
         $l = @(& $Arm 'GET' "$jid/executions?api-version=$ApiVersion")
         @(foreach ($x in $l) { if ($x -and $x.PSObject.Properties['value']) { @($x.value) } elseif ($x) { $x } }) |
             Where-Object { $_ -and "$($_.properties.status)".Trim() -match '^(?i)(Running|Processing)$' -and "$($_.name)".Trim() } }
     try {
-        $waited = 0; $still = @(); $readOk = $true
+        $stopped = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]
+        foreach ($jid in @($JobIds | Where-Object { "$_".Trim() })) {
+            $run = @(); try { $run = @(& $live $jid) } catch {
+                # a job that does not exist (404) is not here -- the same rule as the schema quiesce; any other error = failed
+                if ("$($_.Exception.Message)" -match '(?i)\b404\b|NotFound|ResourceNotFound') { continue }
+                $failed.Add("$(("$jid" -split '/')[-1]): the runs could not be listed"); continue }
+            foreach ($e in $run) {
+                try { [void](& $Arm 'POST' "$jid/executions/$($e.name)/stop?api-version=$ApiVersion"); $stopped.Add("$($e.name)") }
+                catch { $m = "$($_.Exception.Message)"; if ($m -match '(?i)\b404\b|NotFound') { $stopped.Add("$($e.name) (already ended)") } else { $failed.Add("$($e.name): $((($m) -split "`n")[0])") } }
+            }
+        }
+        $out.stopped = @($stopped.ToArray()); $out.failed = @($failed.ToArray())
+        if ($failed.Count) { $out.line = "force: NOT every running run could be stopped ($($failed -join '; ')) -- the update is NOT started"; return $out }
+        $waited = 0; $still = @()
         while ($true) {
             $still = @(); $readOk = $true
-            foreach ($jid in $ids) {
-                try { if (@(& $live $jid).Count) { $still += "$(("$jid" -split '/')[-1])" } }
-                catch { if ("$($_.Exception.Message)" -notmatch '(?i)\b404\b|NotFound|ResourceNotFound') { $readOk = $false } }
-            }
-            if ($still.Count) { $out.hadRunning = $true }
+            foreach ($jid in @($JobIds | Where-Object { "$_".Trim() })) { try { $still += @(& $live $jid | ForEach-Object { "$($_.name)" }) } catch { if ("$($_.Exception.Message)" -notmatch '(?i)\b404\b|NotFound|ResourceNotFound') { $readOk = $false } } }
             if ($readOk -and -not $still.Count) { break }
             if ($waited -ge $MaxWaitSeconds) { break }
             & $Sleep $PollSeconds; $waited += $PollSeconds
         }
-        $out.waited = $waited; $out.stillRunning = @($still | Select-Object -Unique)
-        if (-not $readOk) { $out.line = 'NOT updated: the running jobs could not be read -- nothing was stopped; the next check tries again'; return $out }
-        if ($still.Count) { $out.line = "NOT updated: $($out.stillRunning -join ', ') still running -- the update waited $([int][math]::Ceiling($waited / 60)) min and does not stop it; the next check tries again"; return $out }
+        $out.stillRunning = @($still)
+        if (-not $readOk) { $out.line = 'force: the runs could not be read back -- the update is NOT started (it is tried again next slot)'; return $out }
+        if ($still.Count) { $out.line = "force: still running after ${MaxWaitSeconds}s: $($still -join ', ') -- the update is NOT started (it is tried again next slot)"; return $out }
         $out.ok = $true
-        $out.line = $(if ($out.hadRunning) { "force: the running job run(s) ended after $waited s -- nothing was stopped; the update starts" } else { 'force: no PIM run was running' })
-    } catch { $out.line = "NOT updated: the running jobs could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next check tries again" }
+        $out.line = $(if ($stopped.Count) { "force: $($stopped.Count) running run(s) stopped and confirmed ended ($($stopped -join ', '))" } else { 'force: no PIM run was running' })
+    } catch { $out.line = "force: the running runs could not be stopped ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is NOT started" }
     return $out
-}
-
-function Set-PimUpdateNowLastResult {
-    <#
-      The update-now state keeps every field and gets -Line as its lastResult (the "NOT updated: <job> still running" of a forced
-      update that waited). The force outcome stays as the quick check stored it (not-started), so the next check tries again.
-      Returns $true when stored. Never throws.
-    #>
-    param([scriptblock]$GetState, [Parameter(Mandatory)][scriptblock]$SetState, [string]$Line, [datetime]$NowUtc = [datetime]::UtcNow)
-    try {
-        $st = $null; if ($GetState) { try { $st = ConvertFrom-PimUpdateNowStored (& $GetState) } catch { $st = $null } }
-        $o = [ordered]@{}
-        if ($null -ne $st) { foreach ($p in $st.PSObject.Properties) { $o[$p.Name] = $p.Value } }
-        $o['lastResult'] = "$Line"; $o['changedUtc'] = $NowUtc.ToUniversalTime().ToString('o')
-        & $SetState ([pscustomobject]$o)
-        return $true
-    } catch { return $false }
 }
 
 function Get-PimUpdateNowQueuedRunTypes { <# PURE. LITERAL. The run types a forced update takes out of the queue: engine runs. The full run it queues afterwards covers them all. #> return @('engine-delta', 'engine-full') }
@@ -1472,7 +1453,7 @@ function Invoke-PimUpdateNowQuickCheck {
         if (-not ($running -is [bool])) { & $save "update now: signal for $who ($($sig.version)), but the updater's executions could not be read -- not started"; return $res }
         $res.run = $true
         # L-F14: the quick check leaves 'not-started' -- 'starting' is written only by the handled
-        # mark (Set-PimUpdateNowHandled -ForceStarting), i.e. after the ring approved the version AND the running runs ENDED by themselves (UPDATE-NOW v4: never stopped)
+        # mark (Set-PimUpdateNowHandled -ForceStarting), i.e. after the ring approved the version AND the running runs were stopped
         $fTag =$(if ($res.force) { " -- FORCED ($(if ($res.forceReason) { "by the owner: $($res.forceReason)" } else { 'by the owner' }))$(if ($res.overriddenHold) { ', past the update hold' })" } else { '' })
         & $save ("update now: signal for $who (raised {0:u}) names $($sig.version), installed $RunningVersion$fTag$hsTag -- $(if ($res.imagePatch) { 'checking the signed patch (the install''s own check)' } else { 'checking the ring''s approval' })" -f $raised)
         return $res
@@ -1574,42 +1555,6 @@ function New-PimUpdateBuildRetryInfo {
     return $o
 }
 
-# ---- R5-06 (review round 1): a PARTIAL roll is retried by the next 15-minute run, at most 3 times per release ----------------
-# The Manager rolled to the new version but a job or app stayed on the previous build ("NOT FULLY UPDATED"). That run records
-# UpdateState { action 'rolled'; outcome 'failed' } with rollRetry = { attempt; targetVersion }. Before, only the nightly run tried
-# again -- a weekly install could run half on the old build for a week. Now the next 15-minute run rolls again by the normal path
-# (the same guards as a held roll). The ATTEMPT COUNTER is what bounds it: every failing retry re-stamps the record's time, so a
-# job that can never roll would otherwise be retried every 15 minutes for ever. After Get-PimUpdateRollRetryMaxAttempts tries of
-# the SAME target version the quick runs stop and the scheduled run takes it. A success (any other record) clears it.
-function Get-PimUpdateRollRetryMaxAttempts { <# PURE. LITERAL. Tries of one release's partial roll before the quick runs stop. #> return 3 }
-
-function Get-PimUpdateRollRetryState {
-    <# PURE. The partial-roll statement of a recorded run, or $null: kind run, action 'rolled', outcome 'failed' and a rollRetry
-       { attempt; targetVersion }. Returns @{ attempt; targetVersion; tsUtc }. #>
-    param([AllowNull()][object]$State)
-    $st = ConvertFrom-PimUpdateNowStored $State
-    if ($null -eq $st) { return $null }
-    $kind = "$(Get-PimUpdateNowField $st 'kind')".Trim()
-    if ($kind -and $kind -ne 'run') { return $null }
-    if ("$(Get-PimUpdateNowField $st 'action')".Trim() -ne 'rolled' -or "$(Get-PimUpdateNowField $st 'outcome')".Trim() -ne 'failed') { return $null }
-    $rr = Get-PimUpdateNowField $st 'rollRetry'
-    if ($null -eq $rr -or $rr -is [string]) { return $null }
-    $at = 0; [void][int]::TryParse("$(Get-PimUpdateNowField $rr 'attempt')", [ref]$at); if ($at -lt 1) { $at = 1 }
-    $tv = "$(Get-PimUpdateNowField $rr 'targetVersion')".Trim(); if (-not $tv) { $tv = "$(Get-PimUpdateNowField $st 'targetVersion')".Trim() }
-    return @{ attempt = $at; targetVersion = $tv; tsUtc = (ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $st 'tsUtc')) }
-}
-
-function New-PimUpdateRollRetryInfo {
-    <# PURE. THIS run's partial-roll statement, [ordered]@{ attempt; targetVersion }: attempt 1, or the previous record's attempt + 1
-       when that record is a partial roll of the SAME target version recorded less than Get-PimUpdateRetryMaxAgeHours ago. #>
-    param([AllowNull()][object]$Previous, [AllowEmptyString()][string]$TargetVersion = '', [datetime]$NowUtc = [datetime]::UtcNow)
-    $attempt = 1
-    $pv = Get-PimUpdateRollRetryState -State $Previous
-    if ($pv -and $pv.targetVersion -and $pv.targetVersion -eq "$TargetVersion".Trim() -and $null -ne $pv.tsUtc -and
-        ($NowUtc.ToUniversalTime() - $pv.tsUtc).TotalHours -lt (Get-PimUpdateRetryMaxAgeHours)) { $attempt = [int]$pv.attempt + 1 }
-    return [ordered]@{ attempt = [int]$attempt; targetVersion = "$TargetVersion".Trim() }
-}
-
 function Get-PimUpdateRetryDecision {
     <#
       PURE. Should THIS 15-minute (quick) run retry a roll the schema quiesce held?
@@ -1623,7 +1568,6 @@ function Get-PimUpdateRetryDecision {
       Returns @{ retry; reason; line; heldUtc; headVersion; waitMinutes }:
         reason  expedite | not-held | stale | no-head | unreadable | not-ahead | major | hold | busy | unreadable-runs | retry
                 BUILD-TRANSIENT-1, for a recorded transient build failure: retry-spent | build-retry (and the guards above)
-                for a recorded PARTIAL roll (rollRetry): roll-retry-spent | roll-partial (and the guards above)
         line    '' when the recorded state is NOT a quiesce hold (the caller says its usual line); else the one line to say.
         attempt BUILD-TRANSIENT-1: the attempt a build retry makes (the recorded attempt + 1); 0 otherwise.
     #>
@@ -1664,38 +1608,6 @@ function Get-PimUpdateRetryDecision {
         if (-not ($OtherRunning -is [bool])) { $res.reason = 'unreadable-runs'; $res.line = "$pre -- the updater's executions could not be read; not retried now (never two at once)"; return $res }
         $res.retry = $true; $res.reason = 'build-retry'; $res.attempt = [int]$bt.attempt + 1
         $res.line = "update retry: building again -- the build failed at $at on a passing registry fault ($($bt.cause)); this is attempt $($res.attempt) of $max (ring head $hv, running $RunningVersion; the running version stays as it is until a build succeeds)"
-        if ($hsd.apply) { $res.line = "$($res.line) -- $($hsd.line)" }
-        return $res
-    }
-    # A PARTIAL roll (the Manager rolled, a job or app stayed on the previous build): rolled again here, at most
-    # Get-PimUpdateRollRetryMaxAttempts times per release -- the counter, not the record's time, stops it.
-    $pr = Get-PimUpdateRollRetryState -State $st
-    if ($pr) {
-        $now = $NowUtc.ToUniversalTime()
-        $res.heldUtc = $pr.tsUtc
-        $at = $(if ($null -ne $pr.tsUtc) { $pr.tsUtc.ToString('yyyy-MM-dd HH:mm:ss') + 'Z' } else { 'an unknown time' })
-        $max = Get-PimUpdateRollRetryMaxAttempts
-        $pre = "update retry: the roll at $at left part of this install on the previous build (try $($pr.attempt) of $max)"
-        if ($pr.attempt -ge $max) { $res.reason = 'roll-retry-spent'; $res.line = "$pre -- no more 15-minute retries for this release; the next scheduled run takes it"; return $res }
-        if ($null -eq $pr.tsUtc -or ($now - $pr.tsUtc).TotalHours -ge (Get-PimUpdateRetryMaxAgeHours)) {
-            $res.reason = 'stale'; $res.line = "$pre is older than $(Get-PimUpdateRetryMaxAgeHours) h -- not retried here (the next scheduled run takes it)"; return $res
-        }
-        $hv = "$HeadVersion".Trim()
-        if (-not $hv) { $res.reason = 'no-head'; $res.line = "$pre -- the ring's head is not known this run, so it is not retried now (the next 15-minute run asks again)"; return $res }
-        $cmp = Compare-PimUpdateNowVersion -A $hv -B $RunningVersion
-        if ($null -eq $cmp) { $res.reason = 'unreadable'; $res.line = "$pre -- the head ('$hv') or the running version ('$RunningVersion') cannot be read; not retried"; return $res }
-        # The Manager already runs the release (head == running is the normal case here); a head BELOW it is not this roll.
-        if ($cmp -lt 0) { $res.reason = 'not-ahead'; $res.line = "$pre -- the ring's head $hv is older than the running $RunningVersion; nothing to do"; return $res }
-        $rm = -1; $tm = -1
-        if ("$RunningVersion".Trim().TrimStart('v', 'V') -match '^(\d+)\.') { $rm = [int]$Matches[1] }
-        if ($hv.TrimStart('v', 'V') -match '^(\d+)\.') { $tm = [int]$Matches[1] }
-        if ($rm -ge 0 -and $tm -gt $rm) { $res.reason = 'major'; $res.line = "$pre -- $RunningVersion -> $hv is a MAJOR jump; a retry never takes one (the nightly run decides)"; return $res }
-        $hsd = Get-PimHeldSecurityPatchDecision -Hold $Hold -RunningVersion $RunningVersion -HeadVersion $hv
-        if ($Hold -and -not $hsd.apply) { $res.reason = 'hold'; $res.line = "$pre -- this environment is HELD (PIM_UPDATE_HOLD=1); not retried"; return $res }
-        if ($OtherRunning -is [bool] -and $OtherRunning) { $res.reason = 'busy'; $res.line = "$pre -- another updater execution is running; not retried now (never two at once)"; return $res }
-        if (-not ($OtherRunning -is [bool])) { $res.reason = 'unreadable-runs'; $res.line = "$pre -- the updater's executions could not be read; not retried now (never two at once)"; return $res }
-        $res.retry = $true; $res.reason = 'roll-partial'; $res.attempt = [int]$pr.attempt + 1
-        $res.line = "update retry: rolling again -- the roll at $at left part of this install on the previous build; this is try $($res.attempt) of $max (ring head $hv, running $RunningVersion)"
         if ($hsd.apply) { $res.line = "$($res.line) -- $($hsd.line)" }
         return $res
     }
@@ -1772,7 +1684,7 @@ function Set-PimUpdateNowHandled {
       Returns $true when the mark was stored; $false = the caller must NOT start (it could not promise "once").
     #>
     param([scriptblock]$GetState, [Parameter(Mandatory)][scriptblock]$SetState, [AllowNull()][hashtable]$Signal, [datetime]$NowUtc = [datetime]::UtcNow,
-          # L-F14: a FORCED update: the stored force outcome becomes 'starting' with the mark (the running runs have ended by then: the force waits for them, never stops them -- UPDATE-NOW v4)
+          # L-F14: a FORCED update: the stored force outcome becomes 'starting' with the mark (the runs are stopped by then)
           [switch]$ForceStarting)
     try {
         if ($null -eq $Signal -or $null -eq $Signal.raisedAt) { return $false }

@@ -258,22 +258,6 @@ function Wait-PimAcaProvisioned {
     return "TimedOut($state)"
 }
 
-function Get-PimAcaRevisionHealthVerdict {
-    <#
-      PURE. R5-07 (review round 1): one revision's runningState -> 'healthy' | 'starting' | 'bad'.
-        Failed / Degraded                   bad
-        Activating / Processing / Provisioning / Deprovisioning   starting -- NOT healthy yet (it used to count as healthy)
-        anything else (Running, RunningAtMaxScale, and the empty state of an app scaled to zero with no traffic)  healthy
-      Strictly "Running" would be wrong: a scaled app reports RunningAtMaxScale and a scale-to-zero app reports neither.
-      The caller waits a bounded time while 'starting' and judges a revision still starting at the end as NOT healthy.
-    #>
-    param([AllowNull()][AllowEmptyString()][string]$RunningState)
-    $s = "$RunningState".Trim()
-    if ($s -match '(?i)^(Failed|Degraded)$') { return 'bad' }
-    if ($s -match '(?i)^(Activating|Processing|Provisioning|Deprovisioning)') { return 'starting' }
-    return 'healthy'
-}
-
 function Get-PimAcaActiveRevision {
     <#
       The ACTIVE revision, newest first.
@@ -358,26 +342,8 @@ function Invoke-PimAcaRoll {
     $result.sidecars = $scMove; $result.sidecarsFrom = $scFrom
 
     if ("$($result.from)" -eq "$Image" -and -not $scMove.Count) {
-        # R5-01 (review round 1): "already on this image" is NOT proof of health. A roll that failed to provision last
-        # night leaves the app NAMING the target image; returning healthy=$true here recorded that failed roll as a
-        # success the next night and rolled the jobs onto it. The app's own provisioning state is read, and the
-        # caller's health check runs exactly as after a real roll. No health check supplied = unverified ($null).
         $result.reason = 'already on this image -- nothing to roll'
-        $result.alreadyOnImage = $true
-        $result.state = "$($app.properties.provisioningState)"
-        if ($result.state -and $result.state -notmatch '(?i)^Succeeded$') {
-            $result.healthy = $false
-            $result.reason += "; but the app's provisioning state is '$($result.state)' -- NOT healthy (an earlier roll to this image did not finish)"
-            return $result
-        }
-        if ($HealthCheck) {
-            try { $result.healthy = [bool](& $HealthCheck) }
-            catch { $result.healthy = $false; $result.reason += "; health check threw: $($_.Exception.Message)" }
-            if ($result.healthy -eq $false -and $result.reason -notmatch 'health check threw') { $result.reason += '; but the health check FAILED -- NOT healthy' }
-        } else {
-            $result.healthy = $null
-            $result.reason += '; NO health check was supplied -- unverified'
-        }
+        $result.healthy = $true
         return $result
     }
 
@@ -423,22 +389,14 @@ function Invoke-PimAcaRoll {
         $result.reason = 'rolled, but NO health check was supplied -- this update is unverified'
     }
 
-    # R5-01 (review round 1): a roll whose PROVISIONING failed is rolled back too. Before, only an unhealthy roll was put
-    # back; a failed provision left the app naming the new image, and the next night saw "already on this image".
-    $provisionFailed = (-not $result.rolled)
-    if ((($result.rolled -and $result.healthy -eq $false) -or $provisionFailed) -and "$($result.from)".Trim()) {
-        if ($provisionFailed) { $result.healthy = $false }
+    if ($result.rolled -and $result.healthy -eq $false -and "$($result.from)".Trim()) {
         $backArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name; Image = $result.from; ContainerName = $ContainerName; CodeVersion = $codeBefore }
         if ($scFrom.Count) { $backArgs['SidecarImages'] = $scFrom }
-        try {
-            [void](Set-PimAcaAppImage @backArgs)
-            $back = Wait-PimAcaProvisioned -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -TimeoutSeconds $TimeoutSeconds
-        } catch { $back = "error: $($_.Exception.Message)" }
+        [void](Set-PimAcaAppImage @backArgs)
+        $back = Wait-PimAcaProvisioned -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -TimeoutSeconds $TimeoutSeconds
         $result.rolledBack = ($back -match '(?i)^Succeeded$')
         if (-not $result.rolledBack) {
             $result.reason += " AND THE ROLLBACK FAILED ('$back') -- this environment is on $Image unverified."
-        } elseif ($provisionFailed) {
-            $result.reason += " -- rolled back to $($result.from)"
         }
     }
     $result
@@ -482,30 +440,33 @@ function Set-PimAcaJobImage {
     Invoke-PimArm -Method PATCH -Path $path -Body $jBody -ApiVersion $script:PimAcaApi
 }
 
-function Get-PimAcaJobOtherVersionExecutions {
+function Stop-PimAcaJobOtherVersionExecutions {
     <#
-      UPDATE-NOW v4 (Invardia 2026-12-23; owner 2026-12-15: "running jobs will continue to run, as we rip and replace the image"):
-      an update NEVER stops a running run. This replaces Stop-PimAcaJobOtherVersionExecutions (PIM 100.166 (b) / framework 12.24,
-      which stopped a run still on the old code right after the roll): a run on the old version now FINISHES ON ITS OWN, and the
-      next run starts on the new image. READ ONLY: it lists the executions of -Name that are still Running / Processing on another
-      version, so the updater can say so in one line. Nothing is ever stopped or cancelled: -Arm is only ever called with GET.
-      A run that makes no progress for a long time is the hung-run rule's (ROLL-HUNG-1, the quiesce), never this one's: the version
-      is no reason to stop a run. A step that cannot run beside an old run (a schema step) WAITS for it (the schema quiesce).
-      Classification kept: an execution on -KeepImage, one whose image cannot be read, and (with -KeepCodeVersion /-SameCode) one on
-      another image of the same code are not "another version". -ImageOnly: no ARM call at all. Never throws.
-      Returns @{ ok; oldVersion[]; kept[]; detail }.
+      PIM 100.166 (b) / framework 12.24 (SI's rule, 2026-10-15: "the updater cancels a run that started on another version").
+      With a 7-day run limit an execution that started on the OLD image could keep running old code for days after the roll.
+      Run by the updater right after it rolled the job: every execution still Running / Processing whose containers do NOT run
+      -KeepImage is stopped (ARM POST <job>/executions/<name>/stop). The scheduler then closes its 'running' records as
+      interrupted by the update (its version differs) -- not a failure, the job runs again on its next turn, on the new code.
+      Kept: an execution on -KeepImage, and one whose image cannot be read (never stop what cannot be judged). Never throws.
+      -Arm: param($Method, $Path) -> GET returns the list's items (all pages), POST the answer; a test seam.
+      Returns @{ ok; stopped[]; kept[]; failed[]; detail }.
+      -ImageOnly (IMAGE-30MIN-1 point 3 / IMAGE-ONLY-NO-STOP-1, 3.1.91): an image-only update (same code, new base image) NEVER
+      stops a running execution -- it finishes on its old image and the next run starts on the new one. No ARM call at all.
+      -KeepCodeVersion (SHARED-IMAGE-JOB-ADOPT-1, owner 2026-12-15: "running jobs will continue to run, as we rip and replace the
+      image"): an execution on ANOTHER image of the same code version is kept. With the SameCode switch (the install already runs that
+      code) an image by digest, whose code its name does not say, is kept too. Only a run of another code version is stopped.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name,
           [Parameter(Mandatory)][string]$KeepImage, [scriptblock]$Arm, [switch]$ImageOnly, [AllowEmptyString()][string]$KeepCodeVersion = '', [switch]$SameCode)
     if ($ImageOnly) {
-        return [pscustomobject]@{ ok = $true; oldVersion = @(); kept = @(); detail = "image-only update: a running run of $Name is never stopped -- it finishes on its old image, the next run starts on the new one" }
+        return [pscustomobject]@{ ok = $true; stopped = @(); kept = @(); failed = @(); detail = "image-only update: a running run of $Name is never stopped -- it finishes on its old image, the next run starts on the new one" }
     }
-    if (-not $Arm) { $Arm = { param($m, $p) if ($m -ne 'GET') { throw "a running run is never stopped by an update ($m)" }; @(Invoke-PimArm -Method GET -Path $p -ApiVersion $script:PimAcaApi -All) } }
+    if (-not $Arm) { $Arm = { param($m, $p) if ($m -eq 'GET') { @(Invoke-PimArm -Method GET -Path $p -ApiVersion $script:PimAcaApi -All) } else { Invoke-PimArm -Method $m -Path $p -ApiVersion $script:PimAcaApi -Body @{} } } }
     $jobId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$Name"
-    $old = New-Object System.Collections.Generic.List[string]; $kept = New-Object System.Collections.Generic.List[string]
+    $stopped = New-Object System.Collections.Generic.List[string]; $kept = New-Object System.Collections.Generic.List[string]; $failed = New-Object System.Collections.Generic.List[string]
     $list = @()
     try { $list = @(& $Arm 'GET' "$jobId/executions?api-version=$($script:PimAcaApi)") }
-    catch { return [pscustomobject]@{ ok = $false; oldVersion = @(); kept = @(); detail = "the runs of $Name could not be listed ($((("$($_.Exception.Message)") -split "`n")[0])) -- an old-version run, if any, finishes by itself" } }
+    catch { return [pscustomobject]@{ ok = $false; stopped = @(); kept = @(); failed = @(); detail = "the runs of $Name could not be listed ($((("$($_.Exception.Message)") -split "`n")[0])) -- an old-version run, if any, finishes by itself" } }
     $items = @(foreach ($x in $list) { if ($x -and $x.PSObject.Properties['value']) { @($x.value) } elseif ($x) { $x } })
     foreach ($e in $items) {
         $st = "$($e.properties.status)".Trim()
@@ -517,12 +478,13 @@ function Get-PimAcaJobOtherVersionExecutions {
             $other = @($imgs | Where-Object { $ic = $(if ($_ -notmatch '@' -and $_ -match ':([^:/]+)$') { ConvertTo-PimIuCodeVersion -Value $Matches[1] } else { '' }); $(if ($ic) { $ic -cne $KeepCodeVersion } else { -not $SameCode }) })
             if (-not $other.Count) { $kept.Add($en); continue }
         }
-        $old.Add("$en ($($imgs -join ', '))")
+        try { [void](& $Arm 'POST' "$jobId/executions/$en/stop?api-version=$($script:PimAcaApi)"); $stopped.Add("$en ($($imgs -join ', '))") }
+        catch { $failed.Add("$en ($((("$($_.Exception.Message)") -split "`n")[0]))") }
     }
-    $detail = if ($old.Count) {
-        'runs of {0} still on another version: {1} ({2}) -- not stopped: they finish on their own, the next run starts on the new image' -f $Name, $old.Count, ($old -join '; ')
+    $detail = if ($stopped.Count -or $failed.Count) {
+        ('runs of {0} on another version: {1} stopped{2}{3}' -f $Name, $stopped.Count, $(if ($stopped.Count) { " ($($stopped -join '; '))" } else { '' }), $(if ($failed.Count) { "; NOT stopped: $($failed -join '; ')" } else { '' }))
     } else { "no run of $Name on another version" }
-    return [pscustomobject]@{ ok = $true; oldVersion = @($old.ToArray()); kept = @($kept.ToArray()); detail = $detail }
+    return [pscustomobject]@{ ok = (-not $failed.Count); stopped = @($stopped.ToArray()); kept = @($kept.ToArray()); failed = @($failed.ToArray()); detail = $detail }
 }
 
 function Get-PimUpdaterFollowUpDecision {

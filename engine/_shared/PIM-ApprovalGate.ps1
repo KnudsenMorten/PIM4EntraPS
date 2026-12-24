@@ -384,105 +384,18 @@ function Assert-PimApprovalStoreWired {
     }
 }
 
-# R2-03 (review round 1): the queue is ONE pim.Settings row that several processes write (the Manager, the scheduler's
-# access-review-cycle / company-review jobs). A plain read -> change -> write let two writers lose each other's change, and
-# a stale writer could put a USED (Executed) approval back to Approved. Every transition below therefore goes through
-# Update-PimApprovalRequestStore: read the row EXACTLY as stored, apply the change, and write it only if the row is still
-# what was read (compare-and-swap); a lost race reads again. The CAS path is used when the host wires it, next to its
-# Get-/Set-PimSetting bridge: Get-PimSettingRaw (the row exactly as stored) + Set-PimSettingIfUnchanged (write only if the
-# row is still the expected text; 1 = written, 0 = lost). The Manager (Open-PimManager.ps1) and the scheduler
-# (Start-PimScheduler.ps1) wire both over Get-PimSqlSettingRaw / Set-PimSqlSettingIfUnchanged. A host without them (a
-# test that stands in Get-/Set-PimSetting only) keeps the old read -> write.
-# The stored SHAPE is unchanged: the list is serialised to JSON text and stored as a JSON string (what Set-PimSetting with
-# pre-serialised text has always written); the reader accepts both that and a plain JSON array.
-function Get-PimApprovalStoreMode {
-    if ((Get-Command Get-PimSettingRaw -ErrorAction SilentlyContinue) -and (Get-Command Set-PimSettingIfUnchanged -ErrorAction SilentlyContinue)) { return 'bridge' }
-    return ''
-}
-
-function ConvertFrom-PimApprovalStoreValue {
-    # PURE. A stored value (raw JSON text, a JSON string holding the JSON text, or an already-parsed object) -> the request list.
-    param([AllowNull()][object]$Value)
-    if ($null -eq $Value) { return @() }
-    $v = $Value
-    for ($i = 0; $i -lt 2 -and $v -is [string]; $i++) {
-        if (-not "$v".Trim()) { return @() }
-        $v = $v | ConvertFrom-Json
-    }
-    if ($null -eq $v) { return @() }
-    $tmp = $v
-    return @(@($tmp) | Where-Object { $_ })
-}
-
-function ConvertTo-PimApprovalStoreText {
-    # PURE. The request list -> the text stored in pim.Settings (a JSON string holding the JSON list, as Set-PimSetting stores it).
-    param([object[]]$Requests = @())
-    $json = ConvertTo-Json -InputObject @(@($Requests) | Where-Object { $_ }) -Depth 12 -Compress
-    if (-not $json -or $json -eq 'null') { $json = '[]' }
-    return (ConvertTo-Json -InputObject "$json" -Compress)
-}
-
-function Read-PimApprovalStoreRaw {
-    # @{ raw = the row exactly as stored (the CAS token; $null = no row); requests = the parsed list }. THROWS when unreadable.
-    param([string]$Mode = 'bridge')
-    try {
-        $raw = Get-PimSettingRaw -Name $script:PimApprovalSettingName
-        if ($null -ne $raw -and -not "$raw".Trim()) { $raw = $null }
-        return [pscustomobject]@{ raw = $(if ($null -eq $raw) { $null } else { "$raw" }); requests = @(ConvertFrom-PimApprovalStoreValue -Value $raw) }
-    } catch {
-        throw "approval store unreadable: pim.Settings['$($script:PimApprovalSettingName)'] could not be read -- $($_.Exception.Message)"
-    }
-}
-
-function Update-PimApprovalRequestStore {
-    <#
-      R2-03: ONE transition of the approval queue, atomically. -Change { param($all) -> @{ write = $true|$false; requests = <the new
-      list>; result = <what the caller returns> } } is run on a FRESH read each try; it must decide from that read (never from
-      an earlier one). write = $false: nothing is written and the result is returned. The write is a compare-and-swap against
-      the read; a lost race reads again (5 tries), then THROWS -- nothing is reported as saved that was not saved.
-    #>
-    [CmdletBinding()] param([Parameter(Mandatory)][scriptblock]$Change)
-    $mode = Get-PimApprovalStoreMode
-    if (-not $mode) {
-        # no CAS in this host: the old read -> write (a test standing in Get-/Set-PimSetting only)
-        $all = @(Get-PimApprovalRequests)
-        $out = & $Change $all
-        if ($out.write) { Save-PimApprovalRequests -Requests @($out.requests) }
-        return $out.result
-    }
-    for ($try = 0; $try -lt 5; $try++) {
-        $cur = Read-PimApprovalStoreRaw -Mode $mode
-        $out = & $Change @($cur.requests)
-        if (-not $out.write) { return $out.result }
-        $text = ConvertTo-PimApprovalStoreText -Requests @($out.requests)
-        $won = 0
-        try {
-            $won = [int](Set-PimSettingIfUnchanged -Name $script:PimApprovalSettingName -NewValueJson $text -ExpectedValueJson $cur.raw)
-        } catch {
-            throw "approval store write FAILED: pim.Settings['$($script:PimApprovalSettingName)'] was NOT updated, so this approval change was NOT saved -- $($_.Exception.Message)"
-        }
-        if ($won -ge 1) { return $out.result }
-    }
-    throw "approval store write FAILED: pim.Settings['$($script:PimApprovalSettingName)'] kept changing while this approval change was written (another writer) -- it was NOT saved; try again"
-}
-
 function Get-PimApprovalRequests {
     # All approval requests (newest first). Optional filters: -Status, -Action, -Target.
     # THROWS when the store is missing or unreadable (IMP-41) -- never an empty list in its place.
     [CmdletBinding()]
     param([string]$Status, [string]$Action, [string]$Target)
+    Assert-PimApprovalStoreWired -For read
     $all = @()
-    $mode = Get-PimApprovalStoreMode
-    if ($mode) {
-        $all = @((Read-PimApprovalStoreRaw -Mode $mode).requests)
-    } else {
-        Assert-PimApprovalStoreWired -For read
-        try {
-            $v = Get-PimSetting -Name $script:PimApprovalSettingName
-            if ($v) { $tmp = if ($v -is [string]) { $v | ConvertFrom-Json } else { $v }; $all = @($tmp) }
-        } catch {
-            throw "approval store unreadable: pim.Settings['$($script:PimApprovalSettingName)'] could not be read -- $($_.Exception.Message)"
-        }
+    try {
+        $v = Get-PimSetting -Name $script:PimApprovalSettingName
+        if ($v) { $tmp = if ($v -is [string]) { $v | ConvertFrom-Json } else { $v }; $all = @($tmp) }
+    } catch {
+        throw "approval store unreadable: pim.Settings['$($script:PimApprovalSettingName)'] could not be read -- $($_.Exception.Message)"
     }
     $all = @(@($all) | Where-Object { $_ })
     if ("$Status".Trim()) { $all = @($all | Where-Object { "$($_.status)" -eq "$Status" }) }
@@ -517,8 +430,8 @@ function Add-PimApprovalRequest {
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $req = New-PimGateApprovalRequest -Requestor $Requestor -Action $Action -Target $Target -Justification $Justification -Ticket $Ticket -Detail $Detail -NowUtc $NowUtc
-    # R2-03: added to a FRESH read, compare-and-swap (a concurrent writer's request is never lost)
-    [void](Update-PimApprovalRequestStore -Change { param($all) @{ write = $true; requests = @(@($req) + @($all)); result = $req } })
+    $all = @(Get-PimApprovalRequests)
+    Save-PimApprovalRequests -Requests (@($req) + $all)
     try {
         if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) {
             Write-PimAuditEvent -Action ("approval.request.created") -Target "$Target" -After @{ id = $req.id; action = $req.action; requestor = $Requestor; ticket = $Ticket } | Out-Null
@@ -540,24 +453,15 @@ function Set-PimApprovalDecision {
         [object]$AllowSelfApprove = $null,
         [datetime]$NowUtc = [datetime]::UtcNow
     )
-    # R2-03: decided on a FRESH read and written with compare-and-swap -- a decision is never lost to, and never overwrites,
-    # a concurrent change (a lost race decides again on the new state; an already-decided request is then a no-op).
-    $dOut = Update-PimApprovalRequestStore -Change {
-        param($all)
-        $all = @($all)
-        $idx = -1
-        for ($i = 0; $i -lt $all.Count; $i++) { if ("$($all[$i].id)" -eq "$Id") { $idx = $i; break } }
-        if ($idx -lt 0) { return @{ write = $false; result = @{ res = [pscustomobject]@{ ok = $false; request = $null; status = $null; reason = "no approval request with id '$Id'" }; wrote = $false } } }
-        $r = Resolve-PimGateApprovalDecision -Request $all[$idx] -Approver $Approver -Decision $Decision -Note $Note -AllowSelfApprove $AllowSelfApprove -NowUtc $NowUtc
-        # Persist on a real transition (ok) OR when an expiry was detected (status flipped).
-        if ($r.ok -or ("$($r.request.status)" -ne "$($all[$idx].status)")) {
-            $all[$idx] = $r.request
-            return @{ write = $true; requests = $all; result = @{ res = $r; wrote = $true } }
-        }
-        return @{ write = $false; result = @{ res = $r; wrote = $false } }
-    }
-    $res = $dOut.res
-    if ($dOut.wrote) {
+    $all = @(Get-PimApprovalRequests)
+    $idx = -1
+    for ($i = 0; $i -lt $all.Count; $i++) { if ("$($all[$i].id)" -eq "$Id") { $idx = $i; break } }
+    if ($idx -lt 0) { return [pscustomobject]@{ ok = $false; request = $null; status = $null; reason = "no approval request with id '$Id'" } }
+    $res = Resolve-PimGateApprovalDecision -Request $all[$idx] -Approver $Approver -Decision $Decision -Note $Note -AllowSelfApprove $AllowSelfApprove -NowUtc $NowUtc
+    # Persist on a real transition (ok) OR when an expiry was detected (status flipped).
+    if ($res.ok -or ("$($res.request.status)" -ne "$($all[$idx].status)")) {
+        $all[$idx] = $res.request
+        Save-PimApprovalRequests -Requests $all
         try {
             if ($res.ok -and (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue)) {
                 Write-PimAuditEvent -Action ("approval.request." + $res.request.status.ToLowerInvariant()) -Target "$($res.request.target)" -After @{ id = $res.request.id; approver = $Approver; action = $res.request.action } | Out-Null
@@ -573,25 +477,18 @@ function Set-PimApprovalRequestExecuted {
     # second call is a no-op (ok=$false, reason='already executed').
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Id, [datetime]$NowUtc = [datetime]::UtcNow)
-    # R2-03: the latch is a compare-and-swap Approved -> Executed on a FRESH read, so two callers racing for the same approval
-    # cannot both win (the loser reads again and sees 'already executed'), and no stale writer can put it back to Approved.
-    $xOut = Update-PimApprovalRequestStore -Change {
-        param($all)
-        $all = @($all)
-        $idx = -1
-        for ($i = 0; $i -lt $all.Count; $i++) { if ("$($all[$i].id)" -eq "$Id") { $idx = $i; break } }
-        if ($idx -lt 0) { return @{ write = $false; result = [pscustomobject]@{ ok = $false; request = $null; reason = "no approval request with id '$Id'" } } }
-        $r = $all[$idx]
-        if ("$($r.status)" -eq 'Executed') { return @{ write = $false; result = [pscustomobject]@{ ok = $false; request = $r; reason = 'already executed (once-only)' } } }
-        if ("$($r.status)" -ne 'Approved') { return @{ write = $false; result = [pscustomobject]@{ ok = $false; request = $r; reason = "request is $($r.status), not Approved -- cannot execute" } } }
-        $n = $r.PSObject.Copy()
-        $n.status = 'Executed'
-        $n | Add-Member -NotePropertyName executedUtc -NotePropertyValue ($NowUtc.ToUniversalTime().ToString('o')) -Force
-        $all[$idx] = $n
-        return @{ write = $true; requests = $all; result = [pscustomobject]@{ ok = $true; request = $n; reason = 'marked executed' } }
-    }
-    if (-not $xOut.ok) { return $xOut }
-    $new = $xOut.request
+    $all = @(Get-PimApprovalRequests)
+    $idx = -1
+    for ($i = 0; $i -lt $all.Count; $i++) { if ("$($all[$i].id)" -eq "$Id") { $idx = $i; break } }
+    if ($idx -lt 0) { return [pscustomobject]@{ ok = $false; request = $null; reason = "no approval request with id '$Id'" } }
+    $r = $all[$idx]
+    if ("$($r.status)" -eq 'Executed') { return [pscustomobject]@{ ok = $false; request = $r; reason = 'already executed (once-only)' } }
+    if ("$($r.status)" -ne 'Approved') { return [pscustomobject]@{ ok = $false; request = $r; reason = "request is $($r.status), not Approved -- cannot execute" } }
+    $new = $r.PSObject.Copy()
+    $new.status = 'Executed'
+    $new.executedUtc = $NowUtc.ToUniversalTime().ToString('o')
+    $all[$idx] = $new
+    Save-PimApprovalRequests -Requests $all
     try { if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'approval.request.executed' -Target "$($new.target)" -After @{ id = $new.id; action = $new.action } | Out-Null } } catch { Write-PimApprovalAuditMiss -Event 'approval.request.executed' -Target "$($new.target)" -ErrorRecord $_ }
     return [pscustomobject]@{ ok = $true; request = $new; reason = 'marked executed' }
 }
@@ -675,7 +572,7 @@ function Test-PimOffboardExecutionAllowed {
     # top), and a runtime without it refuses instead of skipping.
     # It is evaluated with the EXPLICIT-disable semantics (Test-PimExplicitDisablePassAllowed), because
     # an approved offboard IS an explicit, named, per-row disable -- the same one v1 honoured on every run:
-    #   * G3 defaults ON for it; an EXPLICIT AccountDisableEnabled = false (Settings > Protection, DATA-PIM-003) still refuses it;
+    #   * G3 defaults ON for it; an EXPLICIT PIM_AccountDisableEnabled=false still refuses it;
     #   * G2 keeps the ABSOLUTE cap and drops the population percentage (1 of 8 admins is 12.5%);
     #   * G1: the named, approved target IS the positively-identified set for a single-target action,
     #     so an empty -Desired is not "unresolved" -- but a caller that SAYS the read failed
@@ -733,36 +630,6 @@ function Test-PimRevokeApprovalRequired {
     return [pscustomobject]@{ required = ($count -gt $Threshold); toRevokeCount = $count; threshold = $Threshold; skippedCount = $skipped }
 }
 
-function Get-PimRevokeApprovalRowIdentity {
-    # PURE. R2-01: the fields that ADDRESS one revoke row (what the revoke acts on), lower-case, '|'-joined. Display names,
-    # times and state are left out: they do not change what is revoked.
-    param([AllowNull()][object]$Row)
-    if ($null -eq $Row) { return '' }
-    $parts = foreach ($n in @('type', 'id', 'principalId', 'roleDefinitionId', 'roleAssignmentId', 'roleAssignmentName', 'scope', 'directoryScopeId', 'groupId', 'accessId', 'assignmentType', 'memberType')) {
-        $v = $null
-        if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($n)) { $v = $Row[$n] } }
-        else { $p = $Row.PSObject.Properties[$n]; if ($p) { $v = $p.Value } }
-        "$v".Trim().ToLowerInvariant()
-    }
-    return (@($parts) -join '|')
-}
-
-function Get-PimRevokeApprovalTarget {
-    <#
-      PURE. R2-01 (review round 1, High): the approval target of ONE bulk-revoke batch: 'revoke-batch-' + the first 16 hex of
-      SHA-256 over the sorted identities of its rows (Get-PimRevokeApprovalRowIdentity). The approval is therefore bound to
-      EXACTLY these rows: one row more, one row less or another row is another target, and the approval does not apply. (It
-      used to be bound to a label the caller chose -- 'maintenance-bulk-revoke' by default -- so one approval released ANY
-      over-threshold batch for 72 hours.) The same shape as the make-eligible binding (Get-PimMakeEligibleApprovalTarget).
-    #>
-    param([object[]]$Rows = @())
-    $ids = @(@($Rows) | Where-Object { $null -ne $_ } | ForEach-Object { Get-PimRevokeApprovalRowIdentity -Row $_ } | Sort-Object -Unique)
-    $text = ($ids -join "`n")
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)) } finally { $sha.Dispose() }
-    return ('revoke-batch-' + (-join ($hash[0..7] | ForEach-Object { $_.ToString('x2') })))
-}
-
 function Test-PimRevokeExecutionAllowed {
     # THE GATE the revoke executor calls before committing a bulk revoke. Decision:
     #   * Break-glass rows are ALWAYS excluded (reported in skipped) -- approval or not.
@@ -770,39 +637,26 @@ function Test-PimRevokeExecutionAllowed {
     #     (the interim #81 count-confirm guard remains the operator's responsibility);
     #     gate='interim-guard'.
     #   * If ABOVE the threshold: allowed ONLY when an Approved (in-window, un-executed)
-    #     request for action='revoke' + THIS BATCH's bound target exists; else blocked.
-    #     R2-01: the target is Get-PimRevokeApprovalTarget of -Rows (bound to exactly these rows). The caller must SEND it
-    #     (-Target): no target -> blocked, gate='no-target'; a target that is not this batch's -> blocked,
-    #     gate='target-mismatch'; no Approved request for it -> gate='no-approval'. Every answer carries approvalTarget
-    #     (the target to raise the approval for).
+    #     request for action='revoke'+target exists; else blocked, gate='no-approval'.
     # Returns @{ allowed; gate; reason; required; toRevokeCount; threshold; skippedCount;
-    #   approval; approvalTarget }.
+    #   approval }.
     [CmdletBinding()]
     param(
         [object[]]$Rows = @(),
-        [AllowEmptyString()][string]$Target = '',     # the approval target the caller sends (must be this batch's bound target)
+        [Parameter(Mandatory)][string]$Target,        # batch label / scope the request was raised for
         [object[]]$Requests = @(),
         [int]$Threshold = -1,
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $need = Test-PimRevokeApprovalRequired -Rows $Rows -Threshold $Threshold
-    $bound = Get-PimRevokeApprovalTarget -Rows $Rows
-    $mk = { param($ok, $gate, $why, $req, $appr) [pscustomobject]@{ allowed = [bool]$ok; gate = $gate; reason = $why; required = [bool]$req; toRevokeCount = $need.toRevokeCount; threshold = $need.threshold; skippedCount = $need.skippedCount; approval = $appr; approvalTarget = $bound } }
     if (-not $need.required) {
-        return (& $mk $true 'interim-guard' "batch of $($need.toRevokeCount) is at/below the approval threshold ($($need.threshold)); interim count-confirm guard applies" $false $null)
+        return [pscustomobject]@{ allowed = $true; gate = 'interim-guard'; reason = "batch of $($need.toRevokeCount) is at/below the approval threshold ($($need.threshold)); interim count-confirm guard applies"; required = $false; toRevokeCount = $need.toRevokeCount; threshold = $need.threshold; skippedCount = $need.skippedCount; approval = $null }
     }
-    $sent = "$Target".Trim()
-    if (-not $sent) {
-        return (& $mk $false 'no-target' "batch of $($need.toRevokeCount) exceeds the approval threshold ($($need.threshold)); the request names no approval target -- an Approved revoke request for exactly this batch ('$bound') is required" $true $null)
-    }
-    if ($sent -ine $bound) {
-        return (& $mk $false 'target-mismatch' "batch of $($need.toRevokeCount) exceeds the approval threshold ($($need.threshold)); the approval target '$sent' is not this batch -- an approval covers exactly the rows it was raised for ('$bound')" $true $null)
-    }
-    $appr = Test-PimApprovalApprovedFor -Requests $Requests -Action 'revoke' -Target $bound -NowUtc $NowUtc
+    $appr = Test-PimApprovalApprovedFor -Requests $Requests -Action 'revoke' -Target $Target -NowUtc $NowUtc
     if (-not $appr) {
-        return (& $mk $false 'no-approval' "batch of $($need.toRevokeCount) exceeds the approval threshold ($($need.threshold)); an Approved revoke request for '$bound' is required" $true $null)
+        return [pscustomobject]@{ allowed = $false; gate = 'no-approval'; reason = "batch of $($need.toRevokeCount) exceeds the approval threshold ($($need.threshold)); an Approved revoke request for '$Target' is required"; required = $true; toRevokeCount = $need.toRevokeCount; threshold = $need.threshold; skippedCount = $need.skippedCount; approval = $null }
     }
-    return (& $mk $true 'approved' "batch of $($need.toRevokeCount) approved by $($appr.approver)" $true $appr)
+    return [pscustomobject]@{ allowed = $true; gate = 'approved'; reason = "batch of $($need.toRevokeCount) approved by $($appr.approver)"; required = $true; toRevokeCount = $need.toRevokeCount; threshold = $need.threshold; skippedCount = $need.skippedCount; approval = $appr }
 }
 
 # ---- OFFBOARD EXECUTOR (request -> approve -> EXECUTE; once-only) ------------
@@ -1025,8 +879,7 @@ function Invoke-PimRevokeExecution {
     #
     #   -Rows          the requested revoke rows (each: id, principal, principalId,
     #                  type, role, scope, ...). Break-glass rows are excluded by the gate.
-    #   -Target        the approval target the request was raised for. R2-01: it must be this batch's bound target
-    #                  (Get-PimRevokeApprovalTarget -Rows) for an over-threshold batch -- a label is refused.
+    #   -Target        the batch label / scope the approval request was raised for.
     #   -Justification mandatory business reason recorded with every revoke (audit).
     #   -Requests      (optional) the request set to gate against; defaults to the
     #                  persisted store. Tests pass an explicit set.

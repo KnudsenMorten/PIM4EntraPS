@@ -22,7 +22,7 @@
       engine-root-reader  the engine job holds Reader at the tenant root management group                    REPAIRS (one grant attempt)
       manager-rg-reader   the Manager holds Reader on the PIM resource group only (the System Documentation)   REPAIRS (one grant attempt; a WARNING, never a stop)
       engine-size         the engine job is at least the size its tenant count needs (framework 12.15; WARNING with the az
-                          command for that tier -- 1.0 CPU / 2Gi below 15,000 objects, 4.0 / 8Gi from 15,000, run limit 7 days);
+                          command for that tier -- 2.0 CPU / 4Gi / 7200 s from 5,000 objects, 4.0 / 8Gi / 14400 s from 15,000);
                           the same line shows + checks the Manager web app against the product size (4 CPU / 8 GiB) and
                           the database against the product tier (S3; a pinned database is said, never changed) -- PIM 100.114
       scheduler           'scheduler.jobs' is ON and the tick has run since the install (SchedulerState / the tick's last
@@ -56,23 +56,6 @@
     Exit codes: 0 done (warnings allowed); 1 a required line failed (the table says which, and how to fix it).
 
 .NOTES
-    PERMISSIONS AND CHANGES (from Confirm-PimInstall.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Confirm-PimInstall/)
-    The person running it needs:
-      - Reader [azureRbac, the PIM resource group (Contributor for the updater repair; Owner or User Access Administrator for the role repairs)] -- Reads the Manager app, the engine and updater jobs, their identities, role assignments and the SQL firewall rules. A repair (updater re-install, the Manager's Reader on the resource group, removing this run's 'AllowSetupHost' rule) needs the matching write right; without it the line stays failed or a warning, with its fix.
-      - Member of the environment's SQL admin group (grp-pim-sql-admins), signed in through the browser or the Invardia Support app session (-UseSignedInAccount), or an admin application with a certificate (-ClientId + -CertThumbprint) [other, the environment's SQL database] -- Reads ManagerAccess, the licence, the mail sender and the alert recipients from pim.Settings; the alert-recipient repair writes them (Set-PimAlertRecipients); the SuperAdmins are only checked (bound to an object id) and never written by this check.
-      - Global Reader (or any role that can read service principals and their application permission assignments) [entraRole, the tenant] -- Checks that the engine identity holds every required Microsoft Graph application permission (appRoleAssignments) and that every SuperAdmin may sign in to the Manager (Easy Auth assignments).
-      - Global Administrator (only for the tenant-root Reader repair) [entraRole, the tenant root management group] -- The one grant attempt of the engine's Reader at the tenant root. Without it the line is a warning carrying the Global Administrator's command; the install is still done. Missing Graph permissions are granted by a Privileged Role Administrator with Grant-PimEnginePermissions.ps1 (printed as the fix).
-      - Exchange Administrator (optional) [exchange, Exchange Online] -- Tests that each sending identity holds the scoped 'Application Mail.Send' right (Test-ServicePrincipalAuthorization). Without it the mail line is a warning; mail is optional.
-    What it creates, changes or grants:
-      - update pim.Settings alert recipients (empty) -- repair, via Set-PimAlertRecipients (Environment SQL database) @ this environment -- An install must not leave alerting without recipients. Undo: Manager > Settings > Alerting > Recipients.
-      - update the updater job (missing or wrong ring) -- repair, via Deploy-PimUpdateJob on the running image (PIM resource group) @ this installation -- A Pro installation must keep itself updated. Undo: Delete or change the updater job (its ring is PIM_UPDATE_RING).
-      - grant the engine job's managed identity -- one attempt (Azure RBAC): Reader (plus User Access Administrator with -EngineAzureRootUserAccessAdmin) @ the tenant root management group -- So the engine sees every subscription. Refused = a warning with the command. Undo: Remove the role assignment at the tenant root.
-      - grant the Manager's managed identity -- one attempt (Azure RBAC): Reader @ the PIM resource group only -- The Manager's System Documentation reads its own resources. Undo: Remove the role assignment on the resource group.
-      - grant the engine job's managed identity -- only at a defined Azure scope it does not already hold it at (or above), read back (Azure RBAC): User Access Administrator (never Owner) @ each Azure scope the store defines (Azure resource assignments and definitions: management groups, subscriptions, resource groups); the tenant root only with -EngineAzureRootUserAccessAdmin -- The engine creates the Azure role assignments and role policies defined there. Refused = a warning with the command; nothing is ever removed. Undo: Remove the role assignment at that scope (its description says 'converge engine access').
-      - remove the 'AllowSetupHost' rule this run opened (only with -CloseSetupHostRule and -SetupHostRuleOwner this) (SQL server firewall) @ the environment's SQL server -- No setup-time firewall opening is left behind. Undo: None needed (an install opens it again when it needs it).
-      - create the result as JSON (done, failed, warnings, rows) (Local file (only with -OutFile)) @ this computer -- For a caller that reads the outcome. Undo: Delete the file.
-    -WhatIf: Reads every line and prints the table with each fix; every repair it would make is previewed as 'What if: Performing the operation "repair" on target "install check '<line>'"' and not run, so a repairable line keeps its failed state. Nothing is written.
-    Undo: Nothing to undo for the check itself. A repair is undone the way its line says: the alert recipients in the Manager's Settings, the updater job, the two Reader role assignments.
     TEST seams: -Probe param($lineId, $ctx) -> the fact for that line (replaces every live read); -Repair param($lineId, $ctx)
     -> $true when the repair ran (replaces every live repair). tests/Test-PimInstallVerify.ps1.
 
@@ -264,11 +247,6 @@ function Get-CvSettingRaw([string]$Name) {
     return (Invoke-CvStoreRead { param($cs) Invoke-PimSqlScalar -ConnectionString $cs -Sql 'SELECT ValueJson FROM pim.Settings WHERE Name = @n' -Parameters @{ n = $Name } })
 }
 function Get-CvSetting([string]$Name) {
-    # DATA-PIM-001: 'ManagerAccess' = the active grants of pim.AccessGrant (the settings row is no longer read)
-    if ($Name -eq 'ManagerAccess' -and -not $StoreRead) {
-        if (-not (Get-Command Get-PimAccessGrantModel -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-AccessGrant.ps1') }
-        return (Invoke-CvStoreRead { param($cs) Get-PimAccessGrantModel -ConnectionString $cs })
-    }
     $v = if ($StoreRead) { & $StoreRead 'setting' $Name } else { Invoke-CvStoreRead { param($cs) Get-PimSqlSetting -ConnectionString $cs -Name $Name } }
     if ($v -is [string]) { try { $v = $v | ConvertFrom-Json } catch { } }
     return $v
@@ -663,7 +641,7 @@ $fix['support-sql'] = if ("$SupportAppId".Trim()) { (@('Run once from the instal
 $fix['msp-registered'] = 'on the managing tenant: Invoke-PimMspBuild.ps1 -Role Master -ConfigPath <its config> -Apply -From register-<n> (with an enrollment key this happens by itself)'
 $fix['msp-subnet'] = "on the managing tenant: add this tenant's pull subnet id as slaves[<n>].subnetResourceId, then Invoke-PimMspBuild.ps1 -Role Master -ConfigPath <its config> -Apply -From network-<n> (with an enrollment key this happens by itself)"
 $fix['msp-first-pull'] = "Azure portal > Container Apps job $DownlinkJobName > Run now (after the managing tenant allows the subnet; it also retries every 5 minutes by itself)"
-$fix['engine-size'] = "Azure portal > Container Apps job $TickJobName > Containers > Edit: CPU 1.0, memory 2Gi; Settings > Configuration: replica timeout 604800 (7 days)   (4.0 CPU / 8Gi from 15,000 objects)"
+$fix['engine-size'] = "Azure portal > Container Apps job $TickJobName > Containers > Edit: CPU 2.0, memory 4Gi; Settings > Configuration: replica timeout 7200   (4.0 CPU / 8Gi / 14400 from 15,000 objects)"
 $fix['engine-first-run'] = 'PIM Manager > Home (the engine status and its last run), or Settings > Job schedule > Run now'
 # PIM 100.75
 $fix['scheduler'] = 'PIM Manager > Settings > Features & edition: Scheduled jobs ON; then Home shows the tick (it runs every 5 minutes)'

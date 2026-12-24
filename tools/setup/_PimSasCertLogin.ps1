@@ -11,7 +11,7 @@
     All of that is deleted: the downlink is public-but-signed or private-endpoint, with no read link and
     no rotation. What remains is the generic, secret-free certificate login the MSP build uses:
 
-      * ConvertTo-PimCertificatePem   -- a LocalMachine\My certificate as PEM, the CERTIFICATE ONLY (DATA-PIM-008: no key);
+      * ConvertTo-PimCertificatePem   -- a LocalMachine\My certificate WITH its key as the PEM az expects;
       * New-PimRestrictedProfileDir   -- a directory only SYSTEM, Administrators and the running account can read;
       * Invoke-PimCertAzLogin         -- PIM-Rest's token client signs in as ONE certificate identity (100.41: no az,
                                          no az profile), the PEM lands in that directory, and the subscription is read
@@ -22,14 +22,21 @@
 
 function ConvertTo-PimCertificatePem {
     <#
-      DATA-PIM-008 (a): the CERTIFICATE ONLY, as PEM -- never its private key. Every step that takes the {{pem:deploy}}
-      path reads only the CERTIFICATE block (Connect-PimSetupRest: the thumbprint) and signs with the key in the store, so
-      the key never had to be in the file; it used to be exported here (PKCS#8). The certificate must still HAVE its key
-      on this host (the sign-in uses it from the store) -- refused otherwise.
+      A certificate WITH its private key as the PEM az expects (PKCS#8 key + certificate). Works on Windows
+      PowerShell 5.1 (CNG export) and pwsh 7 (ExportPkcs8PrivateKey). Throws when the key is absent or not
+      exportable -- never returns a PEM without its key.
     #>
     param([Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
     if (-not $Certificate.HasPrivateKey) { throw "certificate $($Certificate.Thumbprint) has no private key on this host" }
-    return ("-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($Certificate.RawData, 'InsertLineBreaks') + "`n-----END CERTIFICATE-----`n")
+    $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+    if ($null -eq $rsa) { throw "certificate $($Certificate.Thumbprint) does not carry an RSA key" }
+    $pkcs8 = $null
+    if ($rsa.PSObject.Methods['ExportPkcs8PrivateKey']) { $pkcs8 = $rsa.ExportPkcs8PrivateKey() }
+    elseif ($rsa -is [System.Security.Cryptography.RSACng]) { $pkcs8 = $rsa.Key.Export([System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob) }
+    else { throw "certificate $($Certificate.Thumbprint): the private key cannot be exported as PKCS#8 on this host ($($rsa.GetType().Name))" }
+    $b = '-----BEGIN ' + 'PRIVATE KEY-----'; $e = '-----END ' + 'PRIVATE KEY-----'
+    return ($b + "`n" + [Convert]::ToBase64String($pkcs8, 'InsertLineBreaks') + "`n" + $e + "`n" +
+            "-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($Certificate.RawData, 'InsertLineBreaks') + "`n-----END CERTIFICATE-----`n")
 }
 
 function New-PimRestrictedProfileDir {
@@ -81,47 +88,4 @@ function Invoke-PimCertAzLogin {
     if (-not $cur) { return @{ ok = $false; reason = "$ClientId cannot see subscription $SubscriptionId$(if ($global:PimSetupRestLastError) { " ($($global:PimSetupRestLastError))" })"; pemPath = $pemPath } }
     if ("$($cur.subscriptionId)" -ne $SubscriptionId -or "$($cur.tenantId)" -ne $TenantId) { return @{ ok = $false; reason = "subscription read back as $($cur.subscriptionId)/$($cur.tenantId), expected $SubscriptionId/$TenantId"; pemPath = $pemPath } }
     return @{ ok = $true; reason = "signed in by certificate as $ClientId (tenant $TenantId, subscription $SubscriptionId)"; pemPath = $pemPath }
-}
-
-function Invoke-PimKvKeyLogin {
-    <#
-      DATA-PIM-008 -- the MSP build's sign-in WITHOUT a key on the host: the deploy identity's assertion is signed by its Key
-      Vault key -KeyVaultKeyId, as this host's MANAGED IDENTITY id-pim-msp-build, which holds SIGN ONLY on that key (no get, no
-      export). The key id is VERSIONLESS (Invardia ruling 2026-12-23: a certificate renewal never breaks the config); a versioned
-      id is normalised by dropping the version, and that is logged. Key Vault signs with the current version. For this process and the step processes (env, inherited): PIM_KV_SIGNER = managedIdentity (no other signer is
-      ever used) and the thumbprint -> key map (ids only). {{pem:deploy}} becomes the PUBLIC certificate only (-CertificateBase64,
-      its thumbprint must be -CertThumbprint), which the steps read to name the identity. Same answer as Invoke-PimCertAzLogin:
-      @{ ok; reason; pemPath }. -Connect / -ReadSubscription: the offline test seams.
-    #>
-    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId, [Parameter(Mandatory)][string]$CertThumbprint,
-          [Parameter(Mandatory)][string]$KeyVaultKeyId, [Parameter(Mandatory)][string]$CertificateBase64,
-          [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ProfileDir, [string]$Name = 'deploy',
-          [scriptblock]$Connect, [scriptblock]$ReadSubscription)
-    $tp = ("$CertThumbprint" -replace '\s', '').ToUpperInvariant()
-    $der = $null; try { $der = [Convert]::FromBase64String("$CertificateBase64".Trim()) } catch { return @{ ok = $false; reason = 'the deploy certificate (base64 DER) does not read' } }
-    $x = $null; try { $x = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (, $der) } catch { return @{ ok = $false; reason = 'the deploy certificate is not a certificate' } }
-    if ("$($x.Thumbprint)".ToUpperInvariant() -ne $tp) { return @{ ok = $false; reason = "the deploy certificate is $($x.Thumbprint), not $tp" } }
-    if ($x.HasPrivateKey) { return @{ ok = $false; reason = 'the deploy certificate carries a private key -- REFUSED (the key lives in Key Vault only)' } }
-    if (-not (Get-Command Register-PimKvCertificateThumbprint -ErrorAction SilentlyContinue)) {
-        $sh = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared'
-        if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path $sh 'PIM-Rest.ps1') }
-        . (Join-Path $sh 'PIM-ArmSetup.ps1')
-    }
-    $kn = $null; try { $kn = ConvertTo-PimKvVersionlessKeyId -Id $KeyVaultKeyId } catch { return @{ ok = $false; reason = "$($_.Exception.Message)" } }
-    if ($kn.normalised) { Write-Host "    deployIdentity.keyVaultKeyId named a key VERSION -- normalised to the versionless $($kn.id) (a certificate renewal must not break the build)" -ForegroundColor Yellow }
-    $KeyVaultKeyId = $kn.id
-    $env:PIM_KV_SIGNER = 'managedIdentity'
-    Register-PimKvCertificateThumbprint -Thumbprint $tp -CertificateId $KeyVaultKeyId
-    # the build's per-run directory already exists (New-PimEnrollmentRunDirectory); the PEM written here is PUBLIC (certificate only)
-    if (-not (Test-Path -LiteralPath $ProfileDir)) { $null = New-PimRestrictedProfileDir -Path $ProfileDir }
-    $pemPath = Join-Path $ProfileDir "$Name.pem"
-    [IO.File]::WriteAllText($pemPath, ("-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($der, 'InsertLineBreaks') + "`n-----END CERTIFICATE-----`n"), [Text.Encoding]::ASCII)
-    if (-not $Connect) { $Connect = { param($t, $c, $th, $s) [void](Connect-PimSetupRest -TenantId $t -ClientId $c -CertThumbprint $th -SubscriptionId $s) } }
-    if (-not $ReadSubscription) { $ReadSubscription = { param($s) Get-PimArmSubscription -SubscriptionId $s -ErrorAsNull } }
-    try { & $Connect $TenantId $ClientId $tp $SubscriptionId } catch { return @{ ok = $false; reason = "Key Vault sign-in failed for $ClientId in ${TenantId}: $($_.Exception.Message)"; pemPath = $pemPath } }
-    $cur = $null
-    try { $cur = & $ReadSubscription $SubscriptionId } catch { $cur = $null }
-    if (-not $cur) { return @{ ok = $false; reason = "$ClientId cannot see subscription $SubscriptionId$(if ($global:PimSetupRestLastError) { " ($($global:PimSetupRestLastError))" })"; pemPath = $pemPath } }
-    if ("$($cur.subscriptionId)" -ne $SubscriptionId -or "$($cur.tenantId)" -ne $TenantId) { return @{ ok = $false; reason = "subscription read back as $($cur.subscriptionId)/$($cur.tenantId), expected $SubscriptionId/$TenantId"; pemPath = $pemPath } }
-    return @{ ok = $true; reason = "signed in as $ClientId through Key Vault ($KeyVaultKeyId, the host's managed identity id-pim-msp-build: sign only)"; pemPath = $pemPath; keyId = $KeyVaultKeyId; normalised = [bool]$kn.normalised }
 }

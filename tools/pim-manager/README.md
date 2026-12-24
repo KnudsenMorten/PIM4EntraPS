@@ -46,13 +46,12 @@ browser tab self-terminates the server after the heartbeat timeout. Without a st
 
 ## Access
 
-Roles (Reader / Delegated / Admin / SuperAdmin) come ONLY from the access table `pim.AccessGrant`
-(DATA-PIM-001), matched on the signed-in person's Entra object id + tenant id and written only through
-`pim.usp_AccessGrantSet`; anyone else is a **Reader** (or what `pim.Settings['HostedDefaultRole']`
-says, never above Reader) -- fail closed, local and hosted alike. No environment variable grants a role.
-On a fresh store the installer seeds the first SuperAdmin, or grant one with
-`tools/setup/Set-PimManagerAccess.ps1`; the GUI shows a banner until access is configured. SuperAdmins
-edit the map under Settings -> "Manager access & roles" (every change audited and alerted). Delegated portal admins: `pim.Settings['PortalAdmins']`
+Roles (Reader / Delegated / Admin / SuperAdmin) come from SQL `pim.Settings['ManagerAccess']`, then
+the env vars `PIM_SuperAdmins` / `PIM_Admins` / `PIM_DelegatedAdmins` / `PIM_HostedDefaultRole`;
+anyone else is a **Reader** (fail closed, local and hosted alike). On a fresh store grant the first
+SuperAdmin with `tools/setup/Set-PimManagerAccess.ps1` or `PIM_SuperAdmins`; the GUI shows a banner
+until access is configured. SuperAdmins edit the map under Governance → "Manage delegation / role
+mapping" (written to the same SQL setting). Delegated portal admins: `pim.Settings['PortalAdmins']`
 (`tools/setup/Set-PimPortalAdmins.ps1`).
 
 ## Switches

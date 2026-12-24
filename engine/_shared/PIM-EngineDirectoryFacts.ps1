@@ -380,63 +380,6 @@ function Get-PimEngineWorkloadRolesFact {
     return [pscustomobject][ordered]@{ refreshedUtc = (Get-PimEngineNow); connectors = [pscustomobject]$out }
 }
 
-function Get-PimEngineOwnDirectoryRolesSettingName {
-    <# PURE. LITERAL. ENGINE-OWN-ROLES-1: the pim.Settings key of the engine's own Entra roles (engine/_shared/PIM-LiveRights.ps1
-       Get-PimLiveRightsEngineReportSettingName reads the same name; a test holds them equal). #>
-    return 'EngineOwnDirectoryRoles'
-}
-
-function New-PimEngineOwnDirectoryRolesReport {
-    <#
-      PURE. ENGINE-OWN-ROLES-1 (3.1.108): the engine's own transitiveMemberOf answer -> the record the updater's live-rights read
-      uses for the engine when its own Graph read cannot name the roles (it holds only GroupMember.Read.All + Application.Read.All):
-        { objectId; roleTemplateIds[]; roleNames { <id>: name }; readUtc }
-      Directory roles only (groups and other objects are left out). $null -- nothing to record -- when the object id is no GUID or
-      ANY directory role came back without a role template id that is a GUID: an incomplete list is never written.
-    #>
-    param([AllowEmptyCollection()][AllowNull()][object[]]$Items, [AllowEmptyString()][string]$ObjectId, [datetime]$NowUtc = [datetime]::UtcNow)
-    $rx = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
-    $oid = "$ObjectId".Trim().ToLowerInvariant()
-    if ($oid -notmatch $rx) { return $null }
-    $dr = @(@($Items) | Where-Object { $_ -and "$($_.'@odata.type')" -eq '#microsoft.graph.directoryRole' })
-    $ids = New-Object System.Collections.Generic.List[string]; $names = [ordered]@{}
-    foreach ($d in $dr) {
-        $t = "$($d.roleTemplateId)".Trim().ToLowerInvariant()
-        if ($t -notmatch $rx) { return $null }
-        if (-not $ids.Contains($t)) { $ids.Add($t); $names[$t] = "$($d.displayName)".Trim() }
-    }
-    $now = $(if ($NowUtc.Kind -eq [DateTimeKind]::Local) { $NowUtc.ToUniversalTime() } else { $NowUtc })
-    return [ordered]@{ objectId = $oid; roleTemplateIds = @($ids.ToArray() | Sort-Object); roleNames = $names; readUtc = $now.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
-}
-
-function Save-PimEngineOwnDirectoryRoles {
-    <#
-      ENGINE. ENGINE-OWN-ROLES-1 (3.1.108): the engine reads its OWN directory roles (/servicePrincipals/<own id>/transitiveMemberOf,
-      Directory.Read.All -- a right it already holds; no new right) and writes them to pim.Settings (DATA-IN-SQL-1: SQL, never a
-      file or the environment). Called on every tenant-cache run (Get-PimEngineDirectoryAnswers, every 12 h); the updater uses it
-      only while it is at most 48 h old. Never throws: -> @{ ok; reason }. A failed read or a role without its id writes NOTHING
-      (the last record ages out instead of a wrong list being written).
-      -Graph { param($path) -> the items } and -SetSetting { param($name, $json) } are seams; the defaults are Invoke-PimGraph -All
-      and Set-PimSqlSetting on the engine's store.
-    #>
-    param([AllowEmptyString()][string]$ObjectId, [scriptblock]$Graph = $null, [scriptblock]$SetSetting = $null, [datetime]$NowUtc = [datetime]::UtcNow)
-    try {
-        if ("$ObjectId".Trim() -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return @{ ok = $false; reason = 'the engine''s own object id is not known' } }
-        if (-not $Graph) { $Graph = { param($p) Invoke-PimGraph -All -Path $p } }
-        if (-not $SetSetting) {
-            $SetSetting = { param($n, $j)
-                $cs = Get-PimEngineFactStoreCs
-                if (-not $cs -or -not (Get-Command Set-PimSqlSetting -ErrorAction SilentlyContinue)) { throw 'the store is not reachable' }
-                Set-PimSqlSetting -ConnectionString $cs -Name $n -ValueJson $j }
-        }
-        $items = @(& $Graph "/servicePrincipals/$("$ObjectId".Trim())/transitiveMemberOf")
-        $rec = New-PimEngineOwnDirectoryRolesReport -Items $items -ObjectId $ObjectId -NowUtc $NowUtc
-        if ($null -eq $rec) { return @{ ok = $false; reason = 'a directory role came back without its id: nothing recorded' } }
-        [void](& $SetSetting (Get-PimEngineOwnDirectoryRolesSettingName) (ConvertTo-Json -InputObject $rec -Depth 4 -Compress))
-        return @{ ok = $true; reason = '' }
-    } catch { return @{ ok = $false; reason = "not recorded: $((("$($_.Exception.Message)") -split "`n")[0])" } }
-}
-
 function Get-PimEngineDirectoryAnswers {
     <#
       ENGINE. kind 'pim-identities' -- THE RECORDED ANSWERS. The reads the web app's identity, permission-health, mail,
@@ -464,9 +407,6 @@ function Get-PimEngineDirectoryAnswers {
             $rid = @(@($s.alternativeNames) | Where-Object { "$_" -match '^/subscriptions/' }) | Select-Object -First 1
             if ("$rid" -match '(?i)^(/subscriptions/[^/]+/resourcegroups/[^/]+/)') { $engRgPrefix = $Matches[1].ToLowerInvariant() }
         }
-        # ENGINE-OWN-ROLES-1 (3.1.108): the engine's own Entra roles -> pim.Settings, for the updater's live-rights read (never throws)
-        $eor = Save-PimEngineOwnDirectoryRoles -ObjectId "$($eng.objectId)"
-        if (-not $eor.ok) { Write-Warning "  [tenant-cache] the engine's own Entra roles: $($eor.reason)" }
     }
     # 2. the web app (its own record) and every product app id either side knows
     $appIds = New-Object System.Collections.Generic.List[string]

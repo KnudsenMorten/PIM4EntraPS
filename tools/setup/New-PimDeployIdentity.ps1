@@ -15,19 +15,9 @@
     front of every deploy.
 
     🔒 CERTIFICATE, NEVER A SECRET. A real customer tenant authenticates with a certificate.
-
-    DATA-PIM-008 (a) -- PRIVATE KEYS NEVER IN A FILE.
-      * -KeyVaultName <vault>: the certificate is made IN KEY VAULT with a NON-EXPORTABLE key (the policy says
-        exportable = false, and the vault's own answer is read back and refused otherwise). The client assertion is signed
-        by the Key Vault 'sign' operation, as the setup session's own identity (PIM-KeyVaultCert.ps1). No PEM, no store
-        key. The result carries KeyVaultCertificateId -- pass it on as -AdminKeyVaultCertId.
-        MIGRATION: an existing registration this host made earlier (its store certificate is bound to it) gets the Key
-        Vault certificate ADDED next to the old one; only after a sign-in signed through Key Vault is PROVEN are the old
-        credential, the old store certificate and the old PEM removed -- and if the sign-in fails after the old credential
-        is gone, the old one is put back. A working credential is never deleted before the new one is proven.
-      * without -KeyVaultName (an install that has not moved yet): as before, the certificate is in the store, but the
-        PEM written for -AdminCertPem now holds ONLY the certificate -- never the private key (no call site ever read the
-        key from it: every one finds the certificate in the store by the PEM's thumbprint).
+    The private key stays in the caller's certificate store; the PEM written
+    (-AdminCertPem) holds the same key -- protect it accordingly and
+    delete it when the engagement ends.
 
 .NOTES
     You must already be signed in to the CUSTOMER's tenant with an identity that can create an app
@@ -71,17 +61,6 @@ param(
     # Administrator or Privileged Role Administrator). Idempotent: only missing roles are added,
     # nothing the identity already holds is removed. See tools/setup/_PimDeployGraph.ps1.
     [switch]$GrantGraph,
-    # DATA-PIM-008 (a): the vault (in this tenant) the deploy certificate is made in, with a NON-EXPORTABLE key. Your
-    # current sign-in needs to create certificates there and to sign with their keys (Key Vault Certificates Officer +
-    # Key Vault Crypto User, or the access-policy equivalents). The vault must already exist.
-    [string]$KeyVaultName,
-    [string]$KeyVaultCertificateName = 'pim-deploy',
-    [string]$KeyVaultDnsSuffix = 'vault.azure.net',
-    # DATA-PIM-008 (MSP build): the object id of the MSP build host's MANAGED IDENTITY id-pim-msp-build. It gets SIGN ONLY on this certificate's
-    # key (a custom role with the one data action keys/sign, at the KEY scope; or, in an access-policy vault, keys = sign) --
-    # no get, no export. Needs -KeyVaultName and -KeyVaultResourceGroup (the vault's resource group in -SubscriptionId).
-    [string]$SignOnlyPrincipalId,
-    [string]$KeyVaultResourceGroup,
     [switch]$Apply
 )
 #Requires -Version 5.1
@@ -111,33 +90,15 @@ function Warn($m){ Write-Host "    [warn] $m" -ForegroundColor Yellow }
 if (-not "$PemDir".Trim()) { $PemDir = Join-Path $env:LOCALAPPDATA 'pim\deploy-certs' }
 $pemPath = Join-Path $PemDir ("deploy-$TenantId.pem")
 $subject = "CN=pim-deploy-$TenantId"
-# DATA-PIM-008 (a): Key Vault mode -- the certificate's key is made in the vault, non-exportable, and never leaves it.
-$kvMode = [bool]"$KeyVaultName".Trim()
-$vaultUri = ''; $kvPlannedId = ''
-if ($kvMode) {
-    if ("$KeyVaultName".Trim() -notmatch '^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$') { throw "-KeyVaultName '$KeyVaultName' is not a Key Vault name." }
-    if ("$KeyVaultCertificateName" -notmatch '^[A-Za-z0-9-]{1,127}$') { throw "-KeyVaultCertificateName '$KeyVaultCertificateName' is not a Key Vault certificate name." }
-    $vaultUri = "https://$("$KeyVaultName".Trim().ToLowerInvariant()).$("$KeyVaultDnsSuffix".Trim().Trim('.'))"
-    $kvPlannedId = "$vaultUri/certificates/$KeyVaultCertificateName"
-}
-if ("$SignOnlyPrincipalId".Trim()) {
-    if (-not $kvMode) { throw '-SignOnlyPrincipalId needs -KeyVaultName (the sign-only grant is on the Key Vault key).' }
-    if ("$SignOnlyPrincipalId".Trim() -notmatch '^[0-9a-fA-F-]{36}$') { throw '-SignOnlyPrincipalId must be the managed identity''s object id.' }
-    if (-not "$KeyVaultResourceGroup".Trim()) { throw '-SignOnlyPrincipalId needs -KeyVaultResourceGroup (the vault''s resource group).' }
-}
 
 if (-not $Apply) {
     Say "WOULD ensure app registration '$DisplayName' in tenant $TenantId"
-    if ($kvMode) {
-        Say "WOULD ensure a certificate '$subject' in Key Vault $kvPlannedId with a NON-EXPORTABLE key (no PEM, no key on this host)"
-        if (Test-Path -LiteralPath $pemPath) { Say "WOULD remove the older deploy PEM $pemPath once the Key Vault sign-in is proven" }
-    } else { Say "WOULD ensure a certificate '$subject' in Cert:\$CertStore\My and write its certificate (no private key) to $pemPath" }
+    Say "WOULD ensure a certificate '$subject' in Cert:\$CertStore\My and write $pemPath"
     Say "WOULD ensure role '$RoleName' on /subscriptions/$SubscriptionId"
     if ($GrantGraph) { Say ("WOULD ensure Microsoft Graph application roles: " + ((Get-PimDeployIdentityGraphRoles).Keys -join ', ')) }
-    return [pscustomobject]@{ AppId=$null; Thumbprint=$null; PemPath=$(if ($kvMode) { $null } else { $pemPath }); KeyVaultCertificateId=$(if ($kvMode) { $kvPlannedId } else { $null }); Created=$false; Planned=$true }
+    return [pscustomobject]@{ AppId=$null; Thumbprint=$null; PemPath=$pemPath; Created=$false; Planned=$true }
 }
 
-if (-not $kvMode) {
 $null = New-Item -ItemType Directory -Force -Path $PemDir
 # Lock the directory down EXPLICITLY: inheritance off, and only this user, SYSTEM and local
 # Administrators. Never rely on the parent's defaults -- a shared host may have loosened them, and
@@ -167,7 +128,6 @@ try {
     }
     Ok "pem directory locked to this user ($PemDir)"
 } catch { throw }
-}   # end: legacy (store) mode only -- Key Vault mode writes no file at all
 
 # ---- 1. the app registration -------------------------------------------------------------------
 # Find by display name first. Creating a second registration with the same name is legal in Entra
@@ -232,32 +192,6 @@ if (-not $spId) {
 
 # ---- 2. the certificate ------------------------------------------------------------------------
 $storePath = "Cert:\$CertStore\My"
-$kvCertId = ''; $certDer = $null; $legacyCerts = @()
-if ($kvMode) {
-    # DATA-PIM-008 (a): made in the vault with a NON-EXPORTABLE key, then READ BACK (New-PimKvDeployCertificate refuses an
-    # exportable key, a missing policy, or a vault answer it cannot verify). The setup session's own sign-in calls the vault.
-    $kv = New-PimKvDeployCertificate -VaultUri $vaultUri -Name $KeyVaultCertificateName -Subject $subject -ValidityMonths ([Math]::Min(36, [Math]::Max(1, $CertYears * 12))) -TenantId $TenantId
-    $thumb = "$($kv.thumbprint)"; $certDer = [byte[]]$kv.cerBytes; $kvCertId = "$($kv.versionless)"
-    if ($kv.created) { Ok "created certificate $thumb in Key Vault ($kvCertId), key NOT exportable" }
-    else { Ok "reusing Key Vault certificate $thumb ($kvCertId), key NOT exportable" }
-    # Every call site that names the deploy identity BY THUMBPRINT (the SQL admin, child steps) now signs through Key
-    # Vault: the thumbprint is mapped to the certificate id for this process and its children (ids only, no key material).
-    Register-PimKvCertificateThumbprint -Thumbprint $thumb -CertificateId $kvCertId
-    # VERSIONLESS (Invardia ruling 2026-12-23): the MSP config survives a certificate renewal (a new key version)
-    $kvKeyId = ("$($kv.kid)".Trim().TrimEnd('/') -replace '/[0-9a-fA-F]{32}$', '')
-    if ("$SignOnlyPrincipalId".Trim()) {
-        # the MSP build host's managed identity id-pim-msp-build: SIGN ONLY on this key (read back inside Grant-PimKvSignOnly)
-        $kvKeyName = (($kvKeyId -split '/keys/')[1] -split '/')[0]
-        $g = Grant-PimKvSignOnly -VaultResourceId "/subscriptions/$SubscriptionId/resourceGroups/$("$KeyVaultResourceGroup".Trim())/providers/Microsoft.KeyVault/vaults/$("$KeyVaultName".Trim())" `
-                                 -KeyName $kvKeyName -PrincipalId "$SignOnlyPrincipalId".Trim() -TenantId $TenantId
-        Ok "the MSP build identity id-pim-msp-build ($SignOnlyPrincipalId) may SIGN with $kvKeyName only ($($g.model), read back)"
-    }
-    # The certificates this host made before (the store + PEM shape) -- candidates for the migration, never removed here.
-    # Test seam: $global:PIM_DeployIdentityLegacyCertsStub = { <X509Certificate2 objects> } (offline suites have no store certificate).
-    $legacyCerts = if ($global:PIM_DeployIdentityLegacyCertsStub -is [scriptblock]) { @(& $global:PIM_DeployIdentityLegacyCertsStub) }
-                   else { @(Get-ChildItem $storePath -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq $subject }) }
-    $cert = $null
-} else {
 $cert = Get-ChildItem $storePath | Where-Object { $_.Subject -eq $subject -and $_.NotAfter -gt (Get-Date).AddDays(30) } |
         Sort-Object NotAfter -Descending | Select-Object -First 1
 if ($cert) { Ok "reusing certificate $($cert.Thumbprint) (expires $($cert.NotAfter.ToString('yyyy-MM-dd')))" }
@@ -277,34 +211,51 @@ else {
     #     CertEnroll::CX509Enrollment::_CreateRequest: Provider type not defined.
     #     0x80090017 (NTE_PROV_TYPE_NOT_DEF)
     # Measured here 2026-09-11 while probing three variants. The algorithm and length are stated
-    # explicitly and the provider is left to the platform -- the most portable combination across hosts.
-    # DATA-PIM-008: the key is NOT exportable -- nothing reads it out of the store any more (the PEM holds only the
-    # certificate; sign-in signs with the store key by thumbprint).
+    # explicitly and the provider is left to the platform -- that combination produced an
+    # exportable key in every variant tested, and is the most portable across hosts.
     $cert = New-SelfSignedCertificate -Subject $subject -CertStoreLocation $storePath `
-              -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 `
+              -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 `
               -NotAfter (Get-Date).AddYears($CertYears)
     Ok "created certificate $($cert.Thumbprint) in $storePath"
 }
 $thumb = $cert.Thumbprint
-$certDer = [byte[]]$cert.RawData
-}
 
-# DATA-PIM-008 (a): the PEM -AdminCertPem takes holds ONLY THE CERTIFICATE -- never the private key. Every call site
-# (Connect-PimSetupRest and the scripts that call it) reads the CERTIFICATE block to learn the thumbprint and signs with
-# the key in the store; the key block was never read. It used to be exported here (PKCS#8, with a PFX round-trip when the
-# store object carried no key handle) and written next to the certificate: a subscription-Owner key in a file. Gone.
-# Written every run, so an older PEM that still held the key is overwritten with the certificate alone.
-if (-not $kvMode) {
-    $pem = "-----BEGIN CERTIFICATE-----`n" +
-           [Convert]::ToBase64String($certDer, 'InsertLineBreaks') +
-           "`n-----END CERTIFICATE-----`n"
-    Set-Content -LiteralPath $pemPath -Value $pem -Encoding ascii -NoNewline
-    $pem = $null
-    Ok "wrote $pemPath (certificate only, no private key)"
+# The PEM -AdminCertPem takes (key + cert, in that order). Written every run so a reused certificate whose PEM
+# was cleaned up still produces a usable file.
+#
+# 🪤 THE OBJECT NEW-SELFSIGNEDCERTIFICATE RETURNS DOES NOT ALWAYS CARRY AN ATTACHED KEY HANDLE, so
+# GetRSAPrivateKey on it returns $null even though the key is present and exportable in the store.
+# MEASURED live 2026-09-11: "certificate <thumb> has no exportable private key" on a certificate
+# that had just been created WITH -KeyExportPolicy Exportable. Re-read it from the store by
+# thumbprint, and if that still yields nothing, round-trip through a PFX -- which is the form the
+# key is guaranteed to be exportable in when the policy allows it at all.
+$cert = Get-Item -LiteralPath (Join-Path $storePath $thumb)
+$rsa  = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+$tmpPfx = $null
+if (-not $rsa) {
+    Warn 'no key handle on the store object -- round-tripping through a PFX to extract it'
+    $pw     = [guid]::NewGuid().ToString('N')
+    $sec    = ConvertTo-SecureString $pw -AsPlainText -Force
+    $tmpPfx = Join-Path $PemDir "tmp-$thumb.pfx"
+    $null = Export-PfxCertificate -Cert $cert -FilePath $tmpPfx -Password $sec -Force
+    $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor
+             [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet
+    $loaded = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($tmpPfx, $pw, $flags)
+    $rsa  = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($loaded)
+    $cert = $loaded
 }
+if (-not $rsa) { throw "certificate $thumb has no exportable private key in $storePath (PFX round-trip also failed)." }
+$pem = "-----BEGIN PRIVATE KEY-----`n" +
+       [Convert]::ToBase64String($rsa.ExportPkcs8PrivateKey(), 'InsertLineBreaks') +
+       "`n-----END PRIVATE KEY-----`n-----BEGIN CERTIFICATE-----`n" +
+       [Convert]::ToBase64String($cert.RawData, 'InsertLineBreaks') +
+       "`n-----END CERTIFICATE-----"
+Set-Content -LiteralPath $pemPath -Value $pem -Encoding ascii -NoNewline
+if ($tmpPfx) { Remove-Item -LiteralPath $tmpPfx -Force -ErrorAction SilentlyContinue }
+Ok "wrote $pemPath"
 
 # ---- 3. bind the certificate to the registration -----------------------------------------------
-# NEVER TOUCH THE CREDENTIALS OF A REGISTRATION THIS RUN DID NOT CREATE.
+# 🔴 NEVER TOUCH THE CREDENTIALS OF A REGISTRATION THIS RUN DID NOT CREATE.
 # This used az's `ad app credential reset --append`. "reset" is the wrong verb to aim at an existing
 # identity under any flag: the operator reported credentials being reset in a live tenant, and the
 # risk is not worth the convenience -- an app registration shared with anything else loses whatever
@@ -314,37 +265,20 @@ if (-not $kvMode) {
 # that did not exist a moment ago and therefore has none to lose. An EXISTING registration is left
 # completely alone -- if its certificate is not on this host, that is for the operator to resolve
 # by supplying one, not for this script to "fix" by writing to the directory.
-# DATA-PIM-008 MIGRATION -- the one exception, and only in Key Vault mode: an existing registration whose CURRENT
-# credential is this host's own older deploy certificate (same subject, in this store, bound to it) is this identity's
-# own earlier shape. The Key Vault certificate is ADDED next to it (the old one keeps working); the old one is removed
-# only in step 6, after the Key Vault sign-in is proven.
-$migrateFrom = @()
 $bound = Get-PimGraphAppCertificateKeyId -Id $appId -Thumbprint $thumb
-if ($kvMode -and -not $created) {
-    # also on a re-run whose Key Vault certificate is already bound (a migration stopped half-way): finish it in step 6
-    foreach ($lc in @($legacyCerts)) {
-        $lk = Get-PimGraphAppCertificateKeyId -Id $appId -Thumbprint "$($lc.Thumbprint)"
-        if ($lk) { $migrateFrom += [pscustomobject]@{ Thumbprint = "$($lc.Thumbprint)".ToUpperInvariant(); KeyId = $lk; RawData = [byte[]]$lc.RawData } }
-    }
-}
 if ($bound) { Ok 'certificate already bound to the registration' }
 elseif (-not $created) {
-    if (@($migrateFrom).Count -eq 0) {
-        throw ("app registration '$DisplayName' ($appId) already existed, and the certificate on this " +
-               "host ($thumb) is not one of its credentials. This script will NOT add a credential to a " +
-               "registration it did not create -- that means touching an identity other things may be " +
-               "using. Resolve it deliberately: pass -AdminAppId/-AdminKeyVaultCertId for a credential you " +
-               "already hold, or add a certificate to '$DisplayName' yourself and re-run.")
-    }
-    # The registration is this host's own (its older certificate is bound): ADD the Key Vault certificate. Nothing is removed here.
-    try { Add-PimGraphAppCertificate -Id $appId -CertificateDer $certDer -Years $CertYears }
-    catch { throw "could not add the Key Vault certificate next to the older one: $($_.Exception.Message)" }
-    Ok "Key Vault certificate ADDED next to the older deploy certificate ($((@($migrateFrom) | ForEach-Object { $_.Thumbprint }) -join ', ')) -- that one keeps working until the new sign-in is proven"
+    throw ("app registration '$DisplayName' ($appId) already existed, and the certificate on this " +
+           "host ($thumb) is not one of its credentials. This script will NOT add a credential to a " +
+           "registration it did not create -- that means touching an identity other things may be " +
+           "using. Resolve it deliberately: pass -AdminAppId/-AdminCertPem for a credential you " +
+           "already hold, or add a certificate to '$DisplayName' yourself and re-run. " +
+           "The PEM for this host's certificate is at $pemPath if you want to use THAT one.")
 }
 else {
     # Safe only because $created is true: the registration was made seconds ago by this run and has
     # no other credential that could be revoked. The public certificate (DER) goes up in the PATCH; no file.
-    try { Add-PimGraphAppCertificate -Id $appId -CertificateDer $certDer -Years $CertYears }
+    try { Add-PimGraphAppCertificate -Id $appId -CertificateDer $cert.RawData -Years $CertYears }
     catch { throw "could not upload the certificate: $($_.Exception.Message)" }
     Ok 'certificate bound to the newly-created registration'
 }
@@ -429,27 +363,22 @@ if ("$PeerVnetResourceId".Trim()) {
 # ---- 5. prove it can actually sign in -----------------------------------------------------------
 # The whole point is that the NEXT step authenticates as this identity. Proving it here means a
 # failure is attributed to identity creation, where it belongs, instead of to the deploy.
-# Signed in AS the new identity -- its store certificate by thumbprint, or (DATA-PIM-008) an assertion SIGNED BY KEY VAULT,
-# forced fresh -- this run's own session is untouched. In Key Vault mode this is the READ-BACK the migration waits for.
-$signArgs = if ($kvMode) { @{ KeyVaultCertificateId = $kvCertId } } else { @{ CertThumbprint = $thumb } }
+# Signed in AS the new identity (its certificate from the store, by thumbprint) -- this run's own session is untouched.
 $signed = $false
 for ($i = 0; $i -lt 10 -and -not $signed; $i++) {
-    if ((Test-PimSignInAs -TenantId $TenantId -ClientId $appId @signArgs).signedIn) { $signed = $true; break }
+    if ((Test-PimSignInAs -TenantId $TenantId -ClientId $appId -CertThumbprint $thumb).signedIn) { $signed = $true; break }
     Say "credential not replicated yet, retrying ($([int](($i+1)*6))s)..."
     Start-Sleep -Seconds 6
 }
-if (-not $signed) {
-    $keep = if (@($migrateFrom).Count) { ' The older deploy certificate was NOT removed and keeps working.' } else { '' }
-    throw "the identity was created but cannot sign in yet. Wait a minute and re-run -- everything is idempotent.$keep"
-}
-Ok $(if ($kvMode) { 'the deploy identity signs in (assertion signed by Key Vault)' } else { 'the deploy identity signs in' })
+if (-not $signed) { throw "the identity was created but cannot sign in yet. Wait a minute and re-run -- everything is idempotent." }
+Ok 'the deploy identity signs in'
 if ($GrantGraph) {
     # BUG-155: prove the capability the infra step USES -- a real directory read AS this identity
     # -- not that a grant call returned 200. App-role grants reach new tokens only after
     # replication, so retry (each try mints a FRESH token), and say so plainly rather than fail an otherwise good identity.
     $read = $false
     for ($i = 0; $i -lt 20 -and -not $read; $i++) {
-        if ((Test-PimSignInAs -TenantId $TenantId -ClientId $appId @signArgs -GraphProbePath "/servicePrincipals?`$top=1").read) { $read = $true; break }
+        if ((Test-PimSignInAs -TenantId $TenantId -ClientId $appId -CertThumbprint $thumb -GraphProbePath "/servicePrincipals?`$top=1").read) { $read = $true; break }
         Say "Graph read not yet effective for the new roles, retrying ($([int](($i+1)*15))s)..."
         Start-Sleep -Seconds 15
     }
@@ -457,63 +386,11 @@ if ($GrantGraph) {
     else { Warn 'Graph roles are granted but not yet effective for this identity; wait a few minutes before the deploy (they are cached per token).' }
 }
 
-# ---- 6. DATA-PIM-008 migration: retire the older store/PEM credential -- ONLY after step 5 proved the Key Vault one ----
-# Order: (1) remove the older credential from the registration, (2) prove the Key Vault sign-in AGAIN with the older one
-# gone -- if that fails, put the older one back and stop, (3) only then delete the older store certificate (its key) and
-# shred the older PEM. Never the last credential of the registration (Remove-PimGraphAppCertificate refuses that).
-$migrated = $false
-if ($kvMode -and $signed) {
-    $removed = @()
-    foreach ($m in @($migrateFrom)) {
-        try { if (Remove-PimGraphAppCertificate -Id $appId -KeyId $m.KeyId) { $removed += $m } }
-        catch { Warn "the older deploy certificate $($m.Thumbprint) stays on the registration: $($_.Exception.Message)" }
-    }
-    $stillOk = $true
-    if (@($removed).Count) {
-        $stillOk = $false
-        for ($i = 0; $i -lt 10 -and -not $stillOk; $i++) {
-            if ((Test-PimSignInAs -TenantId $TenantId -ClientId $appId @signArgs).signedIn) { $stillOk = $true; break }
-            Start-Sleep -Seconds 6
-        }
-        if (-not $stillOk) {
-            foreach ($m in @($removed)) {
-                try { Add-PimGraphAppCertificate -Id $appId -CertificateDer ([byte[]]$m.RawData) -Years $CertYears } catch { Warn "could not put the older deploy certificate $($m.Thumbprint) back: $($_.Exception.Message)" }
-            }
-            throw 'the Key Vault sign-in failed once the older certificate was removed -- the older certificate was put back and nothing on this host was deleted. Re-run when Key Vault answers.'
-        }
-        Ok "older deploy certificate(s) removed from the registration ($((@($removed) | ForEach-Object { $_.Thumbprint }) -join ', ')); the Key Vault sign-in still works"
-    }
-    if ($stillOk) {
-        # the older certificates' KEYS on this host (store) -- this identity's only, by subject
-        foreach ($lc in @($legacyCerts)) {
-            $stillBound = Get-PimGraphAppCertificateKeyId -Id $appId -Thumbprint "$($lc.Thumbprint)"
-            if ($stillBound) { Warn "the older certificate $($lc.Thumbprint) is still a credential of the registration -- its store key is kept"; continue }
-            try { Remove-Item -LiteralPath (Join-Path $storePath $lc.Thumbprint) -DeleteKey -ErrorAction Stop; Ok "removed the older certificate $($lc.Thumbprint) and its key from $storePath" }
-            catch { Warn "could not remove the older certificate $($lc.Thumbprint) from ${storePath}: $($_.Exception.Message)" }
-        }
-        # the older PEM file (a private key in a file): overwritten, then deleted
-        if (Test-Path -LiteralPath $pemPath) {
-            try {
-                $len = (Get-Item -LiteralPath $pemPath).Length
-                if ($len -gt 0) { $junk = New-Object byte[] $len; (New-Object System.Security.Cryptography.RNGCryptoServiceProvider).GetBytes($junk); [IO.File]::WriteAllBytes($pemPath, $junk) }
-                Remove-Item -LiteralPath $pemPath -Force -ErrorAction Stop
-                Ok "removed the older deploy PEM $pemPath"
-            } catch { Warn "could not remove the older deploy PEM ${pemPath}: $($_.Exception.Message)" }
-        }
-        $migrated = (@($migrateFrom).Count -gt 0)
-    }
-}
-
 [pscustomobject]@{
     AppId      = $appId
     Thumbprint = $thumb
-    PemPath    = $(if ($kvMode) { $null } else { $pemPath })
-    KeyVaultCertificateId = $(if ($kvMode) { $kvCertId } else { $null })
-    # the MSP build config: deployIdentity.keyVaultKeyId (VERSIONLESS) + deployIdentity.certificate (PUBLIC, base64 DER)
-    KeyVaultKeyId = $(if ($kvMode) { $kvKeyId } else { $null })
-    CertificateBase64 = [Convert]::ToBase64String([byte[]]$certDer)
+    PemPath    = $pemPath
     Created    = $created
-    Migrated   = $migrated
     GraphRolesGranted = @($graphGranted)
     Planned    = $false
 }

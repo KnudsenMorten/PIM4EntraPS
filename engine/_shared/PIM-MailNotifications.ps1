@@ -260,8 +260,8 @@ function Merge-PimManagerReaderEntries {
       a Reader entry for every address that is NOT yet a Manager user. Returns @{ entries; added; known; invalid }.
         * an address already in -Entries (any role) is KNOWN: its entry is passed through UNCHANGED -- never upgraded,
           never downgraded, never re-sourced;
-        * -AlsoKnown: identities a caller knows are users already (DATA-PIM-001: the environment lists grant nothing any more, so
-          the Manager passes none) -- no Reader row is written beside their real grant;
+        * -AlsoKnown: identities granted outside the map (env PIM_SuperAdmins / PIM_Admins / PIM_DelegatedAdmins) -- they
+          are users already, so no Reader row is written beside their real grant;
         * a new entry is { identity; role = 'Reader'; source = 'mail-recipient'; addedBy; addedUtc }.
       Matching is case-insensitive on the identity (the Manager matches the same way).
       -Source: why the entry was added -- 'mail-recipient' (MAIL-2) or 'department-owner' (PIM 100.24 DEPT-OWNER-ACCESS).

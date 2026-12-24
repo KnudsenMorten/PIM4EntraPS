@@ -916,15 +916,14 @@ function Get-PimAsBuiltViewSql {
     <#
       PURE. Idempotent DDL for pim.vw_AsBuiltSettings -- the ONLY part of pim.Settings the job's identity may read. It lists
       exactly the names the generator needs, and REDUCES the rows that hold people or secrets IN SQL, so they never leave the
-      database: ManagerAccess -> { superAdminCount } (DATA-PIM-001: the active SuperAdmin grants of pim.AccessGrant; the row of
-      pim.Settings named ManagerAccess only carries the count), BreakGlassAccounts -> { count }, Alerting -> { recipientCount;
+      database: ManagerAccess -> { superAdminCount }, BreakGlassAccounts -> { count }, Alerting -> { recipientCount;
       webhookKind; webhookSet }, RfaSettings -> { portalUrl }, GuardReleaseSecondPerson -> { enabled }, AccessReviewRules ->
       { enabled; cadenceDays; undecided }, InvardiaInstallKey -> { present }. The same shapes as ConvertTo-PimAsBuiltSettingValue.
     #>
     $names = (@($script:PimAsBuiltSettingNames) | ForEach-Object { "N''$_''" }) -join ', '
     $case = @"
 CASE Name
- WHEN N''ManagerAccess'' THEN (SELECT COUNT(*) AS superAdminCount FROM pim.AccessGrant WHERE Scope = N''manager'' AND Role = N''SuperAdmin'' AND ValidFrom <= SYSUTCDATETIME() AND (ValidTo IS NULL OR ValidTo > SYSUTCDATETIME()) FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
+ WHEN N''ManagerAccess'' THEN (SELECT COUNT(*) AS superAdminCount FROM OPENJSON(CASE WHEN LEFT(LTRIM(ValueJson), 1) = N''['' THEN ValueJson ELSE JSON_QUERY(ValueJson, N''`$.managerAccess'') END) WITH (role nvarchar(64) ''`$.role'') WHERE role = N''SuperAdmin'' FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
  WHEN N''BreakGlassAccounts'' THEN (SELECT COUNT(*) AS [count] FROM OPENJSON(ValueJson) FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
  WHEN N''Alerting'' THEN (SELECT (SELECT COUNT(*) FROM OPENJSON(ValueJson, N''`$.recipients'')) AS recipientCount, JSON_VALUE(ValueJson, N''`$.webhookKind'') AS webhookKind, CAST(CASE WHEN LEN(ISNULL(JSON_VALUE(ValueJson, N''`$.webhookUrl''), N'''')) > 0 THEN 1 ELSE 0 END AS bit) AS webhookSet FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
  WHEN N''RfaSettings'' THEN (SELECT JSON_VALUE(ValueJson, N''`$.portalUrl'') AS portalUrl FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
@@ -933,13 +932,9 @@ CASE Name
  WHEN N''InvardiaInstallKey'' THEN (SELECT CAST(CASE WHEN LEN(ISNULL(ValueJson, N'''')) > 10 THEN 1 ELSE 0 END AS bit) AS present FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
  ELSE ValueJson END
 "@
-    # DATA-PIM-001: a store whose schema step has not created pim.AccessGrant yet keeps the old count (from the settings row)
-    $agWhen = "(SELECT COUNT(*) AS superAdminCount FROM pim.AccessGrant WHERE Scope = N''manager'' AND Role = N''SuperAdmin'' AND ValidFrom <= SYSUTCDATETIME() AND (ValidTo IS NULL OR ValidTo > SYSUTCDATETIME()) FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)"
-    $oldWhen = "(SELECT COUNT(*) AS superAdminCount FROM OPENJSON(CASE WHEN LEFT(LTRIM(ValueJson), 1) = N''['' THEN ValueJson ELSE JSON_QUERY(ValueJson, N''`$.managerAccess'') END) WITH (role nvarchar(64) ''`$.role'') WHERE role = N''SuperAdmin'' FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)"
     $v = "CREATE OR ALTER VIEW pim.vw_AsBuiltSettings AS SELECT Name, $($case.Trim() -replace '\r?\n', ' ') AS ValueJson FROM pim.Settings WHERE Name IN ($names)"
-    $vOld = $v.Replace($agWhen, $oldWhen)
     return ("IF OBJECT_ID(N'pim.Settings') IS NULL THROW 50001, 'pim.Settings does not exist in this store -- the Manager has not initialised it', 1;`n" +
-            "IF OBJECT_ID(N'pim.AccessGrant') IS NOT NULL EXEC (N'$v') ELSE EXEC (N'$vOld');")
+            "EXEC (N'$v');")
 }
 
 function Get-PimAsBuiltUploadKeyDropSql {

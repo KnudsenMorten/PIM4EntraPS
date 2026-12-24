@@ -846,9 +846,6 @@ IF COL_LENGTH('pim.TenantCache','UpdatedUtc') IS NULL ALTER TABLE pim.TenantCach
 "@
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $ddl)
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimChangeQueueDdl))
-    # DATA-IN-SQL-1 2b (DATA-PIM-003 / 004): the governed settings table pim.Setting (temporal), its one-writer trigger and
-    # pim.usp_SettingSet. Never fails the open (without it the governed settings read their fail-safe values).
-    if (Get-Command Initialize-PimGovernedSettingStore -ErrorAction SilentlyContinue) { [void](Initialize-PimGovernedSettingStore -ConnectionString $ConnectionString) }
     [void](Initialize-PimNamingConventionSeed -ConnectionString $ConnectionString)
     [void](Invoke-PimRingOrderMigration -ConnectionString $ConnectionString)
     [void](Invoke-PimDepartmentRowKeyMigration -ConnectionString $ConnectionString)
@@ -900,17 +897,6 @@ IF COL_LENGTH('pim.TenantCache','UpdatedUtc') IS NULL ALTER TABLE pim.TenantCach
     if (Get-Command Get-PimDirectoryPrincipalDdl -ErrorAction SilentlyContinue) {
         try { [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimDirectoryPrincipalDdl)) }
         catch { Write-Warning "[store] pim.DirectoryPrincipal / pim.DirectoryLookupRequest could not be created: $($_.Exception.Message) -- the pickers say the directory is not available until the next update" }
-    }
-    # DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a): Manager access lives in pim.AccessGrant (temporal) and is written only by
-    # pim.usp_AccessGrantSet (PIM-AccessGrant.ps1). Created HERE, by the schema step. Never fails the open: a store without the
-    # table grants nobody anything (fail closed), and the updater does not roll the Manager until the migration proved it.
-    if (-not (Get-Command Initialize-PimAccessGrantStore -ErrorAction SilentlyContinue)) {
-        $__agLib = Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1'
-        if (Test-Path -LiteralPath $__agLib) { . $__agLib }
-    }
-    if (Get-Command Initialize-PimAccessGrantStore -ErrorAction SilentlyContinue) {
-        $__ag = Initialize-PimAccessGrantStore -ConnectionString $ConnectionString
-        foreach ($__agl in @($__ag.lines)) { Write-Warning "[store] $__agl" }
     }
     # Framework §12.23 run 2 prerequisite (PIM 100.156): the publish job's control view (REQ-Y licence row) was refreshed
     # by the MANAGER at every start -- a CREATE OR ALTER VIEW the web app may not run once it has no DDL right. The schema
@@ -3743,9 +3729,6 @@ function Import-PimSettingsFromStore {
     param([string]$ConnectionString)
     $cs = if ("$ConnectionString".Trim()) { $ConnectionString } else { Get-PimSqlSettingsConnectionString }
     if (-not "$cs".Trim()) { return -1 }
-    # DATA-IN-SQL-1 (DATA-PIM-003 / 004): the governed settings (pim.Setting) are read with every hydration. Never throws; a
-    # failed read makes each of them read its fail-safe value (PIM-GovernedSettings.ps1).
-    if (Get-Command Update-PimGovernedSettingCache -ErrorAction SilentlyContinue) { [void](Update-PimGovernedSettingCache -ConnectionString $cs) }
     $loaded = $null
     try { $loaded = Get-PimAllSqlSettings -ConnectionString $cs } catch { Write-Warning "  [settings] hydrate from store failed (leaving current settings unchanged): $($_.Exception.Message)"; return -1 }
     if ($null -eq $loaded) { return -1 }
@@ -3809,8 +3792,6 @@ function Import-PimSettingsFromStore {
     return $n
 }
 
-# DATA-IN-SQL-1 (DATA-PIM-003 / 004): the governed settings (pim.Setting) ride with the store, so every loader has them.
-if (-not (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue)) { $__govSet = Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1'; if (Test-Path -LiteralPath $__govSet) { . $__govSet } }
 # AUDIT-1.3: the append-only guard + the retention job ride with the store, so every loader of the store has them.
 $__auditRet = Join-Path $PSScriptRoot 'PIM-AuditRetention.ps1'
 if (Test-Path -LiteralPath $__auditRet) { . $__auditRet }

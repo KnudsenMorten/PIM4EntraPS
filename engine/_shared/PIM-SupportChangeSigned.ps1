@@ -83,50 +83,6 @@ function Get-PimSupportChangeRecordedLevel {
     return "$c".Trim()
 }
 
-# ---- the support level the GATES use (Invardia ruling 2026-12-23, review round 1): the database's own consent row --------------
-# The level gates (the signed support change, the support access re-check, the support query) read the consent level from the
-# signed, read-only state procedure [pimsupport].[usp_SupportState] (its source is [pimsupport].[Consent], which only the
-# owner-level support step writes) -- never from pim.Settings 'SupportConsentState', which the runtime identities can write.
-# EXECUTE on that procedure is granted to pim_engine, pim_web and the support read identity by the support SQL itself
-# (PIM-SupportJit.ps1 Get-PimSupportJitExecuteGrants). Not readable = no level (the gates refuse).
-function Get-PimSupportChangeStateCall { <# PURE. LITERAL. The ONE read of the support level. #> return 'EXEC [pimsupport].[usp_SupportState];' }
-
-function Get-PimSupportChangeStateLevel {
-    <#
-      PURE. The JSON scalar of [pimsupport].[usp_SupportState] -> its 'consented' word, exactly one of none | read | troubleshoot |
-      setup. Anything else (not JSON, no 'consented', not a string, a v1 word such as owner, an unknown word) = '' (not known:
-      the gates refuse). Never widens.
-    #>
-    param([AllowNull()]$State)
-    $s = $State
-    if ($s -is [string]) { $t = "$s".Trim(); if (-not $t.StartsWith('{')) { return '' }; try { $s = $t | ConvertFrom-Json } catch { return '' } }
-    if ($null -eq $s) { return '' }
-    $c = $null
-    if ($s -is [System.Collections.IDictionary]) { if ($s.Contains('consented')) { $c = $s['consented'] } }
-    elseif ($s.PSObject.Properties['consented']) { $c = $s.consented }
-    if ($null -eq $c -or $c -isnot [string]) { return '' }
-    $w = "$c".Trim().ToLowerInvariant()
-    if ($w -cin @('none', 'read', 'troubleshoot', 'setup')) { return $w }
-    return ''
-}
-
-function Read-PimSupportChangeState {
-    <#
-      The JSON scalar of [pimsupport].[usp_SupportState] as THIS identity reads it now, or $null when it cannot be read (no store,
-      no right, no procedure, an error). NEVER throws -- a $null gives no level (fails closed). -Scalar { param($Sql) } is the test seam.
-    #>
-    param([string]$ConnectionString = '', [scriptblock]$Scalar = $null)
-    try {
-        if ($Scalar) { $raw = & $Scalar (Get-PimSupportChangeStateCall) }
-        else {
-            if (-not "$ConnectionString".Trim() -or -not (Get-Command Invoke-PimSqlScalar -ErrorAction SilentlyContinue)) { return $null }
-            $raw = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql (Get-PimSupportChangeStateCall)
-        }
-        if ($null -eq $raw -or $raw -is [System.DBNull]) { return $null }
-        return "$raw"
-    } catch { return $null }
-}
-
 function Get-PimSupportChangeNonceClaimKeys {
     <# PURE. The two claim keys of one signed support change -- SHA-256 hex of 'support-change-nonce:<nonce>'
        and of 'support-change-request:<requestId lower>' -- each claimed ONCE in pim.SignedTokenUse (Kind support-change). #>

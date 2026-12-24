@@ -6,14 +6,10 @@
 
     * ONE definition (Get-PimFeatureSettingCatalog): name, type, the REAL default (what the code did before this file
       existed), the range the reader accepts, the range Settings offers, and whether Settings shows it;
-    * ONE reader (Get-PimFeatureSetting -Name): $global:PIM_<Name>  ->  the store (pim.Settings, hydrated into
-      $global:PIM_NamingConventions by Import-PimSettingsFromStore)  ->  the default. The process variable (in-process only:
-      a test, a launcher) still wins. A value that is set but not usable (a word where a number belongs, a number outside
-      the range) gives the DEFAULT -- never a guess.
-    * DATA-PIM-002 (framework DATA-IN-SQL-1, owner 2026-12-22): THE PROCESS ENVIRONMENT IS NOT READ. It used to sit between
-      the process variable and the store, so a value set on the engine job's container beat the Settings page and nobody
-      could see it. An env value set in production is now ignored; the updater imports a value that was set only in an
-      environment into pim.Settings ONCE (Import-PimStoreSettingsFromEnvironment, audited) and the store decides from then on.
+    * ONE reader (Get-PimFeatureSetting -Name): $global:PIM_<Name>  ->  the process environment PIM_<Name>  ->  the store
+      (pim.Settings, hydrated into $global:PIM_NamingConventions by Import-PimSettingsFromStore)  ->  the default.
+      The process variable still wins, so nothing that set one behaves differently. A value that is set but not usable
+      (a word where a number belongs, a number outside the range) gives the DEFAULT -- never a guess.
 
   WITH NOTHING STORED AND NOTHING SET, EVERY NAME READS ITS OLD VALUE. tests/Test-PimFeatureSettings.ps1 holds that per name.
 
@@ -26,7 +22,7 @@
   offboarding, reconcile-removal mode): those keep their own readers (Test-PimAutoOffboardingEnabled,
   Get-PimReconcileRemovalMode) and are written by tools/pim-manager/_settings.ps1.
 
-  PURE except for the two reads in Get-PimFeatureSettingSource. No module, no SQL, no file. Windows PowerShell 5.1 and
+  PURE except for the three reads in Get-PimFeatureSettingSource. No module, no SQL, no file. Windows PowerShell 5.1 and
   pwsh 7. Literals come from functions: a $script: variable is $null in a child scope behind a load guard.
 #>
 
@@ -35,7 +31,7 @@ Set-StrictMode -Off
 function Get-PimFeatureSettingCatalog {
     <#
       PURE. Every feature setting this file reads. Fields:
-        name      the store name (pim.Settings) and the suffix of $global:PIM_<name> (the environment is never read, DATA-PIM-002)
+        name      the store name (pim.Settings) and the suffix of $global:PIM_<name> / the environment PIM_<name>
         type      'bool' | 'int' | 'list' | 'text' | 'json'
         default   what the code did before the reader existed (the value when nothing is set anywhere)
         readMin / readMax   what the READER accepts (the old code's own bounds; $null = no bound)
@@ -63,8 +59,8 @@ function Get-PimFeatureSettingCatalog {
         # storeExact (REVIEW FIXES 2026-10-13): before 100.121 the store was never read for this name, so a row somebody
         # wrote by hand (the documented name is PIM_AdminMailboxForwarding) or carried in with a settings copy / an
         # environment import did nothing. From the STORE only the real JSON boolean the Settings route writes counts;
-        # the text "true", 1 or "on" there = not usable, the default (off) applies. The process variable reads as before;
-        # the process environment is no longer read at all (DATA-PIM-002).
+        # the text "true", 1 or "on" there = not usable, the default (off) applies. The process variable and the process
+        # environment read as before.
         [ordered]@{ name = 'AdminMailboxForwarding';    type = 'bool'; default = $false; inMenu = $true;  group = 'accounts';  readBy = 'reader'; storeExact = $true }
         [ordered]@{ name = 'DiscoveryNotifyRecipients'; type = 'text'; default = '';    inMenu = $true;  group = 'discovery'; readBy = 'reader'; format = 'emails'; maxItems = 20 }
         [ordered]@{ name = 'IntakeEnabled';             type = 'bool'; default = $false; inMenu = $true;  group = 'discovery'; readBy = 'own' }
@@ -85,8 +81,7 @@ function Get-PimFeatureSettingCatalog {
     foreach ($e in $all) {
         foreach ($k in @('readMin', 'readMax', 'min', 'max', 'unit', 'format', 'itemPattern', 'maxItems', 'refuse')) { if (-not $e.Contains($k)) { $e[$k] = $null } }
         if (-not $e.Contains('fromStore')) { $e['fromStore'] = $true }
-        # DATA-PIM-002: no setting is read from the process environment any more -- the field stays (always $false) for callers.
-        $e['fromEnvironment'] = $false
+        if (-not $e.Contains('fromEnvironment')) { $e['fromEnvironment'] = $true }
         if (-not $e.Contains('storeExact')) { $e['storeExact'] = $false }
     }
     return $all
@@ -229,16 +224,20 @@ function ConvertTo-PimFeatureSettingStoredValue {
 function Get-PimFeatureSettingSource {
     <#
       Where the value of -Name comes from in THIS process: the first that is not blank of
-        'process'      $global:PIM_<Name> (in-process only: a test, a launcher)
+        'process'      $global:PIM_<Name>
+        'environment'  the process environment variable PIM_<Name>
         'store'        $global:PIM_NamingConventions[<Name>] (pim.Settings, hydrated by Import-PimSettingsFromStore)
                        -- skipped with -NoStore (a definition with fromStore = $false)
         'default'      nothing is set
-      DATA-PIM-002: the process ENVIRONMENT is never read (an env value set in production is ignored). -NoEnvironment is
-      accepted for old callers and changes nothing. Returns @{ source; raw }.
+      Returns @{ source; raw }.
     #>
     param([Parameter(Mandatory)][string]$Name, [switch]$NoStore, [switch]$NoEnvironment)
     $g = Get-Variable -Name "PIM_$Name" -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     if (-not (Test-PimFeatureSettingBlank -Value $g)) { return [pscustomobject]@{ source = 'process'; raw = $g } }
+    if (-not $NoEnvironment) {   # -NoEnvironment: a definition with fromEnvironment = $false (the process variable only)
+        $e = [Environment]::GetEnvironmentVariable("PIM_$Name", 'Process')
+        if (-not (Test-PimFeatureSettingBlank -Value $e)) { return [pscustomobject]@{ source = 'environment'; raw = $e } }
+    }
     if (-not $NoStore -and $global:PIM_NamingConventions -is [System.Collections.IDictionary] -and $global:PIM_NamingConventions.Contains($Name)) {
         $s = $global:PIM_NamingConventions[$Name]
         if (-not (Test-PimFeatureSettingBlank -Value $s)) { return [pscustomobject]@{ source = 'store'; raw = $s } }

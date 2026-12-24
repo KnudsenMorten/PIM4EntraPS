@@ -77,9 +77,7 @@ param(
     # neither, and the only reason this one was not a hard blocker is that it falls back to the
     # ambient az context.
     [string]$AdminSecret,
-    [string]$AdminCertPem,
-    # DATA-PIM-008 (a): the deploy identity's Key Vault certificate id (non-exportable key; Key Vault signs the assertion)
-    [string]$AdminKeyVaultCertId
+    [string]$AdminCertPem
 )
 #requires -Version 5.1
 $ErrorActionPreference = 'Stop'
@@ -129,15 +127,12 @@ if ($buildLayout -eq 'flat') {
 # Explicit sign-in, when the caller supplied one: PIM-Rest's token client as that application (certificate from the
 # store by the PEM's thumbprint, or the client secret). No az profile, no token cache on disk -- every token is minted
 # in-process, so a permission granted BETWEEN runs is always seen by the next one.
-if (@(@($AdminSecret, $AdminCertPem, $AdminKeyVaultCertId) | Where-Object { "$_".Trim() }).Count -gt 1) { throw 'pass ONE of -AdminSecret / -AdminCertPem / -AdminKeyVaultCertId, not several.' }
+if ($AdminSecret -and $AdminCertPem) { throw 'pass EITHER -AdminSecret OR -AdminCertPem, not both.' }
 function Connect-BuildRest {
-    if ($TenantId -and $AdminAppId -and ($AdminSecret -or $AdminCertPem -or "$AdminKeyVaultCertId".Trim())) {
+    if ($TenantId -and $AdminAppId -and ($AdminSecret -or $AdminCertPem)) {
         $c = @{ TenantId = $TenantId; ClientId = $AdminAppId }
         if ("$SubscriptionId".Trim()) { $c['SubscriptionId'] = "$SubscriptionId".Trim() }
-        if ("$AdminKeyVaultCertId".Trim()) {
-            Step "sign in (service principal, KEY VAULT certificate) -> tenant $TenantId"
-            $c['KeyVaultCertificateId'] = "$AdminKeyVaultCertId".Trim()
-        } elseif ($AdminCertPem) {
+        if ($AdminCertPem) {
             if (-not (Test-Path $AdminCertPem)) { throw "certificate PEM not found: $AdminCertPem" }
             Step "sign in (service principal, CERTIFICATE) -> tenant $TenantId"
             $c['CertificatePem'] = $AdminCertPem

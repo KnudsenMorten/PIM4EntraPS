@@ -58,8 +58,8 @@
   When you choose the region and the resource group yourself, and name the PIM Manager administrators and who gets the alerts.
 .EXAMPLE
   Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
-  .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -FirstSuperAdminUpn 'admin1@contoso.com' -ViaSupportApp
-  Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the customer's first PIM Manager administrator.
+  .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -SuperAdmins 'admin1@contoso.com' -ViaSupportApp
+  Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the PIM Manager administrators.
 .EXAMPLE
   Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Resume

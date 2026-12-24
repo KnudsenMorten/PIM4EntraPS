@@ -426,16 +426,13 @@ function Test-PimRevauditAdminSponsor {
       PIM-Definitions-Departments.Owners, -DepartmentOwners @{ lower department -> owners text }), or the admin row's own
       ManagerEmail. Names are compared case-insensitively, whole entries only.
     #>
-    # Review round 1: -DepartmentOwners is the CALLER's view on a hosted Manager (owners bound to the caller's object id,
-    # Get-PimManagerCallerDepartmentOwnerIndex), and -NoRowNames leaves out the row's own ManagerEmail there (a name bound to no
-    # object id grants nothing on a hosted Manager). The local console passes neither: the name match, as before.
-    param([string]$Identity = '', [AllowNull()][object]$AdminRow, [hashtable]$DepartmentOwners = @{}, [switch]$NoRowNames)
+    param([string]$Identity = '', [AllowNull()][object]$AdminRow, [hashtable]$DepartmentOwners = @{})
     $me = "$Identity".Trim().ToLowerInvariant()
     if (-not $me -or $me -eq '<unauthenticated>' -or $null -eq $AdminRow) { return $false }
     $names = New-Object System.Collections.Generic.List[string]
     $dep = (Get-PimRevauditRowValue $AdminRow @('Department')).ToLowerInvariant()
     if ($dep -and $DepartmentOwners -and $DepartmentOwners.ContainsKey($dep)) { foreach ($x in ("$($DepartmentOwners[$dep])" -split '[|;,]')) { if ("$x".Trim()) { $names.Add("$x".Trim().ToLowerInvariant()) } } }
-    if (-not $NoRowNames) { foreach ($x in ((Get-PimRevauditRowValue $AdminRow @('ManagerEmail')) -split '[|;,]')) { if ("$x".Trim()) { $names.Add("$x".Trim().ToLowerInvariant()) } } }
+    foreach ($x in ((Get-PimRevauditRowValue $AdminRow @('ManagerEmail')) -split '[|;,]')) { if ("$x".Trim()) { $names.Add("$x".Trim().ToLowerInvariant()) } }
     return ($names -contains $me)
 }
 

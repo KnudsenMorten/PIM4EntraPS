@@ -82,20 +82,6 @@ CREATE TABLE pim.CentralAdmins (
 IF COL_LENGTH('platform.Tenants', 'Tags') IS NULL
     ALTER TABLE platform.Tenants ADD Tags NVARCHAR(400) NULL;
 
--- R4-05 (review round 1; Invardia ruling: one signed bundle PER TENANT): the tenant's own bundle is published at
--- <container>/tenant-<BundleId>.json. BundleId is 64 hex characters of randomness (SHA-256 over two NEWIDs, 244 random bits;
--- NEWID is allowed in a default and evaluated per row), generated HERE for every row -- existing rows get theirs through WITH VALUES, new rows through
--- the default -- and NEVER derived from the tenant id. The container allows anonymous blob reads but no listing, so the
--- address is the boundary between tenants; trust stays the bundle's RSA signature (no SAS, no rotating credential).
-IF COL_LENGTH('platform.Tenants', 'BundleId') IS NULL
-    ALTER TABLE platform.Tenants ADD BundleId NVARCHAR(64) NULL
-        CONSTRAINT DF_Tenants_BundleId DEFAULT (LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CAST(NEWID() AS VARBINARY(16)) + CAST(NEWID() AS VARBINARY(16))), 2))) WITH VALUES;
-GO
-IF COL_LENGTH('platform.Tenants', 'BundleId') IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_Tenants_BundleId' AND object_id = OBJECT_ID('platform.Tenants'))
-    CREATE UNIQUE INDEX UX_Tenants_BundleId ON platform.Tenants (BundleId) WHERE BundleId IS NOT NULL;
-GO
-
 -- schema upgrade for pre-existing installs (idempotent)
 IF COL_LENGTH('pim.CentralAdmins', 'FirstName') IS NULL
     ALTER TABLE pim.CentralAdmins ADD FirstName NVARCHAR(100) NULL, LastName NVARCHAR(100) NULL, Initials NVARCHAR(10) NULL, UsageLocation CHAR(2) NULL;

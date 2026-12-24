@@ -50,8 +50,6 @@ function Get-PimSqlAccessCatalog {
             & $g @('INSERT', 'UPDATE') 'platform.Tenants'      # /api/msp/tenants (PIM-MspBuild)
             & $g $crud 'SCHEMA::pimdemo'                         # demo mode only (PIM-DemoData)
             & $g @('EXECUTE') 'pim.usp_RefreshStatistics'         # framework 12.27 SQL-STATS: after the Manager's tenant-list refresh (EXECUTE only, never ALTER)
-            & $g @('EXECUTE') 'pim.usp_AccessGrantSet'            # DATA-PIM-001: the ONLY writer of pim.AccessGrant (Settings > Manager access); SELECT comes with SCHEMA::pim
-            & $g @('EXECUTE') 'pim.usp_SettingSet'                 # DATA-IN-SQL-1 2b (DATA-PIM-003/004): Settings > Protection writes the governed settings (EXECUTE only)
         )
         pim_engine = @(
             & $g $crud 'SCHEMA::pim'
@@ -64,8 +62,6 @@ function Get-PimSqlAccessCatalog {
             & $g $crud 'SCHEMA::pim'
             & $g @('SELECT', 'INSERT', 'UPDATE') 'SCHEMA::platform'   # Initialize-PimSqlStore ring-order migration
             & $g @('EXECUTE') 'pim.usp_AccessFacts'               # SETUPSTEPS-TRUTH (a): UpdateState.sqlAccess run2
-            & $g @('EXECUTE') 'pim.usp_AccessGrantSet'            # DATA-PIM-001: the access migration (step 0-ag) writes through the one procedure
-            & $g @('EXECUTE') 'pim.usp_SettingSet'                 # DATA-IN-SQL-1 point 3: the one-time import of an environment value (EXECUTE only)
         )
         pim_asbuilt = @(
             & $g @('SELECT') 'pim.vw_AsBuiltSettings'             # ASBUILT-NO-UPLOAD: the ONLY grant -- the job never reads the install key

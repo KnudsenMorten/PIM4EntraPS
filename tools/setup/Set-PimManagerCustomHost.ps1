@@ -49,25 +49,8 @@
   # remove the custom name again (prints the DNS record to delete)
   .\Set-PimManagerCustomHost.ps1 -SubscriptionId <sub> -TenantId <tenant> -ResourceGroup <pim-rg> -HostName pim-manager.corp.local -Remove
 
-.NOTES
-    PERMISSIONS AND CHANGES (from Set-PimManagerCustomHost.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Set-PimManagerCustomHost/)
-    The person running it needs:
-      - Contributor [azureRbac, the PIM resource group] -- Adds (or with -Remove removes) the host name and the certificate on the Manager container app and its environment, and sets PIM_MANAGER_HOSTNAMES (a new revision).
-      - Private DNS Zone Contributor [azureRbac, -PrivateDnsResourceGroup (default: the PIM resource group); only for a private environment with -Dns Auto / PrivateDnsZone] -- Lists the private DNS zones there, writes the A record into the EXISTING zone the name belongs to and links it to the -LinkVnetIds networks that are not linked yet. PIM never creates a zone.
-      - Network Contributor [azureRbac, each virtual network in -LinkVnetIds (only when a link is created)] -- Linking a private DNS zone to a virtual network needs join rights on that network.
-      - Key Vault Secrets User [azureRbac, the Key Vault named by -KeyVaultName (only with a Key Vault certificate)] -- Reads the certificate (its secret half: a PFX, or PEM that is converted to PFX in memory) straight into the upload; it is never written to disk.
-      - Application Administrator (or owner of the Manager's sign-in app registration) [entraRole, the Manager's Easy Auth app registration (skipped with -SkipEasyAuth)] -- Adds (or with -Remove removes) https://<name>/.auth/login/aad/callback in its reply URLs.
-    What it creates, changes or grants:
-      - update custom domain <name> (hostname add), then bound to its certificate (SNI); -Remove takes it off (Manager container app (ingress)) @ the Manager app only; the other names and the app's secrets are kept -- The point of the script: the Manager answers on the new name. Undo: Run the script again with -Remove (or remove the custom domain in the Azure portal > Container App > Custom domains).
-      - create a managed certificate (public environment) or an uploaded certificate from Key Vault (PFX or PEM) / PFX file (private environment), named after the host name (Container Apps environment) @ the PIM Container Apps environment -- The name needs a certificate; a private environment cannot validate a free managed one. Undo: -Remove deletes it when nothing else uses it (or delete it from the environment after removing the custom domain).
-      - create the A record <name> -> the environment's static IP in the EXISTING zone the name belongs to (the longest private zone the name ends with, or -DnsZone), and a link to each -LinkVnetIds network not linked to that zone yet. No zone is created: when none exists, the zone, record and links to create are printed (Private DNS (private environment)) @ -PrivateDnsResourceGroup -- So clients in those networks resolve the name. The record is read before it is written. Undo: Delete the A record (and the links if nothing else uses them). -Remove prints the record to delete; it deletes no DNS.
-      - update PIM_MANAGER_HOSTNAMES (the name appended once; -Remove takes it out) -- a new revision (Manager container app (environment variables)) @ the Manager app -- The Manager knows the custom name. Mail links (the ManagerUrl setting) switch to it on the next signed-in Manager page only when ManagerUrl is empty or was auto-recorded as the generated address; a ManagerUrl set in Settings is never overwritten. Undo: Run the script with -Remove (or remove the name from PIM_MANAGER_HOSTNAMES).
-      - update the Manager's sign-in app registration: reply URL https://<name>/.auth/login/aad/callback (Microsoft Entra ID) @ that one app registration -- Sign-in on the new name returns to the Manager. Undo: Run the script with -Remove (or remove the reply URL from the app registration).
-    -WhatIf: Reads the Manager app and its environment (and the private DNS zones), prints the plan (certificate type, DNS mode and every DNS record), then 'What if: Performing the operation "custom host name <name>" on target "ca-pim-manager"' and 'preview only -- nothing was changed'. Nothing is written. With -Remove the removal is previewed the same way.
-    Undo: Run the script again with -Remove: it removes the custom domain from the Manager app, deletes its certificate from the environment (when unused), removes the name from PIM_MANAGER_HOSTNAMES and the reply URL from the sign-in app registration, and prints the DNS record for you to delete.
-
 .LINK
-    https://invardia.com/docs/pim/scripts/Set-PimManagerCustomHost/
+  https://invardia.com/docs/pim/scripts/Set-PimManagerCustomHost/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(

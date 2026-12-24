@@ -719,23 +719,17 @@ function Test-PimMakeEligibleOwnActive {
 function Save-PimMakeEligibleActionState {
     <#
       Self-review 3.1.103 point 13: what the queue's -SaveState does -- writes -State into THIS entry's payload as meState
-      (pim.ChangeQueue, only while the drain holds it: Status 'applying'). -Exec: TEST seam param($cs, $sql, $params) (default
-      Invoke-PimSqlNonQuery). N2/N5 (3.1.103 review nits, fixed 3.1.104): a record that is NOT written THROWS -- no store, no or a
-      bad entry id, no state, no SQL writer, or no row changed (the entry is not 'applying') -- so the caller's D1 guard keeps the
-      standing access (retried) instead of removing it unrecorded. Before, these cases returned $false and the removal went on.
+      (pim.ChangeQueue, only while the drain holds it: Status 'applying'). Nothing is written (returns $false) without a store,
+      an entry id or the SQL writer. -Exec: TEST seam param($cs, $sql, $params) (default Invoke-PimSqlNonQuery).
     #>
     param([string]$ConnectionString = '', [string]$EntryId = '', [AllowNull()][object]$State, [scriptblock]$Exec = $null)
     $cs = "$ConnectionString".Trim(); $gid = [guid]::Empty
-    if (-not $cs) { throw 'the change could not be recorded: no store connection' }
-    if ($null -eq $State) { throw 'the change could not be recorded: no state to record' }
-    if (-not [guid]::TryParse("$EntryId".Trim(), [ref]$gid)) { throw "the change could not be recorded: the queue entry id '$EntryId' is not valid" }
+    if (-not $cs -or $null -eq $State -or -not [guid]::TryParse("$EntryId".Trim(), [ref]$gid)) { return $false }
     $sql = "UPDATE pim.ChangeQueue SET Payload = JSON_MODIFY(Payload, '$.meState', JSON_QUERY(@j)) WHERE Id = @id AND Status = 'applying' AND ISJSON(Payload) = 1;"
     $prm = @{ id = $gid; j = (ConvertTo-Json -InputObject $State -Compress -Depth 4) }
-    if ($Exec) { $n = & $Exec $cs $sql $prm }
-    elseif (-not (Get-Command Invoke-PimSqlNonQuery -ErrorAction SilentlyContinue)) { throw 'the change could not be recorded: no SQL writer in this process' }
-    else { $n = Invoke-PimSqlNonQuery -ConnectionString $cs -Sql $sql -Parameters $prm }
-    # a row count that says 0 = the entry is not this drain's 'applying' one (or its payload is no JSON): nothing was recorded
-    if ($null -ne $n -and "$(@($n)[-1])" -match '^\d+$' -and [int]"$(@($n)[-1])" -eq 0) { throw 'the change could not be recorded: the queue entry is not being applied (no row changed)' }
+    if ($Exec) { [void](& $Exec $cs $sql $prm); return $true }
+    if (-not (Get-Command Invoke-PimSqlNonQuery -ErrorAction SilentlyContinue)) { return $false }
+    [void](Invoke-PimSqlNonQuery -ConnectionString $cs -Sql $sql -Parameters $prm)
     return $true
 }
 

@@ -87,7 +87,6 @@ deployment is a supported choice) and no credentials lying around.
 - **A smaller engine for smaller tenants.** ✅ 2026-12-18 (3.1) — Smaller tenants run the engine at 1 vCPU and 2 GiB, which lowers the Azure cost; larger tenants keep the bigger size.
 - **Versions shown with three parts.** ✅ 2026-12-18 (3.1) — Versions in PIM Manager are shown with three parts everywhere you read them.
 - **The Invardia support link.** ✅ 2026-11-10 (3.0) — The connection to Invardia is called the "Invardia support link" everywhere, and a single failed delivery no longer mails you a warning.
-- **The Updates page shows Microsoft's security updates.** ✅ 2026-12-19 (3.1) — The Updates page shows whether the job that installs Microsoft's security updates is set up, when it last ran and how it ended, with the reason below it when something is wrong. If reports to Invardia are switched on, the job reports its own result; it reads your setting at every run and sends nothing when reports are off.
 
 ## 2. Containers
 - **One image, many roles.** A single configurable engine image runs as manager,
@@ -233,13 +232,10 @@ deployment is a supported choice) and no credentials lying around.
 - **Invardia support can update one installation at once.** ✅ 2026-11-30 (3.1) — When a case needs it, Invardia
   can ask one installation to update at once. Its updater uses the same checks as every update, installs only the version
   your ring approves and starts a full engine run. Normally it waits for running PIM jobs to end and respects a hold.
-  When Invardia's management orders it, with a recorded reason, an urgent update goes first and past a hold, but it
-  never stops a running PIM job: it waits a few minutes for it to end, and if a job is still running then, nothing is
-  updated (`NOT updated: <job> still running`) and the next 15-minute check tries again. A running job is never stopped
-  by any update; a job on the older version finishes on its own and the next run uses the new one (*changed 2026-12-23,
-  3.1*). For an urgent update: when Pro updates from Invardia or
+  Only when Invardia's management orders it, with a recorded reason, does an urgent update stop the running PIM jobs
+  first (checking that they stopped) and go past a hold. For an urgent update: when Pro updates from Invardia or
   Scheduled jobs is off, or the updater job is disabled, nothing updates and Invardia is told at once. Invardia sees the
-  update as started only after the running jobs have ended (*changed 2026-11-30, 3.1*).
+  update as started only after the running jobs have stopped (*changed 2026-11-30, 3.1*).
 - **Give your Invardia support access, and take it back.** ✅ 2026-10-04 — One command gives your Invardia Support
   app its own read-only user in the PIM database. At the troubleshoot level that is all; at the setup level (it may
   repair and upgrade) it also becomes database admin in the PIM database itself while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). The app is never made a member of the database admin
@@ -860,7 +856,6 @@ deployment is a supported choice) and no credentials lying around.
 - **Findings stay when a source is off.** ✅ 2026-12-15 (3.1) When you switch off a source, its earlier findings in drift and coverage stay listed as not known. They are not shown as fixed just because the source is off.
 - **Switched-off sources are not shown as fixed.** ✅ 2026-12-15 (3.1) — Findings from a source you switched off are kept as "not known" instead of being shown as fixed.
 - **Overview and Discovery agree.** ✅ 2026-11-12 (3.1) — The gap numbers on the Overview now match the Discovery & gaps page.
-- **Microsoft's PIM-only mode per Azure subscription.** ✅ 2026-12-20 (3.1) — PIM Manager reads once a day whether Microsoft's PIM-only mode is on for each Azure subscription it manages and shows it on Discovery and gaps. Home warns you when Deny would refuse a right the engine still needs there. PIM Manager only reads it.
 
 ## 9. Auth / Identity
 - **The web portal never reads your directory.** ✅ 2026-11-16 — The internet-facing PIM Manager portal makes no
@@ -1005,8 +1000,7 @@ deployment is a supported choice) and no credentials lying around.
   never stops or rolls back an update. `PIM_WEB_TRIM=off` on the update job switches it off.
 - **No stored client secrets.** ✅ 2026-12-12 (3.1) PIM Manager's services sign in with certificates or managed identities. The runtime refuses a client secret.
 - **One sign-in, one change.** ✅ 2026-12-13 (3.1) When signed requests are enforced, each change needs its own sign-in token. A token that was already used for another change is refused: the attempt is recorded, not run. Reading is unaffected.
-- **A clear message when there is no SuperAdmin.** ✅ 2026-12-18 (3.1) — When nobody is SuperAdmin, every page says so and explains what to do. When the installation names SuperAdmins that PIM Manager cannot find in your directory, the notice names the setting to check on the PIM Manager container app; each name must be the person's full sign-in name.
-- **Support adds a person only after your approval.** ✅ 2026-12-18 (3.1) — When Invardia support asks to add a person to PIM Manager or raise a role, a SuperAdmin of your installation approves it first by default, and your SuperAdmins and alert recipients get a mail with the ticket number. The request is checked again when it is approved and again just before it is applied. Support never removes anybody and never lowers a role.
+- **A clear message when there is no SuperAdmin.** ✅ 2026-12-18 (3.1) — When nobody is SuperAdmin, the page says so and explains what to do.
 - **Support access extensions are audited.** ✅ 2026-12-18 (3.1) — An extension of support access is recorded in the audit log with its reason.
 - **An unreadable sign-in proof setting is never "off".** ✅ 2026-12-18 (3.1) — A sign-in proof setting that cannot be read holds changes and tells admins to contact support; it is never treated as off.
 - **Changes to the sign-in proof setting are noticed.** ✅ 2026-12-18 (3.1) — PIM Manager notices when its sign-in proof setting is changed outside PIM Manager, records it and alerts once.
@@ -1084,8 +1078,6 @@ deployment is a supported choice) and no credentials lying around.
 - **A membership added outside PIM is shown as what it is.** ✅ 2026-12-05 (3.1) A group membership that was added outside PIM is shown as its own state, instead of a repeated alarm.
 - **A delegation is removed once.** ✅ 2026-10-28 (3.0) — Removing the same delegation twice no longer queues it twice; the page shows "already queued".
 - **A tag in use is refused.** ✅ by 2026-12-19 (3.1) — Creating a definition with a tag that is already in use is refused with a clear fix hint; existing duplicates are shown as a warning.
-- **Make standing access eligible, many at once.** ✅ 2026-12-20 (3.1, Pro) — On Delegation overview a SuperAdmin can make many standing role assignments eligible at once, after a preview. Above your bulk limit (five unless you changed it), a second SuperAdmin must approve. Each row can be undone for 30 days.
-- **Custom extensions on Policy templates.** ✅ 2026-12-20 (3.1) — The Policy templates page lists Microsoft PIM's custom extensions and the role and group settings that use them. PIM Manager only reads them.
 
 ## 11. GUI / Manager
 
@@ -2717,10 +2709,6 @@ On top of the free edition, a Pro licence adds:
   report is off until you switch it on);
 - the **access request API** — a ticketing system such as ServiceNow switches a disabled admin account on for a set
   time, reads the request's status or cancels it, and PIM switches the account off again when the time is up;
-- the **consultant company review** — external companies confirm their consultants on a cadence; a consultant who left
-  is disabled, and removing the access waits for an internal approver;
-- the **access request portal** — a disabled admin signs in with a one-time PIN and asks for the account to be switched
-  on for a set time, approved automatically or by the department; it needs the public portal deployed;
 - the **AI assistant connection** — an AI assistant reads every view of the portal and does routine work under the
   person's own role; closed on every installation (it answers "not found") until it is opened for your installation
   through Invardia support, and then a SuperAdmin switches it on under **Settings > Features**;

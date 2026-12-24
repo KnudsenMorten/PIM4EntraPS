@@ -57,17 +57,6 @@
     # ...and for real
     .\Copy-PimSettings.ps1 -Name NamingConventions ... -Apply
 
-.NOTES
-    PERMISSIONS AND CHANGES (from Copy-PimSettings.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Copy-PimSettings/)
-    The person running it needs:
-      - Source store reader (application with a certificate, member of the source SQL admin group) [other, the source environment's SQL database (pim.Settings)] -- Reads the setting from the source store. The identity is given with -FromClientId / -FromCertThumbprint and its certificate must be in the local machine certificate store.
-      - Target store writer (application with a certificate, member of the target SQL admin group) [other, the target environment's SQL database (pim.Settings)] -- Reads the target's current value and, with -Apply, writes the new one. Given with -ToClientId / -ToCertThumbprint.
-    What it creates, changes or grants:
-      - update pim.Settings row for each -Name (one JSON document per setting) (Target environment SQL database) @ the target environment only -- The point of the script: the target gets the source's value (with -MergeKeys, the source's top-level keys plus the keys only the target has). Undo: Run the script again with -From and -To swapped, or import the TARGET-BEFORE backup file it wrote.
-      - create <Name>-SOURCE-<time>.json and <Name>-TARGET-BEFORE-<time>.json backups in -BackupDir (default: <temp>\pim-settings-copy) (Local temp folder) @ this computer -- The target's value before any change, so it can be restored; taken on every run, also a dry run. Undo: Delete the backup files.
-    -WhatIf: Reads both stores, prints the source and target values and 'What if: Performing the operation "overwrite with the source value" on target "pim.Settings['<Name>'] in <server>/<database> (tenant <id>)"'. Nothing is written to either store; a backup in the temp folder is still taken, a backup elsewhere is only announced.
-    Undo: Run the same command with the From and To values swapped (it restores the previous environment's value), or write back the TARGET-BEFORE backup file. The local backups can be deleted.
-
 .LINK
     https://invardia.com/docs/pim/scripts/Copy-PimSettings/
 #>

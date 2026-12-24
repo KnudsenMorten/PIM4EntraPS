@@ -80,17 +80,17 @@ function Get-PimGuardLimitCatalog {
 
 function Get-PimGuardLimitKnob {
     <#
-      PURE. LITERAL. The SERVER SETTING that may LOWER a guard's limit ($global:<name>, then -- when store = $true -- the
-      governed settings table pim.Setting, DATA-PIM-003; never the process environment), or $null when the guard has none (CODE REVIEW 2, owner decision 59: "Show it, keep 0
+      PURE. LITERAL. The SERVER SETTING that may LOWER a guard's limit in one process ($global:<name>, then the process
+      environment when env = $true), or $null when the guard has none (CODE REVIEW 2, owner decision 59: "Show it, keep 0
       possible" -- a server setting only lowers a limit, 0 stops every one, and the Guards page shows the EFFECTIVE number
       and why). Nothing here can raise a limit.
     #>
     param([string]$GuardId)
     switch ("$GuardId".Trim().ToLowerInvariant()) {
-        'engine.remove-budget'   { return @{ name = 'PIM_RemoveMaxCount'; store = $true } }
-        'engine.disable-guard'   { return @{ name = 'PIM_DisableMaxCount'; store = $true } }
-        'manager.commit-removal' { return @{ name = 'PIM_CommitMaxRemoveAbs'; store = $false } }
-        'manager.bulk-revoke'    { return @{ name = 'PIM_RevokeApprovalThreshold'; store = $false } }
+        'engine.remove-budget'   { return @{ name = 'PIM_RemoveMaxCount'; env = $true } }
+        'engine.disable-guard'   { return @{ name = 'PIM_DisableMaxCount'; env = $true } }
+        'manager.commit-removal' { return @{ name = 'PIM_CommitMaxRemoveAbs'; env = $false } }
+        'manager.bulk-revoke'    { return @{ name = 'PIM_RevokeApprovalThreshold'; env = $false } }
     }
     return $null
 }
@@ -114,9 +114,9 @@ function Get-PimGuardEffectiveLimit {
     if (-not $k) { return (Add-PimGuardStrictToEffective -Effective $o) }
     $o.knob = "$($k.name)"
     $v = Get-Variable -Name $k.name -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-    # The store value is read by the ONE knob reader of the engine (Get-PimSafetyKnob, PIM-DisableGuard.ps1: $global:, then
-    # pim.Setting) -- never here, and nothing reads an environment variable for it (H34; DATA-PIM-003).
-    if (($null -eq $v -or "$v".Trim() -eq '') -and $k.store -and (Get-Command Get-PimSafetyKnob -ErrorAction SilentlyContinue)) { $v = Get-PimSafetyKnob -Name "$($k.name)" }
+    # The process environment is read by the ONE knob reader of the engine (Get-PimSafetyKnob, PIM-DisableGuard.ps1) -- never
+    # here: this file decides limits and approvals, and nothing in it reads an environment variable (H34).
+    if (($null -eq $v -or "$v".Trim() -eq '') -and $k.env -and (Get-Command Get-PimSafetyKnob -ErrorAction SilentlyContinue)) { $v = Get-PimSafetyKnob -Name "$($k.name)" }
     if ($null -eq $v -or "$v".Trim() -eq '') { return (Add-PimGuardStrictToEffective -Effective $o) }
     $o.knobValue = "$v".Trim()
     $n = 0

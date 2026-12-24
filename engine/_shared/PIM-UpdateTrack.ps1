@@ -52,9 +52,6 @@ $script:PimUpdateTrackDefaultBase = 'https://invardia.com'
 $script:PimUpdateTrackTries = 3
 $script:PimUpdateTrackWaitMinMs = 8000
 $script:PimUpdateTrackWaitMaxMs = 20000
-# UPDATE-TRACK-RETRY-AFTER-1: a Retry-After the answer sends is waited FIRST (in place of the random wait); all waits of one
-# post together stay within this budget -- a Retry-After that would go past it is not waited and the post stops trying.
-$script:PimUpdateTrackWaitBudgetMs = 60000
 # LATE END: the setting that keeps an end not yet taken; Invardia keeps an open run's end UPDATE_END_MAX_DAYS = 7 days
 $script:PimUpdateTrackPendingEndSetting = 'UpdateTrackPendingEnd'
 $script:PimUpdateTrackLateEndMaxDays = 7
@@ -137,47 +134,16 @@ function Get-PimUpdateTrackErrorClass {
     return "pim-update.$s"
 }
 
-function ConvertFrom-PimUpdateTrackRetryAfter {
-    <# PURE. UPDATE-TRACK-RETRY-AFTER-1: a Retry-After value -- whole seconds or an HTTP date -- -> the milliseconds to wait
-       (a date in the past = 0), or -1 when there is none or it cannot be read (then the random wait applies). #>
-    param([AllowNull()][object]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
-    $v = "$Value".Trim(); if (-not $v) { return [long]-1 }
-    $sec = [long]0
-    if ([long]::TryParse($v, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$sec)) {
-        if ($sec -gt 86400) { $sec = 86400 }
-        return [long]($sec * 1000)
-    }
-    if ($v -notmatch '[A-Za-z]' -or $v -notmatch '\d{4}') { return [long]-1 }
-    $d = [datetimeoffset]::MinValue
-    if ([datetimeoffset]::TryParse($v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) {
-        $ms = ($d.UtcDateTime - $NowUtc.ToUniversalTime()).TotalMilliseconds
-        if ($ms -lt 0) { $ms = 0 }; if ($ms -gt 86400000) { $ms = 86400000 }
-        return [long]$ms
-    }
-    return [long]-1
-}
-
 function Invoke-PimUpdateTrackHttp {
-    <# The real HTTP seam: param($Method, $Url, $Headers, $BodyJson) -> @{ status; body; retryAfter }. 15 s, no retry; a
-       non-2xx is a status. retryAfter = the answer's Retry-After as sent (seconds or an HTTP date), '' when none. #>
+    <# The real HTTP seam: param($Method, $Url, $Headers, $BodyJson) -> @{ status; body }. 15 s, no retry; a non-2xx is a status. #>
     param([string]$Method, [string]$Url, [hashtable]$Headers, [string]$BodyJson)
     try {
         $r = Invoke-WebRequest -Method $Method -Uri $Url -Headers $Headers -Body $BodyJson -ContentType 'application/json; charset=utf-8' -TimeoutSec 15 -UseBasicParsing -ErrorAction Stop
         $b = $null; if ("$($r.Content)".Trim()) { try { $b = "$($r.Content)" | ConvertFrom-Json } catch { } }
-        $ra = ''; try { $ra = "$(@($r.Headers['Retry-After'])[0])" } catch { $ra = '' }
-        return @{ status = [int]$r.StatusCode; body = $b; retryAfter = $ra }
+        return @{ status = [int]$r.StatusCode; body = $b }
     } catch {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { }
-        $ra = ''
-        try {
-            $resp = $_.Exception.Response
-            if ($resp -and $resp.Headers -and ($resp.Headers.PSObject.Properties['RetryAfter'])) {
-                $h = $resp.Headers.RetryAfter
-                if ($h -and $null -ne $h.Delta) { $ra = "$([long]$h.Delta.TotalSeconds)" }
-                elseif ($h -and $null -ne $h.Date) { $ra = $h.Date.UtcDateTime.ToString('r', [Globalization.CultureInfo]::InvariantCulture) }
-            } elseif ($resp -and $resp.Headers) { $ra = "$($resp.Headers['Retry-After'])" }
-        } catch { $ra = '' }
-        return @{ status = $code; body = $null; error = "$($_.Exception.Message)"; retryAfter = $ra }
+        return @{ status = $code; body = $null; error = "$($_.Exception.Message)" }
     }
 }
 
@@ -191,36 +157,23 @@ function Invoke-PimUpdateTrackPost {
     <#
       STAGE RULE: one POST, tried up to 3 times over about a minute (a random wait of 8-20 s between two tries) while there is
       no answer (Test-PimUpdateTrackRetryable). Returns @{ status; body; error; tries }. Never throws. -Once = a single try.
-      UPDATE-TRACK-RETRY-AFTER-1: when the answer sends Retry-After, THAT is the wait (not the random one); the waits of one post
-      stay within PimUpdateTrackWaitBudgetMs -- a wait that would go past the budget is not waited, and the post stops there.
     #>
     param([Parameter(Mandatory)][object]$Track, [string]$Url, [hashtable]$Headers, [string]$BodyJson, [switch]$Once)
     # A literal floor when the script-level values are empty (loaded in a child scope): 3 tries, 8-20 s.
     $tries = 0; try { $tries = [int]$script:PimUpdateTrackTries } catch { $tries = 0 }; if ($tries -lt 1) { $tries = 3 }
     $wMin = 0; try { $wMin = [int]$script:PimUpdateTrackWaitMinMs } catch { $wMin = 0 }; if ($wMin -lt 1) { $wMin = 8000 }
     $wMax = 0; try { $wMax = [int]$script:PimUpdateTrackWaitMaxMs } catch { $wMax = 0 }; if ($wMax -lt $wMin) { $wMax = 20000 }; if ($wMax -lt $wMin) { $wMax = $wMin }
-    $budget = 0; try { $budget = [long]$script:PimUpdateTrackWaitBudgetMs } catch { $budget = 0 }; if ($budget -lt 1) { $budget = 60000 }
     $max = $(if ($Once) { 1 } else { $tries })
-    $r = $null; $st = 0; $n = 0; $waited = [long]0
+    $r = $null; $st = 0; $n = 0
     while ($n -lt $max) {
         $n++
         try { $r = & $Track.http 'POST' $Url $Headers $BodyJson } catch { $r = @{ status = 0; error = "$($_.Exception.Message)" } }
         $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
         if (-not (Test-PimUpdateTrackRetryable -Status $st)) { break }
         if ($n -lt $max) {
-            $ms = [long]$wMin
-            $raMs = [long]-1
-            try {
-                $raRaw = $(if ($r -is [System.Collections.IDictionary]) { $r['retryAfter'] } elseif ($r) { $r.retryAfter } else { $null })
-                $trackRetryNowUtc = [datetime]::UtcNow;   # a name no seam uses: a seam scriptblock reads by dynamic scope
-                try { if ($Track.clock) { $trackRetryNowUtc = ([datetime](& $Track.clock)).ToUniversalTime() } } catch { }
-                $raMs = [long](ConvertFrom-PimUpdateTrackRetryAfter -Value $raRaw -NowUtc $trackRetryNowUtc)
-            } catch { $raMs = [long]-1 }
-            if ($raMs -ge 0) { $ms = $raMs }
-            else { try { $ms = [long](& $Track.random $wMin $wMax) } catch { } }
-            if (($waited + $ms) -gt $budget) { break }
-            $waited += $ms
-            try { & $Track.sleep ([int]$ms) } catch { }
+            $ms = $wMin
+            try { $ms = [int](& $Track.random $wMin $wMax) } catch { }
+            try { & $Track.sleep $ms } catch { }
         }
     }
     $body = $null; $err = ''

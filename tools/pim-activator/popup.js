@@ -44,8 +44,7 @@ const KNOWN_BAD_LEGACY_CLIENTIDS = []
 // Pure config helpers (bulk-activate confirm threshold resolution + bounds).
 // Kept in a separate, DOM/chrome-free module so they are unit-testable under
 // Node; the render path is unchanged.
-import { resolveBulkActivateConfirmThreshold, BULK_ACTIVATE_CONFIRM_THRESHOLD_DEFAULT, resolveAutoActivateMaxFromRead, selectAutoActivateTargets, canTickAutoActivateNow, pickAutoActivateCandidates, tickedGroupIdsNotListed, countAutoActivateInUse, graphRetryDelayMs, GRAPH_RETRY_MAX, classifyActivationAnswer, activationAnswerText, isApprovalPendingStatus, APPROVAL_PENDING_TEXT, isActivationFailedStatus, activationFailedText, normalizeEndTime, effectiveEndTime, capHoursToEndTime, markEndedToday, isEndedToday, pruneEndedMarkers, AUTO_ACTIVATE_ENDED_TEXT } from './popup-config.js'
-import { deactivationFailure } from './popup-config.js'   // the deactivate answer is checked, not only its HTTP status
+import { resolveBulkActivateConfirmThreshold, BULK_ACTIVATE_CONFIRM_THRESHOLD_DEFAULT, resolveAutoActivateMaxFromRead, selectAutoActivateTargets, canTickAutoActivateNow, pickAutoActivateCandidates, tickedGroupIdsNotListed, countAutoActivateInUse, graphRetryDelayMs, GRAPH_RETRY_MAX, classifyActivationAnswer, activationAnswerText, isApprovalPendingStatus, APPROVAL_PENDING_TEXT, normalizeEndTime, effectiveEndTime, capHoursToEndTime, markEndedToday, isEndedToday, pruneEndedMarkers, AUTO_ACTIVATE_ENDED_TEXT } from './popup-config.js'
 
 // Network resilience primitives (timeout + watchdog). Kept in a separate
 // DOM/chrome-free module so they are unit-testable under Node. A bare fetch()
@@ -3724,20 +3723,14 @@ function renderOneMyAccessRow(r) {
         const fresh = await acquireGraphToken({ interactive: false })
         const tk = fresh?.accessToken
         if (!tk) throw new Error('Not signed in')
-        // A 2xx answer can still carry a Failed / Denied / Canceled request: check the answer before saying "Deactivated".
-        let deactAnswer = null
         if (r.kind === 'entraDirect') {
-          deactAnswer = await deactivateDirectEntraRole(tk, r.roleDefinitionId, r.directoryScopeId, 'User-initiated deactivation from PIM Activator')
+          await deactivateDirectEntraRole(tk, r.roleDefinitionId, r.directoryScopeId, 'User-initiated deactivation from PIM Activator')
         } else if (r.kind === 'azureDirect') {
           const arm = await getArmToken().catch(() => null)
           if (!arm) throw new Error('Azure RBAC deactivate needs an ARM token; re-sign in.')
-          deactAnswer = await deactivateDirectAzureRbac(arm, r.armScope, r.roleDefinitionId, r.principalId, 'User-initiated deactivation from PIM Activator')
+          await deactivateDirectAzureRbac(arm, r.armScope, r.roleDefinitionId, r.principalId, 'User-initiated deactivation from PIM Activator')
         } else {
-          deactAnswer = await deactivateGroup(tk, r.groupId, 'User-initiated deactivation from PIM Activator')
-        }
-        const deactFail = deactivationFailure(deactAnswer)
-        if (deactFail) throw new Error(deactFail)
-        if (r.kind !== 'entraDirect' && r.kind !== 'azureDirect') {
+          await deactivateGroup(tk, r.groupId, 'User-initiated deactivation from PIM Activator')
           await rememberManualEnd(r.groupId)   // ACT-REAUTO: not auto-activated again until tomorrow
         }
         logDiag('Deactivated: ' + (r.displayName || r.groupName || r.groupId || r.rowKey || '(row)'))
@@ -4176,10 +4169,7 @@ function render() {
           if (!tok) { if (st) st.textContent = 'Sign in first, then tick auto.'; return }
           const resp = await activateGroup(tok, r.groupId, just, dur)
           autoActivateAttempted.add(r.groupId)   // the sweep knows it (no second try)
-          if (isActivationFailedStatus(resp && resp.status)) {
-            // R2-08: Microsoft answered Denied / Failed / Canceled -- nothing was activated: say so, no watch, not 'started'
-            if (st) st.textContent = activationFailedText(resp.status)
-          } else if (isApprovalPendingStatus(resp && resp.status)) {
+          if (isApprovalPendingStatus(resp && resp.status)) {
             // requires approval: nothing is provisioned yet -- say so; NO propagation watch (it would run 20 min for nothing)
             autoActivateAwaitingApproval.add(r.groupId)
             if (st) st.textContent = APPROVAL_PENDING_TEXT
@@ -4605,8 +4595,6 @@ async function runAutoActivationsOnce(token) {
     onGraphThrottle = (s, n) => { try { setActivatingBanner(`Microsoft is throttling -- retrying ${r.displayName || 'the group'} in ${s} s (${n}/${GRAPH_RETRY_MAX})...`) } catch (_) {} }
     try {
       const resp = await activateGroup(token, r.groupId, just, dur)
-      // R2-08: Microsoft answered Denied / Failed / Canceled -- a failure: not counted, not started, not watched
-      if (isActivationFailedStatus(resp && resp.status)) { console.warn('[PIM Activator] auto-activate failed for', r.displayName || r.groupId, 'status ' + resp.status); continue }
       done++
       // WATCH ONLY WHAT WAS PROVISIONED: a request waiting for approval never lands, so watching it ran 20 min and ended
       // "Still not propagated" (operator screenshot 2026-09-30)
@@ -5093,19 +5081,14 @@ async function loaded(token) {
           const fresh = await acquireGraphToken({ interactive: false })
           const tk = fresh?.accessToken
           if (!tk) throw new Error('Not signed in')
-          let bulkAnswer = null
           if (r.kind === 'entraDirect') {
-            bulkAnswer = await deactivateDirectEntraRole(tk, r.roleDefinitionId, r.directoryScopeId, 'User-initiated bulk deactivation from PIM Activator')
+            await deactivateDirectEntraRole(tk, r.roleDefinitionId, r.directoryScopeId, 'User-initiated bulk deactivation from PIM Activator')
           } else if (r.kind === 'azureDirect') {
             const arm = await getArmToken().catch(() => null)
             if (!arm) throw new Error('Azure RBAC deactivate needs an ARM token')
-            bulkAnswer = await deactivateDirectAzureRbac(arm, r.armScope, r.roleDefinitionId, r.principalId, 'User-initiated bulk deactivation from PIM Activator')
+            await deactivateDirectAzureRbac(arm, r.armScope, r.roleDefinitionId, r.principalId, 'User-initiated bulk deactivation from PIM Activator')
           } else {
-            bulkAnswer = await deactivateGroup(tk, r.groupId, 'User-initiated bulk deactivation from PIM Activator')
-          }
-          const bulkFail = deactivationFailure(bulkAnswer)   // a Failed / Denied / Canceled answer is counted as failed
-          if (bulkFail) throw new Error(bulkFail)
-          if (r.kind !== 'entraDirect' && r.kind !== 'azureDirect') {
+            await deactivateGroup(tk, r.groupId, 'User-initiated bulk deactivation from PIM Activator')
             await rememberManualEnd(r.groupId)   // ACT-REAUTO: not auto-activated again until tomorrow
           }
           ok2++
@@ -5317,13 +5300,6 @@ async function loaded(token) {
           usedHours = maxH
         }
         res = out.res; statusOk = out.ok; statusPending = !out.ok
-        // R2-08: a response that says Denied / Failed / Canceled is a FAILURE -- not 'submitted', not a success, not watched,
-        // not recorded as an activation; the row stays ticked so the user can retry.
-        const rawStatus = res && (res.status || (res.properties && res.properties.status))
-        if (!statusOk && isActivationFailedStatus(rawStatus)) {
-          setStatus(rk, activationFailedText(rawStatus), 'err')
-          continue
-        }
 
         if (statusOk) {
           setStatus(rk,

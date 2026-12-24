@@ -100,21 +100,6 @@ function Test-PimIdentityMoveRootScope {
     return $false
 }
 
-function Test-PimIdentityMoveScopeInInstall {
-    <#
-      PURE. MOVE-SCOPE-1 (security review 2026-12-23): may a move copy an Azure role assignment at -Scope to a role that is not
-      the engine? Yes ONLY at the install's own resource group or anything inside it, or at ONE named resource (a documented
-      resource-level row of the rights list that may live elsewhere: the registry, the RFA store, the AI chat resource).
-      NEVER at a subscription, a management group, the tenant root or another resource group as a whole.
-    #>
-    param([AllowEmptyString()][string]$Scope, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
-    $s = "$Scope".Trim().TrimEnd('/').ToLowerInvariant()
-    if (-not $s) { return $false }
-    $rg = "/subscriptions/$SubscriptionId/resourcegroups/$ResourceGroup".Trim().ToLowerInvariant()
-    if ($s -eq $rg -or $s.StartsWith("$rg/")) { return $true }
-    return [bool]($s -match '^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/[^/]+/[^/]+/[^/]+')
-}
-
 function Test-PimIdentityMovePimIdentityName {
     <# PURE. A PIM-defined user-assigned identity: id-pim-<word>[-<word>]. Anything else is never touched. #>
     param([AllowEmptyString()][string]$Name)
@@ -622,19 +607,6 @@ function Get-PimIdentityMovePlan {
                 if ($drop.Count) {
                     $use = @{ azure = @($use.azure | Where-Object { $_ -and $never -notcontains (@("$($_.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) }); graph = @($use.graph); groups = @($use.groups); dirRoles = @($use.dirRoles); kv = @($use.kv) }
                     foreach ($d in $drop) { $notCopied.Add("Azure role $(@("$($d.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) at $($d.scope) (from $($s.name); User Access Administrator / Owner are the engine's only)") }
-                }
-            }
-            # MOVE-SCOPE-1 (security review 2026-12-23): a role but the engine takes an Azure role over ONLY at the install's resource
-            # group (or inside it) or at one named resource -- ALWAYS, from ANY source (its own system identity too). An assignment at
-            # a subscription, a management group, the tenant root or another resource group is never copied: it is listed as not
-            # copied (reported); after the proof the old identity loses it like every other right (step 8, framework 12.11c ruling
-            # (b)), so it ends on NO identity -- the wider right is gone, never moved. The engine's wide rows
-            # (Reader at the subscription / tenant root, User Access Administrator at the defined scopes) are its own and unchanged.
-            if ($role -ne 'engine') {
-                $wide = @($use.azure | Where-Object { $_ -and -not (Test-PimIdentityMoveScopeInInstall -Scope "$($_.scope)" -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) })
-                if ($wide.Count) {
-                    $use = @{ azure = @($use.azure | Where-Object { $_ -and (Test-PimIdentityMoveScopeInInstall -Scope "$($_.scope)" -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) }); graph = @($use.graph); groups = @($use.groups); dirRoles = @($use.dirRoles); kv = @($use.kv) }
-                    foreach ($d in $wide) { $notCopied.Add("Azure role $(@("$($d.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) at $(if ("$($d.scope)".Trim().TrimEnd('/')) { $d.scope } else { '/' }) (from $($s.name); wider than the install resource group: never copied)") }
                 }
             }
             # framework G5a (3.1.26) + 2026-11-17 (Invardia: the three PIM-for-Groups rights came BACK on an updater after the

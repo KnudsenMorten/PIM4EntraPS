@@ -26,13 +26,8 @@
 
   🔒 ALWAYS ON. This gate does NOT consult the 'makerchecker' feature flag or the 'approvalsPreview'
   governance preview (both default OFF). Those gate OPTIONAL workflows; the break-glass list is the tier-0
-  exemption list itself -- the one setting that switches every other guard off for an account.
-  The ONE exception is the owner's decision PIM 100.138 (owner 2026-10-13, "Self-approve covers it"): with the
-  Manager setting ApprovalSelfApprove ON, the SuperAdmin who raised the request may approve it too -- also when
-  other SuperAdmins exist -- and a SuperAdmin may switch that setting on. So a single SuperAdmin CAN change the
-  list on their own once self-approve is on; that is accepted by that decision, and the approval is audited as
-  self-approved (settings.breakglass-accounts.self-approved). With the setting OFF (the default, and whenever it
-  cannot be read) a second SuperAdmin is required.
+  exemption list itself -- the one setting that switches every other guard off for an account -- and a
+  control that protects it cannot be one a single SuperAdmin can also switch off.
 
   WHY A DEDICATED pim.Settings ROW, NOT THE APPROVAL QUEUE (pim.Settings['ApprovalRequests'])
   ------------------------------------------------------------------------------------------
@@ -323,13 +318,12 @@ function Resolve-PimBreakGlassChangeDecision {
 
 function Get-PimBreakGlassCheckerCandidates {
     <#
-      PURE. The SuperAdmins OTHER than the maker who could approve: the access model's entries with role SuperAdmin
-      (DATA-PIM-001: the active SuperAdmin grants of pim.AccessGrant -- the ONE source Get-PimManagerRole grants from; the
-      environment lists are gone).
+      PURE. The SuperAdmins OTHER than the maker who could approve: SQL ManagerAccess entries with role
+      SuperAdmin UNION env PIM_SuperAdmins (the two sources Get-PimManagerRole grants SuperAdmin from).
       Empty => the maker is the only SuperAdmin, so nobody can approve in the Manager and the operator
       route (tools/setup/Set-PimBreakGlassAccounts.ps1) is the way.
     #>
-    param([AllowNull()][object]$AccessModel, [string]$Maker = '')
+    param([AllowNull()][object]$AccessModel, [string]$EnvSuperAdmins = '', [string]$Maker = '')
     $ma = $AccessModel
     if ($ma -is [string]) { if ("$ma".Trim()) { try { $ma = "$ma" | ConvertFrom-Json } catch { $ma = $null } } else { $ma = $null } }
     $entries = @()
@@ -339,6 +333,10 @@ function Get-PimBreakGlassCheckerCandidates {
         if ($null -eq $e) { continue }
         if ("$($e.role)".Trim() -ne 'SuperAdmin') { continue }
         $k = ConvertTo-PimBreakGlassIdentityKey -Identity "$($e.identity)"
+        if ($k -and -not $supers.Contains($k)) { $supers.Add($k) }
+    }
+    foreach ($s in @("$EnvSuperAdmins" -split '[,;]+')) {
+        $k = ConvertTo-PimBreakGlassIdentityKey -Identity $s
         if ($k -and -not $supers.Contains($k)) { $supers.Add($k) }
     }
     $mk = ConvertTo-PimBreakGlassIdentityKey -Identity $Maker
@@ -502,20 +500,6 @@ function Invoke-PimBreakGlassChangeApproval {
     }
     $final.status = $code
     if ($code -eq 'applied') { $final.applied = @($readBack) } else { $final.closeNote = $reason }
-    # DATA-PIM-003 (framework DATA-IN-SQL-1 2b): a break-glass account REMOVED from the list weakens a control -> a safety
-    # alert (no second approval is added beyond the maker-checker that already applies). Never fails the approval.
-    if ($code -eq 'applied') {
-        $was = @(@($state.accounts) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
-        $now = @(@($readBack) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
-        $gone = @($was | Where-Object { $now -notcontains $_ })
-        if ($gone.Count -and (Get-Command Send-PimSafetyAlert -ErrorAction SilentlyContinue)) {
-            try {
-                [void](Send-PimSafetyAlert -Title 'Protection setting changed: break-glass accounts removed' -Event 'setting-change' -Tab 'settings' -DebounceMinutes 0 -SwallowScope 'governed-setting-alert' `
-                    -Detail ("{0} break-glass account(s) were removed from the protected list (requested by {1}, approved by {2}): {3}." -f $gone.Count, "$($final.maker)", "$Checker", ($gone -join ', ')) `
-                    -Headline 'A break-glass account is no longer protected by PIM Manager.' -Action 'Check that the change was intended. It is in the audit trail.')
-            } catch { Write-Warning "[break-glass] the removal alert could not be sent: $($_.Exception.Message)" }
-        }
-    }
     $saved = Save-PimBreakGlassChangeRecord -ConnectionString $ConnectionString -Request $final -ExpectedRaw $claimJson
     if (-not $saved -and $code -eq 'applied') { $reason += ' (the request record could not be closed -- it still reads as approved)' }
     return (& $mk ($code -eq 'applied') $code $reason $final $readBack)

@@ -213,16 +213,13 @@ function Invoke-PimQueueManagerSigninAssign {
             $cs = "$ConnectionString".Trim()
             if (-not $cs -and (Get-Command Resolve-PimBreakGlassStore -ErrorAction SilentlyContinue)) { $cs = "$((Resolve-PimBreakGlassStore).cs)".Trim() }
             if (-not $cs) { return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; detail = 'manager-signin-assign: the store (Manager access) could not be read -- retried, nothing written' } }
-            # DATA-PIM-001: the person must hold an ACTIVE SuperAdmin grant in pim.AccessGrant (by object id) -- never a settings row
-            if (-not (Get-Command Get-PimAccessGrantModel -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1') }
-            $map = Get-PimAccessGrantModel -ConnectionString $cs
+            $map = Get-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess'
         } catch { return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; detail = "manager-signin-assign: the store (Manager access) could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- retried, nothing written" } }
     }
     $mv = $map; if ($mv -is [string]) { try { $mv = $mv | ConvertFrom-Json } catch { $mv = $null } }
     if ($mv -and -not ($mv -is [array]) -and $mv.PSObject.Properties['managerAccess']) { $mv = $mv.managerAccess }
     $sa = @(@($mv) | Where-Object { $_ -and "$($_.role)".Trim() -eq 'SuperAdmin' })
-    # DATA-PIM-001: matched on the OBJECT ID when the request carries one (a grant always has one); the name only finds the grant
-    $hit = @(if ($oid) { $sa | Where-Object { "$($_.objectId)".Trim() -ieq $oid } } else { $sa | Where-Object { $who -and "$($_.identity)".Trim() -ieq $who } })
+    $hit = @($sa | Where-Object { ($who -and "$($_.identity)".Trim() -ieq $who) -or ($oid -and "$($_.objectId)".Trim() -ieq $oid) })
     if (-not $hit.Count) { return (& $no "'$(if ($who) { $who } else { $oid })' is not a SuperAdmin in the stored Manager access -- nothing written" $null) }
     $boundOid = "$($hit[0].objectId)".Trim().ToLowerInvariant()
     if ($boundOid -match $guidRx) {

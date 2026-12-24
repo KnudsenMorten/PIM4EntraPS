@@ -684,8 +684,7 @@ function Send-PimJobAlertViaNotify {
     if ($cs -and (Get-Command New-PimAlertRecord -ErrorAction SilentlyContinue) -and
                  (Get-Command Write-PimAlertFeedSql -ErrorAction SilentlyContinue)) {
         try {
-            # 'failed' (nothing delivered, a real fault, not a hold): the debounce skips it, so the next run tries again.
-            $result = [ordered]@{ event = $Event; fired = $true; sent = $sent; recipients = @($alertRcpts); reason = "$lastReason"; failed = ($sent -eq 0 -and $failedN -gt 0) }   # R6-06: after their Notifications
+            $result = [ordered]@{ event = $Event; fired = $true; sent = $sent; recipients = @($cfg.recipients); reason = "$lastReason" }
             $rec = New-PimAlertRecord -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -SendResult $result -Instance 'scheduler'
             [void](Write-PimAlertFeedSql -ConnectionString $cs -Record $rec)
         } catch {

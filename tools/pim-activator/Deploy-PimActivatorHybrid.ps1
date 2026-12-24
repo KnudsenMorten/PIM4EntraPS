@@ -134,18 +134,6 @@
     .\Deploy-PimActivatorHybrid.ps1 -ConfigUncPath \\fs01\pim\tenants.json -Target DomainGpo -LinkToOu 'OU=Admins,DC=corp,DC=local'
 
 .NOTES
-    PERMISSIONS AND CHANGES (from Deploy-PimActivatorHybrid.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Deploy-PimActivatorHybrid/)
-    The person running it needs:
-      - Local Administrator (elevated PowerShell) [other, this machine; -Target LocalGpo and DomainGpo] -- local machine policy lives under HKLM. -Target Json needs no elevation.
-      - Active Directory: create and edit Group Policy Objects (Group Policy Creator Owners, or delegated edit on the GPO) and link GPOs on the OU [other, the domain; -Target DomainGpo only] -- creates or updates the GPO and optionally links it to -LinkToOu. Needs the Windows GroupPolicy module (RSAT, part of Windows).
-    What it creates, changes or grants:
-      - create -Target Json: the managed-config JSON artifact at -OutputPath (default next to the script) (file system) -- inspect or import the exact values Undo: delete the file
-      - update -Target LocalGpo: under SOFTWARE\Policies\Microsoft\Edge and \Google\Chrome -- ExtensionInstallForcelist row, ExtensionInstallSources row, our ExtensionSettings entry merged into the organisation's (with -MinimumVersion as minimum_version_required), and 3rdparty\extensions\<extension id>\policy\ tenantCatalog, bulkActivateConfirmThreshold (-BulkThreshold), autoActivateMaxGroups (-AutoActivateMaxGroups); stray rows carrying our id are removed (this machine's registry (HKLM)) -- the browser installs the extension and the users get the tenant catalog -- the same values the Intune path writes Undo: remove those values (Deploy-PimActivatorClient.ps1 -Uninstall -Scope Machine removes the same rows)
-      - create -Target DomainGpo: Group Policy Object -GpoName (default '[PimActivator] client settings') when it does not exist (Active Directory) -- carries the policy to the domain's machines Undo: delete the GPO in Group Policy Management
-      - update the same registry policy values as LocalGpo (Set-GPRegistryValue); our stray values are removed (Remove-GPRegistryValue); slots used by other GPOs on this machine are never taken (Group Policy Object -GpoName) -- the same configuration as the Intune path Undo: delete the GPO, or remove the values in its Computer Configuration > Preferences / Administrative Templates
-      - create a link of the GPO to that OU -- only with -LinkToOu (otherwise the GPO stays unlinked) (Active Directory OU -LinkToOu) -- applies the policy to the machines in that OU Undo: remove the link in Group Policy Management
-    -WhatIf: Validates the config and prints every value it would write: the artifact path (Json), every HKLM value it would set or remove (LocalGpo, no elevation needed for the preview), or the GPO it would create, its values and the OU link (DomainGpo). Nothing is written.
-    Undo: Json: delete the file. LocalGpo: Deploy-PimActivatorClient.ps1 -Uninstall -Scope Machine (removes the same rows) or delete the values. DomainGpo: delete the GPO (or its link) in Group Policy Management; machines drop the policy at their next Group Policy refresh.
     -Target LocalGpo / DomainGpo require an elevated (admin) session.
     -Target DomainGpo requires the GroupPolicy module (RSAT, part of Windows) + a writable AD.
     -Target Json needs neither admin nor a domain.

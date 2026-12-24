@@ -547,10 +547,7 @@ function Invoke-PimLicenceRequestJob {
     # called from here, they read $cs / $WhatIf through PowerShell's dynamic scope.
     $get = { param($n) Get-PimSqlSetting -ConnectionString $cs -Name $n }
     $set = { param($n, $v) if (-not $WhatIf) { Set-PimSqlSetting -ConnectionString $cs -Name $n -Value $v } }
-    # Review round 1: the delivered licence is stored through Set-PimLicense (the same verify -> store path as the Manager and
-    # the updater), so a Community install that receives its first Pro licence also gets the EditionUpgrade marker -- the
-    # Licence page then says how to move the updater to the Pro channel. A raw settings write skipped that marker.
-    $store = { param($t) if (-not $WhatIf) { [void](Set-PimLicense -LicenseText $t -SetSetting $set); $script:PimLicenseCache = $null } }
+    $store = { param($t) if (-not $WhatIf) { Set-PimSqlSetting -ConnectionString $cs -Name 'License' -Value $t; $script:PimLicenseCache = $null } }
     # INV-S16: the lasting install id is created with an insert that never replaces a value (two jobs at once keep ONE id)
     # (Invoke-PimSqlNonQuery missing = a host without the SQL layer's raw statements: the plain write, then the read back)
     $create = { param($n, $v) if (-not $WhatIf) { if (Get-Command Invoke-PimSqlNonQuery -ErrorAction SilentlyContinue) { [void](Add-PimSqlSettingIfAbsent -ConnectionString $cs -Name $n -Value $v) } else { Set-PimSqlSetting -ConnectionString $cs -Name $n -Value $v } } }

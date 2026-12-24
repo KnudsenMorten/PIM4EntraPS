@@ -938,7 +938,7 @@ function Resolve-PimIntakeRouting {
 # The integration is "configured" when the setting 'IntakeEnabled' is true. Resolution order:
 #   1. $global:PIM_IntakeEnabled (a runtime override: tests, a launcher);
 #   2. pim.Settings['IntakeEnabled'] (THE v2 home -- the store both containers read; true/false, or {"enabled":true});
-#   3. the policy value (Get-PimPolicySetting: the naming config key; DATA-PIM-002: never the environment of the container).
+#   3. the policy value (Get-PimPolicySetting: the naming config key, or env PIM_IntakeEnabled on the container).
 # 🔴 §33.28 integration: this comment used to say "pim.Settings", but nothing read pim.Settings -- the only ways to turn
 # the intake on in a hosted tick were an env var or a config key. A store that cannot be read leaves the integration
 # OFF and says so (the job then reports "not enabled", never a silent drain of a store it cannot see).

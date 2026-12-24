@@ -498,9 +498,6 @@ function Invoke-PimMailEngineTest {
         $ok = ("$($r.sent)" -match '(?i)^true$')
         $one = "$($r.reason)" -replace "[\r\n]+", ' '; if ($one.Length -gt 300) { $one = $one.Substring(0, 300) }
         $rec['status'] = $(if ($ok) { 'sent' } else { 'failed' }); $rec['at'] = (Get-Date).ToUniversalTime().ToString('o'); $rec['reason'] = $(if ($ok) { '' } else { $one })
-        # R6-07 (review round 1): under redirect-all the mail goes to the redirect address -- the proof and the answer name WHO got it
-        $sentTo = "$($rec['to'])"; if ($r -and "$($r.recipient)".Trim()) { $sentTo = "$($r.recipient)".Trim() }
-        if ($sentTo -ne "$($rec['to'])") { $rec['redirectedTo'] = $sentTo }
         try { & $Writer 'MailEngineTest' $rec } catch { Write-Warning "  [Mail] the engine test mail result could not be recorded: $($_.Exception.Message)" }
         if ($pendFrom) {
             # ONE-SENDER-1 A1: pass -> the pending From becomes the From (then the proof below is taken against it); failure ->
@@ -527,8 +524,8 @@ function Invoke-PimMailEngineTest {
         # Get Started step reads (pim.Settings 'MailLastTest', against the settings it was sent with) -- and, for an SMTP relay
         # with a sign-in, the engine reads the relay password from Key Vault as ITS identity (the web reads no secret) and
         # records only whether it could (pim.Settings 'MailSmtpPasswordCheck'; the value is never kept).
-        try { Save-PimMailEngineTestProof -Ok $ok -Reason $(if ($ok) { '' } else { $one }) -To $sentTo -Reader $Reader -Writer $Writer -NowUtc $NowUtc } catch { Write-Warning "  [Mail] the test-mail proof could not be recorded: $($_.Exception.Message)" }
-        return @{ ran = $true; sent = $ok; detail = $(if ($ok) { "engine test mail sent to $sentTo$(if ($sentTo -ne "$($rec['to'])") { " (redirected from $($rec['to']))" })$(if ($pendUnsettled) { " -- $pendUnsettled" })" } else { "engine test mail NOT sent: $one" }) }
+        try { Save-PimMailEngineTestProof -Ok $ok -Reason $(if ($ok) { '' } else { $one }) -To "$($rec['to'])" -Reader $Reader -Writer $Writer -NowUtc $NowUtc } catch { Write-Warning "  [Mail] the test-mail proof could not be recorded: $($_.Exception.Message)" }
+        return @{ ran = $true; sent = $ok; detail = $(if ($ok) { "engine test mail sent to $($rec['to'])$(if ($pendUnsettled) { " -- $pendUnsettled" })" } else { "engine test mail NOT sent: $one" }) }
     } catch {
         return @{ ran = $false; sent = $false; detail = "the engine test mail failed: $($_.Exception.Message)" }
     }

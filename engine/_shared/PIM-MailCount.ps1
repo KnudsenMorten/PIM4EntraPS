@@ -23,9 +23,6 @@ function Get-PimMailSendOutcome {
     if ($Answer -is [System.Collections.IDictionary]) { $ok = [bool]$Answer['sent']; $why = "$($Answer['reason'])" }
     else { if ($Answer.PSObject.Properties['sent']) { $ok = [bool]$Answer.sent }; if ($Answer.PSObject.Properties['reason']) { $why = "$($Answer.reason)" } }
     if ($ok) { return @{ state = 'sent'; reason = '' } }
-    # R6-01: MailMode none answers off = $true -- not sent by setting, held, never a failure
-    $off = $false; if ($Answer -is [System.Collections.IDictionary]) { $off = [bool]$Answer['off'] } elseif ($Answer.PSObject.Properties['off']) { $off = [bool]$Answer.off }
-    if ($off) { return @{ state = 'held'; reason = $(if ($why.Trim()) { $why } else { 'mail is switched off on purpose' }) } }
     if ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason $why)) { return @{ state = 'held'; reason = $why } }
     return @{ state = 'failed'; reason = $(if ($why.Trim()) { $why } else { 'no reason given' }) }
 }

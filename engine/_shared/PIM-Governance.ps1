@@ -448,9 +448,6 @@ function Test-PimMailHoldReason {
       out once mail is enabled. Keep in step with the reason strings Send-PimNotifyMail returns.
     #>
     param([string]$Reason)
-    # R6-01 (review round 1): MailMode 'none' (MAIL-OFF-1, Send-PimNotifyMail answers off = $true) is switched off ON PURPOSE --
-    # not sent by setting, never a failed delivery (it threw the reminders job and retried pending reminders every hour).
-    if ("$Reason".Trim().StartsWith('mail is switched off on purpose')) { return $true }
     return ("$Reason".Trim() -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender'))
 }
 
