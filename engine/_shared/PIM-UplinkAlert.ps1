@@ -35,11 +35,12 @@
 
 #Requires -Version 5.1
 
+if (-not (Get-Command Get-PimUplinkSwitchText -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1') }   # DATA-PIM-011: the report switches live in pim.Setting
 function Get-PimUplinkAlertSettingName { <# PURE. The pim.Settings name of the alert state (a literal: child-scope safe). #> return 'UplinkAlerts' }
 
 function Test-PimUplinkAlertsOn {
     <# PURE. ON by default; PIM_UPLINK_ALERTS = 0 / false / off / no switches the alert records off. #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_ALERTS)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'ALERTS'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -286,7 +287,7 @@ function Register-PimUplinkAlert {
           [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [AllowNull()][object]$Enabled = $null)
     $res = [ordered]@{ registered = $false; alertId = ''; count = 0; reason = '' }
     try {
-        $on = if ($null -ne $Enabled) { [bool]$Enabled } else { Test-PimUplinkAlertsOn }
+        $on = if ($null -ne $Enabled) { [bool]$Enabled } else { Test-PimUplinkAlertsOn -Value (Get-PimUplinkSwitchText -Name 'ALERTS' -WhenUnread '') <# writing the record down sends nothing: only a known off stops it, so an alert is not lost while the switches cannot be read #> }
         if (-not $on) { $res.reason = 'uplink alerts are off (PIM_UPLINK_ALERTS)'; return [pscustomobject]$res }
         if (-not $GetSetting) { $GetSetting = { param($n) if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) { Get-PimSetting -Name $n } elseif (Get-Command Get-PimManagerSetting -ErrorAction SilentlyContinue) { Get-PimManagerSetting -Name $n } } }
         if (-not $SetSetting) { $SetSetting = { param($n, $v) if (Get-Command Set-PimSetting -ErrorAction SilentlyContinue) { [void](Set-PimSetting -Name $n -Value $v) } elseif (Get-Command Set-PimManagerSetting -ErrorAction SilentlyContinue) { [void](Set-PimManagerSetting -Name $n -Value $v) } else { throw 'no settings store is loaded in this process' } } }

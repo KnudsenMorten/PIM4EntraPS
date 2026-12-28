@@ -122,7 +122,7 @@ param(
     # so the two channels are fully independent: point your internal-env Intune/GPO
     # ExtensionInstallForcelist at <test-id>;.../updates-test.xml, leave the fleet on
     # the released id;.../updates.xml, and you can run BOTH at once. The test signing
-    # key is generated on first use at ~\.pim-activator\signing-key-test.pem (the build host).
+    # key, like the released one, is a non-exportable Key Vault key (-SigningKeyId).
     [ValidateSet('Released','Test')]
     [string]$Channel = 'Released',
     [string]$Version,                # set exact manifest version (e.g. 1.0.0) instead of patch bump
@@ -155,7 +155,18 @@ param(
     # BUG-221: the flush refuses to evict cached binaries unless the live CRX's
     # signing key is VERIFIED to match (Test-CrxSigningKey). Pass this only when you
     # know the published CRX is right and the check cannot run (e.g. offline).
-    [switch]$SkipCrxKeyCheck
+    [switch]$SkipCrxKeyCheck,
+    # DATA-PIM-008 (b): the channel's signing key in Key Vault (https://<vault>.vault.azure.net/keys/<name>, non-exportable).
+    # Default: the build host's own record %USERPROFILE%\.pim-activator\signing-key-id.txt (Released) /
+    # signing-key-id-test.txt (Test) -- never an environment value (DATA-IN-SQL-1). A pack without a key id is refused:
+    # PIM's own CRX3 packer signs through Key Vault, and a private key file is never read or made.
+    [string]$SigningKeyId,
+    # Who asks Key Vault for the signature (only with a Key Vault key): -SigningTenantId + -SigningClientId +
+    # -SigningCertThumbprint = a service principal with its certificate (the build host); -SigningTenantId alone = the browser
+    # sign-in; none = the sign-in this PowerShell session already has. Needs keys read + sign on that one key.
+    [string]$SigningTenantId,
+    [string]$SigningClientId,
+    [string]$SigningCertThumbprint
 )
 #Requires -Version 5.1
 
@@ -169,114 +180,40 @@ function Write-Ok   { param([string]$Msg) Write-Host "   $Msg" -ForegroundColor 
 function Write-Warn { param([string]$Msg) Write-Host "   $Msg" -ForegroundColor Yellow }
 function Write-Err  { param([string]$Msg) Write-Host "   $Msg" -ForegroundColor Red }
 
-# ---- Local State safety helpers (BUG-221: used by the -Repack kill; the flush
-# section below keeps its own equivalent inline code) -----------------------------
-# Count the profiles a Local State file lists (-1 = missing / unparseable).
-function Get-PimaLocalStateProfileCount {
-    param([Parameter(Mandatory)][string]$Path)
-    try { return @(((Get-Content -LiteralPath $Path -Raw -ErrorAction Stop) | ConvertFrom-Json).profile.info_cache.PSObject.Properties).Count }
-    catch { return -1 }
-}
-# Timestamped copy of <UserDataRoot>\Local State. THROWS when a copy cannot be made:
-# a browser kill that cannot be undone is not worth running.
-function Save-PimaLocalStateBackup {
-    param([Parameter(Mandatory)][string]$UserDataRoot, [string]$Label = 'browser')
-    $ls = Join-Path $UserDataRoot 'Local State'
-    if (-not (Test-Path -LiteralPath $ls)) { Write-Warn "${Label}: no Local State at $ls (fresh install?) -- nothing to back up"; return $null }
-    $backup = "$ls.bak.$((Get-Date).ToString('yyyyMMddHHmmss'))"
-    try { Copy-Item -LiteralPath $ls -Destination $backup -Force -ErrorAction Stop }
-    catch { throw "${Label}: could NOT back up Local State ($($_.Exception.Message)) -- refusing to close the browser without one." }
-    $n = Get-PimaLocalStateProfileCount -Path $backup
-    Write-Ok "${Label}: Local State backed up to $(Split-Path -Leaf $backup) ($n profile(s))"
-    return @{ Path = $backup; Count = $n }
-}
-# WM_CLOSE the main windows, wait up to 10s for the ORIGINAL processes, then
-# force-kill only the stragglers (renderers / GPU / utility -- they do not write
-# Local State). Same shape as the flush section's close.
-function Close-PimaBrowserGracefully {
-    param([Parameter(Mandatory)][string]$ExeName, [string]$Label = 'browser')
-    $procs = @(Get-Process $ExeName -ErrorAction SilentlyContinue)
-    if (-not $procs) { return }
-    $initialPids = @($procs | ForEach-Object { $_.Id })
-    foreach ($p in $procs) { try { if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() } } catch {} }
-    $deadline = (Get-Date).AddSeconds(10)
-    while ((Get-Date) -lt $deadline) {
-        if (@(Get-Process -Id $initialPids -ErrorAction SilentlyContinue).Count -eq 0) { break }
-        Start-Sleep -Milliseconds 300
-    }
-    $left = @(Get-Process $ExeName -ErrorAction SilentlyContinue)
-    if ($left) { $left | Stop-Process -Force -ErrorAction SilentlyContinue }
-    Write-Ok ("${Label}: closed ($($initialPids.Count) process(es); force-killed $($left.Count) straggler(s))")
-}
-# Put the backup back if Local State is now missing/unparseable or lists fewer
-# profiles -- only while the browser is NOT running.
-function Restore-PimaLocalStateIfRegressed {
-    param([Parameter(Mandatory)][string]$UserDataRoot, $Backup, [string]$ExeName = 'msedge', [string]$Label = 'browser')
-    if (-not $Backup -or $Backup.Count -le 0) { return }
-    $ls = Join-Path $UserDataRoot 'Local State'
-    $cur = Get-PimaLocalStateProfileCount -Path $ls
-    if ($cur -ge $Backup.Count) { return }
-    if (Get-Process $ExeName -ErrorAction SilentlyContinue) {
-        Write-Err "${Label}: Local State regressed ($cur of $($Backup.Count) profile(s)) but the browser is running -- close it and copy '$($Backup.Path)' over '$ls'."
-        return
-    }
-    try {
-        Copy-Item -LiteralPath $Backup.Path -Destination $ls -Force -ErrorAction Stop
-        Write-Warn "${Label}: Local State regressed ($cur of $($Backup.Count) profile(s)) -- restored from $(Split-Path -Leaf $Backup.Path)."
-    } catch {
-        Write-Err "${Label}: Local State regressed AND restore failed: $($_.Exception.Message). Copy '$($Backup.Path)' over '$ls' with the browser closed."
-    }
-}
-
-# Derive a Chromium extension id (+ the manifest "key" base64 SPKI) from a signing
-# key, generating the key on first use. Pure .NET (needs .NET Core 3+/PS7 for
-# ImportFromPem + ExportSubjectPublicKeyInfo); throws a clear message on PS 5.1 so
-# the operator re-runs the test-channel build under pwsh 7 (same requirement as the
-# master-key recovery). The PKCS#8 ("BEGIN PRIVATE KEY") PEM it writes is what the
-# Edge/Chrome extension packer expects.
-function Get-TestPackId {
-    param([Parameter(Mandatory)][string]$KeyPath)
-    $haveCore = $false
-    try { $haveCore = [System.Security.Cryptography.RSA].GetMethod('ImportFromPem') -ne $null } catch { $haveCore = $false }
-    if (-not $haveCore) {
-        throw "The TEST channel needs .NET Core (PowerShell 7). Re-run with pwsh: ``pwsh -File Update-PimActivator-Extension.ps1 -Channel Test -PackOnly``."
-    }
-    if (-not (Test-Path $KeyPath)) {
-        Write-Step "Generating TEST signing key (one-time, build-host-only): $KeyPath"
-        $dir = Split-Path -Parent $KeyPath
-        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        $rsaNew = [System.Security.Cryptography.RSA]::Create(2048)
-        $der = $rsaNew.ExportPkcs8PrivateKey()
-        $b64 = [Convert]::ToBase64String($der, [System.Base64FormattingOptions]::InsertLineBreaks)
-        $pem = "-----BEGIN PRIVATE KEY-----`n$b64`n-----END PRIVATE KEY-----`n"
-        Set-Content -LiteralPath $KeyPath -Value $pem -Encoding ascii -NoNewline
-        if (-not (Test-Path $KeyPath)) { throw "Failed to create TEST signing key at $KeyPath." }
-        Write-Ok "TEST signing key created. This is the ONLY key that produces the test extension id; keep it on the build host."
-    }
-    $rsa = [System.Security.Cryptography.RSA]::Create()
-    $rsa.ImportFromPem([System.IO.File]::ReadAllText($KeyPath))
-    $pub  = $rsa.ExportSubjectPublicKeyInfo()
-    $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash($pub)
-    $sb = [System.Text.StringBuilder]::new()
-    foreach ($byte in $hash[0..15]) {
-        $hi = ($byte -shr 4) -band 0xF; $lo = $byte -band 0xF
-        [void]$sb.Append([char](97 + $hi)); [void]$sb.Append([char](97 + $lo))
-    }
-    return [pscustomobject]@{ Id = $sb.ToString(); KeyB64 = [Convert]::ToBase64String($pub) }
-}
-
 # ---- Channel resolution (Released = the fleet; Test = operator side-by-side) ----
 # Released keeps the exact constants above so its path is byte-identical. Test
 # overrides the id / update URL / artifact names / key and packs a temp copy.
 $PAGES_BASE = 'https://knudsenmorten.github.io/PIM4EntraPS'
 $TEST_KEY_B64 = $null
 $TEST_EXT_ID = 'glldnbmjpdkjemcnficagdhgienfdpoo'
+# DATA-PIM-008 (b): the channel's signing key is a Key Vault key; there is no other way to sign a pack.
+# -SigningKeyId, else the build host's record (the release host only: this script never runs inside an install; no env value).
+$ChannelKvKeyFile = Join-Path "$env:USERPROFILE" $(if ($Channel -eq 'Test') { '.pim-activator\signing-key-id-test.txt' } else { '.pim-activator\signing-key-id.txt' })
+$ChannelKvKeyId = "$(if ("$SigningKeyId".Trim()) { $SigningKeyId } elseif (Test-Path -LiteralPath $ChannelKvKeyFile) { [System.IO.File]::ReadAllText($ChannelKvKeyFile) })".Trim().TrimEnd('/')
+if ([bool]"$SigningClientId".Trim() -ne [bool]"$SigningCertThumbprint".Trim() -or ("$SigningClientId".Trim() -and -not "$SigningTenantId".Trim())) {
+    throw 'give -SigningTenantId, -SigningClientId AND -SigningCertThumbprint (certificate sign-in), or -SigningTenantId alone (browser sign-in). Nothing was packed.'
+}
+if (($Repack -or $PackOnly) -and -not $ChannelKvKeyId) {
+    throw "No Key Vault signing key for the $Channel channel: pass -SigningKeyId https://<vault>.vault.azure.net/keys/<name>, or write that id into '$ChannelKvKeyFile'. A .pem key file is no longer used. Nothing was packed."
+}
+if ($Repack -or $PackOnly) {
+    $__solRoot = Split-Path -Parent (Split-Path -Parent $SCRIPT_DIR)
+    . (Join-Path $__solRoot 'engine\_shared\PIM-Rest.ps1')
+    . (Join-Path $__solRoot 'tools\setup\_PimCrx3.ps1')
+    if ("$SigningTenantId".Trim()) {
+        . (Join-Path $__solRoot 'engine\_shared\PIM-ArmSetup.ps1')
+        $__signIn = @{ TenantId = "$SigningTenantId".Trim() }
+        if ("$SigningClientId".Trim()) { $__signIn['ClientId'] = "$SigningClientId".Trim(); $__signIn['CertThumbprint'] = "$SigningCertThumbprint".Trim() }
+        [void](Connect-PimSetupRest @__signIn)
+    }
+    Write-Step "Signing key: Key Vault $ChannelKvKeyId (non-exportable; no .pem)"
+}
 if ($Channel -eq 'Test') {
-    $ChannelKeyPath = "$env:USERPROFILE\.pim-activator\signing-key-test.pem"
     if ($Repack -or $PackOnly) {
-        $test = Get-TestPackId -KeyPath $ChannelKeyPath
-        $EXT_ID      = $test.Id
-        $TEST_KEY_B64 = $test.KeyB64
+        # the TEST id and manifest key come from the Key Vault key's public half (refused unless non-exportable)
+        $kvTest = Get-PimCrx3KeyVaultPublicKey -KeyId $ChannelKvKeyId
+        $EXT_ID       = $kvTest.extensionId
+        $TEST_KEY_B64 = [Convert]::ToBase64String([byte[]]$kvTest.spki)
     } else {
         # A flush-only Test run must target the TEST id. It used to keep the released
         # id here, so "-Channel Test" evicted (and verified) the RELEASED extension.
@@ -288,7 +225,6 @@ if ($Channel -eq 'Test') {
     $ChannelExtName = 'PIM Activator (TEST)'
     Write-Step ("Channel = TEST  (id {0}; updates-test.xml; name '{1}')" -f $EXT_ID, $ChannelExtName)
 } else {
-    $ChannelKeyPath = "$env:USERPROFILE\.pim-activator\signing-key.pem"
     $ChannelCrxName = 'pim-activator.crx'
     $ChannelXmlName = 'updates.xml'
     $ChannelExtName = 'PIM Activator'
@@ -770,95 +706,14 @@ if ($Repack -or $PackOnly) {
 
     # ---- Repack CRX ---------------------------------------------------------
     Write-Step "Repacking CRX"
-    $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-    if (-not (Test-Path $edgeExe)) {
-        $edgeExe = 'C:\Program Files\Microsoft\Edge\Application\msedge.exe'
-    }
-    if (-not (Test-Path $edgeExe)) { throw "msedge.exe not found" }
-
-    $keyPath = $ChannelKeyPath
-    if (-not (Test-Path $keyPath)) { throw "signing key missing: $keyPath" }
-
-    # PRE-PACK GUARD (added 2026-06-10 after the wrong-key CRX bricked
-    # the update path for the whole fleet). Best-effort: tries ImportFromPem
-    # (.NET Core 3.0+ / PS 7+ only). On PS 5.1 ImportFromPem is missing and
-    # we fall back to a POST-pack guard on the produced CRX bytes (which
-    # uses only basic byte operations and works on every PS version).
-    # Either way the script REFUSES to publish a CRX whose canonical id
-    # doesn't match the policy-registered EXT_ID.
-    Write-Step "Pre-pack guard: verifying local signing key derives the correct extension id"
-    $derivedFromLocalKey = $null
-    $preCheckRan = $false
-    try {
-        $pem = [System.IO.File]::ReadAllText($keyPath)
-        $rsa = [System.Security.Cryptography.RSA]::Create()
-        # ImportFromPem is .NET Core 3.0+ / PS 7+ only; will throw on PS 5.1.
-        $rsa.ImportFromPem($pem) | Out-Null
-        $pubDer = $rsa.ExportSubjectPublicKeyInfo()
-        $hash   = [System.Security.Cryptography.SHA256]::Create().ComputeHash($pubDer)
-        $sb     = [System.Text.StringBuilder]::new()
-        foreach ($byte in $hash[0..15]) {
-            $hi = ($byte -shr 4) -band 0xF
-            $lo = $byte -band 0xF
-            [void]$sb.Append([char](97 + $hi))
-            [void]$sb.Append([char](97 + $lo))
-        }
-        $derivedFromLocalKey = $sb.ToString()
-        $preCheckRan = $true
-    } catch {
-        # Most common cause on PS 5.1: ImportFromPem missing. The post-pack
-        # guard below catches the same wrong-key case from the produced CRX
-        # bytes, so we don't refuse to pack here -- we just warn.
-        Write-Warn "Skipping PEM-based pre-pack check ($($_.Exception.Message.Split([Environment]::NewLine)[0])). Will validate produced CRX bytes after pack instead."
-    }
-    if ($preCheckRan) {
-        Write-Host ("   Key path                : {0}" -f $keyPath) -ForegroundColor Cyan
-        Write-Host ("   Derived extension id    : {0}" -f $derivedFromLocalKey) -ForegroundColor Cyan
-        Write-Host ("   Policy-registered id    : {0}" -f $EXT_ID) -ForegroundColor Cyan
-        if ($derivedFromLocalKey -ne $EXT_ID) {
-            Write-Err "WRONG SIGNING KEY -- this key produces id '$derivedFromLocalKey', NOT the $Channel id '$EXT_ID'."
-            Write-Err "Packing with this key and pushing to gh-pages would brick this channel's update path"
-            Write-Err "(every installed instance is registered against '$EXT_ID' and would silently reject a CRX with any other id)."
-            throw "Pack aborted. The signing key at '$keyPath' is not the $Channel signing key. Recover the correct '$EXT_ID' key before re-running -Repack or -PackOnly."
-        }
-        Write-Ok "Local signing key matches the policy-registered extension id. Safe to pack."
-    }
-
-    # v1.2.0+: no config.js / config.template.js swap. The extension no
-    # longer has a baked-in config -- the in-popup onboarding wizard is the
-    # only source of tenant id / client id (per browser profile).
-
-    # msedge cannot pack while a running instance holds the source dir.
-    # BUG-221: this used to be a bare `Stop-Process -Force` on every msedge with NO
-    # Local State backup -- the exact kill-mid-write that reset the profile picker in
-    # the 2026-06-10 / 2026-06-22 incidents (the flush path below has had a backup +
-    # graceful close since then; the repack path never got it). Now: back up Local
-    # State FIRST (refuse to continue without one), close gracefully, force-kill only
-    # stragglers, and restore the backup if Local State regressed.
-    $edgeUserDataRoot = "$env:LOCALAPPDATA\Microsoft\Edge\User Data"
-    $edgeLsBackup = $null
-    if (Get-Process msedge -ErrorAction SilentlyContinue) {
-        $edgeLsBackup = Save-PimaLocalStateBackup -UserDataRoot $edgeUserDataRoot -Label 'Edge (pre-pack)'
-        Close-PimaBrowserGracefully -ExeName 'msedge' -Label 'Edge (pre-pack)'
-    }
-    Start-Sleep -Seconds 2
-
+    # DATA-PIM-008 (b): the channel's signing key is a NON-EXPORTABLE Key Vault key -- PIM's own CRX3 packer
+    # (tools\setup\_PimCrx3.ps1) signs through Key Vault; no .pem is read, msedge is not started. The pre-pack guard is the
+    # Key Vault key's own extension id (refused BEFORE signing when it is not $EXT_ID); the post-pack guard below runs as ever.
     $crxOutput = "$packDir.crx"
     if (Test-Path $crxOutput) { Remove-Item $crxOutput -Force }
-
-    $packArgs = @("--pack-extension=$packDir", "--pack-extension-key=$keyPath")
-    Start-Process -FilePath $edgeExe -ArgumentList $packArgs -NoNewWindow -Wait | Out-Null
-    Start-Sleep -Seconds 2
-
-    if (-not (Test-Path $crxOutput)) {
-        throw "msedge.exe --pack-extension did not produce $crxOutput"
-    }
-    $crxSize = (Get-Item $crxOutput).Length
-    Write-Ok "CRX packed: $crxSize bytes ($crxOutput)"
-    # The packer ran headless against the user's Edge install; if Local State came
-    # back with fewer profiles than the pre-pack backup, put the backup back now,
-    # while Edge is still closed (BUG-221).
-    if ($edgeLsBackup) { Restore-PimaLocalStateIfRegressed -UserDataRoot $edgeUserDataRoot -Backup $edgeLsBackup -ExeName 'msedge' -Label 'Edge (post-pack)' }
+    Write-Step "Pre-pack guard + pack through Key Vault ($ChannelKvKeyId)"
+    $kvPack = New-PimCrx3FromDirectory -SourceDir $packDir -OutFile $crxOutput -KeyId $ChannelKvKeyId -ExpectedExtensionId $EXT_ID
+    Write-Ok ("CRX packed through Key Vault: {0} bytes, extension id {1} ({2})" -f $kvPack.size, $kvPack.extensionId, $crxOutput)
 
     # Sanity-check CRX magic
     $magic = -join ([System.IO.File]::ReadAllBytes($crxOutput) | Select-Object -First 4 | ForEach-Object { [char]$_ })
@@ -866,9 +721,8 @@ if ($Repack -or $PackOnly) {
 
     # POST-PACK GUARD (PS-version-agnostic): derive the canonical Chromium
     # extension id directly from the freshly-packed CRX file's protobuf header
-    # and compare to EXT_ID. Catches the wrong-signing-key case even when the
-    # PEM-based pre-pack guard above was skipped (e.g. on PS 5.1 where
-    # ImportFromPem is unavailable). Uses only basic byte ops -- works on
+    # and compare to EXT_ID: a second, independent check of the packer's own
+    # guard above. Uses only basic byte ops -- works on
     # every PowerShell version. If derived id doesn't match, the local CRX
     # is deleted before any push step can run.
     Write-Step "Post-pack guard: deriving canonical extension id from produced CRX"

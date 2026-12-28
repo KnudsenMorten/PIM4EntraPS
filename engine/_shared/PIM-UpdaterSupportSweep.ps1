@@ -60,6 +60,59 @@ function Read-PimUpdaterSupportSweepRightFact {
     return $o
 }
 
+# ---- R8-06: a change of the support access that nobody wrote to the audit list (Grant-PimSupportAccess.ps1 could not) -----------
+function Get-PimUpdaterSupportAccessSeenName { <# PURE. LITERAL. The support access as last recorded or recognised. #> return 'SupportAccessSeen' }
+function Get-PimUpdaterSupportAccessStateSql { <# PURE. LITERAL. The signed read procedure; pim_updater holds EXECUTE on it. #> return 'EXEC [pimsupport].[usp_SupportState];' }
+function Get-PimUpdaterSupportAccessLastSql {
+    <# PURE. LITERAL. The support access the newest audit row names: '<level>|<1 = withdrawn by the customer>', nothing when no row names one. #>
+    return @'
+SELECT TOP (1) LOWER(v.consented) + N'|' + CASE WHEN v.withdrawn = N'true' THEN N'1' ELSE N'0' END
+  FROM pim.AuditEvents a
+ CROSS APPLY (SELECT CASE WHEN ISJSON(a.AfterJson) = 1 THEN JSON_VALUE(a.AfterJson, '$.consented') END AS consented,
+                     CASE WHEN ISJSON(a.AfterJson) = 1 THEN JSON_VALUE(a.AfterJson, '$.withdrawn') END AS withdrawn) v
+ WHERE (a.Action IN (N'support.access.give', N'support.access.take', N'support.access.found')
+        OR (a.Action IN (N'support.access.install', N'support.consent.apply') AND a.Result = N'ok'))
+   AND v.consented <> N''
+ ORDER BY a.Id DESC;
+'@
+}
+function Invoke-PimUpdaterSupportAccessRecord {
+    <#
+      Reads the support access as it is now (level, withdrawn by the customer, the app). The same as last time = nothing more is read or
+      written. Changed, and the newest audit row names it = recognised. Changed and NOT in the audit list = ONE row
+      'support.access.found' (who: not known), then remembered. A row that could not be written is tried again at the next run.
+      Seams as Invoke-PimUpdaterSupportSweep. Never throws. Returns { read; changed; recorded; state; problem }.
+    #>
+    param([AllowNull()][scriptblock]$Sql, [AllowNull()][scriptblock]$Audit, [AllowNull()][scriptblock]$GetSetting, [AllowNull()][scriptblock]$SetSetting, [AllowNull()][scriptblock]$Say = $null)
+    $out = [ordered]@{ read = $false; changed = $false; recorded = $false; state = ''; problem = '' }
+    if (-not ($Sql -and $Audit -and $GetSetting -and $SetSetting)) { $out.problem = 'no database session'; return [pscustomobject]$out }
+    try {
+        $raw = "$(& $Sql (Get-PimUpdaterSupportAccessStateSql))".Trim()
+        if (-not $raw.StartsWith('{')) { throw 'the database did not answer the support access state' }
+        $a = $raw | ConvertFrom-Json
+        $level = "$($a.consented)".Trim().ToLowerInvariant()
+        if (-not $level) { throw 'the support access state names no level' }
+        $out.read = $true
+        $wd = [bool]("$($a.withdrawn)" -eq '1'); $app = "$($a.appId)".Trim().ToLowerInvariant()
+        $access = "$level|$([int]$wd)"
+        $out.state = "$access|$app"
+        $seen = "$(& $GetSetting (Get-PimUpdaterSupportAccessSeenName))".Trim().Trim('"')
+        if ($seen -eq 'null') { $seen = '' }
+        if ($seen -ceq $out.state) { return [pscustomobject]$out }
+        $out.changed = $true
+        $last = "$(& $Sql (Get-PimUpdaterSupportAccessLastSql))".Trim()
+        $never = [bool](-not $last -and $access -eq 'none|0')   # support never had access here: no row about nothing
+        if ($last -cne $access -and -not $never) {
+            & $Audit ([pscustomobject][ordered]@{ action = 'support.access.found'; target = "Invardia Support app $(if ($app) { $app } else { '(not named)' })"; source = 'updater'; consented = $level; withdrawn = $wd; userExists = ("$($a.userExists)" -eq '1')
+                before = $last; who = 'not known: found by the installation, nobody had written it to the audit list'; result = 'ok' })
+            $out.recorded = $true
+            if ($Say) { try { & $Say "  support access: it is now '$level'$(if ($wd) { ' (taken away by the customer)' }) and nobody had written that to the audit list -- written now" 'Cyan' } catch { } }
+        }
+        & $SetSetting (Get-PimUpdaterSupportAccessSeenName) (ConvertTo-Json -InputObject $out.state -Compress)
+    } catch { $out.problem = (("$($_.Exception.Message)") -split "`n")[0].Trim() }   # not installed, not readable, not written: the next run tries again
+    return [pscustomobject]$out
+}
+
 function Invoke-PimUpdaterSupportSweep {
     <#
       -Sql { param($q) } one scalar from PIM's database AS THE UPDATER; -Audit { param($record) } one record per grant closed
@@ -103,7 +156,7 @@ function Invoke-PimUpdaterSupportSweep {
                 if ($Audit) {
                     $rec = [pscustomobject][ordered]@{ action = 'support.access.revoke'; target = "database user [$($f.userName)]"; source = 'updater'; role = "$($f.role)"; grantId = "$($f.grantId)"
                         expiresUtc = "$($f.expiresUtc)"; preExisting = $null; roleRemoved = $false; sessionsEnded = [int]$a.sessionsEnded; result = 'failed'; detail = "$($f.error)" }
-                    try { & $Audit $rec } catch { }
+                    try { & $Audit $rec } catch { $probs.Add("the audit record of the failed revoke of $($f.role) for database user [$($f.userName)] could not be written") }
                 }
                 $probs.Add("$($f.role) of database user [$($f.userName)] (end $($f.expiresUtc)) could NOT be taken back ($($f.error)) -- the access is still in place")
             }

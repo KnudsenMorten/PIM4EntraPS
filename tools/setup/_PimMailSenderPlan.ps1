@@ -419,7 +419,7 @@ function Get-PimMailInScopePendingText {
 # tick job. B: ONE run covers EVERY sending identity (the tick job AND, where ca-pim-rfa is deployed, the broker's
 # identity -- found the same way as the tick job, never by a separate run). C, TIGHTENED (owner via Invardia 2026-11-26):
 # a sender change KEEPS the old sender's right in the granting run (the run ends PENDING with both in place); a LATER run
-# (a re-run or -Cleanup) retires the old assignments, then the old scope when nothing is left on it, ONLY when every sending
+# (only with -Cleanup) retires the old assignments, then the old scope when nothing is left on it, ONLY when every sending
 # identity's own Graph probe (PIM-MailSenderProbe.ps1) is verified for the NEW sender after the change -- Exchange's
 # Test-ServicePrincipalAuthorization InScope is not enough (EPS: it said in-scope before sending really worked).
 # =============================================================================================

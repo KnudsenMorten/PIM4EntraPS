@@ -7,6 +7,8 @@
     Shape (Invardia ignores unknown keys; at most 50 entries):
         setupSteps: [ { key; title; state = ok | missing | n/a | unknown; since; how = updater | support-app | customer;
                         checkedAt = <ISO UTC>; detail = <= 200 chars, no secrets } ]
+      + state = wider (RIGHTS-SCOPE-WIDER-1, Invardia wire PIM 3.1.108): key live-rights-wider-<n>, plus { identity = the resource name id-pim-<role>
+        always; role = the role definition GUID; heldScope; approvedScope = full ARM scope ids; principalId = optional GUID }
     RULES
       * one entry per one-time step (the step list below is THE list -- install-steps S1-S16);
       * the state comes from a REAL check: the updater reads its facts on every run (Get-PimSetupStepUpdaterFacts) and
@@ -36,6 +38,7 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimUplinkSwitchText -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1') }   # DATA-PIM-011: the report switches live in pim.Setting
 # SEC-10: keyvault-secrets-only takes WHO fixes it from the updater's move (Get-PimSkvSetupStepState) -- loaded when present.
 if (-not (Get-Command Get-PimSkvSetupStepState -ErrorAction SilentlyContinue)) { $__pimSkvLib = Join-Path $PSScriptRoot 'PIM-SecretsToKeyVault.ps1'; if (Test-Path -LiteralPath $__pimSkvLib) { . $__pimSkvLib } }
 # PRIVATE-NO-TLS-INSPECT-1: the default-route check of 'private-no-tls-inspection' (Get-PimTlsApplianceDefaultRoute)
@@ -54,6 +57,9 @@ function Get-PimSetupStepCatalog {
         [ordered]@{ key = 'private-no-tls-inspection'; title = 'No TLS inspection on the firewall (private network)';  since = '3.1.84';  how = 'customer' }
         [ordered]@{ key = 'support-arm';              title = 'Support app: subscription rights';                    since = '2.4.649'; how = 'customer' }
         [ordered]@{ key = 'support-sql';              title = 'Support app: database access';                        since = '2.4.649'; how = 'support-app' }
+        # SUPPORT-IN-SQL-GROUP-FAULT-1 (Invardia yes 2026-12-25; the rule SQLADMIN-SUPPORT-NEVER-1): the Support app as a member or an owner of the
+        # SQL admin group is a fault of its own, so it is a task at Invardia and not only a line in a log. PIM never removes it.
+        [ordered]@{ key = 'support-not-sql-admin';    title = 'Support app: not in the SQL admin group';             since = '3.1.118'; how = 'support-app' }
         [ordered]@{ key = 'asbuilt-storage';          title = 'Installation documentation: storage, identity and job';                  since = '2.4.581'; how = 'updater' }
         [ordered]@{ key = 'asbuilt-rights';           title = 'Installation documentation: write right and support role';               since = '2.4.581'; how = 'customer' }
         [ordered]@{ key = 'signin-front';             title = 'Sign-in front in place of Easy Auth';                 since = '2.4.655'; how = 'support-app' }
@@ -91,6 +97,13 @@ function Get-PimSetupStepCatalog {
         # store, account picker, 8-hour session, no front container, the web identity without a Key Vault role). The updater only
         # REPORTS it (engine/_shared/PIM-BuiltinAuth.ps1 Invoke-PimBuiltinAuthCheck); setup fixes it (Set-PimManagerEasyAuth.ps1).
         [ordered]@{ key = 'builtin-signin';           title = 'Microsoft built-in sign-in (the standard)';            since = '3.1.26';  how = 'support-app' }
+        # ENGINE-RIGHT-LEFT-1 (framework RIGHTS-1 point 7b; Invardia 2026-12-25): is a right of the engine left on the update job that it needs no
+        # more? missing = yes, ok = no, n/a = it still needs it (it waits for the image job), unknown = not known (never ok). Its own key:
+        # live-rights-engine is the read of ALL the engine's rights.
+        [ordered]@{ key = 'engine-updater-right';     title = 'Engine: no right left on the update job';              since = '3.1.118';  how = 'support-app' }
+        # ENGINE-RIGHT-NEEDED-GONE-1: the other question, its own key, because the answer is the opposite act: missing = the engine still has to repair the
+        # update job and has no right to (give it back); ok = it has it; n/a = the image job repairs that job; unknown = not known
+        [ordered]@{ key = 'engine-repairs-updater';   title = 'Engine: can repair the update job';                    since = '3.1.118';  how = 'support-app' }
         # UPDATER-SWEEP-RIGHT-1 (Invardia 2026-12-08; framework RIGHTS-1.8 key live-rights-<role>): the updater's own rights, read
         # live. 3.1.84 reads ONE of them -- EXECUTE on the support-grant sweep procedure; held = unknown (partly read, never ok)
         # until the full RIGHTS-1.8 read of the updater's rights is built; missing = missing, granted by the Support app.
@@ -99,7 +112,28 @@ function Get-PimSetupStepCatalog {
 }
 function Get-PimSetupStepMax { return 50 }
 function Get-PimSetupStepDetailMax { return 200 }
-function Get-PimSetupStepStateList { return @('ok', 'missing', 'n/a', 'unknown', 'waiting-customer') }
+# 'wrong' (RIGHTS-NO-GAPS-1 point 6, 3.1.109): a right held with another condition than approved -- the wider fields + approvedCondition
+function Get-PimSetupStepStateList { return @('ok', 'missing', 'n/a', 'unknown', 'waiting-customer', 'wider', 'wrong') }
+function Test-PimSetupStepHasField { <# PURE. Is the field there at all (a null value counts)? #> param([AllowNull()][object]$Object, [string]$Name) if ($Object -is [System.Collections.IDictionary]) { return [bool]$Object.Contains($Name) }; return [bool]($null -ne $Object -and $Object.PSObject.Properties[$Name]) }
+# RIGHTS-SCOPE-WIDER-1 wire (Invardia, PIM 3.1.108): a 'wider' entry carries exactly these four fields on top of the step fields
+function Get-PimSetupStepWiderFields { return @('identity', 'role', 'heldScope', 'approvedScope', 'principalId') }   # principalId optional
+function Test-PimSetupStepWiderValues {
+    # PURE. The wider fields as Invardia takes them: role = a role definition GUID (never a name); identity = ALWAYS the resource
+    # name id-pim-<role> (a GUID alone = identity-unknown, refused; never a rights-list key); principalId = optional, a GUID when
+    # present (compared, never used); heldScope / approvedScope = full ARM scope ids ('/'...). A 'wider' entry with approvedScope sent
+    # as null = the list has no row for the role (remove only). A 'wrong' entry has approvedCondition too (null = none is approved).
+    param([AllowNull()][object]$Entry)
+    $isWrong = ("$(Get-PimSetupStepField $Entry 'state')" -ceq 'wrong')
+    if ($isWrong -ne (Test-PimSetupStepHasField $Entry 'approvedCondition') -or -not (Test-PimSetupStepHasField $Entry 'approvedScope')) { return $false }
+    if ("$(Get-PimSetupStepField $Entry 'approvedCondition')".Length -gt 4000) { return $false }
+    $guid = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+    if ("$(Get-PimSetupStepField $Entry 'role')" -notmatch $guid) { return $false }
+    if ("$(Get-PimSetupStepField $Entry 'identity')" -cnotmatch '^id-pim-[a-z0-9-]+$') { return $false }
+    $pr = Get-PimSetupStepField $Entry 'principalId'
+    if ($null -ne $pr -and "$pr" -notmatch $guid) { return $false }
+    foreach ($f in 'heldScope', 'approvedScope') { if ($f -eq 'approvedScope' -and -not $isWrong -and $null -eq (Get-PimSetupStepField $Entry $f)) { continue }; $s = "$(Get-PimSetupStepField $Entry $f)"; if (-not $s.StartsWith('/') -or $s -match '\s' -or $s.Length -gt 400) { return $false } }
+    return $true
+}
 function Test-PimSetupStepTicketId { <# PURE. A customer ticket id SUP-yyyy-nnnnn (framework WAITING-CUSTOMER, 2026-11-08). #> param([AllowNull()][string]$Id) return [bool]("$Id" -cmatch '^SUP-\d{4}-\d{5}$') }
 function Get-PimSetupStepHowList { return @('updater', 'support-app', 'customer') }
 function Get-PimSetupStepFreshDays { return 7 }
@@ -178,6 +212,9 @@ function Test-PimSetupStepEntry {
     $tk = Get-PimSetupStepField $Entry 'ticket'
     if ("$(Get-PimSetupStepField $Entry 'state')" -ceq 'waiting-customer') { if (-not (Test-PimSetupStepTicketId -Id "$tk")) { return $false } }
     elseif ($null -ne $tk) { return $false }
+    # 'wider' carries its fields, valid (Test-PimSetupStepWiderValues); any other state carries none of them
+    if ("$(Get-PimSetupStepField $Entry 'state')" -cin @('wider', 'wrong')) { if (-not (Test-PimSetupStepWiderValues -Entry $Entry)) { return $false } }
+    elseif (@(@(Get-PimSetupStepWiderFields) + 'approvedCondition' | Where-Object { $null -ne (Get-PimSetupStepField $Entry $_) }).Count) { return $false }
     if ("$(Get-PimSetupStepField $Entry 'how')" -cnotin (Get-PimSetupStepHowList)) { return $false }
     if ("$(Get-PimSetupStepField $Entry 'since')" -notmatch '^\d{1,4}\.\d{1,6}\.\d{1,6}$') { return $false }
     if ("$(Get-PimSetupStepField $Entry 'checkedAt')" -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { return $false }
@@ -211,11 +248,16 @@ function ConvertFrom-PimSetupConvergeLines {
         tickJobIdSet  'tick-start': already set / set / kept = $true, 'not set' = $false, 'not checked' = $null (informative only)
     #>
     param([object[]]$Lines = @())
-    $o = [ordered]@{ jobsOperator = $null; webNeverRightsClear = $null; tickJobIdSet = $null }
+    # 'engine-updater-rights': every variant of Get-PimEngineUpdaterRightDecision, the warning first (it holds the words 'none held' or 'WAITS' too).
+    # engineUpdaterRightsNoRepair = $true: the right is still needed and NOT there; engineUpdaterRightsWait = $true: needed and there. Another text or
+    # no line = all three $null = not known.
+    $o = [ordered]@{ jobsOperator = $null; webNeverRightsClear = $null; tickJobIdSet = $null; engineUpdaterRightsClear = $null; engineUpdaterRightsWait = $null; engineUpdaterRightsNoRepair = $null }
     foreach ($l in @($Lines | Where-Object { $null -ne $_ })) {
         $id = "$(Get-PimSetupStepField $l 'id')"; $tx = "$(Get-PimSetupStepField $l 'text')"; $lv = "$(Get-PimSetupStepField $l 'level')"
         if ($id -eq 'manager-never-rights') {
             if ($tx -match '-- none held') { $o.webNeverRightsClear = $true } elseif ($tx -match '-- HELD') { $o.webNeverRightsClear = $false } else { $o.webNeverRightsClear = $null }
+        } elseif ($id -eq 'engine-updater-rights') {
+            if ($tx -match 'cannot put the update job back') { $o.engineUpdaterRightsNoRepair = $true } elseif ($tx -match '-- none held \(correct\)') { $o.engineUpdaterRightsClear = $true } elseif ($tx -match '-- HELD') { $o.engineUpdaterRightsClear = $false } elseif ($tx -match '-- WAITS') { $o.engineUpdaterRightsWait = $true }
         } elseif ($id -eq 'tick-start') {
             if ($tx -match 'not checked|not converged') { $o.tickJobIdSet = $null }
             elseif ($tx -match 'not set') { $o.tickJobIdSet = $false }
@@ -532,6 +574,16 @@ function New-PimSetupSteps {
     & $set 'support-arm' 'unknown' 'not checked by PIM: Invardia reads its own Support app''s rights' $null
 
     # ---- S3b support-sql (heartbeat supportSqlAccess) --------------------------------------------------------------
+    # SUPPORT-IN-SQL-GROUP-FAULT-1: member OR owner = missing (an owner can make itself a member); only a "no" to both is ok
+    $sag = ConvertTo-PimSetupStepObject (Get-PimSetupStepField $Facts 'SupportSqlGroup')
+    if ($null -eq $sag) { & $set 'support-not-sql-admin' 'unknown' 'not read: who is in the SQL admin group was not checked this heartbeat' $null }
+    else {
+        $sagIn = ConvertTo-PimSetupStepBool (Get-PimSetupStepField $sag 'inGroup'); $sagAt = Get-PimSetupStepField $sag 'checkedUtc'
+        $sagAs = (@(Get-PimSetupStepField $sag 'roles') | Where-Object { $_ -in @('member', 'owner') }) -join ' and '
+        if ($sagIn -eq $true) { & $set 'support-not-sql-admin' 'missing' "SECURITY: the Invardia Support app is $(if ($sagAs) { $sagAs } else { 'member or owner' }) of the SQL admin group and may never be. Invardia looks at it; PIM Manager takes nothing away itself" $sagAt }
+        elseif ($sagIn -eq $false) { & $set 'support-not-sql-admin' 'ok' 'the Invardia Support app is neither a member nor an owner of the SQL admin group' $sagAt }
+        else { & $set 'support-not-sql-admin' 'unknown' 'not determined: whether the Invardia Support app is a member or an owner of the SQL admin group could not be read' $sagAt }
+    }
     if ($null -eq $ssa) { & $set 'support-sql' 'unknown' 'not read: the Support app''s database access was not checked this heartbeat' $null }
     else {
         $g = ConvertTo-PimSetupStepBool (Get-PimSetupStepField $ssa 'group'); $d = ConvertTo-PimSetupStepBool (Get-PimSetupStepField $ssa 'dbUser')
@@ -580,6 +632,9 @@ function New-PimSetupSteps {
         if ($svGone) { $res['support-sql'].detail = "missing: $svGone; $($res['support-sql'].detail)"; if ($res['support-sql'].state -eq 'ok') { $res['support-sql'].state = 'missing' } }
         $svOth = @(@(Get-PimSetupStepField $svRec 'dbOwnersOther') | Where-Object { "$_".Trim() })
         if ($svOth.Count) { $res['support-sql'].detail = "NOT expected in db_owner: $($svOth -join ', '); $($res['support-sql'].detail)" }
+        # NO-RIGHT-TAKEN-1 (3.1.118): a right nobody planned is reported by name and never taken away; the step's state stays what it is
+        $svExt = @(@(Get-PimSetupStepField $svRec 'rightsExtra') | Where-Object { "$_".Trim() })
+        if ($svExt.Count) { $res['support-sql'].detail = "SECURITY FINDING, rights that are not planned: $($svExt -join ', '); $($res['support-sql'].detail)" }
     }
     if ($sgPerm.Count -and $res.ContainsKey('support-sql')) {
         $sgWarn = "WARNING: the Support app holds a PERMANENT $($sgPerm -join ' + ') assignment on the SQL admin group (SQL admin with no support session open)"
@@ -651,12 +706,18 @@ function New-PimSetupSteps {
             if ($r2Src -eq 'stored') { & $set 'sql-least-privilege' 'ok' ("run 1 and run 2 done (run 2: stored cut-over record$(if ($r2At) { " of $r2At" }); not read live: $(if ($r2Why) { $r2Why } else { 'the live read is not permitted' }))") $saAt }
             else { & $set 'sql-least-privilege' 'ok' 'least privilege: run 1 and run 2 are done' $saAt }
         }
+        # NO-RIGHT-TAKEN-1 (3.1.118): run 2 only takes rights away, so it is no open setup step
+        elseif ($model -eq 'least-privilege' -and $r1 -eq $true -and $r2 -eq $false) { & $set 'sql-least-privilege' 'ok' 'every part has the rights it needs in the database; broader rights from an earlier version stay' $saAt }
         elseif ($model -eq 'broad' -or $r1 -eq $false -or $r2 -eq $false) { & $set 'sql-least-privilege' 'missing' ("not done: " + ((@($(if ($r1 -ne $true) { 'run 1' }), $(if ($r2 -ne $true) { 'run 2' })) | Where-Object { $_ }) -join ', ')) $saAt }
         elseif ($model -eq 'least-privilege' -and $r1 -eq $true) { & $set 'sql-least-privilege' 'unknown' ("not determined: run 1 done; run 2 not read, no stored cut-over record: $(if ($r2Why) { $r2Why } else { 'the updater did not say why' })") $saAt }
         else { & $set 'sql-least-privilege' 'unknown' 'not determined: the access model could not be read' $saAt }
+        # SCHEMA-OWNER-1 (3.1.109): database check 3 not ok = this step is not done, whatever the roles say (neutral words: a customer reads them)
+        $d3 = "$(& $uf 'dbCheck3')".Trim().ToLowerInvariant(); $d3t = "$(& $uf 'dbCheck3Detail')".Trim(); $slp = $res['sql-least-privilege']
+        if ($d3 -eq 'missing') { & $set 'sql-least-privilege' 'missing' "$(if ($slp.state -eq 'missing') { "$($slp.detail); " })$d3t" $saAt }
+        elseif ($d3 -eq 'unknown' -and $slp.state -eq 'ok') { & $set 'sql-least-privilege' 'unknown' "$d3t; $($slp.detail)" $saAt }
         $ia = ConvertTo-PimSetupStepBool (Get-PimSetupStepField $sa 'updaterInAdminGroup')
         if ($ia -eq $false) { & $set 'updater-not-sql-admin' 'ok' 'the updater is not in the SQL admin group' $saAt }
-        elseif ($ia -eq $true) { & $set 'updater-not-sql-admin' 'missing' 'the updater is still in the SQL admin group' $saAt }
+        elseif ($ia -eq $true) { & $set 'updater-not-sql-admin' 'ok' 'the updater is in the SQL admin group from an earlier version; it stays there' $saAt }
         else { & $set 'updater-not-sql-admin' 'unknown' 'not determined: the SQL admin group could not be read' $saAt }
     }
 
@@ -847,6 +908,23 @@ function New-PimSetupSteps {
         }
     }
 
+    # ---- ENGINE-RIGHT-LEFT-1 engine-updater-right (updater: converge-defaults 'engine-updater-rights') ----------------
+    if ($null -eq $up) { & $set 'engine-updater-right' 'unknown' $noUp $null }
+    else {
+        $euc = & $ub 'engineUpdaterRightsClear'
+        if ((& $ub 'engineUpdaterRightsNoRepair') -eq $true) { & $set 'engine-updater-right' 'n/a' 'the engine still needs its right on the update job, and it is not there: see "Engine: can repair the update job"' $upAt }
+        elseif ((& $ub 'engineUpdaterRightsWait') -eq $true) { & $set 'engine-updater-right' 'n/a' 'waits for the image job: until that job repairs the update job, the engine needs its right on the update job' $upAt }
+        elseif ($euc -eq $false) { & $set 'engine-updater-right' 'ok' 'the engine has a right on the update job from an earlier version; it stays there' $upAt }
+        elseif ($euc -eq $true) { & $set 'engine-updater-right' 'ok' 'the engine has no right on the update job' $upAt }
+        else { & $set 'engine-updater-right' 'unknown' 'not read: the engine''s rights on the update job could not be read' $upAt }
+    }
+    # ---- ENGINE-RIGHT-NEEDED-GONE-1 engine-repairs-updater: the same line, the other question. HELD or none = the image job repairs that job -------
+    if ($null -eq $up) { & $set 'engine-repairs-updater' 'unknown' $noUp $null }
+    elseif ((& $ub 'engineUpdaterRightsNoRepair') -eq $true) { & $set 'engine-repairs-updater' 'missing' 'the engine has no Contributor on the update job and still needs it: nobody can repair that job. Invardia support or an administrator gives it back' $upAt }
+    elseif ((& $ub 'engineUpdaterRightsWait') -eq $true) { & $set 'engine-repairs-updater' 'ok' 'the engine has Contributor on the update job, until the image job repairs it' $upAt }
+    elseif ($null -ne (& $ub 'engineUpdaterRightsClear')) { & $set 'engine-repairs-updater' 'n/a' 'the image job repairs the update job: the engine needs no right there' $upAt }
+    else { & $set 'engine-repairs-updater' 'unknown' 'not read: the engine''s rights on the update job could not be read' $upAt }
+
     # ---- UPDATER-SWEEP-RIGHT-1 live-rights-updater (updater: Read-PimUpdaterSupportSweepRightFact, one SQL SELECT) ------
     # missing = the updater's database user may NOT run the support-grant sweep (named, granted by the Support app); held =
     # unknown "partly read" -- only this one right is read yet, so never ok; the procedure not installed = n/a; not read = unknown.
@@ -929,6 +1007,40 @@ function New-PimSetupSteps {
                          checkedAt = (& $iso $upAt); detail = (ConvertTo-PimSetupStepDetail -Text "$(Get-PimSetupStepField $x 'detail')") }
         if (Test-PimSetupStepEntry -Entry $e) { $out.Add($e) }
     }
+    # RIGHTS-SCOPE-WIDER-1 wire (Invardia, PIM 3.1.108): one entry per right an identity holds ABOVE its approved place, state
+    # 'wider' with { identity; role; heldScope; approvedScope } (the read of Read-PimLiveRights, carried in liveRights[].wider). The
+    # identities' own live-rights-<role> states above are unchanged. A row not in the exact shape is dropped (never half sent).
+    $wn = 0; $cn = 0
+    foreach ($x in @($lrAll | Sort-Object { "$(Get-PimSetupStepField $_ 'role')" })) {
+        foreach ($w in @(Get-PimSetupStepField $x 'wider')) {
+            if ($null -eq $w -or $out.Count -ge (Get-PimSetupStepMax)) { continue }
+            # RIGHTS-NO-GAPS-1 point 6 (3.1.109): a right held with another condition than approved = state 'wrong', key
+            # live-rights-wrong-<role>-<n>; the condition it is held with is not sent
+            if ("$(Get-PimSetupStepField $w 'state')" -ceq 'wrong') {
+                $cn++; $cA = Get-PimSetupStepField $w 'approvedCondition'
+                $e = [ordered]@{ key = "live-rights-wrong-$(Get-PimSetupStepField $x 'role')-$cn"; title = 'A right held with another condition than approved (live read)'; state = 'wrong'; since = '3.1.109'; how = 'support-app'
+                                 checkedAt = (& $iso $upAt)
+                                 detail = (ConvertTo-PimSetupStepDetail -Text "$(Get-PimSetupStepField $w 'identity') holds role $(Get-PimSetupStepField $w 'role') at $(Get-PimSetupStepField $w 'heldScope') with another condition than approved ($(if ($null -eq $cA) { 'none' } else { 'the list names one' })).")
+                                 identity = "$(Get-PimSetupStepField $w 'identity')"; role = "$(Get-PimSetupStepField $w 'role')"
+                                 heldScope = "$(Get-PimSetupStepField $w 'heldScope')"; approvedScope = "$(Get-PimSetupStepField $w 'approvedScope')"; approvedCondition = $cA }
+                if ("$(Get-PimSetupStepField $w 'principalId')".Trim()) { $e['principalId'] = "$(Get-PimSetupStepField $w 'principalId')".Trim() }
+                if (Test-PimSetupStepEntry -Entry $e) { $out.Add($e) } else { $cn-- }
+                continue
+            }
+            if ("$(Get-PimSetupStepField $w 'state')" -cne 'wider') { continue }
+            # approvedScope sent as null: the list has no row for this role (remove only); not sent at all = not the shape, dropped
+            if (-not (Test-PimSetupStepHasField $w 'approvedScope')) { continue }
+            $wA = Get-PimSetupStepField $w 'approvedScope'; if ($null -ne $wA) { $wA = "$wA" }
+            $wn++
+            $e = [ordered]@{ key = "live-rights-wider-$wn"; title = 'A right held wider than approved (live read)'; state = 'wider'; since = '3.1.108'; how = 'support-app'
+                             checkedAt = (& $iso $upAt)
+                             detail = (ConvertTo-PimSetupStepDetail -Text "$(Get-PimSetupStepField $w 'identity') holds role $(Get-PimSetupStepField $w 'role') at $(Get-PimSetupStepField $w 'heldScope'); approved: $(if ($null -eq $wA) { 'nowhere, the list has no row for it' } else { $wA }). Invardia support removes it.")
+                             identity = "$(Get-PimSetupStepField $w 'identity')"; role = "$(Get-PimSetupStepField $w 'role')"
+                             heldScope = "$(Get-PimSetupStepField $w 'heldScope')"; approvedScope = $wA }
+            if ("$(Get-PimSetupStepField $w 'principalId')".Trim()) { $e['principalId'] = "$(Get-PimSetupStepField $w 'principalId')".Trim() }
+            if (Test-PimSetupStepEntry -Entry $e) { $out.Add($e) } else { $wn-- }
+        }
+    }
     return @($out.ToArray())
 }
 
@@ -937,7 +1049,7 @@ function New-PimSetupSteps {
 # ---------------------------------------------------------------------------------------------------------------------
 function Test-PimUplinkSetupStepsOn {
     # PURE. PIM_UPLINK_SETUPSTEPS: ON by default (Invardia ignores what it does not know); 0 / false / off / no = off.
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_SETUPSTEPS)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'SETUPSTEPS'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -1021,7 +1133,7 @@ function Get-PimSetupStepUpdaterFacts {
           [AllowNull()][object]$DbInit,
           [AllowNull()][string]$SourceUrl = $env:PIM_UPDATE_SOURCE_URL, [datetime]$NowUtc = [datetime]::UtcNow)
     $f = [ordered]@{ checkedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
-                     privateNetwork = $null; jobsOperator = $null; webNeverRightsClear = $null; tickJobIdSet = $null
+                     privateNetwork = $null; jobsOperator = $null; webNeverRightsClear = $null; engineUpdaterRightsClear = $null; engineUpdaterRightsWait = $null; engineUpdaterRightsNoRepair = $null; tickJobIdSet = $null
                      acrAdminOff = $null; kvPurgeProtection = $null; sourceUrlNoSas = $null; sqlAudit = $null; sqlAuditKept = ''
                      frontKey = $null; frontSqlSchema = $null; frontKvPrivate = $null; jobSelfReader = $null
                      asBuiltStorage = 'unknown'; asBuiltRights = 'unknown'; asBuiltDetail = ''
@@ -1036,7 +1148,7 @@ function Get-PimSetupStepUpdaterFacts {
     try { $dj = Get-PimSetupStepDbJobFacts -DbInitResult $DbInit; $f.dbJob = $dj.dbJob; $f.dbJobDetail = (ConvertTo-PimSetupStepDetail -Text $dj.dbJobDetail) } catch { }
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
     $items = { param($a) if ($null -eq $a) { @() } elseif ($a.PSObject.Properties['value']) { @(@($a.value) | Where-Object { $_ }) } else { @($a) } }
-    try { $cl = ConvertFrom-PimSetupConvergeLines -Lines $ConvergeLines; $f.jobsOperator = $cl.jobsOperator; $f.webNeverRightsClear = $cl.webNeverRightsClear; $f.tickJobIdSet = $cl.tickJobIdSet } catch { }
+    try { $cl = ConvertFrom-PimSetupConvergeLines -Lines $ConvergeLines; $f.jobsOperator = $cl.jobsOperator; $f.webNeverRightsClear = $cl.webNeverRightsClear; $f.engineUpdaterRightsClear = $cl.engineUpdaterRightsClear; $f.engineUpdaterRightsWait = $cl.engineUpdaterRightsWait; $f.engineUpdaterRightsNoRepair = $cl.engineUpdaterRightsNoRepair; $f.tickJobIdSet = $cl.tickJobIdSet } catch { }
     try { $f.jobSelfReader = ConvertFrom-PimSetupJobSelfIdResult -Result $JobSelfId } catch { }
     try { $f.sqlAudit = ConvertFrom-PimSetupSqlAuditResult -Result $SqlAudit } catch { }
     # 3.1.82 review C (2): the customer's OWN audit target was kept (nothing written) -- said in plain words on the step

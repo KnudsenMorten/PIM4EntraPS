@@ -270,8 +270,8 @@ function Get-PimRightsGraphPurpose {
         # PERMISSIONS-FEATURE-GRANTS-1 (Invardia ruling 2026-12-11): a CORE right, not gated on connectors.apps
         'AppRoleAssignment.ReadWrite.All'                      = 'core: NEW-SUPERADMIN-SIGNIN (owner 2026-11-10) + access-request sync -- assigns each new SuperAdmin to the PIM Manager sign-in application and keeps the access request API assignments; also enterprise-application role delegations'
         'Application.Read.All'                                 = 'Reads the target application of an enterprise-application role'
-        'RoleManagement.ReadWrite.Defender'                    = 'Defender XDR role delegations (granted only while the workload connectors feature is on)'
-        'DeviceManagementRBAC.ReadWrite.All'                   = 'Intune role and scope-tag delegations (granted only while the workload connectors feature is on)'
+        'RoleManagement.ReadWrite.Defender'                    = 'Defender XDR role delegations (given at setup; does nothing until the workload connectors feature is on)'
+        'DeviceManagementRBAC.ReadWrite.All'                   = 'Intune role and scope-tag delegations (given at setup; does nothing until the workload connectors feature is on)'
         # PIM-CUSTOM-EXT-1 (3.1.104): optional, read only
         'PrivilegedAccess-CustomExt.Read.All'                  = 'Reads Microsoft''s PIM custom extensions for the Policy templates page (read only; optional: without it that list says it was not read)'
     }
@@ -298,6 +298,8 @@ function Get-PimRightsListExtraFeatureKeys {
         # Invardia 2026-11-10 (RIGHTS-LIVE-1): an install that pulls with a SHARED registry identity gives its workload
         # identities no AcrPull of their own -- 'always' made that a false MISSING. The heartbeat reports this key (RIGHTS-1.8,
         # optionalComponents): on = the identity pulls with its own AcrPull. Downlink / publish / requests keep their own feature.
+        # UPDATER-HEAL-1 (Invardia 2026-12-25): until the shared image job says that it repairs the updater
+        'engine-repairs-updater' = 'The engine puts the update job back on its last good image until the image job reports that it does so itself; an installation that has the right keeps it. Not a catalog gate -- the setup step engine-updater-right reports it.'
         'own-registry-pull' = 'The identity pulls its image from the install''s registry with its OWN AcrPull (not a shared registry identity); reported on the heartbeat as an optional component.'
         # SEC-10 (framework 4 "secrets in Key Vault only"; Invardia ruling 2026-11-11): on once the install's secrets were moved to
         # Key Vault references (tools\setup\Move-PimSecretsToKeyVault.ps1) -- before that no identity holds the right.
@@ -337,8 +339,11 @@ function Get-PimRightsAzureTable {
         (& $r 'engine' 'reader@subscription' 'azure-rbac' 'Reader' $reader 'subscription' 'the hosting subscription' 'always' '' 'Reads Azure in the hosting subscription (Discovery, the Azure half of the tenant cache)' 'tools\setup\Setup-PimContainers.ps1 Grant-PimMiAzureRbac (-AzureRbacRoles default Reader; Get-PimAzureRbacPlan scope /subscriptions/<sub>)')
         (& $r 'engine' 'reader@tenant-root' 'azure-rbac' 'Reader' $reader 'tenant-root' 'the Tenant Root Group (its id is the tenant id)' 'always' '' 'Discovery lists management groups and subscriptions (read only)' 'tools\setup\_PimSetupShared.ps1 Get-PimEngineRootAzurePlan / Grant-PimEngineRootAzureAccess (PIM 97)')
         (& $r 'engine' 'reader@engine-job' 'azure-rbac' 'Reader' $reader 'resource' 'the engine job itself (caj-pim-engine / ca-pim-tick)' 'always' '' 'Reads its own job executions (one engine run at a time)' 'tools\setup\Initialize-PimHostingAccess.ps1 (Reader on the tick job)')
-        (& $r 'engine' 'container-apps-jobs-operator@updater-job' 'azure-rbac' 'Container Apps Jobs Operator' $jobsOp 'resource' 'the updater job only' 'always' '' 'The engine starts the updater for "update now" (update-expedite) and reads its executions' 'tools\setup\_PimSetupShared.ps1 Grant-PimEngineUpdaterJobAccess (Deploy-PimUpdateJob.ps1, Initialize-PimHostingAccess.ps1); owner rights decision 2026-11-09 "approved with A"')
-        (& $r 'engine' 'contributor@updater-job' 'azure-rbac' 'Contributor' $contrib 'resource' 'the updater job only' 'always' '' 'The watchdog restores the updater job to its last good image' 'tools\setup\_PimSetupShared.ps1 Grant-PimEngineUpdaterJobAccess (Deploy-PimUpdateJob.ps1, Initialize-PimHostingAccess.ps1); owner rights decision 2026-11-09 "approved with A"')
+        # UPDATER-HEAL-1: 'feature', not 'always' -- the right goes once the image job repairs the update job (Get-PimEngineUpdaterRightsRemovable).
+        # Until then the updater names the feature as needed, and the live check counts the right as missing when it is not there (-NeededFeatures)
+        (& $r 'engine' 'contributor@updater-job' 'azure-rbac' 'Contributor' $contrib 'resource' 'the updater job only' 'feature' 'engine-repairs-updater' 'Puts the updater job back on its last good image' 'tools\setup\_PimSetupShared.ps1 Grant-PimEngineUpdaterJobAccess (Deploy-PimUpdateJob.ps1, Initialize-PimHostingAccess.ps1)')
+        # 'kept' (Invardia 2026-12-27): it may be there and is never missed -- a new installation does not get it, so 'feature' made a false gap
+        (& $r 'engine' 'container-apps-jobs-operator@updater-job' 'azure-rbac' 'Container Apps Jobs Operator' $jobsOp 'resource' 'the updater job only' 'kept' '' 'Not used any more and not given any more; an installation made before 3.1.118 can still have it' 'no code gives it since 3.1.118, and nothing takes it away')
         (& $r 'engine' 'user-access-administrator@defined-scopes' 'azure-rbac' 'User Access Administrator' $uaa 'subscription' 'each top Azure scope the store defines (subscription, management group or resource group of PIM-Assignments-Azure-Resources / PIM-Definitions-Resources) -- never Owner' 'feature' 'azure-rbac' 'Assigns Azure resource roles (eligible / active) and sets their PIM policies where Azure delegations are defined' 'engine\_shared\PIM-EngineAzureAccess.ps1 (95.2k) + engine\_shared\PIM-EngineAzureScopeTrim.ps1 (4.3); tools\setup\_PimWorkloadPrereqRunner.ps1 Invoke-PimPrereqAzureRbac')
         (& $r 'engine' 'user-access-administrator@tenant-root' 'azure-rbac' 'User Access Administrator' $uaa 'tenant-root' 'only with the install opt-in -EngineAzureRootUserAccessAdmin; then it replaces the per-scope grants' 'feature' 'azure-rbac' 'Assigns Azure resource roles at every subscription (opt-in)' 'tools\setup\_PimSetupShared.ps1 Get-PimEngineRootAzurePlan -IncludeUserAccessAdministrator')
         (& $r 'engine' 'storage-table-data-contributor@rfa-store' 'azure-rbac' 'Storage Table Data Contributor' $stdc 'resource' 'the RFA broker''s storage account' 'feature' 'rfa.portal' 'Pulls the requests and answers of the RFA portal / access request API' 'tools\setup\_PimRfaBrokerPlan.ps1 (role-engine-<id>), tools\setup\Deploy-PimRfaBroker.ps1')
@@ -365,7 +370,7 @@ function Get-PimRightsAzureTable {
         (& $r 'web' 'storage-blob-data-contributor@token-store-container' 'azure-rbac' 'Storage Blob Data Contributor' $sbdc 'resource' 'the token-store container pim-auth-tokens in the install''s storage account only (not the account)' 'always' '' 'Microsoft''s built-in sign-in in front of the web app keeps its sign-in tokens there (the token store)' 'tools\setup\Set-PimManagerEasyAuth.ps1 (the token store: Storage Blob Data Contributor on the container pim-auth-tokens)')
         (& $r 'web' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'own-registry-pull' 'Pulls the web app image' 'tools\setup\Setup-PimContainers.ps1 (AcrPull per workload identity)')
         # ---- updater (the update job's identity)
-        (& $r 'updater' 'contributor@install-rg' 'azure-rbac' 'Contributor' $contrib 'install-rg' 'the PIM resource group only; also on the registry itself when it lives in another resource group' 'always' '' 'Rolls the web app and the jobs to the approved image and builds it in the registry; after a healthy update deletes the images older than the previous release from the install''s own registry (IMAGE-PRUNE); after the roll reads the web identity''s role assignments for its trim -- it removes none with this role (Contributor cannot delete a role assignment), they are reported. Stops a job run that has hung (no progress for a long time) so it does not block the job; also before an update.' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
+        (& $r 'updater' 'contributor@install-rg' 'azure-rbac' 'Contributor' $contrib 'install-rg' 'the PIM resource group only; also on the registry itself when it lives in another resource group' 'always' '' 'Keeps the install''s own resources in shape on every run (its converge steps). Held on purpose and never wider than the PIM resource group: this identity is as strong as the release signature it verifies. Rolls the web app and the jobs to the approved image and builds it in the registry; after a healthy update deletes the images older than the previous release from the install''s own registry (IMAGE-PRUNE); after the roll reads the web identity''s role assignments for its trim -- it removes none with this role (Contributor cannot delete a role assignment), they are reported. Stops a job run that has hung (no progress for a long time) so it does not block the job.' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
         (& $r 'updater' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'own-registry-pull' 'Pulls its own image' 'tools\setup\Deploy-PimUpdateJob.ps1 (step 2)')
         # ---- downlink (the managed-tenant pull job's identity)
         (& $r 'downlink' 'reader@downlink-job' 'azure-rbac' 'Reader' $reader 'resource' 'the pull job itself' 'feature' 'msp.downlink' 'Reads the status of its own earlier runs (cadence gate)' 'tools\setup\Deploy-PimDownlinkJob.ps1, engine\_shared\PIM-JobSelfId.ps1')
@@ -375,6 +380,10 @@ function Get-PimRightsAzureTable {
         (& $r 'publish' 'key-vault-crypto-user@signing-key' 'azure-rbac' 'Key Vault Crypto User' $kvcu 'resource' 'the signing key only (not the vault)' 'feature' 'msp.downlink' 'Signs the bundle and reads the public half' 'engine\msp\PIM-BaselinePublish.ps1 Get-PimBaselinePublishJobGrants')
         (& $r 'publish' 'reader@publish-job' 'azure-rbac' 'Reader' $reader 'resource' 'the publish job itself' 'feature' 'msp.downlink' 'Reads the status of its own earlier runs (cadence gate)' 'tools\setup\Deploy-PimBaselinePublishJob.ps1, engine\_shared\PIM-JobSelfId.ps1')
         (& $r 'publish' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'msp.downlink' 'Pulls its own image' 'tools\setup\Deploy-PimBaselinePublishJob.ps1')
+        # ---- id-pim-msp-build (DATA-PIM-008: the MSP build host's managed identity; role word of the standard id-<p>-<role>) -- a CUSTOM role (per key, no roleId, matched by
+        # its name prefix): ONE data action Microsoft.KeyVault/vaults/keys/sign/action, assignable and assigned at the key only.
+        # In a vault on access policies the same right is a policy with keys = sign only (no get, no list, no export).
+        (& $r 'msp-build' 'key-sign-only@deploy-key' 'azure-rbac' 'PIM Manager deploy key sign only - <vault-key>' '' 'resource' 'the deploy identity''s certificate key in the managing company''s Key Vault only (not the vault); keys/sign only -- no get, no export' 'feature' 'msp.downlink' 'The MSP build signs the deploy identity''s sign-in through Key Vault; no key on the build host' 'tools\setup\New-PimDeployIdentity.ps1 -SignOnlyPrincipalId; engine\_shared\PIM-KeyVaultCert.ps1 Grant-PimKvSignOnly')
         # ---- requests (the RFA broker app's identity)
         (& $r 'requests' 'storage-table-data-contributor@rfa-store' 'azure-rbac' 'Storage Table Data Contributor' $stdc 'resource' 'the RFA broker''s storage account (its only Azure data right)' 'feature' 'rfa.portal' 'Keeps the requests, PINs and sessions of the RFA portal / access request API' 'tools\setup\_PimRfaBrokerPlan.ps1 (role-app), tools\setup\Deploy-PimRfaBroker.ps1')
         (& $r 'requests' 'acrpull@registry' 'azure-rbac' 'AcrPull' $acr 'resource' 'the install''s container registry' 'feature' 'rfa.portal' 'Pulls the broker image' 'engine\_shared\PIM-IdentityMove.ps1 Get-PimIdentityMoveRoleNeeds')
@@ -519,6 +528,10 @@ function Get-PimRightsIdentityCatalog {
         # PRIVATE-SUPPORT-READ-1 (owner decision 15f4b90b; Invardia registered id-pim-support-read 2026-12-12): the support read job's
         # OWN user-assigned identity, made by setup / the updater's converge (engine\_shared\PIM-SupportQuery.ps1), never by the
         # identity move -- placement 'install-own'. No ingress (an event-triggered job).
+        # DATA-PIM-008 (Invardia ruling 2026-12-23): id-pim-msp-build, the MSP build host's MANAGED IDENTITY (the managing company's build machine,
+        # not an identity of the install) signs the deploy identity's sign-in with its Key Vault key -- SIGN ONLY on that one key.
+        # placement 'msp-host': granted by tools\setup\New-PimDeployIdentity.ps1 -SignOnlyPrincipalId. No ingress.
+        [ordered]@{ role = 'msp-build'; codeRole = 'msp-build'; oldNames = @();                graph = '';         when = 'feature'; featureKey = 'msp.downlink'; internetFacing = $false; placement = 'msp-host' }
         [ordered]@{ role = 'support-read'; codeRole = 'support-read'; oldNames = @();          graph = '';         when = 'always';  featureKey = '';             internetFacing = $false; placement = 'install-own' }
     )
 }
@@ -550,7 +563,7 @@ function Get-PimRightsOutOfFormatRows {
                     scope = 'the install''s PIM database (PimPlatform), that one procedure only'
                     when = 'always'; featureKey = ''
                     feature = 'Reads the installed support SQL version (a constant SHA-256) to report the setup step support-sql (ok / differs / missing) and refresh older support objects'
-                    source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitInstallBatches (GRANT to pim_updater; any other grantee taken back)' }
+                    source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitInstallBatches (GRANT to pim_updater; any other grantee stays and is reported by name)' }
         # UPDATER-REVOKE-GRANT-IN-SETUP-1 (3.1.97, owner decision 4d0824ec, 2026-12-15): EXECUTE on the ONE signed revoke procedure,
         # granted by the same support SQL step to the updater's role pim_updater -- never db_owner, never usp_SupportGrant.
         [ordered]@{ identity = 'updater'; key = 'execute@support-revoke'; kind = 'sql'; role = 'EXECUTE on [pimsupport].[usp_SupportRevoke]'
@@ -558,6 +571,28 @@ function Get-PimRightsOutOfFormatRows {
                     when = 'always'; featureKey = ''
                     feature = 'Takes back time-limited support access whose end has passed, on every updater run (the 15-minute check too)'
                     source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitInstallBatches (GRANT to pim_updater, Get-PimSupportJitExecuteGrants)' }
+        # Invardia ruling 2026-12-23 (review round 1): the support-level gates of the engine (a signed support change, the re-check
+        # before an access-add) and of the web app (the signed-request check) read the consent level from the ONE signed, read-only
+        # state procedure ([pimsupport].[Consent]) -- never pim.Settings. EXECUTE through the roles pim_engine / pim_web, granted by
+        # the support SQL itself (Get-PimSupportJitExecuteGrants); not readable = no level (refused).
+        [ordered]@{ identity = 'engine'; key = 'execute@support-state'; kind = 'sql'; role = 'EXECUTE on [pimsupport].[usp_SupportState] (role pim_engine)'
+                    scope = 'the install''s PIM database (PimPlatform), that one signed read-only procedure only'
+                    when = 'always'; featureKey = ''
+                    feature = 'Reads the support level the customer consented to before it carries out a signed support change'
+                    source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitExecuteGrants (GRANT to pim_engine); engine\_shared\PIM-SupportChangeSigned.ps1 Read-PimSupportChangeState' }
+        [ordered]@{ identity = 'web'; key = 'execute@support-state'; kind = 'sql'; role = 'EXECUTE on [pimsupport].[usp_SupportState] (role pim_web)'
+                    scope = 'the install''s PIM database (PimPlatform), that one signed read-only procedure only'
+                    when = 'always'; featureKey = ''
+                    feature = 'Reads the support level the customer consented to when a signed support request arrives'
+                    source = 'engine\_shared\PIM-SupportJit.ps1 Get-PimSupportJitExecuteGrants (GRANT to pim_web); engine\_shared\PIM-SupportChangeSigned.ps1 Read-PimSupportChangeState' }
+        # SUPPORT-ADD-PERSON-1 (3.1.109): the engine writes the one grant a signed support request asks for, through the ONE procedure that
+        # writes the access table. EXECUTE through the role pim_engine, applied by the updater's access converge (and by setup) from the
+        # access catalog. No right on the table itself: direct writes there are denied to the role (Get-PimAccessGrantDenySql).
+        [ordered]@{ identity = 'engine'; key = 'execute@access-grant-set'; kind = 'sql'; role = 'EXECUTE on [pim].[usp_AccessGrantSet] (role pim_engine)'
+                    scope = 'the install''s PIM database (PimPlatform), that one procedure only'
+                    when = 'always'; featureKey = ''
+                    feature = 'Gives one person a role in PIM Manager when Invardia support''s signed request asks for it (the procedure keeps the last SuperAdmin and writes the audit row)'
+                    source = 'engine\_shared\PIM-SqlAccess.ps1 Get-PimSqlAccessCatalog (GRANT to pim_engine); engine\_shared\PIM-SupportChangeEngine.ps1 Save-PimSupportChangeApplied' }
         # RIGHTS-NO-GAPS-1 (3.1.103, Invardia's rights run 2026-12-19, owner "add needed"; IMAGE-STATUS-15MIN-1 point 5): the shared
         # image-update job runs as the updater's identity and its report hook reads the customer's report switch at every run. A
         # missing grant is a rights gap the hook now names ("could not read", never "off"); Invardia grants it at every install.

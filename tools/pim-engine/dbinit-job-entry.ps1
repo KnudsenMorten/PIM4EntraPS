@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 <#
     dbinit-job-entry.ps1 -- the environment sets up its OWN database, from inside.
 
@@ -46,6 +46,8 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 # PIM 100.156 B: the access catalog decides each principal's roles (Get-PimSqlComponentAccess) -- loaded BEFORE the plan.
 . (Join-Path $solRoot 'engine/_shared/PIM-InstallNames.ps1')
 . (Join-Path $solRoot 'engine/_shared/PIM-SqlAccess.ps1')
+# DATA-PIM-001: Manager access is a row in pim.AccessGrant, written only through pim.usp_AccessGrantSet (the first-SuperAdmin seed)
+. (Join-Path $solRoot 'engine/_shared/PIM-AccessGrant.ps1')
 # DBINIT-STEP-FILTER (framework 8.18 amended; PIM 3.0.51): the step filter's rules live beside the schema quiesce they extend,
 # and the "no open Support session before a re-sign" read is the support-access module's own state read.
 . (Join-Path $solRoot 'engine/_shared/PIM-SchemaQuiesce.ps1')
@@ -78,6 +80,19 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 $stepF = ConvertTo-PimDbInitStepFilter -Value "$($env:PIM_DBINIT_STEPS)"
 if (-not $stepF.ok) { Say "REFUSED: $($stepF.reason)" 'Red'; exit 2 }
 $grantsOnly = ($stepF.filter -eq 'grants')
+
+# SUPPORT-STEP-ONLY-1: a start whose ask says "only" runs the support step and nothing else, whatever the job's other settings
+# ask for. Every other setting of this job is put aside in THIS process before one of them is read (its definition stays as it is).
+# A step name that is empty or not known, or an ask that is too old = nothing runs. Without "only" nothing here applies.
+$slOnlyAsk = ConvertTo-PimSupportLegacyOwnerAsk -Value "$([Environment]::GetEnvironmentVariable((Get-PimSupportLegacyOwnerEnvName)))"
+$supportOnly = [bool]$slOnlyAsk.only
+if ($supportOnly) {
+    if (-not $slOnlyAsk.ok) { Say "REFUSED: $($slOnlyAsk.reason)" 'Red'; exit 2 }
+    if ($grantsOnly) { Say "REFUSED: $(Get-PimDbInitStepsSettingName) = grants, but this start is for the support step alone, which waits for the run end -- nothing was connected to or changed" 'Red'; exit 2 }
+    foreach ($n in @(Get-PimDbInitSupportOnlyClearNames -Names @([Environment]::GetEnvironmentVariables().Keys))) { [Environment]::SetEnvironmentVariable($n, $null) }
+    $env:PIM_DBINIT_PRINCIPALS = '[]'
+    Say "this start is for one step only: $(Get-PimSupportLegacyOwnerStepId). No other step of this job runs." 'Cyan'
+}
 
 $sqlServer = "$($env:PIM_SqlServer)".Trim()
 $sqlDb     = "$($env:PIM_SqlDatabase)".Trim(); if (-not $sqlDb) { $sqlDb = 'PimPlatform' }
@@ -149,6 +164,9 @@ if ("$($env:PIM_DBINIT_SQL_ACCESS)".Trim()) {
     $djR2 = $false; try { $djSa = "$($env:PIM_DBINIT_SQL_ACCESS)".Trim() | ConvertFrom-Json; $djR2 = [bool]($djSa.PSObject.Properties['run2'] -and [bool]$djSa.run2) } catch { $djR2 = $false }
     if ($djR2) { [void]$askedSteps.Add('access-run2'); [void]$explicitSteps.Add('access-run2') }
 }
+# SQL-VA-BASELINE-1: an existing install gets the signed facts procedure of this version too -- a DEFAULT step of the definition
+$djFactsAlone = ($askedSteps.Contains('schema') -and -not $askedSteps.Contains('access'))   # both decided above; no further read of a job setting
+if ($djFactsAlone) { [void]$askedSteps.Add('access-facts') }
 [void]$askedSteps.Add('policy-templates'); [void]$askedSteps.Add('mail-templates')
 if ("$($env:PIM_DBINIT_FEATURE_GATES)$($env:PIM_DBINIT_FEATURE_DISABLE)".Trim()) { [void]$askedSteps.Add('feature-gates'); [void]$explicitSteps.Add('feature-gates') }
 if ("$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim()) { [void]$askedSteps.Add('manager-access'); [void]$explicitSteps.Add('manager-access') }
@@ -165,6 +183,7 @@ $slAsk = ConvertTo-PimSupportLegacyOwnerAsk -Value "$([Environment]::GetEnvironm
 if ($slAsk.asked -or -not $slAsk.ok) { [void]$askedSteps.Add((Get-PimSupportLegacyOwnerStepId)) }
 $stepPlan = Get-PimSchemaQuiesceDbInitPlan -Filter $stepF.filter -Asked @($askedSteps.ToArray()) -Explicit @($explicitSteps.ToArray())
 $runStep = { param($id) (-not $grantsOnly) -or (@($stepPlan.run) -contains "$id") }
+if ($supportOnly) { $runStep = { param($id) "$id" -ceq (Get-PimSupportLegacyOwnerStepId) } }   # SUPPORT-STEP-ONLY-1
 if ($grantsOnly) {
     foreach ($l in @($stepPlan.lines)) { Say $l $(if ($stepPlan.refused) { 'Red' } else { 'DarkGray' }) }
     if ($stepPlan.refused) { exit 2 }
@@ -260,6 +279,12 @@ try {
     $djOld = Get-PimDbInitOldUpdaterSkip -Principals @($plan.users | ForEach-Object { [pscustomobject]$_ }) -Access $djAccess -NewUserInDatabase ([int]$djNewC.ExecuteScalar() -gt 0)
     foreach ($l in @($djOld.lines)) { Say $l 'Yellow' }
     $plan.users = @($djOld.principals); $djAccess = $djOld.access
+    # SCHEMA-OWNER-1: at a setup the schemas come before the users, so no user of this database can ever make (and own) one
+    $djOwnerCheck = ($djAccess -and $djAccess.PSObject.Properties['ownerCheck'] -and $djAccess.ownerCheck -is [bool] -and $djAccess.ownerCheck -and -not $grantsOnly)
+    if ($djOwnerCheck) {
+        try { $cmd = $conn.CreateCommand(); $cmd.CommandText = (Get-PimSqlStoreSchemaSql); [void]$cmd.ExecuteNonQuery() }
+        catch { Say "FAILED the database schemas: $($_.Exception.Message)" 'Red'; $failed++ }
+    }
     foreach ($u in @($plan.users)) {
         try {
             $cmd = $conn.CreateCommand(); $cmd.CommandText = $u.ddl; $cmd.CommandTimeout = 120
@@ -465,8 +490,11 @@ try {
             # proven AS each user, and put back by itself when the proof fails (Invoke-PimSqlAccessRun2).
             if ($sa.PSObject.Properties['run2'] -and [bool]$sa.run2) {
                 Step 'least-privilege access: run 2'
-                $r2 = Invoke-PimSqlAccessRun2 -Query $q -Exec $x
-                if ($r2.nothingToDo) { Say 'run 2: nothing to drop -- the runtime users hold no broad role' 'Green' }
+                # NO-RIGHT-TAKEN-1 (3.1.118): an old setting still asks for run 2 at installs that were cut over. Nothing is taken away on
+                # that word alone: only when a person set "takeBack": true beside it.
+                $r2 = $(if ($sa.PSObject.Properties['takeBack'] -and $sa.takeBack -is [bool] -and $sa.takeBack) { Invoke-PimSqlAccessRun2 -Query $q -Exec $x } else { $null })
+                if ($null -eq $r2) { Say 'run 2: not done -- the broad roles of the runtime users stay as they are (PIM takes no right away by itself)' 'DarkGray' }
+                elseif ($r2.nothingToDo) { Say 'run 2: nothing to drop -- the runtime users hold no broad role' 'Green' }
                 else {
                     Say ("run 2: dropped " + ((@($r2.dropped) | ForEach-Object { "$($_.member) from $($_.role)" }) -join ', ')) 'Green'
                     foreach ($p in @($r2.proofs)) { Say "run 2 PROOF $($p.user): $($p.detail) -> OK" 'Green' }
@@ -477,6 +505,24 @@ try {
         } catch {
             Say "FAILED least-privilege access: $($_.Exception.Message)" 'Red'; $failed++
         }
+    }
+    # ---- ACCESS FACTS (SQL-VA-BASELINE-1): the read-only signed procedure of THIS version, where the access model is installed. The access
+    # block above does the same when it runs. Telemetry: a refusal is said, never fails the job.
+    if (-not $failed -and $djFactsAlone -and (& $runStep 'access-facts')) {
+        Step 'access facts procedure'
+        $afq = { param($csx, $sql) $c5 = $conn.CreateCommand(); $c5.CommandText = $sql; $c5.CommandTimeout = 120
+                 $rd5 = $c5.ExecuteReader(); $rows5 = New-Object System.Collections.Generic.List[object]
+                 while ($rd5.Read()) { $o5 = [ordered]@{}; for ($i5 = 0; $i5 -lt $rd5.FieldCount; $i5++) { $o5[$rd5.GetName($i5)] = $(if ($rd5.IsDBNull($i5)) { $null } else { $rd5.GetValue($i5) }) }; $rows5.Add([pscustomobject]$o5) }
+                 $rd5.Close(); $rows5.ToArray() }
+        $afx = { param($csx, $sql) $c5 = $conn.CreateCommand(); $c5.CommandText = $sql; $c5.CommandTimeout = 120; [void]$c5.ExecuteNonQuery() }
+        try {
+            $afHas = @(& $afq '' "SELECT CASE WHEN OBJECT_ID(N'pim.usp_ApplyAccess') IS NULL OR DATABASE_PRINCIPAL_ID(N'pim_updater') IS NULL THEN 0 ELSE 1 END AS n;")[0]
+            if ("$($afHas.n)" -ne '1') { Say 'access facts procedure: the access model is not installed here -- nothing to do' 'DarkGray' }
+            else {
+                $af = Invoke-PimSqlAccessFactsInstall -Query $afq -Exec $afx
+                if ($af.ok) { Say "access facts procedure: this version, signed by $($af.signer)" 'Green' } else { Say "access facts procedure: not proven ($(@($af.problems) -join '; '))" 'Yellow' }
+            }
+        } catch { Say "access facts procedure: not checked ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow' }
     }
     # ---- POLICY TEMPLATES (2026-09-12: "move templates to sql") ---------------------------------
     # The engine reads PIM policy templates from pim.Settings 'PolicyTemplates' ONLY. A fresh store gets
@@ -529,35 +575,35 @@ try {
             # in the very file this job already dot-sources have always known.
             # They open their own connection with the same identity -- $global:PIM_ManagedIdentityClientId
             # is already set above, so this is the same principal on the same private endpoint.
-            # 🔒 MERGE OVER WHAT IS PERSISTED, NEVER REPLACE. A read failure must not be read as
+            # 🔒 NEVER REPLACE WHAT IS PERSISTED. A read failure must not be read as
             # "nothing persisted" -- that silently discards an operator's existing choices on the
             # next deploy (the ESTATE-14 class, and Set-PimFeatureBaseline refuses for the same
             # reason). A throw here FAILS the job rather than writing a map built from nothing.
+            # SETUP-CHOICES-ONCE-1: these stay on the job's definition for good, and an update may start this job. So they fill an EMPTY
+            # store only: once choices are stored, they are the customer's (an 'off' that is the default is stored as nothing at all).
             $cur = @{}
             $existing = Get-PimAllSqlSettings -ConnectionString $cs
-            if ($existing -and $existing.ContainsKey('FeatureGates')) {
-                $raw = $existing['FeatureGates']
-                if ($raw -is [string]) { $raw = $raw | ConvertFrom-Json }
-                if ($raw -and $raw.gates) {
-                    foreach ($p in $raw.gates.PSObject.Properties) { $cur["$($p.Name)"] = [bool]$p.Value }
-                }
+            if ($existing -and $existing.ContainsKey('FeatureGates') -and $null -ne $existing['FeatureGates']) {
+                Say 'feature gates: choices are stored here already -- kept as they are; change them in PIM Manager > Settings > Features' 'DarkGray'
             }
-            foreach ($k in $enable)  { $cur[$k] = $true }
-            foreach ($k in $disable) { $cur[$k] = $false }
-            Set-PimSqlSetting -ConnectionString $cs -Name 'FeatureGates' -Value ([ordered]@{ gates = $cur })
+            else {
+                foreach ($k in $enable)  { $cur[$k] = $true }
+                foreach ($k in $disable) { $cur[$k] = $false }
+                Set-PimSqlSetting -ConnectionString $cs -Name 'FeatureGates' -Value ([ordered]@{ gates = $cur })
 
-            # VERIFY by reading back -- a write that silently did nothing looks exactly like one
-            # that worked, and the symptom is an engine that runs and does nothing.
-            $back = @{}
-            $b = Get-PimAllSqlSettings -ConnectionString $cs
-            if ($b -and $b.ContainsKey('FeatureGates')) {
-                $bp = $b['FeatureGates']
-                if ($bp -is [string]) { $bp = $bp | ConvertFrom-Json }
-                if ($bp -and $bp.gates) { foreach ($p in $bp.gates.PSObject.Properties) { $back["$($p.Name)"] = [bool]$p.Value } }
+                # VERIFY by reading back -- a write that silently did nothing looks exactly like one
+                # that worked, and the symptom is an engine that runs and does nothing.
+                $back = @{}
+                $b = Get-PimAllSqlSettings -ConnectionString $cs
+                if ($b -and $b.ContainsKey('FeatureGates')) {
+                    $bp = $b['FeatureGates']
+                    if ($bp -is [string]) { $bp = $bp | ConvertFrom-Json }
+                    if ($bp -and $bp.gates) { foreach ($p in $bp.gates.PSObject.Properties) { $back["$($p.Name)"] = [bool]$p.Value } }
+                }
+                $bad = @(@($enable | Where-Object { -not $back[$_] }) + @($disable | Where-Object { $back[$_] }))
+                if (@($bad).Count) { Say "gates did NOT take effect: $(@($bad) -join ', ')" 'Red'; $failed++ }
+                else { Say ("gates verified: " + (($back.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$(if ($_.Value) { 'ON' } else { 'off' })" }) -join ', ')) 'Green' }
             }
-            $bad = @(@($enable | Where-Object { -not $back[$_] }) + @($disable | Where-Object { $back[$_] }))
-            if (@($bad).Count) { Say "gates did NOT take effect: $(@($bad) -join ', ')" 'Red'; $failed++ }
-            else { Say ("gates verified: " + (($back.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$(if ($_.Value) { 'ON' } else { 'off' })" }) -join ', ')) 'Green' }
         } catch {
             Say "FAILED feature gates: $($_.Exception.Message)" 'Red'; $failed++
         }
@@ -566,62 +612,43 @@ try {
     # 🔴 THE ONE WHERE "NOT APPLIED" MEANS NOBODY CAN ADMINISTER ANYTHING. Set-PimManagerAccess
     # writes pim.Settings['ManagerAccess'] from the DEPLOY HOST, which a private store has no route
     # from -- the fourth thing in this deploy to need moving inside, after the users, the schema and
-    # the feature gates. Without it the Manager falls back to env vars and the named SuperAdmins
-    # simply are not SuperAdmins.
+    # the feature gates. Without it the named SuperAdmins simply are not SuperAdmins (DATA-PIM-001: the
+    # grants are rows in pim.AccessGrant by object id; there is no environment fallback).
     if (-not $failed -and "$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim()) {
         Step 'manager access'
         try {
             $incoming = @("$($env:PIM_DBINIT_MANAGER_ACCESS)".Trim() | ConvertFrom-Json)
-            # 🔒 MERGE, and a read failure FAILS rather than being read as "nothing stored" -- the
-            # host-side script refuses for the same reason ("refusing to overwrite an unread access
-            # model"), and overwriting an operator's access model is not recoverable from here.
-            $stored = @()
-            $all = Get-PimAllSqlSettings -ConnectionString $cs
-            if ($all -and $all.ContainsKey('ManagerAccess')) {
-                $cur = $all['ManagerAccess']
-                if ($cur -is [string]) { $cur = $cur | ConvertFrom-Json }
-                if ($cur) { $stored = @(if ($cur.PSObject.Properties['managerAccess']) { $cur.managerAccess } else { $cur }) }
-            }
-            $byId = [ordered]@{}
-            foreach ($s in @($stored))   { if ("$($s.identity)".Trim()) { $byId["$($s.identity)".ToLowerInvariant()] = $s } }
-            foreach ($i in @($incoming)) {
-                if (-not "$($i.identity)".Trim()) { continue }
-                $ik = "$($i.identity)".ToLowerInvariant()
-                $ne = [ordered]@{ identity = "$($i.identity)".Trim(); role = "$($i.role)".Trim() }
-                # SEC-90: keep the Entra object id the Manager bound to this identity (never one from the deploy input)
-                if ($byId.Contains($ik)) { $so = "$($byId[$ik].objectId)".Trim(); if ($so -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { $ne['objectId'] = $so.ToLowerInvariant() } }
-                $byId[$ik] = $ne
-            }
-            $final = @($byId.Values)
-
-            # 🔴 NEVER LEAVE THE MODEL WITH NO SUPERADMIN -- the same refusal the host-side script
-            # makes. That locks every human out of the tool that manages privileged access, and from
-            # in here there is no operator to notice.
-            $supers = @($final | Where-Object { "$($_.role)" -eq 'SuperAdmin' })
-            if (-not $supers.Count) {
-                Say 'the resulting access model has NO SuperAdmin -- refusing to write it.' 'Red'; $failed++
-            } else {
-                Set-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess' -Value ([ordered]@{ managerAccess = $final })
-                # Read back: an access model that did not land is a Manager nobody can administer.
-                $back = @()
-                $b2 = Get-PimAllSqlSettings -ConnectionString $cs
-                if ($b2 -and $b2.ContainsKey('ManagerAccess')) {
-                    $bm = $b2['ManagerAccess']
-                    if ($bm -is [string]) { $bm = $bm | ConvertFrom-Json }
-                    if ($bm) { $back = @(if ($bm.PSObject.Properties['managerAccess']) { $bm.managerAccess } else { $bm }) }
+            # SETUP-CHOICES-ONCE-1: only while nobody is SuperAdmin here. An update may start this job, and a person who was removed since
+            # setup must never come back that way.
+            $had = Get-PimAccessGrantCounts -ConnectionString $cs
+            if (-not $had.ok) { throw "the access table could not be read ($($had.error)) -- nothing written" }
+            if ([int]$had.SuperAdmin -ge 1) { Say "manager access: $($had.SuperAdmin) SuperAdmin(s) here already -- kept as it is; change it in PIM Manager" 'DarkGray' }
+            else {
+                Say "manager access: nobody is SuperAdmin here now (read from the access table) -- the $(@($incoming).Count) person(s) named at setup are asked for" 'Yellow'
+                # DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a): every entry becomes ONE grant in pim.AccessGrant, through the
+                # procedure (audited; the last-SuperAdmin guard inside it), by OBJECT ID + this job's own tenant. An entry WITHOUT an
+                # object id is refused -- a name never authorises -- and fails the step (nobody is silently left out).
+                $jobTok = "$(Get-PimRestToken -Resource 'https://database.windows.net/')".Trim()
+                $jobTid = ''; if (Get-Command ConvertFrom-PimFirstAdminJwtPayload -ErrorAction SilentlyContinue) { $jobTid = "$((ConvertFrom-PimFirstAdminJwtPayload -Token $jobTok).tid)".Trim() }
+                if (-not (Test-PimAccessGrantGuid $jobTid)) { throw 'this job''s own tenant id could not be read from its token -- nothing written' }
+                $ordered = @(@($incoming) | Where-Object { $_ } | Sort-Object { -(Get-PimAccessGrantRoleRank "$($_.role)") })
+                foreach ($i in $ordered) {
+                    $iid = "$($i.identity)".Trim(); $ioid = "$($i.objectId)".Trim(); $irole = "$($i.role)".Trim()
+                    if (-not (Test-PimAccessGrantGuid $ioid)) { Say "access entry '$iid' NOT granted: it carries no Entra object id (a name never authorises)" 'Red'; $failed++; continue }
+                    $w = Invoke-PimAccessGrantChange -ConnectionString $cs -Action 'set' -ObjectId $ioid -TenantId $jobTid -Role $irole -DisplayName $iid `
+                             -GrantedBy 'job:dbinit (deploy input)' -Reason 'PIM_DBINIT_MANAGER_ACCESS' -Actor 'job:dbinit' -ActorSource 'job'
+                    if (-not $w.ok) { Say "access entry '$iid' NOT granted: $($w.error)" 'Red'; $failed++ }
+                    $wAl = Get-PimAccessGrantAlertLine -Result $w; if ($wAl.text) { Say "access entry '$iid': $($wAl.text)" $(if ($wAl.ok) { 'Gray' } else { 'Red' }) }   # ACCESS-ALERT-QUEUE-1
                 }
-                $missing = @(@($incoming) | Where-Object { $w = "$($_.identity)".ToLowerInvariant(); -not @($back | Where-Object { "$($_.identity)".ToLowerInvariant() -eq $w }).Count })
-                if (@($missing).Count) {
-                    Say "access entries did NOT land: $((@($missing) | ForEach-Object { $_.identity }) -join ', ')" 'Red'; $failed++
-                } else {
-                    Say ("access verified: $(@($back).Count) entr(y/ies), $(@($back | Where-Object { "$($_.role)" -eq 'SuperAdmin' }).Count) SuperAdmin") 'Green'
-                }
+                $cnt = Get-PimAccessGrantCounts -ConnectionString $cs
+                if (-not $cnt.ok) { Say "access NOT verified: the access table could not be read back ($($cnt.error))" 'Red'; $failed++ }
+                elseif ([int]$cnt.SuperAdmin -lt 1) { Say 'the access table holds NO SuperAdmin after the step -- nobody can administer this environment' 'Red'; $failed++ }
+                else { Say ("access verified: $($cnt.total) grant(s), $($cnt.SuperAdmin) SuperAdmin (pim.AccessGrant)") 'Green' }
             }
         } catch {
             Say "FAILED manager access: $($_.Exception.Message)" 'Red'; $failed++
         }
-    }
-    # ---- FIRST SUPERADMIN (FIRST-SUPERADMIN-1, Invardia approved 2026-11-20) -------------------------------------------
+    }    # ---- FIRST SUPERADMIN (FIRST-SUPERADMIN-1, Invardia approved 2026-11-20) -------------------------------------------
     # The installer wrote ONE secret 'pim-first-superadmin' in the install's own vault (PIM_KeyVaultId) and gave THIS job's
     # identity Key Vault Secrets Officer on that one secret. Read it, check it (own tenant from this identity's own token,
     # not expired, the oid a GUID), seed ManagerAccess ONLY when it holds no SuperAdmin (never overwritten), DELETE the
@@ -655,8 +682,23 @@ try {
             }
             $fa = Invoke-PimFirstAdminSeedJob -TenantId $faTid `
                       -KvGet { param($n) & $faKv 'GET' $n } -KvDelete { param($n) & $faKv 'DELETE' $n } `
-                      -ReadAccess { Get-PimSqlSettingRaw -ConnectionString $cs -Name 'ManagerAccess' } `
-                      -WriteAccess { param($v) Set-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess' -ValueJson (ConvertTo-Json -InputObject $v -Depth 8 -Compress) } `
+                      -ReadAccess {
+                          # DATA-PIM-001: the active grants of pim.AccessGrant (THROWS when unreadable -- never read as "empty")
+                          $faAll = Get-PimAccessGrantAll -ConnectionString $cs -ActiveOnly
+                          if (-not $faAll.ok) { throw "the access table could not be read: $($faAll.error)" }
+                          [pscustomobject]@{ managerAccess = @($faAll.rows | ForEach-Object { $fe = ConvertTo-PimAccessGrantEntry -Row $_; [pscustomobject]@{ identity = $fe.identity; role = $fe.role; objectId = $fe.objectId } }) }
+                      } `
+                      -WriteGrant {
+                          param($e)
+                          # SEC-104: a NEW install gives a signed-in person without a role no access -- decided before the first grant exists
+                          $ndR = Set-PimAccessNewInstallDefaultRole -ConnectionString $cs; Say "first superadmin: $($ndR.detail)"
+                          if ($ndR.wrote) { try { Write-PimSqlAuditEvent -ConnectionString $cs -Actor 'job:dbinit' -ActorSource 'job' -Action 'access.default-role' -Target 'settings:HostedDefaultRole' -After @{ role = 'None' } -Result 'ok' } catch { Say "first superadmin: that setting was not audited ($($_.Exception.Message))" 'Yellow' } }
+                          # ONE grant row through the procedure, GrantedBy 'first-install', in this job's OWN tenant (the token's tid)
+                          $fw = Invoke-PimAccessGrantChange -ConnectionString $cs -Action 'set' -ObjectId "$($e.objectId)" -TenantId $faTid -Role 'SuperAdmin' -DisplayName "$($e.identity)" `
+                                    -GrantedBy (Get-PimFirstAdminSeededBy) -Reason 'the first SuperAdmin' -Actor 'job:dbinit' -ActorSource 'job'
+                          if (-not $fw.ok) { throw "the first SuperAdmin grant was not written: $($fw.error)" }
+                          $fwAl = Get-PimAccessGrantAlertLine -Result $fw; if ($fwAl.text) { Say "first superadmin: $($fwAl.text)" $(if ($fwAl.ok) { 'Gray' } else { 'Red' }) }   # ACCESS-ALERT-QUEUE-1
+                      } `
                       -ReadRecord { Get-PimSqlSettingRaw -ConnectionString $cs -Name (Get-PimFirstAdminSettingName) } `
                       -WriteRecord { param($v) Set-PimSqlSetting -ConnectionString $cs -Name (Get-PimFirstAdminSettingName) -ValueJson (ConvertTo-Json -InputObject $v -Depth 6 -Compress) } `
                       -RemoveGrant $faUngrant
@@ -688,6 +730,10 @@ try {
                       -Source "$($sd.source)" -InstalledVersion "$($sd.installedVersion)" -Hold ([bool]$sd.hold) -ConfiguredUtc $cfgUtc
             if ($sr.ok) { Say "update state: $($sr.reason)" 'Green' }
             else { Say "update state NOT recorded ($($sr.reason)) -- the update job records it on its first run" 'Yellow' }
+            # the release this install runs: only when THIS image's own VERSION file is the version the setup says it deployed
+            $rrVer = ''; try { $rrVer = [IO.File]::ReadAllText((Join-Path $solRoot 'VERSION')).Trim() } catch { $rrVer = '' }
+            $rr = Invoke-PimRunningReleaseDeployRecord -ConnectionString $cs -InstalledVersion "$($sd.installedVersion)" -DeployedVersion $rrVer
+            if ($rr.ok) { Say "running release: $($rr.reason)" 'Green' } else { Say "running release NOT recorded: $($rr.reason)" 'Yellow' }
         } catch {
             Say "update state NOT recorded: $($_.Exception.Message) -- the update job records it on its first run" 'Yellow'
         }
@@ -755,10 +801,24 @@ try {
                 $slRecord = { param($val) Set-PimSqlSetting -ConnectionString $cs -Name (Get-PimSupportLegacyOwnerSettingName) -ValueJson (ConvertTo-Json -InputObject $val -Depth 6 -Compress) }
                 # 3.1.45 (option B): a restore an earlier run could not finish is finished first
                 $slPrev = $null; try { $slPrev = ConvertTo-PimSupportLegacyOwnerRecord (Get-PimSqlSetting -ConnectionString $cs -Name (Get-PimSupportLegacyOwnerSettingName)) } catch { $slPrev = $null }
-                $sl = Invoke-PimSupportLegacyOwnerStep -Scalar $slScalar -Exec $slExec -AppId $slAsk.appId -Audit $slAudit -Record $slRecord -PreviousRecord $slPrev
+                $sl = Invoke-PimSupportLegacyOwnerStep -Scalar $slScalar -Exec $slExec -AppId $slAsk.appId -Audit $slAudit -Record $slRecord -PreviousRecord $slPrev -TakeBack:($slAsk.takeBack -eq $true)
                 foreach ($l in @($sl.lines)) { Say $l $(switch ($sl.state) { 'removed' { 'Green' } 'failed' { 'Yellow' } 'refused' { 'Yellow' } 'restore-pending' { 'Yellow' } default { 'DarkGray' } }) }
             } catch { Say "support-legacy-owner: not done ($($_.Exception.Message)) -- the standing db_owner stays; the updater asks again" 'Yellow' }
         }
+    }
+    # SCHEMA-OWNER-1: how the database's protection is NOW, after every step. This job sees every right; the update job may not, so it uses
+    # the answer this leaves (Get-PimSqlRightsCheckSql).
+    if (-not $supportOnly -and (Get-Command Invoke-PimSqlStoreCheck -ErrorAction SilentlyContinue)) {
+        $dc = Invoke-PimSqlStoreCheck -ConnectionString $cs -Query { param($c0, $q0) @(Invoke-PimSqlQuery -ConnectionString $c0 -Sql $q0) }
+        if (@($dc.lines).Count) { foreach ($l in @($dc.lines)) { Say $l 'Yellow' } } else { Say "database check: $($dc.state)" 'DarkGray' }
+    }
+    # SCHEMA-OWNER-1, LAST: a setup is not finished while a schema of PIM does not belong to dbo, or that cannot be read. Never at an
+    # existing install (the updater's own start does not ask it).
+    if ($djOwnerCheck) {
+        $soA = ''
+        try { $c9 = $conn.CreateCommand(); $c9.CommandText = (Get-PimSqlSchemaOwnerReadSql); $c9.CommandTimeout = 60; $soA = "$($c9.ExecuteScalar())" } catch { $soA = "not readable: $(("$($_.Exception.Message)" -split "`n")[0])" }
+        if ($soA -eq 'ok') { Say "verified: PIM's database schemas belong to dbo" 'Green' }
+        else { Say "NOT FINISHED: PIM's database schemas must belong to dbo -- $(if ($soA) { $soA } else { 'no answer' }). Run setup again: this job puts it right; if it still says so, send this log to Invardia support." 'Red'; $failed++ }
     }
 } finally {
     try { $conn.Close() } catch { }
@@ -766,5 +826,6 @@ try {
 
 if ($failed) { Step "FAILED ($failed problem(s))"; exit 1 }
 if ($grantsOnly) { Step "grants only: done ($(@($stepPlan.run) -join ', ')); every other step waits for the run end" }
+if ($supportOnly) { Step "one step only: done ($(Get-PimSupportLegacyOwnerStepId)); no other step ran"; exit 0 }
 Step 'done -- every principal created and verified'
 exit 0

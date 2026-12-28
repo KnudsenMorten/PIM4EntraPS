@@ -211,7 +211,7 @@ function Get-PimMgmtReportAuditQueries {
         approvals       = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND (Action IN ('approval.request.approved', 'approval.request.denied') OR Action LIKE '%.policy.masschange.approved')"
         reviewDecisions = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action IN ('access-review.decision', 'company-review.answer', 'owner.keep', 'owner.remove', 'owner.extend')"
         breakGlassUse   = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action = 'emergency.activate' AND Result = 'ok'"
-        guardTrips      = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action IN ('guard.event.trip', 'guard.trip')"   # 'guard.trip' = the name before 3.1.97
+        guardTrips      = "SELECT COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND ISNULL(Result, '') <> 'skipped' AND Action IN ('guard.event.trip', 'guard.trip')"   # 'guard.trip' = the name before 3.1.97; 'skipped' = a run that waited, nothing was held
     }
 }
 
@@ -231,7 +231,7 @@ function Get-PimMgmtReportRowQueries {
     $w = 'Ts >= @f AND Ts < @t'
     return [ordered]@{
         approvers      = "SELECT TOP (10) Actor AS actor, COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND (Action IN ('approval.request.approved', 'approval.request.denied') OR Action LIKE '%.policy.masschange.approved') GROUP BY Actor ORDER BY COUNT_BIG(*) DESC"
-        recentChanges  = "SELECT TOP (30) Ts AS ts, Action AS action, Target AS target, Actor AS actor, Result AS result FROM pim.AuditEvents WHERE $w AND ActorSource = 'engine' AND ISNULL(WhatIf, 0) = 0 AND (Action LIKE 'engine.%.create' OR Action LIKE 'engine.%.update' OR Action LIKE 'engine.%.remove') AND Action NOT LIKE 'engine.remove.budget%' ORDER BY Ts DESC"
+        recentChanges  = "SELECT TOP (30) Ts AS ts, Action AS action, Target AS target, Actor AS actor, Result AS result FROM pim.AuditEvents WHERE $w AND ActorSource = 'engine' AND ISNULL(Result, '') <> 'started' AND ISNULL(WhatIf, 0) = 0 AND (Action LIKE 'engine.%.create' OR Action LIKE 'engine.%.update' OR Action LIKE 'engine.%.remove') AND Action NOT LIKE 'engine.remove.budget%' ORDER BY Ts DESC"
         reviewOutcomes = "SELECT JSON_VALUE(AfterJson, '$.outcome') AS outcome, COUNT_BIG(*) AS n FROM pim.AuditEvents WHERE $w AND Action = 'access-review.decision' GROUP BY JSON_VALUE(AfterJson, '$.outcome')"
     }
 }
@@ -286,10 +286,12 @@ function Get-PimMgmtReportDefaultReaders {
         tier = {
             param($period)
             # (the tick loads PIM-Notifications.ps1; the Manager replaces this reader with its own tier-impact report)
-            if (-not (Get-Command Get-PimTierReportAssignmentsFromStore -ErrorAction SilentlyContinue) -or -not (Get-Command Get-PimTierZeroOneReport -ErrorAction SilentlyContinue)) { throw 'the tier report library is not loaded in this process' }
-            $src = Get-PimTierReportAssignmentsFromStore
-            if (-not $src.ok) { throw "the admin assignments could not be read: $($src.error)" }
-            $rep = @(Get-PimTierZeroOneReport -Assignments @($src.rows))
+            if (-not (Get-Command Get-PimTierReportFromStore -ErrorAction SilentlyContinue)) { throw 'the tier report library is not loaded in this process' }
+            # TIER-REPORT-TRUE-1 (3.1.116): the same calculation as Reports > Tier impact. Nobody found is an answer only when everything was read.
+            $src = Get-PimTierReportFromStore
+            if (-not $src.ok) { throw "not known: $($src.error)" }
+            $rep = @($src.rows)
+            if (-not $src.complete -and @($rep | Where-Object { [int]$_.highestTier -eq 0 }).Count -eq 0) { throw "not known: $(@($src.notKnown) -join ' ')" }
             [pscustomobject]@{ tier0 = [long]@($rep | Where-Object { [int]$_.highestTier -eq 0 }).Count; tier1 = [long]@($rep | Where-Object { [int]$_.highestTier -eq 1 }).Count }
         }
         reviewsOverdue = {
@@ -510,7 +512,7 @@ function New-PimMgmtReportModel {
     $fAdminNew = & $audit 'adminCreated' 'Admin accounts created' 'neutral' 'Admin accounts the engine created.'
     $fOffboard = & $audit 'offboardings' 'Offboarding steps' 'neutral' 'Offboarding steps the engine carried out (access removed, accounts disabled).'
     $fErrors   = & $audit 'engineErrors' 'Engine changes that failed' 'down' 'Changes the engine tried and the tenant refused (audit trail, result error).'
-    $fApprov   = & $audit 'approvals' 'Approval decisions' 'neutral' 'Requests approved or denied by a second person, and approved mass-change holds.'
+    $fApprov   = & $audit 'approvals' 'Approval decisions' 'neutral' 'Requests approved or denied, and approved mass-change holds.'
     $fReviews  = & $audit 'reviewDecisions' 'Review decisions' 'up' 'Access review decisions, external-company answers and department-owner keep / remove / extend decisions.'
     $fBreak    = & $audit 'breakGlassUse' 'Emergency override activations' 'down' 'Times the emergency (break-glass) override was switched on.'
     $fTrips    = & $audit 'guardTrips' 'Guard holds' 'down' 'Times a protective guard held a change set (a mass removal, a policy weakening, ...) before it reached the tenant.'
@@ -587,7 +589,7 @@ function New-PimMgmtReportModel {
                 if ($ap.ok) {
                     $rows = New-Object System.Collections.Generic.List[object]
                     foreach ($r in @($ap.value)) { if ($null -ne $r) { $rows.Add(@("$(Get-PimMgmtReportField $r 'actor')", (Format-PimMgmtReportNumber (ConvertTo-PimMgmtReportLong (Get-PimMgmtReportField $r 'n'))))) } }
-                    $tables.Add([pscustomobject]@{ title = 'Who approved'; columns = @('Approver', 'Decisions'); rows = $rows.ToArray(); note = $(if ($rows.Count) { 'Approvals and denials by a second person, and approved mass-change holds.' } else { 'No approval decision was recorded in this period.' }) })
+                    $tables.Add([pscustomobject]@{ title = 'Who approved'; columns = @('Approver', 'Decisions'); rows = $rows.ToArray(); note = $(if ($rows.Count) { 'Approvals and denials, and approved mass-change holds. The audit trail says when one person approved alone.' } else { 'No approval decision was recorded in this period.' }) })
                 } else { $notes.Add("Who approved: not available -- the audit trail could not be read: $($ap.error)") }
                 $rc = & $src 'rows.recentChanges'
                 if ($rc.ok) {

@@ -154,7 +154,7 @@ function Use-PimSupportAppRestSession {
     #>
     param([Parameter(Mandatory)][string]$TenantId, [string]$SubscriptionId, [object]$State)
     $s = if ($PSBoundParameters.ContainsKey('State')) { $State } else { $global:InvardiaSupportState }
-    if (-not ($s -is [hashtable]) -or -not $s.Secret -or "$($s.AppId)" -notmatch $script:PimSignedInGuid) { return '' }
+    if (-not ($s -is [hashtable]) -or -not ($s.Secret -or $s['SignIn'] -eq $true) -or "$($s.AppId)" -notmatch $script:PimSignedInGuid) { return '' }   # SUPPORT-SIGNIN-1: a session holds a secret, or is signed in without one
     if ("$($s.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { return '' }
     $subs = @(@($s.Subscriptions) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
     if ("$SubscriptionId".Trim() -and -not ($subs -contains "$SubscriptionId".Trim().ToLowerInvariant())) { return '' }
@@ -215,7 +215,7 @@ function Get-PimSignedInToken {
             # the same test as Test-PimSupportSessionCovers, written out here: this function is also registered on its own as
             # PIM-Rest's token source ($global:PIM_TokenProvider) and must not depend on another function of this file
             $ss = $global:InvardiaSupportState; $live = $false
-            if ($ss -is [hashtable] -and $ss.Secret -and "$($ss.AppId)" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -and
+            if ($ss -is [hashtable] -and ($ss.Secret -or $ss['SignIn'] -eq $true) -and "$($ss.AppId)" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -and
                 $tenantNow -and "$($ss.TenantId)".Trim().ToLowerInvariant() -eq $tenantNow.ToLowerInvariant()) {
                 $ssSubs = @(@($ss.Subscriptions) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
                 $live = (-not "$script:PimSignedInSubscriptionId".Trim()) -or ($ssSubs -contains "$script:PimSignedInSubscriptionId".Trim().ToLowerInvariant())
@@ -235,12 +235,12 @@ function Get-PimSignedInToken {
 function Test-PimSupportSessionCovers {
     <#
       PURE given -State (default: $global:InvardiaSupportState). Is a LIVE Invardia Support session open for -TenantId (and
-      -SubscriptionId when given)? The conditions Use-PimSupportAppRestSession requires: a session hashtable with its secret,
+      -SubscriptionId when given)? The conditions Use-PimSupportAppRestSession requires: a session hashtable with its secret (or signed in without one: SignIn),
       a GUID app id, the same tenant, the subscription among its subscriptions.
     #>
     param([string]$TenantId, [string]$SubscriptionId = '', [object]$State)
     $s = if ($PSBoundParameters.ContainsKey('State')) { $State } else { $global:InvardiaSupportState }
-    if (-not ($s -is [hashtable]) -or -not $s.Secret -or "$($s.AppId)" -notmatch $script:PimSignedInGuid) { return $false }
+    if (-not ($s -is [hashtable]) -or -not ($s.Secret -or $s['SignIn'] -eq $true) -or "$($s.AppId)" -notmatch $script:PimSignedInGuid) { return $false }
     if (-not "$TenantId".Trim() -or "$($s.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { return $false }
     $subs = @(@($s.Subscriptions) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
     if ("$SubscriptionId".Trim() -and -not ($subs -contains "$SubscriptionId".Trim().ToLowerInvariant())) { return $false }
@@ -415,9 +415,15 @@ function Invoke-PimSignedInSqlAdminMembership {
         $list = & $inv.Arm -Method GET -Path "/subscriptions/$SubscriptionId/resourceGroups/$sqlRg/providers/Microsoft.Sql/servers/$srv/administrators?api-version=$($script:PimSqlApi)"
         $cur = @(@($list.value) | Where-Object { $_ }) | Select-Object -First 1
         if ($cur -and ("$($cur.properties.sid)".Trim() -ieq "$UserObjectId".Trim() -or ("$AppId".Trim() -and "$($cur.properties.sid)".Trim() -ieq "$AppId".Trim()))) {
-            $action = ".\Initialize-PimSqlAdminGroup.ps1 -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroup $sqlRg -SqlServerName $srv -GroupName $GroupName"
+            $action = ".\Initialize-PimSqlAdminGroup.ps1 -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroup $sqlRg -SqlServerName $srv -GroupName $GroupName -ReplaceAdministrator"
             Write-Host "    the signed-in user IS the Entra admin of $srv -- SQL is reachable. The SQL admin group '$GroupName' is not the admin yet; a Privileged Role Administrator converges it with: $action" -ForegroundColor Yellow
             return @{ ok = $true; blocked = $false; added = $false; direct = $true; reason = ''; action = $action }
+        }
+        # NO-RIGHT-TAKEN-1 (3.1.118): the server keeps the administrator it has. A group of the customer's own with this person in it
+        # gives them the database already; the SQL admin group itself goes the normal way below.
+        if ($cur -and "$($cur.properties.login)".Trim() -ine "$GroupName".Trim() -and (Test-PimSqlAdminReach -Graph $inv.Graph -Admin $cur.properties -ObjectId "$UserObjectId") -eq $true) {
+            Write-Host "    the signed-in user is in '$($cur.properties.login)', the Entra admin of $srv -- SQL is reachable, nothing is changed" -ForegroundColor DarkGray
+            return @{ ok = $true; blocked = $false; added = $false; direct = $true; reason = ''; action = '' }
         }
     } catch { Write-Verbose "reading the Entra admin of $srv failed: $($_.Exception.Message) -- falling back to the group membership" }
     $r = Invoke-PimSqlAdminGroupStep -Graph $inv.Graph -Arm $inv.Arm -TenantId $inv.TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup `
@@ -426,7 +432,7 @@ function Invoke-PimSignedInSqlAdminMembership {
     Write-PimSqlAdminGroupReport -Result $r
     $added = @(@($r.added) | Where-Object { "$($_.objectId)" -ieq "$UserObjectId".Trim() }).Count -gt 0
     if (-not $r.ok) { return @{ ok = $false; blocked = $false; added = $added; reason = "could not make the signed-in user a member of '$GroupName': $(@($r.problems) -join '; ')" } }
-    if ($r.blocked) { return @{ ok = $true; blocked = $true; added = $false; reason = "the Entra admin of $srv is not '$GroupName' ($($r.blocked)) -- membership grants nothing there. Converge the server onto the group first (Initialize-PimSqlAdminGroup.ps1), or make the signed-in user the Entra admin." } }
+    if ($r.blocked) { return @{ ok = $true; blocked = $true; added = $false; reason = "the Entra admin of $srv is not '$GroupName' ($($r.blocked)) -- membership grants nothing there. Converge the server onto the group first (Initialize-PimSqlAdminGroup.ps1 -ReplaceAdministrator), or make the signed-in user the Entra admin." } }
     if ($added) {
         Write-Host ("    NOTE: you were ADDED to '$GroupName' just now. An Entra token carries group membership as of when it was issued, " +
                     'and a sign-in token is reused for up to about an hour -- if SQL refuses the next step, open a NEW PowerShell window, sign in again (browser, or Connect-InvardiaSupport.ps1) and resume.') -ForegroundColor Yellow

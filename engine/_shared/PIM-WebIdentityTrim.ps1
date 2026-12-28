@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-    WEB-TRIM-1 (PIM 102, owner 2026-11-16 "Auto-remove excess") -- on EVERY update the updater trims the
-    INTERNET-FACING web identity (id-pim-web, the user-assigned identity the Manager signs in as) to its APPROVED set.
-    REMOVALS ONLY: it never adds, never grants, never touches another identity.
+    WEB-TRIM-1 (PIM 102, owner 2026-11-16 "Auto-remove excess") -- on EVERY update the updater compares
+    the INTERNET-FACING web identity (id-pim-web, the user-assigned identity the Manager signs in as) with its APPROVED set.
+    NO-RIGHT-TAKEN-1 (3.1.118): it REPORTS what is outside the set; it removes only in the mode 'remove', which a person asks
+    for (PIM_WEB_TRIM=remove on the update job). It never adds, never grants, never touches another identity.
 
 .DESCRIPTION
     THE APPROVED SET is read from the code's own rights list (engine\_shared\PIM-RightsList.ps1 Get-PimApprovedRightsList,
@@ -20,7 +21,7 @@
       group-membership  a DIRECT membership of any group (e.g. the SQL admin group, a Power BI admin-API group)
       directory-role    an activated Entra directory role (memberOf)
 
-    REMOVED vs REPORTED -- decided by the rights the UPDATER ALREADY HOLDS, read at run time, never assumed and never added:
+    REMOVED vs REPORTED (mode 'remove') -- decided by the rights the UPDATER ALREADY HOLDS, read at run time, never assumed and never added:
       azure-rbac        removed only where the updater's own permissions at THAT scope allow
                         Microsoft.Authorization/roleAssignments/delete (ARM .../providers/Microsoft.Authorization/permissions).
                         The updater's standard right is Contributor on the PIM resource group, whose notActions exclude
@@ -53,7 +54,7 @@
     PURE core + Invoke-PimWebIdentityTrim with seams (-Arm, -Graph, -Store, -QueueMail, -FixRequest): no modules, no az.
     ASCII only; PS 5.1 + 7.
 
-      Get-PimWebTrimMode                 PIM_WEB_TRIM -> on | off | dryrun (default on)
+      Get-PimWebTrimMode                 PIM_WEB_TRIM -> report | off | dryrun | remove (default report)
       Get-PimWebTrimApprovedSet          the web rows of the rights list -> @{ ok; graph; azure; reason }
       Resolve-PimWebTrimIdentity         the Manager app -> the web identity it signs in as (moved / not moved / shared)
       Get-PimWebTrimAzureVerdict         one role assignment -> approved | excess | keep
@@ -82,14 +83,16 @@ function Get-PimWebTrimField {
 function Get-PimWebTrimMode {
     <#
       PURE. The switch PIM_WEB_TRIM on the updater job (read like the other updater settings: the job's environment).
-      off / 0 / false / no / disabled = 'off' (nothing read, nothing removed); dryrun / dry-run / plan / whatif = 'dryrun'
-      (everything read and classified, NOTHING removed, no mail, no fix request); anything else, or nothing = 'on'.
+      NO-RIGHT-TAKEN-1 (3.1.118): PIM takes no right away by itself. Nothing set, 'on' and every unknown word = 'report'
+      (everything read, classified and reported, NOTHING removed). Only the exact word 'remove', set by a person, removes.
+      off / 0 / false / no / disabled = 'off' (nothing read); dryrun / dry-run / plan / whatif = 'dryrun' (no mail, no fix request).
     #>
     param([AllowNull()][AllowEmptyString()][string]$Value)
     $v = "$Value".Trim().ToLowerInvariant()
     if ($v -match '^(off|0|false|no|disabled?)$') { return 'off' }
     if ($v -match '^(dry-?run|plan|whatif)$') { return 'dryrun' }
-    return 'on'
+    if ($v -ceq 'remove') { return 'remove' }
+    return 'report'
 }
 
 function Get-PimWebTrimCustomRolePrefix {
@@ -534,7 +537,7 @@ function Invoke-PimWebIdentityTrim {
     param(
         [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Graph,
         [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$ManagerApp = 'ca-pim-manager',
-        [string]$Mode = 'on', [string]$Version = '', [AllowNull()][object]$ApprovedList = $null,
+        [string]$Mode = 'report', [string]$Version = '', [AllowNull()][object]$ApprovedList = $null,
         [string]$UpdaterObjectId = '', [AllowEmptyCollection()][string[]]$UpdaterGraphRoles = @(), [AllowNull()][object]$AiChat = $null,
         [scriptblock]$Store = $null, [scriptblock]$QueueMail = $null, [scriptblock]$FixRequest = $null,
         [AllowEmptyCollection()][string[]]$Recipients = @(), [string]$WebName = 'id-pim-web', [string]$AcaApi = '2025-01-01',
@@ -679,6 +682,7 @@ function Invoke-PimWebIdentityTrim {
                 'directory-role' { if ($roles -contains 'RoleManagement.ReadWrite.Directory') { $can = $true } else { $need = 'the updater holds no directory-role right (RoleManagement.ReadWrite.Directory)' } }
                 'azure-rbac' { if (& $azAllowed $it.scope) { $can = $true } else { $need = 'the updater may not delete role assignments at that scope (its Contributor excludes Microsoft.Authorization/*/Delete)' } }
             }
+            if ($can -and $res.mode -eq 'report') { $can = $false; $need = 'PIM takes no right away by itself' }
             $it['can'] = $can; $it['reason'] = $need
         }
 

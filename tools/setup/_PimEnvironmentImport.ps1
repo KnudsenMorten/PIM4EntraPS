@@ -32,8 +32,8 @@
 $script:PimImportNeverCopyExact = @(
     'License', 'MailSender', 'ManagerUrl', 'UpdateState', 'SchedulerTriggers', 'SchedulerTickJobId', 'JobRunHistory',
     'ConvergenceState', 'EngineItemFailures', 'HybridWorkerHeartbeat', 'HybridAdSyncLive', 'HybridAdSyncLiveWatch',
-    'RecalcSignature', 'RecalcEntitySignatures', 'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'DriftAlertState', 'ApiKeys',
-    'UplinkState', 'TelemetryInstallId', 'InvardiaInstallKey', 'InstallKeyClaimState', 'LicenceRequestState',
+    'RecalcSignature', 'RecalcEntitySignatures', 'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'DriftAlertState', 'DatabaseJobCheck', 'ApiKeys',
+    'UplinkState', 'TelemetryInstallId', 'InvardiaInstallKey', 'InvardiaInstallKeySource', 'InstallKeyClaimState', 'LicenceRequestState',
     'LicenceRequestToken', 'InstallId', 'InstallEdition', 'EditionUpgrade', 'RfaSettings', 'UnmanagedAdmins', 'AzResPolicyMassHold',
     'AzResPolicyMassChangeApproval', 'GroupsPolicyMassHold', 'RemoveRowAbsentSeen', 'TenantCacheState', 'RingOrder',
     'GroupsPolicyMassChangeApproval', 'EntraRolePolicyMassHold', 'EntraRolePolicyMassChangeApproval',   # CODE REVIEW 2 (2026-10-13)
@@ -42,6 +42,7 @@ $script:PimImportNeverCopyExact = @(
     'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex',   # ENFORCE-SAFE-WAY-1 (3.1.97): the target's own observe days and mode
     'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited',   # 3.1.97: which update began or was ordered HERE
     'SecurityReleaseTaken',   # UPDATE-1.6 (g) (3.1.102): which versions THIS installation took as security releases
+    'AccessGrantMigration',   # ACCESS-ROLLBACK-1: how far THIS environment's access table is, and what its old list held
     'UpdateSwitchMarks',   # UPDATES-SWITCH-SECURITY-1 (3.1.97): which person set the updates switches HERE, under which text
     'LogRepeatSeen',    # §100.46: which repeating log lines THIS environment already printed (runtime state)
     'AdminDeletePins',   # review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's

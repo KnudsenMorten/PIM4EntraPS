@@ -7,6 +7,9 @@
 #   * entry WITHOUT objectId -> match on the name. Ids are filled in by the Manager from the directory
 #     (Invoke-PimManagerAccessObjectIdBackfill), never typed by a person and never taken from a browser.
 # Every function here is PURE (no I/O) so Test-PimManagerAccessObjectId tests them directly.
+# DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a; 3.1.107): the Manager no longer decides a role from these entries -- it reads
+# pim.AccessGrant alone, by object id + tenant id (PIM-AccessGrant.ps1). The helpers stay for the shapes other code still reads
+# (the support access-add plan, the auto-reader merge); a NAME never grants anything.
 
 function Test-PimGuidText {
     [CmdletBinding()] param([string]$Value = '')

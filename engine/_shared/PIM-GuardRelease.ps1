@@ -98,10 +98,17 @@ function Get-PimGuardReleaseCatalog {
         # CODE REVIEW 2 FIXES 2026-10-13 (lane review2, owner decisions 58 + 60): two numbers that were literals in the code.
         [pscustomobject]@{ guardId = 'manager.bulk-revoke'; title = 'Bulk revoke'; release = 'approval'; locked = ''
             protects = 'Active and eligible assignments from being revoked in bulk in one click.'
-            what = 'A revoke of more than {limit} assignments in one batch must be confirmed with its exact count, and needs an APPROVED request on the Approvals page. The approver has permission over the assignments (scope and level) or is a SuperAdmin, and is never the person who asked.' }
+            what = 'A revoke of more than {limit} assignments in one batch must be confirmed with its exact count. When "A second person must approve" is on, it also needs an APPROVED request on the Approvals page: the approver has permission over the assignments (scope and level) or is a SuperAdmin, and is never the person who asked.' }
         [pscustomobject]@{ guardId = 'engine.admin-delete'; title = 'Admin account deletes per run'; release = 'info'; locked = ''
             protects = 'Admin accounts from being deleted in bulk by one engine run.'
             what = 'At most {limit} admin accounts are deleted in one engine run (rows set to AccountStatus = Deleted); the rest wait for the next run. Every delete itself was approved before it was stored.' }
+        [pscustomobject]@{ guardId = 'scheduler.run-waiting'; title = 'One run at a time'; release = 'info'; locked = ''
+            protects = 'Your tenant from two runs that change the same things at the same moment.'
+            what = 'A run waits while its previous run, or another run that changes the same things, is still going, and starts by itself when that run has finished. The Jobs page shows what it waits for and since when. A mail comes only when a wait has lasted 24 hours. There is nothing to approve here.' }
+        # UPDATER-HEAL-1: a report, nothing to release (PIM-UpdateWatchdog.ps1 Set-PimUpdaterFullUpdateReport)
+        [pscustomobject]@{ guardId = 'updater.full-update'; title = 'The full update does not finish'; release = 'info'; locked = ''
+            protects = 'Your installation from staying on an old version without anybody knowing.'
+            what = 'The update job starts and its 15-minute checks work, but the full update failed at least twice and has not succeeded for 48 hours. PIM Manager goes on with the version it has, and Invardia support has the report. It ends by itself when a full update succeeds. There is nothing to approve here.' }
         # CODE REVIEW 2 FIXES 2026-10-13 (lane review2, owner decision 60): the hybrid Active Directory guards are listed
         # too ("we need to show in Guards all guards"). Their time windows are NOT counts and stay FIXED -- stated here.
         [pscustomobject]@{ guardId = 'hybrid-ad.members-kept'; title = 'AD sync keeps members on a doubt'; release = 'approval'; locked = ''
@@ -486,6 +493,18 @@ function Get-PimGuardHold {
     return $null
 }
 
+function Read-PimGuardHold {
+    <#
+      The stored hold of one guard + scope, read now (no cache), for a caller that decides by it: @{ read; hold }. read = $false when the store did not
+      answer or the text is no hold list -- that is "not known", never "no hold". NEVER throws. No store at all = no hold.
+    #>
+    param([Parameter(Mandatory)][string]$GuardId, [string]$Scope = '')
+    $not = [pscustomobject]@{ read = $false; hold = $null }
+    try { $t = "$(Get-PimGuardStoreText -Name 'GuardHolds')".Trim() } catch { return $not }
+    if ($t) { try { $o = $t | ConvertFrom-Json } catch { return $not }; if ($null -ne $o -and -not $o.PSObject.Properties['holds']) { return $not } }
+    return [pscustomobject]@{ read = $true; hold = (Get-PimGuardHold -Holds @(ConvertFrom-PimGuardList -Value $t -Prop 'holds') -GuardId $GuardId -Scope $Scope) }
+}
+
 function Update-PimGuardHoldList {
     <# PURE. The hold list with one hold set (-Hold) or cleared (-Clear for -GuardId/-Scope[/-RunKind]). @{ holds; changed }. #>
     param([AllowNull()][object[]]$Holds, [AllowNull()][object]$Hold, [string]$GuardId = '', [string]$Scope = '', [string]$RunKind = '', [switch]$Clear)
@@ -762,6 +781,7 @@ function Invoke-PimGuardHoldOrRelease {
     try {
         $res.planHash = Get-PimGuardPlanHash -GuardId $GuardId -Scope $Scope -Keys @(@($Keys) + $(if ("$Basis".Trim()) { "basis|$Basis" }))
         if ($WhatIf) { return $res }
+        if (Test-PimGuardSettingsWait -GuardId $GuardId) { return $res }   # nothing to release: the next run that reads the settings goes on
         $rel = if ($HoldOnly) { $null } else { Use-PimGuardRelease -GuardId $GuardId -Scope $Scope -PlanHash $res.planHash -Requested $Count -RunKind $RunKind -NowUtc $NowUtc -LookOnly:($null -ne $Context) }
         if ($rel) {
             $res.released = $true; $res.release = $rel

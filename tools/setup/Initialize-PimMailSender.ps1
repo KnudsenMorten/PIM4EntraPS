@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Set up the shared mailbox PIM Manager sends its notification mail from: create the mailbox, give each sending identity a send right scoped to that one mailbox (Exchange RBAC for applications), remove any tenant-wide Microsoft Graph Mail.Send from those identities, and store the sender in the PIM store.
+  Set up the shared mailbox PIM Manager sends its notification mail from: create the mailbox, give each sending identity a send right scoped to that one mailbox (Exchange RBAC for applications), say when one of those identities also has a tenant-wide Microsoft Graph Mail.Send (removed only with -RemoveTenantWideSend), and store the sender in the PIM store.
 
 .DESCRIPTION
   IMP-06 / MAIL-1 -- make an environment able to send its own notification mail, UNATTENDED.
@@ -32,7 +32,7 @@
        is the designed sender and is FREE once an EXO plan exists -- admin accounts themselves need
        no mailbox and no licence, because the engine mails *about* them, not *as* them.
     2. GRANT SEND ACCESS *SCOPED TO THAT ONE MAILBOX*, via Exchange RBAC for Applications.
-    3. ENSURE NO TENANT-WIDE Graph `Mail.Send` CONSENT EXISTS -- revoking it if it does.
+    3. LOOK FOR A TENANT-WIDE Graph `Mail.Send` CONSENT -- it is said, and revoked only with -RemoveTenantWideSend.
 
   ⚠️ STEPS 2 AND 3 ARE INVERTED FROM IMP-06 AS WRITTEN, and the inversion is load-bearing.
   The finding said "grant Mail.Send, then scope it with an Application Access Policy". Measured in
@@ -144,7 +144,7 @@
     registration) and New-ManagementRoleAssignment 'Application Mail.Send' on a New-ManagementScope that matches ONLY
     the sender mailbox (filtered on the mailbox's real primary SMTP address; an existing scope with that filter is reused,
     and a scope of ours pinned to another address of the mailbox is repaired), and proves it with Exchange's
-    Test-ServicePrincipalAuthorization (InScope = True for every sending identity, else the run FAILS); it REMOVES a tenant-wide Graph Mail.Send (application) from the sending identities and the
+    Test-ServicePrincipalAuthorization (InScope = True for every sending identity, else the run FAILS); ONLY with -RemoveTenantWideSend it REMOVES a tenant-wide Graph Mail.Send (application) from the sending identities and the
     engine identity; it writes MailSender + MailMode to pim.Settings. App sign-in only: Exchange.ManageAsApp (app role)
     and a time-bound Exchange Administrator (through PIM) on the setup app itself, and RoleManagement.ReadWrite.Directory
     (self-heal) when the setup app lacks it.
@@ -195,8 +195,8 @@ param(
     # system identity) the same scoped send right -- ONE run covers every sending identity. No broker = nothing to add.
     [string]$RfaAppName = 'ca-pim-rfa',
     # ONE-SENDER-1 point C (tightened 2026-11-26): a sender change KEEPS the old sender's right; it is retired only by a LATER
-    # run when every sending identity's own Graph probe passes for the new sender. -Cleanup = that later run, said explicitly:
-    # it ends FAILED (exit 1) instead of PENDING when the probe does not allow it yet.
+    # run WITH -Cleanup, when every sending identity's own Graph probe passes for the new sender (FAILED, exit 1, when the probe does
+    # not allow it yet). ORDER-ONLY-ADD (owner 2026-12-27): a run without -Cleanup takes nothing away, also when every probe passes.
     [switch]$Cleanup,
     # the probe records (pim.Settings MailSenderProbe + MailSenderProbeRfa) for a run without -SqlServerFqdn: a JSON file
     # { "MailSenderProbe": {...}, "MailSenderProbeRfa": {...} } (or a bare MailSenderProbe record). With -SqlServerFqdn they
@@ -215,6 +215,8 @@ param(
     # Left in place by default -- it is scoped to the same single mailbox, so it widens nothing,
     # and removing a working send right is the operator's call, not a side effect.
     [switch]$RemoveEngineSpnAssignment,
+    # take a tenant-wide Mail.Send of an earlier setup away from the sending identities (never without this switch)
+    [switch]$RemoveTenantWideSend,
     [string]$KeyVaultName,
     [string]$BootstrapAppId,
     [string]$BootstrapThumbprint,
@@ -1343,7 +1345,7 @@ if ($EngineAppId -and -not $RemoveEngineSpnAssignment -and @($sendPrincipals | W
 # An EXISTING grant must therefore be REVOKED, not left alone: its mere presence silently defeats the
 # scope, and it is exactly what an earlier run of this very script (and any hand-done IMP-06) would
 # have left behind.
-Step '[2] ensure NO tenant-wide Graph Mail.Send on any sending identity or the engine SPN (it would defeat the scope)'
+Step '[2] is there a tenant-wide Graph Mail.Send on a sending identity or the engine SPN (it goes beyond the scope)'
 # Every identity that can send is checked: the managed identities that now carry the scoped grant,
 # AND the engine SPN -- a tenant-wide consent on either defeats the per-mailbox scope.
 $tenantWideTargets = @()
@@ -1351,13 +1353,19 @@ foreach ($p in $sendPrincipals) { $tenantWideTargets += [pscustomobject]@{ label
 if ($engineSp -and -not @($tenantWideTargets | Where-Object { $_.spId -eq "$($engineSp.id)" }).Count) {
     $tenantWideTargets += [pscustomobject]@{ label = "engine SPN $EngineAppId"; spId = "$($engineSp.id)" }
 }
-$anyRevoked = $false
+$anyRevoked = $false; $anyLeft = $false
 foreach ($tgt in $tenantWideTargets) {
     # Every page (GrAll): the engine SPN holds ~100 app roles, so a first-page read could miss the very
     # consent this step exists to find -- and report the send right as scoped when it is not.
     try { $existingGrant = @(Select-PimTenantWideMailSend -Assignments @(GrAll -Path "servicePrincipals/$($tgt.spId)/appRoleAssignments") -GraphSpId $graphSp.id -MailSendRoleId $mailSendRole.id) }
     catch { Fail "could not read the app-role assignments of $($tgt.label), so cannot tell whether it holds a tenant-wide Mail.Send -- refusing to report the send right as scoped: $($_.Exception.Message)" }
     if (-not $existingGrant.Count) { Note "no tenant-wide Mail.Send on $($tgt.label) -- correct" 'Green'; continue }
+    # NO-RIGHT-TAKEN-1 (3.1.118): said, never taken away, unless the person asks for it with -RemoveTenantWideSend
+    if (-not $RemoveTenantWideSend) {
+        $anyLeft = $true
+        Note "$($tgt.label) may also send mail as every mailbox in the tenant (Mail.Send, from an earlier setup). It stays as it is, and PIM Manager sends no mail while it is there. To take it away, run this again with -RemoveTenantWideSend." 'Yellow'
+        continue
+    }
     if (-not $PSCmdlet.ShouldProcess($tgt.label, 'REVOKE tenant-wide Graph Mail.Send')) { Add-Result 'mail-send-tenantwide' 'whatif' "would revoke on $($tgt.label)"; continue }
     Note "found $($existingGrant.Count) tenant-wide Mail.Send assignment(s) on $($tgt.label) -- REVOKING (they defeat the scope)" 'DarkYellow'
     foreach ($a in $existingGrant) {
@@ -1372,7 +1380,8 @@ foreach ($tgt in $tenantWideTargets) {
     $anyRevoked = $true
 }
 $result.mailSendGranted = $false
-if ($anyRevoked) { Add-Result 'mail-send-tenantwide' 'revoked' 'removed so the RBAC scope governs' }
+if ($anyLeft) { Add-Result 'mail-send-tenantwide' 'kept' 'a tenant-wide send right from an earlier setup stays' }
+elseif ($anyRevoked) { Add-Result 'mail-send-tenantwide' 'revoked' 'removed so the RBAC scope governs' }
 else { Add-Result 'mail-send-tenantwide' 'absent' 'correct (RBAC grants, scoped)' }
 
 # --- 4. PERSIST THE SENDER (IMP-06a runtime half) --------------------------------
@@ -1561,12 +1570,12 @@ if (-not "$SqlServerFqdn".Trim()) {
 # Exchange's InScope is NOT enough. The run that grants the new right never retires anything. The probe records come from
 # (first that exists): the test seam, -ProbeRecordFile, the pim.Settings read step [4] made through its own connection;
 # none -> the old right is KEPT and the run says why (never removed blind).
-$script:PimRetireDone = $false
+$script:PimRetireDone = $false; $script:PimRetireLeft = $false
 if (@($retire).Count -and -not $whatIfRun) {
     Step "[5] retire the OLD sender's send right (only when every sending identity's probe passes for $storeSender)"
     $retireDec = $null
     if ($exoChanged -gt 0) {
-        $retireDec = @{ action = 'keep'; reason = 'the OLD send right is KEPT: this run granted the new right -- a LATER run (re-run, or -Cleanup) retires the old one once every identity''s probe passes'; checks = @() }
+        $retireDec = @{ action = 'keep'; reason = 'the OLD send right is KEPT: this run granted the new right -- a LATER run with -Cleanup retires the old one once every identity''s probe passes'; checks = @() }
     } elseif ("$inScopeOutcome" -ne 'verified') {
         # the probe is the gate, but never against Exchange's own answer: a new right that does not even read back InScope
         # in this run is no reason to drop the old one
@@ -1584,6 +1593,11 @@ if (@($retire).Count -and -not $whatIfRun) {
         # 3.1.69 review: EVERY role of every identity (one identity can send for the engine AND the broker) is checked
         $roles = @($sendPrincipals | ForEach-Object { if ($_.PSObject.Properties['roles'] -and @($_.roles).Count) { @($_.roles) } elseif ($_.PSObject.Properties['role'] -and "$($_.role)".Trim()) { "$($_.role)" } else { 'engine' } } | Sort-Object -Unique)
         $retireDec = Resolve-PimMailSenderRetireDecision -Retire $retire -ProbeRead $probeRead -Sender $storeSender -Roles $roles -ChangedAtUtc $(if ($prevState) { $prevState.at } else { $null })
+        # ORDER-ONLY-ADD: the probe allows it, but nobody asked -- the old right stays, and the run is finished (READY, not PENDING)
+        if ($retireDec.action -eq 'retire' -and -not $Cleanup) {
+            $script:PimRetireLeft = $true
+            $retireDec = @{ action = 'keep'; reason = "the new sender works for every sending identity. The OLD send right stays as it is: PIM takes no right away by itself. To take it away, run this again with -Cleanup"; checks = @($retireDec.checks) }
+        }
     }
     $result.retireDecision = [ordered]@{ action = $retireDec.action; reason = $retireDec.reason; checks = @($retireDec.checks) }
     foreach ($c in @($retireDec.checks)) { Note "probe $($c.role): $(if ($c.ok) { 'verified' } else { 'NOT verified' }) -- $($c.why)" $(if ($c.ok) { 'Green' } else { 'Yellow' }) }
@@ -1629,17 +1643,17 @@ if ($whatIfRun) {
 }
 # MAIL-SCOPE-SMTP: never "READY" / "VERIFIED" without Exchange's in-scope answer for every sending identity.
 # PENDING (this run changed the objects, Exchange has not applied them yet): its own result and exit code 3 -- not FAILED.
-# ONE-SENDER-1 point C (tightened 2026-11-26): say how it ends -- both rights are in place; a re-run retires the old one once
+# ONE-SENDER-1 point C (tightened 2026-11-26): say how it ends -- both rights are in place; a run with -Cleanup retires the old one once
 # every sending identity's own probe passes for the new sender; still not in scope 2 h after the change -> tell Invardia
-if (($script:PimInScopePending -or ($script:PimRetirePending -and -not $script:PimRetireDone)) -and $result.previousState) {
-    Write-Host "  The OLD send right is KEPT next to the new one. Re-run this script (or -Cleanup) after the daily sender check: when every sending identity's probe is verified for the new sender, the old assignments and then the old scope are removed. Still not in scope $(Get-PimMailSenderPendingHours) h after the change -> the old right stays (-Restore completes it) and you tell Invardia." -ForegroundColor Yellow
+if (($script:PimInScopePending -or ($script:PimRetirePending -and -not $script:PimRetireDone -and -not $script:PimRetireLeft)) -and $result.previousState) {
+    Write-Host "  The OLD send right is KEPT next to the new one. It stays until you run this script with -Cleanup, which works once the daily sender check has passed for every sending identity. Still not in scope $(Get-PimMailSenderPendingHours) h after the change -> the old right stays (-Restore completes it) and you tell Invardia." -ForegroundColor Yellow
 }
-if ($script:PimRetirePending -and -not $script:PimRetireDone -and -not $script:PimInScopePending) {
+if ($script:PimRetirePending -and -not $script:PimRetireDone -and -not $script:PimRetireLeft -and -not $script:PimInScopePending) {
     # the new right reads back InScope, but the old one is still in place until the probe passes: PENDING, not READY
     $result.pending = $true
     $result.reason = "the OLD sender's send right is kept until every sending identity's probe passes for $storeSender"
     Write-ResultFile
-    Write-Host "`nRESULT: PENDING -- $($result.reason) (re-run later or -Cleanup)" -ForegroundColor Yellow
+    Write-Host "`nRESULT: PENDING -- $($result.reason) (run it again after the daily sender check)" -ForegroundColor Yellow
     exit 3
 }
 if ($script:PimInScopePending) {
@@ -1663,7 +1677,7 @@ foreach ($p in $sendPrincipals) {
     $an = if ($held -and "$($held.Name)".Trim()) { "$($held.Name)".Trim() } else { $p.assignmentName }
     Write-Host "  sends as      : $($p.kind) $($p.appId)  (assignment $an)"
 }
-Write-Host "  tenant-wide   : NO Graph Mail.Send on any sending identity or the engine SPN -- by design"
+Write-Host "  tenant-wide   : $(if ($anyLeft) { 'a Graph Mail.Send for every mailbox, from an earlier setup, stays (see step 2)' } else { 'NO Graph Mail.Send on any sending identity or the engine SPN -- by design' })"
 Write-Host "  exchange plan : $($result.exchangePlan)"
 Write-Host ""
 # IMP-31 -- SAY WHAT PRIVILEGE IS LEFT BEHIND, AND UNTIL WHEN. The old run granted the provisioning
@@ -1702,8 +1716,8 @@ Write-Host ""
 # none, because it stops anyone from checking.
 # MAIL-SCOPE-SMTP: "verified" names Exchange's own in-scope answer, never merely that the objects exist.
 Write-Host "  VERIFIED BY READ-BACK: mailbox exists; Exchange Test-ServicePrincipalAuthorization says InScope=True" -ForegroundColor Green
-Write-Host "  for 'Application Mail.Send' on $scopeSmtp for every sending identity; no tenant-wide Graph Mail.Send" -ForegroundColor Green
-Write-Host "  is present on any sending identity." -ForegroundColor Green
+Write-Host "  for 'Application Mail.Send' on $scopeSmtp for every sending identity$(if ($anyLeft) { '.' } else { '; no tenant-wide Graph Mail.Send' })" -ForegroundColor Green
+if (-not $anyLeft) { Write-Host "  is present on any sending identity." -ForegroundColor Green }
 Write-Host "  The restriction was proven in a test tenant with a second out-of-scope mailbox (in-scope send" -ForegroundColor DarkGray
 Write-Host "  accepted, out-of-scope send ErrorAccessDenied). This script does NOT re-prove it in your" -ForegroundColor DarkGray
 Write-Host "  tenant -- that would mean creating a decoy mailbox. If you need that assurance here, do it" -ForegroundColor DarkGray

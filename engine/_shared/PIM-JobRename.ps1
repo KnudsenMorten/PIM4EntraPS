@@ -85,7 +85,7 @@ function Get-PimJobRenameNotCovered {
     <# PURE. What stores a job name / id and is NOT switched by this step (listed in every plan, for the approval). #>
     return @(
         'setup scripts re-run by hand take their job names as parameters with today''s defaults (Setup-PimContainers -TickJobName, Deploy-PimUpdateJob -UpdateJobName / -TickJobName, New-PimHostingPrerequisites -UpdateJobName, Initialize-PimHostingAccess, Grant-PimSupportAccess, ...): after the rename pass the new names (Invoke-PimDeployAll reads them from the resource group)'
-        'engine/msp/PIM-MspBuild.ps1 config defaults for a NEW managed / managing build (tickJobName ca-pim-tick, publishJobName ca-pim-publish, downlinkJobName ca-pim-downlink-s6): creation naming of a new build, not read at runtime'
+        'the config defaults for a NEW managed / managing build (tickJobName ca-pim-tick, publishJobName ca-pim-publish, downlinkJobName ca-pim-downlink-s6): creation naming of a new build, not read at runtime'
         'the docs job''s identity id-pim-asbuilt -> id-pim-docs: a separate, later identity step (this step keeps id-pim-asbuilt)'
         'anything outside the install''s resource group that names a job: the hybrid worker (PIMHYBRIDWRK) configuration, Invardia back-office checks, customer alerts / Log Analytics queries on the job name (the old job''s run history stays under the old name)'
         'env values that only CONTAIN a job name inside a larger value (JSON such as PIM_DBINIT_SQL_ACCESS updaterUserName -- a database USER name, deliberately not switched)'

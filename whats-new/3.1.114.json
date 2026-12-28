@@ -1,0 +1,29 @@
+{
+  "version": "3.1.114",
+  "date": "2026-12-25",
+  "type": "fix-only",
+  "summary": "Offboarding asks again only for what is still open, and PIM Manager waits and tries again when something cannot be read.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Offboarding asks again only for what is open",
+      "text": "If Microsoft refuses a removal in an offboarding, PIM Manager asks again for that access, and for what it could not read. Other access the person has is shown on the Jobs page, and you decide."
+    },
+    {
+      "title": "A removal ends only when it is certain",
+      "text": "If a person, group or role can't be looked up just now, the removal waits and stays on the list. It is recorded as done only when PIM Manager could read that the access is gone."
+    },
+    {
+      "title": "Waits when something can't be read",
+      "text": "If its settings, its licence or an answer from Microsoft can't be read, PIM Manager changes nothing on that basis. It says so and tries again at the next run."
+    },
+    {
+      "title": "Run now says when a job didn't start",
+      "text": "If a job can't start because the licence can't be read just now, the page says so. Press Run now again."
+    },
+    {
+      "title": "Waiting changes show their reason",
+      "text": "Pending changes shows why a change is still waiting, also before the first try. Access that Microsoft can't remove yet because it was given minutes ago is removed at a later run."
+    }
+  ]
+}

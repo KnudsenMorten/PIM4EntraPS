@@ -2,8 +2,8 @@
   "script": "Set-PimBreakGlassAccounts.ps1",
   "product": "pim",
   "title": "Set the break-glass accounts (operator route)",
-  "purpose": "Replaces the list of break-glass (emergency) accounts that PIM Manager never disables, revokes or offboards, writing it straight to the environment's store with a justification; for when the normal two-person route in PIM Manager cannot be used.",
-  "whenToRun": "Only when the Manager's own route (one SuperAdmin requests, a second approves) cannot work: an environment with a single SuperAdmin, or a Manager that is down while an emergency account must be protected now. PIM Manager points the only SuperAdmin to this script.",
+  "purpose": "Replaces the list of break-glass (emergency) accounts that PIM Manager never disables, revokes or offboards, writing it straight to the environment's store with a justification; for when the normal route in PIM Manager cannot be used.",
+  "whenToRun": "Only when the Manager's own page cannot be used: a second person must approve and there is a single SuperAdmin, or a Manager that is down while an emergency account must be protected now. PIM Manager points the only SuperAdmin to this script.",
   "standalone": false,
   "sourcePath": "tools/setup/Set-PimBreakGlassAccounts.ps1",
   "runAs": [

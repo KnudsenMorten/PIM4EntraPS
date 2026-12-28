@@ -255,6 +255,7 @@ function Enable-PimPrereqSentinel {
     #    "Azure Security Insights" first-party service principal -- the onboarding PUT then answered 401 "Unauthorized
     #    access while trying to fetch workspace details", which reads like a permission problem and is not one.
     $subId = ($id -split '/')[2]
+    $still = New-Object System.Collections.Generic.List[string]
     foreach ($rp in 'Microsoft.OperationsManagement', 'Microsoft.SecurityInsights') {
         $st = Invoke-PimPrereqProbe { Invoke-PimArm -Path "/subscriptions/$subId/providers/$rp" -ApiVersion '2021-04-01' }
         if ($st.ok -and "$($st.value.registrationState)" -eq 'Registered') { continue }
@@ -264,12 +265,16 @@ function Enable-PimPrereqSentinel {
         $r = Invoke-PimPrereqProbe { Invoke-PimArm -Method POST -Path "/subscriptions/$subId/providers/$rp/register" -ApiVersion '2021-04-01' }
         if (-not $r.ok) { return (New-PimWorkloadPrereqCheck -Id 'defender.sentinelEnabled' -Status 'failed' -Detail "could not register resource provider ${rp}: $($r.error)$(if ($done.Count) { '; ' + ($done -join '; ') })") }
         $state = ''
-        for ($i = 0; $i -lt 36; $i++) {
+        # INSTALL-PROVIDERS-1: 2 minutes at most; still 'Registering' = go on, the enable step below waits for it when Azure refuses it
+        $polls = [int][Math]::Max(1, [Math]::Ceiling(120 / [Math]::Max(5, [int]$Ctx.pollSeconds)))
+        for ($i = 0; $i -lt $polls; $i++) {
             $st = Invoke-PimPrereqProbe { Invoke-PimArm -Path "/subscriptions/$subId/providers/$rp" -ApiVersion '2021-04-01' }
             $state = if ($st.ok) { "$($st.value.registrationState)" } else { '' }
             if ($state -eq 'Registered') { break }
+            if ($i % [int][Math]::Max(1, [Math]::Floor(60 / [Math]::Max(5, [int]$Ctx.pollSeconds))) -eq 0) { Write-Host "    waiting for Azure to register $rp (at most 2 minutes)" }
             Wait-PimPrereqDelay -Ctx $Ctx -Seconds ([int]$Ctx.pollSeconds) -What "the $rp registration poll"
         }
+        if ($state -eq 'Registering') { $still.Add($rp); $done.Add("asked Azure to register resource provider $rp (Azure is still doing it)"); continue }
         if ($state -ne 'Registered') { return (New-PimWorkloadPrereqCheck -Id 'defender.sentinelEnabled' -Status 'failed' -Detail "resource provider $rp is still '$state' after registering -- re-run in a few minutes$(if ($done.Count) { '; ' + ($done -join '; ') })") }
         $done.Add("registered resource provider $rp")
     }
@@ -279,10 +284,19 @@ function Enable-PimPrereqSentinel {
         return (New-PimWorkloadPrereqCheck -Id 'defender.sentinelEnabled' -Status 'failed' -Detail "Sentinel not enabled on '$name' (-WhatIf or declined)$(if ($done.Count) { '; ' + ($done -join '; ') })")
     }
     # A 401 right after registering = Sentinel's first-party principal still propagating: retried, then reported as is.
-    for ($i = 0; $i -lt 6; $i++) {
+    # A provider still registering above: Azure answers 409 "not registered" (or that 401) until it is done -> up to 15 minutes.
+    $tries = 6
+    if ($still.Count) { $tries = [int][Math]::Max(6, [Math]::Ceiling(900 / [Math]::Max(10, [int]$Ctx.pollSeconds * 2)) + 1) }
+    $waited = 0; $said = 0
+    for ($i = 0; $i -lt $tries; $i++) {
         $p = Invoke-PimPrereqProbe { Invoke-PimArm -Method PUT -Path $osPath -ApiVersion '2024-09-01' -Body @{ properties = @{} } }
-        if ($p.ok -or $p.code -ne 401) { break }
-        Wait-PimPrereqDelay -Ctx $Ctx -Seconds ([int]$Ctx.pollSeconds * 2) -What 'the Sentinel onboarding retry'
+        $notReg = "$($p.error)" -match 'MissingSubscriptionRegistration|not registered to use namespace'
+        if ($p.ok -or ($p.code -ne 401 -and -not $notReg) -or $i -eq $tries - 1) { break }
+        if ($notReg -and $tries -eq 6) { $tries = [int][Math]::Max(6, [Math]::Ceiling(900 / [Math]::Max(10, [int]$Ctx.pollSeconds * 2)) + 1) }
+        $wait = [int]$Ctx.pollSeconds * 2
+        if ($tries -gt 6 -and ($i -eq 0 -or $waited - $said -ge 50)) { Write-Host "    waiting for Azure to register the services Microsoft Sentinel needs ($([int]($waited / 60)) of 15 minutes)"; $said = $waited }
+        Wait-PimPrereqDelay -Ctx $Ctx -Seconds $wait -What 'the Sentinel onboarding retry'
+        $waited += $wait
     }
     if (-not $p.ok) { return (New-PimWorkloadPrereqCheck -Id 'defender.sentinelEnabled' -Status 'failed' -Detail "could not enable Sentinel on '$name': $($p.error)$(if ($done.Count) { '; ' + ($done -join '; ') })") }
     $back = Invoke-PimPrereqProbe { Invoke-PimArm -Path $osPath -ApiVersion '2024-09-01' }

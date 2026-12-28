@@ -223,6 +223,24 @@ function Get-PimTlsInspectionMessage {
     return "your firewall inspects or drops TLS to $hn - exempt these hosts from TLS inspection for traffic from $($src): $(Get-PimNoTlsInspectionSubnetText -Subnet $Subnet)"
 }
 
+function Get-PimTlsBuildPoolHint {
+    <#
+      PURE. The first thing to check when the registry's build pool ends not Succeeded in a private install: Azure gives no
+      reason when a firewall opens the traffic, so every such failure names TLS inspection, the source subnet and its hosts.
+        -ApplianceRoute $true   the subnet's 0.0.0.0/0 goes to a firewall appliance: the point 2 sentence
+        otherwise               the firewall is not known (a gateway, a proxy, no route table): worded as something to check,
+                                never as a fact
+      Only for a pool that has already failed. The updater's note (Get-PimTlsInspectionNote) does not use it: that one stays
+      silent for an error that does not show TLS inspection (401, 403, a timeout).
+    #>
+    param([bool]$ApplianceRoute = $false, [AllowEmptyString()][string]$SubnetLabel = '')
+    if ($ApplianceRoute) {
+        return 'First check TLS inspection: ' + (Get-PimTlsInspectionMessage -HostName 'the build pool''s hosts' -Subnet 'pool' -SubnetLabel $SubnetLabel) + '.'
+    }
+    $src = if ("$SubnetLabel".Trim()) { "the build pool subnet $("$SubnetLabel".Trim())" } else { 'the build pool subnet' }
+    return "First check TLS inspection: if a firewall or proxy in your network inspects (decrypts) the traffic from $src, the build pool fails without a clear reason. Check that these hosts are allowed outbound from that subnet and are exempt from TLS inspection: $(Get-PimNoTlsInspectionSubnetText -Subnet 'pool')."
+}
+
 function Test-PimTlsPublicIssuer {
     <#
       PURE. Is -RootSubject (the subject of the chain's root certificate) a public certificate authority the Azure, Microsoft

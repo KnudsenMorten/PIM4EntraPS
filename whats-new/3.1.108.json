@@ -1,0 +1,13 @@
+{
+  "version": "3.1.108",
+  "date": "2026-12-23",
+  "type": "feature",
+  "summary": "The update that moves the PIM Manager access list to its protected table no longer sends a mail, because there is nothing for you to do.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "No mail when there is nothing to do",
+      "text": "The update that copies the list of who may use PIM Manager no longer sends a mail about it. The result is in the update log. You still get an alert when someone changes that list."
+    }
+  ]
+}

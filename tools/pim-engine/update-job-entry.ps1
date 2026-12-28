@@ -86,6 +86,7 @@ $pimBeat = Start-PimBeat; if ($pimBeat.started -or $pimBeat.reason -match 'could
 . (Join-Path $solRoot 'engine\_shared\PIM-AsBuilt.ps1')          # 100.61 the as-built job + store + view an EXISTING install converges to
 . (Join-Path $solRoot 'engine\_shared\PIM-BuiltinAuth.ps1')     # BUILT-IN-AUTH-1 the built-in sign-in standard: REPORTED (2f-quater) + AUTH-CONVERGE-1 / FRONT-LEFTOVER-CLEAN-1 (2f-auth, 2f-front)
 # AI-CHAT-CONVERGE-1 (3.1.27): the AI chat is Pro (engine/ai-chat is not in the Community release) -- loaded where it is there
+. (Join-Path $solRoot 'engine\_shared\PIM-SqlVaBaseline.ps1')    # SQL-VA-BASELINE-1: Defender's baseline of PIM's own members, exact match only
 $aiChatLib = Join-Path $solRoot 'engine\ai-chat\PIM-AiChat.ps1'
 if (Test-Path -LiteralPath $aiChatLib) { . $aiChatLib }
 . (Join-Path $solRoot 'engine\_shared\PIM-SecUpdate.ps1')        # SEC-PATCH-PIPELINE-1 pt 8 (2026-11-27): caj-pim-secupdate is never created; step 2e-secupdate removes one that exists
@@ -119,7 +120,9 @@ if (Test-Path -LiteralPath $aiChatLib) { . $aiChatLib }
 . (Join-Path $solRoot 'engine\_shared\PIM-RightsList.ps1')       # WEB-TRIM-1: the approved rights list (the web identity's approved set, step 2h)
 . (Join-Path $solRoot 'engine\_shared\PIM-JobLanes.ps1')         # WEB-TRIM-1: Register-PimTrustStaleReport -- ONE fix request per reported item (step 2h)
 . (Join-Path $solRoot 'engine\_shared\PIM-WebIdentityTrim.ps1')  # WEB-TRIM-1: id-pim-web trimmed to its approved set, removals only (step 2h)
-. (Join-Path $solRoot 'engine\_shared\PIM-EnvSuperAdminBind.ps1')   # ENV-SUPERADMIN-BIND-1: PIM_SuperAdmins bound to object ids (step 2d-esb)
+. (Join-Path $solRoot 'engine\_shared\PIM-EnvSuperAdminBind.ps1')   # ENV-SUPERADMIN-BIND-1: PIM_SuperAdmins bound to object ids (step 2d-esb) -- DATA-PIM-001: a migration helper only
+. (Join-Path $solRoot 'engine\_shared\PIM-AccessGrant.ps1')       # DATA-PIM-001: Manager access copied into pim.AccessGrant (step 0-ag, BEFORE the Manager roll; re-synced every run)
+. (Join-Path $solRoot 'engine\_shared\PIM-DeptOwnerBind.ps1')     # review round 1: department owners bound to their object id (the backfill, step 2d-dob)
 . (Join-Path $solRoot 'engine\_shared\PIM-FirstAdminSeed.ps1')    # FIRST-SUPERADMIN-1 (A): the job identity's grant on the used first-SuperAdmin secret removed (step 2h-ter)
 . (Join-Path $solRoot 'engine\_shared\PIM-SupportLegacyOwner.ps1') # SECAUDIT-1a 4a: the Support app's legacy standing db_owner -- the database job removes it after both proofs (step 2h-bis)
 . (Join-Path $solRoot 'engine\_shared\PIM-ManagerApiApps.ps1')   # SUPPORT-FIX-API-1 (framework 12.30 / 12.31): enrol the tagged support app (role Support) + READ the API app hardening (step 2d-api)
@@ -135,10 +138,15 @@ $script:PimUpdaterTenantId = ''
 function Get-PimUpdaterTenantIdOnce {
     param([string]$SubscriptionId = '')
     if ("$($script:PimUpdaterTenantId)".Trim()) { return "$($script:PimUpdaterTenantId)" }
-    $t = "$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()
-    if (-not $t) { $t = "$($global:PIM_ManagedIdentityTenantId)".Trim() }
+    # 3.1.104 review nit (3.1.105): every source must be a GUID -- a value that is not one is skipped, never kept or passed on
+    $guidRx = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+    $t = ''
+    foreach ($c in @("$($env:PIM_TenantId)".Trim(), "$($global:PIM_TenantId)".Trim(), "$($global:PIM_ManagedIdentityTenantId)".Trim())) {
+        if ($c -match $guidRx) { $t = $c; break }
+    }
     if (-not $t -and (Get-Command Resolve-PimUpdaterTenantId -ErrorAction SilentlyContinue)) {
-        $t = Resolve-PimUpdaterTenantId -SubscriptionId $SubscriptionId -Arm { param($m, $p, $b) if ("$m" -ne 'GET') { throw "the tenant read is read only (refused $m)" }; Invoke-PimArm -Method GET -Path $p }
+        $t = "$(Resolve-PimUpdaterTenantId -SubscriptionId $SubscriptionId -Arm { param($m, $p, $b) if ("$m" -ne 'GET') { throw "the tenant read is read only (refused $m)" }; Invoke-PimArm -Method GET -Path $p })".Trim()
+        if ($t -notmatch $guidRx) { $t = '' }
     }
     if ($t) { $script:PimUpdaterTenantId = $t }
     return $t
@@ -157,9 +165,8 @@ $script:PimDbInitResult = $null
 # healthy and must still converge; it used to exit before any of this ran. Never throws, never fails the update.
 $script:PimSecUpdateRemoval = $null   # 3.1.72 review R4: this run's removal result (it runs ONCE per run)
 function Invoke-PimUpdaterSecUpdateRemoval {
-    <# 3.1.72 review R4 (2026-11-27): remove a leftover caj-pim-secupdate (3.1.70-3.1.72) and read it back -- ONCE per run, as
-       early as the run allows: BEFORE the schema step / the roll (0-sec) and on the "nothing approved" exit, so an old job
-       cannot race the roll. Later callers (step 2e) get the same result. Returns the warning count. Never throws. #>
+    <# Says ONCE per run when a caj-pim-secupdate (3.1.70-3.1.72) is left; it is not removed (ORDER-ONLY-ADD, owner 2026-12-27).
+       Later callers (step 2e) get the same result. Returns the warning count. Never throws. #>
     if ($null -ne $script:PimSecUpdateRemoval) { return [int]$script:PimSecUpdateRemoval }
     $script:PimSecUpdateRemoval = 0
     try {
@@ -169,7 +176,7 @@ function Invoke-PimUpdaterSecUpdateRemoval {
             foreach ($l in @($su.lines)) { if ($l.level -ne 'info') { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) } }
             $script:PimSecUpdateRemoval = [int]$su.warnings
         }
-    } catch { Say "  security image job not removed: $($_.Exception.Message)" 'Yellow'; $script:PimSecUpdateRemoval = 1 }
+    } catch { Say "  security image job not looked at: $($_.Exception.Message)" 'Yellow'; $script:PimSecUpdateRemoval = 1 }
     return [int]$script:PimSecUpdateRemoval
 }
 
@@ -411,7 +418,8 @@ function Invoke-PimUpdaterConvergeStep {
             $storeSeam = {
                 param($op, $name, $value)
                 switch ($op) {
-                    'get'   { return (Get-PimSqlSetting -ConnectionString $cvCs -Name $name) }
+                    # DATA-PIM-001: 'ManagerAccess' = the active grants of pim.AccessGrant (the settings row is no longer read)
+                    'get'   { if ($name -eq 'ManagerAccess') { return (Get-PimAccessGrantModel -ConnectionString $cvCs) }; return (Get-PimSqlSetting -ConnectionString $cvCs -Name $name) }
                     'set'   { Set-PimSqlSetting -ConnectionString $cvCs -Name $name -Value $value; return $null }
                     'audit' {
                         $act = if ($value -is [System.Collections.IDictionary] -and $value.Contains('action')) { "$($value['action'])" } elseif ($name -eq 'Alerting') { 'settings.alerting.save' } else { "settings.$name".ToLowerInvariant() }
@@ -432,9 +440,13 @@ function Invoke-PimUpdaterConvergeStep {
         $cv = Invoke-PimUpdateConvergeDefaults -SubscriptionId $sub -ResourceGroup $rg -ManagerApp $managerApp -TickJob $tickJob -UpdaterJob "$selfJob" `
                   -Arm $armSeam -Store $storeSeam -Graph $graphGet -SqlServer "$($global:PIM_SqlServer)" -TenantId (Get-PimUpdaterTenantIdOnce -SubscriptionId $sub) `
                   -AlertRecipientsScript (Join-Path $solRoot 'tools/setup/Set-PimAlertRecipients.ps1') -EngineAzureRows $eaRows
-        foreach ($l in @($cv.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
+        # ENGINE-RIGHT-LEFT-1: a right the engine still has on this job is said once a day; $cv.lines stays whole (the setup step reads it)
+        $erWas = $null; if ("$csSize".Trim()) { try { $erWas = Get-PimSqlSetting -ConnectionString $csSize -Name (Get-PimEngineRightLeftSetting) } catch { $erWas = $null } }
+        $erL = Get-PimEngineRightLeftLines -Lines @($cv.lines) -Stored $erWas
+        foreach ($l in @($erL.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
+        if ($erL.save -and "$csSize".Trim()) { try { [void](Set-PimSqlSetting -ConnectionString $csSize -Name (Get-PimEngineRightLeftSetting) -ValueJson $erL.save) } catch { Say "  the next run says the engine's right again: $((("$($_.Exception.Message)") -split "`n")[0])" 'DarkGray' } }
         # FLEET-ASBUILT-REPORT: the "to fix by hand" summary is said after step 2e, so the as-built warnings are counted too.
-        $cvChanged = [int]$cv.changed; $cvWarnings = [int]$cv.warnings
+        $cvChanged = [int]$cv.changed; $cvWarnings = [int]$cv.warnings - [int][bool]$erL.quiet
     } catch { Say "  converge skipped: $($_.Exception.Message)" 'Yellow' }
     # ---- 2d-perm. REQUIREMENTS 95.2i -- THE ENGINE'S RIGHTS vs. WHAT THIS VERSION NEEDS (report only) ---------------------
     # A newer version can need a Graph permission (or an Azure right) the engine identity was never given: the roll went
@@ -502,6 +514,10 @@ function Invoke-PimUpdaterConvergeStep {
     # BEFORE the Manager rolls (Invardia 2026-11-22: "move the binding BEFORE the Manager roll"; the record is inert until the
     # new Manager reads it), and again here (a no-op once bound; it picks up a name added since). Never fails the update.
     Invoke-PimUpdaterEsbStep -When 'converge'
+    # DATA-PIM-001 step 0-ag again in the converge: the mirror is re-synced (only what changed in the old list is written)
+    # ACCESS-COPY-WARN-REPORT-1: a copy that did not complete counts in this run's "to fix by hand", like the other steps' warnings
+    $agCv = Invoke-PimUpdaterAccessGrantStep -When 'converge'
+    if ($agCv.copied -eq $false) { $cvWarnings++ }
     # ---- 2d-bis. CR5 step 1 (framework §12.11c item 6, PIM 100.149) -- THE INSTALL RECORD ------------------------------------
     # pim.Settings 'InstallNames' = the names THIS install runs with, from what the updater was deployed with (its variables)
     # and the as-built job's name. Existing installs record TODAY's names -- nothing is renamed; every reader
@@ -619,6 +635,21 @@ function Invoke-PimUpdaterConvergeStep {
         $sa = Invoke-PimSqlAuditConverge -SubscriptionId $sub -ResourceGroup $rg -SqlServer $saSrv -Arm $armSeam
         foreach ($l in @($sa.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
     } catch { Say "  SQL auditing not checked: $($_.Exception.Message)" 'Yellow' }
+    # ---- 2e-bis-bis. SQL-VA-BASELINE-1 (3.1.118): Defender's VA1258 / VA2108 / VA2129 name PIM's own members and signed procedures. The
+    # members are asked NOW through the signed procedure (never a stored row); the baseline of a check is written only on an exact
+    # match, audited first. Contributor on the resource group is enough. Never fails the update.
+    try {
+        if ("$csSize".Trim()) {
+            $vaCs = "$csSize"
+            $vaSrv = $(if ("$($env:PIM_SqlServer)".Trim()) { "$($env:PIM_SqlServer)".Trim() } else { "$($global:PIM_SqlServer)".Trim() })
+            $vaDb = "$(Invoke-PimSqlScalar -ConnectionString $vaCs -Sql 'SELECT DB_NAME();')"
+            $vaJob = 'ca-pim-dbinit'; try { $vaJob = Get-PimDbInitJobName -ManagerApp $managerApp -Record (Get-PimSqlSetting -ConnectionString $vaCs -Name 'InstallNames') } catch { $vaJob = 'ca-pim-dbinit' }
+            $vaR = Invoke-PimSqlVaBaselineStep -SubscriptionId $sub -ResourceGroup $rg -SqlServer $vaSrv -SqlDatabase $vaDb -DbInitJob $vaJob -Arm $armSeam -Version "$($script:PimRunningVersion)" `
+                -ReadLive { Invoke-PimSqlScalar -ConnectionString $vaCs -Sql (Get-PimSqlVaLiveCall) } `
+                -Audit { param($rule, $after, $result) Write-PimSqlAuditEvent -ConnectionString $vaCs -Actor $selfJob -ActorSource 'update' -Action 'sql-va-baseline' -Target "$rule" -After $after -Result "$result" }
+            foreach ($l in @($vaR.lines)) { Say ("converge: " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
+        }
+    } catch { Say "  SQL vulnerability baseline not checked: $($_.Exception.Message)" 'Yellow' }
     # ---- 2e-ter. OPEN-06 / NO-PERSON-DB-ADMIN (owner 2026-11-04) -- THE DATABASE JOB ON EVERY INSTALL, PUBLIC ONES TOO ------
     # The in-network database job (ca-pim-dbinit, manual trigger) with a DEDICATED identity (id-pim-dbinit; an existing job
     # keeps its own; the one id-pim-sql identity is reused; an identity an app carries is never chosen). Created ONLY when
@@ -652,6 +683,7 @@ function Invoke-PimUpdaterConvergeStep {
         if ($scRun -and $scRun.record -and $scRun.record.PSObject.Properties['dbOwners']) {
             $ouOther = @($scRun.record.dbOwnersOther | Where-Object { $_ })
             Say "database: $(Format-PimSupportConsentOwners -Owners @($scRun.record.dbOwners) -Other $ouOther)" $(if ($ouOther.Count) { 'Yellow' } else { 'DarkGray' })
+            if ($scRun.record.PSObject.Properties['rightsExtra'] -and @($scRun.record.rightsExtra | Where-Object { $_ }).Count) { Say "database: $(Format-PimSupportConsentExtra -Extra @($scRun.record.rightsExtra))" 'Yellow' }
         } else { Say 'database: the members of db_owner were not read in this run (no support access set up here, or its objects are older than this release)' 'DarkGray' }
     } catch { Say "  the old updater user in the database job's settings: not checked ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow' }
     # ---- 2e-quater. DBINIT-MEMBERSHIP -- THE DATABASE JOB IDENTITY IN THE SQL ADMIN GROUP, READ AND REPORTED ONLY -----------
@@ -722,6 +754,28 @@ function Invoke-PimUpdaterConvergeStep {
             }
         }
     } catch { Say "  database job identity membership not checked: $($_.Exception.Message)" 'Yellow' }
+    # SQL-ADMIN-GROUP-REUSED-1: who besides PIM's own identities is a member or an owner of the SQL admin group -- named with the one
+    # step that repairs it, never removed. With the rights the updater has; what it cannot read is said as "not known".
+    try {
+        $sgSrv = $(if ("$($env:PIM_SqlServer)".Trim()) { "$($env:PIM_SqlServer)".Trim() } else { "$($global:PIM_SqlServer)".Trim() })
+        if ($sgSrv) {
+            $sgAdm = Get-PimDbInitAdminGroup -Arm $armSeam -ResourceGroupId "/subscriptions/$sub/resourceGroups/$rg" -SqlServer $sgSrv
+            if ($sgAdm.isGroup -ne $false -and $sgAdm.groupId) {
+                $sgGraph = { param($m, $p, $b) Invoke-PimGraph -Method $m -Path $p }
+                # only what carries one of the installation's own names counts as PIM's own; anything else in the group is named, never removed
+                $sgNm = $null; if ("$csSize".Trim()) { try { $sgNm = Get-PimSqlSetting -ConnectionString $csSize -Name 'InstallNames' } catch { $sgNm = $null } }
+                $sgOwn = @(Get-PimInstallOwnNames -Record $sgNm -Also @("$managerApp", "$tickJob", "$selfJob"))
+                $sgR = Invoke-PimSqlAdminGroupPeopleReport -Graph $sgGraph -Arm $armSeam -ResourceGroupId "/subscriptions/$sub/resourceGroups/$rg" -GroupId $sgAdm.groupId -GroupName $sgAdm.name -OwnNames $sgOwn `
+                           -KnownIds @("$($db.identityPrincipalId)") -ProofId $(if ($dbm -and $dbm.member -eq $true) { "$($db.identityPrincipalId)" } else { '' })
+                # In full once for every change, then one short line. A setting that cannot be read or written means: in full.
+                $sgWas = $null; if ("$csSize".Trim()) { try { $sgWas = Get-PimSqlSetting -ConnectionString $csSize -Name (Get-PimSqlAdminPeopleSaidSetting) } catch { $sgWas = $null } }
+                $sgL = Get-PimSqlAdminPeopleLines -Report $sgR -Stored $sgWas
+                foreach ($l in @($sgL.lines)) { Say ("converge: " + $l.text) $(if ($l.level -eq 'warn') { 'Yellow' } else { 'DarkGray' }) }
+                if ($sgL.save -and "$csSize".Trim()) { try { [void](Set-PimSqlSetting -ConnectionString $csSize -Name (Get-PimSqlAdminPeopleSaidSetting) -ValueJson $sgL.save) } catch { Say "  the next update names them in full again: $((("$($_.Exception.Message)") -split "`n")[0])" 'DarkGray' } }
+                $fixByHand += [int]$sgR.warnings
+            } elseif ($sgAdm.isGroup -ne $false) { Say "converge: SQL admin group: its members and owners are not known ($($sgAdm.reason))" 'Yellow' }
+        }
+    } catch { Say "converge: SQL admin group: its members and owners are not known ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow' }
     # ---- 2e-quinquies. G3A-COPY-LEFTOVER (PIM 100.156 B, framework 12.23 P5; Invardia 2026-11-07) -- THE PULL JOB'S OWN USER ----
     # A managed-tenant pull job deployed before 100.156 B signs in to SQL as its managed identity with NO database user of its
     # own (it reaches the store only through the SQL admin group). Its own user -- the access catalog's downlink roles, from
@@ -798,9 +852,7 @@ function Invoke-PimUpdaterConvergeStep {
     # NOW: NO separate job. A security (image-only) release is applied by THIS updater: its 15-minute quick check (POST /head)
     # runs the update in that slot when the head names an image-only release of the running build (IMAGE-30MIN-1), and the
     # update takes the image-only path (Get-PimImageOnlyUpdateDecision: no schema step, no quiesce). caj-pim-secupdate is never
-    # created; one that exists is REMOVED here and read back (Invoke-PimSecUpdateConverge). Never fails the update.
-    # 3.1.72 review R4: the removal now runs FIRST, before the schema step / the roll (0-sec below) and on the "nothing
-    # approved" exit, so a leftover caj-pim-secupdate cannot race the roll; here it only reports that run's result again.
+    # created; one that exists is only said (Invoke-PimSecUpdateConverge), it stays. Never fails the update.
     if (Get-Command Invoke-PimUpdaterSecUpdateRemoval -ErrorAction SilentlyContinue) { $fixByHand += [int](Invoke-PimUpdaterSecUpdateRemoval) }
     # ---- 2f. framework 12.23 P8 EXCEPTION (owner 2026-10-18) -- A PRIVATE-SQL INSTALL NEVER CUT OVER MOVES BY ITSELF -----------
     # The Support app has no route to a private database. This updater reads (as dbo, still in the SQL admin group), decides
@@ -1038,14 +1090,23 @@ function Invoke-PimUpdaterConvergeStep {
         # version's approved list (liveRights) -> setup steps live-rights-<role>. GET only: a missing right is named, never granted here.
         try {
             $lrVer = [IO.File]::ReadAllText((Join-Path $solRoot 'VERSION')).Trim()
-            $lrTid = "$(if ("$($env:PIM_TenantId)".Trim()) { $env:PIM_TenantId } else { $global:PIM_TenantId })".Trim()
-            # BUG-LIVE-RIGHTS-TENANT-1 (3.1.104): the updater job has no PIM_TenantId -- the tenant its own managed identity signed in to
-            # (the token's tid, PIM-Rest.ps1 Set-PimManagedIdentityHomeTenant); none = Read-PimLiveRights reads the subscription's tenantId
-            if (-not $lrTid) { $lrTid = "$($global:PIM_ManagedIdentityTenantId)".Trim() }
-            $lrR = Read-PimLiveRights -SubscriptionId $sub -ResourceGroup $rg -TenantId $lrTid -Version $lrVer `
+            # BUG-LIVE-RIGHTS-TENANT-1 (3.1.104) + review nit (3.1.105): the run's one tenant answer (Get-PimUpdaterTenantIdOnce); none =
+            # Read-PimLiveRights reads the subscription's tenantId itself
+            $lrTid = Get-PimUpdaterTenantIdOnce -SubscriptionId $sub
+            # ENGINE-OWN-ROLES-1 (3.1.108): the engine's own report of its Entra roles (pim.Settings, written by its tenant-cache job;
+            # one SELECT as the updater). Used for id-pim-engine only when Graph will not name the roles to the updater; none = as before
+            $lrEo = $null
+            if ($ssSql -and "$ssCs".Trim()) { try { $lrEo = Get-PimSqlSettingRaw -ConnectionString $ssCs -Name (Get-PimLiveRightsEngineReportSettingName) } catch { $lrEo = $null } }
+            # the image job does not say that it repairs this job: the engine still needs its right here, so the list counts it as missing when it is gone
+            $lrNeed = @(if ($ssF['engineUpdaterRightsWait'] -eq $true -or $ssF['engineUpdaterRightsNoRepair'] -eq $true) { 'engine-repairs-updater' })
+            $lrR = Read-PimLiveRights -SubscriptionId $sub -ResourceGroup $rg -TenantId $lrTid -Version $lrVer -EngineOwnRoles $lrEo -NeededFeatures $lrNeed `
                        -Arm { param($m, $p, $v) if ($p -match '/roleDefinitions/') { Invoke-PimArm -Method $m -Path $p -ApiVersion $v } else { Invoke-PimArm -Method $m -Path $p -ApiVersion $v -All } } `
                        -Graph { param($p) if (Test-PimLiveRightsListPath -Path $p) { Invoke-PimGraph -All -Path "/$p" } else { Invoke-PimGraph -Path "/$p" } }
-            if ($lrR.read) { $ssF['liveRights'] = @($lrR.identities | ForEach-Object { [ordered]@{ role = $_.role; state = $_.state; detail = (ConvertTo-PimSetupStepDetail -Text $_.detail) } }) }
+            if ($lrR.read) { $ssF['liveRights'] = @($lrR.identities | ForEach-Object { [ordered]@{ role = $_.role; state = $_.state; detail = (ConvertTo-PimSetupStepDetail -Text $_.detail)
+                    # RIGHTS-SCOPE-WIDER-1 wire (Invardia, PIM 3.1.108): the rights held above their approved place, exactly
+                    # { state wider; identity; role (GUID); heldScope; approvedScope } -- a row not in that shape is not sent
+                    # (RIGHTS-NO-GAPS-1 point 6, 3.1.109: also approvedScope null = no approved row, and state wrong = another condition)
+                    wider = @(@($_.wider) | ForEach-Object { ConvertTo-PimLiveRightsWire -Row $_ } | Where-Object { $null -ne $_ }) } }) }
             else { Say "converge: the rights of PIM's identities could not be read ($($lrR.error))" 'Yellow' }
             foreach ($x in @($lrR.identities)) { Say "converge: rights of $($x.name): $($x.detail)$(if ($x.why) { " ($($x.why))" })" $(if ($x.state -eq 'missing') { 'Yellow' } else { 'DarkGray' }) }
         } catch { Say "converge: the rights of PIM's identities could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow' }
@@ -1056,6 +1117,8 @@ function Invoke-PimUpdaterConvergeStep {
             try { $tdF = Get-PimSignedTokenDenySetupFact -Result $script:PimTokenDenyResult; foreach ($k in @($tdF.Keys)) { $ssF[$k] = $tdF[$k] } } catch { }
             if ("$($ssF['tokenDeny'])" -eq 'missing') { Say "converge: $($ssF['tokenDenyDetail'])" 'Yellow' }
         }
+        # SCHEMA-OWNER-1 (3.1.109): database check 3 as the access step read it this run (dbCheck3 + detail + time)
+        if ($script:PimAccessRefusalFact) { foreach ($k in @($script:PimAccessRefusalFact.Keys)) { $ssF[$k] = $script:PimAccessRefusalFact[$k] } }
         # SUPPORT-READ-VIEW-CHECK-1 (3.1.97): database check 2 on every run (read only, as the
         # updater). dbCheck2 = ok | missing | unknown + count + detail + time -> setup step live-rights-updater, and the
         # condition PIM Manager reads before signed requests can be switched to enforce. The log says no name and no reason (a
@@ -1072,7 +1135,7 @@ function Invoke-PimUpdaterConvergeStep {
         # ENDPOINTS (3.1.99): the install's own resource group -> the run record -> ResourceGroup on the heartbeat and the setup report
         if ($rg -match '^[A-Za-z0-9._()-]{1,90}$') { $ssF['resourceGroup'] = $rg }
         $script:PimSetupFacts = $ssF
-        $ssUnk = @(@($ssF.Keys) | Where-Object { $_ -notin @('checkedUtc', 'asBuiltDetail', 'dbJobDetail', 'appRegOwnerDetail', 'appRegOwnerProofUtc', 'appRegOwnerProofDetail', 'sqlTierDetail', 'sqlTierCurrent', 'downlinkDbUserDetail', 'identityNamesDetail', 'builtinSigninDetail', 'updaterSweepRightDetail', 'relaySecretNameDetail', 'runLimitsDetail', 'tokenDenyDetail', 'tokenDenyDbOwner', 'dbCheck2Detail', 'dbCheck2Count', 'dbCheck2Utc', 'engineAudienceDetail') -and ($null -eq $ssF[$_] -or "$($ssF[$_])" -eq 'unknown') })
+        $ssUnk = @(@($ssF.Keys) | Where-Object { $_ -notin @('checkedUtc', 'asBuiltDetail', 'dbJobDetail', 'appRegOwnerDetail', 'appRegOwnerProofUtc', 'appRegOwnerProofDetail', 'sqlTierDetail', 'sqlTierCurrent', 'downlinkDbUserDetail', 'identityNamesDetail', 'builtinSigninDetail', 'updaterSweepRightDetail', 'relaySecretNameDetail', 'runLimitsDetail', 'tokenDenyDetail', 'tokenDenyDbOwner', 'dbCheck2Detail', 'dbCheck2Count', 'dbCheck2Utc', 'dbCheck3Detail', 'dbCheck3Utc', 'engineAudienceDetail') -and ($null -eq $ssF[$_] -or "$($ssF[$_])" -eq 'unknown') })
         Say ("setup steps: facts recorded for the heartbeat$(if ($ssUnk.Count) { " (not readable: $($ssUnk -join ', '))" })") 'DarkGray'
     } catch { Say "  setup steps not checked: $($_.Exception.Message)" 'Yellow' }
     # ---- 2g-bis. KV-POLICY-DENIED-PRIVATE / framework installer rule 11 -- A PRIVATE INSTALL'S KEY VAULT IS PRIVATE ------------
@@ -1122,7 +1185,7 @@ function Invoke-PimUpdaterConvergeStep {
 # ---- 2h. WEB-TRIM-1 (REQUIREMENTS 102, owner 2026-11-16 "Auto-remove excess") -- THE WEB IDENTITY TRIMMED TO ITS APPROVED SET ----
 # On EVERY update, ONCE per run, and only AFTER the roll: called after the Manager rolled healthy and every job was rolled
 # (step "done", before the outcome is recorded) and on the 'ahead' exit -- never before or during a roll, so a trim never
-# blocks or rolls back an update. REMOVALS ONLY, of the internet-facing id-pim-web (resolved from the Manager app, never by
+# blocks or rolls back an update. It REPORTS and takes nothing away (NO-RIGHT-TAKEN-1); only PIM_WEB_TRIM=remove on this job, which a person sets, removes. Of the internet-facing id-pim-web (resolved from the Manager app, never by
 # name alone; a Manager not moved to it = nothing). What this updater's OWN rights already allow is removed and read back;
 # the rest is REPORTED: a yellow line, ONE admin mail (queued for the engine: the SECURE-WEB-1 notify path), ONE fix request
 # per item (register-once). It grants nothing (engine/_shared/PIM-WebIdentityTrim.ps1). PIM_WEB_TRIM=off on this job switches
@@ -1153,6 +1216,204 @@ function Invoke-PimUpdaterEsbStep {
                    -EnvNames @(Get-PimEabEnvNames) -SettingName (Get-PimEabSettingName) -Label 'Admins and Delegated admins' -LabelOne 'Admin / Delegated admin'
         foreach ($l in @($eab.lines)) { Say ("  Admin binding ($When): " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
     } catch { Say "  SuperAdmin binding ($When) not checked: $($_.Exception.Message)" 'Yellow' }
+    # ---- 2d-dob. Review round 1 (security): DEPARTMENT OWNERS BOUND TO ENTRA OBJECT IDS -- the backfill ---------------------
+    # The hosted Manager grants owner authority (My people, access requests, the company review, the sponsor rule, the derived
+    # delegated profile) only by the bound object id. Every owner name of PIM-Definitions-Departments not bound yet is looked up
+    # with a FRESH directory read (User.ReadBasic.All, no new right; an ambiguous name is never bound) and recorded in
+    # pim.Settings 'DepartmentOwnerBinding', read back (engine/_shared/PIM-DeptOwnerBind.ps1). Counts only. Never fails the update.
+    try {
+        $dobCs = ''; try { $dobCs = "$(Get-PimSqlConnectionString)" } catch { $dobCs = '' }
+        if (-not $dobCs.Trim() -or -not (Get-Command Invoke-PimDobUpdaterStep -ErrorAction SilentlyContinue)) { Say "  department owner links ($When): not run -- no store connection on this job" 'DarkGray'; return }
+        $dob = Invoke-PimDobUpdaterStep -Graph { param($m, $p, $b) Invoke-PimGraph -Method $m -Path $p } -TenantId "$(Get-PimUpdaterTenantIdOnce -SubscriptionId $sub)" `
+                   -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $dobCs -Name $n } -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $dobCs -Name $n -ValueJson $j } `
+                   -ReadRows { Get-PimSqlRows -ConnectionString $dobCs -Entity 'PIM-Definitions-Departments' }
+        foreach ($l in @($dob.lines)) { Say ("  department owner links ($When): " + $l.text) $(switch ($l.level) { 'changed' { 'Cyan' } 'warn' { 'Yellow' } default { 'DarkGray' } }) }
+    } catch { Say "  department owner links ($When) not checked: $($_.Exception.Message)" 'Yellow' }
+}
+function Get-PimUpdaterDbInitStartGate {
+    <#
+      The gates of EVERY full database job run the updater starts (one place; the support legacy-owner step and the access-table
+      refusal step use it): the job runs THIS release's image (the same tag as this updater), its identity's SQL admin group
+      membership is proven, and no PIM job is running (unless this run already holds them quiet). Returns @{ start; reason }.
+    #>
+    param([Parameter(Mandatory)][string]$JobName, [AllowEmptyString()][string]$Cs = '')
+    $gArm = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
+    $base = "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs"
+    $j = $null; try { $j = & $gArm 'GET' "$base/$JobName`?api-version=2025-01-01" $null } catch { $j = $null }
+    if (-not $j) { return @{ start = $false; reason = "no database job '$JobName'" } }
+    $me = $null; try { $me = & $gArm 'GET' "$base/$selfJob`?api-version=2025-01-01" $null } catch { $me = $null }
+    $jt = Get-PimAcaImageTag -Resource $j; $mt = Get-PimAcaImageTag -Resource $me
+    if (-not $jt -or $jt -ne $mt) { return @{ start = $false; reason = "the database job runs '$jt', this updater '$mt' -- it must be on this release first" } }
+    # SUPPORT-STEP-ONLY-1: a start for the support step alone that is still on the job's settings is taken off first
+    $so = Clear-PimSupportLegacyOwnerOnly -Arm $gArm -SubscriptionId $sub -ResourceGroup $rg -JobName $JobName -SetEnv { param($s, $g, $jn, $v) Set-PimAcaJobEnvValues -SubscriptionId $s -ResourceGroup $g -JobName $jn -Values $v }
+    if (-not $so.free) { return @{ start = $false; reason = "$($so.reason)" } }
+    if ($so.changed) { Say "  database job: $($so.reason)" 'DarkGray' }
+    $pf = $null; if ("$Cs".Trim()) { try { $pf = Get-PimDbInitStoredProof (Get-PimSqlSetting -ConnectionString $Cs -Name (Get-PimDbInitProofSetting)) } catch { $pf = $null } }
+    $gG = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimGraph -Method $m -Path $p -Body $b } else { Invoke-PimGraph -Method $m -Path $p } }
+    $mg = Invoke-PimDbInitMembershipGate -Arm $gArm -Graph $gG -SubscriptionId $sub -ResourceGroup $rg -JobName $JobName -Proof $pf
+    if (-not $mg.start) { return @{ start = $false; reason = "$($mg.reason)" } }
+    if (-not $script:PimSchemaQuiet) {
+        $q = Invoke-PimUpdaterSchemaQuiesce -Cs $Cs -Once
+        if (-not $q.go) { return @{ start = $false; reason = ("$($q.line)" -replace '^schema quiesce: ', '') } }
+    }
+    return @{ start = $true; reason = '' }
+}
+function Invoke-PimUpdaterAccessGrantDenyJob {
+    <#
+      The access-table refusal is NOT proven and this updater cannot apply it (least privilege): START the install's admin
+      database job (a plain start: its own definition runs the schema step as the SQL admin, which applies the refusal), through
+      the same gates as every database job run (Get-PimUpdaterDbInitStartGate), at most once per release -- recorded, so it is
+      not started again every 15 minutes; a retry only after that execution FINISHED without the refusal proven
+      (Invoke-PimAccessGrantDenyJobStep). Returns its result (@{ started; line; ... }). Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$Cs, [string]$When = 'update',
+          # what this start is for (the log line only; the limit counts every reason together)
+          [string]$Wait = 'waiting for the database job to apply the access-table refusal', [string]$Still = 'the refusal is still not proven')
+    try {
+        $djJob = 'ca-pim-dbinit'
+        try { $djRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames'; $djJob = Get-PimDbInitJobName -ManagerApp $managerApp -Record $djRec } catch { $djJob = 'ca-pim-dbinit' }
+        $djVer = ''; try { $djVer = "$(Get-Content -LiteralPath (Join-Path $solRoot 'VERSION') -Raw -ErrorAction Stop)".Trim() } catch { $djVer = '' }
+        $djBase = "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$djJob"
+        return (Invoke-PimAccessGrantDenyJobStep -Version $djVer -JobName $djJob -Wait $Wait -Still $Still `
+                    -GetRecord { Get-PimSqlSettingRaw -ConnectionString $Cs -Name (Get-PimAccessGrantDenyJobSettingName) } `
+                    -SetRecord { param($j) Set-PimSqlSetting -ConnectionString $Cs -Name (Get-PimAccessGrantDenyJobSettingName) -ValueJson $j } `
+                    -ExecutionStatus { param($e) "$((Invoke-PimArm -Method GET -Path "$djBase/executions/$e`?api-version=2025-01-01").properties.status)" } `
+                    -Gate { Get-PimUpdaterDbInitStartGate -JobName $djJob -Cs $Cs } `
+                    -Start { Start-PimAcaJobExecution -SubscriptionId $sub -ResourceGroup $rg -Name $djJob })
+    } catch { return @{ started = $false; line = "$Wait; it was not started ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+function Invoke-PimUpdaterAccessGrantStep {
+    <#
+      DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a + point 3; 3.1.107 security release) -- step 0-ag. Manager access is
+      COPIED into pim.AccessGrant: every pim.Settings 'ManagerAccess' entry with an object id (unbound ones bound first by the
+      binder's directory lookup) and every BOUND entry of EnvSuperAdminBinding / EnvAdminBinding (the role from the Manager's
+      own PIM_Admins / PIM_DelegatedAdmins names), written through pim.usp_AccessGrantSet, compared row by row (zero
+      differences), recorded in pim.Settings 'AccessGrantMigration'. A MIRROR of its own rows, re-synced on EVERY run
+      (idempotent; ended through the procedure's change with ValidTo, never deleted; a row it did not write is never touched);
+      once in step it only lowers or ends its own rows (Invoke-PimAccessGrantMigration). pim.Settings 'ManagerAccess' and the
+      PIM_* env names are LEFT in place (never read for a role here; the list follows the table for a rollback). The table + procedure are made sure of
+      first (additive, idempotent) -- the run that rolls this release's Manager is the PREVIOUS updater's, so this release's
+      own follow-up run is the first to get here. Returns @{ ok; done } -- ok=$false BEFORE a roll = the Manager does not roll.
+      Never throws.
+      ACCESS-COPY-WARN-REPORT-1: copied=$false = the copy did not complete THIS run, on any of the three calls: said, and reported to
+      Invardia as one warning a day (UPDATE-ACCESS-COPY-FAILED), tried again with the run's outcome when it cannot be registered now.
+      ACCESS-ROLL-STUCK-1: the refusal of direct writes not proven while the update goes on = one warning a day the same way; read as
+      missing, or not read in three update runs in a row = with a defect item (Register-PimAccessRefusalReport). A later check that is fine ends it.
+    #>
+    param([string]$When = 'update', [switch]$CopyOnly)   # -CopyOnly: table + copy, not the check of the refusal (a later call of this run makes it)
+    $res = @{ ok = $false; done = $false; copied = $false; denyVerified = $false; reason = '' }
+    $agAdmOk = $true; $agCs = ''
+    $script:PimAccessCopyWhy = 'the copy did not run'; $script:PimAccessCopyOverdue = $false   # '' = copied (or its report is registered)
+    if (-not $script:PimAccessRefusalFact -and -not $CopyOnly) { $script:PimAccessRefusalFact = Get-PimAccessRefusalSetupFact -Result $null }   # not read yet = unknown, never good
+    try {
+        try { $agCs = "$(Get-PimSqlConnectionString)" } catch { $agCs = '' }
+        if (-not $agCs.Trim()) { Say "  Manager access ($When): not copied -- no store connection on this job" 'Yellow'; return $res }
+        $agInit = Initialize-PimAccessGrantStore -ConnectionString $agCs
+        foreach ($l in @($agInit.lines)) { Say "  Manager access ($When): $l" 'Yellow' }
+        if (-not $agInit.ok) { $script:PimAccessCopyWhy = 'the access table could not be made sure of'; return $res }
+        # the names in the Manager's own PIM_SuperAdmins / PIM_Admins / PIM_DelegatedAdmins: a binding counts only for a name that stands there
+        $agSup = @(); $agAdm = @(); $agDel = @()
+        try {
+            $agApp = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/containerApps/$managerApp`?api-version=$script:PimAcaApi"
+            $agNames = Get-PimAccessGrantAppNames -App $agApp
+            if (-not $agNames.known) { throw $agNames.why }   # not known is never "empty"
+            $agSup = @($agNames.super); $agAdm = @($agNames.admins); $agDel = @($agNames.delegated)
+        } catch { $agAdmOk = $false; Say "  Manager access ($When): the people named in the Manager's own settings could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- a first copy waits; in a copy that was made before, their rows stay as they are this run" 'Yellow' }
+        $agTid = Get-PimUpdaterTenantIdOnce -SubscriptionId $sub
+        $mig = Invoke-PimAccessGrantMigration -TenantId $agTid -SuperNames $agSup -AdminNames $agAdm -DelegatedNames $agDel -AdminNamesKnown $agAdmOk `
+                   -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $agCs -Name $n } `
+                   -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $agCs -Name $n -ValueJson $j } `
+                   -Graph { param($m, $p, $b) Invoke-PimGraph -Method $m -Path $p } `
+                   -SetGrant { param($g) Set-PimAccessGrant -ConnectionString $agCs -Action 'set' -ObjectId "$($g.objectId)" -TenantId "$($g.tenantId)" -Role "$($g.role)" -DisplayName "$($g.displayName)" `
+                                   -GrantedBy 'migration' -Reason "copied into the access table from $($g.source)" -Actor $selfJob -ActorSource 'update' } `
+                   -SetFirst { param($gs) Set-PimAccessGrantsTogether -ConnectionString $agCs -Grants $gs -GrantedBy 'migration' -Actor $selfJob -ActorSource 'update' } `
+                   -EndGrant { param($g) Set-PimAccessGrant -ConnectionString $agCs -Action 'change' -ObjectId "$($g.objectId)" -TenantId "$($g.tenantId)" -Role "$($g.role)" -DisplayName "$($g.displayName)" `
+                                   -ValidTo $g.validTo -GrantedBy 'migration' -Reason 'access table copy: no longer in the old access list (ended, kept in the history)' -Actor $selfJob -ActorSource 'update' } `
+                   -ReadGrants { Get-PimAccessGrantAll -ConnectionString $agCs } `
+                   -ReadCopyWritten { Test-PimAccessGrantCopyWritten -ConnectionString $agCs } `
+                   -MarkCopied { Set-PimAccessGrantCopyProof -ConnectionString $agCs -TenantId $agTid -Actor $selfJob }
+        foreach ($l in @($mig.lines)) { Say "  Manager access ($When): $l" $(if ($mig.ok) { 'DarkGray' } else { 'Yellow' }) }
+        $res.ok = [bool]$mig.ok; $res.done = [bool]$mig.done; $res.copied = [bool]$mig.done
+        $script:PimAccessCopyWhy = $(if ($mig.done) { '' } else { 'the copy is not in step (see the lines above)' })
+        # the transition's end signal (more than a day without a completed copy): said in the lines above, and in the report
+        if ("$($mig.warning)".Trim()) { $res.warning = "$($mig.warning)"; $script:PimAccessCopyWhy = "$($mig.warning)"; $script:PimAccessCopyOverdue = $true }
+        # The refusal of DIRECT writes to the table is checked (read only: Test-PimAccessGrantDenyInForce) and reported; it never holds an
+        # update, whatever version runs (Invardia's ruling 2026-12-27; before, a Manager older than 3.1.107 waited for it). A
+        # least-privilege updater cannot set it (Initialize-PimAccessGrantStore says 'not-applied'); an admin run does, once the right to
+        # run the procedure is given and read back.
+        if ($res.ok -and -not $CopyOnly) {
+            $agDeny = Test-PimAccessGrantDenyInForce -Query { param($sql) @(Invoke-PimSqlQuery -ConnectionString $agCs -Sql $sql) }
+            $res.denyVerified = [bool]$agDeny.ok
+            $script:PimAccessRefusalAnswer = ''   # '' = fine, held, or its report is registered
+            # SCHEMA-OWNER-1: kept for step 2g too (it makes the facts after this); recorded from the first run on
+            # the database's own protection, on every update run: read only, kept in pim.Settings 'DatabaseCheck', never good when it is not read
+            $agChk = Invoke-PimSqlStoreCheck -UpdateJob -ConnectionString $agCs -Query { param($c0, $sql) @(Invoke-PimSqlQuery -ConnectionString $agCs -Sql $sql) }
+            foreach ($l in @($agChk.lines)) { Say "  $l" 'Yellow' }
+            $script:PimAccessRefusalFact = Get-PimAccessRefusalSetupFact -Result $agDeny -Check $agChk
+            # a schema owner alone has its own report (below, from the third run); anything else goes to Invardia at once, also when the schema
+            # step of this run has put it right (its time is in 'found')
+            $agSeen = @("$($agChk.found)" -split ' \| ' | Where-Object { $_ -match '^(\S+Z) .*(missing|off|changed|history|user|right|lacks|refused|unread): ' })[0]
+            $agNew = $false; if ($agSeen -match '^(\S+Z) ') { try { $agNew = ([datetime]::UtcNow - [datetimeoffset]::Parse($matches[1], [Globalization.CultureInfo]::InvariantCulture).UtcDateTime).TotalHours -lt 6 } catch { $agNew = $true } }
+            if ($agNew -or "$($agChk.problems)" -match '(^|; )(missing|off|changed|history|user|right|lacks|refused): ') {
+                $agCr = Register-PimAccessRefusalReport -ConnectionString $agCs -Answer 'changed'
+                Say "  Manager access ($When): WARNING the database is or was not as PIM made it -- to Invardia: $($agCr.reason)" 'Yellow'
+            }
+            if ($script:PimSetupFacts -is [System.Collections.IDictionary]) { foreach ($k in @($script:PimAccessRefusalFact.Keys)) { $script:PimSetupFacts[$k] = $script:PimAccessRefusalFact[$k] } }
+            if ($script:PimSetupFacts -is [System.Collections.IDictionary]) { $script:PimSetupFacts['accessTableRefusal'] = $(if ($agDeny.ok -and "$($agChk.state)" -eq 'ok') { 'verified' } elseif ($agDeny.ok) { 'NOT verified: the database check is not ok' } else { "NOT verified: $($agDeny.reason)" }) }
+            if (-not "$($script:PimAccessRefusalRun)") { $script:PimAccessRefusalRun = [guid]::NewGuid().ToString() }   # this update run: its checks count once
+            if ($agDeny.ok) {
+                # refused to PIM's own roles is not yet in force: nobody may be able to get past it (the check above), and that must have been read
+                Say "  Manager access ($When): direct writes to the access table are refused ($($agDeny.how)): $($agDeny.reason)$(if ("$($agChk.state)" -eq 'ok') { "; in force ($($agChk.rights))" } else { '; NOT confirmed as in force, see the database check' })" $(if ("$($agChk.state)" -eq 'ok') { 'DarkGray' } else { 'Yellow' })
+                # what this job may not see, the database job reads: the same starts and the same limit as for the refusal; never holds an update
+                if ("$($agChk.problems)" -match '(^|; )waits: ') { Say "  Manager access ($When): $((Invoke-PimUpdaterAccessGrantDenyJob -Cs $agCs -When $When -Wait 'waiting for the database job to read what this job may not see' -Still 'that is still not read').line)" 'Yellow' }
+                # the signed read procedure is an earlier version's (an older release was here in between): the database job writes this one's again
+                elseif (Test-PimSqlAccessFactsBehind -ConnectionString $agCs -Query { param($c0, $sql) @(Invoke-PimSqlQuery -ConnectionString $agCs -Sql $sql) }) {
+                    $agFj = Invoke-PimUpdaterAccessGrantDenyJob -Cs $agCs -When $When -Wait "the database's read procedure is an earlier version's or has no signature; waiting for the database job to write it again" -Still "that is still so"
+                    Say "  Manager access ($When): $($agFj.line)" $(if ($agFj.started -or "$($agFj.state)" -eq 'running') { 'DarkGray' } else { 'Yellow' })
+                }
+                # a good read ends the count of runs that could not read it (not stored now = tried again with the run's outcome)
+                $script:PimAccessRefusalAnswer = $(if ("$($agChk.state)" -in 'ok', 'found') { 'refused' } else { 'waits' })
+                if ((Register-PimAccessRefusalReport -ConnectionString $agCs -Answer $script:PimAccessRefusalAnswer -RunId $script:PimAccessRefusalRun).done) { $script:PimAccessRefusalAnswer = '' }
+            }
+            else {
+                # it never holds an update: said and reported
+                # SCHEMA-OWNER-1: PIM's schema not owned by dbo yet = the admin database job hands it over; that never holds an update
+                $agOwner = ($agDeny.ownerOk -is [bool] -and -not $agDeny.ownerOk)
+                $agWhy = "direct writes to the access table are not verified refused for the web app ($($agDeny.reason))"
+                Say "  Manager access ($When): $agWhy -- WARNING: the update goes on; $(if ($agOwner) { 'the database job puts that right' } else { 'the database job sets it when the right to run the procedure is there' })" 'Yellow'
+                # this updater cannot apply the refusal itself: the admin database job does (three starts per release at once, then one a day)
+                $agJob = Invoke-PimUpdaterAccessGrantDenyJob -Cs $agCs -When $When
+                $res.denyJob = $agJob
+                $res.reason = "$($agJob.line)"
+                Say "  Manager access ($When): $($agJob.line)" 'Yellow'
+                # ACCESS-UPGRADE-GAP-1: the table is new here and the refusal is being set for the first time = no finding yet
+                $agMigRec = $null; try { $agMigRec = Get-PimSqlSettingRaw -ConnectionString $agCs -Name (Get-PimAccessGrantMigrationSettingName) } catch { $agMigRec = $null }
+                if ($agOwner) {
+                    $script:PimAccessRefusalAnswer = 'owner'
+                    $agRr = Register-PimAccessRefusalReport -ConnectionString $agCs -Answer 'owner' -RunId $script:PimAccessRefusalRun
+                    Say "  Manager access ($When): WARNING the database schema does not belong to dbo -- to Invardia: $($agRr.reason)" 'Yellow'
+                    if ($agRr.done) { $script:PimAccessRefusalAnswer = '' }
+                }
+                elseif (Test-PimAccessRefusalFirstSetPending -MigrationRecord $agMigRec -DenyJob $agJob) {
+                    Say "  Manager access ($When): the access table is new here and the refusal is set for the first time; checked again on the next run" 'DarkGray'
+                }
+                else {
+                    $script:PimAccessRefusalAnswer = $(if ("$($agDeny.answer)" -eq 'allowed') { 'allowed' } else { 'unread' })
+                    $agRr = Register-PimAccessRefusalReport -ConnectionString $agCs -Answer $script:PimAccessRefusalAnswer -RunId $script:PimAccessRefusalRun
+                    Say "  Manager access ($When): $(if ($script:PimAccessRefusalAnswer -eq 'allowed') { 'WARNING the refusal is missing' } else { 'WARNING the refusal could not be read' }) -- reported to Invardia: $($agRr.reason)" 'Yellow'
+                    if ($agRr.done) { $script:PimAccessRefusalAnswer = '' }
+                }
+            }
+        }
+    } catch { Say "  Manager access ($When) not copied: $((("$($_.Exception.Message)") -split "`n")[0])" 'Yellow' }
+    finally {
+        if ($script:PimAccessCopyWhy -and (Get-Command Register-PimAccessCopyReport -ErrorAction SilentlyContinue)) {
+            $agRep = Register-PimAccessCopyReport -ConnectionString $agCs -Overdue $script:PimAccessCopyOverdue
+            Say "  Manager access ($When): WARNING $($script:PimAccessCopyWhy) -- reported to Invardia: $($agRep.reason)" 'Yellow'
+            if ($agRep.done) { $script:PimAccessCopyWhy = '' }
+        }
+    }
+    return $res
 }
 function Invoke-PimUpdaterFirstAdminTrimStep {
     try {
@@ -1180,7 +1441,9 @@ function Invoke-PimUpdaterWebTrimStep {
         $wtArm = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimArm -Method $m -Path $p -Body $b } else { Invoke-PimArm -Method $m -Path $p } }
         $wtGraph = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimGraph -Method $m -Path $p -Body $b } else { Invoke-PimGraph -Method $m -Path $p } }
         $wtStore = $null; $wtQueue = $null; $wtFix = $null; $wtAi = $null
-        $wtTo = @("$($env:PIM_AlertRecipient)" -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        # DATA-PIM-003: the alert recipients of the safety knob come from the store (pim.Setting 'AlertRecipient'), never the environment
+        $wtTo = @()
+        if ($wtCs.Trim() -and (Get-Command Get-PimGovernedSettingValue -ErrorAction SilentlyContinue)) { try { $wtTo = @(@(Get-PimGovernedSettingValue -Key 'AlertRecipient' -ConnectionString $wtCs -MaxAgeSeconds 0) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) } catch { $wtTo = @() } }
         if ($wtCs.Trim()) {
             $wtStore = { param($op, $name, $value)
                 if ($op -eq 'get') { return (Get-PimSqlSetting -ConnectionString $wtCs -Name $name) }
@@ -1233,7 +1496,8 @@ function Invoke-PimUpdaterWebTrimStep {
     # ---- 2h-bis. SECAUDIT-1a 4a (framework, owner-decided; REQUIREMENTS 104.8) -- THE SUPPORT APP'S LEGACY STANDING db_owner ----
     # Right after the trim found it ('held': db_owner outside any open support session): the DATABASE JOB removes it, as its
     # own identity (the SQL admin group) -- this updater cannot (pim_updater + db_ddladmin) and sends no security statement.
-    # A removal waits for the run end (framework 8.18): the job is started for a FULL run only on this release, only on an
+    # A removal waits for the run end (framework 8.18): the job is started for THIS STEP ALONE (SUPPORT-STEP-ONLY-1: no other
+    # step of the job runs, whatever its settings ask for), only on this release, only on an
     # identity read back as a member of the SQL admin group, and only when no PIM job runs. The job checks both proofs (P1 the
     # read-only user, P2 one JIT open / close by the job here) and an open session itself, inside the one batch that drops
     # the membership. Read back here through the signed state procedure; ONE note to Invardia; quiet after it. Every line
@@ -1258,29 +1522,18 @@ function Invoke-PimUpdaterWebTrimStep {
         $slJob = 'ca-pim-dbinit'
         try { $slRec = $null; if ($slCs.Trim()) { $slRec = Get-PimSqlSetting -ConnectionString $slCs -Name 'InstallNames' }; $slJob = Get-PimDbInitJobName -ManagerApp $managerApp -Record $slRec } catch { $slJob = 'ca-pim-dbinit' }
         # the gates of every full database job run the updater starts: on THIS release, its identity a member, no PIM job running
-        $slGate = {
-            $base = "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs"
-            $j = $null; try { $j = & $slArm 'GET' "$base/$slJob`?api-version=2025-01-01" $null } catch { $j = $null }
-            if (-not $j) { return @{ start = $false; reason = "no database job '$slJob'" } }
-            $me = $null; try { $me = & $slArm 'GET' "$base/$selfJob`?api-version=2025-01-01" $null } catch { $me = $null }
-            $jt = Get-PimAcaImageTag -Resource $j; $mt = Get-PimAcaImageTag -Resource $me
-            if (-not $jt -or $jt -ne $mt) { return @{ start = $false; reason = "the database job runs '$jt', this updater '$mt' -- it must be on this release first" } }
-            $pf = $null; if ($slCs.Trim()) { try { $pf = Get-PimDbInitStoredProof (Get-PimSqlSetting -ConnectionString $slCs -Name (Get-PimDbInitProofSetting)) } catch { $pf = $null } }
-            $slG = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimGraph -Method $m -Path $p -Body $b } else { Invoke-PimGraph -Method $m -Path $p } }
-            $mg = Invoke-PimDbInitMembershipGate -Arm $slArm -Graph $slG -SubscriptionId $sub -ResourceGroup $rg -JobName $slJob -Proof $pf
-            if (-not $mg.start) { return @{ start = $false; reason = "$($mg.reason)" } }
-            if (-not $script:PimSchemaQuiet) {
-                $q = Invoke-PimUpdaterSchemaQuiesce -Cs $slCs -Once
-                if (-not $q.go) { return @{ start = $false; reason = ("$($q.line)" -replace '^schema quiesce: ', '') } }
-            }
-            return @{ start = $true; reason = '' }
-        }
+        $slGate = { Get-PimUpdaterDbInitStartGate -JobName $slJob -Cs $slCs }
+        $slVer = ''; try { $slVer = "$(Get-Content -LiteralPath (Join-Path $solRoot 'VERSION') -Raw -ErrorAction Stop)".Trim() } catch { $slVer = '' }
+        $slPersonWord = "$($env:PIM_SUPPORT_LEGACY_OWNER)".Trim().ToLowerInvariant()   # the person's own setting on this job, read ONCE for the whole step
         $slRun = { param($appId)
-            Invoke-PimSupportLegacyOwnerJobRun -Arm $slArm -SubscriptionId $sub -ResourceGroup $rg -JobName $slJob -AppId $appId `
+            Invoke-PimSupportLegacyOwnerJobRun -Arm $slArm -SubscriptionId $sub -ResourceGroup $rg -JobName $slJob -AppId $appId -TakeBack:($slPersonWord -ceq 'remove') -Version $slVer -JobTag { param($jb) Get-PimAcaImageTag -Resource $jb } `
                 -SetEnv { param($s, $g, $j, $v) Set-PimAcaJobEnvValues -SubscriptionId $s -ResourceGroup $g -JobName $j -Values $v } `
                 -Start { param($s, $g, $j) Start-PimAcaJobExecution -SubscriptionId $s -ResourceGroup $g -Name $j } }
+        # SUPPORT-STEP-ONLY-1: every full run takes a left-over start for this step alone off the job, also when nothing is started
+        $slLeft = Clear-PimSupportLegacyOwnerOnly -Arm $slArm -SubscriptionId $sub -ResourceGroup $rg -JobName $slJob -SetEnv { param($s, $g, $j, $v) Set-PimAcaJobEnvValues -SubscriptionId $s -ResourceGroup $g -JobName $j -Values $v }
+        if ($slLeft.reason) { Say "  database job: $($slLeft.reason)" 'DarkGray' }
         $sl = Invoke-PimSupportLegacyOwnerUpdaterStep -SupportOwner $slOwner -SupportAppId $slApp -ReadState $slState -GetSetting $slGet -SetSetting $slSet `
-                  -Gate $slGate -RunJob $slRun -FixRequest $slFix -Mode "$($env:PIM_SUPPORT_LEGACY_OWNER)"
+                  -Gate $slGate -RunJob $slRun -FixRequest $slFix -Mode $slPersonWord
         foreach ($l in @($sl.lines)) { Say ("converge: " + $l.text) $(if ($l.level -eq 'changed') { 'Cyan' } else { 'DarkGray' }) }
         if ($script:PimSetupFacts -is [System.Collections.IDictionary]) { $script:PimSetupFacts['supportLegacyOwner'] = "$($sl.state)" }
     } catch { Say "  support db_owner not checked (the update is unaffected): $($_.Exception.Message)" 'DarkGray' }
@@ -1332,6 +1585,7 @@ $script:PimRunningVersion     = ''
 $script:PimSqlAccessVerdict   = $null   # §33.0 SqlAccess: set by the access converge (schema step); $null = carry the last one
 $script:PimSignInLayer        = $null   # framework 8.17 SignIn: read from the Manager app below; $null = carry the last one
 $script:PimSetupFacts = $null           # FLEET-SETUPSTEPS: the one-time steps' facts (converge step 2g); $null = carry the last one
+$script:PimAccessRefusalFact = $null    # SCHEMA-OWNER-1: database check 3 as the access step read it (-> setupFacts dbCheck3 in 2g)
 $script:PimTokenDenyResult = $null      # TOKEN-DENY-EVERY-RUN-1: the schema step's token-table DENY read-back (-> setupFacts tokenDeny in 2g)
 $script:PimEnginePermissionCheck = $null # 95.2i: the engine's rights for this version (converge step 2d-perm); $null = carry the last one
 $script:PimBuildPoolState = $null        # BUILDPOOL-11G: the build pool as read this run; $null = carry the last one
@@ -1405,7 +1659,13 @@ function Send-PimUpdateOutcome {
         [AllowEmptyString()][string]$WaitingSinceUtc = '',
         # BUILD-TRANSIENT-1: Invardia's TRANSIENT-RETRY-1 statement of a build that failed on a passing registry fault
         # (New-PimUpdateBuildRetryInfo) -- recorded in UpdateState as 'retry', which the uplink sends on the run report.
-        [AllowNull()][object]$Retry = $null
+        [AllowNull()][object]$Retry = $null,
+        # A PARTIAL roll (the Manager rolled, a job stayed on the previous build): recorded with its try counter
+        # (New-PimUpdateRollRetryInfo, UpdateState 'rollRetry') so the next 15-minute run rolls again, at most 3 times per release.
+        [switch]$PartialRoll,
+        # 'image-proof': a 'waiting' run that left the approved release unfinished while the shared image job proves an image
+        # (UpdateState waitReason) -- said in its own words on the Updates page, never as the install key.
+        [ValidateSet('', 'image-proof')][string]$WaitReason = ''
     )
     # SCHEMA-QUIESCE-818: every exit path records its outcome HERE, so the hold on the scheduled jobs is lifted here too.
     Clear-PimUpdaterSchemaHold
@@ -1509,6 +1769,18 @@ function Send-PimUpdateOutcome {
             Say 'update state: no store to record it in (the ring will show as "not recorded" in the Manager).' 'DarkGray'
             return
         }
+        # DATA-PIM-011: a failed settings copy whose warning could not be registered earlier in this run (the database was away)
+        if ("$($script:PimSettingsCopyWhy)" -and (Get-Command Register-PimUpdateJobCopyReport -ErrorAction SilentlyContinue)) {
+            if ((Register-PimUpdateJobCopyReport -ConnectionString "$csState").done) { $script:PimSettingsCopyWhy = '' }
+        }
+        # ACCESS-COPY-WARN-REPORT-1: the same for the copy of who may use PIM Manager
+        if ("$($script:PimAccessCopyWhy)" -and (Get-Command Register-PimAccessCopyReport -ErrorAction SilentlyContinue)) {
+            if ((Register-PimAccessCopyReport -ConnectionString "$csState" -Overdue ([bool]$script:PimAccessCopyOverdue)).done) { $script:PimAccessCopyWhy = '' }
+        }
+        # ACCESS-ROLL-STUCK-1: the same for the refusal of direct writes to the access table
+        if ("$($script:PimAccessRefusalAnswer)" -and (Get-Command Register-PimAccessRefusalReport -ErrorAction SilentlyContinue)) {
+            if ((Register-PimAccessRefusalReport -ConnectionString "$csState" -Answer "$($script:PimAccessRefusalAnswer)" -RunId "$($script:PimAccessRefusalRun)").done) { $script:PimAccessRefusalAnswer = '' }
+        }
         $prev = Read-PimUpdateState -ConnectionString $csState
         # RING-AUTHORITY-1 point 4(d): Ring = the EFFECTIVE ring this run updated from; updateRingSource 'record' | 'own' -> the
         # heartbeat's Update.ringSource (New-PimUplinkUpdateField). A run that never asked (Community, an early exit) records ''.
@@ -1525,7 +1797,8 @@ function Send-PimUpdateOutcome {
                         -LastBuiltVersion "$($env:PIM_UPDATE_LAST_BUILT)" -TargetVersion $ToVersion `
                         -Action $Action -Outcome $Outcome -ErrorText $ErrorText -Previous $prev `
                         -Source "$($env:PIM_UPDATE_SOURCE)" -WaitingSinceUtc $WaitingSinceUtc -SqlAccess $script:PimSqlAccessVerdict -SignIn $script:PimSignInLayer -EnginePermissions $script:PimEnginePermissionCheck -SetupFacts $script:PimSetupFacts `
-                        -BuildPool $script:PimBuildPoolState -NoBuildPool:([bool]$script:PimBuildPoolNone) -Retry $Retry -UpdatesOff "$(if ($script:PimUpdatesSwitch) { $script:PimUpdatesSwitch.reason })" `
+                        -BuildPool $script:PimBuildPoolState -NoBuildPool:([bool]$script:PimBuildPoolNone) -Retry $Retry `
+                        -RollRetry $(if ($PartialRoll -and (Get-Command New-PimUpdateRollRetryInfo -ErrorAction SilentlyContinue)) { New-PimUpdateRollRetryInfo -Previous $prev -TargetVersion "$ToVersion" } else { $null }) -WaitReason $WaitReason -UpdatesOff "$(if ($script:PimUpdatesSwitch) { $script:PimUpdatesSwitch.reason })" `
                         -DurationSeconds ([int]([datetime]::UtcNow - $script:PimUpdateStartedUtc).TotalSeconds)
         $saved = Save-PimUpdateState -ConnectionString $csState -Record $stateRec
         if ($saved.ok) { Say "update state: recorded ring '$($stateRec.ring)' / $Outcome in pim.Settings" 'DarkGray' }
@@ -1707,6 +1980,10 @@ function Invoke-PimUpdaterRingFreeSteps {
     # DATA-PIM-001b (review C3): the settings' SuperAdmins / Admins / Delegated admins are bound on a run that rolls nothing too
     # (a no-op once bound; never throws), so nobody named there waits for a later roll to get their role
     if (Get-Command Invoke-PimUpdaterEsbStep -ErrorAction SilentlyContinue) { Invoke-PimUpdaterEsbStep -When 'no roll' }
+    # DATA-PIM-001: the release that brings the access table is ROLLED by the previous updater; this (new) updater's
+    # follow-up run lands here (nothing to roll) and copies Manager access into pim.AccessGrant -- and every later run
+    # re-syncs the copy's own rows (once in step: lowers and ends only)
+    if (Get-Command Invoke-PimUpdaterAccessGrantStep -ErrorAction SilentlyContinue) { [void](Invoke-PimUpdaterAccessGrantStep -When 'no roll') }
 }
 
 # ---- SCHEMA-QUIESCE-818 (framework 8.18; owner 2026-11-05 "it can destroy schema") -- NO DATABASE CHANGE UNDER A RUN -------
@@ -1838,13 +2115,30 @@ function Get-PimUpdaterReplicaStartCounts {
 # run of any PIM job the platform never started (engine/_shared/PIM-SchemaQuiesce.ps1 Invoke-PimNeverStartedScan): one ARM read
 # per job, the log only for a run Running 10+ min, the stop = Stop-PimUpdaterHungExecution, one fix request each, kept in
 # UpdateState hungStops. Prints nothing when nothing runs that long (the quick check stays ONE line). NEVER throws.
+# NEVER-STARTED-RESTART-1 (SUP-2026-01221): -Restart (the 15-minute quick check ONLY; never the waiting quiesce of an update) also
+# starts the job of a stopped never-started run ONCE again -- Schedule-trigger jobs only (read from the same jobs list; unreadable =
+# none), bounded by UpdateState hungStops (once per run, a restart that never starts is left, at most 2 an hour per job). The start
+# = Start-PimAcaJobExecution (empty body, ACA-START-OVERRIDE; jobs/start/action under the updater's Contributor on the install RG).
 function Invoke-PimUpdaterNeverStartedScan {
-    param([AllowEmptyString()][string]$Cs = '')
+    param([AllowEmptyString()][string]$Cs = '', [switch]$Restart)
     try {
         $nsRec = $null; if ("$Cs".Trim()) { try { $nsRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames' } catch { $nsRec = $null } }
-        $nsExisting = $null
-        try { $nsList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $nsExisting = @(@($nsList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" }) } catch { $nsExisting = $null }
+        $nsExisting = $null; $nsSched = @()
+        try {
+            $nsList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $nsExisting = @(@($nsList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" })
+            $nsSched = @(@($nsList.value) | Where-Object { $_ -and "$($_.properties.configuration.triggerType)" -eq 'Schedule' } | ForEach-Object { "$($_.name)" })
+        } catch { $nsExisting = $null; $nsSched = @() }
         $nsJobs = @(Get-PimSchemaQuiesceJobNames -Record $nsRec -ManagerApp $managerApp -Existing $nsExisting -Self $selfJob)
+        $nsRestart = @{}
+        if ($Restart -and "$Cs".Trim()) {
+            # the bounds need the stored history: unreadable = no restart (fail closed), the stop + report still happen
+            $nsHist = $null
+            try { $nsHist = @(Get-PimUpdateStateField -Object (Read-PimUpdateState -ConnectionString $Cs) -Key 'hungStops' | Where-Object { $_ }) } catch { $nsHist = $null }
+            if ($null -ne $nsHist) {
+                $nsRestart = @{ Restartable = @($nsSched | Where-Object { "$_" -ne "$selfJob" }); History = @($nsHist)
+                                StartJob = { param($j) $sr = Start-PimAcaJobExecution -SubscriptionId $sub -ResourceGroup $rg -Name $j; if (-not $sr.ok) { throw "$($sr.reason)" }; "$($sr.execution)" } }
+            } else { Say 'never-started check: the update state could not be read, so a never-started run is stopped but its job is not started again' 'DarkGray' }
+        }
         $nsReport = $null
         if ("$Cs".Trim()) {
             $nsRepCs = "$Cs"
@@ -1855,7 +2149,8 @@ function Invoke-PimUpdaterNeverStartedScan {
                 -ReadStart { param($j, $x) Get-PimUpdaterReplicaStartCounts -Job $j -Execution $x } `
                 -StopExecution { param($j, $x) Stop-PimUpdaterHungExecution -Job $j -Execution $x } `
                 -ReportRun $nsReport `
-                -ReadLog { param($j, $x, $s) Get-PimUpdaterRunLogLines -Job $j -Execution $x -StartUtc $s }   # JOB-RUN-LIMIT-FIX-1: a HUNG run (ROLL-HUNG-1's rule) is stopped every 15 min too
+                -ReadLog { param($j, $x, $s) Get-PimUpdaterRunLogLines -Job $j -Execution $x -StartUtc $s } `
+                @nsRestart   # JOB-RUN-LIMIT-FIX-1: a HUNG run (ROLL-HUNG-1's rule) is stopped every 15 min too; NEVER-STARTED-RESTART-1 only with -Restart
         foreach ($l in @($ns.lines)) { Say $l 'Yellow' }
         $nsAll = @(@($ns.stopped) + @($ns.stopFailed) | Where-Object { $_ })
         if ($nsAll.Count) {
@@ -1864,6 +2159,43 @@ function Invoke-PimUpdaterNeverStartedScan {
         }
         return $ns
     } catch { Say "never-started check: not run ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray'; return $null }
+}
+# PLATFORM-EVENT-NOTICE-1 (framework v1, owner 2026-12-22; 3.1.105): every 15 minutes, read the PLATFORM'S OWN record -- the job
+# environment's Container Apps system log, the same workspace and right as Get-PimUpdaterReplicaStartCounts (READ ONLY: two ARM
+# GETs + one Log Analytics query) -- for the PIM job replicas Azure stopped in the last 6 hours (an eviction, maintenance, an
+# outage), and keep them in pim.Settings PlatformStoppedRuns (24 h). The scheduler closes or re-labels those runs with cause
+# 'platform' and the plain notice, and starts the job again once (PIM-JobLanes.ps1 Get-PimPlatformEventVerdict). No record = no
+# platform cause (never a guess). Silent when there is nothing new. NEVER throws.
+function Invoke-PimUpdaterPlatformEventScan {
+    param([AllowEmptyString()][string]$Cs = '')
+    if (-not "$Cs".Trim()) { return $null }
+    try {
+        $peRec = $null; try { $peRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames' } catch { $peRec = $null }
+        $peExisting = $null
+        try { $peList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $peExisting = @(@($peList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" }) } catch { $peExisting = $null }
+        $peJobs = @(@(Get-PimSchemaQuiesceJobNames -Record $peRec -ManagerApp $managerApp -Existing $peExisting -Self $selfJob) | Where-Object { "$_".Trim() })
+        if (-not $peJobs.Count) { return $null }
+        if (-not $script:PimSqLogCid) {
+            $peJ = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$($peJobs[0])" -ApiVersion $script:PimAcaApi
+            $peE = Invoke-PimArm -Method GET -Path "$($peJ.properties.environmentId)" -ApiVersion $script:PimAcaApi
+            $script:PimSqLogCid = "$($peE.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId)".Trim()
+        }
+        if (-not $script:PimSqLogCid) { return $null }
+        $peQ = "ContainerAppSystemLogs_CL | where TimeGenerated > ago(6h) and (Reason_s matches regex '(?i)evict|preempt|drain|maintenance|outage' or Log_s matches regex '(?i)evict|preempt|drain|maintenance|outage') | project TimeGenerated, ReplicaName_s, Reason_s, Log_s | take 500"
+        $peR = Invoke-PimRest -Method POST -Url "https://api.loganalytics.io/v1/workspaces/$($script:PimSqLogCid)/query" -Resource 'https://api.loganalytics.io' -Body @{ query = $peQ; timespan = 'PT6H' }
+        $peEvents = @(ConvertTo-PimPlatformEventRows -Rows @(@($peR.tables)[0].rows) -Jobs $peJobs)
+        if (-not $peEvents.Count) { return $null }
+        $pePrev = $null; $peRaw = Get-PimSqlSettingRaw -ConnectionString $Cs -Name (Get-PimPlatformEventSettingName)
+        $peJson = if ($peRaw -and $peRaw.PSObject.Properties['ValueJson']) { "$($peRaw.ValueJson)" } elseif ($peRaw -is [string]) { $peRaw } else { '' }
+        if ($peJson.Trim()) { $pePrev = $peJson | ConvertFrom-Json }
+        $peKnown = Get-PimPlatformEvents -Record $pePrev
+        $peNew = @($peEvents | Where-Object { -not $peKnown.ContainsKey("$($_.execution)") })
+        if (-not $peNew.Count) { return $null }
+        $peMerged = Merge-PimPlatformEventRecord -Previous $pePrev -Events $peEvents
+        Set-PimSqlSetting -ConnectionString $Cs -Name (Get-PimPlatformEventSettingName) -ValueJson (ConvertTo-Json -InputObject $peMerged -Depth 4 -Compress)
+        foreach ($pn in $peNew) { Say ("platform check: Azure stopped a run of {0} at {1:HH:mm} UTC ({2}) -- the job is started again once and the run report says so" -f "$($pn.job)", $pn.atUtc, "$($pn.kind)") 'Yellow' }
+        return $peNew
+    } catch { Say "platform check: not run ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray'; return $null }
 }
 # ROLL-HUNG-1: each stop (or failed stop) in UpdateState 'hungStops' (read-modify-write; the outcome record carries it on), so
 # the Jobs page and the heartbeat can show it. Best effort: never changes the update.
@@ -1881,16 +2213,8 @@ function Save-PimUpdaterHungStops {
     } catch { Say "schema quiesce: the hung run record was not kept ($((("$($_.Exception.Message)") -split "`n")[0]))" 'DarkGray' }
 }
 $script:PimForceEmptied = 0   # engine runs this forced update took out of the queue and has not given back yet
-function Clear-PimUpdaterForceQueue {
-    <# UPDATE-NOW 2(a): the waiting engine runs leave the queue (Clear-PimUpdateNowQueuedRuns). Not possible = said; the schema hold and the second stop right before the roll still keep a run away. #>
-    param([AllowEmptyString()][string]$Cs = '')
-    if (-not "$Cs".Trim()) { return }
-    $cqCs = "$Cs"
-    $cq = Clear-PimUpdateNowQueuedRuns -GetRaw { Get-PimSqlSettingRaw -ConnectionString $cqCs -Name 'SchedulerTriggers' } `
-              -SetIfUnchanged { param($n, $e) Set-PimSqlSettingIfUnchanged -ConnectionString $cqCs -Name 'SchedulerTriggers' -NewValueJson $n -ExpectedValueJson $e }
-    $script:PimForceEmptied = [int]$script:PimForceEmptied + @($cq.removed).Count
-    if (@($cq.removed).Count -or -not $cq.ok) { Say $cq.line $(if ($cq.ok) { 'Cyan' } else { 'Yellow' }) }
-}
+# UPDATE-NOW v4 (Invardia 2026-12-23): a forced update no longer empties the queue (the old UPDATE-NOW 2(a) "cancel the run and the
+# queue" answer is replaced: it waits for the running runs instead), so nothing is taken out and the restore below has nothing to give back.
 function Restore-PimUpdaterForceQueue {
     <# The runs taken out of the queue are never lost: an order that ended without a new version queues ONE full run, which covers them all. #>
     param([AllowEmptyString()][string]$Cs = '')
@@ -1901,49 +2225,37 @@ function Restore-PimUpdaterForceQueue {
     if ($rq.ok) { $script:PimForceEmptied = 0 }
     Say "force: nothing was rolled -- $($rq.line)" $(if ($rq.ok) { 'Cyan' } else { 'Yellow' })
 }
-function Invoke-PimUpdaterForceStop {
+function Invoke-PimUpdaterForceWait {
     <#
-      UPDATE-NOW-FORCE-1 step 1: a FORCED update stops every running PIM run first and goes on only when they are confirmed
-      ended (engine/_shared/PIM-UpdateNow.ps1 Stop-PimUpdateNowForceRuns). The job set is EXACTLY the one the schema quiesce
-      reads (Get-PimSchemaQuiesceJobNames: the install's PIM jobs, never this updater). Called before the signal is marked
-      handled (a failed stop never uses up the force) and again at the quiesce (a run that started in between).
+      UPDATE-NOW v4 (Invardia 2026-12-23; owner: "running jobs will continue to run, as we rip and replace the image"): a FORCED
+      update NEVER stops a running run and never empties the queue. It skips the window and goes first, then WAITS for the
+      install's running PIM runs to end (engine/_shared/PIM-UpdateNow.ps1 Wait-PimUpdateNowForceRuns: GET only, bounded by
+      Get-PimUpdateNowForceWaitSeconds). Still running at the end = "NOT updated: <job> still running": the caller does not start
+      the update and does not mark the signal handled, so the next check tries again. The job set is EXACTLY the one the schema
+      quiesce reads (Get-PimSchemaQuiesceJobNames: the install's PIM jobs, never this updater).
+      (The separate hung-run stop of the quiesce, ROLL-HUNG-1, is a different rule and stays.)
     #>
     param([AllowEmptyString()][string]$Cs = '')
     # SHARED-IMAGE-JOB-ADOPT-1 (owner 2026-12-15): the approved version is the code that already runs (only an image may differ) --
-    # nothing is stopped or restarted for it
-    if ($script:PimUpdateForce -and $script:PimUpdateForce.sameCode) { Say 'force: the approved version is the code this install runs -- no run is stopped' 'DarkGray'; return @{ ok = $true; stopped = @(); line = 'the same code: nothing stopped' } }
+    # nothing to wait for
+    if ($script:PimUpdateForce -and $script:PimUpdateForce.sameCode) { Say 'force: the approved version is the code this install runs -- no run is waited for' 'DarkGray'; return @{ ok = $true; stillRunning = @(); line = 'the same code: nothing to wait for' } }
     $fsRec = $null; if ("$Cs".Trim()) { try { $fsRec = Get-PimSqlSetting -ConnectionString $Cs -Name 'InstallNames' } catch { $fsRec = $null } }
     $fsExisting = $null
     try { $fsList = Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi; $fsExisting = @(@($fsList.value) | Where-Object { $_ } | ForEach-Object { "$($_.name)" }) } catch { $fsExisting = $null }
     $fsJobs = @(Get-PimSchemaQuiesceJobNames -Record $fsRec -ManagerApp $managerApp -Existing $fsExisting -Self $selfJob)
     $fsIds = @($fsJobs | Where-Object { "$_".Trim() -and "$_" -ne "$selfJob" } | ForEach-Object { "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$_" })
-    $fsArm = { param($m, $p) if ($m -eq 'GET') { @(Invoke-PimArm -Method GET -Path $p -All) } else { Invoke-PimArm -Method $m -Path $p -Body @{} } }
-    # UPDATE-NOW 2(a): the queue first (a queued run starts the moment the running one is stopped), and once more when they ended:
-    # a stopped run's own request is still in the list
-    Clear-PimUpdaterForceQueue -Cs "$Cs"
-    $r = Stop-PimUpdateNowForceRuns -JobIds $fsIds -Arm $fsArm -ApiVersion $script:PimAcaApi
-    if (@($r.stopped).Count) { Clear-PimUpdaterForceQueue -Cs "$Cs" }
+    # read only: the seam never writes (no stop, no cancel)
+    $fsArm = { param($m, $p) if ($m -ne 'GET') { throw "the forced update never writes to a run ($m)" }; @(Invoke-PimArm -Method GET -Path $p -All) }
+    $r = Wait-PimUpdateNowForceRuns -JobIds $fsIds -Arm $fsArm -ApiVersion $script:PimAcaApi
     Say "$($r.line) [$($fsIds.Count) job(s)]" $(if ($r.ok) { 'Cyan' } else { 'Yellow' })
-    # UPLINK-CAUSES / UPDATE-NOW point 7: the runs this force stopped are reported as force-cancelled warnings (never failures):
-    # the scheduler closes their records with that cause from this list (PIM-JobLanes.ps1 Merge-PimForceCancelledRecord).
-    $fcStopped = @(@($r.stopped) | Where-Object { "$_".Trim() -and "$_" -notmatch '\(already ended\)$' })
-    if ($fcStopped.Count -and "$Cs".Trim()) {
-        try {
-            $fcPrev = $null; $fcRaw = Get-PimSqlSettingRaw -ConnectionString $Cs -Name (Get-PimForceCancelledSettingName)
-            if ("$fcRaw".Trim()) { try { $fcPrev = "$fcRaw" | ConvertFrom-Json } catch { $fcPrev = $null } }
-            $fcRec = Merge-PimForceCancelledRecord -Previous $fcPrev -Stopped $fcStopped
-            Set-PimSqlSetting -ConnectionString $Cs -Name (Get-PimForceCancelledSettingName) -ValueJson (ConvertTo-Json -InputObject $fcRec -Depth 4 -Compress)
-            Say "force: $($fcStopped.Count) stopped run(s) recorded as force-cancelled (reported as a warning, never a failure)" 'DarkGray'
-        } catch { Say "force: the stopped runs were not recorded as force-cancelled ($((("$($_.Exception.Message)") -split "`n")[0])) -- they close as interrupted by the update" 'DarkGray' }
-    }
     return $r
 }
 
 function Invoke-PimUpdaterSchemaQuiesce {
     <# -Once: ONE read, no wait, no hold (the as-built converge on a run that did not quiesce): go only when nothing runs. #>
     param([AllowEmptyString()][string]$Cs = '', [switch]$Once)
-    # UPDATE-NOW-FORCE-1: a forced update stops a run that started since the first stop, before the (now short) quiesce read
-    if (-not $Once -and $script:PimUpdateForce) { $null = Invoke-PimUpdaterForceStop -Cs "$Cs" }
+    # UPDATE-NOW v4 (2026-12-23): a forced update never stops a run here either -- a run that started since the force's wait is
+    # waited for by this quiesce like any other run (only the hung-run rule ROLL-HUNG-1 below may stop one)
     # STUCK-RUN-TELEMETRY-1 (3): a run the platform never started is stopped BEFORE the quiesce reads the jobs, so it never holds a
     # roll (the waiting quiesce only; the one-read -Once check changes nothing)
     if (-not $Once) { $null = Invoke-PimUpdaterNeverStartedScan -Cs "$Cs" }
@@ -2053,6 +2365,7 @@ $script:PimIuAdopt = Test-PimIuAdoptOn -Value "$($env:PIM_IU_ADOPT)" -ToolVersio
 $script:PimIuJob = $null; $script:PimIuKey = ''; $script:PimIuNote = ''; $script:PimIuState = ''; $script:PimIuDecided = $false; $script:PimIuPhaseHold = $false; $script:PimIuCorrected = @(); $script:PimIuRefused = ''; $script:PimIuSameCode = $false
 $script:PimIuOwnImage = $null; $script:PimIuRecord = $null; $script:PimIuRecordUnread = $false; $script:PimIuOld = $null; $script:PimIuWaits = @(); $script:PimIuFloor = ''   # what proves the code of a Manager image by digest (Get-PimUpdaterCodeEvidence)
 $script:PimIuKeep = ''; $script:PimIuKeepVersion = ''; $script:PimIuManagerImage = ''   # the Manager's image when this run started; kept as the target or not
+$script:PimIuMidProofHold = $false   # the shared image job was between its swap and its proof: this run left the images -> recorded 'waiting', never ok
 try {
     $app = Get-PimAcaApp -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
     # A LEFTOVER of the retired sign-in front (a second container) never stops the update: the Manager's container is the
@@ -2124,7 +2437,29 @@ $updSource = "$($env:PIM_UPDATE_SOURCE)".Trim().ToLowerInvariant()
 # Said on EVERY run that has it set, whatever the update source (review A6/B8).
 if ("$($env:PIM_UPDATE_ALLOW_DOWNGRADE)".Trim()) { Say 'downgrade override ignored - only a signed rollback marker moves back' 'Yellow' }
 $script:PimInvardiaContext = ''; $script:PimInvardiaSequence = 0; $script:PimInvardiaApplied = 0; $script:PimInvardiaAhead = $false
-$script:PimInvardiaManifest = $null   # COMMUNITY-IMAGE-PATCH-1 (b): the verified signed manifest of this run's pull (Pro or Community)
+$script:PimTargetBaseline = $null; $script:PimTargetBaselineVersion = ''   # R5-02: the signed release's desired-state fingerprint
+# R5-02 + DATA-IN-SQL-1: the building run keeps that fingerprint in the install's pim.Settings 'UpdateLastBuiltBaseline' (never an
+# environment value on this job); a later roll-only run reads it back. Neither ever throws: a store that cannot be written is a
+# log line; a store that cannot be read is "cannot tell" at the gate.
+function Save-PimUpdaterLastBuiltBaseline {
+    param([string]$Version, $Baseline)
+    $rec = New-PimLastBuiltBaselineRecord -Version $Version -Baseline $Baseline
+    if (-not $rec) { return }
+    $cs = ''; try { $cs = "$(Get-PimSqlConnectionString)" } catch { $cs = '' }
+    if (-not $cs.Trim()) { Say '  desired-state fingerprint: no store to record it in (a later roll-only run cannot tell)' 'DarkGray'; return }
+    try {
+        Set-PimSqlSetting -ConnectionString $cs -Name (Get-PimLastBuiltBaselineSettingName) -ValueJson (ConvertTo-Json -Compress -InputObject $rec)
+        Say "  desired-state fingerprint of $Version recorded in the store" 'DarkGray'
+    } catch { Say "  desired-state fingerprint NOT recorded (a later roll-only run cannot tell): $($_.Exception.Message)" 'Yellow' }
+}
+function Read-PimUpdaterLastBuiltBaseline {
+    <# -> @{ ok; stamp }: ok = $false when the store could not be read (the gate then says cannot tell). #>
+    $cs = ''; try { $cs = "$(Get-PimSqlConnectionString)" } catch { $cs = '' }
+    if (-not $cs.Trim()) { return @{ ok = $false; stamp = '' } }
+    try { return @{ ok = $true; stamp = (ConvertFrom-PimLastBuiltBaselineRecord -Json (Get-PimSqlSettingRaw -ConnectionString $cs -Name (Get-PimLastBuiltBaselineSettingName))) } }
+    catch { return @{ ok = $false; stamp = '' } }
+}
+$script:PimInvardiaManifest = $null  # COMMUNITY-IMAGE-PATCH-1 (b): the verified signed manifest of this run's pull (Pro or Community)
 $script:PimInvardiaRollbackMarked = $false   # ROLLBACK-MARKER-1: that signed manifest carries "rollback": true (Test-PimInvardiaSignedRollback)
 # SEC-95 (SECAUDIT-1, the cloud updater's half): WHICH source this run may read (PIM-UpdateSource.ps1 Resolve-PimUpdateSourceMode).
 # UPDATE-SIGNED-ONLY-1 (owner 2026-11-24): Invardia (signed, Pro or Community) is the ONLY source. The unsigned storage
@@ -2169,7 +2504,7 @@ function Get-PimUpdaterSwitchState {
     # UPDATE-1 (Invardia ruling 2026-12-19): every stored OFF counts; the marks row only says who set it
     $script:PimUpdateSwitchState = Get-PimUpdateSwitchState -Read $(if ("$swCs".Trim()) { { Get-PimSqlSettingRaw -ConnectionString $swCs -Name 'FeatureGates' } } else { $null }) `
                                        -ReadMarks $(if ("$swCs".Trim()) { { Get-PimSqlSettingRaw -ConnectionString $swCs -Name (Get-PimUpdateSwitchMarkSetting) } } else { $null })
-    if (@($script:PimUpdateSwitchState.unmarked).Count) {
+    if (@($script:PimUpdateSwitchState.unmarked).Count -and "$(if ($unKind) { $unKind.kind })" -ne 'quick') {   # the 15-minute check stays one line
         Say "updates switch: $(@($script:PimUpdateSwitchState.unmarked) -join ', ') is stored off; who switched it off is not known -- it counts all the same (PIM Manager > Settings shows it)" 'Yellow'
     }
     if ("$swCs".Trim()) {
@@ -2182,6 +2517,14 @@ function Get-PimUpdaterSwitchState {
         } catch { $script:PimUpdateBegun = '' }
     }
     return $script:PimUpdateSwitchState
+}
+function Test-PimUpdaterTellsUpdatesOff {
+    <# SEC-LANE-OFFER-2 (UPDATE-1.6 (g)): does this run's update call say that updates are switched off here? A switch that cannot be read is
+       never said to be off, and never stops the run (the gate judges the switch by itself). #>
+    try {
+        $tuSw = Get-PimUpdaterSwitchState   # it also reads which update has begun here ($script:PimUpdateBegun)
+        return [bool](Test-PimFeatureUpdatesOffTold -State $tuSw -RunningVersion "$($script:PimRunningVersion)" -BegunVersion "$($script:PimUpdateBegun)" -Forced ([bool]$script:PimUpdateForce))
+    } catch { Say "updates switch: not read for the update call ($((("$($_.Exception.Message)") -split "`n")[0])) -- the run goes on" 'Yellow'; return $false }
 }
 function Get-PimUpdaterSwitchVerdict {
     # -Lane: Get-PimUpdateManifestLane of the VERIFIED manifest of -Version ('' = feature). A security release is never stopped.
@@ -2294,6 +2637,9 @@ try {
     $scCs = Get-PimUpdaterStoreCsHealed
     $scKey = ''; $scBase = ''; $scSql = $null; $scGet = $null; $scSet = $null
     if ("$scCs".Trim()) {
+        # DATA-PIM-011: the first reader of the key in this run -- a key only this job's environment holds goes into the store first
+        $ikCopy = Copy-PimInstallKeyFromEnvironment -ConnectionString $scCs
+        if ("$($ikCopy.line)") { Say "settings import: $($ikCopy.line)" $(if ($ikCopy.state -eq 'copied') { 'Cyan' } else { 'Yellow' }) }
         $scKey = Resolve-PimInvardiaInstallKey -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $scCs -Name $n }
         try { $scBase = "$(Get-PimSqlSetting -ConnectionString $scCs -Name 'LicenceRequestBaseUrl')".Trim() } catch { $scBase = '' }
         $scSql = { param($q) Invoke-PimSqlScalar -ConnectionString $scCs -Sql $q }
@@ -2476,7 +2822,7 @@ try {
                   -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $msCs -Name $n -ValueJson $j } `
                   -SeedSettings { Import-PimSettingsSeed -ConnectionString $msCs -Seed $msSeed } `
                   -PolicyTemplates { Initialize-PimPolicyTemplateStore -ConnectionString $msCs -TemplateDir (Join-Path $solRoot 'templates/policy') -Actor 'system:updater' } `
-                  -ReadBreakGlass { @(@(Get-PimSqlSetting -ConnectionString $msCs -Name 'BreakGlassAccounts') + @("$(Get-PimManagerAppEnvValue -App $app -Name 'PIM_BREAKGLASS_ACCOUNTS')" -split '[;,]')) } `
+                  -ReadBreakGlass { @(Get-PimSqlSetting -ConnectionString $msCs -Name 'BreakGlassAccounts') <# DATA-PIM-003: the stored list only; an env list is imported once, step 2-ds #> } `
                   -ActivatorAppNames $msAct -SqlAdminGroupName $msGrp
         if ($ms.ran) {
             foreach ($l in @($ms.lines)) { Say "  manager start steps: $l" $(if ("$l" -match 'FAILED|not written') { 'Yellow' } else { 'DarkGray' }) }
@@ -2484,6 +2830,153 @@ try {
         } elseif (-not $ms.ok) { Say "  manager start steps: $($ms.reason)" 'Yellow' }
     }
 } catch { Say "  manager start steps: not run ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
+
+# ---- 2-ds. DATA-IN-SQL-1 point 3 (framework, owner 2026-12-22) -- ENVIRONMENT SETTINGS COPIED INTO pim.Setting, KEPT IN STEP ---
+# A setting or switch is read from SQL only (DATA-PIM-002 / 003 / 004): an environment value set in production is IGNORED.
+# So nothing that an install configured through an environment variable is silently lost, the governed settings (the safety
+# knobs and the doors) set in an environment (the Manager app, any job of this install, or this run's own) are copied into
+# pim.Setting through pim.usp_SettingSet (the audit row: ChangedBy system:updater, the reason names the variable and its
+# source), read back and compared, one line per value. A MIRROR of its own rows, re-synced on every run that goes on, tighter only: a value
+# changed there is updated in the copy, and a value no longer set anywhere is cleared (never deleted; the history keeps it)
+# -- only when every source was read this run, and never when it would weaken a protection. A row somebody else wrote is
+# never touched. DATA-PIM-011: this job's own update settings (hold, window, nightly time and days, update now, three step
+# switches; role 'updater' = the job as ARM has it now) are copied too -- a COPY only: every step below keeps reading this job's
+# own value, so a hold set or lifted on the job counts at once and a store that cannot be read changes nothing. A copy that
+# failed never stops the run; it is reported to Invardia as one warning a day (UPDATE-SETTINGS-COPY-FAILED), tried again at the
+# end of the run when it could not be registered now. Job and database differ = the job wins, the audit row has both values.
+# Then the one-time imports of the pim.Settings values (DATA-PIM-002) and the break-glass list. Never fails
+# the update.
+# WHEN: once in every run that GOES ON (the nightly run, a hand-started one, a 15-minute check that decided to update), called
+# after the gate below. NOT in a 15-minute check that finds nothing: its contract is one call, one line, no other work. The gate
+# needs none of it (the hold, the window and "update now" are read from the job itself). A check that reports to Invardia by
+# itself first asks what may be sent (Update-PimUpdaterReportSwitches).
+# (The body is not indented: the text checks of this step read it line by line.)
+function Get-PimUpdaterNewStoreProbeSql { <# PURE. Which of the two tables of 3.1.107 does this database have, and may THIS user run their procedures? #> return "SELECT CASE WHEN OBJECT_ID(N'pim.Setting') IS NULL THEN 0 ELSE 1 END AS hasSetting, CASE WHEN OBJECT_ID(N'pim.AccessGrant') IS NULL THEN 0 ELSE 1 END AS hasAccess, CASE WHEN ISNULL(HAS_PERMS_BY_NAME(N'pim.usp_SettingSet', N'OBJECT', N'EXECUTE'), 0) = 1 AND ISNULL(HAS_PERMS_BY_NAME(N'pim.usp_AccessGrantSet', N'OBJECT', N'EXECUTE'), 0) = 1 THEN 1 ELSE 0 END AS mayRun;" }
+function Initialize-PimUpdaterNewStores {
+    <#
+      ACCESS-UPGRADE-GAP-1 (3.1.109): an install that comes from a release without pim.Setting and pim.AccessGrant (3.1.106 and older) got
+      this release's Manager and engine from the PREVIOUS updater, which could not make them. This updater's first run makes them
+      BEFORE anything else, copies Manager access at once (the Manager uses the old access list until then) and only then the settings
+      copy runs -- a copy into a table that is not there would drop the install's own stricter limits until a later run. New objects
+      only: nothing that exists is changed, so no running job is disturbed (the schema step stays where it is). A database that has
+      both = one read, nothing done. Never throws.
+      An updater that is not db_owner may not run a procedure it has just made (db_ddladmin gives no EXECUTE), and the rights are
+      otherwise brought in line only by the schema step -- which a run that rolls nothing never reaches: so the rights of this release
+      are given HERE, through the signed procedure, added only (-NoRevoke: safe beside a running job). Tried again while they lack.
+    #>
+    try {
+        $nsCs = "$(Get-PimUpdaterStoreCsHealed)"
+        if (-not $nsCs.Trim()) { return }
+        $nsHas = @(Invoke-PimSqlQuery -ConnectionString $nsCs -Sql (Get-PimUpdaterNewStoreProbeSql))[0]
+        $nsLack = ("$($nsHas.mayRun)" -eq '0')   # a procedure is missing, or this user may not run it
+        # ACCESS-ROLLBACK-1: this one may, but the Manager's or the engine's role lost it when the installation was taken back to an older release
+        if ("$($nsHas.mayRun)" -eq '1' -and (Get-Command Test-PimSqlAccessWriteRightsLost -ErrorAction SilentlyContinue)) {
+            $nsLack = Test-PimSqlAccessWriteRightsLost -ConnectionString $nsCs -Query { param($c0, $q) @(Invoke-PimSqlQuery -ConnectionString $nsCs -Sql $q) }
+        }
+        if ("$($nsHas.hasSetting)" -eq '0' -or $nsLack) {
+            $nsS = Initialize-PimGovernedSettingStore -ConnectionString $nsCs
+            Say "first run of this release: the settings table is $(if ($nsS.ok) { 'made' } else { "NOT made ($($nsS.error))" })" $(if ($nsS.ok) { 'Cyan' } else { 'Yellow' })
+        }
+        if ("$($nsHas.hasAccess)" -eq '0' -or $nsLack) {
+            $nsG = Initialize-PimAccessGrantStore -ConnectionString $nsCs
+            Say "first run of this release: the access table is $(if ($nsG.ok) { 'made' } else { 'NOT made' })" $(if ($nsG.ok) { 'Cyan' } else { 'Yellow' })
+        }
+        $nsGiven = $false
+        if ($nsLack -and (Get-Command Invoke-PimSqlAccessConverge -ErrorAction SilentlyContinue)) {
+            try {
+                # rights for the ROLES only: an empty name map = nobody is put into a role here (the schema step does that)
+                $nsA = Invoke-PimSqlAccessConverge -ConnectionString $nsCs -NoRevoke -NameMap ([ordered]@{})
+                $nsGiven = [bool]$nsA.applied
+                Say "first run of this release: the rights on the new tables are $(if ($nsGiven) { 'given' } else { "not given ($($nsA.reason))" })" $(if ($nsGiven) { 'Cyan' } else { 'DarkGray' })
+            } catch { $nsGiven = $true; Say "first run of this release: not every right could be given ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow' }
+        }
+        if ("$($nsHas.hasAccess)" -eq '0' -or $nsGiven) {
+            Say 'first run of this release: Manager access is copied into the access table now' 'Cyan'
+            if (Get-Command Invoke-PimUpdaterEsbStep -ErrorAction SilentlyContinue) { Invoke-PimUpdaterEsbStep -When 'first run' }
+            [void](Invoke-PimUpdaterAccessGrantStep -When 'first run' -CopyOnly)
+        }
+    } catch { Say "first run of this release: the new tables were not made now ($((("$($_.Exception.Message)") -split "`n")[0])) -- a later step of this run tries again" 'Yellow' }
+}
+function Invoke-PimUpdaterSettingsCopy {
+$script:PimSettingsCopyWhy = 'the copy did not run'   # '' = copied (or its report is registered)
+$dsCs = ''
+$dsSwitch = 'they were not copied into the store this run'   # DATA-PIM-011: until the copy below is proven, this run sends no switchable part
+try {
+    $dsCs = Get-PimUpdaterStoreCsHealed
+    if ("$dsCs".Trim() -and (Get-Command Import-PimGovernedSettingsFromEnvironment -ErrorAction SilentlyContinue)) {
+        $dsSources = [System.Collections.Generic.List[object]]::new()
+        $dsPull = [System.Collections.Generic.List[object]]::new()   # the managed-tenant pull job(s) of this store
+        $dsComplete = $true   # every source read: only then may the copy clear a value no environment sets any more
+        # role: the value that APPLIED BEFORE wins per setting -- an engine knob takes the engine job's value, a door the Manager
+        # app's (Import-PimGovernedSettingsFromEnvironment); two environments that differ are a warning in the step's result
+        if ($app) { $dsSources.Add(@{ name = "the app $managerApp"; role = 'manager'; values = (Get-PimEnvironmentValueMap -Resource $app) }) } else { $dsComplete = $false }
+        try {
+            foreach ($dsJob in @(Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs" -ApiVersion $script:PimAcaApi -All)) {
+                if ($dsJob -and (Get-PimGovernedDownlinkSourceRole -Job $dsJob -StoreConnection $dsCs) -eq 'downlink') { $dsPull.Add($dsJob) }
+                if ($dsJob -and "$($dsJob.name)") { $dsSources.Add(@{ name = "the job $($dsJob.name)"; role = $(if ("$($dsJob.name)" -ieq "$tickJob") { 'engine' } elseif ("$($dsJob.name)" -ieq "$selfJob") { 'updater' } else { Get-PimGovernedDownlinkSourceRole -Job $dsJob -StoreConnection $dsCs }); pullOfUnknownStore = (Test-PimPullOfUnknownStore -Job $dsJob); values = (Get-PimEnvironmentValueMap -Resource $dsJob) }) }
+            }
+        } catch { $dsComplete = $false; Say "  settings import: the jobs of this install could not be listed ($((("$($_.Exception.Message)") -split "`n")[0])) -- only the app's values are copied this run, nothing is cleared" 'Yellow' }
+        $dsOwn = @{}; foreach ($dsE in @([Environment]::GetEnvironmentVariables('Process').GetEnumerator())) { if ("$($dsE.Key)" -like 'PIM_*' -and "$($dsE.Value)".Trim()) { $dsOwn["$($dsE.Key)"] = "$($dsE.Value)".Trim() } }
+        $dsSources.Add(@{ name = 'this update run'; values = $dsOwn })
+        $dsSrc = @($dsSources.ToArray())
+        $dsG = Import-PimGovernedSettingsFromEnvironment -Sources $dsSrc -ConnectionString $dsCs -SourcesComplete $dsComplete
+        $script:PimSettingsCopyWhy = $(if ($dsG.jobCopy -and $dsG.jobCopy.ok) { '' } else { "$($dsG.jobCopy.why)" })
+        if (-not $script:PimSettingsCopyWhy -and -not ($dsG.jobCopy -and $dsG.jobCopy.ok)) { $script:PimSettingsCopyWhy = 'the copy gave no result' }
+        foreach ($l in @($dsG.lines)) { Say "settings import: $l" $(if ("$l" -match 'NOT|DIFFERS|could not|WARNING') { 'Yellow' } else { 'Cyan' }) }
+        # the engine job's switches are in the store (or it has none): only then may this run report anything that can be off
+        $dsEng = [bool]@($dsSrc | Where-Object { "$(Get-PimGovernedSourceRole $_)" -eq 'engine' }).Count
+        if ($dsG.ok -and $dsEng) { $dsSwitch = '' } elseif (-not $dsEng) { $dsSwitch = 'the engine job was not read this run' }
+        # recorded once: from now on a 15-minute check that reports knows the engine job's switches are in the store
+        if (-not $dsSwitch) { try { if (-not (Read-PimEnvImportMarker -ConnectionString $dsCs).ContainsKey('UplinkBlocks')) { Add-PimEnvImportMarker -ConnectionString $dsCs -Names @('UplinkBlocks') } } catch { Say "  settings import: that the report switches are copied was not recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next run tries again" 'Yellow' } }
+        # a part switched off on this job or the app only: still off there in this version, but not for the engine's reports
+        foreach ($dsO in @($dsSrc | Where-Object { "$(Get-PimGovernedSourceRole $_)" -ne 'engine' -and "$($_.name)" -ne 'this update run' })) {
+            $dsOff = @(Get-PimUplinkBlocksFromEnvironment -Values $dsO.values | Where-Object { "$_" -like '*=off' })
+            $dsMiss = @($dsOff | Where-Object { @(Get-PimUplinkBlocksFromEnvironment -Values (@($dsSrc | Where-Object { "$(Get-PimGovernedSourceRole $_)" -eq 'engine' }) | Select-Object -First 1).values) -notcontains "$_" })
+            if ($dsMiss.Count) { Say "settings import: NOTE $($dsO.name) switches off $($dsMiss -join ', ') but the engine job does not -- only the engine's switches are copied; set them on the Settings page (Protection settings) to switch them off everywhere" 'Yellow' }
+        }
+        # DATA-PIM-011: the managed tenant's own ring, from the pull job's argument -- once, only when it is unambiguous
+        $dsR = Copy-PimDownlinkRingToStore -Jobs @($dsPull.ToArray()) -ConnectionString $dsCs
+        foreach ($l in @($dsR.lines)) { Say "settings import: $l" $(if ("$l" -cmatch 'NOT|WARNING') { 'Yellow' } else { 'Cyan' }) }
+        # DATA-PIM-002: the feature / lifecycle / policy settings whose readers took PIM_<Name> from the engine's environment
+        if (Get-Command Import-PimStoreSettingsFromEnvironment -ErrorAction SilentlyContinue) {
+            $dsS = Import-PimStoreSettingsFromEnvironment -Sources $dsSrc -ConnectionString $dsCs
+            foreach ($l in @($dsS.lines)) { Say "settings import: $l" $(if ("$l" -match 'NOT|could not') { 'Yellow' } else { 'Cyan' }) }
+        }
+        # the break-glass library is not among the updater's own loads: load it here (functions only) so the import runs
+        if (-not (Get-Command Import-PimBreakGlassFromEnvironment -ErrorAction SilentlyContinue)) {
+            $dsBgLib = Join-Path $solRoot 'engine\_shared\PIM-BreakGlassAccounts.ps1'
+            if (Test-Path -LiteralPath $dsBgLib) { . $dsBgLib }
+        }
+        if (Get-Command Import-PimBreakGlassFromEnvironment -ErrorAction SilentlyContinue) {
+            $dsB = Import-PimBreakGlassFromEnvironment -Sources $dsSrc -ConnectionString $dsCs
+            if ("$($dsB.line)") { Say "settings import: $($dsB.line)" $(if ($dsB.ok) { 'Cyan' } else { 'Yellow' }) }
+        }
+    }
+} catch { Say "  settings import: not run ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected; the next run tries again" 'Yellow' }
+$global:PIM_UplinkSwitchCopyFailed = ''   # this copy's own answer replaces what an earlier check of this run knew
+if (Get-Command Update-PimUplinkSwitchCache -ErrorAction SilentlyContinue) { [void](Update-PimUplinkSwitchCache -ConnectionString "$dsCs" -CopyFailed "$dsSwitch") }
+if ($script:PimSettingsCopyWhy) {
+    Say "settings import: WARNING the update job's settings were not copied to the database ($($script:PimSettingsCopyWhy)) -- the update goes on with the job's own values" 'Yellow'
+    if (Get-Command Register-PimUpdateJobCopyReport -ErrorAction SilentlyContinue) {
+        $dsRep = Register-PimUpdateJobCopyReport -ConnectionString "$dsCs"
+        Say "        reported to Invardia as a warning: $($dsRep.reason)" 'DarkGray'
+        if ($dsRep.done) { $script:PimSettingsCopyWhy = '' }
+    }
+}
+}
+function Update-PimUpdaterReportSwitches {
+    <#
+      DATA-PIM-011: what may a 15-minute check send that reports to Invardia BEFORE (or without) the settings copy of this run? The
+      stored switches are read; until a run has recorded that the engine job's own switches are in the store ('EnvImportDone'), or
+      when that cannot be read, no part that can be switched off is sent. Silent, never throws.
+    #>
+    param([AllowEmptyString()][string]$Cs = '')
+    if (-not (Get-Command Update-PimUplinkSwitchCache -ErrorAction SilentlyContinue)) { return }
+    $rsWhy = ''
+    try { if (-not (Read-PimEnvImportMarker -ConnectionString $Cs).ContainsKey('UplinkBlocks')) { $rsWhy = 'they were not copied into the store yet' } }
+    catch { $rsWhy = 'whether they were copied into the store could not be read' }
+    [void](Update-PimUplinkSwitchCache -ConnectionString "$Cs" -CopyFailed $rsWhy)
+}
 
 # ---- 2-sj. SECAUDIT-1a 4c (framework) / WEBAPP-ONDEMAND-1 point 3 -- THE UPDATER SWEEPS ENDED SUPPORT GRANTS, EVERY RUN ------
 # An independent sweeper beside the grant job (at the grant's end) and the hourly uplink job (every run): the web app no
@@ -2501,6 +2994,16 @@ try {
                     -Say { param($t, $c) Say $t $c }
     }
 } catch { Say "  support access: the updater's sweep did not run ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
+# R8-06: a support access that was given or taken away without a row in the audit list gets its row now. No new right.
+try {
+    if ("$sjCs".Trim()) {
+        [void](Invoke-PimUpdaterSupportAccessRecord -Sql { param($q) Invoke-PimSqlScalar -ConnectionString $sjCs -Sql $q } `
+                    -Audit { param($a) Write-PimSqlAuditEvent -ConnectionString $sjCs -Actor $selfJob -ActorSource 'update' -Action "$($a.action)" -Target "$($a.target)" -After $a -Result "$($a.result)" } `
+                    -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $sjCs -Name $n } `
+                    -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $sjCs -Name $n -ValueJson $j } `
+                    -Say { param($t, $c) Say $t $c })
+    }
+} catch { Say "  support access: it was not compared with the audit list ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'Yellow' }
 
 # ---- 2-ct. CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09) -- REPORTING ONLY ---------------------------------------------------------
 # Is the customer CA layer set (the install vault's secret 'customer-trust-ca', read by ARM), which certificates (subject, SHA-256
@@ -2542,7 +3045,17 @@ try {
                          -Audit { param($a) Write-PimSqlAuditEvent -ConnectionString $ctCs -Actor "$(if ("$selfJob".Trim()) { $selfJob } else { 'updater' })" -ActorSource 'update' -Action "$($a.action)" -Target "$($a.target)" -After $a.after -Result "$($a.result)" }   # CUSTOMER-TRUST-LAYER-1 v7 point 4: accepted-weak root
             $script:PimCtPem = $null
             if ($ctOut.written -or "$($ctOut.reason)" -match '^not recorded') { Say "  customer CA layer: $($ctOut.reason)" $(if ("$($ctOut.reason)" -match 'UNREADABLE|DELETED OUTSIDE|NOT audited') { 'Yellow' } else { 'DarkGray' }) }
-        }   # no single install vault: nothing recorded (the setup script names the vault)
+        } elseif ($ctVault.missing) {
+            # CUSTOMER-TRUST-LAYER-1 point 15: the vault itself is not there. Where an app / job carries the layer, that is "cannot be read" --
+            # kept unchanged and recorded as such, never "no customer certificate". Nothing carries it = nothing to say
+            $ctRes = @(@($ctInst.apps) + @($ctInst.jobs) | Where-Object { $_ -and (Get-PimCtResourceIdentity -Resource $_).role })
+            if (@($ctRes | Where-Object { Test-PimCtLayerPresent -Resource $_ }).Count) {
+                Say "  customer CA layer: $($ctVault.reason) -- the layer is kept unchanged" 'Yellow'
+                $ctOut = Save-PimCustomerTrustFact -SecretExists $true -ReadPem { '' } -Resources $ctRes -ReadError 'the key vault that holds it was not found' `
+                             -GetSetting { param($n) Get-PimSqlSettingRaw -ConnectionString $ctCs -Name $n } -SetSetting { param($n, $j) Set-PimSqlSetting -ConnectionString $ctCs -Name $n -ValueJson $j }
+                if ($ctOut.written -or "$($ctOut.reason)" -match '^not recorded') { Say "  customer CA layer: $($ctOut.reason)" 'Yellow' }
+            }
+        }   # more than one vault and no name: nothing recorded (the setup script names the vault)
     }
 } catch { Say "  customer CA layer: not recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update is not affected" 'DarkGray' }   # never silent (Test-PimCodeAudit SWALLOWED-MUTATION)
 
@@ -2598,7 +3111,7 @@ $unKind = @{ kind = 'legacy'; reason = 'the updater runs on its nightly cron (no
 # (Invoke-PimUpdateNowQuickCheck -Enabled $false): an image-only release of the running build is applied at once, a code
 # release waits for the nightly window. (Was: `if ($unNightly -and $unEnabled)` -- off = every execution a full run.)
 if ($unNightly) {
-    # ONE ARM read: the job's executions (the same path the watchdog reads) -- this execution's start time, whether the slot
+    # ONE ARM read: the job's executions -- this execution's start time, whether the slot
     # already had its scheduled execution, and whether another execution is running.
     try { $unExecs = ConvertTo-PimUpdateNowExecutions -Items (Invoke-PimArm -Method GET -Path "/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.App/jobs/$selfJob/executions" -ApiVersion $script:PimAcaApi) } catch { $unExecs = $null }
     $unStart = $script:PimUpdateStartedUtc; $unTol = 180
@@ -2638,7 +3151,7 @@ if ($updSource -eq 'invardia') {
         $raCs = Get-PimUpdaterStoreCsHealed
         $raGet = $(if ("$raCs".Trim()) { { param($n) Get-PimSqlSetting -ConnectionString $raCs -Name $n } } else { $null })
         $raKey = Resolve-PimInvardiaInstallKey -GetSetting $raGet
-        $raLic = ''; $raIid = ''; $raBase = ''; $raLicErr = ''
+        $raLic = ''; $raIid = ''; $raBase = ''; $raLicErr = ''; $raOff = Test-PimUpdaterTellsUpdatesOff
         if ($raGet) {
             # REVIEW-3182-MINORS A1 (RING-AUTHORITY-1 4(c), 3.1.88): a FAILED read is not "no licence" -- it is handed to the ring
             # check, which then changes nothing this run (no own-ring pull)
@@ -2648,7 +3161,7 @@ if ($updSource -eq 'invardia') {
         }
         # IMAGE-PATCH-FOR-RUNNING-CODE-1: the head call names the code version this install RUNS (its Manager image's tag; not a
         # release version = left out) -- Invardia's first ask starts making the image-only patch of exactly that version
-        $script:PimRingAuth = Resolve-PimInvardiaRingAuthority -BaseUrl $raBase -InstallKey $raKey -LicenceText $raLic -InstallId $raIid -OwnRing $script:PimOwnRing -Retry $script:PimInvardiaRetryOn -RunningVersion "$($script:PimRunningVersion)" -LicenceReadError $raLicErr
+        $script:PimRingAuth = Resolve-PimInvardiaRingAuthority -BaseUrl $raBase -InstallKey $raKey -LicenceText $raLic -InstallId $raIid -OwnRing $script:PimOwnRing -Retry $script:PimInvardiaRetryOn -RunningVersion "$($script:PimRunningVersion)" -LicenceReadError $raLicErr -FeatureUpdatesOff $raOff
         $script:PimRingSource = "$($script:PimRingAuth.ringSource)"
         $script:PimInvardiaBusy = [bool]$script:PimRingAuth.busy
         if ("$($script:PimRingAuth.ring)" -and "$($script:PimRingAuth.ring)" -ne $ring) {
@@ -2688,8 +3201,12 @@ function Invoke-PimUpdaterSharedImageStep {
             $iuCs = "$(Get-PimUpdaterStoreCsHealed)".Trim(); $iuKey = ''; $iuKs = 'unknown'
             if ($iuCs) {
                 try {
-                    [void](Get-PimSqlSettingRaw -ConnectionString $iuCs -Name 'InvardiaInstallKey')
-                    $iuKey = "$(Resolve-PimInvardiaInstallKey -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $iuCs -Name $n })".Trim()
+                    $iuRaw = Get-PimSqlSettingRaw -ConnectionString $iuCs -Name 'InvardiaInstallKey'
+                    if ("$iuRaw".Trim()) { try { $iuRaw = "$iuRaw" | ConvertFrom-Json } catch { $iuRaw = "$iuRaw" } }
+                    # UNREAD-IS-NOT-NONE-1: the key is the one this read gave, and any setting beside it that cannot be read = unknown
+                    $iuBad = @{ why = '' }
+                    $iuKey = "$(Resolve-PimInvardiaInstallKey -GetSetting { param($n) if ($n -eq 'InvardiaInstallKey') { $iuRaw } else { try { Get-PimSqlSetting -ConnectionString $iuCs -Name $n } catch { $iuBad.why = "$n was not read"; throw } } })".Trim()
+                    if ($iuBad.why) { throw $iuBad.why }
                     $iuKs = $(if ($iuKey) { 'present' } else { 'none' })
                 } catch { $iuKey = ''; $iuKs = 'unknown' }
             }
@@ -2813,8 +3330,8 @@ function Invoke-PimUpdaterEngineCheck {
     <#
       ENGINE-STOPPED-NOTICE-1 (3.1.99, engine/_shared/PIM-EngineStopped.ps1): is the engine standing still? Asked on every 15-minute check,
       right after the scan that stops runs that never started or hang (-Scan = its answer). The report goes to Invardia from THIS job
-      (the install key, the same path as the heartbeat after an update), so it goes while the engine is down. Off until Invardia says the
-      field is live (PIM_UPLINK_ENGINE=1); the one start of a standing engine does not wait for that. Never affects the update.
+      (the install key, the same path as the heartbeat after an update), so it goes while the engine is down. On, unless a
+      person stored engine=off (ENGINE-REPORT-ON-1); the one start of a standing engine does not depend on that. Never affects the update.
     #>
     param([AllowEmptyString()][string]$Cs = '', [AllowNull()][object]$Scan)
     if (-not "$Cs".Trim()) { Say 'engine check: not run -- no store' 'DarkGray'; return }
@@ -2844,8 +3361,10 @@ function Invoke-PimUpdaterEngineCheck {
             -SetSetting { param($v) Set-PimSqlSetting -ConnectionString $ecCs -Name (Get-PimEngineStoppedSettingName) -ValueJson (ConvertTo-Json -InputObject $v -Depth 4 -Compress) } `
             -Start { Start-PimAcaJobExecution -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -Waits @(0) }
         foreach ($l in $ec.lines) { Say "engine check: $l" 'Yellow' }
-        if (-not (Get-Command Test-PimUplinkOptInOn -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-Uplink.ps1') }
-        if (Test-PimUplinkOptInOn -Name 'ENGINE') {
+        if (-not (Get-Command Test-PimUplinkStateFieldOn -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-Uplink.ps1') }
+        if (Get-Command Update-PimUplinkSwitchCache -ErrorAction SilentlyContinue) { [void](Update-PimUplinkSwitchCache -ConnectionString "$ecCs") }
+        if (Test-PimUplinkStateFieldOn -Value (Get-PimUplinkSwitchText -Name 'ENGINE')) {
+            if (Get-Command Update-PimUpdaterReportSwitches -ErrorAction SilentlyContinue) { Update-PimUpdaterReportSwitches -Cs "$ecCs" }
             $ecSent = Send-PimUplinkPostUpdateHeartbeat -Version "$($script:PimRunningVersion)" -By 'updater (engine check)' -EngineFact $ec.field -Log { }
             if (-not $ecSent.sent) { Say "engine check: not reported to Invardia -- $($ecSent.reason)" 'DarkGray' }
         }
@@ -2872,8 +3391,11 @@ if ($unKind.kind -eq 'quick') {
     $unCs = Get-PimUpdaterStoreCsHealed
     # STUCK-RUN-TELEMETRY-1 (3) (owner 2026-11-28): every 15 minutes, not only while an update waits -- silent when nothing has
     # been Running 10+ min, so the quick check stays ONE line on a quiet install
-    if (Get-Command Invoke-PimUpdaterNeverStartedScan -ErrorAction SilentlyContinue) { $unScan = Invoke-PimUpdaterNeverStartedScan -Cs "$unCs" } else { $unScan = $null }
+    # NEVER-STARTED-RESTART-1 (SUP-2026-01221): here, and only here, the job of a stopped never-started run is started once again
+    if (Get-Command Invoke-PimUpdaterNeverStartedScan -ErrorAction SilentlyContinue) { $unScan = Invoke-PimUpdaterNeverStartedScan -Cs "$unCs" -Restart } else { $unScan = $null }
     Invoke-PimUpdaterEngineCheck -Cs "$unCs" -Scan $unScan
+    # PLATFORM-EVENT-NOTICE-1: Azure's own record of a run it stopped (an eviction, maintenance, an outage); silent when none
+    if (Get-Command Invoke-PimUpdaterPlatformEventScan -ErrorAction SilentlyContinue) { $null = Invoke-PimUpdaterPlatformEventScan -Cs "$unCs" }
     . (Join-Path $solRoot 'engine\_shared\PIM-LicenceRequest.ps1')   # Invoke-PimLicenceHttp (the manifest read of the approval)
     . (Join-Path $solRoot 'engine\_shared\PIM-InvardiaUpdate.ps1')   # the install key + the signal call
     $unKey = ''; $unStrict = $false; $unStrictUntil = ''
@@ -2903,13 +3425,14 @@ if ($unKind.kind -eq 'quick') {
     # IS the quick check's answer ($unRingN is already the ring it named). A Community install asks with its own channel ring.
     # REVIEW-3182-MINORS B4 (3.1.88): a malformed ring check (or a licence that could not be read) gives the quick check NO
     # answer -- never the doubtful 200 body (Get-PimUpdateNowHeadAnswer)
+    $unOff = Test-PimUpdaterTellsUpdatesOff
     $unHeadSel = Get-PimUpdateNowHeadAnswer -RingAuth $script:PimRingAuth -HeadKind $unHeadKind
     $unHead = { if ($unHeadSel.use -ne 'ask') { $unHeadSel.answer }
                 elseif ($unRingN -lt 0 -or $unRingN -gt 3) { @{ status = 0 } }
-                else { $unHh = Invoke-PimInvardiaUpdateHead -BaseUrl $unBase -InstallKey $unKey -LicenceText $unLic -Ring $unRingN -InstallId $unIid -Kind $unHeadKind -RunningVersion "$($script:PimRunningVersion)"; if ($unHh.busy) { $script:PimInvardiaBusy = $true }; $unHh } }
+                else { $unHh = Invoke-PimInvardiaUpdateHead -BaseUrl $unBase -InstallKey $unKey -LicenceText $unLic -Ring $unRingN -InstallId $unIid -Kind $unHeadKind -RunningVersion "$($script:PimRunningVersion)" -FeatureUpdatesOff $unOff; if ($unHh.busy) { $script:PimInvardiaBusy = $true }; $unHh } }
     $unQ = Invoke-PimUpdateNowQuickCheck -Enabled $unEnabled -InstallKey $unKey -Ring $ring -RunningVersion "$($script:PimRunningVersion)" `
                -Hold ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1') -StrictActive $unStrict -StrictUntil $unStrictUntil `
-               -Head $unHead `
+               -Head $unHead -ToldUpdatesOff $unOff `
                -Signal { param($et) if ($unRingN -lt 0 -or $unRingN -gt 3 -or ($script:PimRingAuth -and $script:PimRingAuth.busy)) { @{ status = 0 } } else { Invoke-PimInvardiaUpdateSignal -BaseUrl $unBase -InstallKey $unKey -Ring $unRingN -ETag $et } } `
                -UpdateWindow "$($env:PIM_UPDATE_WINDOW)" -NightlyUtc $unNightly `
                -GetState $unGet -SetState $unSet `
@@ -2929,6 +3452,7 @@ if ($unKind.kind -eq 'quick') {
         Say $unQ.line 'Yellow'
         [void](Write-PimUpdaterOrderAudit -Signal $unQ.signal -Outcome 'refused' -Switches @($unQ.forceSwitches))
         if ($unQ.forceReport -and -not (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue)) { try { . (Join-Path $solRoot 'engine\_shared\PIM-Uplink.ps1') } catch { Say "force refused: the report could not be loaded ($($_.Exception.Message)) -- the hourly heartbeat carries it" 'Yellow' } }
+        if ($unQ.forceReport) { Update-PimUpdaterReportSwitches -Cs "$unCs" }
         if ($unQ.forceReport -and (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue)) { [void](Send-PimUplinkPostUpdateHeartbeat -Version "$($script:PimRunningVersion)" -By 'updater (force refused)' -Log { param($l) Say $l 'DarkGray' }) }
         exit 0
     }
@@ -2937,6 +3461,7 @@ if ($unKind.kind -eq 'quick') {
     if ($unQ.forceFailed) {
         Say 'update now: the FORCED update did not land (outcome failed) -- reported to Invardia at once' 'Yellow'
         if (-not (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue)) { try { . (Join-Path $solRoot 'engine\_shared\PIM-Uplink.ps1') } catch { } }
+        Update-PimUpdaterReportSwitches -Cs "$unCs"
         if (Get-Command Send-PimUplinkPostUpdateHeartbeat -ErrorAction SilentlyContinue) { [void](Send-PimUplinkPostUpdateHeartbeat -Version "$($script:PimRunningVersion)" -By 'updater (force failed)' -Log { param($l) Say $l 'DarkGray' }) }
     }
     # UPDATES-SWITCH-SECURITY-1 (review 3.1.97): the 15-minute check does NOT judge the customer's updates switch. Its version comes
@@ -3052,13 +3577,15 @@ if ($unKind.kind -eq 'quick') {
         # approves an image-only build of the RUNNING version; otherwise exit 0 below ("waits for the nightly window").
         $unAd = Get-PimUpdateNowApprovalDecision -SignalVersion "$($unQ.signal.version)" -ApprovedVersion "$($unAp.version)" -RunningVersion "$($script:PimRunningVersion)" -Ring $ring -ImageOnly ([bool](-not $unQ.force -and ($unQ.imageOnly -or $unQ.securityOnly)))   # review A H1: a force is a code release too (security-only / weekday installs included)
         if (-not $unAd.ok) { Say "$($unAd.line) ($($unAp.reason))" 'DarkGray'; exit 0 }
-        # UPDATE-NOW-FORCE-1 step 1: a force stops every running PIM run and goes on only when they are confirmed ended -- BEFORE
-        # the signal is marked handled, so a stop that fails never uses up the force (the next 15-minute slot tries again).
+        # UPDATE-NOW v4 (Invardia 2026-12-23; owner: "running jobs will continue to run, as we rip and replace the image"): a force
+        # NEVER stops a running run. It goes first, WAITS for the running PIM runs to end (bounded), and only then goes on -- BEFORE
+        # the signal is marked handled, so a run still going at the end never uses up the force: "NOT updated: <job> still running",
+        # nothing is started, and the next 15-minute check tries again.
         if ($unQ.force) {
             $script:PimUpdateForce = [pscustomobject]@{ reason = "$($unQ.forceReason)"; overriddenHold = [bool]$unQ.overriddenHold; raisedAt = $unQ.signal.raisedAt
                                                        sameCode = [bool]((ConvertTo-PimIuCodeVersion -Value "$($unAp.version)") -and (ConvertTo-PimIuCodeVersion -Value "$($unAp.version)") -ceq (ConvertTo-PimIuCodeVersion -Value "$($script:PimRunningVersion)")) }
-            $unFs = Invoke-PimUpdaterForceStop -Cs $unCs
-            if (-not $unFs.ok) { Restore-PimUpdaterForceQueue -Cs $unCs; exit 0 }
+            $unFw = Invoke-PimUpdaterForceWait -Cs $unCs
+            if (-not $unFw.ok) { [void](Set-PimUpdateNowLastResult -GetState $unGet -SetState $unSet -Line "$($unFw.line)"); exit 0 }
         }
         # Mark FIRST, update second: at most ONE update per raisedAt, whatever happens next (a failed one is the nightly's to retry).
         if (-not (Set-PimUpdateNowHandled -GetState $unGet -SetState $unSet -Signal $unQ.signal -ForceStarting:([bool]$unQ.force))) { Restore-PimUpdaterForceQueue -Cs $unCs; Say 'update now: the start could not be recorded -- not started (the nightly run takes it)' 'Yellow'; exit 0 }
@@ -3187,6 +3714,9 @@ try {
 if ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1' -and $script:PimUpdateForce) {
     Say "PIM_UPDATE_HOLD=1 -- overridden by a FORCED update ($(if ($script:PimUpdateForce.reason) { "the owner: $($script:PimUpdateForce.reason)" } else { 'the owner' })); the ring channel is consulted." 'Yellow'
 }
+# 2-ds: this run goes on (held or not): the environment settings go into the store now, before anything is reported or rolled
+Initialize-PimUpdaterNewStores
+Invoke-PimUpdaterSettingsCopy
 # SEC-LANE-HOLD-1 (framework SEC-LANE-1 v2, owner-approved: "the security update is its OWN channel ... it never waits for,
 # rides with or is held by a feature release ..."): the hold stops FEATURE / CODE releases only. A held Pro environment looks at
 # the ring's head this run already read (RING-AUTHORITY-1, $script:PimRingAuth -- no new call): when it names an image-only
@@ -3232,7 +3762,7 @@ if ($updFrozen) {
     }
 } elseif ($srcMode.refused) {
     # SEC-95: nothing is fetched and nothing moves. NEEDS ATTENTION, not a failure: PIM keeps running, the reason names the
-    # one setting to change, and a Failed execution would only feed the watchdog (which cannot fix a source setting).
+    # one setting to change, and a Failed execution would only raise an alarm about the updater itself (which is fine).
     Say "  REFUSED: $($srcMode.reason)" 'Yellow'
     $script:PimRingApproved = ''; $script:PimRingApprovedReason = "update source refused: $($srcMode.reason)"
     Send-PimUpdateOutcome -Action 'none' -Outcome 'attention' -ErrorText "update source refused: $($srcMode.reason)"
@@ -3308,7 +3838,7 @@ if ($updFrozen) {
     }
     # RING-AUTHORITY-1 4(c) (framework changed 2026-12-06: "the updater reports state 'waiting'"; UPDATE-RETRY-AFTER-1): a check
     # that met a 503 / 429 (after its waits) ENDS -- no own ring, no pull, no further Invardia call -- and is WAITING, not failed:
-    # Invardia answered "busy / slow down", nothing is wrong at the install (a Failed execution would feed the watchdog and the
+    # Invardia answered "busy / slow down", nothing is wrong at the install (a Failed execution would raise an alarm and the
     # run alerts). Exit 0, telemetry 'skipped'; the next scheduled run asks again.
     if (-not $invCommunity -and $script:PimRingAuth -and -not $script:PimRingAuth.refused -and ($script:PimRingAuth.busy -or $script:PimInvardiaBusy) -and "$invKey".Trim()) {
         $raWhy = "$($script:PimRingAuth.line)"
@@ -3331,7 +3861,7 @@ if ($updFrozen) {
     }
     # SEC-LANE-OFFER-1: updates off is said, so Invardia offers the newest security release, not only the ring's newest. Not read = not said;
     # this never stops the run (the gate below judges the switch by itself)
-    $invSw = @{ read = $false; off = @() }; try { $invSw = Get-PimUpdaterSwitchState } catch { Say "updates switch: not read for the pull ($((("$($_.Exception.Message)") -split "`n")[0])) -- the run goes on" 'Yellow' }
+    $invOff = Test-PimUpdaterTellsUpdatesOff
 
     if ($invCommunity) {
         $t = Get-PimInvardiaCommunityTarget -BaseUrl $invBase -AppliedSequence $script:PimInvardiaApplied `
@@ -3339,7 +3869,7 @@ if ($updFrozen) {
                 -HighestKnownVersion $highestKnown -AllowMajor:$allowMajor `
                 -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
                 -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop } `
-                -FeatureUpdatesOff ([bool]((Test-PimFeatureUpdatesOffLive) -and $invSw.read -and @($invSw.off).Count)) `
+                -FeatureUpdatesOff $invOff `
                 -SecurityOnly:([bool]($script:PimHeldSecPatch -and $script:PimHeldSecPatch.apply))   # SEC-LANE-HOLD-1: held = the image-only patch only
     } else {
     # RING-AUTHORITY-1: $ring is the EFFECTIVE ring (the ring /head named; PIM_UPDATE_RING only on the fallbacks) -- the pull asks
@@ -3351,7 +3881,7 @@ if ($updFrozen) {
             -AllowMajor:$allowMajor `
             -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
             -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop } `
-            -FeatureUpdatesOff ([bool]((Test-PimFeatureUpdatesOffLive) -and $invSw.read -and @($invSw.off).Count)) `
+            -FeatureUpdatesOff $invOff `
             -SecurityOnly:([bool]($script:PimHeldSecPatch -and $script:PimHeldSecPatch.apply))   # SEC-LANE-HOLD-1: held = the image-only patch only
     }
     # IMAGE-PATCH-FOR-RUNNING-CODE-1: -PatchRunningVersion = the running image's version; a target with imagePatch is the verified
@@ -3372,7 +3902,7 @@ if ($updFrozen) {
         # the tick's install-key job claimed the key, exited 1 -> execution Failed + failure telemetry, and nothing was wrong).
         # Exit 0, no failure telemetry ('skipped'); the next scheduled run proceeds. A day after install with still no key,
         # or a claim Invardia refused, IS a problem: 'attention' (a warning naming Settings > Licence) -- still exit 0, still
-        # never a failed record at Invardia (it is not a product failure, and a Failed execution would feed the watchdog).
+        # never a failed record at Invardia (it is not a product failure, and a Failed execution would raise an alarm).
         $prevState = $null; try { $prevState = Read-PimUpdateState -ConnectionString $csInv } catch { $prevState = $null }
         $claimState = $null; try { $claimState = Get-PimSqlSetting -ConnectionString $csInv -Name 'InstallKeyClaimState' } catch { $claimState = $null }
         $installedUtc = ''; try { if ($app -and $app.systemData) { $installedUtc = "$($app.systemData.createdAt)" } } catch { $installedUtc = '' }
@@ -3406,6 +3936,12 @@ if ($updFrozen) {
         } catch { Say "  release wave not recorded: $($_.Exception.Message)" 'Yellow' }
     }
     $targetVer = "$($t.version)"
+    if ($t['nothingWhileOff']) {
+        # SEC-LANE-OFFER-2: updates are off and no security release waits. The target is the version that runs, so everything after this goes on
+        # as on a night with nothing new; the record says that updates are off, and names no version as waiting.
+        $lastBuilt = $targetVer; $lastBuiltGone = $false
+        $script:PimUpdatesSwitch = @{ stop = $true; reason = 'off'; begun = $false; line = "$($t.reason)"; text = "$($t.reason)"; repeat = $false }
+    }
     $script:PimInvardiaContext = "$($t.contextPath)"; $script:PimInvardiaSequence = [int]$t.sequence
     $script:PimInvardiaManifest = $t.manifest   # COMMUNITY-IMAGE-PATCH-1 (b): Pro and Community alike -> Get-PimImageOnlyUpdateDecision -Manifest
     # ROLLBACK-MARKER-1 (ROLLBACK-MARK-1): a lower version goes past the never-downgrade check below ONLY when the SIGNED
@@ -3415,15 +3951,15 @@ if ($updFrozen) {
     if ($targetVer) { $srcUrlTpl = 'invardia://pim-manager-src-{version}' }
 } elseif ($ring -and -not $srcUrlTpl) {
     # 🔴 2026-09-13 -- A RING WITH NO SOURCE USED TO BE SKIPPED IN SILENCE, AND THE PIN WON. The ring
-    # branch below needs the source template to find channel.json, so `$ring -and $srcUrlTpl` was false
+    # branch below needed the source template to find its ring release, so `$ring -and $srcUrlTpl` was false
     # and the run carried on to the pin as if no ring existed: an environment the operator had put on
     # ring 2 would take whatever its pin said, with nothing in the log to say the ring was ignored.
     # 🔒 A ring-managed environment moves ONLY when its ring says so. No readable ring => no move, and a
     # FAILED outcome, so the fleet view shows it rather than a quiet night.
-    Say "PIM_UPDATE_RING=$ring is set but PIM_UPDATE_SOURCE_URL is NOT -- the ring channel (channel.json) cannot be read." 'Red'
+    Say "PIM_UPDATE_RING=$ring is set but PIM_UPDATE_SOURCE_URL is NOT -- the signed release of this ring cannot be read." 'Red'
     Say '  REFUSING to roll: a ring-managed environment moves only when its ring approves a version, never on its pin.' 'Red'
     Say '  Fix: re-run tools/setup/Deploy-PimUpdateJob.ps1 (it writes the source with the ring), or set PIM_UPDATE_SOURCE_URL.' 'Red'
-    $script:PimRingApprovedReason = 'this environment has a ring but no update source, so the ring channel cannot be read'
+    $script:PimRingApprovedReason = 'this environment has a ring but no update source, so the signed release of its ring cannot be read'
     Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ErrorText "PIM_UPDATE_RING=$ring without PIM_UPDATE_SOURCE_URL -- ring not readable, nothing rolled"
     exit 1
 }
@@ -3475,6 +4011,7 @@ if ($script:PimIuAdopt -and $plan.action -ne 'none') {
         $script:PimIuKeepVersion = ConvertTo-PimIuCodeVersion -Value "$($script:PimRunningVersion)"
         $plan.action = $(if (Test-PimIuMidSwap -Job $script:PimIuJob) { 'none' } else { 'roll' }); $plan.image = $script:PimIuKeep
         $plan.reason = "$($plan.version) already runs here, on a newer Microsoft image -- kept$(if ($plan.action -eq 'none') { '; the shared image update is still proving it' })"
+        $script:PimIuMidProofHold = ($plan.action -eq 'none')
     }
 }
 
@@ -3482,7 +4019,10 @@ if ($plan.action -eq 'none') {
     Say "plan: $($plan.action) -- $($plan.reason)" 'DarkGray'
     # 🪤 NOT AN ERROR, AND NOT SILENCE EITHER. An environment whose ring has approved nothing new
     # is the NORMAL nightly outcome. Saying so is what makes a quiet log trustworthy.
-    Say 'no approved target for this ring. Nothing to do.' 'DarkGray'
+    # ...but a run that LEFT the approved release unfinished because the shared image job is mid-proof did not find "nothing
+    # approved": it is recorded 'waiting' (amber, with why), never none/ok -- the update is not done until the next run converges.
+    if ($script:PimIuMidProofHold) { Say 'the approved release is not fully applied yet: the shared image update is still proving a newer Microsoft image under it, so this run leaves the images to it. The next run finishes the update.' 'Yellow' }
+    else { Say 'no approved target for this ring. Nothing to do.' 'DarkGray' }
     # 🔑 A NO-OP IS A REPORT, NOT A NON-EVENT. "Nothing approved" and "this environment stopped
     # reporting" look identical from the fleet view unless the quiet nights are recorded too --
     # and telling them apart is most of "is THIS customer stuck".
@@ -3490,7 +4030,9 @@ if ($plan.action -eq 'none') {
     # SUPPORT-READ-DEPLOY-EXISTING-1 (3.1.93): the quiet exit picks up a support-read grant too (at most once an hour)
     if (Get-Command Invoke-PimUpdaterSupportQueryQuick -ErrorAction SilentlyContinue) { Invoke-PimUpdaterSupportQueryQuick -When 'nothing approved' }
     Invoke-PimUpdaterEngineSizeGuard -When 'nothing approved'   # ENGINE-SIZE-1: this exit comes before the converge step
-    Send-PimUpdateOutcome -Action 'none' -Outcome 'ok'
+    if ($script:PimIuMidProofHold) {
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'waiting' -WaitReason 'image-proof' -TelemetryOutcome 'skipped' -ToVersion "$($plan.version)" -ErrorText 'the approved release waits for the shared image update to finish proving a newer Microsoft image; the next run finishes the update'
+    } else { Send-PimUpdateOutcome -Action 'none' -Outcome 'ok' }
     Save-PimUpdaterRunningImages -MaxAgeMinutes 360   # SEC-LANE-1: re-read what runs at most every 6 h on a quiet install
     Save-PimUpdaterRevisions -MaxAgeMinutes 360       # SEC-PATCH-PIPELINE-1 pt 6: nothing old answers (at most every 6 h when quiet)
     exit 0
@@ -3607,6 +4149,12 @@ if ($plan.action -eq 'build') {
         exit 1
     }
     Say ("  fetched {0:N0} bytes" -f $got.bytes) 'DarkGray'
+    # R5-02: the desired-state fingerprint is read HERE, from the verified signed archive, before the build deletes it. The gate
+    # (0b) uses it, and it is kept in pim.Settings 'UpdateLastBuiltBaseline' for a later run that only rolls. Never throws.
+    if ($script:PimInvardiaContext -and (Get-Command Get-PimPolicyBaselineFromArchive -ErrorAction SilentlyContinue)) {
+        try { $script:PimTargetBaseline = Get-PimPolicyBaselineFromArchive -ArchivePath $ctx; $script:PimTargetBaselineVersion = "$($plan.version)" }
+        catch { $script:PimTargetBaseline = $null }
+    }
     try {
         $reg = Split-PimImageReference -Image $plan.image
         # 🔴 REFUSE EARLY, NAMING THE CAUSE. Without this the run died several lines later on
@@ -3656,16 +4204,21 @@ if ($plan.action -eq 'build') {
                      -Values ([ordered]@{ 'PIM_UPDATE_LAST_BUILT' = "$($plan.version)" })) }
             if ($script:PimIuAdopt) { Invoke-PimUpdaterMarkedWrite -Tries 6 -Write $lbWrite } else { & $lbWrite }
         } catch { Say "  could not record the built version (it will rebuild next run): $($_.Exception.Message)" 'Yellow' }
+        # R5-02: the signed release's fingerprint, at the same moment, into the install's store (only when one was read)
+        if ("$($script:PimTargetBaselineVersion)" -eq "$($plan.version)") { Save-PimUpdaterLastBuiltBaseline -Version "$($plan.version)" -Baseline $script:PimTargetBaseline }
     } finally {
         Remove-Item -LiteralPath $ctx -Force -ErrorAction SilentlyContinue
     }
 }
 
 # From here on the image exists -- either this run built it, or the registry already held it.
-if ($plan.image) { $targetImg = $plan.image }
+# R5-03 (review round 1): the roll target comes ONLY from the plan (the signed version + this install's registry). The job's
+# own pin (PIM_UPDATE_TARGET_IMAGE, unsigned) is never a fallback: when the Manager read failed the plan has no image, and
+# the pin could name another -- older -- version than the signed manifest. No plan image = refuse; the next run reads again.
+$targetImg = "$($plan.image)".Trim()
 if (-not $targetImg) {
-    Say 'no target image could be resolved -- refusing to guess.' 'Red'
-    Send-PimUpdateOutcome -Action 'failed' -Outcome 'failed' -ErrorText 'no target image could be resolved'
+    Say "no target image could be resolved for $($plan.version) (this environment's registry was not read) -- refusing to guess; the job's own image pin is never used as the target." 'Red'
+    Send-PimUpdateOutcome -Action 'failed' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText 'no target image could be resolved'
     exit 2
 }
 # SHARED-IMAGE-JOB-ADOPT-1: this image waits for its roll (maybe for days, behind a running job): marked on this job, so the shared
@@ -3772,10 +4325,9 @@ if ($storeHeal.source -eq 'manager') {
 
 # ---- 0-sec. ⛔ SUPERSEDED 2026-11-27 (SEC-PATCH-PIPELINE-1 pt 8, owner via Invardia "and dont run except when needed"): "NEVER
 # ROLL WHILE caj-pim-secupdate SWAPS -- Wait-PimSecUpdateOtherIdle, bounded 600 s, then 'waiting'". There is no second roller
-# any more: caj-pim-secupdate is never created (2e-secupdate removes one that exists) and this updater applies image-only
+# any more: caj-pim-secupdate is never created (2e-secupdate says when one is left) and this updater applies image-only
 # releases itself, so the wait is gone.
-# 3.1.72 review R4 (2026-11-27): a LEFTOVER caj-pim-secupdate (3.1.70-3.1.72) is removed HERE, before the schema step and the
-# roll, so it cannot race them (step 2e, after the roll, only reports this result again).
+# A caj-pim-secupdate left from 3.1.70-3.1.72 is said HERE, once per run (step 2e only reports the same result again).
 if (Get-Command Invoke-PimUpdaterSecUpdateRemoval -ErrorAction SilentlyContinue) { [void](Invoke-PimUpdaterSecUpdateRemoval) }
 Set-PimUpdTrackStage -Stage 'migrate'   # OPEN-13: the schema goes BEFORE any container moves (additive-only)
 $schemaOk = $true
@@ -3826,7 +4378,7 @@ try {
             }
         } catch { Say "  the start of the update could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0])) -- the update continues" 'DarkGray' }
         Say 'applying schema updates BEFORE rolling any container (additive-only)'
-        Initialize-PimSqlStore -ConnectionString $csUpd
+        Initialize-PimSqlStore -ConnectionString $csUpd -UpdateJob
         # 3.1.92 fix round 2 (review B): the read role's DENY SELECT on pim's token tables, applied HERE (db_owner, right after
         # the claim store exists) whatever the support consent step did -- only when pim_support_read exists; read back, a
         # failed read-back is said (never "ok")
@@ -3921,7 +4473,7 @@ try {
             # PIM 100.156: the line names WHO converged -- "as ca-pim-update (db_owner: no)" is the proof that the updater
             # works as its own least-privilege user (the step before it leaves the SQL admin group); "as dbo" = still admin.
             $accWho = "as $(if ("$($acc.runAs)") { "$($acc.runAs)" } else { '?' }) (db_owner: $(if ($acc.dbOwner) { 'yes' } else { 'no' }); state via $($acc.via))"
-            if ($acc.applied) { Say "  database access converged $accWho`: $($acc.statements) statement(s) through the signed procedure ($([int]$acc.alreadyHeld) already held); revoked $($acc.revoked); users $(@($acc.users) -join ', ') ($($acc.visibleUsers) visible)" 'DarkGray' }
+            if ($acc.applied) { Say "  database access converged $accWho`: $($acc.statements) statement(s) through the signed procedure ($([int]$acc.alreadyHeld) already held); $(if ([int]$acc.extra) { "$($acc.extra) right(s) beyond the list, left as they are; " }) users $(@($acc.users) -join ', ') ($($acc.visibleUsers) visible)" 'DarkGray' }
             else { Say "  database access $accWho`: $($acc.reason)" 'DarkGray' }
             # §33.0 MORE TELEMETRY (SqlAccess): the verdict goes into UpdateState, so the heartbeat only reads it. run 2 (the
             # runtime users lost their broad roles) is visible only to an updater that is still db_owner -- else unknown.
@@ -4035,15 +4587,29 @@ if (-not $schemaOk) {
 Set-PimUpdTrackStage -Stage 'apply'     # OPEN-13: the roll -- its desired-state gate, the Manager, then every job
 $blAccept = ("$($env:PIM_UPDATE_ACCEPT_BASELINE_CHANGE)".Trim() -eq '1')
 try {
-    $tgtBaseline = $null
-    if ("$srcUrlTpl".Trim() -and (Get-Command Get-PimPolicyBaselineFromArchive -ErrorAction SilentlyContinue)) {
+    $tgtBaseline = $null; $blSigned = $false; $blWhy = ''
+    if ("$srcUrlTpl".Trim() -and (Test-PimInvardiaSourceAddress -SourceUrl $srcUrlTpl)) {
+        # R5-02: the signed path. invardia:// is not a web address -- a plain download of it always failed, so the gate said
+        # SKIPPED on every signed run. The fingerprint comes from the VERIFIED signed archive instead: read by this run before
+        # its build, or recorded in the install's pim.Settings by the run that built this version (a store that cannot be read =
+        # cannot tell, never SKIPPED).
+        $blSigned = $true
+        $lbb = @{ ok = $true; stamp = '' }
+        if (-not ($script:PimTargetBaseline -and "$($script:PimTargetBaselineVersion)" -eq "$($plan.version)")) { $lbb = Read-PimUpdaterLastBuiltBaseline }
+        $sbl = Resolve-PimSignedTargetBaseline -Version "$($plan.version)" -Built $script:PimTargetBaseline -BuiltVersion "$($script:PimTargetBaselineVersion)" `
+                   -Stamp "$($lbb.stamp)" -StoreUnreadable:(-not $lbb.ok)
+        $tgtBaseline = $sbl.baseline; $blWhy = "$($sbl.reason)"
+        if ($tgtBaseline) { Say "  desired-state fingerprint $blWhy" 'DarkGray' }
+    } elseif ("$srcUrlTpl".Trim() -and (Get-Command Get-PimPolicyBaselineFromArchive -ErrorAction SilentlyContinue)) {
         $blCtx = Join-Path ([IO.Path]::GetTempPath()) ("pim-bl-src-{0}.tar.gz" -f $plan.version)
         try {
             $blGot = Get-PimUpdateSourceArchive -Url (Resolve-PimUpdateSourceUrl -Template $srcUrlTpl -Version $plan.version) -OutFile $blCtx
             if ($blGot.ok) { $tgtBaseline = Get-PimPolicyBaselineFromArchive -ArchivePath $blCtx }
         } finally { Remove-Item -LiteralPath $blCtx -Force -ErrorAction SilentlyContinue }
     }
-    if (-not $tgtBaseline -or -not "$($tgtBaseline.hash)".Trim()) {
+    if ($blSigned -and (-not $tgtBaseline -or -not "$($tgtBaseline.hash)".Trim())) {
+        Say "  desired-state check: cannot tell -- $blWhy. Proceeding (unknown is not changed); the next build of a signed release records it." 'Yellow'
+    } elseif (-not $tgtBaseline -or -not "$($tgtBaseline.hash)".Trim()) {
         Say '  desired-state check SKIPPED -- the target version''s policy templates could not be read (no source archive, or it could not be opened). Proceeding; the roll is not gated on a check that could not run.' 'Yellow'
     } else {
         $recBl = ''
@@ -4089,6 +4655,24 @@ try {
 # ---- 0-esb. ENV-SUPERADMIN-BIND-1 -- the PIM_SuperAdmins binding is written BEFORE the Manager rolls, so the new Manager
 # (which grants env SuperAdmin on the bound object id only) never starts without it. Inert for the running old Manager.
 if (Get-Command Invoke-PimUpdaterEsbStep -ErrorAction SilentlyContinue) { Invoke-PimUpdaterEsbStep -When 'before the roll' }
+# ---- 0-ag. DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a; 3.1.107) -- MANAGER ACCESS INTO pim.AccessGrant, BEFORE THE ROLL ----
+# The new Manager reads ONLY the access table (by object id + tenant id). The import is proven row by row first; when it is not
+# (a store that cannot be read, a grant that was not written, a difference), a Manager older than 3.1.109 does NOT roll -- its people
+# would otherwise lose their access (from 3.1.109 on the Manager uses the old list until the copy has run: said and reported, not
+# held -- Test-PimAccessGrantCopyHoldsRoll). Waiting, never failed; the next run tries again. Once the table was in step, a later re-sync
+# that is not in step is said and recorded but never holds a roll again (Invoke-PimAccessGrantMigration ok = everInStep).
+if (Get-Command Invoke-PimUpdaterAccessGrantStep -ErrorAction SilentlyContinue) {
+    $agBefore = Invoke-PimUpdaterAccessGrantStep -When 'before the roll'
+    # only a copy that is not complete can hold it, and only for a Manager older than 3.1.109; the refusal of direct writes never does
+    if (-not $agBefore.ok -and -not (Test-PimAccessGrantCopyHoldsRoll -RunningVersion "$($script:PimRunningVersion)")) {
+        Say 'Manager access is not copied completely yet: WARNING, the update goes on (PIM Manager uses the earlier access list until the copy is complete; tried again on the next run).' 'Yellow'
+    }
+    elseif (-not $agBefore.ok) {
+        Say 'NOT ROLLING: Manager access could not be copied into the access table with zero differences; the current version keeps running.' 'Yellow'
+        Send-PimUpdateOutcome -Action 'schema' -Outcome 'waiting' -ToVersion "$($plan.version)" -ErrorText 'Manager access not yet copied into pim.AccessGrant; the roll waits'
+        exit 0
+    }
+}
 # ---- 0-iu. SHARED-IMAGE-JOB-ADOPT-1 -- THE MID-ROLL MARKER, SET BEFORE THE FIRST RESOURCE MOVES (adoption on only) --------------
 # invardia-updater-phase = 'rolling' on this job: Invardia's shared image-update job waits while it is set, so the two never
 # write the same resources at once. Cleared ('idle') in Send-PimUpdateOutcome on every failure exit, on the healthy path after
@@ -4127,13 +4711,20 @@ $mgrSizeEnv = @{}; foreach ($ev in [Environment]::GetEnvironmentVariables().GetE
 $roll = Invoke-PimAcaRoll -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -Image $targetImg `
                           -ContainerName $container -Resize { param($rzContainer, $rzApp) Get-PimManagerAppResize -Container $rzContainer -App $rzApp -Environment $mgrSizeEnv } -CodeVersion $iuWriteCode -HealthCheck {
     # Healthy = the app provisioned AND has an active revision the platform reports as running.
-    $rev = Get-PimAcaActiveRevision -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
-    if (-not $rev) { return $false }
-    $state = "$($rev.properties.runningState)"
     # 🪤 'Running' is NOT the only healthy value: a scaled app reports RunningAtMaxScale, and an
     # app at min-replicas 0 with no traffic reports neither. Treat only the explicitly bad ones as
     # bad, or this check fails every healthy scale-to-zero environment at 03:00.
-    ($state -notmatch '(?i)^(Failed|Degraded)$')
+    # R5-07 (review round 1): a revision still Activating / Processing is NOT healthy yet -- waited for (at most 3 min, every
+    # 15 s), and still starting at the end = not healthy (Get-PimAcaRevisionHealthVerdict).
+    $hv = 'starting'
+    foreach ($hcTry in 1..13) {
+        $rev = Get-PimAcaActiveRevision -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
+        if (-not $rev) { return $false }
+        $hv = Get-PimAcaRevisionHealthVerdict -RunningState "$($rev.properties.runningState)"
+        if ($hv -ne 'starting') { break }
+        if ($hcTry -lt 13) { Start-Sleep -Seconds 15 }
+    }
+    ($hv -eq 'healthy')
 }
 
 if ($roll.reason) { Say "  $($roll.reason)" 'DarkGray' }
@@ -4151,7 +4742,19 @@ if ($roll.rolled -and $roll.healthy -eq $false) {
 }
 if (-not $roll.rolled -and $roll.reason -notmatch 'already on this image') {
     Say "  the Manager did NOT roll: $($roll.reason)" 'Red'
+    # R5-01 (review round 1): a failed provision is now rolled back by Invoke-PimAcaRoll; the run records it
+    $script:PimUpdTrackRolledBack = [bool]$roll.rolledBack
     Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText "the Manager did not roll: $($roll.reason)"
+    exit 1
+}
+# R5-01 (review round 1): "already on this image" was returned healthy=$true without a check, so a Manager whose roll
+# failed the night before was recorded rolled/ok and the jobs were rolled onto it. Now the roll health-checks it; not
+# healthy (or not verified) = the run fails here, BEFORE any job moves. Nothing to roll back to: the previous image is
+# not known on this path (the failed roll's own run already put it back when it could).
+if ($roll.alreadyOnImage -and $roll.healthy -ne $true) {
+    Say "  the Manager is already on $targetImg but is NOT healthy: $($roll.reason)" 'Red'
+    Set-PimUpdTrackStage -Stage 'health'
+    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText ("unhealthy: the Manager is already on the target image but not healthy; $((("$($roll.reason)") -split "`n")[0])")
     exit 1
 }
 
@@ -4242,19 +4845,16 @@ elseif ($tickJob) {
         Say "rolling the tick job $tickJob"
         [void](Invoke-PimArmBusyRetry -Write { Set-PimAcaJobImage -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -Image $targetImg -ContainerName $jobContainer -CodeVersion $iuWriteCode })
     } catch { $jobFailed += $tickJob; Say "  tick job not rolled: $($_.Exception.Message)" 'Yellow' }
-    # PIM 100.166 (b) / framework 12.24: a run that started on the OLD image may run for days now (7-day limit) -- stop it,
-    # so old code does not keep writing after the roll. Closed as interrupted by the update; it runs again on the new code.
-    # Only after a roll that landed; never fails the update.
-    # IMAGE-30MIN-1 point 3 / IMAGE-ONLY-NO-STOP-1 (3.1.91): an IMAGE-ONLY update (same code, new base image;
-    # Get-PimImageOnlyUpdateDecision above) NEVER stops a running execution -- it finishes on its old image, the next run
-    # starts on the new one. Only a code release stops old-version runs. The guard lives in the function (-ImageOnly), so it
-    # is proven against the ARM seam in Test-PimJobCancel.ps1 E7/E8.
-    # SHARED-IMAGE-JOB-ADOPT-1 (owner 2026-12-15: "running jobs will continue to run, as we rip and replace the image"): a run on
-    # another IMAGE of the same code is never stopped either, whatever this run planned -- only one of another code version.
+    # UPDATE-NOW v4 (Invardia 2026-12-23; owner 2026-12-15: "running jobs will continue to run, as we rip and replace the image"):
+    # an update NEVER stops a running run -- a code release included (superseded: PIM 100.166 (b) / framework 12.24 "stop a run
+    # that started on the OLD image right after the roll"). A run still on the old version finishes on its own; the next run
+    # starts on the new image. The line below only SAYS so (read only, Get-PimAcaJobOtherVersionExecutions). A run that makes no
+    # progress for a long time is handled by the hung-run rule (ROLL-HUNG-1), never because of its version; a step that cannot run
+    # beside an old run waits for it in the schema quiesce. Only after a roll that landed; never fails the update.
     if ($tickJob -notin $jobFailed -and "$targetImg".Trim()) {
         try {
-            $ov = Stop-PimAcaJobOtherVersionExecutions -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -KeepImage $targetImg -ImageOnly:([bool]($script:PimImageOnly -and $script:PimImageOnly.imageOnly)) -KeepCodeVersion $iuWriteCode -SameCode:([bool]$script:PimIuSameCode)
-            Say "  $($ov.detail)" $(if (-not $ov.ok) { 'Yellow' } elseif (@($ov.stopped).Count) { 'Cyan' } else { 'DarkGray' })
+            $ov = Get-PimAcaJobOtherVersionExecutions -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -KeepImage $targetImg -ImageOnly:([bool]($script:PimImageOnly -and $script:PimImageOnly.imageOnly)) -KeepCodeVersion $iuWriteCode -SameCode:([bool]$script:PimIuSameCode)
+            Say "  $($ov.detail)" $(if (-not $ov.ok) { 'Yellow' } else { 'DarkGray' })
         } catch { Say "  old-version runs not checked: $($_.Exception.Message)" 'Yellow' }
     }
 }
@@ -4407,8 +5007,8 @@ elseif ($selfJob) {
         # the end of a successful run, one line before the job abandons it.
         # 🪤 The Manager health gate does NOT prove the updater works -- they are different entry
         # points in the same image (2.4.296-2.4.301 booted the Manager fine and broke the updater).
-        # So the image being adopted below is UNPROVEN as an updater, and the watchdog in the tick
-        # job needs somewhere to fall back to when it turns out not to run.
+        # So the image being adopted below is UNPROVEN as an updater, and the watchdog's repair
+        # needs the image to go back to when it turns out not to run.
         $selfNow = ''
         try {
             $selfJobObj = Invoke-PimArm -Method GET -ApiVersion $script:PimAcaApi `
@@ -4512,7 +5112,7 @@ Say "done: $($roll.from) -> $($roll.to) (healthy=$($roll.healthy)); jobs rolled 
 Invoke-PimUpdaterWebTrimStep -When 'after the roll'
 if ($jobFailed.Count) {
     Say "NOT FULLY UPDATED -- these are still on the previous build: $($jobFailed -join ', ')" 'Red'
-    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($roll.to)" -ErrorText "still on the previous build: $($jobFailed -join ', ')$(if ($iuComp.failed) { ", $($iuComp.job)" })$(if ($verifyWhy.Count) { " -- not verified: $($verifyWhy -join '; ')" })"
+    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -PartialRoll -ToVersion "$($roll.to)" -ErrorText "still on the previous build: $($jobFailed -join ', ')$(if ($iuComp.failed) { ", $($iuComp.job)" })$(if ($verifyWhy.Count) { " -- not verified: $($verifyWhy -join '; ')" })"
     exit 1
 }
 # B8: a deferred SELF-stamp is reported, but it is not a failed update -- see the block above.
@@ -4556,7 +5156,7 @@ try {
         # $null = nothing deleted, whatever the stored record holds (stability first, owner 2026-11-12).
         # 3.1.72 review C4 (owner 2026-11-16: "we agreed NOT to keep 1 previous, only the current"): that record only GATES the
         # prune -- nothing is kept because it is "the previous release" (⛔ SUPERSEDED: "both kept"). What keeps an older image
-        # is only that something RUNS it or may start it: PIM_UPDATE_LAST_GOOD (the image this run started from, the watchdog's
+        # is only that something RUNS it or may start it: PIM_UPDATE_LAST_GOOD (the image this run started from, a restore's
         # fallback) is a live setting, and $prKeepExtra above names the same image -- nothing else.
         $prStored = $null
         if ("$csUpd".Trim()) { try { $prRaw = Get-PimSqlSettingRaw -ConnectionString $csUpd -Name 'ImageReleaseRecord'; if ("$prRaw".Trim()) { $prStored = "$prRaw" | ConvertFrom-Json; if ($prStored -is [string]) { $prStored = $prStored | ConvertFrom-Json } } } catch { $prStored = $null } }
@@ -4565,7 +5165,7 @@ try {
         # rollback point only until the swap is PROVEN. Proven = this run is the NEW updater (the follow-up), the Manager reads
         # back healthy on the target, the release record says the target was reached from its own base
         # (Get-PimImageOnlyUpdateDecision), AND another PIM job execution has SUCCEEDED on the target image (waited for, at most
-        # 10 minutes: the engine's tick runs every few minutes). Then the watchdog's last-known-good moves to the target and only
+        # 10 minutes: the engine's tick runs every few minutes). Then the last-known-good moves to the target and only
         # the CURRENT release is kept. Not proven in time = the previous release is kept (said). A full release keeps both.
         # 3.1.72 review C4: ⛔ SUPERSEDED "the previous release is kept / stays as the rollback point" / "a full release keeps
         # both" -- the old image stays ONLY because PIM_UPDATE_LAST_GOOD (the image the run started from) still names it and is

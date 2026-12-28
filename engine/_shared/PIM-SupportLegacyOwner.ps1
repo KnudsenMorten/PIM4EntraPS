@@ -23,7 +23,7 @@
 
     WHO: the database job (caj-pim-dbinit / ca-pim-dbinit, its identity in the SQL admin group). The updater (pim_updater +
     db_ddladmin) cannot change db_owner membership. A role REMOVAL waits for the run end (framework 8.18 SCHEMA-QUIESCE-818:
-    class 'removal', never in a grants-only run) -- so the updater starts a FULL run of the database job, only after the job
+    class 'removal', never in a grants-only run) -- so the updater starts the database job (without PIM_DBINIT_STEPS), only after the job
     roll, only when no PIM job runs, only on a job that is on this release and whose identity reads back as a member of the
     SQL admin group (the same gates as the access cut-over and the support consent job).
 
@@ -31,15 +31,19 @@
       trim says the Support user holds db_owner outside a session ('held')
         -> read-only user NOT in place (P1, from [pimsupport].[usp_SupportState]) = nothing started, reported once
         -> the job's last answer (pim.Settings SupportLegacyOwner) was 'not yet' less than a day ago = wait
-        -> else: PIM_DBINIT_SUPPORT_LEGACY_OWNER = {"appId": ...} on the database job, ONE execution, waited for (bounded),
-           the job's answer read, the state READ BACK through the signed state procedure
+        -> else: PIM_DBINIT_SUPPORT_LEGACY_OWNER = {"appId": ..., "only": "support-legacy-owner"} on the database job, ONE
+           execution, waited for (bounded), the job's answer read, the state READ BACK through the signed state procedure
+      SUPPORT-STEP-ONLY-1: "only" = that start runs this one step and nothing else of the job. It is taken off the job's
+        settings again after the run; a job of an older release does not know it and is not started.
       'removed' + read back (inOwner false, readOnly true) -> ONE note to Invardia (fix-request channel, code
         sql-support-owner-removed), then quiet: the trim no longer reports SQL-SUPPORT-OWNER (the user holds no db_owner)
       a precondition missing -> ONE fix request per item (sql-support-owner-proof: p1 / module / consent); a failed proof
         (restored) -> one (sql-support-owner-failed); restore-pending (the restore could not finish) -> the job is started
         again on the next run until the membership is back
     Every line is an INFO line (internal support hygiene, TRIM-INTERNAL-1): never a customer mail, never a failed update.
-    PIM_SUPPORT_LEGACY_OWNER on the updater job: on (default) | off.
+    PIM_SUPPORT_LEGACY_OWNER on the updater job: report (default, and every other word) | off | remove.
+    NO-RIGHT-TAKEN-1 (3.1.118): what the Support app holds in a database today STAYS; nothing gives it that anew. Only the exact word
+    'remove', set by a person, starts the removal. A membership an earlier run could not put back is still put back.
 
     ASCII only; PS 5.1 + 7; no modules, no az.
 #>
@@ -50,6 +54,8 @@ function Get-PimSupportLegacyOwnerSettingName { <# PURE. LITERAL. The database j
 function Get-PimSupportLegacyOwnerNotesSettingName { <# PURE. LITERAL. What the updater already told Invardia (pim.Settings). #> return 'SupportLegacyOwnerNotes' }
 function Get-PimSupportLegacyOwnerEnvName { <# PURE. LITERAL. The database job's setting that asks for the step. #> return 'PIM_DBINIT_SUPPORT_LEGACY_OWNER' }
 function Get-PimSupportLegacyOwnerStepId { <# PURE. LITERAL. The database job's step id (class removal). #> return 'support-legacy-owner' }
+function Get-PimSupportLegacyOwnerOnlyMinutes { <# PURE. LITERAL. SUPPORT-STEP-ONLY-1: a start for this step alone counts this long after it was asked. #> return 20 }
+function Get-PimSupportLegacyOwnerOnlyGraceMinutes { <# PURE. LITERAL. SUPPORT-STEP-ONLY-1: this long after the ask its own start may still be on the way (the setting is written, read back, then started). #> return 5 }
 function Get-PimSupportLegacyOwnerRetryHours { <# PURE. LITERAL. A 'not yet' answer of the job is asked again after this. #> return 24 }
 function Get-PimSupportLegacyOwnerFixJob { <# PURE. LITERAL. The uplink job the notes are filed under (the updater's run). #> return 'pim-update' }
 function Get-PimSupportLegacyOwnerNoteText { <# PURE. LITERAL. The note to Invardia after the read-back. #> return 'legacy standing db_owner removed and a JIT add + take-back proved (SECAUDIT-1a 4a), read back' }
@@ -64,15 +70,32 @@ function Test-PimSupportLegacyOwnerAppId {
 
 function ConvertTo-PimSupportLegacyOwnerAsk {
     <#
-      PURE. The database job's setting -> @{ ok; asked; appId; reason }. Unset = not asked (ok, nothing to do). JSON
+      PURE. The database job's setting -> @{ ok; asked; appId; reason; only }. Unset = not asked (ok, nothing to do). JSON
       {"appId":"<guid>", "askedUtc": "..."} or a bare app id. Anything else = REFUSED (nothing is read or changed).
+      SUPPORT-STEP-ONLY-1: "only":"support-legacy-owner" beside them = this start runs that step and nothing else. only = $true
+      whenever the setting carries the word, also when it cannot be read; it is ok only with exactly that step name and asked
+      within the last 20 minutes (Get-PimSupportLegacyOwnerOnlyMinutes). only and not ok = the job runs NOTHING, never every step.
     #>
-    param([AllowNull()][AllowEmptyString()][string]$Value)
-    $o = [ordered]@{ ok = $true; asked = $false; appId = ''; reason = '' }
+    param([AllowNull()][AllowEmptyString()][string]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    $o = [ordered]@{ ok = $true; asked = $false; appId = ''; reason = ''; only = $false; takeBack = $false }
     $v = "$Value".Trim()
     if (-not $v) { $o.reason = 'not asked'; return [pscustomobject]$o }
+    $jo = $null; if ($v.StartsWith('{')) { try { $jo = $v | ConvertFrom-Json } catch { $jo = $null } }
+    if ($v -match '(?i)"\s*only\s*"' -or ($jo -and $jo.PSObject.Properties['only'])) {
+        $o.only = $true
+        $step = $null; if ($jo -and $jo.PSObject.Properties['only']) { $step = $jo.only }
+        $why = ''
+        if ($step -isnot [string] -or $step -cne (Get-PimSupportLegacyOwnerStepId)) { $why = "names no step this job may run on its own ('$step'; it knows '$(Get-PimSupportLegacyOwnerStepId)')" }
+        else {
+            $at = ConvertFrom-PimSupportLegacyOwnerUtc $jo.askedUtc
+            $max = Get-PimSupportLegacyOwnerOnlyMinutes
+            if ($null -eq $at) { $why = 'does not say when it was asked' }
+            elseif ([Math]::Abs(($NowUtc.ToUniversalTime() - $at).TotalMinutes) -gt $max) { $why = "was asked at $($at.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)), more than $max minutes from now: left over from an earlier start; the next update takes it off" }
+        }
+        if ($why) { $o.ok = $false; $o.reason = "$(Get-PimSupportLegacyOwnerEnvName) asks for one step only, but $why -- nothing was read or changed"; return [pscustomobject]$o }
+    }
     $id = ''
-    if ($v.StartsWith('{')) { try { $j = $v | ConvertFrom-Json; if ($j.PSObject.Properties['appId']) { $id = "$($j.appId)".Trim() } } catch { $id = '' } }
+    if ($v.StartsWith('{')) { try { $j = $v | ConvertFrom-Json; if ($j.PSObject.Properties['appId']) { $id = "$($j.appId)".Trim() }; $o.takeBack = [bool]($j.PSObject.Properties['takeBack'] -and $j.takeBack -is [bool] -and $j.takeBack) } catch { $id = '' } }
     else { $id = $v }
     if (-not (Test-PimSupportLegacyOwnerAppId $id)) { $o.ok = $false; $o.reason = "$(Get-PimSupportLegacyOwnerEnvName) does not name the Support app's id -- nothing was read or changed"; return [pscustomobject]$o }
     $o.asked = $true; $o.appId = $id.ToLowerInvariant()
@@ -148,6 +171,7 @@ function Get-PimSupportLegacyOwnerUpdaterDecision {
         'in-session' { return (& $o 'nothing' 'a support session is open -- the just-in-time path owns the db_owner; nothing is touched') }
         default { return (& $o 'nothing' "the Support user's db_owner was not judged this run ($SupportOwner) -- nothing is touched") }
     }
+    if ($m -cne 'remove') { return (& $o 'nothing' 'the Support user holds a standing db_owner from an earlier version; it stays (PIM takes no right away by itself)') }
     if ($null -eq $State -or -not [bool](Get-PimSupportLegacyOwnerField $State 'read')) { return (& $o 'nothing' 'the support access state could not be read -- nothing is started') }
     if ((Get-PimSupportLegacyOwnerField $State 'jitOpen') -eq $true) { return (& $o 'nothing' 'a support session is open -- the just-in-time path owns the db_owner; nothing is touched') }
     if ((Get-PimSupportLegacyOwnerField $State 'readOnly') -ne $true) { return (& $o 'report-p1' "the Support app's read-only user is not in place (proof 1) -- the standing db_owner stays") }
@@ -208,6 +232,7 @@ function Get-PimSupportLegacyOwnerQuickDecision {
     $rec = ConvertTo-PimSupportLegacyOwnerRecord $Record
     $rs = "$(Get-PimSupportLegacyOwnerField $rec 'state')".Trim()
     $pending = $false; $waitDay = $false
+    if ("$Mode".Trim().ToLowerInvariant() -cne 'remove') { $held = $false }   # NO-RIGHT-TAKEN-1: a standing right is no pending work
     if ($rs -eq 'restore-pending') { $pending = $true }
     elseif ($held -and ($rs -in @('', 'open-session', 'no-answer', 'not-started'))) { $pending = $true }
     elseif ($held -and $rs -in @('proof-missing', 'failed', 'refused')) { $pending = $true; $waitDay = $true }
@@ -229,22 +254,166 @@ function Get-PimSupportLegacyOwnerQuickDecision {
     return (& $o 'legacy-owner-pending' '' "$(if ($rs -eq 'restore-pending') { 'a restore is pending' } elseif ($rs) { "the last answer was '$rs'" } else { 'never tried yet' }) and no support session is open now -- this 15-minute run takes the full path once (no roll unless one is due anyway)")
 }
 
+function Get-PimDbInitSupportOnlyClearNames {
+    <#
+      PURE. SUPPORT-STEP-ONLY-1: which of this process's settings the database job puts aside in a start for the support step
+      alone: EVERY PIM_DBINIT_* setting (one added later too) and the vault of the first SuperAdmin, but not the ask itself,
+      the identity it signs in with and the dry run.
+    #>
+    param([AllowNull()][string[]]$Names = @())
+    $keep = @((Get-PimSupportLegacyOwnerEnvName), 'PIM_DBINIT_MI_CLIENT_ID', 'PIM_DBINIT_WHATIF')
+    return @(@($Names) | Where-Object { ("$_" -like 'PIM_DBINIT_*' -or "$_" -ieq 'PIM_KeyVaultId') -and $keep -notcontains "$_" })
+}
+
+function Test-PimSupportLegacyOwnerJobKnowsOnly {
+    <#
+      PURE. SUPPORT-STEP-ONLY-1: does the database job know a start for one step only? A job of an older release does not and
+      would run every step. -JobTag = the version its image names; -Version = the release of the code that asks (which knows it).
+      Yes only when both can be read and the job is that release or newer. @{ ok; reason }.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$JobTag, [AllowNull()][AllowEmptyString()][string]$Version)
+    $rx = '^(\d+\.\d+\.\d+)(?:[.-].*)?$'
+    $jv = $null; $mv = $null
+    if ("$JobTag".Trim() -match $rx) { $jv = [version]$Matches[1] }
+    if ("$Version".Trim() -match $rx) { $mv = [version]$Matches[1] }
+    if ($null -eq $mv) { return [pscustomobject]@{ ok = $false; reason = 'the release of this updater is not known -- the database job is not started for the support step alone' } }
+    if ($null -eq $jv) { return [pscustomobject]@{ ok = $false; reason = "the release of the database job could not be read ('$("$JobTag".Trim())') -- it is not started for the support step alone" } }
+    if ($jv -lt $mv) { return [pscustomobject]@{ ok = $false; reason = "the database job runs $jv, older than this updater ($mv), and does not know a start for one step only -- it is not started" } }
+    return [pscustomobject]@{ ok = $true; reason = '' }
+}
+
+function Get-PimSupportLegacyOwnerJobAsk {
+    <# PURE. The ask on a database job's definition (its one container that carries it), '' when there is none. #>
+    param([AllowNull()][object]$Job)
+    foreach ($c in @($Job.properties.template.containers)) { foreach ($e in @($c.env)) { if ($e -and "$($e.name)" -eq (Get-PimSupportLegacyOwnerEnvName)) { return "$($e.value)" } } }
+    return ''
+}
+
+function ConvertTo-PimSupportLegacyOwnerPlainAsk {
+    <# PURE. The ask without "only" (what the job's normal start carries); '' when it names no app. #>
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    $j = $null; try { $j = "$Value" | ConvertFrom-Json } catch { $j = $null }
+    if (-not $j -or -not (Test-PimSupportLegacyOwnerAppId "$($j.appId)")) { return '' }
+    $p = [ordered]@{ appId = "$($j.appId)".Trim().ToLowerInvariant() }
+    $at = ConvertFrom-PimSupportLegacyOwnerUtc $j.askedUtc
+    if ($null -ne $at) { $p['askedUtc'] = $at.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    return (ConvertTo-Json -Compress -InputObject $p)
+}
+
+function Clear-PimSupportLegacyOwnerOnly {
+    <#
+      SUPPORT-STEP-ONLY-1: THE ONE check before the database job is started for anything else (the updater, the access cut-over,
+      setup, the support tools, the identity mover): does a start for the support step alone still stand on its settings?
+        no                       free
+        yes, no run is active    taken off (one write), READ BACK, free: the start then runs all it is for
+        yes, a run is active, or it was asked a moment ago and may be about to start: waited for (-WaitSeconds), else NOT free
+        cannot be read / written / does not read back: NOT free, with the reason
+      A caller that gets free = $false does not start the job and says why. No database job at all (404) = free.
+      -Arm { param($method, $path, $body) } (paths carry their api-version); -SetEnv (sub, rg, job, values) = the caller's own
+      writer, else the definition is written through -Arm. Returns @{ free; changed; reason }. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$SetEnv = $null, [Parameter(Mandatory)][string]$SubscriptionId,
+          [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$JobName, [int]$WaitSeconds = 0, [int]$PollSeconds = 15,
+          [scriptblock]$Sleep = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $o = [ordered]@{ free = $false; changed = $false; reason = '' }
+    if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
+    $jobRoot = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName"
+    $apiQ = 'api-version=2025-01-01'; $waited = 0
+    $what = 'a start for the support step alone stands on the database job'
+    try {
+        while ($true) {
+            $job = $null
+            try { $job = & $Arm 'GET' "$jobRoot`?$apiQ" $null }
+            catch { if ("$($_.Exception.Message)" -match '(?i)\b404\b|NotFound') { $o.free = $true; return [pscustomobject]$o }; throw }
+            if (-not $job) { $o.reason = "the settings of the database job '$JobName' could not be read"; return [pscustomobject]$o }
+            $v = Get-PimSupportLegacyOwnerJobAsk -Job $job
+            $now = $NowUtc.ToUniversalTime().AddSeconds($waited)
+            if (-not (ConvertTo-PimSupportLegacyOwnerAsk -Value $v -NowUtc $now).only) { $o.free = $true; return [pscustomobject]$o }
+            $exs = & $Arm 'GET' "$jobRoot/executions?$apiQ" $null
+            $listed = $(if ($exs -is [System.Collections.IDictionary]) { $exs.Contains('value') } else { [bool]($exs -and $exs.PSObject.Properties['value']) })
+            if (-not $listed) { $o.reason = "$what, and whether it runs could not be read"; return [pscustomobject]$o }
+            $active = @(@($exs.value) | Where-Object { $_ -and "$($_.properties.status)" -notin @('Succeeded', 'Failed', 'Stopped', 'Degraded') })
+            $at = $null; try { $at = ConvertFrom-PimSupportLegacyOwnerUtc ("$v" | ConvertFrom-Json).askedUtc } catch { $at = $null }
+            $busy = ''
+            if ($active.Count) { $busy = "$what and the job runs now ($("$($active[0].name)"))" }
+            elseif ($null -ne $at -and [Math]::Abs(($now - $at).TotalMinutes) -lt (Get-PimSupportLegacyOwnerOnlyGraceMinutes)) { $busy = "$what; it was asked a moment ago and may be about to run" }
+            if (-not $busy) { break }
+            if ($waited -ge $WaitSeconds) { $o.reason = "$busy -- try again in a few minutes"; return [pscustomobject]$o }
+            & $Sleep $PollSeconds; $waited += $PollSeconds
+        }
+        $plain = ConvertTo-PimSupportLegacyOwnerPlainAsk $v
+        try {
+            if ($SetEnv) { $vals = [ordered]@{}; $vals[(Get-PimSupportLegacyOwnerEnvName)] = $plain; [void](& $SetEnv $SubscriptionId $ResourceGroup $JobName $vals) }
+            else {
+                foreach ($c in @($job.properties.template.containers)) { foreach ($e in @($c.env)) { if ($e -and "$($e.name)" -eq (Get-PimSupportLegacyOwnerEnvName)) { $e.value = $plain } } }
+                [void](& $Arm 'PATCH' "$jobRoot`?$apiQ" @{ properties = @{ template = $job.properties.template } })
+            }
+        } catch { $o.reason = "$what and could not be taken off ($((("$($_.Exception.Message)") -split "`n")[0].Trim())) -- the next PIM Manager update takes it off"; return [pscustomobject]$o }
+        # READ BACK: gone, and the write has settled (a start right after it is refused otherwise)
+        for ($i = 0; $i -lt 12; $i++) {
+            $b = & $Arm 'GET' "$jobRoot`?$apiQ" $null
+            if ($b -and "$($b.properties.provisioningState)" -notin @('InProgress', 'Updating', 'Pending')) {
+                if ((ConvertTo-PimSupportLegacyOwnerAsk -Value (Get-PimSupportLegacyOwnerJobAsk -Job $b)).only) { break }
+                $o.free = $true; $o.changed = $true; $o.reason = 'an earlier start for the support step alone was still on the database job -- taken off, read back'
+                return [pscustomobject]$o
+            }
+            & $Sleep 5
+        }
+        $o.reason = "$what; it was taken off, but that does not read back"
+    } catch { $o.free = $false; $o.reason = "the database job's settings could not be read ($((("$($_.Exception.Message)") -split "`n")[0].Trim()))" }
+    return [pscustomobject]$o
+}
+
+function Assert-PimDbInitJobFree {
+    <#
+      SUPPORT-STEP-ONLY-1: the same check for setup and the support tools: waits up to 10 minutes for a running support step, and
+      THROWS a plain text when the job may not be started. Returns what was done ('' = nothing stood in the way).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [Parameter(Mandatory)][string]$JobName, [int]$WaitSeconds = 600, [scriptblock]$Sleep = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $f = Clear-PimSupportLegacyOwnerOnly -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $JobName -WaitSeconds $WaitSeconds -Sleep $Sleep -NowUtc $NowUtc
+    if (-not $f.free) { throw "'$JobName' was NOT started: $($f.reason)." }
+    return "$($f.reason)"
+}
+
 function Invoke-PimSupportLegacyOwnerJobRun {
     <#
       Set the database job's setting (one write, read back by the setter), start ONE execution, wait for it (bounded).
+      SUPPORT-STEP-ONLY-1: the start is for this step alone ("only"). Before anything is written the job must be on a release that
+      knows it (-JobTag, -Version); right before the start the job is read again: still that release, exactly this ask. Anything
+      else = not started and said, never a start of every step. After the run the setting is put back without "only".
       Never throws. -Arm (method, path, body); -SetEnv (sub, rg, job, values); -Start (sub, rg, job) -> @{ ok; execution; reason };
-      -Sleep (seconds). Returns @{ started; execution; status; reason }.
+      -JobTag { param($job) } the version a job's image names; -Version this updater's release; -Sleep (seconds).
+      Returns @{ started; execution; status; reason; note }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$SetEnv, [Parameter(Mandatory)][scriptblock]$Start,
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$JobName,
-          [Parameter(Mandatory)][string]$AppId, [scriptblock]$Sleep = $null, [int]$WaitSeconds = 900, [int]$PollSeconds = 20, [datetime]$NowUtc = [datetime]::UtcNow)
-    $o = [ordered]@{ started = $false; execution = ''; status = ''; reason = '' }
+          [Parameter(Mandatory)][string]$AppId, [scriptblock]$JobTag = $null, [AllowEmptyString()][string]$Version = '',
+          [scriptblock]$Sleep = $null, [int]$WaitSeconds = 900, [int]$PollSeconds = 20, [datetime]$NowUtc = [datetime]::UtcNow,
+          [switch]$TakeBack)   # NO-RIGHT-TAKEN-1: only a person's 'remove'; without it the job finishes an open restore and takes nothing
+    $o = [ordered]@{ started = $false; execution = ''; status = ''; reason = ''; note = '' }
+    $wrote = $false; $ended = $false; $plain = ''
     if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
     try {
         if (-not (Test-PimSupportLegacyOwnerAppId $AppId)) { $o.reason = 'the Support app id is not known -- nothing started'; return [pscustomobject]$o }
-        $ask = ConvertTo-Json -Compress -InputObject ([ordered]@{ appId = "$AppId".Trim().ToLowerInvariant(); askedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) })
+        $jobPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName`?api-version=2025-01-01"
+        $knows = { param($jb) $jt = ''; if ($jb -and $JobTag) { $jt = "$(& $JobTag $jb)" }; Test-PimSupportLegacyOwnerJobKnowsOnly -JobTag $jt -Version $Version }
+        $k = & $knows (& $Arm 'GET' $jobPath $null)
+        if (-not $k.ok) { $o.reason = $k.reason; return [pscustomobject]$o }
+        $askO = [ordered]@{ appId = "$AppId".Trim().ToLowerInvariant(); askedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+        $plain = ConvertTo-Json -Compress -InputObject $askO   # what stays on the job afterwards never carries a person's 'remove'
+        if ($TakeBack) { $askO['takeBack'] = [bool]$TakeBack }
+        $askO['only'] = Get-PimSupportLegacyOwnerStepId
+        $ask = ConvertTo-Json -Compress -InputObject $askO
         $vals = [ordered]@{}; $vals[(Get-PimSupportLegacyOwnerEnvName)] = $ask
+        $wrote = $true; $sw = [Diagnostics.Stopwatch]::StartNew()
         [void](& $SetEnv $SubscriptionId $ResourceGroup $JobName $vals)
+        $j2 = & $Arm 'GET' $jobPath $null
+        $k = & $knows $j2
+        if (-not $k.ok) { $o.reason = $k.reason; return [pscustomobject]$o }
+        if ((Get-PimSupportLegacyOwnerJobAsk -Job $j2) -cne $ask) { $o.reason = 'the ask for the support step alone does not read back on the database job -- nothing started'; return [pscustomobject]$o }
+        # the others wait only Get-PimSupportLegacyOwnerOnlyGraceMinutes for this start to appear, and the start itself may wait two minutes
+        if ($sw.Elapsed.TotalSeconds -gt 120) { $o.reason = 'setting the ask for the support step alone took too long -- nothing started'; return [pscustomobject]$o }
         $st = & $Start $SubscriptionId $ResourceGroup $JobName
         if (-not $st -or -not $st.ok) { $o.reason = "the database job could not be started ($("$($st.reason)"))"; return [pscustomobject]$o }
         $o.started = $true; $o.execution = "$($st.execution)"
@@ -254,10 +423,18 @@ function Invoke-PimSupportLegacyOwnerJobRun {
             & $Sleep $PollSeconds; $waited += $PollSeconds
             $ex = $null; try { $ex = & $Arm 'GET' $base $null } catch { $ex = $null }
             $s = if ($ex) { "$($ex.properties.status)" } else { '' }
-            if ($s -in @('Succeeded', 'Failed', 'Stopped', 'Degraded')) { $o.status = $s; break }
+            if ($s -in @('Succeeded', 'Failed', 'Stopped', 'Degraded')) { $o.status = $s; $ended = $true; break }
         }
         if (-not $o.status) { $o.status = "still running after $WaitSeconds s" }
     } catch { $o.reason = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() }
+    finally {
+        # put back without "only", so the job's normal start is what it was. A run that has not ended keeps it: Clear-PimSupportLegacyOwnerOnly
+        if ($wrote -and ($ended -or -not $o.started)) {
+            $back = [ordered]@{}; $back[(Get-PimSupportLegacyOwnerEnvName)] = $plain
+            try { [void](& $SetEnv $SubscriptionId $ResourceGroup $JobName $back) }
+            catch { $o.note = "the ask for the support step alone could not be taken off the database job ($((("$($_.Exception.Message)") -split "`n")[0].Trim())) -- a later update takes it off before it starts the job" }
+        } elseif ($wrote) { $o.note = 'the database job still runs -- a later update takes the ask for the support step alone off before it starts the job' }
+    }
     return [pscustomobject]$o
 }
 
@@ -330,6 +507,7 @@ function Invoke-PimSupportLegacyOwnerUpdaterStep {
                 if (-not $g.start) { $res.state = 'not-started'; & $say 'info' "the database job is not started this run: $($g.reason) -- the standing db_owner stays; the next update asks again"; break }
                 if (-not $RunJob) { $res.state = 'not-started'; & $say 'info' 'no job starter in this process -- nothing started'; break }
                 $run = & $RunJob $SupportAppId
+                if ("$($run.note)".Trim()) { & $say 'info' "$($run.note)" }
                 if (-not $run.started) { $res.state = 'not-started'; & $say 'info' "the database job was not started: $($run.reason) -- the standing db_owner stays"; break }
                 & $say 'info' "database job execution $($run.execution): $($run.status)"
                 $rec2 = & $readRec

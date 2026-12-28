@@ -14,13 +14,13 @@
        running build in that answer (Test-PimUpdateNowImageOnly, IMAGE-30MIN-1) runs the update IN THAT SLOT, and the
        update takes its image-only path (Get-PimImageOnlyUpdateDecision, PIM-UpdateLifecycle.ps1): no schema step, no
        quiesce / run gate, the Single + ONE active revision last step, the post-update heartbeat. No new job, no new schedule.
-    🔒 caj-pim-secupdate is NEVER created. Invoke-PimSecUpdateConverge (the updater's step 2e-secupdate) REMOVES one that
-       exists (none exist in the fleet; a test install may carry one from 3.1.70-3.1.72) and reads the removal back.
+    🔒 caj-pim-secupdate is NEVER created. Invoke-PimSecUpdateConverge (the updater's step 2e-secupdate) only SAYS when one from
+       3.1.70-3.1.72 is still there; it is not removed (ORDER-ONLY-ADD, owner 2026-12-27).
     Kept here because others reuse them: the Dockerfile pin helpers (the image-patch job, internal/ops/jobs).
     PS 5.1-parse-safe, no modules, no az. Tests: tests/Test-PimSecUpdate.ps1.
 
-      Get-PimSecUpdateJobName / Get-PimSecUpdateAcaApiVersion   literals (the job the converge removes)
-      Invoke-PimSecUpdateConverge       remove an existing caj-pim-secupdate, read back; NEVER creates one
+      Get-PimSecUpdateJobName / Get-PimSecUpdateAcaApiVersion   literals (the job the converge looks for)
+      Invoke-PimSecUpdateConverge       says when a caj-pim-secupdate is left; never removes or creates one
       Get-PimDockerfileBasePins         the pinned digests of one FROM image in a Dockerfile text (the image-patch job's)
       Set-PimDockerfileBasePins         move those pins to one digest (text in, text out; the image-patch job's)
 #>
@@ -46,62 +46,29 @@ function Get-PimSecUpdateField {
 
 function Invoke-PimSecUpdateConverge {
     <#
-      2026-11-27 (SEC-PATCH-PIPELINE-1 pt 8, owner via Invardia "and dont run except when needed"): caj-pim-secupdate is
-      NEVER created. When the install has one (from 3.1.70-3.1.72), it is DELETED and the delete read back (a GET that finds
-      nothing). No job = one GET, nothing else. The updater's own Contributor on the install's resource group covers the
-      delete (no new right). -Arm { param($method, $path, $body) } (path WITH api-version; a GET of an absent resource
-      returns $null or throws). NEVER throws. @{ lines; changed; warnings; state = absent|removed|failed; writes }.
-      ⛔ SUPERSEDED 2026-11-27: "create / re-write the job when enabled (3.1.72 K5: absent = ON), NOTHING when off".
-      the GET means "no job" ONLY when it returns $null or throws a 404 / NotFound; ANY other
-      error = state 'failed' + a warn line (⛔ SUPERSEDED: "a GET that throws = absent").
-      the DELETE is long-running (202) -- the read-back is polled, bounded (-ReadBackPolls x
-      -ReadBackSeconds, default 6 x 10 s, -Sleep seam), and a job whose provisioningState is Deleting counts as removed.
+      caj-pim-secupdate (3.1.70-3.1.72) is NEVER created. When the install still has one, it is only SAID: ORDER-ONLY-ADD (owner
+      2026-12-27, "no more removing of permissions as a start, only add") -- deleting the job takes its identity and that identity's rights
+      with it. One GET, never a write. SUPERSEDED: "it is DELETED and the delete read back" (2026-11-27, SEC-PATCH-PIPELINE-1 pt 8).
+      -Arm { param($method, $path, $body) } (path WITH api-version; a GET of an absent resource returns $null or throws).
+      Only $null or a 404 / NotFound is "no job"; ANY other error = state 'failed' + a warn line. NEVER throws.
+      @{ lines; changed; warnings; state = absent|kept|failed; writes (always 0) }.
     #>
-    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
-          [Parameter(Mandatory)][scriptblock]$Arm, [int]$ReadBackPolls = 6, [int]$ReadBackSeconds = 10, [scriptblock]$Sleep)
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][scriptblock]$Arm)
     $lines = New-Object System.Collections.Generic.List[object]
     $add = { param($level, $text) $lines.Add([pscustomobject]@{ id = 'secupdate'; level = $level; text = $text }) }
-    # @{ ok; job }: ok = $false is a read that failed for another reason than "not found"
-    $get = { param($p)
-        try { return @{ ok = $true; job = (& $Arm 'GET' $p $null) } }
-        catch {
-            $m = "$($_.Exception.Message)"; $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
-            if ($code -eq 404 -or $m -match '(?i)\b404\b|ResourceNotFound|NotFound') { return @{ ok = $true; job = $null } }
-            return @{ ok = $false; job = $null; error = (($m -split "`n")[0]) }
-        } }
-    $state = 'failed'; $writes = 0
-    $jn = Get-PimSecUpdateJobName
-    try {
-        $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$jn`?api-version=$(Get-PimSecUpdateAcaApiVersion)"
-        $g = & $get $path
-        if (-not $g.ok) { $state = 'failed'; & $add 'warn' "secupdate: $jn could not be read ($($g.error)) -- nothing removed; the next run retries" }
-        elseif (-not $g.job) { $state = 'absent'; & $add 'info' "secupdate: no $jn on this install (security images come through the updater's 15-minute check)" }
-        else {
-            try { $writes++; [void](& $Arm 'DELETE' $path $null) }
-            catch { & $add 'warn' "secupdate: $jn NOT removed: $((("$($_.Exception.Message)") -split "`n")[0]) -- the next run retries"; $state = 'failed' }
-            if ($writes -and -not @($lines | Where-Object { $_.level -eq 'warn' }).Count) {
-                $gone = $false; $deleting = $false; $lastErr = ''
-                $n = [Math]::Max(1, $ReadBackPolls)
-                for ($i = 1; $i -le $n -and -not $gone; $i++) {
-                    $b = & $get $path
-                    if ($b.ok -and -not $b.job) { $gone = $true; break }
-                    if ($b.ok -and "$($b.job.properties.provisioningState)" -match '^(?i)Deleting$') { $gone = $true; $deleting = $true; break }
-                    if (-not $b.ok) { $lastErr = "$($b.error)" }
-                    if ($i -lt $n) { if ($Sleep) { & $Sleep $ReadBackSeconds } else { Start-Sleep -Seconds $ReadBackSeconds } }
-                }
-                if ($gone) { $state = 'removed'; & $add 'changed' "secupdate: $jn removed (read back: $(if ($deleting) { 'Deleting' } else { 'gone' })) -- security images come through the updater's 15-minute check" }
-                else { $state = 'failed'; & $add 'warn' "secupdate: $jn delete sent but the job still reads back after $n read(s)$(if ($lastErr) { " (last read: $lastErr)" }) -- the next run retries" }
-            }
-        }
-    } catch { $state = 'failed'; & $add 'warn' "secupdate: converge stopped: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    $state = 'failed'; $jn = Get-PimSecUpdateJobName; $job = $null; $err = ''
+    try { $job = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$jn`?api-version=$(Get-PimSecUpdateAcaApiVersion)" $null }
+    catch {
+        $m = "$($_.Exception.Message)"; $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
+        if ($code -ne 404 -and $m -notmatch '(?i)\b404\b|ResourceNotFound|NotFound') { $err = ($m -split "`n")[0] }
+    }
+    if ($err) { & $add 'warn' "secupdate: $jn could not be read ($err) -- nothing changed; the next run reads again" }
+    elseif (-not $job) { $state = 'absent'; & $add 'info' "secupdate: no $jn on this install (security images come through the updater's 15-minute check)" }
+    else { $state = 'kept'; & $add 'note' "secupdate: $jn is left from an earlier version and is not used any more; it stays (PIM removes nothing by itself)" }
     $arr = @($lines.ToArray())
-    return [pscustomobject]@{ lines = $arr; changed = @($arr | Where-Object { $_.level -eq 'changed' }).Count; warnings = @($arr | Where-Object { $_.level -eq 'warn' }).Count
-                              state = $state; writes = $writes }
+    return [pscustomobject]@{ lines = $arr; changed = 0; warnings = @($arr | Where-Object { $_.level -eq 'warn' }).Count; state = $state; writes = 0 }
 }
 
-# ---------------------------------------------------------------------------------------------------------------------
-# THE DOCKERFILE PINS (used by the image-patch job, internal/ops/jobs)
-# ---------------------------------------------------------------------------------------------------------------------
 function Get-PimDockerfileBasePins {
     <# PURE. The distinct sha256 pins of 'FROM <From>@sha256:...' lines (default: Microsoft's sdk:10.0-noble). #>
     param([AllowEmptyString()][string]$Text, [string]$From = (Get-PimSecUpdateBaseImage).from)

@@ -312,12 +312,31 @@ function Invoke-PimShoSubmit {
 }
 
 # ------------------------------------------------------------------------------------------------- the updater's side
+function Get-PimShoHttpError {
+    <#
+      PURE. A failed vault call's own answer from "<METHOD> <address> -> HTTP <status> : <code> -- <text>" (Invoke-PimRest):
+      @{ status; code }, 0 / '' when the message has no such answer. The address in front is never looked at.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Message)
+    $m = "$Message" -replace '(?s)^\s*(GET|PUT|PATCH|POST|DELETE)\s+\S+\s+->\s+', ''
+    if ($m -match '(?s)^\s*HTTP\s+(\d{3})\s*:\s*([A-Za-z]*)') { return @{ status = [int]$Matches[1]; code = "$($Matches[2])" } }
+    return @{ status = 0; code = '' }
+}
+function Test-PimShoForbidden {
+    <# PURE. Did the vault refuse the call (403)? Judged on the answer; a message without one is judged on its words. #>
+    param([AllowEmptyString()][AllowNull()][string]$Message)
+    $e = Get-PimShoHttpError -Message $Message
+    if ($e.status) { return ($e.status -eq 403) }
+    if ("$Message" -match '(?i)^\s*(GET|PUT|PATCH|POST|DELETE)\s+\S+\s+->') { return $false }
+    return [bool]("$Message" -match '(?i)\b403\b|Forbidden')
+}
+
 function Invoke-PimShoKvGet {
-    <# A Key Vault GET through the seam; 404 / NotFound -> $null. Any other error throws. #>
+    <# A Key Vault GET through the seam; HTTP 404 with the vault's own SecretNotFound -> $null. Any other error throws. #>
     param([Parameter(Mandatory)][scriptblock]$Kv, [Parameter(Mandatory)][string]$Url)
     $res = $null; $err = $null
     try { $res = & $Kv 'GET' $Url $null } catch { $err = $_ }
-    if ($err) { if ("$($err.Exception.Message)" -match '(?i)\b404\b|NotFound|SecretNotFound') { $res = $null } else { throw $err } }
+    if ($err) { $he = Get-PimShoHttpError -Message "$($err.Exception.Message)"; if ($he.status -eq 404 -and $he.code -ceq 'SecretNotFound') { $res = $null } else { throw $err } }
     return $res
 }
 
@@ -332,7 +351,8 @@ function Invoke-PimShoUpdaterStep {
         ok       the key is published, nothing was waiting
         written  a hand-over was written into the vault and read back; the blob was removed
         refused  a blob was refused (tampered, foreign key, other vault, wrong kind / target) and removed; the old secret kept
-        failed   the write or its read-back failed; the old secret kept (put back), the blob KEPT for the next run
+        failed   the write or its read-back failed; the old secret kept (put back), the blob KEPT for the next run. Also: the key
+                 is published but its secret is not in the vault (no new key is made, the blob is kept)
         missing  the updater may not use the vault's secrets (no Key Vault Secrets Officer): the Support app grants it once
         unknown  not read
     #>
@@ -350,7 +370,7 @@ function Invoke-PimShoUpdaterStep {
         try { $cur = Invoke-PimShoKvGet -Kv $Kv -Url $keyUrl }
         catch {
             $m = "$($_.Exception.Message)"
-            if ($m -match '(?i)\b403\b|Forbidden') {
+            if (Test-PimShoForbidden -Message $m) {
                 $out.state = 'missing'; $out.how = 'support-app'
                 $out.detail = "the updater may not use the secrets of $VaultName (Key Vault Secrets Officer is missing) -- the Support app grants it once$(if ($GrantCommand) { ": $GrantCommand" }); a waiting hand-over stays sealed until then"
                 & $say 'warn' $out.detail; return $out
@@ -363,6 +383,24 @@ function Invoke-PimShoUpdaterStep {
         if ($cur -and -not $isPlaceholder -and "$(Get-PimShoField $cur 'value')".Trim()) {
             $priv = "$(Get-PimShoField $cur 'value')"
         } else {
+            # UNREAD-IS-NOT-NONE-1: a key already published for this vault may have a value sealed to it. Its secret is not there =
+            # no new key by itself; the waiting value stays. A placeholder is the order to make one.
+            if (-not $isPlaceholder) {
+                $had = $null; $hadRaw = & $GetSetting (Get-PimShoPublicKeySetting)
+                if ("$hadRaw".Trim()) { try { $had = "$hadRaw" | ConvertFrom-Json } catch { $had = $null } }
+                if ($had -and "$(Get-PimShoField $had 'publicKey')".Trim() -and "$(Get-PimShoField $had 'vault')".Trim() -ieq $VaultName) {
+                    $out.state = 'failed'
+                    $out.detail = "the hand-over key (secret $(Get-PimShoKeySecretName)) is not in $VaultName, but its public part is already published. No new key was made and a waiting hand-over is kept. Restore the secret in Key Vault under 'Manage deleted secrets'; the next run then continues. If it cannot be restored, ask Invardia support"
+                    & $say 'warn' $out.detail
+                    # something waits: the page shows the reason beside it (names only)
+                    $wait = $null; $waitRaw = & $GetSetting (Get-PimShoPendingSetting); if ("$waitRaw".Trim()) { try { $wait = "$waitRaw" | ConvertFrom-Json } catch { $wait = $null } }
+                    if ($wait) {
+                        $out.result = [ordered]@{ state = 'failed'; kind = "$(Get-PimShoField $wait 'kind')"; vault = $VaultName; secret = "$(Get-PimShoField $wait 'secret')"; keyId = "$(Get-PimShoField $had 'keyId')"; utc = $NowUtc; detail = $out.detail; engineCanRead = $null }
+                        & $SetSetting (Get-PimShoResultSetting) (ConvertTo-Json -Compress -InputObject $out.result)
+                    }
+                    return $out
+                }
+            }
             # SECRETS-WRITE: the key goes only into this installation's own vault, under its one declared name
             $kg = Test-PimSecretWriteTarget -Purpose 'handover-key' -VaultName $VaultUri -OwnVaultName $VaultName -SecretName (Get-PimShoKeySecretName)
             if (-not $kg.ok) { $out.detail = "the hand-over key was not written: $($kg.reason)"; & $say 'warn' $out.detail; return $out }
@@ -551,7 +589,7 @@ function Invoke-PimShoRelayNameMove {
         try { $old = Invoke-PimShoKvGet -Kv $Kv -Url $oldUrl }
         catch {
             $m = "$($_.Exception.Message)"
-            & $end 'failed' $(if ($m -match '(?i)\b403\b|Forbidden') { 'the updater may not read the secret the relay record names (Key Vault Secrets Officer at the vault is missing -- the Support app grants it once) -- nothing changed' } else { 'the secret the relay record names was not read -- nothing changed' }) 'warn' $m
+            & $end 'failed' $(if (Test-PimShoForbidden -Message $m) { 'the updater may not read the secret the relay record names (Key Vault Secrets Officer at the vault is missing -- the Support app grants it once) -- nothing changed' } else { 'the secret the relay record names was not read -- nothing changed' }) 'warn' $m
             return $out
         }
         if ($null -eq $old) { & $end 'not-needed' 'the secret the relay record names is not in this installation''s own vault -- nothing to move (a SuperAdmin sets the relay password with Set relay password)' 'info'; return $out }

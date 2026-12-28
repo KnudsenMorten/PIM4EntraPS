@@ -396,7 +396,7 @@ function Get-PimPermissionHealth {
     )
 
     $requiredAll = @(Get-PimRequiredGraphCapabilities -FeatureOn $FeatureOn)
-    # a feature right whose feature is OFF is not asked for; held, it is an extra right (featureOffHeld) -- never removed
+    # a feature right whose feature is OFF is not asked for (held: featureOffHeld)
     $notNeeded = @($requiredAll | Where-Object { "$($_.tier)" -eq 'not-needed' })
     $required = @($requiredAll | Where-Object { "$($_.tier)" -ne 'not-needed' })
     if ($AccessPackageDefinedCount -gt 0 -and (Get-Command Get-PimAccessPackageRightDemand -ErrorAction SilentlyContinue)) { $required = @($required + @(Get-PimAccessPackageRightDemand -DefinedCount $AccessPackageDefinedCount)) }
@@ -545,12 +545,9 @@ function Get-PimPermissionHealth {
     }
 
     $shape = { param($x) [pscustomobject]@{ role = $x.role; capability = $x.capability; tier = "$($x.tier)"; connector = "$($x.connector)" } }
-    # PERMISSIONS-FEATURE-GRANTS-1: feature rights HELD while their feature is off -- reported, never removed
+    # PERMISSIONS-FEATURE-GRANTS-1: feature rights held while their feature is off (data only: every setup gives them)
     $featureOffHeld = @($notNeeded | Where-Object { $have.ContainsKey("$($_.role)") } | ForEach-Object {
         [pscustomobject]@{ role = "$($_.role)"; featureKey = "$($_.featureKey)"; note = (Get-PimGraphFeatureOffHeldText) } })
-    if ($featureOffHeld.Count) {
-        $detail += "  Extra right(s) -- $(Get-PimGraphFeatureOffHeldText): " + (@($featureOffHeld | ForEach-Object { "$($_.role) (feature $($_.featureKey) off)" }) -join ', ') + ". PIM keeps them (rights are never removed here)."
-    }
     [pscustomobject]@{
         featureOffHeld = @($featureOffHeld)
         ok = $ok; severity = $severity; indeterminate = $false
@@ -575,4 +572,27 @@ function Get-PimPermissionHealth {
         headline = $headline
         detail = $detail
     }
+}
+
+function Get-PimFeatureRightsNotice {
+    <#
+      PURE. What the page says the moment a person switches features ON: which right each one still needs and what gives it.
+      '' = nothing to say. -Keys the features switched on; -Snapshot pim.Settings 'PermissionSnapshot'; -PowerBiReady the stored
+      Power BI check ($true / $false / $null = never checked). A state that is not known is said as not known, never as missing.
+      Azure delegation has no switch: its own page checks the scopes.
+    #>
+    param([string[]]$Keys = @(), [AllowNull()][object]$Snapshot = $null, [AllowNull()][object]$PowerBiReady = $null)
+    $say = @()
+    if ($Keys -contains 'connectors.workload') {
+        $want = [ordered]@{ 'DeviceManagementRBAC.ReadWrite.All' = 'Intune'; 'RoleManagement.ReadWrite.Defender' = 'Defender' }
+        $s = $Snapshot; if ($s -is [string]) { try { $s = $s | ConvertFrom-Json } catch { $s = $null } }
+        $where = 'Home > Verify permissions shows the command that gives it; a Privileged Role Administrator runs it.'
+        if (-not $s -or $s.readable -ne $true -or $null -eq $s.granted) { $say += "Intune and Defender: not known yet whether the engine has the two rights this needs ($(@($want.Keys) -join ', ')). $where" }
+        else { foreach ($r in @($want.Keys)) { if (@($s.granted) -notcontains $r) { $say += "$($want[$r]): the engine does not have the Microsoft Graph right $r yet, so $($want[$r]) roles are left out until it has. $where" } } }
+    }
+    if ($Keys -contains 'connectors.powerbi' -and $PowerBiReady -ne $true) { $say += "Power BI: the engine needs the Microsoft Entra role Fabric Administrator$(if ($null -eq $PowerBiReady) { ' (not checked yet)' }). Initialize-PimWorkloadPrereqs.ps1 -Workload PowerBI -GrantFabricAdministrator gives it." }
+    if ($Keys -contains 'ai.chat')    { $say += 'AI chat: the web app needs the role Cognitive Services OpenAI User on your Azure OpenAI resource. An owner of that resource gives it in the Azure portal.' }
+    if ($Keys -contains 'rfa.portal') { $say += 'Request portal: the engine and the portal need the role Storage Table Data Contributor on the portal''s storage account. The installation of the portal gives both.' }
+    if ($Keys -contains 'hybrid.ad')  { $say += 'Hybrid worker: the worker''s own identity needs its rights. The rights step of the hybrid worker setup gives them.' }
+    return ($say -join ' ')
 }

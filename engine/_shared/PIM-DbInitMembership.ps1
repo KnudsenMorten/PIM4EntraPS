@@ -699,6 +699,126 @@ function Invoke-PimDbInitMembershipReport {
     return [pscustomobject]$o
 }
 
+function Format-PimDbInitName {
+    <# PURE. A name from Microsoft Entra as it is printed: on one line, no control or direction characters, at most -Max long. #>
+    param([AllowNull()][AllowEmptyString()][string]$Name, [int]$Max = 120)
+    $n = ("$Name" -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+', ' ' -replace '\s{2,}', ' ').Trim()
+    if ($n.Length -gt $Max) { $n = $n.Substring(0, $Max - 3).TrimEnd() + '...' }
+    return $n
+}
+
+function Invoke-PimSqlAdminGroupPeopleReport {
+    <#
+      READ ONLY -- SQL-ADMIN-GROUP-REUSED-1 at an update: who, besides PIM's own identities, is a member or an owner of the SQL
+      admin group. A member has full access to PIM's database; an owner can add themselves. It only names them: nothing is written.
+        -KnownIds   object ids known to be PIM's own; the identities of the installation's own apps, jobs and identities are read here and added
+        -OwnNames   the installation's own names (Get-PimInstallOwnNames). Another app, job or identity in the resource group is not PIM's
+                    own, whoever made it. Of an own app or job: its own identity, and the attached ones named id-pim-*. No names = "not known"
+        -ProofId    an identity that was read as a member in this run: a member list that does not show it is not complete.
+                    Without one nothing proves that the lists are complete, so the answer is "not known"
+      A read that fails, or a list that is not complete, is "not known", never "nobody".
+      Returns @{ state = ok | found | unknown; people; warnings; lines; complete; mark }. complete = both lists were read whole;
+      mark = one value for exactly these people in these roles in this group (no names). Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$ResourceGroupId,
+          [Parameter(Mandatory)][string]$GroupId, [string]$GroupName = '', [AllowEmptyCollection()][string[]]$KnownIds = @(), [string]$ProofId = '',
+          [AllowEmptyCollection()][string[]]$OwnNames = @())
+    $o = @{ state = 'unknown'; people = @(); warnings = 0; lines = @(); complete = $false; mark = '' }
+    $lines = [System.Collections.Generic.List[object]]::new()
+    $gn = $(if ("$GroupName".Trim()) { "'$(Format-PimDbInitName $GroupName)'" } else { $GroupId })
+    $add = { param($level, $text) $lines.Add([pscustomobject]@{ id = 'sql-admin-people'; level = $level; text = "SQL admin group: $text" }) }
+    $all = {
+        param([scriptblock]$Get, [string]$Path)
+        $next = $Path; $guard = 0
+        while ($next) {
+            $guard++; if ($guard -gt 50) { throw 'the list does not end' }
+            $page = & $Get 'GET' $next $null
+            $has = if ($page -is [System.Collections.IDictionary]) { $page.Contains('value') } else { [bool]($null -ne $page -and $page.PSObject.Properties['value']) }
+            if (-not $has) { throw 'the answer holds no list' }
+            @($page.value) | Where-Object { $_ }
+            $next = "$(Get-PimDbInitObjField $page '@odata.nextLink')".Trim(); if (-not $next) { $next = "$(Get-PimDbInitObjField $page 'nextLink')".Trim() }
+        }
+    }
+    try {
+        $known = @{}; $people = [ordered]@{}; $listed = @{}; $not = [System.Collections.Generic.List[string]]::new()
+        foreach ($k in @($KnownIds)) { if ("$k".Trim()) { $known["$k".Trim().ToLowerInvariant()] = $true } }
+        try {
+            $rgp = "$ResourceGroupId".TrimEnd('/')
+            if (-not @($OwnNames | Where-Object { "$_".Trim() }).Count) { throw "the installation's own names were not given" }
+            foreach ($u in @(& $all $Arm "$rgp/providers/Microsoft.ManagedIdentity/userAssignedIdentities?api-version=2023-01-31")) {
+                if (Test-PimInstallOwnName -Name "$(Get-PimDbInitObjField $u 'name')" -Own $OwnNames) { $known["$(Get-PimDbInitObjField (Get-PimDbInitObjField $u 'properties') 'principalId')".Trim().ToLowerInvariant()] = $true }
+            }
+            foreach ($t in 'jobs', 'containerApps') {
+                foreach ($u in @(& $all $Arm "$rgp/providers/Microsoft.App/$t`?api-version=2025-01-01")) {
+                    if (-not (Test-PimInstallOwnName -Name "$(Get-PimDbInitObjField $u 'name')" -Own $OwnNames)) { continue }
+                    $uid = Get-PimDbInitObjField $u 'identity'
+                    $known["$(Get-PimDbInitObjField $uid 'principalId')".Trim().ToLowerInvariant()] = $true
+                    $ua = Get-PimDbInitObjField $uid 'userAssignedIdentities'
+                    $uaIds = $(if ($ua -is [System.Collections.IDictionary]) { @($ua.Keys) } elseif ($null -ne $ua) { @($ua.PSObject.Properties | ForEach-Object { $_.Name }) } else { @() })
+                    foreach ($x in $uaIds) { if (("$x" -split '/')[-1] -match '^(?i)id-pim-') { $known["$(Get-PimDbInitObjField (Get-PimDbInitObjField $ua $x) 'principalId')".Trim().ToLowerInvariant()] = $true } }
+                }
+            }
+        } catch { & $add 'warn' "who besides PIM is a member or an owner of $gn is not known: PIM's own identities could not be read ($(Get-PimDbInitGraphError $_))"; $o.lines = @($lines.ToArray()); return $o }
+        foreach ($side in 'members', 'owners') {
+            try {
+                foreach ($kind in @(@('/microsoft.graph.servicePrincipal', 'id,displayName', 'an application'), @('/microsoft.graph.user', 'id,displayName,userPrincipalName', ''), @('/microsoft.graph.group', 'id,displayName', 'a group: everyone in it'), @('', 'id', ''))) {
+                    if ($side -eq 'owners' -and $kind[0] -match 'group$') { continue }   # a group never owns a group
+                    foreach ($x in @(& $all $Graph ("/groups/$GroupId/$side$($kind[0])" + '?$select=' + $kind[1] + '&$top=999'))) {
+                        $id = "$(Get-PimDbInitObjField $x 'id')".Trim().ToLowerInvariant(); if (-not $id) { continue }
+                        if ($side -eq 'members') { $listed[$id] = $true }
+                        if ($known.ContainsKey($id)) { continue }
+                        if (-not $people.Contains($id)) {
+                            $nm = Format-PimDbInitName "$(Get-PimDbInitObjField $x 'displayName')"
+                            $people[$id] = @{ name = $(if ($nm) { "$nm ($(@(@((Format-PimDbInitName "$(Get-PimDbInitObjField $x 'userPrincipalName')"), $kind[2], $id) | Where-Object { $_ }) -join ', '))" } else { "$id (its name could not be read)" }); members = $false; owners = $false }
+                        }
+                        $people[$id][$side] = $true
+                    }
+                }
+            } catch { $not.Add("the $side ($(Get-PimDbInitGraphError $_))") }
+        }
+        $proof = "$ProofId".Trim().ToLowerInvariant()
+        if (-not $not.Count -and -not $proof) { $not.Add('the members and the owners (it could not be checked that the updater sees all of them)') }
+        elseif (-not $not.Count -and -not $listed.ContainsKey($proof)) { $not.Add('the members and the owners (the list does not show all of them to the updater)') }
+        $o.people = @($people.Keys | ForEach-Object { $p = $people[$_]; "$($p.name), $(if ($p.members -and $p.owners) { 'a member and an owner' } elseif ($p.owners) { 'an owner' } else { 'a member' })" })
+        $o.complete = (-not $not.Count)
+        if ($o.people.Count) {
+            $o.state = 'found'; $o.warnings = 1
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $o.mark = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((@("$GroupId".ToLowerInvariant()) + @($people.Keys | Sort-Object | ForEach-Object { "$_|$([bool]$people[$_].members)|$([bool]$people[$_].owners)" })) -join "`n"))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+            & $add 'warn' "$gn has $(if ($o.people.Count -eq 1) { 'a member or owner that is' } else { "$($o.people.Count) members or owners that are" }) not one of PIM's own identities: $($o.people -join '; '). A member has full access to PIM's database, and an owner can add themselves to the group. Check who they are, and whether they should have full access to PIM's database. Take those that are not right out of the group in Microsoft Entra, as member and as owner. Nobody was removed."
+        }
+        if ($not.Count) { & $add 'warn' "not known for ${gn}: $($not.ToArray() -join '; '). Nobody can say who else is a member or an owner." }
+        elseif (-not $o.people.Count) { $o.state = 'ok'; & $add 'info' "every member and owner of $gn is one of PIM's own identities" }
+    } catch { & $add 'warn' "who besides PIM is a member or an owner of $gn is not known ($(Get-PimDbInitGraphError $_))" }
+    $o.lines = @($lines.ToArray())
+    return $o
+}
+
+function Get-PimSqlAdminPeopleSaidSetting { <# PURE. The pim.Settings name of the finding that was last said in full. #> return 'SqlAdminPeopleSaid' }
+
+function Get-PimSqlAdminPeopleLines {
+    <#
+      PURE. Which lines the update prints for -Report (Invoke-PimSqlAdminGroupPeopleReport): in full once for every change, after that
+      one short line. -Stored = the setting as read ($null = none, or it could not be read: in full).
+      Short only when both lists were read whole and the same people in the same roles were said before. "Not known" is always said in full.
+      Returns @{ lines; save }: save = the JSON to store, '' = nothing to store. The finding stays counted (-Report.warnings).
+    #>
+    param([Parameter(Mandatory)]$Report, [AllowNull()]$Stored = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $r = @{ lines = @($Report.lines); save = '' }
+    if (-not $Report.complete) { return $r }
+    $was = Get-PimDbInitStoredProof $Stored
+    $wasMark = "$(Get-PimDbInitObjField $was 'mark')".Trim(); $since = Get-PimDbInitObjField $was 'since'
+    if ($since -is [datetime]) { $since = $since.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+    if ($Report.state -ne 'found' -or -not "$($Report.mark)") { if ($wasMark) { $r.save = '{"mark":"","since":""}' }; return $r }
+    if ($wasMark -ceq "$($Report.mark)" -and "$since" -match '^\d{4}-\d{2}-\d{2}$') {
+        $n = @($Report.people).Count
+        $r.lines = @([pscustomobject]@{ id = 'sql-admin-people'; level = 'warn'; text = "SQL admin group: unchanged since ${since}: $n $(if ($n -eq 1) { 'member or owner is' } else { 'members or owners are' }) not one of PIM's own identities" })
+        return $r
+    }
+    $r.save = (@{ mark = "$($Report.mark)"; since = $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress)
+    return $r
+}
+
 function Invoke-PimDbInitMembershipGate {
     <#
       READ ONLY, for the moment BEFORE a job that runs as the database job's identity is started (the support consent job is a

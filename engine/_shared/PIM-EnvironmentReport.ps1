@@ -1001,7 +1001,7 @@ function Get-PimEnvironmentReport {
             'directoryRole' { "Remove the directory role $($p.permission) from $($p.identity) (Entra admin center > Roles and administrators): PIM needs no directory role" }
             # OPEN-01 (framework SECAUDIT-1a): the Support app's earlier standing grant is taken back by the owner-approved step
             'sql' { if ($p.identityRole -eq 'support') { "Invardia support takes this earlier grant back in the owner-approved step that ends the standing access; the Support app keeps its read-only user (pim_support_read)" }
-                    else { "ALTER ROLE [$($p.permission)] DROP MEMBER [<database user of $($p.identity)>] -- or re-run tools/setup/Initialize-PimTenantStore.ps1, which takes db_owner back" } }
+                    else { "ALTER ROLE [$($p.permission)] DROP MEMBER [<database user of $($p.identity)>], or record why it is kept: setup and updates never take a right away" } }
             default { "Remove the $($p.permission) assignment$where from $($p.identity) (Azure portal > Access control (IAM)), or record why it is kept" }
         }
         & $addF $sev 'permissions' "$($p.identity): extra $($p.area) permission $($p.permission)$where" "$($p.why)" $fix

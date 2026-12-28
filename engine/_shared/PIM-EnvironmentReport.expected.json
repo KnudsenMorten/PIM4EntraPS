@@ -41,8 +41,8 @@
         { "permission": "AccessReview.ReadWrite.All", "why": "Create the group access reviews" },
         { "permission": "AppRoleAssignment.ReadWrite.All", "why": "Enterprise-application role delegations" },
         { "permission": "Application.Read.All", "why": "Read the target application of an enterprise-application role" },
-        { "permission": "RoleManagement.ReadWrite.Defender", "required": false, "why": "Defender XDR role delegations -- granted only while the workload connectors feature (Intune + Defender XDR) is on" },
-        { "permission": "DeviceManagementRBAC.ReadWrite.All", "required": false, "why": "Intune role and scope-tag delegations -- granted only while the workload connectors feature (Intune + Defender XDR) is on" },
+        { "permission": "RoleManagement.ReadWrite.Defender", "required": false, "why": "Defender XDR role delegations -- does nothing until the workload connectors feature (Intune + Defender XDR) is on; may be refused" },
+        { "permission": "DeviceManagementRBAC.ReadWrite.All", "required": false, "why": "Intune role and scope-tag delegations -- does nothing until the workload connectors feature (Intune + Defender XDR) is on; may be refused" },
         { "permission": "PrivilegedAccess-CustomExt.Read.All", "required": false, "why": "Reads Microsoft's PIM custom extensions for the Policy templates page (read only) -- optional: without it only that list says it was not read" }
       ],
       "graphForbidden": [ { "permission": "Mail.Send", "why": "Tenant-wide Mail.Send could send as ANY mailbox; sending is scoped to one mailbox with Exchange RBAC for Applications" } ],

@@ -15,8 +15,8 @@
       5. with -ClientAppId: gives that one application the role in Entra ID (an Entra admin consent for that app)
 
     It does NOT let any application in by itself. After this, a SuperAdmin lists the application in PIM Manager
-    (Settings > API applications) with the role it gets there -- Reader or Admin -- and a second SuperAdmin approves that
-    change. Until then every call from it is refused.
+    (Settings > API applications) with the role it gets there -- Reader or Admin (with "A second person must approve" on,
+    another SuperAdmin approves that change). Until then every call from it is refused.
 
     API applications are a PIM Manager Pro feature: without a Pro licence the Manager refuses every application call and
     the API applications list. This script still plans (and applies) the preparation either way, and its plan says so.
@@ -237,6 +237,6 @@ $after = Get-PimManagerApiAuthPlan -App $app2 -Auth $(if ($a2) { $a2.properties 
 if ($after.steps.Count) { throw "read-back: still $($after.reason)" }
 $hard2 = Get-PimManagerApiHardeningPlan -App $app2 -ServicePrincipal (Get-PimGraphServicePrincipal -Id $appId)
 if (@($hard2.steps).Count) { throw "read-back: hardening still to do: $(@($hard2.steps) -join ', ')" }
-Write-Host "==> done. Next: a SuperAdmin lists the application in PIM Manager (Settings > API applications) and a second SuperAdmin approves it." -ForegroundColor Green
+Write-Host "==> done. Next: a SuperAdmin lists the application in PIM Manager (Settings > API applications)." -ForegroundColor Green
 Write-Host ''; Write-Host (Get-PimManagerApiTokenExample -TenantId $TenantId -ApiAppId $appId) -ForegroundColor DarkGray
 return $after

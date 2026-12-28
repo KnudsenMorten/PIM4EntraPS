@@ -32,8 +32,7 @@ param(
     [Parameter(Mandatory)][string]$EngineAppId,
     # PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1): the feature catalog keys that are ON. With no
     # -Permissions, a FEATURE right of the engine set (engine\_shared\PIM-GraphFeatureRights.ps1, e.g. connectors.workload) is
-    # granted only when its key is here; else [SKIP] "feature <key> off". A held one with its feature off is reported
-    # ("granted, feature off - not needed") and NEVER removed -- this script only adds.
+    # given too, feature on or off; a refused one is [SKIP] and the run goes on. This script only adds.
     [string[]]$EnabledFeatures = @(),
     # 🔒 'Mail.Send' IS DELIBERATELY ABSENT (operator, 2026-08-12). Granting it here re-broke the
     # mail scoping every time this script ran. Measured in a test tenant, both directions, with a real
@@ -88,18 +87,17 @@ $existing = @(Invoke-PimGraph -All -Path "/servicePrincipals/$spid/appRoleAssign
 $haveIds  = @($existing | Where-Object { $_.resourceId -eq $graphSpId } | ForEach-Object { $_.appRoleId })
 
 # PERMISSIONS-FEATURE-GRANTS-1: the report words are the declared list's -- [OK] held, [GRANTED] added and read back, [FAIL] not
-# added, [SKIP] feature off. Only when the ENGINE set is granted (no -Permissions): an explicit -Permissions list is a named grant.
+# added, [SKIP] refused and not required. Only when the ENGINE set is granted (no -Permissions): an explicit -Permissions list is a named grant.
 $skipped = 0
 if (-not $PSBoundParameters.ContainsKey('Permissions') -or -not @($PSBoundParameters['Permissions']).Count) {
     $plan = @(Get-PimGraphRoleGrantPlan -Roles $engineMap -EnabledFeatures @($EnabledFeatures) -HeldIds @($haveIds))
-    foreach ($s in @($plan | Where-Object { $_.action -in @('skip', 'extra') })) { Write-Host "  $($s.line)" -ForegroundColor Yellow; $skipped++ }
-    $Permissions = @($plan | Where-Object { $_.action -in @('present', 'grant') } | ForEach-Object { $_.role })
+    $Permissions = @($plan | ForEach-Object { $_.role })
 }
 $granted = 0; $already = 0; $failed = 0; $invalid = 0
 $postedOk = @()
 # Self-review 3.1.103 point 15: an OPTIONAL right (Get-PimGraphOptionalReadRights) that Graph's service principal does not offer --
 # its name or its id not found -- is skipped with ONE plain line and never fails this run; required rights fail as before.
-$optional = @(Get-PimGraphOptionalRoleNames)
+$optional = @(@(Get-PimGraphOptionalRoleNames) + @((Get-PimGraphFeatureRights).Keys))
 foreach ($p in $Permissions) {
     $rid = $roleByValue[$p]
     if ($optional -contains $p -and (-not $rid -or ($engineMap.ContainsKey($p) -and "$($engineMap[$p])" -ne "$rid"))) { Write-Host "  $(Get-PimGraphOptionalSkipLine -Name $p)" -ForegroundColor Yellow; $skipped++; continue }

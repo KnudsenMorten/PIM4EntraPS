@@ -21,6 +21,13 @@
 #>
 Set-StrictMode -Off
 
+# the one list of standard names. Not there or not readable: only a name no standard name can look like is taken for an old one.
+if (-not (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue)) {
+    try {
+        . (Join-Path $PSScriptRoot 'PIM-StandardNames.ps1')
+    } catch { Write-Verbose "the list of standard names is not loaded: $($_.Exception.Message)" }
+}
+
 function Get-PimInstallNameDefaults {
     # PURE. Today's names -- the names every existing install runs with. A literal table in a FUNCTION (the child-scope
     # trap: a $script: table is $null when a caller dot-sources this from another scope).
@@ -427,13 +434,18 @@ function Get-PimSqlSetupIdentityName { return 'id-pim-sqlsetup' }
 
 function Get-PimStandardIdentityNames {
     <#
-      PURE. LITERAL. Every standard id-pim-<role> identity name PIM knows (framework naming-standard.json, pim-manager block),
-      plus the names PIM itself uses for a role today (id-pim-mcp, the docs role's earlier id-pim-asbuilt) -- none of these is
-      ever an install's pull or SQL setup identity by pattern.
+      PURE. Every standard id-pim-<role> identity name (PIM-StandardNames.ps1), plus names that are not the standard's but are never an
+      install's pull or SQL setup identity either: id-pim-mcp, the docs role's earlier id-pim-asbuilt, the hybrid worker's role word.
+      Without the list: those and the two names this file itself needs (Test-PimStandardNamesKnown says which it is).
     #>
-    return @('id-pim-engine', 'id-pim-web', 'id-pim-updater', 'id-pim-mcp', 'id-pim-dbinit', 'id-pim-docs', 'id-pim-asbuilt',
-             'id-pim-publish', 'id-pim-downlink', 'id-pim-requests', 'id-pim-events', 'id-pim-image-patch', 'id-pim-hybrid-worker',
-             'id-pim-pull', 'id-pim-sqlsetup')
+    $std = @(); if (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue) { try { $std = @(Get-PimStandardNameTable | ForEach-Object { "$($_.identity)".Trim() } | Where-Object { $_ }) } catch { $std = @() } }
+    return @(@($std) + @('id-pim-mcp', 'id-pim-asbuilt', 'id-pim-hybrid-worker', (Get-PimPullIdentityName), (Get-PimSqlSetupIdentityName)) | Select-Object -Unique)
+}
+
+function Test-PimStandardNamesKnown {
+    <# PURE. Is the list of standard names loaded and not empty? Never throws. #>
+    if (-not (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue)) { return $false }
+    try { return [bool](@(Get-PimStandardNameTable | Where-Object { "$($_.identity)".Trim() }).Count) } catch { return $false }
 }
 
 function Test-PimStandardIdentityName {
@@ -443,16 +455,42 @@ function Test-PimStandardIdentityName {
     return [bool](@(Get-PimStandardIdentityNames | Where-Object { $_ -ieq $n }).Count)
 }
 
+function Get-PimInstallOwnNames {
+    <#
+      The names that are THIS installation's own -- its apps, jobs and identities: what the install record says (-Record; else what
+      Get-PimInstallName answers), every name a PIM role can carry, and the standard's (PIM-StandardNames.ps1). -Also = names the caller runs
+      with. Something else in the same resource group is not PIM's own, whoever made it. Test with Test-PimInstallOwnName.
+    #>
+    param([AllowNull()][object]$Record = $null, [AllowEmptyCollection()][string[]]$Also = @())
+    $out = [System.Collections.Generic.List[string]]::new()
+    $add = { param($x) $x = "$x".Trim().ToLowerInvariant(); if ($x -and -not $out.Contains($x)) { $out.Add($x) } }
+    foreach ($r in @(Get-PimInstallNameRoles | Where-Object { $_ -ne 'sqlAdminGroup' })) {
+        & $add (Get-PimInstallName -Role $r -Record $Record)
+        foreach ($c in @(Get-PimInstallNameCandidates -Role $r)) { & $add $c }
+    }
+    if (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue) { try { foreach ($t in @(Get-PimStandardNameTable)) { foreach ($c in @($t.jobs) + @($t.app)) { & $add $c } } } catch { Write-Verbose "standard names not read: $($_.Exception.Message)" } }
+    foreach ($c in @(Get-PimStandardIdentityNames) + @($Also)) { & $add $c }
+    return $out.ToArray()
+}
+
+function Test-PimInstallOwnName {
+    <# PURE. Is -Name one of -Own (Get-PimInstallOwnNames)? A managed tenant's pull job may carry its number: ca-pim-downlink-s<n>. #>
+    param([AllowNull()][AllowEmptyString()][string]$Name, [AllowEmptyCollection()][string[]]$Own = @())
+    $x = "$Name".Trim().ToLowerInvariant(); if (-not $x) { return $false }
+    return [bool]($Own -contains $x -or $x -cmatch '^caj?-pim-downlink-s\d+$')
+}
+
 function Test-PimOldPullIdentityName {
     <#
       PURE. The OLD image-pull identity name id-pim-<token> (naming-standard.json oldNames pattern ^id-pim-[a-z]*[0-9][a-z0-9]*$).
       Never a standard / role identity, never the SQL setup identity id-pim-sql-*. With -Token only id-pim-<token> itself.
+      Without the list of standard names a token without a digit is refused too: it could spell a role.
     #>
     param([AllowEmptyString()][string]$Name, [AllowEmptyString()][string]$Token = '')
     $n = "$Name".Trim().ToLowerInvariant()
     if (-not $n -or (Test-PimStandardIdentityName $n) -or $n -like 'id-pim-sql*') { return $false }
     $t = "$Token".Trim().ToLowerInvariant()
-    if ($t) { return ($n -ceq "id-pim-$t") }
+    if ($t) { return ($n -ceq "id-pim-$t" -and ((Test-PimStandardNamesKnown) -or $n -cmatch '^id-pim-[a-z]*[0-9][a-z0-9]*$')) }
     return ($n -cmatch '^id-pim-[a-z]*[0-9][a-z0-9]*$')
 }
 

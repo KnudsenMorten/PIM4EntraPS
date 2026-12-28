@@ -3,6 +3,8 @@
   Sets up the emergency override (break-glass) passphrase of one PIM Manager environment: stores a check of it (a salted, slow PBKDF2-SHA256 hash, never the passphrase) in the environment's PIM database, where the Manager reads it at once; the Manager needs no Key Vault access.
 
 .DESCRIPTION
+  When nobody can sign in, use your break-glass accounts in Microsoft Entra. This override works on top of the sign-in
+  and never replaces it.
   REQ-F -- provision the EMERGENCY OVERRIDE passphrase for one environment, so break-glass can actually be activated.
   SECURE-WEB-1 (3.1.26, owner: "the internet-facing identity has NO Key Vault edge"): the Manager is the internet-facing app,
   so its identity holds NO Key Vault role. The passphrase check therefore lives in the PIM database the Manager already reads

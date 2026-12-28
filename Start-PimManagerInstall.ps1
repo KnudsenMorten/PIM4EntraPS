@@ -1,4 +1,4 @@
-﻿# PIM Manager 3.1.106 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, ../../engine/_shared/pim-invardiaretry.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1)
+﻿# PIM Manager 3.1.119 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, ../../engine/_shared/pim-invardiaretry.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1, pim-standardnames.ps1, _pimsigninfinish.ps1)
 
 # BUILD-NO-OPTIONAL-LOADS
 
@@ -60,8 +60,8 @@
   When you choose the region and the resource group yourself, and name the PIM Manager administrators and who gets the alerts.
 .EXAMPLE
   Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
-  .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -SuperAdmins 'admin1@contoso.com' -ViaSupportApp
-  Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the PIM Manager administrators.
+  .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -FirstSuperAdminUpn 'admin1@contoso.com' -ViaSupportApp
+  Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the customer's first PIM Manager administrator.
 .EXAMPLE
   Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Resume
@@ -78,7 +78,7 @@
            then the installer's: login.microsoftonline.com, management.azure.com, graph.microsoft.com,
            *.database.windows.net (port 1433), *.azurecr.io, outlook.office365.com (mail sender)
 
-    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.106; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
+    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.119; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
     The person running it needs:
       - Owner [azureRbac, the target subscription] -- The installer it runs (Install-PimManager) creates the resource group and its resources and assigns Azure roles to the identities it creates (Contributor + User Access Administrator is the equivalent); its check stops before anything is created without it.
       - Privileged Role Administrator [entraRole, tenant] -- For the installer: Microsoft Graph application permissions for PIM Manager's identities and the SQL admin group. Without it the installation continues and ends with the command for the right person.
@@ -88,6 +88,7 @@
     What it creates, changes or grants:
       - create a new folder in the temp folder (pim-manager-release-<version>-<random>) with the downloaded release zip and its unpacked files, and a small note (pim-manager-install-<id>.json in the temp folder) with that folder's path so -Resume uses it again (Local machine) -- The installer runs from the release it was downloaded with; -Resume needs no new download. Undo: Delete the folder and the note.
       - create the PIM Manager installation, made by Install-PimManager from the downloaded release (every object, permission and scope is listed on its page: https://invardia.com/docs/pim/scripts/Install-PimManager/) (Azure, Microsoft Entra ID, Azure SQL) -- This launcher only fetches the release and starts the installer with your parameters. Undo: As described for Install-PimManager (delete the resource group after exporting the database, and the Entra objects it created).
+      - grant the PIM Manager's own sign-in app: its delegated permission user_impersonation (added when it is not there), and the tenant-wide consent of that app to itself for exactly this permission (Microsoft Entra ID): user_impersonation (delegated, of the PIM Manager's own app) @ the PIM Manager's own app only; the consent is for the whole tenant -- Microsoft renews a person's sign-in in the background only with this consent. It gives no access to Microsoft Graph or to any other app. Undo: Remove the consent on the app's Permissions page in Microsoft Entra (people then sign in again about every hour).
     -WhatIf: Downloads and unpacks the release into a new folder in the temp folder (the plan is read from it), then runs Install-PimManager -WhatIf from it: its checks (reads only) and every step it would take. No note is written and nothing in Azure, Microsoft Entra ID or the database is changed.
     Undo: Delete the release folder and the note in the temp folder; the installation itself is undone as described for Install-PimManager.
 
@@ -160,6 +161,8 @@ param(
     [string]$Version = '',
     # a folder that already holds the unpacked release: nothing is downloaded
     [string]$ReleasePath = '',
+    # only the last step, on an installation that is already there: complete the sign-in app (nothing is installed)
+    [switch]$SignInOnly,
     # --- test seams (offline tests/Test-PimGuidedInstall.ps1 + the -WhatIf case); omit them for a real install ---
     [scriptblock]$GetRelease,
     [scriptblock]$Download,
@@ -171,7 +174,9 @@ param(
     # INSTALL-1 point 4 seam: the ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
     [scriptblock]$ArmHttp,
     # UPDATE-RETRY-AFTER-1 seam: the wait when Invardia is busy { param($Seconds) }
-    [scriptblock]$InvardiaSleep
+    [scriptblock]$InvardiaSleep,
+    # the last step seam: { param($Tree) } -> @{ ok; changed; reason }. A stubbed installer installed nothing: then there is nothing to finish
+    [scriptblock]$FinishSignIn
 )
 #Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
@@ -212,7 +217,7 @@ $script:PimSupportScriptSumsUrl = 'https://invardia.com/support/pim/SHA256SUMS.t
 # can troubleshoot better"). Build-PimSupportScripts.ps1 rewrites the NEXT line in a standalone file to the version it was
 # built from (the marker comment is what it looks for); in the repository it stays empty and Get-PimScriptVersion reads
 # the solution's VERSION file next to this helper (tools\setup\..\..\VERSION).
-$script:PimScriptDocVersion = '3.1.106'   # BUILD-VERSION stamped by Build-PimSupportScripts
+$script:PimScriptDocVersion = '3.1.119'   # BUILD-VERSION stamped by Build-PimSupportScripts
 $script:PimScriptDocHelperDir = "$PSScriptRoot"
 
 # --- HYBRID-WORKER-1 (owner 2026-11-29; Invardia decision B): the SHARED hybrid worker host scripts (tools\hybrid-worker-host)
@@ -988,6 +993,44 @@ function Wait-PimLoopbackAnswer {
 #>
 Set-StrictMode -Off
 
+# the one list of standard names. Not there or not readable: only a name no standard name can look like is taken for an old one.
+if (-not (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue)) {
+    try {
+# ===== BEGIN inlined helper: PIM-StandardNames.ps1 =====
+<#
+  PIM-StandardNames.ps1 -- IDENTITY-NAMES-STANDARD-1: PIM's roles with their job / app and identity names, as the naming standard
+  has them. THE one list: PIM-IdentitySplit.ps1 (the setup step 'identity-names') and PIM-InstallNames.ps1 (which identity can never be
+  an old pull / SQL setup identity) read it. A data file as code, so the published one-file scripts carry it like every other helper.
+  A changed standard is changed HERE and nowhere else. PURE; literal; ASCII; PS 5.1-safe.
+#>
+function Get-PimStandardNameTable {
+    <#
+      PURE. One row per role: role; jobs (every job the role runs as); app ('' = none); identity ('' = no identity with a PIM name: the
+      hybrid worker signs in as its server's own identity).
+    #>
+    $row = { param($role, $jobs, $app, $identity) [pscustomobject]@{ role = $role; jobs = @($jobs); app = $app; identity = $identity } }
+    return @(
+        (& $row 'engine'        @('caj-pim-engine', 'caj-pim-wake') '' 'id-pim-engine')
+        (& $row 'web'           @() 'ca-pim-manager' 'id-pim-web')
+        (& $row 'updater'       @('caj-pim-updater') '' 'id-pim-updater')
+        (& $row 'dbinit'        @('caj-pim-dbinit', 'caj-pim-supportsql', 'caj-pim-supportconsent', 'caj-pim-renamesql') '' 'id-pim-dbinit')
+        (& $row 'docs'          @('caj-pim-docs') '' 'id-pim-docs')
+        (& $row 'publish'       @('caj-pim-publish') '' 'id-pim-publish')
+        (& $row 'downlink'      @('caj-pim-downlink') '' 'id-pim-downlink')
+        (& $row 'requests'      @() 'ca-pim-rfa' 'id-pim-requests')
+        (& $row 'image-patch'   @('caj-pim-image-patch') '' 'id-pim-image-patch')
+        (& $row 'events'        @('caj-pim-events') '' 'id-pim-events')
+        (& $row 'pull'          @() '' 'id-pim-pull')
+        (& $row 'sqlsetup'      @() '' 'id-pim-sqlsetup')
+        (& $row 'hybrid-worker' @() '' '')
+        (& $row 'support'       @('caj-pim-support-query') '' 'id-pim-support-read')
+    )
+}
+
+# ===== END inlined helper: PIM-StandardNames.ps1 =====
+    } catch { Write-Verbose "the list of standard names is not loaded: $($_.Exception.Message)" }
+}
+
 function Get-PimInstallNameDefaults {
     # PURE. Today's names -- the names every existing install runs with. A literal table in a FUNCTION (the child-scope
     # trap: a $script: table is $null when a caller dot-sources this from another scope).
@@ -1394,13 +1437,18 @@ function Get-PimSqlSetupIdentityName { return 'id-pim-sqlsetup' }
 
 function Get-PimStandardIdentityNames {
     <#
-      PURE. LITERAL. Every standard id-pim-<role> identity name PIM knows (framework naming-standard.json, pim-manager block),
-      plus the names PIM itself uses for a role today (id-pim-mcp, the docs role's earlier id-pim-asbuilt) -- none of these is
-      ever an install's pull or SQL setup identity by pattern.
+      PURE. Every standard id-pim-<role> identity name (PIM-StandardNames.ps1), plus names that are not the standard's but are never an
+      install's pull or SQL setup identity either: id-pim-mcp, the docs role's earlier id-pim-asbuilt, the hybrid worker's role word.
+      Without the list: those and the two names this file itself needs (Test-PimStandardNamesKnown says which it is).
     #>
-    return @('id-pim-engine', 'id-pim-web', 'id-pim-updater', 'id-pim-mcp', 'id-pim-dbinit', 'id-pim-docs', 'id-pim-asbuilt',
-             'id-pim-publish', 'id-pim-downlink', 'id-pim-requests', 'id-pim-events', 'id-pim-image-patch', 'id-pim-hybrid-worker',
-             'id-pim-pull', 'id-pim-sqlsetup')
+    $std = @(); if (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue) { try { $std = @(Get-PimStandardNameTable | ForEach-Object { "$($_.identity)".Trim() } | Where-Object { $_ }) } catch { $std = @() } }
+    return @(@($std) + @('id-pim-mcp', 'id-pim-asbuilt', 'id-pim-hybrid-worker', (Get-PimPullIdentityName), (Get-PimSqlSetupIdentityName)) | Select-Object -Unique)
+}
+
+function Test-PimStandardNamesKnown {
+    <# PURE. Is the list of standard names loaded and not empty? Never throws. #>
+    if (-not (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue)) { return $false }
+    try { return [bool](@(Get-PimStandardNameTable | Where-Object { "$($_.identity)".Trim() }).Count) } catch { return $false }
 }
 
 function Test-PimStandardIdentityName {
@@ -1410,16 +1458,42 @@ function Test-PimStandardIdentityName {
     return [bool](@(Get-PimStandardIdentityNames | Where-Object { $_ -ieq $n }).Count)
 }
 
+function Get-PimInstallOwnNames {
+    <#
+      The names that are THIS installation's own -- its apps, jobs and identities: what the install record says (-Record; else what
+      Get-PimInstallName answers), every name a PIM role can carry, and the standard's (PIM-StandardNames.ps1). -Also = names the caller runs
+      with. Something else in the same resource group is not PIM's own, whoever made it. Test with Test-PimInstallOwnName.
+    #>
+    param([AllowNull()][object]$Record = $null, [AllowEmptyCollection()][string[]]$Also = @())
+    $out = [System.Collections.Generic.List[string]]::new()
+    $add = { param($x) $x = "$x".Trim().ToLowerInvariant(); if ($x -and -not $out.Contains($x)) { $out.Add($x) } }
+    foreach ($r in @(Get-PimInstallNameRoles | Where-Object { $_ -ne 'sqlAdminGroup' })) {
+        & $add (Get-PimInstallName -Role $r -Record $Record)
+        foreach ($c in @(Get-PimInstallNameCandidates -Role $r)) { & $add $c }
+    }
+    if (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue) { try { foreach ($t in @(Get-PimStandardNameTable)) { foreach ($c in @($t.jobs) + @($t.app)) { & $add $c } } } catch { Write-Verbose "standard names not read: $($_.Exception.Message)" } }
+    foreach ($c in @(Get-PimStandardIdentityNames) + @($Also)) { & $add $c }
+    return $out.ToArray()
+}
+
+function Test-PimInstallOwnName {
+    <# PURE. Is -Name one of -Own (Get-PimInstallOwnNames)? A managed tenant's pull job may carry its number: ca-pim-downlink-s<n>. #>
+    param([AllowNull()][AllowEmptyString()][string]$Name, [AllowEmptyCollection()][string[]]$Own = @())
+    $x = "$Name".Trim().ToLowerInvariant(); if (-not $x) { return $false }
+    return [bool]($Own -contains $x -or $x -cmatch '^caj?-pim-downlink-s\d+$')
+}
+
 function Test-PimOldPullIdentityName {
     <#
       PURE. The OLD image-pull identity name id-pim-<token> (naming-standard.json oldNames pattern ^id-pim-[a-z]*[0-9][a-z0-9]*$).
       Never a standard / role identity, never the SQL setup identity id-pim-sql-*. With -Token only id-pim-<token> itself.
+      Without the list of standard names a token without a digit is refused too: it could spell a role.
     #>
     param([AllowEmptyString()][string]$Name, [AllowEmptyString()][string]$Token = '')
     $n = "$Name".Trim().ToLowerInvariant()
     if (-not $n -or (Test-PimStandardIdentityName $n) -or $n -like 'id-pim-sql*') { return $false }
     $t = "$Token".Trim().ToLowerInvariant()
-    if ($t) { return ($n -ceq "id-pim-$t") }
+    if ($t) { return ($n -ceq "id-pim-$t" -and ((Test-PimStandardNamesKnown) -or $n -cmatch '^id-pim-[a-z]*[0-9][a-z0-9]*$')) }
     return ($n -cmatch '^id-pim-[a-z]*[0-9][a-z0-9]*$')
 }
 
@@ -1886,6 +1960,167 @@ function Get-PimInstallProPackage {
 }
 
 # ===== END inlined helper: _PimInstallProPackage.ps1 =====
+# ===== BEGIN inlined helper: _PimSignInFinish.ps1 =====
+<#
+.SYNOPSIS
+    The installer's last step: the PIM Manager's sign-in app offers its own API scope, and holds the consent to it.
+
+.DESCRIPTION
+    Loaded by Start-PimManagerInstall.ps1 (inlined into both published copies by Build-PimSupportScripts). It runs AFTER the
+    release's installer ended well, with the same sign-in, for the ONE Manager this run installed:
+
+      1. SCOPE     the sign-in app registration exposes api://<its own id> with the delegated scope 'user_impersonation' (the
+                   sign-in asks for it). Not there -> added; everything already on the registration is kept.
+      2. CONSENT   the app's service principal holds ONE tenant-wide delegated grant to ITSELF, scope 'user_impersonation'.
+                   Microsoft renews the sign-in silently only with it. Not there -> made. Nothing wider, never to another API.
+                   Microsoft can answer HTTP 500 for hours when this consent was deleted once; the SAME scope with a space in front
+                   is accepted then (measured 2026-12-24). It is tried only after a 5xx on the plain text, never after a refusal.
+    Both are read back. Idempotent: a second run changes nothing. When a part cannot be made it says so in one plain sentence.
+    The HTTP calls are passed in (-Graph / -Arm), so the logic is tested without a tenant.
+#>
+
+
+function Complete-PimInstallSignIn {
+    <#
+      -Arm   { param($Method, $Path) }          -> the parsed answer (Path carries its api-version)
+      -Graph { param($Method, $Path, $Body) }   -> the parsed answer of Microsoft Graph beta (Path from '/')
+      @{ ok; changed[]; reason; appId; canSignIn; manual }. Never throws. canSignIn = the app exposes its scope, so people can sign in
+      and only the renewal is missing. manual = the way out by hand in Microsoft Entra ('' when this is not about the consent).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Graph,
+          [Parameter(Mandatory)][string]$SubscriptionId, [string]$ResourceGroup = '', [int[]]$WaitSeconds = @(0, 5, 20, 40), [scriptblock]$Sleep)
+    if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
+    $scopeName = 'user_impersonation'
+    $changed = New-Object System.Collections.Generic.List[string]
+    $appId = ''; $canSignIn = $false; $manual = ''
+    $stop = { param($why) @{ ok = $false; changed = @($changed.ToArray()); reason = "$why"; appId = $appId; canSignIn = $canSignIn; manual = $manual } }
+    # A line on the screen at least every minute while this step waits: here between two tries, and inside one request (the REST
+    # helper waits up to a minute on its own when Microsoft answers 5xx; it finds THIS function, which says so and then lets it wait).
+    $clock = @{ line = [datetime]::MinValue }
+    $say = { param($Text) Write-Host "    $Text" -ForegroundColor DarkGray; $clock.line = [datetime]::UtcNow }
+    $restWait = Get-Command Wait-PimRestBackoff -CommandType Function -ErrorAction SilentlyContinue
+    if ($restWait) { $restWait = $restWait.ScriptBlock }
+    function Wait-PimRestBackoff {
+        param([int]$Seconds, [string]$What = 'a backoff')
+        while ($Seconds -gt 0) {
+            $part = [Math]::Min($Seconds, 45)
+            if (([datetime]::UtcNow - $clock.line).TotalSeconds + $part -gt 50) { & $say 'Microsoft Entra has not accepted the change yet; waiting and trying again' }
+            if ($restWait) { & $restWait -Seconds $part -What $What } else { & $Sleep $part }
+            $Seconds -= $part
+        }
+    }
+    $guid = '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+    # One write, tried again with a NEW request each time (Microsoft answers a write with HTTP 429 / 5xx now and then), and read
+    # back after every try: a write whose answer was lost counts when it is there. $true = read back; else the last refusal (text).
+    $writeUntil = {
+        param([scriptblock]$Write, [scriptblock]$IsThere, [scriptblock]$After5xx)
+        $last = 'not read back'
+        # a read-back that fails is 'not there yet' (the next try reads again), never the end of the tries
+        $there = { try { [bool](& $IsThere) } catch { $false } }
+        $try = 0
+        foreach ($w in $WaitSeconds) {
+            $try++
+            if ($w) { & $say "not done yet; trying again in $w seconds (try $try of $($WaitSeconds.Count))"; & $Sleep $w; if (& $there) { return $true } }
+            try { [void](& $Write); $last = 'written, but not read back' } catch { $last = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
+            if (& $there) { return $true }
+            if ($After5xx -and $last -match '\bHTTP 5\d\d\b') {
+                & $say 'Microsoft Entra answered with an error of its own; trying the same consent written in another way'
+                try { [void](& $After5xx); $last = 'written, but not read back' } catch { $last = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
+                if (& $there) { return $true }
+            }
+        }
+        return $last
+    }
+    try {
+        # ---- the one Manager of this installation, and the app its sign-in uses
+        # one exact resource: the resource group given, else the installer's default. Never picked from a list.
+        $rg = $(if ("$ResourceGroup".Trim()) { "$ResourceGroup".Trim() } else { 'rg-pim' })
+        $auth = $null
+        try { $auth = & $Arm 'GET' "/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/ca-pim-manager/authConfigs/current?api-version=2025-01-01" }
+        catch { return (& $stop "the PIM Manager in the resource group '$rg' could not be read ($((("$($_.Exception.Message)" -split "`n")[0]).Trim())); if it is in another one, name it with -ResourceGroup") }
+        $appId = "$($auth.properties.identityProviders.azureActiveDirectory.registration.clientId)".Trim()
+        if ($appId -notmatch $guid) { return (& $stop 'the sign-in app of the PIM Manager could not be read from its settings') }
+
+        # ---- 1. the app exposes its own scope
+        $uri = "api://$appId"
+        $readApp = { & $Graph 'GET' "/applications(appId='$appId')?`$select=id,appId,identifierUris,api" $null }
+        $has = { param($a) [bool]($a -and @($a.identifierUris) -contains $uri -and @(@($a.api.oauth2PermissionScopes) | Where-Object { $_ -and "$($_.value)" -eq $scopeName -and $_.isEnabled -eq $true }).Count) }
+        $app = & $readApp
+        if (-not $app -or "$($app.id)" -notmatch $guid) { return (& $stop 'the sign-in app registration could not be read') }
+        if (-not (& $has $app)) {
+            $uris = @(@($app.identifierUris) | Where-Object { "$_".Trim() }); if ($uris -notcontains $uri) { $uris += $uri }
+            $scopes = @(@($app.api.oauth2PermissionScopes) | Where-Object { $_ })
+            $mine = @($scopes | Where-Object { "$($_.value)" -eq $scopeName })
+            if ($mine.Count) { foreach ($m in $mine) { $m.isEnabled = $true } }
+            else {
+                $scopes += [pscustomobject][ordered]@{ id = [guid]::NewGuid().ToString(); value = $scopeName; type = 'User'; isEnabled = $true
+                    adminConsentDisplayName = 'Sign in to PIM Manager'; adminConsentDescription = 'Lets the signed-in person use the PIM Manager, within that person''s PIM Manager role.'
+                    userConsentDisplayName = 'Sign in to PIM Manager'; userConsentDescription = 'Lets you use the PIM Manager, within your PIM Manager role.' }
+            }
+            $done = & $writeUntil { & $Graph 'PATCH' "/applications/$($app.id)" @{ identifierUris = @($uris); api = @{ oauth2PermissionScopes = @($scopes) } } } { & $has (& $readApp) }
+            if ($done -isnot [bool]) { return (& $stop "the sign-in permission could not be added ($done)") }
+            $changed.Add('scope')
+        }
+        $canSignIn = $true   # the sign-in finds the permission it asks for; what can still be missing is the silent renewal
+        $manual = ("What an administrator can do by hand: open the Microsoft Entra admin center (https://entra.microsoft.com) > App registrations > All applications, find the app with the application (client) ID $appId, and open API permissions. " +
+                   "If $scopeName of this same app is not in the list, choose Add a permission > APIs my organization uses, find the app by the same ID, select $scopeName and add it. Then press 'Grant admin consent'. This needs a Global Administrator or Privileged Role Administrator.")
+
+        # ---- 2. the app's consent to itself, exactly this scope
+        $sp = & $Graph 'GET' "/servicePrincipals(appId='$appId')?`$select=id,appId" $null
+        $spId = "$($sp.id)".Trim()
+        if ($spId -notmatch $guid) { return (& $stop 'the sign-in app has no enterprise application in this tenant') }
+        $readOwn = {
+            # an answer without a list is 'not read', never 'none'
+            $all = @(); $next = "/servicePrincipals/$spId/oauth2PermissionGrants"
+            foreach ($page in 1..200) {
+                $r = & $Graph 'GET' $next $null
+                if ($null -eq $r -or -not $r.PSObject.Properties['value']) { throw 'the consents could not be read' }
+                $all += @(@($r.value) | Where-Object { $_ -and "$($_.resourceId)" -eq $spId -and "$($_.consentType)" -eq 'AllPrincipals' -and "$($_.clientId)" -in '', $spId })
+                $next = $(if ($r.PSObject.Properties['@odata.nextLink']) { "$($r.'@odata.nextLink')" -replace '^https://graph\.microsoft\.com/(beta|v1\.0)', '' } else { '' })
+                if (-not $next) { break }
+            }
+            $all
+        }
+        $covers = { param($g) [bool](@($g | Where-Object { @("$($_.scope)" -split '\s+') -contains $scopeName }).Count) }
+        $own = @(& $readOwn)
+        if (-not (& $covers $own)) {
+            # -Front ' ' = the same scope text with a space in front; every reader here splits on spaces, so both forms read the same
+            $write = {
+                param([string]$Front = '')
+                # planned from a fresh read: an earlier try may have made it, or somebody else
+                $now = @(& $readOwn)
+                if (& $covers $now) { return }
+                if ($now.Count) { & $Graph PATCH "/oauth2PermissionGrants/$($now[0].id)" @{ scope = $Front + ("$($now[0].scope) $scopeName").Trim() } }
+                else {
+                    & $Graph POST "/oauth2PermissionGrants" @{ clientId = $spId; consentType = "AllPrincipals"; resourceId = $spId; scope = "$Front$scopeName"
+                        startTime = [datetime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"); expiryTime = "2299-12-31T00:00:00Z" }
+                }
+            }
+            $done = & $writeUntil $write { & $covers @(& $readOwn) } { & $write ' ' }
+            if ($done -isnot [bool]) { return (& $stop "the consent could not be made ($done)") }
+            $changed.Add("consent")
+        }
+        return @{ ok = $true; changed = @($changed.ToArray()); reason = ''; appId = $appId; canSignIn = $true; manual = '' }
+    } catch { return (& $stop (("$($_.Exception.Message)" -split "`n")[0]).Trim()) }
+}
+
+function Invoke-PimInstallSignInFinish {
+    <# The live run: the release's own REST helpers (loaded in this function's scope only), the identity this window already uses. #>
+    param([Parameter(Mandatory)][string]$Tree, [Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [string]$ResourceGroup = '')
+    try {
+        . (Join-Path $Tree 'engine/_shared/PIM-Rest.ps1')       # loaded HERE: Connect-PimSetupRest would load it into its own scope only
+        . (Join-Path $Tree 'engine/_shared/PIM-ArmSetup.ps1')
+        . (Join-Path $Tree 'tools/setup/_PimSignedIn.ps1')      # who runs this: the person (or the open Support session), never this machine's own identity
+        $who = Get-PimSignedInIdentity -TenantId $TenantId -SubscriptionId $SubscriptionId
+        if (-not $who.ok) { throw "$($who.reason)" }
+        [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId)
+        $arm = { param($m, $p) Invoke-PimSetupArm -Method $m -Path $p -ApiVersion '2025-01-01' }
+        $graph = { param($m, $p, $b) if ($null -ne $b) { Invoke-PimSetupGraph -Method $m -Path $p -Body $b -Beta } else { Invoke-PimSetupGraph -Method $m -Path $p -Beta } }
+        return (Complete-PimInstallSignIn -Arm $arm -Graph $graph -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup)
+    } catch { return @{ ok = $false; changed = @(); reason = (("$($_.Exception.Message)" -split "`n")[0]).Trim(); appId = '' } }
+}
+
+# ===== END inlined helper: _PimSignInFinish.ps1 =====
 $null = Start-PimScriptRun -Script 'Start-PimManagerInstall'
 $launchCode = 0
 try {
@@ -1898,6 +2133,7 @@ try {
     if (-not $Download) {
         $Download = { param([string]$Url, [string]$OutFile) Invoke-WebRequest -Method GET -Uri $Url -OutFile $OutFile -UseBasicParsing -Headers @{ 'User-Agent' = 'PIM-Manager-Installer' } -TimeoutSec 900 | Out-Null }
     }
+    if (-not $FinishSignIn -and -not $RunInstaller) { $FinishSignIn = { param([string]$Tree) Invoke-PimInstallSignInFinish -Tree $Tree -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } }
     if (-not $RunInstaller) {
         $RunInstaller = { param([string]$Path, [hashtable]$A) $global:LASTEXITCODE = 0; & $Path @A | Out-Host; [int]$LASTEXITCODE }
     }
@@ -1937,6 +2173,9 @@ try {
     # Without the switch nothing changes (a Support-app session is still used when there is one). With it, the run stops
     # here -- before anything is downloaded -- unless Connect-InvardiaSupport connected THIS tenant in this window.
     $isa = $global:InvardiaSupportState
+    if ($SignInOnly -and -not ("$TenantId".Trim() -and "$SubscriptionId".Trim())) {
+        Write-Host '-SignInOnly needs -TenantId and -SubscriptionId. Nothing was changed.' -ForegroundColor Red; $launchCode = 3; break
+    }
     if ($ViaSupportApp -and -not ($isa -is [hashtable] -and "$TenantId".Trim() -and "$($isa.TenantId)".Trim() -ieq "$TenantId".Trim())) {
         Write-Host "-ViaSupportApp: this PowerShell window has no Invardia Support session for tenant '$TenantId' -- run Connect-InvardiaSupport.ps1 -Environment <handle> for that tenant first, then this command again. Nothing was installed." -ForegroundColor Red
         $launchCode = 2; break
@@ -2089,9 +2328,27 @@ try {
     if ($WhatIfPreference) { $pass['WhatIf'] = $true }
     $installer = Join-Path $tree 'tools/setup/Install-PimManager.ps1'
     if ($proHandoff -and -not "$env:PIM_HANDOFF_TOKENS".Trim()) { $env:PIM_HANDOFF_TOKENS = $proHandoff }
-    try { $launchCode = [int](@(& $RunInstaller $installer $pass) | Select-Object -Last 1) }
+    if ($SignInOnly) { Write-Host 'Only the last step: completing the sign-in of the PIM Manager that is already installed (-SignInOnly). Nothing is installed.' }
+    try { if (-not $SignInOnly) { $launchCode = [int](@(& $RunInstaller $installer $pass) | Select-Object -Last 1) } }
     finally { if ($proHandoff) { $env:PIM_HANDOFF_TOKENS = $null; $proHandoff = $null } }
     if ($launchCode -ne 0) { Write-Host "Release files: $tree -- the same command with -Resume continues from here." -ForegroundColor Yellow }
+    # ---------------------------------------------------------------- 3. the sign-in app: its scope and its consent, read back
+    # The installation is done; without this part people lose their sign-in after about an hour. Never on -WhatIf / -PreflightOnly.
+    if ($SignInOnly -and ($PreflightOnly -or $WhatIfPreference)) { Write-Host 'Preview: the last step would be done; nothing was changed.' -ForegroundColor Yellow }
+    if ($launchCode -eq 0 -and $FinishSignIn -and -not $PreflightOnly -and -not $WhatIfPreference -and "$TenantId".Trim() -and "$SubscriptionId".Trim()) {
+        $fin = & $FinishSignIn $tree
+        if ($fin.ok) { Write-Host $(if (@($fin.changed).Count) { "The sign-in of the PIM Manager is completed ($(@($fin.changed) -join ' and '), read back)." } else { "The sign-in of the PIM Manager is complete." }) -ForegroundColor Green }
+        else {
+            if ($fin.canSignIn) {
+                Write-Host "PIM Manager IS installed, and people can sign in. Only its last step is missing: until it is done, the sign-in is not renewed in the background and people must sign in again about every hour. The reason: $($fin.reason)." -ForegroundColor Red
+                if ("$($fin.manual)".Trim()) { Write-Host "$($fin.manual)" -ForegroundColor Yellow }
+                Write-Host 'To check it afterwards, or to let the set-up try this step again later, run the same command with -SignInOnly.' -ForegroundColor Yellow
+            } else {
+                Write-Host "PIM Manager IS installed. Only its last step is missing, so signing in may fail until it is done: $($fin.reason). To do only this step, run the same command again with -SignInOnly." -ForegroundColor Red
+            }
+            $launchCode = 1
+        }
+    }
     } while ($false)
 } finally {
     Stop-PimScriptRun -Script 'Start-PimManagerInstall'   # framework 12.7: "Log written: <path>" on every exit

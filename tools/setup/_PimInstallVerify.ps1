@@ -36,6 +36,7 @@ $script:PimInstallVerifyLines = [ordered]@{
     'telemetry'          = 'Invardia support link delivered'
     'engine-size'        = 'Engine job sized for the tenant'
     'easyauth'           = 'Sign-in (sign-in front or Easy Auth) + SuperAdmins allowed'
+    'schema-owner'       = 'PIM''s database schemas belong to dbo'
     'support-sql'        = 'Invardia support: database access'
     'sql-host-rule'      = 'SQL setup host rule closed'
     'msp-registered'     = 'Registered on the managing tenant'
@@ -52,9 +53,11 @@ function Get-PimInstallVerifyLineIds {
     <# PURE. The line ids a role checks, in order. Single + Master: the common lines. Slave (managed tenant): + the three MSP lines.
        PIM 100.75 (a managed-tenant install 2026-10-11): + 'scheduler' and 'telemetry' for EVERY role -- never required (a warning at most).
        PIM 100.116 (framework 4.1b): + 'support-sql' for EVERY role, BEFORE 'sql-host-rule' (it reads the database, and the
-       rule's own line closes the window) -- never required: "in place" only on evidence, else a warning or "not named". #>
+       rule's own line closes the window) -- never required: "in place" only on evidence, else a warning or "not named".
+       SCHEMA-OWNER-1 (3.1.109): + 'schema-owner' for EVERY role, REQUIRED: a setup is not finished while a schema of PIM is not dbo's,
+       or that cannot be read. (A private database: the setup's own database job makes the same check and fails.) #>
     param([ValidateSet('Single', 'Master', 'Slave')][string]$Role = 'Single')
-    $ids = @('superadmins', 'updater', 'licence', 'mailsender', 'alerting', 'engine-graph', 'engine-root-reader', 'manager-rg-reader', 'engine-first-run', 'scheduler', 'telemetry', 'engine-size', 'easyauth', 'support-sql', 'sql-host-rule')
+    $ids = @('superadmins', 'updater', 'licence', 'mailsender', 'alerting', 'engine-graph', 'engine-root-reader', 'manager-rg-reader', 'engine-first-run', 'scheduler', 'telemetry', 'engine-size', 'easyauth', 'schema-owner', 'support-sql', 'sql-host-rule')
     if ($Role -eq 'Slave') { $ids += @('msp-registered', 'msp-subnet', 'msp-first-pull') }
     return $ids
 }
@@ -156,7 +159,7 @@ function ConvertTo-PimAlertingValue {
       event defaults ON, as the Manager does.
     #>
     param([AllowNull()]$Current, [string[]]$Recipients = @(),
-          [string[]]$EventCatalog = @('engine-failure', 'drift', 'expiring-access', 'break-glass', 'sessions-revoked', 'coverage', 'target-missing', 'pending-uncommitted', 'customer-ca-cert', 'sign-in-proof'))
+          [string[]]$EventCatalog = @('engine-failure', 'drift', 'expiring-access', 'break-glass', 'sessions-revoked', 'coverage', 'target-missing', 'pending-uncommitted', 'customer-ca-cert', 'sign-in-proof', 'database-job'))
     $cur = $Current
     if ($cur -is [string]) { try { $cur = $cur | ConvertFrom-Json } catch { $cur = $null } }
     $list = { param($v) @(@($v) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
@@ -243,6 +246,18 @@ function Test-PimEasyAuthSignInAllowed {
     }
     if ($no.Count) { return @{ ok = $false; enabled = $true; notAllowed = @($no); reason = "may NOT sign in: $(@($no) -join ', ')" } }
     return @{ ok = $true; enabled = $true; notAllowed = @(); reason = $(if ($AssignmentRequired) { 'enabled; every SuperAdmin is assigned (directly or through a group)' } else { 'enabled; every member account of the tenant may sign in' }) }
+}
+
+function Test-PimSupportAppIsSqlAdmin {
+    <#
+      PURE. SUPPORT-APP-DB-1: is the SQL server's Microsoft Entra administrator (-AdminSid) the Invardia Support app itself?
+      Azure stores an application there by its client id OR by its service principal's object id, so BOTH are compared. An empty
+      id never matches.
+    #>
+    param([AllowEmptyString()][string]$AdminSid = '', [AllowEmptyString()][string]$SupportAppId = '', [AllowEmptyString()][string]$SupportObjectId = '')
+    $sid = "$AdminSid".Trim()
+    if (-not $sid) { return $false }
+    return [bool](@(@("$SupportAppId".Trim(), "$SupportObjectId".Trim()) | Where-Object { $_ -and $_ -ieq $sid }).Count)
 }
 
 function Get-PimInstallVerifyRows {
@@ -460,6 +475,12 @@ function Get-PimInstallVerifyRows {
                 if ([bool](Get-PimFactValue $f 'ok')) { $rows.Add((New-PimInstallVerifyRow $id 'ok' "$(Get-PimFactValue $f 'reason')")) }
                 else { $rows.Add((New-PimInstallVerifyRow $id 'failed' "$(Get-PimFactValue $f 'reason')" (& $fx $id))) }
             }
+            'schema-owner' {
+                $soA = "$(Get-PimFactValue $f 'answer')".Trim()
+                if (-not $readable -or -not $soA) { $rows.Add((New-PimInstallVerifyRow $id 'failed' $(if ($readable) { 'could not be read: no answer' } else { $unread }) (& $fx $id))) }
+                elseif ($soA -ceq 'ok') { $rows.Add((New-PimInstallVerifyRow $id $okState 'every schema of PIM belongs to dbo')) }
+                else { $rows.Add((New-PimInstallVerifyRow $id 'failed' $soA (& $fx $id))) }
+            }
             'support-sql' {
                 # PIM 100.116 (framework 4.1b item 3: PROVEN, never assumed). Fact: { notApplicable; reason } when no Support
                 # app was named; else { readable; userName; inRole; role; signedInAsSupport ($true = THIS check's own database
@@ -467,25 +488,47 @@ function Get-PimInstallVerifyRows {
                 # "in place" ONLY on evidence: a database user with the Support app's id, in the role, read from the
                 # database. Anything else is a WARNING with the reason and the next step -- never ok on no evidence, and
                 # never a failed install (the line is not required).
+                # SUPPORT-APP-DB-1: the fact's serverAdmin = { state; group; reason }: clear | server-admin (the Support app IS the SQL
+                # server's administrator) | group-member (it is in the administrator group) | unread. Only 'clear' can be ok; no
+                # answer at all = could not be checked.
                 if ($null -eq $f) { $rows.Add((New-PimInstallVerifyRow $id 'warning' 'could not be checked: this check was not told whether an Invardia Support app was named' (& $fx $id) $false)); break }
                 if ([bool](Get-PimFactValue $f 'notApplicable')) { $rows.Add((New-PimInstallVerifyRow $id 'info' "$(Get-PimFactValue $f 'reason')" '' $false)); break }
-                if (-not $readable) { $rows.Add((New-PimInstallVerifyRow $id 'warning' "could not be checked: $(if ("$(Get-PimFactValue $f 'error')".Trim()) { "$(Get-PimFactValue $f 'error')".Trim() } else { 'the database could not be read' })" (& $fx $id) $false)); break }
+                $supState = 'warning'; $supText = ''; $supFix = (& $fx $id)
                 # OPEN-01 (framework SECAUDIT-1a): the role is the READ role pim_support_read; the same user ALSO in db_owner
                 # (a standing administrator right from an earlier grant) is never "in place" -- a WARNING that says so
                 $sqlUser = "$(Get-PimFactValue $f 'userName')".Trim(); $sqlRole = "$(Get-PimFactValue $f 'role')".Trim(); if (-not $sqlRole) { $sqlRole = 'pim_support_read' }
-                if ($sqlUser -and (Get-PimFactValue $f 'inRole') -eq $true -and (Get-PimFactValue $f 'standingOwner') -eq $true) {
-                    $rows.Add((New-PimInstallVerifyRow $id 'warning' "the database user [$sqlUser] has the Support app's id and is in $sqlRole, and ALSO in db_owner as a standing right (an earlier grant) -- read-only is the agreed standing access; the command below with -Remove takes it all back, the same command without -Remove gives the read-only access again" (& $fx $id) $false))
+                if (-not $readable) {
+                    $supText = "could not be checked: $(if ("$(Get-PimFactValue $f 'error')".Trim()) { "$(Get-PimFactValue $f 'error')".Trim() } else { 'the database could not be read' })"
+                } elseif ($sqlUser -and (Get-PimFactValue $f 'inRole') -eq $true -and (Get-PimFactValue $f 'standingOwner') -eq $true) {
+                    $supText = "the database user [$sqlUser] has the Support app's id and is in $sqlRole, and ALSO in db_owner as a standing right (an earlier grant) -- read-only is the agreed standing access; the command below with -Remove takes it all back, the same command without -Remove gives the read-only access again"
                 } elseif ($sqlUser -and (Get-PimFactValue $f 'inRole') -eq $true) {
                     $asSup = Get-PimFactValue $f 'signedInAsSupport'
                     $proof = if ($asSup -eq $true) { 'and this check read it in a database sign-in AS the Support app' }
                              elseif ($asSup -eq $false) { 'a sign-in as the Support app was not tried (this check ran as another identity)' }
                              else { 'a sign-in as the Support app was not tried or could not be told from this run' }
-                    $rows.Add((New-PimInstallVerifyRow $id 'ok' "in place: the database user [$sqlUser] has the Support app's id and is in $sqlRole (read from the database); $proof" '' $false))
+                    $supState = 'ok'; $supFix = ''
+                    $supText = "in place: the database user [$sqlUser] has the Support app's id and is in $sqlRole (read from the database); $proof"
                 } elseif ($sqlUser) {
-                    $rows.Add((New-PimInstallVerifyRow $id 'warning' "NOT in place: the Support app's database user [$sqlUser] is not in $sqlRole" (& $fx $id) $false))
+                    $supText = "NOT in place: the Support app's database user [$sqlUser] is not in $sqlRole"
                 } else {
-                    $rows.Add((New-PimInstallVerifyRow $id 'warning' 'NOT in place: no database user has the Support app''s id' (& $fx $id) $false))
+                    $supText = 'NOT in place: no database user has the Support app''s id'
                 }
+                $admF = Get-PimFactValue $f 'serverAdmin'
+                $admState = "$(Get-PimFactValue $admF 'state')".Trim(); $admWhy = "$(Get-PimFactValue $admF 'reason')".Trim(); $admGroup = "$(Get-PimFactValue $admF 'group')".Trim()
+                $admFix = ''
+                if ($admState -eq 'clear') {
+                    if ($supState -eq 'ok') { $supText = "$supText; it is not the SQL server's administrator and not in the administrator group" }
+                } elseif ($admState -eq 'server-admin') {
+                    $supState = 'warning'; $admFix = & $fx 'support-sql-admin'
+                    $supText = "the Invardia Support app is the SQL server's administrator, so it has full rights to every database on the server; read-only is the agreed standing access. Its own database access: $supText"
+                } elseif ($admState -eq 'group-member') {
+                    $supState = 'warning'; $admFix = & $fx 'support-sql-group'
+                    $supText = "the Invardia Support app is in the SQL server's administrator group$(if ($admGroup) { " '$admGroup'" }) (directly or through another group), so it has full rights to every database on the server; read-only is the agreed standing access. Its own database access: $supText"
+                } else {
+                    $supState = 'warning'; $admFix = & $fx 'support-sql-unread'
+                    $supText = "$supText; whether the Invardia Support app is the SQL server's administrator or in the administrator group could not be checked$(if ($admWhy) { ": $admWhy" })"
+                }
+                $rows.Add((New-PimInstallVerifyRow $id $supState $supText ((@($admFix, $supFix) | Where-Object { "$_".Trim() }) -join "`n") $false))
             }
             'sql-host-rule' {
                 if ([bool](Get-PimFactValue $f 'notApplicable')) { $rows.Add((New-PimInstallVerifyRow $id 'info' "$(Get-PimFactValue $f 'reason')" '' $false)); break }

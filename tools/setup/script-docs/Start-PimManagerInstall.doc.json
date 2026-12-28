@@ -15,7 +15,8 @@
   ],
   "changes": [
     { "target": "Local machine", "action": "create", "object": "a new folder in the temp folder (pim-manager-release-<version>-<random>) with the downloaded release zip and its unpacked files, and a small note (pim-manager-install-<id>.json in the temp folder) with that folder's path so -Resume uses it again", "why": "The installer runs from the release it was downloaded with; -Resume needs no new download.", "undo": "Delete the folder and the note." },
-    { "target": "Azure, Microsoft Entra ID, Azure SQL", "action": "create", "object": "the PIM Manager installation, made by Install-PimManager from the downloaded release (every object, permission and scope is listed on its page: https://invardia.com/docs/pim/scripts/Install-PimManager/)", "why": "This launcher only fetches the release and starts the installer with your parameters.", "undo": "As described for Install-PimManager (delete the resource group after exporting the database, and the Entra objects it created)." }
+    { "target": "Azure, Microsoft Entra ID, Azure SQL", "action": "create", "object": "the PIM Manager installation, made by Install-PimManager from the downloaded release (every object, permission and scope is listed on its page: https://invardia.com/docs/pim/scripts/Install-PimManager/)", "why": "This launcher only fetches the release and starts the installer with your parameters.", "undo": "As described for Install-PimManager (delete the resource group after exporting the database, and the Entra objects it created)." },
+    { "target": "Microsoft Entra ID", "action": "grant", "object": "the PIM Manager's own sign-in app: its delegated permission user_impersonation (added when it is not there), and the tenant-wide consent of that app to itself for exactly this permission", "permission": "user_impersonation (delegated, of the PIM Manager's own app)", "scope": "the PIM Manager's own app only; the consent is for the whole tenant", "why": "Microsoft renews a person's sign-in in the background only with this consent. It gives no access to Microsoft Graph or to any other app.", "undo": "Remove the consent on the app's Permissions page in Microsoft Entra (people then sign in again about every hour)." }
   ],
   "parameters": [
     { "name": "TenantId", "required": true, "default": null, "help": "The Microsoft Entra tenant PIM Manager manages (passed to Install-PimManager)." },
@@ -60,7 +61,8 @@
     { "name": "ConnectToInvardia", "required": false, "default": false, "help": "Community only: answer yes to 'Connect this install to Invardia: health reports + updates on request' without being asked (passed through)." },
     { "name": "NoConnectToInvardia", "required": false, "default": false, "help": "Community only: answer no to the same question without being asked (passed through). Without either switch the installer asks, and no answer counts as no." },
     { "name": "Version", "required": false, "default": "the latest public release", "help": "The PIM Manager release to install, for example 3.0.5." },
-    { "name": "ReleasePath", "required": false, "default": null, "help": "A folder that already holds the unpacked release: nothing is downloaded." }
+    { "name": "ReleasePath", "required": false, "default": null, "help": "A folder that already holds the unpacked release: nothing is downloaded." },
+    { "name": "SignInOnly", "required": false, "default": false, "help": "On an installation that is already there: do only the last step, which completes the app people sign in with. Nothing is installed." }
   ],
   "readsOnly": [
     "The public release metadata of the PIM Manager release on GitHub (latest, or -Version) and the release files it names; this file and the release zip are checked against the release before anything runs.",

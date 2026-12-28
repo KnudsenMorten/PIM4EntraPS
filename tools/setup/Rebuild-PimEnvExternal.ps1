@@ -55,6 +55,23 @@
         -EasyAuthTenantId <tenant> -Apply
 
 .NOTES
+    PERMISSIONS AND CHANGES (from Rebuild-PimEnvExternal.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Rebuild-PimEnvExternal/)
+    The person running it needs:
+      - Owner, or Contributor + User Access Administrator [azureRbac, the PIM resource group (role re-grants: their original scopes)] -- Deletes and recreates the Container Apps environment, the PIM Manager and the jobs, and grants the new system identities the Azure roles the old ones had. Signed in through the browser or the Invardia Support app session (no Azure CLI, no modules).
+      - Application Administrator (or owner of the PIM Manager's sign-in app) [entraRole, the PIM Manager's sign-in app registration] -- Sign-in (Easy Auth) is attached to the new address; the reply address is added to the app registration.
+      - Optional: an identity in the SQL admin group (grp-pim-sql-admins) with a certificate (-SqlAdminClientId + -SqlAdminCertThumbprint) [other, the environment's SQL database] -- Repairs the database users of the recreated apps (their SID is the new identity's application id). Without it the Azure roles are still repaired and the script says the database half is owed.
+      - Optional: Privileged Role Administrator (with -HostingAccessTenantId) [entraRole, the tenant] -- Re-grants the new identities' Microsoft Graph application permissions (Initialize-PimHostingAccess.ps1).
+    What it creates, changes or grants:
+      - create the capture of the live environment, the PIM Manager and every job (configuration as JSON; secret values DPAPI-protected) in -CaptureDir (Local file (temp folder)) @ this computer, this Windows user -- The rebuild restores from the capture and compares the result with it; a stopped run resumes from it (-ResumeFromCapture). Every file holding a secret value is shredded when the rebuild completes. Undo: Delete the capture folder once the rebuild has completed.
+      - remove the Container Apps jobs, the PIM Manager app and the Container Apps environment (only with -Apply) (Azure (the PIM resource group)) @ the resource group given -- The internal/external setting of a Container Apps environment cannot be changed in place. Undo: Re-run with -ResumeFromCapture -CaptureDir <the printed folder>; or run the rebuild in the other direction.
+      - create the Container Apps environment with the new exposure on the same subnet and workspace, the PIM Manager (ingress internal first) and every job, from the capture (Azure (the PIM resource group)) @ the resource group given -- The rebuild itself; the restore is compared field by field with the capture. Undo: Run the rebuild in the other direction (Rebuild-PimEnvInternal.ps1 / Rebuild-PimEnvExternal.ps1).
+      - grant each recreated app's and job's new system identity gets the Azure role assignments its old identity had (Azure (role assignments)): the same Azure roles the old identity held (recorded before the delete) @ the scopes recorded before the delete -- A recreated app gets a new identity; everything keyed to the old one stops matching. Undo: Remove the role assignments of the new identities.
+      - update the contained database users of the recreated apps: dropped and created again from the new identity (SID = application id) with their recorded roles, for example db_owner, db_datareader (only with a SQL admin credential) (Environment SQL database) @ the environment's SQL database -- The old database users no longer match the new identities; without the repair the PIM Manager cannot sign in to SQL. Undo: None needed; the users match the live identities.
+      - update sign-in (Easy Auth) on the new address and the reply address on the sign-in app registration; then the PIM Manager's ingress is switched on (Entra ID and the PIM Manager) @ the PIM Manager and its sign-in app -- The PIM Manager is never reachable without sign-in. Undo: Remove the reply address; switch the ingress off.
+      - create to private: the private DNS zone for the new default domain (apex and wildcard to the static IP), linked to the PIM VNet and each -HubVnetId; to public: the stale zone of the old domain is removed (unless -KeepOldPrivateDnsZone) (Azure (private DNS)) @ the PIM resource group or -PrivateDnsResourceGroup -- Clients must resolve the new address; a stale zone would shadow the public name. Undo: Delete the zone (or re-create it).
+      - update public network access OFF (only with -LockRegistry; refused unless the registry is Premium with a private endpoint) (Azure (container registry)) @ the registry in the resource group -- A private environment pulls images and builds over the private endpoint. Undo: Turn public network access back on for the registry.
+    -WhatIf: Reads the live environment and prints the plan: 'direction : <from> -> <to>', the captured PIM Manager and jobs, the keep-list, the identity-keyed state, then 'PLAN ONLY -- nothing was changed' with the would DELETE / CREATE / RESTORE / THEN lines and 'capture NOT written (-WhatIf)'. -WhatIf wins over -Apply. Nothing is deleted or created and no capture is written.
+    Undo: Run the rebuild in the other direction (Rebuild-PimEnvInternal.ps1 / Rebuild-PimEnvExternal.ps1). A run that stopped part-way resumes with -ResumeFromCapture -CaptureDir <the printed folder>. Data is never touched; point-in-time restore of the database remains available.
     -WhatIf: the plan (it wins over -Apply) -- the live environment is read and the plan printed; nothing is deleted or
     created and no capture is written.
 
@@ -149,6 +166,7 @@ $fromWord = $(if ($wantInternal) { 'EXTERNAL' } else { 'INTERNAL-ONLY' }); $toWo
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
+. (Join-Path $PSScriptRoot '_PimAcaEnvironment.ps1')   # ENV-CAPACITY-1: a failed environment is never 'there'
 $null = Start-PimScriptRun -Script 'Rebuild-PimEnvExternal'
 try {
 # 12.7: -WhatIf is the plan -- it wins over -Apply. The capture writes below honour -WhatIf too (nothing on disk).
@@ -728,7 +746,8 @@ if (-not "$lawKey".Trim()) { throw "could not read the shared key for workspace 
 # 🔑 IDEMPOTENT ON RESUME. A resumed run may find the environment already recreated by the run
 # that failed later on -- recreating it would delete the work and start the 15-30 minute wait
 # again. Re-use it when it is already EXTERNAL; refuse if it somehow came back internal.
-$existing = Get-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -ErrorAsNull
+# ENV-CAPACITY-1: one Azure left Failed is not "recreated" -- removed when it holds nothing, else this stops (nothing removed)
+$existing = Resolve-PimAcaEnvironment -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -SubnetId $subnetId -WaitSeconds $DeleteTimeoutSeconds
 $existingInternal = ($existing -and "$($existing.properties.vnetConfiguration.internal)" -eq 'True')
 if ($existing -and ($existingInternal -eq $wantInternal)) {
     Say "environment '$EnvName' already exists and is $toWord -- reusing it" 'Green'
@@ -740,7 +759,10 @@ if ($existing -and ($existingInternal -eq $wantInternal)) {
         workloadProfiles     = @(@{ name = 'Consumption'; workloadProfileType = 'Consumption' })
         appLogsConfiguration = @{ destination = 'log-analytics'; logAnalyticsConfiguration = @{ customerId = "$lawCid"; sharedKey = "$lawKey" } }
     }
-    Invoke-Checked "create environment '$EnvName'" { Set-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -Properties $envProps -Create -Location $location -TimeoutSeconds $DeleteTimeoutSeconds }
+    Invoke-Checked "create environment '$EnvName'" {
+        try { Set-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -Properties $envProps -Create -Location $location -TimeoutSeconds $DeleteTimeoutSeconds }
+        catch { throw (Get-PimAcaEnvironmentCreateError -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -Location "$location" -ErrorText $_.Exception.Message -Again "run it again with -CaptureDir '$CaptureDir' -ResumeFromCapture") }
+    }
 }
 $newEnv = Get-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -ErrorAsNull
 if (-not $newEnv) { throw 'the environment was not created.' }

@@ -99,8 +99,9 @@ function Get-PimMailTemplateStoreDocument {
       The store document. -ConnectionString reads SQL directly; otherwise the Get-PimSetting bridge
       (Manager / scheduler) is asked, else the value hydrated into $global:PIM_NamingConventions at
       process start. Never throws; nothing stored -> an empty document.
+      -Strict (a caller that writes the document back): a read that fails THROWS -- the stored templates are kept.
     #>
-    param([string]$ConnectionString)
+    param([string]$ConnectionString, [switch]$Strict)
     $raw = $null
     try {
         if ("$ConnectionString".Trim() -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue)) {
@@ -110,7 +111,10 @@ function Get-PimMailTemplateStoreDocument {
         } elseif ($global:PIM_NamingConventions -is [System.Collections.IDictionary] -and $global:PIM_NamingConventions.Contains((Get-PimMailTemplateStoreName))) {
             $raw = $global:PIM_NamingConventions[(Get-PimMailTemplateStoreName)]
         }
-    } catch { Write-Warning "  [mail-templates] store read failed: $($_.Exception.Message)"; $raw = $null }
+    } catch {
+        if ($Strict) { throw "The mail templates could not be read just now. Nothing was saved. Try again in a few minutes. ($($_.Exception.Message))" }
+        Write-Warning "  [mail-templates] store read failed: $($_.Exception.Message)"; $raw = $null
+    }
     return (ConvertTo-PimMailTemplateStoreDocument $raw)
 }
 
@@ -158,7 +162,7 @@ function Update-PimMailTemplateStore {
       Returns @{ count; seeded; upgraded; kept; merged; mergedTypes; reason }.
     #>
     param([string]$ConnectionString, [string]$TemplateDir, [string]$Actor = 'engine')
-    $doc = Get-PimMailTemplateStoreDocument -ConnectionString $ConnectionString
+    $doc = Get-PimMailTemplateStoreDocument -ConnectionString $ConnectionString -Strict
     $shipped = Read-PimShippedMailTemplates -TemplateDir $TemplateDir
     $now = [datetime]::UtcNow.ToString('o')
     $seeded = 0; $upgraded = 0; $kept = 0
@@ -236,7 +240,7 @@ function Set-PimMailTemplateStoreEntry {
     # Save an operator's edit into the store (source 'edited'). THROWS on no store / empty body.
     param([Parameter(Mandatory)][string]$Type, [Parameter(Mandatory)][string]$Body, [string]$By = '', [string]$ConnectionString, [string]$TemplateDir)
     if (-not "$Body".Trim()) { throw 'body cannot be empty (reset the template to return to the shipped default)' }
-    $doc = Get-PimMailTemplateStoreDocument -ConnectionString $ConnectionString
+    $doc = Get-PimMailTemplateStoreDocument -ConnectionString $ConnectionString -Strict
     $shipped = Read-PimShippedMailTemplates -TemplateDir $TemplateDir
     $sh = if ($shipped.ContainsKey($Type)) { Get-PimMailTemplateHash -Text $shipped[$Type] } else { '' }
     $doc.templates[$Type] = [ordered]@{ body = $Body; source = 'edited'; shippedHash = $sh; updatedUtc = [datetime]::UtcNow.ToString('o'); updatedBy = $By }
@@ -246,7 +250,7 @@ function Set-PimMailTemplateStoreEntry {
 function Reset-PimMailTemplateStoreEntry {
     # Return a type to the shipped default (source 'shipped'). Returns $true when it had been edited.
     param([Parameter(Mandatory)][string]$Type, [string]$By = '', [string]$ConnectionString, [string]$TemplateDir)
-    $doc = Get-PimMailTemplateStoreDocument -ConnectionString $ConnectionString
+    $doc = Get-PimMailTemplateStoreDocument -ConnectionString $ConnectionString -Strict
     $shipped = Read-PimShippedMailTemplates -TemplateDir $TemplateDir
     $wasEdited = ($null -ne $doc.templates[$Type] -and $doc.templates[$Type].source -eq 'edited')
     if ($shipped.ContainsKey($Type)) {

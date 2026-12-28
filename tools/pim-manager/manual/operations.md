@@ -8,9 +8,13 @@ before and after, who initiated it and who approved it, in the same transaction 
 
 ## Approvals
 
-- **Second approver (Pro, on by default):** changes classified as sensitive (privileged roles, tier 0 and 1, guests,
-  offboarding) need a second person. Self-approval is always refused.
-- **Always on:** changing the break-glass list needs a second SuperAdmin.
+- **A second person must approve (off by default):** one person can do it alone, and the audit says "approved alone". A
+  SuperAdmin switches it on under **Settings > Approvals & policy**. Then another person must approve offboarding of an
+  administrator with high rights, large revokes, changes to the emergency accounts and to the API applications, and your
+  own requests. Switching it off again needs another SuperAdmin, unless there has been only one for 72 hours.
+- **Second approver on sensitive changes (off by default):** changes with privileged roles, tier 0 and 1, guests or
+  offboarding wait for another administrator before they can be committed.
+- **Emergency accounts:** a SuperAdmin saves the list with a reason, and every SuperAdmin is told by mail.
 - **Guard approvals:** see [Guards and Strict mode](guards).
 
 ## Undo, backups and restore

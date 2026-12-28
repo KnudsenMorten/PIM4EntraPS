@@ -591,7 +591,7 @@ function Get-PimMailCheck {
             $twEng = @($ids | Where-Object { (& $gv $_ 'tenantWideMailSend') -eq $true -and "$(& $gv $_ 'role')" -ne 'manager' })
             $twWeb = @($ids | Where-Object { (& $gv $_ 'tenantWideMailSend') -eq $true -and "$(& $gv $_ 'role')" -eq 'manager' } | ForEach-Object { "$(& $gv $_ 'label')" })
             $twFix = @()
-            if ($twEng.Count) { $twFix += "$mbFix`n(the script revokes the tenant-wide permission on the engine job's identity)" }
+            if ($twEng.Count) { $twFix += "$mbFix`n(add -RemoveTenantWideSend to that command: the script then also revokes the tenant-wide permission on the engine job's identity; without it the permission stays, and PIM Manager sends no mail)" }
             if ($twWeb.Count) { $twFix += "$($twWeb -join ', '): PIM Manager's web app sends no mail, so its identity must hold no Mail.Send. Remove the Microsoft Graph application permission Mail.Send from it (Microsoft Entra admin center > Enterprise applications > that managed identity > Permissions); the mail-sender script does not change the web app's identity." }
             & $add 'mail-no-tenantwide' 'No tenant-wide Graph Mail.Send' 'failed' "tenant-wide Microsoft Graph Mail.Send on $($tw -join ', ') -- it could send as ANY mailbox and defeats the per-mailbox scope" ($twFix -join "`n")
         }

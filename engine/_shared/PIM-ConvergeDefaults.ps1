@@ -108,6 +108,77 @@ function Get-PimRbacConvergeDecision {
     return [pscustomobject]@{ id = $Id; action = 'report'; line = "$What -- MISSING (the updater may not grant roles). Fix: $Fix" }
 }
 
+# UPDATER-HEAL-1: the four readings (tools/setup/_PimUpdaterJobAlone.ps1), one implementation with setup and the published script
+if (-not (Get-Command Get-PimEngineUpdaterRightsRemovable -ErrorAction SilentlyContinue)) { $__pimUja = Join-Path $PSScriptRoot '..\..\tools\setup\_PimUpdaterJobAlone.ps1'; if (Test-Path -LiteralPath $__pimUja) { . $__pimUja } }
+
+function Get-PimEngineUpdaterRightDecision {
+    <#
+      PURE. ENGINE-NO-UPDATER-RIGHTS-1 (framework RIGHTS-1 point 7b, owner decision 3ef43d9b; the order of 25 December 2026): the engine keeps
+      its right on the updater job until the shared image job repairs that job; then it needs none. -Assignments: the engine identity's role
+      assignments as ARM lists them for that job ($null = not readable). -Removable: the four readings (Get-PimEngineUpdaterRightsRemovable);
+      not given = not known = still needed. Returns @{ level = info | warn; held = @(<role> @ <scope>); line }. READ ONLY: the updater may not
+      change role assignments. The words after '--' are read by the setup step (ConvertFrom-PimSetupConvergeLines):
+        HELD = there and no longer needed (it stays: NO-RIGHT-TAKEN-1); WAITS = left and still needed; none held; not checked.
+    #>
+    param([AllowNull()][object[]]$Assignments, [Parameter(Mandatory)][string]$JobScope, [string]$ReadError = '', [string]$TickJob = 'the engine', [string]$UpdaterJob = 'the updater job',
+          [AllowNull()][object]$Removable = $null, [string]$Fix = '')
+    $never = @{
+        'b9a307c4-5aa3-4b52-ba60-2b17c136cd7b' = 'Container Apps Jobs Operator'
+        '4e3d2b60-56ae-4dc6-a233-09c8e5a82e68' = 'Container Apps Jobs Contributor'
+        'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'
+        '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' = 'Owner'
+    }
+    $what = "the engine ($TickJob), rights on the update job $UpdaterJob"
+    $gone = [bool]($Removable -and $Removable.ok); $why = if ($Removable -and "$($Removable.reason)".Trim()) { "$($Removable.reason)".Trim() } else { 'whether the image job repairs the update job was not read' }
+    if ($null -eq $Assignments) { return [pscustomobject]@{ level = 'warn'; held = @(); line = "$what -- not checked ($(if ($ReadError) { $ReadError } else { 'the role assignments could not be read' }))" } }
+    $held = [System.Collections.Generic.List[string]]::new(); $repairs = $false
+    foreach ($as in @($Assignments | Where-Object { $_ })) {
+        $p = if ($as.PSObject.Properties['properties'] -and $as.properties) { $as.properties } else { $as }
+        $rid = Get-PimConvergeRoleGuid -RoleDefinitionId "$($p.roleDefinitionId)"
+        if ($never.ContainsKey($rid) -and (Test-PimConvergeScopeCovers -AssignmentScope "$($p.scope)" -TargetScope $JobScope)) {
+            $held.Add("$($never[$rid]) @ $(("$($p.scope)" -replace '^/subscriptions/[^/]+/resourceGroups/[^/]+', '<rg>'))")
+            if ($rid -ne 'b9a307c4-5aa3-4b52-ba60-2b17c136cd7b') { $repairs = $true }   # Jobs Operator can only start the job
+        }
+    }
+    if (-not $gone) {
+        # still needed: a right that is there waits, it is not a fault; one that is not there leaves nobody to repair the update job
+        if ($repairs) { return [pscustomobject]@{ level = 'info'; held = $held.ToArray(); line = "$what -- WAITS for the image job: $($held -join '; ') stays, because $why" } }
+        # nobody misses it when the image job repairs the update job: a last run that failed gives no right back
+        if ($Removable.repairedByImage) {
+            if ($held.Count) { return [pscustomobject]@{ level = 'info'; held = $held.ToArray(); line = "$what -- WAITS for the image job: $($held -join '; ') stays, because $why" } }
+            return [pscustomobject]@{ level = 'info'; held = @(); line = "$what -- none held (correct)" }
+        }
+        $noFix = "so the engine cannot put the update job back when it stops working, and it still has to ($why).$(if ($Fix) { " Fix: $Fix" })"
+        if ($held.Count) { return [pscustomobject]@{ level = 'warn'; held = $held.ToArray(); line = "$what -- WAITS for the image job: $($held -join '; '), which can only start the job, $noFix" } }
+        return [pscustomobject]@{ level = 'warn'; held = @(); line = "$what -- none held, $noFix" }
+    }
+    if ($held.Count) { return [pscustomobject]@{ level = 'info'; held = $held.ToArray(); line = "$what -- HELD: $($held -join '; '), from an earlier version. It stays; nothing needs it now: $why" } }
+    return [pscustomobject]@{ level = 'info'; held = @(); line = "$what -- none held (correct)" }
+}
+
+function Get-PimEngineRightLeftSetting { <# PURE. The pim.Settings name of the day the engine's left-over right was last said. #> return 'EngineRightLeftSaid' }
+
+function Get-PimEngineRightLeftLines {
+    <#
+      PURE. ENGINE-RIGHT-LEFT-1 (3.1.118): the updater says at most once a day (UTC), not at every run, that the engine misses a right
+      on the update job it still needs. -Lines = the converge lines; -Stored = the setting as read ($null = none, or it
+      could not be read: it is said). Only that finding is held back; every other line is said as always. The heartbeat carries the state at
+      every run.
+      Returns @{ lines; quiet = the finding was left out of this run; save = the JSON to store, '' = nothing }.
+    #>
+    param([object[]]$Lines = @(), [AllowNull()]$Stored = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $isIt = { param($l) $l -and "$($l.id)" -eq 'engine-updater-rights' -and "$($l.text)" -match 'cannot put the update job back' }
+    $r = @{ lines = $Lines; quiet = $false; save = '' }
+    if (-not @($Lines | Where-Object { & $isIt $_ }).Count) { return $r }
+    $today = $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    $was = $Stored; if ($was -is [string] -and $was.Trim()) { try { $was = $was | ConvertFrom-Json } catch { $was = $null } }
+    $day = if ($was -is [System.Collections.IDictionary]) { $was['day'] } elseif ($was -and $was.PSObject.Properties['day']) { $was.day } else { '' }
+    if ($day -is [datetime]) { $day = $day.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+    if ("$day" -ceq $today) { $r.quiet = $true; $r.lines = @($Lines | Where-Object { -not (& $isIt $_) }); return $r }
+    $r.save = (@{ day = $today } | ConvertTo-Json -Compress)
+    return $r
+}
+
 function Get-PimWebNeverRightDecision {
     <#
       PURE. SECURE-WEB-1 (framework 12.11f, 2026-11-14): the INTERNET-FACING Manager identity's role assignments (as ARM lists
@@ -338,7 +409,7 @@ function Invoke-PimUpdateConvergeDefaults {
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
           [string]$ManagerApp = 'ca-pim-manager', [string]$TickJob = 'ca-pim-tick',
-          # RIGHTS-LIVE-1: the updater's own job -- the engine's Jobs Operator + Contributor on it are checked ('' = not checked)
+          # RIGHTS-LIVE-1: the updater's own job -- what the engine holds on it, and whether it still needs that ('' = not checked)
           [string]$UpdaterJob = '',
           [Parameter(Mandatory)][scriptblock]$Arm, [scriptblock]$Store, [scriptblock]$Graph,
           [string]$AlertRecipientsScript = '', [string]$SqlServer = '', [string]$TenantId = '',
@@ -397,17 +468,29 @@ function Invoke-PimUpdateConvergeDefaults {
     $d = Get-PimRbacConvergeDecision -Id 'tick-self-reader' -What "Reader for $TickJob on itself (a stale engine lease is taken over at once)" -Assignments $tickSelf.list -ReadError $tickSelf.error `
             -Scope $tickScope -RoleIds @($ids.Reader, $ids.Contributor, $ids.Owner) -Fix $hostingFix
     & $add $d.id $(if ($d.action -eq 'noop') { 'info' } else { 'warn' }) $d.line
-    # RIGHTS-LIVE-1 (owner rights decision 2026-11-09 "approved with A"): the ENGINE on the UPDATER job only -- update-expedite
-    # starts it (Jobs Operator), the watchdog restores its image (Contributor). Report only: the updater may not grant roles.
+    # ENGINE-NO-UPDATER-RIGHTS-1 / UPDATER-HEAL-1: what the engine holds on the updater job, and by the four readings whether it still needs it.
+    # Report only. A reading that fails = still needed.
     if ("$UpdaterJob".Trim()) {
         $updScope = "$rgScope/providers/Microsoft.App/jobs/$("$UpdaterJob".Trim())"
         $engUpd = & $readAssignments $updScope $tickOid
-        $d = Get-PimRbacConvergeDecision -Id 'engine-updater-operator' -What "'Container Apps Jobs Operator' for $TickJob on $UpdaterJob (update-expedite starts the updater)" -Assignments $engUpd.list -ReadError $engUpd.error `
-                -Scope $updScope -RoleIds @($ids.JobsOperator, $ids.Contributor, $ids.Owner) -Fix $hostingFix
-        & $add $d.id $(if ($d.action -eq 'noop') { 'info' } else { 'warn' }) $d.line
-        $d = Get-PimRbacConvergeDecision -Id 'engine-updater-contributor' -What "'Contributor' for $TickJob on $UpdaterJob (the watchdog restores the updater's image)" -Assignments $engUpd.list -ReadError $engUpd.error `
-                -Scope $updScope -RoleIds @($ids.Contributor, $ids.Owner) -Fix $hostingFix
-        & $add $d.id $(if ($d.action -eq 'noop') { 'info' } else { 'warn' }) $d.line
+        $euRem = $null
+        if ($tickOid -and (Get-Command Get-PimEngineUpdaterRightsRemovable -ErrorAction SilentlyContinue)) {
+            $euErr = { param($e) $t = ((("$($e.Exception.Message)") -split "`n")[0]).Trim(); if ($t) { $t } else { 'no answer' } }
+            try {
+                $euJob = & $Arm 'GET' "$($updScope)?api-version=2025-01-01" $null
+                $euRuns = [System.Collections.Generic.List[object]]::new(); $euNext = "$updScope/executions?api-version=2025-01-01"
+                for ($euI = 0; $euNext -and $euI -lt 20; $euI++) {
+                    $euP = & $Arm 'GET' $euNext $null; $euNext = ''
+                    if ($euP -and $euP.PSObject.Properties['value']) { foreach ($x in @($euP.value)) { if ($x) { $euRuns.Add($x) } }; if ($euP.PSObject.Properties['nextLink']) { $euNext = "$($euP.nextLink)" -replace '^https://[^/]+', '' } }
+                    else { foreach ($x in @($euP)) { if ($x) { $euRuns.Add($x) } } }
+                }
+                $euImg = $null; $euImgErr = ''
+                try { $euImg = & $Arm 'GET' "$rgScope/providers/Microsoft.App/jobs/$(Get-PimImageJobResourceName)?api-version=2025-01-01" $null } catch { $euImgErr = & $euErr $_ }
+                $euRem = Get-PimEngineUpdaterRightsRemovable -Job $euJob -Executions $euRuns.ToArray() -UpdaterObjectId (Resolve-PimConvergeSignInOid $euJob) -EngineObjectId $tickOid -ImageJob $euImg -ImageJobError $euImgErr
+            } catch { $euRem = [pscustomobject]@{ ok = $false; reason = "the update job or its runs could not be read ($(& $euErr $_))" } }
+        }
+        $dEu = Get-PimEngineUpdaterRightDecision -Assignments $engUpd.list -ReadError $engUpd.error -JobScope $updScope -TickJob $TickJob -UpdaterJob $UpdaterJob -Removable $euRem -Fix $hostingFix
+        & $add 'engine-updater-rights' $dEu.level $dEu.line
     }
 
     # ---- PIM 95.2k: the engine's Azure rights vs the DEFINED Azure scopes (report only) ------------------------------
@@ -417,7 +500,7 @@ function Invoke-PimUpdateConvergeDefaults {
         else {
             $eaRows = if ($EngineAzureRows -is [System.Collections.IDictionary]) { $EngineAzureRows } else { @{} }
             $ea = Get-PimEngineAzureAccessReport -Arm $Arm -AssignmentRows @($eaRows['assignments']) -DefinitionRows @($eaRows['definitions']) -EngineObjectId $tickOid -TenantId $TenantId -Name $TickJob
-            & $add 'engine-azure-scopes' $(if ($ea.action -eq 'noop') { 'info' } else { 'warn' }) $ea.line
+            & $add 'engine-azure-scopes' $(if ($ea.action -eq 'noop' -or $ea.quiet) { 'info' } else { 'warn' }) $ea.line   # quiet: what the updater may not read is no fault, so never a mail or a task
         }
     }
 

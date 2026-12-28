@@ -22,7 +22,7 @@ the product keeps working without any connection to Invardia.
 ## How a change reaches your tenant
 
 1. An administrator signs in to the portal and stages a change, for example a new eligible role for a group.
-2. When the change is sensitive, a second person approves it.
+2. When your settings ask for it, a second person approves a sensitive change.
 3. The administrator commits. The commit is written to the database together with its journal row (who, what, before
    and after) in one transaction.
 4. The portal puts one wake message on the wake queue; it holds no right on any job. The wake job starts one engine

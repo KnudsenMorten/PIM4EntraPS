@@ -52,7 +52,9 @@ param(
     # Build-PimManagerImage both take a PEM -- which meant a cert-only operator could pass no
     # identity at all and INFRA silently fell back to the AMBIENT az context: the very hole
     # SS34.2c closed for secret-holders. The secret path stays for community/local callers.
-    [string]$AdminCertPem,                             # PEM (key+cert) that `az login --certificate` wants
+    [string]$AdminCertPem,                             # PEM of -AdminAppId (only its CERTIFICATE is read; the key is in the store)
+    # DATA-PIM-008 (a): the deploy identity's Key Vault certificate id (non-exportable key; Key Vault signs the assertion)
+    [string]$AdminKeyVaultCertId,
     [string]$Location       = 'westeurope',            # 100.62: any Azure region (the customer decides; checked before anything is created)
 
     # --- resource group + networking (spoke VNet peered to hub) ---
@@ -369,12 +371,14 @@ $solRoot = Split-Path -Parent (Split-Path -Parent $here)   # ...\PIM4EntraPS
 # Set-PimSqlNoAutoPause) + the engine REST/SQL cores the SQL grant needs.
 . "$here\_PimSetupShared.ps1"
 . (Join-Path $PSScriptRoot '_PimSignInIdentity.ps1')   # IDENTITY-MOVE-1: the identity an app / job signs in as
+. (Join-Path $PSScriptRoot '_PimAcaEnvironment.ps1')   # ENV-CAPACITY-1: a failed environment is never 'there'
 . "$solRoot\engine\_shared\PIM-Rest.ps1"
 . "$solRoot\engine\_shared\PIM-ArmSetup.ps1"          # §100.41 NO-AZ: ARM / Graph REST for every Azure call (one connect path)
 . "$solRoot\engine\_shared\PIM-ArmContainerApps.ps1"
 . "$solRoot\engine\_shared\PIM-SqlStore.ps1"
 . "$solRoot\engine\_shared\PIM-TenantSizing.ps1"   # 100.31 the tick's size for this tenant (pure; Get-PimContainerJobResources)
 . "$solRoot\engine\_shared\PIM-DbInitJob.ps1"      # OPEN-06 the database job's ONE definition (Get-PimDbInitJobSpec), shared with the updater
+. "$solRoot\engine\_shared\PIM-SupportLegacyOwner.ps1"  # SUPPORT-STEP-ONLY-1: the one check before the database job is started
 . "$solRoot\engine\_shared\PIM-DbInitMembership.ps1" # framework 4.5 point 5: the job identity in the SQL admin group + read back before the first start (same as the updater)
 . "$solRoot\engine\_shared\PIM-FirstAdminSeed.ps1"   # FIRST-SUPERADMIN-1: the first SuperAdmin through ONE Key Vault secret (never on the job)
 . "$here\_PimInstallKeyVault.ps1"                    # FIRST-SUPERADMIN-1: the install's own vault, made before the job's first run
@@ -452,7 +456,12 @@ if ($AdminSecret -and $AdminCertPem) { throw 'pass EITHER -AdminSecret OR -Admin
 #   * neither                        : the person at the keyboard (PIM-Rest's browser sign-in)
 # Every token is pinned to -TenantId, so the old "default az account is in another tenant" trap (BUG-215) cannot
 # happen: there is no default context any more, and nothing here changes anybody else's.
-if ($AdminAppId -and ($AdminSecret -or $AdminCertPem)) {
+if ("$AdminKeyVaultCertId".Trim() -and ($AdminSecret -or $AdminCertPem)) { throw 'pass ONE of -AdminKeyVaultCertId / -AdminCertPem / -AdminSecret, not several.' }
+if ($AdminAppId -and "$AdminKeyVaultCertId".Trim()) {
+    # DATA-PIM-008 (a): no key on this host -- Key Vault signs every assertion.
+    Step "sign-in (service principal, KEY VAULT certificate) -> tenant $TenantId"
+    $conn = Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId -ClientId $AdminAppId -KeyVaultCertificateId "$AdminKeyVaultCertId".Trim()
+} elseif ($AdminAppId -and ($AdminSecret -or $AdminCertPem)) {
     if ($AdminCertPem) {
         if (-not (Test-Path $AdminCertPem)) { throw "certificate PEM not found: $AdminCertPem" }
         Step "sign-in (service principal, CERTIFICATE) -> tenant $TenantId"
@@ -522,6 +531,10 @@ Step "Ring gate: may $ResourceGroup take $ImageTag?"
           -PendingUpdateRing $PendingUpdateRing -PendingUpdateSourceUrl $PendingUpdateSourceUrl `
           -Caller 'Setup-PimContainers')
 
+# the three-part version the image carries: it goes out as the tag invardia-code-version on every app and job written below,
+# in the image's own write (an image by digest does not say its version itself). '' = not a version: no such tag is written.
+$imageCode = ConvertTo-PimIuCodeVersion -Value $ImageTag
+
 # --- BUG-40: resolve the image tag to its digest, and deploy THAT --------------
 # A tag is a mutable pointer. Rebuilding `pim-manager:2.4.245` moves it to new content, but the
 # container app's image FIELD is unchanged -- so ARM sees no change, makes no revision, and the
@@ -554,10 +567,8 @@ if (-not $WhatIfPreference) {
 
 Step 'Register resource providers (idempotent)'
 if ($PSCmdlet.ShouldProcess('Microsoft.App / Microsoft.OperationalInsights','register')) {
-    foreach ($ns in 'Microsoft.App', 'Microsoft.OperationalInsights') {
-        try { [void](Register-PimArmProvider -SubscriptionId $SubscriptionId -Namespace $ns -Wait) }
-        catch { Write-Verbose "provider register $ns : $($_.Exception.Message)" }   # as before: a refusal here surfaces at the create that needs it
-    }
+    # INSTALL-PROVIDERS-1: a refused registration stops here, before anything is created
+    [void](Confirm-PimArmProviders -SubscriptionId $SubscriptionId -Namespaces 'Microsoft.App', 'Microsoft.OperationalInsights')
 }
 
 Step "Subnet $SubnetName delegated to Microsoft.App/environments"
@@ -574,7 +585,8 @@ if ($PSCmdlet.ShouldProcess($SubnetName,'create/delegate')) {
 # that contradicts what the step is doing is how a wrong exposure goes unnoticed until DNS says so.
 Step "ACA environment $EnvName ($Exposure, workload-profile)"
 if ($PSCmdlet.ShouldProcess($EnvName,'create')) {
-    $envObj = Get-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -ErrorAsNull
+    # ENV-CAPACITY-1: one Azure left Failed is not "there" -- removed when it holds nothing, else this stops (nothing removed)
+    $envObj = Resolve-PimAcaEnvironment -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -SubnetId $subnetId
     $exists = "$($envObj.name)"
     if (-not $exists) {
         # BUG-37: hand ACA the workspace we already created. Without --logs-workspace-id it
@@ -630,7 +642,7 @@ if ($PSCmdlet.ShouldProcess($EnvName,'create')) {
         }
         $envProps.appLogsConfiguration = @{ destination = 'log-analytics'; logAnalyticsConfiguration = @{ customerId = "$lawCid".Trim(); sharedKey = "$lawKey".Trim() } }
         try { [void](Set-PimArmAcaEnv -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -Properties $envProps -Create -Location $Location) }
-        catch { throw "Container Apps environment create failed: $($_.Exception.Message)" }
+        catch { throw "Container Apps environment create failed: $(Get-PimAcaEnvironmentCreateError -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $EnvName -Location $Location -ErrorText $_.Exception.Message -OtherRegion "Or install in another region, in a resource group of its own (the network and the database made here stay in ${Location}): the same command without -Resume, with -Location <region> -ResourceGroup <new name>.")" }
     } else {
         # §38.2a -- an existing environment KEEPS whatever exposure it was created with, and
         # nothing here can change it. Silently skipping would let a deploy that asked for
@@ -948,6 +960,7 @@ function Invoke-PimDbInitJob {
     $updP = @($script:PimSqlUsersGranted | Where-Object { @($_.roles) -contains 'pim_updater' }) | Select-Object -First 1
     $envVars += ('PIM_DBINIT_SQL_ACCESS=' + (ConvertTo-Json -Compress -InputObject ([ordered]@{
                     mode = 'setup'   # the job's setup gate: an existing install never cut over is left to the cut-over (P8)
+                    ownerCheck = $true   # SCHEMA-OWNER-1: the job fails, and so does this setup, while a schema of PIM is not dbo's
                     updaterUserName = $(if ($updP) { "$($updP.name)" } else { '' }); updaterAppId = $(if ($updP) { "$($updP.appId)" } else { '' }) })))
     if ("$SqlAdminIdentityClientId".Trim()) { $envVars += "PIM_DBINIT_MI_CLIENT_ID=$("$SqlAdminIdentityClientId".Trim())" }
     if (@($FeatureGates).Count)        { $envVars += "PIM_DBINIT_FEATURE_GATES=$((@($FeatureGates)        | Where-Object { "$_".Trim() }) -join ',')" }
@@ -958,7 +971,8 @@ function Invoke-PimDbInitJob {
     $faVault = Get-PimFirstAdminSetupVault
     if ($faVault.ok) { $envVars += "$(Get-PimFirstAdminVaultEnvName)=$($faVault.id)" }
 
-    $exists = "$((Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -ErrorAsNull).name)"
+    $dbNow = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -ErrorAsNull
+    $exists = "$($dbNow.name)"
 
     # 🔴 THE COMMAND IS AN ARRAY IN THE RESOURCE BODY, NEVER A MULTI-TOKEN --command. THIRD SCRIPT, SAME DEFECT
     # (the history, from the az days, below): command = @('pwsh') and args = the token list, in the ARM body.
@@ -999,6 +1013,9 @@ function Invoke-PimDbInitJob {
                   -RegistryIdentity $regIdent -Env $dbEnvMap -Exists:([bool]"$exists".Trim()) -IdentityResourceIds $uaIds -EntryPath $entry
     if (-not $dbSpec.ok) { throw "the bootstrap job '$DbInitJobName' definition was refused: $($dbSpec.reason)" }
     $dbResource = $dbSpec.resource
+    # the tags invardia-image / invardia-code-version in the same write as the image; no version known = no tag
+    $dbTags = Get-PimIuWriteTags -Existing $dbNow.tags -Extra $dbResource['tags'] -CodeVersion $imageCode
+    if ($dbTags) { $dbResource['tags'] = $dbTags }
     # CUSTOMER-TRUST-LAYER-1 fix round 2 (review B): an existing database job's customer CA layer rides into this write
     # (Add-PimCtLayerToJobWrite); a carry that fails while the layer is set STOPS the run (REFUSED) -- never a write that drops it
     if ("$exists".Trim() -and $script:PimCtLoaded -and -not $WhatIfPreference) {
@@ -1011,6 +1028,7 @@ function Invoke-PimDbInitJob {
     if (-not "$((Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName -ErrorAsNull).name)".Trim()) {
         throw "the bootstrap job '$DbInitJobName' was NOT created -- see the failure above. Without it no database user can be created, because this host has no route to a private SQL server."
     }
+    if ("$exists".Trim()) { Clear-PimCodeTagWhenUnknown -Kind job -Name $DbInitJobName }
 
     # DBINIT-MEMBERSHIP, SECURE-WEB-1 (Invardia / owner 2026-11-14, 3.1.26): SETUP makes the job's identity a PERMANENT DIRECT
     # member of the SQL admin group ONCE (engine/_shared/PIM-DbInitMembership.ps1 -DirectOnly: a direct add, never a PIM
@@ -1024,6 +1042,10 @@ function Invoke-PimDbInitJob {
     foreach ($l in @(if ($dbmPre.membership) { @($dbmPre.membership.lines) })) { Note $l.text }
     if (-not $dbmPre.start) { throw "'$DbInitJobName' NOT started: $($dbmPre.reason)" }
     Note "database job identity: $($dbmPre.reason)"
+
+    # SUPPORT-STEP-ONLY-1: a start for the support step alone may not stand on the job (the write above can have been refused)
+    $dbFree = Assert-PimDbInitJobFree -Arm $dbmArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $DbInitJobName
+    if ($dbFree) { Note "database job: $dbFree" }
 
     # FIRST-SUPERADMIN-1: the installing person's ONE secret + the job identity's grant on it, BEFORE the (empty-body) start
     $faIssued = Invoke-PimFirstAdminForJob -Arm $dbmArm -Vault $faVault
@@ -1266,6 +1288,13 @@ function Get-PimContainerIdentityAndRegistry {
     return @{ identity = @{ type = 'SystemAssigned' }
               registries = @(@{ server = "$AcrName.azurecr.io"; username = "$acrU"; passwordSecretRef = 'acr-pwd' }) }
 }
+function Clear-PimCodeTagWhenUnknown {
+    # an EXISTING app / job that got an image whose code version is not known: its old code version tag names other code -- taken off
+    param([Parameter(Mandatory)][ValidateSet('app', 'job')][string]$Kind, [Parameter(Mandatory)][string]$Name)
+    if ($imageCode -or $WhatIfPreference) { return }
+    $ct = Remove-PimIuResourceTag -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind $Kind -Name $Name -Tag (Get-PimIuTagNames).code
+    if (-not $ct.ok) { Warn $ct.detail } elseif ($ct.changed) { Note $ct.detail }
+}
 function Set-PimContainerAppImageHere {
     # `az containerapp update --image` (+ --set-env-vars): read-modify-write of the app's container -- the one named
     # like the app, or the only one -- then one PATCH of the whole template (PIM-ArmSetup: Set-PimArmAcaAppEnvVars).
@@ -1275,7 +1304,7 @@ function Set-PimContainerAppImageHere {
     if (-not $cur) { throw "container app '$App' not found in $ResourceGroup." }
     $cs = @($cur.properties.template.containers)
     $cn = if ($cs.Count -gt 1) { $App } else { '' }
-    [void](Set-PimArmAcaAppEnvVars -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $App -Env $Env -ContainerName $cn -Image $Image -Resize $Resize)
+    [void](Set-PimArmAcaAppEnvVars -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $App -Env $Env -ContainerName $cn -Image $Image -Resize $Resize -CodeVersion $(if ("$Image".Trim()) { $imageCode } else { '' }))
 }
 # PIM 100.114 (owner 2026-10-12: "4 CPU / 8 GB at all ring 1+2 installs") -- the Manager web app's size. The value and the
 # decision live in engine/_shared/PIM-TenantSizing.ps1 (Get-PimManagerAppResources: the product size, raise only, the
@@ -1389,6 +1418,8 @@ foreach ($w in $Workers) {
                 template             = @{ containers = @($wContainer); scale = $wScale }
             }
         }
+        $wCodeTags = Get-PimIuWriteTags -Existing $null -Extra $wTags -CodeVersion $imageCode   # $null = the version is not known: no code tag
+        if ($wCodeTags) { $wTags = $wCodeTags }
         if ($wTags -and $wTags.Count) { $wResource.tags = $wTags }
         try { [void](Set-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $w.name -Resource $wResource -Create) }
         catch { throw "container app create failed for '$($w.name)': $($_.Exception.Message)" }
@@ -1409,6 +1440,7 @@ foreach ($w in $Workers) {
             throw "container app update failed for '$($w.name)': $($_.Exception.Message)"
         }
         Note 'updated existing'
+        Clear-PimCodeTagWhenUnknown -Kind app -Name $w.name
         if ($w.entry -eq 'manager' -and $WebAppAlwaysOn) {
             # WEBAPP-ONDEMAND-1 point 2 on an EXISTING Manager: the choice is recorded as the tag (merged, every other tag kept) and
             # read back; the UPDATER applies the min replicas on its next run (WEBAPP-ALWAYSON-APPLY-1) -- never this script.
@@ -1647,6 +1679,9 @@ if ($WorkerMode -eq 'cron') {
         if (($jobResource.properties | ConvertTo-Json -Depth 30 -Compress) -cne $ctBefore) { Note "customer CA layer: kept on $TickJobName in this write" }
         $ctBefore = $null
     }
+    # the tags invardia-image / invardia-code-version in the same write as the image; every tag the job has rides along
+    $jobCodeTags = Get-PimIuWriteTags -Existing $(if ($jobExists) { $jo.tags } else { $null }) -Extra $jobResource['tags'] -CodeVersion $imageCode
+    if ($jobCodeTags) { $jobResource['tags'] = $jobCodeTags }
     $jobAction = $(if ($jobExists) { 'update' } else { 'create' })
     Note "job definition: triggerType=Schedule cron='$TickCron' timeout=${TickReplicaTimeout}s parallelism=1"
     if ($PSCmdlet.ShouldProcess($TickJobName, "$jobAction scheduled job")) {
@@ -1667,6 +1702,7 @@ if ($WorkerMode -eq 'cron') {
         # the old image. A Job has no revisions to inspect, so the deployed reference is the only
         # thing that can be checked -- which is why it has to be a digest to mean anything.
         Assert-PimDeployedImage -Kind job -Name $TickJobName -Expected $image
+        if ($jobExists) { Clear-PimCodeTagWhenUnknown -Kind job -Name $TickJobName }
         # 100.31 -- RECORD the sizing on the job (Merge: the customer's own tags stay). The updater re-sizes from these when
         # its own count fails, Confirm-PimInstall compares the job with them, and the System Documentation shows them.
         try {

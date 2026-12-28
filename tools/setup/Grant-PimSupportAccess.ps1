@@ -26,7 +26,9 @@
                 Control Administrator once the role exists) on the PIM resource group.
   -Remove       takes back everything a grant of this or an earlier version gave: the database user (by the Support app's
                 id, with every role it holds), a membership of the SQL admin group, owner entries on PIM's app
-                registrations and groups, and the as-built assignments.
+                registrations and groups, and the as-built assignments. It also WITHDRAWS the support consent in the
+                database (consent none, every open support access closed first), recorded as your withdrawal and read
+                back, so the installation's updater does not give the access again; a new grant with a level ends it.
 
   No level adds the Support app to the SQL admin group, puts it in db_owner or db_datareader, grants it VIEW DEFINITION
   or makes it an owner of PIM's app registrations or groups. A re-run on an installation where an earlier version gave
@@ -94,6 +96,26 @@ if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) {
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SupportJit.ps1')
 $null = Start-PimScriptRun -Script 'Grant-PimSupportAccess'
 $script:grantRc = 0
+# R8-06: what this run did, for its ONE row in the installation's audit list (consented / withdrawn only as read back)
+$script:gsaDone = New-Object System.Collections.Generic.List[string]
+$script:gsaConsented = ''; $script:gsaWithdrawn = $false
+function Write-GsaAudit([string]$Result, [string[]]$Reasons = @()) {
+    # Never throws and never changes the run's own result: a row that cannot be written is SAID, and the installation records it itself.
+    if ($WhatIfPreference) { return }
+    $why = 'the database was not reached in this run'
+    if ($Sql) {
+        try {
+            $after = [ordered]@{ appId = "$AppId"; level = $(if ($Remove) { '' } else { "$Level" }); consented = "$($script:gsaConsented)"; withdrawn = [bool]$script:gsaWithdrawn; done = @($script:gsaDone.ToArray()); problems = @($Reasons)
+                                 server = "$SqlServer"; database = "$SqlDatabase"; subscriptionId = "$SubscriptionId"; resourceGroup = "$ResourceGroup" }
+            $who = & $Sql (Get-PimSupportAccessAuditSql -Action $(if ($Remove) { 'support.access.take' } else { 'support.access.give' }) -Target "Invardia Support app $AppId" -Result $Result -After $after)
+            Write-Host "  written to the installation's audit list$(if ("$who".Trim()) { " as $who" }): support access $(if ($Remove) { 'taken away' } else { 'given' }), result $Result" -ForegroundColor DarkGray
+            return
+        } catch { $why = (("$($_.Exception.Message)" -split "`n")[0]).Trim() }
+    }
+    Write-Host "  NOT written to the installation's audit list: $why" -ForegroundColor Yellow
+    Write-Host '  The installation compares the support access in its database at its next update check and writes a change to the audit list itself.' -ForegroundColor Yellow
+    Write-Host '  It cannot see who made the change. Changes in Azure and Microsoft Entra are in the Azure activity log and the Entra audit log.' -ForegroundColor Yellow
+}
 try {
 
 $G = 'https://graph.microsoft.com/beta'
@@ -143,6 +165,7 @@ if (-not $Graph) {
         # THROWS and the token is never sent. The call is always "$G<relative path>" (pinned to /beta/, GRAPH-BETA-1).
         $uri = "$G$(& $gsaNextPath -NextLink "$Path")"
         $a = @{ Method = $Method; Uri = $uri; Headers = $h }
+        if ($null -eq $Body -and $Method -eq 'POST') { $Body = @{} }   # Graph refuses a POST without a body (415), e.g. the cancel of a request
         if ($null -ne $Body) { $a['Body'] = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6 -Compress)); $a['ContentType'] = 'application/json; charset=utf-8' }
         Invoke-RestMethod @a
     }.GetNewClosure()
@@ -165,7 +188,7 @@ if (-not $Sql -and "$SqlServer".Trim()) {
 }
 
 $problems = New-Object System.Collections.Generic.List[string]
-function Say([string]$m, [string]$c = 'Gray') { Write-Host "  $m" -ForegroundColor $c }
+function Say([string]$m, [string]$c = 'Gray') { if ($c -eq 'Green') { $script:gsaDone.Add($m) }; Write-Host "  $m" -ForegroundColor $c }
 function Find-One([string]$Kind, [string]$DisplayName, [string]$Id = '') {
     # 33.0 item 5 (2026-10-20): -Id (the SQL server administrator's sid, when the script has it) is read first; the
     # display name below is the fallback (an id that does not read falls through to it)
@@ -284,6 +307,7 @@ if (-not $Remove) {
             if ("$($pre.userName)".Trim()) { $DbUserName = "$($pre.userName)" }
             elseif ("$($pre.problem)" -ne 'the Support app has no database user') { throw "$($pre.problem)" }   # the database did not answer the read
             $ji = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel $consent -UserName $DbUserName -SetBy 'Grant-PimSupportAccess (installation)'
+            if ($ji.ok) { $script:gsaConsented = $consent }
             $st = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role $readRole -ReadOnly
             if ($ji.ok -and $st.ok) {
                 Say "read-only database access: database user [$($st.userName)] ($(if ($pre.userName) { 'already there' } else { 'created from the client id' })) is in $readRole only (read back); support access consent '$consent'$(if ($consent -eq 'setup') { ' -- admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active)' }). It ends when the Support app is switched off in Microsoft Entra ID, or with -Remove." 'Green'
@@ -307,10 +331,20 @@ if (-not $Remove) {
 if ($Remove -and $Sql) {
     $u = $DbUserName.Replace(']', ']]')
     try {
-        if ($PSCmdlet.ShouldProcess("$SqlServer/$SqlDatabase", "DROP USER [$DbUserName]")) {
+        if ($PSCmdlet.ShouldProcess("$SqlServer/$SqlDatabase", "withdraw the support consent (none) and DROP USER [$DbUserName]")) {
+            # R8-02 (review round 1): FIRST the consent is WITHDRAWN in the database -- the support access step with consent none (every
+            # open grant closed through the signed revoke, the Support app's sessions ended, its user dropped by SID), recorded as the
+            # CUSTOMER's withdrawal (Get-PimSupportJitWithdrawnBy), so the updater never re-creates the user from Invardia's channel
+            $wd = Invoke-PimSupportJitInstall -Sql $Sql -SupportAppId $AppId -ConsentLevel 'none' -UserName $DbUserName -SetBy (Get-PimSupportJitWithdrawnBy)
+            if (-not $wd.ok) { $problems.Add("withdraw the support consent: $(@($wd.problems) -join '; ')") }
             [void](& $Sql (Get-PimSupportSqlUserDropSql -AppId $AppId))
             [void](& $Sql "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$($DbUserName.Replace("'", "''"))') DROP USER [$u];")
-            Say "SQL user [$DbUserName] removed" 'Green'
+            # READ BACK: no user of the Support app's id or of this name, the consent recorded as the customer's withdrawal
+            $rb = Invoke-PimSupportSqlUser -Sql $Sql -AppId $AppId -DbUserName $DbUserName -Role (Get-PimSupportJitReadOnlyRole) -ReadOnly
+            $rbS = $null; try { $rbS = ConvertFrom-PimSupportJitAnswer (& $Sql "EXEC [$(Get-PimSupportJitSchemaName)].[usp_SupportState];") } catch { $rbS = $null }
+            if ("$($rb.userName)".Trim() -or ($rbS -and "$($rbS.userExists)" -eq '1')) { $problems.Add("SQL user of the Support app: STILL there after the removal (read back)") }
+            elseif (-not $rbS -or "$($rbS.withdrawn)" -ne '1') { $problems.Add("the support consent is not read back as withdrawn by the customer -- the updater may give the access again") }
+            else { $script:gsaConsented = 'none'; $script:gsaWithdrawn = $true; Say "SQL user [$DbUserName] removed and the support consent withdrawn (read back: no Support user, consent none by the customer)" 'Green' }
         }
     } catch { $problems.Add("SQL on $SqlServer : $($_.Exception.Message) (the signed-in account must be a member of '$SqlAdminGroupName' or the server's Entra admin)") }
 } elseif ($Remove -and -not $Sql) { $problems.Add('no -SqlServer given -- the SQL part was not done') }
@@ -407,6 +441,7 @@ if ($abScoped -and $Arm) {
     } catch { $problems.Add("support query: $($_.Exception.Message) (assigning an Azure role needs Owner, User Access Administrator or Role Based Access Control Administrator on the PIM resource group)") }
 }
 
+Write-GsaAudit $(if ($problems.Count) { 'failed' } else { 'ok' }) @($problems.ToArray())
 if ($problems.Count) {
     Write-Host 'NOT everything was done:' -ForegroundColor Yellow
     foreach ($p in $problems) { Write-Host "  - $p" -ForegroundColor Yellow }
@@ -416,6 +451,6 @@ if ($problems.Count) {
 } else {
     Write-Host 'done' -ForegroundColor Green
 }
-} finally { Stop-PimScriptRun -Script 'Grant-PimSupportAccess' }
+} catch { Write-GsaAudit 'refused' @((("$($_.Exception.Message)" -split "`n")[0]).Trim()); throw } finally { Stop-PimScriptRun -Script 'Grant-PimSupportAccess' }
 $global:LASTEXITCODE = $script:grantRc
 exit $script:grantRc

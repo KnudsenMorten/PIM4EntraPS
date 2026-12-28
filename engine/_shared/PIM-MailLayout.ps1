@@ -1170,11 +1170,11 @@ function Get-PimAlertMailArgs {
       Send-PimManagerAlert, Send-PimSafetyAlert) -- only the parameters THAT sender declares, so a sender that does not
       know them yet (an older one, a test double) is called exactly as before. Empty values are left out.
     #>
-    param([Parameter(Mandatory)][string]$Command, [string]$Who = '', [string]$Status = '', [string]$Problem = '', [string]$Todo = '', [AllowNull()][object[]]$Findings = $null)
+    param([Parameter(Mandatory)][string]$Command, [string]$Who = '', [string]$Status = '', [string]$Problem = '', [string]$Todo = '', [AllowNull()][object[]]$Findings = $null, [string]$Changed = '')
     $out = @{}
     $cmd = Get-Command -Name $Command -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $cmd -or -not $cmd.Parameters) { return $out }
-    $want = [ordered]@{ Who = $Who; Status = $Status; Problem = $Problem; Todo = $Todo }
+    $want = [ordered]@{ Who = $Who; Status = $Status; Problem = $Problem; Todo = $Todo; Changed = $Changed }
     foreach ($k in @($want.Keys)) { if ("$($want[$k])".Trim() -and $cmd.Parameters.ContainsKey($k)) { $out[$k] = "$($want[$k])" } }
     if ($null -ne $Findings -and @($Findings).Count -and $cmd.Parameters.ContainsKey('Findings')) { $out['Findings'] = @($Findings) }
     return $out
@@ -1253,7 +1253,9 @@ function Get-PimAlertEventClass {
         'expiring-access'   { return 'warning' }       # access ends soon
         'break-glass'       { return 'warning' }       # the emergency override is in use
         'sign-in-proof'     { return 'warning' }       # a change without a sign-in proof (its sender says Information on observe)
+        'database-job'      { return 'warning' }       # the database setup job was started or changed outside an update
         'engine-failure'    { return 'warning' }       # a run problem that is not itself a failure (throttled streak)
+        'setting-change'    { return 'warning' }       # a protection setting was changed: a SuperAdmin checks it was intended
     }
     return 'warning'
 }
@@ -1313,6 +1315,7 @@ function Get-PimMailSeverityCatalog {
         [pscustomobject]@{ kind = 'expiring-access';     source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'access ends soon: extend what is still needed (the auto-extension list is Information: old Warning)' }
         [pscustomobject]@{ kind = 'break-glass';         source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'the emergency override was switched on: check it and switch it off' }
         [pscustomobject]@{ kind = 'sign-in-proof';       source = 'alert'; severity = 'By status';     old = 'By status';     rule = 'a change without a sign-in proof: refused (enforce) = Action needed; done (observe) = Information' }
+        [pscustomobject]@{ kind = 'database-job';        source = 'alert'; severity = 'Warning';       old = 'Warning';       rule = 'the database setup job was started or changed outside an update: the customer checks it was planned' }
         [pscustomobject]@{ kind = 'coverage';            source = 'alert'; severity = 'Information';   old = 'Warning';       rule = 'new gaps ("not delegated yet"), orphan groups, unmanaged bindings: no action is needed (a department without an owner or a review nobody answered asks the customer to act = Action needed)' }
         [pscustomobject]@{ kind = 'target-missing';      source = 'alert'; severity = 'Information';   old = 'Warning';       rule = 'a delegation points at something gone; nothing was changed' }
         [pscustomobject]@{ kind = 'customer-ca-cert';   source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'the customer CA certificate expires in 30 / 14 / 7 days, has expired, is not mounted everywhere or cannot be read: Invardia support fixes it with the customer' }
@@ -1321,6 +1324,8 @@ function Get-PimMailSeverityCatalog {
         [pscustomobject]@{ kind = 'owner-review';        source = 'alert'; severity = 'Action needed'; old = 'Action needed'; rule = 'the owner confirms their people' }
         [pscustomobject]@{ kind = 'autoextend-report';   source = 'alert'; severity = 'Information';   old = 'Warning';       rule = 'permissions will be extended by themselves; nothing to do' }
         [pscustomobject]@{ kind = 'mail-test';           source = 'alert'; severity = 'Information';   old = 'Information';   rule = 'a test mail' }
+        # 3.1.108: a governed protection setting was changed (the Settings page / the break-glass list) -- the SuperAdmins check it
+        [pscustomobject]@{ kind = 'setting-change';      source = 'alert'; severity = 'Warning';       old = 'Warning';       rule = 'a protection setting was changed: a SuperAdmin checks the change was intended (it is in the audit trail)' }
         # 3.1.31 (SUPPORT-DIRECT-GRANT-1): the admin mail for a change Invardia support made or proposed on a ticket
         # (tools\pim-manager\_appapi.ps1, Support route /api/support/change) -- raised since 3.1.31, never catalogued
         [pscustomobject]@{ kind = 'support-change';      source = 'alert'; severity = 'By status';     old = 'By status';     rule = 'a change support made on a ticket = Warning (the admins check it was asked for); a change waiting for the install''s approval (SupportFixMode = approve) = Action needed' }

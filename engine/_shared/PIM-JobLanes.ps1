@@ -79,7 +79,7 @@ $script:PimJobGroupByType = @{
     'hybrid-ad-apply' = 'Engine'; 'hybrid-ad-groups' = 'Engine'; 'hybrid-ad-sync' = 'Engine'; 'hybrid-ad-changes' = 'Engine'
     'hybrid-ad-servers' = 'Engine'; 'hybrid-ad-sync-servers' = 'Engine'; 'rfa-sync' = 'Engine'
     'reminders' = 'Reports'; 'escalations' = 'Reports'; 'daily-summary' = 'Reports'; 'tier-report' = 'Reports'
-    'owner-review' = 'Reports'; 'autoextend-report' = 'Reports'; 'mgmt-report' = 'Reports'; 'coverage' = 'Reports'; 'target-check' = 'Reports'; 'azure-pim-only' = 'Reports'; 'pending-check' = 'Reports'; 'trust-check' = 'Reports'; 'workload-prereqs' = 'Reports'; 'policy-defaults' = 'Reports'; 'custom-extensions' = 'Reports'
+    'owner-review' = 'Reports'; 'autoextend-report' = 'Reports'; 'mgmt-report' = 'Reports'; 'coverage' = 'Reports'; 'target-check' = 'Reports'; 'azure-pim-only' = 'Reports'; 'database-job-check' = 'Reports'; 'pending-check' = 'Reports'; 'trust-check' = 'Reports'; 'workload-prereqs' = 'Reports'; 'policy-defaults' = 'Reports'; 'custom-extensions' = 'Reports'
     'licence-request' = 'Updates'; 'licence-check' = 'Updates'; 'uplink' = 'Updates'; 'install-key' = 'Updates'; 'enrolled-tenants' = 'Updates'
 }
 
@@ -286,15 +286,25 @@ function ConvertTo-PimLocksJson {
 }
 
 function Get-PimSchedulerLocksRaw {
-    # @{ Raw; Map; Backend = sql | read | memory; Cs; Name }. 'read' = no compare-and-set store in this process (a Manager
-    # without SQL coordinates): the locks can be SHOWN, never written.
+    # @{ Raw; Map; Backend = sql | read | memory | error; Cs; Name; Error }. 'read' = no compare-and-set store in this process (a
+    # Manager without SQL coordinates): the locks can be SHOWN, never written.
+    # R3-01 (review round 1): with SQL configured, a lock read that FAILS is Backend 'error' -- fail CLOSED: nothing may be
+    # taken, renewed or released, and a reader must not take the empty map for "nobody holds a lock". It used to fall through
+    # to the in-memory document: the job then "took" its locks in this process alone and ran beside the real holder (two
+    # writers), and the stale-close saw no live owner and closed the live run's 'running' record.
     $name = Get-PimSchedulerSettingName -Base $script:PimLocksSettingName
     $cs = Get-PimSchedulerLeaseStoreCs
-    if ($cs -and (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue) -and (Get-Command Set-PimSqlSettingIfUnchanged -ErrorAction SilentlyContinue)) {
-        try {
-            $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name $name
-            return @{ Raw = $raw; Map = (ConvertFrom-PimLocksJson -Value $raw); Backend = 'sql'; Cs = $cs; Name = $name }
-        } catch { Write-Verbose "[lanes] lock read failed: $($_.Exception.Message)" }
+    $csFailed = ($script:PimLeaseStoreCsFailed -eq $true)
+    if ($cs -or $csFailed) {
+        $err = ''
+        if (-not $cs) { $err = 'the SQL connection string could not be resolved' }
+        elseif ((Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue) -and (Get-Command Set-PimSqlSettingIfUnchanged -ErrorAction SilentlyContinue)) {
+            try {
+                $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name $name
+                return @{ Raw = $raw; Map = (ConvertFrom-PimLocksJson -Value $raw); Backend = 'sql'; Cs = $cs; Name = $name; Error = '' }
+            } catch { $err = "$($_.Exception.Message)"; Write-Verbose "[lanes] lock read failed: $err" }
+        } else { $err = 'the SQL setting functions are not loaded in this process' }
+        return @{ Raw = $null; Map = [ordered]@{}; Backend = 'error'; Cs = $cs; Name = $name; Error = "the job locks could not be read: $err" }
     }
     if (-not $cs -and (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) -and -not "$($script:PimLocksMemory)".Trim()) {
         try { $v = Get-PimSetting -Name $name; if ($null -ne $v) { return @{ Raw = $null; Map = (ConvertFrom-PimLocksJson -Value $v); Backend = 'read'; Cs = $null; Name = $name } } } catch { }
@@ -309,9 +319,12 @@ function Update-PimSchedulerLocks {
       when it could not be written -- never a silent overwrite.
     #>
     param([Parameter(Mandatory)][scriptblock]$Mutate, [hashtable]$Ctx = @{}, [int]$Attempts = 8)
+    $readErr = ''
     for ($i = 0; $i -lt $Attempts; $i++) {
         $cur = Get-PimSchedulerLocksRaw
-        if ($cur.Backend -eq 'read') { return $false }
+        if ($cur.Backend -eq 'read') { $Ctx['readOnly'] = $true; return $false }
+        # R3-01: the store could not be read -- never decide on an empty map; retry, then give up (fail closed)
+        if ($cur.Backend -eq 'error') { $readErr = "$($cur.Error)"; Start-Sleep -Milliseconds (40 * ($i + 1)); continue }
         $map = $cur.Map
         $write = [bool](& $Mutate $map $Ctx)
         if (-not $write) { return $true }
@@ -320,7 +333,13 @@ function Update-PimSchedulerLocks {
         $n = 0
         try { $n = Set-PimSqlSettingIfUnchanged -ConnectionString $cur.Cs -Name $cur.Name -NewValueJson $json -ExpectedValueJson $cur.Raw } catch { $n = 0 }
         if ($n -ge 1) { return $true }
+        $readErr = ''
         Start-Sleep -Milliseconds (40 * ($i + 1))
+    }
+    if ($readErr) {
+        $Ctx['storeError'] = $readErr
+        Write-Warning "[lanes] $readErr (all $Attempts attempts) -- nothing was taken, renewed or released."
+        return $false
     }
     Write-Warning "[lanes] the job locks changed under every one of $Attempts attempts -- this change was NOT saved."
     return $false
@@ -369,7 +388,7 @@ function Get-PimLiveLockOwners {
 
 function Request-PimAreaLocks {
     <#
-      Take ALL of -Areas for one run, or none. Returns @{ ok; conflict; capReached; busy; error }.
+      Take ALL of -Areas for one run, or none. Returns @{ ok; conflict; capReached; busy; error; readOnly }.
       * a live lock of another run on one of the areas -> conflict (the job waits; nothing is taken)
       * a lock whose execution the platform reports ENDED is removed first (BUG-268 per area), its owner remembered so the
         tick closes that owner's 'running' records
@@ -379,7 +398,7 @@ function Request-PimAreaLocks {
           [datetime]$NowUtc = [datetime]::UtcNow, [int]$TtlMinutes = 15, [int]$Cap = 0,
           # PIM 100.166 (c3) test seam: param([string]$Execution) -> the platform status; default Get-PimLockHolderStatus
           [scriptblock]$AliveStatus)
-    $ctx = @{ ok = $false; conflict = $null; capReached = $false; busy = 0; error = '' }
+    $ctx = @{ ok = $false; conflict = $null; capReached = $false; busy = 0; error = ''; readOnly = $false }
     $ttl = [Math]::Max(1, $TtlMinutes)
     $wrote = Update-PimSchedulerLocks -Ctx $ctx -Mutate {
         param($map, $c)
@@ -415,7 +434,9 @@ function Request-PimAreaLocks {
         $c.ok = $true
         return $true
     }
-    if (-not $wrote) { $ctx.ok = $false; if (-not $ctx.conflict -and -not $ctx.capReached) { $ctx.error = 'the job locks could not be written' } }
+    # readOnly = this process has no compare-and-set store (it can only SHOW the locks); storeError = R3-01, the store could
+    # not be read (fail closed). Every other not-ok result is a conflict, the lane cap, or a compare-and-set given up.
+    if (-not $wrote) { $ctx.ok = $false; if (-not $ctx.conflict -and -not $ctx.capReached) { $ctx.error = $(if ("$($ctx['storeError'])".Trim()) { "$($ctx['storeError'])" } else { 'the job locks could not be written' }) } }
     if ($ctx.ok) { foreach ($a in @($Areas)) { $script:PimHeldAreas[$a] = $RunId } }
     return [pscustomobject]$ctx
 }
@@ -729,6 +750,76 @@ function Format-PimRunProgress {
     return "$u $d done"
 }
 
+# ---- PLATFORM-EVENT-NOTICE-1 point 5 (framework v1, 3.1.105): silence is reported --------------------------------------------
+# A run that writes no progress line for 15 minutes says "still working" and what it is doing, so a stopped run and a slow one
+# look different. The line comes from a WATCH beside the run (its own runspace, .NET only), because a step stuck inside one slow
+# call writes nothing itself. A progress line (Set-PimRunProgress) or a scope start (Set-PimRunCurrentScope) resets the clock.
+function Get-PimRunSilenceMinutes { <# PURE. LITERAL. #> return 15 }
+
+function Format-PimStillWorkingLine {
+    <# PURE. The "still working" line: the job, what it is doing, and for how long nothing was said. #>
+    param([string]$JobName = '', [string]$Doing = '', [double]$SilentMinutes = 15)
+    $what = if ("$Doing".Trim()) { "$Doing".Trim() } else { 'its current step' }
+    $job = if ("$JobName".Trim()) { "$JobName".Trim() } else { 'the run' }
+    return ("  [still working] {0}: {1} -- no progress line for {2} min; the run is alive and goes on" -f $job, $what, [int][Math]::Floor($SilentMinutes))
+}
+
+function Test-PimRunSilenceDue {
+    <# PURE. The watch's rule: due when nothing was said for -Minutes (default 15). #>
+    param([AllowNull()][object]$LastUtc, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = (Get-PimRunSilenceMinutes))
+    if ($LastUtc -isnot [datetime]) { return $false }
+    return (($NowUtc.ToUniversalTime() - $LastUtc.ToUniversalTime()).TotalMinutes -ge $Minutes)
+}
+
+function Set-PimRunSilenceMark {
+    <# A progress line or a scope start: the watch's clock starts again (-Doing = what the run does now). Never throws. #>
+    param([string]$Doing = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $s = $script:PimRunSilenceSync; if ($null -eq $s) { return }
+        $s['lastUtc'] = $NowUtc.ToUniversalTime(); if ("$Doing".Trim()) { $s['doing'] = "$Doing".Trim() }
+    } catch { }
+}
+
+function Start-PimRunSilenceWatch {
+    <# Starts the watch for one job run; returns the handle for Stop-PimRunSilenceWatch ($null when it could not start -- the run
+       goes on without it). -Minutes / -CheckSeconds are for tests. #>
+    param([string]$JobName = '', [int]$Minutes = (Get-PimRunSilenceMinutes), [int]$CheckSeconds = 30)
+    try {
+        $sync = [hashtable]::Synchronized(@{ lastUtc = [datetime]::UtcNow; doing = ''; job = "$JobName"; stop = $false; said = 0 })
+        $script:PimRunSilenceSync = $sync
+        $ps = [powershell]::Create()
+        $fmt = ${function:Format-PimStillWorkingLine}.ToString()
+        [void]$ps.AddScript({
+            param($sync, $minutes, $checkSeconds, $fmt)
+            $format = [scriptblock]::Create($fmt)
+            while (-not $sync['stop']) {
+                for ($i = 0; $i -lt $checkSeconds -and -not $sync['stop']; $i++) { Start-Sleep -Seconds 1 }
+                if ($sync['stop']) { break }
+                $now = [datetime]::UtcNow; $last = [datetime]$sync['lastUtc']
+                if (($now - $last).TotalMinutes -ge $minutes) {
+                    [Console]::Out.WriteLine((& $format -JobName "$($sync['job'])" -Doing "$($sync['doing'])" -SilentMinutes ($now - $last).TotalMinutes))
+                    $sync['lastUtc'] = $now; $sync['said'] = [int]$sync['said'] + 1
+                }
+            }
+        }).AddArgument($sync).AddArgument($Minutes).AddArgument($CheckSeconds).AddArgument($fmt)
+        $h = $ps.BeginInvoke()
+        return @{ ps = $ps; handle = $h; sync = $sync }
+    } catch { Write-Verbose "[progress] the silence watch did not start: $($_.Exception.Message)"; return $null }
+}
+
+function Stop-PimRunSilenceWatch {
+    <# Ends the watch of one job run. Never throws. #>
+    param([AllowNull()][object]$Watch)
+    try {
+        if ($null -eq $Watch) { return }
+        $Watch.sync['stop'] = $true
+        try { [void]$Watch.handle.AsyncWaitHandle.WaitOne(3000) } catch { }
+        try { if (-not $Watch.handle.IsCompleted) { $Watch.ps.Stop() } } catch { }
+        try { $Watch.ps.Dispose() } catch { }
+        if ([object]::ReferenceEquals($script:PimRunSilenceSync, $Watch.sync)) { $script:PimRunSilenceSync = $null }
+    } catch { }
+}
+
 function Set-PimRunProgress {
     <#
       PROGRESS-TICK-1 (framework UPDATE-SAFETY-1): a long loop says how far it is. Called once per item / per page; costs nothing
@@ -771,6 +862,7 @@ function Set-PimRunProgress {
             return $ch
         }
         Write-Host ("  [progress] {0}{1}" -f $(if ($hb.PSObject.Properties['scope'] -and "$($hb.scope)") { "$($hb.scope): " } else { '' }), $text) -ForegroundColor DarkGray
+        Set-PimRunSilenceMark -Doing ("{0}{1}" -f $(if ($hb.PSObject.Properties['scope'] -and "$($hb.scope)") { "$($hb.scope): " } else { '' }), $text) -NowUtc $now   # PLATFORM-EVENT-NOTICE-1 point 5
         return [bool]$ok
     } catch { return $false }
 }
@@ -801,6 +893,7 @@ function Set-PimRunCurrentScope {
         if ($null -eq $hb -or -not ($hb.PSObject.Properties['locks'] -and $hb.locks) -or -not "$($hb.owner)".Trim()) { return $false }
         $id = ConvertTo-PimStallScopeId $Scope
         if (-not $id) { return $false }
+        Set-PimRunSilenceMark -Doing "checking $id" -NowUtc $NowUtc   # PLATFORM-EVENT-NOTICE-1 point 5: a scope start is a progress line
         # always written (one compare-and-set per scope start, a handful per run): a remembered "unchanged" would leave the
         # NEXT job of the same tick without its scope when it starts on the same one
         $owner = "$($hb.owner)"
@@ -1037,6 +1130,171 @@ function Invoke-PimNoProgressCheck {
     return @($reported.ToArray())
 }
 
+# ---- GUARD-1.2 point 5: a run that waits for a run that is still going -------------------------------------------------
+# The Jobs page shows such a run (what it waits for, since when). Each wait is also recorded ONCE where it begins and once where
+# it ends, and after 24 hours it is a guard like any other (mail, once a day). The scheduler asks for a job every few minutes, so
+# the open waits are kept in pim.Settings 'RunWaits' (job -> since when, what for, how many alerts), written by compare-and-set:
+# one execution records a wait, however many ask, and a restart keeps its start. Nothing here decides when a job runs.
+function Get-PimRunWaitSettingName  { <# PURE. LITERAL. #> return 'RunWaits' }
+function Get-PimRunWaitAlertHours   { <# PURE. LITERAL. GUARD-1.2 point 5: a wait this long is a guard like any other; then once per this time. #> return 24 }
+function Get-PimRunWaitGapHours     { <# PURE. LITERAL. A wait nobody asked about for this long has ended (the job was run, removed or switched off elsewhere). #> return 6 }
+
+function Get-PimRunWaitGuardId {
+    <# PURE. One guard id per job: every job has its own mail, record and support case. #>
+    param([string]$Name)
+    $s = ("$Name".Trim().ToLowerInvariant() -replace '[^a-z0-9.-]', '-'); if (-not $s) { $s = 'job' }
+    if ($s.Length -gt 75) { $s = $s.Substring(0, 75) }
+    return "scheduler.run-waiting.$s"
+}
+
+function Test-PimRunWaitCounts {
+    <#
+      PURE. Is this conflict (Request-PimAreaLocks) a run that waits? Always when ANOTHER job holds the area. When the job's own
+      lock is held, the run that is going may be the very one that was due or asked for (it is recorded when it ends):
+        a scheduled job   waits once its running run has gone on longer than the job's interval -- then a run was skipped
+        a requested run   waits when the running run started before it was asked for
+    #>
+    param([Parameter(Mandatory)][object]$Job, [Parameter(Mandatory)][object]$Conflict, [string]$JobArea = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    if ("$($Conflict.area)" -ne "$JobArea") { return $true }
+    $since = Get-PimUtcStamp $Conflict.sinceUtc
+    if ($null -eq $since) { return $true }
+    $asked = if ($Job.PSObject.Properties['requestedUtc']) { Get-PimUtcStamp $Job.requestedUtc } else { $null }
+    if ($null -ne $asked) { return ($since -lt $asked) }
+    $iv = 0; if ($Job.PSObject.Properties['intervalMinutes']) { [void][int]::TryParse("$($Job.intervalMinutes)", [ref]$iv) }
+    return (($NowUtc.ToUniversalTime() - $since).TotalMinutes -ge $iv)
+}
+
+function Update-PimRunWaitState {
+    <#
+      PURE. The open waits after one job was asked. -Step: waiting = a run holds its area; slot = it waits for a free slot (keeps
+      an open wait, never begins one); run = it starts now (its wait has ended).
+      Returns @{ state; changed; started; alert; entry; ended = @(@{ name; guardId; sinceUtc; waitingFor }) }. alert = the wait has
+      lasted 24 hours, or 24 hours since its last alert. A wait not asked about for 6 hours has ended; the next one starts new.
+      An entry whose start cannot be read is dropped: it never becomes an alert.
+    #>
+    param([AllowNull()][object]$State, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][ValidateSet('waiting', 'slot', 'run')][string]$Step,
+          [string]$WaitingFor = '', [string]$Area = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $iso = $now.ToString('o'); $key = "$Name".Trim().ToLowerInvariant()
+    $r = @{ state = [ordered]@{}; changed = $false; started = $false; alert = $false; entry = $null; ended = @() }
+    $ended = [System.Collections.Generic.List[object]]::new()
+    $pairs = [System.Collections.Generic.List[object]]::new()
+    if ($State -is [System.Collections.IDictionary]) { foreach ($k in @($State.Keys)) { $pairs.Add(@{ k = "$k"; v = $State[$k] }) } }
+    elseif ($null -ne $State -and $State -isnot [string]) { foreach ($p in $State.PSObject.Properties) { $pairs.Add(@{ k = $p.Name; v = $p.Value }) } }
+    foreach ($p in $pairs) {
+        $v = $p.v; $since = Get-PimUtcStamp $v.sinceUtc; $ask = Get-PimUtcStamp $v.askedUtc
+        if ($null -eq $since -or $null -eq $ask) { $r.changed = $true; continue }
+        $n = 0; [void][int]::TryParse("$($v.alerts)", [ref]$n); $al = Get-PimUtcStamp $v.alertedUtc
+        $e = [ordered]@{ guardId = "$($v.guardId)"; sinceUtc = $since.ToString('o'); askedUtc = $ask.ToString('o'); waitingFor = "$($v.waitingFor)"; area = "$($v.area)"
+                         alerts = $n; alertedUtc = $(if ($null -ne $al) { $al.ToString('o') } else { '' }) }
+        if (($now - $ask).TotalHours -ge (Get-PimRunWaitGapHours) -or ($p.k -eq $key -and $Step -eq 'run')) {
+            $ended.Add([pscustomobject]@{ name = $p.k; guardId = $e.guardId; sinceUtc = $e.sinceUtc; waitingFor = $e.waitingFor }); $r.changed = $true; continue
+        }
+        $r.state[$p.k] = $e
+    }
+    $r.ended = $ended.ToArray()
+    $mine = $(if ($r.state.Contains($key)) { $r.state[$key] } else { $null })
+    if ($Step -eq 'waiting' -and $null -eq $mine) {
+        $mine = [ordered]@{ guardId = (Get-PimRunWaitGuardId -Name $key); sinceUtc = $iso; askedUtc = $iso; waitingFor = "$WaitingFor"; area = "$Area"; alerts = 0; alertedUtc = '' }
+        $r.state[$key] = $mine; $r.started = $true; $r.changed = $true
+    } elseif ($null -ne $mine -and $Step -ne 'run') {
+        $from = Get-PimUtcStamp $(if ($mine.alertedUtc) { $mine.alertedUtc } else { $mine.sinceUtc })
+        if ($Step -eq 'waiting' -and ($now - $from).TotalHours -ge (Get-PimRunWaitAlertHours)) {
+            $mine.alerts = [int]$mine.alerts + 1; $mine.alertedUtc = $iso; $r.alert = $true
+        }
+        # asked about: written once an hour, not at every ask
+        if ($r.alert -or ($now - (Get-PimUtcStamp $mine.askedUtc)).TotalMinutes -ge 60) {
+            $mine.askedUtc = $iso; if ($Step -eq 'waiting') { $mine.waitingFor = "$WaitingFor"; $mine.area = "$Area" }; $r.changed = $true
+        }
+    }
+    $r.entry = $mine
+    return $r
+}
+
+function Get-PimRunWaitText {
+    <# PURE. The words of a wait: @{ title; action; detail }. -Hours 0 = it began, else how long it has lasted. #>
+    param([string]$Name, [string]$Type = '', [string]$WaitingFor = '', [string]$SinceUtc = '', [int]$Hours = 0)
+    $say = { param($n, $t) if ("$n" -match '^trigger:([^:]+)(:(.+))?$') { "the requested run $($Matches[1])$(if ($Matches[3] -and $Matches[3] -ne 'All') { " ($($Matches[3]))" })" } else { Get-PimJobDisplayName -Name $n -Type $t } }
+    $me = & $say $Name $Type; $Me1 = $me.Substring(0, 1).ToUpperInvariant() + $me.Substring(1)
+    if (-not "$me".StartsWith('the ')) { $Me1 = $me }
+    $self = ("$WaitingFor".Trim() -ieq "$Name".Trim() -or -not "$WaitingFor".Trim())
+    $who = $(if ($self) { 'its previous run' } else { & $say $WaitingFor '' })
+    if ($Hours -le 0) {
+        return @{ title = "$Me1 waits until $who has finished"; detail = ''; action = 'Nothing to do. The run starts by itself when the other run has finished' }
+    }
+    $at = Get-PimUtcStamp $SinceUtc; $atS = $(if ($null -ne $at) { $at.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { '' })
+    return @{
+        title  = "$Me1 has not started for $Hours hours: it waits until $who has finished"
+        detail = "$Me1 could not start$(if ($atS) { " since $atS" }), because $who is still going. PIM Manager never runs the two at the same time. The waiting run has changed nothing, and nothing was lost."
+        action = "Open Jobs in PIM Manager and look at the run that is still going$(if (-not $self) { " ($who)" }). If it makes no progress, press Cancel run there; the waiting run then starts by itself"
+    }
+}
+
+function Invoke-PimRunWaitStep {
+    <#
+      Called where the scheduler asked for a job: -Step as in Update-PimRunWaitState. Keeps the open waits and passes the start, the
+      24-hour alert and the end of a wait to the guard code (Invoke-PimGuardTrip / Clear-PimGuardTripHeld). Returns the transition or
+      $null. NEVER throws; a store that cannot be read or written = nothing is recorded and nobody is alerted. A mail that was not
+      sent is tried again an hour later. Seams (tests): -SendMail / -Audit as in Invoke-PimGuardTrip.
+    #>
+    param([Parameter(Mandatory)][string]$Name, [string]$Type = '', [Parameter(Mandatory)][ValidateSet('waiting', 'slot', 'run')][string]$Step,
+          [string]$WaitingFor = '', [string]$Area = '', [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$SendMail = $null, [scriptblock]$Audit = $null)
+    try {
+        if (-not ${function:Invoke-PimGuardTrip} -or -not (Get-PimCasStore)) { return $null }
+        # the names below are read inside the functions that call these blocks, so each has the prefix rw
+        $rwName = $Name; $rwStep = $Step; $rwFor = $WaitingFor; $rwArea = $Area; $rwNow = $NowUtc.ToUniversalTime(); $rwBox = @{ r = $null }
+        $rwSaved = Update-PimCasSetting -Name (Get-PimRunWaitSettingName) -Mutate {
+            param($cur)
+            $rwBox.r = Update-PimRunWaitState -State $cur -Name $rwName -Step $rwStep -WaitingFor $rwFor -Area $rwArea -NowUtc $rwNow
+            if ($rwBox.r.changed) { [pscustomobject]$rwBox.r.state } else { $null }
+        }
+        $rwR = $rwBox.r
+        if (-not $rwSaved.ok -or $null -eq $rwR -or -not $rwR.changed) { return $rwR }
+        # the guards' record: only this guard's own entry is written, over whatever another execution wrote meanwhile
+        $rwGet = { param($rwN) $rwCs = Get-PimCasStore; ConvertFrom-PimStoredJsonValue -Raw (Get-PimSqlSettingRaw -ConnectionString $rwCs.Cs -Name $rwN) }
+        $rwSet = {
+            param($rwN, $rwV)
+            $rwW = Update-PimCasSetting -Name $rwN -Depth 12 -Mutate {
+                param($cur)
+                $rwAll = [ordered]@{}; if ($null -ne $cur -and $cur -isnot [string]) { foreach ($rwP in $cur.PSObject.Properties) { $rwAll[$rwP.Name] = $rwP.Value } }
+                $rwAll[$rwId] = $rwV.PSObject.Properties[$rwId].Value
+                [pscustomobject]$rwAll
+            }
+            if (-not $rwW.ok) { throw 'the record of the guards could not be written' }
+        }
+        foreach ($rwE in @($rwR.ended)) {
+            $rwId = "$($rwE.guardId)"; if (-not $rwId) { continue }
+            [void](Clear-PimGuardTripHeld -GuardId $rwId -NowUtc $rwNow -GetSetting $rwGet -SetSetting $rwSet)
+            $rwMin = [int][Math]::Max(0, [Math]::Floor(($rwNow - (Get-PimUtcStamp $rwE.sinceUtc)).TotalMinutes))
+            $rwAfter = @{ guardId = $rwId; outcome = 'cleared'; job = "$($rwE.name)"; waitingFor = "$($rwE.waitingFor)"; waitSinceUtc = "$($rwE.sinceUtc)"; waitedMinutes = $rwMin }
+            try {
+                if ($Audit) { & $Audit ([pscustomobject]$rwAfter) }
+                elseif (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'guard.event.clear' -Target $rwId -After $rwAfter }
+                elseif (Get-Command Write-PimManagerAuditEvent -ErrorAction SilentlyContinue) { Write-PimManagerAuditEvent -Action 'guard.event.clear' -Target $rwId -After $rwAfter }
+            } catch { Write-Verbose "[scheduler] the end of a wait was not audited: $($_.Exception.Message)" }
+        }
+        if ($rwR.started -or $rwR.alert) {
+            $rwId = "$($rwR.entry.guardId)"
+            $rwMin = [int][Math]::Max(0, [Math]::Floor(($rwNow - (Get-PimUtcStamp $rwR.entry.sinceUtc)).TotalMinutes))
+            $rwTx = Get-PimRunWaitText -Name $rwName -Type $Type -WaitingFor $rwR.entry.waitingFor -SinceUtc $rwR.entry.sinceUtc -Hours $(if ($rwR.alert) { [int][Math]::Floor($rwMin / 60.0) } else { 0 })
+            $rwT = Invoke-PimGuardTrip -GuardId $rwId -Outcome $(if ($rwR.alert) { 'held' } else { 'warning' }) -Area "$($rwR.entry.area)" -Job $rwName -Title $rwTx.title -Detail $rwTx.detail -ActionText $rwTx.action `
+                    -Measured @{ waitedMinutes = $rwMin } -Thresholds @{ alertAfterHours = (Get-PimRunWaitAlertHours) } -HeldCount 0 -NowUtc $rwNow `
+                    -WaitAlerts ([int]$rwR.entry.alerts) -WaitSinceUtc $rwR.entry.sinceUtc -WaitingFor $rwR.entry.waitingFor `
+                    -GetSetting $rwGet -SetSetting $rwSet -SendMail $SendMail -Audit $Audit
+            if ($rwR.alert -and (($rwT.mailDue -and -not $rwT.mailed) -or "$($rwT.detail)" -match 'not recorded')) {
+                [void](Update-PimCasSetting -Name (Get-PimRunWaitSettingName) -Mutate {
+                    param($cur)
+                    $rwK = "$rwName".Trim().ToLowerInvariant(); $rwP = $(if ($null -ne $cur) { $cur.PSObject.Properties[$rwK] } else { $null })
+                    if (-not $rwP) { return $null }
+                    $rwP.Value.alerts = [Math]::Max(0, [int]$rwP.Value.alerts - 1)
+                    $rwP.Value.alertedUtc = $rwNow.AddHours(1 - (Get-PimRunWaitAlertHours)).ToString('o')
+                    $cur
+                })
+            }
+        }
+        return $rwR
+    } catch { Write-Verbose "[scheduler] the wait of $Name was not recorded: $($_.Exception.Message)"; return $null }
+}
+
 function Get-PimJobLaneState {
     <#
       For the Manager (Jobs page, Run now): is this job free to start, or what is it waiting for?
@@ -1211,7 +1469,9 @@ function Get-PimDataModelMark {
 }
 
 # ---- UPLINK-CAUSES / UPDATE-NOW point 7 (framework 2026-11-30): a run a FORCED update stopped -----------------------------
-# The updater (Invoke-PimUpdaterForceStop) records the executions it stopped in ONE pim.Settings value; the scheduler closes a
+# UPDATE-NOW v4 (Invardia 2026-12-23): a forced update no longer stops any run, so the updater writes nothing here any more; the
+# reader stays for a record an older updater wrote (it ages out in 24 h).
+# The updater (before v4) recorded the executions it stopped in ONE pim.Settings value; the scheduler closes a
 # 'running' record of such an execution as interrupted, cause 'force-cancelled' (never 'update' / 'stopped', which are not
 # reported), and the uplink reports it as a WARNING with ErrorClass force-cancelled and a Reports[] item of that CauseClass
 # (FORCE-CANCELLED, pim-upd-0110) -- never a failure, alert, ticket or fix request. Kept 24 h: Invardia believes the class only
@@ -1219,7 +1479,7 @@ function Get-PimDataModelMark {
 function Get-PimForceCancelledSettingName { <# PURE. LITERAL. #> return 'ForceCancelledRuns' }
 
 function Merge-PimForceCancelledRecord {
-    <# PURE. -Previous (the stored record or $null) + -Stopped (Stop-PimUpdateNowForceRuns' stopped[] names; " (already ended)"
+    <# PURE. -Previous (the stored record or $null) + -Stopped (the stopped[] names of the force stop before UPDATE-NOW v4; " (already ended)"
        entries are not runs this force stopped) -> @{ items = @(@{ execution; atUtc }) } of the last 24 h, newest first, at most 50. #>
     param([AllowNull()][object]$Previous, [string[]]$Stopped = @(), [datetime]$NowUtc = [datetime]::UtcNow)
     $now = $NowUtc.ToUniversalTime(); $cut = $now.AddHours(-24)
@@ -1258,6 +1518,172 @@ function Get-PimForceCancelledVerdict {
     $at = if ($null -ne $started) { $started.ToString('HH:mm') + ' UTC' } else { "$($Run.startedUtc)" }
     return [pscustomobject]@{ status = 'interrupted'; cause = 'force-cancelled'
         detail = "interrupted: a forced update stopped the execution '$exec' while this run (started $at) was in progress [FORCE-CANCELLED]; it runs again on the new version" }
+}
+
+# ---- PLATFORM-EVENT-NOTICE-1 (framework v1, owner 2026-12-22): Azure, not PIM, stopped a run ---------------------------------
+# The updater (which already reads the job environment's Log Analytics workspace, update-job-entry.ps1) reads the PLATFORM'S OWN
+# record -- the Container Apps system log -- for the executions of the last hours and keeps the ones Azure stopped in ONE
+# pim.Settings value (PlatformStoppedRuns, 24 h, like ForceCancelledRuns). The scheduler then closes -- or re-labels, when it
+# closed it first -- such a run as interrupted with cause 'platform' and a plain notice; the job is due again at once, ONCE
+# (point 4); the uplink sends it as a warning of class PLATFORM-EVENT. No record = no platform cause: the run keeps its own
+# verdict ('unknown' says "no cause was recorded"). Never a guess (point 1).
+function Get-PimPlatformEventSettingName { <# PURE. LITERAL. #> return 'PlatformStoppedRuns' }
+
+function ConvertTo-PimPlatformEventKind {
+    <# PURE. One Container Apps system-log row (Reason_s, Log_s) -> 'eviction' | 'maintenance' | 'outage' | '' (not a platform stop).
+       Only the platform's own words decide; a container that exited by itself (ProcessExited, ContainerTerminated with an exit
+       code) is NOT a platform event. #>
+    param([string]$Reason = '', [string]$Log = '')
+    $t = "$Reason $Log"
+    if ($t -match '(?i)\bevict') { return 'eviction' }
+    if ($t -match '(?i)\b(node|host|platform|planned)\s*(maintenance|upgrade|reboot)|\bmaintenance\b|\bdrain(ed|ing)?\b|\bpreempt') { return 'maintenance' }
+    if ($t -match '(?i)\b(service|platform|regional)\s+(outage|incident|degradation)\b') { return 'outage' }
+    return ''
+}
+
+function Get-PimPlatformEventExecution {
+    <# PURE. A replica name (<execution>-<suffix>) and the PIM job names -> @{ execution; job } it belongs to, or $null (not a
+       replica of a PIM job). The execution is the replica name without its last part, as the system log query of
+       Get-PimUpdaterReplicaStartCounts reads it (ReplicaName_s startswith '<execution>-'). #>
+    param([string]$Replica = '', [string[]]$Jobs = @())
+    $r = "$Replica".Trim().ToLowerInvariant(); if (-not $r) { return $null }
+    $job = ''
+    foreach ($j in @($Jobs)) { $n = "$j".Trim().ToLowerInvariant(); if ($n -and $r.StartsWith("$n-") -and $n.Length -gt $job.Length) { $job = $n } }
+    if (-not $job) { return $null }
+    $cut = $r.LastIndexOf('-'); if ($cut -le $job.Length) { return $null }   # <job>-<execution suffix>-<replica suffix>
+    return @{ execution = $r.Substring(0, $cut); job = $job }
+}
+
+function ConvertTo-PimPlatformEventRows {
+    <# PURE. Log Analytics rows [TimeGenerated, ReplicaName_s, Reason_s, Log_s] + the PIM job names -> @(@{ execution; atUtc; kind;
+       job }), one per execution (its first platform row), only the rows ConvertTo-PimPlatformEventKind calls a platform stop. #>
+    param([object[]]$Rows = @(), [string[]]$Jobs = @())
+    $seen = @{}
+    foreach ($row in @($Rows | Where-Object { $_ })) {
+        $c = @($row); if ($c.Count -lt 4) { continue }
+        $kind = ConvertTo-PimPlatformEventKind -Reason "$($c[2])" -Log "$($c[3])"; if (-not $kind) { continue }
+        $x = Get-PimPlatformEventExecution -Replica "$($c[1])" -Jobs $Jobs; if (-not $x) { continue }
+        $at = $null; try { $at = ([datetimeoffset]::Parse("$($c[0])")).UtcDateTime } catch { $at = $null }
+        if ($null -eq $at) { continue }
+        if ($seen.ContainsKey($x.execution) -and $seen[$x.execution].atUtc -le $at) { continue }
+        $seen[$x.execution] = @{ execution = $x.execution; atUtc = $at; kind = $kind; job = $x.job }
+    }
+    return @($seen.Values | Sort-Object { $_.atUtc })
+}
+function Merge-PimPlatformEventRecord {
+    <# PURE. -Previous (the stored record or $null) + -Events (@{ execution; atUtc; kind; job }) -> @{ items } of the last 24 h,
+       newest first, at most 50, one per execution (the first kind seen wins). #>
+    param([AllowNull()][object]$Previous, [object[]]$Events = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $cut = $now.AddHours(-24)
+    $list = New-Object System.Collections.Generic.List[object]; $seen = @{}
+    $prev = @(); if ($null -ne $Previous) { $prev = @(if ($Previous -is [System.Collections.IDictionary]) { $Previous['items'] } else { $Previous.items }) }
+    foreach ($e in @(@($Events) + @($prev) | Where-Object { $_ })) {
+        $g = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { "$($o[$k])" } elseif ($o.PSObject.Properties[$k]) { "$($o.$k)" } else { '' } }
+        $n = (& $g $e 'execution').Trim().ToLowerInvariant(); $kind = (& $g $e 'kind').Trim().ToLowerInvariant()
+        $at = $null; try { $at = ([datetimeoffset]::Parse((& $g $e 'atUtc'))).UtcDateTime } catch { $at = $null }
+        if (-not $n -or $kind -notin @('eviction', 'maintenance', 'outage') -or $null -eq $at -or $at -lt $cut -or $seen.ContainsKey($n)) { continue }
+        $seen[$n] = $true
+        $list.Add([ordered]@{ execution = $n; atUtc = $at.ToString('o'); kind = $kind; job = (& $g $e 'job').Trim() })
+    }
+    return @{ items = @($list | Sort-Object { $_.atUtc } -Descending | Select-Object -First 50) }
+}
+
+function Get-PimPlatformEvents {
+    <# PURE. The stored record -> @{ <execution lower> = @{ kind; atUtc } } of the last 24 h. #>
+    param([AllowNull()][object]$Record, [datetime]$NowUtc = [datetime]::UtcNow)
+    $map = @{}
+    if ($null -eq $Record) { return $map }
+    $cut = $NowUtc.ToUniversalTime().AddHours(-24)
+    foreach ($i in @(@(if ($Record -is [System.Collections.IDictionary]) { $Record['items'] } else { $Record.items }) | Where-Object { $_ })) {
+        $at = $null; try { $at = ([datetimeoffset]::Parse("$($i.atUtc)")).UtcDateTime } catch { $at = $null }
+        $n = "$($i.execution)".Trim().ToLowerInvariant()
+        if ($n -and $null -ne $at -and $at -ge $cut -and "$($i.kind)" -in @('eviction', 'maintenance', 'outage')) { $map[$n] = @{ kind = "$($i.kind)"; atUtc = $at } }
+    }
+    return $map
+}
+
+function Get-PimPlatformEventNotice {
+    <# PURE. The customer's words (framework point 2): what happened and when, that it was the platform (not their setup, not
+       PIM Manager), what was not done, and when it picks up again. No ids, no log codes. #>
+    param([ValidateSet('eviction', 'maintenance', 'outage')][string]$Kind = 'eviction', [AllowNull()][object]$AtUtc = $null,
+          [string]$JobTitle = 'this job', [string]$NotDone = '', [string]$PicksUp = 'on its next turn, within a few minutes')
+    $when = if ($AtUtc -is [datetime]) { ' at ' + $AtUtc.ToUniversalTime().ToString('HH:mm') + ' UTC' } else { '' }
+    $what = switch ($Kind) {
+        'eviction'    { 'Microsoft Azure moved PIM Manager''s work to other hardware' }
+        'maintenance' { 'Microsoft Azure stopped PIM Manager''s work for planned platform maintenance' }
+        'outage'      { 'a Microsoft Azure service problem stopped PIM Manager''s work' }
+    }
+    $nd = if ("$NotDone".Trim()) { " Not done in that run: $("$NotDone".Trim().TrimEnd('.'))." } else { " The rest of $JobTitle was not done in that run." }
+    return "$what$when, and $JobTitle stopped before it finished. This was Azure, not your setup and not PIM Manager.$nd It picks up again by itself $("$PicksUp".Trim().TrimEnd('.')). [PLATFORM-EVENT]"
+}
+
+function Get-PimPlatformEventVerdict {
+    <# PURE. A 'running' (or just closed) record whose execution Azure stopped -> @{ status = interrupted; cause = platform;
+       detail; platformKind }, else $null. -Events = Get-PimPlatformEvents. #>
+    param([Parameter(Mandatory)][object]$Run, [string]$Execution = '', [hashtable]$Events = @{}, [string]$JobTitle = '')
+    $exec = if ("$Execution".Trim()) { "$Execution".Trim() } elseif ($Run.PSObject.Properties['execution']) { "$($Run.execution)".Trim() } else { '' }
+    if (-not $exec -or -not $Events -or -not $Events.ContainsKey($exec.ToLowerInvariant())) { return $null }
+    $ev = $Events[$exec.ToLowerInvariant()]
+    $title = if ("$JobTitle".Trim()) { "$JobTitle".Trim() } elseif ($Run.PSObject.Properties['name'] -and "$($Run.name)".Trim()) { "the job '$("$($Run.name)".Trim())'" } else { 'this job' }
+    return [pscustomobject]@{ status = 'interrupted'; cause = 'platform'; platformKind = "$($ev.kind)"
+        detail = (Get-PimPlatformEventNotice -Kind "$($ev.kind)" -AtUtc $ev.atUtc -JobTitle $title -PicksUp 'within a few minutes: it is started again once at once, then on its normal turn') }
+}
+
+function Update-PimRunsForPlatformEvents {
+    <# PURE. The run-history records + -Events -> @{ runs; changed }: a record ALREADY closed as interrupted / failed by a cause that
+       does not explain it (stopped, crashed, unknown) whose execution Azure stopped gets cause 'platform' and the plain notice.
+       A run closed for a cause PIM knows (update, force-cancelled, manager, time-limit, unrecorded) keeps it. Last 24 h only. #>
+    param([object[]]$Runs = @(), [hashtable]$Events = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
+    $changed = 0; $cut = $NowUtc.ToUniversalTime().AddHours(-24)
+    $out = @(foreach ($r in @($Runs)) {
+        if ($r -and $Events -and $Events.Count -and "$($r.status)" -in @('interrupted', 'failed')) {
+            $ic = if ($r.PSObject.Properties['interruptedCause']) { "$($r.interruptedCause)".Trim() } else { '' }
+            $fin = if ($r.PSObject.Properties['finishedUtc']) { Get-PimUtcStamp $r.finishedUtc } else { $null }
+            if ($ic -in @('stopped', 'crashed', 'unknown') -and $null -ne $fin -and $fin -ge $cut) {
+                $v = Get-PimPlatformEventVerdict -Run $r -Events $Events
+                if ($v) {
+                    $r | Add-Member -NotePropertyName status -NotePropertyValue 'interrupted' -Force
+                    $r | Add-Member -NotePropertyName detail -NotePropertyValue "$($v.detail)" -Force
+                    $r | Add-Member -NotePropertyName interruptedCause -NotePropertyValue 'platform' -Force
+                    $r | Add-Member -NotePropertyName platformKind -NotePropertyValue "$($v.platformKind)" -Force
+                    $changed++
+                }
+            }
+        }
+        $r
+    })
+    return @{ runs = $out; changed = $changed }
+}
+
+function Get-PimPlatformStopNotice {
+    <# PURE. PLATFORM-EVENT-NOTICE-1 point 3: the install's notice -- the runs of the last 24 h Azure stopped (cause platform, a job
+       slower than every 15 minutes) -> $null, or @{ count; atUtc; text } with the newest run's plain words (the tag taken off). #>
+    param([object[]]$Runs = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $cut = $NowUtc.ToUniversalTime().AddHours(-24)
+    $hits = @(foreach ($r in @($Runs | Where-Object { $_ })) {
+        if (-not $r.PSObject.Properties['interruptedCause'] -or "$($r.interruptedCause)".Trim() -ne 'platform') { continue }
+        $iv = 0; if ($r.PSObject.Properties['intervalMinutes']) { try { $iv = [int]$r.intervalMinutes } catch { $iv = 0 } }
+        if ($iv -gt 0 -and $iv -le 15) { continue }
+        $fin = if ($r.PSObject.Properties['finishedUtc']) { Get-PimUtcStamp $r.finishedUtc } else { $null }
+        if ($null -eq $fin -or $fin -lt $cut) { continue }
+        [pscustomobject]@{ at = $fin; detail = "$($r.detail)" }
+    })
+    if (-not $hits.Count) { return $null }
+    $newest = @($hits | Sort-Object at -Descending)[0]
+    $text = ("$($newest.detail)" -replace '\s*\[PLATFORM-EVENT\]\s*$', '').Trim()
+    if ($hits.Count -gt 1) { $text += " ($($hits.Count) runs in the last 24 hours.)" }
+    return @{ count = $hits.Count; atUtc = $newest.at; text = $text }
+}
+
+function Test-PimPlatformRetryDue {
+    <# PURE. Point 4: the job's newest finished run was stopped by the platform and is not itself the retry -> due at once (one
+       retry). The retry run carries platformRetry = $true, so a second platform stop waits for the normal turn. #>
+    param([AllowNull()][object]$LastRun)
+    if ($null -eq $LastRun) { return $false }
+    $ic = if ($LastRun.PSObject.Properties['interruptedCause']) { "$($LastRun.interruptedCause)".Trim() } else { '' }
+    if ($ic -ne 'platform') { return $false }
+    if ($LastRun.PSObject.Properties['platformRetry'] -and [bool]$LastRun.platformRetry) { return $false }
+    return $true
 }
 
 function Get-PimInterruptedRunVerdict {

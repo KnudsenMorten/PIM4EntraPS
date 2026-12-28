@@ -551,7 +551,7 @@ function Set-PimCutoverState {
     # State can be recorded as early as the (read-only) preflight stage, before
     # upgrade has run, so ensure the table exists first (idempotent, cheap).
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
-IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim');
+IF SCHEMA_ID('pim') IS NULL BEGIN BEGIN TRY EXEC ('CREATE SCHEMA pim AUTHORIZATION dbo'); END TRY BEGIN CATCH IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim'); END CATCH END;
 IF OBJECT_ID('pim.Settings') IS NULL
 CREATE TABLE pim.Settings (
     Name        NVARCHAR(200) NOT NULL PRIMARY KEY,

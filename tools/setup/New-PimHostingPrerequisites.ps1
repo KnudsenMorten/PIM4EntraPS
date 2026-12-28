@@ -26,12 +26,26 @@
   reproducible without state.
 
 .NOTES
+    PERMISSIONS AND CHANGES (from New-PimHostingPrerequisites.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/New-PimHostingPrerequisites/)
+    The person running it needs:
+      - Owner, or Contributor + User Access Administrator [azureRbac, the PIM subscription] -- Registers resource providers, creates the resource group and everything in it, and grants the image-pull identity AcrPull on the registry. Signed in through the browser or the Invardia Support app session (-UseSignedInAccount; no Azure CLI, no modules).
+      - Privileged Role Administrator [entraRole, the tenant] -- Creates the role-assignable SQL admin group (grp-pim-sql-admins) and adds its members.
+    What it creates, changes or grants:
+      - update resource provider registrations: Microsoft.App, Microsoft.ContainerRegistry, Microsoft.OperationalInsights, Microsoft.Network, Microsoft.Sql, Microsoft.Storage, Microsoft.KeyVault, Microsoft.ManagedIdentity, Microsoft.Insights (Azure (subscription)) @ the subscription -- A fresh subscription refuses the creates without them. Undo: Not needed (a registration costs nothing); unregister in the portal if required.
+      - create the resource group, the VNet and the Container Apps subnet (delegated to Microsoft.App/environments), the Log Analytics workspace and the container registry (find-or-create; an existing registry is upgraded to the requested SKU, never downgraded) (Azure (the PIM resource group)) @ the resource group (-ResourceGroupName) -- Everything the container deploy assumes exists. Undo: Delete the resources (or the resource group) -- only when the environment is removed.
+      - create with -AcrPublicAccess false / -SqlPrivateEndpoint: the private-endpoint subnet, the registry's and SQL server's private endpoints, the privatelink.azurecr.io / privatelink.database.windows.net zones linked to the VNet, and the registry build pool (-AcrAgentPoolName) (Azure (private networking)) @ the resource group or -PrivateDnsResourceGroup (same subscription) -- A private registry and database are reachable only through private endpoints; the build pool builds images inside the VNet. Undo: Delete the private endpoints, zones and build pool.
+      - create with -InternalRanges and -FirewallIp, in a network the installation made: route table rt-pim (one route per range, next hop VirtualAppliance -> the firewall, BGP route propagation off) attached to the apps subnet (its other settings kept), and the two answers as tags on the resource group (pim-return-ranges, pim-return-firewall) so the nightly updater can report a missing route (Azure (network)) @ the resource group and the apps subnet -- Behind a hub firewall the replies to your network must go back through the firewall, or they time out. Undo: Detach the route table from the subnet, delete rt-pim and remove the two tags.
+      - grant the image-pull identity id-pim-pull (created; an existing installation keeps its id-pim-<token>) gets AcrPull on the registry, its only right; with private SQL the SQL setup identity id-pim-sqlsetup is created (an existing installation keeps its id-pim-sql-<token>) (Azure (identities)): AcrPull @ the container registry -- The Container Apps pull images with this identity; no registry password is kept. Undo: Remove the role assignment and the identity.
+      - create the SQL server (Entra-only authentication, TLS 1.2) and the database PimPlatform (S0 minimum), the connection policy (-SqlConnectionPolicy), the AllowAzureServices rule only when no subnet path exists, and the temporary AllowSetupHost rule for this host (Azure SQL) @ the resource group -- The PIM store. The setup-host rule is the setup window; Invoke-PimDeployAll removes it at the end of its run. Undo: Delete the AllowSetupHost rule when done (standalone run); the server and database hold the data and are never removed by PIM.
+      - grant the SQL server's Entra admin converges on the role-assignable group grp-pim-sql-admins; members: the environment identities, the SQL identity and the person or identity that runs the deploy; PIM Manager never makes the Invardia Support app a member, also not during an install that you let the Support app run (Entra ID): SQL Entra admin (through the group membership) @ the SQL server -- One admin model for public and private SQL; nobody loses access when the admin moves. Undo: Remove members from the group, or set another Entra admin on the SQL server.
+    -WhatIf: Checks the names, the address plan and the options from the parameters, prints the summary (subscription, location, VNet / subnet, registry / workspace) and one 'What if: would ...' line per step (providers, resource group, VNet, Log Analytics, registry, private endpoints, pull identity with AcrPull, SQL server and database, SQL admin group), then 'RESULT: WHAT-IF'. Nothing is signed in to and nothing is created.
+    Undo: The resources are find-or-create and hold the environment; remove them only together with the environment (delete the resource group, the SQL admin group and the sign-in app registration). After a standalone run, delete the temporary AllowSetupHost SQL firewall rule once the deploy's SQL steps are done.
   Idempotent: every step is find-or-create and safe to re-run.
   -WhatIf: the names, address plan and options are checked and the plan printed; nothing is signed in to and nothing
   is created.
 
 .LINK
-  https://invardia.com/docs/pim/scripts/New-PimHostingPrerequisites/
+    https://invardia.com/docs/pim/scripts/New-PimHostingPrerequisites/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -53,7 +67,9 @@ param(
     # because this script previously made secret auth structurally mandatory and so could not be
     # pointed at a production tenant at all without breaking that rule.
     [string]$AdminSecret,
-    [string]$AdminCertPem,                         # PEM (key+cert) that `az login --certificate` wants
+    [string]$AdminCertPem,                         # PEM of -AdminAppId (only its CERTIFICATE is read; the key is in the store)
+    # DATA-PIM-008 (a): the deploy identity's Key Vault certificate id (non-exportable key; Key Vault signs the assertion)
+    [string]$AdminKeyVaultCertId,
     [string]$Location    = 'swedencentral',        # westeurope/northeurope refuse new resources on FRESH subs
     # 🔴 §52.18 -- S0, NOT Basic. Basic caps the database at 300 CONCURRENT SESSIONS and 5 DTU, and
     # a live environment reaches that: the deploy steps, the Manager, the tick job and an operator's
@@ -192,7 +208,7 @@ if (-not $sqlTierChosen) { $SqlServiceObjective = $sqlTierDefault }
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-Rest.ps1')
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ArmSetup.ps1')
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-ReturnRoute.ps1')   # rule 11d: the return route
-. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-TlsInspection.ps1') # PRIVATE-NO-TLS-INSPECT-1: a failed pool behind a firewall appliance names TLS inspection
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-TlsInspection.ps1') # PRIVATE-NO-TLS-INSPECT-1: a failed build pool names TLS inspection
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-InstallNames.ps1')  # NAMING-PROGRAMME-1: id-pim-pull / id-pim-sqlsetup (old names as the fallback)
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 . (Join-Path $PSScriptRoot '_PimRegions.ps1')            # BUG-300: the SQL region check after Microsoft.Sql is registered
@@ -330,7 +346,7 @@ if ($WhatIfPreference) {
     $sqlPlan = $(if ($SkipSql) { 'skipped (-SkipSql)' } else { "$sqlSrv / $sqlDb ($SqlServiceObjective, Entra-only, connection policy $SqlConnectionPolicy$(if ($SqlPrivateEndpoint) { ', private endpoint' }))" })
     $acrPlan = "$acr ($AcrSku$(if ($AcrPublicAccess -ne 'Default') { ", public access $AcrPublicAccess" })$(if ("$AcrAgentPoolName".Trim()) { ", build pool $AcrAgentPoolName ($AcrAgentPoolTier x $AcrAgentPoolCount)" }))"
     foreach ($w in @(
-        "register the resource providers Microsoft.App, Microsoft.ContainerRegistry, Microsoft.OperationalInsights, Microsoft.Network, Microsoft.Sql, Microsoft.Storage, Microsoft.KeyVault, Microsoft.ManagedIdentity, Microsoft.Insights in $SubscriptionId",
+        "register the resource providers $((Get-PimSetupProviderList) -join ', ') in $SubscriptionId",
         "find or create resource group $rg in $Location",
         "find or create VNet $vnet ($vnetCidr) with subnet $subnet ($subnetCidr) delegated to Microsoft.App/environments",
         $(if ($rrRanges.Count) { $(if ($ReturnRouteHandOffOnly) { "NOT write your network: the return route is on the network hand-off ($(Get-PimReturnRouteHandoffLine -InternalRanges $rrRanges -FirewallIp $FirewallIp -SubnetName $subnet))" } else { "find or create route table $(Get-PimReturnRouteTableName) ($(@($rrRanges | ForEach-Object { "$_ -> $("$FirewallIp".Trim())" }) -join ', '), VirtualAppliance, BGP route propagation off) and attach it to $subnet" }) }),
@@ -350,7 +366,7 @@ if ($WhatIfPreference) {
 
 $signedIn = $null
 if ($UseSignedInAccount) {
-    if ("$AdminAppId".Trim() -or $AdminSecret -or $AdminCertPem) { throw '-UseSignedInAccount cannot be combined with -AdminAppId / -AdminSecret / -AdminCertPem -- pick ONE identity.' }
+    if ("$AdminAppId".Trim() -or $AdminSecret -or $AdminCertPem -or "$AdminKeyVaultCertId".Trim()) { throw '-UseSignedInAccount cannot be combined with -AdminAppId / -AdminSecret / -AdminCertPem / -AdminKeyVaultCertId -- pick ONE identity.' }
     . (Join-Path $PSScriptRoot '_PimSignedIn.ps1')
     $signedIn = Get-PimSignedInIdentity -TenantId $TenantId -SubscriptionId $SubscriptionId
     if (-not $signedIn.ok) { throw "REFUSED: $($signedIn.reason)" }
@@ -358,7 +374,15 @@ if ($UseSignedInAccount) {
     # The person's own tokens, from PIM-Rest's client (browser sign-in where no session token exists). No app identity.
     [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId)
 } else {
-if (-not "$AdminAppId".Trim()) { throw 'give -AdminAppId with -AdminCertPem (or -AdminSecret), or -UseSignedInAccount.' }
+if (-not "$AdminAppId".Trim()) { throw 'give -AdminAppId with -AdminKeyVaultCertId or -AdminCertPem (or -AdminSecret), or -UseSignedInAccount.' }
+if ("$AdminKeyVaultCertId".Trim()) {
+    # DATA-PIM-008 (a): the Key Vault certificate -- no key on this host, Key Vault signs every assertion.
+    if ($AdminSecret -or $AdminCertPem) { throw 'pass ONE of -AdminKeyVaultCertId / -AdminCertPem / -AdminSecret, not several.' }
+    try {
+        Write-Host "  auth         : KEY VAULT CERTIFICATE ($AdminAppId)" -ForegroundColor DarkGray
+        [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId -ClientId $AdminAppId -KeyVaultCertificateId "$AdminKeyVaultCertId".Trim())
+    } catch { throw "sign-in failed for $AdminAppId in ${TenantId}: $($_.Exception.Message)" }
+} else {
 # No az profile, no token cache on disk: PIM-Rest mints every token in THIS process, so a permission granted between two
 # runs always takes effect on the next one (the stale-cached-token trap of the old az sign-in cannot happen here).
 # Exactly one credential. Refusing BOTH is not pedantry: silently preferring one would make a
@@ -375,6 +399,7 @@ try {
         [void](Connect-PimSetupRest -SubscriptionId $SubscriptionId -TenantId $TenantId -ClientId $AdminAppId -ClientSecret $AdminSecret)
     }
 } catch { throw "sign-in failed for $AdminAppId in ${TenantId}: $($_.Exception.Message)" }
+}
 }
 # FAIL LOUDLY on a bad sign-in instead of running every step against nothing: the first token is minted HERE, and the
 # subscription must be visible to it (the REST equivalent of the old `az login` exit check + `az account set`).
@@ -396,8 +421,8 @@ $prereqArm = { param([string]$Method = 'GET', [string]$Path, [object]$Body)
 function Write-PrereqRestNote { param([string]$Text) if ("$Text".Trim()) { Write-Host "    $Text" -ForegroundColor DarkYellow } }
 
 # ---- 1. resource providers --------------------------------------------------
-# A fresh subscription has none of these. Registration is asynchronous, so wait: creating a
-# resource against a Registering provider fails with a message that blames the resource.
+# A fresh subscription has none of these. INSTALL-PROVIDERS-1 v2: all missing ones are registered at once, the set-up waits 2
+# minutes at most, and a create Azure still refuses as "not registered" waits and is sent once more (PIM-ArmSetup.ps1).
 Write-Host "[1] resource providers ..." -ForegroundColor Yellow
 # 🔴 Microsoft.Storage added 2026-08-25 (operator: "register microsoft.storage must be in the
 # script" -- no manual prereqs). The MSP baseline bundle is published to blob, so a managing tenant
@@ -409,19 +434,9 @@ Write-Host "[1] resource providers ..." -ForegroundColor Yellow
 # list. Registering here costs nothing when it is already registered (the loop probes first).
 # Microsoft.KeyVault (2026-10-08, a production MSP build on an EMPTY subscription): the managing tenant's signing-key vault
 # failed with 409 MissingSubscriptionRegistration at step signingkey -- every provider the build uses is registered HERE.
-$providers = 'Microsoft.App','Microsoft.ContainerRegistry','Microsoft.OperationalInsights','Microsoft.Network','Microsoft.Sql','Microsoft.Storage','Microsoft.KeyVault','Microsoft.ManagedIdentity','Microsoft.Insights'   # ManagedIdentity: a fresh subscription refused the pull identity (MissingSubscriptionRegistration, 2026-10-10)
-$sqlJustRegistered = $false
-foreach ($p in $providers) {
-    $state = Get-PimArmProviderState -SubscriptionId $SubscriptionId -Namespace $p
-    if ($state -ne 'Registered') {
-        Write-Host "    registering $p ..."
-        if ($p -eq 'Microsoft.Sql') { $sqlJustRegistered = $true }
-        try { [void](Register-PimArmProvider -SubscriptionId $SubscriptionId -Namespace $p -Wait) } catch { Write-PrereqRestNote $_.Exception.Message }
-    }
-    $state = Get-PimArmProviderState -SubscriptionId $SubscriptionId -Namespace $p
-    Write-Host ("    {0,-32} {1}" -f $p, $state)
-    if ($state -ne 'Registered') { throw "provider $p is '$state' -- cannot continue" }
-}
+# The list itself: Get-PimSetupProviderList (PIM-ArmSetup.ps1), the same one the installation's own check reads.
+$provRun = Confirm-PimArmProviders -SubscriptionId $SubscriptionId -Namespaces (Get-PimSetupProviderList)
+$sqlJustRegistered = $provRun.missing -contains 'Microsoft.Sql'
 # BUG-300: the install's region preflight could not read Azure SQL's capabilities while Microsoft.Sql was unregistered and
 # said "the region check for SQL runs then" -- THIS is "then": right after the registration, before anything is created.
 if ($sqlJustRegistered -and -not $SkipSql) {
@@ -676,9 +691,11 @@ if ("$AcrAgentPoolName".Trim()) {
         $poolWhy = $(if ("$($poolMk.detail)".Trim()) { " Azure says: $($poolMk.detail)" } elseif (-not $poolMk.ok) { " ($($poolMk.reason))" } else { '' })
         if (-not "$poolState".Trim()) { throw "the ACR agent pool '$AcrAgentPoolName' was NOT created.$poolWhy Without it 'az acr build' cannot reach a private registry." }
         # rule 15: awaited to Succeeded (New-PimAcrBuildPoolIdle waits up to 1800 s); anything else is said, and the next run makes it again
-        # PRIVATE-NO-TLS-INSPECT-1 point 3 of the item: behind a firewall appliance (0.0.0.0/0 -> VirtualAppliance) the first thing
-        # to check is TLS inspection -- the pool's build agents fail inside Microsoft's deployment with no reason given
-        $poolTls = $(if ("$($ob.how)" -match 'VirtualAppliance') { ' First check TLS inspection: ' + (Get-PimTlsInspectionMessage -HostName 'the build pool''s hosts' -Subnet 'pool' -SubnetLabel "$PrivateEndpointSubnetName") + '.' } else { '' })
+        # PRIVATE-NO-TLS-INSPECT-1 point 3 of the item: the first thing to check is TLS inspection -- the pool's build agents fail
+        # inside Microsoft's deployment with no reason given. Said in EVERY private install (traffic can also be forced through a
+        # gateway or a proxy); only a 0.0.0.0/0 route to a firewall appliance words it as the firewall's doing
+        $poolSnLabel = Get-PimTlsSubnetLabel -Subnet $poolSubnet; if (-not $poolSnLabel) { $poolSnLabel = "$PrivateEndpointSubnetName" }
+        $poolTls = ' ' + (Get-PimTlsBuildPoolHint -ApplianceRoute ([bool](Get-PimTlsApplianceDefaultRoute -RouteTable $poolRt).appliance) -SubnetLabel $poolSnLabel)
         if ("$poolState".Trim() -ne 'Succeeded') { throw "the ACR agent pool '$AcrAgentPoolName' ended '$poolState', not Succeeded (waited up to 30 minutes).$poolWhy$poolTls Run the install again: a Failed pool is removed and made again." }
         # the pool is there and usable; one that could not be set back to its idle count (or reads back otherwise) is ONE
         # warning -- it is billed while it runs, and the updater's converge sets it to 0 on its next run
@@ -792,6 +809,8 @@ if ($SkipSql) {
     # a half-moved admin is not a state to build on.
     $sqlAdminGroupOk = $false
     $sqlAdminGroupSkipped = ''
+    $sqlAdminHolds = @()             # our identities that are in the group this server keeps as its administrator
+    $sqlAdminGroupWaiting = $false   # G3a: the members are not 24 hours in the group yet, so the present administrator must stay
     function Invoke-PimPrereqSqlAdminGroup {
         param([object[]]$ExtraMembers)
         if ($SkipSqlAdminGroup) { $script:sqlAdminGroupSkipped = '-SkipSqlAdminGroup'; return }
@@ -806,16 +825,27 @@ if ($SkipSql) {
         }
         $r = Invoke-PimSqlAdminGroupStep -Graph $inv.Graph -Arm $inv.Arm -TenantId $inv.TenantId -SubscriptionId $SubscriptionId `
                 -ResourceGroup $rg -SqlServerName $sqlSrv -GroupName $SqlAdminGroupName -NoDiscovery -UpdateJobName $UpdateJobName `
-                -SupportAppId $SupportAppId -RefuseIds @("$(if ($signedIn) { $signedIn.supportAppId })") -ExtraMembers $ExtraMembers -Mode converge
+                -SupportAppId $SupportAppId -RefuseIds @("$(if ($signedIn) { $signedIn.supportAppId })") -ExtraMembers $ExtraMembers -RunIdentityIds @("$spOid") -Mode converge
         Write-PimSqlAdminGroupReport -Result $r -Indent '         '
+        if ($r.ok -and $r.waiting) { $script:sqlAdminGroupWaiting = $true; $script:sqlAdminGroupSkipped = "the SQL admin group takes over after $($r.waitUntil.AddSeconds(59).ToString('yyyy-MM-dd HH:mm')) UTC, when this is run again"; return }
+        # NO-RIGHT-TAKEN-1 (3.1.118): an existing server keeps its administrator, so the group is not in charge there
+        if ($r.ok -and -not $r.adminIsGroup) {
+            $script:sqlAdminGroupSkipped = 'this SQL server keeps the administrator it has'
+            # that administrator can be a group of the customer's own with one of our identities in it: then the database steps work
+            $adminK = @(Get-PimArmSqlAdmins -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv) | Select-Object -First 1
+            $script:sqlAdminHolds = @(foreach ($m in @($ExtraMembers)) { if ("$($adminK.sid)".Trim() -and (Test-PimSqlAdminMemberSide -Graph $inv.Graph -ObjectId "$($m.objectId)" -GroupId "$($adminK.sid)".Trim()) -eq $true) { "$($m.objectId)".Trim() } })
+            return
+        }
         if ($r.ok) { $script:sqlAdminGroupOk = $true; return }
         if ($r.permissionDenied) {
             $script:sqlAdminGroupSkipped = 'the deploy identity was refused by Microsoft Graph'
             Write-Warning ("the SQL admin group could not be converged with this deploy identity -- the server keeps its current admin. " +
                            "Converge it with an identity that holds the Graph group rights: tools/setup/Initialize-PimSqlAdminGroup.ps1 " +
-                           "-SubscriptionId $SubscriptionId -ResourceGroup $rg -SqlServerName $sqlSrv -TenantId $TenantId -ClientId <app id> -CertThumbprint <thumbprint>")
+                           "-SubscriptionId $SubscriptionId -ResourceGroup $rg -SqlServerName $sqlSrv -TenantId $TenantId -ClientId <app id> -CertThumbprint <thumbprint> -ReplaceAdministrator")
             return
         }
+        if (@($r.unexpectedMembers).Count) { throw "$(@($r.problems) -join ' ')" }   # who is in the group, and how to go on
+        if ($r.adminChanged -or $r.adminIsGroup) { throw "$(@($r.problems) -join ' ')" }   # the group is the administrator already: the text says what to do
         throw ("the SQL admin group '$SqlAdminGroupName' was NOT converged on $sqlSrv -- see [FAIL] above. The Entra admin is left " +
                "as it was; fix the cause and re-run (every step is idempotent).")
     }
@@ -855,6 +885,30 @@ if ($SkipSql) {
         # NOT a member any more: it only pulls the image.
         Invoke-PimPrereqSqlAdminGroup -ExtraMembers @(
             [pscustomobject]@{ objectId = "$spOid".Trim();         label = "deploy identity $deployWho" })
+        if ($sqlAdminGroupWaiting) {
+            # The present administrator stays for the wait. When that is not who runs this, the next steps cannot work in the database: stop
+            # here, before a caller (Convert-PimToPrivate, a new deployment) takes anything down.
+            $adminW = @(Get-PimArmSqlAdmins -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv) | Select-Object -First 1
+            if ("$($adminW.sid)".Trim() -notin @(@("$spOid".Trim(), $(if (-not $signedIn) { "$AdminAppId".Trim() })) | Where-Object { $_ })) {
+                throw ("STOPPED, the SQL administrator was not changed: $sqlAdminGroupSkipped. Until then '$(if ("$($adminW.login)".Trim()) { "$($adminW.login)".Trim() } else { 'the present administrator' })' stays the administrator of $sqlSrv " +
+                       "and everything keeps working. The rest of this setup works inside the database and needs the group. Run the same command again after that time.")
+            }
+        } elseif (-not $sqlAdminGroupOk -and $sqlId) {
+            # NO-RIGHT-TAKEN-1 (3.1.118): a server in use keeps its administrator. The next steps work in the database as who runs this, so
+            # that must be possible with the administrator it has. If not: stop HERE, before a caller (Convert-PimToPrivate) takes the apps down.
+            $adminK2 = @(Get-PimArmSqlAdmins -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv) | Select-Object -First 1
+            $keptBy = if ("$($adminK2.login)".Trim()) { "$($adminK2.login)".Trim() } else { 'the present administrator' }
+            $reach = Test-PimSqlAdminReach -Graph $prereqGraph -Admin $adminK2 -ObjectId "$spOid" -WhoIds @("$(if (-not $signedIn) { $AdminAppId })")
+            if ($reach -eq $true) { Write-Host "         Entra admin verified: '$keptBy' stays, and $deployWho can work in the database with it" }
+            elseif ($null -eq $reach -and $keptBy -ieq "$SqlAdminGroupName".Trim()) {
+                Write-Warning "         the Entra admin is the SQL admin group '$SqlAdminGroupName' -- kept; its members were NOT verified by this run ($sqlAdminGroupSkipped)."
+            } else {
+                throw ("STOPPED, the SQL administrator was not changed: '$keptBy' stays the administrator of $sqlSrv and everything keeps working. " +
+                       "The rest of this setup works inside the database as $deployWho, and $(if ($null -eq $reach) { 'it could not be read whether that identity is' } else { 'that identity is not' }) in '$keptBy'. " +
+                       "If '$keptBy' is a group, add that identity to it and run the same command again. " +
+                       "To make the group '$SqlAdminGroupName' the administrator instead, run Initialize-PimSqlAdminGroup.ps1 with -ReplaceAdministrator.")
+            }
+        }
     } else {
 
     # NAMING-PROGRAMME-1 (role 'sqlsetup', 2026-12-12): a NEW private-SQL install creates id-pim-sqlsetup; an EXISTING one
@@ -906,19 +960,37 @@ if ($SkipSql) {
         # privileged identity) and this run simply could not read its members -- moving the admin to the
         # UAMI here would remove the updater and the Invardia Support app from the database.
         Write-Warning "         the Entra admin is the SQL admin group '$SqlAdminGroupName' -- kept; its members were NOT verified by this run ($sqlAdminGroupSkipped)."
+    } elseif ($sqlAdminGroupWaiting -and $adminNowSid -ine "$sqlUamiOid".Trim()) {
+        # The wait keeps the present administrator. Taking the administration over for the setup identity here would lock out, at once,
+        # everybody who reaches the database through it. The database job needs that identity, so the run stops and goes on after the wait.
+        throw ("STOPPED, the SQL administrator was not changed: $sqlAdminGroupSkipped. Until then '$(if ($adminNowLogin) { $adminNowLogin } else { 'the present administrator' })' stays the administrator of $sqlSrv " +
+               "and everything keeps working. The rest of this setup works inside the database and needs the group. Run the same command again after that time.")
     } else {
         # Legacy single-principal design (no group rights, or -SkipSqlAdminGroup): the SQL identity is the admin.
-        if ($adminNowSid -ne "$sqlUamiOid".Trim()) {
-            Write-Host "         moving the Entra admin to $sqlUami (was $adminNowSid)"
+        $sqlAdminInside = [bool](@($sqlAdminHolds) -contains "$sqlUamiOid".Trim())
+        if ($adminNowSid -ne "$sqlUamiOid".Trim() -and -not $sqlAdminInside) {
+            # a new server (no database yet) gets the setup identity as its administrator; one whose databases cannot be read counts as in use
+            $srvArm = "/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.Sql/servers/$sqlSrv"
+            $sqlInUse = [bool](Get-PimSqlAdminMoveWait -Arm $prereqArm -ServerPath $srvArm -GroupId '' -MembersChange $true).until
+            # NO-RIGHT-TAKEN-1 (3.1.118): a server has one administrator, so setting ours would take the right from the one there. Setup never does.
+            if ($sqlInUse -and $adminNowSid) {
+                throw ("STOPPED, the SQL administrator was not changed: '$(if ($adminNowLogin) { $adminNowLogin } else { $adminNowSid })' stays the administrator of $sqlSrv and everything keeps working. " +
+                       "The rest of this setup works inside the database as $sqlUami. If '$(if ($adminNowLogin) { $adminNowLogin } else { $adminNowSid })' is a group, add $sqlUami to it and run the same command again. " +
+                       "To make the group '$SqlAdminGroupName' the administrator instead, run Initialize-PimSqlAdminGroup.ps1 with -ReplaceAdministrator.")
+            }
+            Write-Host "         the Entra admin of the new server: $sqlUami$(if ($adminNowSid) { " (was '$adminNowLogin' $adminNowSid)" })"
             try { Set-PimArmSqlAdmin -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv -Login $sqlUami -ObjectId $sqlUamiOid -TenantId $TenantId } catch { Write-Verbose "ad-admin: $($_.Exception.Message)" }
             $adminNowSid = "$((@(Get-PimArmSqlAdmins -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv) | Select-Object -First 1).sid)".Trim()
         }
-        if ($adminNowSid -ne "$sqlUamiOid".Trim()) {
+        if ($adminNowSid -ne "$sqlUamiOid".Trim() -and -not $sqlAdminInside) {
             throw ("the SQL Entra admin is '$adminNowSid', not '$sqlUamiOid' ($sqlUami) or the SQL admin group. Nothing inside the " +
                    "environment could then create database users, and the deploy does not connect to SQL " +
                    "at all by design -- so this must be right before anything else runs.")
         }
-        Write-Host "         Entra admin verified: $sqlUami (single-principal admin: $sqlAdminGroupSkipped)"
+        if ($sqlAdminInside) { Write-Host "         Entra admin verified: '$adminNowLogin' stays, and $sqlUami is in it" } else { Write-Host "         Entra admin verified: $sqlUami (single-principal admin: $sqlAdminGroupSkipped)" }
+        $ckA = Confirm-PimSqlAdminAfterMove -Arm $prereqArm -SubscriptionId $SubscriptionId -ResourceGroup $rg -SqlServerName $sqlSrv -Who $sqlUami -Moved $false
+        if ($ckA.note) { Write-Host "         $($ckA.note)" -ForegroundColor Yellow }
+        if ($ckA.problem) { throw $ckA.problem }
     }
     }   # end of the private-SQL branch
     # SECPACK-SQL-AUDIT (owner 2026-10-23 "SQL auditing at install"): the server audits its security events to THIS install's
@@ -993,10 +1065,16 @@ if ($SkipSql) {
             Write-Host "    setup host IP: $myIp -- read from https://api.ipify.org (a third-party service; pass -SetupHostIp to skip the lookup)"
         }
         if ($myIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { throw "not an IPv4 address: '$myIp'" }
-        try { [void](Set-PimArmSqlFirewallRule -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv -Name AllowSetupHost -StartIp $myIp -EndIp $myIp) } catch { Write-Verbose "firewall AllowSetupHost: $($_.Exception.Message)" }
-        Write-Host ("    'AllowSetupHost' ($myIp) is the SETUP WINDOW for this deploy, not a standing grant: Invoke-PimDeployAll " +
-                    "removes it at the end of its run. Standalone, remove it when done: az sql server firewall-rule delete " +
-                    "--subscription $SubscriptionId -g $rg -s $sqlSrv -n AllowSetupHost") -ForegroundColor DarkGray
+        # SETUP-GAVE-IT-1: a rule that is there with another address belongs to somebody else and is not overwritten; not readable = the same
+        $hostNow = ''; $hostRead = $false
+        try { $hostNow = "$((Get-PimArmSqlFirewallRule -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv -Name AllowSetupHost).properties.startIpAddress)".Trim(); $hostRead = $true } catch { Write-Verbose "firewall AllowSetupHost read: $($_.Exception.Message)" }
+        if (-not $hostRead) { Write-Warning "    'AllowSetupHost' could not be read on $sqlSrv -- it is left as it is; if a database step is refused, run the same command again" }
+        elseif ($hostNow -and $hostNow -ne $myIp -and -not (Test-PimSetupHostRuleOurs -SubscriptionId $SubscriptionId -Server $sqlSrv -Ip $hostNow)) { Write-Warning "    'AllowSetupHost' on $sqlSrv is there for another address ($hostNow) -- it is left as it is. If a database step is refused and nobody uses it: Azure portal > SQL servers > $sqlSrv > Networking > Firewall rules, delete it and run the same command again" }
+        elseif ($hostNow -ne $myIp) { [void](Set-PimSetupHostRuleNote -SubscriptionId $SubscriptionId -Server $sqlSrv -Ip $myIp -OldIp $hostNow); try { [void](Set-PimArmSqlFirewallRule -SubscriptionId $SubscriptionId -ResourceGroup $rg -Server $sqlSrv -Name AllowSetupHost -StartIp $myIp -EndIp $myIp) } catch { Write-Verbose "firewall AllowSetupHost: $($_.Exception.Message)" } }
+        if ($hostRead -and $hostNow -eq $myIp -and -not (Test-PimSetupHostRuleOurs -SubscriptionId $SubscriptionId -Server $sqlSrv -Ip $myIp)) { Write-Warning "    'AllowSetupHost' ($myIp) was already on $sqlSrv before this run -- it is used and it stays. If nobody needs it afterwards: Azure portal > SQL servers > $sqlSrv > Networking > Firewall rules, delete it" }
+        elseif ($hostRead -and (-not $hostNow -or (Test-PimSetupHostRuleOurs -SubscriptionId $SubscriptionId -Server $sqlSrv -Ip $hostNow))) { Write-Host ("    'AllowSetupHost' ($myIp) is the SETUP WINDOW for this deploy, not a standing grant: Invoke-PimDeployAll " +
+                    "removes it at the end of its run. Standalone, remove it when done: Azure portal > SQL servers > $sqlSrv > " +
+                    "Networking > Firewall rules, delete 'AllowSetupHost'. The database is not ready here: the run that removes the rule writes both steps to PIM's audit log") -ForegroundColor DarkGray }
     } catch { Write-Warning "    could not add a setup-host firewall rule: $($_.Exception.Message)" }
     }   # end: firewall rules only for a server with a public endpoint
     # Applied on EVERY run, not just at create: the policy is a property of an existing server, and

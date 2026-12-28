@@ -5,6 +5,16 @@
 // imports these; keeping them here means there is ONE definition, no drift,
 // and the mature popup render path is untouched.
 
+// The ANSWER to a self-deactivate request (Graph: { status }, ARM: { properties: { status } }). A 2xx answer can still carry a
+// request that FAILED, was DENIED or CANCELED -- then nothing was deactivated and the button must not say "Deactivated".
+// Returns '' when the answer is not a failure (Revoked / Provisioned / Granted / pending / no status), else the reason text.
+export function deactivationFailure(answer) {
+  const s = String((answer && (answer.status || (answer.properties && answer.properties.status))) || '').trim()
+  if (!s) return ''
+  if (/fail|denied|cancel|timedout|invalid/i.test(s)) return 'Entra PIM did not deactivate it (request status: ' + s + ').'
+  return ''
+}
+
 // Default size of selection at/above which the bulk-activate button arms a
 // "click again to confirm" guard. Admins can raise it (high-trust tenants
 // that routinely activate many roles) or lower it (extra caution) via the
@@ -124,6 +134,23 @@ export function isApprovalPendingStatus(status) {
   return /^(PendingApproval|PendingAdminDecision)$/i.test(String(status || '').trim())
 }
 export const APPROVAL_PENDING_TEXT = 'Submitted -- waiting for approval. It activates when an approver approves it.'
+// R2-08: the activation RESPONSE can itself say the request did NOT go through (Graph / ARM status Denied, Failed...,
+// Canceled, Revoked, TimedOut). That is a failure: never shown as started / submitted, never watched, never counted as a
+// success. Anything else that is not Provisioned / Granted / pending approval stays 'submitted' (Microsoft still works on it).
+export function isActivationFailedStatus(status) {
+  return /^(Denied|AdminDenied|Failed\w*|Canceled|Cancelled|Revoked|TimedOut)$/i.test(String(status || '').trim())
+}
+export function activationFailedText(status) {
+  return `Not activated -- Microsoft answered '${String(status || '').trim()}'. Nothing was activated; check the justification / policy and try again.`
+}
+// The outcome of one activation response: 'active' | 'pending' (approval) | 'failed' | 'submitted'.
+export function classifyActivationStatus(status) {
+  const s = String(status || '').trim()
+  if (/^(Provisioned|Granted)$/i.test(s)) return 'active'
+  if (isApprovalPendingStatus(s)) return 'pending'
+  if (isActivationFailedStatus(s)) return 'failed'
+  return 'submitted'
+}
 // May one more group be ticked 'auto'? `ticked` = how many are ticked now.
 export function canTickAnotherAutoActivate(ticked, max) {
   if (max == null) return true

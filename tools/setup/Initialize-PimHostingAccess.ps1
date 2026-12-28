@@ -6,7 +6,9 @@
     ca-pim-tick only, BUG-268), pim.Settings 'SchedulerTickJobId' and -- §97 -- the tick's Reader at the TENANT ROOT
     management group (Discovery cannot see Azure without it; User Access Administrator there only with
     -EngineAzureRootUserAccessAdmin), and -- PIM 100.22 (b) -- the Manager's 'Reader' on the PIM resource group ONLY (the
-    System Documentation reads the architecture with it).
+    System Documentation reads the architecture with it). ENGINE-NO-UPDATER-RIGHTS-1 (3.1.118): and the
+    engine's Contributor on the update job alone, added when it is not there: the engine repairs that job until the image job
+    does. Nothing removes it.
 
 .DESCRIPTION
     Before this script those four were done ONLY inside Setup-PimContainers.ps1 (the infra step) -- or not at all (the
@@ -47,9 +49,9 @@ param(
     [switch]$SkipTickStart,
     # PIM 100.22 (b): skip the Manager's Reader on the resource group (the System Documentation then cannot read the architecture)
     [switch]$SkipManagerRgReader,
-    # RIGHTS-LIVE-1: the updater job the engine gets its two job-scoped rights on ('' = caj-pim-updater, else ca-pim-update)
+    # ENGINE-NO-UPDATER-RIGHTS-1: the update job the engine repairs until the image job does ('' = caj-pim-updater and ca-pim-update)
     [string]$UpdaterJobName = '',
-    [switch]$SkipEngineUpdaterJobAccess
+    [switch]$SkipEngineUpdaterCheck
 )
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
@@ -168,21 +170,16 @@ if (-not $SkipTickStart) {
     }
 }
 
-# RIGHTS-LIVE-1 (owner rights decision 2026-11-09 "approved with A"): the ENGINE's 'Container Apps Jobs Operator' + 'Contributor'
-# on the UPDATER job only (update-expedite starts it, the watchdog restores its image). Add only, read back; skipped when no
-# updater job exists (the updater is optional).
-if (-not $SkipEngineUpdaterJobAccess) {
-    $updJob = $null
-    foreach ($n in @($(if ("$UpdaterJobName".Trim()) { "$UpdaterJobName".Trim() } else { @('caj-pim-updater', 'ca-pim-update') }))) {
-        if (-not $updJob) { $updJob = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $n -ErrorAsNull }
-    }
-    if (-not $updJob) { Note 'no updater job in this resource group -- the engine needs no right on it' }
-    else {
-        Step "'$(@(Get-PimEngineUpdaterJobRoles) -join ''' + ''')' for $TickJobName on $($updJob.name) only (update-expedite + the updater watchdog)"
-        if ($PSCmdlet.ShouldProcess("$($updJob.id)", 'role assignments for the engine (the updater job only)')) {
-            $eu = Grant-PimEngineUpdaterJobAccess -EngineObjectId $tickOid -UpdaterJobId "$($updJob.id)" -SubscriptionId $SubscriptionId -Name $TickJobName
-            if ($eu.ok) { Note "$($eu.reason)" } else { throw "$($eu.reason)" }
-        }
+# ENGINE-NO-UPDATER-RIGHTS-1 / UPDATER-HEAL-1: the engine repairs the update job until the shared image job does. For that it has Contributor on
+# that ONE job: added when it is not there, never removed here (Grant-PimEngineUpdaterJobAccess). Never fails this script.
+if (-not $SkipEngineUpdaterCheck) {
+    foreach ($n in @($(if ("$UpdaterJobName".Trim()) { "$UpdaterJobName".Trim() } else { 'caj-pim-updater'; 'ca-pim-update' }))) {
+        try { $updJob = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $n }
+        catch { Write-Warning "  whether $TickJobName can repair $n was not checked: the job could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))"; continue }
+        if (-not $updJob) { continue }
+        Step "$TickJobName can repair $n (Contributor on that one job, until the image job repairs it)"
+        $eu = Grant-PimEngineUpdaterJobAccess -EngineObjectId $tickOid -UpdaterJobId "$($updJob.id)" -SubscriptionId $SubscriptionId -Name $TickJobName
+        if ($eu.ok) { Note "$($eu.reason)" } else { Write-Warning "  $($eu.reason)" }
     }
 }
 

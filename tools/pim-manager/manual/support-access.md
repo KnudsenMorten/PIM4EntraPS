@@ -102,7 +102,7 @@ Support can:
 - **Change six settings.** Before such a change, PIM Manager checks its record of the support session and refuses when
   the record shows none. It also refuses unless you chose **Apply automatically** above. One is the domain for new admin
   accounts, which must be a verified domain of your tenant. The other five can only be made stricter: require a
-  second approver for more changes, switch off approving your own change, require a second person to release a held
+  second approver for more changes, require a second person to approve, require a second person to release a held
   change, switch off the automatic creation of groups for discovered resources, and switch off demo mode.
 
 - **Add a person to PIM Manager when you ask for it.** Only with your consent at the Setup level, and while Invardia support has a support session open for
@@ -152,3 +152,5 @@ Conditional Access policy can restrict the app to Invardia's support address.
 
 - Switch the Support app off or delete it in Entra ID. The access ends at once.
 - Or run `Grant-PimSupportAccess.ps1 -Remove` to take back the database user, the group membership and the ownerships.
+  It also withdraws the support consent in the database, so your installation does not give the access again. Run the
+  script with a level to give it again.

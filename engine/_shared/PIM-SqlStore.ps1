@@ -784,10 +784,21 @@ function Initialize-PimSqlStatistics {
 }
 
 function Initialize-PimSqlStore {
-    # Create the pim schema + tables (pim.Rows + pim.ChangeQueue). Idempotent.
-    param([Parameter(Mandatory)][string]$ConnectionString)
+    # Create the pim schema + tables (pim.Rows + pim.ChangeQueue). Idempotent. -UpdateJob: the update job runs it (its check knows who that is).
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$UpdateJob)
+    # SCHEMA-OWNER-1: first how the database's own protection is, before a line below puts anything right (kept in pim.Settings at once).
+    # Only an updater or an administrator reads it; anybody else gets 'skip'. Never fails the open.
+    if (-not (Get-Command Invoke-PimSqlStoreCheck -ErrorAction SilentlyContinue)) {
+        $__scLib = Join-Path $PSScriptRoot 'PIM-SqlAccess.ps1'
+        if (Test-Path -LiteralPath $__scLib) { . $__scLib }
+    }
+    if (Get-Command Invoke-PimSqlStoreCheck -ErrorAction SilentlyContinue) {
+        $__sc = Invoke-PimSqlStoreCheck -UpdateJob:$UpdateJob -ConnectionString $ConnectionString -Query { param($c0, $q) @(Invoke-PimSqlQuery -ConnectionString $c0 -Sql $q) }
+        foreach ($__scl in @($__sc.lines)) { Write-Host "[store] $__scl" }
+        if ("$($__sc.problems)" -match '(^|; )off: ') { try { [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimSqlTriggersOnSql)) } catch { Write-Warning "[store] a protecting trigger is still off: $($_.Exception.Message)" } }
+    }
     $ddl = @"
-IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim');
+IF SCHEMA_ID('pim') IS NULL BEGIN BEGIN TRY EXEC ('CREATE SCHEMA pim AUTHORIZATION dbo'); END TRY BEGIN CATCH IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim'); END CATCH END;
 IF OBJECT_ID('pim.Rows') IS NULL
 CREATE TABLE pim.Rows (
     Entity      NVARCHAR(100) NOT NULL,
@@ -846,6 +857,9 @@ IF COL_LENGTH('pim.TenantCache','UpdatedUtc') IS NULL ALTER TABLE pim.TenantCach
 "@
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $ddl)
     [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimChangeQueueDdl))
+    # DATA-IN-SQL-1 2b (DATA-PIM-003 / 004): the governed settings table pim.Setting (temporal), its one-writer trigger and
+    # pim.usp_SettingSet. Never fails the open (without it the governed settings read their fail-safe values).
+    if (Get-Command Initialize-PimGovernedSettingStore -ErrorAction SilentlyContinue) { [void](Initialize-PimGovernedSettingStore -ConnectionString $ConnectionString) }
     [void](Initialize-PimNamingConventionSeed -ConnectionString $ConnectionString)
     [void](Invoke-PimRingOrderMigration -ConnectionString $ConnectionString)
     [void](Invoke-PimDepartmentRowKeyMigration -ConnectionString $ConnectionString)
@@ -897,6 +911,24 @@ IF COL_LENGTH('pim.TenantCache','UpdatedUtc') IS NULL ALTER TABLE pim.TenantCach
     if (Get-Command Get-PimDirectoryPrincipalDdl -ErrorAction SilentlyContinue) {
         try { [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql (Get-PimDirectoryPrincipalDdl)) }
         catch { Write-Warning "[store] pim.DirectoryPrincipal / pim.DirectoryLookupRequest could not be created: $($_.Exception.Message) -- the pickers say the directory is not available until the next update" }
+    }
+    # DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a): Manager access lives in pim.AccessGrant (temporal) and is written only by
+    # pim.usp_AccessGrantSet (PIM-AccessGrant.ps1). Created HERE, by the schema step. Never fails the open: a store without the
+    # table grants nobody anything (fail closed), and the updater does not roll the Manager until the migration proved it.
+    if (-not (Get-Command Initialize-PimAccessGrantStore -ErrorAction SilentlyContinue)) {
+        $__agLib = Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1'
+        if (Test-Path -LiteralPath $__agLib) { . $__agLib }
+    }
+    # SCHEMA-OWNER-1: PIM's schemas belong to dbo BEFORE the refusals on the access table are set (an owner can take them back). Done only
+    # by an identity that is db_owner; anybody else reads once and leaves it. Never fails the open. What runs as dbo afterwards is PIM's
+    # own text: every other one is written again in the same transaction, or stops it.
+    if (Get-Command Invoke-PimSqlSchemaOwnerHandOver -ErrorAction SilentlyContinue) {
+        $__so = Invoke-PimSqlSchemaOwnerHandOver -ConnectionString $ConnectionString -Query { param($c0, $q) @(Invoke-PimSqlQuery -ConnectionString $c0 -Sql $q) }
+        foreach ($__sol in @($__so.lines)) { Write-Host "[store] $__sol" }
+    }
+    if (Get-Command Initialize-PimAccessGrantStore -ErrorAction SilentlyContinue) {
+        $__ag = Initialize-PimAccessGrantStore -ConnectionString $ConnectionString
+        foreach ($__agl in @($__ag.lines)) { Write-Warning "[store] $__agl" }
     }
     # Framework §12.23 run 2 prerequisite (PIM 100.156): the publish job's control view (REQ-Y licence row) was refreshed
     # by the MANAGER at every start -- a CREATE OR ALTER VIEW the web app may not run once it has no DDL right. The schema
@@ -3401,6 +3433,29 @@ function Get-PimSqlSetting {
     try { return ($j | ConvertFrom-Json) } catch { return "$j" }
 }
 
+function Get-PimSqlSettingAudit {
+    <#
+      AUDIT-1 (3.1.118): a setting a PERSON changes and its audit row stand in ONE transaction -- the row cannot be written = the
+      setting is not changed. The Manager names the person for the length of one request ($global:PIM_ChangeActor = @{ resolve =
+      { @{ actor; source } }; route; runId }); without it (the engine's own state) nothing is added. The row says which setting and
+      through which call, never the value: the page's own audit row has before and after.
+      Definitions and assignments have their row in the commit journal (same transaction), Manager access in its signed procedure,
+      a queued change in the queue row itself. Returns { sql; parameters } or $null.
+    #>
+    param([Parameter(Mandatory)][string]$Name)
+    $ca = $global:PIM_ChangeActor
+    if ($ca -isnot [hashtable] -or $ca.busy) { return $null }
+    if (-not $ca.who) {
+        $ca.busy = $true   # finding out who it is may itself write a setting: that one is not the person's change
+        try { $ca.who = & $ca.resolve } catch { $ca.who = $null } finally { $ca.busy = $false }
+        if (-not $ca.who -or -not "$($ca.who.actor)".Trim()) { $ca.who = @{ actor = 'unknown'; source = 'not resolved' } }
+    }
+    return @{
+        sql = "INSERT INTO pim.AuditEvents (RunId, Actor, ActorSource, Action, Target, AfterJson, Result) VALUES (@aRun, @aWho, @aSrc, N'settings.write', @aTgt, @aAft, N'ok');"
+        parameters = @{ aRun = "$($ca.runId)"; aWho = "$($ca.who.actor)"; aSrc = "$($ca.who.source)"; aTgt = "setting:$Name"; aAft = (ConvertTo-Json -Compress -InputObject ([ordered]@{ setting = $Name; route = "$($ca.route)" })) }
+    }
+}
+
 function Set-PimSqlSetting {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Name, [object]$Value,
           # IMP-39: the value ALREADY serialised. `$Value | ConvertTo-Json` UNROLLS an array through the
@@ -3416,14 +3471,22 @@ function Set-PimSqlSetting {
     # The compare is BYTE-exact (varbinary): the database collation is case-insensitive and ignores trailing
     # spaces, so a plain `<>` would silently skip a real change. An unchanged save now writes no log and does
     # not bump UpdatedUtc (so it also stops looking like a change to anything polling pim.Settings).
-    [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
+    $setSql = @"
 MERGE pim.Settings AS t USING (SELECT @n AS Name, @v AS V) AS s ON t.Name = s.Name
 WHEN MATCHED AND (   (t.ValueJson IS NULL AND s.V IS NOT NULL)
                   OR (t.ValueJson IS NOT NULL AND s.V IS NULL)
                   OR CAST(t.ValueJson AS VARBINARY(MAX)) <> CAST(s.V AS VARBINARY(MAX)))
     THEN UPDATE SET ValueJson=s.V, UpdatedUtc=SYSUTCDATETIME()
 WHEN NOT MATCHED THEN INSERT (Name, ValueJson, UpdatedUtc) VALUES (@n, @v, SYSUTCDATETIME());
-"@ -Parameters @{ n = $Name; v = $json })
+"@
+    $setPar = @{ n = $Name; v = $json }
+    $aud = Get-PimSqlSettingAudit -Name $Name
+    if ($aud) {
+        # an unchanged save leaves no row; XACT_ABORT: any error undoes both
+        $setSql = "SET XACT_ABORT ON;`nBEGIN TRANSACTION;`n$setSql`nIF @@ROWCOUNT > 0 $($aud.sql)`nCOMMIT TRANSACTION;"
+        foreach ($k in $aud.parameters.Keys) { $setPar[$k] = $aud.parameters[$k] }
+    }
+    [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql $setSql -Parameters $setPar)
 }
 
 # --- audit trail in SQL (SEC-16 / §36.2) ----------------------------------------
@@ -3455,10 +3518,12 @@ function Write-PimSqlAuditEvent {
     $a = if ($null -ne $After)  { $After  | ConvertTo-Json -Depth 8 -Compress } else { $null }
     $cols = 'RunId, CorrelationId, Actor, ActorSource, Action, Target, BeforeJson, AfterJson, Result, WhatIf'
     $vals = '@run, @corr, @actor, @asrc, @action, @target, @before, @after, @result, @whatif'
+    # cut to the columns' sizes (pim.AuditEvents): a value that is too long would refuse the row, and without its row the engine makes no change
+    $fit = { param($v, $n) $v = "$v"; if ($v.Length -gt $n) { $v.Substring(0, $n - 3) + '...' } else { $v } }
     $p = @{
-        run = $RunId; corr = $CorrelationId; actor = $Actor; asrc = $ActorSource
-        action = $Action; target = $Target; before = $b; after = $a
-        result = $Result; whatif = [int][bool]$WhatIf
+        run = (& $fit $RunId 64); corr = (& $fit $CorrelationId 64); actor = (& $fit $Actor 200); asrc = (& $fit $ActorSource 100)
+        action = (& $fit $Action 100); target = (& $fit $Target 400); before = $b; after = $a
+        result = (& $fit $Result 100); whatif = [int][bool]$WhatIf
     }
     if ($PSBoundParameters.ContainsKey('Ts')) {
         $cols = 'Ts, ' + $cols; $vals = '@ts, ' + $vals; $p['ts'] = $Ts.ToUniversalTime()
@@ -3482,9 +3547,12 @@ function Get-PimSqlAuditEvents {
         # BUG-264: -Actions narrows to exact action names IN SQL (the commit page asks for config saves only); -NoPayload
         # leaves BeforeJson/AfterJson unread and unparsed (the Audit tab fills them for the page it shows, by `id`).
         [string[]]$Actions,
-        [switch]$NoPayload
+        [switch]$NoPayload,
+        # -NotStarted: without the rows the engine writes BEFORE a change, so -Top counts results only
+        [switch]$NotStarted
     )
     $where = @(); $p = @{}
+    if ($NotStarted) { $where += "(Result IS NULL OR Result <> N'started')" }
     if ($PSBoundParameters.ContainsKey('FromUtc')) { $where += 'Ts >= @f'; $p['f'] = $FromUtc }
     if ($PSBoundParameters.ContainsKey('ToUtc'))   { $where += 'Ts <= @t'; $p['t'] = $ToUtc }
     $acts = @(@($Actions) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() } | Select-Object -Unique)
@@ -3638,8 +3706,11 @@ BEGIN
 END
 SELECT @affected;
 "@
+    $aud = Get-PimSqlSettingAudit -Name $Name
+    # the row and the commit come BEFORE the answer: a scalar read does not see an error after its first result
+    if ($aud) { $sql = "SET XACT_ABORT ON;`nBEGIN TRANSACTION;`n" + $sql.Replace('SELECT @affected;', "IF @affected > 0 $($aud.sql)`nCOMMIT TRANSACTION;`nSELECT @affected;") }
     try {
-        $r = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql $sql -Parameters @{
+        $casPar = @{
             n = $Name
             # IsNullOrEmpty, not `-ne $null` -- see BUG-41 in the comment block above. `v` gets the
             # same treatment because Remove-PimSchedulerLease releases by passing -NewValueJson
@@ -3647,6 +3718,8 @@ SELECT @affected;
             v = $(if ([string]::IsNullOrEmpty($NewValueJson))      { [DBNull]::Value } else { $NewValueJson })
             e = $(if ([string]::IsNullOrEmpty($ExpectedValueJson)) { [DBNull]::Value } else { $ExpectedValueJson })
         }
+        if ($aud) { foreach ($k in $aud.parameters.Keys) { $casPar[$k] = $aud.parameters[$k] } }
+        $r = Invoke-PimSqlScalar -ConnectionString $ConnectionString -Sql $sql -Parameters $casPar
         if ($null -eq $r -or $r -is [DBNull]) { return 0 }
         return [int]$r
     } catch {
@@ -3728,10 +3801,27 @@ function Import-PimSettingsFromStore {
     # -ConnectionString overrides the resolver (tests / an already-open CS).
     param([string]$ConnectionString)
     $cs = if ("$ConnectionString".Trim()) { $ConnectionString } else { Get-PimSqlSettingsConnectionString }
-    if (-not "$cs".Trim()) { return -1 }
+    # DATA-PIM-011: did THIS process ever read the install's settings? '' = no store, 'failed' = a store is configured and no
+    # read has succeeded, 'ok' = read once (it stays 'ok' through a later outage). The mail path sends nothing on 'failed'.
+    if (-not "$cs".Trim()) {
+        if ("$($global:PIM_SettingsReadState)" -ne 'ok' -and ("$($global:PIM_SqlServer)".Trim() -or "$($global:PIM_SqlConnStringVault)".Trim())) { $global:PIM_SettingsReadState = 'failed' }
+        return -1
+    }
+    if ("$($global:PIM_SettingsReadState)" -ne 'ok') { $global:PIM_SettingsReadState = 'failed' }   # until the read below succeeded
+    # DATA-IN-SQL-1 (DATA-PIM-003 / 004): the governed settings (pim.Setting) are read with every hydration. Never throws; a
+    # failed read makes each of them read its fail-safe value (PIM-GovernedSettings.ps1).
+    if (Get-Command Update-PimGovernedSettingCache -ErrorAction SilentlyContinue) { [void](Update-PimGovernedSettingCache -ConnectionString $cs) }
+    # DATA-PIM-011: an install key only this process's environment holds goes into the store BEFORE the settings are read.
+    if (Get-Command Copy-PimInstallKeyFromEnvironment -ErrorAction SilentlyContinue) {
+        $__ik = Copy-PimInstallKeyFromEnvironment -ConnectionString $cs
+        if ("$($__ik.line)") { Write-Host "  [settings] $($__ik.line)" -ForegroundColor $(if ($__ik.state -eq 'copied') { 'DarkGray' } else { 'Yellow' }) }
+    }
     $loaded = $null
     try { $loaded = Get-PimAllSqlSettings -ConnectionString $cs } catch { Write-Warning "  [settings] hydrate from store failed (leaving current settings unchanged): $($_.Exception.Message)"; return -1 }
     if ($null -eq $loaded) { return -1 }
+    $global:PIM_SettingsReadState = 'ok'
+    # DATA-PIM-011: mails that were not sent while the settings could not be read -> the waiting warning to Invardia goes out now
+    if ($global:PIM_MailUnsentPending -is [hashtable] -and $global:PIM_MailUnsentPending.Count -and (Get-Command Save-PimMailNotSentReport -ErrorAction SilentlyContinue)) { [void](Save-PimMailNotSentReport -ConnectionString $cs) }
     if (-not ($global:PIM_NamingConventions -is [hashtable])) { $global:PIM_NamingConventions = @{} }
     $n = 0
     foreach ($k in @($loaded.Keys)) { $global:PIM_NamingConventions[$k] = $loaded[$k]; $n++ }
@@ -3792,6 +3882,8 @@ function Import-PimSettingsFromStore {
     return $n
 }
 
+# DATA-IN-SQL-1 (DATA-PIM-003 / 004): the governed settings (pim.Setting) ride with the store, so every loader has them.
+if (-not (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue)) { $__govSet = Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1'; if (Test-Path -LiteralPath $__govSet) { . $__govSet } }
 # AUDIT-1.3: the append-only guard + the retention job ride with the store, so every loader of the store has them.
 $__auditRet = Join-Path $PSScriptRoot 'PIM-AuditRetention.ps1'
 if (Test-Path -LiteralPath $__auditRet) { . $__auditRet }

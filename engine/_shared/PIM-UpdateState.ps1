@@ -137,6 +137,14 @@ function New-PimUpdateStateRecord {
         # fault (New-PimUpdateBuildRetryInfo). Written on a FAILED run only and NEVER carried forward: the next record has none,
         # so a success (or any other outcome) clears it.
         [AllowNull()][object]$Retry = $null,
+        # A PARTIAL roll (the Manager rolled, a job stayed on the previous build): { attempt; targetVersion }
+        # (New-PimUpdateRollRetryInfo), the counter that bounds the 15-minute retries. Written on a FAILED 'rolled' run only and
+        # NEVER carried forward, like -Retry.
+        [AllowNull()][object]$RollRetry = $null,
+        # Why a 'waiting' run waited, when it is not the install key: 'image-proof' = the shared image update job was between its
+        # swap and its proof, so the run left the images and the approved release is not fully applied yet. Written with
+        # outcome 'waiting' only; '' = the key is left out (the install-key wait, as before). Never carried forward.
+        [AllowEmptyString()][AllowNull()][string]$WaitReason = '',
         # RING-AUTHORITY-1 point 4(d) (framework, owner 2026-11-30): where THIS run's ring came from -- 'record' (the ring /head
         # named: Invardia's record of the install) or 'own' (PIM_UPDATE_RING, on a fallback). '' / anything else = not asked
         # (a Community install, an early exit): the key is then left out and the heartbeat sends no Update.ringSource.
@@ -191,7 +199,7 @@ function New-PimUpdateStateRecord {
         source             = "$Source".Trim().ToLowerInvariant()
         hold               = [bool]$Hold
         approvedVersion    = "$ApprovedVersion".Trim()
-        approvedReason     = "$ApprovedReason".Trim()
+        approvedReason     = (Format-PimShownReason "$ApprovedReason".Trim())   # R5-04: a text a person reads -- no four-part number stored
         runningVersion     = "$RunningVersion".Trim()
         lastBuiltVersion   = "$LastBuiltVersion".Trim()
         targetVersion      = "$TargetVersion".Trim()
@@ -223,6 +231,8 @@ function New-PimUpdateStateRecord {
     if ($null -ne $setupF) { $rec['setupFacts'] = $setupF }
     if ($null -ne $bPool) { $rec['buildPool'] = $bPool }
     if ($null -ne $Retry -and $Outcome -eq 'failed') { $rec['retry'] = $Retry }
+    if ($null -ne $RollRetry -and $Outcome -eq 'failed' -and "$Action" -eq 'rolled') { $rec['rollRetry'] = $RollRetry }
+    if ($Outcome -eq 'waiting' -and "$WaitReason".Trim() -eq 'image-proof') { $rec['waitReason'] = 'image-proof' }
     $urs = "$UpdateRingSource".Trim().ToLowerInvariant()
     if ($urs -in @('record', 'own')) { $rec['updateRingSource'] = $urs }
     if ("$UpdatesOff" -in @('off', 'unreadable')) { $rec['updatesOff'] = "$UpdatesOff" }
@@ -434,6 +444,52 @@ function Invoke-PimUpdateStateDeploySeed {
     }
 }
 
+function Invoke-PimRunningReleaseDeployRecord {
+    <#
+      The deployment's side of pim.Settings['RunningRelease'] (@{ version; provenBy; atUtc }): the release this install runs, which
+      together with the Manager's tag invardia-code-version proves the code of an image named by its digest (Get-PimIuCodeProof).
+      The updater writes it from its own proofs; a new install has none of them yet.
+      Written ONLY when -InstalledVersion (what the setup says it deployed) and -DeployedVersion (what was read off the deployment:
+      the VERSION file of the image that runs, or the Manager's own tag) are the SAME three-part version, and only over no record
+      or an OLDER one -- a newer one is the updater's and stays. A record that cannot be read = nothing is written. Read back.
+      NEVER throws. -> @{ ok; written; reason }
+    #>
+    param(
+        [AllowEmptyString()][AllowNull()][string]$ConnectionString,
+        [AllowEmptyString()][AllowNull()][string]$InstalledVersion,
+        [AllowEmptyString()][AllowNull()][string]$DeployedVersion,
+        [datetime]$NowUtc = [datetime]::UtcNow,
+        # Test seams. Reader: { param($cs, $name) } = the stored TEXT ($null = none; throw = read failed). Writer: { param($cs, $name, $json) }.
+        [scriptblock]$Reader = { param($cs, $n) Get-PimSqlSettingRaw -ConnectionString $cs -Name $n },
+        [scriptblock]$Writer = { param($cs, $n, $j) Set-PimSqlSetting -ConnectionString $cs -Name $n -ValueJson $j }
+    )
+    $no = { param($why) [pscustomobject]@{ ok = $false; written = $false; reason = $why } }
+    # x.y.z; a four-part image tag x.y.z.N carries the code x.y.z
+    $three = { param($v) if ("$v".Trim() -match '^(\d+\.\d+\.\d+)(\.\d+)?$') { $Matches[1] } else { '' } }
+    # the version of a stored record; none = ''; text that is not such a record throws
+    $verOf = {
+        param($raw)
+        if (-not "$raw".Trim()) { return '' }
+        $v = & $three (("$raw" | ConvertFrom-Json).version)
+        if (-not $v) { throw 'the stored record names no version' }
+        return $v
+    }
+    try {
+        if (-not "$ConnectionString".Trim()) { return (& $no 'no SQL store to record it in') }
+        $want = & $three $InstalledVersion; $has = & $three $DeployedVersion
+        if (-not $want) { return (& $no 'the deployed version is not known') }
+        if ($has -cne $want) { return (& $no "the setup names $want, the deployment itself says $(if ($has) { $has } else { 'nothing' })") }
+        try { $old = & $verOf (& $Reader $ConnectionString 'RunningRelease') }
+        catch { return (& $no "the existing record could not be read, so nothing was written: $($_.Exception.Message)") }
+        if ($old -and [version]$old -ge [version]$want) { return [pscustomobject]@{ ok = $true; written = $false; reason = "the recorded release is $old already" } }
+        $rec = ConvertTo-Json -Compress -InputObject ([ordered]@{ version = $want; provenBy = 'setup'; atUtc = $NowUtc.ToUniversalTime().ToString('o') })
+        [void](& $Writer $ConnectionString 'RunningRelease' $rec)
+        $back = & $verOf (& $Reader $ConnectionString 'RunningRelease')
+        if ($back -cne $want) { return (& $no "written, but the read-back says '$back', not $want") }
+        return [pscustomobject]@{ ok = $true; written = $true; reason = "recorded release $want (read back)" }
+    } catch { return (& $no "$($_.Exception.Message)") }
+}
+
 function Test-PimUpdateStateUnsignedSource {
     <# PURE. SEC-95: is the recorded update source a storage container (no signature) rather than Invardia's signed releases? #>
     param([AllowEmptyString()][AllowNull()][string]$Source)
@@ -464,6 +520,16 @@ function Format-PimShownVersion {
     param([AllowNull()][object]$Value)
     if ($null -eq $Value) { return $Value }
     return ([regex]::Replace("$Value", '(?<![\d.])(\d+\.\d+\.\d+)\.\d+(?![\d.])', '$1'))
+}
+
+function Format-PimShownReason {
+    <# PURE. R5-04 (review round 1, NO-FOURPART-1): the ring's reason text (approvedReason) names an image-only patch by its own
+       number ("takes the image-only patch 3.1.95.2 of the running 3.1.95"), which is none of the view's version fields, so the
+       per-field cut never reached it. In THIS text every four-part number becomes its release + "(security update)". Only the
+       reason is scrubbed this way -- an address in an error text (10.0.4.12) is not a version and is left to the per-field cut. #>
+    param([AllowNull()][object]$Text)
+    if ($null -eq $Text) { return $Text }
+    return ([regex]::Replace("$Text", '(?<![\d.])v?(\d+\.\d+\.\d+)\.\d+(?![\d.])', '$1 (security update)'))
 }
 
 function Get-PimImageJobView {
@@ -517,6 +583,8 @@ function ConvertTo-PimShownUpdateView {
             $bare = $pr.raw -replace '^(?i)v', ''; if ($bare -cne $pr.raw) { $o[$t] = $o[$t].Replace($bare, ($pr.cut -replace '^(?i)v', '')) }
         }
     }
+    # R5-04: what is left in the reason (an image-only patch's own number) is cut too
+    if ($o.Contains('approvedReason') -and $o['approvedReason'] -is [string]) { $o['approvedReason'] = Format-PimShownReason $o['approvedReason'] }
     return [pscustomobject]$o
 }
 
@@ -558,6 +626,7 @@ function Get-PimUpdateStateVerdict {
         attention          = $false   # 2026-10-09: the last run stopped on an operator decision (not a failure)
         ahead              = $false   # 2026-10-09: runs a NEWER version than its ring approves (healthy, green)
         waiting            = $false   # 100.69: the last run waited for the install key (fresh install; not a failure)
+        waitReason         = ''       # 'image-proof': the last run waited for the shared image update's proof (not the install key)
         updatesOff         = ''       # UPDATES-SWITCH-WORKS-1: 'off' (the customer's switch) | 'unreadable' | ''
         stale             = $false
         runningVersion     = "$RunningVersion".Trim()
@@ -736,6 +805,7 @@ function Get-PimUpdateStateVerdict {
     $out.failing   = ($out.lastOutcome -eq 'failed')
     $out.attention = ($out.lastOutcome -eq 'attention')
     $out.waiting   = ($out.lastOutcome -eq 'waiting')
+    if ($out.waiting -and "$(Get-PimUpdateStateField -Object $Record -Key 'waitReason')".Trim() -eq 'image-proof') { $out.waitReason = 'image-proof' }
     $uoV = "$(Get-PimUpdateStateField -Object $Record -Key 'updatesOff')".Trim().ToLowerInvariant(); if ($uoV -in @('off', 'unreadable')) { $out.updatesOff = $uoV }
 
     # ---- behind. Only ever asserted when BOTH versions parse. "I cannot compare these" is not "behind",
@@ -799,6 +869,8 @@ function Get-PimUpdateStateVerdict {
     } elseif ($out.waiting -and $out.lastAction -eq 'schema') {
         # SCHEMA-QUIESCE-818: the update waited for a running PIM job and deferred -- the database is never changed under a run.
         $bits.Add("Waiting for a running PIM job to finish -- the database is never changed under a run, and the update is tried again within 15 minutes; $keeps.")
+    } elseif ($out.waiting -and $out.waitReason -eq 'image-proof') {
+        $bits.Add("Waiting for the image update to finish proving a newer Microsoft image -- the approved release is not fully applied yet, and the next update run finishes it; $keeps.")
     } elseif ($out.waiting) {
         $bits.Add("Waiting for the install key -- the engine claims it within about 5 minutes of install, and the next update run proceeds; $keeps.")
     }

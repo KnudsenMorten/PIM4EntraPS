@@ -164,7 +164,7 @@ function Get-PimChangeQueueDdl {
       Invoke-PimSqlCommit's old blanket `UPDATE ... WHERE Status='pending'`.
     #>
     return @"
-IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim');
+IF SCHEMA_ID('pim') IS NULL BEGIN BEGIN TRY EXEC ('CREATE SCHEMA pim AUTHORIZATION dbo'); END TRY BEGIN CATCH IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim'); END CATCH END;
 IF OBJECT_ID('pim.ChangeQueue') IS NULL
 CREATE TABLE pim.ChangeQueue (
     Id           UNIQUEIDENTIFIER NOT NULL PRIMARY KEY DEFAULT NEWID(),

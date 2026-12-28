@@ -504,6 +504,8 @@ function Invoke-PimLicenceHttp {
     <#
       The real HTTP seam: @{ status; body; error }. Works on PowerShell 7 AND Windows PowerShell 5.1 (a non-2xx answer is
       read from the exception, never thrown). JSON in, JSON out; 30 s timeout; a 429 is just a status (asked next run).
+      LICENCE-REFUSAL-REASON-1: a refusal (4xx) carries why, as the known codes only (ConvertTo-PimInvardiaRefusalBody); every
+      other failure has no body. Success is decided by the status, never by a body.
     #>
     param([string]$Method, [string]$Url, $Body, [hashtable]$Headers)
     $a = @{ Method = $Method; Uri = $Url; Headers = $(if ($Headers) { $Headers } else { @{} }); ContentType = 'application/json; charset=utf-8'; TimeoutSec = 30; UseBasicParsing = $true }
@@ -518,7 +520,20 @@ function Invoke-PimLicenceHttp {
         # UPDATE-RETRY-AFTER-1: the Retry-After of a 503 / 429, as text ('' = none) -- the Invardia update calls wait it
         $ra = ''
         if ($resp -and (Get-Command Get-PimInvardiaRetryAfterHeader -ErrorAction SilentlyContinue)) { try { $ra = Get-PimInvardiaRetryAfterHeader -Response $resp } catch { $ra = '' } }
-        return @{ status = $code; body = $null; error = "$($_.Exception.Message)"; retryAfter = $ra }
+        $why = $null
+        if ($code -ge 400 -and $code -le 499 -and (Get-Command ConvertTo-PimInvardiaRefusalBody -ErrorAction SilentlyContinue)) {
+            $said = ''; try { $said = "$($_.ErrorDetails.Message)" } catch { $said = '' }
+            if (-not $said.Trim() -and $resp.PSObject.Methods['GetResponseStream']) {
+                # Windows PowerShell 5.1 can leave the text in the answer itself: read at most one character more than is accepted
+                try {
+                    $rs = $resp.GetResponseStream(); if ($rs.CanSeek) { $rs.Position = 0 }
+                    $rd = New-Object System.IO.StreamReader($rs, [Text.Encoding]::UTF8)
+                    try { $buf = New-Object char[] 16385; $said = New-Object string($buf, 0, $rd.ReadBlock($buf, 0, $buf.Length)) } finally { $rd.Dispose() }
+                } catch { $said = '' }
+            }
+            try { $why = ConvertTo-PimInvardiaRefusalBody -Status $code -Text $said } catch { $why = $null }
+        }
+        return @{ status = $code; body = $why; error = "$($_.Exception.Message)"; retryAfter = $ra }
     }
 }
 
@@ -547,7 +562,10 @@ function Invoke-PimLicenceRequestJob {
     # called from here, they read $cs / $WhatIf through PowerShell's dynamic scope.
     $get = { param($n) Get-PimSqlSetting -ConnectionString $cs -Name $n }
     $set = { param($n, $v) if (-not $WhatIf) { Set-PimSqlSetting -ConnectionString $cs -Name $n -Value $v } }
-    $store = { param($t) if (-not $WhatIf) { Set-PimSqlSetting -ConnectionString $cs -Name 'License' -Value $t; $script:PimLicenseCache = $null } }
+    # Review round 1: the delivered licence is stored through Set-PimLicense (the same verify -> store path as the Manager and
+    # the updater), so a Community install that receives its first Pro licence also gets the EditionUpgrade marker -- the
+    # Licence page then says how to move the updater to the Pro channel. A raw settings write skipped that marker.
+    $store = { param($t) if (-not $WhatIf) { [void](Set-PimLicense -LicenseText $t -SetSetting $set); $script:PimLicenseCache = $null } }
     # INV-S16: the lasting install id is created with an insert that never replaces a value (two jobs at once keep ONE id)
     # (Invoke-PimSqlNonQuery missing = a host without the SQL layer's raw statements: the plain write, then the read back)
     $create = { param($n, $v) if (-not $WhatIf) { if (Get-Command Invoke-PimSqlNonQuery -ErrorAction SilentlyContinue) { [void](Add-PimSqlSettingIfAbsent -ConnectionString $cs -Name $n -Value $v) } else { Set-PimSqlSetting -ConnectionString $cs -Name $n -Value $v } } }

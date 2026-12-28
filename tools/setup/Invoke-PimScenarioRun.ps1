@@ -189,6 +189,10 @@ Write-Host "====================================================================
 Write-Host " PIM4EntraPS scenario-run ($($sc.id), $($sc.role)) $(if ($WhatIfMode) { '(WHATIF)' } else { '(LIVE)' })" -ForegroundColor Cyan
 Write-Host "==========================================================================" -ForegroundColor Cyan
 
+# DATA-PIM-011: no access signature in the MSP transport -- refused before anything is fetched or printed
+if (Get-Command Test-PimMspTransportUrl -ErrorAction SilentlyContinue) {
+    foreach ($__tu in @(@('-BaselineUrl', $BaselineUrl), @('-CentralKillUrl', $CentralKillUrl), @('-TemplateRingMapUrl', $TemplateRingMapUrl))) { $__tc = Test-PimMspTransportUrl -Url $__tu[1] -What $__tu[0]; if (-not $__tc.ok) { throw "REFUSED: $($__tc.reason)" } }
+}
 # managed scenarios need the signed baseline doc loaded (file or HTTPS pull).
 $doc = $null
 $run = Get-PimScenarioRunPlan -Scenario $sc

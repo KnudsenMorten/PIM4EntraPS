@@ -397,6 +397,7 @@ function Save-PimDeltaSkipRunState {
             version    = "$($Verdict.version)"
             startedUtc = $StartedUtc.ToUniversalTime().ToString('o')
             clean      = [bool](Test-PimDeltaSkipRunClean -Result $Result)
+            changesLeft = (Get-PimDeltaSkipField (Get-PimDeltaSkipField $Result 'result') 'changesLeft')   # DRIFT-LINE-TRUE-1: $null = not known
             savedUtc   = [datetime]::UtcNow.ToString('o')
         }
         Set-PimSetting -Name (Get-PimDeltaSkipStateName -JobName "$($Job.name)") -Value (ConvertTo-Json -InputObject $st -Compress) | Out-Null
@@ -413,7 +414,7 @@ function Get-PimDeltaSkipVerdict {
       run must record afterwards: @{ skip; code; reason; signature; scopes; version; policy }. Never throws: any error = run.
     #>
     param([Parameter(Mandatory)][object]$Job, [datetime]$NowUtc = [datetime]::UtcNow)
-    $out = [ordered]@{ skip = $false; code = ''; reason = ''; signature = ''; scopes = ''; version = ''; policy = $null }
+    $out = [ordered]@{ skip = $false; code = ''; reason = ''; signature = ''; scopes = ''; version = ''; policy = $null; changesLeft = $null }
     try {
         if ("$($Job.type)" -ne 'engine-delta') { $out.code = 'not-delta'; $out.reason = 'only a timer engine-delta job is ever skipped'; return [pscustomobject]$out }
         if ($Job.PSObject.Properties['changes'] -and @($Job.changes).Count) { $out.code = 'selection'; $out.reason = 'a selection-limited run always runs'; return [pscustomobject]$out }
@@ -437,6 +438,7 @@ function Get-PimDeltaSkipVerdict {
         $sg = Get-PimDeltaSkipSignature -ScopeKeys $keys -EntitySignatures $sigs -EntityScopeMap $emap -Version $ver -SettingValues $setVals
         $out.signature = "$($sg.signature)"
         $state = Get-PimDeltaSkipState -JobName "$($Job.name)"
+        $out.changesLeft = Get-PimDeltaSkipField $state 'changesLeft'
         $failing = @()
         if (Get-Command Get-PimEngineItemFailures -ErrorAction SilentlyContinue) { try { $failing = @(@(Get-PimEngineItemFailures) | ForEach-Object { "$($_.scope)" }) } catch { $failing = @($keys) } }
         $pendingRemove = $false

@@ -520,14 +520,19 @@ Safety rails on the flush:
 - **Extension storage is kept** — `Local Extension Settings\<id>` (the
   extension's saved catalog + preferences) is no longer deleted;
   `-DangerouslyWipeExtensionStorage` opts in for a broken profile.
-- **Local State is backed up** before Edge is closed for `-Repack` / the flush,
+- **Local State is backed up** before Edge is closed for the flush,
   and restored if the profile list regressed.
 
 Prereqs (one-time per dev box):
 
-- Edge installed (used as the CRX packer via `msedge.exe --pack-extension`).
-- The signing key at `%USERPROFILE%\.pim-activator\signing-key.pem` (generated
-  the first time `Edge` packs the extension; commit-protected, do NOT share).
+- The channel's signing key: a non-exportable Key Vault key. It decides the
+  extension id, so a published channel must keep the same key. Its id
+  (`https://<vault>.vault.azure.net/keys/<name>`) comes from `-SigningKeyId`, or
+  from `%USERPROFILE%\.pim-activator\signing-key-id.txt` (Test channel:
+  `signing-key-id-test.txt`). The script packs the CRX itself and Key Vault signs
+  it; there is no key file, and a pack without a key id is refused.
+- A sign-in with read + sign on that key: `-SigningTenantId`, `-SigningClientId`
+  and `-SigningCertThumbprint` (certificate), or `-SigningTenantId` alone (browser).
 - Git access to the `gh-pages` branch of `KnudsenMorten/PIM4EntraPS`.
 
 ---

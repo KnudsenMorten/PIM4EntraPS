@@ -58,7 +58,7 @@ function Get-PimSupportSqlJobFunctionNames {
     return @('Get-PimSupportSqlUserDefaultName', 'Get-PimSupportSqlRoleName', 'Get-PimSupportSqlLegacyRoleNames', 'ConvertTo-PimSupportSqlSid', 'Test-PimSupportSqlNames',
              'Get-PimSupportSqlUserSql', 'Get-PimSupportSqlUserReadSql', 'ConvertFrom-PimSupportSqlUserRead', 'Invoke-PimSupportSqlUser', 'Invoke-PimSupportSqlReadOnlyUser',
              'Get-PimSupportJitSchemaName', 'Get-PimSupportJitVersionMark', 'Get-PimSupportJitSignerPrefix', 'Get-PimSupportJitProcedureNames',
-             'Get-PimSupportJitAdminRole', 'Get-PimSupportJitReadOnlyRole', 'Get-PimSupportJitReadSchemas', 'Get-PimSupportJitTokenTables', 'Get-PimSupportJitLegacyReadOnlyRole', 'Get-PimSupportJitDefaultHours', 'Get-PimSupportJitMaxHours',
+             'Get-PimSupportJitAdminRole', 'Get-PimSupportJitReadOnlyRole', 'Get-PimSupportJitReadSchemas', 'Get-PimSupportJitTokenTables', 'Get-PimSupportJitWriteDeniedTables', 'Get-PimSupportJitWriteDeniedRights', 'Get-PimSupportJitWithdrawnBy','Get-PimSupportJitLegacyReadOnlyRole', 'Get-PimSupportJitDefaultHours', 'Get-PimSupportJitMaxHours',
              'Get-PimSupportJitNotSetUpText', 'Get-PimSupportJitLevels', 'ConvertTo-PimSupportJitLevel', 'Get-PimSupportJitLowerLevel', 'Test-PimSupportJitSessionWithinConsent', 'Test-PimSupportJitUserName', 'ConvertTo-PimSupportJitText',
              'Format-PimSupportJitUtc', 'ConvertFrom-PimSupportJitUtc', 'ConvertTo-PimSupportJitSqlText', 'Get-PimSupportJitTableSql', 'Get-PimSupportJitReadRoleSql',
              'Get-PimSupportJitProcedureText', 'Get-PimSupportJitSqlVersionProcedureName', 'Get-PimSupportJitSqlText', 'Get-PimSupportJitSqlHash', 'Get-PimSupportJitSqlVersionProcedureText', 'Get-PimSupportJitInstallBatches', 'Get-PimSupportJitInstallFactsSql', 'ConvertFrom-PimSupportJitAnswer',
@@ -183,6 +183,7 @@ try {
         # ---- THE SUPPORT-SESSION STEP (4c): consent, the standing read-only user, the signed procedures. Owner-level identity.
         $consent = "$($env:PIM_SUPPORTSQL_CONSENT_LEVEL)".Trim().ToLowerInvariant()
         $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)" -KeepRecordedConsent:$keepConsent
+        foreach ($fi in @($i.findings | Where-Object { $_ })) { Write-SupportSqlLine "FINDING $fi -- nothing was taken away" }
         try { & $jobAudit ([pscustomobject][ordered]@{ action = 'support.access.install'; target = 'the support access procedures'; source = 'job'; consented = "$($i.consented)"; result = $(if ($i.ok) { 'ok' } else { 'failed' }); detail = (@($i.problems) -join '; ') }) }
         catch { Write-SupportSqlLine ('WARNING the audit record of the installation could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         $result = [ordered]@{ ok = [bool]$i.ok; state = $(if ($i.ok) { 'installed' } else { 'failed' }); mode = 'install'; consented = "$($i.consented)"; userName = $userName
@@ -203,6 +204,7 @@ try {
         # 1. the support-session step with Invardia's consent (idempotent; for none: every grant closed, the user removed)
         $i = Invoke-PimSupportJitInstall -Sql $sql -SupportAppId $appId -ConsentLevel $consent -UserName $userName -SetBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
         foreach ($ip in @($i.problems)) { $cp.Add("$ip") }
+        foreach ($fi in @($i.findings | Where-Object { $_ })) { Write-SupportSqlLine "FINDING $fi -- nothing was taken away" }
         $g = $null; $cl = $null
         # 2. the open (setup, for an open session) or the close
         if ($action -eq 'open-admin' -and $i.ok) {

@@ -971,7 +971,7 @@ foreach ($app in $existing) {
         # template, then it waits for provisioning -- what `az containerapp update --image --set-env-vars` did).
         $stamp = @{}; if ("$app" -eq "$ManagerApp") { $stamp = $mgrHashEnv }
         # BUG-09: a failed update must never count the same as a successful one.
-        try { [void](Set-PimArmAcaAppEnvVars -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $app -Env $stamp -Image $image) }
+        try { [void](Set-PimArmAcaAppEnvVars -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $app -CodeVersion (ConvertTo-PimIuCodeVersion -Value $ImageTag) -Env $stamp -Image $image) }
         catch { throw "Update-PimContainers: the container app update FAILED ($($_.Exception.Message)) for $app -- deploy aborted. Roll back with -Rollback <oldRevision> if a partial roll is a problem." }
         # 🔴 `[0].name` IS NOT THE NEW REVISION. It is whatever the API happens to return first --
         # in practice the OLDEST. Measured at a live customer 2026-09-08: every roll reported

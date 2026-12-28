@@ -368,9 +368,10 @@ function Test-PimFirstAdminHasSuperAdmin {
 
 function Get-PimFirstAdminSeedPlan {
     <#
-      PURE. What the job writes into ManagerAccess for a VALID -Seed (Test-PimFirstAdminSeedValue). A SuperAdmin already there
-      = nothing (NEVER overwritten). Otherwise the entries stay, an entry with the same sign-in name (never a SuperAdmin here)
-      is replaced, and the seeded SuperAdmin is added, bound to the object id. Returns @{ seed; reason; entries; entry }.
+      PURE. What the job writes for a VALID -Seed (Test-PimFirstAdminSeedValue). A SuperAdmin already there = nothing (NEVER
+      overwritten). Otherwise the seeded SuperAdmin, bound to the object id, is the ONE grant written (DATA-PIM-001:
+      pim.AccessGrant through its procedure; -entry). 'entries' = the list as it then reads (the others unchanged).
+      Returns @{ seed; reason; entries; entry }.
     #>
     param([AllowNull()][object[]]$Entries = @(), [Parameter(Mandatory)][object]$Seed, [datetime]$NowUtc = [datetime]::UtcNow)
     $cur = @(@($Entries) | Where-Object { $null -ne $_ })
@@ -567,8 +568,9 @@ function Invoke-PimFirstAdminSeedJob {
       THE DATABASE JOB'S STEP. Seams:
         -KvGet    param($Name) -> @{ status; body }  (the data plane, as the job's identity)
         -KvDelete param($Name) -> @{ status }
-        -ReadAccess  { } -> the stored ManagerAccess (THROWS when unreadable)
-        -WriteAccess param($Value)   ({ managerAccess = [...] })
+        -ReadAccess  { } -> the access grants as entries { identity; role; objectId } (DATA-PIM-001: pim.AccessGrant; THROWS when unreadable)
+        -WriteGrant  param($Entry)   ONE grant through pim.usp_AccessGrantSet ({ identity; objectId; role = SuperAdmin; seededBy = first-install };
+                                     the tenant is -TenantId). THROWS when it is not written.
         -ReadRecord  { } -> the stored FirstAdminSeed (or $null)
         -WriteRecord param($Value)
         -RemoveGrant { } -> @{ removed (bool); reason }
@@ -577,7 +579,7 @@ function Invoke-PimFirstAdminSeedJob {
       No secret (404) = nothing to do, nothing recorded. Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$KvGet, [Parameter(Mandatory)][scriptblock]$KvDelete, [Parameter(Mandatory)][scriptblock]$ReadAccess,
-          [Parameter(Mandatory)][scriptblock]$WriteAccess, [scriptblock]$ReadRecord = { $null }, [Parameter(Mandatory)][scriptblock]$WriteRecord,
+          [Parameter(Mandatory)][scriptblock]$WriteGrant, [scriptblock]$ReadRecord = { $null }, [Parameter(Mandatory)][scriptblock]$WriteRecord,
           [scriptblock]$RemoveGrant = { @{ removed = $false; reason = 'not attempted' } }, [AllowEmptyString()][string]$TenantId = '',
           [datetime]$NowUtc = [datetime]::UtcNow)
     $o = @{ state = ''; seeded = $false; deleted = $false; grant = ''; reason = ''; lines = (New-Object System.Collections.Generic.List[string]); failed = $false; record = $null; namedBy = $null; named = '' }
@@ -643,7 +645,8 @@ function Invoke-PimFirstAdminSeedJob {
         return $o
     }
     try {
-        & $WriteAccess ([ordered]@{ managerAccess = @($plan.entries) })
+        # DATA-PIM-001: ONE grant row (GrantedBy 'first-install'), by object id + this job's own tenant -- never the whole list
+        & $WriteGrant $plan.entry
         $back = @(ConvertTo-PimFirstAdminAccessEntries -Raw (& $ReadAccess))
         if (-not (Test-PimFirstAdminSeedLanded -Entries $back -ObjectId $chk.objectId)) { throw 'the seeded SuperAdmin is not in the access model read back' }
     } catch {
@@ -668,7 +671,9 @@ function Invoke-PimFirstAdminGrantTrim {
       not delete role assignments) is REPORTED, never fatal. -Arm param($Method, $Path, $Body). Never throws.
       Returns @{ ok; removed; reported; secretPresent; lines }.
     #>
-    param([Parameter(Mandatory)][scriptblock]$Arm, [AllowEmptyString()][string]$VaultId = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][scriptblock]$Arm, [AllowEmptyString()][string]$VaultId = '', [datetime]$NowUtc = [datetime]::UtcNow,
+          # NO-RIGHT-TAKEN-1 (3.1.118): without it the role on the used secret is only reported (the secret is gone; it gives nothing)
+          [switch]$TakeBack)
     $o = @{ ok = $true; removed = 0; reported = 0; secretPresent = $false; lines = (New-Object System.Collections.Generic.List[string]) }
     $vid = "$VaultId".Trim().TrimEnd('/')
     if (-not $vid) { $o.lines.Add('first SuperAdmin: no install vault is known -- nothing to check') | Out-Null; return $o }
@@ -688,6 +693,7 @@ function Invoke-PimFirstAdminGrantTrim {
         $list = & $Arm 'GET' "$vid/providers/Microsoft.Authorization/roleAssignments`?api-version=$azApi" $null
         $items = @(if ($list -and $list.PSObject.Properties['value']) { @($list.value) } else { @($list) }) | Where-Object { $_ -and "$($_.properties.scope)".TrimEnd('/') -ieq $scope }
         if (-not @($items).Count) { $o.lines.Add('first SuperAdmin: no role assignment remains on the used secret') | Out-Null; return $o }
+        if (-not $TakeBack) { $o.reported = @($items).Count; $o.lines.Add("first SuperAdmin: $(@($items).Count) role(s) remain on the used secret, which is gone from the vault; left as they are (PIM takes no right away by itself)") | Out-Null; return $o }
         foreach ($ra in @($items)) {
             $id = "$($ra.id)".Trim()
             try {

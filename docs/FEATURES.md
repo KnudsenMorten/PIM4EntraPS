@@ -87,6 +87,7 @@ deployment is a supported choice) and no credentials lying around.
 - **A smaller engine for smaller tenants.** ✅ 2026-12-18 (3.1) — Smaller tenants run the engine at 1 vCPU and 2 GiB, which lowers the Azure cost; larger tenants keep the bigger size.
 - **Versions shown with three parts.** ✅ 2026-12-18 (3.1) — Versions in PIM Manager are shown with three parts everywhere you read them.
 - **The Invardia support link.** ✅ 2026-11-10 (3.0) — The connection to Invardia is called the "Invardia support link" everywhere, and a single failed delivery no longer mails you a warning.
+- **The Updates page shows Microsoft's security updates.** ✅ 2026-12-19 (3.1) — The Updates page shows whether the job that installs Microsoft's security updates is set up, when it last ran and how it ended, with the reason below it when something is wrong. If reports to Invardia are switched on, the job reports its own result; it reads your setting at every run and sends nothing when reports are off.
 
 ## 2. Containers
 - **One image, many roles.** A single configurable engine image runs as manager,
@@ -232,10 +233,13 @@ deployment is a supported choice) and no credentials lying around.
 - **Invardia support can update one installation at once.** ✅ 2026-11-30 (3.1) — When a case needs it, Invardia
   can ask one installation to update at once. Its updater uses the same checks as every update, installs only the version
   your ring approves and starts a full engine run. Normally it waits for running PIM jobs to end and respects a hold.
-  Only when Invardia's management orders it, with a recorded reason, does an urgent update stop the running PIM jobs
-  first (checking that they stopped) and go past a hold. For an urgent update: when Pro updates from Invardia or
+  When Invardia's management orders it, with a recorded reason, an urgent update goes first and past a hold, but it
+  never stops a running PIM job: it waits a few minutes for it to end, and if a job is still running then, nothing is
+  updated (`NOT updated: <job> still running`) and the next 15-minute check tries again. A running job is never stopped
+  by any update; a job on the older version finishes on its own and the next run uses the new one (*changed 2026-12-23,
+  3.1*). For an urgent update: when Pro updates from Invardia or
   Scheduled jobs is off, or the updater job is disabled, nothing updates and Invardia is told at once. Invardia sees the
-  update as started only after the running jobs have stopped (*changed 2026-11-30, 3.1*).
+  update as started only after the running jobs have ended (*changed 2026-11-30, 3.1*).
 - **Give your Invardia support access, and take it back.** ✅ 2026-10-04 — One command gives your Invardia Support
   app its own read-only user in the PIM database. At the troubleshoot level that is all; at the setup level (it may
   repair and upgrade) it also becomes database admin in the PIM database itself while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). The app is never made a member of the database admin
@@ -349,7 +353,8 @@ deployment is a supported choice) and no credentials lying around.
 
 - **Firewall addresses for a private installation.** ✅ 2026-12-08 (3.1) For a private installation, the setup prints the addresses that must pass your firewall without TLS inspection. When a secure connection breaks inside your network, the message names TLS inspection as the likely cause.
 - **Private installations: firewall step in Get Started.** ✅ 2026-12-11 (3.1) On a private installation, Get Started shows the addresses that must pass your firewall without TLS inspection, and whether the last update check found a problem there. The same list is in the documentation inside PIM Manager.
-- **Intune and Defender write rights only while the feature is on.** ✅ 2026-12-12 (3.1) PIM Manager asks for the write rights for Intune and Defender roles only while that feature is switched on. A new installation does not get them. An installation that already has them keeps them for now, and PIM Manager shows them as not needed while the feature is off.
+- **The rights for Intune and Defender roles are given at setup.** PIM Manager's setup gives the engine two Microsoft Graph rights: DeviceManagementRBAC.ReadWrite.All, to manage Intune roles and scope tags, and RoleManagement.ReadWrite.Defender, to manage Microsoft Defender XDR roles. They do nothing until you switch on Intune and Defender delegation. You may refuse them: then only that delegation is left out, PIM Manager says so, and everything else works.
+- **You see at once which right a feature needs.** When you switch a feature on, the page says which right is still missing and what gives it.
 - **Secrets only in your own key vault, under PIM Manager's own names.** ✅ 2026-12-12 (3.1) PIM Manager writes a secret only to your installation's own key vault and only under the names it uses itself. A relay password stored under another name is moved once to the standard name; the old secret is switched off, never deleted.
 - **Clearer names for two installation identities.** ✅ 2026-12-12 (3.1) New installations name the image-pull identity and the SQL setup identity for what they do. The pull identity holds only the right to pull images. Existing installations keep their current names and keep working.
 - **Only PIM Manager's own Key Vault is changed.** ✅ 2026-12-15 (3.1) The private-installation Key Vault step changes the network settings only of a Key Vault PIM Manager made itself. Network rules that others added stay as they are. The same release fixes the setup of a new private installation, which stopped at the Key Vault step.
@@ -856,6 +861,7 @@ deployment is a supported choice) and no credentials lying around.
 - **Findings stay when a source is off.** ✅ 2026-12-15 (3.1) When you switch off a source, its earlier findings in drift and coverage stay listed as not known. They are not shown as fixed just because the source is off.
 - **Switched-off sources are not shown as fixed.** ✅ 2026-12-15 (3.1) — Findings from a source you switched off are kept as "not known" instead of being shown as fixed.
 - **Overview and Discovery agree.** ✅ 2026-11-12 (3.1) — The gap numbers on the Overview now match the Discovery & gaps page.
+- **Microsoft's PIM-only mode per Azure subscription.** ✅ 2026-12-20 (3.1) — PIM Manager reads once a day whether Microsoft's PIM-only mode is on for each Azure subscription it manages and shows it on Discovery and gaps. Home warns you when Deny would refuse a right the engine still needs there. PIM Manager only reads it.
 
 ## 9. Auth / Identity
 - **The web portal never reads your directory.** ✅ 2026-11-16 — The internet-facing PIM Manager portal makes no
@@ -960,7 +966,7 @@ deployment is a supported choice) and no credentials lying around.
   enforces MFA, so the local gate stays out of the way. *(✅ 2026-06-14)*
 - **Scripts and services use the Manager API — only the applications you list (Pro).** ✅ 2026-11-01 — A script or a
   service works with the PIM Manager through its own Entra application. No application is accepted until a SuperAdmin
-  adds it on **Manager access & roles › API applications** and a second SuperAdmin approves. Each application gets the
+  adds it on **Manager access & roles › API applications**; every SuperAdmin is told by mail. Each application gets the
   Reader or Admin role. Setup: `Set-PimManagerApiAuth.ps1` (it shows its plan first).
 - **Manage settings with code, not only in the page (Pro).** (3.1) — An application with the Admin role changes your
   settings and saves them through the same checks as a person. Switching something on, adding to it or making it stricter
@@ -991,16 +997,17 @@ deployment is a supported choice) and no credentials lying around.
   access in tier 0 or 1, and everything about a break-glass account. A SuperAdmin approves or rejects it, and gets a mail about it
   (*changed, 3.1*). Support is on by default; your admin
   runs `Set-PimManagerApiAuth.ps1 -SupportApp` once to let it in.
-- **The web app's identity keeps only the rights it needs, on every update.** — After every update
+- **Every update checks the rights of the web app's identity.** — After every update
   has rolled and is healthy, the updater checks the rights of the identity the PIM Manager web app signs in as against the
-  list of rights PIM approves for it. It only ever takes rights away, never adds one. A right it is allowed to remove is
-  removed and checked; one it may not remove itself is listed in the update run and handed to Invardia support. The same
+  list of rights PIM approves for it. It takes no right away: a right outside the list is named in the update run and handed to
+  Invardia support. If you want such rights removed, set `PIM_WEB_TRIM=remove` on the update job. The same
   check lists database admin access of support that no open session and no active ticket explains, and database users of identities that no
-  longer exist (listed only). Your admins get one mail when something is removed or found for the first time. The check
+  longer exist (listed only). Your admins get one mail when something is found for the first time. The check
   never stops or rolls back an update. `PIM_WEB_TRIM=off` on the update job switches it off.
 - **No stored client secrets.** ✅ 2026-12-12 (3.1) PIM Manager's services sign in with certificates or managed identities. The runtime refuses a client secret.
 - **One sign-in, one change.** ✅ 2026-12-13 (3.1) When signed requests are enforced, each change needs its own sign-in token. A token that was already used for another change is refused: the attempt is recorded, not run. Reading is unaffected.
-- **A clear message when there is no SuperAdmin.** ✅ 2026-12-18 (3.1) — When nobody is SuperAdmin, the page says so and explains what to do.
+- **A clear message when there is no SuperAdmin.** ✅ 2026-12-18 (3.1) — When nobody is SuperAdmin, every page says so and explains what to do. When the installation names SuperAdmins that PIM Manager cannot find in your directory, the notice names the setting to check on the PIM Manager container app; each name must be the person's full sign-in name.
+- **Support adds a person only after your approval.** ✅ 2026-12-18 (3.1) — When Invardia support asks to add a person to PIM Manager or raise a role, a SuperAdmin of your installation approves it first by default, and your SuperAdmins and alert recipients get a mail with the ticket number. The request is checked again when it is approved and again just before it is applied. Support never removes anybody and never lowers a role.
 - **Support access extensions are audited.** ✅ 2026-12-18 (3.1) — An extension of support access is recorded in the audit log with its reason.
 - **An unreadable sign-in proof setting is never "off".** ✅ 2026-12-18 (3.1) — A sign-in proof setting that cannot be read holds changes and tells admins to contact support; it is never treated as off.
 - **Changes to the sign-in proof setting are noticed.** ✅ 2026-12-18 (3.1) — PIM Manager notices when its sign-in proof setting is changed outside PIM Manager, records it and alerts once.
@@ -1078,6 +1085,8 @@ deployment is a supported choice) and no credentials lying around.
 - **A membership added outside PIM is shown as what it is.** ✅ 2026-12-05 (3.1) A group membership that was added outside PIM is shown as its own state, instead of a repeated alarm.
 - **A delegation is removed once.** ✅ 2026-10-28 (3.0) — Removing the same delegation twice no longer queues it twice; the page shows "already queued".
 - **A tag in use is refused.** ✅ by 2026-12-19 (3.1) — Creating a definition with a tag that is already in use is refused with a clear fix hint; existing duplicates are shown as a warning.
+- **Make standing access eligible, many at once.** ✅ 2026-12-20 (3.1, Pro) — On Delegation overview a SuperAdmin can make many standing role assignments eligible at once, after a preview. Above your bulk limit (five unless you changed it), you confirm by typing the number; if a second person must approve, another SuperAdmin does. Each row can be undone for 30 days.
+- **Custom extensions on Policy templates.** ✅ 2026-12-20 (3.1) — The Policy templates page lists Microsoft PIM's custom extensions and the role and group settings that use them. PIM Manager only reads them.
 
 ## 11. GUI / Manager
 
@@ -1421,9 +1430,15 @@ deployment is a supported choice) and no credentials lying around.
   move re-points only the chosen assignment and carries every other row through untouched, and the
   system refuses to produce a plan that would drop any row. *Why it matters:* you always know what an
   authoring action will do before it happens, so there are no surprises and no silent data loss.
-- **A second pair of eyes on the most sensitive changes.** ✅ 2026-06-16 — the most sensitive
-  Authoring and Onboarding actions now require a **second administrator to approve them before they
-  commit**. This covers **attaching a privileged role or scope** to a delegation group (for example a
+- **You decide whether a second person must approve.** — One switch under **Settings › Approvals & policy**,
+  off by default: one administrator can do the work alone, and the audit says "approved alone". Switch it on, and another
+  person must approve offboarding of an administrator with high rights, large revokes, changes to the emergency accounts
+  and to the API applications, and one's own requests. Switching it off again needs another SuperAdmin, unless there has
+  been only one for 72 hours. A change to the emergency accounts is told to every SuperAdmin by mail; when no mail
+  could be sent, the page says that nobody was told.
+- **A second pair of eyes on the most sensitive changes.** ✅ 2026-06-16 — with *Second-approver on sensitive changes*
+  switched on, the most sensitive Authoring and Onboarding actions need a **second administrator to approve them before
+  they commit**. This covers **attaching a privileged role or scope** to a delegation group (for example a
   highly-privileged directory role, an Azure Owner assignment, or any Tier-0 / control-plane access),
   **placing a guest / external account into a privileged group**, and **disabling or offboarding an
   account**. One administrator (the *maker*) stages the change as usual; before it can be committed a
@@ -1434,10 +1449,10 @@ deployment is a supported choice) and no credentials lying around.
   trail** as the rest of the platform, so there is nothing new to learn. *Why it matters:* the changes
   that could do the most damage can no longer be made by a single person without an independent check.
 - **Approval-gated offboarding — request, approve, then execute.** ✅ 2026-06-17 — disabling or
-  offboarding an account is now a **deliberate, two-person, recorded** flow instead of a single
-  unguarded click. One administrator **raises** an offboard request (with a justification and ticket); a
-  **different** administrator **approves** it on the Approvals tab — **nobody can approve their own
-  request**; and only then can an administrator **execute** it. Executing runs the **guided offboard
+  offboarding an account is a **deliberate, recorded** flow instead of a single
+  unguarded click. One administrator **raises** an offboard request (with a justification and ticket); it is
+  **approved** on the Approvals tab — by another administrator when you chose that a second person must
+  approve; and only then can an administrator **execute** it. Executing runs the **guided offboard
   sequence** — disable the account and revoke its active access — through the platform's existing
   account-status path, and the request is **consumed once** so it can never run a second time.
   **The account itself is kept:** an offboard never deletes the account (only an operator's separate
@@ -1453,11 +1468,10 @@ deployment is a supported choice) and no credentials lying around.
   access**, under Reviews & controls) with an up-front warning, so it is never buried behind an innocuous
   label. Before anything happens you
   get a **what-if preview** — exactly which assignments would be revoked, which **break-glass / emergency
-  accounts are protected and skipped**, and whether the batch is large enough to need a **second-person
-  approval**. A **small** batch can be revoked after a typed confirmation, as before. A **large** batch
-  (over a configurable safety threshold) is **blocked until a recorded approval exists**: one administrator
-  raises a *revoke* request, a **different** administrator approves it on the Approvals tab — **nobody can
-  approve their own request** — and only then does the revoke run. Every revoke is **audited** (who, what,
+  accounts are protected and skipped**, and whether the batch is over your limit. A **large** batch
+  (over a configurable safety threshold) is confirmed by **typing its number**; PIM Manager counts again when you
+  save, and asks again if the list changed. When you chose that a second person must approve, a large batch is
+  **blocked until another administrator approved it** on the Approvals tab. Every revoke is **audited** (who, what,
   when, and the business justification, which is mandatory), break-glass accounts are **always excluded**
   whether or not there is an approval, and an approved large-batch request is **consumed once** so it can
   never silently run again. *Why it matters:* one click can never strip live access across the
@@ -1504,8 +1518,8 @@ deployment is a supported choice) and no credentials lying around.
   they are in, the groups those are nested in, and the roles and scopes they reach. Click a person, a group, a role or a
   line and the board collapses to that path, with its live assignments listed underneath; tick the ones to take away and
   press **Revoke**. The graph only takes access away — it has no give or add — and revoking goes through the same
-  safeguards as the list: queued under Pending changes, break-glass accounts always skipped, a second administrator's
-  approval for a large batch, and a reminder that the delegation that granted the access is not changed. **List view**
+  safeguards as the list: queued under Pending changes, break-glass accounts always skipped, a large
+  batch confirmed with its number, and a reminder that the delegation that granted the access is not changed. **List view**
   is one click away; every filter on the page applies to both views, and the page remembers which one you use.
   While a new read of the tenant is under way the page says **Loading current delegations…** with when it started and
   updates by itself — Refresh stays disabled, so nobody asks for the same read twice. In the list, Scope gets room and
@@ -2140,7 +2154,7 @@ deployment is a supported choice) and no credentials lying around.
   - **Accounts are created when due** (future provisioning dates are respected), with name, job title,
     company and usage location set and kept in step.
   - **Disabled and revoked admins stay disabled.** An account marked Disabled or Revoked, or past its
-    auto-disable date, is disabled — with its sign-in sessions revoked when revoked — and is never
+    auto-disable date, is disabled, its sign-in sessions are ended in the same step, and it is never
     switched back on.
   - **Auto-disable runs on its own schedule**: disable, revoke sessions, remove access, notify — and
     stop, keeping the account. Progress is kept, so an interrupted run resumes where it stopped.
@@ -2709,6 +2723,10 @@ On top of the free edition, a Pro licence adds:
   report is off until you switch it on);
 - the **access request API** — a ticketing system such as ServiceNow switches a disabled admin account on for a set
   time, reads the request's status or cancels it, and PIM switches the account off again when the time is up;
+- the **consultant company review** — external companies confirm their consultants on a cadence; a consultant who left
+  is disabled, and removing the access waits for an internal approver;
+- the **access request portal** — a disabled admin signs in with a one-time PIN and asks for the account to be switched
+  on for a set time, approved automatically or by the department; it needs the public portal deployed;
 - the **AI assistant connection** — an AI assistant reads every view of the portal and does routine work under the
   person's own role; closed on every installation (it answers "not found") until it is opened for your installation
   through Invardia support, and then a SuperAdmin switches it on under **Settings > Features**;

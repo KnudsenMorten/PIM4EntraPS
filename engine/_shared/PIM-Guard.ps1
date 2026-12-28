@@ -16,6 +16,10 @@
                send as a Schema 2 Kind 'guard' record (New-PimGuardUplinkRecord) -- following the telemetry switch.
                PIM 100.102: the same cycle also says when a guard is CLEAR again (a 'cleared' record) and lists what is held
                right now on the heartbeat (ActiveGuards) -- PIM-Uplink.ps1, read-only over 'GuardHolds' / '<prefix>MassHold'.
+  A WAIT (GUARD-1.2 point 5): a run that waits for one that is still going (Invoke-PimRunWaitStep, PIM-JobLanes.ps1) uses the
+  same call with -WaitAlerts: 0 = the wait began (outcome 'warning': state, audit, telemetry; no mail), 1 and up = it has not
+  ended after 24 hours (outcome 'held': the normal alert, one record per wait, a mail once a day). Its audit rows have the result
+  'skipped' and it holds nothing on the pages or in the counters. Its record starts new with every wait.
   Severity follows the outcome: halted / refused = critical, held / skipped / warning = warning (GUARD-1.3).
 #>
 #Requires -Version 5.1
@@ -37,10 +41,13 @@ function Get-PimNotAGuardIds {
 }
 
 function Select-PimGuardTripsShown {
-    <# PURE. The trips the Guards / Jobs page lists: every entry whose guard id is not in Get-PimNotAGuardIds. #>
+    <# PURE. The trips the Guards / Jobs page lists: every entry whose guard id is not in Get-PimNotAGuardIds. A
+       run that waits is on its own row of the Jobs page (what it waits for, since when); it is listed here from its first alert,
+       as 'skipped': it holds nothing. #>
     param([AllowNull()][AllowEmptyCollection()][object[]]$Trips = @())
     $not = @(Get-PimNotAGuardIds)
-    return @(@($Trips) | Where-Object { $_ -and ("$($_.guardId)".Trim().ToLowerInvariant() -notin $not) })
+    return @(@($Trips) | Where-Object { $_ -and ("$($_.guardId)".Trim().ToLowerInvariant() -notin $not) -and -not ($null -ne $_.waitAlerts -and [int]$_.waitAlerts -eq 0) } |
+        ForEach-Object { if ($null -ne $_.waitAlerts) { $_ | Select-Object -Property * -ExcludeProperty outcome | Add-Member -NotePropertyName outcome -NotePropertyValue 'skipped' -PassThru } else { $_ } })
 }
 
 function Get-PimGuardSeverity {
@@ -79,11 +86,13 @@ function Update-PimGuardTripState {
     <#
       PURE. The new 'GuardTrips' state after one trip, and whether a mail is due.
       Returns @{ state (ordered dictionary id -> entry); entry; mailDue; sinceMail }.
+      -WaitAlerts 0 or more = a wait: the entry starts at -WaitSinceUtc, its count is the number of alerts, and 0 asks no mail.
     #>
     param([AllowNull()][object]$State, [Parameter(Mandatory)][string]$GuardId, [Parameter(Mandatory)][string]$Outcome,
           [string]$Area = '', [string]$Job = '', [string]$Title = '', [string]$ActionText = '', [string]$Link = '',
           [AllowNull()][object]$Measured, [AllowNull()][object]$Thresholds, [int]$HeldCount = 0,
-          [datetime]$NowUtc = [datetime]::UtcNow, [int]$MailDedupHours = 24, [switch]$CallerMailed)
+          [datetime]$NowUtc = [datetime]::UtcNow, [int]$MailDedupHours = 24, [switch]$CallerMailed,
+          [int]$WaitAlerts = -1, [AllowNull()][object]$WaitSinceUtc = $null, [string]$WaitingFor = '')
     $now = $NowUtc.ToUniversalTime()
     $st = [ordered]@{}
     if ($State) {
@@ -101,8 +110,13 @@ function Update-PimGuardTripState {
         $lastMail = "$(& $g $old 'lastMailUtc')".Trim()
         $s = 0; [void][int]::TryParse("$(& $g $old 'tripsSinceMail')", [ref]$s); $sinceMail = $s + 1
     }
+    if ($WaitAlerts -ge 0) {
+        $count = [Math]::Max(1, $WaitAlerts); $ws = Get-PimUtcStamp $WaitSinceUtc
+        $first = $(if ($null -ne $ws) { $ws.ToString('o') } else { $now.ToString('o') })
+    }
     $mailDue = $false
-    if ($CallerMailed) { $lastMail = $now.ToString('o'); $sinceMail = 0 }
+    if ($WaitAlerts -eq 0) { $sinceMail = 0 }
+    elseif ($CallerMailed) { $lastMail = $now.ToString('o'); $sinceMail = 0 }
     else {
         $lm = $null; if ($lastMail) { try { $lm = ([datetimeoffset]::Parse($lastMail, [Globalization.CultureInfo]::InvariantCulture)).UtcDateTime } catch { $lm = $null } }
         if (-not $lm -or ($now - $lm).TotalHours -ge $MailDedupHours) { $mailDue = $true }
@@ -119,12 +133,22 @@ function Update-PimGuardTripState {
         lastMailUtc = $lastMail; tripsSinceMail = $sinceMail
         lastSentUtc = "$(& $g $old 'lastSentUtc')"
     }
+    if ($WaitAlerts -ge 0) {
+        $entry['waitAlerts'] = $WaitAlerts; $entry['waitingFor'] = "$WaitingFor"
+        # recordUtc: when this wait last had something NEW to report (it began, it reached 24 hours); a later alert of the same
+        # wait keeps it, so it is reported once. clearFirst: the wait before this one was reported as held and has ended.
+        $oSame = ($null -ne $old -and (Get-PimUtcStamp (& $g $old 'firstSeenUtc')) -eq (Get-PimUtcStamp $first))
+        $oRec = Get-PimUtcStamp (& $g $old 'recordUtc'); $oSent = Get-PimUtcStamp (& $g $old 'lastSentUtc'); $oOut = "$(& $g $old 'outcome')"
+        $entry['recordUtc'] = $(if ($oSame -and $null -ne $oRec -and $oOut -eq $entry.outcome) { $oRec.ToString('o') } else { $now.ToString('o') })
+        $entry['clearFirst'] = [bool]("$(& $g $old 'clearFirst')" -eq 'True' -or (-not $oSame -and $oOut -eq 'held' -and $null -ne $oRec -and $null -ne $oSent -and $oSent -ge $oRec))
+    }
     $st[$id] = $entry
     return @{ state = $st; entry = $entry; mailDue = $mailDue; sinceMail = $sinceMail }
 }
 
 function Select-PimGuardTelemetryDue {
-    <# PURE. The guard entries whose last trip is newer than their last send (oldest first). #>
+    <# PURE. The guard entries whose last trip is newer than their last send (oldest first; a wait without an alert after the rest).
+       A wait counts from its recordUtc: a repeated alert of the same wait is not reported again. #>
     param([AllowNull()][object]$State)
     $out = @()
     if (-not $State) { return $out }
@@ -133,9 +157,11 @@ function Select-PimGuardTelemetryDue {
     foreach ($e in $items) {
         $seen = "$($e.lastSeenUtc)"; $sent = "$($e.lastSentUtc)"
         if (-not $seen) { continue }
+        $recAt = Get-PimUtcStamp $e.recordUtc
+        if ($null -ne $recAt) { $sentAt = Get-PimUtcStamp $e.lastSentUtc; if ($null -eq $sentAt -or $recAt -gt $sentAt) { $out += $e }; continue }
         if (-not $sent -or ([datetimeoffset]::Parse($seen, [Globalization.CultureInfo]::InvariantCulture) -gt [datetimeoffset]::Parse($sent, [Globalization.CultureInfo]::InvariantCulture))) { $out += $e }
     }
-    return @($out | Sort-Object { Get-PimTimeSortKey $_.lastSeenUtc })
+    return @($out | Sort-Object { [int]($null -ne $_.waitAlerts -and [int]$_.waitAlerts -eq 0) }, { Get-PimTimeSortKey $_.lastSeenUtc })
 }
 
 function Get-PimGuardLink {
@@ -146,6 +172,7 @@ function Get-PimGuardLink {
         held guard (a policy change set the mass-change breaker holds)  -> Approvals, opened on THAT change set:
                                                                            /?tab=approvals&changeset=<provider, e.g. GroupsPolicies>
         msp.licence                                                     -> Settings > Licence: /?tab=settings&section=licence
+        scheduler.run-waiting.<job>, updater.full-update                -> the Jobs page: /?tab=jobs
         any other guard                                                 -> the Guards page on that guard (its state, holds,
                                                                            release and second-person setting): /?tab=guards&guard=<id>
       The page reads these parameters (pim-manager.html, the boot deep-link block) and checks every value against what it knows.
@@ -161,6 +188,7 @@ function Get-PimGuardLink {
     $id = "$(& $gv 'guardId')".Trim().ToLowerInvariant()
     if ($id -notmatch '^[a-z0-9][a-z0-9.-]{0,99}$') { return '' }
     $oc = "$(& $gv 'outcome')".Trim().ToLowerInvariant()
+    if ($id.StartsWith('scheduler.run-waiting') -or $id -eq 'updater.full-update') { return "$b/?tab=jobs" }   # also when held: there is nothing to approve
     if ($oc -eq 'held') {
         $cs = "$(& $gv 'area')".Trim()
         return "$b/?tab=approvals" + $(if ($cs -match '^[A-Za-z0-9-]{1,40}$') { "&changeset=$cs" } else { '' })
@@ -220,6 +248,7 @@ function Invoke-PimGuardTrip {
           [string]$Area = '', [string]$Job = '', [string]$Title = '', [string]$Detail = '', [string]$ActionText = '', [string]$Link = '',
           [AllowNull()][object]$Measured, [AllowNull()][object]$Thresholds, [int]$HeldCount = 0, [switch]$CallerMailed,
           [datetime]$NowUtc = [datetime]::UtcNow, [int]$MailDedupHours = 24,
+          [int]$WaitAlerts = -1, [AllowNull()][object]$WaitSinceUtc = $null, [string]$WaitingFor = '',
           [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [scriptblock]$SendMail = $null, [scriptblock]$Audit = $null)
     $res = [ordered]@{ mailed = $false; mailDue = $false; tripCount = 0; detail = '' }
     try {
@@ -230,7 +259,7 @@ function Invoke-PimGuardTrip {
             $SendMail = { param($t, $h, $d, $a, $w)
                 $hasArgs = [bool](Get-Command Get-PimAlertMailArgs -ErrorAction SilentlyContinue)
                 if (Get-Command Send-PimSafetyAlert -ErrorAction SilentlyContinue) {
-                    $am = @{}; if ($hasArgs -and $w) { $am = Get-PimAlertMailArgs -Command 'Send-PimSafetyAlert' -Who $w.who -Status $w.status -Problem $w.problem -Todo $w.todo }
+                    $am = @{}; if ($hasArgs -and $w) { $am = Get-PimAlertMailArgs -Command 'Send-PimSafetyAlert' -Who $w.who -Status $w.status -Problem $w.problem -Todo $w.todo -Changed "$($w.changed)" }
                     $r = Send-PimSafetyAlert -Title $t -Headline $h -Detail $d -Action $a -SwallowScope 'guard-trip-mail' -DebounceMinutes 0 @am; return ("$($r.status)" -in @('sent', 'partial')) }
                 if (Get-Command Send-PimManagerAlert -ErrorAction SilentlyContinue) {
                     $am = @{}; if ($hasArgs -and $w) { $am = Get-PimAlertMailArgs -Command 'Send-PimManagerAlert' -Who $w.who -Status $w.status -Problem $w.problem -Todo $w.todo }
@@ -240,12 +269,15 @@ function Invoke-PimGuardTrip {
         if (-not $Audit) {
             $Audit = { param($e)
                 $after = @{ guardId = $e.guardId; outcome = $e.outcome; severity = $e.severity; area = $e.area; job = $e.job; heldCount = $e.heldCount; tripCount = $e.tripCount; measured = $e.measured; thresholds = $e.thresholds }
-                if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'guard.event.trip' -Target "$($e.guardId)" -After $after }
-                elseif (Get-Command Write-PimManagerAuditEvent -ErrorAction SilentlyContinue) { Write-PimManagerAuditEvent -Action 'guard.event.trip' -Target "$($e.guardId)" -Result 'held' -After $after } }
+                $rs = @{}   # a wait, also after 24 hours: result 'skipped', so no report counts it among what a guard held
+                if ($null -ne $e.waitAlerts) { $after.waitingFor = $e.waitingFor; $after.waitSinceUtc = $e.firstSeenUtc; $rs.Result = 'skipped' }
+                if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { Write-PimAuditEvent -Action 'guard.event.trip' -Target "$($e.guardId)" -After $after @rs }
+                elseif (Get-Command Write-PimManagerAuditEvent -ErrorAction SilentlyContinue) { if (-not $rs.Count) { $rs.Result = 'held' }; Write-PimManagerAuditEvent -Action 'guard.event.trip' -Target "$($e.guardId)" -After $after @rs } }
         }
         $off = $false; try { $off = ("$(& $GetSetting 'GuardAlertMail')".Trim().Trim('"') -match '^(?i)(off|false|0|no)$') } catch { }
         $u = Update-PimGuardTripState -State (& $GetSetting $script:PimGuardSetting) -GuardId $GuardId -Outcome $Outcome -Area $Area -Job $Job -Title $Title `
-                -ActionText $ActionText -Link $Link -Measured $Measured -Thresholds $Thresholds -HeldCount $HeldCount -NowUtc $NowUtc -MailDedupHours $MailDedupHours -CallerMailed:$CallerMailed
+                -ActionText $ActionText -Link $Link -Measured $Measured -Thresholds $Thresholds -HeldCount $HeldCount -NowUtc $NowUtc -MailDedupHours $MailDedupHours -CallerMailed:$CallerMailed `
+                -WaitAlerts $WaitAlerts -WaitSinceUtc $WaitSinceUtc -WaitingFor $WaitingFor
         $res.tripCount = $u.entry.tripCount; $res.mailDue = [bool]($u.mailDue -and -not $off)
         if ($res.mailDue) {
             $still = if ($u.entry.tripCount -gt 1) { " (still tripping: $($u.entry.tripCount) times since $($u.entry.firstSeenUtc.Substring(0, 16).Replace('T', ' ')) UTC)" } else { '' }
@@ -261,12 +293,13 @@ function Invoke-PimGuardTrip {
                 problem = $(if ("$Title".Trim()) { "$Title" } else { "The safety check $($u.entry.guardId) stopped a change" })
                 todo    = "$ActionText"
             }
+            if ($WaitAlerts -ge 0) { $rowWords.changed = 'No. The run starts by itself when the other run has finished' }   # a wait: nobody has to decide
             try { $res.mailed = [bool](& $SendMail $subject $headline $body ([System.Net.WebUtility]::HtmlEncode("$ActionText")) $rowWords) } catch { $res.mailed = $false }
             if ($res.mailed) { $u.entry.lastMailUtc = $NowUtc.ToUniversalTime().ToString('o'); $u.entry.tripsSinceMail = 0 }
         }
         try { & $SetSetting $script:PimGuardSetting ([pscustomobject]$u.state) } catch { $res.detail = "guard state NOT saved: $($_.Exception.Message)" }
         try { & $Audit $u.entry } catch { $res.detail = "$($res.detail) audit NOT written: $($_.Exception.Message)".Trim() }
-        try { Write-Host ("  [guard] {0} {1} ({2}) trip #{3}{4}" -f $u.entry.guardId, $u.entry.outcome, $u.entry.severity, $u.entry.tripCount, $(if ($res.mailed) { ' -- mailed' } elseif ($CallerMailed) { ' -- mailed by the guard' } elseif ($off) { ' -- guard mail is off' } elseif (-not $u.mailDue) { ' -- mailed within 24 h, counted' } else { ' -- mail NOT sent' })) -ForegroundColor Yellow } catch { }
+        try { Write-Host ("  [guard] {0} {1} ({2}) trip #{3}{4}" -f $u.entry.guardId, $u.entry.outcome, $u.entry.severity, $u.entry.tripCount, $(if ($res.mailed) { ' -- mailed' } elseif ($CallerMailed) { ' -- mailed by the guard' } elseif ($WaitAlerts -eq 0) { ' -- it goes on by itself, no mail' } elseif ($off) { ' -- guard mail is off' } elseif (-not $u.mailDue) { ' -- mailed within 24 h, counted' } else { ' -- mail NOT sent' })) -ForegroundColor Yellow } catch { }
     } catch { $res.detail = "guard trip not recorded: $($_.Exception.Message)" }
     return [pscustomobject]$res
 }

@@ -309,7 +309,7 @@ function ConvertTo-PimDriftSnapshotDocument {
             # does not define (hand-made assignments) -- is a REVIEW item, not drift: it is listed, never counted, so it cannot
             # hold drift above zero and re-raise the drift alert every cycle. Orphan groups and wrong permissions still count.
             $kind = "$(Get-PimDriftSnapshotField $f 'kind')"
-            $counts = (-not $dup) -and $kind -ne 'unmanaged-binding'
+            $counts = (-not $dup) -and $kind -notin @('unmanaged-binding', 'group-not-read')
             if ($counts) { $wn++ }
             if ($items.Count -ge $ItemCap) { continue }
             $items.Add([ordered]@{ type = 'warning'; key = $fk; label = "$(Get-PimDriftSnapshotField $f 'label')"; kind = $kind; counted = $counts; review = ($kind -eq 'unmanaged-binding') })

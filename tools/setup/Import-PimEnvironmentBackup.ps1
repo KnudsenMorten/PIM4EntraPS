@@ -153,7 +153,7 @@ if (-not $hasBackups -and $newSnap.Count) {
     # The Manager creates pim.Backups on first use; a target that never used it has none. SAME DDL as
     # engine/_shared/PIM-CommitBackup.ps1 Initialize-PimBackupStore (Test-PimEnvironmentImport pins the two together).
     [void](Invoke-Sql $tgt @"
-IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim');
+IF SCHEMA_ID('pim') IS NULL BEGIN BEGIN TRY EXEC ('CREATE SCHEMA pim AUTHORIZATION dbo'); END TRY BEGIN CATCH IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim'); END CATCH END;
 IF OBJECT_ID('pim.Backups') IS NULL
 CREATE TABLE pim.Backups (
     Id        NVARCHAR(200) NOT NULL PRIMARY KEY,

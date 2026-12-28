@@ -210,7 +210,7 @@ function Initialize-PimBackupStore {
     # Create pim.Backups if missing. Idempotent. Safe to call on every Manager open.
     param([Parameter(Mandatory)][string]$ConnectionString)
     $ddl = @"
-IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim');
+IF SCHEMA_ID('pim') IS NULL BEGIN BEGIN TRY EXEC ('CREATE SCHEMA pim AUTHORIZATION dbo'); END TRY BEGIN CATCH IF SCHEMA_ID('pim') IS NULL EXEC ('CREATE SCHEMA pim'); END CATCH END;
 IF OBJECT_ID('pim.Backups') IS NULL
 CREATE TABLE pim.Backups (
     Id        NVARCHAR(200) NOT NULL PRIMARY KEY,

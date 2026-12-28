@@ -44,7 +44,7 @@
       },
       "info": {
         "what": "Requires a second administrator to approve any Review & Save commit or row deletion that touches privileged access before PIM Manager writes it. The check runs in PIM Manager at the moment you commit; it applies from the next commit after you save.",
-        "enabled": "A commit that PIM Manager classifies as sensitive is refused until a different administrator has approved it on the Approvals page. You cannot approve your own change unless self-approval is switched on (Settings > Approvals & policy). Changes that are not sensitive commit as before.",
+        "enabled": "A commit that PIM Manager classifies as sensitive is refused until another administrator has approved it on the Approvals page. You cannot approve your own change, unless this installation allowed that with the earlier setting and nobody has chosen since. Changes that are not sensitive commit as before.",
         "disabled": "Sensitive changes commit straight away. They are still classified as sensitive, validated and written to the audit trail, but nobody else has to approve them.",
         "risk": "With only one administrator, switching it on means no privileged change can be committed at all. Approval requests are raised on the Approvals page, and that page only takes action when 'Approval-gated offboarding + revoke (preview)' is on. If it is off, sensitive commits are blocked and cannot be approved. It is part of every edition, Community and Pro, and does not depend on a licence. Reversible: switch it off and the next commit goes through.",
         "requires": "Any edition (no licence needed). SuperAdmin to change it. At least two administrators with the Admin role, and 'Approval-gated offboarding + revoke (preview)' switched on under Governance preview so approvals can be raised and decided.",
@@ -561,17 +561,17 @@
         "on": {
           "tone": "neutral",
           "title": "Allow offboarding and removals with approval?",
-          "body": "When on, one administrator can ask to offboard an admin or remove access, and another administrator approves it.",
+          "body": "When on, an administrator can ask to offboard an admin or remove access, and the request is approved on the Approvals page.",
           "note": "Note: an approved offboarding disables the account and removes its access."
         }
       },
       "info": {
         "what": "Turns on the action paths of the Approvals page: raising an approval request, deciding it, and running an approved offboarding. When off, the page can be viewed, but PIM Manager refuses those actions. PIM Manager reads the switch on every request, so it applies at once. The page banner updates on the next reload.",
-        "enabled": "An administrator can raise an offboarding or revoke request with a justification. A different administrator approves it, and running it stages the disable and revoke, which the engine applies on its next run (the account is disabled, never deleted). Requests from 'Second-approver on sensitive changes' can be raised and decided too.",
-        "disabled": "Raising, deciding and running approvals are refused. An edit that would disable an admin now (a past disable date, or status Disabled/Removed) is not saved, so you cannot offboard an admin through PIM Manager. Sensitive commits that need a second approver cannot be approved.",
+        "enabled": "An administrator can raise an offboarding or revoke request with a justification. It is approved on the Approvals page (by another person when 'A second person must approve' is on), and running it stages the disable and revoke, which the engine applies on its next run (the account is disabled, never deleted). Requests from 'Second-approver on sensitive changes' can be raised and decided too.",
+        "disabled": "Raising, deciding and running approvals are refused. Offboarding that one person may do alone still works. Offboarding that needs an approval is not saved, and sensitive commits that need a second approver cannot be approved.",
         "risk": "Switching it on makes approved offboarding possible, which removes admins' access. The always-on guards stay in force either way: the account-disable circuit breaker, break-glass protection, and offboarding never running automatically. Reversible: switch it off and actions are refused at once. Offboardings already applied are not undone.",
-        "requires": "Free (Community) and Pro. SuperAdmin to change it. At least two administrators, unless self-approval is enabled under Settings > Approvals & policy. Needed by 'Second-approver on sensitive changes'.",
-        "recommended": "On once you have two administrators and want offboarding to go through PIM Manager with a second person's approval.",
+        "requires": "Free (Community) and Pro. SuperAdmin to change it. Needed by 'Second-approver on sensitive changes', and when 'A second person must approve' is on.",
+        "recommended": "On when a second person must approve in your organisation.",
         "docUrl": "https://invardia.com/docs/pim/settings/GovernancePreview.approvalsPreview/"
       }
     },
@@ -802,7 +802,7 @@
       "confirmOn": false,
       "confirmOff": false,
       "info": {
-        "what": "Shows or hides the Approvals page (Reviews & controls > Approvals): the second-person queue where an offboarding, revoke or sensitive change is raised, approved or denied by a different admin, and executed.",
+        "what": "Shows or hides the Approvals page (Reviews & controls > Approvals): the queue where an offboarding, revoke or sensitive change is raised, approved or denied, and executed.",
         "enabled": "Reviews & controls > Approvals is listed in the menu after the next page reload, with its count of waiting requests. (Whether its live data loads is decided separately under Settings > Governance preview.)",
         "disabled": "After the next page reload the page is hidden from the menu and tab strip. The approval requirement itself is NOT switched off: changes that need a second approver still wait for one -- they simply cannot be found from the menu. The page is turned off also through a direct link; approvals raised from other pages still work.",
         "risk": "Medium: requests waiting for approval can sit unnoticed and the changes behind them never run. A mail's \"Open in PIM Manager\" link (/?tab=approvals) shows \"this page is turned off\" instead. Reversible: switch it on and reload; waiting requests are kept.",
@@ -2297,31 +2297,38 @@
       }
     },
     {
-      "key": "ApprovalSelfApprove",
-      "label": "Allow an administrator to approve their own requests",
-      "where": "Settings > Approvals & policy > Approvals: self-approval",
-      "route": "/api/settings/approval-self-approve",
+      "key": "SecondPersonApproval",
+      "label": "A second person must approve",
+      "where": "Settings > Approvals & policy > A second person must approve",
+      "route": "/api/settings/second-person",
       "type": "boolean",
       "default": "Off",
       "feature": "second-approver",
       "confirmOn": true,
-      "confirmOff": false,
+      "confirmOff": true,
       "confirm": {
         "on": {
+          "tone": "safer",
+          "title": "Ask for a second person?",
+          "body": "When on, another person must approve large or sensitive changes before they happen.",
+          "note": "Tip: have two SuperAdmins first, or nobody can approve what the only one asks for."
+        },
+        "off": {
           "tone": "lessSafe",
-          "title": "Let administrators approve their own requests?",
-          "body": "When on, the person who asked for a change, such as an offboarding, can also approve it.",
-          "note": "Note: this removes the second pair of eyes on these changes."
+          "title": "Let one person approve alone?",
+          "body": "When off, the person who asks for a change can also approve it.",
+          "note": "Note: the audit says that such a change was approved alone.",
+          "more": ["Another SuperAdmin must approve switching this off, unless there has been only one SuperAdmin for 72 hours."]
         }
       },
       "info": {
-        "what": "Separation of duties for approval requests (offboard, revoke and similar): by default the administrator who raises a request may not approve it -- a different administrator must. This switch lifts that rule for tenants with only one PIM Manager administrator.",
-        "enabled": "When on: takes effect at once. The person who raised a request can approve it on the Approvals page, and an offboarding change (offboard, Removed, Deleted) committed in the admin grid is committed straight away instead of being held for a second person. Each such decision is recorded as self-approved in the audit, and the card shows who switched it on and when.",
-        "disabled": "When off (the default): a request waits until another Admin or SuperAdmin decides it; disabling changes committed in the grid are held as approval requests.",
-        "risk": "One administrator alone can offboard accounts and revoke access, with no second pair of eyes -- a mistake or a compromised administrator account is not caught. Reversible: switch it off; requests raised from then on wait for a second person again. Decisions already made stand.",
-        "requires": "SuperAdmin to change. Free (Community) and Pro.",
-        "recommended": "Off. Switch it on only while your tenant has a single PIM Manager administrator, and off again as soon as a second one exists.",
-        "docUrl": "https://invardia.com/docs/pim/settings/ApprovalSelfApprove/"
+        "what": "Whether large or sensitive changes need another person. It covers offboarding an administrator with high rights, a revoke or make-eligible over the limit, the emergency accounts, the applications that may use the API, your own access request, and your own requests on the Approvals page.",
+        "enabled": "When on: the person who asks cannot approve. There is no exception for a single administrator. Switching it off again needs another SuperAdmin, except when only one person has been SuperAdmin in the last 72 hours. If the setting cannot be read, a second person is asked for.",
+        "disabled": "When off (the default): one person can do it alone. A large revoke is confirmed by typing its number. A change to the emergency accounts or to the API applications is mailed to every SuperAdmin. The audit marks each such approval as 'approved alone' and says whether the sign-in showed multifactor authentication.",
+        "risk": "Off means that a mistake, or a stolen administrator account, is not stopped by another person. It is still written to the audit trail. The scope and level checks, the limits and the protection of the emergency accounts apply either way. A sponsor never approves his own proposed account delete, and a department owner never his own access request.",
+        "requires": "A SuperAdmin signed in to PIM Manager. An application or Invardia support can never switch it off. Free (Community) and Pro.",
+        "recommended": "Off is fine for most installations. Switch it on when your rules ask for two people and you have at least two SuperAdmins who can answer.",
+        "docUrl": "https://invardia.com/docs/pim/settings/SecondPersonApproval/"
       }
     },
     {
@@ -2339,7 +2346,7 @@
         "enabled": "When on: at its next full run the engine removes the role assignments of every group marked Retire, takes its members out and deletes the group. It deletes only groups that carry your tenant's group naming prefix and whose name is unique in the tenant. After the delete the definition row stays in PIM Manager, still marked Retire, until you remove the row.",
         "disabled": "When off: a group marked Retire stays in Microsoft Entra ID with whatever it still holds. The mark is kept, PIM Manager shows the group as waiting to be deleted, and nothing is deleted until the switch is on.",
         "risk": "Deleting a group cannot be undone by PIM Manager: role assignments held by the group go with it. The removal guard still applies and cannot be switched off here: one run deletes only a small number of groups (the card shows the number), and when more marked groups than that still exist the run deletes none of them. Reversible for the future only: switch it off and no further group is deleted; groups already deleted stay deleted.",
-        "requires": "SuperAdmin to change it. Free (Community) and Pro. A setting made in the engine job's own environment wins over this switch; the card says so where PIM Manager can read it.",
+        "requires": "SuperAdmin to change it. Free (Community) and Pro. Nothing set on the engine job can override this switch: the engine reads it from the database only.",
         "recommended": "Leave it off until you have groups to delete. Mark a few groups at a time, switch it on, start the full run from Jobs, check that the groups are gone, then remove their rows.",
         "docUrl": "https://invardia.com/docs/pim/settings/EnableGroupRetirement/"
       }
@@ -3110,12 +3117,12 @@
       "confirmOn": false,
       "confirmOff": false,
       "info": {
-        "what": "How many assignments one bulk revoke may take away before it needs more than a click. A batch larger than this must be confirmed by typing its exact count, and it needs an approved request on the Approvals page. Both checks use this one number.",
-        "enabled": "When set: a revoke of up to this many assignments goes ahead after the usual confirmation. A larger batch is confirmed with its count and approved by a person with permission over the assignments (their scope and level) or a SuperAdmin -- never by the person who asked.",
+        "what": "How many assignments one bulk revoke may take away before it needs more than a click. A batch larger than this must be confirmed by typing its exact number. When 'A second person must approve' is on, it also needs an approved request on the Approvals page. Both checks use this one number.",
+        "enabled": "When set: a revoke of up to this many assignments goes ahead after the usual confirmation. For a larger batch the person types the number, and PIM Manager counts again when it is saved: another number or a changed list is asked again. When a second person must approve, another person with permission over the assignments (their scope and level), or a SuperAdmin, approves it.",
         "disabled": "At the default: 5 assignments in one batch. The check itself cannot be switched off.",
-        "risk": "A higher number lets one person revoke more access in one batch without a second person. The number can only be set from 1 to 25; a stored value outside that range is ignored and 5 applies. Reversible at any time.",
+        "risk": "A higher number lets one person revoke more access in one batch with a single click. The number can only be set from 1 to 25; a stored value outside that range is ignored and 5 applies. Reversible at any time.",
         "requires": "SuperAdmin to change it, on Operations > Guards. Free (Community) and Pro.",
-        "recommended": "Keep 5. For a planned larger revoke, have it approved once instead of raising the limit.",
+        "recommended": "Keep 5. For a planned larger revoke, confirm that one batch instead of raising the limit.",
         "docUrl": "https://invardia.com/docs/pim/settings/GuardLimits.BulkRevoke/"
       }
     },
@@ -3184,22 +3191,22 @@
           "title": "Protect your emergency accounts?",
           "body": "PIM Manager will never change, disable or sign out the accounts on this list.",
           "note": "Tip: only add your real emergency (break-glass) accounts.",
-          "more": ["A change to the list needs approval, and applies from the next run after it is approved.","If the list cannot be read, PIM Manager removes nothing at all in that run.","You can take an account off the list again with a new approved request."]
+          "more": ["It also never offboards them and never takes their access away.","The change applies from the engine's next run.","Every SuperAdmin is told by mail. If a second person must approve, another SuperAdmin approves it first.","If the list cannot be read, PIM Manager removes nothing at all in that run.","You can take an account off the list again."]
         },
         "off": {
           "tone": "lessSafe",
           "title": "Stop protecting these emergency accounts?",
           "body": "Accounts you take off the list can be changed, disabled or signed out by PIM Manager again.",
           "note": "Note: only do this for accounts that are no longer emergency accounts.",
-          "more": ["A change to the list needs approval, and applies from the next run after it is approved.","When the list is empty, no account is protected this way."]
+          "more": ["The change applies from the engine's next run.","Every SuperAdmin is told by mail. If a second person must approve, another SuperAdmin approves it first.","When the list is empty, no account is protected this way."]
         }
       },
       "info": {
-        "what": "The emergency accounts PIM must never lock out, by sign-in name (UPN) or object id. Both PIM Manager and the engine read this one list. A change is not applied directly: it becomes a request that a different SuperAdmin must approve within 72 hours, and every step is audited.",
-        "enabled": "When an account is on the list: every revoke, disable, sign-in session revoke and offboarding path in PIM skips it -- the engine, queued actions, access reviews and the disable circuit breaker. From the engine's next run after the request is approved.",
+        "what": "The emergency accounts PIM must never lock out, by sign-in name (UPN) or object id. Both PIM Manager and the engine read this one list. A SuperAdmin saves a change with a reason; it is audited and every SuperAdmin is told by mail. When 'A second person must approve' is on, another SuperAdmin approves the change first, within 72 hours.",
+        "enabled": "When an account is on the list: every revoke, disable, sign-in session revoke and offboarding path in PIM skips it -- the engine, queued actions, access reviews and the disable circuit breaker. From the engine's next run after the change is saved.",
         "disabled": "When the list is empty: no account is exempt, so PIM can revoke, disable or offboard any account its rules reach -- including your emergency accounts.",
-        "risk": "Adding an account shields it from every PIM guard, so only list real emergency accounts. Removing one makes it reachable by PIM's removals again. If the list cannot be read, PIM treats every account as break-glass and removes nothing that run. Reversible through a new approved request.",
-        "requires": "SuperAdmin to request a change, and a second, different SuperAdmin to approve it. Free (Community) and Pro.",
+        "risk": "Adding an account shields it from every PIM guard, so only list real emergency accounts. Removing one makes it reachable by PIM's removals again. If the list cannot be read, PIM treats every account as break-glass and removes nothing that run. Reversible: change the list again.",
+        "requires": "SuperAdmin to change it. Free (Community) and Pro.",
         "recommended": "List your two or more cloud-only emergency accounts by UPN, and keep them out of every PIM group.",
         "docUrl": "https://invardia.com/docs/pim/settings/BreakGlassAccounts/"
       }
@@ -3215,7 +3222,7 @@
       "confirmOn": false,
       "confirmOff": false,
       "info": {
-        "what": "In an incident, switches off the approval step on group member activation for the groups you choose, for 1 to 24 hours, so people who are already eligible can activate at once without waiting for an approver. Use it when the normal approvers cannot be reached and access is needed now. It grants nothing: nobody gets access they are not already eligible for, and people still activate through PIM.",
+        "what": "If nobody can sign in, use your break-glass accounts in Microsoft Entra: this override works on top of the sign-in and never replaces it. In an incident it switches off the approval step on group member activation for the groups you choose, for 1 to 24 hours, so people who are already eligible can activate at once without waiting for an approver. Use it when the normal approvers cannot be reached and access is needed now. It grants nothing: nobody gets access they are not already eligible for, and people still activate through PIM.",
         "enabled": "When you press Disable approval: 1) your passphrase is checked against a salted, slow hash kept in this installation's database (never the passphrase itself); 5 wrong attempts lock activation for 15 minutes, and every attempt is audited. 2) The override (groups, who, why, until when) is recorded and the engine starts at once. 3) Within about a minute the engine switches approval off on the member activation policy of each chosen group, mails each group's owners and audits every change.",
         "disabled": "At the end time, or when a SuperAdmin presses Restore now, the engine applies each group's policy template in full again, so approval is back on. The restore is audited.",
         "risk": "While it is on, an eligible member of a chosen group activates without an approver, so choose as few groups as the incident needs and as few hours as possible. Microsoft Entra role policies and Azure resource policies are not touched. Without a passphrase set up, activation is refused.",
@@ -3235,11 +3242,11 @@
       "confirmOn": false,
       "confirmOff": false,
       "info": {
-        "what": "The scripts and services that may use the PIM Manager API with their own application identity, each with the role it gets: Reader or Admin. Part of PIM Manager Pro. A change is not applied directly: it becomes a request that a different SuperAdmin approves within 72 hours, and every step is written to the audit trail.",
+        "what": "The scripts and services that may use the PIM Manager API with their own application identity, each with the role it gets: Reader or Admin. Part of PIM Manager Pro. A SuperAdmin saves a change with a reason; it is audited and every SuperAdmin is told by mail. When 'A second person must approve' is on, another SuperAdmin approves the change first, within 72 hours. An application can never add or approve itself.",
         "enabled": "When an application is on the list, it can call the parts of the API that are open to applications, with the role it is given here. Every call is written to the audit trail with the application and its role. An Admin application can change settings: switching something on or making it stricter is saved at once, while switching a protection off, lowering a requirement or shortening a retention waits for a SuperAdmin. Changes to admins and their roles are only proposed: a person approves each one. Emergency access, who signs in and approves, break-glass accounts, licence and the second-person rules are never open to an application, whatever its role: they stay with people signed in to PIM Manager.",
         "disabled": "When the list is empty (the default), no application can use the API. People signed in to PIM Manager are not affected.",
-        "risk": "An application on the list acts without a person. Whoever holds its credential can do what its role allows, so give it the lowest role that does the job, keep its certificate safe, and take it off the list when it is no longer used. Reversible through a new approved request.",
-        "requires": "SuperAdmin to request a change, and a second, different SuperAdmin to approve it (the same SuperAdmin only when self-approval is on). The PIM Manager is prepared once for application sign-in by your administrator. An application can never be SuperAdmin. A Pro licence: without one, no application can use the API and this list cannot be read or changed. People signed in to PIM Manager are not affected.",
+        "risk": "An application on the list acts without a person. Whoever holds its credential can do what its role allows, so give it the lowest role that does the job, keep its certificate safe, and take it off the list when it is no longer used. Reversible: change the list again.",
+        "requires": "SuperAdmin to change it. The PIM Manager is prepared once for application sign-in by your administrator. An application can never be SuperAdmin. A Pro licence: without one, no application can use the API and this list cannot be read or changed. People signed in to PIM Manager are not affected.",
         "recommended": "Leave the list empty unless a script or a service really needs the API. Prefer Reader; give Admin only to an application that must prepare changes or start a job.",
         "docUrl": "https://invardia.com/docs/pim/settings/ManagerApiApps/"
       }
@@ -3431,7 +3438,7 @@
         "enabled": "When on: from its next run the offboarding job disables such an account, signs it out everywhere, removes its group memberships and eligibilities and sends the offboarding notice. The account itself is never deleted.",
         "disabled": "When off: the offboarding job does nothing for these accounts. The group memberships and eligibilities such an account holds stay until the switch is on or somebody removes them by hand.",
         "risk": "On: access is removed without a person looking at each account, so a wrong offboard date or a wrong Retire mark takes a working administrator's access away. The account-disable guard still applies and cannot be switched off here. Off: an account that should have lost its access keeps it. Switching off later does not put removed access back.",
-        "requires": "SuperAdmin to change it, with a confirmation. A setting made in the engine job's own environment wins over this switch; the card says so where PIM Manager can read it.",
+        "requires": "SuperAdmin to change it, with a confirmation. Nothing set on the engine job can override this switch: the engine reads it from the database only.",
         "recommended": "On once your offboard dates are maintained and you have checked, on Jobs, which accounts the offboarding job lists. Off while you are still cleaning up dates.",
         "docUrl": "https://invardia.com/docs/pim/settings/EnableAutomaticOffboarding/"
       }
@@ -3451,7 +3458,7 @@
         "enabled": "Remove it: the daily check removes that access. It removes only access PIM Manager itself set up for a definition that was deleted in PIM Manager. It never disables or deletes an admin account, never removes a shared Defender XDR or Intune assignment, and never removes anything that was there before PIM Manager.",
         "disabled": "Only report it: the daily check removes nothing and lists under Jobs what it would remove. When nothing is chosen, Remove it applies.",
         "risk": "Remove it: a removal cannot be undone from this page. The removal limit still applies and cannot be switched off here: when more items qualify than the limit allows in one check, none is removed in that check. Only report it: access whose definition was deleted stays in your tenant until somebody removes it by hand.",
-        "requires": "SuperAdmin to change it, with a confirmation. A value set directly on the engine job applies while nothing is chosen here.",
+        "requires": "SuperAdmin to change it, with a confirmation. Nothing set on the engine job can override this choice: the engine reads it from the database only.",
         "recommended": "Remove it, so that deleting a definition also removes the access. Choose Only report it while you look at the list under Jobs first, then set it back.",
         "docUrl": "https://invardia.com/docs/pim/settings/ReconcileRemovalMode/"
       }
@@ -3470,7 +3477,7 @@
         "what": "How long an approval request (offboard, revoke and similar) may wait for a decision. A request that nobody decided in this time is closed as expired and can no longer be approved; the change must be requested again.",
         "enabled": "When set: requests raised from then on, and requests still waiting, expire after the number of hours you chose. PIM Manager applies the new value at once.",
         "disabled": "When blank or default: a request expires after 72 hours.",
-        "risk": "A long time lets an old request be approved long after the reason for it was checked. A very short time makes requests expire before a second administrator has seen them, for example over a weekend. Reversible: set another value or go back to the default.",
+        "risk": "A long time lets an old request be approved long after the reason for it was checked. A very short time makes requests expire before an approver has seen them, for example over a weekend. Reversible: set another value or go back to the default.",
         "requires": "SuperAdmin to change it. A whole number of hours from 1 to 720.",
         "recommended": "72 hours. Raise it only if your approvers are regularly away longer than a weekend.",
         "docUrl": "https://invardia.com/docs/pim/settings/ApprovalRequestTtlHours/"
@@ -3478,7 +3485,7 @@
     },
     {
       "key": "BreakGlassChangeTtlHours",
-      "label": "A change to the emergency access list waits for its second SuperAdmin for at most (hours)",
+      "label": "A change to the emergency access list waits for approval for at most (hours)",
       "where": "Settings > Approvals & policy > Approval and request limits",
       "route": "/api/settings/feature-settings",
       "type": "number",
@@ -3487,7 +3494,7 @@
       "confirmOn": false,
       "confirmOff": false,
       "info": {
-        "what": "A change to the list of emergency access (break-glass) accounts is requested by one SuperAdmin and approved by another. This is how long such a request may wait. After that it expires and can never be approved; it must be raised again.",
+        "what": "Used only when 'A second person must approve' is on. A change to the list of emergency access (break-glass) accounts is then requested by one SuperAdmin and approved by another. This is how long such a request may wait. After that it expires and can never be approved; it must be raised again.",
         "enabled": "When set: a request waits for the number of hours you chose. PIM Manager applies the new value at once, also to a request that is waiting.",
         "disabled": "When blank or default: a request waits for 72 hours.",
         "risk": "The emergency access list decides which accounts every guard leaves alone. A long wait lets a forgotten request be approved days later; the longest allowed is one week. A very short wait can make it impossible to get a second SuperAdmin in time. Reversible: set another value or go back to the default.",
@@ -3731,6 +3738,25 @@
         "requires": "SuperAdmin to change it. Pro, and the discovery sweep switched on (Settings > Features & edition).",
         "recommended": "Report only, or Stage for review for the types you always want managed. Use Create automatically only where every new resource of that type must be governed from its first day.",
         "docUrl": "https://invardia.com/docs/pim/settings/DiscoveryAutoCreate/"
+      }
+    },
+    {
+      "key": "ProtectionSettings",
+      "label": "Protection settings",
+      "where": "Settings > Approvals & policy > Protection settings",
+      "route": "/api/settings/protection",
+      "type": "map",
+      "default": "Nothing set: account disable follows the kind of tenant, the Guards limits apply, no test tenants, no extra alert addresses, approved account deletes carried out, the update job watched (48 hours), no signing key trusted and no row removed by the managed-tenant pull, the ring the pull was deployed with, the REST application API and the MCP server closed, the sign-in fallback on",
+      "confirmOn": false,
+      "confirmOff": false,
+      "info": {
+        "what": "The settings that can weaken a protection of PIM Manager: account disable and its limits, the removal budget, test tenants, extra alert addresses, account delete, the watch on the update job, which parts of the reports to Invardia are sent, what a managed tenant trusts, whether its pull may remove rows and its ring, and the doors of PIM Manager (REST application API, MCP server, sign-in fallback). They are kept in the database; a value set on a job or the web app is not read. Three exceptions in this version: account delete switched off on the engine job stays off, a report part switched off on a job or the web app stays off there, and the managed-tenant pull uses its own variables until the update job has copied them (its ring only when what the job says is certain).",
+        "enabled": "When set: the engine and PIM Manager use the stored value from their next read. Every change is recorded in the audit trail with who, when, the value before and after; a change that weakens a protection, and every change of a door, asks for a confirmation and sends a safety alert.",
+        "disabled": "When blank or default: the shipped default applies. If the database cannot be read, each setting uses its safe value: account disable and account delete off, the update job watched, the shipped limits, no test tenant, none of the report parts that can be switched off, every bundle from the managing tenant refused, no row removed by the pull, no pull at all without a readable ring, the REST application API and the MCP server closed, the sign-in fallback kept as shipped (on).",
+        "risk": "Opening a door or raising a limit widens what PIM Manager or the engine may do. The limits here can only lower the Guards limits, never raise them. Reversible: set the value back or reset it to the default; the audit trail keeps both changes.",
+        "requires": "SuperAdmin to change them; other roles see them read-only. Free (Community) and Pro.",
+        "recommended": "Leave the doors closed unless an integration needs them, and list only real test tenants. Lower the limits if you want the engine to act more slowly than the Guards allow.",
+        "docUrl": "https://invardia.com/docs/pim/settings/ProtectionSettings/"
       }
     }
   ]

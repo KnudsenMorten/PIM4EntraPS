@@ -58,12 +58,12 @@ function ConvertTo-PimReconcileRemovalMode {
 }
 
 function Get-PimReconcileRemovalMode {
-    <# The configured mode (pim.Settings / $global:PIM_ReconcileRemovalMode / env PIM_ReconcileRemovalMode), default 'enforce'. #>
+    <# The configured mode (pim.Settings / $global:PIM_ReconcileRemovalMode), default 'enforce'. DATA-PIM-002: never the environment. #>
     $v = $null
     if (Get-Command Get-PimPolicySetting -ErrorAction SilentlyContinue) { try { $v = Get-PimPolicySetting -Name 'ReconcileRemovalMode' -Default $null } catch { $v = $null } }
     elseif ($global:PIM_NamingConventions -is [hashtable] -and $global:PIM_NamingConventions.ContainsKey('ReconcileRemovalMode')) { $v = $global:PIM_NamingConventions['ReconcileRemovalMode'] }
     elseif ($null -ne $global:PIM_ReconcileRemovalMode) { $v = $global:PIM_ReconcileRemovalMode }
-    elseif ("$env:PIM_ReconcileRemovalMode".Trim()) { $v = $env:PIM_ReconcileRemovalMode }
+    if ($null -eq $v -and "$($global:PIM_SettingsReadState)" -eq 'failed') { return 'report' }   # the settings could not be read: report only
     return (ConvertTo-PimReconcileRemovalMode -Value $v)
 }
 
@@ -348,16 +348,37 @@ function Get-PimReconcilePauseState {
     return $v
 }
 
+function Test-PimSettingsUnreadForADay {
+    <# ONE rule for a run in which something waits because it could not be read (-Tag in its record: [SETTINGS-NOT-READ] = a setting, [ROWS-WAIT] =
+       a group, person, Azure role or application that rows name): did every finished run of -JobName since at least a day say so?
+       Then the job FAILS, and the failed-job alert goes out. Asked for the daily reconcile only. NEVER throws. #>
+    param([Parameter(Mandatory)][string]$JobName, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Tag = 'SETTINGS-NOT-READ')
+    try {
+        foreach ($r in @(Get-PimJobRunHistory -Name $JobName | Where-Object { $_ -and "$($_.finishedUtc)".Trim() })) {
+            if ("$($r.detail)" -notmatch "\[$Tag\]") { return $false }
+            $t = Get-PimUtcStamp $r.startedUtc
+            if ($null -ne $t -and ($NowUtc.ToUniversalTime() - $t).TotalHours -ge 20) { return $true }
+        }
+    } catch { Write-Verbose "the run history could not be read: $($_.Exception.Message)" }
+    return $false
+}
+
 function Get-PimReconcilePauseGate {
     <#
       The scheduler asks this right before it runs a job. $null = run it. For the daily reconcile while a pause holds: the
       SKIP result (status 'skipped', the banner as its detail). Only 'full-reconcile' is ever held (D4). A pause state that
-      cannot be READ does not hold the reconcile (the reconcile is the safe catch-up; it is reported in the detail instead).
+      cannot be READ is not "no pause": the reconcile WAITS (skipped, the detail says why) and is tried again at its next slot; unread
+      for a day = the job fails, so the failed-job alert goes out (Test-PimSettingsUnreadForADay).
     #>
     param([Parameter(Mandatory)][object]$Job, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf)
     if ("$($Job.name)" -ne $script:PimReconcileJobName) { return $null }
     $st = $null
-    try { $st = Get-PimReconcilePauseState } catch { Write-Warning "[reconcile] the pause state could not be read -- the daily reconcile runs: $($_.Exception.Message)"; return $null }
+    try { $st = Get-PimReconcilePauseState } catch {
+        Write-Warning "[reconcile] whether the daily reconcile is paused could not be read -- it waits: $($_.Exception.Message)"
+        $why = 'whether the daily reconcile is paused could not be read; it is tried again at its next slot [SETTINGS-NOT-READ]'
+        if (-not $WhatIf -and (Test-PimSettingsUnreadForADay -JobName "$($Job.name)" -NowUtc $NowUtc)) { throw "The daily reconcile has not run for a day: $why" }
+        return [pscustomobject]@{ ran = $false; outOfScope = $true; paused = $false; whatIf = [bool]$WhatIf; pause = $null; detail = "WAITS: $why" }
+    }
     $a = Test-PimReconcilePauseActive -State $st -NowUtc $NowUtc
     if (-not $a.paused) { return $null }
     Write-Host ("[reconcile] {0} -- the daily reconcile is SKIPPED (commits, deltas and Run now still apply)" -f $a.banner) -ForegroundColor Yellow

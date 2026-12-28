@@ -267,10 +267,12 @@ foreach ($ec in $envs) {
         Write-Host "    ERROR ($name): $($_.Exception.Message)" -ForegroundColor Red
     } finally {
         # ALWAYS close what was opened -- also after a failed open (a half-open window is still a hole).
-        if ($windowTried) {
+        # SETUP-GAVE-IT-1: a private store is closed only when it really was opened here (opening one is refused before anything is written);
+        # the public rule is removed by its own script, and only when setup wrote it.
+        if ($windowTried -and ($rec.windowOpened -or -not $private)) {
             try {
                 if ($private) { & $scr.window -SubscriptionId $sub -ResourceGroup $rg -SqlServerName $fqdn -Mode Close }
-                else { & $scr.close -SubscriptionId $sub -ResourceGroup $rg -SqlServerName $fqdn }
+                else { & $scr.close -SubscriptionId $sub -ResourceGroup $rg -SqlServerName $fqdn -TenantId $tid -SqlDatabase $db -ClientId $ident.clientId -CertThumbprint $ident.certThumbprint }
                 $rec.windowClosed = $true
             } catch {
                 $errs.Add("build window NOT closed -- close it by hand: $($_.Exception.Message)")

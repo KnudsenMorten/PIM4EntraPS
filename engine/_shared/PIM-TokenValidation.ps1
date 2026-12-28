@@ -134,6 +134,20 @@ function ConvertFrom-PimLibraryClaims {
     return [pscustomobject]$o
 }
 
+# SECURITY-BASELINE-1: a nonce belongs to a PERSON's web sign-in, never to an application's own token. THE ONE LITERAL that decides
+# what the two application APIs (the request portal's /api/v1, the Manager's /api/app) do with an application token that carries one:
+#   'warn'   = accepted, and a warning is recorded (Invardia 2026-12-23: until 30 days of logs show that no install uses one)
+#   'refuse' = 403 (so does any other value)
+# Never asked on the web page sign-in, where a nonce is normal.
+function Get-PimAppTokenNonceMode { return 'warn' }
+
+function Test-PimAppTokenNonce {
+    <# PURE. -Payload = the VALIDATED claims of an application token -> @{ ok; warning }: the text for the log or the refusal, never a value from the token. #>
+    param([AllowNull()][object]$Payload)
+    if ($null -eq $Payload -or -not $Payload.PSObject.Properties['nonce']) { return @{ ok = $true; warning = '' } }
+    return @{ ok = ((Get-PimAppTokenNonceMode) -ceq 'warn'); warning = 'the application token carries a nonce claim (that belongs to a person''s web sign-in) -- use client credentials' }
+}
+
 function Invoke-PimTokenValidation {
     <#
       THE helper. Microsoft.IdentityModel JsonWebTokenHandler.ValidateTokenAsync with:

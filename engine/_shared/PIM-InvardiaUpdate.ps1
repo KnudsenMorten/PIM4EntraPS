@@ -6,9 +6,9 @@
 .DESCRIPTION
   CLAIM  (job 'install-key', feature 'updates.invardia') when this install has no install key:
            POST <base>/api/install-keys/claim  { product; tenantId (the REAL one); licence (the file text) }
-           -> 201 { key; environment; ... }   409 keyExists (somebody must reset it -- never retried by itself)
+           -> 201 { key; environment; ... }   409 keyExists (Invardia must release it first; asked again on the job's next run, every 6 h)
          The key is kept in pim.Settings 'InvardiaInstallKey' -- a setting no API or page returns. A key delivered as the
-         Container Apps secret PIM_UPLINK_KEY (the guided install's bundle) wins and is never replaced.
+         key of the Container Apps secret PIM_UPLINK_KEY is copied into the store once and counts first.
   PULL   (the update job ca-pim-update, PIM_UPDATE_SOURCE=invardia):
            POST <base>/api/updates/pim-manager/manifest  { kind: 'code'; licence }   header X-Invardia-Install-Key
            -> 200 { manifestB64; signature; keyId; downloadUrl }  204 nothing released for this ring
@@ -49,11 +49,46 @@ function Test-PimInvardiaManifest {
           [string]$Kind = 'code', [int]$AppliedSequence = 0, [string]$RunningVersion = '', [string]$Product = $script:PimInvardiaProduct, [int]$Ring = -1)
     Test-InvardiaManifest -Response $Response -TrustedKeys $TrustedKeys -Kind $Kind -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Product $Product -Ring $Ring
 }
+# LICENCE-REFUSAL-REASON-1: the codes Invardia refuses a licence, a key claim or an update call with, and PIM's own words for each.
+# What a refusal says is text from outside: only these codes are read, and only these sentences are shown.
+$script:PimInvardiaRefusalWords = [hashtable]::new([StringComparer]::Ordinal)
+foreach ($__pimRw in @(
+        @('expired', 'the licence has expired'), @('revoked', 'the licence was withdrawn'), @('tenant', 'the licence is for another tenant'),
+        @('notIssued', 'the licence file is not the one Invardia issued'), @('unknown', 'Invardia does not know this licence'), @('unreadable', 'the licence could not be read'),
+        @('subscription', 'the subscription is not active'), @('otherCompany', 'the licence belongs to another company'), @('licence', 'the licence was not accepted'),
+        @('tenantBelongsToAnotherCompany', 'the tenant is registered under another company'), @('tenantKnown', 'the tenant belongs to a company that holds a licence'),
+        @('keyExists', 'there is already an install key'), @('installKeyBound', 'the install key belongs to another installation'), @('key', 'the install key was not accepted'),
+        @('ring', 'the update ring was not accepted'), @('noRingOnRecord', 'no update ring is recorded for this installation'), @('invalid', 'the request was not accepted'))) {
+    $script:PimInvardiaRefusalWords[$__pimRw[0]] = $__pimRw[1]
+}
+function Get-PimInvardiaRefusalText {
+    <# PURE. PIM's own words for the first known code in -Code; '' when none is known. The code itself is never returned. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Code)
+    foreach ($c in $Code) { if ($c -is [string] -and $script:PimInvardiaRefusalWords.ContainsKey($c)) { return "$($script:PimInvardiaRefusalWords[$c])" } }
+    return ''
+}
+function ConvertTo-PimInvardiaRefusalBody {
+    <#
+      PURE. The body of a refusal (HTTP 400-499) as the callers may read it: error, code and reason when they are known codes, and
+      fields = ring. Everything else is left out. $null = another status, no text, over 16 KB, not one JSON object, or nothing known in it.
+    #>
+    param([int]$Status, [AllowNull()][AllowEmptyString()][string]$Text)
+    if ($Status -lt 400 -or $Status -gt 499 -or "$Text".Length -gt 16384) { return $null }
+    $t = "$Text".Trim(); if (-not $t.StartsWith('{')) { return $null }
+    $o = $null; try { $o = $t | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($o -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    $k = [ordered]@{}
+    foreach ($n in 'error', 'code', 'reason') { $p = $o.PSObject.Properties[$n]; if ($p -and $p.Value -is [string] -and $script:PimInvardiaRefusalWords.ContainsKey($p.Value)) { $k[$n] = $p.Value } }
+    $p = $o.PSObject.Properties['fields']; if ($p -and @($p.Value | Where-Object { $_ -is [string] -and $_ -ceq 'ring' }).Count) { $k['fields'] = @('ring') }
+    if (-not $k.Count) { return $null }
+    return [pscustomobject]$k
+}
 function Get-PimInvardiaPullReason {
     param([int]$Status, [AllowNull()][object]$Body, [string]$ErrorText = '')
-    $r = Get-InvardiaPullReason -Status $Status -Body $Body -ErrorText $ErrorText
+    $words = $null; $said = Get-PimInvardiaRefusalText -Code @((Get-PimInvardiaAnswerField $Body 'reason')); if ($said) { $words = [pscustomobject]@{ reason = $said } }
+    $r = Get-InvardiaPullReason -Status $Status -Body $words -ErrorText $ErrorText
     # PIM's own hint for a refused key: where PIM keeps it.
-    if ($Status -eq 401) { $r = "$r (PIM: the Container Apps secret PIM_UPLINK_KEY, or the key the install-key job claimed)" }
+    if ($Status -eq 401) { $r = "$r (PIM: the install key in the settings store -- registered under Settings > Licence, or claimed by the install-key job)" }
     $r
 }
 function Invoke-PimInvardiaManifestPull {
@@ -68,7 +103,8 @@ function Invoke-PimInvardiaManifestPull {
           [AllowEmptyString()][AllowNull()][string]$RunningVersion = '',
           # SEC-LANE-OFFER-1 (agreed with Invardia 2026-12-19): the customer has switched updates off -> `featureUpdatesOff: true` in the
           # body (never sent as false). Invardia then answers with the newest release on the ring that is signed as a security release and
-          # newer than runningVersion, or the signed step back from one; nothing for it = 204 (UPDATE-1.6 (g)). Test-PimFeatureUpdatesOffLive.
+          # newer than runningVersion, or the signed step back from one; nothing for it = 204 (UPDATE-1.6 (g)). Test-PimFeatureUpdatesOffTold.
+          # Never sent without a readable runningVersion: Invardia refuses that (422), and the install would get nothing at all.
           [bool]$FeatureUpdatesOff = $false)
     # UPD-RETRY (2026-11-03) + UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04): a 503 / 429 waits Retry-After (30 s when
     # missing) and asks again, 3 attempts in all; a Retry-After above 120 s gives up THIS check at once. No answer (0) and a
@@ -80,13 +116,14 @@ function Invoke-PimInvardiaManifestPull {
     $__pimPullInner = $Http
     $__pimPullLast = @{ ans = $null }
     $__pimPullRun = ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion
-    $__pimPullOff = $FeatureUpdatesOff
+    $__pimPullOff = [bool]($FeatureUpdatesOff -and $__pimPullRun)
     $__pimPullSeam = { param($m, $u, $b, $h)
         if (($__pimPullRun -or $__pimPullOff) -and $b -is [System.Collections.IDictionary]) { $b2 = [ordered]@{}; foreach ($k in $b.Keys) { $b2[$k] = $b[$k] }; if ($__pimPullRun) { $b2['runningVersion'] = $__pimPullRun }; if ($__pimPullOff) { $b2['featureUpdatesOff'] = $true }; $b = $b2 }
         $a = & $__pimPullInner $m $u $b $h; $__pimPullLast.ans = $a; $a }
     $rr = Invoke-PimInvardiaRetry -Retry $Retry -RetryNoAnswer $true -Sleep $Sleep -What 'the manifest pull' -Call {
         $__pimPullLast.ans = $null
         $pp = Invoke-InvardiaManifestPull -Product $script:PimInvardiaProduct -Http $__pimPullSeam -BaseUrl $BaseUrl -InstallKey $InstallKey -LicenceText $LicenceText -Kind $Kind -Ring $Ring -InstallId $InstallId
+        if ([int]$pp.status -notin 0, 200, 204, 401) { $pp.reason = Get-PimInvardiaPullReason -Status ([int]$pp.status) -Body $pp.body }
         $pp['retryAfter'] = $(if ($__pimPullLast.ans) { "$(Get-PimInvardiaAnswerField $__pimPullLast.ans 'retryAfter')" } else { '' })
         $pp
     }
@@ -321,11 +358,28 @@ function Invoke-PimInvardiaHeadHttp {
     }
 }
 
-function Test-PimFeatureUpdatesOffLive {
-    <# PURE. LITERAL. SEC-LANE-OFFER-1: may the pull tell Invardia that updates are switched off here (featureUpdatesOff)? NO until 3.1.103:
-       with the field Invardia answers 204 when no security release waits (UPDATE-1.6 (g)), and this run, an update that had begun and the
-       on-premises worker must first know that answer. Until then the pull asks as always, and the switch decides on what is offered. #>
-    return $false
+function Test-PimFeatureUpdatesOffTold {
+    <# PURE. SEC-LANE-OFFER-2 (UPDATE-1.6 (g)): does THIS update call tell Invardia that updates are switched off here (featureUpdatesOff)?
+       The field goes with every update call while the switch is off and is left out while it is on: Invardia knows a change from the first
+       call after it. It only says what is so; what may be installed is decided here as before (Get-PimUpdateSwitchDecision).
+       Yes only when the switch was READ and is stored off (-State, Get-PimUpdateSwitchState), and the version that runs is known. No when an
+       update to another version has begun here (-BegunVersion; on the on-premises worker: the version the installation itself runs): that one
+       is finished, and with the field Invardia would not offer it. No for the owner's forced update (-Forced). #>
+    param([AllowNull()][object]$State, [AllowEmptyString()][AllowNull()][string]$RunningVersion = '', [AllowEmptyString()][AllowNull()][string]$BegunVersion = '', [bool]$Forced = $false)
+    if ($Forced -or $null -eq $State -or -not $State.read -or -not @($State.off | Where-Object { "$_".Trim() }).Count) { return $false }
+    if (-not (ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion)) { return $false }
+    $code = { param($v) if ("$v".Trim() -match '^[vV]?(\d+\.\d+\.\d+)(\.\d+)?$') { $Matches[1] } else { '' } }
+    $bg = & $code $BegunVersion
+    return [bool](-not $bg -or $bg -ceq (& $code $RunningVersion))
+}
+function Set-PimInvardiaNothingWhileOff {
+    <# SEC-LANE-OFFER-2: Invardia's 204 to an install that said its updates are switched off = no security release waits. The target is then
+       the version that RUNS, so the run goes on to its checks and its converge steps exactly as on a night with nothing new. -Result is the
+       pull's own answer (changed and returned). #>
+    param([Parameter(Mandatory)][hashtable]$Result, [Parameter(Mandatory)][string]$RunningVersion)
+    $Result.ok = $true; $Result.served = $true; $Result.version = $RunningVersion.Trim(); $Result['nothingWhileOff'] = $true
+    $Result.reason = 'updates are switched off at this installation, and Invardia has no security release waiting for it'
+    return $Result
 }
 function Invoke-PimInvardiaUpdateHead {
     <#
@@ -343,7 +397,9 @@ function Invoke-PimInvardiaUpdateHead {
           [bool]$Retry = $false, [scriptblock]$Sleep,
           # IMAGE-PATCH-FOR-RUNNING-CODE-1: the running code version -> body `runningVersion` (Pro AND Community; PIM reads only
           # /head, so its first ask starts Invardia's making of the patch manifest). Unknown / malformed = left out.
-          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '')
+          [AllowEmptyString()][AllowNull()][string]$RunningVersion = '',
+          # SEC-LANE-OFFER-2: updates switched off here -> body `featureUpdatesOff: true`, only beside a readable runningVersion
+          [bool]$FeatureUpdatesOff = $false)
     # COMMUNITY-CLAIM-ON-YES (Invardia 2026-11-11): -Kind community = a Community install with its key -- NO licence is needed
     # or sent; Invardia answers the "Update now" mark the same way. Kind code (Pro) is unchanged: no licence = no call.
     $community = ("$Kind" -eq 'community')
@@ -360,7 +416,7 @@ function Invoke-PimInvardiaUpdateHead {
             elseif ($Ring -lt 0) { [ordered]@{ kind = $Kind; licence = "$LicenceText" } }
             else { [ordered]@{ kind = $Kind; licence = "$LicenceText"; ring = $Ring } }
     $hRun = ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion
-    if ($hRun) { $body['runningVersion'] = $hRun }
+    if ($hRun) { $body['runningVersion'] = $hRun; if ($FeatureUpdatesOff) { $body['featureUpdatesOff'] = $true } }
     $rr = Invoke-PimInvardiaRetry -Retry $Retry -Sleep $Sleep -What 'the update head check' -Call {
         $r = $null
         try {
@@ -402,7 +458,8 @@ function Resolve-PimInvardiaRingAuthority {
           [AllowEmptyString()][AllowNull()][string]$RunningVersion = '',
           # RING-AUTHORITY-1 4(c) (REVIEW-3182-MINORS A1, 3.1.88): the caller's licence READ failed (the store answered with an
           # error -- not "no licence stored"). Doubt = nothing changes: no Invardia call, NO own ring, nothing pulled this run.
-          [AllowEmptyString()][AllowNull()][string]$LicenceReadError = '')
+          [AllowEmptyString()][AllowNull()][string]$LicenceReadError = '',
+          [bool]$FeatureUpdatesOff = $false)   # SEC-LANE-OFFER-2 (Invoke-PimInvardiaUpdateHead)
     $own = -1; if (-not [int]::TryParse("$OwnRing".Trim(), [ref]$own) -or $own -lt 0 -or $own -gt 3) { $own = -1 }
     $res = @{ ring = ''; ringSource = ''; head = $null; refused = $false; malformed = $false; busy = $false; unread = $false; calls = 0; line = '' }
     if ("$LicenceReadError".Trim()) {
@@ -412,7 +469,7 @@ function Resolve-PimInvardiaRingAuthority {
         return $res
     }
     $ownTxt = $(if ($own -ge 0) { "its own ring $own" } else { "its own ring (none set: PIM_UPDATE_RING '$OwnRing')" })
-    $common = @{ Http = $Http; BaseUrl = $BaseUrl; InstallKey = $InstallKey; LicenceText = $LicenceText; InstallId = $InstallId; Kind = 'code'; Sleep = $Sleep; RunningVersion = $RunningVersion }
+    $common = @{ Http = $Http; BaseUrl = $BaseUrl; InstallKey = $InstallKey; LicenceText = $LicenceText; InstallId = $InstallId; Kind = 'code'; Sleep = $Sleep; RunningVersion = $RunningVersion; FeatureUpdatesOff = $FeatureUpdatesOff }
     $h = Invoke-PimInvardiaUpdateHead @common -Ring -1 -Retry $Retry
     $res.head = $h; $res.busy = [bool]$h.busy
     $st = [int]$h.status
@@ -603,20 +660,95 @@ function ConvertTo-PimInvardiaLicenceText {
 }
 
 function Resolve-PimInvardiaInstallKey {
-    <# The install key: the Container Apps secret PIM_UPLINK_KEY wins; else the claimed one in pim.Settings. '' = none.
+    <# The install key, from pim.Settings 'InvardiaInstallKey' only (DATA-PIM-011; claimed, registered by a person, or copied
+       once from the Container Apps secret PIM_UPLINK_KEY by Copy-PimInstallKeyFromEnvironment). '' = none.
        COMMUNITY-CLAIM-ON-YES: a Community install whose choice 'Connect this install to Invardia' is OFF (pim.Settings
        'InvardiaConnect' { connect = false }) keeps a key it claimed earlier but does not USE it: '' here, so the heartbeat,
        the update track, Update now and every other Invardia call stay anonymous / off. Only that explicit 'no' counts (a
-       Pro install never has the record). #>
+       Pro install never has the record), and not for the key that was delivered as the install's own secret: that one always
+       counted, whatever the choice says, and still does (pim.Settings 'InvardiaInstallKeySource' names it by its hash). #>
     param([scriptblock]$GetSetting)
-    $k = "$env:PIM_UPLINK_KEY".Trim()
-    if ($k) { return $k }
+    $k = ''
     if ($GetSetting) {
-        if ((Get-PimCommunityConnectChoice -GetSetting $GetSetting) -eq 'no') { return '' }
         try { $k = "$(& $GetSetting 'InvardiaInstallKey')".Trim() } catch { $k = '' }
+        if ($k -and (Get-PimCommunityConnectChoice -GetSetting $GetSetting) -eq 'no' -and -not (Test-PimInstallKeyDelivered -Key $k -GetSetting $GetSetting)) { return '' }
     }
     if ($k -match '^inv-[A-Za-z0-9_-]{20,100}$') { return $k }
     return ''
+}
+
+# ---- DATA-PIM-011: the install key lives in SQL; a key that only the environment holds is copied ONCE ---------------------
+function Get-PimInstallKeySourceSettingName { <# PURE. LITERAL. The pim.Settings row that says the key was copied: { source; keyHash; atUtc } -- never the key. #> return 'InvardiaInstallKeySource' }
+function Get-PimInstallKeyHash { <# PURE. A short name for one key (the first 16 hex characters of its SHA-256): tells two keys apart, never gives one back. #> param([AllowEmptyString()][string]$Key)
+    $sha = [Security.Cryptography.SHA256]::Create(); try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$Key"))).Replace('-', '').ToLowerInvariant().Substring(0, 16)) } finally { $sha.Dispose() } }
+
+function Get-PimInstallKeySource {
+    <# The recorded copy -> @{ source; keyHash } or $null (none). THROWS when the store cannot be read. #>
+    param([Parameter(Mandatory)][scriptblock]$GetSetting)
+    $v = & $GetSetting (Get-PimInstallKeySourceSettingName)
+    if ($v -is [string]) { if (-not $v.Trim().StartsWith('{')) { return $null }; try { $v = $v | ConvertFrom-Json } catch { return $null } }
+    if ($null -eq $v) { return $null }
+    $src = $(if ($v -is [System.Collections.IDictionary]) { $v['source'] } else { $v.source }); $h = $(if ($v -is [System.Collections.IDictionary]) { $v['keyHash'] } else { $v.keyHash })
+    if ("$src" -ne 'environment') { return $null }
+    return @{ source = 'environment'; keyHash = "$h" }
+}
+
+function Test-PimInstallKeyDelivered {
+    <# Is -Key the one that was delivered as this install's own secret (copied from the environment)? Never throws; unknown = no. #>
+    param([AllowEmptyString()][string]$Key, [scriptblock]$GetSetting)
+    try { $s = Get-PimInstallKeySource -GetSetting $GetSetting; return [bool]($s -and "$Key" -and "$($s.keyHash)" -ceq (Get-PimInstallKeyHash -Key $Key)) } catch { return $false }
+}
+
+function Test-PimInstallKeyCopyPending {
+    <#
+      $true while this process's environment still holds a key that is not recorded as copied (or that cannot be known). The
+      claim cycles ask first: an install that HAS a key never claims a second one because its copy has not worked yet.
+    #>
+    param([scriptblock]$GetSetting)
+    if (-not (Get-PimInstallKeyFromEnvironment)) { return $false }
+    if (-not $GetSetting) { return $true }
+    try { return ($null -eq (Get-PimInstallKeySource -GetSetting $GetSetting)) } catch { return $true }
+}
+
+function Get-PimInstallKeyFromEnvironment { <# THE ONE environment read of the install key, for the copy and nothing else. Its value is never written to a line, an audit row or a message. #> return "$env:PIM_UPLINK_KEY".Trim() }
+
+function Copy-PimInstallKeyFromEnvironment {
+    <#
+      Copy the install key this process's environment holds into pim.Settings 'InvardiaInstallKey', ONCE per install, before
+      anything reads the key (the engine and PIM Manager at start, the updater before its first Invardia call). The secret won
+      over a stored key until now, so it replaces a different stored one. Written, read back, audited ('setting.env-import',
+      never the value), then recorded in 'InvardiaInstallKeySource' -- from then on the stored key decides and the environment
+      is not looked at again. Never throws. -> @{ state; line }:
+        none      the environment holds no key          done     copied earlier
+        copied    copied (or already equal) now         unusable not an Invardia key: not copied, nothing is claimed over it
+        failed    the store did not take it; the next start or run tries again
+      Seams: -GetSetting { param($n) }, -SetSetting { param($n, $v) }, -Audit { param($after) }.
+    #>
+    param([string]$ConnectionString = '', [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null, [scriptblock]$Audit = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $ikEnv = Get-PimInstallKeyFromEnvironment
+    if (-not $ikEnv) { return @{ state = 'none'; line = '' } }
+    $ikCs = $ConnectionString
+    if (-not $GetSetting) { $GetSetting = { param($n) Get-PimSqlSetting -ConnectionString $ikCs -Name $n } }
+    if (-not $SetSetting) { $SetSetting = { param($n, $v) Set-PimSqlSetting -ConnectionString $ikCs -Name $n -Value $v } }
+    if (-not $Audit) { $Audit = { param($after) Write-PimSqlAuditEvent -ConnectionString $ikCs -Actor 'system:install-key' -ActorSource 'env-import' -Action 'setting.env-import' -Target 'InvardiaInstallKey' -Before $null -After $after } }
+    try {
+        if ($null -ne (Get-PimInstallKeySource -GetSetting $GetSetting)) { return @{ state = 'done'; line = '' } }
+        if ($ikEnv -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { return @{ state = 'unusable'; line = 'install key: the secret of this job or app is not an Invardia install key -- not copied; register the key from the customer portal (Settings > Licence)' } }
+        $ikCur = "$(& $GetSetting 'InvardiaInstallKey')".Trim()
+        $ikHad = [bool]$ikCur; $ikSame = ($ikCur -ceq $ikEnv)
+        if (-not $ikSame) {
+            [void](& $SetSetting 'InvardiaInstallKey' $ikEnv)
+            if ("$(& $GetSetting 'InvardiaInstallKey')".Trim() -cne $ikEnv) { return @{ state = 'failed'; line = 'install key: copied to the store, but it did not read back equal -- tried again next time' } }
+        }
+        [void](& $Audit ([ordered]@{ env = 'PIM_UPLINK_KEY'; replacedStoredKey = ($ikHad -and -not $ikSame); alreadyEqual = $ikSame; rule = 'one-time copy: settings live in the database (the value is not recorded)' }))
+        [void](& $SetSetting (Get-PimInstallKeySourceSettingName) ([pscustomobject][ordered]@{ source = 'environment'; keyHash = (Get-PimInstallKeyHash -Key $ikEnv); atUtc = $NowUtc.ToUniversalTime().ToString('o') }))
+        if ($null -eq (Get-PimInstallKeySource -GetSetting $GetSetting)) { return @{ state = 'failed'; line = 'install key: the copy could not be recorded -- tried again next time' } }
+        return @{ state = 'copied'; line = "install key: $(if ($ikSame) { 'the store already holds the key of this environment' } else { 'copied from the environment into the store' }), read back equal, audited -- the stored key decides from now on" }
+    } catch {
+        # the message of a store error, never the value
+        $ikErr = ((("$($_.Exception.Message)") -split "`n")[0]).Replace($ikEnv, '***')
+        return @{ state = 'failed'; line = "install key: not copied into the store ($ikErr) -- tried again next time" }
+    }
 }
 
 # ---- COMMUNITY-CLAIM-ON-YES (owner decisions 2026-11-11, framework PRO-COMMUNITY-SAME) ------------------------------------
@@ -700,6 +832,24 @@ function Invoke-PimCommunityConnectHttp {
     }
 }
 
+function New-PimInstallKeyWhoFields {
+    <#
+      PURE. INSTALL-KEY-WHO-1: the optional fields of an install-key claim that say which installation asks, for Invardia's own staff:
+      installId (this install's lasting id), subscriptionId + resourceGroup (from -HostId, the Azure path of the engine job). A value
+      that is missing or malformed is left out. A Community claim passes no -HostId: installId only. Returns an ordered map, empty = nothing to add.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$InstallId = '', [AllowNull()][AllowEmptyString()][string]$HostId = '')
+    $guid = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    $o = [ordered]@{}
+    $i = "$InstallId".Trim().ToLowerInvariant(); if ($i -match $guid) { $o['installId'] = $i }
+    if ("$HostId".Trim().Trim('"') -match '(?i)^/subscriptions/([^/]+)/resourceGroups/([^/]+)(/|$)') {
+        $s = $Matches[1].ToLowerInvariant(); $g = $Matches[2]
+        if ($s -match $guid) { $o['subscriptionId'] = $s }
+        if ($g -match '^[A-Za-z0-9._()-]{1,90}$' -and -not $g.EndsWith('.')) { $o['resourceGroup'] = $g }
+    }
+    return $o
+}
+
 function Invoke-PimCommunityInstallKeyClaim {
     <#
       One Community claim decision, every seam injected; NEVER throws, never fails an install. Returns @{ action; message }:
@@ -708,7 +858,8 @@ function Invoke-PimCommunityInstallKeyClaim {
         the real tenant id is not known          -> none
         a refusal / keyExists recorded AFTER the latest yes -> none (asked again only when the user says yes again)
         POST <base>/api/install-keys/claim { product = 'pim-manager'; tenantId; edition = 'community' } -- NO licence
-             header X-Invardia-Install-Id (when the install has its lasting id; never in the body)
+             header X-Invardia-Install-Id (when the install has its lasting id), and the same id as installId in the body;
+             a 400 / 422 is asked once more without it (INSTALL-KEY-WHO-1). No subscription and no resource group.
           201 / 200 + { key = inv-... }          -> stored as 'InvardiaInstallKey' (where Pro keeps it), 'claimed'
           409 tenantKnown                        -> 'refused': the tenant belongs to a company with a licence -- "claim with
                                                     your licence" (Settings > Licence); NOT retried
@@ -732,6 +883,7 @@ function Invoke-PimCommunityInstallKeyClaim {
         $now = $NowUtc.ToUniversalTime()
         $save = { param($a, $m) try { & $SetSetting 'CommunityConnectState' ([pscustomobject][ordered]@{ action = $a; message = $m; atUtc = $now.ToString('o') }) } catch { }; @{ action = $a; message = $m } }
         if (Resolve-PimInvardiaInstallKey -GetSetting $GetSetting) { return @{ action = 'none'; message = 'this install has its install key' } }
+        if (Test-PimInstallKeyCopyPending -GetSetting $GetSetting) { return @{ action = 'none'; message = 'this install has its install key; it is not copied into the store yet -- no new one is claimed' } }
         if ((Get-PimCommunityConnectChoice -GetSetting $GetSetting) -ne 'yes') { return @{ action = 'none'; message = 'not connected to Invardia (the choice is no, or not made) -- anonymous, nothing is sent' } }
         if ("$TenantId" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ action = 'none'; message = 'the real tenant id is not known -- nothing is sent' } }
         $prev = $null; try { $prev = & $GetSetting 'CommunityConnectState' } catch { $prev = $null }
@@ -744,13 +896,18 @@ function Invoke-PimCommunityInstallKeyClaim {
         }
         $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim().TrimEnd('/') } else { $script:PimInvardiaDefaultBase }
         if ($base -notmatch '^(?i)https://') { return (& $save 'failed' 'the Invardia address is not https -- nothing is sent') }
-        $body = [ordered]@{ product = $script:PimInvardiaProduct; tenantId = "$TenantId".ToLowerInvariant(); edition = 'community' }
         $h = @{}
         $iid = "$InstallId".Trim().ToLowerInvariant()
         if ($iid -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $h['X-Invardia-Install-Id'] = $iid }
         $ccRoute = "$base$(Get-PimCommunityClaimRoute)"
-        $r = (Invoke-PimInvardiaRetry -Retry $Retry -Sleep $Sleep -What 'the Community install-key claim' -Call { & $Http 'POST' $ccRoute $body $h }).answer
-        $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
+        $ccWho = New-PimInstallKeyWhoFields -InstallId $iid
+        foreach ($ccWith in $true, $false) {
+            $ccBody = [ordered]@{ product = $script:PimInvardiaProduct; tenantId = "$TenantId".ToLowerInvariant(); edition = 'community' }
+            if ($ccWith) { foreach ($k in $ccWho.Keys) { $ccBody[$k] = $ccWho[$k] } }
+            $r = (Invoke-PimInvardiaRetry -Retry $Retry -Sleep $Sleep -What 'the Community install-key claim' -Call { & $Http 'POST' $ccRoute $ccBody $h }).answer
+            $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
+            if (-not $ccWho.Count -or $st -notin 400, 422) { break }   # the request itself was refused: once more without the optional field
+        }
         if (($st -eq 201 -or $st -eq 200) -and "$($r.body.key)" -match '^inv-[A-Za-z0-9_-]{20,100}$') {
             & $SetSetting 'InvardiaInstallKey' "$($r.body.key)"
             try { $eid = "$($r.body.environmentId)".Trim().ToLowerInvariant(); if ($eid -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { & $SetSetting 'InvardiaEnvironmentId' $eid } } catch { }
@@ -770,7 +927,7 @@ function Invoke-PimCommunityInstallKeyClaim {
             return (& $save 'anonymous' "Invardia does not take Community connections yet -- this install stays anonymous for now and connects by itself once Invardia does (asked again every 6 hours)")
         }
         if ($st -eq 409 -or $st -eq 403) {
-            $why = "$($r.body.error)$(if ("$($r.body.reason)") { " $($r.body.reason)" })".Trim()
+            $why = Get-PimInvardiaRefusalText -Code @($r.body.reason, $code)
             return (& $save 'refused' "Invardia refused the Community connection$(if ($why) { " ($why)" }) -- this install stays anonymous; switch 'Connect this install to Invardia' off and on in Settings > Licence to ask again")
         }
         $err = ((("$($r.error)") -split "`n")[0])
@@ -858,25 +1015,36 @@ function Invoke-PimInstallKeyClaimCycle {
       One claim decision with every seam injected. Returns @{ action = none|claimed|refused|failed; message }.
         a key already here (secret or claimed)  -> none
         no Pro licence for this tenant           -> none (Invardia would refuse; nothing is sent)
-        201 -> the key is stored ('InvardiaInstallKey'); 409 keyExists -> 'refused', NOT retried by itself until the
-        licence changes (a reset at Invardia, then a new licence or 'Claim again' in Settings > Licence clears it);
-        403 -> 'refused' with Invardia's reason, retried only after the licence changes; anything else -> retried next run.
+        201 -> the key is stored ('InvardiaInstallKey'); 409 / 403 -> 'refused' with Invardia's reason and its code
+        (key-exists | other-company | licence); anything else -> 'failed'.
+      KEY-REFUSED-VISIBLE-1: every run of the job (every 6 h) asks again, also after a refusal and with the same licence, so a
+      key Invardia has released is fetched without anybody doing anything here. Invardia decides each time. A try that got no
+      answer keeps the refusal on record: the Dashboard goes on saying why (Get-PimInstallKeyNotice).
+      INSTALL-KEY-WHO-1: the claim also carries installId, subscriptionId and resourceGroup where they are known (-InstallId, -HostId;
+      New-PimInstallKeyWhoFields). They never decide anything: a 400 / 422 is asked once more without them.
     #>
     param([Parameter(Mandatory)][scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$GetSetting, [Parameter(Mandatory)][scriptblock]$SetSetting,
           [string]$LicenceText = '', [bool]$ProHere = $false, [string]$TenantId = '', [string]$BaseUrl = '', [datetime]$NowUtc = [datetime]::UtcNow,
+          [AllowNull()][AllowEmptyString()][string]$InstallId = '', [AllowNull()][AllowEmptyString()][string]$HostId = '',
           # UPDATE-RETRY-AFTER-1 (framework scope 2026-12-04: the install-key claim too): 503 / 429 wait Retry-After, 3 attempts
           [bool]$Retry = $true, [scriptblock]$Sleep)
-    $save = { param($a, $m, $licHash) & $SetSetting 'InstallKeyClaimState' ([pscustomobject][ordered]@{ action = $a; message = $m; atUtc = $NowUtc.ToUniversalTime().ToString('o'); licenceHash = $licHash }) ; @{ action = $a; message = $m } }
+    $save = { param($a, $m, $licHash, $why = '') & $SetSetting 'InstallKeyClaimState' ([pscustomobject][ordered]@{ action = $a; message = $m; atUtc = $NowUtc.ToUniversalTime().ToString('o'); licenceHash = $licHash; code = $why }) ; @{ action = $a; message = $m } }
     if (Resolve-PimInvardiaInstallKey -GetSetting $GetSetting) { return @{ action = 'none'; message = 'this install has its install key' } }
+    if (Test-PimInstallKeyCopyPending -GetSetting $GetSetting) { return @{ action = 'none'; message = 'this install has its install key; it is not copied into the store yet -- no new one is claimed' } }
     if (-not $ProHere -or -not "$LicenceText".Trim()) { return @{ action = 'none'; message = 'no Pro licence for this tenant -- an install key is claimed with one' } }
     if ("$TenantId" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ action = 'none'; message = 'the real tenant id is not known' } }
     $lh = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("$LicenceText"))).Replace('-', '').ToLowerInvariant()
     $prev = & $GetSetting 'InstallKeyClaimState'
-    if ($prev -and "$($prev.action)" -eq 'refused' -and "$($prev.licenceHash)" -eq $lh) { return @{ action = 'none'; message = "not asked again: $($prev.message)" } }
+    $stillRefused = [bool]($prev -and "$($prev.action)" -eq 'refused' -and "$($prev.licenceHash)" -eq $lh)
     $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim().TrimEnd('/') } else { $script:PimInvardiaDefaultBase }
-    $claimBody = @{ product = $script:PimInvardiaProduct; tenantId = "$TenantId".ToLowerInvariant(); licence = "$LicenceText" }
-    $r = (Invoke-PimInvardiaRetry -Retry $Retry -Sleep $Sleep -What 'the install-key claim' -Call { & $Http 'POST' "$base/api/install-keys/claim" $claimBody @{} }).answer
-    $claimStatus = [int]$r.status
+    $claimWho = New-PimInstallKeyWhoFields -InstallId $InstallId -HostId $HostId
+    foreach ($claimWith in $true, $false) {
+        $claimBody = @{ product = $script:PimInvardiaProduct; tenantId = "$TenantId".ToLowerInvariant(); licence = "$LicenceText" }
+        if ($claimWith) { foreach ($k in $claimWho.Keys) { $claimBody[$k] = $claimWho[$k] } }
+        $r = (Invoke-PimInvardiaRetry -Retry $Retry -Sleep $Sleep -What 'the install-key claim' -Call { & $Http 'POST' "$base/api/install-keys/claim" $claimBody @{} }).answer
+        $claimStatus = [int]$r.status
+        if (-not $claimWho.Count -or $claimStatus -notin 400, 422) { break }   # the request itself was refused: once more without the optional fields
+    }
     if ($claimStatus -eq 201 -and "$($r.body.key)" -match '^inv-[A-Za-z0-9_-]{20,100}$') {
         & $SetSetting 'InvardiaInstallKey' "$($r.body.key)"
         # PIM 100.167 (lane G): Invardia's id of this environment, when the claim answer carries one (today it names the
@@ -888,12 +1056,38 @@ function Invoke-PimInstallKeyClaimCycle {
         return (& $save 'claimed' "install key claimed for environment $($r.body.environment)" $lh)
     }
     if ($claimStatus -eq 409) {
-        $m = if ("$($r.body.error)" -eq 'tenantBelongsToAnotherCompany') { 'Invardia has this tenant under another company -- contact Invardia support' }
-             else { 'this environment already has an install key at Invardia (another install, or a lost key) -- reset it in the Invardia portal (Remote support) or ask Invardia, then claim again' }
-        return (& $save 'refused' $m $lh)
+        if ("$($r.body.error)" -eq 'tenantBelongsToAnotherCompany') { return (& $save 'refused' 'Invardia has this tenant under another company -- contact Invardia support; PIM asks again every 6 hours' $lh 'other-company') }
+        return (& $save 'refused' 'this environment already has an install key at Invardia (another install, or a lost key) -- ask Invardia support to release it; PIM asks again every 6 hours' $lh 'key-exists')
     }
-    if ($claimStatus -eq 403) { return (& $save 'refused' "Invardia refused the licence ($($r.body.reason)) -- the claim needs a valid Invardia-issued Pro licence for this tenant" $lh) }
-    return (& $save 'failed' "the claim did not complete: $(Get-PimInvardiaPullReason -Status $claimStatus -Body $r.body -ErrorText "$($r.error)") -- retried next run" '')
+    if ($claimStatus -eq 403) { $why403 = Get-PimInvardiaRefusalText -Code @($r.body.reason); return (& $save 'refused' "Invardia refused the licence$(if ($why403) { " ($why403)" }) -- the claim needs a valid Invardia-issued Pro licence for this tenant" $lh 'licence') }
+    $failed = "the claim did not complete: $(Get-PimInvardiaPullReason -Status $claimStatus -Body $r.body -ErrorText "$($r.error)") -- retried next run"
+    if ($stillRefused) { return @{ action = 'failed'; message = $failed } }
+    return (& $save 'failed' $failed '')
+}
+
+function Get-PimInstallKeyNotice {
+    <#
+      PURE. KEY-REFUSED-VISIBLE-1: the Dashboard's line while a Pro installation has no install key: it gets no new versions, why,
+      and what to do. $null = nothing to say here: not Pro, a key is there, the customer switched the updates off, or this
+      installation takes its updates from a storage container. -ClaimState = pim.Settings 'InstallKeyClaimState', a record without
+      a code (written by an older version) is read by its message. Returns @{ id; sev; tab; text }: red when Invardia refused (a
+      person must act), amber while the key is only missing (PIM goes on asking).
+    #>
+    param([bool]$ProHere, [bool]$HasKey, [AllowNull()][object]$ClaimState = $null, [bool]$UpdatesOn = $true, [AllowEmptyString()][AllowNull()][string]$UpdateSource = '')
+    if (-not $ProHere -or $HasKey -or -not $UpdatesOn -or "$UpdateSource".Trim().ToLowerInvariant() -in @('pim-src', 'blob')) { return $null }
+    $st = $ClaimState; if ($st -is [string]) { try { $st = $st | ConvertFrom-Json } catch { $st = $null } }
+    if (-not $st -or "$($st.action)" -ne 'refused') {
+        return [ordered]@{ id = 'install-key-missing'; sev = 'amber'; tab = 'jobs'
+            text = 'This installation gets no new versions of PIM: it has no install key yet. PIM asks Invardia for one every 6 hours. If this line is still here tomorrow, open the job install-key on the Jobs page to see why, or contact Invardia support.' }
+    }
+    $code = "$($st.code)".Trim(); $msg = "$($st.message)"
+    if (-not $code) { $code = if ($msg -match 'under another company') { 'other-company' } elseif ($msg -match 'refused the licence') { 'licence' } else { 'key-exists' } }
+    $why = switch ($code) {
+        'other-company' { 'Invardia has this tenant registered under another company. Contact Invardia support.' }
+        'licence'       { 'Invardia did not accept the licence when PIM asked for the install key. Check the licence under Settings > Licence, or contact Invardia support.' }
+        default         { 'Invardia already has an install key for this tenant, from another or an earlier installation. Contact Invardia support and ask them to release it.' }
+    }
+    return [ordered]@{ id = 'install-key-refused'; sev = 'red'; tab = 'settings'; text = "This installation gets no new versions of PIM. $why PIM asks again every 6 hours, and updates continue when it has the key." }
 }
 
 function Invoke-PimInstallKeyJob {
@@ -913,14 +1107,18 @@ function Invoke-PimInstallKeyJob {
     $tid = ''; if (Get-Command Resolve-PimLicenseTenantId -ErrorAction SilentlyContinue) { try { $tid = "$(Resolve-PimLicenseTenantId)" } catch { } }
     $licText = ConvertTo-PimInvardiaLicenceText -Value $(try { & $get 'License' } catch { $null })
     $lic = $null; try { $lic = Get-PimLicense } catch { $lic = $null }
+    # COMMUNITY-TEXT-1: a licence that could not be read is not "no Pro licence": nothing is asked, neither the Pro nor the Community claim
+    if ($lic -and $lic.PSObject.Properties['Unread'] -and $lic.Unread) { return [pscustomobject]@{ ran = $false; whatIf = [bool]$WhatIf; detail = 'install-key: none -- the licence could not be read, so nothing was asked; tried again on the next run' } }
     $proHere = $false; if ($lic -and (Get-Command Test-PimLicenseIsProForTenant -ErrorAction SilentlyContinue)) { try { $proHere = [bool](Test-PimLicenseIsProForTenant -License $lic -TenantId $tid).pro } catch { } }
     $base = "$(& $get 'LicenceRequestBaseUrl')".Trim()
     $http = { param($m, $u, $b, $h) if ($WhatIf) { @{ status = 0; body = $null; error = 'what-if: not sent' } } else { Invoke-PimLicenceHttp -Method $m -Url $u -Body $b -Headers $h } }
-    $r = Invoke-PimInstallKeyClaimCycle -Http $http -GetSetting $get -SetSetting $set -LicenceText $licText -ProHere $proHere -TenantId $tid -BaseUrl $base -NowUtc $NowUtc
+    # INSTALL-KEY-WHO-1: read only, and never a reason not to ask
+    $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { try { $iid = Resolve-PimInvardiaInstallId -GetSetting $get } catch { $iid = '' } }
+    $hostId = "$($env:PIM_TickJobId)".Trim(); if (-not $hostId) { try { $hostId = "$(& $get 'SchedulerTickJobId')" } catch { $hostId = '' } }
+    $r = Invoke-PimInstallKeyClaimCycle -Http $http -GetSetting $get -SetSetting $set -LicenceText $licText -ProHere $proHere -TenantId $tid -BaseUrl $base -NowUtc $NowUtc -InstallId $iid -HostId $hostId
     # COMMUNITY-CLAIM-ON-YES: no Pro licence here -> the Community claim, ONLY when the user said yes (inert otherwise). A
     # route that is not live yet (404) is 'anonymous', asked again on this job's next run -- the claim switches on by itself.
     if (-not $proHere -and $r.action -eq 'none') {
-        $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { try { $iid = Resolve-PimInvardiaInstallId -GetSetting $get } catch { $iid = '' } }
         $chttp = { param($m, $u, $b, $h) if ($WhatIf) { @{ status = 0; body = $null; error = 'what-if: not sent' } } else { Invoke-PimCommunityConnectHttp -Method $m -Url $u -Body $b -Headers $h } }
         $c = Invoke-PimCommunityInstallKeyClaim -Http $chttp -GetSetting $get -SetSetting $set -TenantId $tid -InstallId $iid -BaseUrl $base -NowUtc $NowUtc
         if ($c.action -ne 'none') { $r = $c }
@@ -992,7 +1190,7 @@ function Invoke-PimInvardiaCommunityPull {
     $url = "$base/api/updates/$($script:PimInvardiaProduct)/community/$Ring"
     $cRun = ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion
     if ($cRun) { $url = "$url`?runningVersion=$([uri]::EscapeDataString($cRun))" }
-    if ($FeatureUpdatesOff) { $url = "$url$(if ($cRun) { '&' } else { '?' })featureUpdatesOff=true" }
+    if ($FeatureUpdatesOff -and $cRun) { $url = "$url&featureUpdatesOff=true" }   # never without runningVersion (422)
     $rr = Invoke-PimInvardiaRetry -Retry $Retry -RetryNoAnswer $true -Sleep $Sleep -What 'the Community pull' -Call {
         try { if ($Http) { & $Http $url } else { Invoke-PimInvardiaCommunityHttp -Url $url } }
         catch { @{ status = 0; body = $null; error = ((("$($_.Exception.Message)") -split "`n")[0]) } }
@@ -1103,6 +1301,7 @@ function Get-PimInvardiaCommunityTarget {
     $pRun = ConvertTo-PimInvardiaRunningVersion -Version $PatchRunningVersion
     $p = Invoke-PimInvardiaCommunityPull -Http $Http -BaseUrl $BaseUrl -Ring $ringN -Retry $Retry -Sleep $Sleep -RunningVersion $(if ($pRun) { $pRun } elseif ($FeatureUpdatesOff) { $RunningVersion } else { '' }) -FeatureUpdatesOff $FeatureUpdatesOff
     $res.busy = [bool]$p.busy
+    if ($p.status -eq 204 -and $FeatureUpdatesOff -and (ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion)) { return (Set-PimInvardiaNothingWhileOff -Result $res -RunningVersion $RunningVersion) }
     if ($p.status -eq 204) { $res.ok = $true; $res.served = $true; $res.reason = $p.reason; return $res }
     if ($p.status -ne 200) { $res.reason = $p.reason; return $res }
     $v = Test-PimInvardiaManifest -Response $p.body -TrustedKeys $TrustedKeys -Kind 'community' -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Ring $ringN
@@ -1182,7 +1381,7 @@ function Get-PimHybridWorkerUpdateTarget {
     $hwInst = "$(Get-PimInvardiaAnswerField $us 'runningVersion')".Trim()
     $hwStop = { param($v, $vm) (Get-PimUpdateSwitchDecision -State $hwSw -TargetVersion "$v" -RunningVersion $run -BegunVersion $hwInst -Lane (Get-PimUpdateManifestLane -Verified $vm -Version "$v")).stop }
     $a['FetchWhen'] = { param($v, $vm) -not (& $hwStop $v $vm) }
-    $a['FeatureUpdatesOff'] = [bool]((Test-PimFeatureUpdatesOffLive) -and $hwSw.read -and @($hwSw.off).Count)   # SEC-LANE-OFFER-1
+    $a['FeatureUpdatesOff'] = [bool](Test-PimFeatureUpdatesOffTold -State $hwSw -RunningVersion $run -BegunVersion $hwInst)   # SEC-LANE-OFFER-2
     $t = Get-PimInvardiaUpdateTarget @a
     if ($t.ok -and "$($t.version)" -and -not $t.ahead) {
         $hwD = Get-PimUpdateSwitchDecision -State $hwSw -TargetVersion "$($t.version)" -RunningVersion $run -BegunVersion $hwInst -Lane (Get-PimUpdateManifestLane -Verified $t.manifest -Version "$($t.version)")
@@ -1302,14 +1501,14 @@ function Get-PimInvardiaNoKeyOutcome {
     if ($claimAction -eq 'refused') {
         $res.outcome = 'attention'
         $res.reason  = "no install key: Invardia refused the claim ($claimMsg). Nothing moved, PIM keeps running its current version. " +
-                       'What to do: open Settings > Licence -- the install key status there says why and offers "Claim again" once it is fixed.'
+                       'What to do: contact Invardia support, or check the licence under Settings > Licence. PIM asks for the key again every 6 hours.'
         return $res
     }
     if ($age -ge $GraceHours) {
         $claimTxt = if ($claimAction) { " The last claim attempt: $claimAction -- $claimMsg." } else { ' No claim attempt is recorded yet (the install-key job needs the Pro licence for this tenant and the updates.invardia feature).' }
         $res.outcome = 'attention'
         $res.reason  = ("this install still has no install key $([int][math]::Floor($age)) h after it was installed (the engine normally claims it within about 5 minutes). " +
-                        "Nothing moved, PIM keeps running its current version.$claimTxt What to do: open Settings > Licence and check the install key status and that the Pro licence for this tenant is installed.")
+                        "Nothing moved, PIM keeps running its current version.$claimTxt What to do: check under Settings > Licence that the Pro licence for this tenant is installed, and open the job install-key on the Jobs page.")
         return $res
     }
     $res.reason = 'waiting for the install key (the engine claims it within about 5 minutes of install) -- the next scheduled update run proceeds once it is claimed'
@@ -1364,7 +1563,7 @@ function Get-PimInvardiaUpdateTarget {
               wave = ''; manifestVersion = ''; served = $false; busy = $false; imagePatch = $false; patchOf = ''; manifest = $null }
     # 100.69: noKey tells the job this is the "not claimed YET" case (Get-PimInvardiaNoKeyOutcome decides waiting / warning),
     # never a failed run. Nothing is sent to Invardia without a key.
-    if (-not "$InstallKey".Trim()) { $res.noKey = $true; $res.reason = 'this install has no install key (PIM_UPLINK_KEY, or claimed by the install-key job)'; return $res }
+    if (-not "$InstallKey".Trim()) { $res.noKey = $true; $res.reason = 'this install has no install key (registered under Settings > Licence, or claimed by the install-key job)'; return $res }
     if (-not "$LicenceText".Trim()) { $res.reason = 'no licence is installed -- Pro updates need the Invardia-issued Pro licence'; return $res }
     $ringN = -1
     if (-not [int]::TryParse("$Ring".Trim(), [ref]$ringN) -or $ringN -lt 0 -or $ringN -gt 3) {
@@ -1373,6 +1572,7 @@ function Get-PimInvardiaUpdateTarget {
     $pRun = ConvertTo-PimInvardiaRunningVersion -Version $PatchRunningVersion
     # SEC-LANE-OFFER-1: the security release is chosen against the version that runs, so it goes with the switch (the hybrid worker asks for no image patch)
     $p = Invoke-PimInvardiaManifestPull -Http $Http -BaseUrl $BaseUrl -InstallKey $InstallKey -LicenceText $LicenceText -Ring $ringN -InstallId $InstallId -Retry $Retry -Sleep $Sleep -RunningVersion $(if ($pRun) { $pRun } elseif ($FeatureUpdatesOff) { $RunningVersion } else { '' }) -FeatureUpdatesOff $FeatureUpdatesOff
+    if ($p.status -eq 204 -and $FeatureUpdatesOff -and (ConvertTo-PimInvardiaRunningVersion -Version $RunningVersion)) { return (Set-PimInvardiaNothingWhileOff -Result $res -RunningVersion $RunningVersion) }
     if ($p.status -eq 204) { $res.ok = $true; $res.served = $true; $res.reason = $p.reason; return $res }
     if ($p.status -ne 200) { $res.busy = [bool]$p.busy; $res.reason = $p.reason; return $res }
     $v = Test-PimInvardiaManifest -Response $p.body -TrustedKeys $TrustedKeys -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Ring $ringN

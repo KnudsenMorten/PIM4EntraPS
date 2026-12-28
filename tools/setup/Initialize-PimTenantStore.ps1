@@ -11,12 +11,12 @@
        **dbmanager** (create/drop ANY database on the server) "because Initialize-PimSqlDatabase
        connects to master" -- but this script never calls Initialize-PimSqlDatabase, and nothing
        in the engine does: the database already exists. A dbmanager membership an earlier run
-       granted is now DROPPED (least privilege is converged, not just granted).
+       granted stays (NO-RIGHT-TAKEN-1); a person removes it by hand.
     2. a contained user in the PIM database -- created WITH SID from the app id, TYPE = E (never
        FROM EXTERNAL PROVIDER) -- with db_datareader + db_datawriter + db_ddladmin: exactly the
        set Grant-PimMiSql gives the hosted engine and Manager identities, proven sufficient there
        (ddladmin covers the schema apply). It used to be **db_owner** (which also manages users,
-       permissions and can drop the database); a db_owner membership is now DROPPED. Read back.
+       permissions and can drop the database); a db_owner membership from then stays; a person removes it by hand. Read back.
     3. the pim schema (Rows / Settings / ChangeQueue) has to exist.
     4. (2026-09-20) the DEFAULT NAMING TEMPLATE is seeded into pim.Settings['NamingConventions'].
        Initialize-PimSqlStore does it as part of step 3, and ONLY for a store with no rows yet --
@@ -137,21 +137,16 @@ function Invoke-AsAdmin([string]$Db, [string]$Sql, [switch]$Row) {
 }
 
 # IMP-49 d: NO dbmanager. It let the engine identity create/drop ANY database on the server, for a code path
-# (Initialize-PimSqlDatabase) this script never takes. An earlier run's grant is taken back; nothing is created in master.
-Write-Host "[1] master: take back dbmanager if an earlier run granted it (nothing is created in master) ..." -ForegroundColor Yellow
-Invoke-AsAdmin 'master' @"
-IF EXISTS (SELECT 1 FROM sys.database_role_members rm
-           JOIN sys.database_principals r ON r.principal_id=rm.role_principal_id AND r.name='dbmanager'
-           JOIN sys.database_principals m ON m.principal_id=rm.member_principal_id AND m.name=N'$($DbUserName.Replace("'", "''"))')
-    ALTER ROLE dbmanager DROP MEMBER [$($DbUserName.Replace(']', ']]'))];
-"@
+# (Initialize-PimSqlDatabase) this script never takes. Nothing is created in master, and what an earlier run
+# gave there stays (NO-RIGHT-TAKEN-1, 3.1.118).
+Write-Host "[1] master: nothing is created or changed there." -ForegroundColor DarkGray
 
-Write-Host "[2] $Database : contained user (SID from app id) + $($engineRoles -join ' + ') -- db_owner taken back ..." -ForegroundColor Yellow
+Write-Host "[2] $Database : contained user (SID from app id) + $($engineRoles -join ' + ') ..." -ForegroundColor Yellow
 Invoke-AsAdmin $Database (Get-PimSqlContainedUserSql -DbUserName $DbUserName -AppId $ModernAppId -Roles $engineRoles -RevokeRoles $broadRoles)
 $grantBack = Invoke-AsAdmin $Database (Get-PimSqlContainedUserReadBackSql -DbUserName $DbUserName -AppId $ModernAppId -Roles @($engineRoles + $broadRoles)) -Row
 $grantVerdict = Test-PimSqlContainedUserReadBack -Row $grantBack -Roles $engineRoles -RevokeRoles $broadRoles -DbUserName $DbUserName
 if (-not $grantVerdict.ok) { Write-Host "RESULT: FAILED -- the database user did not converge: $($grantVerdict.problems -join '; ')" -ForegroundColor Red; exit 1 }
-Write-Host "    read back: $DbUserName = $($engineRoles -join ' + '), not db_owner" -ForegroundColor DarkGray
+Write-Host "    read back: $DbUserName = $($engineRoles -join ' + ')$(if (@($grantVerdict.extra).Count) { "; $(@($grantVerdict.extra) -join '; ')" })" -ForegroundColor DarkGray
 
 Write-Host "[3] pim schema, connecting AS the modern SPN (certificate) ..." -ForegroundColor Yellow
 $global:PIM_TenantId          = $TenantId

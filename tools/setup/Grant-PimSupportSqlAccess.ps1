@@ -25,7 +25,9 @@
        else troubleshoot): the database user from the Support app's client id when no user has that id (an existing
        user of the Support app is reused whatever its name), in pim_support_read only. Reads it back. A database owner
        role an earlier version gave is shown as a WARNING and left as found; it is never added.
-    6. ALWAYS, also after a failed step: removes the firewall rule it opened and reads that back. The server's
+    6. ALWAYS, also after a failed step: removes the firewall rule it opened and reads that back. Before that it writes
+       two lines to PIM Manager's own audit log: that the rule was opened, and that it is being closed (not in the
+       Invardia Support app's session; the run then says so). The server's
        administrator is never changed.
     7. Proof: in a Support session, a new database sign-in as the Support app. Otherwise it says "not checked" and
        why; the evidence is then the user and its role, read back.
@@ -94,6 +96,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-Rest.ps1')       # the ONE token client (framework 12.17)
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SqlStore.ps1')   # Resolve-PimSqlClientType (.NET SqlClient, no module)
 . (Join-Path $PSScriptRoot '_PimSignedIn.ps1')                        # the sign-in rule: the Support session, else the browser
+. (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SetupHostRule.ps1')   # setup's note of its own firewall rule + its two audit rows
 . (Join-Path $PSScriptRoot '_PimSupportSqlAccess.ps1')
 . (Join-Path $PSScriptRoot '..\..\engine\_shared\PIM-SupportJit.ps1')   # OPEN-01: the support access step (the read role, the consent)
 . (Join-Path $PSScriptRoot '_PimSupportSqlJob.ps1')                   # SQLADMIN-SUPPORT-NEVER-1: the installation's own database job (a Support session)

@@ -2,7 +2,7 @@
   "script": "Move-PimIdentities.ps1",
   "product": "pim",
   "title": "Move each PIM Manager app and job to its own identity",
-  "purpose": "Moves each PIM Manager app and job of one install from its current identity (system-assigned, or a shared user-assigned identity) to its own user-assigned identity id-pim-<role>, with the same rights, proven, and only then removes the old identity's copied rights.",
+  "purpose": "Moves each PIM Manager app and job of one install from its current identity (system-assigned, or a shared user-assigned identity) to its own user-assigned identity id-pim-<role>, with the same rights, proven. The old identity keeps its rights unless you ask for -RemoveOld.",
   "whenToRun": "Once per install for the identity naming standard (one user-assigned identity per role, named id-pim-<role>). First without -Apply (the plan, read-only), then -Apply -Role <role> one role at a time. A role whose proof is still pending (a job that has not run since the switch) is finished by running the same command again after that run.",
   "standalone": false,
   "sourcePath": "tools/setup/Move-PimIdentities.ps1",
@@ -11,7 +11,7 @@
       "kind": "other",
       "name": "The Invardia Support app's session in this window (PIM's REST context) with AppRoleAssignment.ReadWrite.All, RoleManagement.ReadWrite.Directory and GroupMember.ReadWrite.All",
       "scope": "the tenant of the install",
-      "why": "Reads the old identity's application permission grants, PIM group memberships and directory role assignments, and gives the same to the new identity; removes them from the old one after the proof."
+      "why": "Reads the old identity's application permission grants, PIM group memberships and directory role assignments, and gives the same to the new identity; removes them from the old one only with -RemoveOld, after the proof."
     },
     {
       "kind": "azureRbac",
@@ -134,7 +134,7 @@
     {
       "target": "Microsoft Entra ID and Azure",
       "action": "remove",
-      "object": "ONLY after the proof: the old identity's copied rights (application permissions, PIM group memberships, directory roles, Azure role assignments, access policies); a shared user-assigned identity is detached from the app and keeps its rights while anything else uses it; a system-assigned identity stays enabled",
+      "object": "ONLY with -RemoveOld, and only after the proof: the old identity's copied rights (application permissions, PIM group memberships, directory roles, Azure role assignments, access policies); a shared user-assigned identity is detached from the app and keeps its rights while anything else uses it; a system-assigned identity stays enabled",
       "scope": "the old identity",
       "why": "One identity per role; no right left on the identity that no longer runs the role.",
       "undo": "Each removal has its exact re-grant command in the run record."
@@ -199,13 +199,25 @@
       "name": "NoCleanup",
       "required": false,
       "default": false,
-      "help": "Stop after the proof; the old rights stay."
+      "help": "The default since 3.1.118, kept so that older commands still run: stop after the proof; the old rights stay."
+    },
+    {
+      "name": "RemoveOld",
+      "required": false,
+      "default": false,
+      "help": "After the proof, also remove the old identity's copied rights. Without it the old rights stay, and the script says so."
     },
     {
       "name": "NeedOnly",
       "required": false,
       "default": null,
-      "help": "From a SHARED identity copy only the rights the role needs (the product's rights map per role); every right left behind is listed as not copied. The SQL admin group goes only to the database job. A shared identity nothing uses any more loses all its rights at its last clean-up."
+      "help": "Copy only the rights the role needs. Every right left behind is listed as not copied. The SQL admin group is never copied to a role other than the database job."
+    },
+    {
+      "name": "CopyAll",
+      "required": false,
+      "default": null,
+      "help": "The default, kept so that older commands still run: copy every right the old identity holds. User Access Administrator and Owner go only to the engine, and nothing wider than the resource group of the installation is copied."
     },
     {
       "name": "LogDir",

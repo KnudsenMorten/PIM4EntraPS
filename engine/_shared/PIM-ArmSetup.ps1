@@ -54,6 +54,13 @@ $script:PimSetupApi = @{
 $script:PimSetupGraph = 'https://graph.microsoft.com/beta'
 $global:PimSetupApiPins = $script:PimSetupApi
 
+# DATA-PIM-008 (a): the deploy identity's Key Vault certificate (non-exportable key, assertion signed by Key Vault).
+$pimKvCertLib = Join-Path $PSScriptRoot 'PIM-KeyVaultCert.ps1'
+if (-not (Get-Command Get-PimClientKvCertToken -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $pimKvCertLib)) { . $pimKvCertLib }
+# SETUP-GAVE-IT-1: setup's note of its own firewall rule 'AllowSetupHost' and the two audit rows (left out of a published one-file script).
+$pimHostRuleLib = Join-Path $PSScriptRoot 'PIM-SetupHostRule.ps1'
+if (Test-Path -LiteralPath $pimHostRuleLib) { . $pimHostRuleLib }
+
 function Get-PimSetupApiVersion {
     param([Parameter(Mandatory)][string]$Kind)
     # A caller's CHILD script (`& .\Set-PimSqlNetworkAccess.ps1`) sees these functions but not this file's script scope: the pins are mirrored to global.
@@ -130,14 +137,32 @@ function Get-PimSupportRestSession {
     return @{ appId = "$($s.AppId)".Trim(); secret = $plain; tenantId = "$($s.TenantId)".Trim().ToLowerInvariant() }
 }
 
+function Test-PimSupportSignInSession {
+    <#
+      SUPPORT-SIGNIN-1. PURE given -State. Is the Invardia Support session in this shell signed in WITHOUT a secret, for -TenantId (and
+      -SubscriptionId, when given)? Such a session gives no secret away: its tokens come from Get-InvardiaSupportToken only.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [string]$SubscriptionId, [object]$State)
+    $s = if ($PSBoundParameters.ContainsKey('State')) { $State } else { $global:InvardiaSupportState }
+    if (-not ($s -is [hashtable]) -or $s.Secret -or $s['SignIn'] -ne $true -or -not (Test-PimSetupGuid "$($s.AppId)")) { return $false }
+    if ("$($s.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { return $false }
+    $subs = @(@($s.Subscriptions) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    return (-not "$SubscriptionId".Trim() -or ($subs -contains "$SubscriptionId".Trim().ToLowerInvariant()))
+}
+
 function Connect-PimSetupRest {
     <#
       Point PIM-Rest's ONE token client at the identity this setup run uses. Returns @{ tenantId; mode; clientId }.
         -ClientId + -ClientSecret     -> 'secret'      (the Invardia Support app, an estate test SPN)
         -ClientId + -CertThumbprint   -> 'certificate' (a certificate in CurrentUser\My / LocalMachine\My)
         -ClientId + -CertificatePem   -> 'certificate' (the PEM's certificate, found BY THUMBPRINT in the store -- both
-                                         producers, New-PimDeployIdentity and the MSP build, keep the key there)
+                                         producers, New-PimDeployIdentity and the MSP build, keep the key there; or,
+                                         DATA-PIM-008, a certificate whose thumbprint is registered as a Key Vault one)
+        -ClientId + -KeyVaultCertificateId -> 'keyVaultCertificate' (DATA-PIM-008: the key never leaves the vault; every
+                                         assertion is signed by Key Vault, as the setup session's own identity)
         nothing                       -> 'signedIn'    (the person at the keyboard: PIM-Rest's interactive sign-in)
+      DATA-PIM-008 migration: a LEGACY PEM that still carries a private key keeps working (only its CERTIFICATE block is
+      read, as before) until the next New-PimDeployIdentity run moves the identity to Key Vault; it is warned about.
       -TenantId is pinned for every token; without it the subscription's own tenant is resolved (no token needed).
       Sets only PIM-Rest globals; prints nothing secret; never runs az.
     #>
@@ -147,7 +172,8 @@ function Connect-PimSetupRest {
         [string]$ClientId,
         [string]$ClientSecret,
         [string]$CertThumbprint,
-        [string]$CertificatePem
+        [string]$CertificatePem,
+        [string]$KeyVaultCertificateId
     )
     if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) {
         $rest = Join-Path $PSScriptRoot 'PIM-Rest.ps1'
@@ -160,14 +186,34 @@ function Connect-PimSetupRest {
     $cid = "$ClientId".Trim()
     $sec = "$ClientSecret".Trim()
     $thumb = ("$CertThumbprint" -replace '\s', '').ToUpperInvariant()
+    $kvc = "$KeyVaultCertificateId".Trim().TrimEnd('/')
     if ("$CertificatePem".Trim()) {
         if (-not (Test-Path -LiteralPath $CertificatePem)) { throw "certificate PEM not found: $CertificatePem" }
-        $thumb = Get-PimPemCertificateThumbprint -PemText ([IO.File]::ReadAllText($CertificatePem))
+        $pemText = [IO.File]::ReadAllText($CertificatePem)
+        $thumb = Get-PimPemCertificateThumbprint -PemText $pemText
+        # DATA-PIM-008 migration: a legacy PEM still carries the private key. It keeps working -- the key in the FILE is
+        # never used (only the certificate block names the identity) -- until the next setup run moves it to Key Vault.
+        if (Get-Command Test-PimTextHoldsPrivateKey -ErrorAction SilentlyContinue) {
+            if (Test-PimTextHoldsPrivateKey -Text $pemText) { Write-Warning ("the PEM $CertificatePem still holds a PRIVATE KEY (an older deploy identity). Only its certificate is read; " + 'run New-PimDeployIdentity -KeyVaultName <vault> to move the identity to a non-exportable Key Vault certificate.') }
+        }
+        $pemText = $null
         if (-not $thumb) { throw "the PEM $CertificatePem holds no readable CERTIFICATE block." }
         if (-not (Resolve-PimCertificate -Thumbprint $thumb)) {
-            throw ("the certificate in $CertificatePem (thumbprint $thumb) is not in CurrentUser\My or LocalMachine\My. " +
-                   'Setup signs in with the certificate from the store (no az, no key read from a file): import it there, or pass its thumbprint.')
+            $kvFor = ''
+            if (Get-Command Resolve-PimKvCertificateForThumbprint -ErrorAction SilentlyContinue) { $kvFor = Resolve-PimKvCertificateForThumbprint -Thumbprint $thumb }
+            # registered as a Key Vault certificate / sign-only key: the thumbprint stays the identity, PIM-Rest signs through Key Vault for it
+            if ($kvFor) { }
+            else {
+                throw ("the certificate in $CertificatePem (thumbprint $thumb) is not in CurrentUser\My or LocalMachine\My. " +
+                       'Setup signs in with the certificate from the store (no az, no key read from a file): import it there, or pass its thumbprint.')
+            }
         }
+    }
+    if ($kvc) {
+        if (-not (Get-Command Test-PimKvCertificateId -ErrorAction SilentlyContinue)) { throw 'Connect-PimSetupRest: PIM-KeyVaultCert.ps1 is not loaded -- a Key Vault certificate cannot be used.' }
+        if (-not (Test-PimKvCertificateId -Id $kvc)) { throw "Connect-PimSetupRest: '$KeyVaultCertificateId' is not a Key Vault certificate id (https://<vault>.vault.azure.net/certificates/<name>)." }
+        if ($sec -or $thumb) { throw 'Connect-PimSetupRest: pass ONE credential -- a client secret, a certificate, or a Key Vault certificate.' }
+        if (-not $cid) { throw 'Connect-PimSetupRest: a credential needs its -ClientId.' }
     }
     if ($sec -and $thumb) { throw 'Connect-PimSetupRest: pass EITHER a client secret OR a certificate, not both.' }
     if (($sec -or $thumb) -and -not $cid) { throw 'Connect-PimSetupRest: a credential needs its -ClientId.' }
@@ -175,25 +221,43 @@ function Connect-PimSetupRest {
     # No credential passed, and the Invardia Support app's REST session (Connect-InvardiaSupport.ps1, its REST session) covers
     # this tenant: that app IS the agreed support identity (framework 4.1a) -- PIM-Rest signs in as it with its secret.
     $support = $null
-    if (-not $cid -and -not $sec -and -not $thumb) { $support = Get-PimSupportRestSession -TenantId $tid -SubscriptionId $SubscriptionId }
+    if (-not $cid -and -not $sec -and -not $thumb -and -not $kvc) { $support = Get-PimSupportRestSession -TenantId $tid -SubscriptionId $SubscriptionId }
     if ($support) { $cid = $support.appId; $sec = $support.secret }
+    # SUPPORT-SIGNIN-1: the same app, signed in without a secret -> its tokens come from the open session itself. A provider this
+    # function registered earlier is taken out first, so it never outlives its session.
+    if ($global:PIM_SetupSupportProvider) { if ([object]::ReferenceEquals($global:PIM_TokenProvider, $global:PIM_SetupSupportProvider)) { $global:PIM_TokenProvider = $null }; $global:PIM_SetupSupportProvider = $null; if (Get-Command Clear-PimRestTokenCache -ErrorAction SilentlyContinue) { Clear-PimRestTokenCache } }
+    $signIn = (-not $cid -and -not $sec -and -not $thumb -and -not $kvc -and (Test-PimSupportSignInSession -TenantId $tid -SubscriptionId $SubscriptionId) -and [bool](Get-Command Get-InvardiaSupportToken -ErrorAction SilentlyContinue))
 
     $global:PIM_TenantId = $tid
-    if ($cid -and ($sec -or $thumb)) {
+    if ($cid -and ($sec -or $thumb -or $kvc)) {
         $global:PIM_ClientId = $cid
         $global:PIM_ClientSecret = $(if ($sec) { $sec } else { $null })
         $global:PIM_CertThumbprint = $(if ($thumb) { $thumb } else { $null })
+        $global:PIM_KeyVaultCertificateId = $(if ($kvc) { $kvc } else { $null })
         $global:PIM_UseManagedIdentity = $null
         $global:PIM_Interactive = $null
         $global:PIM_InteractiveFallback = $null
-        $mode = $(if ($support) { 'supportApp' } elseif ($sec) { 'secret' } else { 'certificate' })
+        $mode = $(if ($support) { 'supportApp' } elseif ($sec) { 'secret' } elseif ($kvc) { 'keyVaultCertificate' } else { 'certificate' })
     } else {
-        foreach ($n in 'PIM_ClientId', 'PIM_ClientSecret', 'PIM_CertThumbprint', 'PIM_UseManagedIdentity') { Set-Variable -Scope Global -Name $n -Value $null -WhatIf:$false }
+        foreach ($n in 'PIM_ClientId', 'PIM_ClientSecret', 'PIM_CertThumbprint', 'PIM_KeyVaultCertificateId', 'PIM_UseManagedIdentity') { Set-Variable -Scope Global -Name $n -Value $null -WhatIf:$false }
         $global:PIM_NoManagedIdentity = $true
         # The person signs in in the browser (PIM-Rest: auth code + PKCE) -- only where a person can.
         $global:PIM_InteractiveFallback = [bool](Test-PimSetupInteractiveHost)
         $mode = 'signedIn'
         $cid = ''
+        if ($signIn) {
+            $global:PIM_InteractiveFallback = $null   # the Support session answers or the run stops: never a quiet switch to a person
+            $global:PIM_Interactive = $null
+            # a computer with a machine identity of its own (Azure Arc sets these names machine-wide): PIM-Rest would choose that
+            # identity before the session's tokens. Only here, in this process: a job in Azure never has a Support session
+            foreach ($n in 'IDENTITY_ENDPOINT', 'IDENTITY_HEADER', 'IMDS_ENDPOINT', 'MSI_ENDPOINT', 'MSI_SECRET') { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
+            if (Get-Command Clear-PimRestTokenCache -ErrorAction SilentlyContinue) { Clear-PimRestTokenCache }   # never a token of the identity before
+            if ($global:PIM_TokenProvider -isnot [scriptblock]) {
+                $global:PIM_SetupSupportProvider = { param($Audience, $TenantId) Get-InvardiaSupportToken -Resource "$Audience" 3>$null }
+                $global:PIM_TokenProvider = $global:PIM_SetupSupportProvider
+            }
+            $mode = 'supportApp'; $cid = "$($global:InvardiaSupportState.AppId)".Trim()
+        }
     }
     $global:PIM_SetupRestMode = $mode
     return @{ tenantId = $tid; mode = $mode; clientId = $cid }
@@ -256,6 +320,21 @@ function Invoke-PimSetupRest {
         Write-Host ("    transport error on {0} (attempt {1}): {2} -- retrying in {3} s" -f $Method, ($pimAttempt + 1), ($pimTm -split "`n")[0], $pimWaits[$pimAttempt]) -ForegroundColor DarkYellow
         Start-Sleep -Seconds $pimWaits[$pimAttempt]; $pimAttempt++
     }
+    # INSTALL-PROVIDERS-1 point 3: Azure refused this write because the service is not registered (yet) -> wait, send it once more
+    if ($null -ne $failure -and $Resource -eq 'arm') {
+        $pimNs = Get-PimArmNotRegisteredNamespace -Method $Method -Url $Url -Text "$($failure.Exception.Message)"
+        if ($pimNs) {
+            $pimGo = Wait-PimArmProviderForWrite -Url $Url -Namespace $pimNs -Text "$($failure.Exception.Message)"
+            if ($pimGo) {
+                $failure = $null
+                try {
+                    if ($global:PIM_SetupRestStub) { $result = & $global:PIM_SetupRestStub $Method $Url $Body $Resource ([bool]$All) }
+                    else { $result = Invoke-PimRest -Method $Method -Url $Url -Body $Body -Resource $Resource -All:$All -Headers $Headers }
+                } catch { $failure = $_ }
+                $global:PimSetupRestLastError = ''
+            }
+        }
+    }
     if ($null -eq $failure) { return $result }
     $msg = "$($failure.Exception.Message)"
     $global:PimSetupRestLastError = $msg
@@ -287,14 +366,15 @@ function Invoke-PimSetupArm {
 function Get-PimArmResourceGroupResources {
     <#
       GLOBAL-NAME-TOKEN-1 point 2 (framework 12.11d, precise 2026-12-04: "a FAILED read of the existing resources (any error but
-      a clear 'not found') STOPS the install"): the install's resource group, ONE paged read -> @{ found; names }. ONLY an
+      a clear 'not found') STOPS the install"): the install's resource group, ONE paged read -> @{ found; names; items = name, type, location }. ONLY an
       HTTP 404 / ResourceGroupNotFound = found $false (Test-PimSetupNotFound -Strict, as SI); any other failure (401 / 403 /
       429 / 5xx / network, or a 4xx whose text merely says NotFound) THROWS.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
     $rl = Invoke-PimSetupArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/resources" -ApiVersion (Get-PimSetupApiVersion resources) -All -NotFoundOk -NotFoundStrict
-    if ($null -eq $rl) { return [pscustomobject]@{ found = $false; names = @() } }
-    return [pscustomobject]@{ found = $true; names = @(@($rl) | ForEach-Object { "$($_.name)" } | Where-Object { $_ }) }
+    if ($null -eq $rl) { return [pscustomobject]@{ found = $false; names = @(); items = @() } }
+    return [pscustomobject]@{ found = $true; names = @(@($rl) | ForEach-Object { "$($_.name)" } | Where-Object { $_ })
+                              items = @(@($rl) | Where-Object { "$($_.name)" } | ForEach-Object { [pscustomobject]@{ name = "$($_.name)"; type = "$($_.type)"; location = "$($_.location)" } }) }
 }
 
 function Invoke-PimSetupGraph {
@@ -371,7 +451,7 @@ function Wait-PimArmProvisioned {
         else {
             $state = "$($o.properties.provisioningState)"
             if (-not $state) { return 'Succeeded' }   # a resource type that carries no provisioningState is done when it reads back
-            if ($state -notmatch '(?i)^(InProgress|Creating|Updating|Accepted|Provisioning|Waiting|Deleting|Running|ScheduledForDelete)$') { return $state }
+            if ($state -notmatch '(?i)^(InProgress|Creating|Updating|Accepted|Provisioning|Waiting|Deleting|Running|ScheduledForDelete|InitializationInProgress|InfrastructureSetupInProgress|InfrastructureSetupComplete)$') { return $state }
         }
         if ((Get-Date) -ge $deadline) { return "TimedOut($state)" }
         Start-Sleep -Seconds $PollSeconds
@@ -417,18 +497,123 @@ function Get-PimArmProviderState {
     return ''
 }
 
+function Get-PimSetupProviderList {
+    <#
+      PURE. LITERAL. INSTALL-PROVIDERS-1 point 1: THE list of Azure resource providers an installation creates resources with. The
+      installation's check (Install-PimManager.ps1) and the step that registers them (New-PimHostingPrerequisites.ps1) both read it.
+      Microsoft.Storage: the managing tenant's definition set (without it Azure answers "SubscriptionNotFound", which reads like a
+      wrong tenant). Microsoft.KeyVault: the signing key. Microsoft.ManagedIdentity: the identity that pulls the image.
+    #>
+    return @('Microsoft.App', 'Microsoft.ContainerRegistry', 'Microsoft.OperationalInsights', 'Microsoft.Network', 'Microsoft.Sql',
+             'Microsoft.Storage', 'Microsoft.KeyVault', 'Microsoft.ManagedIdentity', 'Microsoft.Insights')
+}
+
 function Register-PimArmProvider {
-    <# az provider register --namespace N [--wait] -> the final registrationState. #>
-    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$Namespace, [switch]$Wait, [int]$TimeoutSeconds = 600)
+    <# az provider register --namespace N -> the registrationState read afterwards. A refusal throws. It never waits. #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$Namespace)
     [void](Invoke-PimSetupArm -Method POST -Path "/subscriptions/$SubscriptionId/providers/$Namespace/register" -ApiVersion (Get-PimSetupApiVersion resources))
-    $state = Get-PimArmProviderState -SubscriptionId $SubscriptionId -Namespace $Namespace
-    if (-not $Wait) { return $state }
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ($state -ne 'Registered' -and (Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 10
-        $state = Get-PimArmProviderState -SubscriptionId $SubscriptionId -Namespace $Namespace
+    return (Get-PimArmProviderState -SubscriptionId $SubscriptionId -Namespace $Namespace)
+}
+
+function Wait-PimArmProviders {
+    <#
+      Poll until every -Namespaces is Registered or -TimeoutSeconds have passed; a line on the screen at the start and every minute.
+      Returns an ordered map namespace -> the last state that could be read ('' = never readable).
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string[]]$Namespaces, [Parameter(Mandatory)][int]$TimeoutSeconds, [int]$PollSeconds = 10)
+    $st = [ordered]@{}; foreach ($n in $Namespaces) { $st[$n] = '' }
+    $start = Get-Date; $deadline = $start.AddSeconds($TimeoutSeconds); $nextLine = $start
+    while ($true) {
+        foreach ($n in $Namespaces) {
+            if ($st[$n] -eq 'Registered') { continue }
+            $s = Get-PimArmProviderState -SubscriptionId $SubscriptionId -Namespace $n
+            if ($s) { $st[$n] = $s }   # one unreadable answer never hides the state read before it
+        }
+        $open = @($Namespaces | Where-Object { $st[$_] -ne 'Registered' }); $now = Get-Date
+        if (-not $open.Count -or $now -ge $deadline) { break }
+        if ($now -ge $nextLine) {
+            Write-Host ("    waiting for Azure to register {0} ({1} of at most {2} minutes)" -f ($open -join ', '), [int][Math]::Floor(($now - $start).TotalMinutes), [int][Math]::Ceiling($TimeoutSeconds / 60))
+            $nextLine = $nextLine.AddSeconds(60)
+        }
+        Start-Sleep -Seconds $PollSeconds
     }
-    return $state
+    return $st
+}
+
+function Confirm-PimArmProviders {
+    <#
+      INSTALL-PROVIDERS-1 point 2 (v2), before the first write: read every provider, register ALL missing ones at once, wait 2 minutes
+      at most for all of them together.
+        Registered after that         : go on.
+        still 'Registering'           : Azure accepted it -- say so and go on; the write that needs it waits (Invoke-PimSetupRest).
+        refused, or any other state   : STOP (throws) with every provider named, before anything is created.
+      Returns @{ missing = those that were not registered; registering = those Azure is still registering }.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string[]]$Namespaces, [int]$TimeoutSeconds = 120)
+    $missing = @($Namespaces | Where-Object { (Get-PimArmProviderState -SubscriptionId $SubscriptionId -Namespace $_) -ne 'Registered' })
+    foreach ($n in $Namespaces) { if ($missing -notcontains $n) { Write-Host ("    {0,-32} Registered" -f $n) } }
+    if (-not $missing.Count) { return [pscustomobject]@{ missing = @(); registering = @() } }
+    Write-Host "    registering $($missing -join ', ')"
+    $refused = @(); $why = ''
+    foreach ($n in $missing) {
+        try { [void](Register-PimArmProvider -SubscriptionId $SubscriptionId -Namespace $n) }
+        catch { $refused += $n; $why = ("$($_.Exception.Message)" -split "`n")[0] }
+    }
+    if ($refused.Count) {
+        throw ("Azure refused to register $($refused -join ', ') in subscription $SubscriptionId, so nothing more was created. The signed-in account needs the Azure role " +
+               "Contributor or Owner on the subscription. Or ask a subscription Owner to register them (Azure portal > Subscriptions > the subscription > Resource providers). " +
+               "Then run the same command again. Azure's answer: $why")
+    }
+    $st = Wait-PimArmProviders -SubscriptionId $SubscriptionId -Namespaces $missing -TimeoutSeconds $TimeoutSeconds
+    foreach ($n in $missing) { Write-Host ("    {0,-32} {1}" -f $n, $(if ($st[$n]) { $st[$n] } else { 'state not readable' })) }
+    $bad = @($missing | Where-Object { $st[$_] -notin 'Registered', 'Registering' })
+    if ($bad.Count) {
+        throw ("Azure did not start to register $(@($bad | ForEach-Object { "$_ ($(if ($st[$_]) { $st[$_] } else { 'state not readable' }))" }) -join ', ') in subscription $SubscriptionId, so nothing more was created. " +
+               'Register them in the Azure portal (Subscriptions > the subscription > Resource providers), then run the same command again.')
+    }
+    $going = @($missing | Where-Object { $st[$_] -eq 'Registering' })
+    if ($going.Count) { Write-Host "    Azure is still registering $($going -join ', '). The set-up goes on; a step that needs one of them waits for it." -ForegroundColor Yellow }
+    return [pscustomobject]@{ missing = $missing; registering = $going }
+}
+
+function Get-PimArmNotRegisteredNamespace {
+    <#
+      PURE. INSTALL-PROVIDERS-1 point 3: is this failed ARM call a WRITE that Azure refused because the subscription is not registered
+      for the service? -> the provider's name, else ''. Reads, the registration itself and a check whether a name is free are left out.
+      Microsoft.Storage answers "SubscriptionNotFound" instead; the caller reads the provider's state before it waits.
+    #>
+    param([string]$Method, [string]$Url, [string]$Text)
+    if ("$Method".ToUpperInvariant() -notin 'PUT', 'POST', 'PATCH') { return '' }
+    if ($Url -notmatch '(?i)/subscriptions/[^/]+/' -or $Url -match '(?i)/register(\?|$)|/check[a-z]*name[a-z]*(\?|$)|/validate(\?|$)') { return '' }
+    if ($Text -match "(?i)not registered to use namespace\s*'([\w.]+)'") { return $Matches[1] }
+    if ($Text -notmatch '(?i)\bMissingSubscriptionRegistration\b|\bSubscriptionNotRegistered\b|\bSubscriptionNotFound\b') { return '' }
+    $all = [regex]::Matches(($Url -split '\?')[0], '(?i)/providers/([\w.]+)/')
+    if ($all.Count) { return $all[$all.Count - 1].Groups[1].Value }
+    return ''
+}
+
+function Wait-PimArmProviderForWrite {
+    <#
+      INSTALL-PROVIDERS-1 point 3: wait until -Namespace is Registered, 15 minutes at most, a line every minute; one nobody registered
+      yet is registered first. $true = send the write once more. $false = this was no missing registration (the first error stands).
+      Not done in time, or refused: throws, with the provider and what to do.
+    #>
+    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Namespace, [string]$Text, [int]$TimeoutSeconds = 900)
+    $sub = Get-PimArmIdPart -Id $Url -Segment 'subscriptions'
+    $state = Get-PimArmProviderState -SubscriptionId $sub -Namespace $Namespace
+    if ($Text -match '(?i)\bSubscriptionNotFound\b' -and $state -in '', 'Registered') { return $false }
+    Write-Host "    Azure has not finished registering $Namespace in this subscription. The set-up waits and then tries this step again." -ForegroundColor Yellow
+    if ($state -notin 'Registered', 'Registering') {
+        try { [void](Register-PimArmProvider -SubscriptionId $sub -Namespace $Namespace) }
+        catch { throw ("Azure needs $Namespace registered in subscription $sub and refused to register it. Ask a subscription Owner to register it (Azure portal > Subscriptions > the subscription > Resource providers), " +
+                       "then run the same command again. Azure's answer: $(("$($_.Exception.Message)" -split "`n")[0])") }
+    }
+    # Azure said "not registered" while the provider reads Registered: the service itself is a little behind
+    if ($state -eq 'Registered') { Start-Sleep -Seconds 30; return $true }
+    $st = Wait-PimArmProviders -SubscriptionId $sub -Namespaces $Namespace -TimeoutSeconds $TimeoutSeconds
+    if ($st[$Namespace] -eq 'Registered') { return $true }
+    throw ("Azure is still registering $Namespace in subscription $sub after $([int]($TimeoutSeconds / 60)) minutes (state: $(if ($st[$Namespace]) { $st[$Namespace] } else { 'not readable' })). " +
+           'Nothing is wrong with the installation. Run the same command again when Azure shows it as Registered (Azure portal > Subscriptions > the subscription > Resource providers); it goes on where it stopped.')
 }
 
 function Get-PimArmResourceGroup {
@@ -1175,9 +1360,11 @@ function Set-PimArmAcaAppEnvVars {
       -Resize (PIM 100.114): { param($Container, $App) } answers @{ change; Cpu; Memory; Tags } for the container AS READ
       (the installer passes Get-PimManagerAppResize for the Manager) -- the size then goes out in THIS write, never a second
       one. No -Resize, $null or change = $false: the resources go back exactly as read.
+      -CodeVersion: the code -Image carries (three-part) -> the app's own tags + invardia-image / invardia-code-version in THIS
+      write (Get-PimIuWriteTags, PIM-ArmContainerApps.ps1); '' or no three-part version = no tag is sent for it.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name,
-          [Parameter(Mandatory)][hashtable]$Env, [string]$ContainerName, [string]$Image, [scriptblock]$Resize)
+          [Parameter(Mandatory)][hashtable]$Env, [string]$ContainerName, [string]$Image, [scriptblock]$Resize, [AllowEmptyString()][string]$CodeVersion = '')
     $app = Get-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name
     if (-not $app) { throw "container app '$Name' not found in $ResourceGroup." }
     $cs = @($app.properties.template.containers)
@@ -1203,6 +1390,10 @@ function Set-PimArmAcaAppEnvVars {
             $t.resources | Add-Member -NotePropertyName memory -NotePropertyValue $rzMem -Force
             if ($rz.Tags -and $rz.Tags.Count) { $resource['tags'] = $rz.Tags }
         }
+    }
+    if ("$Image".Trim() -and "$CodeVersion".Trim()) {
+        $codeTags = Get-PimIuWriteTags -Existing $app.tags -Extra $resource['tags'] -CodeVersion $CodeVersion
+        if ($codeTags) { $resource['tags'] = $codeTags }
     }
     Set-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -Resource $resource
 }
@@ -2002,6 +2193,24 @@ function Add-PimGraphAppCertificate {
     [void](Invoke-PimSetupGraph -Method PATCH -Path "/applications/$($app.id)" -Body @{ keyCredentials = @($keep) + @($new) })
 }
 
+function Remove-PimGraphAppCertificate {
+    <#
+      DATA-PIM-008 migration only: PATCH keyCredentials WITHOUT the entry -KeyId (the others as Graph returns them, by keyId).
+      Called by New-PimDeployIdentity for this host's OWN older deploy certificate, and only after the Key Vault certificate's
+      sign-in was proven. REFUSES to remove the last credential. Returns $true when an entry was removed, $false when -KeyId
+      was not there.
+    #>
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][string]$KeyId)
+    $app = Get-PimGraphApplication -Id $Id
+    if (-not $app) { throw "application '$Id' not found." }
+    $all = @(@($app.keyCredentials) | Where-Object { $_ })
+    $keep = @($all | Where-Object { "$($_.keyId)" -ne "$KeyId".Trim() } | ForEach-Object { @{ keyId = "$($_.keyId)"; type = "$($_.type)"; usage = "$($_.usage)" } })
+    if ($keep.Count -eq $all.Count) { return $false }
+    if ($keep.Count -eq 0) { throw "refusing to remove the LAST credential of application '$Id'." }
+    [void](Invoke-PimSetupGraph -Method PATCH -Path "/applications/$($app.id)" -Body @{ keyCredentials = @($keep) })
+    return $true
+}
+
 function Test-PimSignInAs {
     <#
       the CLI's service-principal certificate sign-in (APP, tenant T, PEM; + a REST GET -GraphProbePath) in a throwaway profile:
@@ -2009,10 +2218,13 @@ function Test-PimSignInAs {
       named identity (certificate from the store by thumbprint, forced fresh: a cached token predates a grant); the caller's own
       session is untouched. Returns @{ signedIn; read; error }. Test seam: $global:PIM_SetupSignInStub = { param($TenantId, $ClientId, $Thumbprint, $GraphProbePath) @{...} }.
     #>
-    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId, [Parameter(Mandatory)][string]$CertThumbprint, [string]$GraphProbePath)
-    if ($global:PIM_SetupSignInStub) { return (& $global:PIM_SetupSignInStub $TenantId $ClientId $CertThumbprint $GraphProbePath) }
+    # DATA-PIM-008: -KeyVaultCertificateId instead of -CertThumbprint proves the Key Vault certificate (assertion signed by Key Vault).
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId, [string]$CertThumbprint, [string]$GraphProbePath, [string]$KeyVaultCertificateId)
+    if (-not "$CertThumbprint".Trim() -and -not "$KeyVaultCertificateId".Trim()) { throw 'Test-PimSignInAs: give -CertThumbprint or -KeyVaultCertificateId.' }
+    if ($global:PIM_SetupSignInStub) { return (& $global:PIM_SetupSignInStub $TenantId $ClientId $(if ("$KeyVaultCertificateId".Trim()) { "$KeyVaultCertificateId".Trim() } else { $CertThumbprint }) $GraphProbePath) }
     $out = @{ signedIn = $false; read = $false; error = '' }
-    try { $tok = Get-PimRestToken -Resource 'graph' -TenantId $TenantId -ClientId $ClientId -CertThumbprint $CertThumbprint -Force; $out.signedIn = [bool]"$tok".Trim() }
+    $credArg = if ("$KeyVaultCertificateId".Trim()) { @{ KeyVaultCertificateId = "$KeyVaultCertificateId".Trim() } } else { @{ CertThumbprint = $CertThumbprint } }
+    try { $tok = Get-PimRestToken -Resource 'graph' -TenantId $TenantId -ClientId $ClientId @credArg -Force; $out.signedIn = [bool]"$tok".Trim() }
     catch { $out.error = "$($_.Exception.Message)"; return $out }
     if (-not $out.signedIn -or -not "$GraphProbePath".Trim()) { return $out }
     try {

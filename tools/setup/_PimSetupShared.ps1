@@ -74,6 +74,8 @@ if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Jo
 # (Test-PimSetupRegion) and the live capability preflight (Invoke-PimRegionPreflight) every entry point runs before
 # anything is created. There is no region list anywhere.
 . (Join-Path $PSScriptRoot '_PimRegions.ps1')
+# ENGINE-NO-UPDATER-RIGHTS-1: Get-PimUpdaterJobStandsAlone
+. (Join-Path $PSScriptRoot '_PimUpdaterJobAlone.ps1')
 
 function Get-PimSetupSolutionVersion {
     [CmdletBinding()] param([string]$SolutionRoot)
@@ -486,7 +488,7 @@ function Test-PimGraphAppRoleOffered {
 function Get-PimGraphOptionalSkipLine {
     <# PURE. The ONE plain line for an optional right that is not granted (point 15). The install goes on. #>
     param([Parameter(Mandatory)][string]$Name, [string]$Why = 'Microsoft Graph does not offer this right in this tenant')
-    return "[SKIP]    $Name -- optional, not granted: $Why. The install goes on; only its feature says: not read: the right $Name is missing."
+    return "[SKIP]    $Name -- optional, not granted: $Why. The install goes on; only $(if ((Get-Command Get-PimGraphFeatureRights -ErrorAction SilentlyContinue) -and (Get-PimGraphFeatureRights).Contains($Name)) { 'the delegation of Intune and Defender roles needs it' } else { "its feature says: not read: the right $Name is missing" })."
 }
 
 function Get-PimGraphRefusalText {
@@ -569,7 +571,7 @@ if (-not (Get-Command Get-PimUpdaterGraphAppRoles -ErrorAction SilentlyContinue)
 
 # PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1): the engine set above is the DECLARED set; its
 # feature rights (RoleManagement.ReadWrite.Defender, DeviceManagementRBAC.ReadWrite.All -> connectors.workload) are granted by
-# Grant-PimMiGraph only while their feature is on (-EnabledFeatures). ONE source: engine\_shared\PIM-GraphFeatureRights.ps1 (pure).
+# Grant-PimMiGraph at every setup, feature on or off; a refused one is said and the setup goes on. ONE source: engine\_shared\PIM-GraphFeatureRights.ps1 (pure).
 # Same guarded load as the updater's roles above (this file is dot-sourced where $PSScriptRoot can be empty).
 if (-not (Get-Command Get-PimGraphRoleGrantPlan -ErrorAction SilentlyContinue)) {
     $__pimGfrRoot = "$PSScriptRoot".Trim()
@@ -616,8 +618,8 @@ function Get-PimSqlContainedUserSql {
       it makes SQL resolve the name through Microsoft Graph AS THE SERVER's identity, which fails on these servers.
       The SID form needs no directory lookup at all.
         -Roles          fixed database roles the user must be a member of (added when missing)
-        -RevokeRoles    fixed database roles the user must NOT be a member of (dropped when present) -- least
-                        privilege is converged, not just granted, so an earlier broader grant is taken back
+        -RevokeRoles    fixed database roles the user does not need. NO-RIGHT-TAKEN-1 (3.1.118): a role an earlier version gave
+                        STAYS and is named by the read-back; it is dropped only with -TakeBack, which a person asks for
         -SelectObjects  'schema.table' names the user may SELECT (GRANT SELECT ON OBJECT); a name that does not
                         exist yet is skipped by OBJECT_ID, so a registry without an optional table still applies
         -WriteObjects   'schema.object' names the user may INSERT + UPDATE (never DELETE) -- the publish job's one
@@ -632,7 +634,8 @@ function Get-PimSqlContainedUserSql {
         [string[]]$Roles = @(),
         [string[]]$RevokeRoles = @(),
         [string[]]$SelectObjects = @(),
-        [string[]]$WriteObjects = @()
+        [string[]]$WriteObjects = @(),
+        [switch]$TakeBack
     )
     if ("$DbUserName" -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$') { throw "Get-PimSqlContainedUserSql: '$DbUserName' is not a safe database user name." }
     foreach ($o in @($WriteObjects)) { if ("$o" -notmatch '^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$') { throw "Get-PimSqlContainedUserSql: '$o' is not a schema.object name." } }
@@ -660,7 +663,7 @@ function Get-PimSqlContainedUserSql {
     foreach ($r in @($Roles | Where-Object { "$_" })) {
         [void]$sb.AppendLine("IF IS_ROLEMEMBER('$r', N'$n') = 0 ALTER ROLE [$r] ADD MEMBER $q;")
     }
-    foreach ($r in @($RevokeRoles | Where-Object { "$_" })) {
+    foreach ($r in @(if ($TakeBack) { $RevokeRoles | Where-Object { "$_" } })) {
         [void]$sb.AppendLine("IF IS_ROLEMEMBER('$r', N'$n') = 1 ALTER ROLE [$r] DROP MEMBER $q;")
     }
     foreach ($o in @($SelectObjects | Where-Object { "$_" })) {
@@ -707,17 +710,19 @@ function Get-PimSqlContainedUserReadBackSql {
 
 function Test-PimSqlContainedUserReadBack {
     <#
-      PURE. Judge a Get-PimSqlContainedUserReadBackSql row: every -Roles member, no -RevokeRoles member, every EXISTING
-      -SelectObjects object granted. Returns { ok; problems[] }. A missing row is a failure, never a pass.
+      PURE. Judge a Get-PimSqlContainedUserReadBackSql row: every -Roles member, every EXISTING
+      -SelectObjects object granted. A -RevokeRoles role still held is a problem only with -TakeBack, else a line in extra[]
+      (it stays: NO-RIGHT-TAKEN-1). Returns { ok; problems[]; extra[] }. A missing row is a failure, never a pass.
     #>
     [CmdletBinding()]
-    param([object]$Row, [string[]]$Roles = @(), [string[]]$RevokeRoles = @(), [string[]]$SelectObjects = @(), [string[]]$WriteObjects = @(), [string]$DbUserName = 'the user')
+    param([object]$Row, [string[]]$Roles = @(), [string[]]$RevokeRoles = @(), [string[]]$SelectObjects = @(), [string[]]$WriteObjects = @(), [string]$DbUserName = 'the user', [switch]$TakeBack)
+    $ex = New-Object System.Collections.Generic.List[string]
     $p = New-Object System.Collections.Generic.List[string]
-    if ($null -eq $Row) { return [pscustomobject]@{ ok = $false; problems = @('the read-back returned no row -- nothing is proven') } }
+    if ($null -eq $Row) { return [pscustomobject]@{ ok = $false; problems = @('the read-back returned no row -- nothing is proven'); extra = @() } }
     $get = { param($name) $pr = $Row.PSObject.Properties[$name]; if ($pr) { $pr.Value } else { $null } }
     if ("$(& $get 'sidOk')" -ne '1') { [void]$p.Add("$DbUserName does not exist with the expected SID") }
     foreach ($r in @($Roles | Where-Object { "$_" })) { if ("$(& $get "role_$r")" -ne '1') { [void]$p.Add("$DbUserName is NOT a member of $r") } }
-    foreach ($r in @($RevokeRoles | Where-Object { "$_" })) { if ("$(& $get "role_$r")" -eq '1') { [void]$p.Add("$DbUserName is STILL a member of $r (least privilege not converged)") } }
+    foreach ($r in @($RevokeRoles | Where-Object { "$_" })) { if ("$(& $get "role_$r")" -eq '1') { if ($TakeBack) { [void]$p.Add("$DbUserName is STILL a member of $r (least privilege not converged)") } else { [void]$ex.Add("$DbUserName is also a member of $r from an earlier version; it stays") } } }
     foreach ($o in @($SelectObjects | Where-Object { "$_" })) {
         $v = & $get ("sel_" + "$o".Replace('.', '_'))
         if ($null -eq $v -or $v -is [DBNull]) { continue }   # the object does not exist in this store: nothing to grant
@@ -730,7 +735,7 @@ function Test-PimSqlContainedUserReadBack {
             if ("$v" -ne '1') { [void]$p.Add("$DbUserName has no $(if ($perm -eq 'ins') { 'INSERT' } else { 'UPDATE' }) on $o") }
         }
     }
-    return [pscustomobject]@{ ok = ($p.Count -eq 0); problems = @($p.ToArray()) }
+    return [pscustomobject]@{ ok = ($p.Count -eq 0); problems = @($p.ToArray()); extra = @($ex.ToArray()) }
 }
 
 function Get-PimBaselinePublishSqlReads {
@@ -807,10 +812,9 @@ function Grant-PimMiGraph {
       normal and must stay idempotent. Everything else now throws and names the role.
 
       PERMISSIONS-FEATURE-GRANTS-1 (framework PERMISSIONS-DECLARED-1 + RIGHTS-1 "only what an enabled feature needs"): a
-      FEATURE right of the set (engine\_shared\PIM-GraphFeatureRights.ps1) is granted only when its feature key is in
-      -EnabledFeatures; else it is [SKIP] "feature <key> off" -- a new install (no feature on) never gets it. One line per role
-      in the declared list's words: [OK] held, [GRANTED] added and READ BACK, [FAIL] not added, [SKIP] feature off. A feature
-      right HELD while its feature is off is REPORTED ("granted, feature off - not needed") and NEVER removed: this function
+      FEATURE right of the set (engine\_shared\PIM-GraphFeatureRights.ps1) is granted at EVERY setup, feature on or off (3.1.118);
+      Graph may refuse it, then only that feature is left out. One line per role in the declared list's words: [OK] held,
+      [GRANTED] added and READ BACK, [FAIL] not added, [SKIP] refused and not required. Nothing is ever removed: this function
       only ever POSTs (RIGHTS-1 point 4, owner 2026-11-09). $script:PimMiGraphLastReport keeps the run's plan + lines.
     #>
     [CmdletBinding()] param(
@@ -822,8 +826,8 @@ function Grant-PimMiGraph {
         # §65.4 -- WHICH SET this identity gets. Engine (default) = the full reconciling set; Manager =
         # the read-only set. Defaulting to Engine keeps every pre-§65 caller behaving exactly as before.
         [ValidateSet('Engine','Manager','Updater')][string]$RoleSet = 'Engine',
-        # PERMISSIONS-FEATURE-GRANTS-1: the feature catalog keys that are ON at this install. Empty (the default, and a new
-        # install) = no feature right is granted.
+        # PERMISSIONS-FEATURE-GRANTS-1: the feature catalog keys that are ON at this install. Only the wording of a
+        # line depends on it.
         [string[]]$EnabledFeatures = @()
     )
     # 🔴 BUG-150 -- THIS MINTED A GRAPH TOKEN WITH NO TENANT PINNING, AND THEN GRANTED WITH IT.
@@ -872,8 +876,7 @@ function Grant-PimMiGraph {
 
     # §65.4 -- grant THIS identity's set, not "the" set. The Manager gets read-only roles; the
     # engine gets the full reconciling set. Resolved once here so every loop below agrees.
-    # PERMISSIONS-FEATURE-GRANTS-1: the plan decides per role -- present / grant / skip (feature off) / extra (held, feature
-    # off: reported, never removed). $roles = what this identity must hold now (present + grant); the loops below use it.
+    # PERMISSIONS-FEATURE-GRANTS-1: the plan decides per role -- present / grant. $roles = what this run gives (the loops below use it).
     $declared = Get-PimGraphAppRoleMap -RoleSet $RoleSet
     if (-not (Get-Command Get-PimGraphRoleGrantPlan -ErrorAction SilentlyContinue)) { throw 'Grant-PimMiGraph: engine\_shared\PIM-GraphFeatureRights.ps1 is not loaded -- refusing to grant without knowing which rights are feature rights.' }
     $plan =@(Get-PimGraphRoleGrantPlan -Roles $declared -EnabledFeatures @($EnabledFeatures) -HeldIds @($have))
@@ -884,7 +887,8 @@ function Grant-PimMiGraph {
     foreach ($p in @($plan | Where-Object { $_.action -ne 'grant' })) { & $say $p.line $(if ($p.action -eq 'present') { 'DarkGray' } else { 'Yellow' }) }
     # Self-review 3.1.103 point 15: an OPTIONAL right that Graph's service principal does not offer (name or id not found) is
     # skipped with one plain line -- never a failed install. Required rights fail exactly as before.
-    $optNames = @(Get-PimGraphOptionalRoleNames)
+    # 3.1.118: a feature right may be refused too -- then only that feature's delegation is left out
+    $optNames = @(@(Get-PimGraphOptionalRoleNames) + @((Get-PimGraphFeatureRights).Keys))
     foreach ($on in @($optNames | Where-Object { $roles.ContainsKey($_) })) {
         if ("$($roles[$on])" -in $have) { continue }
         if ((Test-PimGraphAppRoleOffered -AppRoles @($graphSp.appRoles) -Name $on -Id "$($roles[$on])") -eq $false) { & $say (Get-PimGraphOptionalSkipLine -Name $on) 'Yellow'; $roles.Remove($on) }
@@ -1656,6 +1660,61 @@ function Get-PimManagerRgReaderScope {
     return "/subscriptions/$s/resourceGroups/$g"
 }
 
+function Grant-PimEngineUpdaterJobAccess {
+    <#
+      ENGINE-NO-UPDATER-RIGHTS-1, the order of 25 December 2026 (framework UPDATER-HEAL-1): the engine puts the update job back on its last
+      good image until the shared image job does that. For it the engine's identity gets 'Contributor' on THIS ONE job, nothing wider.
+      'Container Apps Jobs Operator' is not given any more: only the retired "start the updater now" step used it, and Contributor holds
+      every action of it. One that is there stays.
+      ADD ONLY: setup never removes a right of the engine here. When the four readings are right (Get-PimEngineUpdaterRightsRemovable) nothing
+      is given either, and a right that is there stays.
+      Read first, given only when it is not there, read back. Needs Owner or User Access Administrator. Never throws.
+      Returns @{ ok; state = 'present' | 'granted' | 'not-needed' | 'skipped' | 'failed'; reason }.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$EngineObjectId,
+        [Parameter(Mandatory)][string]$UpdaterJobId,
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [string]$Name = 'the engine',
+        [datetime]$NowUtc = [datetime]::UtcNow
+    )
+    $oid = "$EngineObjectId".Trim(); $scope = "$UpdaterJobId".Trim().TrimEnd('/')
+    $res = { param($ok, $state, $t) [pscustomobject]@{ ok = $ok; state = $state; reason = $t } }
+    $first = { param($e) ((("$($e.Exception.Message)") -split "`n")[0]).Trim() }
+    if ($scope -notmatch '^(?i)/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.App/jobs/[^/]+$') { return (& $res $false 'failed' "'$UpdaterJobId' is not a Container Apps job -- nothing was given.") }
+    $job = ($scope -split '/')[-1]; $rg = ($scope -split '/')[4]
+    # Contributor and Owner can put the image back, also when they come from higher up; Jobs Operator can only start the job
+    $repair = @{ 'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'; '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' = 'Owner' }
+    $left = @{ 'b9a307c4-5aa3-4b52-ba60-2b17c136cd7b' = 'Container Apps Jobs Operator' } + $repair
+    $names = { param($list, $of) @($list | Where-Object { $_ -and "$($_.principalId)" -ieq $oid } | ForEach-Object { $of[(("$($_.roleDefinitionId)" -split '/')[-1]).ToLowerInvariant()] } | Where-Object { $_ } | Sort-Object -Unique) }
+    $read = { @(Get-PimArmRoleAssignments -SubscriptionId $SubscriptionId -PrincipalId $oid -Scope $scope -IncludeInherited) }
+    try { $all = @(& $read) }
+    catch { return (& $res $false 'failed' "the rights of $Name on $job could not be read ($(& $first $_)) -- nothing was given. Run this step again.") }
+    $has = @(& $names $all $repair); $any = @(& $names $all $left)
+    $rem = $null
+    try {
+        $j = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name $job
+        $ex = @(Invoke-PimSetupArm -Path "$scope/executions" -ApiVersion (Get-PimSetupApiVersion aca) -All | Where-Object { $_ })
+        $ij = $null; $ijErr = ''
+        try { $ij = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $rg -Name (Get-PimImageJobResourceName) } catch { $ijErr = & $first $_; if (-not $ijErr) { $ijErr = 'no answer' } }
+        $rem = Get-PimEngineUpdaterRightsRemovable -Job $j -Executions $ex -UpdaterObjectId "$(if ($j) { Get-PimSignInPrincipalId -Resource $j })" -EngineObjectId $oid -ImageJob $ij -ImageJobError $ijErr -NowUtc $NowUtc
+    } catch { $rem = [pscustomobject]@{ ok = $false; reason = "the update job or its runs could not be read ($(& $first $_))" } }
+    if ($rem.ok) {
+        if ($any.Count) { return (& $res $true 'present' "$Name has $($any -join ' + ') on $job from an earlier version. It stays; nothing needs it now: $($rem.reason).") }
+        return (& $res $true 'not-needed' "$Name needs no right on ${job}: $($rem.reason).")
+    }
+    if ($has.Count) { return (& $res $true 'present' "$Name has $($has -join ' + ') on $job. It keeps it until the image job repairs the update job: $($rem.reason).") }
+    if ($rem.PSObject.Properties['repairedByImage'] -and $rem.repairedByImage) { return (& $res $true 'not-needed' "$Name gets no right on ${job}: the image job repairs it ($($rem.reason)).") }
+    if (-not $PSCmdlet.ShouldProcess("$Name @ $scope", 'grant Contributor (the update job only)')) { return (& $res $false 'skipped' "$Name has no right to repair $job (not given in this run)") }
+    $err = ''
+    try { [void](New-PimArmRoleAssignment -SubscriptionId $SubscriptionId -PrincipalId $oid -PrincipalType ServicePrincipal -Role Contributor -Scope $scope) } catch { $err = & $first $_ }
+    try { $now = @(& $names @(& $read) $repair) }
+    catch { return (& $res $false 'failed' "whether $Name has Contributor on $job could not be read back ($(& $first $_)) -- not proven. Run this step again.") }
+    if (-not $now.Count) { return (& $res $false 'failed' "$Name did NOT get Contributor on $job$(if ($err) { " ($err)" }): it cannot put the update job back when that job stops working. Whoever runs this step needs Owner or User Access Administrator on the resource group.") }
+    return (& $res $true 'granted' "$Name has Contributor on $job, on this one job only (given and read back)")
+}
+
 function Grant-PimManagerRgReader {
     <#
       PIM 100.22 (b) (owner 2026-10-09): the install grants the Manager's managed identity (ca-pim-manager) 'Reader' on the PIM
@@ -1691,61 +1750,6 @@ function Grant-PimManagerRgReader {
     if ($Required) { throw $msg }
     Write-Warning "  $msg"
     return @{ ok = $false; present = $false; created = $false; scope = $scope; reason = $msg }
-}
-
-function Get-PimEngineUpdaterJobRoles {
-    <#
-      PURE. RIGHTS-LIVE-1 (owner rights decision 2026-11-09 "approved with A"; Invardia's live read 2026-11-10): the Azure roles
-      the ENGINE identity holds on the UPDATER job -- and nowhere else.
-        Container Apps Jobs Operator  the engine starts the updater: update-expedite (engine\_shared\PIM-UpdateExpedite.ps1,
-                                      Start-PimAcaJobExecution = POST .../jobs/<updater>/start) and reads its executions
-        Contributor                   the watchdog in the engine tick puts the updater back on its last good image
-                                      (engine\_shared\PIM-UpdateWatchdog.ps1 -> Set-PimAcaJobImage = PATCH .../jobs/<updater>)
-      A literal (child-scope safe). Never User Access Administrator / Owner here.
-    #>
-    return @('Container Apps Jobs Operator', 'Contributor')
-}
-
-function Grant-PimEngineUpdaterJobAccess {
-    <#
-      RIGHTS-LIVE-1: grant the engine identity Get-PimEngineUpdaterJobRoles on the updater job ONLY. ADD only (a role already
-      held AT the job, or inherited from above it, is left alone), every grant READ BACK. Never removes anything.
-      Returns @{ ok; rows = @(@{ role; state = 'already there' | 'granted' | 'refused' | 'would grant' }); scope; reason }.
-      -Required makes a refusal fatal (throws); otherwise it WARNS with the exact fix (update-expedite and the watchdog then
-      fail on 403 at that install, nothing else does).
-    #>
-    [CmdletBinding(SupportsShouldProcess)]
-    param(
-        [Parameter(Mandatory)][string]$EngineObjectId,
-        [Parameter(Mandatory)][string]$UpdaterJobId,
-        [Parameter(Mandatory)][string]$SubscriptionId,
-        [string]$Name = 'the engine',
-        [switch]$Required
-    )
-    $oid = "$EngineObjectId".Trim(); $scope = "$UpdaterJobId".Trim().TrimEnd('/')
-    if ($scope -notmatch '^(?i)/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.App/jobs/[^/]+$') { throw "Grant-PimEngineUpdaterJobAccess: '$UpdaterJobId' is not a Container Apps job id -- refusing a broader scope." }
-    $held = {
-        param($role)
-        try { return [bool](@(Get-PimArmRoleAssignments -SubscriptionId $SubscriptionId -PrincipalId $oid -Scope $scope -Role $role -IncludeInherited).Count) } catch { return $false }
-    }
-    $rows = New-Object System.Collections.Generic.List[object]
-    foreach ($role in @(Get-PimEngineUpdaterJobRoles)) {
-        if (& $held $role) { $rows.Add([pscustomobject]@{ role = $role; state = 'already there' }) | Out-Null; continue }
-        if (-not $PSCmdlet.ShouldProcess("$Name @ $scope", "grant $role (the updater job only)")) { $rows.Add([pscustomobject]@{ role = $role; state = 'would grant' }) | Out-Null; continue }
-        try { [void](New-PimArmRoleAssignment -SubscriptionId $SubscriptionId -PrincipalId $oid -PrincipalType ServicePrincipal -Role $role -Scope $scope) }
-        catch { Write-Verbose "role assignment create: $($_.Exception.Message)" }
-        $rows.Add([pscustomobject]@{ role = $role; state = $(if (& $held $role) { 'granted' } else { 'refused' }) }) | Out-Null
-    }
-    $refused = @($rows | Where-Object { $_.state -eq 'refused' } | ForEach-Object { $_.role })
-    foreach ($r in $rows) { Write-Host ("    {0} for {1} on the updater job: {2}" -f $r.role, $Name, $r.state) -ForegroundColor DarkGray }
-    if ($refused.Count) {
-        $msg = "$Name ($oid) was NOT granted $($refused -join ' + ') on the updater job $scope (the deploying identity needs Owner or User Access Administrator on the resource group). Update-expedite and the updater watchdog fail until it is. Grant it with: " +
-               (@($refused | ForEach-Object { "az role assignment create --assignee-object-id $oid --assignee-principal-type ServicePrincipal --role '$_' --scope $scope" }) -join ' ; ')
-        if ($Required) { throw $msg }
-        Write-Warning "  $msg"
-        return [pscustomobject]@{ ok = $false; rows = @($rows.ToArray()); scope = $scope; reason = $msg }
-    }
-    return [pscustomobject]@{ ok = $true; rows = @($rows.ToArray()); scope = $scope; reason = 'present and read back' }
 }
 
 function Get-PimEngineRootAzurePlan {

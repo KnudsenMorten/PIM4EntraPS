@@ -55,6 +55,32 @@
 #Requires -Version 5.1
 
 $script:PimFailureRules = @(
+    # OFFBOARD-REFUSED-1: an access or a sign-in session PIM Manager takes away is still there. Before the other rules: the message
+    # carries Microsoft's raw answer, which the rules for permission, throttling and new objects would match.
+    @{ code = 'ACCESS-NOT-REMOVED'
+       match = { param($m, $row) "$m" -match '(?i)(^|[^A-Za-z0-9-])ACCESS-NOT-REMOVED:' }
+       title = 'An access is not removed yet, or sign-in sessions are not ended yet'
+       cause = 'PIM Manager asked Microsoft to remove an access or to end the sign-in sessions of an admin. Microsoft refused it, or the check afterwards did not confirm it.'
+       remedy = 'PIM Manager tries again on every run until it is done. If it is still here after a day, read Microsoft''s answer on this item. If the person must lose the access now, remove the access or end the sessions in the Microsoft Entra admin center.'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+
+    # AUDIT-1 (3.1.118): no audit record, no change. Before the other rules: the message carries the database's raw answer.
+    @{ code = 'AUDIT-NOT-RECORDED'
+       match = { param($m, $row) "$m" -match '(^|[^A-Za-z0-9-])AUDIT-NOT-RECORDED:' }
+       title = 'Not changed: the audit record could not be written first'
+       cause = 'PIM Manager writes every change to the audit list before it makes it. The database did not take the record, so the change was not made, or not completely.'
+       remedy = 'Nothing to do: PIM Manager tries again by itself on every run, and makes the change when the database takes the record.'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+    @{ code = 'AUDIT-END-NOT-RECORDED'
+       match = { param($m, $row) "$m" -match '(^|[^A-Za-z0-9-])AUDIT-END-NOT-RECORDED:' }
+       title = 'The audit record of an item was not closed'
+       cause = 'PIM Manager handled this item, but the database did not take the audit record that closes it.'
+       remedy = 'Nothing to do: PIM Manager goes on by itself. What was handled, and when, is in the log of the run.'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+
     # ---- safety holds: FIRST, because a hold message quotes counts, hashes and rule names that the
     #      generic rules below would otherwise match (a "500" in a count is not a service error) -------
     @{ code = 'AZ-POLICY-MASS-HOLD'
@@ -80,6 +106,15 @@ $script:PimFailureRules = @(
        cause = 'This run would have changed more Entra directory role PIM policies than the breaker allows at once: too many policies, too large a share of those checked, or too many WEAKENING changes (MFA/justification/ticketing removed from activation, a longer maximum duration, expiration no longer required, a named notification recipient removed, approval turned off). Admin-path enablement and notification defaults aligned to the template count as changes, not as weakening. A mass change is what a wrong template or a wrong template link looks like, so the engine wrote NOTHING and recorded the plan.'
        remedy = 'Review the plan in Jobs > Engine logs & errors (or Get-PimPolicyMassHold -Provider EntraRolePolicies). If it is intended, approve exactly that plan hash (Approve-PimPolicyMassChange -Provider EntraRolePolicies -PlanHash <hash> -By <you>; valid 24 hours) and the next run applies it. If not, fix the template or the rows. Any change to the plan changes the hash and needs a new approval.'
        retryable = $false; severity = 'policy'
+       fixes = @() }
+
+    # HYBRID-WORKER-NO-CREDENTIAL-1 (3.1.115): the worker itself cannot work in AD while work waits (ConvertTo-PimHybridWorkerRefusal)
+    @{ code = 'HYBRID-WORKER-NO-CREDENTIAL'
+       match = { param($m, $row) $m -match '\[HYBRID-WORKER-NO-CREDENTIAL\]' }
+       title = 'The hybrid worker cannot work in Active Directory'
+       cause = 'The hybrid worker has work waiting and cannot do it: it has no usable account for Active Directory (its tasks do not run as the configured gMSA, or no credential is set), or the server is in no domain. The text says which. Nothing was changed in Active Directory.'
+       remedy = 'Check in Task Scheduler on the hybrid worker that the "PIM Hybrid" tasks run as the configured gMSA, and run the hybrid worker setup again on that server. The next run does what waits.'
+       retryable = $true; severity = 'environment'
        fixes = @() }
 
     # ---- support fix 2ebc74ea / SUP-2026-01049 (3.1.93): every outcome of the hybrid worker's server-onboarding job has its
@@ -163,6 +198,16 @@ $script:PimFailureRules = @(
        remedy = 'Nothing to do for you: the run starts again on its next turn, and Invardia support looks at it if it repeats.'
        retryable = $true; severity = 'transient'
        fixes = @() }
+    # PLATFORM-EVENT-NOTICE-1 (framework v1, owner 2026-12-22; 3.1.109): Azure's own record (the Container Apps system log) says
+    # the platform stopped the run -- an eviction, maintenance, an outage. Ahead of ENDED-UNKNOWN: a run with the platform's own
+    # reason is never 'without a reason'. Nobody acts: the job is started again once at once, then on its normal turn.
+    @{ code = 'PLATFORM-EVENT'
+       match = { param($m, $row) $m -match '(?i)\[PLATFORM-EVENT\]' }
+       title = 'Microsoft Azure stopped a run'
+       cause = 'Microsoft Azure, not your setup and not PIM Manager, stopped this run before it finished: it moved the work to other hardware, did planned maintenance, or had a service problem. Azure''s own record says so. What the run had not done yet was not changed.'
+       remedy = 'Nothing to do for you: PIM Manager starts the job again once by itself within a few minutes, and then on its normal turn.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
     @{ code = 'ENDED-UNKNOWN'
        match = { param($m, $row) $m -match '(?i)\[ENDED-UNKNOWN\]' }
        title = 'A run ended without a reason'
@@ -198,6 +243,21 @@ $script:PimFailureRules = @(
        cause = 'The update stopped before it changed anything, because a decision is needed first (the message says which). PIM Manager keeps running on its current version.'
        remedy = 'Read the message of the update run in the Manager and make the decision it names; the next update run then goes on.'
        retryable = $false; severity = 'environment'
+       fixes = @() }
+    # MAIL-REASON-SAID-1 (3.1.116): why a job's mail did not go out (Get-PimMailWarning, PIM-MailCount.ps1)
+    @{ code = 'MAIL-HELD-BACK'
+       match = { param($m, $row) $m -match '(?i)\[MAIL-HELD-BACK\]' }
+       title = 'A mail was not sent because of the mail settings'
+       cause = 'A job had a mail to send, but no working mail sender is set up, sending is switched off, or nobody is set to receive it. The job itself did its work.'
+       remedy = 'Set up the mail sender (Get Started > Mail sender), or check who receives alerts and that sending is on (Settings > Mail & alerting).'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+    @{ code = 'MAIL-NOT-SENT'
+       match = { param($m, $row) $m -match '(?i)\[MAIL-NOT-SENT\]' }
+       title = 'A mail could not be sent'
+       cause = 'A job had a mail to send, but the mail service refused it or could not be reached, or the reason is not known. The job itself did its work, and what it found is in the Manager.'
+       remedy = 'Nothing to do if it happens once. If it keeps happening, send a test mail in Settings > Mail & alerting; the answer there says what is wrong.'
+       retryable = $true; severity = 'transient'
        fixes = @() }
     @{ code = 'RUN-WARNING'
        match = { param($m, $row) $m -match '(?i)\[RUN-WARNING\]' }
@@ -498,6 +558,15 @@ $script:PimFailureRules = @(
        retryable = $true; severity = 'transient'
        fixes = @() }
 
+    # TOO-NEW-1 (3.1.114): "HTTP 400 : ActiveDurationTooShort" -- an access younger than 5 minutes; the next run asks again.
+    # The words are for a removal, the only step here that gets this answer. If another step ever gets it, it needs its own words.
+    @{ code = 'ACCESS-TOO-NEW'
+       match = { param($m, $row) $m -match '(?i)\bActiveDurationTooShort\b' }
+       title = 'Access is too new to remove'
+       cause = 'Microsoft does not remove an access in the first 5 minutes after it was assigned or activated. Until then the access is still there. PIM Manager keeps asking, normally within 20 minutes.'
+       remedy = 'If it is still there after two hours, look at the row, or remove it in Entra.'
+       retryable = $true; severity = 'transient'; fixes = @() }
+
     # 2026-09-26 (§78 MSP live, a test tenant): a PIM-for-Groups policy rule PATCH on a group the engine created minutes earlier
     # answered 400 "InvalidPolicyRule -- The policy rule is invalid." and the pull recorded FAILED; the next run applied it.
     # Recorded three times before (§68.4, both test tenants: 2026-09-15 and 2.4.392) and it converged every time. A still-failing item
@@ -561,6 +630,16 @@ $script:PimFailureRules = @(
        cause = 'The same run created a group, an administrative unit or an account, and a following step that uses it (an administrative unit membership, an owner, a membership, a role assignment or a policy) was answered "not found" for that new object. Microsoft Entra serves a new object to its other services only after a short while. The engine tried the step again within the run before it left it waiting.'
        remedy = 'Nothing to do: the next run applies it, and the status turns OK by itself. If it still waits after two hours it is shown as a failure -- then check that the object named in the message still exists.'
        retryable = $true; severity = 'transient'
+       fixes = @() }
+
+    # PERSON-NOT-FOUND-1 (3.1.116): Entra answered "not found" for the person of an assignment (the provider's tag, only for a clear
+    # answer: Test-PimMemberPersonGone). It does not solve itself, so after the first hour it is not a waiting item (Set-PimPersonNotFoundWait). No fix button: the text says what to do.
+    @{ code = 'PERSON-NOT-FOUND'
+       match = { param($m, $row) $m -match '\[PERSON-NOT-FOUND\]' }
+       title = 'This person has no account in Microsoft Entra ID'
+       cause = 'The assignment names a person Microsoft Entra ID does not know: the account was deleted there, it got a new sign-in name, or the name in the row is misspelled. PIM Manager cannot give the access. It tries again on every run.'
+       remedy = 'If the person has left, remove the assignments of that person in PIM Manager. If the person should keep the access, restore the account in Microsoft Entra ID (possible for 30 days after it was deleted), or correct the name in the row.'
+       retryable = $true; severity = 'data'
        fixes = @() }
 
     # A group the row needs does not exist (yet). Almost always ORDER, not data: the Groups job creates the
@@ -907,8 +986,10 @@ $script:PimFailureRules = @(
 # 100.34 UPLINK-ERRORCLASS: what a code means for Invardia's fix-request triage. customer-config = the customer's data,
 # policy or environment is what has to change (auto-fix / "fix the data" / grant a permission) -- support shows it, no
 # product fix request. product-defect = PIM itself must change (an unexplained failure, an engine that does not converge,
-# a Microsoft-side error PIM should absorb). A rule may override its severity's default with fixKind; these three do.
-$script:PimFailureFixKindOverrides = @{ 'SERVICE-ERROR' = 'product-defect'; 'THROTTLED' = 'product-defect'; 'GROUP-POLICY-UNREADABLE' = 'product-defect' }
+# a Microsoft-side error PIM should absorb). A rule may override its severity's default with fixKind; these do
+# (the two AUDIT-1 codes: nobody acts, the next run tries again -- never reported as the customer's configuration).
+$script:PimFailureFixKindOverrides = @{ 'SERVICE-ERROR' = 'product-defect'; 'THROTTLED' = 'product-defect'; 'GROUP-POLICY-UNREADABLE' = 'product-defect'
+    'AUDIT-NOT-RECORDED' = 'product-defect'; 'AUDIT-END-NOT-RECORDED' = 'product-defect' }
 
 function Test-PimFailureNamesDuplicate {
     <#
@@ -1023,6 +1104,10 @@ function Get-PimFailureCodeTable {
         ,@('PRINCIPAL-NOT-REPLICATED-YET',     'pim-entra-0106', 'replication-delay', 'nobody',   '',      '2.4.638')
         ,@('NEW-OBJECT-NOT-VISIBLE-YET',       'pim-entra-0107', 'replication-delay', 'nobody',   '',      '2.4.638')
         ,@('AU-SCOPE-REFUSED',                 'pim-entra-0108', 'customer-config',   'customer', '',      '2.4.638')
+        # OFFBOARD-REFUSED-1 (3.1.113): a refused removal (offboarding, Remove row) or refused end of sessions; repeated until it is done
+        ,@('ACCESS-NOT-REMOVED',               'pim-entra-0109', 'upstream-error',    'customer', '',      '3.1.113')
+        ,@('ACCESS-TOO-NEW',                   'pim-entra-0110', 'upstream-error',    'nobody',   '',      '3.1.114')
+        ,@('PERSON-NOT-FOUND',                 'pim-entra-0111', 'target-missing',    'customer', '',      '3.1.116')
         ,@('DUPLICATE-GROUP-NAME',             'pim-grp-0101',   'customer-config',   'customer', '',      '2.4.638')
         ,@('GROUP-POLICY-NOT-READY',           'pim-grp-0102',   'replication-delay', 'nobody',   '',      '2.4.638')
         ,@('GROUP-NOT-CREATED-YET',            'pim-grp-0103',   'replication-delay', 'nobody',   '',      '2.4.638')
@@ -1065,6 +1150,7 @@ function Get-PimFailureCodeTable {
         ,@('HYBRID-AD-SERVER-NOT-DEFINED',     'pim-ad-0104',    'customer-config',   'nobody',   '',      '3.1.93')
         ,@('HYBRID-AD-SERVER-ADD-FAILED',      'pim-ad-0105',    'upstream-error',    'support',  '',      '3.1.93')
         ,@('HYBRID-AD-SERVER-GROUP-NOT-WRITTEN', 'pim-ad-0106',  'upstream-error',    'support',  '',      '3.1.93')
+        ,@('HYBRID-WORKER-NO-CREDENTIAL',      'pim-ad-0107',    'customer-config',   'customer', '',      '3.1.115')
         ,@('UPDATE-ROLL-INCOMPLETE',           'pim-upd-0101',   'platform-timeout',  'nobody',   '',      '2.4.652')
         ,@('UPDATE-NO-LICENCE',                'pim-upd-0102',   'customer-config',   'support',  '',      '2.4.652')
         ,@('UPDATE-REGISTRY-PUSH-FAILED',      'pim-upd-0103',   'upstream-error',    'nobody',   '',      '2.4.671')
@@ -1114,11 +1200,35 @@ function Get-PimFailureCodeTable {
         ,@('ENDED-UNKNOWN',                    'pim-eng-0111',   'platform-timeout',  'support',  '',      '3.1.103')
         ,@('PLATFORM-QUOTA',                   'pim-eng-0112',   'customer-config',   'customer', '',      '3.1.103')
         ,@('RUN-WARNING',                      'pim-eng-0113',   'unclassified',      'nobody',   '',      '3.1.103')
+        # PLATFORM-EVENT-NOTICE-1 (3.1.109): Azure stopped the run (its own record) -- a warning, nobody acts, one automatic retry
+        ,@('PLATFORM-EVENT',                   'pim-eng-0114',   'platform-timeout',  'nobody',   '',      '3.1.109')
         ,@('AA-PARTIAL-READ',                  'pim-src-0105',   'upstream-error',    'nobody',   '',      '3.1.103')
         ,@('UPDATE-BUILD-TRANSIENT',           'pim-upd-0112',   'upstream-error',    'nobody',   '',      '3.1.103')
         ,@('UPDATE-BUILD-FAILED',              'pim-upd-0113',   'upstream-error',    'support',  '',      '3.1.103')
         ,@('UPDATE-WAITING',                   'pim-upd-0114',   'held-for-approval', 'nobody',   '',      '3.1.103')
         ,@('UPDATE-ATTENTION',                 'pim-upd-0115',   'held-for-approval', 'customer', '',      '3.1.103')
+        # DATA-PIM-011 (3.1.109): two warnings of the register-once run report. The copy of the update job's settings failed (the
+        # job decides, nothing is affected: nobody acts); a mail was not sent because the mail settings could not be read (support).
+        ,@('UPDATE-SETTINGS-COPY-FAILED',      'pim-upd-0116',   'settings-unreachable', 'nobody', '',     '3.1.109')
+        ,@('MAIL-SETTINGS-UNREAD',             'pim-eng-0115',   'settings-unreachable', 'support', '',    '3.1.109')
+        # MAIL-REASON-SAID-1 (3.1.116): a job's mail that did not go out, by who can change it
+        ,@('MAIL-HELD-BACK',                   'pim-eng-0116',   'customer-config',   'customer', '',      '3.1.116')
+        ,@('MAIL-NOT-SENT',                    'pim-eng-0117',   'upstream-error',    'nobody',   '',      '3.1.116')
+        # AUDIT-1 (3.1.118): no audit record, no change; and a change whose record was not closed
+        ,@('AUDIT-NOT-RECORDED',               'pim-eng-0118',   'settings-unreachable', 'nobody', '',     '3.1.118')
+        ,@('AUDIT-END-NOT-RECORDED',           'pim-eng-0119',   'settings-unreachable', 'nobody', '',     '3.1.118')
+        # ACCESS-COPY-WARN-REPORT-1 (3.1.109): the updater's copy of who may use PIM Manager did not complete (tried on every run)
+        ,@('UPDATE-ACCESS-COPY-FAILED',        'pim-upd-0117',   'settings-unreachable', 'nobody', '',     '3.1.109')
+        # ACCESS-ROLL-STUCK-1 (3.1.109, Invardia's ruling): both are warnings of the updater's register-once report, no customer action.
+        # MISSING goes with one defect item (Invardia opens a fix request); UNREAD only from the third update run in a row.
+        ,@('UPDATE-ACCESS-REFUSAL-MISSING',    'pim-upd-0118',   'not-converged',     'support',  '',      '3.1.109')
+        ,@('UPDATE-ACCESS-REFUSAL-UNREAD',     'pim-upd-0119',   'settings-unreachable', 'nobody', '',     '3.1.109')
+        # SCHEMA-OWNER-1 (3.1.109): a step of the database's upkeep not done in three update runs in a row; the update is never held by it
+        ,@('UPDATE-DATABASE-STEP-PENDING',     'pim-upd-0120',   'not-converged',     'support',  '',      '3.1.109')
+        # R9-10 (3.1.111): the licence library did not load -- said on the page and in the Manager's log, never as "no licence"
+        ,@('WEB-LICENCE-CHECK-NOT-LOADED',     'pim-web-0102',   'not-converged',     'support',  '',      '3.1.111')
+        # TOKEN-FINDINGS-3118 (3.1.118): a system called the request API with a token that does not say it is an application's; accepted
+        ,@('API-TOKEN-NO-TYPE',                'pim-web-0103',   'not-converged',     'support',  '',      '3.1.118')
         # the generic code of each CauseClass (framework 8.16: "an unknown failure gets the generic code of its CauseClass")
         ,@('UNCLASSIFIED',                     'pim-gen-0001',   'unclassified',      'product',  '',      '2.4.638')
         ,@('GENERIC:customer-config',          'pim-gen-0002',   'customer-config',   'customer', '',      '2.4.638')
@@ -1200,6 +1310,7 @@ function Get-PimFailureClassOwnText {
                                  'Nothing to do. PIM Manager compares again on every run.') }
         'WORKLOAD-ROLE-GONE' { return @('A role that a workload row binds was deleted in the workload after PIM Manager had assigned it, so there is nothing to assign. Nothing failed; everything else is applied.',
                                  'Nothing has to be done. To stop the warning, delete the row in Advanced View (grid) and commit, or recreate the role in the workload.') }
+        'ACCESS-TOO-NEW' { return @('Microsoft does not remove an access in the first 5 minutes after it was assigned or activated. Until then the access is still there. PIM Manager keeps asking, normally within 20 minutes. If it is still there after two hours, look at the row, or remove it in Entra.', 'If it is still there after two hours, look at the row, or remove it in Entra.') }
         # 3.1.54: the register-once run report's own classes (internal fix requests to Invardia; never a customer mail)
         'WEB-IDENTITY-EXCESS' { return @('The update found a right on the web app''s identity that is outside its approved set and that the update may not remove by itself. Nothing was changed.',
                                  'Nothing to do for you: Invardia support removes the right with you.') }
@@ -1229,6 +1340,26 @@ function Get-PimFailureClassOwnText {
         # 3.1.93 DEPLOY-3 -- customer words OK'd by Invardia 2026-12-14
         'UPDATE-SELF-STAMP-DEFERRED' { return @('PIM Manager updated and is working. Only the update job itself is still on the previous version; Azure did not accept that last change.',
                                  'Nothing to do for you: the update job moves itself on its next run.') }
+        'UPDATE-SETTINGS-COPY-FAILED' { return @('PIM Manager could not copy the settings of its update job to its database. Updates are not affected: the update job uses its own settings.',
+                                 'Nothing to do for you: the copy is tried again on the next update run.') }
+        'UPDATE-ACCESS-COPY-FAILED' { return @('PIM Manager could not bring the list of who may use it fully up to date in its new place in the database. Nobody loses access because of this.',
+                                 'Nothing to do for you: the copy is tried again on every update run. If you still see this after three days, write to Invardia support.') }
+        # 3.1.109 ACCESS-ROLL-STUCK-1 -- customer words approved by Invardia 2026-12-24, used exactly
+        'UPDATE-ACCESS-REFUSAL-MISSING' { return @('PIM Manager found a database setting that must be put back. Updates go on as usual.',
+                                 'Nothing to do for you now: PIM Manager puts it back by itself. If you still see this after a week, write to Invardia support.') }
+        'UPDATE-ACCESS-REFUSAL-UNREAD' { return @('PIM Manager could not check one of its database settings. Updates go on as usual.',
+                                 'Nothing to do for you: the check is made again on the next update run.') }
+        # R9-10 (3.1.111) -- customer words approved by Invardia 2026-12-24, used exactly; the page says them too
+        # (Get-PimManagerLicenceFault, Open-PimManager.ps1)
+        'WEB-LICENCE-CHECK-NOT-LOADED' { return @('PIM Manager could not check the licence, because a part of the program did not load. This is a fault in PIM Manager, not a problem with your licence. The Pro features stay closed until it is fixed.',
+                                 'Restart PIM Manager''s web app in the Azure portal. If you still see this, write to Invardia support.') }
+        # 3.1.109 SCHEMA-OWNER-1 -- customer words approved by Invardia 2026-12-24, used exactly
+        'UPDATE-DATABASE-STEP-PENDING' { return @('PIM Manager could not finish one step of its database upkeep. Updates go on as usual.',
+                                 'Nothing to do for you now: PIM Manager tries it again by itself. If you still see this after a week, write to Invardia support.') }
+        'MAIL-NOT-SENT' { return @('PIM Manager could not send one of its mails. The job itself did its work, and what it found is in PIM Manager.',
+                                 'Nothing to do if it happens once. If it keeps happening, send a test mail in Settings > Mail & alerting; the answer there says what is wrong.') }
+        'MAIL-SETTINGS-UNREAD' { return @('PIM Manager could not read its mail settings from its database, so it did not send a mail. It never sends a mail when it does not know how this environment sends mail.',
+                                 'Nothing to do for you: mail goes on by itself when the database answers again. Invardia support looks at which mail was not sent.') }
         # 3.1.93 support fix 2ebc74ea -- customer words OK'd by Invardia 2026-12-15 (no-access has its Solution below instead). 'Invardia support has been told' is never a
         # fixed sentence (Invardia 2026-12-15): it is true only when the run report really reached Invardia
         'HYBRID-AD-SERVER-UNREACHABLE' { return @('The hybrid worker could not reach one or more Windows servers to check their local Administrators, for example because they are switched off. Nothing was changed on them; every other server was handled.',
@@ -1379,6 +1510,12 @@ function Get-PimFailureSolutionCatalog {
             steps = @('If the assignment is no longer wanted: open Advanced View (grid), set Action to Remove on that role assignment (or delete the row) and commit in Pending changes.',
                       'If it is wanted: open Advanced View (grid), take the definition of that group out of Lifecycle "Retire" (or correct the group, role or administrative unit name on the row) and commit; the group is created again and the role is applied on the run after.')
             after = $next }
+        'PERSON-NOT-FOUND' = @{ short = 'the person has no account in Microsoft Entra ID'
+            what = 'An assignment names a person who has no account in Microsoft Entra ID (deleted, renamed or misspelled): {item}.'
+            affected = 'Only this person: the access is not given. Everything else is applied.'
+            steps = @('If the person has left: open Advanced View (grid), set Action to Remove on the assignments of that person (or delete the rows) and commit in Pending changes.',
+                      'If the person should keep the access: restore the account in the Entra admin center (possible for 30 days after it was deleted), or correct the name in the row in Advanced View (grid) and commit.')
+            after = $next }
         'ENTRA-NESTING-ROLE-ASSIGNABLE' = @{ short = 'a group cannot be an active member of a role-assignable group'
             what = 'A group is made an active member of a role-assignable group, which Entra does not support: {item}.'
             affected = 'Only this membership: it is not made. Everything else is applied.'
@@ -1429,6 +1566,12 @@ function Get-PimFailureSolutionCatalog {
             affected = 'Only the update: nothing was fetched or changed. PIM Manager keeps running on its current version.'
             steps = @('Read the message of the update run in the Manager and make the decision it names.')
             after = 'The next update run goes on by itself, and the status turns OK. Nothing has to be acknowledged.' }
+        'MAIL-HELD-BACK' = @{ short = 'mail is not set up, is switched off, or nobody receives it'
+            what = 'PIM Manager had a mail to send and did not send it, because of the mail settings of this installation: {item}.'
+            affected = 'Only the mail: the job did its work, and what it found is in PIM Manager.'
+            steps = @('Open Get Started and finish the step Mail sender; if this installation is meant to send no mail, choose that there.',
+                      'In Settings > Mail & alerting, check that sending is switched on and that at least one address receives alerts. Then send a test mail.')
+            after = 'The next mail is sent, and the status turns OK by itself. Nothing has to be acknowledged.' }
         'POWERBI-ENGINE-NOT-IN-WORKSPACE' = @{ short = 'PIM Manager is not in the Power BI workspace yet'
             what = 'PIM Manager cannot give the Power BI workspace role yet, because its identity is not in that workspace: {item}.'
             affected = 'Only these Power BI workspace roles: nothing was given or taken away in Power BI. Everything else is applied.'
@@ -1512,6 +1655,12 @@ function Get-PimFailureSolutionCatalog {
             affected = 'Nothing was changed on either group. Every item that names the group waits; everything else is applied.'
             steps = @('In the Microsoft Entra admin center, rename or delete the group that is not the one PIM Manager should manage (Jobs > Engine logs & errors names both object ids).')
             after = 'The next run finds the group that is left, applies the waiting items, and the status turns OK by itself.' }
+        'ACCESS-NOT-REMOVED' = @{ short = 'Microsoft has not removed an access that PIM Manager takes away'
+            what = 'An access is not removed yet, or sign-in sessions are not ended yet: {item}.'
+            affected = 'The person or group may still have this access. Everything else is applied.'
+            steps = @('Wait for the next run: PIM Manager asks Microsoft again every time.',
+                      'If it is still here after a day, open Jobs > Engine logs & errors, and read Microsoft''s answer on the item. If the person must lose the access now, remove the access or end the sessions in the Microsoft Entra admin center.')
+            after = $next }
         'ACCESS-PACKAGE-REMOVE-HELD' = @{ short = 'a Remove row names a member of a group that an access package delivers'
             what = 'A Remove row names a member of a group whose members come only from an access package, so it was not applied: {item}.'
             affected = 'The member keeps the access until the removal is done through the package. Everything else is applied.'
@@ -1551,6 +1700,12 @@ function Get-PimFailureSolutionCatalog {
             affected = 'Nothing was deleted in Active Directory. The groups and their members stay as they are; everything else the worker does keeps working.'
             steps = @('On a domain controller, as a domain administrator, run these two lines with the values used at the install (Settings > Hybrid Active Directory in PIM Manager shows them with your OU filled in): Invoke-WebRequest https://invardia.com/support/pim/Initialize-PimHybridWorkerAd.ps1 -OutFile Initialize-PimHybridWorkerAd.ps1 -- then -- .\Initialize-PimHybridWorkerAd.ps1 -WorkerComputerName <worker> -ComputerOu ''<OU of the worker computer>'' -GmsaOu ''<OU of the gMSA>'' -GroupsOu ''<OU for new AD groups>'' -AllowGroupCleanup. It grants the one right "Delete Group objects" on that OU and changes nothing else.')
             after = 'The worker deletes the approved groups at its next run (about hourly) and the status turns OK by itself. An approval that expired meanwhile is approved again on the same page.' }
+        'HYBRID-WORKER-NO-CREDENTIAL' = @{ short = 'the hybrid worker cannot work in Active Directory'
+            what = 'The hybrid worker cannot work in Active Directory, so nothing is changed there: {item}.'
+            affected = 'New access and changes from PIM do not reach Active Directory. Access that has ended or was taken away may still be there, so check the groups in Active Directory and remove it by hand as well. Everything in Entra and Azure keeps working.'
+            steps = @('On the hybrid worker, look in Task Scheduler: the "PIM Hybrid" tasks must run as the service account (gMSA) you chose for the hybrid worker, and the server must be in your domain.',
+                      'Run the hybrid worker setup again on that server, the same way as when you installed it.')
+            after = 'At its next run the worker does what was waiting, and the status turns OK by itself.' }
         # 3.1.93 support fix 2ebc74ea -- customer words OK'd by Invardia 2026-12-15
         'HYBRID-AD-SERVER-NO-ACCESS' = @{ short = 'the hybrid worker is not a local administrator on a server it onboards'
             what = 'The hybrid worker may not manage the local Administrators of one or more Windows servers: {item}.'
@@ -1955,12 +2110,14 @@ function Test-PimEngineFailuresAreAllTransient {
 
 function Test-PimFailureAutoFixApiOpen {
     <#
-      PURE (reads one environment variable). JOB-ROW-WARN-1 (2026-11-17): can a catalogued fix be applied BY ITSELF on this
-      install? Only through the Support fix route (POST /api/app/support/fix, SUPPORT-FIX-API-1), which answers only while the
-      REST application API is deliberately opened (API-DOOR-1: PIM_API_APPS_OPEN = 1 / true / yes / on -- the same literal
-      rule as Open-PimManager.ps1 Test-PimManagerAppApiOpen). Unset = closed = no fix runs by itself.
+      JOB-ROW-WARN-1 (2026-11-17): can a catalogued fix be applied BY ITSELF on this install? Only through the Support fix
+      route (POST /api/app/support/fix, SUPPORT-FIX-API-1), which answers only while the REST application API is deliberately
+      opened (API-DOOR-1). DATA-PIM-004 (framework DATA-IN-SQL-1): the door is the stored switch ApiAppsOpen (pim.Setting,
+      the same reader as Open-PimManager.ps1 Test-PimManagerAppApiOpen) -- never the environment. Not set, not read in this
+      process, unreadable or the governed-settings library not loaded = closed = no fix runs by itself.
     #>
-    return [bool]("$env:PIM_API_APPS_OPEN".Trim() -match '^(?i)(1|true|yes|on)$')
+    if (-not (Get-Command Get-PimGovernedSettingState -ErrorAction SilentlyContinue)) { return $false }
+    try { return ((Get-PimGovernedSettingState -Key 'ApiAppsOpen').value -eq $true) } catch { return $false }
 }
 
 function Test-PimFailureAutoFixRunnable {
@@ -2013,6 +2170,7 @@ function Get-PimFailureAdminAction {
         'AZ-SUB-NOT-FOUND'           { 'fix the scope' }
         'ENTRA-ROLE-NOT-IN-TENANT'   { 'fix the role name' }
         'ENTRA-ROLE-UNRESOLVED'      { 'fix the group or role name' }
+        'PERSON-NOT-FOUND'           { 'restore the person in Microsoft Entra ID, correct the name' }
         default                      { 'correct it' }
     }
     return "$verb or remove the row in $(Get-PimFailureEntityGridLabel -Entity $Entity)"
@@ -2055,6 +2213,40 @@ function Test-PimEngineFailuresAreAllRowData {
     if (-not $all.Count) { return $false }
     foreach ($x in $all) { if (-not (Test-PimEngineFailureIsRowData $x)) { return $false } }
     return $true
+}
+
+function Set-PimPersonNotFoundWait {
+    <#
+      PERSON-NOT-FOUND-1: an account made a moment ago answers "not found" until Microsoft has it everywhere. So a person counts as a
+      finding only after Get-PimConvergenceGraceMinutes without a break; before that the item WAITS. Returns the items of a run in the
+      same order: one of a person not found for less than that is a COPY with severity 'transient' (the run's rules then see an item that
+      waits); its code, its words and the stored item stay as they are. Everything else is returned unchanged.
+        -Stored   the items that fail now, with firstSeenUtc (default: Get-PimEngineItemFailures; an item that is applied leaves it, so
+                  the time starts anew). A person counts from the earliest of the items. No time to read = not waiting, a finding.
+        -AnyAge   every such item waits: for the pull of a managed tenant, which has no warning outcome (ok or FAILED).
+      A Remove is never changed.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Failures = @(), [AllowNull()][object[]]$Stored = $null, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$AnyAge)
+    $who = { param($f) if ($null -ne $f -and "$($f.code)" -eq 'PERSON-NOT-FOUND' -and "$($f.op)" -ne 'Remove' -and $f.row) { "$($f.row.Username)".Trim().ToLowerInvariant() } else { '' } }
+    $young = @{}
+    $names = @($Failures | ForEach-Object { & $who $_ } | Where-Object { $_ } | Select-Object -Unique)
+    if ($names.Count -and -not $AnyAge) {
+        try {
+            if ($null -eq $Stored) { $Stored = @(Get-PimEngineItemFailures) }
+            $since = @{}
+            foreach ($e in @($Stored)) {
+                $n = & $who $e; if (-not $n) { continue }
+                $at = Get-PimUtcStamp $e.firstSeenUtc
+                if ($null -ne $at -and (-not $since.ContainsKey($n) -or $at -lt $since[$n])) { $since[$n] = $at }
+            }
+            foreach ($n in $names) { if ($since.ContainsKey($n) -and (Test-PimWithinConvergenceGrace -Since $since[$n] -NowUtc $NowUtc)) { $young[$n] = $true } }
+        } catch { $young = @{}; Write-Warning "[engine] since when a person is not found could not be read: $($_.Exception.Message)" }
+    }
+    foreach ($f in @($Failures)) {
+        $n = & $who $f
+        if ($n -and ($AnyAge -or $young.ContainsKey($n))) { $w = $f | Select-Object -Property *; $w.severity = 'transient'; $w }
+        else { $f }
+    }
 }
 
 function Format-PimRowDataWarning {
@@ -2156,17 +2348,20 @@ function Update-PimEngineItemFailures {
       did not fail this run are dropped -- they applied, or are no longer in the diff. Other scopes are
       untouched. Persisted in SQL (pim.Settings['EngineItemFailures']). Never throws: losing the
       failure list must not fail the run it describes.
+      -Merge: the run handled only a part of the scope. An item it did not handle stays as it is; one it finished (-Done, its keys) goes.
     #>
-    param([Parameter(Mandatory)][string]$Scope, [object[]]$Failures = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$Scope, [object[]]$Failures = @(), [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Merge, [AllowEmptyCollection()][string[]]$Done = @())
     if (-not (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) -or -not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) { return $false }
     try {
         $now = $NowUtc.ToUniversalTime().ToString('o')
         $existing = @()
-        try { $raw = Get-PimSetting -Name 'EngineItemFailures'; if ($raw) { $tmp = if ($raw -is [string]) { $raw | ConvertFrom-Json } else { $raw }; $existing = @($tmp) } } catch { $existing = @() }
+        $raw = Get-PimSetting -Name 'EngineItemFailures'   # not read = nothing is written: the other scopes' items are kept
+        try { if ($raw) { $tmp = if ($raw -is [string]) { $raw | ConvertFrom-Json } else { $raw }; $existing = @($tmp) } } catch { $existing = @() }
         $prevByKey = @{}
         foreach ($e in @($existing | Where-Object { $_ -and "$($_.scope)" -eq $Scope })) { $prevByKey["$($e.key)"] = $e }
         $keep = New-Object System.Collections.Generic.List[object]
-        foreach ($e in @($existing | Where-Object { $_ -and "$($_.scope)" -ne $Scope })) {
+        $handled = @(@($Failures | Where-Object { $_ } | ForEach-Object { "$($_.key)" }) + @($Done))
+        foreach ($e in @($existing | Where-Object { $_ -and ("$($_.scope)" -ne $Scope -or ($Merge -and $handled -notcontains "$($_.key)")) })) {
             foreach ($sf in @('firstSeenUtc', 'lastSeenUtc')) { if ($e.PSObject.Properties[$sf]) { $e.$sf = ConvertTo-PimFailureStamp $e.$sf } }
             $keep.Add($e)
         }

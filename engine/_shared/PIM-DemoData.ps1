@@ -53,7 +53,7 @@ function Invoke-PimDemoSql {
 function Get-PimDemoSchemaDdl {
     <# PURE. The demo schema + tables (idempotent). #>
 @'
-IF SCHEMA_ID('pimdemo') IS NULL EXEC('CREATE SCHEMA pimdemo');
+IF SCHEMA_ID('pimdemo') IS NULL BEGIN BEGIN TRY EXEC ('CREATE SCHEMA pimdemo AUTHORIZATION dbo'); END TRY BEGIN CATCH IF SCHEMA_ID('pimdemo') IS NULL EXEC ('CREATE SCHEMA pimdemo'); END CATCH END;
 IF OBJECT_ID('pimdemo.Meta') IS NULL CREATE TABLE pimdemo.Meta (Name NVARCHAR(100) NOT NULL PRIMARY KEY, Value NVARCHAR(400) NULL, UpdatedUtc DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME());
 IF OBJECT_ID('pimdemo.Principals') IS NULL CREATE TABLE pimdemo.Principals (Id INT NOT NULL PRIMARY KEY, Kind NVARCHAR(20) NOT NULL, DisplayName NVARCHAR(200) NOT NULL, Upn NVARCHAR(200) NULL, Department NVARCHAR(60) NULL, Tier INT NULL);
 IF OBJECT_ID('pimdemo.Assignments') IS NULL CREATE TABLE pimdemo.Assignments (Id INT NOT NULL PRIMARY KEY, PrincipalId INT NOT NULL, TargetId INT NOT NULL, AssignmentType NVARCHAR(20) NOT NULL, FirstSeenUtc DATETIME2 NOT NULL);

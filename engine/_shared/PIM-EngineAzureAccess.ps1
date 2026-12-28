@@ -264,6 +264,21 @@ function Read-PimEngineAzureAllAssignments {
     catch { return $null }
 }
 
+function Test-PimEaaMayReadAbove {
+    <# READ-ONLY. $true only when it is PROVEN that the caller may read role assignments at the tenant root, so at every scope under it: Azure's own list of
+       what the caller may do there. Azure answers a caller who may not read with an EMPTY list and no error (read at an installation 2026-12-28), so an
+       empty list is a missing right only for a caller who may read. Not proven, not readable = $false. #>
+    param([Parameter(Mandatory)][scriptblock]$Arm, [string]$TenantId)
+    if (-not "$TenantId".Trim()) { return $false }
+    $act = 'Microsoft.Authorization/roleAssignments/read'
+    try {
+        foreach ($r in @(Get-PimEaaList -Arm $Arm -Path ("/providers/Microsoft.Management/managementGroups/{0}/providers/Microsoft.Authorization/permissions?api-version={1}" -f "$TenantId".Trim(), $script:PimEaaApi))) {
+            if (@($r.actions | Where-Object { "$_" -and $act -like "$_" }).Count -and -not @($r.notActions | Where-Object { "$_" -and $act -like "$_" }).Count) { return $true }
+        }
+    } catch { }
+    return $false
+}
+
 function Get-PimEngineAzureAccessReport {
     <#
       READ-ONLY (the in-container updater, every update -- it may not grant roles). Reads, plans, and returns ONE line;
@@ -278,14 +293,23 @@ function Get-PimEngineAzureAccessReport {
         if (-not "$EngineObjectId".Trim()) { return [pscustomobject]@{ action = 'unknown'; line = "engine Azure access ($Name) -- not checked (the engine identity could not be read)"; plan = $null; fix = '' } }
         $rd = Read-PimEngineAzureHeld -Arm $Arm -Scopes $def.scopes -EngineObjectId $EngineObjectId
         $plan = Get-PimEngineAzureAccessPlan -Scopes $def.scopes -Held $rd.held -TenantId $TenantId -IncludeRootUserAccessAdministrator:$IncludeRootUserAccessAdministrator
+        # RIGHT-GIVEN-ABOVE-1: what was not found is missing only when the updater may read above the scope; else it is not known, and no right is asked for
+        $blind = @()
+        if (@($plan.rows | Where-Object { $_.action -in 'add', 'opt-in' }).Count -and -not (Test-PimEaaMayReadAbove -Arm $Arm -TenantId $TenantId)) {
+            foreach ($row in @($plan.rows | Where-Object { $_.action -in 'add', 'opt-in' })) { $row.action = 'blind'; $row.reason = 'not found, and the caller may not read what is given above'; $blind += $row.scope }
+            $plan.adds = @()
+        }
         $want = @($plan.rows | Where-Object { $_.action -in 'add', 'opt-in', 'unknown' } | ForEach-Object { $_.scope })
         $fix = Get-PimEngineAzureAccessFixCommand -TenantId $TenantId -EngineObjectId $EngineObjectId -Scopes $want
         $adds = @($plan.rows | Where-Object { $_.action -in 'add', 'opt-in' })
         $unk = @($plan.rows | Where-Object { $_.action -eq 'unknown' })
-        if (-not $adds.Count -and -not $unk.Count) { return [pscustomobject]@{ action = 'noop'; line = "engine Azure access ($Name) -- $($plan.summary)"; plan = $plan; fix = '' } }
+        if (-not $adds.Count -and -not $unk.Count -and -not $blind.Count) { return [pscustomobject]@{ action = 'noop'; line = "engine Azure access ($Name) -- $($plan.summary)"; plan = $plan; fix = '' } }
+        $blindLine = "not known at $($blind -join ', '): the updater may not read the rights given above it, so one given on a management group is not seen here. Nothing has to be done for this line"
+        if (-not $adds.Count -and -not $unk.Count) { return [pscustomobject]@{ action = 'unknown'; quiet = $true; line = "engine Azure access ($Name) -- $blindLine"; plan = $plan; fix = '' } }
         $what = @()
         if ($adds.Count) { $what += ("MISSING User Access Administrator at " + (@($adds | ForEach-Object { $_.scope }) -join ', ')) }
         if ($unk.Count) { $what += ("not readable by the updater at " + (@($unk | ForEach-Object { $_.scope }) -join ', ')) }
+        if ($blind.Count) { $what += $blindLine }
         $act = if ($adds.Count) { 'report' } else { 'unknown' }
         return [pscustomobject]@{ action = $act; line = "engine Azure access ($Name) -- $($what -join '; '). The updater may not grant roles; an Owner / User Access Administrator of those scopes runs Confirm-PimInstall.ps1, or:`n$fix"; plan = $plan; fix = $fix }
     } catch {

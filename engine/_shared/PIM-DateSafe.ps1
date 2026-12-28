@@ -76,6 +76,95 @@ function Get-PimUtcStamp {
     }
 }
 
+function Get-PimConvergenceGraceMinutes {
+    <# PURE. LITERAL. How long something may be missing in the tenant before it counts as a finding: the convergence check
+       (Get-PimConvergenceVerdict) and a person Microsoft Entra ID does not know (PERSON-NOT-FOUND-1). The one place for this number. #>
+    return 60
+}
+
+function Test-PimWithinConvergenceGrace {
+    <# PURE. $true = first seen at -Since, and that is less than Get-PimConvergenceGraceMinutes ago. A -Since that cannot be read = $false. #>
+    param([AllowNull()][object]$Since, [datetime]$NowUtc = [datetime]::UtcNow)
+    $at = Get-PimUtcStamp $Since
+    return ($null -ne $at -and ($NowUtc.ToUniversalTime() - $at).TotalMinutes -lt (Get-PimConvergenceGraceMinutes))
+}
+
+# ===========================================================================
+# ADMIN-SEEN-1 -- the record of what PIM read about each admin account in Entra (on, off, not found) and when.
+# One entry per account: object id, or 'name:<upn>' for an account Microsoft says is not there -> { upn; state; atUtc; by }.
+# state = on | off | gone. by = 'read' (read from Entra) or 'pim' (PIM switched it, and Microsoft accepted that).
+# These three functions are PURE. The record is for the Admin accounts page: nothing in the engine may use it for a decision.
+# ===========================================================================
+function ConvertFrom-PimAdminSeenRecord {
+    # The stored record (JSON text, object or $null) -> its usable entries. An entry with an unknown state, no readable time or
+    # a time that has not come yet is left out. Text that is no JSON THROWS.
+    param([AllowNull()][object]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    $o = $Value
+    if ($o -is [string]) { $o = if ($o.Trim()) { $o | ConvertFrom-Json -ErrorAction Stop } else { $null } }
+    if ($null -eq $o) { return }
+    # objects, not pairs in an array: a record with ONE account would be unrolled into its two halves and read as empty
+    $pairs = @(if ($o -is [System.Collections.IDictionary]) { foreach ($k in @($o.Keys)) { [pscustomobject]@{ key = "$k"; value = $o[$k] } } } else { foreach ($q in $o.PSObject.Properties) { [pscustomobject]@{ key = "$($q.Name)"; value = $q.Value } } })
+    foreach ($p in $pairs) {
+        $v = $p.value; if ($null -eq $v) { continue }
+        ConvertTo-PimAdminSeenEntry -Id $(if ($p.key -like 'name:*') { '' } else { $p.key }) -Upn "$($v.upn)" -State "$($v.state)" -AtUtc $v.atUtc -By "$($v.by)" -NowUtc $NowUtc
+    }
+}
+
+function ConvertTo-PimAdminSeenEntry {
+    # One reading in its stored form, or nothing when it says nothing usable.
+    param([string]$Id, [string]$Upn, [string]$State, [AllowNull()][object]$AtUtc, [string]$By, [datetime]$NowUtc = [datetime]::UtcNow)
+    $u = $Upn.Trim().ToLowerInvariant(); $i = $Id.Trim().ToLowerInvariant(); $s = $State.Trim().ToLowerInvariant()
+    if (-not $u -or @('on', 'off', 'gone') -notcontains $s) { return }
+    $at = Get-PimUtcStamp $AtUtc
+    if ($null -eq $at -or $at -gt $NowUtc.AddMinutes(10) -or $at -lt $NowUtc.AddDays(-180)) { return }
+    if ($s -eq 'gone') { $i = '' } elseif (-not $i) { return }
+    [pscustomobject]@{ id = $i; upn = $u; state = $s; atUtc = $at; by = $(if ($By -eq 'pim') { 'pim' } else { 'read' }) }
+}
+
+function Merge-PimAdminSeen {
+    # The stored record + new readings -> the record to store. The newest reading of an account wins, whoever saves last; and a
+    # name belongs to the account that was read last, so one that is made again never carries the reading of the one before it.
+    param([AllowNull()][object]$Stored, [object[]]$Readings = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in @(ConvertFrom-PimAdminSeenRecord -Value $Stored -NowUtc $NowUtc)) { if ($e) { $all.Add($e) } }
+    foreach ($r in @($Readings)) {
+        if ($null -eq $r) { continue }
+        $e = ConvertTo-PimAdminSeenEntry -Id "$($r.id)" -Upn "$($r.upn)" -State "$($r.state)" -AtUtc $r.atUtc -By "$($r.by)" -NowUtc $NowUtc
+        if ($e) { $all.Add($e) }
+    }
+    $n = 0; $order = @($all.ToArray() | ForEach-Object { [pscustomobject]@{ e = $_; n = ($n++) } } | Sort-Object @{ Expression = { $_.e.atUtc.Ticks } }, @{ Expression = { $_.n } })
+    $out = @{}; $byUpn = @{}
+    foreach ($x in $order) {
+        $e = $x.e; $k = if ($e.id) { $e.id } else { "name:$($e.upn)" }
+        if ($byUpn.ContainsKey($e.upn) -and $byUpn[$e.upn] -ne $k) { $out.Remove($byUpn[$e.upn]) }
+        if ($out.ContainsKey($k) -and $out[$k].upn -ne $e.upn) { $byUpn.Remove($out[$k].upn) }
+        $out[$k] = @{ upn = $e.upn; state = $e.state; atUtc = $e.atUtc.ToString('o'); by = $e.by }
+        $byUpn[$e.upn] = $k
+    }
+    return $out
+}
+
+function ConvertTo-PimAdminSeenIndex {
+    # The stored record -> UPN (lower case) -> its newest entry. No record = an empty index.
+    param([AllowNull()][object]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    $ix = @{}
+    foreach ($e in @(ConvertFrom-PimAdminSeenRecord -Value $Value -NowUtc $NowUtc)) {
+        if ($e -and (-not $ix.ContainsKey($e.upn) -or $ix[$e.upn].atUtc -lt $e.atUtc)) { $ix[$e.upn] = $e }
+    }
+    return $ix
+}
+
+function Get-PimAdminSeenView {
+    # What the page says about ONE account: { state = on | off | gone | unknown | unread; atUtc; by }.
+    # unknown = nothing is recorded about it. unread = the record itself could not be read (-Index $null).
+    param([AllowNull()][object]$Index, [string]$Upn)
+    if ($null -eq $Index) { return [pscustomobject]@{ state = 'unread'; atUtc = ''; by = '' } }
+    $k = $Upn.Trim().ToLowerInvariant()
+    if (-not $k -or -not $Index.ContainsKey($k)) { return [pscustomobject]@{ state = 'unknown'; atUtc = ''; by = '' } }
+    $e = $Index[$k]
+    return [pscustomobject]@{ state = $e.state; atUtc = $e.atUtc.ToString("yyyy-MM-ddTHH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture); by = $e.by }
+}
+
 # ===========================================================================
 # 🔴 71.23 -- AutoDisableDate: the ONE date column that disables an admin account.
 #

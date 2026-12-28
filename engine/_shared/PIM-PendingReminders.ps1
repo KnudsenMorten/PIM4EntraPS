@@ -10,7 +10,8 @@
       (b) pending approvals: policy change sets held by the circuit breaker, maker/checker approval requests (and approved
           offboards nobody queued yet), access requests (RFA) waiting for a decision, guard holds waiting for a release,
           guard releases waiting for a second SuperAdmin, a break-glass account change waiting for a second SuperAdmin, and
-          staged changes a second administrator must commit.
+          staged changes a second administrator must commit. SECOND-PERSON-OPTIONAL-1: while no second person is needed, a
+          request its own SuperAdmin can approve is not mailed -- it waits for nobody else.
     Each item carries a DIRECT link to the exact Get Started step or Approvals / Guards / Access requests entry
     (?tab=getstarted&step=<id>, ?tab=approvals&request=<id>, ?tab=approvals&hold=<code>, ?tab=guards&guard=<id>&scope=<s>,
     ?tab=guards&release=<id>, ?tab=accessrequests&request=<id>, ?tab=emergency, ?tab=save) -- the Manager opens the page and
@@ -32,8 +33,8 @@
     a mail-mute environment) is RECORDED as the cycle (lastResult = held: <reason>) and never fails the tick. A real
     delivery failure keeps the previous lastSentUtc and retries after one hour.
 
-  RECIPIENTS (the customer's, never Invardia): the SuperAdmins (pim.Settings['ManagerAccess'] role SuperAdmin + env
-    PIM_SuperAdmins) get every item. The alert recipients who are not SuperAdmins keep the Get Started part (MAIL-2 item 8,
+  RECIPIENTS (the customer's, never Invardia): the SuperAdmins (DATA-PIM-001: the active SuperAdmin grants of
+    pim.AccessGrant) get every item. The alert recipients who are not SuperAdmins keep the Get Started part (MAIL-2 item 8,
     owner 2026-10-09: "not completed get started must be alerted daily by mail to alert emails"); with neither, the admin
     who recorded the Get Started status (installer) gets the Get Started part. Per-recipient Notifications: report
     'get-started' switches the Get Started part off, report 'pending-approvals' the approvals part. One mail per recipient.
@@ -50,6 +51,8 @@ Set-StrictMode -Off
 if (-not (Get-Command ConvertTo-PimGetStartedStatus -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GetStartedReminder.ps1') }
 if (-not (Get-Command Get-PimAudienceLink -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailNotifications.ps1') }
 if (-not (Get-Command New-PimMailDocument -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-MailLayout.ps1') }
+if (-not (Get-Command Get-PimAccessGrantPage -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1') }   # DATA-PIM-001: the SuperAdmins
+if (-not (Get-Command Resolve-PimSecondPersonNeeded -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-SecondPerson.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-SecondPerson.ps1') }
 if (-not (Get-Command Get-PimGuardReleaseCatalog -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-GuardRelease.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-GuardRelease.ps1') }
 
 $script:PimPendingReminderSettingName = 'PendingReminders'
@@ -181,7 +184,7 @@ function Get-PimPendingReminderItems {
         if ($null -eq $a) { continue }
         $id = "$(& $f $a 'id')"; if ($id -notmatch '^[A-Za-z0-9._-]{1,80}$') { continue }
         & $add "approval:$id" 'approval' 'Approval requests' ("{0}: {1}" -f "$(& $f $a 'action')", "$(& $f $a 'target')") `
-            ("Requested by {0} -- waiting for a second administrator" -f "$(& $f $a 'requestor')") 'approvals' "request=$id" 'Decide the request' (& $f $a 'requestedUtc')
+            ("Requested by {0} -- waiting for {1}" -f "$(& $f $a 'requestor')", $(if ("$(& $f $a 'secondPerson')" -eq 'False') { 'an administrator' } else { 'a second administrator' })) 'approvals' "request=$id" 'Decide the request' (& $f $a 'requestedUtc')
     }
     foreach ($a in @(& $f $Sources 'offboardApproved')) {
         if ($null -eq $a) { continue }
@@ -545,6 +548,31 @@ function Set-PimPendingReminderStoreText {
     throw "no settings store to write '$Name' to"
 }
 
+function Test-PimPendingReminderSecondPerson {
+    # SECOND-PERSON-OPTIONAL-1: is a second person needed, from the reminder's own store? Not loaded or not readable = yes.
+    if (-not (Get-Command Get-PimSecondPersonState -ErrorAction SilentlyContinue)) { return $true }
+    return [bool](Get-PimSecondPersonState -Get { param($n) Get-PimPendingReminderStoreText -Name $n }).on
+}
+
+function Select-PimPendingReminderApprovals {
+    <#
+      PURE. SECOND-PERSON-OPTIONAL-1: the waiting requests worth a mail. -SecondPerson $true: all. $false: a request whose own maker is
+      a SuperAdmin is dropped (he can approve it himself, so it waits for nobody), unless its kind always needs another person: a
+      sponsor's proposed delete, a proposal of an application or of support, and while the second-approver rule is on
+      (-MakerChecker) offboard / disable / authoring. Each one kept carries secondPerson (the words of the mail).
+    #>
+    param([object[]]$Requests = @(), [bool]$SecondPerson = $true, [bool]$MakerChecker = $true, [string[]]$SuperAdmins = @())
+    $sa = @(@($SuperAdmins) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    foreach ($r in @($Requests)) {
+        if ($null -eq $r) { continue }
+        $act = "$($r.action)".Trim().ToLowerInvariant(); $who = "$($r.requestor)".Trim().ToLowerInvariant()
+        $other = [bool]($SecondPerson -or $act -eq 'admin-delete' -or $who -like 'app:*' -or ($MakerChecker -and $act -in @('offboard', 'disable', 'authoring')))
+        if (-not $other -and $sa -contains $who) { continue }
+        $r | Add-Member -NotePropertyName secondPerson -NotePropertyValue $other -Force
+        $r
+    }
+}
+
 function Get-PimPendingReminderSources {
     <#
       Read what waits from the store -- the SAME rules as the Manager's attention badge (Get-PimManagerAttentionSources):
@@ -558,6 +586,7 @@ function Get-PimPendingReminderSources {
     $errs = New-Object System.Collections.Generic.List[string]
     $read = { param($n) ConvertFrom-PimPendingReminderJson (Get-PimPendingReminderStoreText -Name $n) }
     $f = { param($o, $n) Get-PimPendingReminderField $o $n }
+    $second = $true; try { $second = [bool](Test-PimPendingReminderSecondPerson) } catch { $second = $true }
     # 1. policy change sets held by the circuit breaker -- the engine's own reader (it drops a stale record)
     try {
         if (Get-Command Get-PimPolicyMassHold -ErrorAction SilentlyContinue) {
@@ -580,6 +609,10 @@ function Get-PimPendingReminderSources {
         $src.approvals = @($all | Where-Object { "$(& $f $_ 'status')" -eq 'Pending' } | Where-Object {
                 $t = ConvertTo-PimPendingReminderUtc (& $f $_ 'requestedUtc'); $t -and (($now - $t).TotalHours -lt $ttl) } |
             ForEach-Object { [pscustomobject]@{ id = "$(& $f $_ 'id')"; action = "$(& $f $_ 'action')"; target = "$(& $f $_ 'target')"; requestor = "$(& $f $_ 'requestor')"; requestedUtc = "$(& $f $_ 'requestedUtc')" } })
+        if (-not $second -and @($src.approvals).Count) {
+            $mcOn = $true; if (Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue) { try { $mcOn = [bool](Test-PimFeatureAvailable -Key 'makerchecker' -Quiet) } catch { $mcOn = $true } }
+            $src.approvals = @(Select-PimPendingReminderApprovals -Requests $src.approvals -SecondPerson $false -MakerChecker $mcOn -SuperAdmins @(Get-PimPendingReminderSuperAdmins))
+        }
         $cut = $now.AddDays(-7)
         $src.offboardApproved = @($all | Where-Object { "$(& $f $_ 'status')" -eq 'Approved' -and "$(& $f $_ 'action')" -eq 'offboard' -and -not "$(& $f $_ 'executedUtc')".Trim() } | Where-Object {
                 $t = ConvertTo-PimPendingReminderUtc (& $f $_ 'decidedUtc'); $t -and $t -ge $cut } |
@@ -607,14 +640,15 @@ function Get-PimPendingReminderSources {
             $src.guardReleases = @($rels | Where-Object { $_.state -eq 'pending' } | ForEach-Object { [pscustomobject]@{ id = "$($_.r.id)"; guardId = "$($_.r.guardId)"; scope = "$($_.r.scope)"; createdBy = "$($_.r.createdBy)"; createdUtc = "$($_.r.createdUtc)" } })
         }
     } catch { $errs.Add("guards: $($_.Exception.Message)") }
-    # 5. the break-glass account change waiting for a second SuperAdmin (read only -- the Manager closes an expired one)
-    try {
+    # 5. the break-glass account change waiting for a second SuperAdmin (read only -- the Manager closes an expired one). No second
+    #    person needed = it waits for nobody: not read, not mailed.
+    if ($second) { try {
         $bg = & $read 'BreakGlassAccountsChange'
         if ($bg -and "$(& $f $bg 'status')".Trim().ToLowerInvariant() -eq 'pending') {
             $exp = ConvertTo-PimPendingReminderUtc (& $f $bg 'expiresUtc')
             if ($exp -and $now -lt $exp) { $src.breakGlass = [pscustomobject]@{ id = "$(& $f $bg 'id')"; maker = "$(& $f $bg 'maker')"; createdUtc = "$(& $f $bg 'createdUtc')" } }
         }
-    } catch { $errs.Add("break-glass request: $($_.Exception.Message)") }
+    } catch { $errs.Add("break-glass request: $($_.Exception.Message)") } }
     # 6. staged changes a second administrator must commit (setting PendingSecondApprover: sensitive | all; off = nothing waits)
     try {
         $mode = "$(ConvertFrom-PimPendingReminderJson (Get-PimPendingReminderStoreText -Name 'PendingSecondApprover'))".Trim().ToLowerInvariant()
@@ -752,19 +786,26 @@ function Save-PimPendingReminderLastSent {
 }
 
 function Get-PimPendingReminderSuperAdmins {
-    # The SuperAdmins' mail addresses: pim.Settings['ManagerAccess'] (role SuperAdmin; its 'mail' when recorded, else the
-    # sign-in name) + env PIM_SuperAdmins. NEVER throws.
+    # The SuperAdmins' mail addresses. DATA-PIM-001: the active SuperAdmin grants of pim.AccessGrant (their display name, the
+    # sign-in name the grant was made for; one page) -- never pim.Settings ManagerAccess, never an environment list.
+    # Test seam: $global:PIM_PendingReminderStore['AccessGrant'] = grant rows. NEVER throws.
     $out = New-Object System.Collections.Generic.List[string]
     try {
-        $v = ConvertFrom-PimPendingReminderJson (Get-PimPendingReminderStoreText -Name 'ManagerAccess')
-        if ($v -and -not ($v -is [array]) -and (Get-PimPendingReminderField $v 'managerAccess')) { $v = Get-PimPendingReminderField $v 'managerAccess' }
-        foreach ($e in @($v)) {
-            if (-not $e -or "$(Get-PimPendingReminderField $e 'role')".Trim() -ne 'SuperAdmin') { continue }
-            $m = "$(Get-PimPendingReminderField $e 'mail')".Trim(); if (-not $m) { $m = "$(Get-PimPendingReminderField $e 'identity')".Trim() }
+        $rows = @()
+        if ($global:PIM_PendingReminderStore -is [hashtable]) { $rows = @($global:PIM_PendingReminderStore['AccessGrant']) }
+        else {
+            $cs = Get-PimPendingReminderStoreCs
+            if (-not $cs -or -not (Get-Command Get-PimAccessGrantPage -ErrorAction SilentlyContinue)) { throw 'the access table cannot be read here' }
+            $pg = Get-PimAccessGrantPage -ConnectionString $cs -Role 'SuperAdmin' -ActiveOnly -Top 500
+            if (-not $pg.ok) { throw "$($pg.error)" }
+            $rows = @($pg.rows)
+        }
+        foreach ($r in @($rows)) {
+            if (-not $r -or "$(Get-PimPendingReminderField $r 'Role')".Trim() -ne 'SuperAdmin') { continue }
+            $m = "$(Get-PimPendingReminderField $r 'DisplayName')".Trim()
             if ($m) { $out.Add($m) }
         }
     } catch { Write-Warning "  [Mail] the SuperAdmins could not be read for the pending reminder: $($_.Exception.Message)" }
-    foreach ($x in @("$($env:PIM_SuperAdmins)" -split '[,;\s]+')) { if ("$x".Trim()) { $out.Add("$x".Trim()) } }
     return @($out.ToArray() | Select-Object -Unique)
 }
 
@@ -923,7 +964,7 @@ function Invoke-PimSupportProposalMail {
             $asked++; $res = $null
             try { $res = Send-PimNotifyMail -Type 'alert-notice' -Tokens (ConvertTo-PimSupportProposalMailTokens -Items $mine -PortalBase $base -Expired $plan.expiredTell) -Recipient $a } catch { $res = @{ sent = $false; reason = "$($_.Exception.Message)" } }
             if ("$($res.sent)" -match '(?i)^true$') { $sent++; if ($isSa) { $sentSa++ } else { $st['lastAlertUtc'] = $nowTxt; foreach ($i in $mine) { $st['alerted'][$i.id] = $nowTxt } } }
-            elseif (((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($res.reason)")) -or "$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender')) { $held++ }
+            elseif (((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($res.reason)")) -or "$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender') -or [bool]$res.off) { $held++ }   # R6-01: MailMode none = held
             else { $fail.Add("${a}: $($res.reason)") }
         }
         $done = ($sentSa -gt 0 -or ($sent -gt 0 -and -not @($to.superAdmins).Count)); $gaveUp = 0
@@ -996,7 +1037,7 @@ function Invoke-PimPendingReminder {
                 if (@($r.items | Where-Object { "$($_.kind)" -ne 'get-started' }).Count) { $sentParts['pending-approvals']++ }
             }
             elseif ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($res.reason)")) { $held.Add("$($r.address): $($res.reason)") }
-            elseif ("$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender')) { $held.Add("$($r.address): $($res.reason)") }
+            elseif ([bool]$res.off -or "$($res.reason)" -in @('email kill switch on', 'email feature disabled', 'recipient not on allowlist', 'no sender')) { $held.Add("$($r.address): $($res.reason)") }
             else { $fail.Add("$($r.address): $($res.reason)") }
         }
         # record the outcome; a real delivery failure (nothing sent, nothing held) keeps the previous stamp and retries in an hour

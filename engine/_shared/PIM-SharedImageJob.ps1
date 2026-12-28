@@ -743,7 +743,13 @@ function Invoke-PimIuConverge {
         }
         $res.tagsOk = (-not $tagBad); $res.corrected = @($tp.corrected)
         foreach ($t in @($tp.corrected)) { & $say "put right: $t" 'warn' }
-        if (@($tp.unknown).Count -and -not @($tp.left).Count) { & $say "the code version of $(@($tp.unknown) -join ', ') is not known (an image by digest, nothing proves its code) -- not tagged, so no newer Microsoft image is built for it; the next full update run puts the approved release on" 'warn' }
+        if (@($tp.unknown).Count -and -not @($tp.left).Count) {
+            # without an install key no full update run comes (the updater ends before its plan), so none is promised
+            $uk = if ($KeyState -eq 'unknown') { 'the install key could not be read this run, so it is not known whether an update run will put the approved release on' }
+                  elseif ($KeyState -eq 'none' -or -not "$Key".Trim()) { 'this install has no install key, so no update run puts a release on: it stays like this until it has a licence and an install key' }
+                  else { 'the next full update run puts the approved release on' }
+            & $say "the code version of $(@($tp.unknown) -join ', ') is not known (an image by digest, nothing proves its code) -- not tagged, so no newer Microsoft image is built for it; $uk" 'warn'
+        }
         # a release that was built here and waited for its roll: marked until it runs (the shared job's clean-up keeps it)
         $pt = (Get-PimIuTagNames).pending
         $pv = Get-PimIuTagValue -Tags $(@($jobs | Where-Object { $_ -and "$($_.name)" -ieq $UpdaterJobName })[0]).tags -Name $pt

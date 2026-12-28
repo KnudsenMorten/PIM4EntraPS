@@ -1,0 +1,50 @@
+{
+  "version": "3.1.118",
+  "date": "2026-12-28",
+  "type": "feature",
+  "summary": "PIM Manager says when a change was not finished, a person has no account or a run waits, and setup protects the way into your database.",
+  "new": [
+    {
+      "title": "Changes that were never finished stand out",
+      "text": "The Audit page shows in red when a change was started and its end was never recorded, so you can look at that change yourself."
+    },
+    {
+      "title": "A person without an account is named",
+      "text": "If a person you defined has no account in Entra, the Jobs page says so. If it is still so after 60 minutes, you get one mail."
+    },
+    {
+      "title": "You see when a run waits",
+      "text": "If a run waits for another run that is still going, the Jobs page shows it. After 24 hours you get a mail. The run starts by itself."
+    },
+    {
+      "title": "A mail about the database setup job",
+      "text": "If the database setup job is started or changed outside an update, you get a mail with the time and the name."
+    },
+    {
+      "title": "Two rights for Intune and Defender roles",
+      "text": "Setup gives the engine two Microsoft Graph rights: DeviceManagementRBAC.ReadWrite.All and RoleManagement.ReadWrite.Defender. They do nothing until you switch the feature on. You may refuse them; then only this feature is left out."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Removed administrators stay removed, your choices stay",
+      "text": "On some installations with a private database, a setup job could give removed administrators access again and switch on features you had switched off. It now adds administrators only when there are none, and leaves your choices alone."
+    },
+    {
+      "title": "Figures in the Tier report can change",
+      "text": "The Tier report now counts like Reports > Tier impact, including access through groups in groups. Figures can change. A figure can also go down; that does not mean that access was taken away."
+    },
+    {
+      "title": "Stricter sign-in",
+      "text": "In a new installation, a person who signs in without a role gets no access. An existing installation keeps its setting; you can change it under Manager access & roles. The request portal's sign-in is also stricter."
+    },
+    {
+      "title": "Your SQL administrator and older rights stay",
+      "text": "If the SQL server is already in use, setup keeps its administrator. A new server gets the administrator group from the start. Rights PIM Manager's own identities have from an earlier version stay; you decide if they should go."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "When an administrator account is switched off, its sign-in sessions end in the same step. Sign-in methods that can't be read show \"not checked\", not none. If a mail could not be sent, the job says why."
+    }
+  ]
+}

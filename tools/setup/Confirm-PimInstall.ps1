@@ -22,7 +22,7 @@
       engine-root-reader  the engine job holds Reader at the tenant root management group                    REPAIRS (one grant attempt)
       manager-rg-reader   the Manager holds Reader on the PIM resource group only (the System Documentation)   REPAIRS (one grant attempt; a WARNING, never a stop)
       engine-size         the engine job is at least the size its tenant count needs (framework 12.15; WARNING with the az
-                          command for that tier -- 2.0 CPU / 4Gi / 7200 s from 5,000 objects, 4.0 / 8Gi / 14400 s from 15,000);
+                          command for that tier -- 1.0 CPU / 2Gi below 15,000 objects, 4.0 / 8Gi from 15,000, run limit 7 days);
                           the same line shows + checks the Manager web app against the product size (4 CPU / 8 GiB) and
                           the database against the product tier (S3; a pinned database is said, never changed) -- PIM 100.114
       scheduler           'scheduler.jobs' is ON and the tick has run since the install (SchedulerState / the tick's last
@@ -36,7 +36,9 @@
                           from the database (and, when this check runs AS the Support app, that read is its own database
                           sign-in); the same user also in db_owner (an earlier standing grant) is a WARNING, never ok;
                           otherwise a WARNING "could not be checked" / "NOT in place" with the installation's own grant
-                          command; "not checked" when no Support app was named. Never a stop.
+                          command; "not checked" when no Support app was named. The line also reads whether the Support
+                          app is the SQL server's administrator or in the administrator group (by its client id and its
+                          object id): yes, or not readable = a WARNING with the next step. Read only. Never a stop.
       sql-host-rule      no 'AllowSetupHost' SQL firewall rule is left                                      REPAIRS when this run owns it
       managed tenant only: registered on the managing tenant, its pull subnet allowed, the first pull OK
                           (WARNING with the exact step when the managing tenant cannot be read from here)
@@ -56,6 +58,23 @@
     Exit codes: 0 done (warnings allowed); 1 a required line failed (the table says which, and how to fix it).
 
 .NOTES
+    PERMISSIONS AND CHANGES (from Confirm-PimInstall.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Confirm-PimInstall/)
+    The person running it needs:
+      - Reader [azureRbac, the PIM resource group (Contributor for the updater repair; Owner or User Access Administrator for the role repairs)] -- Reads the Manager app, the engine and updater jobs, their identities, role assignments and the SQL firewall rules. A repair (updater re-install, the Manager's Reader on the resource group, removing this run's 'AllowSetupHost' rule) needs the matching write right; without it the line stays failed or a warning, with its fix.
+      - Member of the environment's SQL admin group (grp-pim-sql-admins), signed in through the browser or the Invardia Support app session (-UseSignedInAccount), or an admin application with a certificate (-ClientId + -CertThumbprint) [other, the environment's SQL database] -- Reads ManagerAccess, the licence, the mail sender and the alert recipients from pim.Settings; the alert-recipient repair writes them (Set-PimAlertRecipients); the SuperAdmins are only checked (bound to an object id) and never written by this check.
+      - Global Reader (or any role that can read service principals and their application permission assignments) [entraRole, the tenant] -- Checks that the engine identity holds every required Microsoft Graph application permission (appRoleAssignments) and that every SuperAdmin may sign in to the Manager (Easy Auth assignments). With -SupportAppId also whether the Invardia Support app is in the SQL server's administrator group; without this role that line can read 'could not be checked' (a warning).
+      - Global Administrator (only for the tenant-root Reader repair) [entraRole, the tenant root management group] -- The one grant attempt of the engine's Reader at the tenant root. Without it the line is a warning carrying the Global Administrator's command; the install is still done. Missing Graph permissions are granted by a Privileged Role Administrator with Grant-PimEnginePermissions.ps1 (printed as the fix).
+      - Exchange Administrator (optional) [exchange, Exchange Online] -- Tests that each sending identity holds the scoped 'Application Mail.Send' right (Test-ServicePrincipalAuthorization). Without it the mail line is a warning; mail is optional.
+    What it creates, changes or grants:
+      - update pim.Settings alert recipients (empty) -- repair, via Set-PimAlertRecipients (Environment SQL database) @ this environment -- An install must not leave alerting without recipients. Undo: Manager > Settings > Alerting > Recipients.
+      - update the updater job (missing or wrong ring) -- repair, via Deploy-PimUpdateJob on the running image (PIM resource group) @ this installation -- A Pro installation must keep itself updated. Undo: Delete or change the updater job (its ring is PIM_UPDATE_RING).
+      - grant the engine job's managed identity -- one attempt (Azure RBAC): Reader (plus User Access Administrator with -EngineAzureRootUserAccessAdmin) @ the tenant root management group -- So the engine sees every subscription. Refused = a warning with the command. Undo: Remove the role assignment at the tenant root.
+      - grant the Manager's managed identity -- one attempt (Azure RBAC): Reader @ the PIM resource group only -- The Manager's System Documentation reads its own resources. Undo: Remove the role assignment on the resource group.
+      - grant the engine job's managed identity -- only at a defined Azure scope it does not already hold it at (or above), read back (Azure RBAC): User Access Administrator (never Owner) @ each Azure scope the store defines (Azure resource assignments and definitions: management groups, subscriptions, resource groups); the tenant root only with -EngineAzureRootUserAccessAdmin -- The engine creates the Azure role assignments and role policies defined there. Refused = a warning with the command; nothing is ever removed. Undo: Remove the role assignment at that scope (its description says 'converge engine access').
+      - remove the 'AllowSetupHost' rule setup wrote on this computer (only with -CloseSetupHostRule and -SetupHostRuleOwner this; another rule stays) (SQL server firewall) @ the environment's SQL server -- No setup-time firewall opening is left behind. Undo: None needed (an install opens it again when it needs it).
+      - create the result as JSON (done, failed, warnings, rows) (Local file (only with -OutFile)) @ this computer -- For a caller that reads the outcome. Undo: Delete the file.
+    -WhatIf: Reads every line and prints the table with each fix; every repair it would make is previewed as 'What if: Performing the operation "repair" on target "install check '<line>'"' and not run, so a repairable line keeps its failed state. Nothing is written.
+    Undo: Nothing to undo for the check itself. A repair is undone the way its line says: the alert recipients in the Manager's Settings, the updater job, the two Reader role assignments.
     TEST seams: -Probe param($lineId, $ctx) -> the fact for that line (replaces every live read); -Repair param($lineId, $ctx)
     -> $true when the repair ran (replaces every live repair). tests/Test-PimInstallVerify.ps1.
 
@@ -91,8 +110,8 @@ param(
     # why the install could not set the mail sender itself (a signed-in PERSON without an Exchange role): the line is then a
     # WARNING with the Get Started follow-up instead of a failure
     [string]$MailDeferredReason,
-    # 'this' = this run opened 'AllowSetupHost' (with -CloseSetupHostRule the verify removes it and reads it back);
-    # 'caller' = the MSP build owns the window and its last step (-ClosingStep) closes it; 'none' = not applicable
+    # 'this' = with -CloseSetupHostRule the verify removes the 'AllowSetupHost' setup wrote on this computer (its note) and reads it back;
+    # 'caller' = the install, the deploy or the MSP build owns the window and closes it afterwards (-ClosingStep); 'none' = not applicable
     [ValidateSet('this', 'caller', 'none')][string]$SetupHostRuleOwner = 'this',
     [string]$ClosingStep = 'sqlhostclose',
     [switch]$CloseSetupHostRule,
@@ -116,7 +135,8 @@ param(
     [scriptblock]$Probe,
     [scriptblock]$Repair,
     # TEST seams (INSTALL-FIX 100.25): -StoreRead param($kind, $name) -> the store's value for that setting, in place of
-    # the SQL read ($kind 'raw' = the ValueJson column as stored; 'setting' = as Get-PimSqlSetting returns it). A -Probe that
+    # the SQL read ($kind 'raw' = the ValueJson column as stored; 'setting' = as Get-PimSqlSetting returns it; 'scalar' = a
+    # statement; 'arm' / 'graph' = the support-sql line's Azure / Microsoft Graph read, $name = "<method> <path>"). A -Probe that
     # answers '<live>' for a line lets that line run its real code against -StoreRead. -TestLicenceCertB64: an ephemeral
     # licensing certificate for the licence line (never the real key).
     [scriptblock]$StoreRead,
@@ -247,6 +267,11 @@ function Get-CvSettingRaw([string]$Name) {
     return (Invoke-CvStoreRead { param($cs) Invoke-PimSqlScalar -ConnectionString $cs -Sql 'SELECT ValueJson FROM pim.Settings WHERE Name = @n' -Parameters @{ n = $Name } })
 }
 function Get-CvSetting([string]$Name) {
+    # DATA-PIM-001: 'ManagerAccess' = the active grants of pim.AccessGrant (the settings row is no longer read)
+    if ($Name -eq 'ManagerAccess' -and -not $StoreRead) {
+        if (-not (Get-Command Get-PimAccessGrantModel -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-AccessGrant.ps1') }
+        return (Invoke-CvStoreRead { param($cs) Get-PimAccessGrantModel -ConnectionString $cs })
+    }
     $v = if ($StoreRead) { & $StoreRead 'setting' $Name } else { Invoke-CvStoreRead { param($cs) Get-PimSqlSetting -ConnectionString $cs -Name $Name } }
     if ($v -is [string]) { try { $v = $v | ConvertFrom-Json } catch { } }
     return $v
@@ -256,6 +281,43 @@ function Get-CvMiOid([string]$Kind, [string]$Name) {
     $res = Get-CvArm (Get-CvResId $(if ($Kind -eq 'job') { 'Microsoft.App/jobs' } else { 'Microsoft.App/containerApps' }) $Name)
     # IDENTITY-MOVE-1 (2026-11-09): the identity it SIGNS IN AS (id-pim-<role> after the move), never the retired system one
     $script:cv[$k] = Get-PimSignInPrincipalId -Resource $res; return $script:cv[$k]
+}
+
+function Get-CvSupportServerAdmin {
+    # SUPPORT-APP-DB-1: is the Support app the SQL server's administrator, or in the administrator group? READ ONLY (ARM GET,
+    # Graph GET, and checkMemberObjects, which only answers). Never throws. -> @{ state; group; reason }:
+    # clear | server-admin | group-member | unread. Anything not SEEN is 'unread', never 'clear'.
+    $ans = { param($s, $why = '', $g = '') @{ state = $s; reason = (("$why" -split "`n")[0]).Trim(); group = "$g".Trim() } }
+    try {
+        $supAppId = "$SupportAppId".Trim()
+        if ($StoreRead) {
+            $admArm = { param($m, $p, $b) & $StoreRead 'arm' "$m $p" }
+            $admGraph = { param($m, $p, $b) & $StoreRead 'graph' "$m $p" }
+        } else {
+            Connect-CvRest
+            $admArm = { param($m, $p, $b) Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion (Get-PimSetupApiVersion sql) }
+            $admGraph = { param($m, $p, $b) Invoke-PimSetupGraph -Method $m -Path $p -Body $b -Beta }
+        }
+        $rd = Read-PimSupportSqlServerAdmin -Arm $admArm -SubscriptionId $SubscriptionId -ResourceGroup $sqlRg -Name $sqlServer
+        if ("$($rd.state)" -ne 'read') { return (& $ans 'unread' "the SQL server's administrator could not be read ($($rd.detail))") }
+        $admSid = "$($rd.admin['sid'])".Trim(); $admLogin = "$($rd.admin['login'])".Trim()
+        # by the client id first: that needs no Microsoft Graph
+        if (Test-PimSupportAppIsSqlAdmin -AdminSid $admSid -SupportAppId $supAppId) { return (& $ans 'server-admin') }
+        # then by the object id of its service principal here (picked by its app id, never the first row of an answer)
+        $spF = [uri]::EscapeDataString("appId eq '$supAppId'")
+        $supSp = @(Get-PimSupportSqlGraphAll -Graph $admGraph -Path "/servicePrincipals?`$select=id,appId,displayName&`$filter=$spF" | Where-Object { $_ -and "$($_.appId)" -ieq $supAppId }) | Select-Object -First 1
+        if ($supSp -and (Test-PimSupportAppIsSqlAdmin -AdminSid $admSid -SupportObjectId "$($supSp.id)")) { return (& $ans 'server-admin') }
+        $kind = Get-PimSupportSqlAdminKind -Graph $admGraph -PrincipalType "$($rd.admin['principalType'])" -Sid $admSid
+        if ("$($kind.kind)" -eq 'other') { return (& $ans 'clear') }   # another person or application
+        if ("$($kind.kind)" -ne 'group') { return (& $ans 'unread' "$($kind.detail)") }
+        $mem = Get-PimSupportSqlAdminGroupMember -Graph $admGraph -SupportAppId $supAppId -GroupId $admSid
+        switch ("$($mem.state)") {
+            'member'     { return (& $ans 'group-member' '' $admLogin) }
+            'not-member' { return (& $ans 'clear') }
+            'no-sp'      { return (& $ans 'clear') }   # the application is not in this tenant, so it is in no group here
+        }
+        return (& $ans 'unread' "$($mem.detail)")
+    } catch { return (& $ans 'unread' "$($_.Exception.Message)") }
 }
 
 function Get-CvFact([string]$Id) {
@@ -343,8 +405,8 @@ function Get-CvFact([string]$Id) {
                 if (-not $oid) { return @{ readable = $false; error = "the engine job '$TickJobName' has no managed identity" } }
                 $map = Get-PimGraphAppRoleMap -RoleSet Engine
                 $have = @(Invoke-CvGraph "servicePrincipals/$oid/appRoleAssignments" -All | ForEach-Object { "$($_.appRoleId)".ToLowerInvariant() })
-                # PERMISSIONS-FEATURE-GRANTS-1: a FEATURE right (Intune / Defender XDR -> connectors.workload) is granted only while
-                # its feature is on -- a fresh install holds none, so it is never "missing" here; the updater's permission check
+                # PERMISSIONS-FEATURE-GRANTS-1: a FEATURE right (Intune / Defender XDR -> connectors.workload) is given at every
+                # setup, but a customer may refuse it, so it is never "missing" here; the updater's permission check
                 # names one that is missing while its feature is on.
                 $featR = @{}; if (Get-Command Get-PimGraphFeatureRights -ErrorAction SilentlyContinue) { $featR = Get-PimGraphFeatureRights }
                 $miss = @($map.Keys | Where-Object { -not $featR.Contains("$_") -and "$($map[$_])".ToLowerInvariant() -notin $have } | Sort-Object)
@@ -474,6 +536,12 @@ function Get-CvFact([string]$Id) {
                 $v = Test-PimEasyAuthSignInAllowed -Enabled $true -AssignmentRequired ([bool]$sp.appRoleAssignmentRequired) -AssignedPrincipalIds $assigned -SuperAdmins $sa
                 return @{ readable = $true; ok = $v.ok; reason = "$(if ($reg.layer -eq 'signin-front') { 'sign-in front: ' } else { 'Easy Auth: ' })$($v.reason)"; appName = "$($sp.displayName)"; layer = "$($reg.layer)" }
             }
+            'schema-owner' {
+                if (-not (Get-Command Get-PimSqlSchemaOwnerReadSql -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\PIM-SqlAccess.ps1') }
+                $soQ = Get-PimSqlSchemaOwnerReadSql
+                $soA = if ($StoreRead) { & $StoreRead 'scalar' $soQ } else { Invoke-CvStoreRead { param($cs) Invoke-PimSqlScalar -ConnectionString $cs -Sql $soQ } }
+                return @{ readable = $true; answer = "$soA" }
+            }
             'support-sql' {
                 # PIM 100.116 (framework 4.1b item 3). Evidence 1: a database user with the Support app's id (the client id
                 # as a SID), in the role -- read from the database. Evidence 2, where this run has it: the read itself was a
@@ -482,12 +550,16 @@ function Get-CvFact([string]$Id) {
                 # OPEN-01 (framework SECAUDIT-1a): the role is the READ role pim_support_read; db_owner held as a standing
                 # right (an earlier grant) is read too and never counts as "in place"
                 $supRole = Get-PimSupportJitReadOnlyRole
-                $supQ = Get-PimSupportSqlUserReadSql -AppId $SupportAppId -Role $supRole
-                $supRaw = if ($StoreRead) { & $StoreRead 'scalar' $supQ } else { Invoke-CvStoreRead { param($cs) Invoke-PimSqlScalar -ConnectionString $cs -Sql $supQ } }
-                $supSt = ConvertFrom-PimSupportSqlUserRead $supRaw
-                $supOwnQ = Get-PimSupportSqlUserReadSql -AppId $SupportAppId -Role 'db_owner'
-                $supOwnRaw = if ($StoreRead) { & $StoreRead 'scalar' $supOwnQ } else { Invoke-CvStoreRead { param($cs) Invoke-PimSqlScalar -ConnectionString $cs -Sql $supOwnQ } }
-                $supOwner = [bool](ConvertFrom-PimSupportSqlUserRead $supOwnRaw).inRole
+                # SUPPORT-APP-DB-1: read on its own, so a database that does not answer never hides an administrator right
+                $supAdm = Get-CvSupportServerAdmin
+                try {
+                    $supQ = Get-PimSupportSqlUserReadSql -AppId $SupportAppId -Role $supRole
+                    $supRaw = if ($StoreRead) { & $StoreRead 'scalar' $supQ } else { Invoke-CvStoreRead { param($cs) Invoke-PimSqlScalar -ConnectionString $cs -Sql $supQ } }
+                    $supSt = ConvertFrom-PimSupportSqlUserRead $supRaw
+                    $supOwnQ = Get-PimSupportSqlUserReadSql -AppId $SupportAppId -Role 'db_owner'
+                    $supOwnRaw = if ($StoreRead) { & $StoreRead 'scalar' $supOwnQ } else { Invoke-CvStoreRead { param($cs) Invoke-PimSqlScalar -ConnectionString $cs -Sql $supOwnQ } }
+                    $supOwner = [bool](ConvertFrom-PimSupportSqlUserRead $supOwnRaw).inRole
+                } catch { return @{ readable = $false; error = (("$($_.Exception.Message)" -split "`n")[0]); store = [bool]($_.Exception.Data -and $_.Exception.Data.Contains('pimStore')); serverAdmin = $supAdm } }
                 $asSup = $null
                 if (-not $StoreRead) {
                     try {
@@ -501,7 +573,7 @@ function Get-CvFact([string]$Id) {
                     } catch { $asSup = $null }
                     $supTok = $null
                 }
-                return @{ readable = $true; userName = "$($supSt.userName)"; inRole = [bool]$supSt.inRole; role = $supRole; standingOwner = $supOwner; signedInAsSupport = $asSup }
+                return @{ readable = $true; userName = "$($supSt.userName)"; inRole = [bool]$supSt.inRole; role = $supRole; standingOwner = $supOwner; signedInAsSupport = $asSup; serverAdmin = $supAdm }
             }
             'sql-host-rule' {
                 if ($SetupHostRuleOwner -eq 'none') { return @{ readable = $true; notApplicable = $true; reason = 'no setup-host window in this install (private store or no host-side SQL)' } }
@@ -548,7 +620,7 @@ function Get-CvImageVersion {
 }
 
 # ============================================================================ repairs (replaced by -Repair in tests)
-function Invoke-CvRepair([string]$Id, $Fact) {
+function Invoke-CvRepair([string]$Id, $Fact, [scriptblock]$AuditWriter) {
     if ($NoRepair) { return $false }
     # -WhatIf: the repair is previewed ("What if: ... repair <line>"), never run -- the line keeps its state.
     if (-not $script:cvCmdlet.ShouldProcess("install check '$Id'", 'repair')) { return $false }
@@ -602,9 +674,25 @@ function Invoke-CvRepair([string]$Id, $Fact) {
             }
             'sql-host-rule' {
                 if ($SetupHostRuleOwner -ne 'this' -or -not $CloseSetupHostRule) { return $false }
-                Write-Host "    repair: remove this run's 'AllowSetupHost' from $sqlServer" -ForegroundColor Yellow
                 Connect-CvRest
+                $cvRuleIp = { "$((Get-PimArmSqlFirewallRule -SubscriptionId $SubscriptionId -ResourceGroup $sqlRg -Server $sqlServer -Name 'AllowSetupHost').properties.startIpAddress)".Trim() }
+                $cvIp = & $cvRuleIp
+                # SETUP-GAVE-IT-1: only the rule setup wrote on this computer is removed; one that was there before, or that cannot be told apart, stays
+                if ($cvIp -and -not (Test-PimSetupHostRuleOurs -SubscriptionId $SubscriptionId -Server $sqlServer -Ip $cvIp)) {
+                    Write-Host "    'AllowSetupHost' ($cvIp) on $sqlServer was not written by setup on this computer -- it stays" -ForegroundColor Yellow
+                    return $false
+                }
+                Write-Host "    repair: remove setup's 'AllowSetupHost' from $sqlServer" -ForegroundColor Yellow
+                # both rows in PIM's audit log before the rule goes (after it this computer cannot reach the database)
+                if ($cvIp) {
+                    if (-not (Get-Command Write-PimSetupHostRuleAudit -ErrorAction SilentlyContinue)) { . (Join-Path $here '_PimSqlAdminGroup.ps1') }
+                    $cvCs = ''; $cvNoDb = ''
+                    if ($StoreRead -or $Probe) { $cvNoDb = 'a test run has no database' } else { try { $cvCs = Get-CvStore } catch { $cvNoDb = "$($_.Exception.Message)" } }
+                    $cvWho = if ("$ClientId".Trim()) { "$ClientId".Trim() } else { "$($global:PIM_SetupActor)".Trim() }
+                    [void](Write-PimSetupHostRuleAudit -Server $sqlServer -Ip $cvIp -Actor "setup:$cvWho" -NoDatabase $cvNoDb -ConnectionString $cvCs -Writer $AuditWriter)
+                }
                 [void](Remove-PimArmSqlFirewallRule -SubscriptionId $SubscriptionId -ResourceGroup $sqlRg -Server $sqlServer -Name 'AllowSetupHost')
+                try { if (-not (& $cvRuleIp)) { [void](Set-PimSetupHostRuleNote -SubscriptionId $SubscriptionId -Server $sqlServer) } } catch { Write-Verbose "AllowSetupHost not read after the removal: $($_.Exception.Message)" }   # read as gone: the note goes too
                 return $true
             }
         }
@@ -637,11 +725,16 @@ $fix['sql-host-rule'] = (@($(if ($SetupHostRuleOwner -eq 'this' -and $CloseSetup
 # access module, never a standing administrator right -- run by a database owner here (a member of the SQL admin group /
 # the server's administrator); -WhatIf shows it first. (The one-time script for older installs gives the pre-OPEN-01
 # standing right, so it is not handed out here.)
+$fix['schema-owner'] = (@('Run the installer again from the installation''s release folder with the same parameters: its database step gives the schemas to dbo. Then run this check again. If it still says so, send this text to Invardia support.', (& $viaResume 'the check')) | Where-Object { $_ }) -join "`n"
 $fix['support-sql'] = if ("$SupportAppId".Trim()) { (@('Run once from the installation''s release folder (a member of the SQL admin group; -WhatIf shows it first):', ".\tools\setup\Grant-PimSupportAccess.ps1 -AppId $("$SupportAppId".Trim()) -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $sqlRg -SqlServer $("$SqlServerFqdn".Trim())",(& $viaResume 'the check')) | Where-Object { $_ }) -join "`n" } else { '' }
+# SUPPORT-APP-DB-1: the next step when the Support app holds the server's administrator right (a person does it; nothing is changed here)
+$fix['support-sql-admin'] = "Azure portal > SQL server $sqlServer (resource group $sqlRg) > Settings > Microsoft Entra ID > Set admin: choose your SQL admin group (grp-pim-sql-admins) instead of the Invardia Support app (an Owner or Contributor of the server), then run this check again"
+$fix['support-sql-group'] = 'Microsoft Entra admin center > Groups > the administrator group named above > Members: remove the Invardia Support app, or the group in it that holds the app (an owner of the group or a Privileged Role Administrator), then run this check again'
+$fix['support-sql-unread'] = "Run this check again signed in as a person with Reader on the SQL server $sqlServer and Global Reader in Microsoft Entra ID"
 $fix['msp-registered'] = 'on the managing tenant: Invoke-PimMspBuild.ps1 -Role Master -ConfigPath <its config> -Apply -From register-<n> (with an enrollment key this happens by itself)'
 $fix['msp-subnet'] = "on the managing tenant: add this tenant's pull subnet id as slaves[<n>].subnetResourceId, then Invoke-PimMspBuild.ps1 -Role Master -ConfigPath <its config> -Apply -From network-<n> (with an enrollment key this happens by itself)"
 $fix['msp-first-pull'] = "Azure portal > Container Apps job $DownlinkJobName > Run now (after the managing tenant allows the subnet; it also retries every 5 minutes by itself)"
-$fix['engine-size'] = "Azure portal > Container Apps job $TickJobName > Containers > Edit: CPU 2.0, memory 4Gi; Settings > Configuration: replica timeout 7200   (4.0 CPU / 8Gi / 14400 from 15,000 objects)"
+$fix['engine-size'] = "Azure portal > Container Apps job $TickJobName > Containers > Edit: CPU 1.0, memory 2Gi; Settings > Configuration: replica timeout 604800 (7 days)   (4.0 CPU / 8Gi from 15,000 objects)"
 $fix['engine-first-run'] = 'PIM Manager > Home (the engine status and its last run), or Settings > Job schedule > Run now'
 # PIM 100.75
 $fix['scheduler'] = 'PIM Manager > Settings > Features & edition: Scheduled jobs ON; then Home shows the tick (it runs every 5 minutes)'

@@ -291,7 +291,7 @@ function Get-PimLastGaState {
     <# The run's own notebook ($Context['ga']): read = who holds the role, planned = what goes ahead so far, marks = changes to look at once more, gates = that second look per scope, held = what waits per scope, seconds = the read time used. #>
     param([AllowNull()][hashtable]$Context)
     if ($null -eq $Context) { $Context = @{} }
-    if (-not ($Context['ga'] -is [hashtable])) { $Context['ga'] = @{ read = $null; planned = @(); marks = @{}; gates = @{}; held = @{}; seen = @{}; kinds = @{}; acts = @{}; seconds = 0.0; lock = $null } }
+    if (-not ($Context['ga'] -is [hashtable])) { $Context['ga'] = @{ read = $null; planned = @(); marks = @{}; looked = @{}; gates = @{}; held = @{}; seen = @{}; kinds = @{}; acts = @{}; seconds = 0.0; lock = $null } }
     return $Context['ga']
 }
 
@@ -365,8 +365,21 @@ function Add-PimLastGaHeld {
     if ($null -ne $Context -and $Context['__pimScopeWarnings'] -is [System.Collections.IList]) { [void]$Context['__pimScopeWarnings'].Add($line) }
     Write-Host ("[engine] {0,-20} LAST GLOBAL ADMINISTRATOR guard: {1}" -f $Scope, $line) -ForegroundColor Red
     if ($NoRecord) { return }
+    # -Partial: an account the stored hold names and this run did not look at is still held. When that hold names all of them already, it is left as
+    # it is, so a release given for it stays valid. What is stored is not known = nothing is written over it.
+    $write = $true
+    if ($st.looked.ContainsKey($Scope)) {
+        $was = if (Get-Command Read-PimGuardHold -ErrorAction SilentlyContinue) { Read-PimGuardHold -GuardId (Get-PimLastGaGuardId) -Scope $Scope } else { $null }
+        if (-not $was -or -not $was.read) { $write = $false }
+        elseif ($was.hold) {
+            $names = @(@($was.hold.items) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
+            $kept = @($names | Where-Object { @($st.looked[$Scope]) -notcontains $_ })
+            foreach ($n in $kept) { if ($all -notcontains $n) { $all += $n }; $ak = "$Scope|$n".ToLowerInvariant(); if (-not $st.acts[$ak]) { $st.acts[$ak] = 'disable' } }
+            $write = [bool](-not $kept.Count -or @($all | Where-Object { $names -notcontains $_ }).Count -or @($names | Where-Object { $all -notcontains $_ }).Count)
+        }
+    }
     $st.held[$Scope] = @{ keys = $all; basis = $Basis; reason = $Reason }; $st.seen[$Scope] = $true
-    if (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue) {
+    if ($write -and (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue)) {
         $g = Invoke-PimGuardHoldOrRelease -HoldOnly -GuardId (Get-PimLastGaGuardId) -Scope $Scope -Keys $all -Count $all.Count -RunKind "$($st.kinds[$Scope])" -Basis (Get-PimLastGaBasisText -State $st -Scope $Scope -Keys $all -Basis $Basis) -Measured @{ held = $all.Count }
         if (-not $g.stored) { Write-Warning "  [engine] ${Scope}: the hold could not be written to the Guards page -- it stands for this run, and the next run writes it again" }
     }
@@ -397,19 +410,32 @@ function Clear-PimLastGaHold {
     if (-not $was -or $was -eq $RunKind -or ($RunKind -like 'Full*' -and $was -eq 'Delta') -or ($RunKind -eq 'Full+Prune' -and $was -eq 'Full')) { [void](Clear-PimGuardHold -GuardId (Get-PimLastGaGuardId) -Scope $Scope) }
 }
 
+function Test-PimLastGaHoldLookedAt {
+    <# A run that knows only a part of a scope's changes: did it look at everything the scope's stored hold names? Not readable, or a hold without names = no. #>
+    param([string]$Scope, [AllowNull()][AllowEmptyCollection()][string[]]$Looked = @())
+    if (-not (Get-Command Read-PimGuardHold -ErrorAction SilentlyContinue)) { return $false }
+    $h = Read-PimGuardHold -GuardId (Get-PimLastGaGuardId) -Scope $Scope
+    if (-not $h.read) { return $false }
+    if (-not $h.hold) { return $true }
+    $n = @(@($h.hold.items) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
+    return [bool]($n.Count -and -not @($n | Where-Object { @($Looked) -notcontains $_ }).Count)
+}
+
 function Invoke-PimLastGlobalAdminGuard {
     <#
       STEP 1. One scope's changes against who holds the role, judged on what is left after the WHOLE run so far. Returns @{ blocked; basis (last |
       unreadable); heldKeys; released; reason; used }. NEVER throws: an error here holds every item. Call it also with nothing
       to change: then the scope's hold leaves the Guards page. What goes ahead counts for the later scopes (Remove-PimLastGaPlanned takes it
       back). -CanRelease $false (a run of selected changes) and -WhatIf (a plan): nothing is recorded, released or cleared.
+      -Partial: the run knows only a part of the scope's changes. An earlier hold then leaves the page only when every account it names was looked at,
+      and a hold of this run keeps the names of those that were not.
       Who holds it not readable in full: every item of the step is held -- no person is let through on their own memberships alone (Microsoft's
       answer from the person's side can leave some out).
       Seams: -GetHolders { } -> Get-PimGlobalAdminHolders' shape; -HoldOrRelease / -Trip { param($a) }.
     #>
     param([Parameter(Mandatory)][string]$Scope, [AllowNull()][AllowEmptyCollection()][object[]]$Remove = @(), [AllowNull()][AllowEmptyCollection()][object[]]$DisableUsers = @(),
           [AllowNull()][AllowEmptyCollection()][object[]]$DeleteGroups = @(), [AllowNull()][hashtable]$Context = $null, [string]$RunKind = '', [switch]$WhatIf, [bool]$CanRelease = $true,
-          [scriptblock]$GetHolders = $null, [scriptblock]$HoldOrRelease = $null, [scriptblock]$Trip = $null)
+          [scriptblock]$GetHolders = $null, [scriptblock]$HoldOrRelease = $null, [scriptblock]$Trip = $null, [switch]$Partial)
     $res = [pscustomobject]@{ blocked = $false; basis = ''; heldKeys = @(); released = $false; reason = ''; used = $null }
     if ($null -eq $Context) { $Context = @{} }
     $st = Get-PimLastGaState -Context $Context; $st.kinds[$Scope] = $RunKind; $record = (-not $WhatIf -and $CanRelease); $touch = @(); $held = @()
@@ -429,9 +455,10 @@ function Invoke-PimLastGlobalAdminGuard {
         $held = $cand; $touch = @(); $res.basis = 'unreadable'; $res.reason = "the check itself failed ($($_.Exception.Message))"
     }
     $keys = @($held | ForEach-Object { $_.key } | Where-Object { $_ } | Select-Object -Unique)
+    if ($Partial) { $st.looked[$Scope] = @($cand | ForEach-Object { $_.key }) } else { $st.looked.Remove($Scope) }
     if (-not $keys.Count) {
         $res.basis = ''
-        if ($record) { $st.seen[$Scope] = $true; Clear-PimLastGaHold -Scope $Scope -RunKind $RunKind }
+        if ($record -and (-not $Partial -or (Test-PimLastGaHoldLookedAt -Scope $Scope -Looked @($cand | ForEach-Object { $_.key })))) { $st.seen[$Scope] = $true; Clear-PimLastGaHold -Scope $Scope -RunKind $RunKind }
     } elseif ($record) {
         # the reason and the action are part of what a SuperAdmin releases: 'not readable' never releases 'the last one', taking memberships never a disable
         if (-not $HoldOrRelease) { $HoldOrRelease = { param($a) if (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue) { Invoke-PimGuardHoldOrRelease @a } } }

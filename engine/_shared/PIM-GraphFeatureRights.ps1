@@ -10,14 +10,17 @@
       * tools\setup\Grant-PimGraphAppRoles.ps1 (the engine SPN grant)
       * engine\_shared\PIM-RightsList.ps1 (the approved rights list: these rows are when=feature with the catalog key)
       * engine\_shared\PIM-PermissionHealth.ps1 (the Manager's banner, the updater's check, the engine's permission snapshot:
-        a feature right is REQUIRED only while its feature is on; held while off = an EXTRA right, reported, never removed)
+        a feature right is REQUIRED only while its feature is on; without it only that feature's delegation is left out)
+
+    GIVEN AT EVERY SETUP (3.1.118, NO-RIGHT-TAKEN-1): a grant run gives a feature right whether its feature is on or off, so switching
+    the feature on later never stops on a missing right. It does nothing until then. A customer may refuse it: the grant run says
+    so and goes on, and nothing else of PIM Manager needs it.
 
     NO REMOVAL (RIGHTS-1 point 4, owner 2026-11-09: "i have not approved any removal of graph rights ... this is not a job
-    about removing permissions now"). Nothing here, and no grant path that uses it, deletes or revokes an app role
-    assignment. A right held while its feature is off is REPORTED: "granted, feature off - not needed".
+    about removing permissions now"). Nothing here, and no grant path that uses it, deletes or revokes an app role assignment.
 
     The grant report words are the declared list's words: [OK] held, [GRANTED] added now and read back, [FAIL] not added,
-    [SKIP] not granted because its feature is off ("feature <key> off").
+    [SKIP] a right that may be refused and was.
 
     PURE except Get-PimGraphRightFeatureStatesLive (it asks the feature gate of the process it runs in). ASCII only;
     PS 5.1 + 7; no modules.
@@ -28,7 +31,7 @@ Set-StrictMode -Off
 function Get-PimGraphFeatureRights {
     <#
       PURE. LITERAL. Graph application permission -> the feature catalog key (engine\_shared\PIM-FeatureCatalog.ps1) it is
-      granted for. Granted only while that feature is on; a new install (every feature at its default, off) never gets it.
+      granted for. Given at every setup, asked for (missing = said) only while that feature is on.
         connectors.workload  Intune + Defender XDR role delegation (the IntuneRoles / DefenderXdrRoles providers)
       AppRoleAssignment.ReadWrite.All is NOT here: it is a CORE right (Get-PimGraphCoreWriteRights says why).
     #>
@@ -82,16 +85,14 @@ function Get-PimGraphCoreWriteRights {
     }
 }
 
-function Get-PimGraphFeatureOffHeldText { <# PURE. The ONE report text for a feature right held while its feature is off. #> return 'granted, feature off - not needed' }
+function Get-PimGraphFeatureOffHeldText { <# PURE. The ONE report text for a feature right held while its feature is off. #> return 'given at setup, used only while its feature is on' }
 
 function Get-PimGraphRoleGrantPlan {
     <#
       PURE. What one grant run does with each role of -Roles (name -> appRole id):
         present  held                                  -> [OK]
-        grant    not held; core, or its feature is on  -> POST, then [GRANTED] (read back) or [FAIL]
-        skip     not held; its feature is off          -> [SKIP] feature <key> off (a new install never gets it)
-        extra    held; its feature is off              -> [SKIP] ... granted, feature off - not needed (REPORTED, never removed)
-      -EnabledFeatures: the catalog keys that are on. -HeldIds: the appRole ids the identity holds.
+        grant    not held                              -> POST, then [GRANTED] (read back), [FAIL], or [SKIP] for one that may be refused
+      -EnabledFeatures: the catalog keys that are on (only the wording of a line depends on it). -HeldIds: the appRole ids the identity holds.
       Returns @( [pscustomobject]@{ role; id; featureKey; action; line } ) sorted by role (ordinal).
     #>
     param([System.Collections.IDictionary]$Roles = @{}, [string[]]$EnabledFeatures = @(), [string[]]$HeldIds = @(),
@@ -108,8 +109,8 @@ function Get-PimGraphRoleGrantPlan {
         $fk = ''; if ($FeatureRights.Contains($n)) { $fk = "$($FeatureRights[$n])" }
         $isHeld = $held.Contains($id)
         $featOff = ($fk -and -not $on.Contains($fk))
-        $action = if ($featOff) { if ($isHeld) { 'extra' } else { 'skip' } } elseif ($isHeld) { 'present' } else { 'grant' }
-        $item = [pscustomobject]@{ role = $n; id = $id; featureKey = $fk; action = $action; line = '' }
+        $action = if ($isHeld) { 'present' } else { 'grant' }
+        $item = [pscustomobject]@{ role = $n; id = $id; featureKey = $fk; featureOff = [bool]$featOff; action = $action; line = '' }
         $item.line = Format-PimGraphGrantLine -Item $item
         $out += $item
     }
@@ -123,22 +124,20 @@ function Format-PimGraphGrantLine {
     #>
     param([Parameter(Mandatory)][object]$Item, [ValidateSet('', 'granted', 'fail')][string]$Outcome = '', [string]$Reason = '')
     $r = "$($Item.role)"; $fk = "$($Item.featureKey)"
+    $fn = if ($fk) { " -- feature $fk $(if ($Item.featureOff) { 'off, the right waits for it' } else { 'on' })" } else { '' }
     switch ("$($Item.action)") {
         'present' { return "[OK]      $r" }
-        'skip'    { return "[SKIP]    $r -- feature $fk off" }
-        'extra'   { return "[SKIP]    $r -- feature $fk off; $(Get-PimGraphFeatureOffHeldText) (held, kept: rights are never removed here)" }
         default {
-            if ($Outcome -eq 'granted') { return "[GRANTED] $r$(if ($fk) { " -- feature $fk on" }) (read back)" }
+            if ($Outcome -eq 'granted') { return "[GRANTED] $r$fn (read back)" }
             if ($Outcome -eq 'fail')    { return "[FAIL]    $r$(if ("$Reason".Trim()) { " -- $("$Reason".Trim())" })" }
-            return "[GRANT]   $r$(if ($fk) { " -- feature $fk on" })"
+            return "[GRANT]   $r$fn"
         }
     }
 }
 
 function Get-PimGraphFeatureOffHeld {
     <#
-      PURE. The feature rights an identity HOLDS while their feature is off -- the extra rights the reports carry as
-      "granted, feature off - not needed". -Granted: the Graph permission VALUES held. -FeatureOn: catalog key -> $true /
+      PURE. The feature rights an identity HOLDS while their feature is off (they wait for it; not an extra right). -Granted: the Graph permission VALUES held. -FeatureOn: catalog key -> $true /
       $false; a key that is missing or $null = not known = not reported (never a guess). Never a removal: report only.
     #>
     param([string[]]$Granted = @(), [AllowNull()][System.Collections.IDictionary]$FeatureOn = $null,

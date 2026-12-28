@@ -27,6 +27,7 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimUplinkSwitchText -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1') }   # DATA-PIM-011: the report switches live in pim.Setting
 
 function Get-PimWebAppSizingSettingName { <# PURE. LITERAL. The pim.Settings row the updater records the fact in. #> return 'WebAppSizingFact' }
 function Get-PimWebAppAlwaysOnTagName { <# PURE. LITERAL. The tag that records the WebAppAlwaysOn setting (WEBAPP-ONDEMAND-1). #> return 'invardia-webapp-alwayson' }
@@ -244,7 +245,7 @@ function ConvertTo-PimEngineSizingItem {
 
 function Test-PimUplinkSizingOn {
     <# PURE. PIM_UPLINK_SIZING: ON by default; 0 / false / off / no = off (the field's own switch, like the others). #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_SIZING)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'SIZING'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 

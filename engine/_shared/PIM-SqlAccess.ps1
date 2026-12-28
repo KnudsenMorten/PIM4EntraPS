@@ -50,18 +50,25 @@ function Get-PimSqlAccessCatalog {
             & $g @('INSERT', 'UPDATE') 'platform.Tenants'      # /api/msp/tenants (PIM-MspBuild)
             & $g $crud 'SCHEMA::pimdemo'                         # demo mode only (PIM-DemoData)
             & $g @('EXECUTE') 'pim.usp_RefreshStatistics'         # framework 12.27 SQL-STATS: after the Manager's tenant-list refresh (EXECUTE only, never ALTER)
+            & $g @('EXECUTE') 'pim.usp_AccessGrantSet'            # DATA-PIM-001: the ONLY writer of pim.AccessGrant (Settings > Manager access); SELECT comes with SCHEMA::pim
+            & $g @('EXECUTE') 'pim.usp_SettingSet'                 # DATA-IN-SQL-1 2b (DATA-PIM-003/004): Settings > Protection writes the governed settings (EXECUTE only)
         )
         pim_engine = @(
             & $g $crud 'SCHEMA::pim'
             & $g @('SELECT') 'SCHEMA::platform'
             & $g @('EXECUTE') 'pim.usp_AccessFacts'               # SETUPSTEPS-TRUTH (a): the heartbeat's supportSqlAccess dbUser
             & $g @('EXECUTE') 'pim.usp_RefreshStatistics'         # framework 12.27 SQL-STATS: after the engine run / tenant cache / snapshot (EXECUTE only, never ALTER)
+            # SUPPORT-ADD-PERSON-1 (3.1.109): the engine carries out "add a person" that Invardia support signed, in one transaction
+            # (Save-PimSupportChangeApplied) -- through the one writer. EXECUTE only: direct writes on the table stay DENIED to pim_engine.
+            & $g @('EXECUTE') 'pim.usp_AccessGrantSet'
             & $g @('EXECUTE') 'pim.usp_DatabaseStats'             # framework 12.27 point 5 SQL-STATS-PROOF: the heartbeat's Database read (EXECUTE AS OWNER; no VIEW DATABASE STATE on the engine)
         )
         pim_updater = @(
             & $g $crud 'SCHEMA::pim'
             & $g @('SELECT', 'INSERT', 'UPDATE') 'SCHEMA::platform'   # Initialize-PimSqlStore ring-order migration
             & $g @('EXECUTE') 'pim.usp_AccessFacts'               # SETUPSTEPS-TRUTH (a): UpdateState.sqlAccess run2
+            & $g @('EXECUTE') 'pim.usp_AccessGrantSet'            # DATA-PIM-001: the access migration (step 0-ag) writes through the one procedure
+            & $g @('EXECUTE') 'pim.usp_SettingSet'                 # DATA-IN-SQL-1 point 3: the one-time import of an environment value (EXECUTE only)
         )
         pim_asbuilt = @(
             & $g @('SELECT') 'pim.vw_AsBuiltSettings'             # ASBUILT-NO-UPLOAD: the ONLY grant -- the job never reads the install key
@@ -226,7 +233,8 @@ function Get-PimSqlAccessAdminBatches {
       deployed procedure is this version and signed. Batches, in order:
         1 the THREE product schemas pim / platform / pimdemo, dbo-owned (2.4.644: all of them, even empty -- the procedure
           can only ever grant on these three, so once they all exist at signing no product schema can come "later")
-        2 the procedure (only when missing or another version -- re-creating it would drop the signature)
+        2 the procedure (only when missing, another version or not signed: what is signed next is always THIS text, never one that
+          somebody left there -- SCHEMA-OWNER-1)
         3 sign it when unsigned: a NEW in-database certificate (EXPIRY 2099, random password generated inside SQL and
           never returned), a user from it with exactly the rights the procedure exercises, ADD SIGNATURE, then the
           private key REMOVED. Earlier signer certificates / users are dropped first. Then, on EVERY admin run (2.4.644
@@ -245,10 +253,11 @@ function Get-PimSqlAccessAdminBatches {
     $b = New-Object System.Collections.Generic.List[string]
     # 2.4.644 (live 2026-10-16, internal: pimdemo created AFTER run 1 signed -> 4 of 47 statements refused): every product
     # schema exists BEFORE the signing, so the signer gets CONTROL on all three (the cut-over too, which has no prerequisites).
-    [void]$b.Add((@('pim', 'platform', 'pimdemo' | ForEach-Object { "IF SCHEMA_ID(N'$_') IS NULL EXEC(N'CREATE SCHEMA [$_] AUTHORIZATION [dbo];');" }) -join "`n"))
+    [void]$b.Add((Get-PimSqlStoreSchemaSql))
     [void]$b.Add(@"
 IF OBJECT_ID(N'pim.usp_ApplyAccess') IS NULL
    OR ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'pim.usp_ApplyAccess')), N'') NOT LIKE N'%$m%'
+   OR NOT EXISTS (SELECT 1 FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(N'pim.usp_ApplyAccess') AND c.name LIKE N'pim_access_signer%')
     EXEC sys.sp_executesql N'$proc';
 "@)
     [void]$b.Add(@"
@@ -318,6 +327,713 @@ IF IS_ROLEMEMBER('db_ddladmin', N'$n') = 0 ALTER ROLE [db_ddladmin] ADD MEMBER $
     return @($b.ToArray())
 }
 
+# ---- SCHEMA-OWNER-1 (3.1.109): PIM's OWN SCHEMAS BELONG TO dbo -------------------------------------------------------------------
+# An install whose Manager made its own store (CREATE SCHEMA without an owner) has that database user as OWNER of the schema pim. The
+# owner of a schema may alter every table in it and take back every refusal on it, whatever its role says. The step below hands PIM's
+# own schemas (and PIM's own objects, roles and certificates) to dbo in ONE transaction: every right as it was, row by row, or nothing.
+# Who runs it: Initialize-PimSqlStore (an updater that is db_owner, the admin database job) and Invoke-PimSqlAccessInstall. Anybody
+# else gets one read and 'not-allowed'. It never fails its caller. docs REQUIREMENTS SCHEMA-OWNER-1.
+function Get-PimSqlStoreSchemaSql {
+    <# PURE. The store's own schemas, made as dbo's when they are not there. The database job runs it before it makes any user (SCHEMA-OWNER-1). #>
+    return (@('pim', 'platform', 'pimdemo' | ForEach-Object { "IF SCHEMA_ID(N'$_') IS NULL EXEC(N'CREATE SCHEMA [$_] AUTHORIZATION [dbo];');" }) -join "`n")
+}
+function Get-PimSqlOwnedSchemas { <# PURE. LITERAL. The schemas PIM makes. #> return @('pim', 'platform', 'pimdemo', 'pimsupport', 'pimsupportread') }
+
+function Get-PimSqlKnownObjects {
+    <#
+      PURE. LITERAL. Every object PIM made in its database, from the oldest customer version (2.4.274) to this one: '<kind> <schema>.<name>',
+      kind U table, V view, P procedure, TR trigger, F function. What is not on it is REPORTED by the hand-over, and code that is not on it
+      stops it. Names made at run time go by pattern (Get-PimSqlSchemaOwnerSql). A new table, view, procedure or trigger is added HERE
+      (Test-PimSqlKnownObjects reads every CREATE in the shipped code and in the old releases' texts).
+    #>
+    $n = [System.Collections.Generic.List[string]]::new()
+    foreach ($x in 'AccessGrant', 'AccessGrantHistory', 'ActiveAssignmentRows', 'ActiveAssignmentSnapshots', 'AuditEvents', 'Backups', 'CentralAdmins', 'ChangeAttribution', 'ChangeQueue', 'CommitApplied',
+        'CommitJournal', 'ConfigBackupEntities', 'ConfigBackups', 'DirectoryLookupRequest', 'DirectoryPrincipal', 'ImpactActivations', 'LocalAdmins', 'LocalResources', 'ManagedKeys', 'Rows', 'Setting', 'SettingHistory',
+        'Settings', 'SignedRequests', 'SignedTokenUse', 'SupportChangeRequests', 'SupportChangeUses', 'SupportQueryAudit', 'SupportQueryNonce', 'TenantCache', 'TenantRoleProjection') { $n.Add("U pim.$x") }
+    foreach ($x in 'AuditEvents', 'Secrets', 'TenantApps', 'Tenants') { $n.Add("U platform.$x") }
+    foreach ($x in 'Activity', 'Assignments', 'Meta', 'Principals', 'Tenants') { $n.Add("U pimdemo.$x") }
+    foreach ($x in 'Consent', 'GrantMarker') { $n.Add("U pimsupport.$x") }
+    foreach ($x in 'vw_AdminTenantTargets', 'vw_AsBuiltSettings', 'vw_PublishJobControl', 'vw_PublishJobLastRun') { $n.Add("V pim.$x") }
+    foreach ($x in 'SupportQueryAuditVisible', 'v_AccessMapCounts', 'v_AccessMapRows_export', 'v_Audit_export', 'v_AuditRecent', 'v_ChangeQueue_export', 'v_DefinitionCounts', 'v_EngineItemFailures', 'v_JobRunHistory',
+        'v_JobRunHistory_export', 'v_OpenAlerts', 'v_PendingSummary', 'v_SchedulerState', 'v_SchemaVersion', 'v_SettingsSafe', 'v_UpdateFacts') { $n.Add("V pimsupportread.$x") }
+    foreach ($x in 'usp_AccessFacts', 'usp_AccessGrantSet', 'usp_ApplyAccess', 'usp_AsBuiltUploadKey', 'usp_DatabaseStats', 'usp_RefreshStatistics', 'usp_SettingSet') { $n.Add("P pim.$x") }
+    foreach ($x in 'usp_SupportGrant', 'usp_SupportRevoke', 'usp_SupportSqlVersion', 'usp_SupportState') { $n.Add("P pimsupport.$x") }
+    $n.Add('P pimsupportread.usp_SupportQueryJournal')
+    foreach ($x in 'TR_AuditEvents_AppendOnly', 'TR_CommitJournal_AppendOnly', 'TR_Setting_OneWriter', 'TR_SignedRequests_AppendOnly', 'TR_SupportChangeRequests_AppendOnly', 'TR_SupportChangeRequests_Received',
+        'TR_SupportChangeUses_AppendOnly') { $n.Add("TR pim.$x") }
+    return @($n.ToArray())
+}
+
+function Get-PimSqlKnownTextHashes {
+    <#
+      PURE. LITERAL. The SHA-256 of every text PIM's procedures, views and triggers ever had, from the oldest customer version (2.4.274) to
+      this one: '<schema>.<name>' = hashes (Get-PimSqlTextHashSql says of what). Written from what SQL Server itself answers: a changed or
+      new text makes Test-PimSqlKnownTextsRealSql red, and that suite prints the lines for this list.
+    #>
+    return @{
+        #<known-texts>
+        'pim.TR_AuditEvents_AppendOnly' = 'f1994c2237a1c8405fcf310d120eb015b803732bcfeb9549d32bcccd18988489', '644f781c200a448d91ee6b7ced2c4186d7920628cd4b9f2840c658c29af3e329'
+        'pim.TR_CommitJournal_AppendOnly' = 'bd2457619353d366274691fdbd8cc32aa80076eab81714d170584205e628c898', '3a6b7c090bce7320dba5867313a95102fe382e62f2ba741bba7417b735514797'
+        'pim.TR_Setting_OneWriter' = 'a1ded98d878853c93f758b9d5dbb8720c30c0a1a927750c8ffec5dcdd67d2c77'
+        'pim.TR_SignedRequests_AppendOnly' = '84d82226dedce4f66dc5cf5d71f53298ff177d2c067d656b2c78700ce8fa6147', '164e6d59385d218ec544aba16733a874b79db2c89987a9a8c325b8735a1f17c6'
+        'pim.TR_SupportChangeRequests_AppendOnly' = '00909dc30e7815dffbd01df7a3eaf0290f12fdc6918fbbf61da87adaaacff847'
+        'pim.TR_SupportChangeRequests_Received' = '224158ffa0c008bbbb6c44543827a7c7559eb63a9a78cc1321a229e2f23695ba'
+        'pim.TR_SupportChangeUses_AppendOnly' = 'd58821d82e76bbf5844ad51f08a97eaa7a7e7a4fb6c07a1429986b91585518a4'
+        'pim.usp_AccessFacts' = '9dad57ce7fed640cfa0ede5069af3afa99f25b8ca73038ae5f22839022b809a8', 'b5e613924c366d68255eb07a65047ae65efe99e4c5b15eeebc75cb9c6f7f4a8c'
+        'pim.usp_AccessGrantSet' = 'dcff016397f3a9350f5ccf44743f4ea4122d4d098bbfa12e5b91669ad86d809c'
+        'pim.usp_ApplyAccess' = 'a23911154a81d2c427dc25740ad24bf3d4a408555470efeef94891bc873dc3d8', 'cf66977dfcd0af9b4d0b87fb8a449b7f6b3b68baf63912c886d91cc5e5a3b8cb'
+        'pim.usp_AsBuiltUploadKey' = '58395aea4dc7ffcee01b69c7f34eee75cc35cebc0592f9e9aeb94c26e6f1190e'
+        'pim.usp_DatabaseStats' = 'a74556964cc225e3698c8f2b9056b033d3c890c7eea9a7b346bcfcab8be49176'
+        'pim.usp_RefreshStatistics' = '5d06849ab9a3767c4693dfdb19b9dbbc57b2d79cb3d77ff60b249571d2d26377'
+        'pim.usp_SettingSet' = '983b88c06681ce199d3675e6cd9b76a8fd52423e2fb4eb7a69c30fbe10e52888'
+        'pim.vw_AdminTenantTargets' = 'fa312db115dc0ddc4b484cac222dbae9d9bd8baef7d27b6ddee5acffaeb1d7d6', 'a50709896f473806d2f3059c164118de24949e6df8969052a7b93dab0ac45c49', 'dc75481c66522034cf3a7a25d81eaecdeff56fa00ff92786083508372e0dd8b5'
+        'pim.vw_AsBuiltSettings' = '8355474033af95fa7e17bd2486c4cbd184a504be8c6d0ad0c750fe0b99e718ec', '0a74cd17b1ae55caf1d03c23bc79062fdb12382a4eaa8e3890d113301edc72e4'
+        'pim.vw_PublishJobControl' = '7e8a85620e4e3365ade8a8bae9037f910343ca1c8f19ee87163499274e5da90a', '44018dbaf34dda6d1c6f7b1b6e27ad7f70b5d465dd87ef3e7c4ead176f8b0b3e', '46f64ba4802c5c6cb7b111b1e8fdfc18ba59e04897963f839f93cd1e07115b18', 'e5b4ff77af1f0954aceb2be8bfc0b1d9d5a35f771e673f33b3504c56755fc436', '391235ca680f6bc5c6a55017ab2710337c1692898bc24adbab90b0a732bdab03'
+        'pim.vw_PublishJobLastRun' = 'ff8cfd9fd88cbe605d32eae554cc20540d5607af8b3936875024669d852ad437'
+        'pimsupport.usp_SupportGrant' = '0db88463dbb9c2b6ee2c17d54ab580fdf07391ce3f669d2348c9c1d89d1e9a93', '6923fcee5d7695bcd30eb6a546c067a6599ed2430f28c2491c07cd472f3ffaf1', 'a2c4163d2851e3106219503fa58558e3e906321f039470a579ee144e1de67b05', 'ef83b4367f10df1dfde2405016827d81397ab7fe6683220ec877b8313dc5082b', '529fc57a5cb748f8b0a0d4c2179c206c16e06b69398d2918e2cc12b620edfed7'
+        'pimsupport.usp_SupportRevoke' = '2311b05a3a7cc8ead8f787fd52ccb1528dcfe5c8b2ddb77c2859c67bce62a660', '98560d3b9edf15b83a2a4bc3f6c570ec4f63690c2186b38989b9072a2510c88f', 'd0df7c17f0b1b9abd8e71052ff26f0f71045b4460940fda7aee13c39a744ac3b', '3b8190469361489d8866b4488601593dffeb0ad03bb0eee5e6207b06a13214a7', '455e8116b47f581df1ad9e8a0f846b8952fd815237ada7aded6dc9b0f2e73d40'
+        'pimsupport.usp_SupportSqlVersion' = '7d3b01a046b88ade169faaa54bbe92989e64daeb7562884194c29c46a13f879d', '9e16b82c50ac49bfbbd694b8acdb74f4a963561d50de550cc984d5f6ab0aa1f0', 'ab3c12ae13a8b0ed18e687bc20a2cb207ccd9868ddcc67789b25732191350271', '024ef22097cd8ffb8e673041835bba1363fcf3df48890dfdca14b110afa15c08'
+        'pimsupport.usp_SupportState' = '5582738f2ef80bc4fd715769ddfa941468ae99661bdf08c8fa106de30ec3179c', '1de1919577681bde6af5b25ccdbd80187ae84c3f8c558ff1afb7e85faa58aa87', '30af6e090e9cbf63d1f5971c86975a47e58dd7d2244ae47f31e28d320e2e53e0', 'c48d10002f759e996efe098e26799aca330ef47302fbeb9c202c4171eb88fd3a', '9259aed0886593db344be1af160481a8851eb08bdc9a6b9392212fddaa7a3f0d', 'c22e8459cf1cb8ba0f38832feff03d0dc234550a317043d4a2f349f7758c5030', '61bb828fcf924ab3c71c74b93a5a7b28d1edbc6bc5d896c8419b19d26a6ff248', 'a4b206ae7ed8d67c590623e3945aaf41ec64d2035704b23d661b2b2599725909'
+        'pimsupportread.SupportQueryAuditVisible' = '194d0ed1460befe4b5eeecc7d8fce73fcfa9828331942ceb6b2c21a502e54120'
+        'pimsupportread.usp_SupportQueryJournal' = 'b1c1f3a0dba010191157182cee234f749a8ca93f7e0354838df8c7e79d4bc5bf'
+        'pimsupportread.v_AccessMapCounts' = 'f9dddf959776483161fd78d2a45ebc34983b6fa991202280e703d7215a5a6acb'
+        'pimsupportread.v_AccessMapRows_export' = '9dab2997b527d9e84b9f2105cc68871c5e6af497d8e7c373077e74d7f07e4ca9'
+        'pimsupportread.v_Audit_export' = 'ffb0217b329d32fba2578ed8266b9864847e3b1728c010b4a7a2c744a3eabffb'
+        'pimsupportread.v_AuditRecent' = '42eb2ecb79f84513d4ca7fd81683e9fe401798e8d09407aa58d5bc92a876d231'
+        'pimsupportread.v_ChangeQueue_export' = 'ec5c4af08779bdc219c04469cc88c2aba28ff9870bce432b1678363349f98521'
+        'pimsupportread.v_DefinitionCounts' = '4e0ef1f632436f47ee8a0e7524f467d0ab0d78affbcc1868b88fddb9b90d8b4d'
+        'pimsupportread.v_EngineItemFailures' = 'b5a60694035d77951a3b487341e9f30005c3bf2ee4c5ad59572150eae7690703'
+        'pimsupportread.v_JobRunHistory_export' = '7e61261c16f93d2b99894ffe8e97e04cb6a5825ed8baa6e68652f67a29d3fd26'
+        'pimsupportread.v_JobRunHistory' = '6cf8887708d88e0ea4e041d6460d899ea0058002f5ace2f6fe09fd3544a19739'
+        'pimsupportread.v_OpenAlerts' = 'dd81d9eb329734a795dd1eea1047a7a4676b6fb55bb6bd7a9070000ceacb8361'
+        'pimsupportread.v_PendingSummary' = '4aedc812bf82bd5edf0ee080cc27196a73382379a8789f91ceea6f980c68d2b1'
+        'pimsupportread.v_SchedulerState' = '266eca04de1449d1af0e11ac1a1887a190be786b4461ee432862b244ffb63b94'
+        'pimsupportread.v_SchemaVersion' = 'b405ad8d7e3393c1f5548b30220c96ff9b4d87cbeddeacadec743677eb97cc20'
+        'pimsupportread.v_SettingsSafe' = 'bb9c48abe5a35b91efbd8fb6f66357a388ab20575a5256a5682752c2e8d4112b'
+        'pimsupportread.v_UpdateFacts' = '9e097aca8f8c26c98c98cd4285135a8664705fda24c528495869b0cfbe361c31'
+        #</known-texts>
+    }
+}
+
+function Get-PimSqlTextHashSql {
+    <#
+      PURE. A SQL expression: the hash of a module's text (-Definition, a column of sys.sql_modules). Only what cannot change its meaning is
+      left out: a line end is LF, what stands before the first CREATE (SQL Server allows comments there), the spaces after it, white space at
+      both ends -- and the reader's name in the support query's audit view, which is each install's own.
+    #>
+    param([Parameter(Mandatory)][string]$Definition)
+    $lf = 'NCHAR(10)'; $d = "REPLACE($Definition, NCHAR(13) + $lf, $lf)"
+    $t = "TRIM(N' ' + $lf FROM SUBSTRING($d, CHARINDEX(N'CREATE', $d) + 6, 1000000000))"
+    $m = "N't.principal_name = N'''"; $a = "CHARINDEX($m, $t) + 21"
+    $r = "CASE WHEN $t LIKE N'VIEW [[]pimsupportread].[[]SupportQueryAuditVisible]%' AND CHARINDEX($m, $t) > 0 AND CHARINDEX(N'''', $t, $a) > 0 THEN STUFF($t, $a, CHARINDEX(N'''', $t, $a) - ($a), N'?') ELSE $t END"
+    return "LOWER(CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', CAST($r AS NVARCHAR(MAX))), 2))"
+}
+
+function Get-PimSqlProtectingTriggers {
+    <# PURE. LITERAL. The triggers that protect a table, and the table each stands on. #>
+    return [ordered]@{ 'TR_AuditEvents_AppendOnly' = 'AuditEvents'; 'TR_CommitJournal_AppendOnly' = 'CommitJournal'; 'TR_SupportChangeRequests_AppendOnly' = 'SupportChangeRequests'
+        'TR_SupportChangeRequests_Received' = 'SupportChangeRequests'; 'TR_SupportChangeUses_AppendOnly' = 'SupportChangeUses'; 'TR_Setting_OneWriter' = 'Setting'; 'TR_SignedRequests_AppendOnly' = 'SignedRequests' }
+}
+
+function Get-PimSqlTextStateSql {
+    <#
+      PURE. Fills #txt (name, id, type, ok): every procedure, view, function and trigger in PIM's schemas, and whether its text is PIM's.
+      ok = 1: its text is one PIM shipped, or it carries a VALID signature by one of PIM's signers whose private key is gone and that has a
+      database user (only an administrator can make one). ok = 0: neither. ok = NULL: the text cannot be read. -Where: which schemas.
+      -Make: the two tables it uses (once per batch).
+      IS_OBJECTSIGNED: 1 = signed and valid, 0 = signed and not valid, NULL = not signed. Works in SQL Server and in Azure SQL Database
+      (Test-PimAzureSqlNames: only names both have).
+    #>
+    param([string]$Where = '1 = 1', [switch]$Make)
+    $in = (@(Get-PimSqlOwnedSchemas | ForEach-Object { "N'$_'" }) -join ', ')
+    $h = Get-PimSqlKnownTextHashes
+    $vals = (@(foreach ($k in ($h.Keys | Sort-Object)) { foreach ($x in @($h[$k])) { "(N'$k', N'$x')" } }) -join ', '); if (-not $vals) { $vals = "(N'', N'')" }
+    if ($Make) {
+        return "CREATE TABLE #txt (name NVARCHAR(300) COLLATE DATABASE_DEFAULT, id INT, type NVARCHAR(2) COLLATE DATABASE_DEFAULT, ok BIT NULL); " +
+            "CREATE TABLE #hash (name NVARCHAR(300) COLLATE DATABASE_DEFAULT, h NVARCHAR(64) COLLATE DATABASE_DEFAULT); INSERT INTO #hash (name, h) SELECT v.n, v.h FROM (VALUES $vals) AS v(n, h);"
+    }
+    return @"
+DELETE FROM #txt;
+INSERT INTO #txt (name, id, type, ok)
+SELECT x.name, x.id, x.type, CASE WHEN x.def IS NULL THEN NULL WHEN EXISTS (SELECT 1 FROM #hash k WHERE k.name = x.name AND k.h = $(Get-PimSqlTextHashSql -Definition 'x.def') COLLATE DATABASE_DEFAULT) THEN 1
+         WHEN EXISTS (SELECT 1 FROM sys.certificates c
+                       WHERE IS_OBJECTSIGNED('OBJECT', x.id, 'certificate', c.thumbprint) = 1 AND c.pvt_key_encryption_type = 'NA'
+                         AND (c.name LIKE N'pim[_]access[_]signer%' OR c.name LIKE N'pim[_]facts[_]signer%' OR c.name LIKE N'pimsupport[_]signer%')
+                         AND EXISTS (SELECT 1 FROM sys.database_principals u WHERE u.type = 'C' AND u.sid = c.sid)) THEN 1 ELSE 0 END
+  FROM (SELECT s.name COLLATE DATABASE_DEFAULT + N'.' + o.name COLLATE DATABASE_DEFAULT AS name, o.object_id AS id, RTRIM(o.type) COLLATE DATABASE_DEFAULT AS type, m.definition AS def, s.schema_id
+          FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
+         WHERE o.is_ms_shipped = 0 AND o.type IN ('P', 'V', 'TR', 'FN', 'IF', 'TF', 'PC', 'FS', 'FT', 'AF', 'TA') AND s.name IN ($in) AND NOT EXISTS (SELECT 1 FROM sys.tables l WHERE l.ledger_view_id = o.object_id)) x
+ WHERE $Where;
+"@
+}
+
+function Get-PimSqlHiddenFromMeSql {
+    <#
+      PURE. A SELECT, one row per refusal (n) that can hide code from the user that runs it. SQL Server leaves a hidden object out without a
+      word, and HAS_PERMS_BY_NAME still says ALTER: measured, a small update job with VIEW DEFINITION refused on the schema read 0 of 16
+      texts. PIM itself sets one of them, and only there: ALTER on its support access schema, refused to everybody. That one hides nothing PIM
+      does not name (dbo owns that schema), so it is left out here.
+    #>
+    $in = (@(Get-PimSqlOwnedSchemas | ForEach-Object { "N'$_'" }) -join ', ')
+    return "SELECT DISTINCT N'refused on ' + CASE p.class WHEN 0 THEN N'the database' WHEN 3 THEN N'schema ' + ISNULL(SCHEMA_NAME(p.major_id), N'?') ELSE ISNULL(OBJECT_SCHEMA_NAME(p.major_id) + N'.' + OBJECT_NAME(p.major_id), N'an object') END AS n FROM sys.database_permissions p " +
+        "WHERE p.state = 'D' AND p.permission_name IN (N'VIEW DEFINITION', N'ALTER', N'CONTROL') AND NOT (p.permission_name = N'ALTER' AND N'pimsupport' = ISNULL(CASE p.class WHEN 3 THEN SCHEMA_NAME(p.major_id) WHEN 1 THEN OBJECT_SCHEMA_NAME(p.major_id) END, N'')) AND (p.class IN (0, 1) OR (p.class = 3 AND ISNULL(SCHEMA_NAME(p.major_id), N'pim') IN ($in))) AND (p.grantee_principal_id = DATABASE_PRINCIPAL_ID() OR IS_ROLEMEMBER(USER_NAME(p.grantee_principal_id)) = 1)"
+}
+
+function Get-PimSqlRightsSeenName { <# PURE. LITERAL. The property on the schema pim that keeps the database job's answer about the rights. #> return 'PIM_DatabaseRights' }
+
+function Get-PimSqlStoreRelease {
+    <# The release of this copy of PIM (its VERSION file), '' when it cannot be read. #>
+    try { return "$([IO.File]::ReadAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION')))".Trim() } catch { return '' }
+}
+
+function Get-PimSqlRightsCheckSql {
+    <#
+      PURE. SCHEMA-OWNER-1, a part of Get-PimSqlStoreCheckSql's batch: who can still get past the refusal on the access table? Into #bad:
+        user:  a database user that can change PIM's database code (a built-in role, a right, ownership; also through a role), or that writes
+               every table without being refused the access table; the one user that runs PIM Manager AND the update job (an old VM host)
+              Also: a user that is in the roles of two parts where PIM itself never puts one user in both (PIM does: the pull job in
+              pim_downlink and pim_engine, and the VM host above). Read by who sees every member
+        right: a right on a schema of PIM or on the access table that is not on PIM's own list (Get-PimSqlAccessCatalog); INSERT, UPDATE,
+               DELETE or EXECUTE on the whole database; EXECUTE on the procedure that writes the access table or the one that gives rights
+        lacks: one of PIM's roles does not have a right that is on PIM's own list (-Lacks: Get-PimSqlAccessLacks, read through the signed
+               procedure). A target that this installation does not have is no finding. The first step of an update run and the
+               schema step give it back. -LacksUnread: the held rights could not be read
+        refused: the stored names (-StoredNames: Get-PimSqlAccessStoredNames) put a user into a role, and that user is in another role of PIM.
+               Invoke-PimSqlAccessConverge does not follow them; read by who sees every member, the small update job says the stored answer.
+               -StoredNamesUnread: the settings table is there and could not be read
+        waits: (update job) what it cannot see has not been read for this release
+      Not reported: dbo, the CURRENT update job, the support session and the signers. An older user of the update job that is still there is
+      reported: the update job knows itself, the database job knows it by -UpdaterName (or it is the only member of pim_updater).
+      WHO SEES WHAT (measured, Test-PimDatabaseRightsRealSql [M]): anybody sees the members of the built-in roles by name. A right given to
+      somebody else and a member of PIM's own roles are left out without a word unless the reader is db_owner. So a reader that sees all of
+      it answers itself, and one that is no update job leaves the answer, its time and release as a property on the schema pim: only who may
+      ALTER that schema can write it. The small update job says what it sees itself and adds that answer. It counts only for the same
+      release and only while it lists every member of a built-in role the update job sees; until then: waits.
+      KNOWN LIMIT: somebody who has ALTER or CONTROL on the schema pim (and is in no built-in role) can write that answer again until the
+      next run of the database job reads the rights itself.
+    #>
+    [CmdletBinding()] param([switch]$UpdateJob, [AllowEmptyString()][string]$Release = '', [AllowEmptyString()][string]$UpdaterName = '', [object[]]$Lacks = @(), [switch]$LacksUnread, [object[]]$StoredNames = @(), [switch]$StoredNamesUnread)
+    $lk = (@("(N'', N'', N'', 0)") + @($Lacks | Where-Object { $_ } | ForEach-Object { "(N'$($_.role)', N'$($_.perm)', N'$($_.on)', $([int][bool]$_.onSeen))" })) -join ', '
+    $sn = (@("(N'', N'')") + @($StoredNames | Where-Object { $_ } | ForEach-Object { "(N'$($_.role)', N'$("$($_.userName)".Replace("'", "''"))')" })) -join ', '
+    $in = (@(Get-PimSqlOwnedSchemas | ForEach-Object { "N'$_'" }) -join ', '); $prop = Get-PimSqlRightsSeenName; $cur = "$UpdaterName".Replace("'", "''")
+    $cat = Get-PimSqlAccessCatalog; $rel = "$Release".Replace("'", "''")
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in $cat.Keys) { foreach ($x in @($cat[$r])) { if ("$($x.on)" -like 'SCHEMA::*' -or "$($x.on)" -in 'pim.AccessGrant', 'pim.usp_AccessGrantSet', 'pim.usp_ApplyAccess') { $list.Add("(N'$r', N'$($x.perm)', N'$("$($x.on)" -replace '^SCHEMA::', 'schema ')')") } } }
+    foreach ($s in @(Get-PimSqlOwnedSchemas)) { $list.Add("(N'pim_support_read', N'SELECT', N'schema $s')") }
+    $roles = (@(@($cat.Keys) | ForEach-Object { "N'$_'" }) -join ', ')
+    $strong = "N'db_owner', N'db_ddladmin', N'db_securityadmin'"
+    return @"
+DECLARE @full BIT = CASE WHEN ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) = 1 OR USER_NAME() = N'dbo' THEN 1 ELSE 0 END, @upd BIT = $(if ($UpdateJob) { 1 } else { 0 }), @rel NVARCHAR(60) = N'$rel', @seen NVARCHAR(3700), @members NVARCHAR(3700), @updaters NVARCHAR(3700), @r NVARCHAR(MAX), @cur INT;
+CREATE TABLE #str (id INT, name NVARCHAR(128) COLLATE DATABASE_DEFAULT, via NVARCHAR(400) COLLATE DATABASE_DEFAULT, direct BIT, may BIT);
+WITH up AS (
+    SELECT m.member_principal_id AS id, CONVERT(NVARCHAR(400), USER_NAME(m.role_principal_id)) AS via, 1 AS direct FROM sys.database_role_members m WHERE USER_NAME(m.role_principal_id) IN ($strong)
+    UNION ALL SELECT m.member_principal_id, CONVERT(NVARCHAR(400), up.via + N' through the role ' + USER_NAME(m.role_principal_id)), 0 FROM sys.database_role_members m JOIN up ON up.id = m.role_principal_id WHERE LEN(up.via) < 250)
+INSERT INTO #str SELECT id, ISNULL(USER_NAME(id), N'user ' + CONVERT(NVARCHAR(12), id)), via, direct, 0 FROM up WHERE id <> 1;
+-- the current update job: this one, else the one of that name, else its role's only member (NULL = not known)
+CREATE TABLE #upd (id INT, name NVARCHAR(128) COLLATE DATABASE_DEFAULT);
+INSERT INTO #upd SELECT member_principal_id, USER_NAME(member_principal_id) FROM sys.database_role_members WHERE USER_NAME(role_principal_id) = N'pim_updater';
+SET @cur = CASE WHEN @upd = 1 OR @full = 0 THEN DATABASE_PRINCIPAL_ID() ELSE COALESCE((SELECT principal_id FROM sys.database_principals WHERE name = N'$cur' AND type <> 'R'), (SELECT MAX(id) FROM #upd HAVING COUNT(*) = 1)) END;
+-- who may: that one, the support session, the signers
+CREATE TABLE #may (id INT PRIMARY KEY);
+INSERT INTO #may SELECT p.principal_id FROM sys.database_principals p WHERE p.principal_id = 1 OR p.name = N'pim_updater' OR (p.name = N'invardia-support' AND p.type <> 'R')
+    OR (p.type = 'C' AND (p.name LIKE N'pim[_]access[_]signer%' OR p.name LIKE N'pim[_]facts[_]signer%' OR p.name LIKE N'pimsupport[_]signer%'))
+    OR p.principal_id = @cur;
+UPDATE #str SET may = 1 WHERE id IN (SELECT id FROM #may) OR ((name = N'invardia-support' OR name LIKE N'pimsupport[_]signer%') AND NOT EXISTS (SELECT 1 FROM sys.database_principals p WHERE p.principal_id = #str.id AND p.type = 'R'));
+INSERT INTO #bad SELECT DISTINCT 1, N'user: ' + name + N' can change PIM''s database code (' + via + N')' FROM #str WHERE may = 0 AND direct = 1;
+INSERT INTO #bad SELECT DISTINCT 1, N'user: ' + USER_NAME(m.member_principal_id) + N' runs PIM Manager and the update job (one database user), so it can change PIM''s database code'
+  FROM sys.database_role_members m WHERE USER_NAME(m.role_principal_id) = N'pim_updater'
+   AND EXISTS (SELECT 1 FROM sys.database_role_members x WHERE x.member_principal_id = m.member_principal_id AND USER_NAME(x.role_principal_id) IN (N'pim_web', N'pim_engine'));
+SELECT @members = N'|' + ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), name), N'|') WITHIN GROUP (ORDER BY name), N'') + N'|' FROM (SELECT DISTINCT name FROM #str WHERE direct = 1 AND name <> N'invardia-support' AND name NOT LIKE N'pimsupport[_]signer%') x;
+IF @full = 1 INSERT INTO #bad SELECT 1, N'user: ' + name + CASE WHEN @cur IS NULL THEN N' is one of several users in the update job''s role' ELSE N' is not the current user of the update job, and still in its role' END FROM #upd WHERE id <> ISNULL(@cur, -1);
+INSERT INTO #bad SELECT 3, N'lacks: ' + v.r + N' has no ' + v.p + N' on ' + REPLACE(v.t, N'SCHEMA::', N'schema ') FROM (VALUES $lk) AS v(r, p, t, ts)
+ WHERE v.r <> N''
+   AND (v.ts = 1 OR CASE WHEN v.t LIKE N'SCHEMA::%' THEN SCHEMA_ID(SUBSTRING(v.t, 9, 128)) ELSE OBJECT_ID(v.t) END IS NOT NULL);
+IF $(if ($LacksUnread) { 1 } else { 0 }) = 1 INSERT INTO #bad SELECT 5, N'unread: the rights of PIM''s own roles';
+IF $(if ($StoredNamesUnread) { 1 } else { 0 }) = 1 INSERT INTO #bad SELECT 5, N'unread: the stored names in pim.Settings';
+IF @full = 1
+BEGIN
+    CREATE TABLE #rgt (t NVARCHAR(700) COLLATE DATABASE_DEFAULT);
+    INSERT INTO #rgt SELECT DISTINCT N'user: ' + name + N' can change PIM''s database code (' + via + N')' FROM #str WHERE may = 0 AND direct = 0;
+    INSERT INTO #rgt SELECT DISTINCT N'user: ' + USER_NAME(m.member_principal_id) + N' writes every table and is not refused the access table (db_datawriter)' FROM sys.database_role_members m
+     WHERE USER_NAME(m.role_principal_id) = N'db_datawriter' AND m.member_principal_id NOT IN (SELECT id FROM #may) AND m.member_principal_id NOT IN (SELECT id FROM #str)
+       AND NOT EXISTS (SELECT 1 FROM sys.database_role_members x WHERE x.member_principal_id = m.member_principal_id AND USER_NAME(x.role_principal_id) IN (N'pim_web', N'pim_engine', N'pim_updater', N'pim_hybrid'));
+    INSERT INTO #rgt SELECT DISTINCT N'refused: ' + p.name + N' is in ' + x.l + N', the stored names say ' + v.r FROM (VALUES $sn) AS v(r, u)
+      JOIN sys.database_principals p ON p.name = v.u AND p.type <> 'R'
+     CROSS APPLY (SELECT STRING_AGG(CONVERT(NVARCHAR(400), USER_NAME(m.role_principal_id)), N', ') WITHIN GROUP (ORDER BY USER_NAME(m.role_principal_id)) AS l FROM sys.database_role_members m
+                   WHERE m.member_principal_id = p.principal_id AND USER_NAME(m.role_principal_id) LIKE N'pim[_]%') x
+     WHERE x.l IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.database_role_members m WHERE m.member_principal_id = p.principal_id AND USER_NAME(m.role_principal_id) = v.r);
+    INSERT INTO #rgt SELECT N'user: ' + USER_NAME(x.id) + N' is in ' + x.l FROM (
+        SELECT m.member_principal_id AS id, COUNT(*) AS n, STRING_AGG(CONVERT(NVARCHAR(400), r.name), N' and in ') WITHIN GROUP (ORDER BY r.name) AS l,
+               SUM(CASE WHEN r.name IN (N'pim_web', N'pim_engine', N'pim_updater') THEN 0 ELSE 1 END) AS others, MAX(CASE WHEN r.name = N'pim_updater' THEN 1 ELSE 0 END) AS upd,
+               SUM(CASE WHEN r.name IN (N'pim_downlink', N'pim_engine') THEN 1 ELSE 0 END) AS pull
+          FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE r.name IN ($roles) GROUP BY m.member_principal_id) x
+     WHERE x.n > 1 AND NOT (x.n = 2 AND x.pull = 2) AND NOT (x.upd = 1 AND x.others = 0);
+    CREATE TABLE #prm (gee INT, perm NVARCHAR(128) COLLATE DATABASE_DEFAULT, st NVARCHAR(1) COLLATE DATABASE_DEFAULT, target NVARCHAR(400) COLLATE DATABASE_DEFAULT, strong BIT, listed BIT);
+    INSERT INTO #prm
+    SELECT p.grantee_principal_id, p.permission_name, p.state, x.target,
+           CASE WHEN p.permission_name IN (N'CONTROL', N'ALTER', N'TAKE OWNERSHIP') OR (p.class = 0 AND p.permission_name LIKE N'ALTER ANY%') OR (p.class = 4 AND p.permission_name = N'IMPERSONATE') THEN 1 ELSE 0 END,
+           CASE WHEN p.class = 3 OR (p.class = 1 AND OBJECT_SCHEMA_NAME(p.major_id) = N'pim' AND OBJECT_NAME(p.major_id) IN (N'AccessGrant', N'AccessGrantHistory'))
+             OR (p.class = 0 AND p.permission_name IN (N'INSERT', N'UPDATE', N'DELETE', N'EXECUTE'))
+             OR (p.class = 1 AND p.permission_name = N'EXECUTE' AND OBJECT_SCHEMA_NAME(p.major_id) = N'pim' AND OBJECT_NAME(p.major_id) IN (N'usp_AccessGrantSet', N'usp_ApplyAccess')) THEN 1 ELSE 0 END
+      FROM sys.database_permissions p
+     CROSS APPLY (SELECT CASE p.class WHEN 0 THEN N'the database' WHEN 1 THEN OBJECT_SCHEMA_NAME(p.major_id) + N'.' + OBJECT_NAME(p.major_id) WHEN 3 THEN N'schema ' + SCHEMA_NAME(p.major_id) WHEN 4 THEN N'user ' + USER_NAME(p.major_id) END COLLATE DATABASE_DEFAULT AS target) x
+     WHERE p.state IN ('G', 'W') AND p.grantee_principal_id NOT IN (SELECT id FROM #may) AND x.target IS NOT NULL
+       AND (p.class = 0 OR (p.class = 3 AND SCHEMA_NAME(p.major_id) IN ($in)) OR (p.class = 1 AND OBJECT_SCHEMA_NAME(p.major_id) IN ($in))
+            OR (p.class = 4 AND (p.major_id IN (SELECT id FROM #may) OR p.major_id IN (SELECT id FROM #str) OR EXISTS (SELECT 1 FROM sys.database_principals t WHERE t.principal_id = p.major_id AND t.type = 'R'))));
+    INSERT INTO #rgt SELECT DISTINCT N'user: ' + USER_NAME(gee) + N' can change PIM''s database code (' + perm + N' on ' + target + N')' FROM #prm WHERE strong = 1;
+    INSERT INTO #rgt SELECT DISTINCT N'right: ' + USER_NAME(gee) + N' has ' + perm + N' on ' + target + CASE st WHEN N'W' THEN N' and may give it on' ELSE N'' END FROM #prm
+     WHERE strong = 0 AND listed = 1 AND NOT (st = N'G' AND EXISTS (SELECT 1 FROM (VALUES $($list -join ', ')) AS v(g, p, t) WHERE v.g = USER_NAME(gee) COLLATE DATABASE_DEFAULT AND v.p = perm AND v.t = target));
+    -- an owner: while a schema is not dbo's yet, 'owner' says it and the hand-over puts it right
+    IF NOT EXISTS (SELECT 1 FROM #bad WHERE t LIKE N'owner: %')
+        INSERT INTO #rgt SELECT DISTINCT N'user: ' + USER_NAME(o.id) + N' can change PIM''s database code (owns ' + o.n + N')' FROM (
+            SELECT principal_id AS id, SCHEMA_NAME(schema_id) + N'.' + name AS n FROM sys.objects WHERE principal_id IS NOT NULL AND parent_object_id = 0 AND SCHEMA_NAME(schema_id) IN ($in) AND type IN ('P', 'V', 'FN', 'IF', 'TF', 'U')
+            UNION ALL SELECT owning_principal_id, N'role ' + name FROM sys.database_principals WHERE type = 'R' AND is_fixed_role = 0 AND name IN ($roles)) o WHERE o.id NOT IN (SELECT id FROM #may);
+    INSERT INTO #bad SELECT 2, t FROM #rgt;
+    IF @upd = 0
+    BEGIN TRY
+        SELECT @r = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), t), N'; ') WITHIN GROUP (ORDER BY t), N'') FROM #rgt;
+        IF LEN(@r) > 1500 SET @r = LEFT(@r, 1499 - CHARINDEX(N' ;', REVERSE(LEFT(@r, 1500)))) + N'; user: and more, all of them are in the log of the database job';   -- whole findings only
+        SELECT @updaters = N'|' + ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), name), N'|') WITHIN GROUP (ORDER BY name), N'') + N'|' FROM #upd;
+        SET @seen = (SELECT 1 AS v, @rel AS release, @at AS atUtc, LEFT(@members, 700) AS members, LEFT(@updaters, 500) AS updaters, @r AS problems FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+        IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 3 AND major_id = SCHEMA_ID(N'pim') AND name = N'$prop')
+            EXEC sys.sp_updateextendedproperty @name = N'$prop', @value = @seen, @level0type = N'SCHEMA', @level0name = N'pim';
+        ELSE EXEC sys.sp_addextendedproperty @name = N'$prop', @value = @seen, @level0type = N'SCHEMA', @level0name = N'pim';
+    END TRY
+    BEGIN CATCH IF XACT_STATE() <> 0 ROLLBACK TRANSACTION; END CATCH;
+    SET @seen = NULL;
+END
+ELSE
+BEGIN
+    SELECT @seen = CONVERT(NVARCHAR(3700), value) FROM sys.extended_properties WHERE class = 3 AND major_id = SCHEMA_ID(N'pim') AND name = N'$prop';
+    IF ISNULL(ISJSON(@seen), 0) <> 1 SET @seen = NULL;
+    -- one line per finding: together they are longer than a line may be
+    INSERT INTO #bad SELECT 2, LEFT(value, 600) + N' (as the database job read it at ' + ISNULL(LEFT(JSON_VALUE(@seen, N'`$.atUtc'), 30), N'?') + N')' FROM STRING_SPLIT(REPLACE(ISNULL(JSON_VALUE(@seen, N'`$.problems'), N''), N'; ', NCHAR(1)), NCHAR(1)) WHERE value <> N'';
+    -- who else is in the update job's own role: only this one knows which of them it is
+    INSERT INTO #bad SELECT 1, N'user: ' + value + N' is not the current user of the update job, and still in its role' FROM STRING_SPLIT(ISNULL(JSON_VALUE(@seen, N'`$.updaters'), N''), N'|') WHERE value <> N'' AND value <> USER_NAME() COLLATE DATABASE_DEFAULT;
+    IF ISNULL(ISJSON(@seen), 0) <> 1 OR @rel = N'' OR ISNULL(JSON_VALUE(@seen, N'`$.release'), N'') <> @rel OR ISNULL(JSON_VALUE(@seen, N'`$.v'), N'') <> N'1'
+       OR EXISTS (SELECT 1 FROM #str WHERE direct = 1 AND name <> N'invardia-support' AND name NOT LIKE N'pimsupport[_]signer%' AND CHARINDEX(N'|' + name + N'|', ISNULL(JSON_VALUE(@seen, N'`$.members'), N'')) = 0)
+        INSERT INTO #bad SELECT 6, N'waits: the rights of the database users, which the database job reads' + CASE WHEN ISJSON(@seen) = 1 THEN N' (last read at ' + ISNULL(JSON_VALUE(@seen, N'`$.atUtc'), N'?') + N' by release ' + ISNULL(JSON_VALUE(@seen, N'`$.release'), N'?') + N')' ELSE N'' END;
+END;
+"@
+}
+
+function Get-PimSqlStoreCheckSettingName { <# PURE. LITERAL. The record of the last look at the database's own protection. #> return 'DatabaseCheck' }
+
+function Get-PimSqlStoreCheckSql {
+    <#
+      PURE. SCHEMA-OWNER-1. Reads, changes nothing it reads about: is the protection of PIM's own tables as PIM shipped it? One row:
+        state   ok | found | not-all (this identity cannot see everything) | skip (not an updater or an administrator, or no PIM store here)
+        problems  by name: owner (a PIM schema or access table that is not dbo's), missing / off (a protecting trigger), changed (a text PIM
+                  never shipped), history (a table whose own history is off), user / right / refused / lacks / waits (Get-PimSqlRightsCheckSql), unread
+        rights    who read the rights, and when
+      -UpdateJob: the update job asks. It never gets 'skip': what it may not read is 'unread'. 'skip' is the answer for the Manager and the engine.
+      The answer goes into pim.Settings 'DatabaseCheck' in the same batch: state, atUtc, problems, and 'found' = what was found on the way,
+      newest first; 'notSeen' = the support access procedures, where this identity may not read them -- it stays there when it has been put right, and when the step after this one fails.
+    #>
+    [CmdletBinding()] param([switch]$UpdateJob, [AllowEmptyString()][string]$Release = '', [AllowEmptyString()][string]$UpdaterName = '', [object[]]$Lacks = @(), [switch]$LacksUnread, [object[]]$StoredNames = @(), [switch]$StoredNamesUnread)
+    $q = { param([string]$t) $t.Replace("'", "''") }
+    $skip = if ($UpdateJob) { "IF SCHEMA_ID(N'pim') IS NULL BEGIN SELECT N'not-all' AS state, N'unread: the schema pim' AS problems, N'' AS found, N'' AS rights; RETURN; END;" }
+            else { "IF SCHEMA_ID(N'pim') IS NULL OR (ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) <> 1 AND USER_NAME() <> N'dbo' AND ISNULL(IS_ROLEMEMBER(N'pim_updater'), 0) <> 1) BEGIN SELECT N'skip' AS state, N'' AS problems, N'' AS found, N'' AS rights; RETURN; END;" }
+    $in = (@(Get-PimSqlOwnedSchemas | ForEach-Object { "N'$_'" }) -join ', '); $g = Get-PimSqlProtectingTriggers
+    $gv = (@($g.Keys | ForEach-Object { "(N'$_', N'$($g[$_])')" }) -join ', '); $record = Get-PimSqlStoreCheckSettingName
+    $sql = @"
+SET NOCOUNT ON; SET LOCK_TIMEOUT 3000;
+DECLARE @state NVARCHAR(20) = N'ok', @p NVARCHAR(MAX) = N'', @ns NVARCHAR(MAX) = N'', @rec NVARCHAR(MAX), @found NVARCHAR(MAX), @kept NVARCHAR(MAX), @at NVARCHAR(30) = CONVERT(NVARCHAR(19), SYSUTCDATETIME(), 126) + N'Z';
+$skip
+$(Get-PimSqlTextStateSql -Make)
+$(Get-PimSqlTextStateSql)
+CREATE TABLE #bad (o INT, t NVARCHAR(700) COLLATE DATABASE_DEFAULT);
+INSERT INTO #bad SELECT 1, N'owner: ' + name FROM sys.schemas WHERE name IN ($in) AND principal_id <> 1;
+INSERT INTO #bad SELECT 1, N'owner: ' + SCHEMA_NAME(schema_id) + N'.' + name FROM sys.objects WHERE principal_id <> 1 AND object_id IN (OBJECT_ID(N'pim.AccessGrant'), OBJECT_ID(N'pim.Setting'));
+INSERT INTO #bad SELECT 2, CASE WHEN t.object_id IS NULL THEN N'missing: pim.' ELSE N'off: pim.' END + v.tr FROM (VALUES $gv) AS v(tr, tb)
+  LEFT JOIN sys.triggers t ON t.name = v.tr AND t.parent_id = OBJECT_ID(N'pim.' + v.tb) WHERE OBJECT_ID(N'pim.' + v.tb) IS NOT NULL AND (t.object_id IS NULL OR t.is_disabled = 1);
+INSERT INTO #bad SELECT 3, N'changed: ' + name FROM #txt WHERE ok = 0;
+INSERT INTO #bad SELECT 4, N'history: pim.' + t.name FROM sys.tables t LEFT JOIN sys.tables h ON h.object_id = t.history_table_id
+ WHERE t.object_id IN (OBJECT_ID(N'pim.AccessGrant'), OBJECT_ID(N'pim.Setting')) AND (t.temporal_type <> 2 OR ISNULL(h.name, N'') <> t.name + N'History');
+IF ISNULL(HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DEFINITION'), 0) <> 1
+    INSERT INTO #bad SELECT 5, N'unread: schema ' + s.name FROM sys.schemas s WHERE s.name IN ($in) AND (s.name <> N'pimsupport' OR s.principal_id <> 1) AND ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name), N'SCHEMA', N'VIEW DEFINITION'), 0) <> 1
+       AND ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name), N'SCHEMA', N'ALTER'), 0) <> 1;   -- the small update job: ALTER shows it every object ...
+INSERT INTO #bad SELECT 5, N'unread: ' + x.n FROM ($(Get-PimSqlHiddenFromMeSql)) x;                          -- ... unless something is refused to it
+IF OBJECT_ID(N'pim.Settings') IS NULL AND ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) <> 1 AND USER_NAME() <> N'dbo' INSERT INTO #bad SELECT 5, N'unread: pim.Settings';
+$(Get-PimSqlRightsCheckSql -UpdateJob:$UpdateJob -Release $Release -UpdaterName $UpdaterName -Lacks $Lacks -LacksUnread:$LacksUnread -StoredNames $StoredNames -StoredNamesUnread:$StoredNamesUnread)
+IF EXISTS (SELECT 1 FROM #bad WHERE o IN (5, 6)) SET @state = N'not-all';
+-- the support access procedures: a small update job may not read them. They are dbo's (else 'owner' above), so no runtime user can change
+-- one; an administrator's run reads them. Said in the record, never as something that was looked at.
+IF ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) <> 1 AND USER_NAME() <> N'dbo'
+BEGIN
+    SELECT @ns = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), name), N'; '), N'') FROM #txt WHERE ok IS NULL AND name LIKE N'pimsupport.%' AND EXISTS (SELECT 1 FROM sys.schemas WHERE name = N'pimsupport' AND principal_id = 1);
+    IF @ns <> N'' DELETE FROM #txt WHERE ok IS NULL AND name LIKE N'pimsupport.%';
+END;
+IF EXISTS (SELECT 1 FROM #txt WHERE ok IS NULL) BEGIN SET @state = N'not-all'; INSERT INTO #bad SELECT 5, N'unread: ' + name FROM #txt WHERE ok IS NULL; END;
+SELECT @p = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), t), N'; ') WITHIN GROUP (ORDER BY o, t), N''), @kept = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), CASE WHEN o <> 6 THEN t END), N'; ') WITHIN GROUP (ORDER BY o, t), N'') FROM #bad;   -- 'waits' is no finding to keep
+IF @state = N'ok' AND @p <> N'' SET @state = N'found';
+IF OBJECT_ID(N'pim.Settings') IS NOT NULL
+BEGIN TRY
+    SELECT @rec = ValueJson FROM pim.Settings WHERE Name = N'$record';
+    SET @found = CASE WHEN ISJSON(@rec) = 1 THEN ISNULL(JSON_VALUE(@rec, N'`$.found'), N'') ELSE N'' END;
+    -- the same finding on the next run is one line, not a new one
+    IF @kept <> N'' AND CHARINDEX(N'Z ' + LEFT(@kept, 900), @found) <> 21 - 1 SET @found = LEFT(@at + N' ' + LEFT(@kept, 900) + CASE WHEN @found = N'' THEN N'' ELSE N' | ' + @found END, 3900);
+    SET @rec = (SELECT 1 AS v, @state AS state, @at AS atUtc, @p AS problems, @ns AS notSeen, @found AS found FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+    UPDATE pim.Settings SET ValueJson = @rec, UpdatedUtc = SYSUTCDATETIME() WHERE Name = N'$record';
+    IF @@ROWCOUNT = 0 INSERT INTO pim.Settings (Name, ValueJson, UpdatedUtc) VALUES (N'$record', @rec, SYSUTCDATETIME());
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+END CATCH;
+SELECT @state AS state, @p AS problems, ISNULL(@found, N'') AS found,
+       CASE WHEN @full = 1 THEN N'every right read by this job itself' WHEN ISJSON(@seen) = 1 THEN N'the members of the built-in roles read by this job itself, every other right by the database job at ' + ISNULL(JSON_VALUE(@seen, N'`$.atUtc'), N'?') ELSE N'' END AS rights;
+"@
+    return "EXEC sys.sp_executesql N'$(& $q $sql.Replace("`r`n", "`n"))';"
+}
+
+function Invoke-PimSqlStoreCheck {
+    <#
+      Runs Get-PimSqlStoreCheckSql. NEVER throws. Returns { state; problems; found; rights; lines }; state 'failed' = no answer. What is not
+      'ok' is never good: 'not-all' and 'failed' say that nobody knows. It repairs nothing. -UpdateJob: the update job asks; never 'skip'.
+    #>
+    [CmdletBinding()] param([AllowEmptyString()][string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query, [switch]$UpdateJob)
+    $o = [ordered]@{ state = 'failed'; problems = ''; found = ''; rights = ''; lines = @() }
+    $noText = @(Get-PimSqlOwnTextMissing)
+    if ($noText.Count -and -not $UpdateJob) { $o.state = 'skip'; return [pscustomobject]$o }   # the database job and the update job have every file
+    try {
+        if ($noText.Count) { throw "this copy of PIM does not have $($noText -join ', ')" }
+        $un = ''; if (-not $UpdateJob) { try { $un = "$(@((Get-PimSqlAccessInstallNameMap)['pim_updater'])[0])" } catch { $un = '' } }
+        # PIM's own roles against PIM's own list. Not read = said for the update job; an administrator reads everything, so no procedure there
+        # means that the access model is not in this database (yet)
+        $lack = @(); $lackNo = $false
+        try {
+            $st = Get-PimSqlAccessState -ConnectionString $ConnectionString -Query $Query
+            if ("$($st.via)" -eq 'procedure' -and @($st.held).Count) { $lack = @(Get-PimSqlAccessLacks -Held @($st.held)) } else { $lackNo = [bool]$UpdateJob }
+        } catch { $lackNo = $true }
+        # no settings table or no record = no stored names; there, and not readable = unread
+        $named = @(); $namedNo = $false; try { $named = @(Get-PimSqlAccessStoredNames -Json "$(@(& $Query $ConnectionString "IF OBJECT_ID(N'pim.Settings') IS NOT NULL SELECT ValueJson AS v FROM pim.Settings WHERE Name = N'InstallNames';")[0].v)") } catch { $namedNo = $true }
+        $r = @(& $Query $ConnectionString (Get-PimSqlStoreCheckSql -UpdateJob:$UpdateJob -Release (Get-PimSqlStoreRelease) -UpdaterName $un -Lacks $lack -LacksUnread:$lackNo -StoredNames $named -StoredNamesUnread:$namedNo))[0]
+        if ($null -eq $r -or -not "$($r.state)") { throw 'the database gave no answer' }
+        foreach ($k in 'state', 'problems', 'found', 'rights') { $o[$k] = "$($r.$k)" }
+        if ($UpdateJob -and $o.state -eq 'skip') { $o.state = 'not-all' }
+    } catch { $o.problems = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    $o.lines = @(switch ($o.state) {
+        'found'   { "database check: not as PIM made it: $($o.problems)" }
+        'not-all' { "database check: not everything could be read$(if ($o.problems) { ": $($o.problems)" })" }
+        'failed'  { "database check: could not be made ($($o.problems))" }
+        default   { }
+    })
+    return [pscustomobject]$o
+}
+
+function Get-PimSqlTriggersOnSql {
+    <# PURE. Switches a protecting trigger that is off on again (run after the check has kept what it found). Nothing off = nothing done. #>
+    $g = Get-PimSqlProtectingTriggers; $gv = (@($g.Keys | ForEach-Object { "(N'$_', N'$($g[$_])')" }) -join ', ')
+    return "DECLARE @on NVARCHAR(MAX); SELECT @on = STRING_AGG(CONVERT(NVARCHAR(MAX), N'ENABLE TRIGGER pim.' + QUOTENAME(v.tr) + N' ON pim.' + QUOTENAME(v.tb) + N';'), N' ') FROM (VALUES $gv) AS v(tr, tb) JOIN sys.triggers t ON t.name = v.tr AND t.parent_id = OBJECT_ID(N'pim.' + v.tb) WHERE t.is_disabled = 1; IF @on IS NOT NULL EXEC sys.sp_executesql @on;"
+}
+
+function Get-PimSqlOwnTextFiles {
+    <# PURE. LITERAL. The files this release's own text of the database code comes from: a function each makes, and the file. #>
+    return @(@('Get-PimPublishJobControlViewSql', 'PIM-JobCadence.ps1'), @('Get-SupportQueryJournalProcedureText', 'vendor/support-query/SupportQuery.ps1'), @('Get-PimSupportQueryViews', 'PIM-SupportQuery.ps1'),
+            @('Get-PimAccessGrantProcedureText', 'PIM-AccessGrant.ps1'), @('Get-PimGovernedSettingProcedureSql', 'PIM-GovernedSettings.ps1'), @('Get-PimSqlRefreshStatisticsProcedureSql', 'PIM-SqlStore.ps1'),
+            @('Get-PimAuditAppendOnlyTriggerSql', 'PIM-AuditRetention.ps1'), @('Get-PimCommitJournalTriggerSql', 'PIM-CommitJournal.ps1'), @('Get-PimSignedRequestTriggerSql', 'PIM-SignedRequests.ps1'), @('Get-PimAsBuiltViewSql', 'PIM-AsBuilt.ps1'))
+}
+
+function Get-PimSqlOwnTextMissing {
+    <#
+      PURE (looks for files only). The files of Get-PimSqlOwnTextFiles (and the schema file) this copy of PIM does not carry, by name;
+      nothing = it has them all. A copy without one (the import script, a single published file) cannot say what PIM's text is: it does
+      not hand over, does not check and does not touch the records -- "I do not have this text" is never "this text was changed".
+    #>
+    foreach ($x in @(Get-PimSqlOwnTextFiles)) { if (-not (Get-Command $x[0] -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $x[1]))) { $x[1] } }
+    if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'sql/platform-schema.sql'))) { 'platform-schema.sql' }
+}
+
+function Get-PimSqlSchemaOwnerModules {
+    <#
+      PURE (reads PIM's own files). This release's text of every procedure, view and trigger PIM ships: '<schema>.<name>' = a batch that
+      writes it. The hand-over uses it for a text that is neither one PIM shipped nor validly signed: whoever changed it had the owner's
+      place, and the owner is dbo afterwards. What has no text here stops the hand-over. The support access procedures have none: they are
+      signed when they are installed, and that step writes them.
+    #>
+    # (among them PIM-AsBuilt.ps1, PIM-SupportQuery.ps1 and the vendor's SupportQuery.ps1)
+    foreach ($x in @(Get-PimSqlOwnTextFiles)) {
+        if (-not (Get-Command $x[0] -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot $x[1]))) { . (Join-Path $PSScriptRoot $x[1]) }
+    }
+    $have = { param([string]$cmd) [bool](Get-Command $cmd -ErrorAction SilentlyContinue) }
+    $m = [ordered]@{}
+    foreach ($x in @(
+            @('Get-PimAccessGrantProcedureText', 'pim.usp_AccessGrantSet'), @('Get-PimGovernedSettingProcedureSql', 'pim.usp_SettingSet'),
+            @('Get-PimGovernedSettingWriterTriggerSql', 'pim.TR_Setting_OneWriter'), @('Get-PimSqlRefreshStatisticsProcedureSql', 'pim.usp_RefreshStatistics'),
+            @('Get-PimSqlDatabaseStatsProcedureSql', 'pim.usp_DatabaseStats'), @('Get-PimSqlAccessProcedureText', 'pim.usp_ApplyAccess'),
+            @('Get-PimSqlAccessFactsProcedureText', 'pim.usp_AccessFacts'), @('Get-PimAuditAppendOnlyTriggerSql', 'pim.TR_AuditEvents_AppendOnly'),
+            @('Get-PimCommitJournalTriggerSql', 'pim.TR_CommitJournal_AppendOnly'), @('Get-PimSignedRequestTriggerSql', 'pim.TR_SignedRequests_AppendOnly'),
+            @('Get-PimAsBuiltViewSql', 'pim.vw_AsBuiltSettings'))) {
+        if (& $have $x[0]) { $m[$x[1]] = "$(& $x[0])" }
+    }
+    if (Get-Command Get-PimSupportChangeStoreSql -ErrorAction SilentlyContinue) {
+        foreach ($t in @(Get-PimSupportChangeStoreSql)) { if ("$t" -match 'CREATE OR ALTER TRIGGER (pim\.\w+) ') { $m[$matches[1]] = "$t" } }
+    }
+    if (& $have 'Get-PimPublishJobControlViewSql') {
+        foreach ($n in 'pim.vw_PublishJobControl', 'pim.vw_PublishJobLastRun') { $m[$n] = "$(Get-PimPublishJobControlViewSql)" }
+    }
+    $sf = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'sql/platform-schema.sql'
+    if (Test-Path -LiteralPath $sf) {
+        $b = @([IO.File]::ReadAllText($sf).Replace("`r`n", "`n") -split '(?im)^\s*GO\s*$' | Where-Object { $_ -match 'CREATE VIEW pim\.vw_AdminTenantTargets' })[0]
+        if ($b) { $m['pim.vw_AdminTenantTargets'] = "$b".Trim().Replace('CREATE VIEW pim.', 'CREATE OR ALTER VIEW pim.') }
+    }
+    # the support query's own objects, exactly as the shared helper and PIM's list render them
+    if (& $have 'Get-SupportQueryJournalProcedureText') {
+        $m['pimsupportread.usp_SupportQueryJournal'] = "$(Get-SupportQueryJournalProcedureText -Product 'pim' -BaseSchema 'pim')"
+        # the reader is the one identity that may run the journal
+        $av = "$(Get-SupportQueryAuditViewText -Product 'pim' -BaseSchema 'pim' -ReaderPrincipal 'reader-name-here')".Replace("'", "''")
+        $m['pimsupportread.SupportQueryAuditVisible'] = "DECLARE @r SYSNAME, @t NVARCHAR(MAX); SELECT @r = CASE WHEN COUNT(DISTINCT grantee_principal_id) = 1 THEN MIN(USER_NAME(grantee_principal_id)) END FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'pimsupportread.usp_SupportQueryJournal') AND permission_name = N'EXECUTE' AND state IN ('G', 'W');`n" +
+            "IF @r IS NULL THROW 51024, N'who reads the support audit view is not known', 1; SET @t = REPLACE(N'$av', N'reader-name-here', REPLACE(@r, N'''', N'''''')); EXEC sys.sp_executesql @t;"
+    }
+    if (& $have 'Get-PimSupportQueryViews') {
+        $sv = Get-PimSupportQueryViews; foreach ($k in $sv.Keys) { $m["pimsupportread.$k"] = "$($sv[$k])" }
+    }
+    return $m
+}
+
+function Get-PimSqlSchemaOwnerSql {
+    <#
+      PURE. One batch, one result row. Nothing to hand over = one read. Otherwise, as db_owner:
+        1 LOOKS: everything in the database PIM does not know, by name (code, tables, views, database triggers, synonyms, users, role
+          members, rights). look = all | found | not-all. A text under one of PIM's names
+          that is not PIM's: written again in step 2, or it stops when this release has no text for it. Not everything seen, an old owner that is not in its PIM role, code PIM does not
+          know in a schema whose owner changes, or any unknown database trigger = nothing is changed.
+        2 HANDS OVER, in one transaction: the schemas, PIM's own objects with an owner of their own, PIM's roles and certificates. SQL Server
+          drops the rights on what changes hands: every missing one is given again and the FULL list of rights (every class, GRANT / DENY,
+          the grant option, columns) and of signatures is compared before / after, both ways. Any difference = rolled back.
+      state: none | not-allowed | not-seen | no-role | module | locked | failed | handed. Waits at most three seconds for a lock.
+      The rights' GRANTOR is not kept (dbo gives them again), nor a right dbo itself held (dbo has every right).
+    #>
+    [CmdletBinding()] param()
+    $q = { param([string]$t) $t.Replace("'", "''") }
+    $names = @(Get-PimSqlOwnedSchemas); $in = (@($names | ForEach-Object { "N'$_'" }) -join ', ')
+    $roles = (@(@((Get-PimSqlAccessCatalog).Keys) | ForEach-Object { "N'$_'" }) -join ', ')
+    # kind, schema and name apart: a list of names, never a statement on the demo schema (Assert-PimSqlDemoScope); no row is ever read
+    $known = (@(Get-PimSqlKnownObjects | ForEach-Object { $k = $_ -split '[ .]', 3; "(N'$($k[0])', N'$($k[1])', N'$($k[2])')" }) -join ', ')
+    $mods = Get-PimSqlSchemaOwnerModules
+    $own = (@(@($mods.Keys) | ForEach-Object { "(N'$_')" }) -join ', '); if (-not $own) { $own = "(N'')" }
+    # a text that is not PIM's own is written again (see Get-PimSqlTextStateSql); what is written once for two names is run for either
+    $again = (@(foreach ($k in $mods.Keys) { "            IF EXISTS (SELECT 1 FROM #txt WHERE ok = 0 AND name = N'$k') EXEC sys.sp_executesql N'$(& $q $mods[$k])';" }) -join "`n")
+    $texts = Get-PimSqlTextStateSql -Where 'x.schema_id IN (SELECT schema_id FROM #sch)'
+    $trg = Get-PimSqlProtectingTriggers; $trOn = (@($trg.Keys | ForEach-Object { "(N'$_', N'$($trg[$_])')" }) -join ', ')
+    $snap = { param([int]$run) "INSERT INTO #p (run, cls, maj, mnr, gee, perm, st) SELECT $run, class, major_id, minor_id, grantee_principal_id, permission_name, SUBSTRING(N'DWGR', MIN(CHARINDEX(state COLLATE DATABASE_DEFAULT, N'DWGR')), 1) FROM sys.database_permissions WHERE grantee_principal_id <> 1 GROUP BY class, major_id, minor_id, grantee_principal_id, permission_name; INSERT INTO #g (run, maj, thumb) SELECT $run, major_id, CONVERT(NVARCHAR(100), thumbprint, 1) FROM sys.crypt_properties;" }
+    $record = Get-PimSqlSchemaOwnerSettingName
+    $sql = @"
+SET NOCOUNT ON; SET XACT_ABORT ON; SET LOCK_TIMEOUT 3000;
+DECLARE @state NVARCHAR(20) = N'none', @look NVARCHAR(20) = N'', @detail NVARCHAR(2000) = N'', @unknown NVARCHAR(MAX) = N'', @stop NVARCHAR(MAX) = N'', @handed NVARCHAR(MAX) = N'', @written NVARCHAR(MAX) = N'', @rights INT = 0, @s NVARCHAR(MAX);
+BEGIN TRY
+    CREATE TABLE #sch (schema_id INT, name NVARCHAR(128) COLLATE DATABASE_DEFAULT, owner_id INT);
+    CREATE TABLE #obj (kind NVARCHAR(20) COLLATE DATABASE_DEFAULT, id INT, name NVARCHAR(300) COLLATE DATABASE_DEFAULT, owner_id INT);
+    CREATE TABLE #known (kind NVARCHAR(2) COLLATE DATABASE_DEFAULT, name NVARCHAR(300) COLLATE DATABASE_DEFAULT);
+    INSERT INTO #known (kind, name) SELECT v.k, v.s + N'.' + v.n FROM (VALUES $known) AS v(k, s, n);
+    INSERT INTO #sch SELECT schema_id, name, principal_id FROM sys.schemas WHERE name IN ($in) AND principal_id <> 1;
+    -- PIM's own objects with an owner of their own; its roles; its certificates
+    INSERT INTO #obj SELECT N'object', o.object_id, QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), o.principal_id FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
+     WHERE o.principal_id <> 1 AND o.parent_object_id = 0 AND EXISTS (SELECT 1 FROM #known k WHERE k.name = s.name COLLATE DATABASE_DEFAULT + N'.' + o.name COLLATE DATABASE_DEFAULT);
+    INSERT INTO #obj SELECT N'role', principal_id, QUOTENAME(name), owning_principal_id FROM sys.database_principals WHERE type = 'R' AND is_fixed_role = 0 AND name IN ($roles, N'pim_support_read') AND owning_principal_id <> 1;
+    INSERT INTO #obj SELECT N'certificate', certificate_id, QUOTENAME(name), principal_id FROM sys.certificates WHERE principal_id <> 1 AND (name LIKE N'pim[_]access[_]signer%' OR name LIKE N'pim[_]facts[_]signer%' OR name LIKE N'pimsupport[_]signer%');
+    SELECT @handed = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), x.n), N'; '), N'') FROM (SELECT N'schema ' + name AS n FROM #sch UNION ALL SELECT kind + N' ' + name FROM #obj) x;
+    IF @handed = N'' SET @state = N'none';
+    ELSE IF ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) <> 1 AND USER_NAME() <> N'dbo'
+        SELECT @state = N'not-allowed', @detail = N'this identity may not change an owner';
+    ELSE
+    BEGIN
+        -- ---- 1. look ------------------------------------------------------------------------------------------------------------
+        CREATE TABLE #unk (kind NVARCHAR(20) COLLATE DATABASE_DEFAULT, name NVARCHAR(600) COLLATE DATABASE_DEFAULT, stops BIT);
+        CREATE TABLE #own (name NVARCHAR(300) COLLATE DATABASE_DEFAULT);
+        INSERT INTO #own (name) VALUES $own;
+        INSERT INTO #unk
+        SELECT x.kind, x.name, CASE WHEN x.kind NOT IN (N'U', N'SYN', N'OTHER') AND x.schema_id IN (SELECT schema_id FROM #sch) THEN 1 ELSE 0 END
+          FROM (SELECT o.schema_id, s.name COLLATE DATABASE_DEFAULT + N'.' + o.name COLLATE DATABASE_DEFAULT AS name,
+                       CASE WHEN o.type = 'U' THEN N'U' WHEN o.type = 'V' THEN N'V' WHEN o.type IN ('P', 'PC', 'X', 'RF') THEN N'P' WHEN o.type IN ('FN', 'IF', 'TF', 'FS', 'FT', 'AF') THEN N'F'
+                            WHEN o.type IN ('TR', 'TA') THEN N'TR' WHEN o.type = 'SN' THEN N'SYN' ELSE N'OTHER' END AS kind
+                  FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
+                 WHERE o.is_ms_shipped = 0 AND o.type NOT IN ('C', 'D', 'F', 'PK', 'UQ', 'IT', 'S', 'EC', 'R')) x
+         WHERE NOT EXISTS (SELECT 1 FROM #known k WHERE k.kind = x.kind AND k.name = x.name)
+           AND NOT (x.kind = N'U' AND (x.name LIKE N'pim.MSSQL[_]TemporalHistoryFor[_]%' OR x.name LIKE N'pim.MSSQL[_]LedgerHistoryFor[_]%' OR x.name LIKE N'pim.MSSQL[_]DroppedLedger%'))
+           AND NOT (x.kind = N'V' AND EXISTS (SELECT 1 FROM sys.tables l WHERE l.ledger_view_id = OBJECT_ID(x.name)));   -- the view SQL Server itself makes for a ledger table
+        INSERT INTO #unk SELECT N'TRIGGER', N'database trigger ' + name, 1 FROM sys.triggers WHERE parent_class = 0 AND is_ms_shipped = 0;
+        -- code that names who it runs as (its owner = dbo afterwards) and is not one of the texts written again below
+        INSERT INTO #unk SELECT N'OWNER', s.name + N'.' + o.name + N' runs as its owner', 1 FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id
+         WHERE m.execute_as_principal_id IS NOT NULL AND s.schema_id IN (SELECT schema_id FROM #sch) AND NOT EXISTS (SELECT 1 FROM #own w WHERE w.name = s.name COLLATE DATABASE_DEFAULT + N'.' + o.name COLLATE DATABASE_DEFAULT);
+        -- code with a name of ours and a text that is not: written again below, or (no text of ours for it) it stops
+        $(Get-PimSqlTextStateSql -Make)
+        $texts
+        INSERT INTO #unk SELECT N'TEXT', t.name + N' (its text is not PIM''s)', 1 FROM #txt t WHERE t.ok = 0 AND NOT EXISTS (SELECT 1 FROM #own w WHERE w.name = t.name) AND NOT EXISTS (SELECT 1 FROM #unk u WHERE u.name = t.name);
+        INSERT INTO #unk SELECT N'SCHEMA', N'schema ' + s.name, 0 FROM sys.schemas s WHERE s.schema_id BETWEEN 5 AND 16383 AND s.name NOT IN ($in);
+        INSERT INTO #unk SELECT N'TYPE', N'type ' + SCHEMA_NAME(t.schema_id) + N'.' + t.name, 0 FROM sys.types t WHERE t.is_user_defined = 1;
+        CREATE TABLE #usr (id INT PRIMARY KEY, name NVARCHAR(128) COLLATE DATABASE_DEFAULT, isRole BIT, pimRole BIT, known BIT);
+        INSERT INTO #usr
+        SELECT p.principal_id, p.name, CASE WHEN p.type = 'R' THEN 1 ELSE 0 END, CASE WHEN p.type = 'R' AND p.name IN ($roles, N'pim_support_read') THEN 1 ELSE 0 END,
+               CASE WHEN p.principal_id <= 4 OR p.is_fixed_role = 1 THEN 1
+                    WHEN p.type = 'R' THEN CASE WHEN p.name IN ($roles, N'pim_support_read') THEN 1 ELSE 0 END
+                    WHEN p.name LIKE N'id-pim-%' OR p.name LIKE N'ca-pim-%' OR p.name LIKE N'caj-pim-%' OR p.name = N'invardia-support' THEN 1
+                    WHEN p.type = 'C' AND (p.name LIKE N'pim[_]access[_]signer%' OR p.name LIKE N'pim[_]facts[_]signer%' OR p.name LIKE N'pimsupport[_]signer%') THEN 1
+                    WHEN EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = p.principal_id AND r.name IN ($roles, N'pim_support_read')) THEN 1
+                    ELSE 0 END
+          FROM sys.database_principals p;
+        INSERT INTO #unk SELECT CASE WHEN isRole = 1 THEN N'ROLE' ELSE N'USER' END, CASE WHEN isRole = 1 THEN N'role ' ELSE N'user ' END + name, 0 FROM #usr WHERE known = 0;
+        -- a member of a role: an unknown one, or one that has the whole database and is not an updater, the support app or its signer
+        INSERT INTO #unk SELECT N'MEMBER', N'member ' + u.name + N' in ' + r.name, 0 FROM sys.database_role_members m JOIN #usr u ON u.id = m.member_principal_id JOIN #usr r ON r.id = m.role_principal_id
+         WHERE u.id <> 1 AND (u.known = 0 OR (r.name IN (N'db_owner', N'db_securityadmin', N'db_accessadmin') AND u.name <> N'invardia-support' AND u.name NOT LIKE N'pimsupport[_]signer%' AND u.name NOT LIKE N'%pim-update%'
+              AND NOT EXISTS (SELECT 1 FROM sys.database_role_members x WHERE x.member_principal_id = u.id AND x.role_principal_id = DATABASE_PRINCIPAL_ID(N'pim_updater'))));
+        INSERT INTO #unk SELECT N'RIGHT', N'right of ' + g.name + N': ' + p.state_desc COLLATE DATABASE_DEFAULT + N' ' + p.permission_name COLLATE DATABASE_DEFAULT + N' on ' + x.target, 0
+          FROM sys.database_permissions p JOIN #usr g ON g.id = p.grantee_principal_id
+         CROSS APPLY (SELECT ISNULL(CASE p.class WHEN 0 THEN N'the database' WHEN 1 THEN OBJECT_SCHEMA_NAME(p.major_id) + N'.' + OBJECT_NAME(p.major_id) WHEN 3 THEN N'schema ' + SCHEMA_NAME(p.major_id) END,
+                                     p.class_desc COLLATE DATABASE_DEFAULT + N' ' + CONVERT(NVARCHAR(12), p.major_id)) COLLATE DATABASE_DEFAULT AS target) x
+         WHERE p.major_id >= 0 AND p.grantee_principal_id <> 1 AND NOT (p.state IN ('G', 'D') AND g.known = 1 AND (
+                  (p.class = 0 AND (p.permission_name = N'CONNECT' OR (g.id = 0 AND p.permission_name LIKE N'VIEW ANY COLUMN%') OR (p.permission_name = N'VIEW DEFINITION' AND (g.name LIKE N'pim[_]%signer%' OR g.name LIKE N'id-pim-support-read%'))
+                                    OR (g.name LIKE N'pim[_]access[_]signer%' AND p.permission_name IN (N'CREATE ROLE', N'ALTER ANY ROLE', N'ALTER ANY USER'))))
+               OR (p.class IN (1, 3) AND p.state = 'D')
+               OR (p.class = 3 AND p.permission_name = N'CONTROL' AND g.name LIKE N'pim[_]access[_]signer%' AND x.target IN (N'schema pim', N'schema platform', N'schema pimdemo'))
+               OR (p.class = 3 AND g.pimRole = 1 AND p.permission_name IN (N'SELECT', N'INSERT', N'UPDATE', N'DELETE') AND x.target IN (N'schema pim', N'schema platform', N'schema pimdemo'))
+               OR (p.class = 1 AND g.pimRole = 1 AND p.permission_name IN (N'SELECT', N'INSERT', N'UPDATE', N'DELETE', N'EXECUTE') AND x.target <> N'pimsupport.usp_SupportGrant'
+                   AND (x.target <> N'pim.usp_ApplyAccess' OR g.name = N'pim_updater') AND EXISTS (SELECT 1 FROM #known k WHERE k.name = x.target))
+               OR (p.class = 1 AND p.permission_name = N'SELECT' AND x.target = N'pim.vw_AsBuiltSettings')
+               OR (p.class = 1 AND g.name LIKE N'id-pim-support-read%' AND ((p.permission_name = N'SELECT' AND x.target LIKE N'pimsupportread.%') OR (p.permission_name = N'EXECUTE' AND x.target IN (N'pimsupport.usp_SupportState', N'pimsupportread.usp_SupportQueryJournal')))))) ;
+        -- what else a user of the database owns: only reported
+        INSERT INTO #unk SELECT N'OWNED', N'owned by ' + USER_NAME(o.principal_id) + N': ' + SCHEMA_NAME(o.schema_id) + N'.' + o.name, 0 FROM sys.objects o WHERE o.principal_id <> 1 AND o.parent_object_id = 0 AND o.object_id NOT IN (SELECT id FROM #obj WHERE kind = N'object');
+        INSERT INTO #unk SELECT N'OWNED', N'owned by ' + USER_NAME(p.owning_principal_id) + N': role ' + p.name, 0 FROM sys.database_principals p WHERE p.type = 'R' AND p.is_fixed_role = 0 AND p.principal_id <> 0 AND p.owning_principal_id <> 1 AND p.principal_id NOT IN (SELECT id FROM #obj WHERE kind = N'role');
+        INSERT INTO #unk SELECT N'OWNED', N'owned by ' + USER_NAME(c.principal_id) + N': certificate ' + c.name, 0 FROM sys.certificates c WHERE c.principal_id <> 1 AND c.certificate_id NOT IN (SELECT id FROM #obj WHERE kind = N'certificate');
+        SELECT @unknown = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), CASE kind WHEN N'U' THEN N'table ' WHEN N'V' THEN N'view ' WHEN N'P' THEN N'procedure ' WHEN N'F' THEN N'function ' WHEN N'TR' THEN N'trigger ' WHEN N'SYN' THEN N'synonym ' WHEN N'OTHER' THEN N'object ' ELSE N'' END + name), N'; ') WITHIN GROUP (ORDER BY kind, name), N''),
+               @stop = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), CASE WHEN stops = 1 THEN name END), N'; ') WITHIN GROUP (ORDER BY kind, name), N'') FROM #unk;
+        SET @look = CASE WHEN @unknown = N'' THEN N'all' ELSE N'found' END;
+        IF ISNULL(HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DEFINITION'), 0) <> 1
+           OR EXISTS (SELECT 1 FROM sys.schemas s WHERE s.name IN ($in) AND ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name), N'SCHEMA', N'VIEW DEFINITION'), 0) <> 1)
+           OR EXISTS (SELECT 1 FROM sys.objects o WHERE o.type IN ('P', 'V', 'FN', 'IF', 'TF', 'TR') AND o.is_ms_shipped = 0 AND o.schema_id IN (SELECT schema_id FROM #sch) AND OBJECT_DEFINITION(o.object_id) IS NULL)
+           OR EXISTS ($(Get-PimSqlHiddenFromMeSql))
+            SELECT @look = N'not-all', @state = N'not-seen', @detail = N'not everything in this database could be read';
+        ELSE IF EXISTS (SELECT 1 FROM (SELECT owner_id FROM #sch UNION SELECT owner_id FROM #obj WHERE kind = N'object') x
+                         WHERE NOT EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = x.owner_id AND r.name IN ($roles, N'db_owner')))
+            SELECT @state = N'no-role', @detail = N'the owner of ' + (SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), x.name), N', ') FROM (SELECT name, owner_id FROM #sch UNION ALL SELECT name, owner_id FROM #obj WHERE kind = N'object') x
+                         WHERE NOT EXISTS (SELECT 1 FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = x.owner_id AND r.name IN ($roles, N'db_owner'))) + N' is in no PIM role: its rights would be gone';
+        ELSE IF @stop <> N''
+            SELECT @state = N'module', @detail = N'code PIM does not know would run as dbo afterwards';
+        ELSE
+        BEGIN
+            -- ---- 2. hand over ---------------------------------------------------------------------------------------------------
+            CREATE TABLE #p (run TINYINT, cls TINYINT, maj INT, mnr INT, gee INT, perm NVARCHAR(128) COLLATE DATABASE_DEFAULT, st NCHAR(1) COLLATE DATABASE_DEFAULT);
+            CREATE TABLE #g (run TINYINT, maj INT, thumb NVARCHAR(100) COLLATE DATABASE_DEFAULT);
+            BEGIN TRANSACTION;
+            $(& $snap 0)
+            SET @s = N'';
+            SELECT @s = @s + ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), N'ALTER AUTHORIZATION ON ' + CASE kind WHEN N'role' THEN N'ROLE::' WHEN N'certificate' THEN N'CERTIFICATE::' ELSE N'OBJECT::' END + name + CASE kind WHEN N'object' THEN N' TO SCHEMA OWNER;' ELSE N' TO [dbo];' END), N' '), N'') FROM #obj;
+            SELECT @s = @s + ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), N' ALTER AUTHORIZATION ON SCHEMA::' + QUOTENAME(name) + N' TO [dbo];'), N''), N'') FROM #sch;
+            EXEC sys.sp_executesql @s;
+            /*after-owner*/
+            $(& $snap 1)
+            SET @s = NULL;
+            SELECT @s = STRING_AGG(z.txt, N' ') WITHIN GROUP (ORDER BY z.o1, z.o2, z.maj, z.mnr, z.gee, z.perm), @rights = COUNT(*)
+              FROM (SELECT x.maj, x.mnr, x.gee, x.perm, CASE WHEN x.mnr > 0 THEN 1 ELSE 0 END AS o1, CASE x.st WHEN N'D' THEN 1 WHEN N'R' THEN 2 ELSE 0 END AS o2, CONVERT(NVARCHAR(MAX), CASE x.st WHEN N'D' THEN N'DENY ' WHEN N'R' THEN N'REVOKE ' ELSE N'GRANT ' END + x.perm + CASE WHEN x.mnr > 0 THEN N' (' + QUOTENAME(COL_NAME(x.maj, x.mnr)) + N')' ELSE N'' END + N' ON '
+                       + CASE x.cls WHEN 1 THEN N'OBJECT::' + QUOTENAME(OBJECT_SCHEMA_NAME(x.maj)) + N'.' + QUOTENAME(OBJECT_NAME(x.maj)) WHEN 3 THEN N'SCHEMA::' + QUOTENAME(SCHEMA_NAME(x.maj))
+                              WHEN 4 THEN (SELECT CASE d.type WHEN 'R' THEN N'ROLE::' WHEN 'A' THEN N'APPLICATION ROLE::' ELSE N'USER::' END + QUOTENAME(d.name) FROM sys.database_principals d WHERE d.principal_id = x.maj)
+                              WHEN 6 THEN (SELECT N'TYPE::' + QUOTENAME(SCHEMA_NAME(y.schema_id)) + N'.' + QUOTENAME(y.name) FROM sys.types y WHERE y.user_type_id = x.maj)
+                              WHEN 10 THEN (SELECT N'XML SCHEMA COLLECTION::' + QUOTENAME(SCHEMA_NAME(y.schema_id)) + N'.' + QUOTENAME(y.name) FROM sys.xml_schema_collections y WHERE y.xml_collection_id = x.maj)
+                              WHEN 25 THEN (SELECT N'CERTIFICATE::' + QUOTENAME(y.name) FROM sys.certificates y WHERE y.certificate_id = x.maj) END
+                       + CASE x.st WHEN N'R' THEN N' FROM ' ELSE N' TO ' END + QUOTENAME(USER_NAME(x.gee)) + CASE x.st WHEN N'W' THEN N' WITH GRANT OPTION;' ELSE N';' END) AS txt
+              FROM (SELECT cls, maj, mnr, gee, perm, st FROM #p WHERE run = 0 EXCEPT SELECT cls, maj, mnr, gee, perm, st FROM #p WHERE run = 1) x) z;
+            IF @s IS NOT NULL EXEC sys.sp_executesql @s;
+            -- PIM's own code: every text read again now that nobody else can change it
+            $texts
+$again
+            SELECT @written = ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), name), N'; '), N'') FROM #txt WHERE ok = 0;
+            IF EXISTS (SELECT 1 FROM #txt t WHERE ISNULL(t.ok, 0) = 0 AND NOT EXISTS (SELECT 1 FROM #own w WHERE w.name = t.name)) THROW 51023, N'code whose text is not PIM''s would run as dbo afterwards', 1;
+            SET @s = NULL;
+            SELECT @s = STRING_AGG(CONVERT(NVARCHAR(MAX), N'ENABLE TRIGGER pim.' + QUOTENAME(v.tr) + N' ON pim.' + QUOTENAME(v.tb) + N';'), N' ') FROM (VALUES $trOn) AS v(tr, tb) JOIN sys.triggers t ON t.name = v.tr AND t.parent_id = OBJECT_ID(N'pim.' + v.tb) WHERE t.is_disabled = 1;
+            IF @s IS NOT NULL BEGIN EXEC sys.sp_executesql @s; SET @written = @written + CASE WHEN @written = N'' THEN N'' ELSE N'; ' END + N'switched on:' + REPLACE(REPLACE(@s, N'ENABLE TRIGGER', N''), N';', N''); END;
+            /*after-rights*/
+            DELETE FROM #p WHERE run = 1; DELETE FROM #g WHERE run = 1;
+            DELETE FROM #g WHERE maj IN (SELECT id FROM #txt WHERE ok = 0);   -- written again = its signature, which was not valid, is gone
+            $(& $snap 1)
+            IF EXISTS (SELECT cls, maj, mnr, gee, perm, st FROM #p WHERE run = 0 EXCEPT SELECT cls, maj, mnr, gee, perm, st FROM #p WHERE run = 1)
+               OR EXISTS (SELECT cls, maj, mnr, gee, perm, st FROM #p WHERE run = 1 EXCEPT SELECT cls, maj, mnr, gee, perm, st FROM #p WHERE run = 0)
+                THROW 51020, N'the rights are not the same after the hand-over', 1;
+            IF EXISTS (SELECT maj, thumb FROM #g WHERE run = 0 EXCEPT SELECT maj, thumb FROM #g WHERE run = 1) OR EXISTS (SELECT maj, thumb FROM #g WHERE run = 1 EXCEPT SELECT maj, thumb FROM #g WHERE run = 0)
+                THROW 51021, N'a signature is not the same after the hand-over', 1;
+            IF EXISTS (SELECT 1 FROM sys.schemas s JOIN #sch x ON x.schema_id = s.schema_id WHERE s.principal_id <> 1) OR EXISTS (SELECT 1 FROM #obj x WHERE x.kind = N'object' AND OBJECTPROPERTY(x.id, 'OwnerId') <> 1)
+                THROW 51022, N'an owner did not change', 1;
+            IF EXISTS (SELECT 1 FROM #txt t JOIN sys.crypt_properties c ON c.major_id = t.id WHERE t.ok = 0) THROW 51025, N'a signature stands on a text that was written again', 1;
+            COMMIT TRANSACTION;
+            SET @state = N'handed';
+        END
+    END
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+    SELECT @state = CASE WHEN ERROR_NUMBER() IN (1222, 1205) THEN N'locked' ELSE N'failed' END, @detail = LEFT(N'error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N': ' + ERROR_MESSAGE(), 1000);
+END CATCH
+-- the record of the last try that had something to hand over (read by support; nothing decides from it)
+IF @state NOT IN (N'none', N'not-allowed') AND OBJECT_ID(N'pim.Settings') IS NOT NULL
+BEGIN TRY
+    SET @s = (SELECT 1 AS v, @state AS state, @look AS look, CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 126) + N'Z' AS atUtc, @detail AS detail, @handed AS handed, @rights AS rightsGivenAgain, @written AS writtenAgain, @unknown AS unknown, @stop AS stops FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+    UPDATE pim.Settings SET ValueJson = @s, UpdatedUtc = SYSUTCDATETIME() WHERE Name = N'$record';
+    IF @@ROWCOUNT = 0 INSERT INTO pim.Settings (Name, ValueJson, UpdatedUtc) VALUES (N'$record', @s, SYSUTCDATETIME());
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+END CATCH
+SELECT @state AS state, @look AS look, @detail AS detail, @handed AS handed, @unknown AS unknown, @stop AS stops, @written AS written, @rights AS rights;
+"@
+    $sql = $sql.Replace("`r`n", "`n")
+    # one sp_executesql: its SET options (and its lock time) end with it, on a connection the caller goes on using
+    return "EXEC sys.sp_executesql N'$(& $q $sql)';"
+}
+function Get-PimSqlSchemaOwnerReadSql {
+    <# PURE. One word: 'ok' = every schema of PIM is there and belongs to dbo; else which one does not, or why it cannot be said. #>
+    $in = (@(Get-PimSqlOwnedSchemas | ForEach-Object { "N'$_'" }) -join ', ')
+    return "SELECT CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DEFINITION'), 0) <> 1 THEN N'this identity may not see every schema' WHEN SCHEMA_ID(N'pim') IS NULL OR SCHEMA_ID(N'platform') IS NULL THEN N'the schema pim or platform is not there' ELSE ISNULL((SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), N'the schema ' + name + N' belongs to ' + ISNULL(USER_NAME(principal_id), N'?')), N', ') FROM sys.schemas WHERE name IN ($in) AND principal_id <> 1), N'ok') END AS answer;"
+}
+
+function Get-PimSqlSchemaOwnerSettingName { <# PURE. LITERAL. The record of the last hand-over that had something to do. #> return 'DatabaseSchemaOwner' }
+
+function Get-PimSqlSchemaOwnerNotDboSql {
+    <# PURE. Read only: PIM's schemas that are not dbo's, by name ('' = none). #>
+    return "SELECT ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), N'schema ' + name), N'; '), N'') AS handed FROM sys.schemas WHERE name IN ($((@(Get-PimSqlOwnedSchemas) | ForEach-Object { "N'$_'" }) -join ', ')) AND principal_id <> 1;"
+}
+
+function Invoke-PimSqlSchemaOwnerHandOver {
+    <#
+      Runs Get-PimSqlSchemaOwnerSql once. -Query: scriptblock (cs, sql) -> rows. NEVER throws, never fails its caller. Returns { ok (every PIM
+      schema belongs to dbo); changed; state; look; detail; handed; unknown; stops; lines }. A read that gives no answer = state 'failed'.
+    #>
+    [CmdletBinding()] param([AllowEmptyString()][string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query, [int]$PauseSeconds = 5)
+    $o = [ordered]@{ ok = $false; changed = $false; state = 'failed'; look = ''; detail = ''; handed = ''; unknown = ''; stops = ''; written = ''; rights = 0; lines = @() }
+    try {
+        # a copy of PIM without its own texts: the owners are read, nothing is looked at, changed or recorded
+        if (@(Get-PimSqlOwnTextMissing).Count) {
+            $r = @(& $Query $ConnectionString (Get-PimSqlSchemaOwnerNotDboSql))[0]
+            if ($null -eq $r) { throw 'the database gave no answer' }
+            $o.handed = "$($r.handed)"; $o.state = $(if ($o.handed) { 'elsewhere' } else { 'none' }); $o.ok = -not $o.handed
+            if ($o.handed) { $o.lines = @("database owner: $($o.handed) must belong to dbo; the database job of the installation does this step") }
+            return [pscustomobject]$o
+        }
+        # somebody works in the database: it steps back at once (three seconds at most each), pauses, and tries three times in all
+        foreach ($try in 1, 2, 3) {
+            $r = @(& $Query $ConnectionString (Get-PimSqlSchemaOwnerSql))[0]
+            if ($null -eq $r -or -not "$($r.state)") { throw 'the database gave no answer' }
+            if ("$($r.state)" -ne 'locked' -or $try -eq 3) { break }
+            Start-Sleep -Seconds $PauseSeconds
+        }
+        foreach ($k in 'state', 'look', 'detail', 'handed', 'unknown', 'stops', 'written') { $o[$k] = "$($r.$k)" }
+        $o.rights = [int]"0$($r.rights)"
+    } catch { $o.state = 'failed'; $o.detail = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    $o.changed = ($o.state -eq 'handed'); $o.ok = ($o.state -in @('none', 'handed'))
+    $l = [System.Collections.Generic.List[string]]::new()
+    switch ($o.state) {
+        'none'        { }
+        'handed'      { $l.Add("database owner: handed to dbo: $($o.handed); $($o.rights) right(s) given again, every right and signature compared: the same") }
+        'not-allowed' { $l.Add("database owner: $($o.handed) must belong to dbo; $($o.detail) -- the admin database job hands it over") }
+        default       { $l.Add("database owner: NOT handed to dbo ($($o.state)): $($o.handed) -- $($o.detail); nothing was changed, the next run tries again") }
+    }
+    if ($o.changed -and $o.written) { $l.Add("database owner: written again with PIM's own text, or switched on: $($o.written)") }
+    if ($o.stops) { $l.Add("database owner: this stops it: $($o.stops)") }
+    if ($o.look -eq 'found') { $l.Add("database owner: PIM does not know (left as it is): $($o.unknown)") }
+    elseif ($o.look -eq 'not-all') { $l.Add("database owner: not everything could be read; what was seen and PIM does not know: $(if ($o.unknown) { $o.unknown } else { 'nothing' })") }
+    elseif ($o.look -eq 'all') { $l.Add('database owner: looked at everything, nothing PIM does not know') }
+    $o.lines = @($l.ToArray())
+    return [pscustomobject]$o
+}
+
 # ---- SETUPSTEPS-TRUTH (a) (Invardia grid check 2026-11-03): THE ACCESS FACTS -- a READ-ONLY signed procedure ------------------
 # The engine's and the updater's least-privilege users may not see OTHER database users (no VIEW DEFINITION, by design), so
 # the heartbeat's supportSqlAccess dbUser and the updater's run2 read null on every least-privilege install. [pim].[usp_AccessFacts]
@@ -328,7 +1044,7 @@ IF IS_ROLEMEMBER('db_ddladmin', N'$n') = 0 ALTER ROLE [db_ddladmin] ADD MEMBER $
 # parameters are only COMPARED. Installed by an ADMIN run (Invoke-PimSqlAccessInstall: setup, the Support-app cut-over, the
 # in-network admin job; or Invoke-PimSqlAccessFactsInstall alone through the Support app). Absent = the callers keep today's
 # read (null = unknown). The caller's half lives in PIM-SetupSteps.ps1 (Read-PimAccessFacts).
-function Get-PimSqlAccessFactsMarker { <# PURE. LITERAL. #> return 'pim-access-facts v1' }
+function Get-PimSqlAccessFactsMarker { <# PURE. LITERAL. #> return 'pim-access-facts v2' }
 function Get-PimSqlAccessFactsSignerPrefix { <# PURE. LITERAL. #> return 'pim_facts_signer' }
 
 function Get-PimSqlAccessFactsProcedureText {
@@ -339,11 +1055,13 @@ function Get-PimSqlAccessFactsProcedureText {
 CREATE OR ALTER PROCEDURE [pim].[usp_AccessFacts]
     @AppIds       NVARCHAR(4000) = NULL,
     @DbUserName   SYSNAME = NULL,
-    @RuntimeUsers NVARCHAR(4000) = NULL
+    @RuntimeUsers NVARCHAR(4000) = NULL,
+    @VaSets       BIT = 0
 AS
 BEGIN
     -- $m -- SETUPSTEPS-TRUTH. READ ONLY: no dynamic SQL, no write. The parameters are only COMPARED (comma lists), never run.
     -- Signed by a certificate whose user holds VIEW DEFINITION only: a caller with EXECUTE gets these counts, never the principals.
+    -- @VaSets = 1 (SQL-VA-BASELINE-1): the updater's role only gets the members of the high-impact roles and the signed modules.
     SET NOCOUNT ON;
     DECLARE @ids NVARCHAR(4000) = N',' + LOWER(REPLACE(ISNULL(@AppIds, N''), N' ', N'')) + N',';
     DECLARE @rt NVARCHAR(4000) = N',' + ISNULL(@RuntimeUsers, N'') + N',';
@@ -352,6 +1070,25 @@ BEGIN
     DECLARE @visible INT = CASE WHEN EXISTS (SELECT 1 FROM fn_my_permissions(NULL, N'DATABASE') WHERE permission_name IN (N'VIEW DEFINITION', N'ALTER ANY USER', N'CONTROL'))
                                   OR HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DEFINITION') = 1
                                   OR EXISTS (SELECT 1 FROM sys.database_principals WHERE type = 'C' AND name LIKE N'pim[_]facts[_]signer%') THEN 1 ELSE 0 END;
+    IF @VaSets = 1
+    BEGIN
+        IF ISNULL(IS_ROLEMEMBER(N'pim_updater'), 0) <> 1 OR @visible <> 1 BEGIN SELECT N'{"visible":0}' AS facts; RETURN; END
+        SELECT (SELECT 1 AS visible,
+            (SELECT CONVERT(VARCHAR(200), p.sid, 1) FROM sys.database_principals p WHERE p.principal_id = USER_ID()) AS meSid,
+            (SELECT p.name AS name, CONVERT(VARCHAR(200), p.sid, 1) AS sid, RTRIM(p.type) AS type
+               FROM sys.database_role_members m JOIN sys.database_principals p ON p.principal_id = m.member_principal_id
+              WHERE m.role_principal_id = DATABASE_PRINCIPAL_ID(N'db_owner') ORDER BY p.name FOR JSON PATH, INCLUDE_NULL_VALUES) AS dbOwners,
+            (SELECT r.name AS role, p.name AS name, CONVERT(VARCHAR(200), p.sid, 1) AS sid, RTRIM(p.type) AS type
+               FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id
+               JOIN sys.database_principals p ON p.principal_id = m.member_principal_id
+              WHERE r.name IN (N'db_owner', N'db_securityadmin', N'db_accessadmin', N'db_backupoperator', N'db_ddladmin') ORDER BY r.name, p.name FOR JSON PATH, INCLUDE_NULL_VALUES) AS highImpact,
+            (SELECT OBJECT_SCHEMA_NAME(o.object_id) AS [schema], o.name AS name, COALESCE(c.name, k.name) AS signer
+               FROM sys.crypt_properties cp JOIN sys.objects o ON o.object_id = cp.major_id
+               LEFT JOIN sys.certificates c ON c.thumbprint = cp.thumbprint LEFT JOIN sys.asymmetric_keys k ON k.thumbprint = cp.thumbprint
+              WHERE cp.class = 1 ORDER BY OBJECT_SCHEMA_NAME(o.object_id), o.name FOR JSON PATH, INCLUDE_NULL_VALUES) AS signedModules
+            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) AS facts;
+        RETURN;
+    END
     DECLARE @app TABLE (principal_id INT PRIMARY KEY);
     INSERT INTO @app (principal_id)
         SELECT p.principal_id FROM sys.database_principals p
@@ -380,22 +1117,24 @@ END
 function Get-PimSqlAccessFactsInstallBatches {
     <#
       PURE. ADMIN ONLY (setup, the Support-app cut-over, the in-network admin job). Idempotent. Batches, in order:
-        1 the procedure (only when missing or another version -- re-creating it drops its signature)
-        2 SIGN when it is not signed by a pim_facts_signer certificate: earlier facts signers (their users and certificates)
+        1 ONE batch, ONE transaction (FACTS-ONE-STEP-1: nobody ever meets a procedure without its signature, and a run that breaks off leaves
+          the old one as it was): the procedure (only when missing, another version or not signed: what is signed next is always this text), and
+          SIGN when it is not signed by a pim_facts_signer certificate: earlier facts signers (their users and certificates)
           dropped, a NEW certificate (EXPIRY 2099, random password made inside SQL, never returned), its user granted
           VIEW DEFINITION -- nothing else, no role --, ADD SIGNATURE, the private key REMOVED
-        3 EXECUTE for the engine and the updater roles (the catalog grants the same, so the updater's converge keeps it)
+        2 EXECUTE for the engine and the updater roles (the catalog grants the same, so the updater's converge keeps it)
     #>
     [CmdletBinding()] param()
     $m = (Get-PimSqlAccessFactsMarker); $pfx = (Get-PimSqlAccessFactsSignerPrefix)
     $proc = (Get-PimSqlAccessFactsProcedureText).Replace("'", "''")
     $b = New-Object System.Collections.Generic.List[string]
     [void]$b.Add(@"
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
 IF OBJECT_ID(N'pim.usp_AccessFacts') IS NULL
    OR ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'pim.usp_AccessFacts')), N'') NOT LIKE N'%$m%'
+   OR NOT EXISTS (SELECT 1 FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.major_id = OBJECT_ID(N'pim.usp_AccessFacts') AND c.name LIKE N'$pfx%')
     EXEC sys.sp_executesql N'$proc';
-"@)
-    [void]$b.Add(@"
 IF NOT EXISTS (SELECT 1 FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint
                WHERE cp.major_id = OBJECT_ID(N'pim.usp_AccessFacts') AND c.name LIKE N'$pfx%')
 BEGIN
@@ -421,6 +1160,7 @@ BEGIN
     EXEC sys.sp_executesql @s;
     SET @s = N'ALTER CERTIFICATE ' + QUOTENAME(@cert) + N' REMOVE PRIVATE KEY;'; EXEC sys.sp_executesql @s;
 END
+COMMIT TRANSACTION;
 "@)
     [void]$b.Add((@('pim_engine', 'pim_updater' | ForEach-Object { "IF DATABASE_PRINCIPAL_ID(N'$_') IS NOT NULL GRANT EXECUTE ON OBJECT::[pim].[usp_AccessFacts] TO [$_];" }) -join "`n"))
     return @($b.ToArray())
@@ -464,6 +1204,26 @@ function Test-PimSqlAccessFactsInstalledState {
     if ("$($Facts.signerViewDefinition)" -ne '1') { [void]$p.Add('the signer does not hold VIEW DEFINITION') }
     if ("$($Facts.signerOtherRights)" -ne '0' -or "$($Facts.signerRoles)" -ne '0') { [void]$p.Add("the signer holds more than VIEW DEFINITION ($($Facts.signerOtherRights) other right(s), $($Facts.signerRoles) role(s))") }
     return [pscustomobject]@{ ok = ($p.Count -eq 0); problems = @($p.ToArray()) }
+}
+
+function Test-PimSqlAccessFactsBehind {
+    <#
+      SQL-VA-BASELINE-1: is the signed read procedure in the database an earlier version's (it has no @VaSets)? The update asks: going back
+      to an older release writes the old text, and only the admin database job can write this version's again. Its parameters are visible to
+      who may run it, its text is not. FACTS-ONE-STEP-1: also $true when it is this version and answers that it sees nothing (no signature: a run of
+      an earlier version broke off between writing and signing it). $false = this version, not there, or not known. Read only, never throws.
+    #>
+    [CmdletBinding()] param([AllowEmptyString()][string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query)
+    try {
+        $r = @(& $Query $ConnectionString "SELECT CASE WHEN OBJECT_ID(N'pim.usp_AccessFacts') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'pim.usp_AccessFacts') AND name = N'@VaSets') THEN 1 ELSE 0 END AS factsBehind;")[0]
+        if ("$($r.factsBehind)" -eq '1') { return $true }
+        # asked only when it is there and this caller may run it; an answer without the figure is not known, never 'behind'
+        $x = @(& $Query $ConnectionString "SELECT CASE WHEN HAS_PERMS_BY_NAME(N'pim.usp_AccessFacts', N'OBJECT', N'EXECUTE') = 1 THEN 1 ELSE 0 END AS mayRun;")[0]
+        if ("$($x.mayRun)" -ne '1') { return $false }
+        $f = "$(@(& $Query $ConnectionString "EXEC [pim].[usp_AccessFacts] @RuntimeUsers = N'';")[0].facts)"
+        return ($f -match '^v1\|0\|')
+    } catch { }
+    return $false
 }
 
 function Invoke-PimSqlAccessFactsInstall {
@@ -593,7 +1353,7 @@ function Get-PimSqlAccessComponentUsers {
     [CmdletBinding()] param([object[]]$Principals = @(), [System.Collections.IDictionary]$NameMap)
     $byName = @{}; foreach ($p in @($Principals | Where-Object { $_ })) { $byName["$($p.name)".ToLowerInvariant()] = $p }
     $out = New-Object System.Collections.Generic.List[object]
-    foreach ($role in $NameMap.Keys) {
+    foreach ($role in @(if ($null -ne $NameMap) { $NameMap.Keys })) {   # an empty map = nobody
         if (-not (Test-PimSqlAccessRoleName -Role $role)) { throw "Get-PimSqlAccessComponentUsers: '$role' is not pim_<letters>." }
         foreach ($n in @($NameMap[$role] | Where-Object { "$_" })) {
             $p = $byName["$n".ToLowerInvariant()]
@@ -628,6 +1388,45 @@ function Get-PimSqlAccessInstallNameMap {
         pim_publish  = @(& $nm 'publish' 'ca-pim-publish')
         pim_downlink = @(& $nm 'downlink' 'ca-pim-downlink-s6')
     }
+}
+
+function Get-PimSqlAccessStoredNames {
+    <#
+      PURE. SCHEMA-OWNER-1. The user names that ONLY the stored record (-Json: pim.Settings 'InstallNames') gives a role: { role; userName }.
+      A name that also comes from this run's environment, today's defaults or the known names is not in it.
+    #>
+    [CmdletBinding()] param([AllowEmptyString()][string]$Json = '')
+    if (-not "$Json".Trim() -or -not (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue)) { return }
+    $rec = $null; try { $rec = $Json | ConvertFrom-Json; if ($rec -is [string]) { $rec = $rec | ConvertFrom-Json } } catch { $rec = $null }
+    if ($null -eq $rec) { return }
+    $known = Get-PimSqlAccessInstallNameMap -NoRecord
+    foreach ($role in @($known.Keys)) {
+        $n = "$(Get-PimInstallName -Role ($role -replace '^pim_', '') -Record $rec)"
+        if (@($known[$role]) -notcontains $n) { [pscustomobject]@{ role = $role; userName = $n } }
+    }
+}
+
+function Select-PimSqlAccessUsers {
+    <#
+      PURE. SCHEMA-OWNER-1. The stored record of names can be written by more than the update job, so its word alone moves nobody from one
+      of PIM's roles into another. Of -Users (Get-PimSqlAccessComponentUsers):
+        a name this run knows without the record (Get-PimSqlAccessInstallNameMap -NoRecord), a user that already is in that role, and a user
+        that is in no role of PIM (a renamed or moved identity): go on
+        a user that is in ANOTHER role of PIM, or whose roles could not be read (-Principals: pimRoles, rolesRead): refused
+      Returns { users; refused (one line each) }. A membership that exists is never taken away.
+    #>
+    [CmdletBinding()] param([object[]]$Users = @(), [object[]]$Principals = @())
+    $go = [System.Collections.Generic.List[object]]::new(); $no = [System.Collections.Generic.List[string]]::new()
+    $known = Get-PimSqlAccessInstallNameMap -NoRecord
+    $byName = @{}; foreach ($p in @($Principals | Where-Object { $_ })) { $byName["$($p.name)"] = $p }   # a hashtable key ignores case
+    foreach ($u in @($Users | Where-Object { $_ })) {
+        $p = $byName["$($u.userName)"]; $in = @("$($p.pimRoles)" -split '\|' | Where-Object { $_ } | Sort-Object)
+        if (@($known["$($u.role)"]) -contains "$($u.userName)" -or $in -contains "$($u.role)") { $go.Add($u) }
+        elseif ($in.Count) { $no.Add("refused: $($u.userName) is in $($in -join ', '), the stored names say $($u.role)") }
+        elseif ("$($p.rolesRead)" -ne '1') { $no.Add("refused: which roles $($u.userName) is in could not be read, the stored names say $($u.role)") }
+        else { $go.Add($u) }
+    }
+    return [pscustomobject]@{ users = @($go.ToArray()); refused = @($no.ToArray()) }
 }
 
 function Get-PimSqlComponentAccess {
@@ -745,13 +1544,44 @@ function Test-PimSqlAccessSetupGate {
                                                          'the model is NOT installed by setup; it moves by the Support-app cut-over. Nothing changed.') }
 }
 
+function Get-PimSqlAccessLacks {
+    <#
+      PURE. ACCESS-ROLLBACK-1. What does PIM's own list (Get-PimSqlAccessCatalog) give a role that -Held (Get-PimSqlAccessState) does not have?
+      One entry per missing right: { role; perm; on; onSeen } -- onSeen = the held list names that target, so it exists. Whether another one
+      exists, only the database can say (Get-PimSqlRightsCheckSql). A role always counts as existing: where the signed procedure is, every
+      role of the list was made, and one that lost all its rights is not in the held list.
+    #>
+    [CmdletBinding()] param([object[]]$Held = @())
+    $have = @{}; $ons = @{}   # a hashtable key ignores case
+    foreach ($h in @($Held | Where-Object { $_ })) { $have["$($h.role)|$($h.perm)|$($h.on)"] = $true; $ons["$($h.on)"] = $true }
+    $cat = Get-PimSqlAccessCatalog
+    foreach ($r in $cat.Keys) { foreach ($x in @($cat[$r])) { if (-not $have.ContainsKey("$r|$($x.perm)|$($x.on)")) { [pscustomobject]@{ role = $r; perm = "$($x.perm)"; on = "$($x.on)"; onSeen = $ons.ContainsKey("$($x.on)") } } } }
+}
+
+function Test-PimSqlAccessWriteRightsLost {
+    <#
+      ACCESS-ROLLBACK-1: has one of PIM's roles lost its EXECUTE on the two write procedures (going back to an older release takes it away)?
+      Asked through the signed procedure, which shows every kind of update job the whole list: a small one cannot see another role's rights,
+      and one that is db_owner may always run them itself. $false = nothing lost, or it could not be read. Read only, never throws.
+    #>
+    [CmdletBinding()] param([AllowEmptyString()][string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query)
+    try {
+        $st = Get-PimSqlAccessState -ConnectionString $ConnectionString -Query $Query
+        if ("$($st.via)" -ne 'procedure' -or -not @($st.held).Count) { return $false }
+        return [bool]@(Get-PimSqlAccessLacks -Held @($st.held) | Where-Object { $_.on -in 'pim.usp_AccessGrantSet', 'pim.usp_SettingSet' }).Count
+    } catch { }
+    return $false
+}
+
 function Invoke-PimSqlAccessConverge {
     <#
       Run by the UPDATER after the schema step (framework §12.23 P4/P9). Through the signed procedure ONLY:
         - not installed yet (no procedure / unsigned): changes NOTHING, returns applied = $false + the reason (the admin
           run -- setup or the Support-app cut-over -- installs it; the broad roles keep the install working meanwhile)
-        - installed: every role + grant from the catalog, every existing component user into its role, extra grants
-          revoked. Additive to the fixed roles: the broad roles are dropped only by the admin cut-over's SECOND run (P8).
+        - installed: every role + grant from the catalog, every existing component user into its role; extra
+          grants are counted, and revoked only with -TakeBack. Additive to the fixed roles: the broad roles are dropped only by the admin cut-over's SECOND run (P8).
+          SCHEMA-OWNER-1: a user that is in another role of PIM is not put into a role on the stored names' word alone
+          (Select-PimSqlAccessUsers): said in the log and returned as 'refused'; no error. -NameMap empty = rights only, no user.
       Never throws for a missing model; a failing EXEC throws (the caller reports it and does not block the update).
       -Query / -Exec: scriptblocks (cs, sql) for tests; default Invoke-PimSqlQuery / Invoke-PimSqlNonQuery.
     #>
@@ -760,11 +1590,13 @@ function Invoke-PimSqlAccessConverge {
     # Support-app cut-over): a Mandatory [string] refused '' and the admin run threw before converging (VM gate4, 2026-10-15).
     # -NoRevoke (DBINIT-STEP-FILTER, framework 8.18): ADD only -- no grant is taken away (the grants-only database job beside a
     # running PIM job: a grant the running job still uses is never revoked under it). Default: unchanged.
-    param([AllowEmptyString()][string]$ConnectionString = '', [scriptblock]$Query, [scriptblock]$Exec, [System.Collections.IDictionary]$NameMap, [switch]$NoRevoke)
+    # NO-RIGHT-TAKEN-1 (3.1.118): ADD only is the DEFAULT now. A right a role holds beyond the catalog stays and is returned as
+    # 'extra' (said in the log). -TakeBack: a person asked for it by name; no setup, update or check passes it.
+    param([AllowEmptyString()][string]$ConnectionString = '', [scriptblock]$Query, [scriptblock]$Exec, [System.Collections.IDictionary]$NameMap, [switch]$NoRevoke, [switch]$TakeBack)
     if (-not "$ConnectionString" -and (-not $Query -or -not $Exec)) { throw 'Invoke-PimSqlAccessConverge: no connection string and no -Query/-Exec -- nothing to run against.' }
     if (-not $Query) { $Query = { param($cs, $sql) Invoke-PimSqlQuery -ConnectionString $cs -Sql $sql } }
     if (-not $Exec) { $Exec = { param($cs, $sql) [void](Invoke-PimSqlNonQuery -ConnectionString $cs -Sql $sql) } }
-    if (-not $NameMap) { $NameMap = Get-PimSqlAccessInstallNameMap }
+    if ($null -eq $NameMap) { $NameMap = Get-PimSqlAccessInstallNameMap }   # an EMPTY one is an answer: nobody is put into a role
     # WHO this run is in the database (PIM 100.156: the proof that the updater converges as its OWN contained user, not as
     # dbo through the SQL admin group). Read-only, visible to every principal; never fails the converge.
     $runAs = ''; $dbOwner = $false
@@ -787,9 +1619,18 @@ function Invoke-PimSqlAccessConverge {
     # sys.database_principals, not the other components' users -- so after the updater leaves the SQL admin group this list
     # holds only the updater. Nothing is lost: the admin run (setup / the cut-over) converged every existing component user
     # into its role, and a user the UPDATER makes (the as-built reader) is passed with its app id. Reported as visibleUsers.
-    $principals = @(& $Query $ConnectionString "SELECT name, CONVERT(VARCHAR(40), sid, 1) AS sid FROM sys.database_principals WHERE type = 'E';")
-    $users = @(Get-PimSqlAccessComponentUsers -Principals $principals -NameMap $NameMap)
-    $revoke = @(if (-not $NoRevoke) { Get-PimSqlAccessRevokeList -Held $held })
+    # SCHEMA-OWNER-1: with the roles of PIM each one is in; rolesRead = this caller is shown them (every member, or itself)
+    $principals = @(& $Query $ConnectionString @"
+SELECT p.name, CONVERT(VARCHAR(40), p.sid, 1) AS sid,
+       (SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), USER_NAME(m.role_principal_id)), N'|') FROM sys.database_role_members m WHERE m.member_principal_id = p.principal_id AND USER_NAME(m.role_principal_id) LIKE N'pim[_]%') AS pimRoles,
+       CASE WHEN ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) = 1 OR USER_NAME() = N'dbo' OR p.principal_id = DATABASE_PRINCIPAL_ID() THEN 1 ELSE 0 END AS rolesRead
+  FROM sys.database_principals p WHERE p.type = 'E';
+"@)
+    $sel = Select-PimSqlAccessUsers -Users @(Get-PimSqlAccessComponentUsers -Principals $principals -NameMap $NameMap) -Principals $principals
+    $users = @($sel.users); $refused = @($sel.refused)
+    if ($refused.Count) { Write-Host "[access] not put into a role: $($refused -join '; '). Nothing else is affected." -ForegroundColor Yellow }
+    $extra = @(Get-PimSqlAccessRevokeList -Held $held)
+    $revoke = @(if ($TakeBack -and -not $NoRevoke) { $extra })
     $all = @(Get-PimSqlAccessApplyBatches -Users $users -Revoke $revoke)
     # 2.4.644 (live 2026-10-16): a catalog grant the role ALREADY holds is converged -- it is not sent again, so it can never
     # be reported as refused (internal: 4 grants on SCHEMA::pimdemo were held -- an admin had applied them -- and still
@@ -817,7 +1658,7 @@ function Invoke-PimSqlAccessConverge {
         $hint = if ($schemaRefused) { ' -- a product schema created after the procedure was signed: the signer holds no right on it until the next admin run (setup re-run / the Support-app cut-over) tops it up; nothing else is affected' } else { '' }
         throw ("{0} of {1} access statement(s) refused through the signed procedure (as {2}): {3}{4}" -f $failed.Count, $lines.Count, $(if ($runAs) { $runAs } else { '?' }), (@($failed.ToArray() | Select-Object -First 3) -join ' | '), $hint)
     }
-    return [pscustomobject]@{ applied = $true; reason = ''; statements = $lines.Count; alreadyHeld = $already; users = @($users | ForEach-Object { "$($_.userName)->$($_.role)" }); revoked = $revoke.Count
+    return [pscustomobject]@{ applied = $true; reason = ''; statements = $lines.Count; alreadyHeld = $already; users = @($users | ForEach-Object { "$($_.userName)->$($_.role)" }); refused = $refused; revoked = $revoke.Count; extra = ($extra.Count - $revoke.Count)
                               signer = "$($facts.signer)"; signerExpiry = $facts.signerExpiry; privateKeyRemoved = "$($facts.privateKeyRemoved)" -eq '1'
                               via = "$($st.via)"; runAs = $runAs; dbOwner = $dbOwner; visibleUsers = @($principals).Count }
 }
@@ -923,7 +1764,11 @@ function Invoke-PimSqlAccessInstall {
         $g = Test-PimSqlAccessSetupGate -Row (@(& $Query $ConnectionString (Get-PimSqlAccessSetupGateSql -UserNames (@($gm['pim_web']) + @($gm['pim_engine']))))[0])
         if (-not $g.install) { return [pscustomobject]@{ ok = $true; skipped = $true; reason = $g.reason; signer = ''; signerExpiry = $null; converge = $null } }
     }
+    # SCHEMA-OWNER-1: first how it is, before anything is put right
+    foreach ($l in @((Invoke-PimSqlStoreCheck -ConnectionString $ConnectionString -Query $Query).lines)) { Write-Host "[access] $l" }
     if ($WithPrerequisites) { foreach ($p in @(Get-PimSqlAccessPrerequisiteSql)) { & $Exec $ConnectionString $p } }
+    # SCHEMA-OWNER-1: PIM's schemas belong to dbo BEFORE anything is signed or granted (never in the grants-only run beside a PIM job)
+    $own = Invoke-PimSqlSchemaOwnerHandOver -ConnectionString $ConnectionString -Query $Query
     foreach ($b in @(Get-PimSqlAccessAdminBatches -UpdaterUserName $UpdaterUserName -UpdaterAppId $UpdaterAppId -UpdaterNoDbOwner:$UpdaterNoDbOwner)) { & $Exec $ConnectionString $b }
     $facts = (Get-PimSqlAccessState -ConnectionString $ConnectionString -Query $Query).facts
     $v = Test-PimSqlAccessInstalledState -Facts $facts
@@ -940,7 +1785,22 @@ function Invoke-PimSqlAccessInstall {
         catch { Write-Warning "[access] statistics not set by the admin run: $($_.Exception.Message)" }
     }
     $conv = Invoke-PimSqlAccessConverge -ConnectionString $ConnectionString -Query $Query -Exec $Exec -NameMap $NameMap
-    return [pscustomobject]@{ ok = $true; skipped = $false; reason = ''; signer = "$($facts.signer)"; signerExpiry = $facts.signerExpiry; converge = $conv; accessFacts = $af; statistics = $stats }
+    # the first cut-over puts the old owner in its role only now: a hand-over that waited for that is done here, and the rights once more
+    if ($own.state -eq 'no-role') {
+        $own = Invoke-PimSqlSchemaOwnerHandOver -ConnectionString $ConnectionString -Query $Query
+        if ($own.changed) { $conv = Invoke-PimSqlAccessConverge -ConnectionString $ConnectionString -Query $Query -Exec $Exec -NameMap $NameMap }
+    }
+    foreach ($l in @($own.lines)) { Write-Host "[access] $l" }
+    # Invardia's ruling 2026-12-27: direct writes on pim.AccessGrant are refused only AFTER the right to run its procedure is given (the converge
+    # above) and read back (in the batch itself). Not set = said, never an error; the update job reports it and nothing waits for it.
+    $refusal = 'unknown'
+    try {
+        if (-not (Get-Command Get-PimAccessGrantDenySql -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1') }
+        $rfRow = @(& $Query $ConnectionString (Get-PimAccessGrantDenySql))[0]
+        if ($rfRow -and "$($rfRow.denyState)".Trim()) { $refusal = "$($rfRow.denyState)" }
+    } catch { $refusal = "not set: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    if ($refusal -notin @('applied', 'no-table')) { Write-Host "[access] direct writes to the access table are not refused yet ($refusal); nothing waits for it" }
+    return [pscustomobject]@{ ok = $true; skipped = $false; reason = ''; accessRefusal = $refusal; schemaOwner = $own; signer = "$($facts.signer)"; signerExpiry = $facts.signerExpiry; converge = $conv; accessFacts = $af; statistics = $stats }
 }
 
 # ---- DBINIT-STEP-FILTER (framework 8.18 amended; PIM 3.0.51): THE GRANTS-ONLY ADMIN RUN, beside a running PIM job ------------
@@ -1098,7 +1958,8 @@ function Get-PimSqlAccessCutoverStep {
     [CmdletBinding()]
     param([bool]$PrivateSql, [bool]$AdminJobOk, [bool]$UpdaterIsAdmin, [bool]$HasProc, [AllowNull()][object]$BroadUsers,
           [AllowNull()][object]$SignerUtc, [AllowNull()][object]$RunsGreen, [AllowNull()][object]$FactsPresent = $null,
-          [bool]$FactsVisible = $false, [AllowNull()][object]$FactsAskedUtc = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+          [bool]$FactsVisible = $false, [AllowNull()][object]$FactsAskedUtc = $null, [datetime]$NowUtc = [datetime]::UtcNow,
+          [switch]$TakeBack)   # a person's own run only (NO-RIGHT-TAKEN-1): without it run 2 is never due
     $no = { param($why) [pscustomobject]@{ step = 'none'; reason = $why } }
     if (-not $PrivateSql) { return (& $no 'public SQL: an existing install moves by the Support-app cut-over') }
     if (-not $UpdaterIsAdmin -and $HasProc -and ($FactsPresent -eq $false -or ($FactsPresent -eq $true -and -not $FactsVisible))) {
@@ -1125,6 +1986,8 @@ function Get-PimSqlAccessCutoverStep {
     $age = ($NowUtc.ToUniversalTime() - ([datetime]$SignerUtc).ToUniversalTime()).TotalHours
     if ($age -lt (Get-PimSqlAccessRun2MinHours)) { return (& $no ("run 2 waits: run 1 is {0:N1} h old (at least {1} h)" -f $age, (Get-PimSqlAccessRun2MinHours))) }
     if ($null -eq $RunsGreen -or -not [bool]$RunsGreen.ok) { return (& $no ("run 2 waits: $(if ($RunsGreen) { $RunsGreen.reason } else { 'the run history could not be read' })")) }
+    # NO-RIGHT-TAKEN-1 (3.1.118): no update takes the broad roles off the web app or the engine; only a person's own run does
+    if (-not $TakeBack) { return (& $no 'the web app and the engine have the rights of their roles; the broad roles they also hold stay (PIM takes no right away by itself)') }
     return [pscustomobject]@{ step = 'run2'; reason = ("private SQL, run 1 done {0:N0} h ago and green since ({1}): run 2 (the broad roles off the web app and the engine) through the in-network admin job" -f $age, $RunsGreen.reason) }
 }
 

@@ -44,10 +44,10 @@ Set-StrictMode -Off
 
 function Get-PimDelegationPlane {
     # The current deployment plane: 'local' (default, full autonomy) or 'msp'.
-    # Config key 'DelegationPlane' (SQL settings / config / env PIM_DelegationPlane).
+    # The setting 'DelegationPlane' (pim.Settings; an in-process global wins). DATA-PIM-011: the environment is not read.
     if (Get-Command Get-PimPolicySetting -ErrorAction SilentlyContinue) {
         $p = Get-PimPolicySetting -Name 'DelegationPlane' -Default 'local'
-    } else { $p = $env:PIM_DelegationPlane; if (-not $p) { $p = 'local' } }
+    } else { $p = $global:PIM_DelegationPlane; if (-not $p) { $p = 'local' } }
     $p = "$p".Trim().ToLowerInvariant()
     if ($p -ne 'msp') { return 'local' }   # anything not explicitly 'msp' = local
     return 'msp'

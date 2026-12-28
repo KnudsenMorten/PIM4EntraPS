@@ -20,6 +20,13 @@
     The Invardia Support app is NOT a member (framework SECAUDIT-1a; owner 2026-12-04 "all must folow the framework"):
     its one standing database right is its read-only database user (Grant-PimSupportAccess.ps1); database admin rights while a support session is open or a support ticket is active (closed after 8 hours at the latest; opened again while a ticket is active). Named with
     -SupportAppId or -SupportObjectId, it is not added and the run says so.
+    A server that already holds a database keeps the administrator it has, unless you add -ReplaceAdministrator. With it
+    the change takes two runs: the first adds the members and records the time in
+    a tag on the SQL server, the second, at least 24 hours later, makes the group the administrator. Sign-ins need up to 24
+    hours to know a new group membership; until then the present administrator stays. Before that change the run records who
+    is administrator and prints the one command that puts them back. After it, the installation's own database job is started
+    (up to three times) until it has opened the database; then the record is taken away. When the database does not open, the
+    run says so in red and ends with an error, and the next run checks again. Without a database job the run says that it was not checked.
     Entra-only authentication is left as it is and verified afterwards. Existing contained database users
     are not touched. Every change is read back; a second run reports no changes.
 
@@ -44,6 +51,14 @@
 .PARAMETER ReleaseOwnMembership
     Take the application this run signs in as out of the group and read it back; nothing else is changed. Needs
     -ClientId with -CertThumbprint (or the Invardia Support session in this window).
+
+.PARAMETER AuditDatabase
+    With -ReleaseOwnMembership (a build from the repository): the PIM database whose audit log gets what setup gave itself,
+    before the membership goes: the membership, and setup's firewall rule 'AllowSetupHost' when setup wrote it on this computer.
+
+.PARAMETER ReplaceAdministrator
+    Make the group the administrator of a server that already holds a database. Without it such a server keeps the
+    administrator it has, and the run says so. A new server needs no switch.
 
 .PARAMETER MembersOnly
     Do not create the group or move the admin: only add the members, and only when the group already IS
@@ -94,14 +109,19 @@ param(
     # the application a build runs as: a member for the length of that build
     [string]$SetupIdentityAppId,
     [string[]]$ExtraMemberObjectIds = @(),
+    # members and owners the group had before and that you have checked: accepted by object id before the group becomes the administrator
+    [ValidatePattern('^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')][string[]]$AcceptSqlAdminGroupMembers = @(),
     # Certificate auth from the local store. Omit both to sign in in the browser (or use the Invardia support session).
     [string]$ClientId,
     [string]$CertThumbprint,
     [switch]$MembersOnly,
     [switch]$DoNotKeepCurrentAdmin,
+    [switch]$ReplaceAdministrator,
     [switch]$PlanOnly,
     # take the application this run signs in as out of the group again (its OWN membership only), read back
-    [switch]$ReleaseOwnMembership
+    [switch]$ReleaseOwnMembership,
+    # with -ReleaseOwnMembership: write what setup gave itself to the audit log of this PIM database first (the membership, and setup's firewall rule)
+    [string]$AuditDatabase = ''
 )
 
 #Requires -Version 7.0
@@ -144,7 +164,16 @@ if ($ReleaseOwnMembership) {
         Write-Host '==> OK -- plan only, nothing changed' -ForegroundColor Green
         exit 0
     }
-    $rel = Invoke-PimSqlAdminGroupSetupRelease -Graph $inv.Graph -Arm $inv.Arm -SubscriptionId $SubscriptionId -SqlResourceGroup $sqlRg -SqlServerName $server `
+    $relAudit = @{}
+    if ("$AuditDatabase".Trim()) {
+        # SETUP-GAVE-IT-1: after the release the database no longer lets this run in, so the audit rows come first -- also those of setup's
+        # firewall rule, which the build's next step removes. Never a stop.
+        $dbSignIn = @{ SqlDatabase = "$AuditDatabase".Trim(); TenantId = "$($inv.TenantId)"; ClientId = "$ClientId"; CertThumbprint = "$CertThumbprint" }
+        $noDb = $(if ("$CertThumbprint".Trim()) { '' } else { 'the Invardia Support app does not write to the database' })
+        [void](Write-PimSetupHostRuleAuditBeforeRelease -Arm $inv.Arm -SubscriptionId $SubscriptionId -SqlResourceGroup $sqlRg -SqlServerName $server -Actor "setup:$ownApp" -NoDatabase $noDb @dbSignIn)
+        if (-not $noDb) { $relAudit['Audit'] = { param($gId, $gName) Write-PimSqlAdminGivenAudit -GroupId $gId -GroupName $gName -MemberObjectId $ownOid -Actor "setup:$ownApp" -SqlServerFqdn "$server.database.windows.net" @dbSignIn } }
+    }
+    $rel = Invoke-PimSqlAdminGroupSetupRelease -Graph $inv.Graph -Arm $inv.Arm -SubscriptionId $SubscriptionId -SqlResourceGroup $sqlRg -SqlServerName $server @relAudit `
                -MemberObjectId $ownOid -OwnObjectId $ownOid -GroupName $GroupName -Label "this run's own application (app $ownApp)"
     if ($rel.ok) { Write-Host "==> OK -- $($rel.reason)" -ForegroundColor Green; exit 0 }
     Write-Host "==> NOT RELEASED -- $($rel.reason)" -ForegroundColor Red
@@ -154,8 +183,8 @@ if ($ReleaseOwnMembership) {
 $r = Invoke-PimSqlAdminGroupStep -Graph $inv.Graph -Arm $inv.Arm -TenantId $inv.TenantId -SubscriptionId $SubscriptionId `
         -ResourceGroup $ResourceGroup -SqlResourceGroup $SqlResourceGroup -SqlServerName $server -GroupName $GroupName -GroupObjectId $GroupObjectId `
         -EnvironmentIdentityName $EnvironmentIdentityName -SqlAdminIdentityName $SqlAdminIdentityName -UpdateJobName $UpdateJobName `
-        -SupportAppId $SupportAppId -SupportObjectId $SupportObjectId -SetupIdentityAppId $SetupIdentityAppId -ExtraMemberObjectIds $ExtraMemberObjectIds `
-        -Mode $(if ($MembersOnly) { 'membersOnly' } else { 'converge' }) -DoNotKeepCurrentAdmin:$DoNotKeepCurrentAdmin -PlanOnly:$PlanOnly
+        -SupportAppId $SupportAppId -SupportObjectId $SupportObjectId -SetupIdentityAppId $SetupIdentityAppId -ExtraMemberObjectIds $ExtraMemberObjectIds -AcceptMemberIds $AcceptSqlAdminGroupMembers -RunIdentityIds @("$($inv.RunAsObjectId)") `
+        -Mode $(if ($MembersOnly) { 'membersOnly' } else { 'converge' }) -DoNotKeepCurrentAdmin:$DoNotKeepCurrentAdmin -ReplaceAdministrator:$ReplaceAdministrator -PlanOnly:$PlanOnly
 Write-PimSqlAdminGroupReport -Result $r
 
 if ($WhatIfPreference -and $r.plan) {
@@ -164,14 +193,17 @@ if ($WhatIfPreference -and $r.plan) {
     $sqlTarget = "SQL server $server (subscription $SubscriptionId, resource group $(if ("$SqlResourceGroup".Trim()) { $SqlResourceGroup } else { $ResourceGroup }))"
     if ($p.createGroup) { [void]$PSCmdlet.ShouldProcess("Microsoft Graph: security group '$GroupName' (tenant $($inv.TenantId))", 'create ROLE-ASSIGNABLE security group (isAssignableToRole = true)') }
     foreach ($a in @($p.add)) { [void]$PSCmdlet.ShouldProcess("group '$GroupName'", "add member $($a.label) ($($a.objectId))") }
-    if ($p.setAdmin) { [void]$PSCmdlet.ShouldProcess($sqlTarget, "make '$GroupName' the Microsoft Entra admin (was $(if ($r.adminBefore) { "'$($r.adminBefore)'" } else { 'none' }))") }
-    if (-not $p.changes) { Write-Host "What if: no change -- '$GroupName' is already the Entra admin of $server and holds every member." }
+    if ($p.setAdmin) { [void]$PSCmdlet.ShouldProcess($sqlTarget, "make '$GroupName' the Microsoft Entra admin (was $(if ($r.adminBefore) { "'$($r.adminBefore)'" } else { 'none' }))$(if ($r.waiting) { ' -- not before the members have been in the group for 24 hours' })") }
+    if (-not $p.changes) { Write-Host "What if: no change -- $(if ($r.adminIsGroup) { "'$GroupName' is already the Entra admin of $server and holds every member." } else { "the administrator of $server stays as it is; -ReplaceAdministrator makes '$GroupName' the administrator." })" }
 }
 
 if ($r.ok) {
     $what = if ($PlanOnly) { "plan: $(@($r.plan.messages).Count) line(s), nothing changed" }
             elseif ($r.blocked) { "nothing changed: $($r.blocked)" }
+            elseif ($r.waiting) { "the members are in '$GroupName'. The administrator of $server is unchanged: run this again after $($r.waitUntil.AddSeconds(59).ToString('yyyy-MM-dd HH:mm')) UTC" }
+            elseif (-not $r.adminIsGroup) { "the administrator of $server is unchanged$(if ($r.adminBefore) { ": '$($r.adminBefore)'" }). To make '$GroupName' the administrator, run this again with -ReplaceAdministrator" }
             else { "'$GroupName' is the Entra admin of $server with every member (read back)" }
+    if ($r.databaseUnchecked) { Write-Host "==> NOT CHECKED -- $what, but whether the database opens with it was not checked. See above how you check it." -ForegroundColor Yellow; exit 0 }
     Write-Host "==> OK -- $what" -ForegroundColor Green
     exit 0
 }

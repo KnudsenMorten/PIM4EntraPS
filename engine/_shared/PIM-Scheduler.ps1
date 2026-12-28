@@ -64,6 +64,10 @@ $script:PimTickOnlyJobTypes += 'trust-check'
 # something that can stop PIM Manager itself). Tick-only like 'target-check' (ARM): Run now QUEUES it.
 $script:PimJobTypes += 'azure-pim-only'
 $script:PimTickOnlyJobTypes += 'azure-pim-only'
+# DB-JOB-ALERT-1 (3.1.116): 'database-job-check' says when the database setup job was started or changed outside an update
+# (PIM-DbJobWatch.ps1). READ ONLY towards Azure. Every edition. Tick-only like 'azure-pim-only' (ARM): Run now QUEUES it.
+$script:PimJobTypes += 'database-job-check'
+$script:PimTickOnlyJobTypes += 'database-job-check'
 # §95.2 (2026-10-04): 'licence-request' asks Invardia for this install's licence and installs the signed file (PIM-LicenceRequest.ps1).
 # Inert unless the feature 'licence.autoRequest' is ON (ON by default since the owner's decision 2026-10-05; switchable).
 $script:PimJobTypes += 'licence-request'
@@ -509,6 +513,8 @@ function Get-PimDefaultJobSchedule {
         # AZ-PIM-ONLY-1: daily -- Microsoft's PIM-only mode per defined subscription (read only; the Discovery & gaps panel and
         # the Home warning read what it stores). Every edition.
         [pscustomobject]@{ name='azure-pim-only'; type='azure-pim-only'; intervalMinutes=1440; enabled=$true }
+        # DB-JOB-ALERT-1: every 15 minutes -- was the database setup job started or changed outside an update? Reads only.
+        [pscustomobject]@{ name='database-job-check'; type='database-job-check'; intervalMinutes=15; enabled=$true }
         # §79.2: daily -- staged changes / queued actions older than a day that nobody committed. On/off + cadence on the Jobs
         # page (SuperAdmin schedule); mail under Alerting > 'pending-uncommitted'.
         [pscustomobject]@{ name='pending-check'; type='pending-check'; intervalMinutes=1440; enabled=$true }
@@ -811,7 +817,7 @@ function Get-PimConvergenceVerdict {
         [string[]]$Unconverged = @(),        # stable keys, e.g. "GroupMembers|role-ciooffice|perm-x"
         [hashtable]$Previous   = @{},        # key -> ISO8601 first-seen
         [datetime]$NowUtc      = [datetime]::UtcNow,
-        [int]$GraceMinutes     = 60,
+        [int]$GraceMinutes     = (Get-PimConvergenceGraceMinutes),
         # Keys belonging to a scope we FAILED to verify this run. We did not observe them, so they
         # are not counted as a measurement -- but their clocks must keep running. Dropping them
         # would reset the age of every finding in a scope that cannot be verified, and repeated
@@ -876,7 +882,7 @@ function Get-PimConvergenceState {
     #>
     $v = $null
     if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) {
-        try { $v = Get-PimSetting -Name 'ConvergenceState' } catch { $v = $null }
+        try { $v = Get-PimSetting -Name 'ConvergenceState' } catch { return [pscustomobject]@{ cache = @{}; firstSeen = @{}; unread = $true } }   # the caller writes nothing back
     }
     if (-not $v) { return [pscustomobject]@{ cache = @{}; firstSeen = @{} } }
     try { if ($v -is [string]) { $v = "$v" | ConvertFrom-Json } } catch { return [pscustomobject]@{ cache = @{}; firstSeen = @{} } }
@@ -983,7 +989,10 @@ function Import-PimSchedulerSettingsFromStore {
     $n = -1
     try { $n = Import-PimSettingsFromStore } catch { $n = -1 }
     if ($n -ge 0) {
-        $script:PimSchedSettingsHydrated = $true
+        # Loaded = pim.Setting was read too, is PROVEN not to be there, or is closed to this identity (the hybrid worker's role: asking again changes
+        # nothing). Any other failed read is made again at the next tick.
+        $g = $global:PIM_GovernedSettings
+        $script:PimSchedSettingsHydrated = [bool](-not ($g -is [System.Collections.IDictionary]) -or $g['ok'] -or $g['absent'] -eq $true -or "$($g['error'])" -match '(?i)permission was denied')
         if ($n -gt 0) { Write-Host "[scheduler] hydrated $n setting(s) from pim.Settings (JobSchedule/EmailControls honoured from the GUI source of truth)" -ForegroundColor DarkCyan }
         return $true
     }
@@ -1215,6 +1224,30 @@ function Set-PimJobDueNow {
         $out.Add($e)
     }
     @($out.ToArray())
+}
+function Set-PimPlatformRetryJobs {
+    <# PLATFORM-EVENT-NOTICE-1 point 4. The jobs with the one retry applied: an enabled job (interval over 15 min) whose newest
+       finished run Azure stopped (Test-PimPlatformRetryDue) is due now and carries platformRetry = $true. -History is for tests
+       (default: the run history). NEVER throws: no history = the jobs as they are. #>
+    param([object[]]$Jobs, [Parameter(Mandatory)][datetime]$NowUtc, [AllowNull()][object[]]$History = $null)
+    $hist = $History
+    if ($null -eq $hist) { $hist = @(); try { $hist = @(Get-PimJobRunHistory) } catch { $hist = @() } }
+    if (-not @($hist).Count) { return @($Jobs) }
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($j in @($Jobs | Where-Object { $_ -and "$($_.name)".Trim() })) {
+        $iv = 0; try { $iv = [int]$j.intervalMinutes } catch { $iv = 0 }
+        if ($iv -gt 0 -and $iv -le 15) { continue }
+        # a run of this job still open (the retry itself, or another execution's run) -> never a second start
+        if (@(@($hist) | Where-Object { $_ -and "$($_.name)" -eq "$($j.name)" -and "$($_.status)" -eq 'running' -and -not "$($_.finishedUtc)".Trim() }).Count) { continue }
+        $last = @(@($hist) | Where-Object { $_ -and "$($_.name)" -eq "$($j.name)" -and "$($_.status)" -ne 'running' -and "$($_.finishedUtc)".Trim() } |
+                  Sort-Object { Get-PimUtcStamp $_.finishedUtc } -Descending) | Select-Object -First 1
+        if (Test-PimPlatformRetryDue -LastRun $last) { $names.Add("$($j.name)") }
+    }
+    if (-not $names.Count) { return @($Jobs) }
+    $out = @(Set-PimJobDueNow -Jobs $Jobs -Names @($names.ToArray()) -NowUtc $NowUtc | ForEach-Object {
+        if ($_ -and @($names) -contains "$($_.name)") { $e = $_.PSObject.Copy(); $e | Add-Member -NotePropertyName platformRetry -NotePropertyValue $true -Force; $e } else { $_ } })
+    Write-Host ("[scheduler] started again once after Azure stopped its last run: {0}" -f (@($names) -join ', ')) -ForegroundColor Cyan
+    return $out
 }
 function Get-PimTickJobOrder {
     <#
@@ -1642,11 +1675,12 @@ function Initialize-PimDefaultJobHandlers {
     }
     # #12 (2026-09-12): on-premises AD provisioning, applied only on a hybrid worker -- see
     # Invoke-PimHybridAdWorkerJob (PIM-HybridAd.ps1). On a host that cannot write AD it returns
-    # unimplemented + requiresHybridWorker with the number of AD rows waiting.
+    # unimplemented + requiresHybridWorker with the number of AD rows waiting; on a hybrid worker that is a FAILED run
+    # (ConvertTo-PimHybridWorkerRefusal).
     Register-PimJobHandler -Type 'hybrid-ad-apply' -Handler {
         param($job,$now,$whatIf)
         if (-not (Get-Command Invoke-PimHybridAdWorkerJob -ErrorAction SilentlyContinue)) {
-            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-apply (PIM-HybridAd.ps1 is not loaded on this worker)'; whatIf=[bool]$whatIf }
+            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-apply (the on-premises AD part is not in this installation)'; whatIf=[bool]$whatIf }
         }
         # the same machine-wide AD-write lock the changes lane takes (Invoke-PimHybridAdWriteLocked) -- never both at once
         if (Get-Command Invoke-PimHybridAdWriteLocked -ErrorAction SilentlyContinue) { Invoke-PimHybridAdWriteLocked -Action { Invoke-PimHybridAdWorkerJob -NowUtc $now -WhatIf:$whatIf } }
@@ -1656,7 +1690,7 @@ function Initialize-PimDefaultJobHandlers {
     Register-PimJobHandler -Type 'hybrid-ad-groups' -Handler {
         param($job,$now,$whatIf)
         if (-not (Get-Command Invoke-PimHybridAdGroupsJob -ErrorAction SilentlyContinue)) {
-            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-groups (PIM-HybridAdGroups.ps1 is not loaded on this worker)'; whatIf=[bool]$whatIf }
+            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-groups (the on-premises AD part is not in this installation)'; whatIf=[bool]$whatIf }
         }
         # PIM 100.123 (lane adclean): with PIM-HybridAdCleanup.ps1 loaded the mirror is followed, under the same AD-write lock,
         # by the reviewed clean-up (report the old PIM groups; delete exactly the list a SuperAdmin approved).
@@ -1669,7 +1703,7 @@ function Initialize-PimDefaultJobHandlers {
     Register-PimJobHandler -Type 'hybrid-ad-sync' -Handler {
         param($job,$now,$whatIf)
         if (-not (Get-Command Invoke-PimHybridAdSyncJob -ErrorAction SilentlyContinue)) {
-            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-sync (PIM-HybridAdGroups.ps1 is not loaded on this worker)'; whatIf=[bool]$whatIf }
+            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-sync (the on-premises AD part is not in this installation)'; whatIf=[bool]$whatIf }
         }
         # 'critical': every mirrored group except the per-server ones -- while the server lane runs (else all of them)
         Invoke-PimHybridAdSyncJob -NowUtc $now -WhatIf:$whatIf -Lane critical
@@ -1677,21 +1711,21 @@ function Initialize-PimDefaultJobHandlers {
     Register-PimJobHandler -Type 'hybrid-ad-sync-servers' -Handler {
         param($job,$now,$whatIf)
         if (-not (Get-Command Invoke-PimHybridAdSyncJob -ErrorAction SilentlyContinue)) {
-            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-sync-servers (PIM-HybridAdGroups.ps1 is not loaded on this worker)'; whatIf=[bool]$whatIf }
+            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-sync-servers (the on-premises AD part is not in this installation)'; whatIf=[bool]$whatIf }
         }
         Invoke-PimHybridAdSyncJob -NowUtc $now -WhatIf:$whatIf -Lane servers
     }
     Register-PimJobHandler -Type 'hybrid-ad-changes' -Handler {
         param($job,$now,$whatIf)
         if (-not (Get-Command Invoke-PimHybridAdChangesJob -ErrorAction SilentlyContinue)) {
-            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-changes (PIM-HybridAdGroups.ps1 is not loaded on this worker)'; whatIf=[bool]$whatIf }
+            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-changes (the on-premises AD part is not in this installation)'; whatIf=[bool]$whatIf }
         }
         Invoke-PimHybridAdChangesJob -NowUtc $now -WhatIf:$whatIf
     }
     Register-PimJobHandler -Type 'hybrid-ad-servers' -Handler {
         param($job,$now,$whatIf)
         if (-not (Get-Command Invoke-PimHybridAdServersJob -ErrorAction SilentlyContinue)) {
-            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-servers (PIM-HybridAdGroups.ps1 is not loaded on this worker)'; whatIf=[bool]$whatIf }
+            return [pscustomobject]@{ ran=$false; unimplemented=$true; detail='unimplemented:hybrid-ad-servers (the on-premises AD part is not in this installation)'; whatIf=[bool]$whatIf }
         }
         # PIM 100.123 (lane adclean): with PIM-HybridAdServerDiscovery.ps1 loaded the job runs through the customer's discovery
         # filters, defines the groups of new servers in the OUs a SuperAdmin named, and does the approved clean-up's server step.
@@ -1869,6 +1903,13 @@ function Initialize-PimDefaultJobHandlers {
         # CUSTOMER-TRUST-LAYER-1: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimCustomerTrustCheckJob).
         [pscustomobject]@{ ran=$false; unimplemented=$true
             detail='unimplemented:trust-check (wired by Start-PimScheduler)'
+            whatIf=[bool]$whatIf }
+    }
+    Register-PimJobHandler -Type 'database-job-check' -Handler {
+        param($job,$now,$whatIf)
+        # DB-JOB-ALERT-1: the REAL handler is registered by tools/pim-scheduler/Start-PimScheduler.ps1 (Invoke-PimDbJobWatchJob).
+        [pscustomobject]@{ ran=$false; unimplemented=$true
+            detail='unimplemented:database-job-check (wired by Start-PimScheduler)'
             whatIf=[bool]$whatIf }
     }
     Register-PimJobHandler -Type 'azure-pim-only' -Handler {
@@ -2061,7 +2102,7 @@ function Initialize-PimDefaultJobHandlers {
     Register-PimJobHandler -Type 'tier-report' -Handler {
         param($job,$now,$whatIf)
         if (-not (Get-Command Get-PimTierZeroOneReport -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ ran=$false; detail='no-handler:Get-PimTierZeroOneReport' } }
-        $rows = @(); $srcTxt = 'injected'; $liveTxt = ''
+        $rows = @(); $srcTxt = 'injected'; $liveTxt = ''; $calc = $null
         if ($null -ne $global:PIM_TierReportAssignments) { $rows = @($global:PIM_TierReportAssignments) }
         else {
             if (-not (Get-Command Get-PimTierReportAssignmentsFromStore -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ ran=$false; detail='no-handler:Get-PimTierReportAssignmentsFromStore' } }
@@ -2074,11 +2115,22 @@ function Initialize-PimDefaultJobHandlers {
             $notLive = @($rows | Where-Object { "$($_.Live)" -eq 'not-deployed' }).Count
             $liveTxt = if ($src.live -and "$($src.live.checkedUtc)".Trim()) { "; live verified $($src.live.checkedUtc) unconverged=$($src.live.unconverged) not-deployed-grants=$notLive" } else { "; live: no convergence result yet" }
         }
-        if ($rows.Count -eq 0) {
+        # TIER-REPORT-TRUE-1 (3.1.116): the same calculation as Reports > Tier impact, with what is not known. A list a launcher hands in
+        # holds direct memberships only: who is in it is true, "nobody" is not.
+        if ($srcTxt -eq 'injected') {
+            $calc = [pscustomobject]@{ ok = $true; rows = @(Get-PimTierZeroOneReport -Assignments $rows); complete = $false; notKnown = [string[]]@('This report was made from a list of direct memberships. Access through a group in a group is not in it.'); error = '' }
+        } else {
+            $calc = Get-PimTierReportFromStore -NowUtc $now
+            # the calculation could not be made: the mail still goes out and says so (rows = the direct memberships, as far as they were read)
+            if (-not $calc.ok) { $calc = [pscustomobject]@{ ok = $true; rows = @(Get-PimTierZeroOneReport -Assignments $rows); complete = $false; notKnown = [string[]]@(@($calc.notKnown) + 'Access through a group in a group is not in this report.'); error = "$($calc.error)" } }
+        }
+        $rep = @($calc.rows)
+        if ($rows.Count -eq 0 -and $rep.Count -eq 0) {
             return [pscustomobject]@{ ran=$false; nothingDue=$true; whatIf=[bool]$whatIf
                 detail=("nothing due -- no admin assignments to report ({0})" -f $srcTxt) }
         }
-        $rep = @(Get-PimTierZeroOneReport -Assignments $rows)
+        $trKnown = @{ Complete = [bool]$calc.complete; NotKnown = @($calc.notKnown) }
+        if (-not $calc.complete) { $liveTxt += "; not known: $(@($calc.notKnown).Count) part(s)" }
         $t0 = @($rep | Where-Object { [int]$_.highestTier -eq 0 }).Count
         # MAIL-2: the designed report per audience, and the report as a PDF when it is set to 'PDF attached'.
         $trTfa = $null; $trAtt = @(); $trNote = ''
@@ -2086,14 +2138,14 @@ function Initialize-PimDefaultJobHandlers {
             $trRep = $rep; $trTl = "$($global:PIM_TenantLabel)"; $trNow = $now
             $trBase = if (Get-Command Get-PimPortalBaseUrl -ErrorAction SilentlyContinue) { Get-PimPortalBaseUrl } else { '' }
             $trEnv = if (Get-Command Get-PimMailEnvironmentInfo -ErrorAction SilentlyContinue) { Get-PimMailEnvironmentInfo -PortalBase $trBase } else { @{} }
-            $trTfa = { param($aud) ConvertTo-PimTierReportDesignedTokens -Report $trRep -TenantLabel $trTl -Audience $aud -PortalBase $trBase -Environment $trEnv -NowUtc $trNow }
+            $trTfa = { param($aud) ConvertTo-PimTierReportDesignedTokens @trKnown -Report $trRep -TenantLabel $trTl -Audience $aud -PortalBase $trBase -Environment $trEnv -NowUtc $trNow }
             $trPrefs = if (Get-Command Get-PimMailNotificationPrefsFromStore -ErrorAction SilentlyContinue) { Get-PimMailNotificationPrefsFromStore } else { $null }
             if ($trPrefs -and "$($trPrefs.reports['tier-report'].attach)" -eq 'pdf') {
-                $trPdf = New-PimReportPdfAttachment -Payload (Get-PimTierReportPdfPayload -Report $trRep) -BaseName 'tier-report' -Environment $trEnv -HomeUrl $trBase -NowUtc $trNow
+                $trPdf = New-PimReportPdfAttachment -Payload (Get-PimTierReportPdfPayload -Report $trRep @trKnown) -BaseName 'tier-report' -Environment $trEnv -HomeUrl $trBase -NowUtc $trNow
                 $trAtt = @($trPdf.attachments); if ($trPdf.note) { $trNote = "; $($trPdf.note)" }
             }
         }
-        $trTokens = if ($trTfa) { & $trTfa 'manager' } else { ConvertTo-PimTierReportTokens -Report $rep -TenantLabel "$($global:PIM_TenantLabel)" }
+        $trTokens = if ($trTfa) { & $trTfa 'manager' } else { ConvertTo-PimTierReportTokens @trKnown -Report $rep -TenantLabel "$($global:PIM_TenantLabel)" }
         $trArgs = @{}; if ($trTfa) { $trArgs['TokensForAudience'] = $trTfa; $trArgs['Attachments'] = $trAtt }
         return (Send-PimDigestJobMail -Type 'tier-report' -WhatIf:$whatIf -Result $rep @trArgs `
                     -Tokens $trTokens `
@@ -2221,7 +2273,7 @@ function Register-PimDiscoveryHandler {
         [switch]$AutoImportPowerBI
     )
     if (-not (Get-Command Invoke-PimDiscoveryJobSweep -ErrorAction SilentlyContinue)) {
-        throw "Invoke-PimDiscoveryJobSweep not loaded (dot-source engine/discovery/PIM-Discovery.ps1 before wiring the discovery handler)."
+        throw "Invoke-PimDiscoveryJobSweep not loaded (the discovery part must be loaded before the discovery handler is wired)."
     }
     $script:PimDiscoveryGetDiscovered  = $GetDiscovered
     $script:PimDiscoveryGetExisting    = $GetExisting
@@ -2399,8 +2451,32 @@ function Test-PimJobRefusalLicenceUnread {
     # read from the store') -- doubt, never 'you need a licence' (reviewer F, 2026-12-04).
     param([object]$Result)
     if ($null -eq $Result) { return $false }
+    if ($Result.PSObject.Properties['unread'] -and $Result.unread) { return $true }
     $txt = (@('reason', 'Reason', 'message', 'Message') | ForEach-Object { $pp = $Result.PSObject.Properties[$_]; if ($pp) { "$($pp.Value)" } }) -join ' '
     return [bool]($txt -match 'could not be read from the store')
+}
+$script:PimJobLicenceUnreadText = 'Not started: the licence could not be read just now.'
+$script:PimJobLicenceUnreadTriggerMinutes = 10   # the page follows a pressed run for 20 minutes
+function Test-PimJobLicenceUnread {
+    <#
+      UNREAD-IS-NOT-NONE-1. Would this job be skipped now only because the licence could not be READ? Then it has not run: a
+      scheduled job stays due, a trigger stays queued for a while (Invoke-PimTickJobRun). $false for every other answer -- a
+      licence that was read (also: missing, expired), a job outside this worker's scope, a feature that is switched off.
+    #>
+    param([Parameter(Mandatory)][object]$Job)
+    $type = "$($Job.type)"
+    if (-not $type.Trim() -or -not (Get-Command Test-PimFeatureProLicence -ErrorAction SilentlyContinue) -or -not (Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue)) { return $false }
+    $own = Get-PimJobFeatureKey -Type $type -Job $Job
+    $unread = $false
+    foreach ($k in @(@(Get-PimJobProFeatureKeys -Type $type -Job $Job) + @($own) | Where-Object { $_ } | Select-Object -Unique)) {
+        $pl = Test-PimFeatureProLicence -Key $k
+        if ($pl.required -and -not $pl.ok) { if (Test-PimJobRefusalLicenceUnread -Result $pl) { $unread = $true } else { return $false } }
+    }
+    if (-not $unread) { return $false }
+    if (-not (Test-PimJobInScope -Type $type) -or (Test-PimHybridAdFeatureOff -Type $type) -or (Get-PimHybridWorkerDelegation -Type $type)) { return $false }
+    if (-not (Test-PimFeatureAvailable -Key 'scheduler.jobs' -Quiet)) { return $false }
+    if ($own -and (Get-Command Test-PimFeatureEnabled -ErrorAction SilentlyContinue) -and -not (Test-PimFeatureEnabled -Key $own)) { return $false }
+    return $true
 }
 function Get-PimJobRunRefusal {
     <#
@@ -2521,6 +2597,25 @@ function Get-PimJobRunRefusalCore {
     return $null
 }
 
+function ConvertTo-PimHybridWorkerRefusal {
+    <#
+      HYBRID-WORKER-NO-CREDENTIAL-1 (3.1.115): a hybrid job that did nothing because this host cannot work in Active Directory
+      (no usable account, or in no domain) while work waits. On a HYBRID WORKER (scheduler instance hybrid*) that is a FAILED
+      run: returns its text, with the class tag, and marks the result (hybridWorkerRefused) so its record is 'failed'.
+      '' everywhere else -- the main engine and an installation without a hybrid worker keep the quiet "hybrid worker required" --
+      and for a result that is not such a refusal (a job with nothing defined to do never is one).
+      The text is the same on every run while the cause is the same, so it is mailed as one repeated failure.
+    #>
+    param([AllowNull()][object]$Result)
+    if ($null -eq $Result -or -not $Result.PSObject.Properties['requiresHybridWorker'] -or -not $Result.requiresHybridWorker) { return '' }
+    if ((Get-PimSchedulerInstance) -notlike 'hybrid*') { return '' }
+    $waiting = if ($Result.PSObject.Properties['waiting']) { "$($Result.waiting)".Trim() } else { '' }
+    $why = if ($Result.PSObject.Properties['waitingWhy']) { "$($Result.waitingWhy)".Trim() } else { '' }
+    $Result | Add-Member -NotePropertyName unimplemented -NotePropertyValue $false -Force
+    $Result | Add-Member -NotePropertyName hybridWorkerRefused -NotePropertyValue $true -Force
+    return ("[HYBRID-WORKER-NO-CREDENTIAL] Nothing was done in Active Directory: {0}, and this hybrid worker cannot work in it: {1}. Check the account the hybrid worker runs as, and run the hybrid worker setup again on that server. PIM Manager tries again by itself." -f $(if ($waiting) { $waiting } else { 'work is waiting' }), $(if ($why) { $why.TrimEnd('.') } else { 'no usable account' }))
+}
+
 function Invoke-PimScheduledJob {
     param([Parameter(Mandatory)][object]$Job, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf, [string]$CorrelationId = '')
     # BUG-92 -- OUT OF SCOPE IS NOT A FAILURE, and it is checked BEFORE the handler lookup.
@@ -2564,6 +2659,9 @@ function Invoke-PimScheduledJob {
     if (Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue) {
         if (-not (Test-PimFeatureAvailable -Key 'scheduler.jobs' -Quiet)) {
             return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$true; ran=$false; detail="feature 'scheduler.jobs' disabled -- skipped"; skippedFeature='scheduler.jobs'; ranUtc=$NowUtc.ToString('o') }
+        }
+        if (Test-PimJobLicenceUnread -Job $Job) {
+            return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$true; ran=$false; licenceUnread=$true; detail=$script:PimJobLicenceUnreadText; ranUtc=$NowUtc.ToString('o') }
         }
         # REQ-Y: a job that IS a Pro feature (coverage, the tier-impact report, access review campaigns, discovery) is
         # inert without a Pro licence -- recorded as skipped with the licence line (contact + register command), never as
@@ -2611,7 +2709,10 @@ function Invoke-PimScheduledJob {
             if (-not $isLog) { $out.Add($item) }
         }
         $r = if ($out.Count -eq 1) { $out[0] } elseif ($out.Count -eq 0) { $null } else { $out.ToArray() }
+        $refusal = ConvertTo-PimHybridWorkerRefusal -Result $r
+        if ($refusal) { $cap.lines.Add(([datetime]::UtcNow.ToString('HH:mm:ss')) + " ERROR: $refusal") }
         Complete-PimJobOutputCapture -Capture $cap
+        if ($refusal) { return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$false; detail=$refusal; result=$r; ranUtc=$NowUtc.ToString('o'); correlationId=$corr } }
         return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$true; detail="$($r.detail)"; result=$r; ranUtc=$NowUtc.ToString('o'); correlationId=$corr }
     } catch {
         $cap.lines.Add(([datetime]::UtcNow.ToString('HH:mm:ss')) + " ERROR: $($_.Exception.Message)")
@@ -3082,6 +3183,24 @@ function Get-PimJobRunLog {
 # (Get-PimJobFailureHistory / Set-PimRunAcknowledged) bind them to the run-history
 # store; the cores take their inputs as parameters.
 
+function Get-PimRunFailingItemCount {
+    <#
+      PURE. RUN-ITEMS-SHOWN-1: how many of the items that are failing now (Get-PimEngineItemFailures) did THIS run record? An item counts
+      when it was last seen while the run ran, in a scope the run worked on: another job that ran at the same moment does not get it.
+    #>
+    param([Parameter(Mandatory)][object]$Run, [AllowEmptyCollection()][AllowNull()][object[]]$Items = @())
+    if (-not @($Items | Where-Object { $_ }).Count -or "$($Run.type)" -notin @('engine-delta', 'engine-full')) { return 0 }
+    $from = Get-PimUtcStamp $Run.startedUtc; $to = Get-PimUtcStamp $Run.finishedUtc
+    if ($null -eq $from -or $null -eq $to) { return 0 }
+    $sc = @(foreach ($k in 'checkedScopes', 'notCheckedScopes') { if ($Run.PSObject.Properties[$k]) { @($Run.$k) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } } })
+    if (-not $sc.Count) { $sc = @(Get-PimEngineJobScopeKeys -Job $Run) }
+    $n = 0
+    foreach ($i in @($Items | Where-Object { $_ })) {
+        $seen = Get-PimUtcStamp $i.lastSeenUtc
+        if ($null -ne $seen -and $seen -ge $from -and $seen -le $to -and $sc -contains "$($i.scope)") { $n++ }
+    }
+    return $n
+}
 function Get-PimRunFailureHistory {
     # PURE: given an array of run records (any order) for ONE OR MANY jobs, return the
     # recent runs newest-first with a normalised { ok; failed; when; status } shape, and
@@ -3091,7 +3210,8 @@ function Get-PimRunFailureHistory {
         [object[]]$Runs = @(),
         [string]$Name,
         [int]$Take = 10,
-        [string[]]$AcknowledgedRunIds = @()
+        [string[]]$AcknowledgedRunIds = @(),
+        [AllowEmptyCollection()][AllowNull()][object[]]$FailingItems = @()   # what is failing now: each run says how many of them are its own
     )
     $ackSet = @{}
     foreach ($id in @($AcknowledgedRunIds)) { if ("$id".Trim()) { $ackSet["$id"] = $true } }
@@ -3128,6 +3248,7 @@ function Get-PimRunFailureHistory {
             trigger      = [bool]$r.trigger
             reason       = "$($r.reason)"
             acknowledged = [bool]($ackSet.ContainsKey($rid))
+            failingItems = [int](Get-PimRunFailingItemCount -Run $r -Items $FailingItems)
         })
     }
     $fails  = @($shaped | Where-Object { $_.failed })
@@ -3292,7 +3413,8 @@ function Get-PimJobFailureHistory {
     param([string]$Name, [int]$Take = 10)
     $runs = @(Get-PimJobRunHistory -Name $Name)
     $acks = @(Get-PimRunAcknowledgements)
-    return (Get-PimRunFailureHistory -Runs $runs -Name $Name -Take $Take -AcknowledgedRunIds $acks)
+    $items = @(if (Get-Command Get-PimEngineItemFailures -ErrorAction SilentlyContinue) { Get-PimEngineItemFailures })
+    return (Get-PimRunFailureHistory -Runs $runs -Name $Name -Take $Take -AcknowledgedRunIds $acks -FailingItems $items)
 }
 
 function Get-PimJobsStatus {
@@ -3617,6 +3739,9 @@ function Get-PimJobsStatus {
             overUsualText     = $(if ($ou) { "Running for $($ou.runMinutes) min, over twice its usual $($ou.usualMinutes) min -- the run keeps going; this clears itself when it ends." } else { '' })
             hybridWorker    = $(if ($featOff) { $null } elseif ("$($j.type)".Trim().ToLowerInvariant() -in $script:PimHybridWorkerJobTypes) { Get-PimHybridWorkerJobStatus -Type "$($j.type)" -NowUtc $now -Heartbeat $hwHeartbeat } else { $null })
             lastRan         = $(if ($last) { [bool]$last.ran } else { $null })
+            # DRIFT-LINE-TRUE-1: what the last engine run changed, and how many planned changes it left -- $null = not known
+            lastApplied     = $(if ($last -and $last.PSObject.Properties['appliedChanges'] -and $null -ne $last.appliedChanges) { [int]$last.appliedChanges } else { $null })
+            lastChangesLeft = $(if ($last -and $last.PSObject.Properties['changesLeft'] -and $null -ne $last.changesLeft) { [int]$last.changesLeft } else { $null })
             lastDurationMs  = $(if ($last) { [int64]$last.durationMs } else { $null })   # [int64] -- see BUG-04
             lastRunId       = $lastRunId
             lastAcknowledged   = [bool]$lastAcked
@@ -3862,6 +3987,22 @@ function New-PimEngineRunResult {
     }
     if (-not $Fields.Contains('notChecked')) { $o.notChecked = @($ncTxt); if ($ncTxt.Count) { $o.detail = "$($o.detail) | $($ncTxt -join '; ')" } }
     $o.checkedScopes = @(if (-not $WhatIf) { $chk }); $o.notCheckedScopes = @($nc); $o.adminHolds = @(if (-not $WhatIf) { $adm })
+    # DRIFT-LINE-TRUE-1: 'ran' only says that the job ran. appliedChanges = what this run really changed; changesLeft = what it planned and did
+    # not change (create / update / remove are PLANNED counts). $null = not known: a scope without the number, a scope not checked, a plan.
+    $ap = 0; $left = 0; $seen = 0; $known = $true
+    foreach ($r in @($Results)) {
+        if ($null -eq $r) { continue }
+        $seen++
+        if ($r.PSObject.Properties['unreadGroups'] -and @($r.unreadGroups).Count) { $known = $false }   # what waits there is not known
+        if (-not $r.PSObject.Properties['applied'] -or $null -eq $r.applied) { $known = $false; continue }
+        $ap += [int]$r.applied
+        $left += [Math]::Max(0, [int]$r.create + [int]$r.update + [int]$r.remove - [int]$r.applied)
+    }
+    if (-not $seen) { $known = $false }
+    $o.appliedChanges = $(if ($WhatIf) { 0 } elseif ($known -or $ap -gt 0) { $ap } else { $null })
+    $o.changesLeft = $(if ($known -and -not $WhatIf -and -not $nc.Count) { $left } else { $null })
+    # removals that wait because the protection settings could not be read: said once, a WARNING, what is left is not known
+    if (-not $WhatIf -and @(@($Results) | Where-Object { $_ -and $_.PSObject.Properties['settingsWait'] -and $_.settingsWait }).Count) { $o.warning = $true; $o.changesLeft = $null; $o.detail = "$($o.detail) | $(Get-PimSettingsWaitText)" }
     if ($n) { $o.held = $true; $o.heldCount = $n + [int]$o.heldCount; $o.detail = "$($o.detail) | HELD: $(Get-PimEngineAdminHoldText -Results $Results)" }
     return [pscustomobject]$o
 }
@@ -3936,10 +4077,11 @@ function Get-PimJobStandingHold {
 }
 
 function Add-PimRunAdminFields {
-    <# The scope lists of an engine run (New-PimEngineRunResult) onto its run record; nothing when the handler gave none. #>
+    <# The scope lists and the change counts of an engine run (New-PimEngineRunResult) onto its run record; nothing when the handler gave none. #>
     param([Parameter(Mandatory)][object]$Run, [AllowNull()][object]$Inner)
     if ($null -eq $Inner) { return $Run }
     foreach ($k in 'checkedScopes', 'notCheckedScopes', 'adminHolds') { if ($Inner.PSObject.Properties[$k]) { $Run | Add-Member -NotePropertyName $k -NotePropertyValue @($Inner.$k) -Force } }
+    foreach ($k in 'appliedChanges', 'changesLeft') { if ($Inner.PSObject.Properties[$k]) { $Run | Add-Member -NotePropertyName $k -NotePropertyValue $Inner.$k -Force } }
     return $Run
 }
 
@@ -4015,7 +4157,9 @@ function Write-PimJobRunRecord {
         version     = $startVer
     }
     if ("$ModelMark".Trim()) { $rec | Add-Member -NotePropertyName modelMark -NotePropertyValue "$ModelMark".Trim() -Force }   # LASTRUN-VERSION-1
-    $rec = Add-PimRunAdminFields -Run $rec -Inner $inner   # which scopes were checked, and what the administrator check holds in which
+    if ($Job.PSObject.Properties['platformRetry'] -and [bool]$Job.platformRetry) { $rec | Add-Member -NotePropertyName platformRetry -NotePropertyValue $true -Force }   # PLATFORM-EVENT-NOTICE-1 point 4
+    # which scopes were checked, and what the administrator check holds in which (a run the cadence skipped has no handler result: its own counts)
+    $rec = Add-PimRunAdminFields -Run $rec -Inner $(if ($null -ne $inner) { $inner } else { $Result })
     $rec = Add-PimRunStepFields -Run $rec -Job $Job   # 2.4.646: stepsOk / failedSteps per provider (Invardia StepsOk)
     $rec = Set-PimRunThrottleState -Run $rec   # §100.45: throttling is a retry, not a failure -- one rule for every job
     $rec = Set-PimRunFailureStreak -Run $rec -Job $Job   # ALERT-QUIET-1: failed N in a row + the job's interval
@@ -4031,6 +4175,7 @@ function Write-PimJobRunRecord {
     # behind the heartbeat's graphThrottled24h. Writes only when something was counted (or once, to create the record);
     # never throws, never delays the run record above.
     if (Get-Command Save-PimRestRetryCounts -ErrorAction SilentlyContinue) { try { [void](Save-PimRestRetryCounts) } catch { } }
+    if (Get-Command Write-PimNoListSummary -ErrorAction SilentlyContinue) { Write-PimNoListSummary -Run "$($rec.name)" }
     # ALERT-01: a finished run raises the failure alert HERE. Previously the ONLY
     # engine-failure producer was the Manager's POST /api/jobs/run handler, so a job
     # that failed on a SCHEDULED tick raised nothing -- alerting worked when someone
@@ -4068,6 +4213,10 @@ function Write-PimJobRunningRecord {
             # TELEMETRY-LIVE-1219 (3.1.103): when THIS execution's script started -- job-time-limit's clock (Get-PimInterruptedRunVerdict)
             scriptStartedUtc = (Get-PimSchedulerScriptStartUtc)
             log = ("[{0}] job '{1}' started by the scheduler{2}" -f $StartedUtc.ToUniversalTime().ToString('o'), "$($Job.name)", $(if ($scope) { " scope=$scope" } else { '' }))
+            # PLATFORM-EVENT-NOTICE-1 point 6: the job's cadence (a job that runs every few minutes needs no notice when Azure stops it)
+            intervalMinutes = $(if ($Job.PSObject.Properties['intervalMinutes']) { try { [int]$Job.intervalMinutes } catch { 0 } } else { 0 })
+            # PLATFORM-EVENT-NOTICE-1 point 4: this run IS the one retry after a platform stop (a second stop waits for the normal turn)
+            platformRetry = [bool]($Job.PSObject.Properties['platformRetry'] -and $Job.platformRetry)
         }
         if ("$ModelMark".Trim()) { $runRec | Add-Member -NotePropertyName modelMark -NotePropertyValue "$ModelMark".Trim() -Force }
         Add-PimJobRunRecord -Run $runRec
@@ -4088,7 +4237,9 @@ function Close-PimStaleRunningRecords {
           [string]$PlatformStatus = '', [string]$Execution = '', [switch]$ByLocks, [string[]]$LiveOwners = @(),
           [int]$LockGraceMinutes = $script:PimLockGraceMinutes, [string]$CurrentVersion = (Get-PimRunningVersion),
           # UPLINK-CAUSES force-cancelled: the executions a forced update stopped (lower case); $null = read the stored record
-          [AllowNull()][string[]]$ForceCancelled = $null)
+          [AllowNull()][string[]]$ForceCancelled = $null,
+          # PLATFORM-EVENT-NOTICE-1: the executions Azure stopped (Get-PimPlatformEvents); $null = read the stored record
+          [AllowNull()][hashtable]$PlatformEvents = $null)
     try {
         $now = $NowUtc.ToUniversalTime()
         if ($null -eq $ForceCancelled) {
@@ -4101,6 +4252,17 @@ function Close-PimStaleRunningRecords {
                     if ($fcJson.Trim()) { $ForceCancelled = @(Get-PimForceCancelledExecutions -Record ($fcJson | ConvertFrom-Json) -NowUtc $now) }
                 }
             } catch { Write-Verbose "[scheduler] the force-cancelled record was not read: $($_.Exception.Message)"; $ForceCancelled = @() }
+        }
+        if ($null -eq $PlatformEvents) {
+            $PlatformEvents = @{}
+            try {
+                $peSt = Get-PimCasStore
+                if ($peSt -and "$($peSt.Cs)".Trim()) {
+                    $peRaw = Get-PimSqlSettingRaw -ConnectionString $peSt.Cs -Name (Get-PimPlatformEventSettingName)
+                    $peJson = if ($peRaw -and $peRaw.PSObject.Properties['ValueJson']) { "$($peRaw.ValueJson)" } elseif ($peRaw -is [string]) { $peRaw } else { '' }
+                    if ($peJson.Trim()) { $PlatformEvents = Get-PimPlatformEvents -Record ($peJson | ConvertFrom-Json) -NowUtc $now }
+                }
+            } catch { Write-Verbose "[scheduler] the platform-stop record was not read: $($_.Exception.Message)"; $PlatformEvents = @{} }
         }
         $cut = $now.AddMinutes(-$OlderThanMinutes)
         $graceCut = $now.AddMinutes(-[Math]::Max(0, $LockGraceMinutes))
@@ -4119,21 +4281,28 @@ function Close-PimStaleRunningRecords {
             return ($st -lt $cut)
         }
         $limit = Get-PimSchedulerTimeLimitSeconds
-        $closed = @{ n = 0; causes = @() }
+        $closed = @{ n = 0; causes = @(); relabelled = 0 }
         $verdictOf = {
             param($r)
             $ex = if ("$Execution".Trim()) { "$Execution".Trim() } elseif ($r.PSObject.Properties['execution']) { "$($r.execution)".Trim() } else { '' }
             $fv = Get-PimForceCancelledVerdict -Run $r -Execution $ex -ForceCancelled $ForceCancelled
             if ($fv) { return $fv }
+            # PLATFORM-EVENT-NOTICE-1 point 1: Azure's own record says it stopped this execution -> cause platform, a plain notice
+            $pv = Get-PimPlatformEventVerdict -Run $r -Execution $ex -Events $PlatformEvents
+            if ($pv) { return $pv }
             $ps = if ("$PlatformStatus".Trim()) { "$PlatformStatus".Trim() } elseif ($ex) { Get-PimLockHolderStatus -Execution $ex } else { '' }
             Get-PimInterruptedRunVerdict -Run $r -CurrentVersion $CurrentVersion -PlatformStatus $ps -Execution $ex -NowUtc $now -TimeLimitSeconds $limit
         }
         Update-PimJobRunHistory -Mutate {
             param($all)
             $all = @($all)
+            # PLATFORM-EVENT-NOTICE-1: a run this check closed EARLIER (stopped / crashed / unknown) before the updater read Azure's
+            # record of it is re-labelled now: cause platform and the plain notice (the last 24 h only)
+            $relabel = Update-PimRunsForPlatformEvents -Runs $all -Events $PlatformEvents -NowUtc $now
+            $all = @($relabel.runs); $closed.relabelled = [int]$relabel.changed
             $stale = @($all | Where-Object { & $isStale $_ })
             $closed.n = $stale.Count
-            if (-not $stale.Count) { return $null }
+            if (-not $stale.Count) { if ($closed.relabelled) { return ,@($all) } else { return $null } }
             $ids = @{}; foreach ($s in $stale) { $ids["$($s.runId)"] = $true }
             ,@($all | ForEach-Object {
                 if ($ids.ContainsKey("$($_.runId)") -and "$($_.status)" -eq 'running') {
@@ -4145,11 +4314,13 @@ function Close-PimStaleRunningRecords {
                     $_ | Add-Member -NotePropertyName detail -NotePropertyValue $(if ("$Reason".Trim()) { "$Reason" } else { "$($v.detail)" }) -Force
                     $_ | Add-Member -NotePropertyName finishedUtc -NotePropertyValue $now.ToString('o') -Force
                     $_ | Add-Member -NotePropertyName interruptedCause -NotePropertyValue "$($v.cause)" -Force
+                    if ($v.PSObject.Properties['platformKind']) { $_ | Add-Member -NotePropertyName platformKind -NotePropertyValue "$($v.platformKind)" -Force }
                     $closed.causes += "$($v.cause)"
                 }
                 $_ })
         }
         if ($closed.n) { Write-Host ("[scheduler] closed {0} 'running' record(s) whose run never reported back ({1})" -f $closed.n, (@($closed.causes | Select-Object -Unique) -join ', ')) -ForegroundColor DarkYellow }
+        if ($closed.relabelled) { Write-Host ("[scheduler] {0} interrupted run(s) re-labelled: Azure's own record says the platform stopped them" -f $closed.relabelled) -ForegroundColor DarkYellow }
         return [int]$closed.n
     } catch { Write-Verbose "[scheduler] stale running records not closed: $($_.Exception.Message)"; return 0 }
 }
@@ -4189,13 +4360,30 @@ function Invoke-PimJobForceStart {
         $fsOwner = Resolve-PimSchedulerOwner
         $jl = Get-PimJobAreas -Job $Job
         $lr = Request-PimAreaLocks -Owner $fsOwner -Areas (@($jl.job) + $(if ($jl.perScope) { @() } else { @($jl.areas) })) -Job "$($Job.name)" -RunId $runId -NowUtc $now
-        if ($lr.ok) { $fsLocked = $true }
+        if ($lr.ok) { $fsLocked = $true; [void](Invoke-PimRunWaitStep -Name "$($Job.name)" -Type "$($Job.type)" -Step run) }
         elseif ($lr.conflict) {
             $wf = "$($lr.conflict.job)" -replace '^job:', ''
             $sc = if ($Job.PSObject.Properties['scope'] -and "$($Job.scope)".Trim()) { "$($Job.scope)" } else { 'All' }
             [void](Add-PimJobTrigger -Type "$($Job.type)" -Scope $sc -Reason "run-now:$($Job.name)" -JobName "$($Job.name)" -NowUtc $now)
             return [pscustomobject]@{ ok = $true; runId = ''; name = "$($Job.name)"; type = "$($Job.type)"; status = 'queued'; waitingFor = $wf; waitingArea = "$($lr.conflict.area)"
                                       detail = "queued -- starts when $wf has finished (it works on the same area: $($lr.conflict.area))" }
+        }
+        elseif (-not ($lr.PSObject.Properties['readOnly'] -and $lr.readOnly)) {
+            # 🔴 R3-05 (review round 1): neither ok nor a conflict -- the lane cap was reached, the compare-and-set gave up,
+            # or the store could not be read (R3-01). It used to fall through and run WITHOUT locks, beside whatever holds
+            # them. It is QUEUED for the scheduler instead (which takes the locks itself), or refused when even that fails.
+            # Only a process with no compare-and-set store at all (readOnly) still runs as before.
+            $why = if ($lr.capReached) { "a free slot: $($lr.busy) runs are in progress (at most $(Get-PimLaneCap) side by side)" } else { "the job locks: $($lr.error)" }
+            $sc = if ($Job.PSObject.Properties['scope'] -and "$($Job.scope)".Trim()) { "$($Job.scope)" } else { 'All' }
+            $qn = $null; $qErr = ''
+            try { $qn = Add-PimJobTrigger -Type "$($Job.type)" -Scope $sc -Reason "run-now:$($Job.name)" -JobName "$($Job.name)" -NowUtc $now } catch { $qErr = "$($_.Exception.Message)" }
+            $queuedOk = (-not $qErr -and @(Get-PimPendingTriggers | Where-Object { "$($_.type)" -eq "$($Job.type)" -and "$($_.scope)" -eq $sc }).Count -gt 0)
+            if (-not $queuedOk) {
+                return [pscustomobject]@{ ok = $false; runId = ''; name = "$($Job.name)"; type = "$($Job.type)"; status = 'not-started'
+                                          error = "not started and not queued: waiting for $why$(if ($qErr) { " (queue: $qErr)" })"; detail = "not started: waiting for $why" }
+            }
+            return [pscustomobject]@{ ok = $true; runId = ''; name = "$($Job.name)"; type = "$($Job.type)"; status = 'queued'; waitingFor = ''; waitingArea = ''
+                                      detail = "queued -- not started here: waiting for $why" }
         }
     }
     try {
@@ -4227,6 +4415,7 @@ function Invoke-PimJobForceStart {
     # (2) dispatch the real handler, then (3) replace the placeholder with the finished
     # record under the same runId.
     $res = Invoke-PimScheduledJob -Job $Job -NowUtc $now -WhatIf:$WhatIf -CorrelationId $runId
+    if ($res.PSObject.Properties['licenceUnread'] -and $res.licenceUnread) { $res.detail = "$($res.detail) Press Run now again." }
     $fin = [datetime]::UtcNow
     $inner = if ($res.PSObject.Properties['result']) { $res.result } else { $null }
     $ran = $false; if ($inner -and $inner.PSObject.Properties['ran']) { $ran = [bool]$inner.ran }
@@ -4268,6 +4457,7 @@ function Invoke-PimJobForceStart {
     $rec = Set-PimRunThrottleState -Run $rec   # §100.45, as Write-PimJobRunRecord
     $rec = Set-PimRunFailureStreak -Run $rec -Job $Job   # ALERT-QUIET-1, as Write-PimJobRunRecord
     Add-PimJobRunRecord -Run $rec
+    if (Get-Command Write-PimNoListSummary -ErrorAction SilentlyContinue) { Write-PimNoListSummary -Run "$($rec.name)" }
     # ALERT-01: a finished run raises the failure alert HERE. Previously the ONLY
     # engine-failure producer was the Manager's POST /api/jobs/run handler, so a job
     # that failed on a SCHEDULED tick raised nothing -- alerting worked when someone
@@ -4346,8 +4536,8 @@ function Add-PimJobTrigger {
     # "Apply now" ticked. The trigger carries them as 'changes'; the engine handler passes them to Invoke-PimEngine -Changes,
     # so only those items are created / updated. Merging: a trigger WITHOUT changes already covers everything (a selection
     # joining it adds nothing; a plain trigger joining a selection-limited one widens it to everything); two selections
-    # are UNIONED, and the merged trigger gets a new requestedUtc so a run already draining the old selection does not
-    # remove it (the union runs next).
+    # are UNIONED. Any merge gives the merged trigger the new requestedUtc (R3-02), so a run already draining the old one
+    # does not remove it (it runs next).
     param([Parameter(Mandatory)][string]$Type, [string]$Scope = 'All', [string]$Reason = '', [string]$JobName = '', [datetime]$NowUtc = [datetime]::UtcNow,
           [object[]]$Changes)
     $jn = "$JobName".Trim()
@@ -4378,6 +4568,11 @@ function Add-PimJobTrigger {
                 }
             }
             # a trigger without changes already covers any selection -- nothing to add
+            # 🔴 R3-02 (review round 1): EVERY merge re-arms the trigger with this press's requestedUtc. The drain removes a
+            # trigger by type + scope + requestedUtc when ITS run ends; a Run now or a commit merged into a trigger that is
+            # already RUNNING kept the old requestedUtc, so it was removed with that run -- and the change made after the run
+            # had read the data waited for the next timer. Now the merged trigger survives the running one and runs once more.
+            $cur | Add-Member -NotePropertyName requestedUtc -NotePropertyValue $req -Force
         }
         if ($same.Count -and $jn -and -not @($same | Where-Object { $_.PSObject.Properties['job'] -and "$($_.job)".Trim() }).Count) {
             # already queued anonymously (e.g. by a commit): name it, so the run still lands on the job the operator pressed
@@ -4674,10 +4869,13 @@ function Test-PimSchedulerLeaseRenewDue {
 
 function Get-PimSchedulerLeaseStoreCs {
     # The SQL connection string, when there IS one. Only the SQL path is truly atomic.
+    # R3-01: SQL configured but the string could not be built -> $null AND $script:PimLeaseStoreCsFailed, so the lease / lock
+    # readers fail closed instead of taking the in-memory (single-process) path.
+    $script:PimLeaseStoreCsFailed = $false
     if ("$($global:PIM_SqlConnectionString)".Trim()) { return "$($global:PIM_SqlConnectionString)" }
     if ((Get-Command Get-PimSqlConnectionString -ErrorAction SilentlyContinue) -and
         ("$($global:PIM_SqlServer)".Trim() -or "$($global:PIM_SqlConnStringVault)".Trim())) {
-        try { return (Get-PimSqlConnectionString) } catch { return $null }
+        try { return (Get-PimSqlConnectionString) } catch { $script:PimLeaseStoreCsFailed = $true; return $null }
     }
     return $null
 }
@@ -4685,13 +4883,21 @@ function Get-PimSchedulerLeaseStoreCs {
 function Get-PimSchedulerLeaseRaw {
     # Returns @{ Raw = <exact stored json or $null>; Lease = <parsed or $null> }. Raw is what a
     # compare-and-set must compare against -- re-serialising would change the bytes.
+    # 🔴 R3-01: with SQL configured a read that FAILS is Backend 'error' (Lease $null) -- never the in-memory lease, which
+    # this process alone would "hold" while another runner holds the real one. Taking / renewing it then fails closed.
     $cs = Get-PimSchedulerLeaseStoreCs
-    if ($cs -and (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue)) {
-        try {
-            $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name (Get-PimSchedulerSettingName -Base $script:PimLeaseSettingName)
-            $obj = $null; if ("$raw".Trim()) { try { $obj = $raw | ConvertFrom-Json } catch { $obj = $null } }
-            return @{ Raw = $raw; Lease = $obj; Backend = 'sql'; Cs = $cs }
-        } catch { }
+    $csFailed = ($script:PimLeaseStoreCsFailed -eq $true)
+    if ($cs -or $csFailed) {
+        $err = ''
+        if (-not $cs) { $err = 'the SQL connection string could not be resolved' }
+        elseif (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue) {
+            try {
+                $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name (Get-PimSchedulerSettingName -Base $script:PimLeaseSettingName)
+                $obj = $null; if ("$raw".Trim()) { try { $obj = $raw | ConvertFrom-Json } catch { $obj = $null } }
+                return @{ Raw = $raw; Lease = $obj; Backend = 'sql'; Cs = $cs; Error = '' }
+            } catch { $err = "$($_.Exception.Message)" }
+        } else { $err = 'the SQL setting functions are not loaded in this process' }
+        return @{ Raw = $null; Lease = $null; Backend = 'error'; Cs = $cs; Error = "the scheduler lease could not be read: $err" }
     }
     $raw = $script:PimLeaseMemory
     $obj = $null; if ("$raw".Trim()) { try { $obj = $raw | ConvertFrom-Json } catch { $obj = $null } }
@@ -4719,6 +4925,8 @@ function Request-PimSchedulerLease {
         return $false
     }
     $cur = Get-PimSchedulerLeaseRaw
+    # R3-01: fail CLOSED -- an unreadable store is not a free lease
+    if ($cur.Backend -eq 'error') { Write-Warning "[scheduler] lease NOT acquired: $($cur.Error)"; return $false }
     if (-not (Test-PimSchedulerLeaseFree -Lease $cur.Lease -Owner $Owner -NowUtc $NowUtc)) { return $false }
     $new  = New-PimSchedulerLease -Owner $Owner -NowUtc $NowUtc -TtlMinutes $TtlMinutes -Execution (Get-PimSchedulerExecutionName)
     $json = $new | ConvertTo-Json -Depth 4 -Compress
@@ -4841,9 +5049,31 @@ function Test-PimEngineRunClean {
     if ($Result.PSObject.Properties['ran'] -and $Result.ran -eq $false) { return $false }
     $in = if ($Result.PSObject.Properties['result']) { $Result.result } else { $null }
     if (-not $in) { return $false }
-    foreach ($k in 'held', 'waiting', 'whatIf') { if ($in.PSObject.Properties[$k] -and $in.$k) { return $false } }
+    foreach ($k in 'held', 'waiting', 'whatIf', 'leaseLost') { if ($in.PSObject.Properties[$k] -and $in.$k) { return $false } }
     if ($in.PSObject.Properties['ran'] -and $in.ran -eq $false) { return $false }
     return $true
+}
+function Set-PimRunLeaseLostMark {
+    <#
+      R3-04 (review round 1). An engine job that ran while this runner's lease / area lock was LOST skipped its remaining items
+      (PIM-EngineCore: "skipped -- the scheduler lease was lost"). Such a run did not reconcile its scopes: it must never count
+      as clean (the tick would mark the scopes reconciled and skip a later delta as "covered", and the delta-skip would read it
+      as a clean pass), and it is recorded amber with the reason -- never green "completed". A failed run stays failed.
+      -Heartbeat = $global:PIM_LeaseHeartbeat ({ lost }); $null outside a tick = nothing to mark. Returns the result.
+    #>
+    param([AllowNull()][object]$Result, [Parameter(Mandatory)][object]$Job, [AllowNull()][object]$Heartbeat)
+    if ($null -eq $Result -or $null -eq $Heartbeat) { return $Result }
+    if (-not ($Heartbeat.PSObject.Properties['lost'] -and [bool]$Heartbeat.lost)) { return $Result }
+    if ("$($Job.type)" -notin @('engine-delta', 'engine-full')) { return $Result }
+    if (-not $Result.ok) { return $Result }
+    $why = 'another runner took over this run''s lease part-way, so the items left were not applied here; that run or the next one applies them'
+    $in = if ($Result.PSObject.Properties['result']) { $Result.result } else { $null }
+    if ($null -eq $in) { $in = [pscustomobject]@{}; $Result | Add-Member -NotePropertyName result -NotePropertyValue $in -Force }
+    if ($in -is [System.Collections.IDictionary]) { $in['leaseLost'] = $true; $in['warning'] = $true }
+    else { $in | Add-Member -NotePropertyName leaseLost -NotePropertyValue $true -Force; $in | Add-Member -NotePropertyName warning -NotePropertyValue $true -Force }
+    $d = if ($Result.PSObject.Properties['detail']) { "$($Result.detail)".Trim() } else { '' }
+    $Result | Add-Member -NotePropertyName detail -NotePropertyValue $(if ($d) { "$d; $why" } else { $why }) -Force
+    return $Result
 }
 function Get-PimNotCheckedScopeKeys {
     # PURE. The scopes an engine result reports NOT CHECKED ("<Scope> NOT CHECKED (...)" -- an area another run held, a
@@ -4852,6 +5082,17 @@ function Get-PimNotCheckedScopeKeys {
     $in = if ($Result -and $Result.PSObject.Properties['result']) { $Result.result } else { $null }
     if (-not $in -or -not $in.PSObject.Properties['notChecked']) { return @() }
     return @(@($in.notChecked) | ForEach-Object { if ("$_" -match '^\s*([A-Za-z0-9_-]+)\s+NOT CHECKED') { $Matches[1].ToLowerInvariant() } } | Where-Object { $_ })
+}
+function Get-PimNotCheckedWarnScopes {
+    # PURE. R3-07 (review round 1): the scopes of an engine run's per-scope results that were NOT CHECKED for a reason that
+    # makes the run a WARNING -- an area another run held past the scope gate's wait, a soft read failure. A scope whose
+    # FEATURE is switched off is not one (nothing is due there). Such a run is recorded amber, never green "completed".
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results = @())
+    return @(foreach ($r in @($Results)) {
+        if ($null -eq $r -or -not $r.PSObject.Properties['notChecked'] -or -not $r.notChecked) { continue }
+        if ($r.PSObject.Properties['skippedFeature'] -and "$($r.skippedFeature)".Trim()) { continue }
+        "$($r.scope)"
+    })
 }
 function Get-PimRunCleanScopes {
     # The canonical scopes a CLEAN engine run reconciled (minus the ones it did not check); @() for anything else.
@@ -4943,7 +5184,7 @@ function Invoke-PimTickJobRun {
         time-limit check -> lock its areas (or wait: the job stays due / the trigger stays queued) -> re-check it was not
         just run by another execution -> 'running' record -> dispatch -> run record -> its own state stamps / its trigger
         removed -> locks released.
-      -Kind scheduled | trigger | queue. Returns @{ outcome = ran | waiting | slot | store | elsewhere | deferred; result;
+      -Kind scheduled | trigger | queue. Returns @{ outcome = ran | waiting | slot | store | elsewhere | deferred | licence; result;
       detail; started }. 'ran' is the only outcome that dispatched the job; every other one leaves it for a later run.
     #>
     param([Parameter(Mandatory)][object]$Job, [ValidateSet('scheduled', 'trigger', 'queue')][string]$Kind = 'scheduled',
@@ -4984,6 +5225,9 @@ function Invoke-PimTickJobRun {
             if ($lr.conflict) { $out.outcome = 'waiting'; $out.detail = ("waiting for {0} (area {1})" -f ("$($lr.conflict.job)" -replace '^job:', ''), $lr.conflict.area) }
             elseif ($lr.capReached) { $out.outcome = 'slot'; $out.detail = ("waiting for a free slot: {0} runs are in progress (at most {1} side by side)" -f $lr.busy, (Get-PimLaneCap)) }
             else { $out.outcome = 'store'; $out.detail = "not started: $($lr.error)" }
+            # GUARD-1.2 point 5: the wait is recorded once (never throws; it decides nothing here)
+            if ($lr.conflict) { if (Test-PimRunWaitCounts -Job $Job -Conflict $lr.conflict -JobArea $al.job) { [void](Invoke-PimRunWaitStep -Name $name -Type "$($Job.type)" -Step waiting -WaitingFor ("$($lr.conflict.job)" -replace '^job:', '') -Area $lr.conflict.area) } }
+            elseif ($lr.capReached) { [void](Invoke-PimRunWaitStep -Name $name -Type "$($Job.type)" -Step slot) }
             return [pscustomobject]$out
         }
     }
@@ -5003,6 +5247,21 @@ function Invoke-PimTickJobRun {
         if ($lockOn -and $isTrig -and "$TriggerKey".Trim()) {
             $still = @(@(Get-PimPendingTriggers) | Where-Object { "$($_.type)|$($_.scope)|$($_.requestedUtc)" -eq $TriggerKey }).Count
             if (-not $still) { $out.outcome = 'elsewhere'; $out.detail = 'already run by another execution'; return [pscustomobject]$out }
+        }
+        # UNREAD-IS-NOT-NONE-1: the licence of a Pro job could not be read = the job is not started and nothing is recorded: a
+        # scheduled job stays due, a trigger stays queued until it is $PimJobLicenceUnreadTriggerMinutes old. An older one is
+        # dispatched, so its run record says that it did not start (and why), and it is removed as always.
+        $trigTooOld = $false
+        if ($Kind -ne 'queue' -and -not $WhatIf -and (Test-PimJobLicenceUnread -Job $Job)) {
+            if ($isTrig) {
+                $asked = if ($Job.PSObject.Properties['requestedUtc']) { Get-PimUtcStamp $Job.requestedUtc } else { $null }
+                $trigTooOld = ($null -eq $asked -or ($TickNowUtc.Add([datetime]::UtcNow - $WallStart) - $asked).TotalMinutes -ge $script:PimJobLicenceUnreadTriggerMinutes)
+            }
+            if (-not $trigTooOld) {
+                if ($isTrig) { if ($script:PimTriggersKept -isnot [hashtable]) { $script:PimTriggersKept = @{} }; $script:PimTriggersKept["$TriggerKey"] = [datetime]::UtcNow }
+                $out.outcome = 'licence'; $out.detail = 'not started: the licence could not be read just now. It is tried again at the next run'
+                return [pscustomobject]$out
+            }
         }
         $started = [datetime]::UtcNow
         $out.started = $started
@@ -5028,20 +5287,23 @@ function Invoke-PimTickJobRun {
         if ($lockOn -and (Test-PimFirstRunLeaseNeeded -Verdict $dsv)) {
             $fl = Request-PimAreaLocks -Owner $Owner -Areas @(Get-PimFirstRunLeaseArea) -Job $name -RunId $runId -NowUtc ([datetime]::UtcNow) -TtlMinutes $LeaseTtlMinutes -Cap 0
             if (-not $fl.ok) {
-                if ($fl.conflict) { $out.outcome = 'waiting'; $out.detail = ("waiting for the first run after the update: {0} runs it now (one at a time)" -f ("$($fl.conflict.job)" -replace '^job:', '')) }
+                if ($fl.conflict) { $out.outcome = 'waiting'; $out.detail = ("waiting for the first run after the update: {0} runs it now (one at a time)" -f ("$($fl.conflict.job)" -replace '^job:', ''))
+                    [void](Invoke-PimRunWaitStep -Name $name -Type "$($Job.type)" -Step waiting -WaitingFor ("$($fl.conflict.job)" -replace '^job:', '') -Area $fl.conflict.area) }
                 else { $out.outcome = 'store'; $out.detail = "not started: $($fl.error)" }
                 $out.started = $null
                 return [pscustomobject]$out
             }
         }
+        if ($lockOn) { [void](Invoke-PimRunWaitStep -Name $name -Type "$($Job.type)" -Step run) }   # it goes on now: its wait has ended
         if ($dsv -and $dsv.skip) {
             $res = [pscustomobject]@{ name = $name; type = "$($Job.type)"; ok = $true; ran = $false; cadenceSkipped = $true; skipCode = "$($dsv.code)"
+                appliedChanges = 0; changesLeft = $dsv.changesLeft   # DRIFT-LINE-TRUE-1: nothing changed since the last real run, so its number still holds
                 detail = ("[cadence] SKIPPED: {0} -- {1}" -f $dsv.code, $dsv.reason); ranUtc = $jobStart.ToString('o'); correlationId = $runId }
             # §100.46: a skip repeats every tick -- printed once per change of state (the run record carries the full text).
             $__sm = ("[scheduler] {0}: [cadence] SKIPPED: {1} (desired state unchanged since its last clean run)" -f $name, $dsv.code)
             if (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue) { Write-PimLogOnce -Key "sched.deltaskip|$name" -Message $__sm -ForegroundColor DarkGray } else { Write-Host $res.detail -ForegroundColor DarkGray }
         } elseif ($coveredBy) {
-            $res = [pscustomobject]@{ name = $name; type = "$($Job.type)"; ok = $true; ran = $false; covered = $true
+            $res = [pscustomobject]@{ name = $name; type = "$($Job.type)"; ok = $true; ran = $false; covered = $true; appliedChanges = 0; changesLeft = $null
                 detail = ("covered -- its scopes were reconciled cleanly earlier in this tick by {0}; next run on its own cadence" -f (@($coveredBy) -join ', '))
                 ranUtc = $jobStart.ToString('o'); correlationId = $runId }
             $__cm = ("[scheduler] {0}: {1}" -f $name, $res.detail)
@@ -5059,16 +5321,23 @@ function Invoke-PimTickJobRun {
             }
             # The job's OWN clock (the tick's clock + the wall time spent before it), not the tick's start: a job that starts
             # 13 minutes into a tick judges expiries and grace windows at its real time.
+            # PLATFORM-EVENT-NOTICE-1 point 5: a run that writes no progress line for 15 minutes says "still working" and what it
+            # is doing, from a watch beside the run (a step stuck inside one slow call writes nothing itself)
+            $silence = $null; if (-not $WhatIf) { $silence = Start-PimRunSilenceWatch -JobName $name }   # PIM-JobLanes.ps1 is dot-sourced by this file
             try { $res = Invoke-PimScheduledJob -Job $Job -NowUtc $jobStart -WhatIf:$WhatIf -CorrelationId $runId }
             catch {
                 $res = [pscustomobject]@{ name = $name; type = "$($Job.type)"; ok = $false; detail = "error: the scheduler failed while running this job: $($_.Exception.Message)"; ranUtc = $jobStart.ToString('o'); correlationId = $runId }
             } finally {
                 $global:PIM_ScopeGateHook = $prevGate; $script:PimScopeGateCtx = $prevGateCtx
+                if ($silence) { Stop-PimRunSilenceWatch -Watch $silence }
             }
             if ($isTrig) {
+                if ($res.PSObject.Properties['licenceUnread'] -and $res.licenceUnread) { $res.detail = "$($res.detail) Press Run now again." }
                 $res | Add-Member -NotePropertyName trigger -NotePropertyValue $true -Force
                 $res | Add-Member -NotePropertyName reason  -NotePropertyValue "$Reason" -Force
             }
+            # A lease lost during this run: its remaining items were skipped -> amber, never clean, never "covers" a delta
+            if (-not $WhatIf) { $res = Set-PimRunLeaseLostMark -Result $res -Job $Job -Heartbeat $global:PIM_LeaseHeartbeat }
             if (-not $WhatIf) { Add-PimTickReconciled -Job $Job -Result $res }   # §87
             # 70.17: what this real run saw (signature from BEFORE it, clean or not) decides whether its next run may skip.
             if ($dsv) { [void](Save-PimDeltaSkipRunState -Job $Job -Verdict $dsv -Result $res -StartedUtc $jobStart) }
@@ -5149,6 +5418,7 @@ function Invoke-PimSchedulerTriggerDrain {
         # BUG-235 (77.4): a Run-now trigger carries the job it was pressed on -- record the run under that name.
         $tname = if ($tg.PSObject.Properties['job'] -and "$($tg.job)".Trim()) { "$($tg.job)".Trim() } else { "trigger:$($tg.type):$($tg.scope)" }
         $tjob = [pscustomobject]@{ name = $tname; type = "$($tg.type)"; scope = "$($tg.scope)"; enabled = $true }
+        $tjob | Add-Member -NotePropertyName requestedUtc -NotePropertyValue $tg.requestedUtc -Force   # how long it waits already (the key below is text only)
         # §100.12 (i): a selection-limited trigger (Drift "Apply now") hands its (scope,key) pairs to the handler.
         if ($tg.PSObject.Properties['changes'] -and @($tg.changes).Count) { $tjob | Add-Member -NotePropertyName changes -NotePropertyValue @(ConvertTo-PimTriggerChanges -Changes @($tg.changes)) -Force }
         # 🔴 §70.19: only what actually ran is removed (type + scope + requestedUtc), never the whole list -- a "Run now"
@@ -5224,9 +5494,13 @@ function Invoke-PimSchedulerTick {
         if (-not $WhatIf) {
             # PIM 100.166 (c3): an owner whose locks passed their TTL while its execution is still Running is ALIVE -- its
             # 'running' record stays open (a silent long step is not a dead run).
-            $liveOwners = @(); try { $lm = (Get-PimSchedulerLocksRaw).Map; $liveOwners = @(Get-PimLiveLockOwners -Map $lm -NowUtc $now -AliveExecutions (Get-PimAliveExpiredExecutions -Map $lm -NowUtc $now)) } catch { $liveOwners = @() }
+            # 🔴 R3-01: only when the locks were READ. A lock read that failed says nothing about who is alive -- closing on
+            # its empty map interrupted live runs; the next tick that can read them closes what really ended.
+            $liveOwners = @(); $locksRead = $false
+            try { $lr0 = Get-PimSchedulerLocksRaw; if ("$($lr0.Backend)" -ne 'error') { $locksRead = $true; $lm = $lr0.Map; $liveOwners = @(Get-PimLiveLockOwners -Map $lm -NowUtc $now -AliveExecutions (Get-PimAliveExpiredExecutions -Map $lm -NowUtc $now)) } } catch { $liveOwners = @(); $locksRead = $false }
             if ($haveLease) { $liveOwners += $Owner }
-            [void](Close-PimStaleRunningRecords -NowUtc $now -ByLocks -LiveOwners $liveOwners -OlderThanMinutes ([Math]::Max(30, 2 * $LeaseTtlMinutes)))
+            if ($locksRead) { [void](Close-PimStaleRunningRecords -NowUtc $now -ByLocks -LiveOwners $liveOwners -OlderThanMinutes ([Math]::Max(30, 2 * $LeaseTtlMinutes))) }
+            else { Write-Warning "[scheduler] the job locks could not be read -- no 'running' record is closed this tick" }
             # PIM 100.166 (c): another execution's run that is alive but has not moved for an hour -> reported once, kept running
             [void](Invoke-PimNoProgressCheck -Owner $Owner -NowUtc $now)
         }
@@ -5274,6 +5548,10 @@ function Invoke-PimSchedulerTick {
             if (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue) { Write-PimLogOnce -Key 'sched.duenow' -Message $__dn -ForegroundColor Cyan } else { Write-Host $__dn -ForegroundColor Cyan }
         }
     } catch { Write-Warning "[scheduler] the due-now check was not applied: $($_.Exception.Message)" }
+    # PLATFORM-EVENT-NOTICE-1 point 4: a job whose newest run Azure stopped is started again at once, ONCE (the retry run is
+    # marked platformRetry; a second stop waits for the normal turn). A job that runs every 15 minutes or more often simply
+    # runs again (point 6). Never fails a tick.
+    try { $Jobs = @(Set-PimPlatformRetryJobs -Jobs $Jobs -NowUtc $now) } catch { Write-Warning "[scheduler] the platform retry was not applied: $($_.Exception.Message)" }
     # BUG-134: the RESOLVED list is what runs -- check THAT, not the shipped default (once/process).
     Write-PimJobScopeBindingReport -Schedule @($Jobs)
     $results = New-Object System.Collections.Generic.List[object]
@@ -5424,6 +5702,13 @@ function Invoke-PimSchedulerTick {
             }
         }
     }
+    # (c2) R1-04: staged changes the stored rows already carry out leave the shared list here, before anything counts or mails
+    # them. Reading the list in the Manager used to do this; a read writes nothing now. It never breaks the tick.
+    if (-not $secondary -and (Get-Command Invoke-PimSharedPendingTickCleanup -ErrorAction SilentlyContinue)) {
+        $spc = Invoke-PimSharedPendingTickCleanup -WhatIf:$WhatIf
+        if (-not $spc.ok) { Write-Warning "[scheduler] pending-cleanup: $($spc.detail)" }
+        elseif ([int]$spc.cleared -gt 0) { Write-Host "[scheduler] pending-cleanup: $($spc.detail)" -ForegroundColor DarkGray }
+    }
     # (d) §100.57 PENDING-ACTIONS REMINDER: every tick of the MAIN instance (no job of its own) asks whether something has
     # waited on a SuperAdmin long enough -- open Get Started steps, held change sets, approval / access requests, guard holds
     # and releases -- and mails ONE reminder per cycle (PIM-PendingReminders.ps1: cadence from the PendingReminders setting,
@@ -5456,21 +5741,6 @@ function Invoke-PimSchedulerTick {
     if (-not $secondary -and -not $WhatIf) {
         $esr = Invoke-PimEnrollSignalTickStep -Jobs @($Jobs) -NowUtc $now
         if ($esr) { $results.Add($esr) }
-    }
-    # (f) THE 15-MINUTE EXPEDITE CHECK (framework 12.1 Phase C; PIM-UpdateExpedite.ps1): every tick of the MAIN instance looks
-    # at its own 15-minute stamp (one setting read when not due) and, when due, asks Invardia whether the head of this
-    # environment's ring is marked "expedite: now" -- then it starts the update job ONCE for that version. Inert while
-    # Invardia has no such route (404 = silent). Listed in the results only when an update was started; never breaks the tick.
-    if (-not $secondary -and -not $WhatIf) {
-        $uxr = $null
-        try {
-            if (-not (Get-Command Invoke-PimUpdateExpediteTickStep -ErrorAction SilentlyContinue)) {
-                $uxf = Join-Path $PSScriptRoot 'PIM-UpdateExpedite.ps1'
-                if (Test-Path -LiteralPath $uxf) { . $uxf }
-            }
-            if (Get-Command Invoke-PimUpdateExpediteTickStep -ErrorAction SilentlyContinue) { $uxr = Invoke-PimUpdateExpediteTickStep -NowUtc $now }
-        } catch { $uxr = $null }
-        if ($uxr) { $results.Add($uxr) }
     }
     # §95.2o: the stamps are MERGED, never a whole-state overwrite -- another execution's newer stamps are kept.
     [void](Save-PimSchedulerJobStamps -Jobs @($Jobs) -RanNames @($ranNames.ToArray()) -LastWatermark $lastWm -NowUtc $now)

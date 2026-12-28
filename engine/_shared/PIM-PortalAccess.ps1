@@ -33,13 +33,12 @@ function Get-PimPolicySetting {
     #   3. the supplied default
     # So a customer tunes PawEnforcement / PawPolicy / PawSignals / naming /
     # network zones etc. entirely in the file -- nothing is hardcoded in the engine.
+    # DATA-PIM-002 (framework DATA-IN-SQL-1, 2026-12-22): the former 4th source -- an env var PIM_<Name> on the container --
+    # is GONE. An env value set in production is ignored; the updater imports an env-only value into pim.Settings once.
     param([Parameter(Mandatory)][string]$Name, $Default)
     if ($global:PIM_NamingConventions -is [hashtable] -and $global:PIM_NamingConventions.ContainsKey($Name)) { return $global:PIM_NamingConventions[$Name] }
     $g = Get-Variable -Name "PIM_$Name" -Scope Global -ErrorAction SilentlyContinue
     if ($g -and $null -ne $g.Value) { return $g.Value }
-    # 4. container-friendly: an env var PIM_<Name> (e.g. PIM_StorageBackend=sql)
-    $e = Get-Item -LiteralPath "Env:PIM_$Name" -ErrorAction SilentlyContinue
-    if ($e -and "$($e.Value)".Trim() -ne '') { return $e.Value }
     return $Default
 }
 

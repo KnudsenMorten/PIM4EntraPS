@@ -345,7 +345,7 @@ function Resolve-PimCentralKill {
         [string]$ConnectionString
     )
     if (-not (Get-Command Test-PimBaselineDoc -ErrorAction SilentlyContinue)) {
-        throw "Test-PimBaselineDoc not loaded -- PIM-Baseline.ps1 must be dot-sourced before PIM-Substrate.ps1"
+        throw "Test-PimBaselineDoc not loaded -- the baseline part must be loaded first"
     }
     # signer kill-switch: refuse a manifest signed by a revoked key
     if (-not $PSBoundParameters.ContainsKey('Revoked')) {

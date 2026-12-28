@@ -23,13 +23,20 @@
       Get-PimIdentitySplitPlan         PURE: the apps + jobs + user-assigned identities of the rg -> one row per app/job
       Get-PimIdentityRightsToCopy      PURE: the source's rights minus what the target already holds
       Get-PimIdentityRoleWords         PURE: the role / purpose words of the standard (the words Get-PimIdentityRoleOf returns)
-      Test-PimIdentityStandardName     PURE: is a user-assigned identity's name id-pim-<role word>?
+      Test-PimIdentityStandardName     PURE: is a user-assigned identity's name in the standard (PIM-StandardNames.ps1)? $null = not known
       Get-PimIdentityNamesFact         PURE: the setup fact identityNames (heartbeat step 'identity-names', 3.0.57)
       Get-PimIdentityNamesOld          PURE: the install's OLD identities (non-standard user-assigned + every system-assigned)
       Read-PimIdentityNamesFact        READ: apps + jobs + identities + the old identities' rights (ARM / Graph GET only) -> that fact
 #>
 
 #Requires -Version 5.1
+
+# the one list of standard names. Not there or not readable: Get-PimIdentityNamesFact answers "unknown".
+if (-not (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue)) {
+    try {
+        . (Join-Path $PSScriptRoot 'PIM-StandardNames.ps1')
+    } catch { Write-Verbose "the list of standard names is not loaded: $($_.Exception.Message)" }
+}
 
 function Get-PimIdentityRoleWords {
     <#
@@ -41,13 +48,20 @@ function Get-PimIdentityRoleWords {
 }
 
 function Test-PimIdentityStandardName {
-    <# PURE. A user-assigned identity's name meets the standard: id-pim-<one role word>, nothing before or after. #>
+    <#
+      PURE. Does a user-assigned identity's name meet the standard: exactly one of the names in PIM-StandardNames.ps1, or the identity of a role
+      PIM itself still sets up under a name of its own (id-pim-mcp, and id-pim-asbuilt until the docs role is moved to id-pim-docs).
+      $null = the list is not loaded: not known, never "no".
+    #>
     param([AllowEmptyString()][string]$Name)
-    $n = "$Name".Trim()
-    if ($n -notmatch '^(?i)id-pim-([a-z0-9]+)$') { return $false }
-    # 'docs': the docs job's identity is id-pim-docs (owner 2026-11-09) while its ROLE key stays 'asbuilt' -- the identity move's
-    # rights switch reads that key, so it is added to the NAME test only, never to the role map.
-    return ($Matches[1].ToLowerInvariant() -in @(@(Get-PimIdentityRoleWords) + 'docs'))
+    $std = @(Get-PimIdentityStandardNameList); if (-not $std.Count) { return $null }
+    return [bool]("$Name".Trim().ToLowerInvariant() -in @($std + 'id-pim-mcp' + 'id-pim-asbuilt'))
+}
+
+function Get-PimIdentityStandardNameList {
+    <# PURE. The identity names of the standard, lower case; nothing = the list is not loaded or is empty. Never throws. #>
+    if (-not (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue)) { return }
+    try { Get-PimStandardNameTable | ForEach-Object { "$($_.identity)".Trim().ToLowerInvariant() } | Where-Object { $_ } } catch { return }
 }
 
 function Get-PimIdentityRoleOf {
@@ -188,7 +202,7 @@ function Get-PimIdentityNamesOld {
         if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $out.Add(@{ principalId = "$pid1".Trim().ToLowerInvariant(); label = "$label"; kind = $kind }) } }
     foreach ($u in @($Identities | Where-Object { $null -ne $_ })) {
         $nm = "$(Get-PimIdentityNamesField $u 'name')".Trim(); if (-not $nm) { $nm = Get-PimIdentityNamesLastSegment "$(Get-PimIdentityNamesField $u 'id')" }
-        if (-not $nm -or (Test-PimIdentityStandardName -Name $nm)) { continue }
+        if (-not $nm -or (Test-PimIdentityStandardName -Name $nm) -ne $false) { continue }
         & $add "$(Get-PimIdentityNamesField (Get-PimIdentityNamesField $u 'properties') 'principalId')" $nm 'user'
     }
     foreach ($o in @(@($Apps) + @($Jobs) | Where-Object { $null -ne $_ })) {
@@ -196,7 +210,7 @@ function Get-PimIdentityNamesOld {
         $idn = Get-PimIdentityNamesField $o 'identity'
         foreach ($pr in @(Get-PimIdentityNamesMapPairs (Get-PimIdentityNamesField $idn 'userAssignedIdentities'))) {
             $nm = Get-PimIdentityNamesLastSegment $pr.key
-            if ($nm -and -not (Test-PimIdentityStandardName -Name $nm)) { & $add "$(Get-PimIdentityNamesField $pr.value 'principalId')" $nm 'user' }
+            if ($nm -and (Test-PimIdentityStandardName -Name $nm) -eq $false) { & $add "$(Get-PimIdentityNamesField $pr.value 'principalId')" $nm 'user' }
         }
         if (Test-PimIdentityNamesHasSystem $o) { & $add "$(Get-PimIdentityNamesField $idn 'principalId')" "$res (system-assigned)" 'system' }
     }
@@ -216,7 +230,7 @@ function Get-PimIdentityNamesFact {
         -ReadError         the apps / jobs could not be read (its message) -> unknown
       RUNS AS, per app / job: the user-assigned identity its PIM_ManagedIdentityClientId names (none named + the system-assigned
       identity enabled = system-assigned), and every identity its registry / Key Vault secret references use. Anything but
-      id-pim-<role word> (Test-PimIdentityStandardName) -> "app: identity". OLD IDENTITIES (Get-PimIdentityNamesOld): one
+      a standard name (Test-PimIdentityStandardName) -> "app: identity". OLD IDENTITIES (Get-PimIdentityNamesOld): one
       holding a right -> "clean-up pending: <identity> still holds rights"; one whose rights could not be read -> "not read".
       missing = any of the first two; unknown = nothing could be decided; n/a = nothing to read; else ok.
       -> [ordered]@{ identityNames; identityNamesDetail } -- the detail one line, within Get-PimSetupStepDetailMax.
@@ -239,6 +253,8 @@ function Get-PimIdentityNamesFact {
         if ($shown -lt $n) { $txt = $txt.TrimEnd() + " (+$($n - $shown) more)" }
         & $cut $txt }
     if ("$ReadError".Trim()) { return [ordered]@{ identityNames = 'unknown'; identityNamesDetail = (& $cut ("the container apps / jobs could not be read: " + (& $line1 $ReadError))) } }
+    # without the list of standard names nothing can be judged: unknown, never ok and never missing
+    if (-not @(Get-PimIdentityStandardNameList).Count) { return [ordered]@{ identityNames = 'unknown'; identityNamesDetail = 'the list of standard names could not be read' } }
     if ($null -eq $Rights) { $Rights = @{} }
     $all = @(@($Apps) + @($Jobs) | Where-Object { $null -ne $_ })
     $ids = @($Identities | Where-Object { $null -ne $_ })

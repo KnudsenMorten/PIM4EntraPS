@@ -22,8 +22,9 @@
        that answers on port 1433 -- inside the installation's network, a VPN or a peered network) goes straight on, with
        no firewall rule. Otherwise: a server with public access off stops the run (run it from a machine inside the
        installation's network, or ask Invardia support), and a server with public access but no firewall rule for this
-       machine gets a TEMPORARY rule for this machine's address, removed again at the end of the run -- also when the
-       run fails.
+       machine needs a TEMPORARY rule for this machine's address. The preview says so and stops: it changes nothing in
+       Azure unless you give -AllowTemporaryFirewallRule. With -Apply the rule is added without it. It is removed again at
+       the end of the run -- also when the run fails.
     4. Signs in to the database as you and checks your access first (a member of the installation's SQL admin group, or
        a database user; -Apply needs the database owner role, which the SQL admin group gives).
     5. Checks the files and previews the import: per file the rows to add, the rows already there (same), the
@@ -84,6 +85,8 @@
   Import even though the check found errors in the files (they are listed). Without it -Apply refuses such files.
 .PARAMETER ClientIp
   This machine's public address for the temporary firewall rule. Without it the address is read from api.ipify.org.
+.PARAMETER AllowTemporaryFirewallRule
+  Lets the preview add the temporary firewall rule on the SQL server for this machine. Not needed with -Apply.
 .PARAMETER PolicyChoiceForImported
   The policy setting choice -Apply records for the policies of the imported groups (member and owner) and Entra roles,
   every setting, per group / role. keep (default) = Keep current: while PIM version 1 still runs, PIM Manager never
@@ -129,6 +132,7 @@ param(
     [string]$DefaultDomain = '',
     [switch]$AllowValidationErrors,
     [ValidatePattern('^$|^\d{1,3}(\.\d{1,3}){3}$')][string]$ClientIp = '',
+    [switch]$AllowTemporaryFirewallRule,
     # V1-IMPORT-POLICY-KEEP (owner 2026-11-12): the policy choice recorded for the imported groups' and roles' policies.
     [ValidateSet('keep', 'none', 'recommendation', 'microsoft')][string]$PolicyChoiceForImported = 'keep',
     [switch]$ConfirmPolicyChange,
@@ -186,12 +190,15 @@ $script:PimV1ImportLayout = [ordered]@{
     'PIM-ManagedKeys.ps1' = 'engine\_shared'
     'PIM-ReconcileRemoval.ps1' = 'engine\_shared'
     'PIM-SignedRequests.ps1' = 'engine\_shared'
+    'PIM-SqlAccess.ps1' = 'engine\_shared'
     'PIM-TokenValidation.ps1' = 'engine\_shared'
+    'PIM-AccessGrant.ps1' = 'engine\_shared'
+    'PIM-GovernedSettings.ps1' = 'engine\_shared'
     '_validator.ps1'              = 'tools\pim-manager'
 }
 # OWNER 2026-11-07 (OPEN-23, §84): the published single file carries NO Pro code -- the managing-tenant (MSP) library
 # engine\msp\PIM-Downlink.ps1 is not in this list or embedded. The check then reports replication as "not computed".
-$script:PimV1ImportPayload = @{}   # BUILD-EMBED: Migrate-PimToSql.ps1, _PimSignedIn.ps1, ../../engine/_shared/PIM-PolicyChoices.ps1, ../../templates/policy/microsoft-defaults.json,../../engine/_shared/PIM-ChangeQueue.ps1, ../../engine/_shared/PIM-Rest.ps1, ../../engine/_shared/PIM-LoopbackAnswer.ps1, ../../engine/_shared/PIM-SqlStore.ps1, ../../engine/_shared/PIM-CsvImportCheck.ps1, ../../engine/_shared/PIM-DateSafe.ps1, ../../engine/_shared/PIM-Naming.ps1, ../../engine/_shared/PIM-PolicyTemplateStore.ps1, ../../engine/_shared/PIM-PolicyBaseline.ps1, ../../engine/_shared/PIM-WorkloadMap.ps1, ../../engine/_shared/PIM-Rings.ps1, ../../engine/_shared/PIM-RoleAssignable.ps1, ../../engine/_shared/PIM-DateExpression.ps1, ../../engine/_shared/PIM-WarningOverrides.ps1, ../../engine/_shared/PIM-AdminExistingAccount.ps1, ../../engine/_shared/PIM-AuditRetention.ps1, ../../engine/_shared/PIM-ChangeAttribution.ps1, ../../engine/_shared/PIM-CommitBackup.ps1, ../../engine/_shared/PIM-CommitJournal.ps1, ../../engine/_shared/PIM-ConfigBackup.ps1, ../../engine/_shared/PIM-DemoData.ps1, ../../engine/_shared/PIM-DemoProof.ps1, ../../engine/_shared/PIM-DirectoryPrincipals.ps1, ../../engine/_shared/PIM-FeatureSettings.ps1, ../../engine/_shared/PIM-HostedAuth.ps1, ../../engine/_shared/PIM-ImpactCounters.ps1, ../../engine/_shared/PIM-JobCadence.ps1, ../../engine/_shared/PIM-ManagedKeys.ps1, ../../engine/_shared/PIM-ReconcileRemoval.ps1, ../../engine/_shared/PIM-SignedRequests.ps1, ../../engine/_shared/PIM-TokenValidation.ps1, ../pim-manager/_validator.ps1
+$script:PimV1ImportPayload = @{}   # BUILD-EMBED: Migrate-PimToSql.ps1, _PimSignedIn.ps1, ../../engine/_shared/PIM-PolicyChoices.ps1, ../../templates/policy/microsoft-defaults.json,../../engine/_shared/PIM-ChangeQueue.ps1, ../../engine/_shared/PIM-Rest.ps1, ../../engine/_shared/PIM-LoopbackAnswer.ps1, ../../engine/_shared/PIM-SqlStore.ps1, ../../engine/_shared/PIM-CsvImportCheck.ps1, ../../engine/_shared/PIM-DateSafe.ps1, ../../engine/_shared/PIM-Naming.ps1, ../../engine/_shared/PIM-PolicyTemplateStore.ps1, ../../engine/_shared/PIM-PolicyBaseline.ps1, ../../engine/_shared/PIM-WorkloadMap.ps1, ../../engine/_shared/PIM-Rings.ps1, ../../engine/_shared/PIM-RoleAssignable.ps1, ../../engine/_shared/PIM-DateExpression.ps1, ../../engine/_shared/PIM-WarningOverrides.ps1, ../../engine/_shared/PIM-AdminExistingAccount.ps1, ../../engine/_shared/PIM-AuditRetention.ps1, ../../engine/_shared/PIM-ChangeAttribution.ps1, ../../engine/_shared/PIM-CommitBackup.ps1, ../../engine/_shared/PIM-CommitJournal.ps1, ../../engine/_shared/PIM-ConfigBackup.ps1, ../../engine/_shared/PIM-DemoData.ps1, ../../engine/_shared/PIM-DemoProof.ps1, ../../engine/_shared/PIM-DirectoryPrincipals.ps1, ../../engine/_shared/PIM-FeatureSettings.ps1, ../../engine/_shared/PIM-HostedAuth.ps1, ../../engine/_shared/PIM-ImpactCounters.ps1, ../../engine/_shared/PIM-JobCadence.ps1, ../../engine/_shared/PIM-ManagedKeys.ps1, ../../engine/_shared/PIM-ReconcileRemoval.ps1, ../../engine/_shared/PIM-SignedRequests.ps1, ../../engine/_shared/PIM-SqlAccess.ps1, ../../engine/_shared/PIM-TokenValidation.ps1, ../../engine/_shared/PIM-AccessGrant.ps1, ../../engine/_shared/PIM-GovernedSettings.ps1, ../pim-manager/_validator.ps1
 # The entity schema the check reads (PIM Manager's own $script:PimCsvBases): only that one statement travels, not the Manager.
 $script:PimV1ImportSchema = ''   # BUILD-EMBED-ASSIGNMENT: ../pim-manager/Open-PimManager.ps1 $script:PimCsvBases
 $script:PimV1SqlApi = '2021-11-01'
@@ -450,6 +457,10 @@ $covered = @($rules | Where-Object { $_ -and (Test-PimV1IpInRange -Ip $ip -Start
 if ($covered.Count) { Say "network: this machine ($ip) is allowed by the firewall rule '$($covered[0].name)'" 'DarkGray' }
 else {
     $ruleName = 'PimV1Import-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss')
+    # a preview changes nothing in Azure without being told to (Invardia 2026-12-27)
+    if (-not $writeData -and -not $WhatIfPreference -and -not $AllowTemporaryFirewallRule) {
+        Stop-V1 "this machine ($ip) is not allowed through the firewall of the SQL server $srv, so the database cannot be read. The preview can add a temporary firewall rule for this one address and remove it at the end: run the same command again with -AllowTemporaryFirewallRule. Or ask someone who manages $srv to allow $ip."
+    }
     if ($PSCmdlet.ShouldProcess("SQL server $srv", "add the temporary firewall rule '$ruleName' for $ip (removed at the end of the run)")) {
         try {
             [void](& $Arm -Method PUT -Path "$($inst.id)/firewallRules/$($ruleName)?api-version=$($script:PimV1SqlApi)" -Body @{ properties = @{ startIpAddress = $ip; endIpAddress = $ip } })

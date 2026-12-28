@@ -443,6 +443,140 @@ function Invoke-PimJobAlertUplinkFirst {
     return [pscustomobject]$out
 }
 
+function Get-PimAlertGroupOfRun {
+    <#
+      HYBRID-WORKER-NO-CREDENTIAL-1 (3.1.115): a hybrid worker that cannot work in Active Directory fails every one of its jobs
+      for ONE reason, so it is ONE mail per installation, not one per job. $null for every other failure (they mail on their
+      own, as before). Else @{ tag; jobs = the names of the jobs whose newest run failed for this reason (this run's included);
+      sinceUtc = when the first of them began to fail, $null = not known }. -History: the run history (default: the stored one).
+    #>
+    param([Parameter(Mandatory)][object]$Run, [object[]]$History = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $tag = '[HYBRID-WORKER-NO-CREDENTIAL]'
+    $isHit = { param($r) "$(Get-PimJobAlertField -Item $r -Name 'status')".Trim() -eq 'failed' -and "$(Get-PimJobAlertField -Item $r -Name 'detail')".Contains($tag) }
+    if (-not (& $isHit $Run)) { return $null }
+    if ($null -eq $History) { $History = @(); if (Get-Command Get-PimJobRunHistory -ErrorAction SilentlyContinue) { try { $History = @(Get-PimJobRunHistory) } catch { $History = @() } } }
+    $seen = @{ "$(Get-PimJobAlertField -Item $Run -Name 'name')" = $true }
+    $hits = [System.Collections.Generic.List[object]]::new(); $hits.Add($Run)
+    foreach ($h in @($History)) {   # newest first
+        $n = "$(Get-PimJobAlertField -Item $h -Name 'name')".Trim()
+        $fin = Get-PimUtcStamp (Get-PimJobAlertField -Item $h -Name 'finishedUtc')
+        if (-not $n -or $seen.ContainsKey($n) -or $null -eq $fin) { continue }
+        if ("$(Get-PimJobAlertField -Item $h -Name 'status')" -in @('running', 'skipped', 'unimplemented', 'interrupted', 'cancelled')) { continue }
+        $seen[$n] = $true
+        if ((& $isHit $h) -and $fin -ge $NowUtc.ToUniversalTime().AddDays(-1)) { $hits.Add($h) }   # a job that no longer runs does not count
+    }
+    $since = $null
+    foreach ($h in $hits) {
+        $s = Get-PimUtcStamp (Get-PimJobAlertField -Item $h -Name 'failSinceUtc'); if ($null -eq $s) { $s = Get-PimUtcStamp (Get-PimJobAlertField -Item $h -Name 'startedUtc') }
+        if ($null -ne $s -and ($null -eq $since -or $s -lt $since)) { $since = $s }
+    }
+    return @{ tag = $tag; sinceUtc = $since; jobs = @($hits | ForEach-Object { Get-PimJobAlertDisplayName -Run $_ } | Sort-Object -Unique) }
+}
+
+function Get-PimAlertGroupMailState {
+    <#
+      Was the group (Get-PimAlertGroupOfRun) already mailed? 'mailed' = a mail with its tag went out after it began to fail and
+      within -DebounceMinutes; 'new' = none did; 'unknown' = the alert feed cannot be read here (then it mails like any other).
+      A mail that could not be delivered does not count (Test-PimAlertDebounced's rule).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Group, [int]$DebounceMinutes = 1440, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        if ($DebounceMinutes -le 0 -or -not (Get-Command Read-PimAlertFeedSql -ErrorAction SilentlyContinue) -or -not (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) { return 'unknown' }
+        $cs = Get-PimSqlSettingsConnectionString
+        if (-not $cs) { return 'unknown' }
+        $from = $NowUtc.ToUniversalTime().AddMinutes(-1 * $DebounceMinutes)
+        if ($null -ne $Group.sinceUtc -and $Group.sinceUtc -gt $from) { $from = $Group.sinceUtc }
+        foreach ($r in @(Read-PimAlertFeedSql -ConnectionString $cs)) {
+            if ($null -eq $r -or -not "$(Get-PimJobAlertField -Item $r -Name 'detail')".Contains("$($Group.tag)")) { continue }
+            if ("$(Get-PimJobAlertField -Item $r -Name 'failed')".Trim() -in @('true', '1', 'yes')) { continue }
+            $ts = Get-PimUtcStamp (Get-PimJobAlertField -Item $r -Name 'ts')
+            if ($null -ne $ts -and $ts -ge $from) { return 'mailed' }
+        }
+        return 'new'
+    } catch { return 'unknown' }
+}
+
+function Get-PimPersonNotFoundAlert {
+    <#
+      PERSON-NOT-FOUND-1: one mail per person who has no account in Microsoft Entra ID, not one per run or per job. $null = this run is about
+      something else, or about something else AS WELL (it mails as every other run). Else @{ due = the people nobody was mailed about
+      yet; waits = how many are not found for less than Get-PimConvergenceGraceMinutes (no mail yet); alert; mail }. due empty = no mail now. A person is known by the name and the time the engine first saw it, so
+      a person who is found again and then gone again is a new mail, and a second person has a mail of their own.
+        -Run    a warning run whose rows are ALL this finding, or the convergence check failing for this finding only
+        -Items  the items that fail now (default: Get-PimEngineItemFailures)     -Feed  the alerts sent (default: the stored ones)
+      Nothing to read them from = $null: then the run mails as every other run.
+    #>
+    param([Parameter(Mandatory)][object]$Run, [object[]]$Items = $null, [object[]]$Feed = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $st = "$(Get-PimJobAlertField -Item $Run -Name 'status')".Trim().ToLowerInvariant()
+    if ($st -eq 'warning') { if ("$(Get-PimJobAlertField -Item $Run -Name 'warningSummary')" -notmatch '^\s*(\d+) row\(s\) could not be applied \(everything else was done\): \1x [^\[\]]*\[PERSON-NOT-FOUND\]') { return $null } }
+    elseif ($st -eq 'failed') { if ("$(Get-PimJobAlertField -Item $Run -Name 'detail')" -notmatch 'CONVERGENCE FAILURE \(customer configuration\) -- \d+ assignments? cannot be made: [^\[\]]*\[PERSON-NOT-FOUND\]\. Item\(s\): ') { return $null } }
+    else { return $null }
+    try {
+        if ($null -eq $Items) { if (-not (Get-Command Get-PimEngineItemFailures -ErrorAction SilentlyContinue)) { return $null }; $Items = @(Get-PimEngineItemFailures) }
+        if ($null -eq $Feed) {
+            if (-not (Get-Command Read-PimAlertFeedSql -ErrorAction SilentlyContinue) -or -not (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) { return $null }
+            $cs = Get-PimSqlSettingsConnectionString; if (-not $cs) { return $null }
+            $Feed = @(Read-PimAlertFeedSql -ConnectionString $cs)
+        }
+        $people = [ordered]@{}
+        foreach ($f in @($Items)) {
+            if ($null -eq $f -or "$(Get-PimJobAlertField -Item $f -Name 'code')".Trim() -ne 'PERSON-NOT-FOUND') { continue }
+            $n = "$(Get-PimJobAlertField -Item (Get-PimJobAlertField -Item $f -Name 'row') -Name 'Username')".Trim(); if (-not $n) { continue }
+            $at = Get-PimUtcStamp (Get-PimJobAlertField -Item $f -Name 'firstSeenUtc'); $k = $n.ToLowerInvariant()
+            if (-not $people.Contains($k)) { $people[$k] = @{ name = $n; at = $at } }
+            elseif ($null -ne $at -and ($null -eq $people[$k].at -or $at -lt $people[$k].at)) { $people[$k].at = $at }
+        }
+        if (-not $people.Count) { return $null }
+        $said = @(foreach ($r in @($Feed)) {
+            if ($null -eq $r -or "$(Get-PimJobAlertField -Item $r -Name 'failed')".Trim() -in @('true', '1', 'yes')) { continue }
+            $dt = [System.Net.WebUtility]::HtmlDecode("$(Get-PimJobAlertField -Item $r -Name 'detail')"); if ($dt.Contains('[PERSON-NOT-FOUND]')) { $dt.ToLowerInvariant() }
+        }) -join "`n"
+        $due = [System.Collections.Generic.List[string]]::new(); $waits = 0
+        foreach ($p in $people.Values) {
+            if (Test-PimWithinConvergenceGrace -Since $p.at -NowUtc $NowUtc) { $waits++; continue }   # no time to read = due
+            $t = "$($p.name) (not found since $(if ($null -ne $p.at) { $p.at.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' UTC' } else { 'an unknown time' }))"; $tl = $t.ToLowerInvariant()
+            if (-not ($said.Contains(": $tl") -or $said.Contains("; $tl"))) { $due.Add($t) }
+        }
+    } catch { Write-Verbose "[alert] the people without an account were not read: $($_.Exception.Message)"; return $null }
+    if (-not $due.Count) { return @{ due = @(); waits = $waits; alert = $null; mail = $null } }
+    $now = @($due.ToArray() | Select-Object -First 40)   # the rest are mailed by the next run
+    $one = ($now.Count -eq 1)
+    $title = $(if ($one) { 'A person with access in PIM Manager has no account in Microsoft Entra ID' } else { "$($now.Count) people with access in PIM Manager have no account in Microsoft Entra ID" })
+    $text = "[PERSON-NOT-FOUND] Microsoft Entra ID has no account for: $($now -join '; ')."
+    $mail = [pscustomobject]@{
+        title = $title; detailHtml = [System.Net.WebUtility]::HtmlEncode($text); skip = $false; who = 'Customer'; status = 'Warning'
+        headline = "PIM Manager cannot give $(if ($one) { 'this person' } else { 'these people' }) the access assigned to them, because Microsoft Entra ID has no account with that name: it was deleted, got a new sign-in name, or is misspelled in the row. Everything else is applied."
+        problem = $title
+        todo = 'Remove the assignments of the person in PIM Manager, or restore the account in Microsoft Entra ID'
+        actionHtml = 'If the person has left, open <b>Advanced View (grid)</b>, remove the assignments of that person and commit. If the person should keep the access, restore the account in the Entra admin center (possible for 30 days after it was deleted), or correct the name in the row. You get one mail per person, also if it lasts. It turns OK by itself on the next run.'
+    }
+    return @{ due = $due.ToArray(); waits = $waits; alert = [pscustomobject]@{ fire = $true; event = 'engine-failure'; title = $title; detail = $text; reason = '' }; mail = $mail }
+}
+
+function New-PimSharedLockCreate {
+    <# Makes a machine-wide lock that every service account of this server may take. On Windows its access list says so: signed-in accounts may
+       take and release it, nothing more; the account that makes it owns it. #>
+    param([Parameter(Mandatory)][string]$Name)
+    if ("$([Environment]::OSVersion.Platform)" -ne 'Win32NT') { return (New-Object System.Threading.Mutex($false, $Name)) }
+    $sec = New-Object System.Security.AccessControl.MutexSecurity
+    $sec.SetSecurityDescriptorSddlForm("D:(A;;0x100001;;;AU)(A;;0x1F0001;;;$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value))")   # 0x100001 = wait for it + release it
+    $isNew = $false
+    if ('System.Threading.MutexAcl' -as [type]) { return ([System.Threading.MutexAcl]::Create($false, $Name, [ref]$isNew, $sec)) }   # PowerShell 7
+    return (New-Object System.Threading.Mutex($false, $Name, [ref]$isNew, $sec))                                                     # Windows PowerShell 5.1
+}
+
+function Get-PimSharedLock {
+    <# The machine-wide lock -Name, for jobs that run as different service accounts on one server: opened when it is there, made when it is not.
+       $null = it cannot be had; the caller goes on without it. -Open / -Create: test seams. #>
+    param([Parameter(Mandatory)][string]$Name,
+          [scriptblock]$Open = { param($n) [System.Threading.Mutex]::OpenExisting($n) }, [scriptblock]$Create = { param($n) New-PimSharedLockCreate -Name $n })
+    foreach ($try in 1..2) {   # twice: another job may make it between the two steps
+        try { return (& $Open $Name) } catch { Write-Verbose "lock ${Name}: not opened ($($_.Exception.Message))" }
+        try { return (& $Create $Name) } catch { Write-Verbose "lock ${Name}: not made ($($_.Exception.Message))" }
+    }
+    return $null
+}
+
 function Invoke-PimJobRunAlert {
     <#
       Called from Write-PimJobRunRecord for every finished run. Returns the sender
@@ -468,6 +602,7 @@ function Invoke-PimJobRunAlert {
           # Get-PimRunningVersion) and Invardia's environment id (default pim.Settings 'InvardiaEnvironmentId').
           [scriptblock]$UplinkFlush, [string]$RunningVersion = '', [AllowNull()][string]$PortalEnvironmentId = $null)
 
+    $groupLock = $null; $groupOwned = $false
     try {
         $d = Get-PimJobFailureAlert -Run $Run
         if (-not $d.fire) { return 'none' }
@@ -503,7 +638,32 @@ function Invoke-PimJobRunAlert {
             return 'quiet'
         }
 
-        $mail = Get-PimJobAlertMailParts -Alert $d -Run $Run
+        # one mail per hybrid worker that cannot work in AD: its jobs are named together, and the others stay quiet
+        $mailRun = $Run
+        $group = Get-PimAlertGroupOfRun -Run $Run
+        if ($group) {
+            # its jobs run side by side in their own processes: one at a time asks "mailed already?" and mails
+            # (they run as two service accounts, so the lock is one both may take)
+            $groupLock = Get-PimSharedLock -Name 'Global\PimHybridWorkerAlert'
+            if ($groupLock) { try { $groupOwned = $groupLock.WaitOne([TimeSpan]::FromSeconds(120)) } catch [System.Threading.AbandonedMutexException] { $groupOwned = $true } }
+            $state = Get-PimAlertGroupMailState -Group $group -DebounceMinutes $DebounceMinutes
+            if ($state -eq 'mailed') {
+                Write-Host ("[alert] '{0}': the mail about this hybrid worker already went out -- not mailed again" -f (Get-PimJobAlertField -Item $Run -Name 'name')) -ForegroundColor DarkGray
+                return 'grouped'
+            }
+            if ($state -eq 'new') { $DebounceMinutes = 0 }   # decided here: the same words after a recovery are a new failure
+            $mailRun = [pscustomobject]@{ name = ($group.jobs -join ', '); type = ''; scope = ''; status = 'failed'; trigger = (Get-PimJobAlertField -Item $Run -Name 'trigger'); detail = (Get-PimJobAlertField -Item $Run -Name 'detail') }
+            $d = Get-PimJobFailureAlert -Run $mailRun
+        }
+
+        # PERSON-NOT-FOUND-1: one mail per person without an account, whichever job sees it first
+        $person = Get-PimPersonNotFoundAlert -Run $Run
+        if ($person -and -not $person.due.Count) {
+            Write-Host ("[alert] '{0}': nobody new without an account in Microsoft Entra ID -- not mailed{1}" -f (Get-PimJobAlertField -Item $Run -Name 'name'), $(if ($person.waits) { " ($($person.waits) not found for less than $(Get-PimConvergenceGraceMinutes) minutes)" } else { '' })) -ForegroundColor DarkGray
+            return 'grouped'
+        }
+        if ($person) { $d = $person.alert; $mail = $person.mail; $causes = @($causes | Where-Object { "$($_.class)" -eq 'PERSON-NOT-FOUND' }) }
+        else { $mail = Get-PimJobAlertMailParts -Alert $d -Run $mailRun }
         if ($mail.skip) { return 'none' }
         # rule 2: each cause's code + the catalogue's sentence + the environment's page at Invardia
         if ($causes.Count) { $mail = Add-PimJobAlertCodes -Mail $mail -Causes $causes -PortalLink (Get-PimJobAlertPortalLink -EnvironmentId $PortalEnvironmentId) }
@@ -532,7 +692,7 @@ function Invoke-PimJobRunAlert {
         # get here. An alerting fault must not take the tick down or lose history.
         Write-Warning ("job-failure alert could not be raised: {0}" -f $_.Exception.Message)
         return 'none'
-    }
+    } finally { if ($groupLock) { if ($groupOwned) { try { $groupLock.ReleaseMutex() } catch { Write-Verbose 'the alert lock was already free' } }; $groupLock.Dispose() } }
 }
 
 function Get-PimJobAlertingConfig {
@@ -547,7 +707,7 @@ function Get-PimJobAlertingConfig {
 
     # 'coverage' (REQ-I + REQ-U): NEW gaps / orphans / unmanaged privileged groups found by the 'coverage' job.
     # §79.1: 'target-missing' -- delegation targets (Azure scopes / roles, Entra roles) that no longer exist ('target-check' job).
-    $catalog = @('engine-failure','drift','expiring-access','break-glass','coverage','target-missing','pending-uncommitted','customer-ca-cert','sign-in-proof')   # 'customer-ca-cert': CUSTOMER-TRUST-LAYER-1 ('trust-check' job)
+    $catalog = @('engine-failure','drift','expiring-access','break-glass','coverage','target-missing','pending-uncommitted','customer-ca-cert','sign-in-proof','database-job')   # 'customer-ca-cert': CUSTOMER-TRUST-LAYER-1 ('trust-check' job)
     # 'pending-uncommitted': §79.2 ('data-quality' removed, PIM 100.151)
     $events = @{}
     foreach ($e in $catalog) { $events[$e] = $true }
@@ -684,7 +844,8 @@ function Send-PimJobAlertViaNotify {
     if ($cs -and (Get-Command New-PimAlertRecord -ErrorAction SilentlyContinue) -and
                  (Get-Command Write-PimAlertFeedSql -ErrorAction SilentlyContinue)) {
         try {
-            $result = [ordered]@{ event = $Event; fired = $true; sent = $sent; recipients = @($cfg.recipients); reason = "$lastReason" }
+            # 'failed' (nothing delivered, a real fault, not a hold): the debounce skips it, so the next run tries again.
+            $result = [ordered]@{ event = $Event; fired = $true; sent = $sent; recipients = @($alertRcpts); reason = "$lastReason"; failed = ($sent -eq 0 -and $failedN -gt 0) }   # R6-06: after their Notifications
             $rec = New-PimAlertRecord -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -SendResult $result -Instance 'scheduler'
             [void](Write-PimAlertFeedSql -ConnectionString $cs -Record $rec)
         } catch {

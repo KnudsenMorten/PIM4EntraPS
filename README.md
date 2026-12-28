@@ -101,7 +101,7 @@ activation duration, approval, MFA and justification in plain words.
 
 ![Policy templates and the delegations that use them](docs/img/features/policy-templates-1.png)
 
-### Every change is reviewed, braked and logged
+### Changes are reviewed, braked and logged
 
 Nothing reaches the tenant until it is committed. **Pending changes** shows every staged change with a keyed diff. The
 **safety brake** holds oversized runs and policy changes for a SuperAdmin. The **audit trail** records who changed

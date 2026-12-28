@@ -104,8 +104,27 @@ function Test-PimCtAbsentError {
     param([AllowEmptyString()][string]$Message)
     $m = "$Message"
     if ($m -match '(?i)SubscriptionNotFound|ResourceGroupNotFound|InvalidSubscription|AuthorizationFailed|Forbidden|\b403\b|\b429\b|throttl') { return $false }
-    if ($m -match 'SecretNotFound|ResourceNotFound') { return $true }
+    if ($m -match '\b(SecretNotFound|ResourceNotFound)\b') { return $true }   # a whole word: ParentResourceNotFound = what it lives in is gone
     return [bool]($m -match '\b404\b' -and $m -notmatch '(?i)[a-z]+NotFound|subscription|resource group')
+}
+
+function Get-PimCtSecretReadState {
+    <#
+      PURE. CUSTOMER-TRUST-LAYER-1 point 15: what a FAILED read of the customer CA secret means, decided by the shared helper
+      (Get-CustomerTrustReadState): 'absent' only when the secret itself is gone; a vault that is gone or cannot be found, a wrong
+      subscription / resource group, a refusal or no answer = 'unreadable', and nothing is taken off.
+      -Message: "GET <path> -> HTTP <status> : <code> -- <text>" (Invoke-PimArm). The path in front names the secret, so only the
+      part after it is judged.
+    #>
+    param([Parameter(Mandatory)][string]$SecretPath, [AllowEmptyString()][string]$Message = '')
+    $m = "$Message" -replace '^(?i)(GET|PUT|POST|PATCH|DELETE)\s+\S+\s+->\s+', ''
+    $status = 0; if ($m -match '(?i)\bHTTP\s+(\d{3})\b') { $status = [int]$Matches[1] } elseif ($m -match '\b(40[0-9]|429|50[0-9])\b') { $status = [int]$Matches[1] }
+    $text = ($m -replace '^(?i).*?\bHTTP\s+\d{3}\b\s*:?\s*', '').Trim()
+    $codes = @([regex]::Matches($text, '\b[A-Z][A-Za-z]*(?:NotFound|Failed|Disabled|Forbidden)\b|\bForbidden\b') | ForEach-Object { $_.Value })
+    $body = $null
+    if ($codes.Count) { foreach ($c in @($codes[($codes.Count - 1)..0])) { $e = @{ code = $c; message = $text }; if ($null -ne $body) { $e['innererror'] = $body }; $body = $e }; $body = @{ error = $body } }
+    elseif ($text) { $body = @{ error = @{ message = $text } } }
+    return (Get-CustomerTrustReadState -StatusCode $status -Uri "https://management.azure.com$(($SecretPath -split '\?')[0])" -Body $body)
 }
 
 function Get-PimCtList {
@@ -146,7 +165,8 @@ function Get-PimCtVaultChoice {
     param([AllowEmptyCollection()][object[]]$Vaults = @(), [AllowEmptyString()][string]$VaultName = '', [switch]$ByMarks,
           [AllowEmptyCollection()][string[]]$LayerHosts = @())
     $vs = @($Vaults | Where-Object { $null -ne $_ })
-    $out = @{ ok = $false; name = ''; id = ''; uri = ''; reason = '' }
+    # missing (CUSTOMER-TRUST-LAYER-1 point 15) = the vault itself is not there: the caller reports the layer as not readable, never as off
+    $out = @{ ok = $false; name = ''; id = ''; uri = ''; reason = ''; missing = $false }
     $pick = $null
     if ($ByMarks -and -not "$VaultName".Trim() -and $vs.Count) {
         if (-not (Get-Command Test-PimKeyVaultMadeByPim -ErrorAction SilentlyContinue)) { $out.reason = 'the check of PIM Manager''s own mark on a key vault is not loaded (PIM-KeyVaultPrivate.ps1) -- no vault is chosen'; return $out }
@@ -162,9 +182,18 @@ function Get-PimCtVaultChoice {
     }
     if ("$VaultName".Trim()) {
         $pick = @($vs | Where-Object { "$(Get-PimCtField $_ 'name')" -ieq "$VaultName".Trim() })[0]
-        if (-not $pick) { $out.reason = "key vault '$VaultName' is not in the install's resource group -- only the install's own vault is used"; return $out }
-    } elseif ($vs.Count -eq 1) { $pick = $vs[0] }
-    elseif (-not $vs.Count) { $out.reason = 'the install''s resource group has no key vault'; return $out }
+        if (-not $pick) { $out.missing = $true; $out.reason = "key vault '$VaultName' is not in the install's resource group -- only the install's own vault is used"; return $out }
+    } elseif ($vs.Count -eq 1) {
+        $pick = $vs[0]
+        if ($ByMarks) {
+            # the one vault that is left is not the one the layer is read from: that one is gone, and a secret not found HERE says nothing
+            $oUri = "$(Get-PimCtField (Get-PimCtField $pick 'properties') 'vaultUri')".Trim(); if (-not $oUri) { $oUri = "https://$("$(Get-PimCtField $pick 'name')".ToLowerInvariant()).vault.azure.net/" }
+            $oHost = "$(([uri]$oUri).Host)".ToLowerInvariant()
+            $gone = @(@($LayerHosts) | Where-Object { "$_".Trim() -and "$_".Trim().ToLowerInvariant() -ne $oHost } | Select-Object -Unique)
+            if ($gone.Count) { $out.missing = $true; $out.reason = "the customer CA layer is read from $($gone -join ', '), which is not in the install's resource group -- name the vault with PIM_KeyVaultName; nothing is changed"; return $out }
+        }
+    }
+    elseif (-not $vs.Count) { $out.missing = $true; $out.reason = 'the install''s resource group has no key vault'; return $out }
     else { $out.reason = "the install's resource group has $($vs.Count) key vaults -- name the install's own one with -KeyVaultName"; return $out }
     $pp = Get-PimCtField $pick 'properties'
     $out.name = "$(Get-PimCtField $pick 'name')".ToLowerInvariant(); $out.id = "$(Get-PimCtField $pick 'id')"
@@ -649,7 +678,7 @@ function Set-PimCtRemovedMarker {
 function Get-PimCtSecretPresence {
     <#
       The UPDATER's read of the secret: @{ exists; error }. Absent ONLY when the secret itself is not
-      there (Test-PimCtAbsentError); any other error = exists $true + the error -- the caller then strips NOTHING and records
+      there (Get-PimCtSecretReadState; a missing vault is an error, never "no certificate"); any other error = exists $true + the error -- the caller then strips NOTHING and records
       the fact UNREADABLE with the reason.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId)
@@ -664,8 +693,11 @@ function Get-PimCtSecretState {
       same way: Get-CustomerTrustReadState 'disabled'). Only the flag is looked at -- never the value.
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$VaultId)
-    $r = Invoke-PimCtGet -Seam $Arm -Path "$VaultId/secrets/$(Get-PimCustomerTrustSecretName)?api-version=$((Get-PimCtApi).kv)"
-    if ($null -eq $r) { return 'absent' }
+    $sp = "$VaultId/secrets/$(Get-PimCustomerTrustSecretName)"
+    $r = $null
+    try { $r = & $Arm 'GET' "$sp`?api-version=$((Get-PimCtApi).kv)" $null }
+    catch { if ((Get-PimCtSecretReadState -SecretPath $sp -Message "$($_.Exception.Message)").State -eq 'absent') { return 'absent' }; throw }
+    if ($null -eq $r) { throw 'the read of the customer CA secret gave no answer' }   # never read as "not there"
     $en = Get-PimCtField (Get-PimCtField (Get-PimCtField $r 'properties') 'attributes') 'enabled'
     if ($null -ne $en -and "$en" -eq 'False') { return 'disabled' }
     return 'enabled'
@@ -1049,11 +1081,10 @@ function Sync-PimCustomerTrustValueRoute {
     #>
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][hashtable]$Install, [Parameter(Mandatory)][bool]$SecretExists,
           [AllowEmptyString()][string]$Pem = '', [AllowEmptyString()][string]$VaultName = '', [AllowEmptyString()][string]$ReadError = '', [scriptblock]$Sleep,
-          # the install vault's id -- when the secret was deleted outside setup, PIM's own one-secret read rights go too
+          # the install vault's id -- when the secret was deleted outside setup, it is said that PIM's own read rights on it stay
           [AllowEmptyString()][string]$VaultId = '')
     $out = @{ lines = (New-Object System.Collections.Generic.List[string]); mounted = (New-Object System.Collections.Generic.List[string]); unreadable = $false
-              removedOutside = (New-Object System.Collections.Generic.List[string]); rightsRemoved = $false }
-    $pimPids = New-Object System.Collections.Generic.List[string]
+              removedOutside = (New-Object System.Collections.Generic.List[string]) }
     $K = Get-CustomerTrustConstant
     if ($SecretExists -and -not "$Pem".Trim()) {
         $out.unreadable = $true
@@ -1066,7 +1097,6 @@ function Sync-PimCustomerTrustValueRoute {
             if (-not $idn.role) { continue }   # not PIM's: never touched
             if ($SecretExists -and @(Get-PimCtValueRouteRoles) -notcontains $idn.role) { continue }
             $row = [pscustomobject]@{ kind = $pair[0]; name = "$(Get-PimCtField $a 'name')"; id = "$(Get-PimCtField $a 'id')"; role = $idn.role; identityName = $idn.name; identityId = $idn.id; principalId = $idn.principalId; state = ''; reason = '' }
-            if ("$($idn.principalId)".Trim()) { $pimPids.Add("$($idn.principalId)".Trim()) }
             try {
                 if ($SecretExists) {
                     if (-not "$VaultName".Trim()) { $out.lines.Add("customer CA layer: $($row.name) not checked -- no install vault"); continue }
@@ -1085,13 +1115,10 @@ function Sync-PimCustomerTrustValueRoute {
             } catch { $out.lines.Add("customer CA layer: $($row.name) not checked -- $((("$($_.Exception.Message)") -split "`n")[0])") }
         }
     }
-    # deleted outside setup = PIM's OWN one-secret read rights are removed too
-    # (Remove-PimCtItemReads: PIM principals only, read back), so a secret re-created by hand never silently gets them back
+    # ORDER-ONLY-ADD (owner 2026-12-27, "no more removing of permissions as a start, only add"): PIM's read right on the deleted secret STAYS and is
+    # only said. SUPERSEDED: "deleted outside setup = PIM's own one-secret read rights are removed too". A person's -Remove still takes them.
     if ($out.removedOutside.Count -and "$VaultId".Trim()) {
-        $ir = $null
-        try { $ir = Remove-PimCtItemReads -Arm $Arm -VaultId $VaultId -PrincipalIds @($pimPids | Sort-Object -Unique) } catch { $ir = @{ ok = $false; detail = "the read rights could not be removed: $((("$($_.Exception.Message)") -split "`n")[0])" } }
-        $out.rightsRemoved = [bool]$ir.ok
-        $out.lines.Add("customer CA layer: PIM's read rights on the deleted secret $(if ($ir.ok) { 'removed' } else { 'NOT removed' }) -- $($ir.detail)")
+        $out.lines.Add("customer CA layer: PIM's read rights on the deleted secret stay as they are (PIM takes no right away by itself)")
     }
     return $out
 }

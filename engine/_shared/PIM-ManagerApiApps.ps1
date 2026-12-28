@@ -4,10 +4,11 @@
 
   🔒 THE OWNER, binding (2026-11-01): "dont expose ways a hacker can gain access to customer". This IS a new way in, so
   everything here is DENY BY DEFAULT:
-    * OFF until a SuperAdmin lists an application (its Entra app id) in Manager Settings with a role, and a SECOND
-      SuperAdmin approves that change (the break-glass maker/checker shape: one request open at a time, a different
-      SuperAdmin approves -- or the maker when ApprovalSelfApprove is on -- 72 h expiry, compare-and-set, every step
-      audited). No list = no application is accepted, before any token is even looked at.
+    * OFF until a SuperAdmin lists an application (its Entra app id) in Manager Settings with a role. With the setting
+      SecondPersonApproval ON another SuperAdmin approves that change; OFF (the default) one SuperAdmin saves it and every
+      SuperAdmin gets a mail (PIM-SecondPerson.ps1). The break-glass shape: one request open at a time, 72 h expiry,
+      compare-and-set, every step audited. No list = no application is accepted, before any token is even looked at.
+      An application can never add, change or approve an entry of this list.
     * An application may hold Reader or Admin. NEVER SuperAdmin -- refused when the list is written and capped again
       when the role is read.
     * The token is verified IN THIS PROCESS: signature against the tenant's keys, issuer = this Manager's own tenant,
@@ -59,7 +60,8 @@ function Get-PimManagerAppSupportSettableList {
       session, ticket + reason, audited + mailed. Every other setting is refused, even when signed. Code, never a setting.
         AdminDomain               any verified domain of this tenant, or '' (the tenant's default domain)
         PendingSecondApprover     tightening only: off -> sensitive -> all (never back)
-        ApprovalSelfApprove       OFF only
+        ApprovalSelfApprove       OFF only: "a person may approve their own" goes off, so the second person goes ON
+                                  (SecondPersonApproval is written with it; support can never switch the second person off)
         GuardReleaseSecondPerson  ON only
         DiscoveryAutoCreate       OFF only (every type back to 'flag')
         DemoMode                  OFF only
@@ -81,7 +83,9 @@ function Get-PimManagerAppSupportNeverSettable {
     return @('InvardiaConnect', 'SupportFixMode', 'ManagerApiApps', 'ManagerApiAppsChange', 'ManagerAccess', 'Scenario', 'BreakGlassAccounts', 'Approvers',
              'Departments', 'DepartmentOwnersGetReader', 'FeatureGates', 'HybridAd', 'RfaSettings', 'Edition', 'License', 'SmtpRelayPassword', 'SupportConsentState', 'SupportChangeNonces', 'SupportChangeHeld',
              # who is told: an alert, a mail or a job that support could switch off or send elsewhere
-             'Alerting', 'EmailControls', 'MailNotifications', 'MailTemplates', 'MailboxSetup', 'PendingReminders', 'JobSchedule', 'DriftAlertCadence', 'BreakGlassAccountsChange')
+             'Alerting', 'EmailControls', 'MailNotifications', 'MailTemplates', 'MailboxSetup', 'PendingReminders', 'JobSchedule', 'DriftAlertCadence', 'BreakGlassAccountsChange',
+             # the second person: support switches it on through ApprovalSelfApprove = off, and never off
+             'SecondPersonApproval', 'SecondPersonApprovalChange')
 }
 
 function Test-PimManagerAppSupportSettable {
@@ -264,6 +268,8 @@ function ConvertTo-PimManagerApiAppChangeRecord {
     $r.checker = "$(& $g 'checker')"; $r.decidedUtc = ConvertTo-PimManagerApiAppUtcText (& $g 'decidedUtc')
     $r.closedBy = "$(& $g 'closedBy')"; $r.closedUtc = ConvertTo-PimManagerApiAppUtcText (& $g 'closedUtc'); $r.closeNote = "$(& $g 'closeNote')"
     $r.selfApproved = [bool](& $g 'selfApproved')
+    # the mail to every SuperAdmin about an applied change: its queue entry, or why none was queued
+    $r.noticeId = "$(& $g 'noticeId')".Trim(); $r.noticeNote = "$(& $g 'noticeNote')".Trim()
     return $r
 }
 
@@ -304,7 +310,7 @@ function Resolve-PimManagerApiAppChangeCreate {
             return (& $out $false 'open-request' ("a change to the API applications is already waiting (raised by {0}, expires {1}) -- it must be approved, rejected or cancelled first" -f $ex.maker, $ex.expiresUtc) $ex $null)
         }
         if ($ex.status -eq 'pending') {
-            $ex.status = 'expired'; $ex.closedUtc = $NowUtc.ToUniversalTime().ToString('o'); $ex.closeNote = 'expired before a second SuperAdmin approved it'
+            $ex.status = 'expired'; $ex.closedUtc = $NowUtc.ToUniversalTime().ToString('o'); $ex.closeNote = 'expired before it was approved'
             $prev = $ex
         }
     }
@@ -320,13 +326,13 @@ function Resolve-PimManagerApiAppChangeCreate {
         createdUtc = $now.ToString('o'); expiresUtc = $now.AddHours($TtlHours).ToString('o')
         checker = ''; decidedUtc = ''; closedBy = ''; closedUtc = ''; closeNote = ''; selfApproved = $false
     }
-    return (& $out $true 'created' ("request raised -- a second SuperAdmin must approve it before it applies (expires {0})" -f $req.expiresUtc) (ConvertTo-PimManagerApiAppChangeRecord -Value $req) $prev)
+    return (& $out $true 'created' ("request raised -- it applies when it is approved (expires {0})" -f $req.expiresUtc) (ConvertTo-PimManagerApiAppChangeRecord -Value $req) $prev)
 }
 
 function Resolve-PimManagerApiAppChangeDecision {
     <#
       PURE checker decision. -Decision approve | reject | cancel -> @{ ok; code; reason; request }.
-        approve: a SuperAdmin who is NOT the maker (the maker only with -AllowSelfApprove = ApprovalSelfApprove ON); the saved
+        approve: a SuperAdmin who is NOT the maker (the maker only with -AllowSelfApprove = no second person is needed); the saved
                  list must still hash to the request's snapshot, else the request closes as 'stale'.
         reject : a SuperAdmin who is not the maker.   cancel: the maker only.
       Role checks are the caller's; this decides identity and state.
@@ -341,7 +347,7 @@ function Resolve-PimManagerApiAppChangeDecision {
     if ($r.status -ne 'pending') { return (& $o $false 'not-pending' ("the request is already {0}" -f $r.status) $r) }
     $now = $NowUtc.ToUniversalTime()
     if (-not (Test-PimManagerApiAppChangeOpen -Request $r -NowUtc $now)) {
-        $r.status = 'expired'; $r.closedUtc = $now.ToString('o'); $r.closeNote = 'expired before a second SuperAdmin approved it'
+        $r.status = 'expired'; $r.closedUtc = $now.ToString('o'); $r.closeNote = 'expired before it was approved'
         return (& $o $false 'expired' 'the request expired -- raise a new one' $r)
     }
     $isMaker = ("$Actor".Trim().ToLowerInvariant() -eq "$($r.maker)".Trim().ToLowerInvariant())
@@ -408,7 +414,10 @@ function Resolve-PimManagerAppBearer {
     if ("$ExpectedTenantId".Trim() -and "$($p.tid)".Trim().ToLowerInvariant() -ne "$ExpectedTenantId".Trim().ToLowerInvariant()) { return (& $no 401 'the token is from another tenant' $app) }
     $roles = @(@($p.roles) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     if ($roles -notcontains $RequiredRole) { return (& $no 403 'the token does not carry the PIM Manager API application role' $app) }
-    return @{ ok = $true; status = 200; appId = $app; reason = 'application token verified' }
+    # SECURITY-BASELINE-1: a nonce claim -- a warning, or 403, as the one literal in PIM-TokenValidation.ps1 says
+    $nc = Test-PimAppTokenNonce -Payload $p
+    if (-not $nc.ok) { return (& $no 403 $nc.warning $app) }
+    return @{ ok = $true; status = 200; appId = $app; reason = 'application token verified'; warning = "$($nc.warning)" }
 }
 
 # ---- what an application may call (ALLOW-LIST, deny by default) --------------------------------------------------------
@@ -486,7 +495,7 @@ function Get-PimManagerAppTierMap {
         (& $e 'POST'   '^/api/diff/[\w\.-]+$'                      'entity' 'page'   '' 'the page preview of a commit')
         # ===== TIER 3: person only (security controls) -- the reasons are the owner's 2026-11-16 list + the 12.31 refinements =====
         (& $e 'PUT'    '^/api/settings/api-applications$'          3 'security' '' 'API-application enrolment: which applications may use the API (the listed-applications store)')
-        (& $e 'ANY'    '^/api/settings/api-applications/request(?:/[\w\.-]+)?$' 3 'security' '' 'API-application enrolment requests and decisions (a second SuperAdmin)')
+        (& $e 'ANY'    '^/api/settings/api-applications/request(?:/[\w\.-]+)?$' 3 'security' '' 'API-application enrolment requests and decisions')
         (& $e 'PUT'    '^/api/settings/breakglass-accounts$'       3 'security' '' 'break-glass accounts')
         (& $e 'POST'   '^/api/signed-requests/mode$'               3 'security' '' 'signed requests: the request-signing mode (off / observe / enforce) -- SuperAdmin only')
         (& $e 'ANY'    '^/api/settings/breakglass-accounts/request(?:/[\w\.-]+)?$' 3 'security' '' 'break-glass change requests and decisions')
@@ -495,6 +504,8 @@ function Get-PimManagerAppTierMap {
         (& $e 'PUT'    '^/api/settings/approvers$'                 3 'security' '' 'approvers (who approves)')
         (& $e 'POST'   '^/api/settings/approvers/import$'          3 'security' '' 'approvers import (who approves)')
         (& $e 'PUT'    '^/api/settings/approval-self-approve$'     3 'security' '' 'second-person rule: may a maker approve their own request')
+        (& $e 'PUT'    '^/api/settings/second-person$'             3 'security' '' 'second-person rule: does an approval need another person')
+        (& $e 'ANY'    '^/api/settings/second-person/request(?:/[\w\.-]+)?$' 3 'security' '' 'second-person rule: the request to switch it off, and its decision')
         (& $e 'PUT'    '^/api/settings/pending-second-approver$'   3 'security' '' 'second-person rule: a second administrator commits staged changes')
         (& $e 'PUT'    '^/api/settings/guard-release-second-person$' 3 'security' '' 'second-person rule: releasing a guard')
         (& $e 'PUT'    '^/api/settings/invardia-connect$'          3 'security' '' 'the support connection (who from outside may act)')
@@ -616,6 +627,7 @@ function Get-PimManagerAppPersonOnlySettings {
     return [ordered]@{
         ManagerAccess = 'who signs in to the Manager and with which role'; ManagerApiApps = 'API-application enrolment'; ManagerApiAppsChange = 'API-application enrolment'
         BreakGlassAccounts = 'break-glass accounts'; Edition = 'edition'; License = 'licence'; Approvers = 'who approves'
+        SecondPersonApproval = 'second-person rule'; SecondPersonApprovalChange = 'second-person rule'
         ApprovalSelfApprove = 'second-person rule'; PendingSecondApprover = 'second-person rule'; GuardReleaseSecondPerson = 'second-person rule'
         DepartmentOwnersGetReader = 'department owners sign in'; Departments = 'department owners approve and act'; DemoMode = 'a guest group signs in'
         FeatureGates = 'holds the second-approver switch'; DiscoveryAutoCreate = 'creates group definitions without a person'
@@ -920,7 +932,7 @@ function Get-PimManagerAppImportRefusal {
 function Get-PimManagerAppExportReadOnlyNames {
     # PURE. The settings an application export shows READ-ONLY beside the copyable sections (what a person sees in Settings).
     return @('EnvironmentName', 'NumberFormatDefault', 'CompanyName', 'SupportEmail', 'PendingReminders', 'ActivatorTargets', 'MailNotifications', 'ManagementReport', 'DriftAlertCadence',
-             'AuditRetentionMonths', 'ConfigBackupRetentionDays', 'ApprovalSelfApprove', 'PendingSecondApprover', 'GuardReleaseSecondPerson', 'DepartmentOwnersGetReader',
+             'AuditRetentionMonths', 'ConfigBackupRetentionDays', 'SecondPersonApproval', 'ApprovalSelfApprove', 'PendingSecondApprover', 'GuardReleaseSecondPerson', 'DepartmentOwnersGetReader',
              'AutoExtendPolicy', 'Scenario', 'Edition', 'DemoMode')
 }
 
@@ -1869,13 +1881,13 @@ function Resolve-PimManagerAppRequest {
         4. the token's application is on the list -> else 403;
         5. the route is on the allow-list for the application's role -> else 403.
       -> @{ handled; ok; status; appId; name; role; path (the page route, /api/...); reason; audit (= a verified application
-         was involved, so the outcome belongs in the audit trail) }.
+         was involved, so the outcome belongs in the audit trail); warning (accepted, but the token carries a nonce claim) }.
     #>
     param([string]$Method = '', [string]$Path = '', [string]$Authorization = '', [AllowNull()][object]$Apps, [AllowNull()][object]$Jwks,
           [string[]]$ExpectedIssuers = @(), [string[]]$ExpectedAudiences = @(), [datetime]$NowUtc = ([datetime]::UtcNow),
           [string]$ExpectedTenantId = '', [switch]$RequireIdtyp)
     $pre = Get-PimManagerApiAppPrefix
-    $res = { param($h, $ok, $s, $why, $a = '', $n = '', $r = '', $p = '', $au = $false, $set = $false, $kind = '', $tier = 0) [pscustomobject]@{ handled = $h; ok = $ok; status = $s; appId = $a; name = $n; role = $r; path = $p; reason = $why; audit = [bool]$au; settings = [bool]$set; kind = "$kind"; tier = [int]$tier } }
+    $res = { param($h, $ok, $s, $why, $a = '', $n = '', $r = '', $p = '', $au = $false, $set = $false, $kind = '', $tier = 0, $warn = '') [pscustomobject]@{ handled = $h; ok = $ok; status = $s; appId = $a; name = $n; role = $r; path = $p; reason = $why; audit = [bool]$au; settings = [bool]$set; kind = "$kind"; tier = [int]$tier; warning = "$warn" } }
     $raw = "$Path"
     if (-not ($raw -eq $pre -or $raw.StartsWith("$pre/", [System.StringComparison]::Ordinal))) { return (& $res $false $false 0 'not an application route') }
     $rest = $raw.Substring($pre.Length)
@@ -1888,7 +1900,7 @@ function Resolve-PimManagerAppRequest {
     if (-not $hit) { return (& $res $true $false 403 'the application is not on the list of allowed applications' "$($b.appId)" '' '' $page $true) }
     $rt = Test-PimManagerAppRouteAllowed -Method $Method -Path $page -Role "$($hit.role)"
     if (-not $rt.allowed) { return (& $res $true $false 403 "$($rt.reason)" "$($hit.appId)" "$($hit.name)" "$($hit.role)" $page $true) }
-    return (& $res $true $true 200 'allowed' "$($hit.appId)" "$($hit.name)" "$($hit.role)" $page $true ([bool]$rt.settings) "$($rt.kind)" ([int]$rt.tier))
+    return (& $res $true $true 200 'allowed' "$($hit.appId)" "$($hit.name)" "$($hit.role)" $page $true ([bool]$rt.settings) "$($rt.kind)" ([int]$rt.tier) "$($b.warning)")
 }
 
 # ---- store adapter (compare-and-set over pim.Settings) -----------------------------------------------------------------
@@ -1920,6 +1932,15 @@ function Save-PimManagerApiAppChange {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][object]$Request, [AllowNull()][string]$ExpectedRaw)
     $n = Set-PimSqlSettingIfUnchanged -ConnectionString $ConnectionString -Name (Get-PimManagerApiAppChangeSettingName) -NewValueJson (ConvertTo-PimManagerApiAppChangeJson -Request $Request) -ExpectedValueJson $ExpectedRaw
     return ([int]$n -eq 1)
+}
+
+function Set-PimManagerApiAppChangeNotice {
+    # The same note as Set-PimBreakGlassChangeNotice, for the list of API applications. $true = noted. THROWS on a store failure.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$RequestId, [string]$NoticeId = '', [string]$NoticeNote = '')
+    $rec = Get-PimManagerApiAppChangeRaw -ConnectionString $ConnectionString
+    if ($null -eq $rec.request -or "$($rec.request.id)" -ne "$RequestId" -or "$($rec.request.status)" -ne 'applied') { return $false }
+    $rec.request.noticeId = "$NoticeId".Trim(); $rec.request.noticeNote = "$NoticeNote".Trim()
+    return [bool](Save-PimManagerApiAppChange -ConnectionString $ConnectionString -Request $rec.request -ExpectedRaw $rec.raw)
 }
 
 function New-PimManagerApiAppChangeRequest {

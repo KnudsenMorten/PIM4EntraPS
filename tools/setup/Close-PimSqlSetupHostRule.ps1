@@ -21,7 +21,17 @@
 param(
     [Parameter(Mandatory)][string]$SubscriptionId,
     [Parameter(Mandatory)][string]$ResourceGroup,
-    [Parameter(Mandatory)][string]$SqlServerName
+    [Parameter(Mandatory)][string]$SqlServerName,
+    # SETUP-GAVE-IT-1: the database sign-in for the two audit rows, written before the rule is removed. None given = said, and the
+    # rule is closed all the same. -AuditWriter: TEST seam, param($Row).
+    [string]$TenantId,
+    [string]$SqlDatabase = 'PimPlatform',
+    [string]$ClientId,
+    [string]$CertThumbprint,
+    [switch]$UseSignedInAccount,
+    # an earlier step of the same build wrote the two rows (it then took the build's own identity out of the database's administrators)
+    [switch]$AuditRowsWritten,
+    [scriptblock]$AuditWriter
 )
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
@@ -43,9 +53,19 @@ $exists = Get-PimArmSqlServer -SubscriptionId $subId -ResourceGroup $ResourceGro
 if (-not $exists) { throw "SQL server '$srv' not found in $ResourceGroup (subscription $SubscriptionId)" }
 $ip = & $readRule
 if (-not $ip) { Write-Host "    'AllowSetupHost' is not present -- nothing to close." -ForegroundColor DarkGray; return }
+# SETUP-GAVE-IT-1: only the rule setup wrote on this computer is removed; one that was there before, or that cannot be told apart, stays
+if (-not (Test-PimSetupHostRuleOurs -SubscriptionId $subId -Server $srv -Ip $ip)) {
+    Write-Host "    'AllowSetupHost' ($ip) on $srv was not written by setup on this computer -- it stays. If nobody uses it: Azure portal > SQL servers > $srv > Networking > Firewall rules, delete it." -ForegroundColor Yellow
+    return
+}
 if ($PSCmdlet.ShouldProcess("$srv/AllowSetupHost ($ip)", 'delete firewall rule')) {
+    . (Join-Path $PSScriptRoot '_PimSqlAdminGroup.ps1')
+    $noDb = $(if ($UseSignedInAccount -or ("$ClientId".Trim() -and "$CertThumbprint".Trim())) { '' } else { 'no sign-in for the database was given' })
+    if (-not $AuditRowsWritten) { [void](Write-PimSetupHostRuleAudit -Server $srv -Ip $ip -Actor "setup:$(if ("$ClientId".Trim()) { "$ClientId".Trim() } else { "$($global:PIM_SetupActor)".Trim() })" -NoDatabase $noDb -SqlServerFqdn "$srv.database.windows.net" `
+               -SqlDatabase $SqlDatabase -TenantId $TenantId -SignedIn:$UseSignedInAccount -ClientId $ClientId -CertThumbprint $CertThumbprint -Writer $AuditWriter) }
     [void](Remove-PimArmSqlFirewallRule -SubscriptionId $subId -ResourceGroup $ResourceGroup -Server $srv -Name AllowSetupHost)
     $after = & $readRule
     if ($after) { throw "'AllowSetupHost' ($after) is STILL present on $srv after the delete -- the build host keeps SQL access; remove it by hand." }
+    [void](Set-PimSetupHostRuleNote -SubscriptionId $subId -Server $srv)
     Write-Host "    CLOSED: 'AllowSetupHost' ($ip) removed from $srv (read back). AllowAzureServices / VNet rules untouched." -ForegroundColor Green
 }

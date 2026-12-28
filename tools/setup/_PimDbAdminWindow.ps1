@@ -265,11 +265,14 @@ function Get-PimDbJobIdentityPrincipal {
     return @{ ok = $false; principalId = ''; resourceId = ''; reason = "the identity $cid the database job signs in as is not attached to it" }
 }
 
+# SUPPORT-STEP-ONLY-1: the one check before the database job is started
+if (-not (Get-Command Clear-PimSupportLegacyOwnerOnly -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine/_shared/PIM-SupportLegacyOwner.ps1') }
 function Invoke-PimDeployDbJobRun {
     <#
       ONE execution of an EXISTING database job for the deploy (NO-PERSON-DB-ADMIN D2, decision A): read the job, its identity
       read back as a member of the SQL admin group (Invoke-PimDbInitMembershipBeforeStart, the same gate setup uses -- the JOB
-      identity, never the person), start it with the EMPTY body (ACA-START-OVERRIDE; nothing is written on the job), wait,
+      identity, never the person), start it with the EMPTY body (ACA-START-OVERRIDE; nothing is written on the job,
+      except that a left-over start for the support step alone is taken off first -- SUPPORT-STEP-ONLY-1), wait,
       read the status. The job runs what its own definition says. Never throws.
         -Arm / -Graph : param($Method, $Path, $Body) invokers (New-PimSqlAdminGroupInvokers); -Sleep: param($Seconds)
         -SqlResourceGroupId : /subscriptions/<sub>/resourceGroups/<the SQL server's group>
@@ -294,6 +297,9 @@ function Invoke-PimDeployDbJobRun {
             $gate = Invoke-PimDbInitMembershipBeforeStart -Arm $Arm -Graph $Graph -ResourceGroupId $rgId -SqlServer $SqlServerFqdn -IdentityResourceId $idp.resourceId -IdentityPrincipalId $idp.principalId -Sleep $Sleep
             if (-not $gate.start) { $o.reason = "the database job's identity is not read back in the SQL admin group -- not started: $($gate.reason)"; return [pscustomobject]$o }
         }
+        # SUPPORT-STEP-ONLY-1: a Succeeded of the support step alone must never be read as this run's own
+        $free = Clear-PimSupportLegacyOwnerOnly -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $JobName -WaitSeconds 600 -Sleep $Sleep
+        if (-not $free.free) { $o.reason = "the database job '$JobName' was not started: $($free.reason)"; return [pscustomobject]$o }
         $exec = ''
         foreach ($try in 1, 2) {
             try {

@@ -12,6 +12,10 @@
 #   3. The HEARTBEAT reports the counts only (Get-PimEsbCounts -> FirstAdminSeed.settingSuperAdmins { viaSetting; bound;
 #      unresolved }) and counts a bound one as "a SuperAdmin exists" (BUG-FAS-ENV-1). Never a name, never an object id.
 # Everything is PURE except Invoke-PimEsbUpdaterStep, whose I/O goes through seams (-Arm, -Graph, -GetSetting, -SetSetting).
+# DATA-PIM-001 (framework DATA-IN-SQL-1 point 2a; 3.1.107): a MIGRATION HELPER ONLY. No grant comes from these records any more:
+# the Manager reads pim.AccessGrant alone (by object id + tenant id). The updater's step 0-ag (Invoke-PimAccessGrantMigration,
+# PIM-AccessGrant.ps1) imports the BOUND entries once and uses this file's directory lookup (Get-PimEsbLookupPath /
+# Get-PimEsbMailLookupPath / Resolve-PimEsbAnswer) to bind unbound ManagerAccess entries. Points 2 and 3 above are history.
 
 function Get-PimEsbSettingName { <# PURE. LITERAL. #> return 'EnvSuperAdminBinding' }
 function Get-PimEsbEnvName { <# PURE. LITERAL. The Manager's container setting. #> return 'PIM_SuperAdmins' }
@@ -155,7 +159,13 @@ function Invoke-PimEsbUpdaterStep {
     try {
         $app = & $Arm 'GET' $AppPath $null
         $raws = New-Object System.Collections.Generic.List[string]
-        foreach ($c in @(Get-PimEsbField (Get-PimEsbField (Get-PimEsbField $app 'properties') 'template') 'containers')) {
+        # ACCESS-UPGRADE-GAP-1: a setting that is not KNOWN is not an empty one -- the record is left as it is (it would lose every binding)
+        $cts = @(@(Get-PimEsbField (Get-PimEsbField (Get-PimEsbField $app 'properties') 'template') 'containers') | Where-Object { $_ })
+        if (-not $cts.Count) { & $say 'warn' "the $LabelOne binding was not checked: the Manager app gave no settings"; return $out }
+        if (@($cts | ForEach-Object { @(Get-PimEsbField $_ 'env') } | Where-Object { @($EnvNames) -ccontains "$(Get-PimEsbField $_ 'name')" -and -not "$(Get-PimEsbField $_ 'value')".Trim() -and "$(Get-PimEsbField $_ 'secretRef')".Trim() }).Count) {
+            & $say 'warn' "the $LabelOne binding was not checked: the setting is kept as a secret and cannot be read"; return $out
+        }
+        foreach ($c in $cts) {
             foreach ($e in @(Get-PimEsbField $c 'env')) { if (@($EnvNames) -ccontains "$(Get-PimEsbField $e 'name')") { $raws.Add("$(Get-PimEsbField $e 'value')") } }
         }
         $names = @(ConvertTo-PimEsbNames -Raw (@($raws.ToArray()) -join ';'))

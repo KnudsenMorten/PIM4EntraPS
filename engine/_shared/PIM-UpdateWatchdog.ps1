@@ -28,6 +28,9 @@
 
 #Requires -Version 5.1
 
+# UPDATER-HEAL-1: does the shared image job repair the updater by itself? The one reading for setup, the updater and this watchdog.
+if (-not (Get-Command Get-PimImageJobHealsUpdater -ErrorAction SilentlyContinue)) { $__pimUja = Join-Path $PSScriptRoot '..\..\tools\setup\_PimUpdaterJobAlone.ps1'; if (Test-Path -LiteralPath $__pimUja) { . $__pimUja } }
+
 function ConvertTo-PimUtcOrNull {
     <#
       A timestamp string as UTC, or $null when it is absent or unparseable.
@@ -278,7 +281,100 @@ function Get-PimUpdateWatchdogPlan {
     @{ action   = 'restore'
        reason   = "$failures failure(s)$(if ($streakFailures) { " ($streakFailures from $streakMax consecutive failed 15-minute checks: the updater fails at start)" }) and $since -- restoring the last image that completed an update"
        toImage  = $good
-       failures = $failures }
+       failures = $failures
+       streak   = [int]$streakFailures }
+}
+
+function Get-PimUpdateWatchdogFullUpdateFault {
+    <#
+      PURE. The one case the image job cannot repair: the updater's 15-minute checks work, but the FULL update failed at least twice and has not
+      succeeded inside the window. -Plan: Get-PimUpdateWatchdogPlan judged WITHOUT looking at which image the job is on. A streak of failed
+      checks is an updater that does not start (the image job's repair), so it is not this case. Returns @{ stuck; fault; failures }:
+      stuck = the full update has not worked for too long; fault = and the newest finished run succeeded, so the checks do work.
+    #>
+    param([AllowNull()][object]$Plan, [object[]]$Executions = @())
+    $stuck = [bool]($Plan -and "$($Plan.action)" -eq 'restore'); $fault = $false
+    if ($stuck -and [int]$Plan.streak -lt 1) {
+        $done = @($Executions | Where-Object { $_ -and "$($_.status)" -notin @('', 'Running', 'Processing') } |
+                  ForEach-Object { [pscustomobject]@{ status = "$($_.status)"; t = (ConvertTo-PimUtcOrNull -Value "$($_.startTime)") } } | Where-Object { $_.t } | Sort-Object t -Descending)
+        $fault = [bool]($done.Count -and $done[0].status -eq 'Succeeded')
+    }
+    return [pscustomobject]@{ stuck = $stuck; fault = $fault; failures = $(if ($Plan) { [int]$Plan.failures } else { 0 }) }
+}
+
+function Get-PimUpdaterFullUpdateGuardId { <# PURE. LITERAL. #> return 'updater.full-update' }
+
+function Set-PimUpdaterFullUpdateReport {
+    <#
+      Reports that case as a guard event with the outcome 'held' (Invardia gets a ticket), or takes it back (-Clear). It stands in the list of
+      holds while it lasts, so it is not reported as solved; the event itself is written at the start and then once a day, not at every
+      tick. No mail to the customer: Invardia repairs it. Never throws; a list that cannot be read = nothing is written.
+    #>
+    param([switch]$Clear, [int]$Failures = 0, [double]$StaleAfterHours = 48, [datetime]$NowUtc = [datetime]::UtcNow)
+    $id = Get-PimUpdaterFullUpdateGuardId
+    try {
+        if (-not (Get-Command Read-PimGuardHold -ErrorAction SilentlyContinue) -or -not (Get-Command Invoke-PimGuardTrip -ErrorAction SilentlyContinue)) { return $(if ($Clear) { '' } else { 'not reported (the guard functions are not loaded)' }) }
+        if ($Clear) {
+            if (-not (Clear-PimGuardHold -GuardId $id)) { return '' }
+            [void](Clear-PimGuardTripHeld -GuardId $id -NowUtc $NowUtc)
+            return 'the full update works again: the report to Invardia support is taken back'
+        }
+        $was = Read-PimGuardHold -GuardId $id
+        if (-not $was.read) { return 'not reported in this run (the list of holds could not be read)' }
+        $now = $NowUtc.ToUniversalTime()
+        if ($was.hold) {
+            $ls = $was.hold.lastSeenUtc
+            $last = ConvertTo-PimUtcOrNull -Value $(if ($ls -is [datetime]) { $ls.ToUniversalTime().ToString('o') } else { "$ls" })
+            if ($last -and ($now - $last).TotalHours -lt 24) { return 'Invardia support has the report' }
+        }
+        # planHash is a fixed word: the same case keeps the time it was first seen
+        $hold = [pscustomobject][ordered]@{ guardId = $id; scope = ''; planHash = 'full-update'; count = 1; items = @(); itemsTruncated = $false; measured = @{ failures = $Failures }
+            runKind = ''; firstSeenUtc = $now.ToString('o'); lastSeenUtc = $now.ToString('o') }
+        if (-not (Set-PimGuardHold -Hold $hold)) { return 'not reported in this run (the report could not be stored)' }
+        [void](Invoke-PimGuardTrip -GuardId $id -Outcome held -Area 'updates' -Job 'updater' -Title 'The full update does not finish' -HeldCount 1 -CallerMailed -NowUtc $NowUtc `
+            -Measured @{ failures = $Failures } -Thresholds @{ hours = [int]$StaleAfterHours } `
+            -ActionText 'Invardia support finds out why the full update fails. The update job itself starts and its 15-minute checks work. PIM Manager goes on with the version it has.')
+        return 'reported to Invardia support'
+    } catch { return "not reported in this run ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+}
+
+function Get-PimUpdaterWatchdogSettings {
+    <#
+      DATA-PIM-011: @{ on; staleHours } from the governed settings 'UpdateWatchdog' and 'UpdateStaleHours' (pim.Setting). The
+      environment is not read. Anything in doubt -- no library, a failed read, 0 hours -- = the watchdog ON with 48 hours:
+      a read that fails never switches it off. Never throws.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$ConnectionString = '')
+    $r = [pscustomobject]@{ on = $true; staleHours = [double]48 }
+    if (-not (Get-Command Get-PimGovernedSettingValue -ErrorAction SilentlyContinue)) { return $r }
+    try {
+        $on = Get-PimGovernedSettingValue -Key 'UpdateWatchdog' -ConnectionString "$ConnectionString" -MaxAgeSeconds 900
+        if ($on -is [bool]) { $r.on = $on }
+        $h = Get-PimGovernedSettingValue -Key 'UpdateStaleHours'
+        if ($null -ne $h -and [int]$h -ge 1) { $r.staleHours = [double]$h }
+    } catch { $r.on = $true; $r.staleHours = [double]48 }
+    return $r
+}
+
+function Get-PimUpdateWatchdogUnreadSetting { <# PURE. The pim.Settings name of the count of unread answers in a row. #> return 'UpdateWatchdogUnread' }
+
+function Get-PimUpdateWatchdogUnreadDecision {
+    <#
+      PURE. WATCHDOG-TAG-UNREAD-1 (Invardia 2026-12-27): the update job needs repair and the image job could NOT BE READ. One failed read must not
+      make two that repair, and an installation must not stay without repair: this waits until at least -MinReads answers in a row were unread over
+      at least -MinMinutes, then the engine repairs. -Stored = { count; firstUtc; lastUtc } as read ($null = none). A last unread answer older than
+      -GapMinutes is another case (the update job was fine in between): the count starts again.
+      Returns @{ repair; count; save = the JSON to store; reason }.
+    #>
+    param([AllowNull()]$Stored = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MinReads = 4, [int]$MinMinutes = 60, [int]$GapMinutes = 180)
+    $f = { param($n) if ($Stored -is [System.Collections.IDictionary]) { $Stored[$n] } elseif ($Stored -and $Stored.PSObject.Properties[$n]) { $Stored.$n } }
+    $utc = { param($v) ConvertTo-PimUtcOrNull -Value $(if ($v -is [datetime]) { $v.ToUniversalTime().ToString('o') } else { "$v" }) }
+    $now = $NowUtc.ToUniversalTime(); $first = & $utc (& $f 'firstUtc'); $last = & $utc (& $f 'lastUtc'); $was = 0
+    if (-not [int]::TryParse("$(& $f 'count')", [ref]$was) -or $was -lt 1 -or -not $first -or -not $last -or $first -gt $now -or $last -gt $now -or ($now - $last).TotalMinutes -gt $GapMinutes) { $was = 0; $first = $now }
+    $count = $was + 1; $minutes = [int][Math]::Floor(($now - $first).TotalMinutes); $iso = { param([datetime]$t) $t.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+    $repair = ($count -ge $MinReads -and $minutes -ge $MinMinutes)
+    return @{ repair = $repair; count = $count; save = ([ordered]@{ count = $count; firstUtc = (& $iso $first); lastUtc = (& $iso $now) } | ConvertTo-Json -Compress)
+              reason = $(if ($repair) { "the image job could not be read $count times in a row, for $minutes minutes" } else { "the image job could not be read ($count in a row, for $minutes minutes); this check repairs the update job when that lasts for $MinMinutes minutes" }) }
 }
 
 function Invoke-PimUpdateWatchdog {
@@ -335,10 +431,50 @@ function Invoke-PimUpdateWatchdog {
         $plan = Get-PimUpdateWatchdogPlan -Executions $execs -CurrentImage $current -LastGoodImage $lastGood `
                     -StaleAfterHours $StaleAfterHours -MinFailures $MinFailures -NightlyUtc $nightly -UpdateNowOn $unOn -NightlyDays $nightlyDays `
                     -ImageSinceUtc "$($job.systemData.lastModifiedAt)"   # Z1 (3.1.73 round 4): the current image's stamp time
+        # UPDATER-HEAL-1: has the full update stopped working, whichever image the job is on? (the plan above says 'none' when the job
+        # already runs the last good image: nothing to put back, but not healthy either)
+        $anyImg = Get-PimUpdateWatchdogPlan -Executions $execs -CurrentImage $current -LastGoodImage 'none:any' `
+                    -StaleAfterHours $StaleAfterHours -MinFailures $MinFailures -NightlyUtc $nightly -UpdateNowOn $unOn -NightlyDays $nightlyDays `
+                    -ImageSinceUtc "$($job.systemData.lastModifiedAt)"
+        $full = Get-PimUpdateWatchdogFullUpdateFault -Plan $anyImg -Executions $execs
+        if (-not $full.stuck) { $cl = Set-PimUpdaterFullUpdateReport -Clear; if ($cl) { & $say "  [watchdog] $cl" 'DarkGray' } }
+        if ($plan.action -ne 'restore' -and -not $full.stuck) {
+            & $say "  [watchdog] $($plan.reason)" 'DarkGray'
+            return ($plan + @{ acted = $false })
+        }
+        # NEVER TWO THAT REPAIR: while the shared image job says, freshly, that it repairs the updater, this only watches and reports.
+        # Not said or too old = this repairs, as before. Not READABLE = it waits first (Get-PimUpdateWatchdogUnreadDecision); the count stands in the
+        # database, so a restart does not start the hour again.
+        $img = $null
+        if (Get-Command Get-PimImageJobHealsUpdater -ErrorAction SilentlyContinue) {
+            $imgJob = $null; $imgErr = ''
+            try { $imgJob = Invoke-PimArm -Method GET -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$(Get-PimImageJobResourceName)" -ApiVersion $script:PimAcaApi }
+            catch { $imgErr = (("$($_.Exception.Message)" -split "`n")[0]).Trim(); if (-not $imgErr) { $imgErr = 'no answer' } }
+            $img = Get-PimImageJobHealsUpdater -Job $imgJob -ReadError $imgErr
+        }
+        $unCs = "$($global:PIM_SqlConnectionString)".Trim(); $unWas = $null; $unErr = ''
+        if ($img) {
+            if (-not $unCs) { $unErr = 'no database' } else { try { $unWas = Get-PimSqlSetting -ConnectionString $unCs -Name (Get-PimUpdateWatchdogUnreadSetting) } catch { $unErr = (("$($_.Exception.Message)" -split "`n")[0]).Trim(); if (-not $unErr) { $unErr = 'no answer' } } }
+            # one answer that could be read sets the count to zero
+            if ($img.state -ne 'unread' -and $unWas) { try { [void](Set-PimSqlSetting -ConnectionString $unCs -Name (Get-PimUpdateWatchdogUnreadSetting) -Value $null) } catch { & $say '  [watchdog] the count of unread answers was not set back; the next check tries again' 'DarkGray' } }
+        }
+        if ($img -and $img.heals) {
+            & $say "  [watchdog] $(if ($plan.action -eq 'restore') { "the update job needs repair ($($plan.failures) failures)" } else { $plan.reason }). $($img.reason); this check changes nothing." 'Yellow'
+            if ($full.fault) { & $say "  [watchdog] the 15-minute checks work, but the full update failed $($full.failures) times and has not succeeded for $StaleAfterHours hours: $(Set-PimUpdaterFullUpdateReport -Failures $full.failures -StaleAfterHours $StaleAfterHours)" 'Yellow' }
+            return ($plan + @{ acted = $false; watchOnly = $true })
+        }
         if ($plan.action -ne 'restore') {
             & $say "  [watchdog] $($plan.reason)" 'DarkGray'
             return ($plan + @{ acted = $false })
         }
+        if ($img -and $img.state -eq 'unread') {
+            $un = Get-PimUpdateWatchdogUnreadDecision -Stored $unWas
+            if (-not $unErr) { try { [void](Set-PimSqlSetting -ConnectionString $unCs -Name (Get-PimUpdateWatchdogUnreadSetting) -ValueJson $un.save) } catch { $unErr = (("$($_.Exception.Message)" -split "`n")[0]).Trim(); if (-not $unErr) { $unErr = 'no answer' } } }
+            # an answer that cannot be counted is not a reason to repair
+            if ($unErr) { & $say "  [watchdog] the update job needs repair, $($img.reason), and the count of such answers could not be kept ($unErr): this check changes nothing and tries again" 'Yellow'; return ($plan + @{ acted = $false; waits = $true }) }
+            if (-not $un.repair) { & $say "  [watchdog] the update job needs repair, and $($un.reason) ($($img.reason))" 'Yellow'; return ($plan + @{ acted = $false; waits = $true }) }
+            & $say "  [watchdog] $($un.reason): this check repairs the update job now, without the image job's word ($($img.reason))" 'Yellow'
+        } elseif ($img) { & $say "  [watchdog] $($img.reason): this check repairs it" 'DarkGray' }
         # 🔴 LOUD. This is an automated rollback of the component that performs updates; it must be
         # obvious in a log somebody reads later, not a quiet correction.
         & $say "  [watchdog] THE UPDATER IS STUCK: $($plan.reason)" 'Red'
@@ -359,6 +495,7 @@ function Invoke-PimUpdateWatchdog {
             & $say "  [watchdog] the code version of the restored image is not known -- $($wdRm.detail)" $(if ($wdRm.ok) { 'DarkGray' } else { 'Yellow' })
         }
         & $say "  [watchdog] restored. The next scheduled run uses the last image that completed an update." 'Yellow'
+        if ($img -and $img.state -eq 'unread') { try { [void](Set-PimSqlSetting -ConnectionString $unCs -Name (Get-PimUpdateWatchdogUnreadSetting) -Value $null) } catch { & $say '  [watchdog] the count of unread answers was not set back' 'DarkGray' } }
         return ($plan + @{ acted = $true })
     } catch {
         & $say "  [watchdog] check skipped: $($_.Exception.Message)" 'Yellow'

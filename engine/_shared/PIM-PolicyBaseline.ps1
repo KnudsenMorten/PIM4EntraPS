@@ -302,3 +302,94 @@ function Get-PimPolicyBaselineFromArchive {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+
+function ConvertTo-PimBaselineStamp {
+    <#
+      PURE. R5-02 (review round 1): the fingerprint of a SIGNED release as one text "<version>|<hash>|<count>".
+      Why: on the signed path the only copy of the release's content is the verified archive the run
+      builds from, and it is deleted after the build. A later run that only ROLLS (already built) has no
+      archive -- it reads the fingerprint the building run took from that verified archive. DATA-IN-SQL-1:
+      it is KEPT in the install's pim.Settings 'UpdateLastBuiltBaseline' (New-PimLastBuiltBaselineRecord),
+      never in an environment value on the job.
+      '' when the version or the fingerprint is missing (nothing is written then).
+    #>
+    param([AllowEmptyString()][string]$Version, $Baseline)
+    $v = "$Version".Trim(); $h = if ($Baseline) { "$($Baseline.hash)".Trim() } else { '' }
+    if (-not $v -or -not $h -or $v -match '\|' -or $h -notmatch '^[0-9a-f]{8,64}$') { return '' }
+    $c = 0; try { $c = [int]$Baseline.count } catch { $c = 0 }
+    return "$v|$h|$c"
+}
+
+function Get-PimLastBuiltBaselineSettingName {
+    <# The pim.Settings key where the building run keeps the signed release's fingerprint (R5-02, DATA-IN-SQL-1). #>
+    'UpdateLastBuiltBaseline'
+}
+
+function New-PimLastBuiltBaselineRecord {
+    <#
+      PURE. The pim.Settings 'UpdateLastBuiltBaseline' value: [ordered]@{ version; fingerprint; count; setUtc } of the signed
+      release this run built, or $null when there is no fingerprint for -Version (nothing is written then).
+    #>
+    param([AllowEmptyString()][string]$Version, $Baseline, [datetime]$NowUtc = [datetime]::UtcNow)
+    $st = ConvertTo-PimBaselineStamp -Version $Version -Baseline $Baseline
+    if (-not $st) { return $null }
+    $p = $st -split '\|'
+    return [ordered]@{ version = $p[0]; fingerprint = $p[1]; count = [int]$p[2]; setUtc = $NowUtc.ToUniversalTime().ToString('o') }
+}
+
+function ConvertFrom-PimLastBuiltBaselineRecord {
+    <#
+      PURE. The stored 'UpdateLastBuiltBaseline' JSON -> the stamp text Resolve-PimSignedTargetBaseline takes ("<version>|<hash>|<count>").
+      '' when nothing is stored; 'malformed' when the value cannot be read as a record (cannot tell, never a fingerprint).
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Json)
+    if (-not "$Json".Trim()) { return '' }
+    try { $o = "$Json" | ConvertFrom-Json -ErrorAction Stop } catch { return 'malformed' }
+    if ($null -eq $o -or -not $o.PSObject.Properties['version'] -or -not $o.PSObject.Properties['fingerprint']) { return 'malformed' }
+    $v = "$($o.version)".Trim(); $h = "$($o.fingerprint)".Trim()
+    if (-not $v -or $v -match '\|' -or $h -notmatch '^[0-9a-f]{8,64}$') { return 'malformed' }
+    $c = 0; try { $c = [int]$o.count } catch { $c = 0 }
+    return "$v|$h|$c"
+}
+
+function Resolve-PimSignedTargetBaseline {
+    <#
+      PURE. R5-02 (review round 1): the desired-state gate on the SIGNED path. The gate used to hand the
+      invardia:// source to a plain web download, which can never fetch it, so the gate said SKIPPED on
+      every signed run and the roll went on unchecked.
+      The fingerprint now comes only from the verified signed archive:
+        -Built / -BuiltVersion  taken by THIS run from the verified archive, before the build deleted it
+        -Stamp                  pim.Settings 'UpdateLastBuiltBaseline' (ConvertFrom-PimLastBuiltBaselineRecord), taken by
+                                the run that built the version
+        -StoreUnreadable        the store could not be read for it: cannot tell (never SKIPPED, never a fingerprint)
+      Each counts only for the version being rolled. Returns @{ baseline; source = 'built'|'stamp'|''; reason }.
+      baseline = $null means "cannot tell" (the caller warns and proceeds, same rule as before).
+    #>
+    param(
+        [AllowEmptyString()][string]$Version,
+        $Built,
+        [AllowEmptyString()][string]$BuiltVersion,
+        [AllowEmptyString()][AllowNull()][string]$Stamp,
+        [switch]$StoreUnreadable
+    )
+    $v = "$Version".Trim()
+    $r = @{ baseline = $null; source = ''; reason = '' }
+    if (-not $v) { $r.reason = 'no version to check'; return $r }
+    if ($Built -and "$($Built.hash)".Trim() -and "$BuiltVersion".Trim() -eq $v) {
+        $r.baseline = $Built; $r.source = 'built'; $r.reason = "read from the verified signed archive of $v"; return $r
+    }
+    if ($StoreUnreadable) { $r.reason = "the install's store could not be read for the recorded fingerprint of $v"; return $r }
+    $s = "$Stamp".Trim()
+    if ($s) {
+        $p = $s -split '\|'
+        if ($p.Count -eq 3 -and "$($p[0])".Trim() -eq $v -and "$($p[1])".Trim() -match '^[0-9a-f]{8,64}$') {
+            $n = 0; [void][int]::TryParse("$($p[2])", [ref]$n)
+            $r.baseline = @{ hash = "$($p[1])".Trim(); templates = @{}; count = $n }
+            $r.source = 'stamp'; $r.reason = "taken from the verified signed archive of $v when it was built"; return $r
+        }
+        if ($p.Count -ne 3 -or "$($p[1])".Trim() -notmatch '^[0-9a-f]{8,64}$') { $r.reason = "the recorded fingerprint cannot be read"; return $r }
+        $r.reason = "the recorded fingerprint is for another version than $v"; return $r
+    }
+    $r.reason = "no fingerprint of the signed release $v is on hand (it was built before this check recorded one)"
+    return $r
+}

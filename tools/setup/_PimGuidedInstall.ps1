@@ -131,6 +131,78 @@ function Test-PimInstallTokenShape {
     return ("$Token" -cmatch '^(?:[0-9a-f]{6}|[0-9a-f]{12})$')
 }
 
+function Get-PimInstallPlacedRegion {
+    <#
+      PURE. ENV-CAPACITY-1: the region this install's own resources are in, from the list of its resource group (-Items: name,
+      type, location) -> @{ region; what } ; region '' = nothing of this install is there, or it cannot be told.
+      The network and the container environment decide (they must be in one region). Without them: the registry, database
+      server, workspace and Key Vault under this install's names, only when they all agree. A network the customer brought
+      (-VnetId) is not the install's. The region of the resource group itself says nothing: it may hold any region.
+    #>
+    param([Parameter(Mandatory)][object]$Config, [Parameter(Mandatory)][object]$Names, [AllowNull()][object[]]$Items = @())
+    $at = { param($Type, $Name)
+        if (-not "$Name".Trim()) { return '' }
+        $hit = @($Items | Where-Object { $_ -and "$($_.type)" -ieq $Type -and "$($_.name)" -ieq "$Name" }) | Select-Object -First 1
+        if ($hit) { ConvertTo-PimRegionKey "$($hit.location)" } else { '' } }
+    $net = if ("$($Config.vnetId)".Trim()) { '' } elseif ("$($Config.vnetName)".Trim()) { "$($Config.vnetName)".Trim() } else { "$($Names.vnet)" }
+    foreach ($c in @(@('Microsoft.Network/virtualNetworks', $net, 'network'), @('Microsoft.App/managedEnvironments', $Names.environment, 'container environment'))) {
+        $r = & $at $c[0] $c[1]
+        if ($r) { return @{ region = $r; what = "$($c[2]) $($c[1])" } }
+    }
+    $rest = @(foreach ($c in @(@('Microsoft.ContainerRegistry/registries', $Names.acr, 'registry'), @('Microsoft.Sql/servers', $Names.sqlServer, 'database server'),
+                               @('Microsoft.OperationalInsights/workspaces', $Names.logAnalytics, 'log workspace'), @('Microsoft.KeyVault/vaults', $Names.keyVault, 'Key Vault'))) {
+        $r = & $at $c[0] $c[1]
+        if ($r) { [pscustomobject]@{ region = $r; what = "$($c[2]) $($c[1])" } }
+    })
+    if ($rest.Count -and @($rest | ForEach-Object { $_.region } | Sort-Object -Unique).Count -eq 1) { return @{ region = $rest[0].region; what = $rest[0].what } }
+    return @{ region = ''; what = '' }
+}
+
+function Get-PimInstallRegionVerdict {
+    <#
+      PURE. ENV-CAPACITY-1: may this run go on in the region it was started with? -> @{ action; region; message; actionText; actionCommand }
+        ''    nothing of this install is there, it cannot be told, or it is the same region
+        use   no -Location was given: the region that is there is used, never the default
+        stop  -Location names another region than the one this install is in: two lines, one for each region
+      -Given = the parameters as given; -ScriptPath = the installer, for the lines.
+    #>
+    param([Parameter(Mandatory)][object]$Config, [Parameter(Mandatory)][object]$Names, [AllowNull()][object[]]$Items = @(),
+          [System.Collections.IDictionary]$Given = @{}, [string]$ScriptPath = 'Install-PimManager.ps1', [string]$StatePath = '', [string]$DefaultStatePath = '')
+    $none = @{ action = ''; region = ''; message = ''; actionText = ''; actionCommand = '' }
+    $there = Get-PimInstallPlacedRegion -Config $Config -Names $Names -Items $Items
+    $asked = ConvertTo-PimRegionKey "$($Config.location)"
+    if (-not $there.region -or $there.region -eq $asked) { return $none }
+    if (-not "$($Given['Location'])".Trim()) {
+        return @{ action = 'use'; region = $there.region; message = "no -Location was given: this installation is already in $($there.region) ($($there.what)), so it continues there"; actionText = ''; actionCommand = '' }
+    }
+    $q = "$ScriptPath" -replace "'", "''"
+    $same = @{}; foreach ($k in @($Given.Keys)) { $same[$k] = $Given[$k] }
+    $same['Location'] = $there.region
+    # the other region is a NEW installation: its own resource group, and none of the names or the state of this one
+    $other = @{}; foreach ($k in @($Given.Keys)) { if ("$k" -notin 'InstallId', 'KeyVaultName', 'StatePath') { $other[$k] = $Given[$k] } }
+    $rg = "$($Config.resourceGroup)"; $tail = "-$asked"
+    $newRg = if ($rg.ToLowerInvariant().EndsWith($tail)) { "$rg-2" } else { "$rg$tail" }
+    if ($newRg.Length -gt 90) { $newRg = "rg-pim$tail" }
+    $other['ResourceGroup'] = $newRg
+    return @{ action = 'stop'; region = $there.region
+              message = "this installation is already in the region $($there.region) ($($there.what) in resource group '$rg') and cannot continue in $asked -- nothing was changed"
+              actionText = "To continue in $($there.region), run the first line. To install in $asked instead, in a resource group of its own, run the second line:"
+              actionCommand = "& '$q'$(Get-PimInstallLineArgs -Given $same -StatePath $StatePath -DefaultStatePath $DefaultStatePath) -Resume`n& '$q'$(Get-PimInstallLineArgs -Given $other)" }
+}
+
+function Test-PimInstallCapacityStop {
+    # PURE. ENV-CAPACITY-1: is this the capacity sentence (Get-PimAcaEnvironmentCreateError)? Then there is no cause to fix.
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    return ("$Message" -match 'Azure has no capacity for a new Container Apps environment')
+}
+
+function Get-PimInstallStopActionText {
+    # PURE. The line above the resume command of a stopped installation.
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    if (Test-PimInstallCapacityStop $Message) { return 'Wait 15 minutes or more, then resume the installation:' }
+    return 'Fix the cause above, then resume the installation:'
+}
+
 function Resolve-PimInstallNameToken {
     <#
       GLOBAL-NAME-TOKEN-1 (framework 12.11d, owner 2026-12-04): WHICH token this install's globally unique names carry.
@@ -453,6 +525,9 @@ function Get-PimInstallLineArgs {
     if ($iid -and $iid -ine $derivedId) { & $one 'InstallId' $iid }
     # the Invardia Support app: its level only with the app, and only when it is not troubleshoot
     & $one 'SupportAppId' $supportApp
+    # R7-03: a Support-app install is refused without -FirstSuperAdminUpn, so the named first administrator is carried
+    # (a printed resume without it would be refused)
+    & $one 'FirstSuperAdminUpn' (& $str 'FirstSuperAdminUpn')
     $lvl = & $str 'SupportAccess'; if ($supportApp -and $lvl -and -not (& $isDef 'SupportAccess' $lvl)) { & $one 'SupportAccess' $lvl }
     foreach ($n in 'AllowAllMembers', 'EngineAzureRootUserAccessAdmin', 'WebAppAlwaysOn', 'ViaSupportApp', 'ConnectToInvardia', 'NoConnectToInvardia') { if (& $on $n) { & $sw $n } }
     # PRIVATE NETWORK: only the values of a private install that differ from their defaults
@@ -1143,9 +1218,11 @@ function ConvertTo-PimInstallStepEvent {
     # licence and the support access (its own 'verify-install' event); a 'skipped' one from the deploy would only confuse.
     if (($key -in @('appreg', 'verify-install')) -or -not (Get-PimInstallStepCatalog).Contains($key)) { return $null }
     $state = "$($DeployEvent.state)"; $detail = "$($DeployEvent.detail)".Trim()
-    if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) + ' ...' }
+    # the capacity sentence is kept whole: its end names the way to another region
+    $max = if (Test-PimInstallCapacityStop $detail) { 1200 } else { 400 }
+    if ($detail.Length -gt $max) { $detail = $detail.Substring(0, $max) + ' ...' }
     switch ($state) {
-        'failed'  { return (New-PimInstallEvent -StepId $key -State failed -Message $(if ($detail) { $detail } else { 'the step failed' }) -ActionText 'Fix the cause above, then resume the installation:' -ActionCommand $ResumeCommand -InstallId $InstallId) }
+        'failed'  { return (New-PimInstallEvent -StepId $key -State failed -Message $(if ($detail) { $detail } else { 'the step failed' }) -ActionText (Get-PimInstallStopActionText $detail) -ActionCommand $ResumeCommand -InstallId $InstallId) }
         'warning' { return (New-PimInstallEvent -StepId $key -State warning -Message $detail -InstallId $InstallId) }
         default   { return (New-PimInstallEvent -StepId $key -State $state -Message $detail -InstallId $InstallId) }
     }
@@ -1250,8 +1327,9 @@ function Read-PimInstallState {
             # GLOBAL-NAME-TOKEN-1: the name token this install chose (6 or 12 hex) -- a resume reads it back as the pinned token
             $itk = ''; if ($s.PSObject.Properties['installToken']) { $itk = "$($s.installToken)".Trim().ToLowerInvariant() }
             if (-not (Test-PimInstallTokenShape -Token $itk)) { $itk = '' }
+            $sqm = @(); if ($s.PSObject.Properties['sqlAdminGroupMembers']) { $sqm = @($s.sqlAdminGroupMembers | Where-Object { "$_" -match '^[0-9a-f-]{36}\|[0-9a-f-]{36}$' }) }
             return [pscustomobject]@{ installId = "$($s.installId)"; completed = @($s.completed | Where-Object { $_ }); updatedUtc = "$($s.updatedUtc)"
-                                      setupHostRule = $hr; installToken = $itk }
+                                      setupHostRule = $hr; installToken = $itk; sqlAdminGroupMembers = $sqm }
         } catch { }
     }
     return [pscustomobject]@{ installId = ''; completed = @(); updatedUtc = ''; setupHostRule = $null; installToken = '' }
@@ -1260,11 +1338,14 @@ function Read-PimInstallState {
 function Save-PimInstallState {
     # Never a licence, a key or a token -- nothing secret is written to this file.
     param([Parameter(Mandatory)][string]$StatePath, [Parameter(Mandatory)][string]$InstallId, [string[]]$Completed = @(),
-          [System.Collections.IDictionary]$SetupHostRule, [AllowEmptyString()][AllowNull()][string]$InstallToken = '')
+          [System.Collections.IDictionary]$SetupHostRule, [AllowEmptyString()][AllowNull()][string]$InstallToken = '',
+          [AllowEmptyCollection()][string[]]$SqlAdminGroupMembers = @())
     if (-not (Test-Path -LiteralPath $StatePath)) { New-Item -ItemType Directory -Force -Path $StatePath | Out-Null }
     $doc = [ordered]@{ schema = 1; installId = $InstallId; completed = @($Completed | Select-Object -Unique); updatedUtc = [datetime]::UtcNow.ToString('o') }
     # GLOBAL-NAME-TOKEN-1 point 2: the chosen name token, so a resume never derives the names again (not a secret)
     if (Test-PimInstallTokenShape -Token "$InstallToken".Trim().ToLowerInvariant()) { $doc['installToken'] = "$InstallToken".Trim().ToLowerInvariant() }
+    # who THIS installation put in the SQL admin group ('<group id>|<member id>'), so a resume never asks about them
+    if (@($SqlAdminGroupMembers | Where-Object { $_ }).Count) { $doc['sqlAdminGroupMembers'] = @($SqlAdminGroupMembers | Where-Object { $_ } | Select-Object -Unique) }
     if ($SetupHostRule) {
         $doc['setupHostRule'] = [ordered]@{ name = "$($SetupHostRule['name'])"; server = "$($SetupHostRule['server'])"; resourceGroup = "$($SetupHostRule['resourceGroup'])"
                                             subscriptionId = "$($SetupHostRule['subscriptionId'])"; openedUtc = "$($SetupHostRule['openedUtc'])" }

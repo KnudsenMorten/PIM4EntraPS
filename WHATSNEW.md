@@ -1,5 +1,181 @@
 # What's new in PIM Manager
 
+## 3.1.119 · 2026-12-28 · Feature update
+
+You get a mail if PIM Manager stops working, the Tier report counts more completely, and setup takes back only the access it gave itself.
+
+### New features
+
+- **A mail when PIM Manager has stopped** - If no run has ended well for an hour, an installation connected to Invardia reports it, and Invardia sends you a mail. This is on by default. If you switched this report off, it stays off.
+- **One SuperAdmin can approve alone** - A second person is now a setting, off by default; if you had chosen that nobody approves their own requests, it stays on. For a large removal you type the number of rows. The audit log says who approved alone.
+- **SuperAdmins hear about emergency account changes** - When somebody changes the emergency accounts, or the applications that may use the API, every SuperAdmin gets a mail with who, what and when. If nobody could be told, the page says so.
+- **Setup takes back only its own access** - Setup removes only the database access and firewall rule that setup itself added, not what was there before. The audit log shows when it opened and closed them.
+- **Corrections to the text of 3.1.118** - The Jobs page names a person with access who has no account in Entra. The mail about the database setup job gives the time and, if known, the name. An unfinished change turns red after 24 hours.
+
+### Fixes
+
+- **What the Tier report counted before** - Before, the report only counted people who are directly in a group marked Tier 0 or Tier 1.
+- **What the Tier report counts now** - Now it also counts access through groups in groups, Tier 0 roles given outside PIM Manager, and says what it could not check. A figure can also go down; that does not mean that access was taken away.
+- **Your Tier figures can change** - Your figures can therefore change with the update although nobody's access has changed; you have to do nothing, but look at new names in the list.
+- **New installations: a person without a role** - In a new installation, a person who signs in and has not been given a role now sees nothing; before, that person got the standard role for everybody.
+- **Existing installations: a person without a role** - Existing installations keep what they have, and an administrator can change it with one button under Manager access & roles; in a new installation you give each person a role first.
+
+## 3.1.118 · 2026-12-28 · Feature update
+
+PIM Manager says when a change was not finished, a person has no account or a run waits, and setup protects the way into your database.
+
+### New features
+
+- **Changes that were never finished stand out** - The Audit page shows in red when a change was started and its end was never recorded, so you can look at that change yourself.
+- **A person without an account is named** - If a person you defined has no account in Entra, the Jobs page says so. If it is still so after 60 minutes, you get one mail.
+- **You see when a run waits** - If a run waits for another run that is still going, the Jobs page shows it. After 24 hours you get a mail. The run starts by itself.
+- **A mail about the database setup job** - If the database setup job is started or changed outside an update, you get a mail with the time and the name.
+- **Two rights for Intune and Defender roles** - Setup gives the engine two Microsoft Graph rights: DeviceManagementRBAC.ReadWrite.All and RoleManagement.ReadWrite.Defender. They do nothing until you switch the feature on. You may refuse them; then only this feature is left out.
+
+### Fixes
+
+- **Removed administrators stay removed, your choices stay** - On some installations with a private database, a setup job could give removed administrators access again and switch on features you had switched off. It now adds administrators only when there are none, and leaves your choices alone.
+- **Figures in the Tier report can change** - The Tier report now counts like Reports > Tier impact, including access through groups in groups. Figures can change. A figure can also go down; that does not mean that access was taken away.
+- **Stricter sign-in** - In a new installation, a person who signs in without a role gets no access. An existing installation keeps its setting; you can change it under Manager access & roles. The request portal's sign-in is also stricter.
+- **Your SQL administrator and older rights stay** - If the SQL server is already in use, setup keeps its administrator. A new server gets the administrator group from the start. Rights PIM Manager's own identities have from an earlier version stay; you decide if they should go.
+- **Smaller fixes** - When an administrator account is switched off, its sign-in sessions end in the same step. Sign-in methods that can't be read show "not checked", not none. If a mail could not be sent, the job says why.
+
+## 3.1.115 · 2026-12-25 · Fix-only
+
+The hybrid worker changes Active Directory again, a finished offboarding says so, and Admin accounts shows the state in Entra.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **The hybrid worker works in Active Directory again** - In versions 3.1.107 to 3.1.114 the hybrid worker changed nothing in Active Directory. It works again when it has this version. If you use one, check your groups in Active Directory for access that should have ended.
+- **A hybrid worker that can't work reports it** - If the hybrid worker can't work in Active Directory while changes wait, its jobs are shown as failed and you get one mail. Before, they were not shown as failed, and no mail was sent.
+- **A finished offboarding says it is finished** - If Microsoft answers that a membership is already gone, PIM Manager checks that and finishes the offboarding. Before, it could show the offboarding as not done although no access was left.
+- **Admin accounts shows the state in Entra** - The page shows whether an account is on or off in Entra, and when PIM Manager read it. If PIM Manager has not read the account yet, it says "Not known".
+- **A policy that can't be read is named** - If a PIM policy can't be read, the Jobs page counts it as not read. Before, it could be counted as created or unchanged, although nothing was written.
+
+## 3.1.114 · 2026-12-25 · Fix-only
+
+Offboarding asks again only for what is still open, and PIM Manager waits and tries again when something cannot be read.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Offboarding asks again only for what is open** - If Microsoft refuses a removal in an offboarding, PIM Manager asks again for that access, and for what it could not read. Other access the person has is shown on the Jobs page, and you decide.
+- **A removal ends only when it is certain** - If a person, group or role can't be looked up just now, the removal waits and stays on the list. It is recorded as done only when PIM Manager could read that the access is gone.
+- **Waits when something can't be read** - If its settings, its licence or an answer from Microsoft can't be read, PIM Manager changes nothing on that basis. It says so and tries again at the next run.
+- **Run now says when a job didn't start** - If a job can't start because the licence can't be read just now, the page says so. Press Run now again.
+- **Waiting changes show their reason** - Pending changes shows why a change is still waiting, also before the first try. Access that Microsoft can't remove yet because it was given minutes ago is removed at a later run.
+
+## 3.1.113 · 2026-12-25 · Fix-only
+
+Giving an existing admin access is one short wizard, an approved policy change starts its job, and an offboarding goes on until every removal Microsoft refused is done.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Give an existing admin access** - The card on Create access and the buttons on Admin accounts now open a short wizard: choose the person, choose the groups, review and commit.
+- **An approval starts the change** - When you approve a policy change, PIM Manager now starts the job that makes it. If the job cannot be started right away, the page says so.
+- **Offboarding is finished properly** - If Microsoft refuses to remove an access, PIM Manager asks again every run, also for earlier offboardings. While that is open, all the person's direct access in PIM's groups is removed. Afterwards, access is only shown on the Jobs page.
+- **Drift on the Dashboard** - The Dashboard says that drift was corrected only when the last run really changed something.
+
+## 3.1.112 · 2026-12-24 · Fix-only
+
+People stay signed in to PIM Manager after a new installation, and two faults in the installation and the settings are repaired.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **You stay signed in** - After a new installation, PIM Manager could ask people to sign in again about every hour. The installation now finishes the sign-in setup itself and checks it.
+- **Installation waits for Microsoft Entra ID** - An installation could stop because Microsoft Entra ID did not know a new group or a new group member yet. The installation now waits and tries again.
+- **Settings, Reports** - The Reports page in Settings now also loads when a report goes to one person only.
+
+## 3.1.111 · 2026-12-24 · Fix-only
+
+PIM Manager tells you when some queued actions were not committed, and says clearly when it could not check your licence because of a fault in the program.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Commit all says what was left out** - When you commit configuration changes and queued actions together, PIM Manager now says how many queued actions were not committed. The message is red instead of green, so you know to look in the queue.
+- **A licence fault is shown as a fault** - If a part of PIM Manager does not load and your licence cannot be checked, the pages now say it is a fault and what to do. They no longer call your installation Community because of it.
+- **Database rights** - The rights of the database roles are checked more strictly.
+- **Repeated requests** - A repeated request to Microsoft now always carries its original content.
+
+## 3.1.110 · 2026-12-24 · Feature update
+
+PIM Manager updates itself reliably again, keeps its settings in its own database, installs more reliably when an Azure region has no capacity, and always sends an alert when someone is given access to it.
+
+### New features
+
+- **When Azure stops a job** - If Azure stops a PIM Manager job, for example during maintenance, PIM Manager now says so in plain words and tells you what was not done. The job starts again at once or runs at its next normal time.
+
+### Fixes
+
+- **Updates no longer get stuck** - An installation that took version 3.1.107 or 3.1.108 could stop updating itself, because one check before the update always failed. The check is repaired and is now tested on a real database.
+- **Installing when Azure has no capacity** - If Azure has no room in a region, the installer now says so in plain words, and running it again works. It also stops before changing anything when you name another region for an existing installation.
+- **Giving access to PIM Manager** - Giving someone access with a setup script now sends the same alert as the Access page. When you approve that Invardia Support adds a person, the change now goes through; the page shows the date and support ticket.
+- **Safer credentials** - A password or access token written directly in a job's settings is now refused; PIM Manager reads it from your Key Vault. The message names the setting and how to fix it.
+- **Smaller fixes** - More settings live in the database, and what you switched off stays off. The support page shows until when support's database access is open. The rights of the database roles are checked more strictly.
+
+## 3.1.109 · 2026-12-24 · Feature update
+
+PIM Manager updates itself reliably again, keeps its settings in its own database, installs more reliably when an Azure region has no capacity, and always sends an alert when someone is given access to it.
+
+### New features
+
+- **When Azure stops a job** - If Azure stops a PIM Manager job, for example during maintenance, PIM Manager now says so in plain words and tells you what was not done. The job starts again at once or runs at its next normal time.
+
+### Fixes
+
+- **Updates no longer get stuck** - An installation that took version 3.1.107 or 3.1.108 could stop updating itself, because one check before the update always failed. The check is repaired and is now tested on a real database.
+- **Installing when Azure has no capacity** - If Azure has no room in a region, the installer now says so in plain words, and running it again works. It also stops before changing anything when you name another region for an existing installation.
+- **Giving access to PIM Manager** - Giving someone access with a setup script now sends the same alert as the Access page. When you approve that Invardia Support adds a person, the change now goes through; the page shows the date and support ticket.
+- **Safer credentials** - A password or access token written directly in a job's settings is now refused; PIM Manager reads it from your Key Vault. The message names the setting and how to fix it.
+- **Smaller fixes** - More settings live in the database, and what you switched off stays off. The support page shows until when support's database access is open. The rights of the database roles are checked more strictly.
+
+## 3.1.108 · 2026-12-23 · Feature update
+
+The update that moves the PIM Manager access list to its protected table no longer sends a mail, because there is nothing for you to do.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **No mail when there is nothing to do** - The update that copies the list of who may use PIM Manager no longer sends a mail about it. The result is in the update log. You still get an alert when someone changes that list.
+
+## 3.1.107 · 2026-12-23 · Feature update
+
+PIM Manager tells you plainly when Azure stops one of its runs, reads who may use it only from its protected access table, and carries the security fixes of an independent review.
+
+### New features
+
+- **You see when Azure stops a run** - When Azure stops one of PIM Manager's runs, for example during platform maintenance, PIM Manager now says so plainly instead of showing a general failure.
+
+### Fixes
+
+- **Access and settings in one protected store** - Who may use PIM Manager, its safety limits and its sign-in switches now come only from its database, copied once from the earlier settings. People are matched by Entra account; the last SuperAdmin can never be removed.
+- **Approvals cover exactly what was approved** - A bulk change or sensitive edit now goes ahead only for the rows that were approved. Nobody can approve or extend their own request.
+- **Safer updates and support access** - An update that fails to start is rolled back, and a run that Azure never starts is started once more. Support access to your database is closed and checked against its real membership.
+- **Rights wider than needed are reported** - PIM Manager now reports any right its own identities hold wider than approved, so it can be narrowed.
+- **Smaller fixes** - Older access reviews can be decided again; make eligible keeps the standing assignment when it cannot record the change; the update check waits when asked to; clearer script help and texts.
+
 ## 3.1.106 · 2026-12-22 · Security
 
 The security fixes of 3.1.105 now reach PIM Manager Community as well.

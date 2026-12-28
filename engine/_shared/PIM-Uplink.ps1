@@ -49,6 +49,7 @@
 #Requires -Version 5.1
 
 if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
+if (-not (Get-Command Get-PimUplinkSwitchText -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1') }   # DATA-PIM-011: the report switches live in pim.Setting
 $script:PimUplinkProduct = 'pim-manager'
 # Invardia's limit (2026-10-04): 30 POSTs per MINUTE per client IP -- and several installs behind one NAT share it. So at most
 # 20 reports per cycle, ~2.5 s apart (the job passes -PauseMs 2500), and the cycle STOPS at the first failure (a 429 says
@@ -126,6 +127,14 @@ function Get-PimUplinkRunOutcome {
         # ErrorClass force-cancelled (never failed, never an alert / ticket / fix request; Invardia checks the force order).
         if ($ic -eq 'force-cancelled') { return 'warning' }
         if ($ic -in @('update', 'stopped', 'manager')) { return '' }
+        # PLATFORM-EVENT-NOTICE-1 (framework v1, 3.1.105): Azure stopped it (its own record says so) -- a WARNING of class
+        # PLATFORM-EVENT carrying the plain notice; a job that runs every 15 minutes or more often simply runs again and is not
+        # reported (point 6)
+        if ($ic -eq 'platform') {
+            $piv = 0; if ($Run.PSObject.Properties['intervalMinutes']) { try { $piv = [int]$Run.intervalMinutes } catch { $piv = 0 } }
+            if ($piv -gt 0 -and $piv -le 15) { return '' }
+            return 'warning'
+        }
         return 'warning'
     }
     # §100.45: a THROTTLED run (Microsoft rate-limited it, nothing applied, retried) is normal -- a warning with ErrorClass
@@ -363,6 +372,20 @@ function Select-PimStallReportsDue {
     return @($out.ToArray() | Sort-Object { Get-PimTimeSortKey (Get-PimUplinkField $_ 'registeredUtc') })
 }
 
+function Test-PimStallReportNamesCause {
+    <#
+      PURE. Does a register-once report carry its cause as ONE Reports[] item (framework 8.16)? Invardia opens a fix request from such an
+      item, also on a warning. Yes: a stalled run (both triggers); the updater's finding that a database protection must be put
+      back; that check not read in three update runs in a row; a step of the database's upkeep not done in three in a row. Every other finding of the updater on this channel: no.
+    #>
+    param([AllowNull()][object]$Entry)
+    $trig = "$(Get-PimUplinkField $Entry 'trigger')"
+    if ($trig -in @('no-progress', 'over-2x-usual')) { return $true }
+    if ($trig -ne 'source-stale') { return $false }
+    $cls = "$(Get-PimUplinkField $Entry 'errorClass')".ToLowerInvariant()
+    return ($cls -in @('update-access-refusal-missing', 'update-database-step-pending') -or ($cls -eq 'update-access-refusal-unread' -and "$(Get-PimUplinkField $Entry 'step')" -eq 'access-refusal.unread-3'))
+}
+
 function New-PimStallRunReportRecord {
     <#
       PURE. STALL-1: one stall entry -> a Kind 'run' record (New-AitUplinkReport, -Common = the cycle's Mode / Product /
@@ -398,9 +421,20 @@ function New-PimStallRunReportRecord {
         if ($cls -eq 'update-run-hung-stopped') { $stxt = "pipeline stuck: a job run sat Running more than 10x its usual length and at least 120 min with no log line since it started; the updater stopped that one run, read back Stopped and rolled: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). Find out why the run hung." }
         if ($cls -eq 'update-run-hung-stop-failed') { $stxt = "pipeline stuck: a job run is hung (more than 10x its usual length, at least 120 min, no log line since it started) and the updater could NOT stop it; the roll stays held: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). Stop it through the Support app and check the updater's rights." }
         # STUCK-RUN-TELEMETRY-1 (3.1.74): the updater's 15-minute run stopped a run the platform never started
-        if ($cls -eq 'update-run-never-started') { $stxt = "pipeline stuck: a job run sat Running at least 10 min that the platform never started (scheduled onto a node, no container created or started -- a pulled image alone is not a start -- and no log line); the updater stopped that one run and read back Stopped: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). A platform fault, not PIM code -- watch for a repeat on this install." }
+        # NEVER-STARTED-RESTART-1 (SUP-2026-01221): the item's last part says what the self-heal did after the stop
+        if ($cls -eq 'update-run-never-started') { $nsDid = $(if ($step -match '\.restarted$') { 'stopped that one run, read back Stopped and started the job once again (self-heal: once per run, at most 2 an hour per job)' } elseif ($step -match '\.restart-notstarted$') { "stopped that one run and read back Stopped; it was itself the updater's one restart of an earlier never-started run, so it was NOT started again (left to the platform)" } else { 'stopped that one run and read back Stopped' }); $stxt = "pipeline stuck: a job run sat Running at least 10 min that the platform never started (scheduled onto a node, no container created or started -- a pulled image alone is not a start -- and no log line); the updater ${nsDid}: job $job, item $step (started $(Get-PimUplinkField $Entry 'sinceUtc')). A platform fault, not PIM code -- watch for a repeat on this install." }
         # DEPLOY-3 (3.1.93, Invardia 2026-12-14): the updater could not move itself to the new version (Register-PimTrustStaleReport)
         if ($cls -eq 'update-self-stamp-deferred') { $stxt = "the updater could not move itself to the new version: job $job, item $step (run started $(Get-PimUplinkField $Entry 'sinceUtc')). The update itself completed and the install is healthy; the update job keeps its previous image and tries again on its next run. Two runs in a row = check the job's write rights / a provisioning lock." }
+        # DATA-PIM-011 (3.1.109): the update job's settings copy, and a mail that was not sent (Register-PimTrustStaleReport)
+        if ($cls -eq 'update-settings-copy-failed') { $stxt = "the updater could not copy its own settings (hold, window, nightly time and days) to the database: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). The update is not affected -- the update job's own values decide; it tries again on its next run and the update run lists why. At most one report a day." }
+        # ACCESS-COPY-WARN-REPORT-1 (3.1.109): the copy of who may use PIM Manager (Register-PimAccessCopyReport)
+        if ($cls -eq 'update-access-copy-failed') { $stxt = "the updater could not complete the copy of who may use PIM Manager into the access table: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')$(if ($step -match 'over-a-day') { '; not completed for more than a day' })). It tries again on every run; before the first complete copy the new version waits. The update run lists why. At most one report a day." }
+        # ACCESS-ROLL-STUCK-1 (3.1.109): the refusal of direct writes to the access table (Register-PimAccessRefusalReport)
+        if ($cls -eq 'update-access-refusal-missing') { $stxt = "security finding: the refusal of direct writes to the access table (who may use PIM Manager) is NOT in force: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). The update itself is not held by it. The updater starts the database job, which sets the refusal again (three starts per release at once, then one a day), and every later run checks again. No customer action; still reported the next day = run the database job through the Support app. At most one report a day." }
+        if ($cls -eq 'update-database-step-pending') { $stxt = "security finding: PIM's database schemas do not all belong to dbo, seen in at least three update runs in a row: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). Their owner can take the refusal of direct writes to the access table (who may use PIM Manager) back. The update itself is not held by it. The database job hands them over and says why it did not (its log, and pim.Settings 'DatabaseSchemaOwner': state, detail, unknown, stops); three starts per release at once, then one a day. No customer action. At most one report a day." }
+        if ($cls -eq 'update-database-step-pending' -and $step -match 'database-check') { $stxt = "security finding: the protection of PIM's own tables in the database is or was not as PIM made it (a protecting trigger missing or switched off, a procedure, view or trigger with a text PIM never shipped, or a table whose history is off): job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')). pim.Settings 'DatabaseCheck' names each one: 'problems' = now, 'found' = with the time, also what was put right since. Find out who changed it. The update itself is not held by it. At most one report a day." }
+        if ($cls -eq 'update-access-refusal-unread') { $stxt = "the updater could not read whether direct writes to the access table (who may use PIM Manager) are refused: job $job, item $step (day $(Get-PimUplinkField $Entry 'sinceUtc')$(if ($step -eq 'access-refusal.unread-3') { '; not read in at least three update runs in a row' })). This does not say they are allowed. The update itself is not held by it; every later run checks again and the update run says why. At most one report a day." }
+        if ($cls -eq 'mail-settings-unread') { $stxt = "a mail was NOT sent because the mail settings could not be read from the database: item $step (the mail's type; day $(Get-PimUplinkField $Entry 'sinceUtc')). Mail goes on when the settings can be read again; this mail is not sent again by itself. Check if the customer missed something. At most one report per mail type and day." }
         return (Add-PimUplinkRunReportCode -Record (New-AitUplinkReport -Kind run @Common -Job $job -Outcome 'warning' -ErrorClass $cls -ErrorText $stxt -FailedStep $step) -ErrorClass $cls)
     }
     if ($jn -notmatch '^[a-z0-9-]{1,60}$') { $jn = $job }
@@ -763,6 +797,8 @@ function Resolve-PimUplinkHeartbeatEdition {
       fewer facts) never sends a WEAKER edition than the last full heartbeat that landed: its verdict 'community' while
       UplinkState.lastFullEdition says pro / trial = the stored edition + licence state are carried (the next full heartbeat,
       within the hour, says the truth again). No stored full value = its own verdict (never invented).
+      COMMUNITY-TEXT-1: a licence that could not be READ (License.Unread) is no verdict either: the last full edition is carried
+      the same way, with this heartbeat's own licence state ('unreadable').
       Returns @{ edition; licenceState; carried }.
     #>
     param([AllowNull()][object]$License, [bool]$ProHere, [AllowNull()][object]$State, [bool]$Partial = $false,
@@ -770,11 +806,12 @@ function Resolve-PimUplinkHeartbeatEdition {
           [AllowNull()][object]$LicenceRequestState = $null)
     $ed = Get-PimUplinkEdition -License $License -ProHere $ProHere
     $ls = Get-PimUplinkLicenceState -License $License -LicenceRequestState $LicenceRequestState
-    if ($Partial -and $ed -eq 'community') {
+    $unread = [bool]($License -and $License.PSObject.Properties['Unread'] -and $License.Unread)
+    if (($Partial -or $unread) -and $ed -eq 'community') {
         $lastEd = (Get-PimUplinkStateValue -State $State -Name 'lastFullEdition').ToLowerInvariant()
         if ($lastEd -in @('pro', 'trial')) {
             $lastLs = (Get-PimUplinkStateValue -State $State -Name 'lastFullLicenceState').ToLowerInvariant()
-            if ($lastLs -notin @('valid', 'grace', 'expired', 'none', 'waiting', 'unreadable')) { $lastLs = $ls }
+            if ($unread -or $lastLs -notin @('valid', 'grace', 'expired', 'none', 'waiting', 'unreadable')) { $lastLs = $ls }
             return @{ edition = $lastEd; licenceState = $lastLs; carried = $true }
         }
     }
@@ -868,7 +905,7 @@ function Test-PimUplinkFixKindEnabled {
       the field is ON by default from 2.4.539; PIM_UPLINK_FIXKIND = 0 / false / off / no switches it off (escape hatch).
       The class itself (ErrorClass) is sent either way.
     #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_FIXKIND)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'FIXKIND'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -882,7 +919,7 @@ function Test-PimUplinkFixKindEnabled {
 # ---------------------------------------------------------------------------------------------------------------------
 function Test-PimUplinkAdditiveEnabled {
     <# PURE. ON by default; PIM_UPLINK_ADDITIVE = 0 / false / off / no switches every additive field off. #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_ADDITIVE)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'ADDITIVE'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -894,7 +931,7 @@ function Test-PimUplinkTrustFieldsOn {
       the ROLLBACK (today's closed shape). OFF never sends a wrong number either: a snapshot key / Security domain whose part
       has no data this run is LEFT OUT.
     #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_TRUSTFIELDS)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'TRUSTFIELDS'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -1148,7 +1185,8 @@ function Get-PimUplinkGuardOutcomeAction {
         halted | refused | held | skipped    -> held    / customer   (a safety check paused a change on purpose; a person in
                                                                      the tenant reviews, approves or releases it)
         warning                              -> warning / unknown
-      An Action text that starts with "Nothing to do" makes ActionBy 'none' (PIM 100.104: the text starts with who acts).
+      An Action text that starts with "Nothing to do" makes ActionBy 'none' (PIM 100.104: the text starts with who acts); one that starts
+      with "Invardia support" makes it 'product-team' (UPDATER-HEAL-1: the customer has nothing to do, Invardia has).
       A guard is never 'failed'. Returns @{ outcome; actionBy }.
     #>
     param([string]$GuardOutcome = '', [string]$ActionText = '')
@@ -1157,6 +1195,7 @@ function Get-PimUplinkGuardOutcomeAction {
     $o = 'warning'; $a = 'unknown'
     if ($g -in @('halted', 'refused', 'held', 'skipped')) { $o = 'held'; $a = 'customer' }
     if ("$ActionText".Trim() -match '^(?i)nothing to do\b') { $a = 'none' }
+    elseif ("$ActionText".Trim() -match '^(?i)invardia support\b') { $a = 'product-team' }
     return [pscustomobject]@{ outcome = $o; actionBy = $a }
 }
 
@@ -1460,12 +1499,13 @@ function Get-PimUplinkAdoptionCountKeys {
              'privilegedGuests', 'privilegedSpns', 'roleAssignmentsOutsidePim', 'assignmentsExpiring7d', 'driftItems',
              'unconvergedItems', 'convergenceFailures24h',
              'rolesWithoutApproval', 'rolesWithoutMfaOnActivation', 'maxActivationHours', 'accessReviewsOverdue',
-             'approvalMedianMin30d', 'breakGlassAccounts', 'graphThrottled24h')
+             'approvalMedianMin30d', 'breakGlassAccounts', 'graphThrottled24h', 'apiAppsNoTokenType', 'signInsIdTokenOnly',
+             'portalLimitsReachedDay')
 }
 
 function Get-PimUplinkCountsKeyMax {
-    <# PURE. Invardia refuses a WHOLE record whose Counts has more than 40 keys (agreed SI + PIM + Invardia 2026-10-13). A literal. #>
-    return 40
+    <# PURE. Invardia refuses a WHOLE record whose Counts has more than 60 keys (60 since 2026-12-19, confirmed by Invardia 2026-12-27; 40 before). A literal. #>
+    return 60
 }
 
 function Get-PimUplinkCountsPriority {
@@ -1474,6 +1514,7 @@ function Get-PimUplinkCountsPriority {
       keys at the END go first; a key not in this list ranks below every listed key (alphabetical among themselves).
       §33.0 round 2: an explicit order by value (Test-PimUplink MT29 pins it to be exactly the 8 + adoption keys) -- the
       size of the install and its standing / unprotected access first, the derivable or short-window numbers last.
+      3.1.118: 43 keys, below the cap of 60: nothing is left out today.
     #>
     return @('sqlUsedMb', 'sqlMaxMb', 'users', 'guests', 'servicePrincipals', 'groups', 'usersTotal', 'usersDisabled',
              'managedAdmins', 'managedGroups', 'delegations', 'privilegedRoles', 'eligibleAssignments', 'activeAssignments',
@@ -1481,7 +1522,7 @@ function Get-PimUplinkCountsPriority {
              'rolesWithoutApproval', 'rolesWithoutMfaOnActivation', 'breakGlassAccounts',
              'activations30d', 'activations24h', 'activations7d', 'approvalsPending', 'approvals30d',
              'accessReviewsOverdue', 'accessReviewsCompleted30d', 'assignmentsExpiring7d', 'azureRoleAssignments',
-             'managedTenants', 'hybridAdGroups', 'hybridServers', 'maxActivationHours', 'graphThrottled24h',
+             'apiAppsNoTokenType', 'signInsIdTokenOnly', 'portalLimitsReachedDay', 'managedTenants', 'hybridAdGroups', 'hybridServers', 'maxActivationHours', 'graphThrottled24h',
              'convergenceFailures24h', 'driftItems', 'unconvergedItems', 'approvalMedianMin30d')
 }
 
@@ -1717,6 +1758,16 @@ function Get-PimUplinkAdoptionQueries {
         graphThrottled24h    = "$(Get-PimUplinkSettingJsonSql -Name 'GraphRetryCounts') SELECT CASE WHEN @v IS NULL THEN CAST(0 AS bigint) WHEN ISJSON(@v) = 0 THEN NULL ELSE ISNULL((SELECT SUM(ISNULL(TRY_CAST(CASE WHEN h.[type] = 5 THEN JSON_VALUE(h.[value], '$.r429') END AS bigint), 0)) FROM OPENJSON(@v, '$.hours') h WHERE TRY_CONVERT(datetimeoffset, h.[key]) >= DATEADD(hour, -24, SYSDATETIMEOFFSET())), CAST(0 AS bigint)) END AS n"
     }
 
+    # TOKEN-FINDINGS-3118 (3): the allowed applications that called the request API without the claim idtyp today or yesterday (pim.Settings
+    # 'RfaTokenTypes', written by rfa-sync). No record (no request portal), not JSON, or not read since yesterday = LEFT OUT, never 0:
+    # Invardia turns the warning into a refusal only when every installation has reported 0 for 14 days.
+    $q['apiAppsNoTokenType'] = "$(Get-PimUplinkSettingJsonSql -Name 'RfaTokenTypes') SELECT CASE WHEN @v IS NULL OR ISJSON(@v) = 0 THEN NULL WHEN ISNULL(TRY_CONVERT(date, JSON_VALUE(@v, '$.checkedDay')), '19000101') < CAST(DATEADD(day, -1, SYSUTCDATETIME()) AS date) THEN NULL WHEN JSON_QUERY(@v, '$.without') IS NULL THEN NULL ELSE (SELECT COUNT_BIG(*) FROM OPENJSON(@v, '$.without')) END AS n"
+    # DEV-PIM-CALLER-FACTS: people the ID token had to vouch for on the last day anyone signed in (pim.Settings 'SignInTokenTypes', written by
+    # the Manager). Nobody signed in since the update, or not readable = LEFT OUT, never 0. An unused install keeps its last number.
+    $q['signInsIdTokenOnly'] = "$(Get-PimUplinkSettingJsonSql -Name 'SignInTokenTypes') SELECT CASE WHEN @v IS NULL THEN NULL WHEN ISJSON(@v) = 0 THEN NULL WHEN TRY_CONVERT(date, JSON_VALUE(@v, '$.day')) IS NULL THEN NULL ELSE TRY_CAST(JSON_VALUE(@v, '$.people') AS bigint) END AS n"
+    # RFA-PIN-LOG-1: limits and locks the request portal reached on the last whole day (pim.Settings 'RfaLimitsReached', written by rfa-sync).
+    # No request portal, not read since yesterday, or the day was not counted from its start = LEFT OUT, never 0.
+    $q['portalLimitsReachedDay'] = "$(Get-PimUplinkSettingJsonSql -Name 'RfaLimitsReached') SELECT CASE WHEN @v IS NULL THEN NULL WHEN ISJSON(@v) = 0 THEN NULL WHEN ISNULL(TRY_CONVERT(date, JSON_VALUE(@v, '$.checkedDay')), '19000101') < CAST(DATEADD(day, -1, SYSUTCDATETIME()) AS date) THEN NULL ELSE TRY_CAST(JSON_VALUE(@v, '$.count') AS bigint) END AS n"
     if ($MspMaster) { $q['managedTenants'] = 'SELECT COUNT_BIG(*) AS n FROM platform.Tenants WHERE Enabled = 1' }
     if ($HybridAd) {
         # the AD groups the worker keeps in sync: its sync memory (pim.Settings 'HybridAdSyncMemory.<job>.<bucket>', '$.g' = one
@@ -2002,14 +2053,19 @@ function New-PimUplinkActiveGuards {
         -MassHolds  the policy change sets held for approval: @{ provider; heldUtc } per '<prefix>MassHold' record that is set.
                     id = 'engine.policy-mass-change.<provider>' -- the catalog's guard id (Get-PimGuardReleaseCatalog) plus the
                     provider, which is exactly the GuardId of that hold's trip record, so Invardia sees ONE guard, not two.
+        -Waits      pim.Settings 'RunWaits', the runs that wait for a run still going: @{ guardId; sinceUtc; alerts }. 'warning' for the
+                    first 24 hours, 'held' from then on (severity 'warning'). Invardia clears a guard, and resolves its ticket, when ONE
+                    heartbeat leaves it out: a 'held' wait has its place like a hold, a 'warning' wait has no ticket and comes last.
         -Trips      pim.Settings 'GuardTrips': the guard's own trip gives outcome + severity; without one a hold is
                     'held' / 'warning'. Every value goes through the closed lists (ConvertTo-PimUplinkGuardOutcome / -Severity).
       An id that does not fit ^[a-z0-9][a-z0-9.-]{0,99}$ and the ids that are no longer guards (PIM 100.72) are left out.
-      Unique by id, at most -Max (50): if ever more, the 50 with the earliest sinceUtc and ONE warning.
+      Unique by id, at most -Max (50): the holds and the held waits, earliest sinceUtc first, then the younger waits; if ever more, ONE warning.
+      -AllIds: only the ids, every one of them (no limit, no warning): what is active also when the list has no room for it.
       Returns an array of [pscustomobject] { id; outcome; severity; sinceUtc? } (empty = nothing is held). An internal error
       THROWS (after one warning): the cycle then treats the state as unknown and sends NO ActiveGuards -- never a wrong list.
     #>
-    param([AllowNull()][object[]]$Holds = @(), [AllowNull()][object[]]$MassHolds = @(), [AllowNull()][object]$Trips = $null, [int]$Max = 50)
+    param([AllowNull()][object[]]$Holds = @(), [AllowNull()][object[]]$MassHolds = @(), [AllowNull()][object]$Trips = $null, [int]$Max = 50, [AllowNull()][object[]]$Waits = @(),
+          [datetime]$NowUtc = [datetime]::UtcNow, [switch]$AllIds)
     $out = New-Object System.Collections.Generic.List[object]
     if ($Max -le 0 -or $Max -gt 50) { $Max = 50 }   # literal ceiling: Invardia refuses the whole heartbeat above 50
     try {
@@ -2034,14 +2090,24 @@ function New-PimUplinkActiveGuards {
             if (-not $prov) { continue }
             & $add (Get-PimUplinkGuardId "engine.policy-mass-change.$prov") (ConvertTo-PimUplinkUtc (Get-PimUplinkField $m 'heldUtc'))
         }
+        $waitId = @{}   # id -> the outcome of that wait
+        $heldFrom = $NowUtc.ToUniversalTime().AddHours(-24)   # LITERAL, the same as Get-PimRunWaitAlertHours (PIM-JobLanes.ps1; pinned by Test-PimUplink)
+        foreach ($w in @($Waits)) {
+            if ($null -eq $w) { continue }
+            $wid = Get-PimUplinkGuardId (Get-PimUplinkField $w 'guardId'); if (-not $wid -or $by.ContainsKey($wid)) { continue }
+            $wSince = ConvertTo-PimUplinkUtc (Get-PimUplinkField $w 'sinceUtc'); $wAlerts = 0; [void][int]::TryParse("$(Get-PimUplinkField $w 'alerts')", [ref]$wAlerts)
+            & $add $wid $wSince
+            $waitId[$wid] = $(if (($null -ne $wSince -and $wSince -le $heldFrom) -or ($null -eq $wSince -and $wAlerts -gt 0)) { 'held' } else { 'warning' })
+        }
+        if ($AllIds) { return @($by.Keys | ForEach-Object { "$_" }) }
         $rows = New-Object System.Collections.Generic.List[object]
         foreach ($id in @($by.Keys)) {
             $t = [long]$by[$id]
-            $rows.Add([pscustomobject]@{ id = "$id"; ticks = $t; sort = $(if ($t -ge 0) { $t } else { [long]::MaxValue }) })
+            $rows.Add([pscustomobject]@{ id = "$id"; ticks = $t; sort = $(if ($t -ge 0) { $t } else { [long]::MaxValue }); wait = "$($waitId["$id"])" })
         }
-        $sorted = @($rows.ToArray() | Sort-Object @{ Expression = { $_.sort } }, @{ Expression = { $_.id } })
+        $sorted = @($rows.ToArray() | Sort-Object @{ Expression = { if ($_.wait -eq 'warning') { 1 } else { 0 } } }, @{ Expression = { $_.sort } }, @{ Expression = { $_.id } })
         if ($sorted.Count -gt $Max) {
-            Write-Warning ("[uplink] {0} guards hold right now -- the heartbeat lists the {1} held longest (Invardia accepts at most {1})." -f $sorted.Count, $Max)
+            Write-Warning ("[uplink] {0} guards hold right now -- the heartbeat lists {1}: those held longest (Invardia accepts at most {1})." -f $sorted.Count, $Max)
         }
         $seen = @{}
         foreach ($r in $sorted) {
@@ -2051,6 +2117,7 @@ function New-PimUplinkActiveGuards {
             $trip = $null; if ($tripBy.ContainsKey($r.id)) { $trip = $tripBy[$r.id] }
             $oc = ConvertTo-PimUplinkGuardOutcome -Value (Get-PimUplinkField $trip 'outcome') -Default 'held'
             $sv = ConvertTo-PimUplinkGuardSeverity -Value (Get-PimUplinkField $trip 'severity') -Outcome $oc
+            if ($r.wait) { $oc = $r.wait; $sv = 'warning' }
             $o = [ordered]@{ id = $r.id; outcome = $oc; severity = $sv }
             if ($r.ticks -ge 0) { $o['sinceUtc'] = ([datetime]::new([long]$r.ticks, [DateTimeKind]::Utc)).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
             $out.Add([pscustomobject]$o)
@@ -2081,16 +2148,17 @@ function Read-PimUplinkSettingObject {
 function Get-PimUplinkGuardState {
     <#
       PIM 100.102. What the guards hold right now, read through -GetSetting { param($Name) } (pim.Settings). READ-ONLY.
-      Returns @{ known; holds; massHolds; trips; releases; error }:
-        known      $false when 'GuardHolds', a '<prefix>MassHold' record or 'GuardTrips' could not be read (the store threw) or
+      Returns @{ known; holds; massHolds; waits; trips; releases; error }:
+        known      $false when 'GuardHolds', a '<prefix>MassHold' record, 'RunWaits' or 'GuardTrips' could not be read (the store threw) or
                    a hold record is text that does not parse. The heartbeat then carries NO ActiveGuards and no guard is
                    reported cleared: "I do not know" must never be sent as "nothing is held".
         holds      the 'GuardHolds' entries      massHolds  @{ provider; heldUtc } per policy hold record that is set
+        waits      the runs that wait for a run still going ('RunWaits'): @{ guardId; sinceUtc; alerts }
         trips      'GuardTrips' as stored        releases   the 'GuardReleases' entries, or $null when they could not be read
       Never throws.
     #>
     param([Parameter(Mandatory)][scriptblock]$GetSetting)
-    $st = @{ known = $false; holds = @(); massHolds = @(); trips = $null; releases = $null; error = '' }
+    $st = @{ known = $false; holds = @(); massHolds = @(); waits = @(); trips = $null; releases = $null; error = '' }
     try {
         $h = Read-PimUplinkSettingObject (& $GetSetting 'GuardHolds')
         if (-not $h.ok) { $st.error = "pim.Settings 'GuardHolds' is not readable"; return $st }
@@ -2106,8 +2174,16 @@ function Get-PimUplinkGuardState {
                 $mass.Add([pscustomobject]@{ provider = "$prov"; heldUtc = (Get-PimUplinkField $m.value 'heldUtc') })
             }
         }
+        $rw = Read-PimUplinkSettingObject (& $GetSetting 'RunWaits')
+        if (-not $rw.ok) { $st.error = "pim.Settings 'RunWaits' is not readable"; return $st }
+        $waits = [System.Collections.Generic.List[object]]::new()
+        if ($null -ne $rw.value) {
+            foreach ($wv in $(if ($rw.value -is [System.Collections.IDictionary]) { @($rw.value.Values) } else { @($rw.value.PSObject.Properties | ForEach-Object { $_.Value }) })) {
+                if ($null -ne $wv -and "$(Get-PimUplinkField $wv 'guardId')") { $waits.Add([pscustomobject]@{ guardId = "$(Get-PimUplinkField $wv 'guardId')"; sinceUtc = (Get-PimUplinkField $wv 'sinceUtc'); alerts = (Get-PimUplinkField $wv 'alerts') }) }
+            }
+        }
         $st.trips = & $GetSetting 'GuardTrips'
-        $st.holds = $holds.ToArray(); $st.massHolds = $mass.ToArray(); $st.known = $true
+        $st.holds = $holds.ToArray(); $st.massHolds = $mass.ToArray(); $st.waits = $waits.ToArray(); $st.known = $true
     } catch { $st.known = $false; $st.error = "the guard state could not be read: $($_.Exception.Message)"; return $st }
     try {
         $r = Read-PimUplinkSettingObject (& $GetSetting 'GuardReleases')
@@ -2295,7 +2371,7 @@ function Get-PimInvardiaEnvironmentSetting { <# PURE. The pim.Settings name of t
 
 function Test-PimUplinkEnvironmentNameOn {
     # PURE. PIM_UPLINK_ENVNAME: ON by default (an additive read, nothing is sent); 0 / false / off / no = off.
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_ENVNAME)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'ENVNAME'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -2447,6 +2523,27 @@ function ConvertTo-PimUplinkTokenScrubbed {
     })
 }
 
+function ConvertTo-PimUplinkPersonRedacted {
+    <#
+      PURE. R6-09 (review round 1; Invardia ruling: REDACT): no UPN, e-mail address or person name leaves the install in a run
+      record's free text (ErrorText, Solution, Reports.Detail), not even in identified mode -- an object id or a count stays.
+        * every e-mail address / UPN                                  -> [user]
+        * a quoted account name after "user" (user 'adm-x' not found) -> user '[user]'
+        * the subject of a delegation label (Get-PimFailureItemLabel) when it is a person, not a group / principal id:
+          "user <name> -> ...", "<name> -> member of group", "<name> -> Azure role" -> [user] (a "group <name>" or
+          "principal <id>" / "unresolved principal <id>" stays)
+      Over-eager is fine: the text is informational; Invardia keeps the code, the class and the counts.
+    #>
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return "$Text" }
+    $t = [regex]::Replace($Text, "[A-Za-z0-9._%+'\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}", '[user]')
+    $t = [regex]::Replace($t, "(?i)\b(user)\s+'[^'\r\n]{1,200}'", "`$1 '[user]'")
+    $t = [regex]::Replace($t, '(?i)\buser (?!\[user\])[^\r\n;|]{1,200}? -> ', 'user [user] -> ')
+    $tok = '(?!(?i:group|principal|unresolved)\b)[^\s;:|>\[\]()]+'
+    $t = [regex]::Replace($t, "(?<!(?i:\bgroup|\bprincipal|\buser) )(?<![^\s;:|(\[])(?:$tok ){0,3}$tok(?= -> (?i:member of group|Azure role)\b)", '[user]')
+    return $t
+}
+
 function Get-PimUplinkCauseItemMax { <# PURE. framework 8.16: at most 20 Reports items, Detail at most 500 characters. #> return 20 }
 
 function ConvertTo-PimUplinkCauseId {
@@ -2523,7 +2620,8 @@ function New-PimUplinkCauseReports {
                 if ($ef) { $parts.Add((("$($ef.message)" -split "`r?`n")[0]).Trim()) }
             }
             if (-not $parts.Count) { $first = (("$text" -split "`r?`n") | Where-Object { "$_".Trim() } | Select-Object -First 1); if ($first) { $parts.Add("$first".Trim()) } }
-            $d = ''; if ($parts.Count) { $d = & $Redact ($parts -join ' | ') 500 }
+            # R6-09: no UPN / person name in Detail, whatever -Redact the caller passed
+            $d = ''; if ($parts.Count) { $d = & $Redact (ConvertTo-PimUplinkPersonRedacted -Text ($parts -join ' | ')) 500 }
             if ("$d".Trim()) { $it['Detail'] = "$d" }
         }
         $items.Add([pscustomobject]$it)
@@ -2609,7 +2707,7 @@ function Get-PimUplinkStateFieldNames {
 }
 
 function Get-PimUplinkStateFieldSwitch {
-    <# PURE. The environment variable that switches one structured field off: PIM_UPLINK_<FIELD, upper case>. #>
+    <# PURE. The name one structured field's switch had in the environment: PIM_UPLINK_<FIELD, upper case>. Its entry in the setting 'UplinkBlocks' is <field, lower case>=off (Get-PimUplinkSwitchText). #>
     param([Parameter(Mandatory)][string]$Field)
     return "PIM_UPLINK_$("$Field".Trim().ToUpperInvariant())"
 }
@@ -2621,13 +2719,13 @@ function Test-PimUplinkStateFieldOn {
 }
 
 function Get-PimUplinkStateFieldSwitches {
-    <# Field -> on? from the environment; -Values @{ <Field> = '<text>' } replaces the environment (tests). #>
+    <# Field -> on? from the stored switches (Get-PimUplinkSwitchText); -Values @{ <Field> = '<text>' } replaces them (tests). #>
     param([AllowNull()][hashtable]$Values = $null)
     $out = [ordered]@{}
     foreach ($f in (Get-PimUplinkStateFieldNames)) {
         $v = ''
         if ($null -ne $Values) { if ($Values.ContainsKey($f)) { $v = "$($Values[$f])" } }
-        else { $v = "$([Environment]::GetEnvironmentVariable((Get-PimUplinkStateFieldSwitch -Field $f)))" }
+        else { $v = Get-PimUplinkSwitchText -Name $f }
         $out[$f] = (Test-PimUplinkStateFieldOn -Value $v)
     }
     return $out
@@ -3190,7 +3288,8 @@ function New-PimUplinkLastRunField {
       Pipeline.lastEndedUtc names (Get-PimPipelineLastEnded's rule: a run that did nothing -- skipped / held / queued /
       unimplemented / out of scope / disabled -- is not "a run that ended"). The run's OWN record only:
         runId       the Container Apps execution name when plain, else the engine's run id (its correlation id); [A-Za-z0-9._:-]{1,80}
-        kind        manual (a trigger: Run now, a commit, a queue pickup) | full (the scheduled daily full reconcile) | scheduled
+        kind        full (an engine-full run over every scope, WHOEVER started it: PERF-REGRESS-1 measures it; also a scheduled one
+                    over some scopes) | manual (any other trigger: Run now, a commit, a queue pickup) | scheduled
                     ('resume' is never sent: PIM does not resume a run, it starts a new one)
         startedUtc / endedUtc   the record's own times; totalSec = its durationMs (else end - start), a whole number
         result      ConvertTo-PimUplinkLastRunResult
@@ -3228,7 +3327,9 @@ function New-PimUplinkLastRunField {
     $res = ConvertTo-PimUplinkLastRunResult -Run $best
     if ($res -notin (Get-PimUplinkLastRunResults)) { return $null }
     $trig = ($best.PSObject.Properties['trigger'] -and "$($best.trigger)" -match '^(?i)true$')
-    $kind = if ($trig) { 'manual' } elseif ("$($best.type)".Trim() -eq 'engine-full') { 'full' } else { 'scheduled' }
+    # FULL-RUN-REPORT-1: no recorded scope = All (the scheduler's own rule); a started run over some scopes is not a full run
+    $allScopes = ("$($best.scope)".Trim() -in @('', 'All'))
+    $kind = if ("$($best.type)".Trim() -eq 'engine-full' -and ($allScopes -or -not $trig)) { 'full' } elseif ($trig) { 'manual' } else { 'scheduled' }
     $tot = $null
     if ($best.PSObject.Properties['durationMs']) { $dm = ConvertTo-PimUplinkCount $best.durationMs; if ($null -ne $dm) { $tot = [long][Math]::Round($dm / 1000.0) } }
     if ($null -eq $tot) { $tot = [long][Math]::Round(($bestEnd - $s).TotalSeconds) }
@@ -3319,6 +3420,81 @@ function New-PimUplinkLastRunByVersionField {
     }
     if ($items.Count -eq 0) { return $null }
     return ,([object[]]$items.ToArray())
+}
+
+# ---- FULL-RUN-REPORT-1 (3.1.109): a finished full run is LastRun until a heartbeat that carried it was accepted ----------------
+# LastRun is one run, and Invardia keeps its run history (with steps) from it, by runId. A full run that ended just before a short
+# run was replaced by it before the next hourly heartbeat and never arrived. pim.Settings 'UplinkFullRunsAccepted' = an object
+# { <runId>: <endedUtc> } of the full runs that arrived; a lost or doubled write only sends a run once more (same runId).
+function Get-PimUplinkFullRunsAcceptedName { <# PURE. LITERAL. #> return 'UplinkFullRunsAccepted' }
+function Get-PimUplinkFullRunWaitHours { <# PURE. LITERAL. A full run that ended longer ago is not sent in place of the newest run any more. #> return 24 }
+
+function ConvertTo-PimUplinkFullRunsAccepted {
+    <# PURE. The stored value -> a hashtable runId -> endedUtc text. Nothing stored / unreadable text = empty (a run is sent once more). #>
+    param([AllowNull()][object]$Stored)
+    $map = @{}; $o = ConvertFrom-PimUplinkStoredValue $Stored
+    if ($null -eq $o -or $o -is [ValueType]) { return $map }
+    $keys = if ($o -is [System.Collections.IDictionary]) { @($o.Keys) } else { @($o.PSObject.Properties | ForEach-Object { $_.Name }) }
+    foreach ($k in $keys) { $at = ConvertTo-PimUplinkIsoSecond (Get-PimUplinkField $o "$k"); if ("$k" -and $at) { $map["$k"] = $at } }
+    return $map
+}
+
+function Get-PimUplinkFullRunsWaiting {
+    <#
+      PURE. The finished full runs (LastRun.kind 'full') Invardia has not accepted yet, OLDEST end first, in LastRun's shape. Not one:
+      an accepted run, a run that did no work (ran = false, not failed), one that ended more than 24 h ago, in the future, or
+      before telemetry (last) started (UplinkState.runWatermarkUtc); while an opt-out still stands (consent 'off') = none.
+    #>
+    param([AllowNull()][object[]]$Runs, [hashtable]$Accepted = @{}, [AllowNull()][object]$State, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ((Get-PimUplinkStateValue -State $State -Name 'consent') -eq 'off') { return @() }
+    $now = $NowUtc.ToUniversalTime(); $since = $now.AddHours(-(Get-PimUplinkFullRunWaitHours))
+    $floor = ConvertTo-PimUplinkUtc (Get-PimUplinkField $State 'runWatermarkUtc'); if ($null -ne $floor -and $floor -gt $since) { $since = $floor }
+    $wait = foreach ($r in @($Runs)) {
+        if ($null -eq $r -or "$($r.type)".Trim() -ne 'engine-full') { continue }
+        $e = Get-PimUplinkFinishedEngineRunEnd -Run $r
+        if ($null -eq $e -or $e -lt $since -or $e -gt $now.AddMinutes(5)) { continue }
+        $bad = ($r.PSObject.Properties['ok'] -and $null -ne $r.ok -and -not [bool]$r.ok)
+        if ($r.PSObject.Properties['ran'] -and $null -ne $r.ran -and -not [bool]$r.ran -and -not $bad) { continue }
+        $item = New-PimUplinkLastRunField -Runs $Runs -Run $r
+        if ($null -eq $item -or $item.kind -ne 'full' -or $Accepted.ContainsKey($item.runId)) { continue }
+        [pscustomobject]@{ end = $e; item = $item }
+    }
+    return @(@($wait) | Where-Object { $null -ne $_ } | Sort-Object -Property end | ForEach-Object { $_.item })
+}
+
+function Resolve-PimUplinkLastRunToSend {
+    <#
+      What this heartbeat carries: @{ LastRun; LastRunByVersion }. A full run is waiting = LastRun is the OLDEST of them, else the
+      newest run (-LastRun) as before. A full run still waiting behind it is left out of LastRunByVersion: its items have no steps,
+      and Invardia keeps the first copy of a runId, so the steps would be lost. The accepted runs or the state cannot be read =
+      both as given. Never throws.
+    #>
+    param([AllowNull()][object[]]$Runs, [AllowNull()][object]$LastRun, [AllowNull()][object[]]$LastRunByVersion, [Parameter(Mandatory)][scriptblock]$GetSetting, [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = @{ LastRun = $LastRun; LastRunByVersion = $LastRunByVersion }
+    try {
+        $acc = ConvertTo-PimUplinkFullRunsAccepted -Stored (& $GetSetting (Get-PimUplinkFullRunsAcceptedName))
+        $wait = @(Get-PimUplinkFullRunsWaiting -Runs $Runs -Accepted $acc -State (ConvertFrom-PimUplinkStoredValue (& $GetSetting 'UplinkState')) -NowUtc $NowUtc)
+        if (-not $wait.Count) { return $out }
+        $later = @($wait | Select-Object -Skip 1 | ForEach-Object { $_.runId })
+        $keep = @(@($LastRunByVersion) | Where-Object { $null -ne $_ -and $later -notcontains $_.runId })
+        return @{ LastRun = $wait[0]; LastRunByVersion = $(if ($keep.Count) { [object[]]$keep } else { $null }) }
+    } catch { Write-Warning "[uplink] the full runs still to report could not be read: $($_.Exception.Message)"; return $out }
+}
+
+function Add-PimUplinkFullRunAccepted {
+    <# -LastRun = the block on a heartbeat Invardia accepted: a full run is recorded as arrived, beside the ones already there (read
+       again here, so another sender's mark stays); entries older than two waiting windows go. Not a full run, or already there = no
+       write. A failure = one warning, and the run is sent once more. #>
+    param([Parameter(Mandatory)][scriptblock]$GetSetting, [Parameter(Mandatory)][scriptblock]$SetSetting, [AllowNull()][object]$LastRun, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $LastRun -or "$($LastRun.kind)" -ne 'full' -or -not "$($LastRun.runId)") { return }
+    try {
+        $acc = ConvertTo-PimUplinkFullRunsAccepted -Stored (& $GetSetting (Get-PimUplinkFullRunsAcceptedName))
+        if ($acc.ContainsKey("$($LastRun.runId)")) { return }
+        $acc["$($LastRun.runId)"] = "$($LastRun.endedUtc)"
+        $cut = $NowUtc.ToUniversalTime().AddHours(-2 * (Get-PimUplinkFullRunWaitHours)); $save = [ordered]@{}
+        foreach ($k in @($acc.Keys | Sort-Object)) { $at = ConvertTo-PimUplinkUtc $acc[$k]; if ($null -ne $at -and $at -ge $cut) { $save[$k] = $acc[$k] } }
+        & $SetSetting (Get-PimUplinkFullRunsAcceptedName) ([pscustomobject]$save)
+    } catch { Write-Warning "[uplink] the reported full run could not be recorded -- it is sent once more: $($_.Exception.Message)" }
 }
 
 function Get-PimUplinkPublishedSql {
@@ -3491,15 +3667,6 @@ function New-PimUplinkMailField {
     $mode = ConvertTo-PimUplinkMailMode $mm
     if ($mode -eq 'none') { return [pscustomobject][ordered]@{ mode = 'none'; engine = $null; manager = $null } }
     $pr = ConvertFrom-PimUplinkStoredValue $Proof
-    $one = {
-        param($role)
-        $x = Get-PimUplinkField $pr $role
-        if ($null -eq $x) { return $null }
-        $ok = Get-PimUplinkField $x 'ok'
-        if ($null -eq $ok) { return $null }
-        [pscustomobject][ordered]@{ ok = [bool]("$ok" -match '^(?i)(true|1)$'); atUtc = (ConvertTo-PimUplinkIso (Get-PimUplinkField $x 'at')) }
-    }
-    $o = [ordered]@{ mode = $mode; engine = (& $one 'engine'); manager = (& $one 'manager') }
     $snd = "$MailSender".Trim().Trim('"')   # stored as a JSON string ("x@y") or plain text -- only the address leaves
     $relayDrift = $false
     if ($mode -eq 'smtp') {
@@ -3508,6 +3675,20 @@ function New-PimUplinkMailField {
         if ($rf -and $snd -and $rf -ine $snd) { $relayDrift = $true }
         if ($rf) { $snd = $rf }   # the address mail really goes out as
     }
+    $one = {
+        param($role)
+        $x = Get-PimUplinkField $pr $role
+        if ($null -eq $x) { return $null }
+        $ok = Get-PimUplinkField $x 'ok'
+        if ($null -eq $ok) { return $null }
+        # A proof taken with another mode or another sender says nothing about today's settings (same rule as the
+        # Manager's own check, Get-PimMailSendProofVerdict): not proven = null, never a stale ok or a stale failure.
+        $xm = "$(Get-PimUplinkField $x 'mode')".Trim().Trim('"'); $xs = "$(Get-PimUplinkField $x 'sender')".Trim()
+        if ($xm -and (ConvertTo-PimUplinkMailMode $xm) -ne $mode) { return $null }
+        if ($xs -and $snd -and $xs -ine $snd) { return $null }
+        [pscustomobject][ordered]@{ ok = [bool]("$ok" -match '^(?i)(true|1)$'); atUtc = (ConvertTo-PimUplinkIso (Get-PimUplinkField $x 'at')) }
+    }
+    $o = [ordered]@{ mode = $mode; engine = (& $one 'engine'); manager = (& $one 'manager') }
     if ($snd) { $o['sender'] = $snd }
     $pb = ConvertFrom-PimUplinkStoredValue $Probe
     $rs = "$(Get-PimUplinkField $pb 'restriction')".Trim()
@@ -3631,32 +3812,32 @@ function New-PimUplinkUpdateField {
     $o = [ordered]@{ lastUpdaterRunUtc = $at.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture); lastUpdaterResult = $res }
     # 3.1.72 K1 (TELEMETRY-SAME-1): Update.installed / Update.available -- SOFT, each only when it is a valid version
     # (Get-PimUplinkUpdateVersions); PIM_UPLINK_UPDATEVERSIONS=0/off leaves both out (rollback switch).
-    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_UPDATEVERSIONS'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+    if ("$(Get-PimUplinkSwitchText -Name 'UPDATEVERSIONS')" -notmatch '^(?i)(0|off|false|no)$') {
         $uvs = Get-PimUplinkUpdateVersions -UpdateState $us
         foreach ($uvk in @($uvs.Keys)) { $o[$uvk] = $uvs[$uvk] }
     }
     # IMAGE-PRUNE CONTRACT point 5 (Invardia e1de70b7, 2026-11-12): Update.imagePrune -- the last clean-up's totals.
     # PIM_UPLINK_IMAGEPRUNE=0/off leaves it out; no (valid) record = left out.
-    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_IMAGEPRUNE'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+    if ("$(Get-PimUplinkSwitchText -Name 'IMAGEPRUNE')" -notmatch '^(?i)(0|off|false|no)$') {
         $ip = ConvertTo-PimUplinkImagePrune -Value (Get-PimUplinkField $us 'imagePrune')
         if ($null -ne $ip) { $o['imagePrune'] = $ip }
     }
     # SEC-LANE-1 (Invardia 2e20fb60, 2026-11-14): Update.runningImages -- the images the install's apps / jobs run, as the
     # updater read them (UpdateState.runningImages). PIM_UPLINK_RUNNINGIMAGES=0/off leaves it out; none readable = left out.
-    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_RUNNINGIMAGES'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+    if ("$(Get-PimUplinkSwitchText -Name 'RUNNINGIMAGES')" -notmatch '^(?i)(0|off|false|no)$') {
         $ri = ConvertTo-PimUplinkRunningImages -Value (Get-PimUplinkField $us 'runningImages')
         if ($null -ne $ri) { $o['runningImages'] = @($ri) }
     }
     # SHARED-IMAGE-JOB-ADOPT-1 (HEARTBEAT-FIELDS): Update.imageUpdate* -- what Invardia's shared image-update job at this install
     # says about itself, as the updater read it (UpdateState.imageUpdate). PIM_UPLINK_IMAGEUPDATE=0/off leaves them out.
-    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_IMAGEUPDATE'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+    if ("$(Get-PimUplinkSwitchText -Name 'IMAGEUPDATE')" -notmatch '^(?i)(0|off|false|no)$') {
         $iuf = ConvertTo-PimUplinkImageUpdate -Value (Get-PimUplinkField $us 'imageUpdate')
         foreach ($iuk in @($iuf.Keys)) { $o[$iuk] = $iuf[$iuk] }
     }
     # SEC-PATCH-PIPELINE-1 point 6 (Invardia 2026-11-26, TELEMETRY-SAME-1 shape, live): Update.revisions -- the updater's last
     # read of the apps' revision mode (UpdateState.revisions, Save-PimUpdaterRevisions). PIM_UPLINK_REVISIONS=0/off leaves it
     # out; no (valid) record = left out (soft).
-    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_REVISIONS'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+    if ("$(Get-PimUplinkSwitchText -Name 'REVISIONS')" -notmatch '^(?i)(0|off|false|no)$') {
         $rv = ConvertTo-PimUplinkRevisions -Value (Get-PimUplinkField $us 'revisions')
         if ($null -ne $rv) { $o['revisions'] = $rv }
     }
@@ -3664,7 +3845,7 @@ function New-PimUplinkUpdateField {
     # came from /head (it follows Invardia's record), 'own' when it used PIM_UPDATE_RING on a fallback. It is how Invardia
     # knows PIM's updater has switched (UPD-09 ring-mismatch). CLOSED values: anything else (a Community install, a run that
     # never asked) = left out. PIM_UPLINK_RINGSOURCE=0/off leaves it out (rollback switch).
-    if ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_RINGSOURCE'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+    if ("$(Get-PimUplinkSwitchText -Name 'RINGSOURCE')" -notmatch '^(?i)(0|off|false|no)$') {
         $rsv = "$(Get-PimUplinkField $us 'updateRingSource')".Trim().ToLowerInvariant()
         if ($rsv -in @('record', 'own')) { $o['ringSource'] = $rsv }
     }
@@ -3677,9 +3858,9 @@ function New-PimUplinkUpdateField {
 }
 
 function Test-PimUplinkOptInOn {
-    <# A heartbeat field Invardia has NOT said is live: sent only when PIM_UPLINK_<NAME> is 1/true/on/yes; unset or anything else = off. #>
+    <# A heartbeat field Invardia has NOT said is live: sent only when its switch says on (Get-PimUplinkSwitchText); not named or anything else = off. #>
     param([Parameter(Mandatory)][string]$Name)
-    return [bool]("$([Environment]::GetEnvironmentVariable("PIM_UPLINK_$("$Name".Trim().ToUpperInvariant())"))".Trim() -match '^(?i)(1|true|on|yes)$')
+    return [bool]((Get-PimUplinkSwitchText -Name $Name) -match '^(?i)(1|true|on|yes)$')
 }
 
 function ConvertTo-PimUplinkHungStops {
@@ -3794,7 +3975,7 @@ function Get-PimUplinkWorkerMetadataBlockStates { <# PURE. LITERAL. Invardia's c
 function Get-PimUplinkWorkerMetadataBlockMax { <# PURE. LITERAL. At most 20 items. #> return 20 }
 function Test-PimUplinkWorkerMetadataBlockOn {
     <# PURE. PIM_UPLINK_WORKERMETADATABLOCK: ON by default (Invardia live 1.0.1805); 0 / false / off / no = off. #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_WORKERMETADATABLOCK)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'WORKERMETADATABLOCK'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 function ConvertTo-PimUplinkAllowListText {
@@ -3857,7 +4038,7 @@ function New-PimUplinkWorkerMetadataBlockField {
 # ONE switch for both, ON by default: PIM_UPLINK_V5FIELDS = 0 / false / off / no leaves both out.
 function Test-PimUplinkV5FieldsOn {
     <# PURE. PIM_UPLINK_V5FIELDS: ON by default (Invardia: HEARTBEAT-FIELDS v5 live since 2026-12-12, 1.0.1861); 0 / false / off / no = off. #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_V5FIELDS)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'V5FIELDS'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 function New-PimUplinkTelemetryField {
@@ -4034,7 +4215,11 @@ function New-PimUplinkSqlAccessField {
     $m = "$(Get-PimUplinkField $sa 'model')".Trim()
     if ($m -notin @('least-privilege', 'broad')) { return $null }
     $b = { param($k) $v = Get-PimUplinkField $sa $k; if ($null -eq $v) { $null } else { [bool]("$v" -match '^(?i)(true|1)$') } }
-    return [pscustomobject][ordered]@{ model = $m; run1 = (& $b 'run1'); run2 = (& $b 'run2'); updaterInAdminGroup = (& $b 'updaterInAdminGroup')
+    # SCHEMA-OWNER-1 (3.1.109): the web app's rights are not fully reduced while database check 3 is missing (run 2 = no), and not
+    # known to be while it could not be read
+    $r2 = & $b 'run2'
+    switch ("$(Get-PimUplinkField (Get-PimUplinkField $us 'setupFacts') 'dbCheck3')".Trim().ToLowerInvariant()) { 'missing' { $r2 = $false } 'unknown' { if ($r2) { $r2 = $null } } }
+    return [pscustomobject][ordered]@{ model = $m; run1 = (& $b 'run1'); run2 = $r2; updaterInAdminGroup = (& $b 'updaterInAdminGroup')
                                        checkedUtc = (ConvertTo-PimUplinkIso (Get-PimUplinkField $sa 'checkedUtc')) }
 }
 
@@ -4307,7 +4492,7 @@ function Get-PimUplinkStateFields {
           [bool]$HybridAdOn = $false, [AllowNull()][object]$HybridWorkerState = $null, [datetime]$NowUtc = [datetime]::UtcNow,
           # framework 8.18: UpdatePending's { signal; raisedAt; startedUtc } -- ON by default (UPDATE-NOW-HEAD);
           # PIM_UPLINK_UPDATENOWFIELDS = 0/false/off/no is the off-switch (the same rule as Test-PimUpdateNowFieldsOn)
-          [bool]$UpdateNowFields = (-not [bool]("$env:PIM_UPLINK_UPDATENOWFIELDS".Trim() -match '^(?i)(0|false|off|no)$')),
+          [bool]$UpdateNowFields = (-not [bool]((Get-PimUplinkSwitchText -Name 'UPDATENOWFIELDS') -match '^(?i)(0|false|off|no)$')),
           # TRUST-1 round 5: Security's per-domain collectionUtc / partNotRead -- ON by default, PIM_UPLINK_TRUSTFIELDS=0 = rollback (Test-PimUplinkTrustFieldsOn)
           [bool]$TrustFields = (Test-PimUplinkTrustFieldsOn))
     # every local here starts with __sf (or is $out): a caller's seam scriptblock reads ITS variables through dynamic
@@ -4384,7 +4569,7 @@ function Get-PimUplinkStateFields {
             # SUPPORT-READ-DEPLOY-EXISTING-1 / HEARTBEAT-FIELDS v8 (3.1.93): Update.supportQuery { job present | waiting-grant | off;
             # reason? } -- SOFT, from the UPDATER's record (pim.Settings SupportQueryPath); unreadable / stale / not a closed word =
             # left out (never 'ok' for a path that is not deployed). PIM_UPLINK_SUPPORTQUERY=0/off leaves it out (rollback switch).
-            if ($null -ne $__sfV -and $GetSetting -and "$([Environment]::GetEnvironmentVariable('PIM_UPLINK_SUPPORTQUERY'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+            if ($null -ne $__sfV -and $GetSetting -and "$(Get-PimUplinkSwitchText -Name 'SUPPORTQUERY')" -notmatch '^(?i)(0|off|false|no)$') {
                 try { $__sfSq = ConvertTo-PimUplinkSupportQuery -Value (& $GetSetting (Get-PimUplinkSupportQuerySetting)) -NowUtc $NowUtc; if ($null -ne $__sfSq) { $__sfV | Add-Member -NotePropertyName 'supportQuery' -NotePropertyValue $__sfSq -Force } }
                 catch { Write-Warning "[uplink] Update.supportQuery could not be read: $($_.Exception.Message)" }
             }
@@ -4413,27 +4598,49 @@ function Get-PimUplinkStateFields {
             # loaded HERE, in this function's scope, when the caller has not
             if (-not (Get-Command Get-PimFirstAdminHeartbeatField -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-FirstAdminSeed.ps1') }
             $__sfFaRecOk = $true; $__sfFaRec = $null; try { $__sfFaRec = & $GetSetting 'FirstAdminSeed' } catch { $__sfFaRecOk = $false }
-            $__sfFaAccOk = $true; $__sfFaAcc = $null; try { $__sfFaAcc = & $GetSetting 'ManagerAccess' } catch { $__sfFaAccOk = $false }
+            # DATA-PIM-001: "a SuperAdmin exists" = an ACTIVE SuperAdmin grant in pim.AccessGrant (one COUNT, read-only; no name, no
+            # object id). No -Query seam or a failed read = not readable (the key is left out). pim.Settings ManagerAccess is not read.
+            $__sfFaAccOk = $false; $__sfFaAcc = $null
+            if ($Query) {
+                try {
+                    $__sfFaN = @(& $Query "SELECT COUNT_BIG(*) AS n FROM pim.AccessGrant WHERE Scope = N'manager' AND Role = N'SuperAdmin' AND ValidFrom <= SYSUTCDATETIME() AND (ValidTo IS NULL OR ValidTo > SYSUTCDATETIME());")
+                    $__sfFaCount = if ($__sfFaN.Count) { [int]"$($__sfFaN[0].n)" } else { 0 }
+                    $__sfFaAcc = [pscustomobject]@{ managerAccess = @(for ($__sfI = 0; $__sfI -lt [Math]::Min($__sfFaCount, 1); $__sfI++) { [pscustomobject]@{ identity = 'access-grant'; role = 'SuperAdmin' } }) }
+                    $__sfFaAccOk = $true
+                } catch { $__sfFaAccOk = $false }
+            }
             # the updater's leftover-grant finding (step 2h-ter, UpdateState.setupFacts.firstAdminGrant) -> the soft key
             # leftoverGrant (true = reported, false = checked and none left, left out when not checked); state is untouched
             $__sfFaGrant = ''; try { $__sfFaGrant = "$(Get-PimUplinkField (Get-PimUplinkField (ConvertFrom-PimUplinkStoredValue $UpdateState) 'setupFacts') 'firstAdminGrant')".Trim() } catch { $__sfFaGrant = '' }
             $__sfV = Get-PimFirstAdminHeartbeatField -Record $__sfFaRec -Access $__sfFaAcc -RecordReadable $__sfFaRecOk -AccessReadable $__sfFaAccOk -LeftoverGrant $__sfFaGrant
-            # ENV-SUPERADMIN-BIND-1 / BUG-FAS-ENV-1: SuperAdmins named in the Manager's PIM_SuperAdmins setting, bound by the
-            # updater (pim.Settings EnvSuperAdminBinding). The soft field settingSuperAdmins { viaSetting; bound; unresolved }
-            # carries COUNTS only; a BOUND one is "a SuperAdmin exists", so 'pending' is not reported for it.
-            if ($null -ne $__sfV) {
-                if (-not (Get-Command Get-PimEsbCounts -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-EnvSuperAdminBind.ps1') }
-                $__sfEsb = $null; try { $__sfEsb = Get-PimEsbCounts -Binding (& $GetSetting (Get-PimEsbSettingName)) } catch { $__sfEsb = $null }
-                if ($null -ne $__sfEsb -and [int]$__sfEsb.viaSetting -gt 0) {
-                    # an OBJECT: $__sfV['x'] = ... throws on it, and the whole field was then left out (3.1.61 - 3.1.97)
-                    $__sfV | Add-Member -NotePropertyName 'settingSuperAdmins' -NotePropertyValue ([pscustomobject]$__sfEsb) -Force
-                    if ("$($__sfV.state)" -ceq 'pending' -and [int]$__sfEsb.bound -gt 0) { $__sfV.state = 'none' }
-                }
-                $out['FirstAdminSeed'] = $__sfV
-            }
+            # DATA-PIM-001: the env SuperAdmin list grants nothing any more (the updater moved its bound names into pim.AccessGrant,
+            # counted above), so the soft field settingSuperAdmins is no longer sent.
+            if ($null -ne $__sfV) { $out['FirstAdminSeed'] = $__sfV }
         } catch { Write-Warning "[uplink] FirstAdminSeed could not be built: $($_.Exception.Message)" }
     }
     return $out
+}
+
+function Get-PimUplinkBundleKindFields {
+    <#
+      PURE. R4-05 (review round 1, Invardia: SOFT heartbeat fields) -- which signed bundle the managed tenant's LAST successful pull
+      read: @{ bundleKind = 'tenant' | 'shared' | 'disabled'; bundleKindAtUtc = ISO-8601 UTC } from pim.Settings 'DownlinkBundleKind'
+      ({ kind; atUtc }, written by the downlink job). $null (= both left out) when the install is not an MSP managed tenant, nothing
+      is recorded, the record does not read, the kind is not one of the three (an unknown value is never sent) or its time is
+      not a time.
+    #>
+    param([AllowNull()][object]$Stored, [AllowEmptyString()][string]$ScenarioRole = '')
+    if ("$ScenarioRole".Trim() -ne 'msp-managed' -or $null -eq $Stored) { return $null }
+    $rec = $Stored
+    if ($rec -is [string]) { if (-not "$rec".Trim()) { return $null }; try { $rec = "$rec" | ConvertFrom-Json } catch { return $null } }
+    $k = ''; $at = $null
+    if ($rec -is [System.Collections.IDictionary]) { $k = "$($rec['kind'])"; $at = $rec['atUtc'] }
+    elseif ($rec.PSObject.Properties['kind']) { $k = "$($rec.kind)"; if ($rec.PSObject.Properties['atUtc']) { $at = $rec.atUtc } }
+    $k = $k.Trim()
+    if ($k -cnotin @('tenant', 'shared', 'disabled')) { return $null }
+    $iso = ConvertTo-PimUplinkIsoSecond -Value $at
+    if (-not $iso) { return $null }
+    return [ordered]@{ bundleKind = $k; bundleKindAtUtc = $iso }
 }
 
 function Add-PimUplinkRuleFields {
@@ -4449,7 +4656,7 @@ function Add-PimUplinkRuleFields {
     if ($null -eq $Fields) { return [string[]]@() }
     foreach ($__rfName in @($Fields.Keys)) {
         try {
-            if (-not (Test-PimUplinkStateFieldOn -Value "$([Environment]::GetEnvironmentVariable((Get-PimUplinkStateFieldSwitch -Field "$__rfName")))")) { continue }
+            if (-not (Test-PimUplinkStateFieldOn -Value (Get-PimUplinkSwitchText -Name "$__rfName"))) { continue }
             $__rfAll = @(& $Fields[$__rfName] | Where-Object { $null -ne $_ })
             # a LIST field: its builder answers @{ list = [object[]] } (a bare list would come back as its first item)
             $__rfVal = $(if ($__rfAll.Count -and $__rfAll[0] -is [hashtable] -and $__rfAll[0].ContainsKey('list')) { if (@($__rfAll[0].list).Count) { , ([object[]]@($__rfAll[0].list)) } } else { $__rfAll | Select-Object -First 1 })
@@ -4514,7 +4721,7 @@ function Get-PimUplinkSupportSqlAccessBudgetSec { <# PURE. The most the whole ch
 
 function Test-PimUplinkSupportSqlAccessOn {
     <# PURE. PIM_Telemetry_SupportSqlAccess: ON by default (it only reads); 0 / false / off / no = off. #>
-    param([AllowNull()][string]$Value = $env:PIM_Telemetry_SupportSqlAccess)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'SupportSqlAccess'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -4617,6 +4824,46 @@ function Resolve-PimUplinkSupportGroupMember {
     return @{ value = $false; reason = 'the Invardia Support app is NOT a member of the SQL admin group' }
 }
 
+function Read-PimUplinkSupportGroupOwner {
+    <#
+      SUPPORT-IN-SQL-GROUP-FAULT-1. Does the service principal -SpId own the group -GroupId? Asked from the OWNER's side (ownedObjects): the
+      group's own list hides service principals the caller cannot read, and that would read as "no owner". Read whole (at most 20 pages) or
+      not at all. Returns @{ ok; owner; reason }; ok = $false = not known. Never throws.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$SpId, [Parameter(Mandatory)][string]$GroupId, [scriptblock]$InTime = { $true })
+    try {
+        $path = "/servicePrincipals/$($SpId.Trim())/ownedObjects?`$select=id&`$top=100"
+        for ($i = 0; $i -lt 20; $i++) {
+            if (-not (& $InTime)) { return @{ ok = $false; owner = $false; reason = 'no time left' } }
+            $r = & $Graph 'GET' $path $null
+            $has = if ($r -is [System.Collections.IDictionary]) { $r.Contains('value') } else { [bool]($null -ne $r -and $r.PSObject.Properties['value']) }
+            if (-not $has -or $null -eq $r.value) { return @{ ok = $false; owner = $false; reason = 'the answer has no list' } }
+            if (@(@($r.value) | Where-Object { $_ -and "$($_.id)".Trim() -ieq $GroupId.Trim() }).Count) { return @{ ok = $true; owner = $true; reason = '' } }
+            $next = "$(Get-PimUplinkField $r '@odata.nextLink')".Trim()
+            if (-not $next) { return @{ ok = $true; owner = $false; reason = '' } }
+            $path = $next -replace '^https://[^/]+/(beta|v1\.0)', ''
+        }
+        return @{ ok = $false; owner = $false; reason = 'more than 20 pages' }
+    } catch { return @{ ok = $false; owner = $false; reason = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() } }
+}
+
+function Resolve-PimUplinkSupportSqlGroup {
+    <#
+      PURE. SUPPORT-IN-SQL-GROUP-FAULT-1: is the Invardia Support app in the SQL admin group, as a member OR as an owner? -Member: the group
+      answer ($true / $false / $null). -OwnerNeeded: there is a group and an app to ask about. -Owners: one per service principal @{ ok; owner }.
+      inGroup = $true when one of the two is; $false only when both were read as "no"; else $null (never "fine" on a failed read).
+    #>
+    param([AllowNull()][object]$Member, [bool]$OwnerNeeded = $false, [object[]]$Owners = @(), [datetime]$CheckedUtc = [datetime]::UtcNow)
+    $o = @($Owners | Where-Object { $null -ne $_ }); $roles = @(); $own = $null
+    if (@($o | Where-Object { $_.ok -and $_.owner }).Count) { $own = $true }
+    elseif ($OwnerNeeded) { if ($o.Count -and -not @($o | Where-Object { -not $_.ok }).Count) { $own = $false } }
+    elseif ($Member -is [bool] -and -not $Member) { $own = $false }   # no group, or no Support app in this tenant
+    if ($Member -is [bool] -and $Member) { $roles += 'member' }
+    if ($own -eq $true) { $roles += 'owner' }
+    $in = if ($roles.Count) { $true } elseif ($Member -is [bool] -and $own -is [bool]) { $false } else { $null }
+    return [pscustomobject]@{ supportSqlGroup = $true; inGroup = $in; roles = @($roles); checkedUtc = $CheckedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+}
+
 function New-PimUplinkSupportSqlAccessField {
     <#
       PURE. The field: { group; dbUser; [readOnly]; [jitOpen]; [jitUntil]; checkedUtc; healedUtc = null } -- only $true / $false /
@@ -4667,7 +4914,8 @@ function Add-PimUplinkSupportSqlAccessField {
 function Get-PimUplinkSupportSqlAccess {
     <#
       The check itself, READ-ONLY, every seam injected; NEVER throws; time-bounded (-BudgetSec: a read that would start
-      after it is skipped, its answer null). Returns @{ field; reasons[] }.
+      after it is skipped, its answer null). Returns @{ field; reasons[]; sqlGroup } -- sqlGroup (Resolve-PimUplinkSupportSqlGroup: member or
+      owner) is for the setup step support-not-sql-admin; it is NOT part of the field, whose form Invardia has fixed.
         -Graph { param($Method, $Path, $Body) }  Microsoft Graph v1.0 (GET, and the read-only POST checkMemberObjects)
         -Arm   { param($Method, $Path) }          ARM GET (the path carries its api-version); $null = not read
         -Sql   { param($Query) }                  ONE scalar from the PIM database; $null = not read
@@ -4685,7 +4933,7 @@ function Get-PimUplinkSupportSqlAccess {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $inTime = { $sw.Elapsed.TotalSeconds -lt $BudgetSec }
     $first = { param($e) (("$($e.Exception.Message)" -split "`n")[0]).Trim() }
-    $group = $null; $dbUser = $null
+    $group = $null; $dbUser = $null; $sqlGroup = $null
     $readOnly = $null; $jitOpen = $null; $jitUntil = ''
     if ($JitState -and $JitState.installed -eq $false) { $jitOpen = $false }   # not set up on this install: nothing can be open (readOnly / jitUntil not sent)
     elseif ($JitState -and $JitState.read -and $JitState.installed) {
@@ -4762,9 +5010,19 @@ function Get-PimUplinkSupportSqlAccess {
         }
         $gr = Resolve-PimUplinkSupportGroupMember -GroupId $gid -GroupKnown $gKnown -SpsKnown $spsKnown -Checks @($checks.ToArray())
         $group = $gr.value; if ($null -eq $group -or -not $group) { $reasons.Add("group: $($gr.reason)") }
+        # 5. ownership of the same group (SUPPORT-IN-SQL-GROUP-FAULT-1): an owner can make itself a member at any moment
+        $askOwn = [bool]($gKnown -and "$gid" -and (-not $spsKnown -or @($sps).Count)); $owners = [System.Collections.Generic.List[object]]::new()
+        if ($askOwn -and $Graph -and $spsKnown) {
+            foreach ($sp in $sps) {
+                $ow = Read-PimUplinkSupportGroupOwner -Graph $Graph -SpId "$($sp.id)" -GroupId $gid -InTime $inTime
+                $owners.Add([pscustomobject]$ow); if (-not $ow.ok) { $reasons.Add("owner of the SQL admin group: not read ($($ow.reason))") }
+            }
+        }
+        $sqlGroup = Resolve-PimUplinkSupportSqlGroup -Member $group -OwnerNeeded $askOwn -Owners @($owners.ToArray()) -CheckedUtc $NowUtc
+        if ($sqlGroup.inGroup) { $reasons.Add("SECURITY: the Invardia Support app is $($sqlGroup.roles -join ' and ') of the SQL admin group and may never be; Invardia looks at it") }
     } catch { $reasons.Add("the check stopped: $(& $first $_)") }
     if (-not (& $inTime)) { $reasons.Add("the check took longer than $BudgetSec s -- what was not read is null") }
-    return @{ field = (New-PimUplinkSupportSqlAccessField -Group $group -DbUser $dbUser -CheckedUtc $NowUtc -ReadOnly $readOnly -JitOpen $jitOpen -JitUntil $jitUntil); reasons = @($reasons.ToArray()) }
+    return @{ field = (New-PimUplinkSupportSqlAccessField -Group $group -DbUser $dbUser -CheckedUtc $NowUtc -ReadOnly $readOnly -JitOpen $jitOpen -JitUntil $jitUntil); reasons = @($reasons.ToArray()); sqlGroup = $sqlGroup }
 }
 
 function Get-PimUplinkSqlServerPath {
@@ -4892,7 +5150,7 @@ function Invoke-PimUplinkCycle {
           [AllowNull()][scriptblock]$RoundSleep = $null,
           # UPLINK-ROUNDS-84: UplinkBacklog { pending; oldestUtc; checkedUtc } on the IDENTIFIED heartbeat (additive), its own
           # switch PIM_UPLINK_UPLINKBACKLOG -- ON by default (Invardia deployed the field); 0/false/off/no = off (Test-PimUplinkBacklogOn).
-          [bool]$UplinkBacklog = (Test-PimUplinkBacklogOn -Value "$env:PIM_UPLINK_UPLINKBACKLOG"),
+          [bool]$UplinkBacklog = (Test-PimUplinkBacklogOn -Value (Get-PimUplinkSwitchText -Name 'UPLINKBACKLOG')),
           # OPEN-17 / framework 8.19 ALERT: the security findings in pim.Settings 'UplinkAlerts' (PIM-UplinkAlert.ps1) go as Kind
           # 'alert' records. $null = Test-PimUplinkAlertsOn (PIM_UPLINK_ALERTS, ON by default) when PIM-UplinkAlert.ps1 is
           # loaded, else off. A content refusal holds them 24 h (UplinkState.alertsRefusedUtc) and never stops the cycle.
@@ -4989,12 +5247,13 @@ function Invoke-PimUplinkCycle {
     $activeNow = @(); $activeIds = @{}; $holdIds = @{}; $tripBy = @{}
     if ($guardsKnown) {
         try {
-            $activeNow = @(New-PimUplinkActiveGuards -Holds $gState.holds -MassHolds $gState.massHolds -Trips $gState.trips)
-            foreach ($a in $activeNow) { $activeIds["$($a.id)"] = $true }
+            $activeNow = @(New-PimUplinkActiveGuards -Holds $gState.holds -MassHolds $gState.massHolds -Trips $gState.trips -Waits $gState.waits -NowUtc $NowUtc)
+            foreach ($a in @(New-PimUplinkActiveGuards -Holds $gState.holds -MassHolds $gState.massHolds -Waits $gState.waits -NowUtc $NowUtc -AllIds)) { $activeIds["$a"] = $true }   # also one the list has no room for: it is not cleared
             foreach ($h in @($gState.holds)) { $hid = Get-PimUplinkGuardId (Get-PimUplinkField $h 'guardId'); if ($hid) { $holdIds[$hid] = $true } }
             $tripBy = ConvertTo-PimUplinkGuardTripMap $gState.trips
         } catch { $guardsKnown = $false; $activeNow = @(); $activeIds = @{}; $holdIds = @{}; $tripBy = @{} }
     }
+    $clearedSent = 0
     # The guards last reported to Invardia as tripped / active: UplinkState.guardsReported { <guard id>: { sinceUtc; hold } }.
     # A state written before 100.102 has none: it starts from every guard whose trip record was sent (GuardTrips lastSentUtc),
     # so a guard that is long clear here and still open at Invardia gets its 'cleared' record on the first cycle.
@@ -5007,6 +5266,7 @@ function Invoke-PimUplinkCycle {
             if ($ls) { $reported["$tid0"] = @{ sinceUtc = $ls.ToString('o'); hold = $false } }
         }
     }
+    $reportedAtStart = @{}; foreach ($rs0 in @($reported.Keys)) { $reportedAtStart["$rs0"] = $true }
     $common = @{ Mode = $sender.Mode; Product = $script:PimUplinkProduct; Version = $Version; Ring = $Ring; InstallId = $iid; TenantId = $TenantId; Now = $NowUtc }
     $sent = 0; $failed = 0; $why = @(); $supNote = ''; $hbSent = $false; $stopped = $false; $budget = [Math]::Max(1, $MaxPerCycle)
     # INV-S16: the install's LASTING id (pim.Settings 'InstallId', created once, kept) on every IDENTIFIED record -- never the
@@ -5144,7 +5404,8 @@ function Invoke-PimUplinkCycle {
         return (& $postCause $rec $nm $legacy $cnames)
     }
     $isId = ($sender.Mode -eq 'identified')
-    $redact ={ param($t, $max) $x = "$t".Trim(); if (Get-Command ConvertTo-AitUplinkRedacted -ErrorAction SilentlyContinue) { $x = ConvertTo-AitUplinkRedacted -Text $x }; $x = (ConvertTo-PimUplinkTokenScrubbed -Text $x).Trim(); if ($x.Length -gt $max) { $x = $x.Substring(0, $max - 3) + '...' }; $x }
+    # R6-09 (Invardia ruling: REDACT): no UPN / e-mail / person name in any free text of a record (ConvertTo-PimUplinkPersonRedacted)
+    $redact ={ param($t, $max) $x = "$t".Trim(); if (Get-Command ConvertTo-AitUplinkRedacted -ErrorAction SilentlyContinue) { $x = ConvertTo-AitUplinkRedacted -Text $x }; $x = (ConvertTo-PimUplinkTokenScrubbed -Text (ConvertTo-PimUplinkPersonRedacted -Text $x)).Trim(); if ($x.Length -gt $max) { $x = $x.Substring(0, $max - 3) + '...' }; $x }
     # §11 opt-in: switched back ON after an opt-out -> ONE 'optin' report FIRST. Until it lands nothing else is sent (Invardia
     # still has this environment as opted out), and nothing from the opted-out period is ever sent: the floor restarts NOW.
     $consent = 'on'
@@ -5209,8 +5470,9 @@ function Invoke-PimUplinkCycle {
         if ($hb -and $sender.Mode -eq 'identified' -and $eps.Count) { $hb | Add-Member -NotePropertyName 'Endpoints' -NotePropertyValue ([object[]]$eps) -Force }
         # DOCS-FRESH (framework ALIGN-AUTO-ALL item 3; Invardia's PIM contract: top-level docsVersion, type version): the version the
         # shipped docs name as live (engine/docs-version.txt, moved with VERSION by the release step). Only a clean 3/4-part
-        # version is sent -- anything else leaves the field out (a bad value must never cost the heartbeat).
-        if ($hb) { $dv = Get-PimUplinkDocsVersion; if ($dv) { $hb | Add-Member -NotePropertyName 'docsVersion' -NotePropertyValue $dv -Force } }
+        # version is sent -- anything else leaves the field out (a bad value must never cost the heartbeat). IDENTIFIED only: an
+        # anonymous report that carries it is refused whole (422).
+        if ($hb -and $sender.Mode -eq 'identified') { $dv = Get-PimUplinkDocsVersion; if ($dv) { $hb | Add-Member -NotePropertyName 'docsVersion' -NotePropertyValue $dv -Force } }
         # PIM 100.102: ActiveGuards -- the IDENTIFIED heartbeat (sent with the install key) ALWAYS carries it once the state was
         # read ([] = nothing is held), and NEVER when it was not read -- under PowerShell 7 (Test-PimUplink reads the JSON text).
         # DECISION (owner side, 2026-10-12): under Windows PowerShell 5.1 the field is NOT sent. WHY: 5.1's ConvertTo-Json writes
@@ -5309,7 +5571,7 @@ function Invoke-PimUplinkCycle {
                     # daily idle reading (pim.Settings WebAppIdleFact); each SOFT, left out alone on any doubt; an unreadable
                     # reading = no webAppIdleHours24h, Sizing kept. PIM_UPLINK_WEBAPPIDLE=0 leaves both out (rollback switch).
                     $szIdle = $null; try { $szIdle = & $GetSetting (Get-PimWebAppIdleSettingName) } catch { $szIdle = $null }
-                    $szIdleOn = ("$([Environment]::GetEnvironmentVariable('PIM_UPLINK_WEBAPPIDLE'))".Trim() -notmatch '^(?i)(0|off|false|no)$')
+                    $szIdleOn = ("$(Get-PimUplinkSwitchText -Name 'WEBAPPIDLE')" -notmatch '^(?i)(0|off|false|no)$')
                     $szEng = $null; try { $szEng = & $GetSetting (Get-PimEngineSizingSettingName) } catch { $szEng = $null }   # ENGINE-SIZE-1; unreadable = the web app alone
                     $szHb = New-PimUplinkSizingField -Fact (& $GetSetting (Get-PimWebAppSizingSettingName)) -Setting $szSet -IdleFact $szIdle -NowUtc $NowUtc -IdleFields $szIdleOn -EngineFact $szEng
                     if ($null -ne $szHb) {
@@ -5398,7 +5660,9 @@ function Invoke-PimUplinkCycle {
             # ONCE per due identified heartbeat by -SupportSqlAccess (time-bounded, never throws), PROVEN in the text before it
             # leaves (Add-PimUplinkSupportSqlAccessField); additive (a refusal naming it holds just it for 24 h).
             if ($SupportSqlAccess) {
-                $ssaVal = $null; try { $ssaVal = & $SupportSqlAccess } catch { $ssaVal = $null; Write-Warning "[uplink] supportSqlAccess could not be built: $($_.Exception.Message)" }
+                # two objects may come back: the field, and who is in the SQL admin group (for the setup step only, never sent as it is)
+                $ssaVal = $null; $ssaGrp = $null; try { $ssaVal = & $SupportSqlAccess } catch { $ssaVal = $null; Write-Warning "[uplink] supportSqlAccess could not be built: $($_.Exception.Message)" }
+                $ssaGrp = @($ssaVal | Where-Object { $null -ne $_ -and $_.PSObject.Properties['supportSqlGroup'] }) | Select-Object -First 1
                 $ssaVal = @($ssaVal | Where-Object { $null -ne $_ -and $_.PSObject.Properties['healedUtc'] }) | Select-Object -First 1
                 if ($ssaVal) { try { if (Add-PimUplinkSupportSqlAccessField -Record $hb -Value $ssaVal) { $hbAdd += 'supportSqlAccess' } } catch { } }
             }
@@ -5412,9 +5676,9 @@ function Invoke-PimUplinkCycle {
                 try {
                     $stCtl = @(); try { $stCtl = @(Get-PimSetupControlStates -Facts $SetupFacts) } catch { $stCtl = @() }
                     $stUs = ConvertFrom-PimUplinkStoredValue (Get-PimUplinkField $SetupFacts 'UpdateState')
-                    $stSsa = $(if ($SupportSqlAccess) { $ssaVal } else { $null })
+                    $stSsa = $(if ($SupportSqlAccess) { $ssaVal } else { $null }); $stSag = $(if ($SupportSqlAccess) { $ssaGrp } else { $null })
                     $stSteps = @(New-PimSetupSteps -Facts @{ Updater = (Get-PimUplinkField $stUs 'setupFacts'); UpdateState = $stUs; Controls = $stCtl
-                                                             SupportSqlAccess = $stSsa; Permissions = (Get-PimUplinkField $SetupFacts 'Permissions'); NowUtc = $NowUtc
+                                                             SupportSqlAccess = $stSsa; SupportSqlGroup = $stSag; Permissions = (Get-PimUplinkField $SetupFacts 'Permissions'); NowUtc = $NowUtc
                                                              SupportConsent = (Get-PimUplinkField $SetupFacts 'SupportConsentState')
                                                              Tickets = (Get-PimUplinkField $SetupFacts 'SetupStepTickets') })
                     if (Add-PimUplinkSetupStepsField -Record $hb -Steps $stSteps) { $hbAdd += 'setupSteps' }
@@ -5463,8 +5727,8 @@ function Invoke-PimUplinkCycle {
                     $hb | Add-Member -NotePropertyName 'UplinkBacklog' -NotePropertyValue $backlogVal -Force; $hbAdd += 'UplinkBacklog'
                 } catch { $backlogVal = $null; try { $hb.PSObject.Properties.Remove('UplinkBacklog') } catch { }; Write-Warning "[uplink] UplinkBacklog could not be built: $($_.Exception.Message)" }
             }
-            # ENGINE-STOPPED-NOTICE-1: from the update job only; off until Invardia says the field is live (PIM_UPLINK_ENGINE=1)
-            if ($null -ne $EngineFact -and (Test-PimUplinkOptInOn -Name 'ENGINE')) { $hb | Add-Member -NotePropertyName 'Engine' -NotePropertyValue ([pscustomobject]$EngineFact) -Force; $hbAdd += 'Engine' }
+            # ENGINE-STOPPED-NOTICE-1: from the update job only. ON by default since 3.1.119 (ENGINE-REPORT-ON-1; without it nobody is told of a stopped engine); a stored engine=off stays off
+            if ($null -ne $EngineFact -and (Test-PimUplinkStateFieldOn -Value (Get-PimUplinkSwitchText -Name 'ENGINE'))) { $hb | Add-Member -NotePropertyName 'Engine' -NotePropertyValue ([pscustomobject]$EngineFact) -Force; $hbAdd += 'Engine' }
             # OPEN-13 / framework "Pipeline.longRun on the heartbeat": the run going now (+ the product's own judgement of its
             # length, REPORT ONLY: action is always 'none'), or the last run's outcome + when it ended. Additive (a refusal naming
             # it holds just it 24 h); an object with a state from Invardia's closed list, PROVEN in the text -- else left out.
@@ -5542,6 +5806,8 @@ function Invoke-PimUplinkCycle {
         }
         $r = & $postRc $hb $hbAdd @{} $hbCause $hbRc
         if ("$($r.Status)" -eq 'ok') { $sent++; $hbSent = $true; if (-not $KeepHeartbeatClock) { $lastHb = $NowUtc.ToString('o') }; if ("$Version".Trim()) { $hbVerOut = "$Version".Trim() } } else { $failed++; $stopped = $true; $why += "heartbeat: $($r.Reason)" }
+        # FULL-RUN-REPORT-1: read from the record AS IT LANDED (a refused LastRun was taken off it, so it is not accepted)
+        if ("$($r.Status)" -eq 'ok' -and $hb) { Add-PimUplinkFullRunAccepted -GetSetting $GetSetting -SetSetting $SetSetting -LastRun (Get-PimUplinkField $hb 'LastRun') -NowUtc $NowUtc }
         # POSTUPDATE-HB-PARTIAL-1: a landed FULL identified heartbeat records the edition it sent (a partial one never does)
         if ("$($r.Status)" -eq 'ok' -and $isId -and -not $PartialFacts) { $fullEdOut = @{ edition = "$($edRes.edition)"; licenceState = "$($edRes.licenceState)" } }
         if ("$($r.Status)" -eq 'ok' -and $agOnHb) {
@@ -5620,7 +5886,7 @@ function Invoke-PimUplinkCycle {
             try {
                 $dhFacts = @(& $DataHealth) | Where-Object { $_ -is [hashtable] } | Select-Object -First 1
                 if ($dhFacts) { $dhNext = Update-PimDataHealthState -State $dhOld -Facts $dhFacts -NowUtc $NowUtc }
-                if ($dhNext) { $dhRec = New-PimDataHealthRecord -Next $dhNext -Facts $dhFacts -Product $script:PimUplinkProduct -Version $Version -TenantId $TenantId -StartedUtc $NowUtc -NowUtc $NowUtc -Names (Test-PimDataHealthNamesOn -Value "$env:PIM_UPLINK_HEALTHNAMES") }
+                if ($dhNext) { $dhRec = New-PimDataHealthRecord -Next $dhNext -Facts $dhFacts -Product $script:PimUplinkProduct -Version $Version -TenantId $TenantId -StartedUtc $NowUtc -NowUtc $NowUtc -Names (Test-PimDataHealthNamesOn -Value (Get-PimUplinkSwitchText -Name 'HEALTHNAMES')) }
             } catch { $dhRec = $null; Write-Warning "[uplink] the data health record could not be built: $($_.Exception.Message)" }
             if ($dhRec) {
                 $r = & $post $dhRec
@@ -5647,7 +5913,8 @@ function Invoke-PimUplinkCycle {
         # PIM 100.143: a class the plan already knows (RUN-NO-RESULT) wins; otherwise a failure's text is classified.
         $cls = if ($p.ContainsKey('errorClass') -and "$($p.errorClass)") { "$($p.errorClass)" } elseif ($p.outcome -eq 'failed') { Get-PimUplinkErrorClass -Text $p.errorText } else { '' }
         $clsCause = if ($p.ContainsKey('causeClass') -and "$($p.causeClass)") { "$($p.causeClass)" } else { $cls }   # THROTTLE-TRUE-WORDS-1
-        $rec = New-AitUplinkReport -Kind run @common -Job $p.job -Outcome $p.outcome -DurationMs $p.durationMs -ErrorClass $cls -ErrorText $p.errorText `
+        # R6-09: the run's ErrorText carries no UPN / person name (the class above is read from the raw text)
+        $rec = New-AitUplinkReport -Kind run @common -Job $p.job -Outcome $p.outcome -DurationMs $p.durationMs -ErrorClass $cls -ErrorText (ConvertTo-PimUplinkPersonRedacted -Text "$($p.errorText)") `
                  -Counts @{ runs = $p.runCount } -FailedStep $(if ($p.ContainsKey('failedStep')) { "$($p.failedStep)" } else { '' })
         # RUN-MONITOR-STALE-1: the run's own end on EVERY run record, whatever the additive switch or its hold says
         $rec = Add-PimUplinkEndedUtc -Record $rec -EndedUtc $(if ($p.ContainsKey('endedUtc')) { $p.endedUtc })
@@ -5713,7 +5980,8 @@ function Invoke-PimUplinkCycle {
                     if ($solCode -and (Get-Command Get-PimFailureSolution -ErrorAction SilentlyContinue)) {
                         $labels = @(@($EngineFailures) | Where-Object { $null -ne $_ -and "$($_.code)".Trim().ToUpperInvariant() -eq $solCode } |
                                     ForEach-Object { if ("$($_.label)".Trim()) { "$($_.label)".Trim() } else { "$($_.key)".Trim() } } | Where-Object { $_ })
-                        $sol = Get-PimFailureSolution -Code $solCode -Items $labels
+                        # R6-09: a label that names a person (a UPN, a user's name) goes as [user]; group / role labels stay
+                        $sol = Get-PimFailureSolution -Code $solCode -Items @($labels | ForEach-Object { ConvertTo-PimUplinkPersonRedacted -Text "$_" })
                         if ($sol) { $st0 = & $redact "$($sol.text)" 2000; if ($st0) { $rec | Add-Member -NotePropertyName 'Solution' -NotePropertyValue $st0 -Force; $addNames += 'Solution' } }
                     }
                 }
@@ -5753,9 +6021,10 @@ function Invoke-PimUplinkCycle {
             # with the additive fields off / held the record goes as before (no Code)
             if ($srec.PSObject.Properties['Detail'] -and (-not $addState.on -or $sender.Mode -ne 'identified')) { $srec.PSObject.Properties.Remove('Detail') }   # anonymous: no Detail (E8)
             # UPLINK-CAUSES: a STALLED run's record names its cause in Reports[] (code + cause class), as every other report does. Only the
-            # two stall triggers: the updater's own findings on this channel are no run. The cause switch and its own hold apply.
+            # two stall triggers and the updater's access-table finding (Test-PimStallReportNamesCause): its other findings on this channel
+            # are no run. The cause switch and its own hold apply.
             $sCause = @()
-            if ($causeState.on -and "$(Get-PimUplinkField $se 'trigger')" -in @('no-progress', 'over-2x-usual')) {
+            if ($causeState.on -and (Test-PimStallReportNamesCause -Entry $se)) {
                 try {
                     $sci = @(New-PimUplinkCauseReports -Plan @{ job = "$($srec.Job)"; outcome = 'warning'; kind = 'warning'; errorText = "$($srec.ErrorText)" } -ErrorClass "$($srec.ErrorClass)" -Identified ($isId -and $CauseDetail) -Redact $redact)
                     if ($sci.Count) {
@@ -5785,6 +6054,22 @@ function Invoke-PimUplinkCycle {
                 if ($stopped -or -not (& $roomNext)) { $left++; continue }
                 $rec = New-PimGuardUplinkRecord -Entry $e -Mode $sender.Mode -Product $script:PimUplinkProduct -Version $Version -Ring $Ring -InstallId $iid -TenantId $TenantId -ManagerUrl $mgrBase
                 if (-not $rec) { continue }
+                # a wait that was reported as held ended, and the next one of the same job began before that could be said: first the end
+                $cfId = "$($rec.GuardId)"
+                if ("$(Get-PimUplinkField $e 'clearFirst')" -eq 'True' -and $reportedAtStart.ContainsKey($cfId)) {
+                    $cfRec = New-PimUplinkGuardClearedRecord -GuardId $cfId -Mode $sender.Mode -Product $script:PimUplinkProduct -Version $Version -Ring $Ring -InstallId $iid -TenantId $TenantId `
+                                -Job "$(Get-PimUplinkField $e 'job')" -NowUtc $NowUtc
+                    $cfNames = @()
+                    if ($addState.on) {
+                        $cfRec | Add-Member -NotePropertyName 'Outcome' -NotePropertyValue 'ok' -Force
+                        $cfRec | Add-Member -NotePropertyName 'ActionBy' -NotePropertyValue 'none' -Force
+                        $cfNames = @('Outcome', 'ActionBy')
+                    }
+                    $r = & $postAdd $cfRec $cfNames @{}
+                    if ("$($r.Status)" -ne 'ok') { $failed++; $stopped = $true; $left++; $why += "guard $cfId cleared: $($r.Reason)"; continue }
+                    $sent++; $clearedSent++; $reported.Remove($cfId)
+                    if (-not (& $roomNext)) { $left++; continue }
+                }
                 # Lane repfix (additive): Outcome + ActionBy on the guard record (Get-PimUplinkGuardOutcomeAction); the
                 # existing GuardOutcome / Severity are unchanged beside them.
                 $gNames = @()
@@ -5797,18 +6082,35 @@ function Invoke-PimUplinkCycle {
                 $r = & $postAdd $rec $gNames @{}
                 if ("$($r.Status)" -eq 'ok') {
                     $sent++; $guardsSent++; $e | Add-Member -NotePropertyName lastSentUtc -NotePropertyValue $NowUtc.ToString('o') -Force
+                    if ("$(Get-PimUplinkField $e 'clearFirst')" -eq 'True') { $e | Add-Member -NotePropertyName clearFirst -NotePropertyValue $false -Force }
                     # reported as tripped: it gets its 'cleared' record on a later cycle, once it is no longer held
                     if (-not $reported.ContainsKey("$($rec.GuardId)")) { $reported["$($rec.GuardId)"] = @{ sinceUtc = $NowUtc.ToString('o'); hold = $false } }
                 }
                 else { $failed++; $stopped = $true; $left++; $why += "guard $($e.guardId): $($r.Reason)" }
+            }
+            if ($guardsSent) {
+                # the marks go on the record as it is NOW: what another run wrote while these were being sent is kept
+                try {
+                    $gsNow = & $GetSetting 'GuardTrips'; if ($gsNow -is [string]) { $gsNow = $gsNow | ConvertFrom-Json }
+                    if ($null -ne $gsNow -and $gsNow -isnot [System.Collections.IDictionary]) {
+                        foreach ($se in $dueList) {
+                            if ("$($se.lastSentUtc)" -ne $NowUtc.ToString('o')) { continue }
+                            $np = $gsNow.PSObject.Properties["$($se.guardId)"]
+                            if ($np -and $null -ne $np.Value) {
+                                $np.Value | Add-Member -NotePropertyName lastSentUtc -NotePropertyValue $NowUtc.ToString('o') -Force
+                                if ("$(Get-PimUplinkField $np.Value 'clearFirst')" -eq 'True' -and "$(Get-PimUplinkField $np.Value 'recordUtc')" -eq "$(Get-PimUplinkField $se 'recordUtc')") { $np.Value | Add-Member -NotePropertyName clearFirst -NotePropertyValue $false -Force }
+                            }
+                        }
+                        $gs = $gsNow
+                    }
+                } catch { Write-Verbose "[uplink] the guards' record was not read again: $($_.Exception.Message)" }
             }
             if ($guardsSent) { try { & $SetSetting 'GuardTrips' $gs } catch { $why += "guard send marks not saved: $($_.Exception.Message)" } }
         }
     }
     # PIM 100.102: ONE 'cleared' record per guard that was reported (tripped / active) and is not held any more. Only when
     # the state was read. Same budget and stop-at-first-failure as above; a record that did not land keeps its id for the
-    # next cycle (never lost), a record that landed drops it (never sent twice).
-    $clearedSent = 0
+    # next cycle (never lost), a record that landed drops it (never sent twice). A run that still waits is in $activeIds.
     if ($guardsKnown) {
         foreach ($hid in @($holdIds.Keys)) { if ($reported.ContainsKey("$hid")) { $reported["$hid"].hold = $true } }
         foreach ($cid in @($reported.Keys | Sort-Object)) {
@@ -6057,8 +6359,8 @@ function Get-PimUplinkDeliveryWarning {
 
 function Invoke-PimUplinkJob {
     <#
-      Job 'uplink' (hourly). Inert unless the feature 'telemetry.uplink' is ON. Key: $env:PIM_UPLINK_KEY (a Container Apps
-      secret, never a file in the image, never returned by any API). Settings: UplinkState (shown on the Jobs page through
+      Job 'uplink' (hourly). Inert unless the feature 'telemetry.uplink' is ON. Key: pim.Settings 'InvardiaInstallKey' (never
+      a file in the image, never returned by any API). Settings: UplinkState (shown on the Jobs page through
       the run detail), TelemetryInstallId, UplinkEndpoint (optional; default Invardia's).
     #>
     param([object]$Job, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf,
@@ -6084,6 +6386,8 @@ function Invoke-PimUplinkJob {
     $cs = $null
     if (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null } }
     if (-not $cs) { if (-not $on) { return [pscustomobject]@{ ran = $false; whatIf = [bool]$WhatIf; detail = $offDetail } }; throw '[uplink] no SQL store -- the telemetry state cannot be read' }
+    # DATA-PIM-011: which parts may be sent, read from the store now. Not readable = none of the switchable parts goes this time.
+    [void](Update-PimUplinkSwitchCache -ConnectionString "$cs")
     # PLAIN scriptblocks, never .GetNewClosure() (Test-PimHybridWorker L19): they read $cs / $WhatIf through dynamic scope.
     # the sign-in proof setting has ONE reader (it tells a damaged value from off); a failed read leaves its field out
     $get = { param($n) if ($n -eq 'SignedRequests' -and (Get-Command Get-PimSignedRequestStored -ErrorAction SilentlyContinue)) { return (Get-PimSignedRequestStored -ConnectionString $cs) }; Get-PimSqlSetting -ConnectionString $cs -Name $n }
@@ -6122,7 +6426,13 @@ function Invoke-PimUplinkJob {
     $ring = Resolve-PimUplinkRing -EnvRing "$env:PIM_UPDATE_RING" -UpdateState $us
     $rid = if ($env:IDENTITY_ENDPOINT -or $env:MSI_ENDPOINT) { 'mi-container' } else { 'spn-certificate' }
     $runs = @(); $runsRead = $false; if (Get-Command Get-PimJobRunHistory -ErrorAction SilentlyContinue) { try { $runs = @(Get-PimJobRunHistory); $runsRead = $true } catch { $runs = @() } }
-    $key = if (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue) { Resolve-PimInvardiaInstallKey -GetSetting $get } else { "$env:PIM_UPLINK_KEY" }
+    # DATA-PIM-011: the install key is read from the store only; a key only this process's environment holds is copied there first
+    if (-not (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue)) { $ikLib = Join-Path $PSScriptRoot 'PIM-InvardiaUpdate.ps1'; if (Test-Path -LiteralPath $ikLib) { . $ikLib } }
+    if (-not $WhatIf -and (Get-Command Copy-PimInstallKeyFromEnvironment -ErrorAction SilentlyContinue)) {
+        $ikC = Copy-PimInstallKeyFromEnvironment -ConnectionString "$cs"
+        if ("$($ikC.line)") { Write-Host "  [uplink] $($ikC.line)" -ForegroundColor $(if ($ikC.state -eq 'copied') { 'DarkGray' } else { 'Yellow' }) }
+    }
+    $key = if (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue) { Resolve-PimInvardiaInstallKey -GetSetting $get } else { '' }
     # COMMUNITY-CLAIM-ON-YES (owner rule 2026-11-11): a Community install that is not connected to Invardia sends NOTHING --
     # no heartbeat, no run report, not even the anonymous one or an opt-out. Pro (licence / install edition / key) unchanged.
     if (-not (Get-Command Get-PimCommunityContactGate -ErrorAction SilentlyContinue)) { $ccLib = Join-Path $PSScriptRoot 'PIM-InvardiaUpdate.ps1'; if (Test-Path -LiteralPath $ccLib) { . $ccLib } }
@@ -6252,7 +6562,7 @@ function Invoke-PimUplinkJob {
     if ($on) { try { if (Get-Command Get-PimGuardStrictState -ErrorAction SilentlyContinue) { $rcStrict = Get-PimGuardStrictState } } catch { $rcStrict = $null } }
     if ($on -and "$key".Trim()) {
         if (Get-Command Test-PimReleaseControlFieldsOn -ErrorAction SilentlyContinue) {
-            $rcOn = [bool](Test-PimReleaseControlFieldsOn -Value "$env:PIM_Telemetry_ReleaseControl")
+            $rcOn = [bool](Test-PimReleaseControlFieldsOn -Value (Get-PimUplinkSwitchText -Name 'ReleaseControl'))
             if ($rcOn) {
                 $rcWave = $null; try { $rcWave = & $get 'ReleaseWave' } catch { $rcWave = $null }
                 try { $rcFields = Get-PimReleaseControlHeartbeatFields -WaveRecord $rcWave -StrictState $rcStrict -NowUtc $NowUtc } catch { $rcFields = $null }
@@ -6281,7 +6591,7 @@ function Invoke-PimUplinkJob {
             $ssOldText = ''; try { $ssOldText = "$((ConvertTo-PimScopeStabilityState -State $ssPrev) | ConvertTo-Json -Depth 6 -Compress)" } catch { $ssOldText = '' }
             $ssNewText = "$($ssNew | ConvertTo-Json -Depth 6 -Compress)"
             if ($ssNew.scopes.Count -and $ssNewText -ne $ssOldText) { & $set 'ScopeStability' ([pscustomobject]$ssNew) }
-            if (Test-PimScopeStabilityOn -Value "$env:PIM_Telemetry_ScopeStability") { $ssField = ConvertTo-PimScopeStabilityField -State $ssNew }
+            if (Test-PimScopeStabilityOn -Value (Get-PimUplinkSwitchText -Name 'ScopeStability')) { $ssField = ConvertTo-PimScopeStabilityField -State $ssNew }
         } catch { Write-Warning "[uplink] the scope stability record was not updated: $($_.Exception.Message)"; $ssField = $null }
     }
     # §33.0 MORE TELEMETRY: the structured fields -- each ON unless its own PIM_UPLINK_<FIELD> switch is 0/false/off/no; identified only.
@@ -6316,7 +6626,7 @@ function Invoke-PimUplinkJob {
     $dhSb = $null
     if ($on -and "$key".Trim() -and $rfJobQ -and -not $PostUpdate) {
         if (-not (Get-Command Get-PimDataHealthFacts -ErrorAction SilentlyContinue)) { $dhLib = Join-Path $PSScriptRoot 'PIM-DataHealth.ps1'; if (Test-Path -LiteralPath $dhLib) { . $dhLib } }
-        if ((Get-Command Get-PimDataHealthFacts -ErrorAction SilentlyContinue) -and (Test-PimDataHealthOn -Value "$env:PIM_UPLINK_HEALTH")) {
+        if ((Get-Command Get-PimDataHealthFacts -ErrorAction SilentlyContinue) -and (Test-PimDataHealthOn -Value (Get-PimUplinkSwitchText -Name 'HEALTH'))) {
             $rfJobRuns = $null; if ($runsRead) { $rfJobRuns = [object[]]@($runs) }
             $dhSb = { Get-PimDataHealthFacts -Query $rfJobQ -GetSetting $rfJobGet -Runs $rfJobRuns -NowUtc $rfJobNow }
         }
@@ -6326,6 +6636,15 @@ function Invoke-PimUplinkJob {
     if ($rfJobQ -and -not $PostUpdate) {
         if (-not (Get-Command Get-PimReleaseEvidence -ErrorAction SilentlyContinue)) { $reLib = Join-Path $PSScriptRoot 'PIM-ReleaseEvidence.ps1'; if (Test-Path -LiteralPath $reLib) { . $reLib } }
         if (Get-Command Get-PimReleaseEvidence -ErrorAction SilentlyContinue) { $rfJob['ReleaseEvidence'] = { Get-PimReleaseEvidence -GetSetting $rfJobGet -SetSetting $rfJobSet -Query $rfJobQ -Version $rfJobVer -NowUtc $rfJobNow } }
+    }
+
+    # R4-05 (review round 1, Invardia soft fields): which bundle the LAST successful pull of a managed tenant read -- bundleKind +
+    # bundleKindAtUtc, both or neither (Get-PimUplinkBundleKindFields: not managed / nothing recorded / an unknown value = left out)
+    $rfJobBk = $null
+    if ($on -and "$key".Trim()) { try { $rfJobBk = Get-PimUplinkBundleKindFields -Stored (& $rfJobGet 'DownlinkBundleKind') -ScenarioRole $scRole } catch { $rfJobBk = $null } }
+    if ($rfJobBk) {
+        $rfJob['bundleKind'] = { "$($rfJobBk['bundleKind'])" }
+        $rfJob['bundleKindAtUtc'] = { "$($rfJobBk['bundleKindAtUtc'])" }
     }
 
     # FRAMEWORK-RELEASE-1 point 5: the framework release this build is built to, and the shared components it carries
@@ -6377,6 +6696,7 @@ function Invoke-PimUplinkJob {
                 $ssaR = Get-PimUplinkSupportSqlAccess -Graph $ssaG -Arm $null -Sql $ssaQ -ServerPath '' -GroupName $ssaJobGroup -NowUtc $ssaJobNow -JitState $ssaJobJit
                 foreach ($ssaWhy in @($ssaR.reasons)) { Write-Host "  [uplink] supportSqlAccess: $ssaWhy" -ForegroundColor DarkGray }
                 $ssaR.field
+                if ($ssaR.sqlGroup) { $ssaR.sqlGroup }
             } finally { $global:PIM_RestTimeoutSec = $ssaJobPrevTo }
         }
     }
@@ -6389,7 +6709,7 @@ function Invoke-PimUplinkJob {
     # the run history this job already read (not read = no field) + the scheduler locks' progress marks (one
     # pim.Settings read). REPORT ONLY: nothing is stopped. PIM_UPLINK_PIPELINE (AUTO = rings 0-3); identified only.
     $plField = $null
-    if ($on -and "$key".Trim() -and $runsRead -and (Get-Command New-PimUplinkPipelineField -ErrorAction SilentlyContinue) -and (Test-PimUplinkPipelineOn -Value "$env:PIM_UPLINK_PIPELINE" -Ring $ring)) {
+    if ($on -and "$key".Trim() -and $runsRead -and (Get-Command New-PimUplinkPipelineField -ErrorAction SilentlyContinue) -and (Test-PimUplinkPipelineOn -Value (Get-PimUplinkSwitchText -Name 'PIPELINE') -Ring $ring)) {
         try {
             $plProg = $null; $plLocks = $null
             if (Get-Command Get-PimSchedulerLocksRaw -ErrorAction SilentlyContinue) { try { $plLocks = (Get-PimSchedulerLocksRaw).Map; $plProg = Get-PimLongRunProgressMap -Map $plLocks } catch { $plProg = $null; $plLocks = $null } }
@@ -6408,7 +6728,7 @@ function Invoke-PimUplinkJob {
                 } catch { $plStall = $null; Write-Warning "[uplink] the stalled runs could not be read: $($_.Exception.Message)" }
             }
             # PROGRESS-TICK-1 + TELEMETRY-SAME-1: the step, its done / total and the expected end, from the same locks
-            $plSteps = $null; if ($null -ne $plLocks -and (Test-PimPipelineProgressOn -Value "$env:PIM_UPLINK_PROGRESS")) { try { $plSteps = Get-PimLongRunStepMap -Map $plLocks } catch { $plSteps = $null } }
+            $plSteps = $null; if ($null -ne $plLocks -and (Test-PimPipelineProgressOn -Value (Get-PimUplinkSwitchText -Name 'PROGRESS'))) { try { $plSteps = Get-PimLongRunStepMap -Map $plLocks } catch { $plSteps = $null } }
             $plField = New-PimUplinkPipelineField -Runs $runs -UpdateState $us -Progress $plProg -NowUtc $NowUtc -Stalled $plStall -StepMap $plSteps
             $plNormal = Get-PimPipelineNormalRunMinutes -Runs $runs   # HEARTBEAT-FIELDS v15
             if ($plField -and $null -ne $plNormal) { $plField | Add-Member -NotePropertyName 'normalRunMinutes' -NotePropertyValue ([int]$plNormal) -Force }
@@ -6424,12 +6744,17 @@ function Invoke-PimUplinkJob {
     # off switch PIM_UPLINK_LASTRUNBYVERSION (ON by default, like LastRun).
     $lastRunField = $null; $publishedSb = $null; $lastRunByVersionField = $null
     if ($on -and "$key".Trim()) {
-        if ($runsRead -and (Test-PimUplinkCoreBlockOn -Value "$env:PIM_UPLINK_LASTRUN")) { try { $lastRunField = New-PimUplinkLastRunField -Runs $runs } catch { $lastRunField = $null; Write-Warning "[uplink] LastRun could not be built: $($_.Exception.Message)" } }
-        if ($runsRead -and (Test-PimUplinkCoreBlockOn -Value "$env:PIM_UPLINK_LASTRUNBYVERSION")) { try { $lastRunByVersionField = New-PimUplinkLastRunByVersionField -Runs $runs -NowUtc $NowUtc } catch { $lastRunByVersionField = $null; Write-Warning "[uplink] LastRunByVersion could not be built: $($_.Exception.Message)" } }
-        if ((Test-PimUplinkCoreBlockOn -Value "$env:PIM_UPLINK_PUBLISHED") -and (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) {
+        if ($runsRead -and (Test-PimUplinkCoreBlockOn -Value (Get-PimUplinkSwitchText -Name 'LASTRUN'))) { try { $lastRunField = New-PimUplinkLastRunField -Runs $runs } catch { $lastRunField = $null; Write-Warning "[uplink] LastRun could not be built: $($_.Exception.Message)" } }
+        if ($runsRead -and (Test-PimUplinkCoreBlockOn -Value (Get-PimUplinkSwitchText -Name 'LASTRUNBYVERSION'))) { try { $lastRunByVersionField = New-PimUplinkLastRunByVersionField -Runs $runs -NowUtc $NowUtc } catch { $lastRunByVersionField = $null; Write-Warning "[uplink] LastRunByVersion could not be built: $($_.Exception.Message)" } }
+        if ((Test-PimUplinkCoreBlockOn -Value (Get-PimUplinkSwitchText -Name 'PUBLISHED')) -and (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue)) {
             $pubJobCs = $cs
             $publishedSb = { Get-PimUplinkPublished -Query { param($sql) @(Invoke-PimSqlQuery -ConnectionString $pubJobCs -Sql $sql) } }
         }
+    }
+    # FULL-RUN-REPORT-1: a full run Invardia has not accepted yet goes first (only while LastRun is sent at all)
+    if ($null -ne $lastRunField) {
+        $lrSend = Resolve-PimUplinkLastRunToSend -Runs $runs -LastRun $lastRunField -LastRunByVersion $lastRunByVersionField -GetSetting $get -NowUtc $NowUtc
+        $lastRunField = $lrSend.LastRun; $lastRunByVersionField = $lrSend.LastRunByVersion
     }
     $r = Invoke-PimUplinkCycle -GetSetting $get -SetSetting $set -CreateSetting $create -Send $send -Enabled $on -InstallKey $key -Version $ver -Ring $ring `
             -Runs $runs -License $lic -ProHere $proHere -TenantId $tid -RuntimeIdentity $rid -NowUtc $NowUtc -PauseMs $pause @cyc `

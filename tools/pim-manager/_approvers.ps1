@@ -7,8 +7,11 @@
   THE RULE (approving; denying is unchanged -- a deny releases nothing):
     * the actions it governs: offboard, disable, delete (an account delete), revoke (an over-limit bulk revoke). Every other
       kind of request ('authoring', ...) keeps its own rule and is answered "not governed here".
-    * the approver is a SIGNED-IN person (never the unauthenticated placeholder) and is NEVER the person who asked -- not even
-      a SuperAdmin, and the setting ApprovalSelfApprove does not apply to these actions.
+    * the approver is a SIGNED-IN person (never the unauthenticated placeholder).
+    * SECOND-PERSON-OPTIONAL-1 (owner 2026-12-28): with the setting SecondPersonApproval ON -- and whenever it cannot be read --
+      the approver is NEVER the person who asked, not even a SuperAdmin. OFF (the default): the person who asked may approve it
+      too, when he passes every other check below. A sponsor's PROPOSED account delete ('admin-delete') is never approved by the
+      one who proposed it, whatever the setting says: he proposed it because he may not do it.
     * a SuperAdmin approves any of them.
     * an Admin approves only when he has permission over the TARGET -- the same rule as a revoke (tools/pim-manager/_revaudit.ps1):
         - inside his scope: his portal profile (departments / managed admins), judged on the STORED admin row of the target;
@@ -28,7 +31,7 @@ function Get-PimApprovalGovernedActions {
     <# PURE. LITERAL. The request kinds whose APPROVER this file decides. CODE REVIEW 1 FIXES 2026-10-13 (lane review1, owner
        decisions 52 + 53): 'admin-delete' -- a sponsor's PROPOSED account delete, approved by "Anyone with permission over him"
        (the delete rule: Test-PimRevauditAdminTarget -Action delete) or a SuperAdmin, never by the proposer. #>
-    # MAKE-ELIGIBLE-1 (3.1.104): 'make-eligible' -- a bulk "make standing access eligible": a DIFFERENT SuperAdmin approves it.
+    # MAKE-ELIGIBLE-1 (3.1.104): 'make-eligible' -- a bulk "make standing access eligible": a SuperAdmin approves it.
     @('offboard', 'disable', 'delete', 'revoke', 'admin-delete', 'make-eligible')
 }
 
@@ -39,22 +42,23 @@ function Test-PimApprovalApproverDecision {
         -Caller   @{ role; identity; isSuperAdmin; profile; level (int or $null) }
         -Admins   the stored Account-Definitions-Admins rows
         -RevokeVerdict  for a revoke with rows: the result of the revoke rule for the caller (Test-PimRevauditRequest)
+        -SecondPerson   is a second person needed (Resolve-PimSecondPersonNeeded .on)? Not given = yes.
     #>
-    param([AllowNull()][object]$Request, [hashtable]$Caller = @{}, [object[]]$Admins = @(), [AllowNull()][object]$RevokeVerdict = $null)
+    param([AllowNull()][object]$Request, [hashtable]$Caller = @{}, [object[]]$Admins = @(), [AllowNull()][object]$RevokeVerdict = $null, [bool]$SecondPerson = $true)
     $mk = { param($ok, $code, $why, $st) [pscustomobject]@{ allowed = [bool]$ok; governed = $true; code = $code; reason = $why; status = [int]$st } }
     $act = "$(if ($Request) { $Request.action })".Trim().ToLowerInvariant()
     if ($act -notin @(Get-PimApprovalGovernedActions)) { return [pscustomobject]@{ allowed = $true; governed = $false; code = 'not-governed'; reason = ''; status = 200 } }
     $me = "$($Caller.identity)".Trim()
     if (-not $me -or $me -eq '<unauthenticated>') { return (& $mk $false 'not-signed-in' 'Only a signed-in person can approve this request.' 403) }
     $req = "$($Request.requestor)".Trim()
-    if ($req -and [string]::Equals($req, $me, [StringComparison]::OrdinalIgnoreCase)) {
-        return (& $mk $false 'self' ("You asked for this {0} yourself, so you cannot approve it -- another person with permission over the target, or a SuperAdmin, approves it. Self-approval does not apply to an offboarding, an account delete or a bulk revoke." -f $act) 403)
+    if (($SecondPerson -or $act -eq 'admin-delete') -and $req -and [string]::Equals($req, $me, [StringComparison]::OrdinalIgnoreCase)) {
+        return (& $mk $false 'self' ("You asked for this {0} yourself, so another person with permission over the target, or another SuperAdmin, must approve it." -f $act) 403)
     }
     $isSuper = [bool]$Caller.isSuperAdmin
     if (-not $isSuper -and (Get-Command Test-PimGuardSuperAdminRole -ErrorAction SilentlyContinue)) { $isSuper = [bool](Test-PimGuardSuperAdminRole -Role "$($Caller.role)") }
     if ($isSuper) { return (& $mk $true 'superadmin' 'SuperAdmin' 200) }
-    # MAKE-ELIGIBLE-1: standing access PIM does not define is a SuperAdmin's to change, so only another SuperAdmin approves.
-    if ($act -eq 'make-eligible') { return (& $mk $false 'role' "Only another SuperAdmin approves making standing access eligible -- you are signed in as $($Caller.role)." 403) }
+    # MAKE-ELIGIBLE-1: standing access PIM does not define is a SuperAdmin's to change, so only a SuperAdmin approves.
+    if ($act -eq 'make-eligible') { return (& $mk $false 'role' "Only a SuperAdmin approves making standing access eligible -- you are signed in as $($Caller.role)." 403) }
     if ("$($Caller.role)" -ne 'Admin') { return (& $mk $false 'role' "An Admin with permission over the target, or a SuperAdmin, approves this request -- you are signed in as $($Caller.role)." 403) }
     if ($act -eq 'revoke') {
         $rows = @()
@@ -119,7 +123,8 @@ function Test-PimApprovalApproverAllowed {
                 $rv = Test-PimRevauditRequest -Rows @($Request.detail.rows)
             }
         }
-        return (Test-PimApprovalApproverDecision -Request $Request -Caller $caller -Admins $admins -RevokeVerdict $rv)
+        $second = $true; try { $second = [bool](Test-PimManagerRequestSecondPerson -Action "$($Request.action)") } catch { $second = $true }
+        return (Test-PimApprovalApproverDecision -Request $Request -Caller $caller -Admins $admins -RevokeVerdict $rv -SecondPerson $second)
     } catch {
         return [pscustomobject]@{ allowed = $false; governed = $true; code = 'check-failed'; reason = "Who may approve this could not be decided ($($_.Exception.Message)) -- nothing was approved."; status = 503 }
     }

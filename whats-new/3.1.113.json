@@ -1,0 +1,25 @@
+{
+  "version": "3.1.113",
+  "date": "2026-12-25",
+  "type": "fix-only",
+  "summary": "Giving an existing admin access is one short wizard, an approved policy change starts its job, and an offboarding goes on until every removal Microsoft refused is done.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Give an existing admin access",
+      "text": "The card on Create access and the buttons on Admin accounts now open a short wizard: choose the person, choose the groups, review and commit."
+    },
+    {
+      "title": "An approval starts the change",
+      "text": "When you approve a policy change, PIM Manager now starts the job that makes it. If the job cannot be started right away, the page says so."
+    },
+    {
+      "title": "Offboarding is finished properly",
+      "text": "If Microsoft refuses to remove an access, PIM Manager asks again every run, also for earlier offboardings. While that is open, all the person's direct access in PIM's groups is removed. Afterwards, access is only shown on the Jobs page."
+    },
+    {
+      "title": "Drift on the Dashboard",
+      "text": "The Dashboard says that drift was corrected only when the last run really changed something."
+    }
+  ]
+}

@@ -23,6 +23,7 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimUplinkSwitchText -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1') }   # DATA-PIM-011: the report switches live in pim.Setting
 
 # ---------------------------------------------------------------------------------------------------------------------
 # THE CONTROL LIST (framework 8.7 minimum -- ids EXACTLY as Invardia seeded them, 2026-10-09). One constant.
@@ -40,7 +41,7 @@ $script:PimSetupControlsMinimum = @(
     # SUPPORT-LINK-1 point 1: the title a customer reads says "Invardia ..."; the id 'uplink-key' is Invardia's and stays.
     [ordered]@{ id = 'uplink-key'; title = 'Invardia install key present'
         why = 'The Invardia install key identifies this environment on the Invardia support link and lets it take Pro updates.'
-        fix = 'Keep "Pro updates from Invardia" on (it claims the key with the licence), or store the key from the customer portal as the PIM_UPLINK_KEY secret.' }
+        fix = 'Keep "Pro updates from Invardia" on (it claims the key with the licence), or register the key from the customer portal under Settings > Licence.' }
     [ordered]@{ id = 'licence-valid'; title = 'Licence valid'
         why = 'Pro features and Pro updates need a valid licence for this tenant.'
         fix = 'Load the current licence file in Settings > Licence (or let PIM request it automatically).' }
@@ -69,8 +70,8 @@ $script:PimSetupControlsExtended = @(
         why = 'Discovery cannot see Azure management groups and subscriptions without Reader at the tenant root management group.'
         fix = 'Grant the engine identity Reader at the tenant root (Get Started > Engine permissions shows the exact command).' }
     [ordered]@{ id = 'breakglass-protected'; title = 'Break-glass accounts protected'
-        why = 'The emergency accounts PIM must never touch have to be defined (and approved) before the engine changes access.'
-        fix = 'Define the break-glass accounts in Get Started > Break-glass accounts; another SuperAdmin approves them.' }
+        why = 'The emergency accounts PIM must never touch have to be defined before the engine changes access.'
+        fix = 'Define the break-glass accounts in Get Started > Break-glass accounts.' }
     [ordered]@{ id = 'activator-apps'; title = 'Activator apps set up'; critical = $false
         why = 'Admins activate their access with the PIM Activator browser extension, which needs its Entra apps and settings.'
         fix = 'Do the steps in Get Started > Client onboarding (only when the Activator is used).' }
@@ -138,7 +139,7 @@ $script:PimSetupPermissionSnapshotSetting = 'PermissionSnapshot'
 # ---------------------------------------------------------------------------------------------------------------------
 function Test-PimUplinkSetupExtended {
     <# PURE. PIM_UPLINK_SETUP_EXTENDED: ON BY DEFAULT (HEALTH-TELEMETRY-ON-1, owner 2026-12-08 "health telemetry must be on"; Invardia imported the catalogue, 1.0.1674): PIM's own ids (steps, findings, extras) go on every setup report; only 0 / false / off / no turns them off. #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_SETUP_EXTENDED)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'SETUP_EXTENDED'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -198,13 +199,11 @@ function Resolve-PimUplinkRing {
 function Resolve-PimSetupInstallKey {
     <#
       The Invardia install key, for the uplink-key control. Resolve-PimInvardiaInstallKey (PIM-InvardiaUpdate.ps1) when it is
-      loaded (the scheduler); else the same rule here, because the Manager does not load the update library: the secret
-      PIM_UPLINK_KEY wins, then the claimed key in pim.Settings['InvardiaInstallKey'] (shape inv-...). '' = none.
+      loaded; else the key in pim.Settings['InvardiaInstallKey'] (shape inv-...), never an environment value. '' = none.
     #>
     param([scriptblock]$GetSetting)
     if (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue) { return "$(Resolve-PimInvardiaInstallKey -GetSetting $GetSetting)" }
-    $k = "$env:PIM_UPLINK_KEY".Trim()
-    if ($k) { return $k }
+    $k = ''
     if ($GetSetting) { try { $k = "$(& $GetSetting 'InvardiaInstallKey')".Trim() } catch { $k = '' } }
     if ($k -match '^inv-[A-Za-z0-9_-]{20,100}$') { return $k }
     return ''
@@ -225,12 +224,11 @@ function New-PimPermissionSnapshot {
     $have = @{}; foreach ($g in @($Granted)) { if ("$g".Trim()) { $have["$g".Trim()] = $true } }
     $named = @{}
     # PERMISSIONS-FEATURE-GRANTS-1: a feature right whose feature is off (tier 'not-needed', Get-PimRequiredGraphCapabilities) is
-    # not expected; HELD it counts as an EXTRA right (the setup report's Permissions.extra) and is named in featureOffHeld
-    # ("granted, feature off - not needed") -- reported, never removed.
+    # not expected; HELD it is named in featureOffHeld. It is NOT an extra right: every setup gives it (3.1.118).
     $mand = @($Required | Where-Object { $_ -and "$($_.tier)" -ne 'optional' -and "$($_.tier)" -ne 'not-needed' })
     $offHeld = @($Required | Where-Object { $_ -and "$($_.tier)" -eq 'not-needed' -and $have.ContainsKey("$($_.role)".Trim()) } |
-                 ForEach-Object { [ordered]@{ role = "$($_.role)".Trim(); featureKey = "$($_.featureKey)"; note = 'granted, feature off - not needed' } })
-    foreach ($r in @($Required | Where-Object { $_ -and "$($_.tier)" -ne 'not-needed' })) { if ("$($r.role)".Trim()) { $named["$($r.role)".Trim()] = $true }; if ("$($r.altRole)".Trim()) { $named["$($r.altRole)".Trim()] = $true } }
+                 ForEach-Object { [ordered]@{ role = "$($_.role)".Trim(); featureKey = "$($_.featureKey)"; note = 'given at setup, used only while its feature is on' } })
+    foreach ($r in @($Required | Where-Object { $_ })) { if ("$($r.role)".Trim()) { $named["$($r.role)".Trim()] = $true }; if ("$($r.altRole)".Trim()) { $named["$($r.altRole)".Trim()] = $true } }
     $miss = @($mand | Where-Object { -not ($have.ContainsKey("$($_.role)".Trim()) -or ("$($_.altRole)".Trim() -and $have.ContainsKey("$($_.altRole)".Trim()))) } |
               ForEach-Object { "$($_.role)".Trim() } | Where-Object { $_ } | Sort-Object -Unique)
     $extra = @($have.Keys | Where-Object { -not $named.ContainsKey($_) })
@@ -264,7 +262,7 @@ function Get-PimPermissionSnapshotRootReaderMaxDays { <# PURE. A carried rootRea
 
 function Test-PimEnginePermissionSnapshotOn {
     <# PURE. PIM_UPLINK_PERMSNAPSHOT: ON by default (it only reads Graph and writes one pim.Settings row); 0 / false / off / no = off. #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_PERMSNAPSHOT)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'PERMSNAPSHOT'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -433,7 +431,7 @@ function Get-PimSetupControlStates {
     elseif ($us -or $storeOk) { & $add 'update-ring' 'missing' $null } else { & $add 'update-ring' 'unknown' $null 'not-readable' }
 
     # uplink-key
-    if ([bool]$Facts.KeyPresent) { & $add 'uplink-key' 'ok' $null } else { & $add 'uplink-key' 'missing' $null }
+    if ([bool]$Facts.KeyPresent) { & $add 'uplink-key' 'ok' $null } elseif ([bool]$Facts.KeyNotRead) { & $add 'uplink-key' 'unknown' $null 'not-readable' } else { & $add 'uplink-key' 'missing' $null }
 
     # licence-valid: Valid / Grace for THIS tenant = ok (grace shows yellow through the heartbeat's licence state);
     # Expired, or a licence for another tenant = wrong; none = missing.
@@ -693,6 +691,9 @@ function Get-PimSetupFacts {
     $perm = & $rd $script:PimSetupPermissionSnapshotSetting
     $gs = & $rd 'GetStartedStatus'
     $readOk = $readOk -and -not $script:PimSetupReadFailed
+    # no key: is there none, or could the setting not be read? (Resolve-PimSetupInstallKey answers '' for both)
+    $keyNotRead = $false
+    if (-not "$InstallKey".Trim()) { try { [void](& $GetSetting 'InvardiaInstallKey') } catch { $keyNotRead = $true; $readOk = $false } }
     # OPEN-01: the UPDATER's last consent decision (information only here -- the engine never applies consent)
     $sc = $null; try { $sc = & $GetSetting 'SupportConsentState'; if ($sc -is [string] -and "$sc".Trim().StartsWith('{')) { $sc = "$sc" | ConvertFrom-Json } } catch { $sc = $null }
     # WAITING-CUSTOMER (framework, Invardia 2026-11-08): { "<step key>": "SUP-yyyy-nnnnn" } -- the customer ticket a step waits on
@@ -700,7 +701,7 @@ function Get-PimSetupFacts {
     return [pscustomobject]@{
         SetupStepTickets = $stk
         NowUtc = $NowUtc.ToUniversalTime(); StoreReadable = $readOk; UpdateState = $us; EnvRing = "$EnvRing"; EnvHold = "$EnvHold"
-        KeyPresent = [bool]("$InstallKey".Trim()); License = $License; ProHere = $ProHere; Mail = $mail; AlertRecipients = $recips
+        KeyPresent = [bool]("$InstallKey".Trim()); KeyNotRead = $keyNotRead; License = $License; ProHere = $ProHere; Mail = $mail; AlertRecipients = $recips
         Permissions = $perm; Runs = @($Runs); GetStarted = $gs
         EngineFailures = @($fails | Where-Object { $_ }); MspRole = "$MspRole"; DownlinkOn = $DownlinkOn
         SupportConsentState = $sc

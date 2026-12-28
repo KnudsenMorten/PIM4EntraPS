@@ -43,6 +43,7 @@ $here = $PSScriptRoot
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)
 if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-Rest.ps1') }
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmSetup.ps1') }
+if (-not (Get-Command Add-PimIuBodyTags -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmContainerApps.ps1') }   # the tags invardia-image / invardia-code-version
 . (Join-Path $solRoot 'engine\_shared\PIM-TenantSizing.ps1')   # WAKE-NEVER-LOWER-1: the sizes as numbers, and whether the engine's is set for the installation
 . (Join-Path $solRoot 'engine\_shared\PIM-Wake.ps1')
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
@@ -73,11 +74,16 @@ foreach ($n in @('caj-pim-docs', 'caj-pim-asbuilt')) { if (-not $abJob -and (Get
 Write-Host "`n=== PIM Manager wake queue + wake job ($(Get-PimWakeJobName)) ===" -ForegroundColor Cyan
 Note "engine job $TickJobName ; web app $ManagerApp ; resource group $ResourceGroup"
 
+# the job runs the engine job's image: its tags invardia-image / invardia-code-version go out in the job's own write, as the updater does it
+$engNow = Get-PimArmAcaJob -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $TickJobName -ErrorAsNull
+$engImage = "$(@($engNow.properties.template.containers)[0].image)".Trim()
+$engCode = Get-PimIuTagValue -Tags $engNow.tags -Name (Get-PimIuTagNames).code
 # ARM seam: the path carries its api-version (PIM-Wake.ps1); a GET of an absent resource answers $null
 $arm = {
     param($m, $p, $b)
     if ($m -eq 'GET') { return (Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' -NotFoundOk -ErrorAsNull) }
     if ($WhatIfPreference) { Note "WhatIf: $m $(($p -split '\?')[0])"; return $null }
+    $b = Add-PimIuBodyTags -Method $m -Path $p -Body $b -ManagerImage $engImage -ManagerCode $engCode
     return (Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01')
 }
 $grant = $null

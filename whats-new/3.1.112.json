@@ -1,0 +1,21 @@
+{
+  "version": "3.1.112",
+  "date": "2026-12-24",
+  "type": "fix-only",
+  "summary": "People stay signed in to PIM Manager after a new installation, and two faults in the installation and the settings are repaired.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "You stay signed in",
+      "text": "After a new installation, PIM Manager could ask people to sign in again about every hour. The installation now finishes the sign-in setup itself and checks it."
+    },
+    {
+      "title": "Installation waits for Microsoft Entra ID",
+      "text": "An installation could stop because Microsoft Entra ID did not know a new group or a new group member yet. The installation now waits and tries again."
+    },
+    {
+      "title": "Settings, Reports",
+      "text": "The Reports page in Settings now also loads when a report goes to one person only."
+    }
+  ]
+}

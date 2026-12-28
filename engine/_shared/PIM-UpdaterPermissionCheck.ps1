@@ -188,8 +188,8 @@ function Get-PimUpdaterEnginePermissionVerdict {
         'missing' { & $add 'warn' ("engine permissions: MISSING $($missingGraph.Count) Microsoft Graph permission(s) $forVer needs: $($missingGraph -join ', ')" + $(if ($graphNote) { " ($graphNote)" } else { '' }) + " -- the engine cannot do that work until they are granted") }
         default   { & $add 'warn' ("engine permissions: Microsoft Graph not checked ($(if ("$GraphReason".Trim()) { "$GraphReason".Trim() } else { 'the engine identity''s permissions could not be read' })) -- PIM Manager > Home > Verify permissions checks them") }
     }
-    # PERMISSIONS-FEATURE-GRANTS-1: an extra right held while its feature is off -- REPORTED (information), never removed
-    foreach ($fo in @($featureOffHeld)) { & $add 'info' ("engine permissions: extra right $($fo.role) -- $(Get-PimGraphFeatureOffHeldText) (feature $($fo.featureKey) off; kept, rights are never removed here)") }
+    # PERMISSIONS-FEATURE-GRANTS-1: a feature right that waits for its feature -- information only
+    foreach ($fo in @($featureOffHeld)) { & $add 'info' ("engine permissions: $($fo.role) -- $(Get-PimGraphFeatureOffHeldText) (feature $($fo.featureKey) off)") }
     switch ($azureState) {
         'ok'      { & $add 'info' 'engine permissions: the Azure rights at the tenant root are as needed' }
         'missing' { & $add 'warn' ("engine permissions: MISSING Azure right(s): $($missingAzure -join '; ')") }

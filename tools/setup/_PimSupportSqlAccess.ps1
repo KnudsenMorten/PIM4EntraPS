@@ -116,6 +116,22 @@ function Get-PimSupportSqlUserDropSql {
               'END') -join "`r`n")
 }
 
+function Get-PimSupportAccessAuditSql {
+    <#
+      R8-06. PURE. One row in the installation's audit list (pim.AuditEvents) for a person's run of Grant-PimSupportAccess, or (the
+      setup.sqlfirewall.* rows, SETUP-GAVE-IT-1) of Grant-PimSupportSqlAccess that opened the firewall rule itself: what (-Action), where (-Target, -After), the result; the time is the table's own. WHO is the database's own answer about the signed-in
+      person (ORIGINAL_LOGIN), never a name this script sends. Answers that name as one value. An insert only: no right is given.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('support.access.give', 'support.access.take', 'setup.sqlfirewall.rule-opened', 'setup.sqlfirewall.rule-closed')][string]$Action, [Parameter(Mandatory)][string]$Target,
+          [Parameter(Mandatory)][ValidateSet('ok', 'failed', 'refused', 'started')][string]$Result, [Parameter(Mandatory)]$After)
+    $q = { param($v) "N'" + "$v".Replace("'", "''") + "'" }
+    if ($Target.Length -gt 400) { $Target = $Target.Substring(0, 400) }
+    return (@("DECLARE @who NVARCHAR(200) = LEFT(COALESCE(NULLIF(ORIGINAL_LOGIN(), N''), NULLIF(SUSER_SNAME(), N''), N'unknown'), 200);",
+              'INSERT INTO pim.AuditEvents (Actor, ActorSource, Action, Target, AfterJson, Result)',
+              "VALUES (@who, N'support-access-script', $(& $q $Action), $(& $q $Target), $(& $q ($After | ConvertTo-Json -Depth 5 -Compress)), $(& $q $Result));",
+              'SELECT @who;') -join "`r`n")
+}
+
 function ConvertFrom-PimSupportSqlUserRead {
     # PURE. The scalar of Get-PimSupportSqlUserReadSql -> @{ inRole; nameTaken; userName }. Anything else THROWS (no answer is never "absent").
     param([AllowNull()]$Raw)
@@ -229,7 +245,7 @@ function Get-PimSupportSqlLegacyText {
     }
     if ($Member) { $parts.Add("a member of the SQL admin group '$GroupName'") }
     if (-not $parts.Count) { return '' }
-    return "from an earlier grant the Invardia Support app is still $($parts -join ', ') -- this run did not add it and left it as found. The next support session close or Grant-PimSupportAccess.ps1 -Remove takes it back."
+    return "from an earlier grant the Invardia Support app is still $($parts -join ', ') -- this run did not add it and left it as found. The next support session close or Grant-PimSupportAccess.ps1 -Remove takes it back$(if (@($Legacy) -contains 'db_datareader') { ' (db_datareader: only -Remove)' })."
 }
 
 function Get-PimSupportSqlAdminGroupMember {
@@ -850,7 +866,10 @@ function Invoke-PimSupportSqlAccessGrant {
            said. -ConsentLevel in the Support app's session: REFUSED (the consent level is the customer's).
         5. the support access step (Invoke-PimSupportSqlReadOnlyUser): the user from the client id in pim_support_read
            only; read back. An earlier db_owner / db_datareader is a WARNING (reported, never kept as "in place")
-        6. finally: remove the firewall rule this run opened and read that back -- also after a failed step
+        6. finally: remove the firewall rule this run opened and read that back -- also after a failed step. SETUP-GAVE-IT-1: before
+           the removal its two rows (opened, being closed) go into the installation's audit log, when this run is a person's with the
+           database owner right; otherwise one line says why not. A row that fails never stops the removal. The rule is noted as
+           setup's own before it is written (engine/_shared/PIM-SetupHostRule.ps1), and the note goes when the rule is read as gone
         7. proof: a new database sign-in as the Support app (a Support session only; otherwise "not checked")
       -WhatIfOnly: steps 1 and 2 are READ, the rest is printed. Nothing is written.
       -DatabaseJob { param([string]$ConsentLevel) } -> the result of Invoke-PimSupportSqlJobGrant (ok; exit; result; warnings;
@@ -991,23 +1010,28 @@ function Invoke-PimSupportSqlAccessGrant {
     if ($private) { }    # reached through the private endpoint: no rule (decided above)
     elseif (-not $ruleBefore) {
         try {
+            [void](Set-PimSetupHostRuleNote -SubscriptionId $SubscriptionId -Server $srv -Ip $ip)   # noted before it is written: a run that dies here leaves a rule setup knows as its own
             [void](& $Arm 'PUT' "$srvPath/firewallRules/$rule`?api-version=$api" @{ properties = @{ startIpAddress = $ip; endIpAddress = $ip } })
             $res.ruleOpened = $true
             if ((& $ruleIp) -ne $ip) { throw "the rule did not read back for $ip" }
             & $say "opened: firewall rule '$rule' = $ip on $srv (read back; removed again at the end)" 'Yellow'
             if ($FirewallWaitSeconds -gt 0) { & $Sleep $FirewallWaitSeconds }
-        } catch { $problems.Add("the firewall rule '$rule' could not be opened: $(& $first $_)") }
+        } catch {
+            $problems.Add("the firewall rule '$rule' could not be opened: $(& $first $_)")
+            # refused: no rule, no note. An answer that was lost: the rule may be there after all, and is then this run's own
+            if (-not $res.ruleOpened) { try { $lost = & $ruleIp; if ($lost -eq $ip) { $res.ruleOpened = $true } else { [void](Set-PimSetupHostRuleNote -SubscriptionId $SubscriptionId -Server $srv) } } catch { Write-Verbose "firewall rule not read: $(& $first $_)" } }
+        }
     } else { & $say "firewall rule '$rule' ($ruleBefore) was already there -- used and left exactly as found" 'DarkGray' }
 
     # the support access step needs a database OWNER sign-in (it creates a role, signs procedures): a PERSON's own right.
     # SQLADMIN-SUPPORT-NEVER-1 (review 3.1.97): the Invardia Support app NEVER runs that SQL as itself -- not even when the database
     # would accept it (a legacy db_owner, a legacy membership of the admin group, an open time-limited db_owner): in its session the
     # step ALWAYS runs through the installation's own database job, and no owner sign-in is even tried.
+    $direct = $false; $why = ''
     $ownerSql = "SELECT CASE WHEN IS_ROLEMEMBER(N'db_owner') = 1 OR USER_NAME() = N'dbo' THEN 1 ELSE 0 END"
     try {
         if (-not $problems.Count) {
             try {
-                $direct = $false; $why = ''
                 if ($SessionIsSupportApp) {
                     # ---- 4. the Support app's session: the installation's OWN database job does the step
                     if (-not $DatabaseJob) {
@@ -1068,13 +1092,21 @@ function Invoke-PimSupportSqlAccessGrant {
     } finally {
         # ---- 6b. the firewall rule this run opened: removed and read back -- also after a failed step
         if ($res.ruleOpened) {
+            # SETUP-GAVE-IT-1: the rule's two rows in the installation's audit log, while the rule still lets this machine in. Never a stop
+            try {
+                if ($SessionIsSupportApp) { throw 'the Invardia Support app does not write to the database itself' }
+                if (-not $direct) { throw 'this sign-in was not accepted as a database owner' }
+                foreach ($row in @(Get-PimSetupHostRuleAuditRows -Server $srv -Ip $ip -Reason 'this script reaches the database from this computer only while it runs')) {
+                    [void](& $Sql (Get-PimSupportAccessAuditSql -Action $row.Action -Target $row.Target -Result $row.Result -After $row.After))
+                }
+            } catch { & $say "firewall rule '$rule' ($ip): its opening and closing are not in PIM's audit log: $(& $first $_)" 'Yellow' }
             $left = $rule
             foreach ($n in 1..3) {
                 try { try { [void](& $Arm 'DELETE' "$srvPath/firewallRules/$rule`?api-version=$api" $null) } catch { if ("$($_.Exception.Message)" -notmatch '(?i)HTTP 404\b|NotFound') { throw } }; $left = & $ruleIp } catch { $left = "not read: $(& $first $_)" }
                 if (-not $left) { break }
                 & $Sleep 5
             }
-            if (-not $left) { $res.ruleClosed = $true; & $say "closed: firewall rule '$rule' removed from $srv (read back)" 'Green' }
+            if (-not $left) { $res.ruleClosed = $true; [void](Set-PimSetupHostRuleNote -SubscriptionId $SubscriptionId -Server $srv); & $say "closed: firewall rule '$rule' removed from $srv (read back)" 'Green' }
             else { $problems.Add("the firewall rule '$rule' is STILL on $srv ($left) -- this machine keeps network access to the SQL server. Remove it: Azure portal > SQL server $srv > Networking > Firewall rules: delete '$rule'.") }
         }
     }

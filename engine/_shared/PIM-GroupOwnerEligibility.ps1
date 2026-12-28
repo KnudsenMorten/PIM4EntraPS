@@ -399,7 +399,7 @@ function Get-PimGroupOwnerMigrationBudget {
             }
             if (-not $rb.allowed) {
                 if (Get-Command Write-PimRemoveBudgetAlert -ErrorAction SilentlyContinue) { try { Write-PimRemoveBudgetAlert -Decision $rb } catch { } }
-                Add-PimGroupOwnerScopeWarning -Ctx $Ctx -Message ("owner migration HELD: {0} permanent owner(s) to remove is over the removal budget of {1} -- nothing was removed and no eligibility was created for them. Release the plan on Operations > Guards, or move fewer at a time. [GROUP-OWNER-MIGRATION-HELD]" -f $moves.Count, $rb.budget)
+                if (-not $rb.PSObject.Properties['settingsUnread']) { Add-PimGroupOwnerScopeWarning -Ctx $Ctx -Message ("owner migration HELD: {0} permanent owner(s) to remove is over the removal budget of {1} -- nothing was removed and no eligibility was created for them. Release the plan on Operations > Guards, or move fewer at a time. [GROUP-OWNER-MIGRATION-HELD]" -f $moves.Count, $rb.budget) }
                 if ($plan) { $plan.held = $true; $plan.budget = $rb.budget }
             } elseif ($plan) { $plan.budget = $rb.budget }
             $res = [pscustomobject]@{ allowed = [bool]$rb.allowed; reason = "$($rb.reason)" }
@@ -461,6 +461,8 @@ function Invoke-PimGroupOwnerUpdate {
                 if ($plan) { $plan.kept = 1 + [int]$plan.kept }
                 Add-PimGroupOwnerScopeWarning -Ctx $Ctx -Message ("'{0}' -> {1}: Microsoft Entra refuses to remove the group's last owner -- the permanent owner is KEPT (the eligible owner is in place). Add another owner, or keep this one. [GROUP-OWNER-LAST-OWNER-KEPT]" -f $d.GroupName, $oid)
             } elseif ((Get-Command Test-PimAssignmentAbsentError -ErrorAction SilentlyContinue) -and (Test-PimAssignmentAbsentError $m)) {
+                # said gone: look in the tenant first. Still an owner, or a look that failed, is not done.
+                Assert-PimRemovalGone -What "The permanent owner $oid of '$($d.GroupName)'" -Answer $m -StillThere { [bool]@(Invoke-PimGraph -All -Path "/groups/$gid/owners?`$select=id" | Where-Object { $_ -and "$($_.id)" -ieq "$oid" }).Count }
                 $wrote = $true; if ($plan) { $plan.moved = 1 + [int]$plan.moved }
             } else { throw }
         }

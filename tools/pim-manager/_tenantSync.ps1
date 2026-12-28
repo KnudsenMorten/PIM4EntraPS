@@ -151,6 +151,11 @@ function Get-PimTenantCacheEntry {
     # (Get-PimTenantCacheReadError), so a caller can tell the two apart instead of treating a failure as "nothing stored".
     if ($null -eq $script:PimTenantCacheReadErrors) { $script:PimTenantCacheReadErrors = @{} }
     $script:PimTenantCacheReadErrors.Remove($Kind)
+    # C5 (3.1.108): inside the Manager's commit validation gate ONE read per kind (the validator asks for some kinds two or
+    # three times). The memo exists only while the gate runs ($null otherwise); a FAILED read is never kept.
+    $memo = $script:PimTenantCacheGateMemo
+    $memoKey = "$Kind|$([bool]$HeaderOnly)"
+    if ($memo -is [hashtable] -and $memo.ContainsKey($memoKey)) { return $memo[$memoKey].value }
     $cs = Get-PimTenantCacheStoreCs
     if ($cs -and (Get-Command Get-PimSqlTenantCache -ErrorAction SilentlyContinue)) {
         try {
@@ -160,6 +165,7 @@ function Get-PimTenantCacheEntry {
                 if (-not (Get-Command Expand-PimSqlActiveAssignmentsEntry -ErrorAction SilentlyContinue)) { throw 'the reader of the stored active-assignment rows is not loaded in this process' }
                 $e = Expand-PimSqlActiveAssignmentsEntry -ConnectionString $cs -Entry $e
             }
+            if ($memo -is [hashtable]) { $memo[$memoKey] = @{ value = $e } }
             return $e
         }
         catch {
@@ -649,7 +655,9 @@ function ConvertTo-PimAuthMethodName {
 function Get-PimAdminAuthMethodsFromTenant {
     # upn-lower -> @(method names) for every Entra admin row (TargetPlatform AD has no Entra methods).
     # Needs UserAuthenticationMethod.Read.All. Returns [pscustomobject] map.
-    $map = [ordered]@{}
+    # AUTHMETHODS-1 point 3: an admin who could not be read is LEFT OUT (the check says "not checked", never "none registered") and
+    # the next one is read. Five failures in a row, or nobody read at all, is not about one admin: it throws, the last list stays.
+    $map = [ordered]@{}; $unread = 0; $inRow = 0
     foreach ($r in @(Get-PimTenantSyncRows -Entity 'Account-Definitions-Admins')) {
         if ($null -eq $r) { continue }
         $upn = "$($r.UserPrincipalName)".Trim(); if (-not $upn) { $upn = "$($r.UserName)".Trim() }
@@ -658,12 +666,17 @@ function Get-PimAdminAuthMethodsFromTenant {
             $methods = Invoke-PimGraphGetAll -Uri ("https://graph.microsoft.com/beta/users/{0}/authentication/methods" -f [uri]::EscapeDataString($upn))   # returns ,@(...) -- not wrapped (would nest)
         } catch {
             if (Test-PimTenantSyncPermissionError -Message "$($_.Exception.Message)") { throw "PERMISSION: UserAuthenticationMethod.Read.All is not granted to the engine identity ($($_.Exception.Message))" }
-            if ("$($_.Exception.Message)" -match '(?i)\b404\b|Request_ResourceNotFound|does not exist') { continue }   # not created yet -- nothing to check
-            throw
+            if ("$($_.Exception.Message)" -match '(?i)\b404\b|Request_ResourceNotFound|does not exist') { $inRow = 0; continue }   # not created yet -- nothing to check
+            $unread++; $inRow++; $last = $_
+            if ($inRow -ge 5) { throw }
+            Write-Warning "  [tenant-sync] the sign-in methods of one admin could not be read, the others go on: $($_.Exception.Message)"
+            continue
         }
+        $inRow = 0
         $names = @($methods | ForEach-Object { ConvertTo-PimAuthMethodName -ODataType "$($_.'@odata.type')" } | Where-Object { $_ } | Sort-Object -Unique)
         $map[$upn.ToLowerInvariant()] = $names
     }
+    if ($unread -and -not $map.Count) { throw $last }
     return [pscustomobject]$map
 }
 
@@ -686,6 +699,7 @@ function Get-PimTenantSyncOwnedGroups {
     [CmdletBinding()] param()
     if (Get-Command Get-PimSolutionOwnedGroups -ErrorAction SilentlyContinue) {
         $o = Get-PimSolutionOwnedGroups
+        if ($o.PSObject.Properties['recordUnread'] -and $o.recordUnread) { throw "$(@($o.unread)[0])" }   # not read is not "no groups"
         return [pscustomobject]@{ byId = $o.byId; byTag = $o.byTag; source = 'engine' }
     }
     $defs = [ordered]@{}   # name-lower -> @{ name; tag }

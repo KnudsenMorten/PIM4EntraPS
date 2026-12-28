@@ -278,14 +278,13 @@ function Get-PimMailSendDenialMessage {
 function Test-PimMailHasInstallKey {
     <#
       MAIL-ENV: does this install HAVE an Invardia install key it may USE? The product's own resolver
-      (Resolve-PimInvardiaInstallKey: the Container Apps secret PIM_UPLINK_KEY, else the claimed key in pim.Settings, '' for a
+      (Resolve-PimInvardiaInstallKey: the key in pim.Settings, never an environment value, '' for a
       Community install whose user said no) when this process loaded it; else the same rule inline. -GetSetting may be $null
-      (no store): then only PIM_UPLINK_KEY counts. Never throws. The key itself never leaves this function.
+      (no store): then the answer is no. Never throws. The key itself never leaves this function.
     #>
     param([AllowNull()][scriptblock]$GetSetting = $null)
     try {
         if (Get-Command Resolve-PimInvardiaInstallKey -ErrorAction SilentlyContinue) { return [bool]"$(Resolve-PimInvardiaInstallKey -GetSetting $GetSetting)".Trim() }
-        if ("$env:PIM_UPLINK_KEY".Trim()) { return $true }
         if (-not $GetSetting) { return $false }
         $c = $null; try { $c = & $GetSetting 'InvardiaConnect'; if ($c -is [string] -and $c.Trim().StartsWith('{')) { $c = $c | ConvertFrom-Json } } catch { $c = $null }
         if ($c -and $c -isnot [string] -and $c.PSObject.Properties['connect'] -and $c.connect -eq $false) { return $false }
@@ -385,7 +384,7 @@ function Save-PimMailSendProof {
         if ($global:PIM_MailProofWriter -is [scriptblock]) { & $global:PIM_MailProofWriter $role $rec | Out-Null; return }
         $merge = { param($cur) $o = [ordered]@{}; if ($cur) { foreach ($p in @($cur.PSObject.Properties)) { if ($p.Name -in 'engine', 'manager') { $o[$p.Name] = $p.Value } } }; $o[$role] = $rec; $o }
         if (Get-Command Set-PimManagerSetting -ErrorAction SilentlyContinue) {
-            $cur = $null; try { $cur = Get-PimManagerSetting -Name 'MailSendProof' } catch { }
+            $cur = $null; try { $cur = Get-PimManagerSetting -Name 'MailSendProof' } catch { $script:PimMailProofLast = $null; throw }   # not read = not written: the other side's proof is kept
             if ($cur -is [string]) { try { $cur = $cur | ConvertFrom-Json } catch { $cur = $null } }
             Set-PimManagerSetting -Name 'MailSendProof' -Value (& $merge $cur)
             return
@@ -393,7 +392,7 @@ function Save-PimMailSendProof {
         if ((Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) -and (Get-Command Set-PimSqlSetting -ErrorAction SilentlyContinue)) {
             $cs = Get-PimSqlSettingsConnectionString
             if (-not $cs) { return }
-            $cur = $null; try { $cur = Get-PimSqlSetting -ConnectionString $cs -Name 'MailSendProof' } catch { }
+            $cur = $null; try { $cur = Get-PimSqlSetting -ConnectionString $cs -Name 'MailSendProof' } catch { $script:PimMailProofLast = $null; throw }
             if ($cur -is [string]) { try { $cur = $cur | ConvertFrom-Json } catch { $cur = $null } }
             Set-PimSqlSetting -ConnectionString $cs -Name 'MailSendProof' -Value (& $merge $cur)
         }
@@ -498,6 +497,9 @@ function Invoke-PimMailEngineTest {
         $ok = ("$($r.sent)" -match '(?i)^true$')
         $one = "$($r.reason)" -replace "[\r\n]+", ' '; if ($one.Length -gt 300) { $one = $one.Substring(0, 300) }
         $rec['status'] = $(if ($ok) { 'sent' } else { 'failed' }); $rec['at'] = (Get-Date).ToUniversalTime().ToString('o'); $rec['reason'] = $(if ($ok) { '' } else { $one })
+        # R6-07 (review round 1): under redirect-all the mail goes to the redirect address -- the proof and the answer name WHO got it
+        $sentTo = "$($rec['to'])"; if ($r -and "$($r.recipient)".Trim()) { $sentTo = "$($r.recipient)".Trim() }
+        if ($sentTo -ne "$($rec['to'])") { $rec['redirectedTo'] = $sentTo }
         try { & $Writer 'MailEngineTest' $rec } catch { Write-Warning "  [Mail] the engine test mail result could not be recorded: $($_.Exception.Message)" }
         if ($pendFrom) {
             # ONE-SENDER-1 A1: pass -> the pending From becomes the From (then the proof below is taken against it); failure ->
@@ -524,8 +526,8 @@ function Invoke-PimMailEngineTest {
         # Get Started step reads (pim.Settings 'MailLastTest', against the settings it was sent with) -- and, for an SMTP relay
         # with a sign-in, the engine reads the relay password from Key Vault as ITS identity (the web reads no secret) and
         # records only whether it could (pim.Settings 'MailSmtpPasswordCheck'; the value is never kept).
-        try { Save-PimMailEngineTestProof -Ok $ok -Reason $(if ($ok) { '' } else { $one }) -To "$($rec['to'])" -Reader $Reader -Writer $Writer -NowUtc $NowUtc } catch { Write-Warning "  [Mail] the test-mail proof could not be recorded: $($_.Exception.Message)" }
-        return @{ ran = $true; sent = $ok; detail = $(if ($ok) { "engine test mail sent to $($rec['to'])$(if ($pendUnsettled) { " -- $pendUnsettled" })" } else { "engine test mail NOT sent: $one" }) }
+        try { Save-PimMailEngineTestProof -Ok $ok -Reason $(if ($ok) { '' } else { $one }) -To $sentTo -Reader $Reader -Writer $Writer -NowUtc $NowUtc } catch { Write-Warning "  [Mail] the test-mail proof could not be recorded: $($_.Exception.Message)" }
+        return @{ ran = $true; sent = $ok; detail = $(if ($ok) { "engine test mail sent to $sentTo$(if ($sentTo -ne "$($rec['to'])") { " (redirected from $($rec['to']))" })$(if ($pendUnsettled) { " -- $pendUnsettled" })" } else { "engine test mail NOT sent: $one" }) }
     } catch {
         return @{ ran = $false; sent = $false; detail = "the engine test mail failed: $($_.Exception.Message)" }
     }
@@ -588,6 +590,45 @@ function New-PimNotifyMailAction {
         @{ name = "$($_.name)"; contentType = "$($_.contentType)"; base64 = $(if ($b) { [Convert]::ToBase64String([byte[]]$b) } else { '' }) } })
     return [ordered]@{ type = 'notify-mail'; mailType = "$MailType"; tokens = $tk; recipients = $to; attachments = $att
                        event = "$Event"; raisedBy = "$RaisedBy"; raisedUtc = $NowUtc.ToUniversalTime().ToString('o') }
+}
+
+function Save-PimMailNotSentReport {
+    <#
+      DATA-PIM-011: a mail that was NOT sent because the mail settings could not be read must reach Invardia, never only a log
+      line. ONE warning per mail type and UTC day through the register-once run report (Register-PimTrustStaleReport,
+      PIM-JobLanes.ps1; the uplink job sends it) -- never a mail, never a recipient, only the mail's type name.
+      The database is usually the thing that is away, so the entry waits in this process ($global:PIM_MailUnsentPending) and is
+      tried again on the next unsent mail, on the next good settings read (Import-PimSettingsFromStore) and at the end of a tick.
+      NEVER throws. -Type '' = only try what waits. Returns @{ registered; pending; reason }. Seams: -GetSetting / -SetSetting.
+    #>
+    param([string]$Type = '', [string]$ConnectionString = '', [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null)
+    $res = [ordered]@{ registered = 0; pending = 0; reason = '' }
+    try {
+        if (-not ($global:PIM_MailUnsentPending -is [hashtable])) { $global:PIM_MailUnsentPending = @{} }
+        if ("$Type".Trim()) {
+            $day = $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+            $global:PIM_MailUnsentPending["$("$Type".Trim().ToLowerInvariant())|$day"] = $true
+        }
+        if ($global:PIM_MailUnsentPending.Count) {
+            if (-not (Get-Command Register-PimTrustStaleReport -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-JobLanes.ps1') }
+            $seam = @{}
+            if ($GetSetting) { $seam = @{ GetSetting = $GetSetting; SetSetting = $SetSetting } }
+            elseif ("$ConnectionString".Trim() -or -not (Get-Command Get-PimSchedulerLeaseStoreCs -ErrorAction SilentlyContinue)) {
+                $csM = $(if ("$ConnectionString".Trim()) { $ConnectionString } else { "$(Get-PimSqlSettingsConnectionString)" })
+                if (-not "$csM".Trim()) { throw 'no database connection' }
+                $seam = @{ GetSetting = { param($n) Get-PimSqlSettingRaw -ConnectionString $csM -Name $n }; SetSetting = { param($n, $v) Set-PimSqlSetting -ConnectionString $csM -Name $n -ValueJson (ConvertTo-Json -InputObject $v -Depth 6 -Compress) } }
+            }
+            foreach ($k in @($global:PIM_MailUnsentPending.Keys | Sort-Object)) {
+                $mt, $since = "$k" -split '\|', 2
+                $r = Register-PimTrustStaleReport -Job 'pim-uplink' -Part "mail.$mt" -Code 'MAIL-SETTINGS-UNREAD' -SinceUtc $since -NowUtc $NowUtc @seam
+                if (-not $r.registered -and "$($r.reason)" -ne 'already registered') { $res.reason = "$($r.reason)"; break }   # the store is away: keep all, try later
+                if ($r.registered) { $res.registered++ }
+                $global:PIM_MailUnsentPending.Remove($k)
+            }
+        }
+    } catch { $res.reason = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    $res.pending = $(if ($global:PIM_MailUnsentPending -is [hashtable]) { $global:PIM_MailUnsentPending.Count } else { 0 })
+    return [pscustomobject]$res
 }
 
 function Send-PimNotifyMail {
@@ -800,6 +841,19 @@ function Send-PimNotifyMail {
         # 'failed' proof must never make a deliberate "no mail" look broken); off = $true tells a caller it is deliberate.
         if (-not ($WhatIf -or $global:WhatIfMode) -and (Get-Command Write-PimMailOffNotice -ErrorAction SilentlyContinue)) { try { [void](Write-PimMailOffNotice -Type $Type) } catch { } }
         return @{ sent = $false; off = $true; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = 'mail is switched off on purpose (Settings > Mail & alerting: not set up)' }
+    }
+    # DATA-PIM-011: a FAILED READ = NO SEND. A store is configured and this process has never read it: the stored mode may be
+    # 'none', the stored sender another one, the kill switch on. Checked before -WhatIf, so Test-PimTapMailReady refuses too.
+    # A process that has read the settings once keeps sending through an outage; without a store nothing changes.
+    if ("$($global:PIM_SettingsReadState)" -eq 'failed') {
+        $why = 'the mail settings could not be read from the database, so it is not known if and how this environment sends mail'
+        $told = ''
+        if (-not ($WhatIf -or $global:WhatIfMode)) {   # a preview or a readiness check loses no mail
+            $ur = Save-PimMailNotSentReport -Type $Type
+            $told = $(if ($ur.pending) { ' The warning for support is recorded as soon as the database answers.' } else { ' A warning for support is recorded.' })
+        }
+        Write-Warning "  [Mail] $why -- '$Type' is not sent.$told"
+        return @{ sent = $false; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = $why }
     }
     if ($WhatIf -or $global:WhatIfMode) { return @{ sent = $false; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = 'whatif' } }
     if ($mailMode -eq 'smtp') {

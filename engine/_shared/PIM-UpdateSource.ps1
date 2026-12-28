@@ -360,7 +360,7 @@ function Get-PimUpdateDowngradeDecision {
         "$ringTxt approves $toRaw, but this environment is on $from ($fromSrc) -- that is BACKWARD." `
         ("A roll backward is a ROLLBACK, and a rollback is an attended operation: an older image simply does not " +
          "contain what a newer one added, so the damage surfaces somewhere else entirely (2.4.324 has no " +
-         "publish-job-entry.ps1, so the managing tenant stopped publishing and nothing alerted). Known here: $whereTxt.")
+         "entry for the publish job, so the managing tenant stopped publishing and nothing alerted). Known here: $whereTxt.")
 }
 
 # ---- 2026-09-13 -- DOES THE UPDATER REACH THIS ENVIRONMENT'S STORE? ------------------------------

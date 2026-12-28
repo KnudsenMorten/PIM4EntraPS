@@ -56,6 +56,16 @@
     # ...and for real
     .\Import-PimSettings.ps1 -Path .\baseline\naming.json ... -Apply
 
+.NOTES
+    PERMISSIONS AND CHANGES (from Import-PimSettings.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Import-PimSettings/)
+    The person running it needs:
+      - Store writer (application with a certificate, member of the target SQL admin group) [other, the target environment's SQL database (pim.Settings)] -- Reads the target's current values and, with -Apply, writes the document's values. Given with -ClientId / -CertThumbprint; the certificate must be in the local machine certificate store.
+    What it creates, changes or grants:
+      - update pim.Settings row for each setting of the document that is added or changed (one JSON document per setting) (Target environment SQL database) @ the target environment only -- The point of the script: the target gets the document's value (with -MergeKeys, the document's top-level keys plus the keys only the target has). Settings the document does not name are not touched; nothing is deleted. Undo: Import the TARGET-BEFORE backup file the run wrote (Import-PimSettings.ps1 -Path <backup> -Apply); a setting the import added is listed in it as addedByImport.
+      - create TARGET-BEFORE-<time>.settings.json in -BackupDir (default: <temp>\pim-settings-import) (Local temp folder) @ this computer -- The target's values before any change, as a settings document, so they can be restored; taken on every run that would change something, also a plan run. Undo: Delete the backup file.
+    -WhatIf: Reads the document and the target store, prints the plan (add / change / same per setting) and 'What if: Performing the operation "<add|change> from the settings document" on target "pim.Settings['<Name>'] in <server>/<database> (tenant <id>)"'. Nothing is written to the store; a backup in the temp folder is still taken, a backup elsewhere is only announced.
+    Undo: Import the TARGET-BEFORE backup file with -Apply (it restores the values that were replaced). The local backup can be deleted.
+
 .LINK
     https://invardia.com/docs/pim/scripts/Import-PimSettings/
 #>

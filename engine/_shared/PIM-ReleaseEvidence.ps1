@@ -12,7 +12,7 @@
                 a new version, and the code that writes the state comes with the version it names
     windows     W = 24 hours (less in the first day: the whole hours since the release, at least 1)
                 after = [checked - W, checked], before = [since - W, since]
-    guardTrips  audit rows guard.event.trip / guard.trip (its name before 3.1.97); every trip counts
+    guardTrips  audit rows guard.event.trip / guard.trip (its name before 3.1.97); every trip counts, a run that waited for another run (result skipped) is not one
     ownChanges  audit rows engine.<scope>.<verb> the engine wrote with result ok, not a plan; kind = the scope (a product word)
   UNKNOWN IS NEVER 0: an audit trail that starts after the before window began says nothing about "before" = no field.
   COST: once a day (and once an hour after a release), one read of pim.AuditEvents over two windows of at most 24 hours
@@ -60,7 +60,7 @@ function Get-PimReleaseEvidenceSql {
     $a0 = $CheckedUtc.AddHours(-$WindowHours); if ($a0 -lt $SinceUtc) { $a0 = $SinceUtc }
     $after = "Ts >= $(& $f $a0) AND Ts <= $(& $f $CheckedUtc)"; $before = "Ts >= $(& $f $SinceUtc.AddHours(-$WindowHours)) AND Ts < $(& $f $SinceUtc)"
     return "SELECT Action AS action, SUM(CASE WHEN $after THEN 1 ELSE 0 END) AS afterCount, SUM(CASE WHEN $before THEN 1 ELSE 0 END) AS beforeCount, NULL AS firstUtc FROM pim.AuditEvents " +
-           "WHERE (($after) OR ($before)) AND (Action IN (N'guard.event.trip', N'guard.trip') OR (Action LIKE N'engine.%' AND ActorSource = N'engine' AND Result = N'ok' AND WhatIf = 0)) GROUP BY Action " +
+           "WHERE (($after) OR ($before)) AND ((Action IN (N'guard.event.trip', N'guard.trip') AND ISNULL(Result, N'') <> N'skipped') OR (Action LIKE N'engine.%' AND ActorSource = N'engine' AND Result = N'ok' AND WhatIf = 0)) GROUP BY Action " +
            "UNION ALL SELECT N'(first)', 0, 0, MIN(Ts) FROM pim.AuditEvents"
 }
 

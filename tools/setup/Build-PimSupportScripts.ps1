@@ -701,6 +701,9 @@ function Invoke-PimSupportScriptBuild {
         $comErr = $null; $comAst = [System.Management.Automation.Language.Parser]::ParseFile($comOut, [ref]$null, [ref]$comErr)
         if (@($comErr).Count) { throw "community\$name does not parse after inlining: $($comErr[0].Message)" }
         $comDots = @($comAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot }, $true))
+        # allowed, by their exact text: the last step loads the REST helpers of the release this file has just downloaded and checked
+        $fromRelease = @(". (Join-Path `$Tree 'engine/_shared/PIM-Rest.ps1')", ". (Join-Path `$Tree 'engine/_shared/PIM-ArmSetup.ps1')", ". (Join-Path `$Tree 'tools/setup/_PimSignedIn.ps1')")
+        $comDots = @($comDots | Where-Object { $_.Extent.Text -cnotin $fromRelease })
         if ($comDots.Count) { throw "community\$name still dot-sources after inlining (line $($comDots[0].Extent.StartLineNumber): $($comDots[0].Extent.Text))" }
         $comHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $comOut).Hash.ToLowerInvariant()
         [IO.File]::WriteAllLines((Join-Path $comDir 'SHA256SUMS.txt'), @("$comHash  $name"))
@@ -735,6 +738,7 @@ function Invoke-PimSupportScriptBuild {
                 -not ($dm.Success -and $carriedPaths -contains (Resolve-PimCarriedPath -Dir '' -Path $dm.Groups['f'].Value))
             })
         }
+        if ($name -eq 'Start-PimManagerInstall.ps1') { $dots = @($dots | Where-Object { $_.Extent.Text -cnotin $fromRelease }) }
         if ($dots.Count) { throw "$name still dot-sources after inlining (line $($dots[0].Extent.StartLineNumber): $($dots[0].Extent.Text))" }
     }
     $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $out).Hash.ToLowerInvariant()

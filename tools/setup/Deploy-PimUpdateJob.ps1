@@ -110,6 +110,7 @@ $solRootR = Split-Path -Parent (Split-Path -Parent $here)
 # PIM-Rest only when not loaded yet: dot-sourcing it again resets its token cache (a caller's sign-in would be asked again).
 if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path $solRootR 'engine\_shared\PIM-Rest.ps1') }
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path $solRootR 'engine\_shared\PIM-ArmSetup.ps1') }
+if (-not (Get-Command Add-PimIuBodyTags -ErrorAction SilentlyContinue)) { . (Join-Path $solRootR 'engine\_shared\PIM-ArmContainerApps.ps1') }   # the tags invardia-image / invardia-code-version
 . (Join-Path $here '_PimUpdateRing.ps1')                # ring + source enforcement, ARM-safe env writes
 . (Join-Path $here '_PimSqlAdminGroup.ps1')             # the SQL admin group: membership for the updater identity
 . (Join-Path $PSScriptRoot '_PimSignInIdentity.ps1')   # IDENTITY-MOVE-1: the identity an app / job signs in as
@@ -270,6 +271,13 @@ if ("$TargetVersion".Trim())     { $envVars += "PIM_UPDATE_TARGET_VERSION=$("$Ta
 # ---- 0c. the RING and its SOURCE, decided BEFORE anything is changed ---------------------------
 # The ARM caller the ring/env helpers take (same parameter shape as New-PimSubscriptionArmInvoker), over PIM-Rest's ONE
 # token client -- pinned to this subscription's tenant by Connect-PimSetupRest above, so no az token and no az account read.
+. (Join-Path $solRootR 'engine\_shared\PIM-SupportLegacyOwner.ps1')   # SUPPORT-STEP-ONLY-1: the one check before the database job is started
+# right before every start of the database job below: throws a plain text when it may not be started
+$dbJobFree = {
+    $dbFree = Assert-PimDbInitJobFree -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $DbInitJobName `
+                  -Arm { param($m, $p, $b) if ($null -ne $b) { Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01' } else { Invoke-PimSetupArm -Method $m -Path $p -ApiVersion '2025-01-01' } }
+    if ($dbFree) { Note "database job: $dbFree" }
+}
 $armInvoker = {
     param([string]$Method = 'GET', [string]$Path, [object]$Body, [string]$ApiVersion, [switch]$All)
     Invoke-PimSetupArm -Method $Method -Path $Path -Body $Body -ApiVersion $ApiVersion -All:$All
@@ -522,6 +530,8 @@ $jobResource = @{
 if (-not $exists) { $jobResource.identity = $jobIdentity }
 # the customer CA layer this job carries now rides into the write (a REFUSED throw = nothing is written)
 if ($exists) { $jobResource = Add-PimCtLayerToResource -Arm $ctArm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $JobName -Resource $jobResource }
+# its tags invardia-image / invardia-code-version in the same write (the image's own version tag; every other tag stays)
+$jobResource = Add-PimIuBodyTags -Method PUT -Path ((Get-PimIuResourceId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Kind job -Name $JobName) + "?api-version=$(Get-PimSetupApiVersion aca)") -Body $jobResource -ManagerImage $image -ManagerCode $jobTag
 
 # 🔴 AN ARM OPERATION ALREADY IN FLIGHT IS NOT A FAILURE -- IT IS A WAIT.
 # Measured on the second live install: the first attempt created the job and then errored on a
@@ -747,23 +757,6 @@ if (-not $SkipRoleAssignment -and -not $WhatIfPreference -and -not $newUpd) {
     }
 }
 
-# ---- 2-ter. RIGHTS-LIVE-1 (owner rights decision 2026-11-09 "approved with A") -- the ENGINE's rights on THIS job ----------
-# The engine starts the updater (update-expedite: POST .../start, Container Apps Jobs Operator) and its watchdog puts the
-# updater back on its last good image (PATCH, Contributor) -- on this job ONLY. Add only, read back; a refusal warns with the
-# exact command (Grant-PimEngineUpdaterJobAccess). Skipped when the engine job does not exist yet.
-if (-not $SkipRoleAssignment -and -not $WhatIfPreference) {
-    try {
-        . (Join-Path $here '_PimSetupShared.ps1')                  # Grant-PimEngineUpdaterJobAccess
-        $engJob = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $TickJobName -ErrorAsNull
-        $engOid = if ($engJob) { "$(Get-PimSignInPrincipalId -Resource $engJob)".Trim() } else { '' }
-        if (-not $engOid) { Note "engine job '$TickJobName' (or the identity it signs in as) not found -- its rights on $JobName are granted by Initialize-PimHostingAccess.ps1 once it exists" }
-        else {
-            Step "grant the engine identity its rights on $JobName only ($(@(Get-PimEngineUpdaterJobRoles) -join ' + '))"
-            [void](Grant-PimEngineUpdaterJobAccess -EngineObjectId $engOid -UpdaterJobId "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName" -SubscriptionId $SubscriptionId -Name $TickJobName)
-        }
-    } catch { Warn "the engine's rights on $JobName were not checked ($($_.Exception.Message)) -- run Initialize-PimHostingAccess.ps1 as an Owner of the resource group" }
-}
-
 # ---- 2c. the updater's DATABASE USER -- the tick's grant path, not a new one ---------------------
 # 🔴 Copying PIM_SqlServer is half of it: the schema step connects as THIS job's managed identity, and an
 # identity with no contained user gets "Login failed for user <token-identified principal>" -- which the
@@ -925,6 +918,7 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
                                  # the update-state seed (step 4a) rides this same run instead of starting a second one
                                  if ($seedPlan.action -eq 'dbinit') { $w['PIM_DBINIT_UPDATE_SEED'] = ($seedInfo | ConvertTo-Json -Compress) }
                                  [void](Invoke-PimUpdateJobEnvWrites -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $DbInitJobName -Writes $w -ContainerName $DbInitJobName -ArmInvoker $armInvoker)
+                                 & $dbJobFree
                                  $ox = Start-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName
                                  if (-not $ox) { throw "could not start '$DbInitJobName'." }
                                  $ost = ''
@@ -1009,6 +1003,7 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
                     if ($seedPlan.action -eq 'dbinit') { $dbWrites['PIM_DBINIT_UPDATE_SEED'] = ($seedInfo | ConvertTo-Json -Compress); $seedRode = $true }
                     [void](Invoke-PimUpdateJobEnvWrites -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $DbInitJobName `
                                -Writes $dbWrites -ContainerName $DbInitJobName -ArmInvoker $armInvoker)
+                    & $dbJobFree
                     $exec = Start-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName
                     if (-not $exec) { throw "could not start '$DbInitJobName'." }
                     Note "execution $exec -- waiting"
@@ -1041,7 +1036,7 @@ if (-not $WhatIfPreference -and $storePlan.hasStore) {
 # updater itself holds no right to change its members. Not proven / not readable / refused = the membership STAYS and
 # this says so -- an updater without database rights cannot apply the schema, which would break every later update.
 if ($updExitCtx -and $updExitCtx.member -eq $true) {
-    Step "SQL admin group '$SqlAdminGroupName' -- the updater leaves it (db_owner on PIM's database instead; d4a324be)"
+    Step "SQL admin group '$SqlAdminGroupName' -- the updater's membership from an earlier version"
     $proofNow = $updDbOwnerProof
     $updExit = Invoke-PimUpdaterAdminGroupExit -Graph $updExitCtx.inv.Graph -Arm $updExitCtx.inv.Arm -SubscriptionId $SubscriptionId `
               -SqlResourceGroup $updExitCtx.srv.resourceGroup -SqlServerName $updExitCtx.srv.name -UpdaterObjectId $updExitCtx.oid `
@@ -1093,6 +1088,21 @@ if (-not $WhatIfPreference) {
                "-UpdateRing $($ringPlan.ring) and check nothing else is writing this job.")
     }
     Note "ring verified on the deployed job: PIM_UPDATE_RING=$ringBack"
+
+    # ENGINE-NO-UPDATER-RIGHTS-1 / UPDATER-HEAL-1: the engine puts this job back on its last good image until the shared image job does. For that
+    # it has Contributor on this ONE job: added when it is not there, never removed here (Grant-PimEngineUpdaterJobAccess, _PimSetupShared.ps1).
+    if (-not $SkipRoleAssignment) {
+        try {
+            . (Join-Path $here '_PimSetupShared.ps1')
+            $engJob = Get-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $TickJobName
+            $engOid = if ($engJob) { "$(Get-PimSignInPrincipalId -Resource $engJob)".Trim() } else { '' }
+            if ($engOid) {
+                Step "$TickJobName can repair $JobName (Contributor on this one job, until the image job repairs it)"
+                $eu = Grant-PimEngineUpdaterJobAccess -EngineObjectId $engOid -UpdaterJobId "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName" -SubscriptionId $SubscriptionId -Name $TickJobName
+                if ($eu.ok) { Note "$($eu.reason)" } else { Warn "$($eu.reason)" }
+            } elseif ($engJob) { Warn "whether $TickJobName can repair $JobName was not checked: the identity it signs in as could not be read" }
+        } catch { Warn "whether $TickJobName can repair $JobName was not checked ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    }
 }
 
 # ---- 4. what does this ring APPROVE, read the way the job itself will read it -----------------
@@ -1130,6 +1140,10 @@ switch ($seedPlan.action) {
                       -Source $seedInfo.source -InstalledVersion $seedInfo.installedVersion -Hold $seedInfo.hold -ConfiguredUtc $seedInfo.configuredUtc
             if ($sr.ok) { Note "update state: $($sr.reason) -- the Manager header shows $(Get-PimUpdateRingLabel -Ring $seedInfo.ring) now" }
             else { Warn "update state NOT recorded ($($sr.reason)). The Manager shows 'not recorded' until '$JobName' first runs." }
+            # the release this install runs: only when the Manager's own tag (the setup wrote it with the image) says the same version
+            $rr = Invoke-PimRunningReleaseDeployRecord -ConnectionString $seedCs -InstalledVersion $seedInfo.installedVersion `
+                      -DeployedVersion (Get-PimIuTagValue -Tags $mgrObj.tags -Name (Get-PimIuTagNames).code)
+            if ($rr.ok) { Note "running release: $($rr.reason)" } else { Warn "running release NOT recorded: $($rr.reason)" }
         } catch {
             Warn "update state NOT recorded: $($_.Exception.Message). The Manager shows 'not recorded' until '$JobName' first runs."
         }
@@ -1140,6 +1154,7 @@ switch ($seedPlan.action) {
             try {
                 [void](Invoke-PimUpdateJobEnvWrites -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -JobName $DbInitJobName `
                            -Writes ([ordered]@{ PIM_DBINIT_UPDATE_SEED = ($seedInfo | ConvertTo-Json -Compress) }) -ContainerName $DbInitJobName -ArmInvoker $armInvoker)
+                & $dbJobFree
                 $sx = Start-PimArmAcaJob -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $DbInitJobName
                 if (-not $sx) { throw "could not start '$DbInitJobName'." }
                 Note "execution $sx -- waiting"
@@ -1157,6 +1172,16 @@ switch ($seedPlan.action) {
         }
     }
     default { Note $seedPlan.message }
+}
+# The updater's 15-minute check can start before the record above is there: it then takes the Manager's code version tag off (not
+# proven yet). Put back when the Manager still runs the image that tag was written with -- the record proves it at the next check.
+$mgrCode = Get-PimIuTagValue -Tags $mgrObj.tags -Name (Get-PimIuTagNames).code
+if ($mgrCode -and $seedPlan.action -in @('host', 'dbinit') -and $mgrCode -ceq (ConvertTo-PimIuCodeVersion -Value $seedVersion)) {
+    $mgrNow = Get-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $ManagerApp -ErrorAsNull
+    $mgrImgs = @(@($mgrObj, $mgrNow) | ForEach-Object { "$((Get-PimAcaManagerContainer -App $_ -ContainerName $ManagerApp).image)".Trim() })
+    if ($mgrNow -and $mgrImgs[0] -and $mgrImgs[0] -ceq $mgrImgs[1] -and -not (Get-PimIuTagValue -Tags $mgrNow.tags -Name (Get-PimIuTagNames).code)) {
+        foreach ($l in @((Invoke-PimIuRollTags -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Resources @(@{ kind = 'app'; name = $ManagerApp }) -CodeVersion $mgrCode).lines)) { Note $l }
+    }
 }
 
 # INSTALL-FIX (100.25 item 2) + UPDATE-SIGNED-ONLY-1: no ring channel file is ever read (the unsigned reader is removed);

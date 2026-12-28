@@ -243,7 +243,9 @@ function Split-PimAccessPackageOwnedMembers {
     # admin rows and nestings INTO it are set aside like a bound group's. Switched OFF it is handed back like every bound group.
     $lockedTags = @{}
     if (Get-Command Get-PimGroupDefinitionRows -ErrorAction SilentlyContinue) {
-        try { $lockedTags = Get-PimAccessPackageLockedTags -ColumnOnly -GroupDefinitions @(Get-PimGroupDefinitionRows -IncludeRetired) } catch { return (& $failure "the group definitions could not be read: $($_.Exception.Message)" $false) }
+        # UNKNOWN-IS-NOT-EMPTY-1: a definition entity that is not read answers with no rows, and then no group would look locked
+        $defs = Read-PimGroupDefinitions; if ($defs.failed.Count) { return (& $failure "the group definitions could not be read ($(@($defs.failed.Keys | Sort-Object) -join ', '))" $false) }
+        try { $lockedTags = Get-PimAccessPackageLockedTags -ColumnOnly -GroupDefinitions $defs.rows } catch { return (& $failure "the group definitions could not be read: $($_.Exception.Message)" $false) }
     }
     if (-not $rec.bindings.Count -and -not $rec.released.Count -and -not $lockedTags.Count) { return $none }
     $owned = $null
@@ -567,14 +569,16 @@ function Test-PimAccessPackageGroupStillPackaged {
       $true also when that cannot be read (doubt = keep the group). Not a locked name = $false (the lock does not apply).
     #>
     param([string]$GroupName)
+    $read = Read-PimGroupDefinitions; $script:PimPackageLockUnread = [bool]$read.failed.Count
+    if ($script:PimPackageLockUnread) { return $true }   # a definition entity that was not read answers with no rows: not known = locked, for any name
     if (-not (Test-PimAccessPackageGroupName -Name $GroupName)) {
         $lockedByCol = $false
-        try { foreach ($d in @(Get-PimGroupDefinitionRows -IncludeRetired)) { if ("$($d.GroupName)" -ieq "$GroupName" -and (Get-PimAccessPackageDefinitionOwner -Definition $d)) { $lockedByCol = $true } } } catch { return $false }   # not a '-AP' name: the retirement's own checks decide
+        try { foreach ($d in $read.rows) { if ("$($d.GroupName)" -ieq "$GroupName" -and (Get-PimAccessPackageDefinitionOwner -Definition $d)) { $lockedByCol = $true } } } catch { return $false }   # not a '-AP' name: the retirement's own checks decide
         if (-not $lockedByCol) { return $false }
     }
     try {
         $tags = @{}
-        foreach ($d in @(Get-PimGroupDefinitionRows -IncludeRetired)) { if ("$($d.GroupName)" -ieq "$GroupName" -and "$($d.GroupTag)".Trim()) { $tags["$($d.GroupTag)".Trim().ToLowerInvariant()] = $true } }
+        foreach ($d in $read.rows) { if ("$($d.GroupName)" -ieq "$GroupName" -and "$($d.GroupTag)".Trim()) { $tags["$($d.GroupTag)".Trim().ToLowerInvariant()] = $true } }
         $rows = @(Get-PimAccessPackageRows)
         $entity = Get-PimAccessPackageEntityName
         if ($global:PIM_DesiredResolved -is [hashtable] -and $global:PIM_DesiredResolved.ContainsKey($entity) -and -not $global:PIM_DesiredResolved[$entity]) { return $true }
@@ -1494,7 +1498,9 @@ function Remove-PimAccessPackageAssignmentsOfPrincipal {
       Offboarding: a person's package assignment would bring their access back, so it ends with the rest, audited. Only this install's packages; none recorded = no call.
       An unreadable record is an error of the offboarding step, never silence. Returns @{ ended; errors }.
     #>
-    param([Parameter(Mandatory)][string]$PrincipalId)
+    # -OnlyIds / -OnlyPackages: only these assignments, or the assignments of these packages (what an earlier try left open).
+    param([Parameter(Mandatory)][string]$PrincipalId, [string[]]$OnlyIds = @(), [string[]]$OnlyPackages = @())
+    $some = [bool]($OnlyIds.Count + $OnlyPackages.Count)
     $state = Get-PimAccessPackageBindingRecord
     if (-not $state.ok) { return [pscustomobject]@{ ended = 0; errors = @("the access package record could not be read: $($state.error)") } }
     if (-not $state.record.packages.Count) { return [pscustomobject]@{ ended = 0; errors = @() } }
@@ -1504,6 +1510,7 @@ function Remove-PimAccessPackageAssignmentsOfPrincipal {
         $p = $state.record.packages[$k]
         try {
             foreach ($a in @(Invoke-PimGraph -All -Path "$em/assignments?`$filter=accessPackage/id eq '$($p.id)' and target/objectId eq '$PrincipalId'&`$expand=target" | Where-Object { $null -ne $_ -and "$($_.state)" -ine 'expired' -and "$($_.target.objectId)" -ieq $PrincipalId })) {
+                if ($some -and $OnlyIds -notcontains "$($a.id)" -and $OnlyPackages -notcontains "$($p.name)") { continue }
                 $item = [pscustomobject]@{ key = ("assignment|{0}|{1}" -f $p.name, $a.id).ToLowerInvariant(); live = [pscustomobject]@{ apKind = 'assignment'; AssignmentId = "$($a.id)"; PackageId = "$($p.id)"; PackageName = "$($p.name)"; principalId = $PrincipalId } }
                 try {
                     Invoke-PimGraph -Method POST -Path "$em/assignmentRequests" -Body ([ordered]@{ requestType = 'adminRemove'; assignment = [ordered]@{ id = "$($a.id)" } }) | Out-Null

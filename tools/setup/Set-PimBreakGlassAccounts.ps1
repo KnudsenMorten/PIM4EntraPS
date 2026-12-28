@@ -1,18 +1,18 @@
 ﻿<#
 .SYNOPSIS
   Replaces the list of break-glass (emergency) accounts that PIM Manager never disables, revokes or offboards, writing
-  it straight to the environment's store with a justification; for when the normal two-person route in PIM Manager
+  it straight to the environment's store with a justification; for when the normal route in PIM Manager
   cannot be used.
 
 .DESCRIPTION
   The OUT-OF-BAND operator route for the break-glass ACCOUNT list (pim.Settings['BreakGlassAccounts']).
 
-  In the Manager a change to the break-glass list is MAKER/CHECKER (operator 2026-09-19): one SuperAdmin
-  raises a request, a SECOND SuperAdmin approves it, and only then does it apply
+  In the Manager one SuperAdmin saves the break-glass list, and every SuperAdmin is told by mail. With the
+  setting "A second person must approve" on, another SuperAdmin approves it first
   (engine/_shared/PIM-BreakGlassChange.ps1). That is the normal route.
 
   This script is the documented EMERGENCY / BOOTSTRAP route, for when the Manager route cannot work:
-    * an environment with only ONE SuperAdmin (nobody can approve);
+    * a second person must approve, and there is only ONE SuperAdmin (nobody can approve);
     * a Manager that is down while an emergency account has to be protected now.
   It needs what the Manager cannot give a single person: direct write access to the store (the SQL admin
   app's certificate, or a signed-in member of the SQL admin group). Every write is AUDITED
@@ -45,8 +45,19 @@
        -Accounts 'breakglass01@contoso.onmicrosoft.com','breakglass02@contoso.onmicrosoft.com' `
        -Justification 'only one SuperAdmin in this environment' -WhatIf
 
+.NOTES
+    PERMISSIONS AND CHANGES (from Set-PimBreakGlassAccounts.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Set-PimBreakGlassAccounts/)
+    The person running it needs:
+      - Member of the environment's SQL admin group (grp-pim-sql-admins), signed in through the browser or the Invardia Support app session (no Azure CLI) [other, the environment's SQL database] -- The list lives in pim.Settings and every write is audited; only the SQL admin group may write it. With -UseSignedInAccount the signed-in az user is used. Alternatively the admin application's certificate (-AdminAppId + -AdminCertThumbprint), or a ready -ConnectionString to a local SQL Server.
+    What it creates, changes or grants:
+      - update pim.Settings row 'BreakGlassAccounts' (the complete list of UPNs / object ids) (Environment SQL database) @ this environment: PIM Manager and its engine -- Accounts on the list are exempt from every disable, revoke and offboard PIM does. Written compare-and-set against the list just read, then read back. Undo: Run the script again with the previous list (it is printed as 'stored now' at the start of every run).
+      - create pim.AuditEvents event 'breakglass.accounts.set' (actor, ActorSource 'setup', justification, added and removed accounts) (Environment SQL database) @ this environment's audit trail -- Every change to the emergency list is audited with who and why. Undo: None -- the audit trail is append-only by design.
+      - create the result file named by -OutFile (Local file (only with -OutFile)) @ this computer -- For a caller that reads the outcome. Undo: Delete the file.
+    -WhatIf: Validates the entries, reads the stored list, prints what would be added and removed, 'What if: Performing the operation "replace the break-glass account list with: <accounts> (audited as 'breakglass.accounts.set')" on target "pim.Settings['BreakGlassAccounts'] in <server>/<database>"' and 'What if: would store N account(s) ...'. Nothing is written and no audit event is recorded.
+    Undo: Run the script again with the list it printed as 'stored now' and a justification. The audit events stay.
+
 .LINK
-  https://invardia.com/docs/pim/scripts/Set-PimBreakGlassAccounts/
+    https://invardia.com/docs/pim/scripts/Set-PimBreakGlassAccounts/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(

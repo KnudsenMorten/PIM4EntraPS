@@ -48,6 +48,7 @@ $here = $PSScriptRoot
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)
 if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-Rest.ps1') }
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmSetup.ps1') }
+if (-not (Get-Command Add-PimIuBodyTags -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmContainerApps.ps1') }   # the tags invardia-image / invardia-code-version
 . (Join-Path $solRoot 'engine\_shared\PIM-AsBuilt.ps1')
 . (Join-Path $here '_PimUpdateRing.ps1')          # ConvertTo-PimJobEnvMap
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
@@ -177,6 +178,8 @@ if ($PSCmdlet.ShouldProcess($JobName, "$action the as-built job (manual trigger)
     # the customer CA layer this job carries now rides into the write (a REFUSED throw = nothing is written)
     $abBody = $spec.resource
     if ($exists) { $abBody = Add-PimCtLayerToResource -Arm $ctArm -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $JobName -Resource $spec.resource }
+    # its tags invardia-image / invardia-code-version in the same write (the image's own version tag; every other tag stays)
+    $abBody = Add-PimIuBodyTags -Method PUT -Path ((Get-PimIuResourceId -SubscriptionId $S -ResourceGroup $ResourceGroup -Kind job -Name $JobName) + "?api-version=$(Get-PimSetupApiVersion aca)") -Body $abBody -ManagerImage $image -ManagerCode $ImageTag
     [void](Set-PimArmAcaJob -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $JobName -Resource $abBody -Create:(-not $exists))
 }
 if ($WhatIfPreference) { Note 'WhatIf: stopping before the read-back and the grants'; return }

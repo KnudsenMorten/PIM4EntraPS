@@ -63,7 +63,7 @@
     {
       "target": "Azure Resource Manager",
       "action": "update",
-      "object": "Microsoft Entra admin of the Azure SQL server (Microsoft.Sql/servers/administrators/ActiveDirectory) set to the group",
+      "object": "Microsoft Entra admin of the Azure SQL server (Microsoft.Sql/servers/administrators/ActiveDirectory) set to the group; on a server that already holds a database only with -ReplaceAdministrator",
       "permission": "",
       "scope": "the Azure SQL server named with -SqlServerName",
       "why": "Azure SQL allows exactly one Microsoft Entra admin; making it the group gives every member access. Entra-only authentication is not changed (only read before and after). Existing contained database users are not touched.",
@@ -85,9 +85,12 @@
     { "name": "SupportObjectId", "required": false, "default": null, "help": "The Invardia Support app's service principal object id, instead of -SupportAppId (also not added). The old name -TroubleshootingObjectId still works." },
     { "name": "SetupIdentityAppId", "required": false, "default": null, "help": "The application id a build runs as: a member for the length of that build." },
     { "name": "ReleaseOwnMembership", "required": false, "default": "off", "help": "Take the application this run signs in as out of the group and read it back; nothing else is changed." },
+    { "name": "AuditDatabase", "required": false, "default": null, "help": "A build from the repository only, with -ReleaseOwnMembership: the PIM database whose audit log gets what setup gave itself (the membership, and setup's firewall rule) before the membership goes." },
+    { "name": "AcceptSqlAdminGroupMembers", "required": false, "default": null, "help": "Object ids of members that were in the group before and that you have checked. A group that is already there becomes the SQL administrator only when every member in it is known: the script names the others and stops. Nobody is ever removed." },
     { "name": "ExtraMemberObjectIds", "required": false, "default": null, "help": "More object ids to make members." },
     { "name": "ClientId", "required": false, "default": null, "help": "Automation from the repository only: with -CertThumbprint, a certificate identity instead of the browser sign-in." },
     { "name": "CertThumbprint", "required": false, "default": null, "help": "Automation from the repository only: the certificate (local store) of -ClientId." },
+    { "name": "ReplaceAdministrator", "required": false, "default": "off", "help": "Make the group the administrator of a server that already holds a database. Without it such a server keeps the administrator it has, and the run says so." },
     { "name": "MembersOnly", "required": false, "default": "off", "help": "Only add the members, and only when the group already is the server's admin; never create the group or move the admin." },
     { "name": "DoNotKeepCurrentAdmin", "required": false, "default": "off", "help": "Do not make the current SQL admin a member of the group." },
     { "name": "PlanOnly", "required": false, "default": "off", "help": "Read everything and print the plan; change nothing (as -WhatIf)." }

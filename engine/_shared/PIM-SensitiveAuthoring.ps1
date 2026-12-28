@@ -447,16 +447,85 @@ function Test-PimAuthoringActionSensitive {
     return [bool]((Get-PimAuthoringSensitivity -Action $Action -Base $Base -Rows $Rows -Preview $Preview).sensitive)
 }
 
+function Get-PimAuthoringRowsFingerprint {
+    <#
+      PURE. R2-02 (review round 1): a fingerprint of the rows a sensitive change writes -- the first 16 hex of SHA-256 over
+      every row (-Rows, plus the -Preview's adds / removes / both sides of its modifies) in a canonical text: property names
+      sorted case-blind, 'name=value' with the value trimmed, rows sorted. Row order and property order do not matter; any
+      other row, one row more or less, or another value does.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @(), [AllowNull()][object]$Preview = $null)
+    $canon = {
+        param($r)
+        if ($null -eq $r) { return $null }
+        $pairs = @()
+        if ($r -is [System.Collections.IDictionary]) { foreach ($k in @($r.Keys)) { $pairs += ("{0}={1}" -f "$k".Trim().ToLowerInvariant(), "$($r[$k])".Trim()) } }
+        elseif ($r -is [string] -or $r -is [ValueType]) { $pairs += ("value={0}" -f "$r".Trim()) }
+        else { foreach ($p in @($r.PSObject.Properties)) { $pairs += ("{0}={1}" -f "$($p.Name)".Trim().ToLowerInvariant(), "$($p.Value)".Trim()) } }
+        return ((@($pairs) | Sort-Object) -join [char]0x1f)
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($Rows)) { $c = & $canon $r; if ($null -ne $c) { $lines.Add('row:' + $c) } }
+    if ($null -ne $Preview) {
+        $pv = { param($n) if ($Preview -is [System.Collections.IDictionary]) { if ($Preview.Contains($n)) { $Preview[$n] } } elseif ($Preview.PSObject.Properties[$n]) { $Preview.PSObject.Properties[$n].Value } }
+        foreach ($sect in @('adds', 'removes')) {
+            foreach ($it in @(& $pv $sect)) {
+                if ($null -eq $it) { continue }
+                $row = $it
+                if ($it -is [System.Collections.IDictionary] -and $it.Contains('row')) { $row = $it['row'] }
+                elseif ($it -isnot [System.Collections.IDictionary] -and $it.PSObject.Properties['row']) { $row = $it.row }
+                $c = & $canon $row; if ($null -ne $c) { $lines.Add($sect + ':' + $c) }
+            }
+        }
+        foreach ($it in @(& $pv 'modifies')) {
+            if ($null -eq $it) { continue }
+            foreach ($side in @('before', 'after')) {
+                $sv = $null
+                if ($it -is [System.Collections.IDictionary]) { if ($it.Contains($side)) { $sv = $it[$side] } } elseif ($it.PSObject.Properties[$side]) { $sv = $it.$side }
+                $c = & $canon $sv; if ($null -ne $c) { $lines.Add('modify-' + $side + ':' + $c) }
+            }
+        }
+    }
+    $text = ((@($lines.ToArray()) | Sort-Object) -join "`n")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)) } finally { $sha.Dispose() }
+    return (-join ($hash[0..7] | ForEach-Object { $_.ToString('x2') }))
+}
+
 function Get-PimSensitiveAuthoringTarget {
-    # PURE: the STABLE approval-request target key for a sensitive authoring change,
-    # so the maker's raised request and the commit gate agree on the SAME identity.
-    # Shape: "authoring:<action>:<base>" -- the action + entity the commit affects.
-    # (A per-row key would force one approval per row; the operator approves the
-    # STAGED change set for an action+base, which is what the GUI confirms.)
-    [CmdletBinding()] param([Parameter(Mandatory)][string]$Action, [string]$Base = '')
+    # PURE: the approval-request target key for a sensitive authoring change, so the maker's raised request and the commit
+    # gate agree on the SAME identity.
+    # Shape: "authoring:<action>:<base>#rows-<fingerprint>" -- the action + entity the commit affects, AND the rows it writes.
+    # R2-02 (review round 1): it used to be "authoring:<action>:<base>" only, so one approval released ANY sensitive change
+    # of that action + entity for its 72 hours -- the approver consented to rows that were then swapped for others. Now
+    # the target carries Get-PimAuthoringRowsFingerprint of exactly the rows the commit writes: still ONE approval for the
+    # whole staged change set, but for that change set only (another row = another target; the approval does not apply).
+    [CmdletBinding()] param([Parameter(Mandatory)][string]$Action, [string]$Base = '', [AllowNull()][AllowEmptyCollection()][object[]]$Rows = @(), [AllowNull()][object]$Preview = $null)
     $a = "$Action".Trim().ToLowerInvariant()
     $b = "$Base".Trim()
-    return ("authoring:" + $a + ":" + $b)
+    return ("authoring:" + $a + ":" + $b + "#rows-" + (Get-PimAuthoringRowsFingerprint -Rows $Rows -Preview $Preview))
+}
+
+function Get-PimSettingsUnreadText {
+    # PURE. What a person reads when a rule that protects something could not be read from the settings.
+    param([string]$What = 'whether a second administrator must approve this')
+    return "PIM Manager could not read its settings just now, so it could not check $What. Nothing was changed. Try again in a few minutes."
+}
+function Get-PimSecondApproverState {
+    <#
+      The rule 'Second-approver on sensitive changes' (feature 'makerchecker'): 'on' | 'off' | 'unread'. NEVER throws.
+        off     the settings were read and the rule is off or not set, or no database is wired in this process at all
+                (the feature catalog not loaded beside a wired database = unread, not off)
+        unread  a database is wired and the rule could not be read from it: the caller REFUSES the change (Get-PimSettingsUnreadText)
+      A failed read inside Test-PimFeatureAvailable raises $global:PIM_FeatureStoreReadFailures (PIM-FeatureCatalog.ps1).
+      The rule needs no licence (license 'free' in the catalog), so the licence plays no part here.
+    #>
+    $before = [int]$global:PIM_FeatureStoreReadFailures; $failed = -not (Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue)
+    if (-not $failed) { try { if ([bool](Test-PimFeatureAvailable -Key 'makerchecker' -Quiet)) { return 'on' } } catch { $failed = $true } }
+    if (-not $failed -and [int]$global:PIM_FeatureStoreReadFailures -eq $before) { return 'off' }
+    $wired = @("$($script:PimSqlCs)", "$($global:PIM_EngineSqlCs)", "$($global:PIM_SqlConnectionString)", "$($global:PIM_SqlServer)", "$($global:PIM_SqlConnStringVault)", "$env:PIM_SqlServer") | Where-Object { $_.Trim() }
+    if (@($wired).Count -or "$env:PIM_HOSTED" -eq '1') { return 'unread' }
+    return 'off'
 }
 
 # ---------------------------------------------------------------------------
@@ -493,7 +562,7 @@ function Test-PimAuthoringCommitAllowed {
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $cls = Get-PimAuthoringSensitivity -Action $Action -Base $Base -Rows $Rows -Preview $Preview
-    $target = Get-PimSensitiveAuthoringTarget -Action $Action -Base $Base
+    $target = Get-PimSensitiveAuthoringTarget -Action $Action -Base $Base -Rows $Rows -Preview $Preview   # R2-02: bound to the rows
 
     # 🔴 BUG-107 -- THE OPT-IN. Maker/checker is a POLICY CHOICE, not a default.
     # This gate shipped unconditionally, so a single-administrator deployment could not commit
@@ -505,11 +574,14 @@ function Test-PimAuthoringCommitAllowed {
     # the unconditional behaviour by forgetting the check. Absent flag machinery => OFF, because
     # the failure mode of defaulting ON is a deployment nobody can use, while defaulting OFF
     # merely restores the behaviour every other advanced surface already ships with.
-    $mcOn = $false
-    if (Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue) {
-        try { $mcOn = [bool](Test-PimFeatureAvailable -Key 'makerchecker' -Quiet) } catch { $mcOn = $false }
+    $mcState = Get-PimSecondApproverState
+    if ($mcState -eq 'unread' -and $cls.sensitive) {
+        return [pscustomobject]@{
+            allowed = $false; gate = 'settings-unread'; reason = (Get-PimSettingsUnreadText)
+            sensitive = $true; reasons = @($cls.reasons); target = $target; approval = $null
+        }
     }
-    if (-not $mcOn) {
+    if ($mcState -eq 'off') {
         return [pscustomobject]@{
             allowed = $true; gate = 'makerchecker-disabled'
             reason = ("second-approver policy is OFF for this deployment (Settings -> features -> " +

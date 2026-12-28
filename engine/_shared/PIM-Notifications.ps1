@@ -535,32 +535,90 @@ function Get-PimTierZeroOneReport {
     @($out | Sort-Object highestTier, user)
 }
 
+function Get-PimTierReportFromStore {
+    <#
+      TIER-REPORT-TRUE-1 (3.1.116): the Tier 0 / Tier 1 report for the mail, the PDF and the management report -- the SAME model and
+      the SAME calculation as Reports > Tier impact (PIM-GraphModel.ps1 + PIM-TierImpact.ps1), over the engine's own store read.
+      Returns @{ ok; rows; complete; notKnown; error }. rows = the shape the mail prints: user, highestTier, levels, grantCount
+      (Tier 0 / 1 targets), grants[{ tier; level; tag = the way there }]. complete = $false: notKnown says in plain words what is
+      missing, and "nobody" may not be said. ok = $false: the memberships themselves could not be read. Never throws.
+    #>
+    [CmdletBinding()] param([datetime]$NowUtc = [datetime]::UtcNow)
+    $no = { param($why) [pscustomobject]@{ ok = $false; rows = @(); complete = $false; notKnown = [string[]]@("$why"); error = "$why" } }
+    try {
+        foreach ($l in @(@('Get-PimMapNodeField', 'PIM-MapRisk.ps1'), @('Get-PimReportGraphData', 'PIM-GraphModel.ps1'))) {
+            if (Get-Command $l[0] -ErrorAction SilentlyContinue) { continue }
+            $file = Join-Path $PSScriptRoot $l[1]
+            if (-not (Test-Path -LiteralPath $file)) { return (& $no 'The tier calculation is not part of this installation.') }
+            . $file
+        }
+        if (-not (Get-Command Get-PimTierImpactReport -ErrorAction SilentlyContinue)) {
+            $tierLib = Join-Path $PSScriptRoot '..\tier-report\PIM-TierImpact.ps1'
+            if (Test-Path -LiteralPath $tierLib) { . $tierLib } else { return (& $no 'The tier calculation is not part of this installation.') }   # Pro: loaded only when present
+        }
+        if (-not (Get-Command Get-PimDesiredRows -ErrorAction SilentlyContinue)) { return (& $no 'The stored definitions and assignments cannot be read in this process.') }
+        $failed = @{}
+        # a failed read comes back as no rows; PIM_DesiredResolved tells the two apart. These three are asked for by the model itself, which says it.
+        $reader = { param($Entity)
+            $r = @(Get-PimDesiredRows -Entity $Entity)
+            if (-not (($global:PIM_DesiredResolved -is [hashtable]) -and [bool]$global:PIM_DesiredResolved[$Entity])) {
+                if ($Entity -in @('Account-Definitions-Admins-Central', 'AccessPackage', 'PIM-Assignments-Roles-Direct')) { throw "$Entity could not be read" }
+                $failed[$Entity] = $true
+            }
+            return $r }
+        $g = Get-PimReportGraphData -Reader $reader
+        if ($failed.ContainsKey('PIM-Assignments-Admins')) { return (& $no 'The memberships of people could not be read.') }
+        $notRead = @($g.notRead)
+        foreach ($w in @(@('^Account-', 'The admin accounts could not be read.'), @('^PIM-Definitions-', 'The groups could not be read completely.'), @('^PIM-Assignments-Groups$', 'The groups in groups could not be read.'),
+                         @('^PIM-Assignments-(Roles|Azure|Workloads)', 'The roles the groups give could not be read completely.'))) {
+            if (@($failed.Keys | Where-Object { $_ -match $w[0] }).Count) { $notRead += $w[1] }
+        }
+        $rep = Get-PimTierImpactReport -Data $g -HighTierMax 1 -NotRead $notRead -TenantRoles (Get-PimTenantRoleHolders -NowUtc $NowUtc)
+        $rows = @(foreach ($r in @($rep.rows)) {
+            $way = "$($r.pathText)"; if ($r.outsidePim) { $way += ' (held in the tenant, not given by PIM)' }
+            [pscustomobject]@{ user = "$($r.person)"; highestTier = [int]$r.highestTierLevel; levels = @($(if ($null -ne $r.highestLevel) { [int]$r.highestLevel })); grantCount = [int]$r.highTargetCount
+                grants = @([pscustomobject]@{ tier = [int]$r.highestTierLevel; level = $r.highestLevel; tag = $way }) } })
+        return [pscustomobject]@{ ok = $true; rows = $rows; complete = [bool]$rep.complete; notKnown = [string[]]@($rep.notKnown); error = '' }
+    } catch { return (& $no "The report could not be made: $(("$($_.Exception.Message)" -split "`n")[0])") }
+}
+
+function Get-PimTierReportWords {
+    # PURE. What the mail and the PDF say for one tier when no person is listed: "nobody" only when everything was read.
+    param([Parameter(Mandatory)][int]$Tier, [switch]$Complete)
+    if ($Complete) { return "Nobody holds Tier $Tier access." }
+    return "Not known whether anybody holds Tier $Tier access."
+}
+
 function ConvertTo-PimTierReportHtmlRows {
     # PURE helper: tier-report rows -> HTML LINES, one per person, "<b>person:</b> Highest tier: T0 - Level(s): .. - Grants: n"
     # (SUP-2026-00083, owner 2026-10-16: no tables in a mail -- these were <tr> rows for a customer template's table).
-    param([object[]]$Report = @())
-    $r = @($Report)
-    if ($r.Count -eq 0) { return '<div class="pim-tier-row" style="margin:0 0 6px 0;color:#57606a;">No Tier 0/1 holders found.</div>' }
+    # TIER-REPORT-TRUE-1: -Complete = everything was read, only then "no holders"; else what is missing is said, also under a list.
+    param([object[]]$Report = @(), [switch]$Complete, [AllowEmptyCollection()][AllowNull()][string[]]$NotKnown = @())
+    $r = @($Report | Where-Object { $_ })
+    $line = { param($x) '<div class="pim-tier-row" style="margin:0 0 6px 0;color:#57606a;">' + (ConvertTo-PimHtmlEncoded "$x") + '</div>' }
+    $missing = $(if ($Complete) { '' } else { (& $line 'Not known. The list may not be complete. What is missing:') + ((@($NotKnown | Where-Object { "$_".Trim() }) + @($(if (-not @($NotKnown | Where-Object { "$_".Trim() }).Count) { 'It was not said what was read.' })) | Where-Object { $_ } | ForEach-Object { & $line $_ }) -join '') })
+    if ($r.Count -eq 0) { return $(if ($Complete) { & $line 'No Tier 0/1 holders found.' } else { (& $line 'Not known whether anybody holds Tier 0 or Tier 1 access.') + $missing }) }
     $rows = foreach ($x in $r) {
         $lv = if (@($x.levels).Count) { (@($x.levels) -join ', ') } else { '&mdash;' }
         '<div class="pim-tier-row" style="margin:0 0 6px 0;"><b>' + (ConvertTo-PimHtmlEncoded "$($x.user)") + ':</b> Highest tier: T' + [int]$x.highestTier + ' &middot; Level(s): ' + $lv + ' &middot; Grants: ' + [int]$x.grantCount + '</div>'
     }
-    ($rows -join '')
+    ($rows -join '') + $missing
 }
 
 function ConvertTo-PimTierReportTokens {
-    # PURE: a Get-PimTierZeroOneReport result -> token hashtable for the tier-report mail.
-    param([Parameter(Mandatory)][object[]]$Report, [string]$TenantLabel = '')
-    $rep = @($Report)
+    # PURE: the report's rows (Get-PimTierReportFromStore) -> token hashtable for the tier-report mail. A count of 0 is a figure only with -Complete.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowNull()][object[]]$Report, [string]$TenantLabel = '', [switch]$Complete, [AllowEmptyCollection()][AllowNull()][string[]]$NotKnown = @())
+    $rep = @($Report | Where-Object { $_ })
+    $count = { param($n) if ([int]$n -eq 0 -and -not $Complete) { 'not known' } else { "$n" } }
     $label = if ("$TenantLabel".Trim()) { " - $TenantLabel" } else { '' }
     @{
         # MAIL-2: the designed body; ConvertTo-PimTierReportDesignedTokens replaces it per audience. A summary-only fallback here.
-        ReportHtml  = ('<div style="font-family:''Segoe UI'',Arial,sans-serif;font-size:14px;line-height:21px;color:#24292f;padding:16px;max-width:600px;">' + (ConvertTo-PimTierReportHtmlRows -Report $rep) + '</div>')
+        ReportHtml  = ('<div style="font-family:''Segoe UI'',Arial,sans-serif;font-size:14px;line-height:21px;color:#24292f;padding:16px;max-width:600px;">' + (ConvertTo-PimTierReportHtmlRows -Report $rep -Complete:$Complete -NotKnown $NotKnown) + '</div>')
         TenantLabel = $label
-        T0Count     = "$(@($rep | Where-Object { [int]$_.highestTier -eq 0 }).Count)"
-        T1Count     = "$(@($rep | Where-Object { [int]$_.highestTier -eq 1 }).Count)"
-        TotalUsers  = "$($rep.Count)"
-        ReportRows  = ConvertTo-PimTierReportHtmlRows -Report $rep
+        T0Count     = (& $count @($rep | Where-Object { [int]$_.highestTier -eq 0 }).Count)
+        T1Count     = (& $count @($rep | Where-Object { [int]$_.highestTier -eq 1 }).Count)
+        TotalUsers  = (& $count $rep.Count)
+        ReportRows  = ConvertTo-PimTierReportHtmlRows -Report $rep -Complete:$Complete -NotKnown $NotKnown
         Date        = (Get-Date).ToString('yyyy-MM-dd')
     }
 }
@@ -571,25 +629,29 @@ function ConvertTo-PimTierReportDesignedTokens {
       the blue button (SOC: investigate in reports; posture: the delegation map; manager: access reviews), the table with the
       Tier 0 holders first. Every old token stays (an edited template keeps rendering).
     #>
-    param([Parameter(Mandatory)][object[]]$Report, [string]$TenantLabel = '', [ValidateSet('soc', 'posture', 'manager')][string]$Audience = 'manager',
-          [string]$PortalBase = '', [hashtable]$Environment = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Print)
-    $t = ConvertTo-PimTierReportTokens -Report $Report -TenantLabel $TenantLabel
-    $rep = @($Report)
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowNull()][object[]]$Report, [string]$TenantLabel = '', [ValidateSet('soc', 'posture', 'manager')][string]$Audience = 'manager',
+          [string]$PortalBase = '', [hashtable]$Environment = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Print, [switch]$Complete, [AllowEmptyCollection()][AllowNull()][string[]]$NotKnown = @())
+    $t = ConvertTo-PimTierReportTokens -Report $Report -TenantLabel $TenantLabel -Complete:$Complete -NotKnown $NotKnown
+    $rep = @($Report | Where-Object { $_ })
+    # TIER-REPORT-TRUE-1: a 0 is good news only when everything was read; the reasons stand under the summary, before the lists
+    $missing = @($NotKnown | Where-Object { "$_".Trim() }); if (-not $Complete -and -not $missing.Count) { $missing = @('It was not said what was read.') }
     $t0 = @($rep | Where-Object { [int]$_.highestTier -eq 0 }); $t1 = @($rep | Where-Object { [int]$_.highestTier -eq 1 })
     $btn = Get-PimAudienceLink -Type 'tier-report' -Audience $Audience -Base $PortalBase
     $homeUrl = if ("$PortalBase".Trim()) { (Get-PimAudienceLink -Type 'home' -Base $PortalBase -LinkTab 'home').url -replace '/\?tab=home$', '/' } else { '' }
     $notif = (Get-PimAudienceLink -Type 'settings' -Base $PortalBase -LinkTab 'settings' -Query 'section=notifications').url
     $tiles = New-PimMailSummaryTiles -Tiles @(
-        @{ label = 'Tier 0 holders'; value = "$($t0.Count)"; tone = $(if ($t0.Count) { 'danger' } else { 'good' }) }
-        @{ label = 'Tier 1 holders'; value = "$($t1.Count)"; tone = $(if ($t1.Count) { 'warning' } else { 'good' }) }
-        @{ label = 'People'; value = "$($rep.Count)"; tone = 'accent' })
-    $sum = $tiles + '<p style="font-family:' + (Get-PimMailBrand).font + ';font-size:14px;margin:10px 0 0 0;">' + (ConvertTo-PimMailText ("{0} people hold Tier 0 or Tier 1 access: {1} at Tier 0, {2} at Tier 1. Review anyone you do not expect." -f $rep.Count, $t0.Count, $t1.Count)) + '</p>'
+        @{ label = 'Tier 0 holders'; value = $t['T0Count']; tone = $(if ($t0.Count) { 'danger' } elseif ($Complete) { 'good' } else { 'warning' }) }
+        @{ label = 'Tier 1 holders'; value = $t['T1Count']; tone = $(if ($t1.Count -or -not $Complete) { 'warning' } else { 'good' }) }
+        @{ label = 'People'; value = $t['TotalUsers']; tone = 'accent' })
+    $sum = $tiles + '<p style="font-family:' + (Get-PimMailBrand).font + ';font-size:14px;margin:10px 0 0 0;">' + (ConvertTo-PimMailText $(if ($rep.Count -eq 0 -and -not $Complete) { 'Not known whether anybody holds Tier 0 or Tier 1 access.' } else { "{0} people hold Tier 0 or Tier 1 access: {1} at Tier 0, {2} at Tier 1. Review anyone you do not expect." -f $rep.Count, $t['T0Count'], $t['T1Count'] })) + '</p>'
+    $body = ''
+    if (-not $Complete) { $body = New-PimMailSection -Title 'Not known' -Html ('<div style="font-family:' + (Get-PimMailBrand).font + ';font-size:14px;">' + (ConvertTo-PimMailText 'The list may not be complete. What is missing:') + '<ul>' + ((@($missing) | ForEach-Object { '<li>' + (ConvertTo-PimMailText $_) + '</li>' }) -join '') + '</ul></div>') }
     $rows = @($rep | ForEach-Object { [pscustomobject]@{ user = $_.user; tier = ('Tier ' + [int]$_.highestTier); levels = $(if (@($_.levels).Count) { (@($_.levels | ForEach-Object { "L$_" }) -join ', ') } else { '' }); grants = [int]$_.grantCount
         groups = ((@($_.grants | ForEach-Object { "$($_.tag)" } | Where-Object { $_ } | Select-Object -Unique) | Select-Object -First 6) -join ', ') } })
-    $cols = @(@{ key = 'user'; label = 'Person' }, @{ key = 'tier'; label = 'Highest tier' }, @{ key = 'levels'; label = 'Level(s)' }, @{ key = 'grants'; label = 'Grants' }, @{ key = 'groups'; label = 'Groups' })
-    $body = New-PimMailSection -Title ("Tier 0 ({0})" -f $t0.Count) -Html (New-PimMailTable -Columns $cols -Rows @($rows | Where-Object { $_.tier -eq 'Tier 0' }) -EmptyText 'Nobody holds Tier 0 access.' -MaxRows $(if ($Print) { 0 } else { 60 }) -MoreUrl $btn.url)
-    $body += New-PimMailSection -Title ("Tier 1 ({0})" -f $t1.Count) -Html (New-PimMailTable -Columns $cols -Rows @($rows | Where-Object { $_.tier -eq 'Tier 1' }) -EmptyText 'Nobody holds Tier 1 access.' -MaxRows $(if ($Print) { 0 } else { 60 }) -MoreUrl $btn.url)
-    $t['ReportHtml'] = New-PimMailDocument -Title 'Tier 0 / Tier 1 access' -Subtitle ('as of ' + $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd HH:mm') + ' UTC') -Preheader ("{0} Tier 0 and {1} Tier 1 holders" -f $t0.Count, $t1.Count) `
+    $cols = @(@{ key = 'user'; label = 'Person' }, @{ key = 'tier'; label = 'Highest tier' }, @{ key = 'levels'; label = 'Level(s)' }, @{ key = 'grants'; label = 'Targets' }, @{ key = 'groups'; label = 'How' })
+    $body += New-PimMailSection -Title ("Tier 0 ({0})" -f $t['T0Count']) -Html (New-PimMailTable -Columns $cols -Rows @($rows | Where-Object { $_.tier -eq 'Tier 0' }) -EmptyText (Get-PimTierReportWords -Tier 0 -Complete:$Complete) -MaxRows $(if ($Print) { 0 } else { 60 }) -MoreUrl $btn.url)
+    $body += New-PimMailSection -Title ("Tier 1 ({0})" -f $t['T1Count']) -Html (New-PimMailTable -Columns $cols -Rows @($rows | Where-Object { $_.tier -eq 'Tier 1' }) -EmptyText (Get-PimTierReportWords -Tier 1 -Complete:$Complete) -MaxRows $(if ($Print) { 0 } else { 60 }) -MoreUrl $btn.url)
+    $t['ReportHtml'] = New-PimMailDocument -Title 'Tier 0 / Tier 1 access' -Subtitle ('as of ' + $NowUtc.ToUniversalTime().ToString('yyyy-MM-dd HH:mm') + ' UTC') -Preheader ("Tier 0 holders: {0}, Tier 1 holders: {1}" -f $t['T0Count'], $t['T1Count']) `
         -SummaryHtml $sum -BodyHtml $body -Button $(if ($btn.url) { @{ url = $btn.url; label = $btn.label } } else { $null }) -HomeUrl $homeUrl -NotificationsUrl $notif `
         -Environment $Environment -AudienceLabel (Get-PimMailAudienceLabel $Audience) -GeneratedUtc $NowUtc -Print:$Print
     return $t
@@ -628,7 +690,7 @@ function Get-PimDailySummaryEventsFromStore {
     if (-not $cs) { return [pscustomobject]@{ ok = $false; events = @(); source = ''; error = 'no SQL connection string in this process, so the audit trail cannot be read' } }
     $end = $NowUtc.ToUniversalTime()
     try {
-        $ev = @(Get-PimSqlAuditEvents -ConnectionString $cs -FromUtc $end.AddHours(-[math]::Abs($WindowHours)) -ToUtc $end -Top 5000)
+        $ev = @(Get-PimSqlAuditEvents -ConnectionString $cs -FromUtc $end.AddHours(-[math]::Abs($WindowHours)) -ToUtc $end -Top 5000 -NotStarted)
         return [pscustomobject]@{ ok = $true; events = $ev; source = 'sql:pim.AuditEvents'; error = '' }
     } catch {
         return [pscustomobject]@{ ok = $false; events = @(); source = ''; error = "audit trail read failed: $($_.Exception.Message)" }
@@ -938,7 +1000,7 @@ function Resolve-PimIntakeRouting {
 # The integration is "configured" when the setting 'IntakeEnabled' is true. Resolution order:
 #   1. $global:PIM_IntakeEnabled (a runtime override: tests, a launcher);
 #   2. pim.Settings['IntakeEnabled'] (THE v2 home -- the store both containers read; true/false, or {"enabled":true});
-#   3. the policy value (Get-PimPolicySetting: the naming config key, or env PIM_IntakeEnabled on the container).
+#   3. the policy value (Get-PimPolicySetting: the naming config key; DATA-PIM-002: never the environment of the container).
 # 🔴 §33.28 integration: this comment used to say "pim.Settings", but nothing read pim.Settings -- the only ways to turn
 # the intake on in a hosted tick were an env var or a config key. A store that cannot be read leaves the integration
 # OFF and says so (the job then reports "not enabled", never a silent drain of a store it cannot see).

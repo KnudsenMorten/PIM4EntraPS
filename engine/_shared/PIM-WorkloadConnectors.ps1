@@ -682,7 +682,12 @@ function Resolve-PimWorkloadGroupId {
         if ($byPattern -and -not $names.Contains($byPattern)) { $names.Add($byPattern) }
     }
     if (Get-Command Resolve-PimLiveGroupIdByName -ErrorAction SilentlyContinue) {
-        foreach ($n in $names) { $gid = Resolve-PimLiveGroupIdByName $n; if ($gid) { return "$gid" } }
+        foreach ($n in $names) {
+            $gid = Resolve-PimLiveGroupIdByName $n; if ($gid) { return "$gid" }
+            # UNKNOWN-IS-NOT-EMPTY-1: this name could not be looked up: never on to the next one, that can be another group. The row waits.
+            $why = if ($global:PIM_LookupsRefused -is [hashtable]) { $global:PIM_LookupsRefused["group|$n".ToLowerInvariant()] }
+            if ($why) { $global:PIM_LookupsRefused["group|$t".ToLowerInvariant()] = $why; return $null }
+        }
     } else {
         foreach ($n in $names) {
             $g = @($Global:Groups_All_ID) | Where-Object { $null -ne $_ -and "$($_.DisplayName)" -ieq $n } | Select-Object -First 1

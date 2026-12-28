@@ -179,7 +179,7 @@ function Test-PimSqlRegionAfterRegistration {
     #>
     param([object]$Capabilities, [Parameter(Mandatory)][string]$Location)
     $sq = Test-PimSqlRegionCapability -Capabilities $Capabilities -Location $Location
-    if ($sq -eq '?') { return [pscustomobject]@{ state = 'warning'; message = "Microsoft.Sql is registered now, but Azure SQL's capabilities in $Location still cannot be read -- creating the SQL server will tell if the region refuses it" } }
+    if ($sq -eq '?') { return [pscustomobject]@{ state = 'warning'; message = "Azure SQL's capabilities in $Location cannot be read yet (Azure has only just registered Microsoft.Sql, or is still doing it) -- creating the SQL server will tell if the region refuses it" } }
     if ($sq) { return [pscustomobject]@{ state = 'failed'; message = "Azure SQL is not available for this subscription in $Location -- $sq. Nothing has been created yet: choose another region and run the installation again." } }
     return [pscustomobject]@{ state = 'ok'; message = "Azure SQL Database (Standard S0) is offered in $Location (checked after Microsoft.Sql was registered)" }
 }

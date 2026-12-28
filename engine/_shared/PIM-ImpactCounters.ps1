@@ -158,7 +158,7 @@ function Get-PimImpactGuardTripTotal {
     $sum = 0L
     $items = if ($o -is [System.Collections.IDictionary]) { @($o.Values) } else { @($o.PSObject.Properties | ForEach-Object { $_.Value }) }
     foreach ($g in $items) {
-        if ($null -eq $g) { continue }
+        if ($null -eq $g -or $null -ne $g.waitAlerts) { continue }   # a run that waits for another run held nothing
         $tc = if ($g -is [System.Collections.IDictionary]) { $g['tripCount'] } elseif ($g.PSObject.Properties['tripCount']) { $g.tripCount } else { 0 }
         $n = 0L; if ([long]::TryParse("$tc", [ref]$n) -and $n -gt 0) { $sum += $n }
     }

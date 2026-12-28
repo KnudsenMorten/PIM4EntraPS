@@ -45,6 +45,15 @@
 .EXAMPLE
     .\Export-PimSettings.ps1 -All -Path .\baseline\settings.json -Server <sql-server>.database.windows.net -TenantId <a> -ClientId <a> -CertThumbprint <a>
 
+.NOTES
+    PERMISSIONS AND CHANGES (from Export-PimSettings.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Export-PimSettings/)
+    The person running it needs:
+      - Store reader (application with a certificate, member of the environment's SQL admin group) [other, the environment's SQL database (pim.Settings)] -- Reads the settings to export. The identity is given with -ClientId / -CertThumbprint and its certificate must be in the local machine certificate store.
+    What it creates, changes or grants:
+      - create the settings document at -Path (one JSON file) (This computer) @ this computer -- The point of the script: the exported settings, ready for Import-PimSettings.ps1. An existing file is replaced only with -Force. Undo: Delete the file.
+    -WhatIf: Reads the store, lists each setting it would export (and each one it skips, with the reason) and prints 'What if: Performing the operation "write the settings document (<n> setting(s))" on target "<Path>"'. Nothing is written.
+    Undo: The script changes nothing in any environment. Delete the settings document it wrote.
+
 .LINK
     https://invardia.com/docs/pim/scripts/Export-PimSettings/
 #>

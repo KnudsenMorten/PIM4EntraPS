@@ -184,7 +184,9 @@ function Invoke-PimSupportLegacyOwnerStep {
                  missing; reason; lines }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Scalar, [Parameter(Mandatory)][scriptblock]$Exec, [Parameter(Mandatory)][AllowEmptyString()][string]$AppId,
-          [scriptblock]$Audit = $null, [scriptblock]$Record = $null, [AllowNull()]$PreviousRecord = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+          [scriptblock]$Audit = $null, [scriptblock]$Record = $null, [AllowNull()]$PreviousRecord = $null, [datetime]$NowUtc = [datetime]::UtcNow,
+          # NO-RIGHT-TAKEN-1 (3.1.118): without it the step only finishes a restore an earlier run left open; it takes nothing away
+          [switch]$TakeBack)
     $res = [ordered]@{ state = ''; restored = $false; missing = @(); reason = ''; userName = ''; grantId = ''; lines = @() }
     $lines = New-Object System.Collections.Generic.List[string]
     $short = { param($e) ((("$($e.Exception.Message)") -split "`n")[0]).Trim() }
@@ -231,6 +233,7 @@ function Invoke-PimSupportLegacyOwnerStep {
         $d = Get-PimSupportLegacyOwnerDecision -Facts $f0 -AppId $AppId
         $res.reason = $d.reason; $res.missing = @($d.missing)
         if ($d.action -ne 'remove') { $res.state = $d.state; break }
+        if (-not $TakeBack) { $res.state = 'kept'; $res.reason = 'the standing db_owner stays (PIM takes no right away by itself)'; break }
         # ---- 2. the ONE guarded removal, read back
         try { [void](& $Exec (Get-PimSupportLegacyOwnerRemoveSql -AppId $AppId)) }
         catch {

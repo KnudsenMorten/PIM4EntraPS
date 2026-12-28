@@ -59,6 +59,8 @@ if (-not (Get-Command Start-PimAcaJobExecution -ErrorAction SilentlyContinue)) {
     $__pimAca = Join-Path $PSScriptRoot 'PIM-ArmContainerApps.ps1'
     if (Test-Path -LiteralPath $__pimAca) { . $__pimAca }
 }
+# SUPPORT-STEP-ONLY-1: the one check before the database job is started
+if (-not (Get-Command Clear-PimSupportLegacyOwnerOnly -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-SupportLegacyOwner.ps1') }
 
 function Get-PimIdentityMoveApi {
     <# PURE. The ARM api-versions the mover uses (a literal: child-scope safe). #>
@@ -98,6 +100,21 @@ function Test-PimIdentityMoveRootScope {
     if ($s -eq '') { return $true }
     if ($TenantId -and $s -eq ('/providers/microsoft.management/managementgroups/' + "$TenantId".Trim().ToLowerInvariant())) { return $true }
     return $false
+}
+
+function Test-PimIdentityMoveScopeInInstall {
+    <#
+      PURE. MOVE-SCOPE-1 (security review 2026-12-23): may a move copy an Azure role assignment at -Scope to a role that is not
+      the engine? Yes ONLY at the install's own resource group or anything inside it, or at ONE named resource (a documented
+      resource-level row of the rights list that may live elsewhere: the registry, the RFA store, the AI chat resource).
+      NEVER at a subscription, a management group, the tenant root or another resource group as a whole.
+    #>
+    param([AllowEmptyString()][string]$Scope, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    $s = "$Scope".Trim().TrimEnd('/').ToLowerInvariant()
+    if (-not $s) { return $false }
+    $rg = "/subscriptions/$SubscriptionId/resourcegroups/$ResourceGroup".Trim().ToLowerInvariant()
+    if ($s -eq $rg -or $s.StartsWith("$rg/")) { return $true }
+    return [bool]($s -match '^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/[^/]+/[^/]+/[^/]+')
 }
 
 function Test-PimIdentityMovePimIdentityName {
@@ -424,9 +441,9 @@ function Get-PimIdentityMoveRoleNeeds {
         # is retired, the break-glass check reads the PIM database); + Storage Blob Data Contributor on the token-store container
         # of the built-in sign-in ONLY (azureContainerOnly below)
         'web'      { @{ azure = @($rdr, $sbdc, $acr); groups = @(); dirRoles = @() } }
-        # RIGHTS-LIVE-1 (owner rights decision 2026-11-09 "approved with A"): + Container Apps Jobs Operator and Contributor, held
-        # on the UPDATER job only -- the engine starts the updater (update-expedite) and the watchdog restores its image
-        # (tools\setup\_PimSetupShared.ps1 Grant-PimEngineUpdaterJobAccess grants them, scope = that job)
+        # RIGHTS-LIVE-1 / UPDATER-HEAL-1: + Contributor on the UPDATER job only -- the watchdog restores its image until the shared image job
+        # does (tools\setup\_PimSetupShared.ps1 Grant-PimEngineUpdaterJobAccess). Container Apps Jobs Operator on that job is not given any
+        # more; an older installation can still have it, and a move carries it as it is.
         'engine'   { @{ azure = @(@($rdr) + @(Get-PimIdentityMoveRootRoleIds) + @('0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3', $acr, 'b9a307c4-5aa3-4b52-ba60-2b17c136cd7b', 'b24988ac-6180-42a0-ab88-20f7382dd24c')); groups = @('grp-pim-powerbi-admin-api'); dirRoles = @('a9ea8996-122f-4c74-9520-8edcd192826c', '7be44c8a-adaf-4e2a-84d6-ab2649e08a13') } }   # Fabric Administrator; Privileged Authentication Administrator (ADMIN-DISABLE-PROTECTED-1)
         'updater'  { @{ azure = @('b24988ac-6180-42a0-ab88-20f7382dd24c', $acr); groups = @(); dirRoles = @() } }
         'dbinit'   { @{ azure = @($acr); groups = @('grp-pim-sql-admins'); dirRoles = @() } }
@@ -466,7 +483,7 @@ function Get-PimIdentityMoveRoleNeeds {
         $n['never'] = @(@($n['never']) + @('b9a307c4-5aa3-4b52-ba60-2b17c136cd7b', 'b24988ac-6180-42a0-ab88-20f7382dd24c', '8311e382-0749-4cb8-b61a-304f252e45ec',
                                             'b86a8fe4-44ce-4948-aee5-eccb2c155cd7', '00482a5a-887f-4fb3-b363-3b7fe8e74483') + @(Get-PimIdentityMoveKeyVaultRoleIds) | Select-Object -Unique)
     }
-    # RIGHTS-LIVE-1: the engine's Jobs Operator + Contributor are taken over ONLY at a Container Apps job scope (the updater job),
+    # RIGHTS-LIVE-1 / UPDATER-HEAL-1: the engine's Jobs Operator + Contributor are taken over ONLY at a Container Apps job scope (the updater job),
     # never at the resource group or wider -- Select-PimIdentityMoveNeeded lists any other as not copied
     $n['azureJobOnly'] = if ("$Role".ToLowerInvariant() -eq 'engine') { @('b9a307c4-5aa3-4b52-ba60-2b17c136cd7b', 'b24988ac-6180-42a0-ab88-20f7382dd24c') } else { @() }
     # WAKE-1 (3.1.26, framework SECURE-WEB-1 point 1): the wake queue's rights (engine\_shared\PIM-Wake.ps1 Get-PimWakeRoleIds) --
@@ -511,9 +528,43 @@ function Get-PimIdentityMoveUpdaterRetiredGraphIds {
     return @('41202f2c-f7ab-45be-b001-85c9728b9d69', 'cd4161cb-f098-48f8-a884-1eda9a42434c', '69e67828-780e-47fd-b28c-7b27d14864e6')
 }
 
+function Get-PimIdentityMoveGraphNeeds {
+    <# SEC-108. The Microsoft Graph application rights (lower-case ids) per role, from the product's own grant sets
+       (PIM-RightsList.ps1 Get-PimRightsCodeGraphSets). A role that is not in it needs none. $null = the sets could not be read:
+       a role's own Graph rights are then copied unjudged, and the caller says so. #>
+    if (-not (Get-Command Get-PimRightsCodeGraphSets -ErrorAction SilentlyContinue)) { return $null }
+    try { $sets = Get-PimRightsCodeGraphSets } catch { Write-Warning "the product's Graph rights per role could not be read: $($_.Exception.Message)"; return $null }
+    $out = @{}; foreach ($k in @($sets.Keys)) { $out["$k"] = @($sets[$k].Values | ForEach-Object { "$_".ToLowerInvariant() }) }
+    return $out
+}
+
+function Get-PimIdentityMoveGraphText {
+    <# A Microsoft Graph right for a person: its name and what PIM Manager uses it for, from the product's own lists; the id when it is on none. #>
+    param([AllowEmptyString()][string]$AppRoleId)
+    $id = "$AppRoleId".Trim().ToLowerInvariant(); $name = ''
+    if (Get-Command Get-PimRightsCodeGraphSets -ErrorAction SilentlyContinue) {
+        try { $sets = Get-PimRightsCodeGraphSets; foreach ($k in @($sets.Keys)) { foreach ($n in @($sets[$k].Keys)) { if ("$($sets[$k][$n])" -ieq $id) { $name = "$n" } } } } catch { $name = '' }
+    }
+    if (-not $name) { return "Graph app role $AppRoleId (no function of PIM Manager uses it)" }
+    $why = ''; if (Get-Command Get-PimRightsGraphPurpose -ErrorAction SilentlyContinue) { $why = "$(Get-PimRightsGraphPurpose -Role $name)" }
+    return "Graph right $name$(if ($why) { ", used for: $why" })"
+}
+
+function Get-PimIdentityMoveCustomRolePrefixes {
+    <# PURE. LITERAL. The custom Azure roles PIM makes for a role: their id differs per tenant, so they are known by the start of
+       their name (the same rows as PIM-RightsList.ps1; held equal by tests\Test-PimIdentityMove.ps1). #>
+    param([string]$Role)
+    if ("$Role" -ieq 'engine') { return @('PIM Manager bundle store network rules - ') }
+    return @()
+}
+
 function Select-PimIdentityMoveNeeded {
-    <# PURE. Splits ONE shared source's rights into what -Role needs (kept) and what it does not (notCopied, named). #>
-    param([Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)][hashtable]$Rights, [string]$SourceName = 'the shared identity')
+    <# PURE. Splits ONE source's rights into what -Role needs (kept) and what it does not (notCopied, named).
+       A SHARED source gives no Graph right and no access policy. -Own = the role's own old identity (SEC-108): it also gives the
+       Graph rights in -GraphNeed ($null = not known: all of them), for the engine its rights on another API, and its access
+       policies when the role reads a Key Vault at all. -CustomIds = custom role ids already known as PIM's own. #>
+    param([Parameter(Mandatory)][string]$Role, [Parameter(Mandatory)][hashtable]$Rights, [string]$SourceName = 'the shared identity',
+          [switch]$Own, [AllowNull()][object]$GraphNeed = $null, [AllowEmptyCollection()][string[]]$CustomIds = @())
     $need = Get-PimIdentityMoveRoleNeeds -Role $Role
     $keep = @{ azure = @(); graph = @(); groups = @(); dirRoles = @(); kv = @() }; $not = New-Object System.Collections.Generic.List[string]
     foreach ($a in @($Rights.azure)) {
@@ -529,12 +580,18 @@ function Select-PimIdentityMoveNeeded {
         # at the storage account, the resource group or wider
         $co = $need['azureContainerOnly']
         if ($co -and $co.ContainsKey($g) -and "$($a.scope)".TrimEnd('/') -notmatch ('(?i)/providers/Microsoft\.Storage/storageAccounts/[^/]+/blobServices/default/containers/' + [regex]::Escape("$($co[$g])") + '$')) { $jobOk = $false }
-        if ($need.azure -contains $g -and $jobOk) { $keep.azure += $a } else { $not.Add("Azure role $g at $($a.scope) (from $SourceName)") }
+        if (($need.azure -contains $g -and $jobOk) -or ($Own -and $CustomIds -contains $g)) { $keep.azure += $a } else { $not.Add("Azure role $g at $($a.scope) (from $SourceName)") }
     }
     foreach ($m in @($Rights.groups)) { if (-not $m) { continue }; if (@($need.groups | Where-Object { $_ -ieq "$($m.displayName)" }).Count) { $keep.groups += $m } else { $not.Add("PIM group $($m.displayName) (from $SourceName)") } }
     foreach ($d in @($Rights.dirRoles)) { if (-not $d) { continue }; if ($need.dirRoles -contains "$($d.roleDefinitionId)".ToLowerInvariant()) { $keep.dirRoles += $d } else { $not.Add("directory role $($d.roleDefinitionId) (from $SourceName)") } }
-    foreach ($g in @($Rights.graph)) { if ($g) { $not.Add("Graph app role $($g.appRoleId) (from $SourceName)") } }
-    foreach ($k in @($Rights.kv)) { if ($k) { $not.Add("Key Vault access policy on $($k.vaultName) (from $SourceName)") } }
+    foreach ($g in @($Rights.graph)) {
+        if (-not $g) { continue }
+        $other = "$($g.resourceDisplayName)".Trim() -and "$($g.resourceDisplayName)".Trim() -ine 'Microsoft Graph'
+        $ok = $Own -and $(if ($other) { "$Role" -ieq 'engine' } else { $null -eq $GraphNeed -or @($GraphNeed) -contains "$($g.appRoleId)".ToLowerInvariant() })
+        if ($ok) { $keep.graph += $g } else { $not.Add("Graph app role $($g.appRoleId) (from $SourceName)") }
+    }
+    $kvOk = $Own -and @(@($need.azure) | Where-Object { @(Get-PimIdentityMoveKeyVaultRoleIds) -contains $_ }).Count
+    foreach ($k in @($Rights.kv)) { if ($k -and $kvOk) { $keep.kv += $k } elseif ($k) { $not.Add("Key Vault access policy on $($k.vaultName) (from $SourceName)") } }
     return @{ keep = $keep; notCopied = @($not.ToArray()) }
 }
 
@@ -548,7 +605,10 @@ function Get-PimIdentityMovePlan {
     param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][scriptblock]$Graph,
           [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [AllowEmptyString()][string]$TenantId = '',
           [switch]$SupportHasRootAccess, [AllowEmptyCollection()][string[]]$ExtraScopes = @(), [AllowEmptyCollection()][string[]]$PimGroupNames = @(),
-          [hashtable]$SqlRoles = @{}, [AllowNull()][object]$Install = $null, [switch]$NeedOnly)
+          [hashtable]$SqlRoles = @{}, [AllowNull()][object]$Install = $null, [switch]$NeedOnly,
+          # SEC-108: by default every source gives only what the role needs (-NeedOnly is accepted and says the same); -CopyAll = all it holds
+          [switch]$CopyAll, [AllowNull()][hashtable]$GraphNeeds = $null)
+    if ($CopyAll -and $NeedOnly) { throw '-CopyAll and -NeedOnly are opposites -- give one of them' }
     $inst = if ($Install) { $Install } else { Read-PimIdentityMoveInstall -Arm $Arm -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup }
     $byName = @{}; foreach ($u in @($inst.identities | Where-Object { $_ })) { $byName["$(Get-PimIdentityMoveField $u 'name')".ToLowerInvariant()] = $u }
     $all = @(@($inst.apps | Where-Object { $_ } | ForEach-Object { @{ o = $_; kind = 'app' } }) + @($inst.jobs | Where-Object { $_ } | ForEach-Object { @{ o = $_; kind = 'job' } }))
@@ -587,9 +647,22 @@ function Get-PimIdentityMovePlan {
         foreach ($s in $sources) {
             $r = Read-PimIdentityMoveRights -Arm $Arm -Graph $Graph -SubscriptionId $SubscriptionId -PrincipalId $s.principalId -TenantId $TenantId -Vaults $inst.vaults -ExtraScopes $ExtraScopes -PimGroupNames $PimGroupNames
             $perSource["$($s.principalId)".ToLowerInvariant()] = $r
-            # -NeedOnly: a SHARED (user-assigned) source gives only what this role needs; the role's own system identity gives all
+            # SEC-108: every source gives only what this role needs; a role's own system identity gives its Graph rights too
             $use = $r
-            if ($NeedOnly -and "$($s.kind)" -eq 'user') { $sel = Select-PimIdentityMoveNeeded -Role $role -Rights $r -SourceName "$($s.name)"; $use = $sel.keep; foreach ($x in @($sel.notCopied)) { $notCopied.Add($x) } }
+            if (-not $CopyAll) {
+                $own = "$($s.kind)" -ne 'user'
+                # written as statements: an empty list out of an if-expression is $null, and $null means 'not known, keep them all'
+                $gn = $null; if ($null -ne $GraphNeeds) { $gn = [string[]]@(); if ($GraphNeeds.ContainsKey($role)) { $gn = [string[]]@($GraphNeeds[$role]) } }
+                $cust = @()
+                if ($own) {
+                    # a custom role is known by its name only, so the name of a role the map does not hold is read (the engine's storage account rules)
+                    $pre = @(Get-PimIdentityMoveCustomRolePrefixes -Role $role); $known = @((Get-PimIdentityMoveRoleNeeds -Role $role).azure)
+                    foreach ($ca in @($r.azure | Where-Object { $pre.Count -and $_ -and $known -notcontains (@("$($_.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) -and "$($_.scope)".TrimEnd('/') -match '(?i)/providers/Microsoft\.Storage/storageAccounts/[^/]+$' })) {
+                        $rn = ''; try { $rn = "$(Get-PimIdentityMoveField (Get-PimIdentityMoveField (& $Arm 'GET' "$($ca.roleDefinitionId)?api-version=$((Get-PimIdentityMoveApi).auth)" $null) 'properties') 'roleName')" } catch { $rn = '' }
+                        if (@($pre | Where-Object { $rn.Length -gt $_.Length -and $rn.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $cust += @("$($ca.roleDefinitionId)" -split '/')[-1].ToLowerInvariant() }
+                    }
+                }
+                $sel = Select-PimIdentityMoveNeeded -Role $role -Rights $r -SourceName "$($s.name)" -Own:$own -GraphNeed $gn -CustomIds $cust; $use = $sel.keep; foreach ($x in @($sel.notCopied)) { $notCopied.Add($x) } }
             # SEC-09 (framework 4.5): the SQL admin group's ONLY standing member is the database job -- never copied to another
             # role, not even from the role's own system identity (Invardia 2026-11-08: the updater leaves it in its move).
             # ALWAYS, with or without -NeedOnly: without it the customer moves copied the old updater's membership to
@@ -609,6 +682,19 @@ function Get-PimIdentityMovePlan {
                     foreach ($d in $drop) { $notCopied.Add("Azure role $(@("$($d.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) at $($d.scope) (from $($s.name); User Access Administrator / Owner are the engine's only)") }
                 }
             }
+            # MOVE-SCOPE-1 (security review 2026-12-23): a role but the engine takes an Azure role over ONLY at the install's resource
+            # group (or inside it) or at one named resource -- ALWAYS, from ANY source (its own system identity too). An assignment at
+            # a subscription, a management group, the tenant root or another resource group is never copied: it is listed as not
+            # copied (reported); after the proof the old identity loses it like every other right (step 8, framework 12.11c ruling
+            # (b)), so it ends on NO identity -- the wider right is gone, never moved. The engine's wide rows
+            # (Reader at the subscription / tenant root, User Access Administrator at the defined scopes) are its own and unchanged.
+            if ($role -ne 'engine') {
+                $wide = @($use.azure | Where-Object { $_ -and -not (Test-PimIdentityMoveScopeInInstall -Scope "$($_.scope)" -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) })
+                if ($wide.Count) {
+                    $use = @{ azure = @($use.azure | Where-Object { $_ -and (Test-PimIdentityMoveScopeInInstall -Scope "$($_.scope)" -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) }); graph = @($use.graph); groups = @($use.groups); dirRoles = @($use.dirRoles); kv = @($use.kv) }
+                    foreach ($d in $wide) { $notCopied.Add("Azure role $(@("$($d.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()) at $(if ("$($d.scope)".Trim().TrimEnd('/')) { $d.scope } else { '/' }) (from $($s.name); wider than the install resource group: never copied)") }
+                }
+            }
             # framework G5a (3.1.26) + 2026-11-17 (Invardia: the three PIM-for-Groups rights came BACK on an updater after the
             # 11-15 clean): the updater's PIM-for-Groups rights are NEVER copied -- from ANY source, its own old system identity
             # included -- PrivilegedAssignmentSchedule.ReadWrite / .Read.AzureADGroup and RoleManagementPolicy.Read.AzureADGroup.
@@ -618,6 +704,18 @@ function Get-PimIdentityMovePlan {
                 if ($gDrop.Count) {
                     $use = @{ azure = @($use.azure); graph = @($use.graph | Where-Object { $_ -and $g5a -notcontains "$($_.appRoleId)".ToLowerInvariant() }); groups = @($use.groups); dirRoles = @($use.dirRoles); kv = @($use.kv) }
                     foreach ($d in $gDrop) { $notCopied.Add("Graph app role $($d.appRoleId) (from $($s.name); framework G5a: the updater holds no PIM-for-Groups right)") }
+                }
+            }
+            # NO-RIGHT-TAKEN-1 + the rights list (Invardia 2026-12-27): the web identity faces the internet -- it gets no Microsoft Graph right that
+            # is not on its list, also when everything is copied. The old identity keeps the right; the plan names it and what it is for.
+            if ($role -eq 'web') {
+                $wn = $(if ($null -ne $GraphNeeds) { $GraphNeeds } else { Get-PimIdentityMoveGraphNeeds })
+                $wOk = @(); if ($null -ne $wn -and $wn.ContainsKey('web')) { $wOk = @($wn['web'] | ForEach-Object { "$_".ToLowerInvariant() }) }
+                $wIs = { param($g) $rn = "$($g.resourceDisplayName)".Trim(); (-not $rn -or $rn -ieq 'Microsoft Graph') -and $wOk -notcontains "$($g.appRoleId)".ToLowerInvariant() }
+                $wDrop = @($use.graph | Where-Object { $_ -and (& $wIs $_) })
+                if ($wDrop.Count) {
+                    $use = @{ azure = @($use.azure); graph = @($use.graph | Where-Object { $_ -and -not (& $wIs $_) }); groups = @($use.groups); dirRoles = @($use.dirRoles); kv = @($use.kv) }
+                    foreach ($d in $wDrop) { $notCopied.Add("$(Get-PimIdentityMoveGraphText -AppRoleId "$($d.appRoleId)") (from $($s.name); not on the list of the web app, which faces the internet: the old identity keeps it unless -RemoveOld is given. Ask Invardia before the move if a page needs it)") }
                 }
             }
             foreach ($k in @('azure', 'graph', 'groups', 'dirRoles', 'kv')) { $sr[$k] = @(@($sr[$k]) + @($use[$k])) }
@@ -881,10 +979,16 @@ function Start-PimIdentityMoveJob {
       ACA-START-OVERRIDE: ONE execution of a job through the shared, override-free start (Start-PimAcaJobExecution: the empty
       body, a bounded wait on a 409 while the job is still provisioning). Per-run work never travels in the start call: it is
       in the job definition the caller wrote and read back first. Returns @{ ok; execution; reason }.
+      SUPPORT-STEP-ONLY-1: the database job (-DatabaseJob, or by its name) is not started while a start for the support step
+      alone stands on it: taken off, or waited for, or refused with the reason (Clear-PimSupportLegacyOwnerOnly).
     #>
-    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobId, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$JobId, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [switch]$DatabaseJob)
     $idm = [regex]::Match("$JobId", '^/subscriptions/(?<s>[^/]+)/resourceGroups/(?<g>[^/]+)/providers/Microsoft\.App/jobs/(?<n>[^/]+)$', 'IgnoreCase')
     if (-not $idm.Success) { return @{ ok = $false; execution = ''; reason = "not a Container Apps job id: $JobId" } }
+    if ($DatabaseJob -or $idm.Groups['n'].Value -match 'dbinit') {
+        $free = Clear-PimSupportLegacyOwnerOnly -Arm $Arm -SubscriptionId $idm.Groups['s'].Value -ResourceGroup $idm.Groups['g'].Value -JobName $idm.Groups['n'].Value -WaitSeconds 600 -Sleep $Sleep
+        if (-not $free.free) { return @{ ok = $false; execution = ''; reason = "$($free.reason)" } }
+    }
     $mvApiVer = (Get-PimIdentityMoveApi).aca
     $mvArm = $Arm
     # No .GetNewClosure() (Test-PimHybridWorker L19: a closure cannot see dot-sourced functions): the block runs inside
@@ -950,7 +1054,7 @@ function Invoke-PimIdentityMoveDefaultDbInit {
         }
         if (-not $okList) { return @{ ok = $false; detail = "the database job $jobName does not list $UserName ($AppId) in PIM_DBINIT_PRINCIPALS on read-back -- not started" } }
     }
-    $st = Start-PimIdentityMoveJob -Arm $Arm -JobId $JobId -Sleep $Sleep
+    $st = Start-PimIdentityMoveJob -Arm $Arm -JobId $JobId -Sleep $Sleep -DatabaseJob
     $exe = "$($st.execution)"
     if (-not $st.ok -or -not $exe) { return @{ ok = $false; detail = "the database job did not start$(if ($st.reason -and $st.reason -ne 'started') { ': ' + $st.reason } else { ' (no execution name returned)' })" } }
     $r = Wait-PimIdentityMoveJobExecution -Arm $Arm -JobId $JobId -Execution $exe -Sleep $Sleep -MaxPolls $MaxPolls
@@ -1056,7 +1160,7 @@ function Invoke-PimIdentityMoveDefaultInstallNames {
     $json = ConvertTo-Json -Compress -InputObject ([pscustomobject]$Names)
     $set = Set-PimIdentityMoveJobEnv -Arm $Arm -JobId $JobId -Name $envName -Value $json
     if (-not $set.ok) { return @{ ok = $false; detail = $set.detail; execution = ''; record = $null } }
-    $st = Start-PimIdentityMoveJob -Arm $Arm -JobId $JobId -Sleep $Sleep
+    $st = Start-PimIdentityMoveJob -Arm $Arm -JobId $JobId -Sleep $Sleep -DatabaseJob
     $exe = "$($st.execution)"
     $r = $null
     if ($st.ok -and $exe) { $r = Wait-PimIdentityMoveJobExecution -Arm $Arm -JobId $JobId -Execution $exe -Sleep $Sleep -MaxPolls $MaxPolls }

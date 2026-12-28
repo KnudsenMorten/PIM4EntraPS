@@ -525,8 +525,7 @@ function Get-PimDesiredRowsFromStore {
             # Invoke-PimEngineScope reads it after GetDesired: the scope is NOT CHECKED, never "no definitions" with extras.
             try {
                 $rows = @(Get-PimSqlRows -ConnectionString $cs -Entity $Entity); $global:PIM_DesiredResolved[$Entity] = $true
-                if ($global:PIM_DesiredReadErrors -is [hashtable]) { [void]$global:PIM_DesiredReadErrors.Remove($Entity) }
-                return $rows
+                return $rows   # an earlier failed read in this scope stays noted: rows may have been resolved with it
             }
             catch {
                 Write-Warning "  [engine] SQL desired read failed for '$Entity': $($_.Exception.Message)"; $global:PIM_DesiredResolved[$Entity] = $false
@@ -554,7 +553,7 @@ function Get-PimDesiredRowsFromStore {
 # Best-effort by design: the directory change already happened, and an audit sink failure never fails the
 # run -- but it is reported (Write-PimAuditEvent / the warning below), never swallowed silently.
 function Write-PimEngineChangeAudit {
-    param([string]$Scope, [string]$Entity, [string]$Op, [object]$Item, [string]$Result = 'ok', [string]$ErrorMessage = '')
+    param([string]$Scope, [string]$Entity, [string]$Op, [object]$Item, [string]$Result = 'ok', [string]$ErrorMessage = '', [string]$DoneUtc = '')
     if ($global:WhatIfMode) { return }
     try {
         $row = $null
@@ -574,6 +573,7 @@ function Write-PimEngineChangeAudit {
             job = "$($global:PIM_JobName)"
         }
         if ($ErrorMessage) { $after['error'] = $ErrorMessage }
+        if ($DoneUtc) { $after['doneUtc'] = $DoneUtc }   # AUDIT-1: a row written later than the change says when the change was made
         # framework §12.11f item 2 / PIM 100.144a: a change whose signed request did not verify says so on its own audit row.
         if ($Item -and $Item.PSObject.Properties['pimSignedRequest'] -and $null -ne $Item.pimSignedRequest) { $after['signedRequest'] = $Item.pimSignedRequest }
         # LOG-02: a provider that knows the exact before/after (policy rules) attaches it to the item.
@@ -614,10 +614,102 @@ function Write-PimEngineChangeAudit {
         $cs = $null
         if ("$($global:PIM_EngineSqlCs)".Trim()) { $cs = "$($global:PIM_EngineSqlCs)" }
         elseif ("$($global:PIM_SqlConnectionString)".Trim()) { $cs = "$($global:PIM_SqlConnectionString)" }
+        $global:PIM_AuditLastWrite = @{ ok = $false; why = 'no SQL store is configured' }
         if ($cs -and (Get-Command Write-PimSqlAuditEvent -ErrorAction SilentlyContinue)) {
             Write-PimSqlAuditEvent -ConnectionString $cs -Actor $actor -ActorSource 'engine' -Action $action -Target $target -After $after -Result $Result -CorrelationId $corr
+            $global:PIM_AuditLastWrite = @{ ok = $true; why = '' }
         }
-    } catch { Write-Warning ("    [audit] engine change {0} {1} was NOT recorded: {2}" -f $Op, $(if ($Item) { $Item.key } else { '' }), $_.Exception.Message) }
+    } catch { $global:PIM_AuditLastWrite = @{ ok = $false; why = "$($_.Exception.Message)" }; Write-Warning ("    [audit] engine change {0} {1} was NOT recorded: {2}" -f $Op, $(if ($Item) { $Item.key } else { '' }), $_.Exception.Message) }
+}
+
+function Test-PimAuditRowWritten {
+    <# Is the audit row that was just asked for in the database? -> @{ ok; why }. Only a real run asks for it (the entry points set
+       $global:PIM_AuditRequired): there a row that is not written counts, also when no store is configured. #>
+    if (-not $global:PIM_AuditRequired) { return @{ ok = $true; why = '' } }
+    $w = $global:PIM_AuditLastWrite
+    if ($null -eq $w) { return @{ ok = $false; why = 'the audit row was not written' } }
+    return @{ ok = [bool]$w.ok; why = "$($w.why)" }
+}
+
+function Test-PimAuditReadOnlyPost {
+    <# PURE. A POST that only reads: Microsoft's lookups that take their question in the body. Everything else that is not a GET changes something. #>
+    param([AllowEmptyString()][string]$Url)
+    return ("$Url" -match '(?i)/(getByIds|getMemberGroups|getMemberObjects|checkMemberGroups|checkMemberObjects|microsoft\.graph\.getMemberGroups|runHuntingQuery)([?/]|$)|/providers/Microsoft\.ResourceGraph/resources([?]|$)')
+}
+
+function Test-PimAuditTakesAccessAway {
+    <# PURE. Does this call take access AWAY? A delete, a removal request (Entra roles, groups, access packages, Azure), a switched-off account,
+       ended sign-in sessions. Such a call is never stopped by a missing audit row: the person must lose the access. #>
+    param([string]$Method = '', [AllowEmptyString()][string]$Url = '', [AllowNull()][object]$Body)
+    if ("$Method" -eq 'DELETE') { return $true }
+    if ("$Url" -match '(?i)/revokeSignInSessions([?]|$)') { return $true }
+    $f = { param($o, $n) if ($null -eq $o -or $o -is [string]) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $b = $Body; if ($b -is [string]) { try { $b = $b | ConvertFrom-Json } catch { return $false } }
+    foreach ($v in @((& $f $b 'action'), (& $f $b 'requestType'), (& $f (& $f $b 'properties') 'requestType'))) { if ("$v" -match '^(?i)adminRemove$') { return $true } }
+    $on = & $f $b 'accountEnabled'
+    return ("$Method" -eq 'PATCH' -and $on -is [bool] -and -not $on)
+}
+
+function Assert-PimAuditBeforeWrite {
+    <# AUDIT-1: called by the transport (Invoke-PimRest, the on-premises directory) right before a write call of the item in
+       $global:PIM_AuditBeforeWrite. The first one writes the row 'started'; no row = it throws, and the call is not made. An item that is
+       only reported (a hold) makes no write call, so it leaves no row.
+       A call that takes access away is made also without the row; its closing row is then owed (Add-PimAuditOwed).
+       The database is asked once per item, and after three refusals in a row not again in this scope: the rest fails at once. #>
+    param([AllowEmptyString()][string]$Url = '', [string]$Method = '', [AllowNull()][object]$Body)
+    $b = $global:PIM_AuditBeforeWrite
+    if ($null -eq $b -or $b.written -or (Test-PimAuditReadOnlyPost -Url $Url)) { return }
+    $away = "$($b.op)" -eq 'Remove' -or (Test-PimAuditTakesAccessAway -Method $Method -Url $Url -Body $Body)
+    if (-not $b.asked) {
+        $b.asked = $true
+        if ([int]$global:PIM_AuditRefusedInRow -ge 3) { $b.why = "the database refused the last $([int]$global:PIM_AuditRefusedInRow) records of this run" }
+        else {
+            $global:PIM_AuditLastWrite = $null
+            Write-PimEngineChangeAudit -Scope $b.scope -Entity $b.entity -Op $b.op -Item $b.item -Result 'started'
+            $w = Test-PimAuditRowWritten
+            if ($w.ok) { $b.written = $true; $global:PIM_AuditRefusedInRow = 0; return }
+            $global:PIM_AuditRefusedInRow = 1 + [int]$global:PIM_AuditRefusedInRow; $b.why = "$($w.why)"
+        }
+    }
+    if ($away) { $b.away = $true; return }   # made without its row: owed, also when a later step of the item fails
+    $b.refused = "AUDIT-NOT-RECORDED: not done, because the audit record could not be written first: $($b.why)"
+    throw $b.refused
+}
+
+function Get-PimAuditOwedLine {
+    <# PURE. The one fixed line of an owed audit row in the run's log, so that a row that was never written can be found and entered later:
+       AUDIT-OWED code=pim-eng-0119 state=owed|written op=... scope=... entity=... target="..." result=... doneUtc=... run=...
+       Every value stays on the line and inside its quotes, whatever the name of the group or person holds. #>
+    param([Parameter(Mandatory)]$Owed, [ValidateSet('owed', 'written')][string]$State = 'owed')
+    $q = { param($v) ("$v" -replace '[\r\n\t\u0085\u2028\u2029]+', ' ' -replace '"', "'").Trim() }
+    return ('AUDIT-OWED code=pim-eng-0119 state={0} op={1} scope="{2}" entity="{3}" target="{4}" result={5} doneUtc={6} run="{7}"' -f $State, (& $q $Owed.op), (& $q $Owed.scope), (& $q $Owed.entity), (& $q $Owed.target), (& $q $Owed.result), $Owed.doneUtc, (& $q $Owed.run))
+}
+
+function Add-PimAuditOwed {
+    <# AUDIT-1: a change that is made and whose closing row could not be written. Kept in this process and tried again at the end of every scope. #>
+    param([string]$Scope, [string]$Entity, [string]$Op, [object]$Item, [string]$Result = 'ok')
+    if ($null -eq $global:PIM_AuditOwed) { $global:PIM_AuditOwed = [System.Collections.Generic.List[object]]::new() }
+    $row = if ($Op -eq 'Remove') { if ($null -ne $Item.row) { $Item.row } else { $Item.live } } else { $Item.desired }
+    $label = ''; if (Get-Command Get-PimFailureItemLabel -ErrorAction SilentlyContinue) { try { $label = Get-PimFailureItemLabel -Key "$($Item.key)" -Row $row -Scope "$Scope" } catch { $label = '' } }
+    $run = if ("$($global:PIM_JobCorrelationId)".Trim()) { "$($global:PIM_JobCorrelationId)" } else { "$($global:PIM_AuditRunId)" }
+    $o = @{ scope = $Scope; entity = $Entity; op = $Op; item = $Item; result = $Result; doneUtc = [datetime]::UtcNow.ToString('o'); run = $run; target = $(if ($label) { "$label ($($Item.key))" } else { "$($Item.key)" }) }
+    $global:PIM_AuditOwed.Add($o)
+    Write-Host (Get-PimAuditOwedLine -Owed $o)
+}
+
+function Complete-PimAuditOwed {
+    <# Writes the owed rows now, each with the time the change was made. -> the ones that are written; the rest stays owed. Stops at the first
+       refusal: the database is still down, and one question is enough to know it. #>
+    if ($null -eq $global:PIM_AuditOwed -or -not $global:PIM_AuditOwed.Count) { return @() }
+    $done = [System.Collections.Generic.List[object]]::new()
+    foreach ($o in $global:PIM_AuditOwed.ToArray()) {
+        $global:PIM_AuditLastWrite = $null
+        Write-PimEngineChangeAudit -Scope $o.scope -Entity $o.entity -Op $o.op -Item $o.item -Result $o.result -DoneUtc $o.doneUtc
+        if (-not (Test-PimAuditRowWritten).ok) { break }
+        $done.Add($o); [void]$global:PIM_AuditOwed.Remove($o)
+        Write-Host (Get-PimAuditOwedLine -Owed $o -State written)
+    }
+    return $done.ToArray()
 }
 
 function Get-PimEngineItemStoreRefs {
@@ -811,12 +903,15 @@ function Register-PimNewObjectsFromResult {
 
 function Test-PimNotFoundAnswer {
     <# PURE. TRUE for a "not found" answer (HTTP 404 / Request_ResourceNotFound / ResourceNotFound / NotFound). A 401, 403,
-       429 or 5xx in the same text is never "not found". #>
+       429 or 5xx in the same text is never "not found". Decided by the HTTP status and by the error code that stands right
+       after it, never by the address (ids and names are in it) or by a sentence. #>
     param([string]$Message)
     $m = "$Message"
     if (-not $m.Trim()) { return $false }
     if ($m -match '(?i)HTTP\s*(401|403|429|5\d\d)\b') { return $false }
-    return [bool]($m -match '(?i)HTTP\s*404\b|\bRequest_ResourceNotFound\b|\bResourceNotFound\b|\bNotFound\b')
+    if ($m -match '(?i)HTTP\s*404\b') { return $true }
+    if ($m -match '(?i)HTTP\s*[1-9]\d\d\b') { return [bool]($m -match '(?i)HTTP\s*[1-9]\d\d\s*:?\s*(Request_ResourceNotFound|ResourceNotFound|NotFound)\b') }
+    return [bool]($m -match '(?i)\bRequest_ResourceNotFound\b|\bResourceNotFound\b|(^|:)\s*NotFound\b')
 }
 
 function Get-PimNewObjectIdInMessage {
@@ -932,12 +1027,12 @@ function Invoke-PimEngineScope {
     # REQ-U: per-scope warnings a provider raises (e.g. the Groups provider keeping a workload group whose binding
     # provider is gated off) travel back in the scope result, so the run's job log / alerting can name them.
     $Context['__pimScopeWarnings'] = New-Object System.Collections.Generic.List[string]
-    $Context['__pimLiveReadError'] = $null
+    $Context['__pimLiveReadError'] = $null; $Context['__pimUnreadGroups'] = $null; $global:PIM_SettingsWait = $false; $global:PIM_LookupsRefused = @{}; $global:PIM_DefinitionsUnread = $false
     if (Get-Command Start-PimLastGaScope -ErrorAction SilentlyContinue) { Start-PimLastGaScope -Context $Context -Scope $Scope }   # the administrator check holds nothing of THIS pass yet
     if ($Context['guardPending'] -is [hashtable]) { $Context['guardPending'].Remove($Scope) }   # ...and it goes by no release yet
     # Per-scope read-quality flags (the Context is shared by every scope of a run): a partial read in one scope must not
     # be taken for one in the next. SEC-80: __pimLiveNarrowed = the provider read only the principals the rows name.
-    $Context['__pimLiveIncomplete'] = $null; $Context['__pimLiveNarrowed'] = $false
+    $Context['__pimLiveIncomplete'] = $null; $Context['__pimLiveNarrowed'] = $false; $Context['__pimRowsNotJudged'] = $null; $Context['__pimPolicyFault'] = $null; $Context['__pimPolicyUnread'] = $null; $Context['__pimOnlySwitchOff'] = $null
     $Context['__pimNewObjectWaitedSeconds'] = 0   # 100.125: the wait budget for objects this run created is per scope
     # REQ-U wave 2: structured live FINDINGS a provider raises from its own live read (the workload providers' orphan
     # group / unmanaged binding / wrong permissions warnings). They travel back as the scope result's `findings`; the
@@ -974,9 +1069,19 @@ function Invoke-PimEngineScope {
     # = the scope is NOT CHECKED and applies nothing -- before, an empty desired set from a failed read made the drift read
     # list every live item as an extra (and a writing run take an unreadable store for an empty one). Every scope, every run.
     $global:PIM_DesiredReadErrors = @{}
+    # ADOPT-RECORD-UNREAD-1: a scope that finds groups through the record of their ids waits when that record is not read.
+    $__grw = if (Get-Command Get-PimGroupRecordWait -ErrorAction SilentlyContinue) { "$(Get-PimGroupRecordWait -Scope $Scope)" } else { '' }
+    if ($__grw) {
+        Write-Warning ("[engine] {0}: {1} -- nothing was compared and nothing applied (NOT CHECKED); the next run tries again." -f $Scope, $__grw)
+        return [pscustomobject]@{ scope=$Scope; mode=$Mode; whatIf=[bool]$WhatIf; create=0; update=0; remove=0; nochange=0; applied=0; skipped=0; errors=0; plan=@()
+            ok=$false; notChecked=$true; error=$__grw; detail="${Scope}: $__grw -- not checked, nothing applied"
+            warnings=@($Context['__pimScopeWarnings']) }
+    }
     $desired = @(& $p.GetDesired $Context)
     $__dre = @(@($global:PIM_DesiredReadErrors.Keys) | Sort-Object)
-    if ($__dre.Count) {
+    # ADMINS-GO-ON-1: this tenant's own admins were read, only the managing tenant's list was not
+    if ($__dre.Count -and $Scope -eq 'Admins' -and -not @($__dre | Where-Object { $_ -ne (Get-PimCentralAdminEntityName) }).Count) { $Context['__pimOnlySwitchOff'] = "the definitions could not be read ($($__dre -join ', '))" }
+    elseif ($__dre.Count) {
         $__dreErr = "the definitions could not be read ($($__dre -join ', '))"
         Write-Warning ("[engine] {0}: {1} -- nothing was compared and nothing applied (NOT CHECKED)." -f $Scope, $__dreErr)
         return [pscustomobject]@{ scope=$Scope; mode=$Mode; whatIf=[bool]$WhatIf; create=0; update=0; remove=0; nochange=0; applied=0; skipped=0; errors=0; plan=@()
@@ -988,6 +1093,10 @@ function Invoke-PimEngineScope {
     # error) says so in $Context['__pimLiveReadError'] instead of handing back an empty live set. An empty live set
     # is NOT "nothing there": diffed, it reads as "everything missing" (and a create would duplicate what exists),
     # and in a drift check it reads as checked. The scope is therefore NOT CHECKED and applies nothing.
+    # UNREAD-IS-NOT-ABSENT-1: in the scopes that take Remove rows, definitions that failed to read at any moment (also in GetLive) leave rows that could
+    # not be resolved, and an unresolved Remove row reads as "already absent".
+    $__lkOn = $Scope -in @('EntraRoles', 'RolesAUs', 'EntraRolesDirect', 'AdminMembers', 'GroupMembers', 'AzRes', 'DefenderXdrRoles', 'IntuneRoles', 'EntraAppRole') -and [bool](Get-Command Get-PimRowLookupRefused -ErrorAction SilentlyContinue)
+    if ($__lkOn -and -not $Context['__pimLiveReadError'] -and $global:PIM_DesiredReadErrors.Count) { $Context['__pimLiveReadError'] = "the definitions could not be read ($(@($global:PIM_DesiredReadErrors.Keys | Sort-Object) -join ', '))" }
     $__lre = "$($Context['__pimLiveReadError'])".Trim()
     if ($__lre) {
         Write-Warning ("[engine] {0}: the live state could NOT be read -- nothing was compared and nothing applied (NOT CHECKED): {1}" -f $Scope, $__lre)
@@ -1022,12 +1131,39 @@ function Invoke-PimEngineScope {
             }
         } catch {
             $__dnErr = "the duplicate-name check could not be made: $($_.Exception.Message)"
+            # An offboarding row names a person, never a group, and the scope looks at every group name itself: a definition it cannot read or a name in
+            # doubt keeps the offboarding open. So it goes on: the account of somebody who left is switched off, and the access that is certain is removed.
+            if ($Scope -eq 'AdminOffboarding') { Write-Warning ("[engine] {0}: {1} -- the offboarding goes on with what it can read." -f $Scope, $__dnErr) }
+            elseif ($Scope -eq 'Admins') { $Context['__pimOnlySwitchOff'] = $__dnErr }
+            else {
             Write-Warning ("[engine] {0}: {1} -- nothing was compared and nothing applied (NOT CHECKED)." -f $Scope, $__dnErr)
             return [pscustomobject]@{ scope=$Scope; mode=$Mode; whatIf=[bool]$WhatIf; create=0; update=0; remove=0; nochange=0; applied=0; skipped=0; errors=0; plan=@()
                 ok=$false; notChecked=$true; error=$__dnErr; detail="${Scope}: $__dnErr -- not checked, nothing applied"
                 warnings=@($Context['__pimScopeWarnings']) }
+            }
         }
     }
+    # ADMINS-GO-ON-1: an administrator who switched an account off does not wait for a definition that has nothing to do with it. The accounts whose
+    # own row was read and says so are switched off; everything else (creating, changing, what a missing row would mean) is NOT CHECKED.
+    $__onlyOff = "$($Context['__pimOnlySwitchOff'])".Trim()
+    if ($__onlyOff) {
+        $__so = Select-PimAdminsToSwitchOff -Desired $desired -Live $live
+        if (-not @($__so.desired).Count) {
+            Write-Warning ("[engine] {0}: {1} -- nothing was compared and nothing applied (NOT CHECKED)." -f $Scope, $__onlyOff)
+            return [pscustomobject]@{ scope=$Scope; mode=$Mode; whatIf=[bool]$WhatIf; create=0; update=0; remove=0; nochange=0; applied=0; skipped=0; errors=0; plan=@()
+                ok=$false; notChecked=$true; error=$__onlyOff; detail="${Scope}: $__onlyOff -- not checked, nothing applied"
+                warnings=@($Context['__pimScopeWarnings']) }
+        }
+        $desired = @($__so.desired); $live = @($__so.live); $__dupHeld.Clear()
+        $Context['__pimLiveIncomplete'] = 'only the accounts to switch off were looked at'
+        $Context['adminsSwitchedOff'] = 0; $Context['adminsSessionsEnded'] = 0   # counted by the step that does it
+        $__soMsg = "$($__onlyOff): only the $($desired.Count) account(s) whose own row says that they are switched off are handled in this run; nothing else was compared, and it is tried again at the next run"
+        Write-Warning "[engine] ${Scope}: $__soMsg"; [void]$Context['__pimScopeWarnings'].Add($__soMsg)
+    }
+    # UNREAD-IS-NOT-ABSENT-1: a Remove row whose person, group, Azure role or application could not be LOOKED UP (refused or failed, not "not found") waits,
+    # alone: it is not "already absent" and it stays. A wanted row fails with that reason when it is applied, and what is live beside it is left alone.
+    $__lkHeld = [System.Collections.Generic.List[object]]::new(); $__lkAll = @($desired)
+    $__lkSplit = { param($Rows) foreach ($__r in @($Rows)) { $__y = Get-PimRowLookupRefused -Row $__r; if ($__y) { $__lkHeld.Add([pscustomobject]@{ row = $__r; why = $__y }) } elseif ($null -ne $__r) { $__r } } }
     # --- ENTRA ACCESS PACKAGES (owner 2026-11-09): A GROUP BOUND TO A DEFINED PACKAGE GETS ITS MEMBERS FROM THE PACKAGE ----------
     # A group is set aside if and only if it has a DURABLE BINDING in the store (Split-PimAccessPackageOwnedMembers): written after
     # a package delivering it was read back, cleared only when that package's retirement was read back. Not the licence, the
@@ -1064,6 +1200,18 @@ function Invoke-PimEngineScope {
             }
         }
     }
+    # NO-LIST-IS-NOT-READ-1: a group that could not be read (Test-PimGroupScheduleReadFailed) stops only its own rows: they are neither
+    # given nor removed, a Remove row stays, the ledger keeps what it holds, the run is a WARNING that names the group. Every other group goes on.
+    $__ur = $Context['__pimUnreadGroups']; $__urHeld = [System.Collections.Generic.List[object]]::new(); $__urTags = @()
+    $__urSplit = { param($Rows, [string]$Op) foreach ($__r in @($Rows)) { if ($null -ne $__r -and $__ur.ContainsKey("$(& $p.GroupIdOf $__r $Context)")) { if ($Op) { $__urHeld.Add(@{ row = $__r; op = $Op }) } } else { $__r } } }
+    if ($__ur -is [hashtable] -and $__ur.Count -and $p.GroupIdOf) {
+        $desired = @(& $__urSplit $desired 'Create'); $live = @(& $__urSplit $live '')
+        $__pkgDesiredDropped += $__urHeld.Count   # still definitions: "desired = 0" because every row waits is not "the definitions are gone"
+        $__urTags = @($__ur.Values | ForEach-Object { ("$_" -split ': ', 2)[0] } | Sort-Object)
+        $__urMsg = "the members of $($__ur.Count) group(s) could not be read, so nothing is given or removed there in this run and the other groups go on; it is tried again at the next run: $(@($__ur.Values | Sort-Object | Select-Object -First 5) -join ' | ')$(if ($__ur.Count -gt 5) { " | and $($__ur.Count - 5) more" }) [GROUP-NOT-READ]"
+        Write-Warning "[engine] ${Scope}: $__urMsg"; [void]$Context['__pimScopeWarnings'].Add($__urMsg)
+        foreach ($__t in $__urTags) { $Context['__pimLiveFindings'].Add([pscustomobject]@{ kind = 'group-not-read'; scope = $Scope; key = "group-not-read|$__t"; group = $__t; label = "group '$__t' could not be read: not compared in this run"; message = "group '$__t' could not be read: not compared in this run" }) }
+    }
     # Destructive prune (remove live items not in desired) is gated TWICE:
     #   1. -Mode Full AND -Prune must BOTH be set (Full alone reconciles create/update only).
     #      A partial/non-authoritative desired set must never silently disable real admins.
@@ -1075,7 +1223,7 @@ function Invoke-PimEngineScope {
     #      live = only the memberships held by explicitly-offboarded admins). Such a scope is
     #      a remove-only diff by construction, so the "0 desired = wrong store" heuristic
     #      doesn't apply.
-    $doPrune = ($Mode -eq 'Full') -and $Prune
+    $doPrune = ($Mode -eq 'Full') -and $Prune -and -not $__onlyOff
     # §96.6: what kind of run this is -- a hold is cleared only by the same kind of run that recorded it, and the releases
     # this run used are returned with the scope result.
     $__runKind = "$Mode$(if ($Prune) { '+Prune' })$(if ($PSBoundParameters.ContainsKey('Changes') -and $null -ne $Changes) { '+Queue' })"
@@ -1150,6 +1298,9 @@ function Invoke-PimEngineScope {
             foreach ($__h in @($__pkgR.heldDesired)) { $__dupHeld.Add([pscustomobject]@{ held = (New-PimAccessPackageRemoveHeld -Scope $Scope -Row $__h); op = 'Remove' }) }
         }
     }
+    if ($__urTags.Count) { $removeRows = @(& $__urSplit $removeRows 'Remove') }
+    $__lkWanted = @()
+    if ($__lkOn) { $removeRows = @(& $__lkSplit $removeRows); $__lkWanted = @($__lkAll | Where-Object { Get-PimRowLookupRefused -Row $_ }) }
     $cmp = @{ Desired = $desired; Live = $live; KeyOf = $p.KeyOf; Equal = $p.Equal; Prune = $doPrune }
     if ($removeRows.Count) { $cmp['RemoveRows'] = $removeRows }
     if ($p.TypeKeyOf) {
@@ -1160,6 +1311,7 @@ function Invoke-PimEngineScope {
         if ("$__lo".Trim() -match '^(?i)(true|1|yes|on)$') { $cmp['RemoveTypeLeftovers'] = $true }
     }
     $diff = Compare-PimDesiredVsLive @cmp
+    if ($__lkWanted.Count) { $diff.remove = @($diff.remove | Where-Object { $_.PSObject.Properties['targeted'] -or -not (Test-PimLiveBesideWaitingRow -Live $_.live -Rows $__lkWanted) }) }
     $__noDefsLeftOut = 0
     if ($__emptyDesiredRead) {
         # DRIFT-PIM-NAMED: a scope with no definitions lists ONLY live items whose name carries the tenant's PIM naming prefix.
@@ -1181,6 +1333,19 @@ function Invoke-PimEngineScope {
     $__rowTotal = @{}
     foreach ($__x in @($diff.remove)) { if ($__x -and $__x.PSObject.Properties['rowKey'] -and $__x.rowKey) { $__rowTotal[$__x.rowKey] = 1 + [int]$__rowTotal[$__x.rowKey] } }
     $__absent = @($diff.absent); $__conflicts = @($diff.conflicts)
+    # UNREAD-IS-NOT-ABSENT-1, the last gate, whichever read it was: "already absent" is believed only when every definition read and every lookup since the
+    # start of this scope answered. Otherwise the row waits like one whose own lookup was refused. Asked again when the rows are finished, below.
+    $__unproven = { if ($__lkOn) {
+            if ($global:PIM_DefinitionsUnread -or ($global:PIM_DesiredReadErrors -is [hashtable] -and $global:PIM_DesiredReadErrors.Count)) { 'the definitions of the groups' }
+            elseif ($global:PIM_LookupsRefused -is [hashtable]) { @($global:PIM_LookupsRefused.Keys | Where-Object { $_ -ne '|tags' } | Sort-Object | ForEach-Object { "$($global:PIM_LookupsRefused[$_])" })[0] } } }
+    $__upWhy = "$(& $__unproven)"
+    if ($__upWhy -and $__absent.Count) { foreach ($__a in $__absent) { $__lkHeld.Add([pscustomobject]@{ row = $__a.row; why = $__upWhy }) }; $__absent = @() }
+    if ($__lkHeld.Count) {
+        $__lkWhy = @($__lkHeld | ForEach-Object { $_.why } | Sort-Object -Unique); $__urTags = @($__urTags + $__lkWhy)
+        $__lkMsg = "$($__lkHeld.Count) removal(s) wait, because what their row names could not be looked up: $(@($__lkWhy | Select-Object -First 5) -join ' | ')$(if ($__lkWhy.Count -gt 5) { " | and $($__lkWhy.Count - 5) more" }). These rows stay and nothing is removed for them in this run, the other rows go on; it is tried again at the next run [LOOKUP-REFUSED]"
+        Write-Warning "[engine] ${Scope}: $__lkMsg"; [void]$Context['__pimScopeWarnings'].Add($__lkMsg)
+        foreach ($__t in $__lkWhy) { $Context['__pimLiveFindings'].Add([pscustomobject]@{ kind = 'group-not-read'; scope = $Scope; key = "lookup-refused|$__t"; label = "$__t could not be looked up: not compared in this run"; message = "$__t could not be looked up: not compared in this run" }) }
+    }
     if ($__absent.Count) {
         Write-Host ("[engine] {0}: {1} Remove row(s) name an assignment that is already absent -- nothing to remove (idempotent): {2}" -f `
             $Scope, $__absent.Count, ((@($__absent | Select-Object -First 5 | ForEach-Object { $_.key })) -join ', ')) -ForegroundColor DarkGray
@@ -1250,14 +1415,14 @@ function Invoke-PimEngineScope {
     # ENFORCE hands the qualifying items to the normal remove path below (break-glass, budget, audit, applied outcome).
     # A real prune (-Prune) has its own path above and is not planned twice. Never fails the pass.
     $__rrPlan = $null
-    if ($__rrMode -and $Mode -eq 'Full' -and -not $doPrune -and -not $__driftReadPlan -and $p.ApplyRemove -and (Get-Command Get-PimReconcileRemovalPlan -ErrorAction SilentlyContinue)) {
+    if ($__rrMode -and $Mode -eq 'Full' -and -not $__onlyOff -and -not $doPrune -and -not $__driftReadPlan -and $p.ApplyRemove -and (Get-Command Get-PimReconcileRemovalPlan -ErrorAction SilentlyContinue)) {
         try {
             $__rrBudget = -1; if (Get-Command Get-PimRemoveBudget -ErrorAction SilentlyContinue) { try { $__rrBudget = [int](Get-PimRemoveBudget) } catch { $__rrBudget = -1 } }
             $__rrCs = $__ledgerCs
             if (-not $__rrCs -and -not ($global:PIM_ManagedKeysStore -is [hashtable]) -and (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) { try { $__rrCs = Get-PimSqlSettingsConnectionString } catch { $__rrCs = $null } }
             $__rrLabel = $null
             if (Get-Command Get-PimFailureItemLabel -ErrorAction SilentlyContinue) { $__rrScope = "$Scope"; $__rrLabel = { param($c) Get-PimFailureItemLabel -Key "$($c.key)" -Row $c.live -Scope $__rrScope } }
-            $__rrPlan = Get-PimReconcileRemovalPlan -Scope $Scope -Provider $p -Desired @($desired) -SetAsideDesiredCount $__pkgDesiredDropped -Live @($live) -KeyOf $p.KeyOf -HasTypes:([bool]$p.TypeKeyOf) `
+            $__rrPlan = Get-PimReconcileRemovalPlan -Scope $Scope -Provider $p -Desired @($desired) -SetAsideDesiredCount $__pkgDesiredDropped -Live @($live | Where-Object { -not $__lkWanted.Count -or -not (Test-PimLiveBesideWaitingRow -Live $_ -Rows $__lkWanted) }) -KeyOf $p.KeyOf -HasTypes:([bool]$p.TypeKeyOf) `
                 -ClaimedKeys @(@($diff.remove) | Where-Object { $_ } | ForEach-Object { "$($_.key)" }) -LedgerConnectionString "$__rrCs" -Mode $__rrMode `
                 -Budget $__rrBudget -AlreadyRemoving @($diff.remove).Count -LabelOf $__rrLabel
             $__rrHeld = @($__rrPlan.items | Where-Object { -not $_.eligible }).Count
@@ -1352,7 +1517,7 @@ function Invoke-PimEngineScope {
     # of them real admins with no TAP healing, no reminders, no review). Classify the WHOLE live set with the
     # same pure classifier (desired identities fall out as attributable, break-glass is excluded) and store
     # the result for the Manager. REPORT ONLY -- this touches no account. Logged only when the set CHANGES.
-    if ($p.isAccountDisable -and (Get-Command Save-PimUnmanagedAdminReport -ErrorAction SilentlyContinue)) {
+    if ($p.isAccountDisable -and -not $__onlyOff -and (Get-Command Save-PimUnmanagedAdminReport -ErrorAction SilentlyContinue)) {
         try {
             $__ent = if ($p.entity) { "$($p.entity)" } else { "$Scope" }
             $__res = $null
@@ -1410,7 +1575,7 @@ function Invoke-PimEngineScope {
     # 68.6 row 25 exists to stop). Targeted removals and type changes that are held are REPORTED as
     # failed items (they are explicit desired state that did not apply); a held PRUNE keeps its
     # original behaviour (alert only).
-    $__held = New-Object System.Collections.Generic.List[object]
+    $__held = New-Object System.Collections.Generic.List[object]; $__swHeld = @()
     $__retype = @(@($diff.update) | Where-Object { $_ -and $_.PSObject.Properties['typeChange'] -and $_.typeChange })
     $__rmTotal = @($diff.remove).Count + $__retype.Count
     # PIM 100.119 (4) (owner 2026-10-13: "approve at commit ... that EXACT list once; the run applies it without holding,
@@ -1468,15 +1633,23 @@ function Invoke-PimEngineScope {
             else { Write-Host ("[engine] {0}: REMOVAL BUDGET exceeded -- {1}" -f $Scope, $rb.reason) -ForegroundColor Red }
             # the approved items go ahead; everything else in this scope is held whole (never a partial pick of the rest)
             $diff = [pscustomobject]@{ create = @($diff.create); update = $__keepUpdate; remove = @($__rmApproved); nochange = @($diff.nochange) }
-            foreach ($__x in $__heldCand) { $__held.Add([pscustomobject]@{ item = $__x; budget = $rb.budget; toRemove = $__rmBudgeted }) }
+            if ($rb.PSObject.Properties['settingsUnread']) { $__swHeld = @($__heldCand) }   # they wait, they are not held: no failed item, nothing to release
+            else { foreach ($__x in $__heldCand) { $__held.Add([pscustomobject]@{ item = $__x; budget = $rb.budget; toRemove = $__rmBudgeted }) } }
             if (-not $script:__disableAborted) { $script:__disableAborted = 'remove-budget' }
         }
+    } elseif ($__rmBudgeted -gt 0 -and -not $__driftRead) {
+        # The limit is not loaded: nobody can say whether this set is within it, so it is held whole. What was approved at commit goes ahead.
+        $__rmWhy = "The limit for removals could not be checked in this run (PIM-DisableGuard.ps1 is not loaded), so none of these $__rmBudgeted removal(s) in scope '$Scope' was done. The next run tries again."
+        Write-Warning "  [engine] ${Scope}: $__rmBudgeted removal(s) held. $__rmWhy"
+        $diff = [pscustomobject]@{ create = @($diff.create); update = $__keepUpdate; remove = @($__rmApproved); nochange = @($diff.nochange) }
+        foreach ($__x in $__heldCand) { $__held.Add([pscustomobject]@{ item = $__x; budget = 0; toRemove = $__rmBudgeted; reason = $__rmWhy }) }
+        if (-not $script:__disableAborted) { $script:__disableAborted = 'remove-budget' }
     }
     # Customer case 2026-10-12 (SUP-2026-00045): a held plan whose removals are GONE (the operator undid the commit) stayed
     # "holding" on the Guards page, because the hold was only cleared inside the block above -- which needs something to
     # remove. A run that WRITES and has nothing to remove in this scope clears the scope's hold (same kind of run); a plan
     # (-WhatIf) and the drift read never do.
-    if ($__rmTotal -eq 0 -and -not $WhatIf -and -not $__driftRead -and $__canRelease -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) {
+    if ($__rmTotal -eq 0 -and -not $__onlyOff -and -not $WhatIf -and -not $__driftRead -and $__canRelease -and (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue)) {
         [void](Clear-PimGuardHold -GuardId 'engine.remove-budget' -Scope $Scope -RunKind $__runKind)
     }
 
@@ -1514,12 +1687,26 @@ function Invoke-PimEngineScope {
         }
     }
 
+    # POLICY-UNREAD-1: a policy this run could not read is no create, no update and no "no change": it is counted and named on its own.
+    $__polUnread = [System.Collections.Generic.List[object]]::new(); $__pu = $Context['__pimPolicyUnread']
+    if ($__pu -is [hashtable] -and $__pu.Count) {
+        $__puSplit = { param($Items, [string]$Handler) foreach ($__i in @($Items)) { if ($null -eq $__i) { continue }; $__u = $__pu["$($__i.key)".Trim().ToLowerInvariant()]
+                if ($__u) { $__i | Add-Member -NotePropertyName pimNotRead -NotePropertyValue "$($__u.why)" -Force; $__polUnread.Add([pscustomobject]@{ item = $__i; handler = $Handler; name = "$($__u.name)"; why = "$($__u.why)" }) } else { $__i } } }
+        $diff = [pscustomobject]@{ create = @(& $__puSplit $diff.create 'ApplyCreate'); update = @(& $__puSplit $diff.update 'ApplyUpdate'); remove = @($diff.remove); nochange = @(& $__puSplit $diff.nochange '') }
+    }
+    $__puFailed = [System.Collections.Generic.List[string]]::new(); $__puSaid = ''
+    $__puText = { "$($__polUnread.Count) policy(ies) could not be read, so nothing was compared or written for them: $(@($__polUnread | Select-Object -First 5 | ForEach-Object { "$($_.name) ($($_.why))" }) -join ' | ')$(if ($__polUnread.Count -gt 5) { " | and $($__polUnread.Count - 5) more" }). $(if ($__puFailed.Count) { "$($__puFailed.Count) of them counted as failed in this run: $(@($__puFailed | Select-Object -First 5) -join ', ')$(if ($__puFailed.Count -gt 5) { " and $($__puFailed.Count - 5) more" }). " })They are read again at the next run [POLICY-NOT-READ]" }
+    if ($__polUnread.Count) {
+        $__urTags = @($__urTags) + @($__polUnread | ForEach-Object { "the policy of $($_.name)" })
+        $__puSaid = "$(& $__puText)"; [void]$Context['__pimScopeWarnings'].Add($__puSaid)
+    }
+
     # Progress logging (the old engine logged every step; customers expect to see it).
     $tag = if ($WhatIf) { 'PLAN' } else { 'APPLY' }
     $__sum = ("[engine] {0,-20} {1} {2}  desired={3} live={4}  create={5} update={6} remove={7} nochange={8}" -f `
-        $Scope, $Mode, $tag, @($desired).Count, @($live).Count, $diff.create.Count, $diff.update.Count, $diff.remove.Count, $diff.nochange.Count)
+        $Scope, $Mode, $tag, @($desired).Count, @($live).Count, $diff.create.Count, $diff.update.Count, $diff.remove.Count, $diff.nochange.Count) + $(if ($__polUnread.Count) { " not read=$($__polUnread.Count)" })
     # §100.46: a run with work to do always prints; an unchanged no-op line (same counts as last time) prints on change + daily.
-    $__hasWork = ($diff.create.Count + $diff.update.Count + $diff.remove.Count) -gt 0
+    $__hasWork = ($diff.create.Count + $diff.update.Count + $diff.remove.Count + $__polUnread.Count) -gt 0
     if ($__hasWork -or -not (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue)) { Write-Host $__sum -ForegroundColor Cyan }
     else { Write-PimLogOnce -Key "engine.scope|$Scope|$Mode|$tag" -Message $__sum -ForegroundColor Cyan }
 
@@ -1539,6 +1726,19 @@ function Invoke-PimEngineScope {
     # CONFIG-1.1 / 96.1: the APPLIED OUTCOME per row -- what this pass did in the tenant for each item a commit names
     # (created / updated / removed / already present / failed + error), written once at the end of a real run. D2: an item
     # PIM CREATED is CONFIRMED in the ledger with the commit + store row it came from. Never fails the pass.
+    # AUDIT-1: the change is made, and its closing audit row could not be written: a failed item of its own, so the admin sees it (the row
+    # 'started' stands). The change itself is counted as applied and is not repeated.
+    $__audClosed = { param($AudOp, $AudItem, $AudEntity, $AudResult = 'ok')
+        $__aw = Test-PimAuditRowWritten
+        if ($__aw.ok) { return }
+        Add-PimAuditOwed -Scope $Scope -Entity $AudEntity -Op $AudOp -Item $AudItem -Result $AudResult
+        $__am = "AUDIT-END-NOT-RECORDED: $(if ($AudResult -eq 'ok') { 'the change was made' } else { 'the item was handled' }), but its audit record could not be closed: $($__aw.why)"
+        $script:__errors++; Write-Host ("    [x] {0} {1}: {2}" -f $AudOp, $AudItem.key, $__am) -ForegroundColor Red
+        if (Get-Command New-PimEngineItemFailure -ErrorAction SilentlyContinue) {
+            $__ar = if ($AudOp -eq 'Remove') { if ($null -ne $AudItem.row) { $AudItem.row } else { $AudItem.live } } else { $AudItem.desired }
+            try { $script:__failures.Add((New-PimEngineItemFailure -Scope $Scope -Entity $AudEntity -Op $AudOp -Key "$($AudItem.key)" -Message $__am -Row $__ar)) } catch { Write-Warning "    [engine] could not classify the failure of $($AudItem.key): $($_.Exception.Message)" }
+        }
+    }
     $outcomeAdd = {
         param($oOp, $oItem, $oOutcome, $oErr)
         if ($WhatIf) { return }
@@ -1560,11 +1760,26 @@ function Invoke-PimEngineScope {
             }
         } catch { Write-Verbose ("applied outcome of {0} not recorded: {1}" -f $oItem.key, $_.Exception.Message) }
     }
+    # SUPPORT-CHANGE-SIGNED-1 point 6: a verified support change was carried out -- recorded under ITS stored row, also when the item
+    # was derived from it (the outcome above then names another row, or none). Without it the change counts as never applied.
+    $supportDone = {
+        param($sOp, $sItem, $sOutcome, $sVerdict)
+        if ($WhatIf -or -not $sVerdict -or -not (Get-Command New-PimCommitAppliedRecord -ErrorAction SilentlyContinue)) { return }
+        foreach ($sRef in @($sVerdict['refs'])) {
+            if (-not $sRef -or @($script:__outcomes | Where-Object { $_.commitId -eq $sRef.CommitId -and $_.entity -eq $sRef.Entity -and $_.key -eq $sRef.Key -and $_.result -ne 'failed' }).Count) { continue }
+            $sRec = New-PimCommitAppliedRecord -Commit $sRef -Scope "$Scope" -LiveKey "$($sItem.key)" -Op "$sOp" -Outcome $sOutcome -JobRun "$($global:PIM_JobCorrelationId)"
+            if ($sRec) { $script:__outcomes.Add($sRec) }
+        }
+    }
     $global:PIM_SupportChangeRun = $null   # what Invardia support saved is read once, after this scope's rows (Test-PimEngineSupportChange)
     $do = {
         param($op,$item,$handlerName)
+        $__audB = $null   # AUDIT-1: this item's audit state, never the previous item's
         $entity = if ($p.entity) { "$($p.entity)" } else { "$Scope" }
-        if (Get-Command New-PimChange -ErrorAction SilentlyContinue) {
+        # POLICY-UNREAD-1: not a planned change and nothing to sign for; its handler only says why it could not be read
+        $__notRead = [bool]$item.PSObject.Properties['pimNotRead']
+        if ($__notRead) { if ($WhatIf) { Write-Host ("    [?] {0} (not read: {1})" -f $item.key, $item.pimNotRead) -ForegroundColor DarkYellow; return } }
+        elseif (Get-Command New-PimChange -ErrorAction SilentlyContinue) {
             $payload = if ($op -eq 'Remove') { $item.live } else { $item.desired }
             $__chg = New-PimChange -Entity $entity -Key "$($item.key)" -Op $op -By 'engine' -Payload $payload
             # §79.3: an Update says WHAT differs (live -> desired), so drift and its mail can name it.
@@ -1585,8 +1800,8 @@ function Invoke-PimEngineScope {
 
         # SUPPORT-CHANGE-SIGNED-1 point 6 -- a change that comes from a row the Invardia Support app saved itself: the engine verifies
         # Invardia's signature over it first, in EVERY signed-request mode. Not verified = this change waits, the rest goes on.
-        if (-not $WhatIf -and (Get-Command Get-PimSupportChangeRun -ErrorAction SilentlyContinue)) {
-            $__scV = $null
+        $__scV = $null
+        if (-not $WhatIf -and -not $__notRead -and (Get-Command Get-PimSupportChangeRun -ErrorAction SilentlyContinue)) {
             try {
                 $__scSt = Get-PimSupportChangeRun
                 if ($__scSt.rows.Count -or $__scSt.error) {
@@ -1606,7 +1821,7 @@ function Invoke-PimEngineScope {
         # nothing is resolved, read or checked. OBSERVE: the change is applied as today; a commit that does not verify is
         # logged "would have refused: <reason>", carried on the change's audit row and counted. ENFORCE (only when set):
         # that change is held -- not applied -- with the reason. Plans (-WhatIf) are never checked.
-        if (-not $WhatIf -and (Get-Command Test-PimEngineSignedRequest -ErrorAction SilentlyContinue)) {
+        if (-not $WhatIf -and -not $__notRead -and (Get-Command Test-PimEngineSignedRequest -ErrorAction SilentlyContinue)) {
             $__srState = Initialize-PimSignedRequestRun
             # ENFORCE-SAFE-WAY-1 (3.1.97): the mode could not be read -- this change waits, the run goes on, nothing is judged
             if ("$($__srState.mode)" -eq 'unreadable') {
@@ -1705,7 +1920,9 @@ function Invoke-PimEngineScope {
                 # (Get-PimNewObjectRetryDecision). Anything else is thrown on at once, exactly as before.
                 $__nvKnown = @((Get-PimNewObjectRegistry).Keys)
                 $__nvAttempt = 0
-                while ($true) {
+                $__audB = @{ scope = $Scope; entity = $entity; op = $op; item = $item; written = $false; asked = $false; away = $false; why = ''; refused = '' }
+                $global:PIM_AuditBeforeWrite = $__audB   # AUDIT-1: the transport writes 'started' before the first write call
+                try { while ($true) {
                     $__nvAttempt++
                     try { $__r = & $p.$handlerName $item $Context; break }
                     catch {
@@ -1715,15 +1932,18 @@ function Invoke-PimEngineScope {
                         Add-PimNewObjectWait -Id $__nv.id -Seconds $__nv.budgetSeconds -Context $Context
                         if ($__nv.delaySeconds -gt 0) { Start-Sleep -Seconds $__nv.delaySeconds }
                     }
-                }
+                } } finally { $global:PIM_AuditBeforeWrite = $null }
+                if ($__audB.refused) { throw $__audB.refused }   # a handler that swallowed the refusal: the change was not made
                 # ...and what a Create returned is an object this run created: a later step may have to wait for it.
                 if ($op -eq 'Create') { Register-PimNewObjectsFromResult -Result $__r -Kind $Scope }
-                $__reported = $false
+                $__reported = $false; $__waits = ''   # pimWaits: done, but a part of the row is still to be written -- it stays open for the commit
                 foreach ($__o in @($__r)) {
+                    if ($null -ne $__o -and $__o.PSObject -and ($__o.PSObject.Properties.Name -contains 'pimWaits')) { $__waits = "$($__o.pimWaits)" }
                     if ($null -ne $__o -and $__o.PSObject -and ($__o.PSObject.Properties.Name -contains 'pimApplied') -and (-not $__o.pimApplied)) { $__reported = $true }
                 }
                 if ($__reported) {
                     & $watchAdd $op $item 'waiting' 'reported only -- not applied by this run (a hold or report mode)'
+                    if ($__audB.written) { Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'not-applied'; & $__audClosed $op $item $entity 'not-applied' }
                     $script:__skipped++
                     # 2026-09-21 (operator, on a held run: "terrible error messages"): a hold reported 117 identical
                     # "[r] ... (reported only)" lines. The first 3 are listed; the rest are counted before the done line.
@@ -1731,12 +1951,13 @@ function Invoke-PimEngineScope {
                     if ($script:__reportedShown -le 3) { Write-Host ("    [r] {0} (reported only -- NOT applied)" -f $item.key) -ForegroundColor DarkYellow }
                 } else {
                     $script:__applied++; Write-Host ("    [{0}] {1}" -f $sym, $item.key) -ForegroundColor Green
-                    & $watchAdd $op $item 'ok' ''
+                    & $watchAdd $op $item $(if ($__waits) { 'waiting' } else { 'ok' }) $__waits
+                    if (-not $__waits) { $script:__doneKeys.Add("$($item.key)") }
                     # SEC-80: what PIM created now belongs to it; what it removed no longer does.
                     if ($op -eq 'Create') { $script:__createdKeys.Add("$($item.key)") } elseif ($op -eq 'Remove') { $script:__removedKeys.Add("$($item.key)") }
                     if ($op -eq 'Remove' -and $item.PSObject.Properties['reconcileRemoval'] -and $item.reconcileRemoval) { $script:__rrRemoved++ }
-                    Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'ok'
-                    & $outcomeAdd $op $item 'ok' ''
+                    Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'ok'; & $__audClosed $op $item $entity
+                    if (-not $__waits) { & $outcomeAdd $op $item 'ok' ''; & $supportDone $op $item 'ok' $__scV }
                     if ($op -eq 'Remove' -and $item.PSObject.Properties['targeted'] -and $item.targeted -and $null -ne $item.row -and $item.rowKey) {
                         $script:__rowDone[$item.rowKey] = 1 + [int]$script:__rowDone[$item.rowKey]; $script:__rowObj[$item.rowKey] = $item.row
                     }
@@ -1744,14 +1965,18 @@ function Invoke-PimEngineScope {
             }
             catch {
                 $em = "$($_.Exception.Message)"
+                if ($__lkOn -and $op -eq 'Create' -and $em -match 'unresolved |not found') { $__lw = Get-PimRowLookupRefused -Row $item.desired; if ($__lw) { $em += ": $__lw could not be looked up" } }
                 # Already-exists / conflict = the desired setting is already in place -> validate-and-skip,
                 # not a failure (idempotent re-run). Mirrors the legacy "RoleAssignmentExists ... skipping".
-                if ($em -match '(?i)RoleAssignmentExists|already exist|references already exist|ConflictingObjects|existing assignment|A conflicting object|RoleAssignmentRequestPolicyValidationFailed.*active|The Role assignment already exists') {
+                # A removal, or a part of an offboarding, that was refused is never "in place", whatever words the answer uses.
+                if ($op -ne 'Remove' -and $em -notmatch '^\s*ACCESS-NOT-REMOVED:' -and $em -match '(?i)RoleAssignmentExists|already exist|references already exist|ConflictingObjects|existing assignment|A conflicting object|RoleAssignmentRequestPolicyValidationFailed.*active|The Role assignment already exists') {
                     $script:__skipped++; Write-Host ("    [=] {0} (exists -- validated, skipped)" -f $item.key) -ForegroundColor DarkGray
                     & $watchAdd 'NoChange' $item 'ok' ''
+                    if ($null -ne $__audB -and $__audB.written) { Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'exists'; & $__audClosed $op $item $entity 'exists' }
                     if ($op -eq 'Create') { $script:__createdKeys.Add("$($item.key)") }   # SEC-80: it is there, as the row asks
                     # 96.1: 'already present' -- and D2: NOT confirmed (it may have existed before PIM asked for it).
                     & $outcomeAdd $op $item 'exists' ''
+                    & $supportDone $op $item 'exists' $__scV
                 } else {
                     # 🔴 §70.19 (2026-09-13): "Nesting is currently not supported" (an ACTIVE group nesting into a
                     # role-assignable group) used to be a separate branch that counted a SKIP and printed a yellow
@@ -1767,6 +1992,7 @@ function Invoke-PimEngineScope {
                     $script:__errors++; Write-Host ("    [x] {0} {1} FAILED: {2}" -f $op, $item.key, $em) -ForegroundColor Red
                     & $watchAdd $op $item 'failed' $em
                     Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'error' -ErrorMessage $em
+                    if ($null -ne $__audB -and ($__audB.away -or $__audB.written) -and -not (Test-PimAuditRowWritten).ok) { Add-PimAuditOwed -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'error' }
                     & $outcomeAdd $op $item 'error' $em
                     # Keep WHAT failed and WHY as data, not only as a log line nobody can reach from the
                     # Manager (operator, 2026-09-12: "the eror msg was useless"). PIM-FailureCatalog.ps1.
@@ -1786,8 +2012,9 @@ function Invoke-PimEngineScope {
         }
     }
     $script:__applied = 0; $script:__errors = 0; $script:__skipped = 0; $script:__reportedShown = 0
+    $global:PIM_AuditRefusedInRow = 0   # AUDIT-1: each scope asks the database anew
     $script:__createdKeys = New-Object System.Collections.Generic.List[string]; $script:__removedKeys = New-Object System.Collections.Generic.List[string]
-    $script:__failures = New-Object System.Collections.Generic.List[object]
+    $script:__failures = New-Object System.Collections.Generic.List[object]; $script:__doneKeys = [System.Collections.Generic.List[string]]::new()
     $script:__outcomes = New-Object System.Collections.Generic.List[object]; $script:__confirm = New-Object System.Collections.Generic.List[object]
     $script:__rrRemoved = 0
     $script:__rowDone = @{}; $script:__rowObj = @{}   # Remove rows: revoked item count + the row, by row key
@@ -1799,6 +2026,7 @@ function Invoke-PimEngineScope {
         $__hOp = if ($__it.PSObject.Properties['desired'] -and $null -ne $__it.desired) { 'Update' } else { 'Remove' }
         $__what = if ($__it.PSObject.Properties['typeChange'] -and $__it.typeChange) { 'type change (removes the old assignment type)' } else { 'Remove row' }
         $__hMsg = ("REMOVE-BUDGET-HELD: {0} NOT applied -- this run would remove {1} item(s) in scope '{2}', over the per-run removal budget of {3}, so NOTHING was removed in this scope. Check that the Remove rows and assignment-type changes for this scope are intended, then apply them in batches of at most {3}." -f $__what, $__h.toRemove, $Scope, $__h.budget)
+        if ($__h.PSObject.Properties['reason'] -and "$($__h.reason)") { $__hMsg = "$__what NOT applied. $($__h.reason)" }
         Write-Host ("    [h] {0} HELD: {1}" -f $__it.key, $__hMsg) -ForegroundColor Red
         if ($WhatIf) { continue }
         & $watchAdd $__hOp $__it 'held' $__hMsg
@@ -1810,7 +2038,11 @@ function Invoke-PimEngineScope {
             catch { Write-Warning ("    [engine] could not classify the held item {0}: {1}" -f $__it.key, $_.Exception.Message) }
         }
     }
+    foreach ($__h in $__swHeld) { & $watchAdd $(if ($__h.PSObject.Properties['desired'] -and $null -ne $__h.desired) { 'Update' } else { 'Remove' }) $__h 'waiting' (Get-PimSettingsWaitText) }
     foreach ($__h in @($__accessEnd.held)) { & $watchAdd 'Create' $__h.item 'held' $__h.reason }   # a commit that waits for such a line is told why
+    foreach ($__h in $__lkHeld) { $__urHeld.Add(@{ row = $__h.row; op = 'Remove'; why = "waits: $($__h.why) could not be looked up; it is tried again at the next run" }) }
+    foreach ($__h in @($Context['__pimRowsNotJudged'] | Where-Object { $null -ne $_ })) { $__urHeld.Add(@{ row = $__h.row; op = 'Remove'; why = $__h.why }) }   # no clean pass, no day alert
+    foreach ($__h in $__urHeld) { $__hk = ''; try { $__hk = "$(& $p.KeyOf $__h.row)" } catch { $__hk = '' }; & $watchAdd $__h.op ([pscustomobject]@{ key = $__hk; desired = $__h.row; row = $__h.row; live = $__h.row }) 'waiting' $(if ($__h.why) { $__h.why } else { 'waits: the members of the group could not be read; it is tried again at the next run' }) }
     # 100.122 F6: every row that names a duplicated group / AU is a FAILURE ITEM the customer sees (never a silent skip,
     # never a create that fails later with another text). A plan (WhatIf) only shows it.
     foreach ($__dq in $__dupHeld) {
@@ -1828,12 +2060,19 @@ function Invoke-PimEngineScope {
             catch { Write-Warning ("    [engine] could not classify the held item {0}: {1}" -f $__dKey, $_.Exception.Message) }
         }
     }
-    $__prg = @{ done = 0L; total = [long](@($diff.create).Count + @($diff.update).Count + @($diff.remove).Count) }
+    $__prg = @{ done = 0L; total = [long](@($diff.create).Count + @($diff.update).Count + @($diff.remove).Count + $__polUnread.Count) }
     try {
         foreach ($i in $diff.create) { & $do 'Create' $i 'ApplyCreate' }
         foreach ($i in $diff.update) { & $do 'Update' $i 'ApplyUpdate' }
+        foreach ($i in $__polUnread) {
+            $__errWas = [int]$script:__errors
+            if ($i.handler) { & $do 'Update' $i.item $i.handler; if ([int]$script:__errors -gt $__errWas) { $__puFailed.Add("$($i.name)") } }
+            else { & $watchAdd 'Update' $i.item 'waiting' "waits: the policy could not be read ($($i.why)); it is read again at the next run" }
+        }
         foreach ($i in $diff.remove) { & $do 'Remove' $i 'ApplyRemove' }   # only present in Full
     } finally { if (Get-Command Exit-PimLastGaLock -ErrorAction SilentlyContinue) { Exit-PimLastGaLock -Context $Context } }
+    # POLICY-UNREAD-1: what the run says about the unread policies names those its result counts as errors
+    if ($__puFailed.Count) { $__sw = $Context['__pimScopeWarnings']; $__si = $__sw.IndexOf($__puSaid); if ($__si -ge 0) { $__sw[$__si] = "$(& $__puText)" } }
     # §88: an item the platform already matches is LIVE for the watcher.
     foreach ($i in $diff.nochange) { & $watchAdd 'NoChange' $i 'ok' '' }
     # A Remove row REVOKES a delegation and is then DELETED, so nothing re-applies it (operator 2026-09-13:
@@ -1848,12 +2087,16 @@ function Invoke-PimEngineScope {
     # observed live and really were removed by this run.) A provider that cannot prove its live read was
     # complete sets __pimLiveIncomplete; absent rows are then kept and re-checked next run.
     $__liveIncomplete = "$($Context['__pimLiveIncomplete'])".Trim()
+    if (-not $__liveIncomplete) { $__liveIncomplete = "$(& $__unproven)"; if ($__liveIncomplete) { $__liveIncomplete += ' could not be looked up' } }
     $__rowsDone = 0
     if (-not $WhatIf) {
         $__fullyDone = @(foreach ($__rk in @($script:__rowDone.Keys)) { if ([int]$script:__rowDone[$__rk] -ge [int]$__rowTotal[$__rk]) { $script:__rowObj[$__rk] } })
         $__absentRows = @(@($__absent) | ForEach-Object { $_.row })
         if ($__liveIncomplete -and @($__absentRows).Count) {
             Write-Warning ("  [engine] {0}: {1} Remove row(s) look already-done, but the live read was NOT proven complete ({2}) -- they are KEPT and re-checked next run, never deleted on an unproven 'absent'." -f $Scope, @($__absentRows).Count, $__liveIncomplete)
+            [void]$Context['__pimScopeWarnings'].Add("$(@($__absentRows).Count) removal(s) look done, but are not proven yet, because what is there now was not read completely: $__liveIncomplete. The rows stay and are looked at again at a later run [NOT-PROVEN-DONE]")
+            # Not a clean pass: "Going live" must not say 'live' for a removal nobody has seen gone.
+            foreach ($__a in @($__absent)) { $__urHeld.Add(@{ row = $__a.row; op = 'Remove' }); & $watchAdd 'Remove' ([pscustomobject]@{ key = "$($__a.key)"; desired = $__a.row; row = $__a.row; live = $__a.row }) 'waiting' "waits: what is there now was not read completely ($__liveIncomplete); it is looked at again at a later run" }
             $__absentRows = @()
         }
         # 🔴 BUG-267 (2.4.464) -- a COMPLETE read can still LAG: PIM's schedule list does not show a request made seconds
@@ -1878,7 +2121,7 @@ function Invoke-PimEngineScope {
         # ADMIN-GONE-1 (owner 2026-11-17): a provider may finish rows whose work is DONE outside the diff (the Admins scope: a
         # Deleted / Removed admin whose account is confirmed gone from Microsoft Entra ID). It returns the finished rows; each
         # is LIVE for the commit watcher (its Going-live item is done, never "on hold"). Never fails the pass.
-        if ($p.AfterApply -is [scriptblock]) {
+        if ($p.AfterApply -is [scriptblock] -and -not $__onlyOff) {
             try {
                 foreach ($__fin in @(& $p.AfterApply $Context)) {
                     if ($null -eq $__fin) { continue }
@@ -1894,7 +2137,7 @@ function Invoke-PimEngineScope {
     # Never fails the run; a ledger that falls behind only makes a later prune remove LESS (fail safe).
     if (-not $WhatIf -and $p.ApplyRemove -and $null -ne $__ledger -and (Get-Command Update-PimManagedKeys -ErrorAction SilentlyContinue)) {
         try {
-            $__liveComplete = (-not "$($Context['__pimLiveIncomplete'])".Trim()) -and (-not $Context['__pimLiveNarrowed'])
+            $__liveComplete = (-not "$($Context['__pimLiveIncomplete'])".Trim()) -and (-not $Context['__pimLiveNarrowed']) -and -not $__urTags.Count -and -not $__lkWanted.Count
             # Members set aside for an access package are still live: named here so the ledger keeps exactly those.
             $__liveKeys = if ($__liveComplete) { @(@($live | Where-Object { $null -ne $_ } | ForEach-Object { "$(& $p.KeyOf $_)" }) + @($__pkgHeldKeys)) } else { @() }
             $__ld = Get-PimManagedKeysDelta -Ledger $__ledger -Matched @(@(@($diff.nochange) + @($diff.update)) | Where-Object { $_ } | ForEach-Object { "$($_.key)" }) `
@@ -1939,6 +2182,13 @@ function Invoke-PimEngineScope {
     # telemetry source). Mode off / nothing checked = nothing written. Never fails the run.
     if (-not $WhatIf -and (Get-Command Save-PimSignedRequestStats -ErrorAction SilentlyContinue)) { [void](Save-PimSignedRequestStats) }
     if ([int]$script:__reportedShown -gt 3) { Write-Host ("    [r] ... and {0} more reported only -- NOT applied (same reason as above)" -f ([int]$script:__reportedShown - 3)) -ForegroundColor DarkYellow }
+    # AUDIT-1: closing rows that could not be written are tried once more; written = their failed item is gone again
+    foreach ($__ao in @(Complete-PimAuditOwed)) {
+        if ("$($__ao.scope)" -ne "$Scope") { continue }
+        for ($__ai = $script:__failures.Count - 1; $__ai -ge 0; $__ai--) {
+            if ("$($script:__failures[$__ai].code)" -eq 'AUDIT-END-NOT-RECORDED' -and "$($script:__failures[$__ai].key)" -eq "$($__ao.item.key)") { $script:__failures.RemoveAt($__ai); $script:__errors--; break }
+        }
+    }
     $__done = ("[engine] {0,-20} done  applied={1} skipped={2} errors={3}" -f $Scope, $script:__applied, $script:__skipped, $script:__errors)
     # §100.46: "done applied=0 skipped=0 errors=0" after a no-op is the same line every run -- on change + daily; anything else prints.
     if (([int]$script:__applied + [int]$script:__skipped + [int]$script:__errors) -gt 0 -or -not (Get-Command Write-PimLogOnce -ErrorAction SilentlyContinue)) {
@@ -1946,8 +2196,10 @@ function Invoke-PimEngineScope {
     } else { Write-PimLogOnce -Key "engine.done|$Scope|$Mode" -Message $__done -ForegroundColor Green }
     # The CURRENTLY-FAILING set for this scope (SQL). A WhatIf run applied nothing, so it proves nothing
     # about what is failing and must not clear or replace the record.
-    if (-not $WhatIf -and (Get-Command Update-PimEngineItemFailures -ErrorAction SilentlyContinue)) {
-        try { [void](Update-PimEngineItemFailures -Scope $Scope -Failures $script:__failures.ToArray()) }
+    # ADMINS-GO-ON-1: such a run handled only some accounts -- what failed before for another one stays, with its first-seen time and count.
+    if (-not $WhatIf -and (-not $__onlyOff -or $script:__failures.Count -or $script:__doneKeys.Count) -and (Get-Command Update-PimEngineItemFailures -ErrorAction SilentlyContinue)) {
+        $__part = if ($__onlyOff) { @{ Merge = $true; Done = $script:__doneKeys.ToArray() } } else { @{} }
+        try { [void](Update-PimEngineItemFailures -Scope $Scope -Failures $script:__failures.ToArray() @__part) }
         catch { Write-Warning ("  [engine] {0}: the failing-items record was NOT updated: {1} | {2}" -f $Scope, $_.Exception.Message, (Get-PimEngineErrorWhere -ErrorRecord $_)) }
     }
     # §88 commit watcher: the per-key outcomes + "a CLEAN pass covered these entities" (no error, nothing held). Never
@@ -1957,7 +2209,7 @@ function Invoke-PimEngineScope {
         if ($__wcs) {
             # a clean pass (no error, nothing held) covers every entity THIS scope applies -- Update-PimCommitOutcomes
             # keeps only those (Test-PimCommitWatchScopeApplies)
-            $__clean = if ($script:__errors -eq 0) { @(Get-PimCommitWatchPlatformEntities) } else { @() }
+            $__clean = if ($script:__errors -eq 0 -and -not $__urHeld.Count -and -not $__polUnread.Count -and -not $__onlyOff -and -not $global:PIM_SettingsWait) { @(Get-PimCommitWatchPlatformEntities) } else { @() }
             try { Update-PimCommitOutcomes -ConnectionString $__wcs -Items $script:__watch.ToArray() -CleanEntities $__clean -Scope "$Scope" -Mode "$Mode" }
             catch { Write-Warning ("  [engine] {0}: the commit watcher was NOT updated: {1} | {2}" -f $Scope, $_.Exception.Message, (Get-PimEngineErrorWhere -ErrorRecord $_)) }
         }
@@ -1980,7 +2232,8 @@ function Invoke-PimEngineScope {
         $__managedLive = $__ml.ToArray()
     }
 
-    return [pscustomobject]@{
+    if ($global:PIM_SettingsWait) { [void]$Context['__pimScopeWarnings'].Add((Get-PimSettingsWaitText)) }
+    $__result = [pscustomobject]@{
         scope=$Scope; mode=$Mode; whatIf=[bool]$WhatIf
         managedLive=$__managedLive                # drift read only: the live identities the engine matched to a definition
         create=$diff.create.Count; update=$diff.update.Count; remove=$diff.remove.Count; nochange=$diff.nochange.Count
@@ -1992,6 +2245,7 @@ function Invoke-PimEngineScope {
         failures=$script:__failures.ToArray()
         held=$__held.Count; absent=$__absent.Count; conflicts=$__conflicts.Count
         removeRowsDone=$__rowsDone
+        notRead=$__polUnread.Count                # POLICY-UNREAD-1: policies this run could not read (in no other count)
         unmanaged=@($__unmanaged).Count           # SEC-80: live items a prune left alone (not defined in PIM Manager)
         guardReleases=@($__guardReleases.ToArray()) + @($(if (Get-Command Get-PimGuardSpentReleases -ErrorAction SilentlyContinue) { Get-PimGuardSpentReleases -Context $Context -Scope $Scope }) | Where-Object { $_ })  # §96.6: the guard releases this run used ({ guardId; releaseId; planHash })
         guardApprovals=$__guardApprovals.ToArray()  # PIM 100.119: the approvals given at commit this run used ({ guardId; approvalId; approvedBy; items })
@@ -2004,10 +2258,18 @@ function Invoke-PimEngineScope {
         policyChoices=$Context["$Scope.choiceSummary"]   # PIM 100.93: a policy scope's { waiting; review; decided; keep; changes; held }; $null for other scopes
         ownerMigration=$Context["$Scope.ownerMigration"] # 95.2l: GroupOwners' migration plan { eligibleOn; migrateOn; count; moves; held; moved; kept }; $null otherwise
         warnings=@($Context['__pimScopeWarnings'])
+        settingsWait=[bool]$global:PIM_SettingsWait   # removals wait because pim.Setting could not be read: the job is a WARNING
+        unreadGroups=@($__urTags)                 # NO-LIST-IS-NOT-READ-1: groups whose rows wait: the job is a WARNING
         adminHeld=$(if (Get-Command Get-PimLastGaHeld -ErrorAction SilentlyContinue) { [int](Get-PimLastGaHeld -Context $Context -Scope $Scope).count } else { 0 })   # held by the administrator check: the job says 'held', the next run is not skipped
         # .ToArray(), never @(): pwsh 7 throws "Argument types do not match" on @() over a List[object] from a hashtable.
         findings=$(if ($Context['__pimLiveFindings'] -is [System.Collections.Generic.List[object]]) { $Context['__pimLiveFindings'].ToArray() } else { @() })
     }
+    if ($__onlyOff) {   # ADMINS-GO-ON-1: what it did is in the counts; the scope as a whole was not checked
+        $__result.ok = $false
+        $__offText = "$([int]$Context['adminsSwitchedOff']) account(s) switched off$(if ([int]$Context['adminsSessionsEnded']) { ", the sign-in sessions of $([int]$Context['adminsSessionsEnded']) account(s) that were off already ended" })"
+        foreach ($__kv in @(@('notChecked', $true), @('error', $__onlyOff), @('detail', "${Scope}: $__onlyOff -- $__offText, nothing else was checked"))) { $__result | Add-Member -NotePropertyName $__kv[0] -NotePropertyValue $__kv[1] -Force }
+    }
+    return $__result
 }
 
 function Get-PimFeatureSkipReason {

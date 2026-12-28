@@ -1,0 +1,50 @@
+{
+  "version": "3.1.119",
+  "date": "2026-12-28",
+  "type": "feature",
+  "summary": "You get a mail if PIM Manager stops working, the Tier report counts more completely, and setup takes back only the access it gave itself.",
+  "new": [
+    {
+      "title": "A mail when PIM Manager has stopped",
+      "text": "If no run has ended well for an hour, an installation connected to Invardia reports it, and Invardia sends you a mail. This is on by default. If you switched this report off, it stays off."
+    },
+    {
+      "title": "One SuperAdmin can approve alone",
+      "text": "A second person is now a setting, off by default; if you had chosen that nobody approves their own requests, it stays on. For a large removal you type the number of rows. The audit log says who approved alone."
+    },
+    {
+      "title": "SuperAdmins hear about emergency account changes",
+      "text": "When somebody changes the emergency accounts, or the applications that may use the API, every SuperAdmin gets a mail with who, what and when. If nobody could be told, the page says so."
+    },
+    {
+      "title": "Setup takes back only its own access",
+      "text": "Setup removes only the database access and firewall rule that setup itself added, not what was there before. The audit log shows when it opened and closed them."
+    },
+    {
+      "title": "Corrections to the text of 3.1.118",
+      "text": "The Jobs page names a person with access who has no account in Entra. The mail about the database setup job gives the time and, if known, the name. An unfinished change turns red after 24 hours."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "What the Tier report counted before",
+      "text": "Before, the report only counted people who are directly in a group marked Tier 0 or Tier 1."
+    },
+    {
+      "title": "What the Tier report counts now",
+      "text": "Now it also counts access through groups in groups, Tier 0 roles given outside PIM Manager, and says what it could not check. A figure can also go down; that does not mean that access was taken away."
+    },
+    {
+      "title": "Your Tier figures can change",
+      "text": "Your figures can therefore change with the update although nobody's access has changed; you have to do nothing, but look at new names in the list."
+    },
+    {
+      "title": "New installations: a person without a role",
+      "text": "In a new installation, a person who signs in and has not been given a role now sees nothing; before, that person got the standard role for everybody."
+    },
+    {
+      "title": "Existing installations: a person without a role",
+      "text": "Existing installations keep what they have, and an administrator can change it with one button under Manager access & roles; in a new installation you give each person a role first."
+    }
+  ]
+}

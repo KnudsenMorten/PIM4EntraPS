@@ -620,10 +620,11 @@ function ConvertTo-PimTemplateStateDocument {
 }
 
 function Get-PimTemplateStateDocument {
-    # The whole state document. Never throws; absent -> an empty object.
+    # The whole state document. Never throws; absent -> an empty object. -Strict (a caller that writes it back): a failed read throws.
+    param([switch]$Strict)
     if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) {
         try { return (ConvertTo-PimTemplateStateDocument (Get-PimSetting -Name (Get-PimTemplateStateStoreName))) }
-        catch { Write-Warning "  [conformance] TemplateState read failed: $($_.Exception.Message)"; return [pscustomobject]@{} }
+        catch { if ($Strict) { throw }; Write-Warning "  [conformance] TemplateState read failed: $($_.Exception.Message)"; return [pscustomobject]@{} }
     }
     if ($null -ne $script:PimTemplateStateMem) { return (ConvertTo-PimTemplateStateDocument $script:PimTemplateStateMem) }
     return [pscustomobject]@{}
@@ -655,7 +656,7 @@ function Set-PimTemplateState {
         [Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$TemplateId,
         [Parameter(Mandatory)][int]$Version, [string]$AppliedBy = "$env:USERNAME", [datetime]$NowUtc = [datetime]::UtcNow
     )
-    $all = Get-PimTemplateStateDocument
+    $all = Get-PimTemplateStateDocument -Strict
     Set-PimConfProp -Object $all -Name "$TenantId|$TemplateId" -Value ([pscustomobject]@{ LastAppliedVersion = $Version; AppliedUtc = $NowUtc.ToString('o'); AppliedBy = $AppliedBy })
     return (Save-PimTemplateStateDocument -Document $all)
 }
@@ -664,7 +665,7 @@ function Set-PimTemplateStateRing {
     # Stamp a tenant's rollout ring in the state document (fleetRingByTenant) so the fleet matrix
     # ([H8]) can read the ring of an instance it is not the active one for.
     param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][int]$Ring)
-    $all = Get-PimTemplateStateDocument
+    $all = Get-PimTemplateStateDocument -Strict
     if (-not $all.PSObject.Properties['fleetRingByTenant']) { Set-PimConfProp -Object $all -Name 'fleetRingByTenant' -Value ([pscustomobject]@{}) }
     Set-PimConfProp -Object $all.fleetRingByTenant -Name $TenantId -Value $Ring
     return (Save-PimTemplateStateDocument -Document $all)
@@ -733,7 +734,7 @@ function Set-PimScopeAppliedVersion {
         [Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$Scope,
         [Parameter(Mandatory)][int]$Version, [string]$AppliedBy = "$env:USERNAME", [datetime]$NowUtc = [datetime]::UtcNow
     )
-    $all = Get-PimTemplateStateDocument
+    $all = Get-PimTemplateStateDocument -Strict
     if (-not $all.PSObject.Properties['scopeVersions']) { Set-PimConfProp -Object $all -Name 'scopeVersions' -Value ([pscustomobject]@{}) }
     Set-PimConfProp -Object $all.scopeVersions -Name "$TenantId|$Scope" -Value ([pscustomobject]@{ LastAppliedVersion = $Version; AppliedUtc = $NowUtc.ToString('o'); AppliedBy = $AppliedBy })
     return (Save-PimTemplateStateDocument -Document $all)

@@ -50,6 +50,7 @@ function Get-PimMailReportCatalog {
         [pscustomobject]@{ type = 'engine-failure'; kind = 'alert'; label = 'Engine / job run failure'; job = ''; recipientList = 'recipients'; severity = 'critical'; plain = 'A run of the engine or a scheduled job failed.' }
         [pscustomobject]@{ type = 'break-glass'; kind = 'alert'; label = 'Break-glass / emergency override used'; job = ''; recipientList = 'recipients'; severity = 'critical'; plain = 'Somebody used the emergency override or a break-glass account.' }
         [pscustomobject]@{ type = 'sign-in-proof'; kind = 'alert'; label = 'Change without a sign-in proof'; job = ''; recipientList = 'recipients'; severity = 'critical'; plain = 'A change arrived without a sign-in proof. On observe at most one mail a day, on enforce at most one an hour.' }
+        [pscustomobject]@{ type = 'database-job'; kind = 'alert'; label = 'Database setup job started or changed outside an update'; job = 'database-job-check'; recipientList = 'recipients'; severity = 'warning'; plain = 'The database setup job was started or changed outside an update: when, and by whom if known.' }
         [pscustomobject]@{ type = 'drift'; kind = 'alert'; label = 'Configuration drift detected'; job = 'drift-snapshot'; recipientList = 'recipients'; severity = 'warning'; plain = 'Live access differs from what is defined.' }
         # MAIL-SEV-1 (owner 2026-11-14): coverage, target-missing and sessions-revoked are INFORMATION mails (no action is needed)
         [pscustomobject]@{ type = 'coverage'; kind = 'alert'; label = 'New gaps, orphans or unmanaged privileged groups'; job = ''; recipientList = 'recipients'; severity = 'info'; plain = 'The coverage check found something new that nobody manages yet.' }
@@ -260,8 +261,8 @@ function Merge-PimManagerReaderEntries {
       a Reader entry for every address that is NOT yet a Manager user. Returns @{ entries; added; known; invalid }.
         * an address already in -Entries (any role) is KNOWN: its entry is passed through UNCHANGED -- never upgraded,
           never downgraded, never re-sourced;
-        * -AlsoKnown: identities granted outside the map (env PIM_SuperAdmins / PIM_Admins / PIM_DelegatedAdmins) -- they
-          are users already, so no Reader row is written beside their real grant;
+        * -AlsoKnown: identities a caller knows are users already (DATA-PIM-001: the environment lists grant nothing any more, so
+          the Manager passes none) -- no Reader row is written beside their real grant;
         * a new entry is { identity; role = 'Reader'; source = 'mail-recipient'; addedBy; addedUtc }.
       Matching is case-insensitive on the identity (the Manager matches the same way).
       -Source: why the entry was added -- 'mail-recipient' (MAIL-2) or 'department-owner' (PIM 100.24 DEPT-OWNER-ACCESS).
@@ -391,7 +392,9 @@ function Get-PimDepartmentOwnerReaderPlan {
 }
 
 function Get-PimMailReportLastSent {
-    # pim.Settings['MailReportLastSent'] = { <type>: { at; sent; recipients } } (normalised to a hashtable). Never throws.
+    # pim.Settings['MailReportLastSent'] = { <type>: { at; sent; recipients } } (normalised to a hashtable). Never throws,
+    # except -Strict (a caller that writes the list back): the read's own error.
+    param([switch]$Strict)
     $raw = $null
     try {
         if (Get-Command Get-PimManagerSetting -ErrorAction SilentlyContinue) { $raw = Get-PimManagerSetting -Name 'MailReportLastSent' }
@@ -399,7 +402,7 @@ function Get-PimMailReportLastSent {
         elseif ((Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue) -and (Get-Command Get-PimNotifySqlConnectionString -ErrorAction SilentlyContinue)) {
             $cs = Get-PimNotifySqlConnectionString; if ($cs) { $raw = Get-PimSqlSetting -ConnectionString $cs -Name 'MailReportLastSent' }
         }
-    } catch { $raw = $null }
+    } catch { if ($Strict) { throw }; $raw = $null }
     for ($i = 0; $i -lt 2 -and $raw -is [string]; $i++) { if ("$raw".Trim()) { try { $raw = $raw | ConvertFrom-Json } catch { $raw = $null } } else { $raw = $null } }
     $out = @{}
     if ($null -eq $raw) { return $out }
@@ -412,7 +415,7 @@ function Save-PimMailReportLastSent {
     # Record that a report went out (MAIL-2 item 6, "last sent"). Best-effort: a failure is a warning, never a failed run.
     param([Parameter(Mandatory)][string]$Type, [int]$Sent = 0, [int]$Recipients = 0)
     try {
-        $cur = Get-PimMailReportLastSent
+        $cur = Get-PimMailReportLastSent -Strict
         $cur["$Type"] = [ordered]@{ at = [datetime]::UtcNow.ToString('o'); sent = $Sent; recipients = $Recipients }
         if (Get-Command Set-PimManagerSetting -ErrorAction SilentlyContinue) { Set-PimManagerSetting -Name 'MailReportLastSent' -Value $cur; return }
         if (Get-Command Set-PimSetting -ErrorAction SilentlyContinue) { Set-PimSetting -Name 'MailReportLastSent' -Value $cur | Out-Null; return }

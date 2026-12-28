@@ -80,19 +80,49 @@ function Get-PimGuardLimitCatalog {
 
 function Get-PimGuardLimitKnob {
     <#
-      PURE. LITERAL. The SERVER SETTING that may LOWER a guard's limit in one process ($global:<name>, then the process
-      environment when env = $true), or $null when the guard has none (CODE REVIEW 2, owner decision 59: "Show it, keep 0
+      PURE. LITERAL. The SERVER SETTING that may LOWER a guard's limit ($global:<name>, then -- when store = $true -- the
+      governed settings table pim.Setting, DATA-PIM-003; never the process environment), or $null when the guard has none (CODE REVIEW 2, owner decision 59: "Show it, keep 0
       possible" -- a server setting only lowers a limit, 0 stops every one, and the Guards page shows the EFFECTIVE number
       and why). Nothing here can raise a limit.
     #>
     param([string]$GuardId)
     switch ("$GuardId".Trim().ToLowerInvariant()) {
-        'engine.remove-budget'   { return @{ name = 'PIM_RemoveMaxCount'; env = $true } }
-        'engine.disable-guard'   { return @{ name = 'PIM_DisableMaxCount'; env = $true } }
-        'manager.commit-removal' { return @{ name = 'PIM_CommitMaxRemoveAbs'; env = $false } }
-        'manager.bulk-revoke'    { return @{ name = 'PIM_RevokeApprovalThreshold'; env = $false } }
+        'engine.remove-budget'   { return @{ name = 'PIM_RemoveMaxCount'; store = $true } }
+        'engine.disable-guard'   { return @{ name = 'PIM_DisableMaxCount'; store = $true } }
+        'manager.commit-removal' { return @{ name = 'PIM_CommitMaxRemoveAbs'; store = $false } }
+        'manager.bulk-revoke'    { return @{ name = 'PIM_RevokeApprovalThreshold'; store = $false } }
     }
     return $null
+}
+
+function Test-PimGuardKnobUnread {
+    # $true = the table of the server settings (pim.Setting) could not be read in this process. A table PROVEN not to exist yet
+    # (an update that has not made it) and a process with no database at all are not 'unread'. -Name: one setting; a value set in this process decides
+    # without the table, so it is never unread.
+    param([string]$Name = '')
+    if ($Name -and "$(Get-Variable -Name $Name -Scope Global -ValueOnly -ErrorAction SilentlyContinue)".Trim()) { return $false }
+    $c = $global:PIM_GovernedSettings
+    if (-not ($c -is [System.Collections.IDictionary])) { return ("$($global:PIM_SettingsReadState)" -eq 'failed') }
+    return (-not [bool]$c['ok'] -and -not ($c['absent'] -is [bool] -and $c['absent']))
+}
+
+function Test-PimGuardSettingsWait {
+    <# Is this guard's limit 0 only because pim.Setting could not be read? Then nobody can release anything: no hold, no mail, no trip; the next run goes on by itself. #>
+    param([Parameter(Mandatory)][string]$GuardId)
+    $k = Get-PimGuardLimitKnob -GuardId $GuardId
+    if (-not $k -or -not $k.store -or "$(Get-Variable -Name $k.name -Scope Global -ValueOnly -ErrorAction SilentlyContinue)".Trim()) { return $false }
+    return [bool](Test-PimGuardKnobUnread)
+}
+
+function Get-PimSettingsWaitText { <# PURE. What a run says that waits for the settings; the tag is what Test-PimSettingsUnreadForADay looks for. #> 'waits: the protection settings could not be read; it is tried again at the next run [SETTINGS-NOT-READ]' }
+
+function Write-PimSettingsWait {
+    <# The scope's result says it (Invoke-PimEngineScope: warnings, settingsWait); the log once per run. NEVER throws. #>
+    param([string]$Area = '')
+    $global:PIM_SettingsWait = $true
+    if ($null -ne $global:PIM_SettingsWaitSaid -and "$($global:PIM_SettingsWaitSaid)" -eq "$($global:PIM_JobCorrelationId)") { return }
+    $global:PIM_SettingsWaitSaid = "$($global:PIM_JobCorrelationId)"
+    try { Write-Host ("  [settings] {0} {1}" -f $Area, (Get-PimSettingsWaitText)) -ForegroundColor Yellow } catch { }
 }
 
 function Get-PimGuardEffectiveLimit {
@@ -102,6 +132,7 @@ function Get-PimGuardEffectiveLimit {
       * the server setting (Get-PimGuardLimitKnob) is a whole number below the stored value -> effective = that number,
         0 included (0 = nothing gets through; a full stop stays possible -- owner decision 59);
       * a negative number counts as 0 (the stricter reading);
+      * the server settings could not be read -> effective 0 until they can (a server setting may be 0);
       * at or above the stored value, or not a number -> ignored (a server setting can never raise a limit), said in note.
     #>
     param([Parameter(Mandatory)][string]$GuardId, [switch]$Fresh)
@@ -114,9 +145,14 @@ function Get-PimGuardEffectiveLimit {
     if (-not $k) { return (Add-PimGuardStrictToEffective -Effective $o) }
     $o.knob = "$($k.name)"
     $v = Get-Variable -Name $k.name -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-    # The process environment is read by the ONE knob reader of the engine (Get-PimSafetyKnob, PIM-DisableGuard.ps1) -- never
-    # here: this file decides limits and approvals, and nothing in it reads an environment variable (H34).
-    if (($null -eq $v -or "$v".Trim() -eq '') -and $k.env -and (Get-Command Get-PimSafetyKnob -ErrorAction SilentlyContinue)) { $v = Get-PimSafetyKnob -Name "$($k.name)" }
+    # The store value is read by the ONE knob reader of the engine (Get-PimSafetyKnob, PIM-DisableGuard.ps1: $global:, then
+    # pim.Setting) -- never here, and nothing reads an environment variable for it (H34; DATA-PIM-003).
+    if (($null -eq $v -or "$v".Trim() -eq '') -and $k.store -and (Test-PimGuardKnobUnread)) {
+        $o.effective = 0; $o.lowered = $true
+        $o.note = "the protection settings could not be read, so nothing of this kind gets through until they can be"
+        return (Add-PimGuardStrictToEffective -Effective $o)
+    }
+    if (($null -eq $v -or "$v".Trim() -eq '') -and $k.store -and (Get-Command Get-PimSafetyKnob -ErrorAction SilentlyContinue)) { $v = Get-PimSafetyKnob -Name "$($k.name)" }
     if ($null -eq $v -or "$v".Trim() -eq '') { return (Add-PimGuardStrictToEffective -Effective $o) }
     $o.knobValue = "$v".Trim()
     $n = 0
@@ -478,6 +514,7 @@ function Get-PimGuardLimitStoreText {
     if ($global:PIM_GuardReleaseStore -is [hashtable]) { $v = $global:PIM_GuardReleaseStore[$name]; if ($null -eq $v) { return $null }; return "$v" }
     $cs = Get-PimGuardLimitStoreCs
     if ($cs -and (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue)) { return (Get-PimSqlSettingRaw -ConnectionString $cs -Name $name) }
+    if ("$($global:PIM_SettingsReadState)" -eq 'failed') { throw 'the settings store is configured but does not answer' }
     return $null
 }
 
@@ -529,8 +566,9 @@ function ConvertFrom-PimGuardLimitsText {
 
 function Get-PimGuardLimitsParsed {
     <#
-      The parsed stored limits. NEVER throws: a store that cannot be read gives error set and no limits (so every guard
-      falls back to its default). Cached 30 s per process (the engine asks once per scope); -Fresh reads again.
+      The parsed stored limits. NEVER throws: a store that cannot be read gives error + unread set and no limits (every guard
+      then uses its LOWEST limit, the floor); a stored text that is not usable gives error only (the default applies).
+      Cached 30 s per process (the engine asks once per scope); -Fresh reads again.
     #>
     param([switch]$Fresh)
     if (-not ($global:PIM_GuardReleaseStore -is [hashtable]) -and -not $Fresh) {
@@ -539,7 +577,7 @@ function Get-PimGuardLimitsParsed {
     }
     $parsed = $null
     try { $parsed = ConvertFrom-PimGuardLimitsText -Text (Get-PimGuardLimitStoreText) }
-    catch { $parsed = @{ limits = @{}; refused = @{}; error = "the limits could not be read ($($_.Exception.Message))" } }
+    catch { $parsed = @{ limits = @{}; refused = @{}; error = "the limits could not be read ($($_.Exception.Message))"; unread = $true } }
     # Review fixes 2026-10-13: a stored entry that is not usable is SAID -- once per guard and reason in a process (the
     # engine asks once per scope). The default applies; the Guards page shows the same reason on the guard's row.
     try {
@@ -570,6 +608,7 @@ function Get-PimGuardLimitState {
     $st = [ordered]@{ guardId = $id; value = [int]$s.default; default = [int]$s.default; floor = [int]$s.floor; ceiling = [int]$s.ceiling
                       unit = "$($s.unit)"; why = "$($s.why)"; bounds = @($s.bounds); source = 'default'; note = ''; setBy = ''; setUtc = '' }
     $p = Get-PimGuardLimitsParsed -Fresh:$Fresh
+    if ($p['unread']) { $st.value = [int]$s.floor; $st.note = "$($p.error) -- the lowest limit ($([int]$s.floor)) applies until they can be read"; return [pscustomobject]$st }
     if ($p.error) { $st.note = "$($p.error) -- the default applies"; return [pscustomobject]$st }
     if ($p.limits.ContainsKey($id)) {
         $e = $p.limits[$id]
@@ -583,7 +622,8 @@ function Get-PimGuardLimitState {
 function Get-PimGuardLimit {
     <#
       THE number the guard's own code uses. NEVER throws, never returns "no limit": the stored value when it is a whole
-      number inside floor..ceiling, else the default (a literal). A guard without a limit entry returns -Fallback.
+      number inside floor..ceiling, the floor while the store cannot be read, else the default (a literal).
+      A guard without a limit entry returns -Fallback.
     #>
     param([Parameter(Mandatory)][string]$GuardId, [int]$Fallback = 5, [switch]$Fresh)
     $def = Get-PimGuardLimitDefault -GuardId $GuardId -Fallback $Fallback

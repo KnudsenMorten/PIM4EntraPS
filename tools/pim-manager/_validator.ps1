@@ -2436,11 +2436,12 @@ function Invoke-PimPreflightValidation {
                 $key = "$($prop.Name)".ToLowerInvariant()
                 $methodsByUpn[$key] = @(@($prop.Value) | ForEach-Object { "$_".ToLowerInvariant() })
             }
+            $notRead = [System.Collections.Generic.List[string]]::new()
             foreach ($k in $adminIndex.Keys) {
                 $a = $adminIndex[$k]
                 if ($a.AdOnly) { continue }   # AD-only: no Entra auth methods exist (password only); an existing account is checked
-                $methods = @()
-                if ($methodsByUpn.ContainsKey($k)) { $methods = $methodsByUpn[$k] }
+                if (-not $methodsByUpn.ContainsKey($k)) { [void]$notRead.Add("$($a.Upn)"); continue }   # AUTHMETHODS-1 point 3: not read is not "none"
+                $methods = @($methodsByUpn[$k] | Where-Object { $_ })
                 $hasStrong = $false
                 foreach ($m in $methods) { if ($reqLc -contains $m) { $hasStrong = $true; break } }
                 if (-not $hasStrong) {
@@ -2454,6 +2455,11 @@ function Invoke-PimPreflightValidation {
                             -Suggestion "Register one of the required methods before granting privileged access."))
                     }
                 }
+            }
+            if ($notRead.Count) {
+                [void]$violations.Add((New-PimViolation -Severity 'info' -Code 'PIM-AUTH-001' -Csv 'Account-Definitions-Admins' `
+                    -Message "The sign-in methods of $($notRead.Count) admin(s) were not checked: they are not in the last list read from Entra ($(@($notRead | Select-Object -First 5) -join ', ')$(if ($notRead.Count -gt 5) { ', ...' }))." `
+                    -Suggestion "An account that was just added, or is not created yet, is checked after the next refresh of the tenant lists."))
             }
         }
     }

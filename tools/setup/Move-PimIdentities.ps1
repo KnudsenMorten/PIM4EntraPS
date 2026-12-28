@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Moves each PIM Manager app and job of one install from its current identity (system-assigned, or a shared user-assigned identity) to its own user-assigned identity id-pim-<role>, with the same rights, proven, and only then removes the old identity's copied rights.
+  Moves each PIM Manager app and job of one install from its current identity (system-assigned, or a shared user-assigned identity) to its own user-assigned identity id-pim-<role>, with the same rights, proven. The old identity keeps its rights unless you ask for -RemoveOld.
 
 .DESCRIPTION
   NAM-03 (framework 12.11c item 3 + CR8). Without -Apply the script only PLANS (read-only): per role the apps / jobs, the
@@ -45,12 +45,16 @@
   More PIM group names whose membership moves (grp-pim-* always does).
 .PARAMETER StartJobRoles
   The roles whose job the script starts once for the proof. Default: engine (one tick).
+.PARAMETER RemoveOld
+  After the proof, also remove the old identity's copied rights. Without it the old rights stay, and the script says so.
 .PARAMETER NoCleanup
-  Stop after the proof; the old rights stay (a later run without it removes them).
+  The default since 3.1.118, kept so that older commands still run: stop after the proof; the old rights stay.
 .PARAMETER NeedOnly
-  From a SHARED identity (user-assigned, worn by several apps / jobs) copy only the rights the role needs (the product's
-  rights map per role); every right left behind is listed as "not copied". The SQL admin group is never copied to a role
-  other than the database job. A shared identity nothing uses any more loses all its rights at its last clean-up.
+  Copy only the rights the role needs. Every right left behind is listed as "not copied". The SQL admin group is never copied
+  to a role other than the database job.
+.PARAMETER CopyAll
+  The default, kept so that older commands still run: copy every right the old identity holds. Never: User Access Administrator or Owner for a
+  role other than the engine, and nothing wider than the resource group of the installation.
 .PARAMETER LogDir
   Where the plan and the per-role records are written as JSON.
 .PARAMETER Http
@@ -68,8 +72,30 @@
     Role: the Invardia Support app (AppRoleAssignment.ReadWrite.All, RoleManagement.ReadWrite.Directory, GroupMember.ReadWrite.All; Contributor + User Access Administrator at the PIM subscription).
     Hosts: management.azure.com, graph.microsoft.com, login.microsoftonline.com
 
+    PERMISSIONS AND CHANGES (from Move-PimIdentities.ps1 manifest, PIM Manager, kept in step with the manifest by Test-PimScriptDocs C9p; full page: https://invardia.com/docs/pim/scripts/Move-PimIdentities/)
+    The person running it needs:
+      - The Invardia Support app's session in this window (PIM's REST context) with AppRoleAssignment.ReadWrite.All, RoleManagement.ReadWrite.Directory and GroupMember.ReadWrite.All [other, the tenant of the install] -- Reads the old identity's application permission grants, PIM group memberships and directory role assignments, and gives the same to the new identity; removes them from the old one only with -RemoveOld, after the proof.
+      - Contributor + User Access Administrator [azureRbac, the PIM subscription] -- Creates the user-assigned identity, attaches it to the container apps and jobs, writes Azure role assignments (Key Vault, AcrPull, the resource group) and Key Vault access policies, starts the database job and the proof run.
+      - User Access Administrator (only with -SupportHasRootAccess) [azureRbac, the tenant root] -- Copies a right the old identity holds at the tenant root (the engine's Reader). Without it that right is a customer step with the exact command.
+    What it creates, changes or grants:
+      - create the user-assigned managed identity id-pim-<role>, tagged pim-component=<role> (Azure (the install's resource group)) @ the PIM resource group -- One identity per role, named by the standard. Undo: Invoke-PimArm -Method DELETE on the identity (the command is in the run record).
+      - grant every application permission (appRoleAssignments) the old identity holds, given to id-pim-<role> (Microsoft Entra ID): the same application permissions as the old identity (application permission) @ the tenant -- The same rights on the new identity before anything switches. Undo: DELETE the assignment on the new identity (the command is in the run record).
+      - grant membership of PIM's own groups (grp-pim-*, members/$ref) the old identity is in (Microsoft Entra ID): member of the same PIM groups @ PIM's groups only -- The SQL admin group and the other PIM groups the role needs. Undo: Remove the member (the command is in the run record).
+      - grant the directory role assignments of the old identity, given to the new one (for the engine: Fabric Administrator for its Power BI reads, and Privileged Authentication Administrator to disable and re-enable admins in role-assignable groups) (Microsoft Entra ID): the same directory role @ the same directory scope -- No regression in the move. Undo: DELETE the directory role assignment (the command is in the run record).
+      - grant owner of PIM's own product app registrations (owners/$ref) -- the UPDATER role only, the identity that owns them (Microsoft Entra ID): owner of the same PIM registrations @ PIM's product registrations only -- The updater proves and keeps its app-registration ownership as its new identity. Undo: Remove the owner (the command is in the run record).
+      - grant the sign-in front's federated credential (federatedIdentityCredentials) on the PIM Manager registration, for the new web identity -- the WEB role only (Microsoft Entra ID): a federated credential trusting the new identity @ the PIM Manager registration -- The sign-in front signs in as the web identity, with no secret. Undo: DELETE the credential (the command is in the run record).
+      - grant every Azure role assignment held directly by the old identity (Key Vault RBAC -- Key Vault Secrets User only at a vault or a secret in it, and the updater's Key Vault Secrets Officer only at a vault --, AcrPull, Storage Blob Data Contributor for the as-built report, the resource group, the tenant root with -SupportHasRootAccess) (Azure): the same Azure role @ the same scope -- The same rights on the new identity before anything switches. Undo: DELETE the role assignment (the command is in the run record).
+      - grant the old identity's access policy permissions, given to the new identity (Azure Key Vault): the same key / secret / certificate permissions @ the vaults of the PIM resource group -- Vaults on access policies (not RBAC). Undo: accessPolicies/remove for the new identity (the command is in the run record).
+      - grant the contained database user id-pim-<role>, made by one run of the in-network database job (The PIM database): the role's database roles from the access catalog (for example pim_engine; the updater also db_ddladmin and db_owner of the PIM database only) @ the PIM database -- The new identity signs in to the database with its own user. Undo: The user stays harmless until the switch; remove it with the database job if wanted.
+      - update each app / job of the role: the new identity attached, the registry pull identity, Key Vault secret references and PIM_ManagedIdentityClientId (and every setting equal to the old client id) switched to it (Azure Container Apps) @ the PIM apps and jobs of the role -- The app / job signs in as its own identity. Undo: Set-PimIdentityMoveSwitch with the old identity (the command is in the run record).
+      - update one run of the engine job (and of each job in -StartJobRoles) for the proof (Azure Container Apps) @ the job -- Proves the role works as the new identity before any old right is removed. Undo: Nothing to undo: a normal run.
+      - update the install record (the identity name of the moved role: the docs job and the database job), written by one run of PIM's own database job (inside your network) and read back by it (The PIM database) @ the PIM database -- The updater keeps each job on the identity the install record names; without the new name it would put the old identity back. Nothing old is removed while the record still names the old identity. Undo: Run the database job once with the old identity name (the command is in the run record).
+      - remove ONLY with -RemoveOld, and only after the proof: the old identity's copied rights (application permissions, PIM group memberships, directory roles, Azure role assignments, access policies); a shared user-assigned identity is detached from the app and keeps its rights while anything else uses it; a system-assigned identity stays enabled (Microsoft Entra ID and Azure) @ the old identity -- One identity per role; no right left on the identity that no longer runs the role. Undo: Each removal has its exact re-grant command in the run record.
+    -WhatIf: Without -Apply the script is read-only either way. With -Apply -WhatIf it reads everything, prints the plan and, per role, one line for each step it would take (create, grant, switch, prove, remove) -- nothing is written.
+    Undo: Every run writes a record to -LogDir with each change in order and its exact undo command; a failed run prints them newest first. Nothing old is removed before the proof.
+
 .LINK
-  https://invardia.com/docs/pim/scripts/Move-PimIdentities/
+    https://invardia.com/docs/pim/scripts/Move-PimIdentities/
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -83,9 +109,12 @@ param(
     [string[]]$PimGroupNames = @(),
     [string[]]$StartJobRoles = @('engine'),
     [switch]$NoCleanup,
+    [switch]$RemoveOld,
     [string]$LogDir = '',
-    # framework 12.11c x 4.3 (Invardia 2026-11-08): from a SHARED identity copy only what the role needs; the rest is listed
+    # copy only what the role needs; the rest is listed. A person asks for it (NO-RIGHT-TAKEN-1, 3.1.118)
     [switch]$NeedOnly,
+    # the default: copy everything the old identity holds
+    [switch]$CopyAll,
     # TEST seams (tests\Test-PimIdentityMove.ps1): replace ARM / Graph / the database job / the proof / the wait
     [scriptblock]$Arm,
     [scriptblock]$Graph,
@@ -122,8 +151,19 @@ try {
     Say "  subscription $SubscriptionId  tenant $(if ($tid) { $tid } else { '(not known: root scopes read as / only)' })  root access for the Support app: $(if ($SupportHasRootAccess) { 'yes' } else { 'NO -- root rights are customer steps' })" 'DarkGray'
     if ($Apply -and -not @($Role).Count) { throw '-Apply needs -Role (one role at a time is the agreed way: web, engine, updater, ...)' }
 
+    if ($RemoveOld -and $NoCleanup) { throw '-RemoveOld and -NoCleanup are opposites -- give one of them' }
+    if ($CopyAll -and $NeedOnly) { throw '-CopyAll and -NeedOnly are opposites -- give one of them' }
+    # NO-RIGHT-TAKEN-1 (3.1.118): everything is copied and nothing old is removed, unless the person asks for it
+    if (-not $NeedOnly) { $CopyAll = [switch]$true }
+    if (-not $RemoveOld) { $NoCleanup = [switch]$true }
+    # SEC-108: what each role needs of Microsoft Graph, from the product's own grant sets
+    $mvNeeds = $null
+    # the lists are read always: with everything copied they still say which Graph rights the web app may have
+    try { . (Join-Path $solRoot 'engine\_shared\PIM-UpdaterGraphRoles.ps1'); . (Join-Path $solRoot 'engine\_shared\PIM-RightsList.ps1') } catch { Say "  (the rights list did not load: $($_.Exception.Message))" 'DarkGray' }
+    $mvNeeds = Get-PimIdentityMoveGraphNeeds
+    if ($null -eq $mvNeeds) { Say "  the rights list could not be read: the web app gets no Graph right$(if (-not $CopyAll) { '; the other roles keep all of theirs' })" 'Yellow' }
     $plan = Get-PimIdentityMovePlan -Arm $Arm -Graph $Graph -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $tid `
-                -SupportHasRootAccess:$SupportHasRootAccess -ExtraScopes $ExtraScopes -PimGroupNames $PimGroupNames -NeedOnly:$NeedOnly
+                -SupportHasRootAccess:$SupportHasRootAccess -ExtraScopes $ExtraScopes -PimGroupNames $PimGroupNames -NeedOnly:$NeedOnly -CopyAll:$CopyAll -GraphNeeds $mvNeeds
     $mvEngJob = "$(@(@($plan.roles | Where-Object { $_.role -eq 'engine' })[0].resources | Where-Object { $_ })[0].resource)"
     $mailStep = { param($mvMr) Get-PimIdentityMoveMailStep -Role $mvMr -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $tid -EngineJob $mvEngJob }
     foreach ($mvRp in @($plan.roles)) {

@@ -59,20 +59,24 @@ function Get-PimConfigBackupSettingDenyList {
         # They are changed on their own pages only.
         identity = @('License', 'Licence', 'LicenceState', 'Edition', 'EditionUpgrade', 'InstallId', 'TelemetryInstallId',
                      'ReconcileRemovalMode', 'EnableAutomaticOffboarding', 'GuardReleaseSecondPerson',
-                     'InstallKeyClaimState', 'SchedulerTickJobId', 'DemoMode', 'DemoGuestGroup',   # s98: a restore never flips demo mode
+                     # SECOND-PERSON-OPTIONAL-1: a restore must never switch the second person off; it is changed on its own card only
+                     'SecondPersonApproval', 'SecondPersonApprovalChange', 'ApprovalSelfApprove',
+                     'InstallKeyClaimState', 'InvardiaInstallKeySource', 'SchedulerTickJobId', 'DemoMode', 'DemoGuestGroup',   # s98: a restore never flips demo mode
                      # ENFORCE-SAFE-WAY-1 (3.1.97): the signed-request mode changes only through POST /api/signed-requests/mode (7 clean
                      # days before enforce; leaving enforce is mailed)
                      'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex')
-        state    = @('EnvSuperAdminBinding', 'EnvAdminBinding', 'UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken', 'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
+        state    = @('AccessGrantMigration', 'EnvSuperAdminBinding', 'EnvAdminBinding', 'DepartmentOwnerBinding', 'UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken',
+                     'EngineRightLeftSaid', 'SqlAdminPeopleSaid', 'UpdateWatchdogUnread',   # what was already said or counted: an old copy would silence it
+                     'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
                      'HybridWorkerHeartbeat', 'HybridAdSyncLive', 'HybridAdSyncLiveWatch', 'RecalcSignature', 'RecalcEntitySignatures',
-                     'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'DriftAlertState', 'UplinkState', 'LicenceRequestState',
+                     'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'DriftAlertState', 'DatabaseJobCheck', 'UplinkState', 'LicenceRequestState',
                      'UnmanagedAdmins', 'AzResPolicyMassHold', 'AzResPolicyMassChangeApproval', 'GroupsPolicyMassHold',
                      'GroupsPolicyMassChangeApproval', 'EntraRolePolicyMassHold', 'EntraRolePolicyMassChangeApproval',   # CODE REVIEW 2 (2026-10-13): a restore never brings back a policy hold or approval
                      'RemoveRowAbsentSeen', 'TenantCacheState', 'RingOrder', 'WorkloadPrereqs', 'CutoverState', 'PendingChanges',
-                     'ApprovalRequests', 'GuardTrips', 'AccessReviewCampaigns', 'AccessReviewCycleState', 'AccessReviewReminders',
+                     'ApprovalRequests', 'GuardTrips', 'RunWaits', 'AccessReviewCampaigns', 'AccessReviewCycleState', 'AccessReviewReminders',
                      'AutoExtendDecisions', 'AccessEndState', 'AutoExtendOutlook', 'CompanyReviewCampaigns', 'OwnerReviews', 'RfaRequests',
                      'DiscoveryBaseline', 'DiscoveryRoleBaseline', 'DownlinkIntents', 'DownlinkIntentsApplied', 'DownlinkApplied',
-                     'EngineDesiredCounts', 'AdminOffboardState', 'ConformanceTemplateState', 'AccessPackageBindings',
+                     'EngineDesiredCounts', 'AdminOffboardState', 'AdminSessionsOwed', 'AdminAccountSeen', 'ConformanceTemplateState', 'AccessPackageBindings',
                      'DefenderRoleCreatePending', 'IntakeRequests', 'LifecycleEscalationLog', 'ChangeQueue', 'DesiredState',
                      'DockerBuildRequest', 'SchedulerState', 'SchedulerLease',
                      # PIM 100.119 B1: the guards' own records. An old copy written over the live one would make a consumed or
@@ -620,13 +624,15 @@ function Get-PimConfigBackupAccess {
 function Get-PimConfigBackupSettingRestoreRoute {
     <#
       PURE. How ONE setting is restored. 'direct' = the settings writer (old -> new); 'breakglass' = its own maker/checker
-      request (a second SuperAdmin approves); 'none' = shown, never restored from a backup (a time-boxed incident state, or a
-      name the deny list keeps out).
+      change (its rule decides whether a second SuperAdmin approves); 'none' = shown, never restored from a backup (a time-boxed incident state, or a
+      name the deny list keeps out, or who may use PIM Manager).
     #>
     param([Parameter(Mandatory)][string]$Name)
     if ((Test-PimConfigBackupSettingExcluded -Name $Name).excluded) { return 'none' }
     if ($Name -ieq 'BreakGlassAccounts') { return 'breakglass' }
     if ($Name -ieq 'EmergencyOverride') { return 'none' }
+    # ACCESS-ROLLBACK-1: the old access list. The access table decides; an older copy of the list would read as "removed under an earlier version".
+    if ($Name -ieq 'ManagerAccess') { return 'none' }
     return 'direct'
 }
 
@@ -682,7 +688,8 @@ function Invoke-PimConfigBackupSettingsRestore {
     foreach ($n in @($Names | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() } | Select-Object -Unique)) {
         $route = Get-PimConfigBackupSettingRestoreRoute -Name $n
         if ($route -ne 'direct') {
-            $why = switch ($route) { 'breakglass' { 'the break-glass list is changed by its own request, approved by a second SuperAdmin (Emergency access)' } default { 'this setting is never restored from a backup (a secret, runtime state or a time-boxed emergency override)' } }
+            $why = switch ($route) { 'breakglass' { 'the break-glass list is not restored with the other settings: use its own button, or change it on Emergency access' } default { 'this setting is never restored from a backup (a secret, runtime state or a time-boxed emergency override)' } }
+            if ($n -ieq 'ManagerAccess') { $why = 'who may use PIM Manager is changed in Settings > Manager access & roles' }
             $skipped.Add(@{ name = $n; reason = $why }); continue
         }
         try {

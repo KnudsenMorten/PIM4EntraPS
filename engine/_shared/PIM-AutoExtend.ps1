@@ -582,9 +582,9 @@ function Invoke-PimAutoExtendReportJob {
     }
     $detail = ("autoextend-report: {0} upcoming extension(s) in {1} department(s); {2} mail(s) sent, {3} held (mail off), {4} failed{5}" -f @($items).Count, @($items | Group-Object department).Count, $script:__aeSent, $script:__aeHeld, $script:__aeFailed,
                $(if ($noOwner.Count) { '; NO owner to ask for: ' + (@($noOwner.ToArray() | Sort-Object -Unique) -join ', ') + ' (they are extended)' } else { '' })) + $(if ($noDate.Count) { "; $($noDate.Count) NOT extended: the review that removed them has no readable date" } else { '' })
-    if ($null -ne $adm) { if ($adm.failed -or $adm.held) { $detail += "; the administrators' mail was not sent to everybody: $($adm.reason)" } elseif ($adm.repeat) { $detail += '; the administrators already got this mail' } }
+    if ($null -ne $adm) { if ($adm.failed -or ($adm.held -and $script:__aeFailed)) { $detail += "; the administrators' mail was not sent to everybody: $($adm.reason)" } elseif ($adm.repeat) { $detail += '; the administrators already got this mail' } }
     $res = [pscustomobject]@{ ran = $true; whatIf = [bool]$WhatIf; failed = [bool]($script:__aeFailed -gt 0); detail = $detail; count = @($items).Count }
     # the administrators' mail held back: amber on the Jobs page, never a green run
-    if (-not $res.failed -and $null -ne $adm -and $adm.held) { foreach ($p in @(@('warning', $true), @('warningKind', 'mail-not-sent'), @('warningSummary', 'A mail of this job was held back, so nobody got it.'))) { $res | Add-Member -NotePropertyName $p[0] -NotePropertyValue $p[1] -Force } }
+    if (-not $res.failed -and $null -ne $adm -and $adm.held) { $res = Complete-PimJobMailResult -Job 'autoextend-report' -WarnOnly -Count $adm -Result $res }
     $res
 }

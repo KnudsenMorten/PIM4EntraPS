@@ -17,26 +17,26 @@
     and created / expiry times (default 72 h).
   * ONE open request at a time. A second request while one is open is refused (409); the maker may cancel
     their own.
-  * A DIFFERENT SuperAdmin approves (maker != checker, case-insensitive on the normalised identity) --
-    unless ApprovalSelfApprove is ON, when the maker may approve it too (100.138; see -AllowSelfApprove).
+  * With a second person needed, a DIFFERENT SuperAdmin approves (case-insensitive on the normalised identity);
+    otherwise the maker may approve it too (see -AllowSelfApprove).
     Approve re-reads the stored list: a list that changed since the request was made is refused and the
     request closes as STALE. Otherwise the list is written with a compare-and-set against that snapshot
     (Set-PimBreakGlassAccountList -ExpectedSnapshotHash), read back, and the request closes as APPLIED.
   * Any OTHER SuperAdmin may reject; the maker may cancel. An expired request can never be approved.
 
-  🔒 ALWAYS ON. This gate does NOT consult the 'makerchecker' feature flag or the 'approvalsPreview'
-  governance preview (both default OFF). Those gate OPTIONAL workflows; the break-glass list is the tier-0
-  exemption list itself -- the one setting that switches every other guard off for an account -- and a
-  control that protects it cannot be one a single SuperAdmin can also switch off.
+  SECOND-PERSON-OPTIONAL-1 (owner 2026-12-28, replaces "always on" and PIM 100.138): whether another person must
+  approve is ONE setting, SecondPersonApproval (PIM-SecondPerson.ps1), OFF by default. OFF: the Manager raises the
+  request and approves it for the same SuperAdmin in one save (-AllowSelfApprove), so the snapshot check, the reason,
+  the limits and the audit stay exactly as they are, and every SuperAdmin gets a mail. ON, and whenever the setting
+  cannot be read: another SuperAdmin approves, with no exception for a single administrator. This gate does not
+  consult the 'makerchecker' feature flag or the 'approvalsPreview' governance preview.
 
   WHY A DEDICATED pim.Settings ROW, NOT THE APPROVAL QUEUE (pim.Settings['ApprovalRequests'])
   ------------------------------------------------------------------------------------------
-    1. That queue's endpoints sit behind the approvalsPreview flag (default off); this gate is always on.
+    1. That queue's endpoints sit behind the approvalsPreview flag (default off); this list does not.
     2. Its checker honours $global:PIM_AllowSelfApprove (self-approval for a single-operator lab). This
-       gate follows ONLY the Manager setting ApprovalSelfApprove (PIM 100.138, owner 2026-10-13: "Self-approve
-       covers it"): ON lets the SuperAdmin who raised the request approve it, audited as self-approved; OFF
-       (the default, and whenever the setting cannot be read) keeps the second SuperAdmin. The host-side
-       operator script (tools/setup/Set-PimBreakGlassAccounts.ps1, audited as 'setup') stays as before.
+       list follows ONLY the setting SecondPersonApproval. The host-side operator script
+       (tools/setup/Set-PimBreakGlassAccounts.ps1, audited as 'setup') stays as before.
     3. Its consumers (offboard / revoke / disable / authoring gates, the engine) read the whole queue;
        a record they must learn to ignore is a record one of them will one day act on. A separate row
        is ignored by construction -- the engine never reads it.
@@ -135,7 +135,9 @@ function ConvertTo-PimBreakGlassChangeRecord {
     $r.closedUtc     = ConvertTo-PimBreakGlassChangeUtcText -Value (& $get $Value 'closedUtc')
     $r.closeNote     = "$(& $get $Value 'closeNote')"
     $r.applied       = & $lst (& $get $Value 'applied')
-    $r.selfApproved  = [bool](& $get $Value 'selfApproved')     # PIM 100.138: the maker approved it (ApprovalSelfApprove ON)
+    $r.selfApproved  = [bool](& $get $Value 'selfApproved')     # the maker approved it (no second person was needed)
+    $r.noticeId      = "$(& $get $Value 'noticeId')".Trim()     # the queue entry of the mail to every SuperAdmin about this change
+    $r.noticeNote    = "$(& $get $Value 'noticeNote')".Trim()   # why no mail was queued ('' when one was)
     return $r
 }
 
@@ -190,7 +192,7 @@ function Resolve-PimBreakGlassChangeExpiry {
     $r = ConvertTo-PimBreakGlassChangeRecord -Value $Request
     if ($r.status -eq 'pending' -and -not (Test-PimBreakGlassChangeOpen -Request $r -NowUtc $NowUtc)) {
         $r.status = 'expired'; $r.closedUtc = $NowUtc.ToUniversalTime().ToString('o'); $r.closedBy = ''
-        $r.closeNote = 'expired before a second SuperAdmin approved it'
+        $r.closeNote = 'expired before it was approved'
         return [pscustomobject]@{ request = $r; changed = $true }
     }
     return [pscustomobject]@{ request = $r; changed = $false }
@@ -224,7 +226,7 @@ function Resolve-PimBreakGlassChangeCreate {
     $prev = $null
     if ($ex.request) {
         if (Test-PimBreakGlassChangeOpen -Request $ex.request -NowUtc $NowUtc) {
-            return (& $out $false 'open-request' ("a break-glass change request is already open (raised by {0}, expires {1}) -- a second SuperAdmin must approve or reject it, or its maker cancel it, before another is raised" -f $ex.request.maker, $ex.request.expiresUtc) $ex.request $null)
+            return (& $out $false 'open-request' ("a break-glass change request is already open (raised by {0}, expires {1}) -- it must be approved, rejected or withdrawn before another is raised" -f $ex.request.maker, $ex.request.expiresUtc) $ex.request $null)
         }
         if (Test-PimBreakGlassChangeApplying -Request $ex.request -NowUtc $NowUtc) {
             return (& $out $false 'open-request' ("a break-glass change approved by {0} is being applied right now -- reload and raise a new request against the result" -f $ex.request.checker) $ex.request $null)
@@ -247,7 +249,7 @@ function Resolve-PimBreakGlassChangeCreate {
         createdUtc = $now.ToString('o'); expiresUtc = $now.AddHours($TtlHours).ToString('o')
         checker = ''; decidedUtc = ''; closedBy = ''; closedUtc = ''; closeNote = ''; applied = @()
     }
-    return (& $out $true 'created' ("request raised -- a SECOND SuperAdmin must approve it before it applies (expires {0})" -f $req.expiresUtc) (ConvertTo-PimBreakGlassChangeRecord -Value $req) $prev)
+    return (& $out $true 'created' ("request raised -- it applies when it is approved (expires {0})" -f $req.expiresUtc) (ConvertTo-PimBreakGlassChangeRecord -Value $req) $prev)
 }
 
 function Resolve-PimBreakGlassChangeDecision {
@@ -262,8 +264,8 @@ function Resolve-PimBreakGlassChangeDecision {
       cancel  : the maker only.
       An expired request can never be approved (it closes as 'expired', whatever the decision).
       Role checks are the CALLER's (the Manager's SuperAdmin gate); this decides identity and state.
-      PIM 100.138 (owner 2026-10-13, "Self-approve covers it"): -AllowSelfApprove (the caller passes it ONLY when
-      the setting ApprovalSelfApprove is ON, read fail-closed) lets the MAKER approve their own request; the
+      SECOND-PERSON-OPTIONAL-1: -AllowSelfApprove (the caller passes it ONLY when no second person is needed,
+      PIM-SecondPerson.ps1, read fail-closed) lets the MAKER approve their own request; the
       record then carries selfApproved = $true. It changes nothing else: the maker still cannot REJECT (they
       cancel), and stale / expiry / not-pending are decided exactly as before. Default (switch absent) = today.
     #>
@@ -287,7 +289,7 @@ function Resolve-PimBreakGlassChangeDecision {
     if ($r.status -ne 'pending') { return (& $o $false 'not-pending' ("the request is already {0} -- only a pending request can be decided" -f $r.status) $r) }
     $now = $NowUtc.ToUniversalTime()
     $ex = Resolve-PimBreakGlassChangeExpiry -Request $r -NowUtc $now
-    if ($ex.changed) { return (& $o $false 'expired' 'the request expired before a second SuperAdmin approved it -- raise a new request' $ex.request) }
+    if ($ex.changed) { return (& $o $false 'expired' 'the request expired before it was approved -- raise a new request' $ex.request) }
     $isMaker = ((ConvertTo-PimBreakGlassIdentityKey -Identity $Actor) -eq (ConvertTo-PimBreakGlassIdentityKey -Identity $r.maker))
     $n = [ordered]@{}; foreach ($k in $r.Keys) { $n[$k] = $r[$k] }
     if ($Decision -eq 'cancel') {
@@ -318,12 +320,13 @@ function Resolve-PimBreakGlassChangeDecision {
 
 function Get-PimBreakGlassCheckerCandidates {
     <#
-      PURE. The SuperAdmins OTHER than the maker who could approve: SQL ManagerAccess entries with role
-      SuperAdmin UNION env PIM_SuperAdmins (the two sources Get-PimManagerRole grants SuperAdmin from).
+      PURE. The SuperAdmins OTHER than the maker who could approve: the access model's entries with role SuperAdmin
+      (DATA-PIM-001: the active SuperAdmin grants of pim.AccessGrant -- the ONE source Get-PimManagerRole grants from; the
+      environment lists are gone).
       Empty => the maker is the only SuperAdmin, so nobody can approve in the Manager and the operator
       route (tools/setup/Set-PimBreakGlassAccounts.ps1) is the way.
     #>
-    param([AllowNull()][object]$AccessModel, [string]$EnvSuperAdmins = '', [string]$Maker = '')
+    param([AllowNull()][object]$AccessModel, [string]$Maker = '')
     $ma = $AccessModel
     if ($ma -is [string]) { if ("$ma".Trim()) { try { $ma = "$ma" | ConvertFrom-Json } catch { $ma = $null } } else { $ma = $null } }
     $entries = @()
@@ -333,10 +336,6 @@ function Get-PimBreakGlassCheckerCandidates {
         if ($null -eq $e) { continue }
         if ("$($e.role)".Trim() -ne 'SuperAdmin') { continue }
         $k = ConvertTo-PimBreakGlassIdentityKey -Identity "$($e.identity)"
-        if ($k -and -not $supers.Contains($k)) { $supers.Add($k) }
-    }
-    foreach ($s in @("$EnvSuperAdmins" -split '[,;]+')) {
-        $k = ConvertTo-PimBreakGlassIdentityKey -Identity $s
         if ($k -and -not $supers.Contains($k)) { $supers.Add($k) }
     }
     $mk = ConvertTo-PimBreakGlassIdentityKey -Identity $Maker
@@ -365,6 +364,17 @@ function Save-PimBreakGlassChangeRecord {
     $json = ConvertTo-PimBreakGlassChangeJson -Request $Request
     $n = Set-PimSqlSettingIfUnchanged -ConnectionString $ConnectionString -Name (Get-PimBreakGlassChangeSettingName) -NewValueJson $json -ExpectedValueJson $ExpectedRaw
     return ([int]$n -eq 1)
+}
+
+function Set-PimBreakGlassChangeNotice {
+    <# Notes on the APPLIED request which mail tells the SuperAdmins about it (-NoticeId, a queue entry) or why there is none
+       (-NoticeNote), so the page can say later what became of it. $true = noted; $false = it is no longer the current applied
+       request, or the row moved. THROWS on a store failure. The list itself is never touched. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$RequestId, [string]$NoticeId = '', [string]$NoticeNote = '')
+    $rec = Get-PimBreakGlassChangeRecordRaw -ConnectionString $ConnectionString
+    if ($null -eq $rec.request -or "$($rec.request.id)" -ne "$RequestId" -or "$($rec.request.status)" -ne 'applied') { return $false }
+    $rec.request.noticeId = "$NoticeId".Trim(); $rec.request.noticeNote = "$NoticeNote".Trim()
+    return [bool](Save-PimBreakGlassChangeRecord -ConnectionString $ConnectionString -Request $rec.request -ExpectedRaw $rec.raw)
 }
 
 function Get-PimBreakGlassStoredListState {
@@ -500,6 +510,20 @@ function Invoke-PimBreakGlassChangeApproval {
     }
     $final.status = $code
     if ($code -eq 'applied') { $final.applied = @($readBack) } else { $final.closeNote = $reason }
+    # DATA-PIM-003 (framework DATA-IN-SQL-1 2b): a break-glass account REMOVED from the list weakens a control -> a safety
+    # alert (no second approval is added beyond the maker-checker that already applies). Never fails the approval.
+    if ($code -eq 'applied') {
+        $was = @(@($state.accounts) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+        $now = @(@($readBack) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+        $gone = @($was | Where-Object { $now -notcontains $_ })
+        if ($gone.Count -and (Get-Command Send-PimSafetyAlert -ErrorAction SilentlyContinue)) {
+            try {
+                [void](Send-PimSafetyAlert -Title 'Protection setting changed: break-glass accounts removed' -Event 'setting-change' -Tab 'settings' -DebounceMinutes 0 -SwallowScope 'governed-setting-alert' `
+                    -Detail ("{0} break-glass account(s) were removed from the protected list (requested by {1}, approved by {2}): {3}." -f $gone.Count, "$($final.maker)", "$Checker", ($gone -join ', ')) `
+                    -Headline 'A break-glass account is no longer protected by PIM Manager.' -Action 'Check that the change was intended. It is in the audit trail.')
+            } catch { Write-Warning "[break-glass] the removal alert could not be sent: $($_.Exception.Message)" }
+        }
+    }
     $saved = Save-PimBreakGlassChangeRecord -ConnectionString $ConnectionString -Request $final -ExpectedRaw $claimJson
     if (-not $saved -and $code -eq 'applied') { $reason += ' (the request record could not be closed -- it still reads as approved)' }
     return (& $mk ($code -eq 'applied') $code $reason $final $readBack)

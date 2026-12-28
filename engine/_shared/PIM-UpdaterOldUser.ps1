@@ -121,7 +121,9 @@ function Invoke-PimUpdaterOldUserStep {
       Returns { state = none | refused | not-proven | failed | kept | removed; ownerRemoved; userDropped; owners; others; lines }.
     #>
     param([Parameter(Mandatory)][scriptblock]$Sql, [AllowEmptyString()][string]$UpdaterAppId = '', [AllowEmptyString()][string]$OldJob = '', [AllowEmptyString()][string]$SupportAppId = '',
-          [string]$OldName = (Get-PimUpdaterOldUserName), [bool]$SupportGrantOpen = $false, [AllowNull()][scriptblock]$Audit = $null)
+          [string]$OldName = (Get-PimUpdaterOldUserName), [bool]$SupportGrantOpen = $false, [AllowNull()][scriptblock]$Audit = $null,
+          # NO-RIGHT-TAKEN-1 (3.1.118): without it nothing is taken away and no user is dropped; the owners are still reported
+          [switch]$TakeBack)
     $o = [ordered]@{ state = 'none'; ownerRemoved = $false; userDropped = $false; owners = @(); others = @(); lines = @() }
     $lines = New-Object System.Collections.Generic.List[string]
     $readRows = { param([string]$Text) $raw = "$(& $Sql $Text)".Trim(); if ($raw) { $raw | ConvertFrom-Json | ForEach-Object { $_ } } }
@@ -136,6 +138,9 @@ function Invoke-PimUpdaterOldUserStep {
         if ($plan.action -ne 'remove') {
             $o.state = $plan.action
             $lines.Add("old updater user: nothing changed -- $($plan.reason)")
+        } elseif (-not $TakeBack) {
+            $o.state = 'kept'
+            $lines.Add("old updater user: $OldName is not used any more ($($plan.reason)) and is left as it is -- PIM takes no right away by itself")
         } elseif ("$(& $Sql (Get-PimUpdaterRevokeRightProofSql -UserName $plan.updaterUser))".Trim() -ne '1') {
             # the updater's own right comes first: while it is not read back, nothing is taken from anyone
             $o.state = 'not-proven'

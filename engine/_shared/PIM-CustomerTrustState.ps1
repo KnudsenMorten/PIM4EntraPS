@@ -23,6 +23,7 @@
 #>
 #Requires -Version 5.1
 Set-StrictMode -Off
+if (-not (Get-Command Get-PimUplinkSwitchText -ErrorAction SilentlyContinue)) { $__ctGov = Join-Path $PSScriptRoot 'PIM-GovernedSettings.ps1'; if (Test-Path -LiteralPath $__ctGov) { . $__ctGov } }   # DATA-PIM-011: the report switches live in pim.Setting (this form, so the support-script build leaves it out)
 . (Join-Path $PSScriptRoot 'PIM-MailCount.ps1')   # MAIL-COUNT-TRUE-1 (a plain line, so the support-script build inlines it; pure, harmless twice)
 
 function Get-PimCustomerTrustStateSettingName { <# PURE. LITERAL. The pim.Settings row of the recorded fact. #> return 'CustomerTrustState' }
@@ -55,7 +56,7 @@ function Test-PimUplinkTrustLayerOn {
       PURE. THE ONE SWITCH of the heartbeat field TrustLayer. ON by default (Invardia's uplink accepts it since back office
       1.0.1726, 2026-12-09); PIM_UPLINK_TRUSTLAYER = 0 / false / off / no switches it off.
     #>
-    param([AllowNull()][string]$Value = $env:PIM_UPLINK_TRUSTLAYER)
+    param([AllowNull()][string]$Value = (Get-PimUplinkSwitchText -Name 'TRUSTLAYER'))
     return -not [bool]("$Value".Trim() -match '^(?i)(0|false|off|no)$')
 }
 
@@ -303,8 +304,8 @@ function Get-PimCustomerTrustAlertText {
         return (& $done 'PIM Manager could not read the customer CA certificate' $problem 'If this warning stays, ask Invardia support to check that PIM Manager may read the certificate.' '')
     }
     if ("$($Fire.kind)" -eq 'removed-outside') {
-        $problem = "The customer CA certificate was deleted outside setup; PIM took it off and removed PIM's read right to it so the jobs start ($(@($Fire.names) -join ', '))."
-        return (& $done 'The customer CA certificate in PIM Manager was deleted outside setup' $problem 'Ask Invardia support to set it up again.' '')
+        $problem = "Your own CA certificate was deleted outside PIM Manager's setup. PIM no longer uses it, so your jobs can start ($(@($Fire.names) -join ', ')). PIM does not remove its read access to the certificate."
+        return (& $done 'The customer CA certificate in PIM Manager was deleted outside setup' $problem 'To use a certificate again, ask Invardia support to set it up with you.' '')
     }
     if ("$($Fire.kind)" -eq 'invalid') {
         $problem = "$([int]$Fire.count) part(s) of the CA certificate file stored for your firewall cannot be used by PIM Manager."
@@ -411,8 +412,8 @@ function ConvertTo-PimCustomerTrustView {
     if ($cs.ContainsKey('not-mounted')) { $al += [ordered]@{ thumbprint = ''; subject = 'Set but not mounted'; notAfter = ''; threshold = -1; firedUtc = $cs['not-mounted'].firedUtc; text = "Not on: $($cs['not-mounted'].detail)" } }
     if ($cs.ContainsKey('invalid')) { $al += [ordered]@{ thumbprint = ''; subject = 'Set but unreadable'; notAfter = ''; threshold = -1; firedUtc = $cs['invalid'].firedUtc; text = "$($cs['invalid'].detail) part(s) of the stored file cannot be used" } }
     if ($f.Contains('unreadable')) { $al += [ordered]@{ thumbprint = ''; subject = 'Set but not read'; notAfter = ''; threshold = -1; firedUtc = $f.readUtc; text = "The update check could not read the certificate this time ($($f.unreadableReason)). Nothing was changed." } }
-    if ($f.Contains('removedOutside')) { $al += [ordered]@{ thumbprint = ''; subject = 'Deleted outside setup'; notAfter = ''; threshold = -1; firedUtc = $f.readUtc; text = "The certificate was deleted outside setup. PIM took it off and removed PIM's read right to it so the jobs start ($(@($f.removedNames) -join ', ')). Ask Invardia support to set it up again." } }
-    $note = if ($f.Contains('removedOutside')) { 'Deleted outside setup: PIM took it off and removed its read right so the jobs start.' } elseif ($f.Contains('unreadable')) { 'Set, but not read this time: nothing was changed.' } elseif (-not $f.enabled) { 'Off: no customer CA certificate is set.' } elseif (@($f.notMounted).Count) { 'Set, but not mounted on every app and job.' } else { 'On.' }
+    if ($f.Contains('removedOutside')) { $al += [ordered]@{ thumbprint = ''; subject = 'Deleted outside setup'; notAfter = ''; threshold = -1; firedUtc = $f.readUtc; text = "The certificate was deleted outside PIM Manager's setup. PIM no longer uses it ($(@($f.removedNames) -join ', ')). PIM does not remove its read access to it. To use a certificate again, ask Invardia support to set it up with you." } }
+    $note = if ($f.Contains('removedOutside')) { 'Deleted outside setup: PIM no longer uses it. PIM does not remove its read access.' } elseif ($f.Contains('unreadable')) { 'Set, but not read this time: nothing was changed.' } elseif (-not $f.enabled) { 'Off: no customer CA certificate is set.' } elseif (@($f.notMounted).Count) { 'Set, but not mounted on every app and job.' } else { 'On.' }
     return [ordered]@{ ok = $true; known = $true; set = [bool]$f.enabled; readUtc = $f.readUtc; certs = [object[]]@($certs); notMounted = [string[]]@($f.notMounted)
                        invalidBlocks = [int]$f.invalidBlocks; alerts = [object[]]@($al); note = $note; how = $how }
 }

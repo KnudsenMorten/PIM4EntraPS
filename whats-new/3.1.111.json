@@ -1,0 +1,25 @@
+{
+  "version": "3.1.111",
+  "date": "2026-12-24",
+  "type": "fix-only",
+  "summary": "PIM Manager tells you when some queued actions were not committed, and says clearly when it could not check your licence because of a fault in the program.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Commit all says what was left out",
+      "text": "When you commit configuration changes and queued actions together, PIM Manager now says how many queued actions were not committed. The message is red instead of green, so you know to look in the queue."
+    },
+    {
+      "title": "A licence fault is shown as a fault",
+      "text": "If a part of PIM Manager does not load and your licence cannot be checked, the pages now say it is a fault and what to do. They no longer call your installation Community because of it."
+    },
+    {
+      "title": "Database rights",
+      "text": "The rights of the database roles are checked more strictly."
+    },
+    {
+      "title": "Repeated requests",
+      "text": "A repeated request to Microsoft now always carries its original content."
+    }
+  ]
+}

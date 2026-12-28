@@ -112,6 +112,7 @@ Assert-PimRuntimeIdentity -Role engine -OwnIdentityGiven:([bool]("$ClientId".Tri
 . "$shared\PIM-QueueActions.ps1"      # Invoke-PimQueueActionDrain (the ACTION half of queue-apply)
 . "$shared\PIM-SqlStore.ps1"          # SQL store (signature read for the change-detector)
 . "$shared\PIM-AuditEvent.ps1"        # REQ 100.42 / BUG: Write-PimAuditEvent, the engine's audit writer -- it lived only in the deleted PIM-Functions.psm1, which this entry point never loaded, so every guarded engine audit call (account.create, tap.create, approval.*, license.blocked, rfa.*) was a silent no-op
+$global:PIM_AuditRequired = $true    # AUDIT-1: a real run makes no change whose audit row cannot be written (Assert-PimAuditBeforeWrite)
 . "$shared\PIM-Cutover.ps1"           # Invoke-PimSqlChangeDetector (on-demand recalc on SQL change)
 . "$shared\PIM-Approvals.ps1"         # escalation logic
 . "$shared\PIM-DelegationDepth.ps1"   # two-approval split + reachability + self-deleg
@@ -201,6 +202,10 @@ if (Test-Path -LiteralPath "$shared\..\coverage\PIM-Coverage.ps1") { . "$shared\
 # AZ-PIM-ONLY-1: job 'azure-pim-only' -- Microsoft's PIM-only mode per defined subscription, read only (every edition). The engine's
 # rights step (95.2k) is loaded for its READ functions only (Read-PimEngineAzureHeld + the plan); nothing here grants anything.
 . "$shared\PIM-AzurePimOnlyMode.ps1"
+# DB-JOB-ALERT-1: job 'database-job-check' (every edition). The other two are loaded for a name and an id reader only.
+. "$shared\PIM-DbJobWatch.ps1"
+if (-not (Get-Command Get-PimDbInitJobName -ErrorAction SilentlyContinue)) { . "$shared\PIM-DbInitJob.ps1" }
+if (-not (Get-Command ConvertFrom-PimSqlSidToGuid -ErrorAction SilentlyContinue)) { . "$shared\PIM-ReviewOwnPrincipals.ps1" }
 if (Test-Path -LiteralPath "$shared\PIM-EngineAzureAccess.ps1") { . "$shared\PIM-EngineAzureAccess.ps1" }
 # §79.2: job 'pending-check' -- staged changes (the shared store, §79.13) and queued actions nobody committed.
 . "$shared\PIM-SharedPending.ps1"
@@ -216,8 +221,6 @@ if (Test-Path -LiteralPath "$shared\PIM-EngineAzureAccess.ps1") { . "$shared\PIM
 . "$shared\PIM-SupportJit.ps1"
 # PIM 100.10 (framework 8.7 UPLINK-SETUP): the setup report + the control list (one source with Home) + the ring resolver.
 . "$shared\PIM-UplinkSetup.ps1"
-# Framework 12.1 Phase C: the 15-minute expedite check the tick calls (inert while Invardia has no such route).
-. "$shared\PIM-UpdateExpedite.ps1"
 # §95.4: job 'install-key' -- claim the Invardia install key (OFF unless 'updates.invardia'); the uplink + Pro updates use it.
 . "$shared\PIM-InvardiaUpdate.ps1"
 # PIM 100.75: the scenario profile (Get-PimActiveScenario -- the MSP role) at FILE scope. It was loaded only INSIDE a few
@@ -243,6 +246,9 @@ if (Test-Path -LiteralPath "$shared\..\consultant-lifecycle\PIM-CompanyReviewJob
 . "$shared\PIM-ApprovalGate.ps1"
 # §79.7: job 'owner-review' -- department owners confirm (Keep / Extend / Remove) their people on My people.
 . "$shared\PIM-OwnerPortal.ps1"
+# review round 1: the access review job binds every reviewer to their Entra object id (the lookup rule + the campaign binding)
+. "$shared\PIM-EnvSuperAdminBind.ps1"
+. "$shared\PIM-DeptOwnerBind.ps1"
 # §83: auto-extend governance (lead time, review Keep, owner Deny, default ON) + the monthly 'autoextend-report'.
 . "$shared\PIM-AutoExtend.ps1"
 # MGMT-REPORT (Pro): the monthly management report -- the .pptx writer (no module, no Office) and the report model.
@@ -324,6 +330,14 @@ if ($_schedSqlConfigured) {
         }
         if (-not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) {
             function Set-PimSetting { param([Parameter(Mandatory)][string]$Name, [object]$Value) Set-PimSqlSetting -ConnectionString $global:PIM_SqlConnectionString -Name $Name -Value $Value }
+        }
+        # R2-03 (review round 1): the compare-and-swap half -- the approval queue (Update-PimApprovalRequestStore) writes
+        # through these, so a job's offboard request and the Manager's decision never overwrite each other.
+        if (-not (Get-Command Get-PimSettingRaw -ErrorAction SilentlyContinue)) {
+            function Get-PimSettingRaw { param([Parameter(Mandatory)][string]$Name) Get-PimSqlSettingRaw -ConnectionString $global:PIM_SqlConnectionString -Name $Name }
+        }
+        if (-not (Get-Command Set-PimSettingIfUnchanged -ErrorAction SilentlyContinue)) {
+            function Set-PimSettingIfUnchanged { param([Parameter(Mandatory)][string]$Name, [string]$NewValueJson, [string]$ExpectedValueJson) [int](Set-PimSqlSettingIfUnchanged -ConnectionString $global:PIM_SqlConnectionString -Name $Name -NewValueJson $NewValueJson -ExpectedValueJson $ExpectedValueJson) }
         }
         Write-PimStartupLine -Message "[scheduler] SQL store wired -> $($global:PIM_SqlServer)/$($global:PIM_SqlDatabase) (state + lease persist in pim.Settings)" -ForegroundColor Cyan
         # BUG-45: PROVE the store opens. "Wired" only means a connection string was built -- the
@@ -421,6 +435,32 @@ Register-PimJobHandler -Type 'azure-pim-only' -Handler {
     Invoke-PimAzPimOnlyJob -Job $job -NowUtc $now -WhatIf:$whatIf -ReadRows $readRows -Arm $arm -ReadHeld $readHeld -ReadStored $readStored -WriteStored $writeStored
 }
 Write-PimStartupLine -Message "[scheduler] PIM-only mode read wired (pim.Settings/AzurePimOnlyMode; read only, daily)" -ForegroundColor Cyan
+# DB-JOB-ALERT-1: the REAL 'database-job-check' handler. Its Azure reader can only GET, as the engine itself.
+Register-PimJobHandler -Type 'database-job-check' -Handler {
+    param($job, $now, $whatIf)
+    $setting = Get-PimDbJobWatchSettingName
+    $cs = "$($global:PIM_SqlConnectionString)".Trim()
+    $sql = [bool]($cs -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue))
+    $readStored = if ($sql) { { Get-PimSqlSetting -ConnectionString $global:PIM_SqlConnectionString -Name $setting } } else { { Get-PimSetting -Name $setting } }
+    $writeStored = if ($sql) { { param($v) Set-PimSqlSetting -ConnectionString $global:PIM_SqlConnectionString -Name $setting -ValueJson (ConvertTo-Json -InputObject $v -Depth 8 -Compress) } } else { { param($v) Set-PimSetting -Name $setting -Value $v } }
+    $jobId = "$($env:PIM_TickJobId)".Trim()
+    if (-not $jobId) { try { $jobId = "$(Get-PimSetting -Name 'SchedulerTickJobId')".Trim().Trim('"') } catch { $jobId = '' } }
+    $support = if ($sql -and (Get-Command ConvertFrom-PimSqlSidToGuid -ErrorAction SilentlyContinue)) {
+        { ConvertFrom-PimSqlSidToGuid (Invoke-PimSqlScalar -ConnectionString $global:PIM_SqlConnectionString -Sql "SELECT TOP 1 sid FROM sys.database_principals WHERE name = N'invardia-support' AND type IN ('E','X')") }
+    } else { $null }
+    $supers = if ($sql) { { @(Invoke-PimSqlQuery -ConnectionString $global:PIM_SqlConnectionString -Sql "SELECT TOP 500 PrincipalObjectId FROM pim.AccessGrant WHERE Scope = N'manager' AND Role = N'SuperAdmin' AND ValidFrom <= SYSUTCDATETIME() AND (ValidTo IS NULL OR ValidTo > SYSUTCDATETIME())") | ForEach-Object { "$($_.PrincipalObjectId)" } } } else { $null }
+    $send = {
+        param($m)
+        $am = Get-PimAlertMailArgs -Command 'Send-PimJobAlertViaNotify' -Who 'Customer' -Status 'Warning' -Problem $m.Detail -Todo (Get-PimDbJobWatchTodo) -Findings $m.Findings
+        Send-PimJobAlertCounted -Alert (@{ Event = (Get-PimDbJobWatchAlertEvent); Title = $m.Title; Detail = $m.Detail; Headline = $m.Detail; Action = (Get-PimDbJobWatchTodo); LinkTab = 'home'; DebounceMinutes = 0 } + $am)
+    }
+    Invoke-PimDbJobWatchJob -Job $job -NowUtc $now -WhatIf:$whatIf -JobId $jobId -Arm { param($p) Invoke-PimArm -Method 'GET' -Path $p -All } `
+        -DatabaseJobName (Get-PimDbInitJobName -ManagerApp (Get-PimInstallName -Role web) -Record (Get-PimInstallNamesRecord)) `
+        -UpdaterJobNames @(@((Get-PimInstallName -Role updater), (Get-PimInstallNameNewDefaults)['updater'], (Get-PimInstallNameDefaults)['updater']) | Select-Object -Unique) `
+        -ImageJobName (Get-PimIuDefaultJobName) -ManagerApp (Get-PimInstallName -Role web) -SuperAdminIds $supers `
+        -SupportAppId $support -ReadStored $readStored -WriteStored $writeStored -SendAlert $send
+}
+Write-PimStartupLine -Message "[scheduler] database setup job check wired (pim.Settings/DatabaseJobCheck; read only, every 15 minutes)" -ForegroundColor Cyan
 # CUSTOMER-TRUST-LAYER-1: the REAL 'trust-check' handler -- warnings at 30 / 14 / 7 days and at expiry, once each; never a write to Azure.
 Register-PimJobHandler -Type 'trust-check' -Handler {
     param($job, $now, $whatIf)
@@ -573,7 +613,7 @@ if (Get-Command Invoke-PimRfaSyncJob -ErrorAction SilentlyContinue) {
     Register-PimJobHandler -Type 'rfa-sync' -Handler {
         param($job, $now, $whatIf)
         # RFA-API-TOKENS-1: -RoleGraph = the engine's own Graph client, so the app role Requests.Submit follows the allow-list
-        $r = Invoke-PimRfaSyncJob -Job $job -NowUtc $now -WhatIf:$whatIf -RoleGraph { param($m, $p, $b) if ($null -ne $b) { Invoke-PimGraph -Method $m -Path $p -Body $b } else { Invoke-PimGraph -Method $m -Path $p } }
+        $r = Invoke-PimRfaSyncJob -Job $job -NowUtc $now -WhatIf:$whatIf -RoleGraph { param($m, $p, $b) if ($null -ne $b) { Invoke-PimGraph -Method $m -Path $p -Body $b } else { Invoke-PimGraph -Method $m -Path $p } } -TokenClockUtc ([datetime]::UtcNow)
         if ($r.failed) { throw "[rfa-sync] $($r.detail)" }
         $r
     }
@@ -659,7 +699,7 @@ $engineHandler = {
     $outcome = $null
     if ($bad.Count -and (Get-Command Get-PimEngineRunOutcome -ErrorAction SilentlyContinue)) { $outcome = Get-PimEngineRunOutcome -Results @($res) }
     if ($outcome -and $outcome.outcome -eq 'held') {
-        $sumH = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
+        $sumH = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
         return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ held=$true; heldCount=[int]$outcome.heldCount; holds=@($outcome.holds)
             detail=("engine $mode [$scope] " + ($sumH -join ' ') + " -- NEEDS APPROVAL: " + $outcome.detail) })
     }
@@ -670,12 +710,14 @@ $engineHandler = {
     # itself -- and an alert that cries wolf is how the next REAL failure goes unread. A run whose
     # only failures are transient + retryable (and have not outlived their cause) is reported OK,
     # saying how many items are waiting and why.
-    if ($bad.Count -and (Get-Command Test-PimEngineFailuresAreAllTransient -ErrorAction SilentlyContinue)) {
+    # ADMINS-GO-ON-1: a scope that was not checked in full is never "only waiting" and never "only a row to correct", whatever its items say.
+    $__notChk = @($bad | Where-Object { $_.PSObject.Properties['notChecked'] -and $_.notChecked })
+    if ($bad.Count -and -not $__notChk.Count -and (Get-Command Test-PimEngineFailuresAreAllTransient -ErrorAction SilentlyContinue)) {
         $__failedScopes = @($bad | Where-Object { [int]$_.errors -gt 0 })
-        $__allItems = @($__failedScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) } })
+        $__allItems = @(Set-PimPersonNotFoundWait -NowUtc $now -Failures @($__failedScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) } }))   # PERSON-NOT-FOUND-1: waits in its first hour
         $__unboundAny = @($bad | Where-Object { "$($_.detail)" -match 'no provider for scope' }).Count
         if (-not $__unboundAny -and $__allItems.Count -and (Test-PimEngineFailuresAreAllTransient -Failures $__allItems -NowUtc $now)) {
-            $sumW = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
+            $sumW = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
             $waitTxt = if (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue) { Format-PimFailureSummary -Failures $__allItems } else { "$($__allItems.Count) item(s) waiting" }
             return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ waiting=[int]$__allItems.Count
                 detail=("engine $mode [$scope] " + ($sumW -join ' ') + ' -- ' + $waitTxt) })
@@ -688,17 +730,17 @@ $engineHandler = {
     # row, never a Remove) -- besides items that are only waiting -- is a WARNING run that names the rows and says what the
     # admin does. Anything else (an uncatalogued item, a product fault, a failed removal, a hold, an unbound scope, a scope
     # error the run did not itemise) stays FAILED below.
-    if ($bad.Count -and (Get-Command Test-PimEngineFailureIsRowData -ErrorAction SilentlyContinue) -and (Get-Command Format-PimRowDataWarning -ErrorAction SilentlyContinue)) {
+    if ($bad.Count -and -not $__notChk.Count -and (Get-Command Test-PimEngineFailureIsRowData -ErrorAction SilentlyContinue) -and (Get-Command Format-PimRowDataWarning -ErrorAction SilentlyContinue)) {
         $__rdScopes = @($bad | Where-Object { [int]$_.errors -gt 0 })
         $__rdUnbound = @($bad | Where-Object { "$($_.detail)" -match 'no provider for scope' }).Count
         $__rdUnitemised = @($bad | Where-Object { [int]$_.errors -le 0 -or -not $_.PSObject.Properties['failures'] -or @(@($_.failures) | Where-Object { $_ }).Count -lt [int]$_.errors }).Count
-        $__rdItems = @($__rdScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) | Where-Object { $_ } } })
+        $__rdItems = @(Set-PimPersonNotFoundWait -NowUtc $now -Failures @($__rdScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) | Where-Object { $_ } } }))
         $__rdRows = @($__rdItems | Where-Object { Test-PimEngineFailureIsRowData $_ })
         $__rdRest = @($__rdItems | Where-Object { -not (Test-PimEngineFailureIsRowData $_) })
         $__rdHolds = @($__rdItems | Where-Object { Test-PimEngineFailureIsApprovalHold $_ }).Count
         $__rdRestOk = (-not $__rdRest.Count) -or ((Get-Command Test-PimEngineFailuresAreAllTransient -ErrorAction SilentlyContinue) -and (Test-PimEngineFailuresAreAllTransient -Failures $__rdRest -NowUtc $now))
         if (-not $__rdUnbound -and -not $__rdUnitemised -and -not $__rdHolds -and $__rdRows.Count -and $__rdRestOk) {
-            $sumD = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
+            $sumD = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
             $rdTxt = Format-PimRowDataWarning -Failures $__rdRows
             $wtTxt = if ($__rdRest.Count -and (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue)) { ' ' + (Format-PimFailureSummary -Failures $__rdRest) } else { '' }
             return (New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ warning=$true; warningKind='customer-data'; warningSummary=$rdTxt
@@ -710,8 +752,9 @@ $engineHandler = {
     # skipped as "unchanged", and a trigger stays queued (Invoke-PimTickJobRun). A real failure beside it still fails the run below.
     $__srHeld = if (Get-Command Get-PimSignedRunHeld -ErrorAction SilentlyContinue) { [int](Get-PimSignedRunHeld -RunId "$($global:PIM_JobCorrelationId)") } else { 0 }
     if (-not $whatIf -and $__srHeld -gt 0 -and -not $bad.Count) {
-        $sumS = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
-        return [pscustomobject]@{ ran=$true; waiting=$__srHeld; warning=$true; warningKind='sign-in-proof-setting'; whatIf=$false
+        $sumS = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
+        $__cnt = New-PimEngineRunResult -Results @($res) -Fields @{}   # DRIFT-LINE-TRUE-1: the change counts of this run
+        return [pscustomobject]@{ ran=$true; appliedChanges=$__cnt.appliedChanges; changesLeft=$__cnt.changesLeft; waiting=$__srHeld; warning=$true; warningKind='sign-in-proof-setting'; whatIf=$false
             detail=("engine $mode [$scope] " + ($sumS -join ' ') + " -- WARNING: $__srHeld change(s) wait, $(Get-PimSignedModeHeldText). The next run tries again") }
     }
     if ($bad.Count) {
@@ -740,6 +783,7 @@ $engineHandler = {
                            "]. The desired state is NOT deployed for those items.")
             }
         }
+        if ($__notChk.Count) { $parts += (@($__notChk | ForEach-Object { "$($_.detail)" }) -join '; ') }   # named also beside a failed item
         if (-not $parts.Count) { $parts += (@($bad | ForEach-Object { "$($_.detail)" }) -join '; ') }
         # §100.45: how much this run DID apply. A failed run that applied something is a partial apply -- a real failure even
         # when its only errors are throttling (Test-PimRunFailureTransient reads "applied=N").
@@ -748,11 +792,11 @@ $engineHandler = {
         $__admTxt = Get-PimEngineAdminHoldText -Results @($res)   # a failed run stays failed; what it holds is named with it
         throw ("[scheduler] engine job '$($job.name)' FAILED: " + ($parts -join ' | ') + $__appliedTxt + $(if ($__admTxt) { " | HELD: $__admTxt" }))
     }
-    $sum = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)" }
+    $sum = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
     # REQ-U (2.4.378): scope WARNINGS (e.g. "group X has a Workload but its binding provider is turned off", or an area
     # NOT CHECKED) reach the run's summary line -- the Jobs page and the run record -- not only the captured log.
     $warns = @(@($res) | ForEach-Object { $sc = "$($_.scope)"; if ($_.PSObject.Properties['warnings']) { @($_.warnings) | Where-Object { "$_".Trim() } | ForEach-Object { "${sc}: $_" } } })
-    $warns = @($warns | Where-Object { "$_" -notmatch '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY)\]' })   # New-PimEngineRunResult says what the administrator check holds
+    $warns = @($warns | Where-Object { "$_" -notmatch '\[(LAST-GLOBAL-ADMIN|ADMIN-CHECK-RETRY|SETTINGS-NOT-READ)\]' })   # New-PimEngineRunResult says what the administrator check holds and what waits for the settings
     $notChk = @(@($res) | Where-Object { $_.PSObject.Properties['notChecked'] -and $_.notChecked } | ForEach-Object { "$($_.scope) NOT CHECKED ($($_.skippedReason)$($_.error))" })
     $tail = ''
     # PIM 100.93: a policy scope says in plain words what it found -- "12 settings wait for your choice; 0 changes". Information,
@@ -779,7 +823,16 @@ $engineHandler = {
     # DENY-ENDS-ACCESS-1: no time-limited access was given because the decisions could not be read: amber, with the sentence
     $__decWarn = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['decisionsUnreadable'] -and $_.decisionsUnreadable } | ForEach-Object { "$($_.scope)" })
     if ($__decWarn.Count) { $tail += " | the decisions about ended access could not be read: no time-limited access was given in [$($__decWarn -join ', ')] -- the next run tries again" }
-    New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0 -or $__decWarn.Count -gt 0) }
+    # R3-07: a scope NOT CHECKED (the scope gate waited out its 900 s for another run's area, a soft read failure) makes the run
+    # a WARNING -- it used to be recorded green 'completed' with warning false. A feature switched off is not one.
+    $__ncWarn = @(Get-PimNotCheckedWarnScopes -Results @($res))
+    $__urWarn = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['unreadGroups'] -and @($_.unreadGroups).Count })   # NO-LIST-IS-NOT-READ-1, UNREAD-IS-NOT-ABSENT-1: rows wait
+    if ($__urWarn.Count) { $tail += " | rows wait in [$(@($__urWarn | ForEach-Object { "$($_.scope)" }) -join ', ')], because what they name could not be read [ROWS-WAIT]" }
+    $__urDay = [bool]($__rrMode -and -not $whatIf -and $__urWarn.Count -and (Test-PimSettingsUnreadForADay -JobName "$($job.name)" -NowUtc $now -Tag 'ROWS-WAIT'))
+    $__swDay = [bool]($__rrMode -and -not $whatIf -and @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['settingsWait'] -and $_.settingsWait }).Count -and (Test-PimSettingsUnreadForADay -JobName "$($job.name)" -NowUtc $now))
+    $__out = New-PimEngineRunResult -Results @($res) -WhatIf:$whatIf -Fields @{ detail=("engine $mode [$scope] " + ($sum -join ' ') + $tail); warnings=@($warns); notChecked=@($notChk); warning=[bool]($__ledgerWarn.Count -gt 0 -or $__decWarn.Count -gt 0 -or $__ncWarn.Count -gt 0 -or $__urWarn.Count -gt 0) }
+    if ($__swDay -or $__urDay) { throw "[scheduler] $(if ($__swDay) { 'removals' } else { 'rows' }) have waited for a day: $($__out.detail)" }   # the rest of this run is done
+    $__out
 }
 Register-PimJobHandler -Type 'engine-delta' -Handler $engineHandler
 Register-PimJobHandler -Type 'engine-full'  -Handler $engineHandler
@@ -819,7 +872,7 @@ Register-PimJobHandler -Type 'verify-convergence' -Handler {
     param($job,$now,$whatIf)
     $cs = "$($global:PIM_EngineSqlCs)"; if (-not $cs) { $cs = "$($global:PIM_SqlConnectionString)" }
     # State lives beside the scheduler's other state so it survives a scale-to-zero replica.
-    $cache = @{}; $seen = @{}
+    $cache = @{}; $seen = @{}; $cs0 = $null
     try {
         $cs0 = Get-PimConvergenceState
         $cache = ConvertTo-PimPlainMap $cs0.cache
@@ -899,12 +952,13 @@ Register-PimJobHandler -Type 'verify-convergence' -Handler {
     # 3. Age the findings. New != broken; persistent == broken.
     $verdict = Get-PimConvergenceVerdict -Unconverged @($unconverged.ToArray()) -Previous $seen -NowUtc $now `
                    -Unverifiable @($unverifiable.ToArray())
-    [void](Save-PimConvergenceState -Cache $cache -FirstSeen $verdict.state)
+    if ($cs0 -and $cs0.PSObject.Properties['unread'] -and $cs0.unread) { Write-Warning '[verify] ConvergenceState could not be read -- nothing is written back; the next run goes on from what is stored.' }
+    else { [void](Save-PimConvergenceState -Cache $cache -FirstSeen $verdict.state) }
 
     $detail = "verify scopes checked=$checked cached=$fromCache unconverged=$($verdict.total) (new=$($verdict.new) persistent=$($verdict.persistent))"
     if ($plainFound.Count) { $detail += " plainMembers=$($plainFound.Count) ($(Get-PimPlainMemberText))" }
     if (-not $verdict.ok) {
-        $top = @($verdict.items | Where-Object { [int]$_.ageMinutes -ge 60 } | Select-Object -First 10 |
+        $top = @($verdict.items | Where-Object { [int]$_.ageMinutes -ge (Get-PimConvergenceGraceMinutes) } | Select-Object -First 10 |
                  ForEach-Object { "$($_.key) (unapplied $($_.ageMinutes)m)" })
         # Owner decision 2026-10-11 ~22:00 ("committed but still not in the tenant" = "Immediate failure alert"): PIM 100.72 (5)
         # is REVERSED -- past the grace window the run FAILS again with CONVERGENCE FAILURE, exactly as before 2.4.594, which
@@ -1065,9 +1119,11 @@ function Invoke-PimUpdaterWatchdogIfConfigured {
     $wsub = "$($env:PIM_SubscriptionId)".Trim()
     $wrg  = "$($env:PIM_ResourceGroup)".Trim()
     if (-not $wsub -or -not $wrg) { return }
-    if ("$($env:PIM_UPDATE_WATCHDOG)".Trim() -eq '0') { return }   # explicit opt-out
     if (-not (Get-Command Invoke-PimUpdateWatchdog -ErrorAction SilentlyContinue)) { return }
-    $stale = if ("$($env:PIM_UPDATE_STALE_HOURS)".Trim()) { [double]"$($env:PIM_UPDATE_STALE_HOURS)".Trim() } else { 48 }
+    # DATA-PIM-011: the switch and the hours are governed settings (Settings > Protection settings), never the environment
+    $wdSet = Get-PimUpdaterWatchdogSettings -ConnectionString "$($global:PIM_SqlConnectionString)"
+    if (-not $wdSet.on) { return }   # explicit opt-out
+    $stale = $wdSet.staleHours
     # CR5 step 1 (PIM 100.149): the install record (incl. PIM_UpdateJobName); today's name is the default
     $jn    = if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { Get-PimInstallName -Role updater } elseif ("$($env:PIM_UpdateJobName)".Trim()) { "$($env:PIM_UpdateJobName)".Trim() } else { 'ca-pim-update' }
     try {
@@ -1078,21 +1134,29 @@ function Invoke-PimUpdaterWatchdogIfConfigured {
 
 if ($ContinuousJob) {
     # No lease / no scheduler state: the loop owns exactly one job type, the scheduler instance does not schedule it.
-    # It stops when the installed VERSION changes (the hybrid worker's updater swapped the code), so the task that keeps it
-    # alive restarts it on the new code.
+    # It stops when the installed VERSION changes (the hybrid worker's updater swapped the code) or the worker's start script
+    # was written after this process started, so the task that keeps it alive restarts it on the new code and values.
     $verFile = Join-Path $here '..\..\VERSION'
     $verAtStart = if (Test-Path $verFile) { (Get-Content -LiteralPath $verFile -Raw).Trim() } else { '' }
+    $laneScript = [IO.Path]::GetFullPath((Join-Path $here '..\..\..\..\..\..\bin\Run-PimHybridWorker.ps1'))   # <root>\app\current\SOLUTIONS\PIM4EntraPS\tools\pim-scheduler
+    $laneStart = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
     Write-Host "[scheduler] CONTINUOUS $ContinuousJob (pause ${ContinuousPauseSeconds}s, version $verAtStart)" -ForegroundColor Cyan
     [void](Invoke-PimHybridAdSyncLoop -JobName $ContinuousJob -PauseSeconds $ContinuousPauseSeconds -WhatIf:$WhatIf -StopWhen {
-        $v = if (Test-Path $verFile) { (Get-Content -LiteralPath $verFile -Raw).Trim() } else { '' }
-        if ($v -ne $verAtStart) { "the installed version changed ($verAtStart -> $v)" } })
+        Get-PimHybridLaneStopReason -VersionFile $verFile -VersionAtStart $verAtStart -StartScript $laneScript -ProcessStartUtc $laneStart })
     return
+}
+# SEC-97: a token a caller sent with a request to the access API waits at most 10 minutes for the engine. Old ones are removed at every
+# start of the engine itself -- before the update hold below and before the jobs, one of which may keep rfa-sync waiting. Never throws.
+$_mainInstance = (-not "$Instance".Trim() -and -not "$($env:PIM_SCHED_INSTANCE)".Trim())   # the engine itself, not a hybrid worker instance
+if (-not $WhatIf -and $_mainInstance -and (Get-Command Invoke-PimRfaTokenCleanupAtStart -ErrorAction SilentlyContinue)) {
+    $_rtc = Invoke-PimRfaTokenCleanupAtStart -ClockUtc ([datetime]::UtcNow)
+    if ($_rtc.failed -or $_rtc.detail -match '^[1-9]') { Write-Host "  [rfa] $($_rtc.detail)" -ForegroundColor $(if ($_rtc.failed) { 'Yellow' } else { 'DarkGray' }) }
 }
 if ($Once) {
     # SCHEMA-QUIESCE-818 (framework 8.18): while the updater waits to change the database (pim.Settings UpdateSchemaHold, set by
     # ca-pim-update, expires by itself), the MAIN tick starts no run on top -- one line, exit 0; the update goes first. A hybrid
     # worker instance is not held (it is not one of the install's jobs). An unreadable hold = the tick runs as always.
-    if (-not "$Instance".Trim() -and -not "$($env:PIM_SCHED_INSTANCE)".Trim() -and "$($global:PIM_SqlConnectionString)".Trim()) {
+    if ($_mainInstance -and "$($global:PIM_SqlConnectionString)".Trim()) {
         $_hold = $null
         try { $_hold = Test-PimSchemaHoldActive -Record (Get-PimSqlSetting -ConnectionString $global:PIM_SqlConnectionString -Name (Get-PimSchemaHoldSettingName)) } catch { $_hold = $null }
         if ($_hold -and $_hold.active) { Write-Host "[scheduler] $($_hold.line)" -ForegroundColor Yellow; [void](Save-PimLogOnceState); return }
@@ -1122,6 +1186,8 @@ if ($Once) {
     # prints the first time, on change and once a day (Write-PimTickResultLine).
     @(Invoke-PimSchedulerTick -WhatIf:$WhatIf -LeaseTtlMinutes $ttl) | ForEach-Object { Write-PimTickResultLine -Result $_ -Format '  {0,-20} {1}' }
     if (-not $WhatIf) { Invoke-PimUpdaterWatchdogIfConfigured }
+    # DATA-PIM-011: a mail not sent because the settings could not be read, still waiting to be reported -> the last try of this run
+    if (-not $WhatIf -and $global:PIM_MailUnsentPending -is [hashtable] -and $global:PIM_MailUnsentPending.Count -and (Get-Command Save-PimMailNotSentReport -ErrorAction SilentlyContinue)) { [void](Save-PimMailNotSentReport) }
     [void](Save-PimLogOnceState)
     return
 }

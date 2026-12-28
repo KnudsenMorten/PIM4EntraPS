@@ -94,6 +94,15 @@ $script:PimProSingleTenantFeatures = @('AccessReviews', 'ApiApplications', 'ApiR
     'Revoke', 'Rfa', 'TierReport', 'WorkloadConnectors')
 
 $script:PimLicenseCache = $null
+# UNREAD-IS-NOT-NONE-1: the last licence this process READ and verified as in force ({ licence; tenant; utc }), used only while the
+# store cannot be read. In memory only. $script:PimLicenseUnreadUtc = when the last read failed; the waits (ms) are between the reads
+# a process without an earlier state makes.
+$script:PimLicenseLastGood = $null
+$script:PimLicenseUnreadUtc = $null
+$script:PimLicenseReadWaitsMs = @(500, 1000)
+$script:PimLicenseReadSlowMs = 2000                                 # a failed read that took longer than this is not repeated
+$script:PimLicenseClock = { [Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency }   # milliseconds
+$script:PimLicenseUnreadKeepSeconds = 60
 $script:PimLicenseWarned = @{}
 # Framework LICENCE-PRODUCT-SIGNED: PIM's licence code in Invardia's catalogue (case-sensitive), and whether a licence
 # WITHOUT a signed `product` is refused. $false during the transition; set to $true in the release after Invardia
@@ -245,10 +254,15 @@ Function Set-PimLicense {
     # BUG-277: was this environment Community until now? Then record the conversion. The ring gate and the Licence page read
     # this marker until the updater is moved to Invardia's Pro channel (UPGRADE-TO-PRO-PATH-1: the install again with
     # -Edition Pro, or Deploy-PimUpdateJob.ps1 -UpdateSource Invardia -- Get-PimEditionUpgradeState names the command).
+    # The held licence is read with the same trusted signer as the new one (the test seam), so the check below sees it.
     $wasPro = $false
-    try { $prev = Get-PimLicense -Refresh; $wasPro = [bool](Test-PimLicenseIsProForTenant -License $prev -TenantId $TenantId).pro } catch { $wasPro = $false }
+    try { $prev = if ($PublicCertB64) { Get-PimLicense -Refresh -PublicCertB64 $PublicCertB64 } else { Get-PimLicense -Refresh }; $wasPro = [bool](Test-PimLicenseIsProForTenant -License $prev -TenantId $TenantId).pro } catch { $wasPro = $false }
+    # Review round 1: a licence that is not in force today (expired, or not started yet) never replaces one that makes this
+    # environment Pro now -- storing it would switch every Pro feature off until its start date (or for good). It is still
+    # stored where nothing in force is held (the issued document, its status shown in words).
+    if ($wasPro -and "$($chk.Status)" -notin @('Valid', 'Grace')) { throw "licence NOT stored: it is $($chk.Status) ($($chk.Reason)), and the licence held now is in force -- it would switch Pro off" }
     & $__setLic 'License' $LicenseText
-    $script:PimLicenseCache = $null
+    $script:PimLicenseCache = $null; $script:PimLicenseLastGood = $null
     if (-not $wasPro) {
         try {
             & $__setLic 'EditionUpgrade' ([pscustomobject][ordered]@{ fromEdition = 'community'; toEdition = 'pro'; licensedUtc = [datetime]::UtcNow.ToString('o'); customer = "$($chk.Customer)"; licenseId = "$($chk.LicenseId)" }) | Out-Null
@@ -306,6 +320,42 @@ Function Get-PimEditionUpgradeState {
         command = $cmd }
 }
 
+Function Set-PimLicenseDateStatus {
+    <# Status + Reason of a verified licence from its own dates and today's date: NotYetValid | Valid | Grace | Expired. #>
+    param([Parameter(Mandatory)][object]$License, [datetime]$Today = (Get-Date).Date)
+    $l = $License
+    if     ($Today -lt $l.ValidFrom)  { $l.Status = 'NotYetValid'; $l.Reason = "license starts $($l.ValidFrom.ToString('yyyy-MM-dd'))" }
+    elseif ($Today -le $l.ValidTo)    { $l.Status = 'Valid';       $l.Reason = "valid until $($l.ValidTo.ToString('yyyy-MM-dd'))" }
+    elseif ($Today -le $l.GraceUntil) { $l.Status = 'Grace';       $l.Reason = "EXPIRED $($l.ValidTo.ToString('yyyy-MM-dd')) -- grace until $($l.GraceUntil.ToString('yyyy-MM-dd')), renew now" }
+    else                              { $l.Status = 'Expired';     $l.Reason = "expired $($l.ValidTo.ToString('yyyy-MM-dd')) (grace ended $($l.GraceUntil.ToString('yyyy-MM-dd')))" }
+}
+
+Function Get-PimLicenseLastVerified {
+    <#
+      UNREAD-IS-NOT-NONE-1. The licence to go by while the store cannot be read: a copy of the last one this process read and
+      verified, its status worked out again from today's date. $null when there is none, when this process works for another
+      tenant than then (or the tenant is not known), or when the licence and its grace period have ended.
+    #>
+    param([datetime]$Today = (Get-Date).Date)
+    $g = $script:PimLicenseLastGood
+    if (-not $g) { return $null }
+    $tid = Resolve-PimLicenseTenantId -TenantId ''
+    if (-not $tid -or $tid -cne $g.tenant) { return $null }
+    $c = $g.licence.PSObject.Copy()
+    Set-PimLicenseDateStatus -License $c -Today $Today
+    if ($c.Status -notin @('Valid', 'Grace')) { return $null }
+    $c.LastVerifiedUtc = $g.utc
+    $c.Reason = "$($c.Reason)$(Get-PimLicenseLastVerifiedText -License $c)"
+    return $c
+}
+
+Function Get-PimLicenseLastVerifiedText {
+    <# PURE. The words added to a licence status that is the last verified one; '' for a licence that was read just now. #>
+    param([AllowNull()][object]$License)
+    if (-not $License -or -not $License.PSObject.Properties['LastVerifiedUtc'] -or $License.LastVerifiedUtc -isnot [datetime]) { return '' }
+    return " (last verified $($License.LastVerifiedUtc.ToString('yyyy-MM-dd HH:mm')) UTC; the licence cannot be read right now)"
+}
+
 Function Get-PimLicense {
     <#
     .SYNOPSIS
@@ -333,8 +383,10 @@ Function Get-PimLicense {
     # REQ-Y: the hard Pro gates read this cache on hot paths, so it lives 5 minutes -- a licence registered while a
     # long-running process (the Manager, the tick) is up takes effect without a restart. A cache set with no stamp (a
     # test seeding it directly) is honoured as fresh.
+    # UNREAD-IS-NOT-NONE-1: an answer given without a read of the store is kept for one minute only.
     if ($script:PimLicenseCache -and -not $Refresh -and -not $useOverride) {
-        if (-not $script:PimLicenseCacheUtc -or (([datetime]::UtcNow - $script:PimLicenseCacheUtc).TotalMinutes -lt 5)) { return $script:PimLicenseCache }
+        $keepSec = if ($script:PimLicenseUnreadUtc) { $script:PimLicenseUnreadKeepSeconds } else { 300 }
+        if (-not $script:PimLicenseCacheUtc -or (([datetime]::UtcNow - $script:PimLicenseCacheUtc).TotalSeconds -lt $keepSec)) { return $script:PimLicenseCache }
     }
     if (-not $useOverride) { $script:PimLicenseCacheUtc = [datetime]::UtcNow }
 
@@ -362,6 +414,10 @@ Function Get-PimLicense {
         # ('' not checked yet | ok | wrongProduct | noProduct).
         Product      = ''
         ProductCheck = ''
+        # UNREAD-IS-NOT-NONE-1: Unread = the store could not be read and no earlier state is known (never "no licence"; Test-PimLicenceUnread, COMMUNITY-TEXT-1).
+        # LastVerifiedUtc = this is the last verified licence, read then; $null = read just now.
+        Unread          = $false
+        LastVerifiedUtc = $null
     }
 
     # 🔴 IMP-42 (§33.28) -- THE LICENCE LIVES IN SQL, NOT IN A FILE. It used to be found by scanning config/ for
@@ -375,8 +431,27 @@ Function Get-PimLicense {
         if (-not (Test-Path -LiteralPath $Path)) { $result.Reason = "no licence file at '$Path'"; return $result }
         $docText = Get-Content -LiteralPath $Path -Raw -Encoding UTF8; $result.Path = $Path
     } else {
-        $st = Get-PimLicenseFromStore
-        if (-not $st.ok) { $result.Status = 'Invalid'; $result.Reason = "the licence could not be read from the store: $($st.error)"; $script:PimLicenseCache = $result; return $result }
+        $t0 = & $script:PimLicenseClock; $st = Get-PimLicenseFromStore; $slow = ((& $script:PimLicenseClock) - $t0) -gt $script:PimLicenseReadSlowMs
+        if (-not $st.ok) {
+            # UNREAD-IS-NOT-NONE-1: the last verified licence holds while the store cannot be read. Without one the store is read
+            # again a few times (not when that was done within the last minute, and not after a read that took long), and then the answer is "could not be read".
+            $last = if ($useOverride) { $null } else { Get-PimLicenseLastVerified }
+            if (-not $last -and -not ($script:PimLicenseUnreadUtc -and ([datetime]::UtcNow - $script:PimLicenseUnreadUtc).TotalSeconds -lt $script:PimLicenseUnreadKeepSeconds)) {
+                foreach ($ms in @($script:PimLicenseReadWaitsMs)) {
+                    if ($slow) { break }
+                    Start-Sleep -Milliseconds $ms; $t0 = & $script:PimLicenseClock; $st = Get-PimLicenseFromStore; $slow = ((& $script:PimLicenseClock) - $t0) -gt $script:PimLicenseReadSlowMs
+                    if ($st.ok) { break }
+                }
+            }
+            if (-not $st.ok) {
+                if ($last) { $result = $last }
+                else { $result.Status = 'Invalid'; $result.Unread = $true; $result.Reason = "the licence could not be read from the store: $($st.error)" }
+                if (-not $useOverride) { $script:PimLicenseUnreadUtc = [datetime]::UtcNow; $script:PimLicenseCache = $result; $script:PimLicenseCacheUtc = $script:PimLicenseUnreadUtc }
+                return $result
+            }
+        }
+        # the store answered: what it holds decides from here on
+        if (-not $useOverride) { $script:PimLicenseUnreadUtc = $null; $script:PimLicenseLastGood = $null }
         if (-not "$($st.text)".Trim()) { $script:PimLicenseCache = $result; return $result }
         $docText = "$($st.text)"; $result.Path = "pim.Settings['License']"
     }
@@ -430,17 +505,16 @@ Function Get-PimLicense {
         # never read. Absent = Pro Enterprise (every licence issued before §12.6 is byte-identical and stays uncapped).
         if ($p.PSObject.Properties.Name -contains 'limits') { $result.Limits = ConvertTo-PimLicenceLimits -Value $p.limits }
 
-        $today = (Get-Date).Date
-        if     ($today -lt $result.ValidFrom)  { $result.Status = 'NotYetValid'; $result.Reason = "license starts $($result.ValidFrom.ToString('yyyy-MM-dd'))" }
-        elseif ($today -le $result.ValidTo)    { $result.Status = 'Valid';       $result.Reason = "valid until $($result.ValidTo.ToString('yyyy-MM-dd'))" }
-        elseif ($today -le $result.GraceUntil) { $result.Status = 'Grace';       $result.Reason = "EXPIRED $($result.ValidTo.ToString('yyyy-MM-dd')) -- grace until $($result.GraceUntil.ToString('yyyy-MM-dd')), renew now" }
-        else                                   { $result.Status = 'Expired';     $result.Reason = "expired $($result.ValidTo.ToString('yyyy-MM-dd')) (grace ended $($result.GraceUntil.ToString('yyyy-MM-dd')))" }
+        Set-PimLicenseDateStatus -License $result
     } catch {
         $result.Status = 'Invalid'
         $result.Reason = "license could not be read: $($_.Exception.Message)"
     }
 
-    if (-not $useOverride) { $script:PimLicenseCache = $result }
+    if (-not $useOverride) {
+        $script:PimLicenseCache = $result
+        if ($result.Status -in @('Valid', 'Grace')) { $script:PimLicenseLastGood = @{ licence = $result; tenant = (Resolve-PimLicenseTenantId -TenantId ''); utc = [datetime]::UtcNow } }
+    }
     return $result
 }
 
@@ -556,6 +630,23 @@ Function Test-PimLicenseTenantBinding {
     return [pscustomobject]@{ ok = $true; tenantId = $tid; reason = '' }
 }
 
+Function Test-PimLicenceUnread {
+    # PURE. COMMUNITY-TEXT-1: $true = the licence could not be READ from the store. The gates stay closed, but no text may name an
+    # edition then: "Community" is said only when the licence was read and there is no Pro licence.
+    param($License)
+    return [bool]($License -and $License.PSObject.Properties['Unread'] -and $License.Unread)
+}
+
+Function Test-PimLicenceAwaited {
+    # ONE-LINE-INSTALL: $true = a trial / Pro installation (its recorded update source is Invardia's Pro feed). With NO licence stored
+    # it still waits for its licence: a Pro installation, not Community. An unreadable record = $false.
+    if (-not (Get-Command Get-PimSetting -ErrorAction SilentlyContinue)) { return $false }
+    try {
+        $usA = Get-PimSetting -Name 'UpdateState'; if ($usA -is [string]) { $usA = $usA | ConvertFrom-Json }
+        return [bool]($usA -and (@("$($usA.source)", "$($usA.configuredSource)") | Where-Object { "$_".Trim() -ieq 'invardia' }))
+    } catch { return $false }
+}
+
 Function Test-PimLicenseIsProForTenant {
     <#
       PURE. BUG-278 (2026-10-01): THE edition verdict -- the same rule the hard gate (Test-PimProLicence) applies, minus the
@@ -625,9 +716,10 @@ Function Get-PimLicenceDimension {
     <#
       PURE. 'Community' | 'Pro Business' | 'Pro Enterprise' for -License as THIS tenant sees it: not Pro here (the same verdict
       as the badge, Test-PimLicenseIsProForTenant) = Community; Pro with a signed `limits` object = Pro Business; Pro without
-      = Pro Enterprise (every licence issued before §12.6, MSP included).
+      = Pro Enterprise (every licence issued before §12.6, MSP included). '' = the licence could not be read (not known).
     #>
     param($License, [string]$TenantId)
+    if (Test-PimLicenceUnread -License $License) { return '' }
     if (-not $License -or -not (Test-PimLicenseIsProForTenant -License $License -TenantId $TenantId).pro) { return $script:PimCommunityEditionName }
     $lim = $null; if ($License.PSObject.Properties['Limits']) { $lim = $License.Limits }
     if ($null -ne $lim) { return $script:PimLicenceDimensionBusiness }
@@ -758,7 +850,13 @@ Function Test-PimAdminLicenceLimit {
 
 Function Get-PimLicenseStatusText {
     # One-line status for banners / the Manager Governance panel.
+    # Review round 1: the edition verdict (sku + this tenant) decides "Pro", never the licence status alone.
+    # (no -TenantId = the tenant Resolve-PimLicenseTenantId resolves: the managed identity's, else the configured one)
+    param([string]$TenantId)
     $lic = Get-PimLicense
+    if (Test-PimLicenceUnread -License $lic) { return "the licence could not be read, so it is not known whether this is Community or Pro: $($lic.Reason)" }
+    $v =Test-PimLicenseIsProForTenant -License $lic -TenantId $TenantId
+    if (-not $v.pro -and "$($lic.Status)" -in @('Valid', 'Grace')) { return "Community (free) -- the licence does not make this environment Pro: $($v.reason)" }
     switch ($lic.Status) {
         'Missing' { 'Community (free) -- no Pro license installed' }
         'Valid'   { "Pro -- $($lic.Customer) -- $($lic.Reason)" }
@@ -879,11 +977,12 @@ Function Test-PimProLicence {
         # §100.32: WHY the feature is (or is not) licensed -- enterprise | business | msp | needs-msp | listed | not-listed, or
         # 'licence' when the licence itself (missing, expired, another tenant, not Pro) decides; basisText says it in words.
         basis = ''; basisText = ''
+        unread = $false   # UNREAD-IS-NOT-NONE-1: the licence could not be read (never "no licence")
         contact = "$script:PimLicenseContact"; command = (Get-PimLicenseRegisterCommand -SqlServer $SqlServer -TenantId $TenantId)
     }
     $lic = $null
     if ("$StoreError".Trim()) {
-        $out.status = 'Invalid'
+        $out.status = 'Invalid'; $out.unread = $true
         $out.reason = "the licence could not be read from the store ($("$StoreError".Trim()))"
     } else {
         $a = @{}
@@ -896,6 +995,7 @@ Function Test-PimProLicence {
     }
     if ($lic) {
         $out.status   = "$($lic.Status)"
+        $out.unread   = [bool]($lic.PSObject.Properties['Unread'] -and $lic.Unread)
         $out.customer = "$($lic.Customer)"
         $out.sku      = "$($lic.Sku)"
         $out.validTo    = $(if ($lic.ValidTo) { $lic.ValidTo.ToString('yyyy-MM-dd') } else { '' })
@@ -909,7 +1009,7 @@ Function Test-PimProLicence {
         $covers = [bool]$grant.covers
         switch ("$($lic.Status)") {
             'Missing'     { $out.reason = 'no Pro licence is installed' }
-            'Invalid'     { $out.reason = "the stored licence is not valid ($($lic.Reason))" }
+            'Invalid'     { $out.reason = $(if (Test-PimLicenceUnread -License $lic) { "$($lic.Reason)" } else { "the stored licence is not valid ($($lic.Reason))" }) }
             'NotYetValid' { $out.reason = "the licence only starts $($lic.ValidFrom.ToString('yyyy-MM-dd'))" }
             'Expired'     { $out.reason = "the licence expired $($out.validTo) (its grace period ended $($out.graceUntil))" }
             default {
@@ -943,6 +1043,7 @@ Function Test-PimProLicence {
                     } else {
                         $out.reason = "Pro licence for '$($out.customer)', valid until $($out.validTo)"
                     }
+                    $out.reason += (Get-PimLicenseLastVerifiedText -License $lic)
                 }
             }
         }
@@ -1040,26 +1141,29 @@ Function Get-PimLicenseApiBody {
     $pro = [bool](Test-PimLicenseIsProForTenant -License $lic -TenantId $TenantId).pro   # BUG-278: sku + tenant, as the gate
     # ONE-LINE-INSTALL (owner 2026-11-02): a trial / Pro install is deployed WITHOUT a licence, with the Pro updater. Until the
     # licence is added the card says so in one line (the update source the deploy / the updater recorded is Invardia's Pro feed).
-    $awaitingLicence = $false
-    if ("$($lic.Status)" -eq 'Missing' -and (Get-Command Get-PimSetting -ErrorAction SilentlyContinue)) {
-        try {
-            $usA = Get-PimSetting -Name 'UpdateState'; if ($usA -is [string]) { $usA = $usA | ConvertFrom-Json }
-            $awaitingLicence = [bool]($usA -and (@("$($usA.source)", "$($usA.configuredSource)") | Where-Object { "$_".Trim() -ieq 'invardia' }))
-        } catch { $awaitingLicence = $false }
-    }
+    $awaitingLicence = ("$($lic.Status)" -eq 'Missing' -and (Test-PimLicenceAwaited))
+    # COMMUNITY-TEXT-1: a licence that could not be READ names no edition -- '' + editionKnown $false, never "Community"
+    $unread = Test-PimLicenceUnread -License $lic
+    # Review round 1: a Valid / Grace licence that is not Pro HERE (another tenant, not a Pro sku) never reads "Pro" --
+    # the words follow the same verdict as the edition, the badge and the gates.
+    $proWhy = if (-not $pro -and "$($lic.Status)" -in @('Valid', 'Grace')) { "$((Test-PimLicenseIsProForTenant -License $lic -TenantId $TenantId).reason)" } else { '' }
     $statusText = switch ("$($lic.Status)") {
+        { $unread } { 'The licence could not be read, so it is not known whether this is Community or Pro'; break }
+        { $proWhy } { "Community (free) -- the licence does not make this environment Pro: $proWhy"; break }
         'Missing' { if ($awaitingLicence) { 'Pro installation -- no licence yet: add your licence here to switch on the Pro features' } else { 'Community (free) -- no Pro licence installed' } }
         'Valid'   { "Pro -- $($lic.Customer) -- valid until $($m.validTo)" }
         'Grace'   { "Pro (grace) -- $($lic.Customer) -- expired $($m.validTo), grace until $($m.graceUntil)" }
         default   { "Community (free) -- licence $($lic.Status): $($lic.Reason)" }
     }
+    if ("$($lic.Status)" -in @('Valid', 'Grace')) { $statusText += (Get-PimLicenseLastVerifiedText -License $lic) }
     $state = 'none'
     if ($MspRole) { $state = if (-not $m.ok) { 'refused' } elseif ($m.grace) { 'grace' } else { 'ok' } }
     return [ordered]@{
         status       = "$($lic.Status)"
         statusText   = $statusText
         awaitingLicence = $awaitingLicence
-        edition      = $(if ($pro) { $script:PimProEditionName } else { $script:PimCommunityEditionName })
+        editionKnown = (-not $unread)
+        edition      = $(if ($unread) { '' } elseif ($pro) { $script:PimProEditionName } else { $script:PimCommunityEditionName })
         # Framework §12.6: Pro Business (signed `limits`) | Pro Enterprise | Community; the limits as signed; the admin usage.
         dimension     = "$($usage.dimension)"
         dimensionText = "$($usage.dimensionText)"

@@ -42,10 +42,13 @@ function Get-PimDailyChangesPdfPayload {
 }
 
 function Get-PimTierReportPdfPayload {
-    <# PURE. Get-PimTierZeroOneReport's answer -> the PDF's sections: summary, the Tier 0 holders, the Tier 1 holders (all of them). #>
-    param([AllowEmptyCollection()][object[]]$Report = @())
+    <#
+      PURE. The tier report's rows -> the PDF's sections: summary, what is missing (only when something is), the Tier 0 holders, the
+      Tier 1 holders (all of them). TIER-REPORT-TRUE-1: 0 is a figure, and "nobody" is said, only with -Complete.
+    #>
+    param([AllowEmptyCollection()][object[]]$Report = @(), [switch]$Complete, [AllowEmptyCollection()][AllowNull()][string[]]$NotKnown = @())
     $rep = @($Report | Where-Object { $_ })
-    $cols = @('Person', 'Level(s)', 'Grants', 'Groups')
+    $cols = @('Person', 'Level(s)', 'Targets', 'How')
     $rowsOf = { param($tier)
         $o = [System.Collections.Generic.List[object]]::new()
         foreach ($r in @($rep | Where-Object { [int]$_.highestTier -eq $tier })) {
@@ -53,12 +56,24 @@ function Get-PimTierReportPdfPayload {
         }
         , $o.ToArray() }
     $t0 = & $rowsOf 0; $t1 = & $rowsOf 1
+    $fig = { param($n) if ([int]$n -eq 0 -and -not $Complete) { 'not known' } else { [int]$n } }
+    $n0 = & $fig $t0.Count; $n1 = & $fig $t1.Count
+    $words = { param($t) if ($Complete) { "Nobody holds Tier $t access." } else { "Not known whether anybody holds Tier $t access." } }
+    if (-not $t0.Count) { $t0 = @(, @((& $words 0), '', '', '')) }
+    if (-not $t1.Count) { $t1 = @(, @((& $words 1), '', '', '')) }
     $sum = [System.Collections.Generic.List[object]]::new()
-    foreach ($r in @(@('Tier 0 holders', $t0.Count), @('Tier 1 holders', $t1.Count), @('People', $rep.Count))) { $sum.Add($r) }
-    return [ordered]@{ view = 'reports'; title = 'Tier 0 and Tier 1 access'; format = 'pdf'; sections = @(
-        [ordered]@{ heading = 'Summary'; columns = @('What', 'Count'); rows = $sum.ToArray() }
-        [ordered]@{ heading = "Tier 0 ($($t0.Count))"; columns = $cols; rows = $t0 }
-        [ordered]@{ heading = "Tier 1 ($($t1.Count))"; columns = $cols; rows = $t1 }) }
+    foreach ($r in @(@('Tier 0 holders', $n0), @('Tier 1 holders', $n1), @('People', (& $fig $rep.Count)))) { $sum.Add($r) }
+    $sec = [System.Collections.Generic.List[object]]::new()
+    $sec.Add([ordered]@{ heading = 'Summary'; columns = @('What', 'Count'); rows = $sum.ToArray() })
+    if (-not $Complete) {
+        $why = [System.Collections.Generic.List[object]]::new()
+        foreach ($x in @($NotKnown | Where-Object { "$_".Trim() })) { $why.Add(@("$x".Trim())) }
+        if (-not $why.Count) { $why.Add(@('It was not said what was read.')) }
+        $sec.Add([ordered]@{ heading = 'Not known: the list may not be complete'; columns = @('What is missing'); rows = $why.ToArray() })
+    }
+    $sec.Add([ordered]@{ heading = "Tier 0 ($n0)"; columns = $cols; rows = $t0 })
+    $sec.Add([ordered]@{ heading = "Tier 1 ($n1)"; columns = $cols; rows = $t1 })
+    return [ordered]@{ view = 'reports'; title = 'Tier 0 and Tier 1 access'; format = 'pdf'; sections = @($sec.ToArray()) }
 }
 
 function New-PimReportPdfAttachment {

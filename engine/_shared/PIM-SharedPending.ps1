@@ -554,19 +554,58 @@ function Clear-PimSharedPendingDoc {
     [pscustomobject]@{ cleared = [int]$sum.total; mismatch = $false; summary = $sum }
 }
 
+function Clear-PimSharedPendingCarried {
+    <#
+      Takes the changes the stored rows already carry out OUT OF -Doc (the document in memory; the store is not touched), for
+      -Bases or, when empty, for every entity. An entity's version goes up by the number of changes taken out, so what GET
+      /api/pending shows and what a PUT compares its baseVersion with are the same number, written or not. Returns the count.
+      -ReadRows { param($base) <stored rows> }; an entity with nothing staged is not read.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Doc, [string[]]$Bases = @(), [Parameter(Mandatory)][scriptblock]$ReadRows)
+    $cleared = 0
+    $names = if (@($Bases).Count) { @($Bases) } else { @($Doc.bases.Keys) }
+    foreach ($b in $names) {
+        if (-not $Doc.bases.ContainsKey($b) -or -not @($Doc.bases[$b].changes).Count) { continue }
+        $sel = Select-PimSharedPendingOutstanding -Changes @($Doc.bases[$b].changes) -StoredRows @(& $ReadRows $b) -Base $b
+        if ($sel.cleared) { $Doc.bases[$b] = @{ version = [int]$Doc.bases[$b].version + [int]$sel.cleared; changes = @($sel.changes) }; $cleared += [int]$sel.cleared }
+    }
+    return $cleared
+}
+
+function Get-PimSharedPendingView {
+    <# R1-04: what a READ shows -- the stored document without the changes the stored rows already carry out. Writes NOTHING.
+       The store itself is cleaned by a write (staging, a commit, a discard) and by the scheduler's tick. Returns { cleared; doc }. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$ReadRows)
+    $doc = (Read-PimSharedPendingStore -ConnectionString $ConnectionString).doc
+    $n = [int](Clear-PimSharedPendingCarried -Doc $doc -ReadRows $ReadRows)
+    if ($n) { $doc.version = [int]$doc.version + 1 }
+    [pscustomobject]@{ cleared = $n; doc = $doc }
+}
+
+function Invoke-PimSharedPendingTickCleanup {
+    <# R1-04: the scheduler's round (every tick of the main instance) takes the carried-out changes out of the STORE, which GET
+       /api/pending used to do. One setting is read; rows only for an entity with something staged. Nothing to do = nothing
+       written; -WhatIf counts only. Never throws. Returns { ok; cleared; detail }. #>
+    param([switch]$WhatIf, [string]$ConnectionString = '')
+    try {
+        $cs = "$ConnectionString".Trim()
+        if (-not $cs -and (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) { $cs = "$(Get-PimSqlSettingsConnectionString)".Trim() }
+        if (-not $cs) { return [pscustomobject]@{ ok = $true; cleared = 0; detail = 'no SQL store' } }
+        $rows = { param($b) @(Get-PimSqlRows -ConnectionString $cs -Entity $b) }
+        if ($WhatIf) { $v = Get-PimSharedPendingView -ConnectionString $cs -ReadRows $rows; return [pscustomobject]@{ ok = $true; cleared = 0; detail = "$($v.cleared) staged change(s) already carried out (WhatIf: left as they are)" } }
+        $r = Invoke-PimSharedPendingReconcile -ConnectionString $cs -ReadRows $rows
+        if (-not $r.ok) { return [pscustomobject]@{ ok = $false; cleared = 0; detail = 'the staged changes kept changing -- tried again at the next tick' } }
+        return [pscustomobject]@{ ok = $true; cleared = [int]$r.cleared; detail = "$([int]$r.cleared) staged change(s) already carried out, taken off the list" }
+    } catch { return [pscustomobject]@{ ok = $false; cleared = 0; detail = "the staged changes could not be checked: $($_.Exception.Message)" } }
+}
+
 function Invoke-PimSharedPendingReconcile {
     # Drop, for each named entity (or every entity when -Bases is empty), the changes the stored rows already carry out.
     # -ReadRows { param($base) <stored rows> }. Returns { cleared; doc }.
     param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Bases = @(), [Parameter(Mandatory)][scriptblock]$ReadRows)
     $u = Update-PimSharedPendingStore -ConnectionString $ConnectionString -Mutate {
         param($doc)
-        $cleared = 0
-        $names = if (@($Bases).Count) { @($Bases) } else { @($doc.bases.Keys) }
-        foreach ($b in $names) {
-            if (-not $doc.bases.ContainsKey($b) -or -not @($doc.bases[$b].changes).Count) { continue }
-            $sel = Select-PimSharedPendingOutstanding -Changes @($doc.bases[$b].changes) -StoredRows @(& $ReadRows $b) -Base $b
-            if ($sel.cleared) { $doc.bases[$b].changes = @($sel.changes); $doc.bases[$b].version = [int]$doc.bases[$b].version + 1; $cleared += $sel.cleared }
-        }
+        $cleared = [int](Clear-PimSharedPendingCarried -Doc $doc -Bases $Bases -ReadRows $ReadRows)
         $doc['__result'] = $cleared
         return ($cleared -gt 0)
     }

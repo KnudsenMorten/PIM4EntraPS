@@ -27,6 +27,7 @@
 # 2026-10-29, so the export / import scripts refuse the same list.)
 $script:PimSettingsNeverCopy = @(
     'ManagerAccess',            # who may use the Manager here
+    'AccessGrantMigration',     # ACCESS-ROLLBACK-1: how far THIS environment's access table is, and what its old list held
     'PortalAdmins',
     'EmergencyOverride',        # break-glass state
     'EmergencyPassphrase',

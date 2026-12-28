@@ -139,6 +139,7 @@ if (-not (Get-Command Invoke-PimRest -ErrorAction SilentlyContinue)) { . (Join-P
 . (Join-Path $sharedDir 'PIM-InstallNames.ps1')   # CR5 item 5: the display name's earlier / current form (never renamed back)
 # BUG-169: the sign-in consent scopes + the pure consent plan.
 . (Join-Path $here '_PimDeployGraph.ps1')
+. (Join-Path $here '_PimSignInFinish.ps1')   # the app's own scope and its consent to itself, read back
 # BUILT-IN-AUTH-1: the ONE definition of the built-in sign-in standard (also what the updater reports against)
 . (Join-Path $sharedDir 'PIM-BuiltinAuth.ps1')
 $script:PimBa = Get-PimBuiltinAuthStandard
@@ -876,6 +877,21 @@ if (-not $WhatIfPreference -and "$appId".Trim()) {
                 $got = Wait-PimEaConsent
                 if ($got) { Note "consented via admin-consent: $got"; $consentWhy = '' }
             }
+        }
+    }
+    # The app's own scope and its tenant-wide consent to ITSELF (user_impersonation only): Microsoft renews the sign-in in the
+    # background only with it. The same step the start file runs last; the app id is known here, so Azure is not asked for it.
+    # Its own answer, never the one above: without it people can still be let in, so it is a warning and the set-up goes on.
+    # Two tries only: the start file tries again at the end of the installation, and -SignInOnly does it any time later.
+    if (-not $consentWhy) {
+        $selfAppId = $appId
+        $self = Complete-PimInstallSignIn -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -WaitSeconds @(0, 10) `
+            -Arm { [pscustomobject]@{ properties = @{ identityProviders = @{ azureActiveDirectory = @{ registration = @{ clientId = $selfAppId } } } } } } `
+            -Graph { param($m, $p, $b) if ($null -ne $b) { Invoke-PimSetupGraph -Method $m -Path $p -Body $b -Beta } else { Invoke-PimSetupGraph -Method $m -Path $p -Beta } }
+        if ($self.ok) { Note "the app's own consent (user_impersonation) is in place$(if (@($self.changed).Count) { " (made now: $(@($self.changed) -join ', '))" })" }
+        else {
+            Write-Warning ("One part of the sign-in is not done yet: $($self.reason). $(if ($self.canSignIn) { 'People can sign in, but until this is done they must sign in again about every hour. ' })" +
+                           "The set-up goes on. $(if ("$($self.manual)".Trim()) { "$($self.manual) " })To let the set-up try only this part later, run Start-PimManagerInstall.ps1 with -SignInOnly.")
         }
     }
     if ($consentWhy) {

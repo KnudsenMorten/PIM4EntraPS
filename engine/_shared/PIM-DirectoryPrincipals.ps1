@@ -40,7 +40,7 @@
 #Requires -Version 5.1
 Set-StrictMode -Off
 
-function Get-PimDirectoryLookupPendingText { return 'PIM is looking this up in the directory -- this takes about a minute' }
+function Get-PimDirectoryLookupPendingText { return 'PIM is looking this up in the directory -- usually about a minute, at most about 5 minutes' }
 function Get-PimDirectoryLookupNotFoundText { param([string]$What = 'it') return "PIM looked $What up in the directory and did not find it" }
 function Get-PimDirectoryLookupKinds { return [ordered]@{ user = @('upn', 'mail', 'id', 'prefix'); group = @('id', 'prefix'); approles = @('id') } }
 function Get-PimDirectoryUserSelect { return 'id,displayName,userPrincipalName,mail,onPremisesSyncEnabled,accountEnabled' }

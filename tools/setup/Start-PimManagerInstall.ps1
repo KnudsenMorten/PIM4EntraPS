@@ -58,8 +58,8 @@
   When you choose the region and the resource group yourself, and name the PIM Manager administrators and who gets the alerts.
 .EXAMPLE
   Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
-  .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -SuperAdmins 'admin1@contoso.com' -ViaSupportApp
-  Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the PIM Manager administrators.
+  .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -FirstSuperAdminUpn 'admin1@contoso.com' -ViaSupportApp
+  Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the customer's first PIM Manager administrator.
 .EXAMPLE
   Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Resume
@@ -145,6 +145,8 @@ param(
     [string]$Version = '',
     # a folder that already holds the unpacked release: nothing is downloaded
     [string]$ReleasePath = '',
+    # only the last step, on an installation that is already there: complete the sign-in app (nothing is installed)
+    [switch]$SignInOnly,
     # --- test seams (offline tests/Test-PimGuidedInstall.ps1 + the -WhatIf case); omit them for a real install ---
     [scriptblock]$GetRelease,
     [scriptblock]$Download,
@@ -156,7 +158,9 @@ param(
     # INSTALL-1 point 4 seam: the ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
     [scriptblock]$ArmHttp,
     # UPDATE-RETRY-AFTER-1 seam: the wait when Invardia is busy { param($Seconds) }
-    [scriptblock]$InvardiaSleep
+    [scriptblock]$InvardiaSleep,
+    # the last step seam: { param($Tree) } -> @{ ok; changed; reason }. A stubbed installer installed nothing: then there is nothing to finish
+    [scriptblock]$FinishSignIn
 )
 #Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
@@ -166,6 +170,7 @@ $ErrorActionPreference = 'Stop'
 $script:PimInstallChannel = 'community'   # INSTALL-CHANNEL: 'community' (the GitHub release copy) | 'pro' (the copy handed to Invardia)
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')     # framework 12.7: the version line + the transcript (inlined in the published file)
 . (Join-Path $PSScriptRoot '_PimInstallProPackage.ps1')   # PRO-PACKAGE-FROM-INVARDIA: the Pro copy's download (inlined; only 'pro' calls it)
+. (Join-Path $PSScriptRoot '_PimSignInFinish.ps1')   # the last step: the sign-in app scope + its consent to itself (inlined)
 $null = Start-PimScriptRun -Script 'Start-PimManagerInstall'
 $launchCode = 0
 try {
@@ -178,6 +183,7 @@ try {
     if (-not $Download) {
         $Download = { param([string]$Url, [string]$OutFile) Invoke-WebRequest -Method GET -Uri $Url -OutFile $OutFile -UseBasicParsing -Headers @{ 'User-Agent' = 'PIM-Manager-Installer' } -TimeoutSec 900 | Out-Null }
     }
+    if (-not $FinishSignIn -and -not $RunInstaller) { $FinishSignIn = { param([string]$Tree) Invoke-PimInstallSignInFinish -Tree $Tree -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } }
     if (-not $RunInstaller) {
         $RunInstaller = { param([string]$Path, [hashtable]$A) $global:LASTEXITCODE = 0; & $Path @A | Out-Host; [int]$LASTEXITCODE }
     }
@@ -217,6 +223,9 @@ try {
     # Without the switch nothing changes (a Support-app session is still used when there is one). With it, the run stops
     # here -- before anything is downloaded -- unless Connect-InvardiaSupport connected THIS tenant in this window.
     $isa = $global:InvardiaSupportState
+    if ($SignInOnly -and -not ("$TenantId".Trim() -and "$SubscriptionId".Trim())) {
+        Write-Host '-SignInOnly needs -TenantId and -SubscriptionId. Nothing was changed.' -ForegroundColor Red; $launchCode = 3; break
+    }
     if ($ViaSupportApp -and -not ($isa -is [hashtable] -and "$TenantId".Trim() -and "$($isa.TenantId)".Trim() -ieq "$TenantId".Trim())) {
         Write-Host "-ViaSupportApp: this PowerShell window has no Invardia Support session for tenant '$TenantId' -- run Connect-InvardiaSupport.ps1 -Environment <handle> for that tenant first, then this command again. Nothing was installed." -ForegroundColor Red
         $launchCode = 2; break
@@ -369,9 +378,27 @@ try {
     if ($WhatIfPreference) { $pass['WhatIf'] = $true }
     $installer = Join-Path $tree 'tools/setup/Install-PimManager.ps1'
     if ($proHandoff -and -not "$env:PIM_HANDOFF_TOKENS".Trim()) { $env:PIM_HANDOFF_TOKENS = $proHandoff }
-    try { $launchCode = [int](@(& $RunInstaller $installer $pass) | Select-Object -Last 1) }
+    if ($SignInOnly) { Write-Host 'Only the last step: completing the sign-in of the PIM Manager that is already installed (-SignInOnly). Nothing is installed.' }
+    try { if (-not $SignInOnly) { $launchCode = [int](@(& $RunInstaller $installer $pass) | Select-Object -Last 1) } }
     finally { if ($proHandoff) { $env:PIM_HANDOFF_TOKENS = $null; $proHandoff = $null } }
     if ($launchCode -ne 0) { Write-Host "Release files: $tree -- the same command with -Resume continues from here." -ForegroundColor Yellow }
+    # ---------------------------------------------------------------- 3. the sign-in app: its scope and its consent, read back
+    # The installation is done; without this part people lose their sign-in after about an hour. Never on -WhatIf / -PreflightOnly.
+    if ($SignInOnly -and ($PreflightOnly -or $WhatIfPreference)) { Write-Host 'Preview: the last step would be done; nothing was changed.' -ForegroundColor Yellow }
+    if ($launchCode -eq 0 -and $FinishSignIn -and -not $PreflightOnly -and -not $WhatIfPreference -and "$TenantId".Trim() -and "$SubscriptionId".Trim()) {
+        $fin = & $FinishSignIn $tree
+        if ($fin.ok) { Write-Host $(if (@($fin.changed).Count) { "The sign-in of the PIM Manager is completed ($(@($fin.changed) -join ' and '), read back)." } else { "The sign-in of the PIM Manager is complete." }) -ForegroundColor Green }
+        else {
+            if ($fin.canSignIn) {
+                Write-Host "PIM Manager IS installed, and people can sign in. Only its last step is missing: until it is done, the sign-in is not renewed in the background and people must sign in again about every hour. The reason: $($fin.reason)." -ForegroundColor Red
+                if ("$($fin.manual)".Trim()) { Write-Host "$($fin.manual)" -ForegroundColor Yellow }
+                Write-Host 'To check it afterwards, or to let the set-up try this step again later, run the same command with -SignInOnly.' -ForegroundColor Yellow
+            } else {
+                Write-Host "PIM Manager IS installed. Only its last step is missing, so signing in may fail until it is done: $($fin.reason). To do only this step, run the same command again with -SignInOnly." -ForegroundColor Red
+            }
+            $launchCode = 1
+        }
+    }
     } while ($false)
 } finally {
     Stop-PimScriptRun -Script 'Start-PimManagerInstall'   # framework 12.7: "Log written: <path>" on every exit

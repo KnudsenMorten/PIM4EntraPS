@@ -344,6 +344,36 @@ function Get-PimAuditChangeSummary {
     return ($parts -join '; ')
 }
 
+function Get-PimAuditOpenResultText { <# PURE. LITERAL. What a change that began and was never closed is called (page, search and export alike). #> return 'started, end not recorded' }
+
+function Set-PimAuditOpenRows {
+    <#
+      AUDIT-1 (e): the engine writes the row 'started' before a change and a second row with the result after it. A 'started' row that has no
+      second row after -MinHours says so in its result (Get-PimAuditOpenResultText): the run ended in between, or the second row could not be
+      written -- the change may have been made. Nothing is written to the database. The second row = same run, action and target; a policy change
+      names its rules only in the second row, so there one is taken off for each such row of the same run and action.
+      -Events: newest first, as Get-PimSqlAuditEvents returns them. Returns how many were marked.
+    #>
+    param([AllowNull()][object[]]$Events = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$MinHours = 24)
+    $open = @{}; $left = @{}; $order = [System.Collections.Generic.List[object]]::new(); $n = 0
+    for ($i = @($Events).Count - 1; $i -ge 0; $i--) {
+        $e = $Events[$i]; if ($null -eq $e -or "$($e.action)" -notmatch '^(engine\.|sql-va-baseline$)') { continue }
+        $g = "$($e.runId)|$($e.correlationId)|$($e.action)"; $k = "$g|$($e.target)"
+        if ("$($e.result)" -eq 'started') { $row = @{ event = $e; group = $g; closed = $false }; $order.Add($row); $open[$k] = $row }
+        elseif ($open.ContainsKey($k)) { $open[$k].closed = $true; $open.Remove($k) }
+        elseif ("$($e.target)" -like 'PIM policy of *') { $left[$g] = 1 + [int]$left[$g] }
+    }
+    foreach ($row in $order) {
+        if ($row.closed) { continue }
+        if ([int]$left[$row.group] -gt 0) { $left[$row.group]--; continue }
+        $at = [datetimeoffset]::MinValue
+        if (-not [datetimeoffset]::TryParse("$($row.event.ts)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$at)) { continue }
+        if (($NowUtc.ToUniversalTime() - $at.UtcDateTime).TotalHours -lt $MinHours) { continue }   # the run may still be going
+        $row.event.result = Get-PimAuditOpenResultText; $n++
+    }
+    return $n
+}
+
 function Select-PimAuditEvents {
     <#
     .SYNOPSIS

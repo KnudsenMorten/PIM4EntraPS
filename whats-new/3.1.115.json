@@ -1,0 +1,29 @@
+{
+  "version": "3.1.115",
+  "date": "2026-12-25",
+  "type": "fix-only",
+  "summary": "The hybrid worker changes Active Directory again, a finished offboarding says so, and Admin accounts shows the state in Entra.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The hybrid worker works in Active Directory again",
+      "text": "In versions 3.1.107 to 3.1.114 the hybrid worker changed nothing in Active Directory. It works again when it has this version. If you use one, check your groups in Active Directory for access that should have ended."
+    },
+    {
+      "title": "A hybrid worker that can't work reports it",
+      "text": "If the hybrid worker can't work in Active Directory while changes wait, its jobs are shown as failed and you get one mail. Before, they were not shown as failed, and no mail was sent."
+    },
+    {
+      "title": "A finished offboarding says it is finished",
+      "text": "If Microsoft answers that a membership is already gone, PIM Manager checks that and finishes the offboarding. Before, it could show the offboarding as not done although no access was left."
+    },
+    {
+      "title": "Admin accounts shows the state in Entra",
+      "text": "The page shows whether an account is on or off in Entra, and when PIM Manager read it. If PIM Manager has not read the account yet, it says \"Not known\"."
+    },
+    {
+      "title": "A policy that can't be read is named",
+      "text": "If a PIM policy can't be read, the Jobs page counts it as not read. Before, it could be counted as created or unchanged, although nothing was written."
+    }
+  ]
+}

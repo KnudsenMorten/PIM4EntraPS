@@ -1,0 +1,34 @@
+{
+  "version": "3.1.110",
+  "date": "2026-12-24",
+  "type": "feature",
+  "summary": "PIM Manager updates itself reliably again, keeps its settings in its own database, installs more reliably when an Azure region has no capacity, and always sends an alert when someone is given access to it.",
+  "new": [
+    {
+      "title": "When Azure stops a job",
+      "text": "If Azure stops a PIM Manager job, for example during maintenance, PIM Manager now says so in plain words and tells you what was not done. The job starts again at once or runs at its next normal time."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Updates no longer get stuck",
+      "text": "An installation that took version 3.1.107 or 3.1.108 could stop updating itself, because one check before the update always failed. The check is repaired and is now tested on a real database."
+    },
+    {
+      "title": "Installing when Azure has no capacity",
+      "text": "If Azure has no room in a region, the installer now says so in plain words, and running it again works. It also stops before changing anything when you name another region for an existing installation."
+    },
+    {
+      "title": "Giving access to PIM Manager",
+      "text": "Giving someone access with a setup script now sends the same alert as the Access page. When you approve that Invardia Support adds a person, the change now goes through; the page shows the date and support ticket."
+    },
+    {
+      "title": "Safer credentials",
+      "text": "A password or access token written directly in a job's settings is now refused; PIM Manager reads it from your Key Vault. The message names the setting and how to fix it."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "More settings live in the database, and what you switched off stays off. The support page shows until when support's database access is open. The rights of the database roles are checked more strictly."
+    }
+  ]
+}

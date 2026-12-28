@@ -32,6 +32,7 @@ function Write-PimAuditEvent {
     # shared one id.
     if (-not "$($global:PIM_AuditRunId)".Trim()) { $global:PIM_AuditRunId = [guid]::NewGuid().ToString('N') }   # one id per process (the module-load id it replaced)
     $runIdEff = if ("$($global:PIM_JobCorrelationId)".Trim()) { "$($global:PIM_JobCorrelationId)" } else { "$($global:PIM_AuditRunId)" }
+    $global:PIM_AuditLastWrite = @{ ok = $false; why = 'the audit row was not written' }   # what a caller that needs the row asks (Test-PimAuditRowWritten)
     try {
         $evt = [ordered]@{
             ts            = [datetime]::UtcNow.ToString('o')
@@ -73,6 +74,7 @@ function Write-PimAuditEvent {
                 }
             }
         } catch { $sqlErr = "$($_.Exception.Message)" }
+        $global:PIM_AuditLastWrite = @{ ok = $sqlOk; why = $(if ($sqlOk) { '' } elseif ($sqlErr) { $sqlErr } else { 'no SQL store is configured' }) }
         if (-not $sqlOk) {
             # Never fail an engine APPLY because the audit sink is down -- but do not hide it. There
             # is no file trail to fall back to (SQL-only), so the event is NOT recorded: say exactly that.

@@ -5,8 +5,9 @@ no guard can be switched off. Their limits are **counts**, never a share of a li
 
 ## The guards with a limit
 
-A SuperAdmin sets these limits on the **Guards** page, inside a fixed range. A stored value outside its range, or one
-that cannot be read, is ignored, the default applies, and the page says why. The page shows one number per guard: the
+A SuperAdmin sets these limits on the **Guards** page, inside a fixed range. A stored value outside its range is ignored
+and the default applies. If the stored limits cannot be read, the lowest number of each range applies until they can be
+read. The page says why. The page shows one number per guard: the
 limit in use. Only when a server setting of the installation lowers a limit does it show a second one, "In effect now",
 with the name of that setting. A server setting can never raise a limit.
 

@@ -15,6 +15,8 @@
 Set-StrictMode -Off
 
 # OPEN-06: the install's database job name comes from the one resolver (record -> environment -> today's 'ca-pim-dbinit').
+# SUPPORT-STEP-ONLY-1: the one check before the database job is started
+if (-not (Get-Command Clear-PimSupportLegacyOwnerOnly -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-SupportLegacyOwner.ps1') }
 function Get-PimSqlCutoverAdminJobName { if (Get-Command Get-PimInstallName -ErrorAction SilentlyContinue) { return (Get-PimInstallName -Role dbinit) }; return 'ca-pim-dbinit' }
 
 function Get-PimAcaImageTag {
@@ -119,6 +121,12 @@ function Invoke-PimSqlAccessCutoverStep {
             $out.step = 'none'; $out.reason = "$($d.step) is due, but this updater's own client id is unknown -- its database user cannot be named; nothing started"
             return (& $fin)
         }
+        # SUPPORT-STEP-ONLY-1: never a start that would run the support step alone
+        $fa = @{ Arm = $Arm; SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; JobName = $AdminJob; NowUtc = $NowUtc; Sleep = $Sleep }
+        if ($SetEnv) { $fa['SetEnv'] = $SetEnv }
+        $free = Clear-PimSupportLegacyOwnerOnly @fa
+        if (-not $free.free) { $out.step = 'none'; $out.reason = "$($d.step) is due, but $($free.reason); nothing started, a later update does it"; return (& $fin) }
+        if ($free.changed) { [void]$lines.Add("$($free.reason)") }
         # ---- set the admin run's setting (one write, read back) and start ONE execution ----------------------------------
         $wantO = [ordered]@{ updaterUserName = $UpdaterJob; updaterAppId = "$UpdaterAppId".ToLowerInvariant(); run2 = ($d.step -eq 'run2') }
         # NEW-INSTALL-UPDATER-ID-1 (3.1.97): an updater that signs in as its own user id-pim-updater is named by THAT user, and an admin

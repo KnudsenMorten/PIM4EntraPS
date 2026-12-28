@@ -324,11 +324,55 @@ function Get-PimRuntimeIdentityProblem {
   return [string[]]@($p)
 }
 
+# ---- DATA-PIM-011: a credential in a container's settings is a Key Vault reference, never the value itself -------------------
+function Test-PimKeyVaultSecretReference {
+  <# PURE. True for the address of ONE Key Vault secret: https://<vault>.vault.azure.net/secrets/<name>[/<version>]. #>
+  param([AllowNull()][AllowEmptyString()][string]$Value)
+  return ("$Value".Trim() -match '^https://[a-z0-9][a-z0-9-]{1,22}[a-z0-9]\.vault\.azure\.net/secrets/[0-9a-z-]{1,127}(/[0-9a-f]{32})?/?$')
+}
+
+function Get-PimPlainCredentialVariables {
+  <# The names of the credential variables this process holds as a PLAIN value (never the value). -Get { param($name) } is the test seam. #>
+  param([scriptblock]$Get = { param($n) [Environment]::GetEnvironmentVariable($n) })
+  return [string[]]@('PIM_BaselineAccessToken', 'PIM_HANDOFF_TOKENS' | Where-Object { $v = "$(& $Get $_)".Trim(); $v -and -not (Test-PimKeyVaultSecretReference -Value $v) })
+}
+
+function Assert-PimNoPlainCredential {
+  <#
+    Start-up of a HOSTED process (PIM_HOSTED, or a Container Apps app / job): REFUSES (throws) when one of the credential
+    variables holds a value instead of a Key Vault reference. The message names the variable, never what is in it. A setup run on
+    a person's PC is not hosted: there the handed-over sign-in lives only in the memory of the setup processes, for one step.
+  #>
+  param([AllowNull()][object]$Hosted = $null, [scriptblock]$Get = { param($n) [Environment]::GetEnvironmentVariable($n) })
+  $isHosted = if ($null -ne $Hosted) { [bool]$Hosted } else {
+    ("$(& $Get 'PIM_HOSTED')".Trim() -match '^(?i)(1|true|yes)$') -or [bool]"$(& $Get 'CONTAINER_APP_NAME')".Trim() -or [bool]"$(& $Get 'CONTAINER_APP_JOB_NAME')".Trim()
+  }
+  if (-not $isHosted) { return }
+  $plain = @(Get-PimPlainCredentialVariables -Get $Get)
+  if ($plain.Count) {
+    throw ("REFUSED: $($plain -join ' and ') holds a credential as a plain value (not shown). A credential in a container's settings must be a Key Vault reference: " +
+           'https://<vault>.vault.azure.net/secrets/<name>. Remove the variable, or store the credential in the Key Vault and set the variable to its address. A Container Apps secret reference reaches the process as the plain value and is refused too.')
+  }
+}
+
+function Resolve-PimKeyVaultSecretReference {
+  <# The secret behind a Key Vault reference, read now as this process's own identity. THROWS (never with the value) when the text is not a reference or the vault refuses. #>
+  param([Parameter(Mandatory)][string]$Reference)
+  if (-not (Test-PimKeyVaultSecretReference -Value $Reference)) { throw 'not a Key Vault reference (https://<vault>.vault.azure.net/secrets/<name>); the value is not shown' }
+  $u = "$Reference".Trim().TrimEnd('/')
+  $r = $null
+  try { $r = Invoke-PimRest -Method GET -Url ($u + '?api-version=7.4') -Resource 'https://vault.azure.net' }
+  catch { throw "the Key Vault secret at $u could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" }
+  if (-not "$($r.value)".Trim()) { throw "the Key Vault secret at $u is empty" }
+  return "$($r.value)".Trim()
+}
+
 function Assert-PimRuntimeIdentity {
   <# A runtime entry point calls this once, before its first token. It REFUSES (throws) when the process holds a client
      secret or a setup / deploy identity, then marks the process as runtime ($global:PIM_RuntimeRole) so Get-PimRestToken
      refuses any secret afterwards as well. #>
   param([Parameter(Mandatory)][ValidateSet('engine', 'web', 'updater', 'job')][string]$Role, [switch]$OwnIdentityGiven)
+  Assert-PimNoPlainCredential   # DATA-PIM-011
   $envNames = @('AZURE_CLIENT_SECRET', 'PIM_ClientSecret', 'PIM_SqlClientSecret' | Where-Object { "$([Environment]::GetEnvironmentVariable($_))".Trim() })
   $facts = @{ globalSecret = "$($global:PIM_ClientSecret)"; sqlSecret = "$($global:PIM_SqlClientSecret)"; envSecretNames = $envNames
               setupMode = "$($global:PIM_SetupRestMode)"; setupSecretSession = $global:PIM_SetupSecretSession; ownIdentityGiven = [bool]$OwnIdentityGiven }
@@ -817,7 +861,9 @@ function Get-PimRestToken {
     [string]$Resource = 'graph',
     [string]$TenantId,[string]$ClientId,[string]$ClientSecret,
     [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,[string]$CertThumbprint,
-    [switch]$UseManagedIdentity,[switch]$Interactive,[switch]$Force
+    [switch]$UseManagedIdentity,[switch]$Interactive,[switch]$Force,
+    # DATA-PIM-008: a Key Vault certificate (non-exportable key); the assertion is signed by Key Vault (PIM-KeyVaultCert.ps1)
+    [string]$KeyVaultCertificateId
   )
   $aud = Resolve-PimRestResource -Resource $Resource
 
@@ -835,6 +881,13 @@ function Get-PimRestToken {
   # PIM4EntraPS-Engine cert in LocalMachine\My / CurrentUser\My.
   $thumb  = if ($CertThumbprint) { $CertThumbprint } elseif ($global:PIM_CertThumbprint) { $global:PIM_CertThumbprint } elseif ($env:PIM_CERT_THUMBPRINT) { $env:PIM_CERT_THUMBPRINT } else { $null }
   $cert   = if ($Certificate) { $Certificate } else { Resolve-PimCertificate -Thumbprint $thumb }
+  # DATA-PIM-008: the deploy identity's certificate may live in Key Vault (its key never on this host). Named explicitly
+  # (-KeyVaultCertificateId, or the setup session's global when no other credential was named), or found BY THUMBPRINT when
+  # the store does not hold that certificate but the setup layer registered it as a Key Vault one (ids only, no key material).
+  $kvc = ''
+  if ("$KeyVaultCertificateId".Trim()) { $kvc = "$KeyVaultCertificateId".Trim() }
+  elseif (-not "$sec".Trim() -and -not $cert -and -not "$CertThumbprint".Trim() -and "$($global:PIM_KeyVaultCertificateId)".Trim()) { $kvc = "$($global:PIM_KeyVaultCertificateId)".Trim() }
+  elseif (-not "$sec".Trim() -and -not $cert -and "$thumb".Trim() -and (Get-Command Resolve-PimKvCertificateForThumbprint -ErrorAction SilentlyContinue)) { $kvc = Resolve-PimKvCertificateForThumbprint -Thumbprint $thumb }
 
   # 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1 -- the runtime REFUSES a client secret. Only the Invardia Support app's setup
   # sign-in may use one (Test-PimClientSecretAllowed). Refused before the cache, so a token a setup session cached
@@ -854,7 +907,7 @@ function Get-PimRestToken {
   # HONOUR the request, not the absence of one. Reading $cert here is exactly how a missing cert
   # became "no explicit identity was asked for" and slid onto the (since removed) ambient command-line fallback.
   $explicitIdentity = [bool]("$tenant".Trim()) -and [bool]("$cid".Trim()) -and
-                      ([bool]("$sec".Trim()) -or [bool]("$thumb".Trim()) -or [bool]$Certificate)
+                      ([bool]("$sec".Trim()) -or [bool]("$thumb".Trim()) -or [bool]$Certificate -or [bool]$kvc)
 
   # BUG-22 (2026-08-06): this cache was keyed by the AUDIENCE ALONE -- no tenant, no client
   # id. In any process that touches TWO tenants, the second one silently reused the first
@@ -874,6 +927,7 @@ function Get-PimRestToken {
           elseif ($UseManagedIdentity -or $global:PIM_UseManagedIdentity -or ($env:IDENTITY_ENDPOINT -and -not $cid)) { 'mi' }
           elseif ($sec) { 'secret' }
           elseif ($cert) { "cert:$thumb" }
+          elseif ($kvc) { "kvcert:$kvc" }
           elseif ($global:PIM_TokenProvider -is [scriptblock]) { 'signed-in' }
           else { 'unknown' }
   $key = ("$aud|$tenant|$cid|$mode").ToLowerInvariant()
@@ -915,6 +969,12 @@ function Get-PimRestToken {
       elseif ($tenant -and $cid -and $cert) {
         $res = Get-PimClientCertToken -TenantId $tenant -ClientId $cid -Certificate $cert -Audience $aud
       }
+      elseif ($tenant -and $cid -and $kvc) {
+        if (-not (Get-Command Get-PimClientKvCertToken -ErrorAction SilentlyContinue)) { throw "the Key Vault certificate '$kvc' was named, but PIM-KeyVaultCert.ps1 is not loaded in this process" }
+        # a VERSIONED KEY id (the MSP build's sign-only identity): one sign call, x5t from the thumbprint -- nothing read
+        if ((Test-PimKvSignKeyId -Id $kvc) -and "$thumb".Trim()) { $res = Get-PimClientKvKeyToken -TenantId $tenant -ClientId $cid -KeyId $kvc -Thumbprint $thumb -Audience $aud }
+        else { $res = Get-PimClientKvCertToken -TenantId $tenant -ClientId $cid -CertificateId $kvc -Audience $aud }
+      }
     } catch {
       # 🔴 SEC-12: KEEP the reason. This was Write-Verbose only, so the one fact that explained
       # everything downstream was discarded at the moment it was known.
@@ -946,7 +1006,8 @@ function Get-PimRestToken {
   # configured SPN never got a turn") and left the command-line branch here standing (removed since, REQ 100.42).
   # =====================================================================================
   if (-not $res -and $explicitIdentity) {
-    $why = if ("$thumb".Trim() -and -not $cert) {
+    $why = if ($kvc -and $primaryErr) { "Key Vault certificate '$kvc': $primaryErr" }
+           elseif ("$thumb".Trim() -and -not $cert -and -not $kvc) {
              "certificate '$thumb' was not found in CurrentUser\My or LocalMachine\My, or has no usable private key"
            } elseif ($primaryErr) { $primaryErr } else { 'the credential was not accepted' }
     throw ("PIM-Rest: REFUSING to fall back to an ambient identity for '$Resource'. " +
@@ -965,9 +1026,10 @@ function Get-PimRestToken {
   # from it first, so no grandchild process opens a silent browser sign-in.
   # 8.13: either shape is read -- the build's own (audience -> token string) or the bootstrap's (audience -> {access_token,
   # expires_on}) -- and a token whose tid is not the requested tenant is never returned (SEC-12).
-  if (-not $res -and "$env:PIM_HANDOFF_TOKENS".Trim() -and -not $explicitIdentity) {
+  $hoRaw = "$env:PIM_HANDOFF_TOKENS"   # read ONCE (DATA-IN-SQL-1 counts environment reads)
+  if (-not $res -and $hoRaw.Trim() -and -not $explicitIdentity) {
     try {
-      $ho = "$env:PIM_HANDOFF_TOKENS" | ConvertFrom-Json
+      $ho = $hoRaw | ConvertFrom-Json
       foreach ($pp in $ho.PSObject.Properties) {
         if ("$($pp.Name)".TrimEnd('/').ToLowerInvariant() -eq "$aud".TrimEnd('/').ToLowerInvariant()) {
           $hv = if ($pp.Value -is [string]) { "$($pp.Value)" } elseif ($pp.Value -and $pp.Value.PSObject.Properties['access_token']) { "$($pp.Value.access_token)" } else { '' }
@@ -1348,6 +1410,61 @@ function Test-PimAcaWriteApiRefusal {
   $what = ("$Url" -replace '^.*/providers/', '') -replace '\?.*$', ''
   return "REFUSED: $("$Method".ToUpperInvariant()) $what at api-version '$v' -- a write of a Container Apps job or app needs api-version $min or newer (an older version drops the scale rule's identity, so the job stops starting)"
 }
+# NO-LIST-IS-NOT-READ-1: a list that is asked for and answered without a list was not read. It is asked for once more, then it is an
+# error like any other refused read -- also on a later page: a list is read whole or not at all.
+function Get-PimRestListFault {
+  <# PURE. '' = -Answer carries a list (an empty one too), or is one object or number (some addresses name one; what an object holds is what
+     $select asks for, so it can lack an id); else what is wrong with it. -NextPage: a page after the first is always a list. #>
+  param([AllowNull()][object]$Answer, [switch]$NextPage)
+  if ($null -eq $Answer -or ($Answer -is [string] -and -not $Answer.Trim())) { return 'no content' }
+  if ($Answer -is [System.Collections.IList]) { if ($NextPage) { return 'no list' }; return '' }
+  if ($Answer -is [string] -or $Answer -is [ValueType]) { if (-not $NextPage -and "$Answer" -match '^\s*\d+\s*$') { return '' }; return 'no list' }   # .../$count is a number
+  $names = if ($Answer -is [System.Collections.IDictionary]) { @($Answer.Keys) } else { @($Answer.PSObject.Properties.Name) }
+  if ($names -contains 'value') { if ($null -eq $Answer.value) { return 'an empty value instead of a list' }; return '' }
+  if ($names -contains 'error') { return 'an error instead of a list' }
+  if (-not $NextPage -and @($names | Where-Object { "$_" -notlike '@odata.*' }).Count) { return '' }
+  return 'no list'
+}
+function Get-PimRestAddressShape {
+  <# PURE. An address without what it is about: no id, no name, no filter value. /groups/<id>/members?$filter=x -> /groups/{id}/members?$filter.
+     Of an address that is neither Microsoft Graph nor Azure only that is said. #>
+  param([string]$Url)
+  $path, $query = "$Url" -split '\?', 2
+  $q = @("$query" -split '&' | ForEach-Object { ($_ -split '=', 2)[0] } | Where-Object { $_ -match '^\$?[A-Za-z-]+$' }) -join '&'
+  if ($path -match '^https?://management\.azure\.com(/.*)$') {
+    $out = ''; $keep = $true; $type = $false   # /subscriptions/{id}/resourceGroups/{id}/providers/<namespace>/<type>/{id}/<type>/{id}
+    foreach ($p in @($Matches[1] -split '/' | Where-Object { $_ })) {
+      if ($p -eq 'providers') { $out += '/providers'; $type = $true; $keep = $true; continue }
+      if ($type) { $out += "/$p"; $type = $false; continue }
+      $out += $(if ($keep) { "/$p" } else { '/{id}' }); $keep = -not $keep
+    }
+    return "Azure $out$(if ($q) { "?$q" })"
+  }
+  if ($path -match '^https?://' -and $path -notmatch '^https?://graph\.microsoft\.com/') { return 'another service' }
+  $out = foreach ($p in @(($path -replace '^https?://[^/]+/(v1\.0|beta)', '') -split '/' | Where-Object { $_ })) { if ($p -match '^\$?(microsoft\.graph\.)?[A-Za-z]+$') { $p } elseif ($p -match '^([A-Za-z.]+)\(') { "$($Matches[1])({id})" } else { '{id}' } }
+  return "/$(@($out) -join '/')$(if ($q) { "?$q" })"
+}
+function Add-PimNoListAnswer {
+  <# Counts an answer without a list, and says so once per kind of address and run: "[GRAPH-NO-LIST] ...". No content, no name, no id. #>
+  param([string]$Method = 'GET', [string]$Url, [string]$Status, [int]$Page = 1, [string]$Fault, [bool]$Helped)
+  $k = "$Method $(Get-PimRestAddressShape -Url $Url)"
+  if (-not ($global:PimNoListAnswers -is [hashtable])) { $global:PimNoListAnswers = @{} }
+  if (-not $global:PimNoListAnswers.ContainsKey($k)) {
+    $global:PimNoListAnswers[$k] = @{ n = 0; helped = 0 }
+    Write-Host ("  [GRAPH-NO-LIST] {0}: status {1}, page {2}, {3}; asking again {4}" -f $k, $Status, $Page, $Fault, $(if ($Helped) { 'helped' } else { 'did not help' })) -ForegroundColor DarkYellow
+  }
+  $global:PimNoListAnswers[$k].n++; if ($Helped) { $global:PimNoListAnswers[$k].helped++ }
+}
+function Write-PimNoListSummary {
+  <# The end of a run: how many answers came without a list, per kind of address. Nothing when there was none; the count starts again. #>
+  param([string]$Run = 'this run')
+  $c = $global:PimNoListAnswers; $global:PimNoListAnswers = $null
+  if (-not ($c -is [hashtable]) -or -not $c.Count) { return }
+  $n = 0; $h = 0; foreach ($k in $c.Keys) { $n += $c[$k].n; $h += $c[$k].helped }
+  Write-Host ("[GRAPH-NO-LIST] {0}: {1} read(s) answered without a list, asking again helped for {2}: {3}" -f $Run, $n, $h, (@($c.Keys | Sort-Object | ForEach-Object { "$_ x$($c[$_].n)" }) -join '; ')) -ForegroundColor DarkYellow
+}
+function Get-PimNoListText { <# PURE. The error of a list that did not come. #> param([string]$Method = 'GET', [string]$Url, [string]$Fault) return "$Method $Url -> NO-LIST: the service answered without the list that was asked for ($Fault)" }
+
 function Invoke-PimRest {
   [CmdletBinding()]
   param(
@@ -1368,13 +1485,15 @@ function Invoke-PimRest {
   if ($__ng) { throw $__ng }
   $__aw = Test-PimAcaWriteApiRefusal -Method $Method -Url $Url   # ACA-WRITE-API-1: refused BEFORE a token is minted
   if ($__aw) { throw $__aw }
+  # AUDIT-1: a change of the engine is written down as started BEFORE its first write call; not written = this call is not made
+  if ($null -ne $global:PIM_AuditBeforeWrite -and $Method -ne 'GET') { Assert-PimAuditBeforeWrite -Url $Url -Method $Method -Body $Body }
   # Keep a scheduler lease alive through a long live read (minutes of paged calls). No-op outside
   # a leased tick; time-gated in Invoke-PimSchedulerLeaseHeartbeat (PIM-Scheduler.ps1).
   if ($global:PIM_LeaseHeartbeat -and (Get-Command Invoke-PimSchedulerLeaseHeartbeat -ErrorAction SilentlyContinue)) { [void](Invoke-PimSchedulerLeaseHeartbeat) }
   $token = if ($UseManagedIdentity) { Get-PimRestToken -Resource $Resource -UseManagedIdentity } else { Get-PimRestToken -Resource $Resource }
   $h = @{ Authorization = "Bearer $token" } + $Headers
   $agg = New-Object System.Collections.Generic.List[object]
-  $next = $Url
+  $next = $Url; $page = 1; $noList = ''
   while ($next) {
     $attempt = 0; $netTry = 0
     while ($true) {
@@ -1394,6 +1513,9 @@ function Invoke-PimRest {
           $json = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 20 }
           $args.Body = [System.Text.Encoding]::UTF8.GetBytes($json)
           $args.ContentType = 'application/json; charset=utf-8'
+        } elseif ($Method -eq 'POST' -and $next -match '^https://(graph\.microsoft\.com|management\.azure\.com)/') {
+          # POST-NO-BODY-1: PowerShell sends a POST without a body as a web form, and Graph answers 415 (cancel, restore, stop)
+          $args.Body = [System.Text.Encoding]::UTF8.GetBytes('{}'); $args.ContentType = 'application/json; charset=utf-8'
         }
         $resp = Invoke-RestMethod @args
         break
@@ -1403,9 +1525,11 @@ function Invoke-PimRest {
         # two -- on 5.1 ErrorDetails.Message is frequently present but EMPTY, and the old
         # `if/else` took it and never looked at the stream, which is how a real ARM
         # explanation became the bare log line "-> HTTP 409 :" (note the empty colon).
-        $body = Get-PimRestErrorBody -ErrorRecord $_
+        # RETRY-SAME-BODY-1: the answer has a name of its own. PowerShell variable names ignore case, so '$body' would be the
+        # parameter $Body, and a repeated request must carry exactly the content of the first one.
+        $errBody = Get-PimRestErrorBody -ErrorRecord $_
         # retry transient + freshly-created-principal replication (ARM 400 PrincipalNotFound)
-        $isReplDelay = ($code -eq 400 -and "$body" -match 'PrincipalNotFound|does not exist in the directory')
+        $isReplDelay = ($code -eq 400 -and "$errBody" -match 'PrincipalNotFound|does not exist in the directory')
         # a call that hit -TimeoutSec is retried ONCE (a second full wait is the most a stuck endpoint may cost), then fails
         $isTimeout = (-not $code) -and (Test-PimRestTimeoutError -ErrorRecord $_)
         if ($isTimeout -and $attempt -lt 1) { $attempt++; continue }
@@ -1428,7 +1552,7 @@ function Invoke-PimRest {
         if (Get-Command Get-PimMissingRoleHint -ErrorAction SilentlyContinue) {
             try {
                 $appOnly = -not [bool]$global:PIM_Interactive
-                $h = Get-PimMissingRoleHint -Path $next -StatusCode ([int]("$code")) -ErrorBody "$body" -AppOnly:$appOnly
+                $h = Get-PimMissingRoleHint -Path $next -StatusCode ([int]("$code")) -ErrorBody "$errBody" -AppOnly:$appOnly
                 if ($h) { $hintText = "  >> $($h.Hint)" }
             } catch {}
         }
@@ -1439,7 +1563,7 @@ function Invoke-PimRest {
         # chasing three wrong hypotheses while ARM had the answer all along
         # ("ReadOnlyDisabledSubscription -- the subscription is disabled and therefore
         # marked as read only").
-        $detail = Get-PimRestErrorDetail -Body $body
+        $detail = Get-PimRestErrorDetail -Body $errBody
         # 2026-09-21 (operator: "can you provide graph or arm errors in here as i have nothing to work with"): the
         # thrown message stays code+message (above), but the full body of the LAST failure is kept for a caller that
         # needs more -- e.g. a policy-rule PATCH that adds the request-id and what it sent (Invoke-PimPolicyRulePatch).
@@ -1448,7 +1572,7 @@ function Invoke-PimRest {
         $raLast = 0
         try { $d = $_.Exception.Response.Headers.RetryAfter.Delta; if ($d) { $raLast = [int][Math]::Ceiling($d.TotalSeconds) } } catch { }
         if (-not $raLast) { try { [void][int]::TryParse("$($_.Exception.Response.Headers['Retry-After'])", [ref]$raLast) } catch { } }
-        $global:PimLastRestError = [pscustomobject]@{ method = $Method; url = $next; status = $code; body = "$body"; atUtc = [datetime]::UtcNow; retryAfter = $raLast }
+        $global:PimLastRestError = [pscustomobject]@{ method = $Method; url = $next; status = $code; body = "$errBody"; atUtc = [datetime]::UtcNow; retryAfter = $raLast }
         if ($detail) { throw "$Method $next -> HTTP $code : $detail$hintText" }
         throw "$Method $next -> HTTP $code : (no error body returned by the service)$hintText"
       }
@@ -1456,6 +1580,11 @@ function Invoke-PimRest {
     # PROGRESS-TICK-1: one more answered call / page of a guarded tick (in memory; PIM-JobLanes.ps1)
     if ($global:PIM_LeaseHeartbeat -and (Get-Command Add-PimRunReadTick -ErrorAction SilentlyContinue)) { Add-PimRunReadTick }
     if (-not $All) { return $resp }
+    $fault = Get-PimRestListFault -Answer $resp -NextPage:($page -gt 1)   # NO-LIST-IS-NOT-READ-1
+    if ($fault -and -not $noList -and $Method -eq 'GET') { $noList = $fault; Wait-PimRestBackoff -Seconds 2 -What "asking again for the list of $next"; continue }
+    if ($fault -or $noList) { Add-PimNoListAnswer -Method $Method -Url $next -Status '2xx' -Page $page -Fault $(if ($fault) { $fault } else { $noList }) -Helped (-not $fault) }
+    if ($fault) { throw (Get-PimNoListText -Method $Method -Url $next -Fault $fault) }
+    $noList = ''; $page++
     if ($null -ne $resp.value) { foreach ($v in $resp.value) { $agg.Add($v) } } else { $agg.Add($resp) }
     $next = $null
     if ($resp.'@odata.nextLink') { $next = $resp.'@odata.nextLink' }
@@ -1498,12 +1627,11 @@ function Invoke-PimGraph {
   Invoke-PimRest -Method $Method -Url $url -Body $Body -Resource 'graph' -All:$All -Headers $Headers -UseManagedIdentity:$UseManagedIdentity
 }
 function Test-PimGraphBatchReadsEnabled {
-  # Kill switch for the batched live reads (pim.Settings / $global:PIM_ / env 'GraphBatchReads').
+  # Kill switch for the batched live reads (pim.Settings / $global:PIM_ 'GraphBatchReads'; DATA-PIM-011: never the environment).
   # ON by default; 'false' makes every caller take its original one-request-per-path loop.
   $v = $null
   if (Get-Command Get-PimPolicySetting -ErrorAction SilentlyContinue) { try { $v = Get-PimPolicySetting -Name 'GraphBatchReads' -Default $null } catch { $v = $null } }
   elseif ($null -ne $global:PIM_GraphBatchReads) { $v = $global:PIM_GraphBatchReads }
-  elseif ("$env:PIM_GraphBatchReads".Trim()) { $v = $env:PIM_GraphBatchReads }
   return -not ("$v".Trim() -match '^(?i)(false|0|no|off|disabled?)$')
 }
 
@@ -1512,7 +1640,8 @@ function Invoke-PimGraphBatchGet {
     Run many Graph GETs through /$batch (20 per round-trip, Graph's maximum) and return ONE result per
     input path, IN INPUT ORDER: { path; ok; status; items; body; error }.
       items  = what `Invoke-PimGraph -All -Path <path>` returns: the aggregated .value across every
-               @odata.nextLink page, or the body itself when it carries no .value.
+               @odata.nextLink page, or the body itself when it is one object. An answer without a list, on
+               any page, is a failed read (Get-PimRestListFault): never a short or an empty list.
       body   = what `Invoke-PimGraph -Path <path>` returns (the first page / the single object).
     A sub-request that is throttled (429), failed server-side (5xx) or came back missing is collected; the
     largest Retry-After is waited ONCE (max 30 s) and the collected items are sent again as a batch, up to 3
@@ -1531,17 +1660,31 @@ function Invoke-PimGraphBatchGet {
   $n = @($Paths).Count
   $results = New-Object object[] $n
   if ($n -eq 0) { return ,$results }
+  # NO-LIST-IS-NOT-READ-1: one page, asked for once more when it came without a list, then an error
+  $noList = @{}   # index -> what was wrong with a first page inside a batch
+  $readPage = {
+    param([string]$p, [int]$Page)
+    $was = ''
+    while ($true) {
+      $pg = Invoke-PimGraph -Path $p
+      $fault = Get-PimRestListFault -Answer $pg -NextPage:($Page -gt 1)
+      if ($fault -and -not $was) { $was = $fault; if ($script:PimBatchSleep -is [scriptblock]) { & $script:PimBatchSleep 2 } else { Wait-PimRestBackoff -Seconds 2 -What 'asking again for a list' }; continue }
+      if ($was) { Add-PimNoListAnswer -Url $p -Status '2xx' -Page $Page -Fault $was -Helped (-not $fault) }
+      if ($fault) { throw (Get-PimNoListText -Url $p -Fault $fault) }
+      return $pg
+    }
+  }
   $single = {
     param([string]$p)
     try {
-      $first = Invoke-PimGraph -Path $p
+      $first = & $readPage $p 1
       $items = New-Object System.Collections.Generic.List[object]
-      $pg = $first
+      $pg = $first; $pageNo = 1
       while ($null -ne $pg) {
         if ($pg.PSObject -and $pg.PSObject.Properties['value']) { foreach ($v in @($pg.value)) { $items.Add($v) } } else { $items.Add($pg) }
         $nl = $null; if ($pg.PSObject -and $pg.PSObject.Properties['@odata.nextLink']) { $nl = "$($pg.'@odata.nextLink')" }
         if (-not $nl) { break }
-        $pg = Invoke-PimGraph -Path $nl
+        $pageNo++; $pg = & $readPage $nl $pageNo
       }
       [pscustomobject]@{ path = $p; ok = $true; status = 200; items = $items.ToArray(); body = $first; error = $null }
     } catch {
@@ -1596,7 +1739,9 @@ function Invoke-PimGraphBatchGet {
     }
     $resp = $null
     $script:PimBatchStats.roundTrips++
-    try { $resp = Invoke-PimGraph -Method POST -Path 'https://graph.microsoft.com/beta/$batch' -Body @{ requests = $requests.ToArray() } } catch { $resp = $null }
+    # AUDIT-1: this batch holds only GET requests, so it is a read and writes no row 'started'
+    $abw = $global:PIM_AuditBeforeWrite; $global:PIM_AuditBeforeWrite = $null
+    try { $resp = Invoke-PimGraph -Method POST -Path 'https://graph.microsoft.com/beta/$batch' -Body @{ requests = $requests.ToArray() } } catch { $resp = $null } finally { $global:PIM_AuditBeforeWrite = $abw }
     $subs = $null
     if ($null -ne $resp -and $resp.PSObject -and $resp.PSObject.Properties['responses']) { $subs = @($resp.responses) }
     if ($null -eq $subs) { return [pscustomobject]@{ pending = @(); maxRetryAfter = 0; batched = $false } }   # no batch support -> singles
@@ -1617,13 +1762,15 @@ function Invoke-PimGraphBatchGet {
         }
         $body = $br.body
         if ($status -ge 200 -and $status -lt 300) {
+          $fault = Get-PimRestListFault -Answer $body
+          if ($fault) { $noList[$idx] = @{ fault = $fault; status = $status }; $pending.Add($idx); continue }   # asked for again like one that was not answered
           $items = New-Object System.Collections.Generic.List[object]
-          $pg = $body; $ok = $true; $err = $null
+          $pg = $body; $ok = $true; $err = $null; $pageNo = 1
           while ($null -ne $pg) {
             if ($pg.PSObject -and $pg.PSObject.Properties['value']) { foreach ($v in @($pg.value)) { $items.Add($v) } } else { $items.Add($pg) }
             $nl = $null; if ($pg.PSObject -and $pg.PSObject.Properties['@odata.nextLink']) { $nl = "$($pg.'@odata.nextLink')" }
             if (-not $nl) { break }
-            try { $pg = Invoke-PimGraph -Path $nl } catch { $ok = $false; $err = "$($_.Exception.Message)"; break }
+            try { $pageNo++; $pg = & $readPage $nl $pageNo } catch { $ok = $false; $err = "$($_.Exception.Message)"; break }
           }
           $results[$idx] = [pscustomobject]@{ path = $Paths[$idx]; ok = $ok; status = $status; items = @(if ($ok) { $items.ToArray() }); body = $body; error = $err }
         } else {
@@ -1687,6 +1834,7 @@ function Invoke-PimGraphBatchGet {
   # Anything still unanswered (still throttled after the rounds, or a host that does not batch): the single-request
   # path, which owns its own Retry-After/backoff -- so a batch never loses a read the sequential loop would have got.
   for ($i = 0; $i -lt $n; $i++) { if ($null -eq $results[$i]) { $script:PimBatchStats.singles++; $results[$i] = & $single $Paths[$i] } }
+  foreach ($i in @($noList.Keys)) { Add-PimNoListAnswer -Url $Paths[$i] -Status "$($noList[$i].status)" -Page 1 -Fault $noList[$i].fault -Helped ([bool]$results[$i].ok) }
   $sw.Stop()
   $st = $script:PimBatchStats
   if ($st.throttled -or $st.serverErrors -or $st.singles -or $sw.Elapsed.TotalSeconds -ge 20) {
@@ -1972,15 +2120,15 @@ function Test-PimAdminMailboxForwardingEnabled {
     Opt-in gate for setting Exchange mailbox forwarding on admin accounts. DEFAULT OFF, so rolling an
     image changes nothing until an operator turns it on: it needs an Exchange app permission
     (Exchange.ManageAsApp + an EXO role) whose grant model is still unresolved (§65.11).
-    $global:PIM_AdminMailboxForwarding first, then $env:PIM_AdminMailboxForwarding (SEC-07 order,
-    so a container-app setting is honoured). Only an explicit true/1/yes enables it.
+    The feature setting AdminMailboxForwarding (process variable -> pim.Settings; DATA-PIM-002: never the
+    environment). Only an explicit true/1/yes enables it.
   #>
   [CmdletBinding()]
   param([object]$Override = $null)
   $v = if ($null -ne $Override) { $Override }
-       elseif (Get-Command Get-PimFeatureSetting -ErrorAction SilentlyContinue) { Get-PimFeatureSetting -Name 'AdminMailboxForwarding' }   # PIM 100.121: process -> environment -> store -> off
+       elseif (Get-Command Get-PimFeatureSetting -ErrorAction SilentlyContinue) { Get-PimFeatureSetting -Name 'AdminMailboxForwarding' }   # PIM 100.121 / DATA-PIM-002: process -> store -> off
        elseif ($null -ne $global:PIM_AdminMailboxForwarding -and "$($global:PIM_AdminMailboxForwarding)".Trim()) { $global:PIM_AdminMailboxForwarding }
-       else { $env:PIM_AdminMailboxForwarding }
+       else { $null }   # DATA-PIM-002: never the environment
   return ("$v".Trim() -match '(?i)^(true|1|yes|on)$')
 }
 

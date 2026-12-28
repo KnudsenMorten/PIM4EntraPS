@@ -213,13 +213,20 @@ function Invoke-PimQueueManagerSigninAssign {
             $cs = "$ConnectionString".Trim()
             if (-not $cs -and (Get-Command Resolve-PimBreakGlassStore -ErrorAction SilentlyContinue)) { $cs = "$((Resolve-PimBreakGlassStore).cs)".Trim() }
             if (-not $cs) { return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; detail = 'manager-signin-assign: the store (Manager access) could not be read -- retried, nothing written' } }
-            $map = Get-PimSqlSetting -ConnectionString $cs -Name 'ManagerAccess'
+            # DATA-PIM-001: the person must hold an ACTIVE SuperAdmin grant in pim.AccessGrant (by object id) -- never a settings row
+            if (-not (Get-Command Get-PimAccessGrantModel -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1') }
+            $map = Get-PimAccessGrantModel -ConnectionString $cs
         } catch { return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; detail = "manager-signin-assign: the store (Manager access) could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) -- retried, nothing written" } }
     }
     $mv = $map; if ($mv -is [string]) { try { $mv = $mv | ConvertFrom-Json } catch { $mv = $null } }
     if ($mv -and -not ($mv -is [array]) -and $mv.PSObject.Properties['managerAccess']) { $mv = $mv.managerAccess }
     $sa = @(@($mv) | Where-Object { $_ -and "$($_.role)".Trim() -eq 'SuperAdmin' })
-    $hit = @($sa | Where-Object { ($who -and "$($_.identity)".Trim() -ieq $who) -or ($oid -and "$($_.objectId)".Trim() -ieq $oid) })
+    # DATA-PIM-001: matched on the OBJECT ID when the request carries one (a grant always has one); the name only finds the grant
+    $hit = @(if ($oid) { $sa | Where-Object { "$($_.objectId)".Trim() -ieq $oid } } else { $sa | Where-Object { $who -and "$($_.identity)".Trim() -ieq $who } })
+    # ACCESS-UPGRADE-GAP-1: nobody found while Manager access is not copied into the access table yet is no final answer
+    if (-not $hit.Count -and $null -eq $AccessMap -and (Get-Command Get-PimAccessGrantStorePhase -ErrorAction SilentlyContinue) -and "$((Get-PimAccessGrantStorePhase -ConnectionString $cs).phase)" -ne 'table') {
+        return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; detail = 'manager-signin-assign: Manager access is not copied into the access table yet -- retried, nothing written' }
+    }
     if (-not $hit.Count) { return (& $no "'$(if ($who) { $who } else { $oid })' is not a SuperAdmin in the stored Manager access -- nothing written" $null) }
     $boundOid = "$($hit[0].objectId)".Trim().ToLowerInvariant()
     if ($boundOid -match $guidRx) {
@@ -855,6 +862,33 @@ function Invoke-PimQueueGroupDelete {
 # allowlist, template, frame). Credential mails (TAP, first password) are never queued. The payload is built by
 # New-PimNotifyMailAction (PIM-Notify.ps1: loaded by the web app too).
 # ---------------------------------------------------------------------------
+function Invoke-PimQueueAlertNotice {
+    <#
+      ACCESS-ALERT-QUEUE-1: the engine sends ONE queued alert to the alert recipients set now, through the one alert sender
+      (Send-PimSafetyAlert: the alert feed records it). Tried again (not terminal) ONLY while nothing was sent and the reason is
+      ours: the recipients could not be read, or no sender is loaded. No recipient set = done, and said. Seams: -AlertSender
+      { param($Tokens, $Event) -> @{ status; detail } }, -ReadAlerting (throws when the recipients cannot be read).
+    #>
+    param([Parameter(Mandatory)][string]$MailType, [string]$Event = '', [Parameter(Mandatory)][hashtable]$Tokens, [scriptblock]$AlertSender, [scriptblock]$ReadAlerting)
+    $a = { param($ok, $terminal, $why) [pscustomobject]@{ ok = $ok; terminal = $terminal; verification = 'none'; detail = "notify-mail '$MailType' ($Event): $why" } }
+    if ($MailType -cne 'alert-notice') { return (& $a $false $true 'NOT sent: only an alert goes to the alert recipients') }
+    if (-not $AlertSender) {
+        if (-not (Get-Command Send-PimSafetyAlert -ErrorAction SilentlyContinue)) { return (& $a $false $false 'not sent yet: the alert sender is not loaded in this process') }
+        $AlertSender = { param($Tokens, $Event) Send-PimSafetyAlert -Title "$($Tokens['AlertTitle'])" -Detail "$($Tokens['AlertDetail'])" -Event $Event -Tab "$($Tokens['AlertTab'])" -DebounceMinutes 0 `
+                -Headline "$($Tokens['AlertHeadline'])" -Action "$($Tokens['AlertAction'])" -Who "$($Tokens['AlertWho'])" -Status "$($Tokens['AlertStatus'])" -Problem "$($Tokens['AlertProblem'])" -Todo "$($Tokens['AlertTodo'])" }
+    }
+    # the recipient read answers "nobody" also when the database is away: prove the read first, or the alert would be lost
+    if (-not $ReadAlerting) { $ReadAlerting = { $raCs = "$(Get-PimSqlSettingsConnectionString)"; if (-not $raCs.Trim()) { throw 'no database connection' }; [void](Get-PimSqlSettingRaw -ConnectionString $raCs -Name 'Alerting') } }
+    try { [void](& $ReadAlerting) } catch { return (& $a $false $false "not sent yet: the alert recipients could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))") }
+    try { $r = & $AlertSender $Tokens $Event } catch { return (& $a $false $true "NOT sent: $((("$($_.Exception.Message)") -split "`n")[0])") }
+    switch ("$($r.status)") {
+        'sent' { return (& $a $true $true "sent by the engine to $($r.sent) recipient(s)") }
+        'no-recipient' { return (& $a $true $true 'no alert recipient is set in PIM Manager -- nobody was mailed; the change is in the audit trail') }
+        'no-mailer' { return (& $a $false $false 'not sent yet: the mail sender is not loaded in this process') }
+        default { return (& $a $false $true "NOT sent to everybody ($($r.status); not retried, so nobody gets it twice): $($r.detail)") }
+    }
+}
+
 function Invoke-PimQueueNotifyMail {
     <#
       The ENGINE half of a queued notify request: one Send-PimNotifyMail per recipient, as this process's identity.
@@ -862,8 +896,10 @@ function Invoke-PimQueueNotifyMail {
       (sent ONCE: a retry would mail the others twice). Refused, nothing sent: a credential mail kind, a request older than
       -MaxAgeHours (24; an alert days late misleads), or a process that is itself the web app ($global:PIM_NotifyMailQueue).
       -Sender: test seam param($MailType, $Tokens, $Recipient, $Attachments) -> @{ sent; reason }.
+      ACCESS-ALERT-QUEUE-1: recipientsFrom = 'alerting' = an alert raised by a process that knows no recipient; the engine sends it
+      to the alert recipients set NOW (Invoke-PimQueueAlertNotice). It names its own time, so it may be up to 7 days old.
     #>
-    param([Parameter(Mandatory)][object]$Payload, [scriptblock]$Sender, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxAgeHours = 24)
+    param([Parameter(Mandatory)][object]$Payload, [scriptblock]$Sender, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxAgeHours = 24, [scriptblock]$AlertSender, [scriptblock]$ReadAlerting)
     $g = { param($n) if ($Payload -is [System.Collections.IDictionary]) { $Payload[$n] } elseif ($Payload.PSObject.Properties[$n]) { $Payload.$n } else { $null } }
     $no = { param($why) [pscustomobject]@{ ok = $false; terminal = $true; verification = 'none'; detail = "notify-mail NOT sent: $why" } }
     $type = "$(& $g 'mailType')".Trim()
@@ -871,6 +907,8 @@ function Invoke-PimQueueNotifyMail {
     $cred = if (Get-Command Get-PimNotifyCredentialMailTypes -ErrorAction SilentlyContinue) { @(Get-PimNotifyCredentialMailTypes) } else { @('tap-delivery', 'ad-password-delivery') }
     if ($cred -contains $type) { return (& $no "a '$type' mail carries a credential and is never sent from a queued request") }
     if ($global:PIM_NotifyMailQueue -is [scriptblock] -and -not $Sender) { return (& $no 'this process is the web app, which sends no mail (the engine drains this queue)') }
+    $toAlerting = ("$(& $g 'recipientsFrom')" -ceq 'alerting')
+    if ($toAlerting -and $MaxAgeHours -lt 168) { $MaxAgeHours = 168 }
     $raised = $null; $d = [datetime]::MinValue; $rawRaised = & $g 'raisedUtc'
     # ConvertFrom-Json (pwsh 7) may already have turned the ISO stamp into a [datetime]: never round-trip it through text
     if ($rawRaised -is [datetime]) { $raised = $rawRaised.ToUniversalTime() }
@@ -880,6 +918,7 @@ function Invoke-PimQueueNotifyMail {
     $src = & $g 'tokens'
     if ($src -is [System.Collections.IDictionary]) { foreach ($k in @($src.Keys)) { $tok["$k"] = $src[$k] } }
     elseif ($src) { foreach ($pp in @($src.PSObject.Properties)) { $tok[$pp.Name] = $pp.Value } }
+    if ($toAlerting) { return (Invoke-PimQueueAlertNotice -MailType $type -Event "$(& $g 'event')" -Tokens $tok -AlertSender $AlertSender -ReadAlerting $ReadAlerting) }
     $att = @(@(& $g 'attachments') | Where-Object { $_ -and "$($_.base64)".Trim() } | ForEach-Object { @{ name = "$($_.name)"; contentType = "$($_.contentType)"; bytes = [Convert]::FromBase64String("$($_.base64)") } })
     $to = @(@(& $g 'recipients') | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     if (-not $to.Count) { return [pscustomobject]@{ ok = $true; verification = 'none'; detail = "notify-mail '$type': no recipient -- nothing to send" } }
@@ -938,7 +977,20 @@ function Invoke-PimQueueAction {
     # EXECUTION too (the Manager refuses to queue one without it; this covers an entry queued before). Refused before any
     # directory call -- nothing changes -- and terminal: waiting does not produce a licence; re-queue once licensed.
     if ($type -in @('entra-role-revoke', 'azure-rbac-revoke', 'group-assignment-revoke', 'make-eligible', 'make-eligible-undo') -and (Get-Command Test-PimFeatureProLicence -ErrorAction SilentlyContinue)) {
-        $plRev = Test-PimFeatureProLicence -Key 'revoke.current'
+        $plRev = $null; $plWhy = ''
+        try { $plRev = Test-PimFeatureProLicence -Key 'revoke.current' } catch { $plWhy = "$($_.Exception.Message)" }
+        # UNREAD-IS-NOT-NONE-1: a licence that could not be read is no answer: the action stays queued and this try does not count
+        # as an attempt (noAttempt, read by the drain).
+        if ($plRev -and $plRev.required -and -not $plRev.ok -and $plRev.PSObject.Properties['unread'] -and $plRev.unread) {
+            return [pscustomobject]@{ ok=$false; terminal=$false; noAttempt=$true; verification='none'
+                detail="$type waits -- nothing was changed: the licence could not be read just now. It is tried again at the next run." }
+        }
+        # a check that is not loaded or broke is a defect: every try counts, so it ends as 'failed', where a person sees it
+        if (-not $plRev -or ($plRev.required -and -not $plRev.ok -and $plRev.PSObject.Properties['fault'] -and $plRev.fault)) {
+            if (-not $plWhy) { $plWhy = if ($plRev) { "$($plRev.reason)" } else { 'it gave no answer' } }
+            return [pscustomobject]@{ ok=$false; terminal=$false; verification='none'
+                detail="$type NOT done -- nothing was changed: the licence check could not run ($plWhy). This is a fault in PIM Manager, not a missing licence." }
+        }
         if ($plRev.required -and -not $plRev.ok) {
             return [pscustomobject]@{ ok=$false; terminal=$true; verification='none'; licence=$true
                 detail="$type REFUSED -- nothing was changed: $($plRev.message)" }
@@ -1370,7 +1422,7 @@ function Invoke-PimQueueActionDrain {
         $id = [guid]"$($e.id)"
         # CODE REVIEW 2: a HELD group delete is not claimed and not failed -- it waits, committed, for the SuperAdmin's release.
         if ($gdHeld -and "$($e.payload.type)".Trim() -eq 'group-delete') {
-            $results.Add([pscustomobject]@{ id="$($e.id)"; outcome='held'; detail="group-delete HELD by the removal budget ($($gdBudget.reason)) -- nothing was changed; it stays queued until a SuperAdmin releases exactly this list on Operations > Guards (scope GroupDelete)" })
+            $results.Add([pscustomobject]@{ id="$($e.id)"; outcome='held'; detail="group-delete HELD by the removal budget ($($gdBudget.reason)) -- nothing was changed; it stays queued$(if (-not $gdBudget.PSObject.Properties['settingsUnread']) { ' until a SuperAdmin releases exactly this list on Operations > Guards (scope GroupDelete)' })" })
             continue
         }
         # 🔒 CLAIM BEFORE ACTING. A directory action is not rollback-able, so the claim cannot live
@@ -1388,6 +1440,15 @@ UPDATE pim.ChangeQueue
         }
 
         $r = Invoke-PimQueueAction -Entry $e -GraphInvoker $GraphInvoker -ArmInvoker $ArmInvoker -MailInvoker $MailInvoker -ConnectionString $ConnectionString -GroupDeleteBudget $gdBudget
+        if ($r.PSObject.Properties['noAttempt'] -and $r.noAttempt) {
+            # nothing was tried: back in the queue with the attempts it had, and no audit row for an action that did not run
+            [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
+UPDATE pim.ChangeQueue SET Status='committed', Attempts=@n, LastError=@e WHERE Id=@id AND Status='applying';
+"@ -Parameters @{ n=[int]$e.attempts; e="$($r.detail)"; id=$id })
+            $retrying++
+            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; outcome='committed'; verification='none'; detail="$($r.detail)" })
+            continue
+        }
         $attempts = [int]$e.attempts + 1
         # 🔴 §70.15 LOG-03: the Manager audited only the REQUEST ("revoke.active-assignment" ok = QUEUED); the revoke,
         # TAP reset or session revoke the engine then EXECUTED left no audit event at all. One row per executed

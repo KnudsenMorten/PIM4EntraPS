@@ -48,6 +48,7 @@ if (-not (Get-Command Get-PimRestToken -ErrorAction SilentlyContinue)) { . (Join
 if (-not (Get-Command Invoke-PimSetupArm -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmSetup.ps1') }
 if (-not (Get-Command Set-PimAcaJobEnvValues -ErrorAction SilentlyContinue)) { . (Join-Path $solRoot 'engine\_shared\PIM-ArmContainerApps.ps1') }
 . (Join-Path $solRoot 'engine\_shared\PIM-SupportQuery.ps1')
+. (Join-Path $solRoot 'engine\_shared\PIM-SupportLegacyOwner.ps1')   # SUPPORT-STEP-ONLY-1: the one check before the database job is started
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Note($m) { Write-Host "    $m" -ForegroundColor DarkGray }
 function Warn($m) { Write-Host "    $m" -ForegroundColor Yellow }
@@ -70,11 +71,16 @@ foreach ($j in @('caj-pim-docs', 'caj-pim-asbuilt')) { if (-not $abJob -and (Get
 Write-Host "`n=== PIM Manager support read path ($($n.jobName)) ===" -ForegroundColor Cyan
 
 # ---- 1. queue, identity, job, rights ---------------------------------------------------------------------------------------
+# the job runs the engine job's image: its tags invardia-image / invardia-code-version go out in the job's own write, as the updater does it
+$engNow = Get-PimArmAcaJob -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $TickJobName -ErrorAsNull
+$engImage = "$(@($engNow.properties.template.containers)[0].image)".Trim()
+$engCode = Get-PimIuTagValue -Tags $engNow.tags -Name (Get-PimIuTagNames).code
 $arm = {
     param($m, $p, $b)
     # the paths carry their own api-version (Invoke-PimSetupArm appends one only when the path has none)
     if ($m -eq 'GET') { return (Invoke-PimSetupArm -Path $p -ApiVersion '2025-01-01' -NotFoundOk -ErrorAsNull) }
     if ($WhatIfPreference) { Note "WhatIf: $m $(($p -split '\?')[0])"; return $null }
+    $b = Add-PimIuBodyTags -Method $m -Path $p -Body $b -ManagerImage $engImage -ManagerCode $engCode
     return (Invoke-PimSetupArm -Method $m -Path $p -Body $b -ApiVersion '2025-01-01')
 }
 $grant = $null
@@ -109,7 +115,10 @@ else {
         $want = ConvertTo-Json -Compress -InputObject ([ordered]@{ clientId = $cid })
         [void](Set-PimAcaJobEnvValues -SubscriptionId $S -ResourceGroup $ResourceGroup -JobName $dbj -Values ([ordered]@{ $($n.dbinitEnv) = $want }))
         Note "$dbj : $($n.dbinitEnv) set (read back)"
-        $st = Start-PimAcaJobExecution -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $dbj
+        # $ctArm: a read that fails THROWS (never 'nothing there')
+        $free = Clear-PimSupportLegacyOwnerOnly -Arm $ctArm -SubscriptionId $S -ResourceGroup $ResourceGroup -JobName $dbj -WaitSeconds 600
+        if ($free.changed) { Note $free.reason }
+        $st = $(if ($free.free) { Start-PimAcaJobExecution -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $dbj } else { @{ ok = $false; execution = ''; reason = $free.reason } })
         if (-not $st.ok) { Warn "the database job could not be started ($($st.reason)) -- it deploys the read schema on its next full run" }
         else {
             $status = ''; $waited = 0
