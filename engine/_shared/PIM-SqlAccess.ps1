@@ -1211,7 +1211,8 @@ function Test-PimSqlAccessFactsBehind {
       SQL-VA-BASELINE-1: is the signed read procedure in the database an earlier version's (it has no @VaSets)? The update asks: going back
       to an older release writes the old text, and only the admin database job can write this version's again. Its parameters are visible to
       who may run it, its text is not. FACTS-ONE-STEP-1: also $true when it is this version and answers that it sees nothing (no signature: a run of
-      an earlier version broke off between writing and signing it). $false = this version, not there, or not known. Read only, never throws.
+      an earlier version broke off between writing and signing it). $false = this version, or not there. $null = could not be read, and a warning
+      says so. Read only, never throws.
     #>
     [CmdletBinding()] param([AllowEmptyString()][string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query)
     try {
@@ -1222,8 +1223,8 @@ function Test-PimSqlAccessFactsBehind {
         if ("$($x.mayRun)" -ne '1') { return $false }
         $f = "$(@(& $Query $ConnectionString "EXEC [pim].[usp_AccessFacts] @RuntimeUsers = N'';")[0].facts)"
         return ($f -match '^v1\|0\|')
-    } catch { }
-    return $false
+    } catch { Write-Warning "[access] could not read whether the access facts procedure is this version's: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    return $null
 }
 
 function Invoke-PimSqlAccessFactsInstall {

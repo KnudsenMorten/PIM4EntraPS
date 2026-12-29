@@ -2082,6 +2082,32 @@ function Test-PimRunFailureTransient {
     param([AllowEmptyString()][AllowNull()][string]$Text = '', [object[]]$Items = @())
     return [bool](Get-PimRunTransientKind -Text $Text -Items $Items)
 }
+function Test-PimFailureOutlivedWait {
+    <# PURE. Has a transient item waited longer than -MaxAgeMinutes, counted from its firstSeenUtc? No time on it, or one that cannot be read = no. #>
+    param([AllowNull()][object]$Item, [int]$MaxAgeMinutes = (Get-PimTransientWaitWindowMinutes), [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Item -or -not $Item.PSObject.Properties['firstSeenUtc'] -or -not "$($Item.firstSeenUtc)".Trim()) { return $false }
+    try { $seen = [datetime]::Parse((ConvertTo-PimFailureStamp $Item.firstSeenUtc), [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } catch { return $false }
+    return (($NowUtc.ToUniversalTime() - $seen).TotalMinutes -gt $MaxAgeMinutes)
+}
+
+function Add-PimFailureFirstSeen {
+    <#
+      WAIT-ENDS-1 (3.1.120): the items a run hands back do not say since when they fail; the store does. Without that time an item waited for
+      ever and the run stayed OK. Returns the items in the same order; one the store knows (same scope and key) is a COPY with its
+      firstSeenUtc. PERSON-NOT-FOUND is left as it is: it has a waiting time of its own (Set-PimPersonNotFoundWait).
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Failures = @(), [AllowNull()][object[]]$Stored = $null)
+    if ($null -eq $Stored) { $Stored = @(Get-PimEngineItemFailures) }
+    $at = @{}
+    foreach ($e in @($Stored)) { if ($null -ne $e -and "$($e.firstSeenUtc)".Trim()) { $at["$($e.scope)|$($e.key)"] = "$($e.firstSeenUtc)" } }
+    foreach ($f in @($Failures)) {
+        $k = if ($null -ne $f) { "$($f.scope)|$($f.key)" } else { '' }
+        if ($k -and "$($f.code)" -ne 'PERSON-NOT-FOUND' -and $at.ContainsKey($k)) {
+            $w = $f | Select-Object -Property *; $w | Add-Member -NotePropertyName firstSeenUtc -NotePropertyValue $at[$k] -Force; $w
+        } else { $f }
+    }
+}
+
 function Test-PimEngineFailuresAreAllTransient {
     <#
       PURE. TRUE when every failed item in a run is a transient, retryable one -- today that is
@@ -2101,9 +2127,7 @@ function Test-PimEngineFailuresAreAllTransient {
         if (Test-PimEngineFailureIsApprovalHold $x) { continue }          # holds have their own path
         if (-not ("$($x.severity)" -eq 'transient' -and $x.retryable)) { return $false }
         # Outlived its cause? The item carries firstSeenUtc once the failure store has seen it before.
-        $seen = $null
-        try { if ($x.PSObject.Properties['firstSeenUtc'] -and "$($x.firstSeenUtc)".Trim()) { $seen = [datetime]::Parse("$($x.firstSeenUtc)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } } catch { $seen = $null }
-        if ($seen -and ($NowUtc.ToUniversalTime() - $seen).TotalMinutes -gt $MaxAgeMinutes) { return $false }
+        if (Test-PimFailureOutlivedWait -Item $x -MaxAgeMinutes $MaxAgeMinutes -NowUtc $NowUtc) { return $false }
     }
     return $true
 }
@@ -2275,7 +2299,7 @@ function Format-PimFailureSummary {
     # JOB-ROW-WARN-1 (owner 2026-11-17): "auto-fix available" ONLY when the fix can run by itself on this install
     # (Test-PimFailureAutoFixRunnable; -AutoFixRunnable $true / $false overrides the API-door read); otherwise a row-level
     # data finding says what the admin does ("fix the role name or remove the row in <grid>").
-    param([object[]]$Failures, [AllowNull()][object]$AutoFixRunnable = $null)
+    param([object[]]$Failures, [AllowNull()][object]$AutoFixRunnable = $null, [datetime]$NowUtc = [datetime]::UtcNow)
     $all = @($Failures | Where-Object { $_ })
     if (-not $all.Count) { return '' }
     # BUG-233 (77.2, a test tenant 2026-09-21): a breaker HOLD is not a failure. It used to be counted as "1x ... HELD"
@@ -2291,8 +2315,8 @@ function Format-PimFailureSummary {
     # itself. Same treatment as a breaker HOLD (BUG-233): reported on its own line, never counted
     # among the failures. A transient item that OUTLIVES its cause is a real failure and is escalated
     # by the caller (Test-PimEngineFailuresAreAllTransient + the first-seen age), not by hiding it.
-    $waiting = @($rest | Where-Object { "$($_.severity)" -eq 'transient' -and $_.retryable })
-    $f = @($rest | Where-Object { -not ("$($_.severity)" -eq 'transient' -and $_.retryable) })
+    $waiting = @($rest | Where-Object { "$($_.severity)" -eq 'transient' -and $_.retryable -and -not (Test-PimFailureOutlivedWait -Item $_ -NowUtc $NowUtc) })
+    $f = @($rest | Where-Object { -not ("$($_.severity)" -eq 'transient' -and $_.retryable) -or (Test-PimFailureOutlivedWait -Item $_ -NowUtc $NowUtc) })
     $out = @()
     if ($f.Count) {
         $groups = @($f | Group-Object code | Sort-Object Count -Descending)
@@ -2309,6 +2333,7 @@ function Format-PimFailureSummary {
             $fixTxt = ''
             if ($fixable -and (Test-PimFailureAutoFixRunnable -Code "$($g.Name)" -ApiOpen $AutoFixRunnable)) { $fixTxt = ' -- auto-fix available' }
             elseif (Test-PimEngineFailuresAreAllRowData -Failures @($g.Group)) { $fixTxt = ' -- ' + (Get-PimFailureAdminAction -Code "$($g.Name)" -Entity "$($g.Group[0].entity)") }
+            if (@($g.Group | Where-Object { "$($_.severity)" -eq 'transient' -and $_.retryable }).Count) { $raw += " (waiting for more than $([int]((Get-PimTransientWaitWindowMinutes) / 60)) hours)" }
             "{0}x {1} [{2}]{3}{4}" -f $g.Count, $t, $g.Name, $raw, $fixTxt
         }
         $out += ("{0} item(s) failed: {1}. Open Jobs > Engine logs & errors for each item, its cause and the fix." -f $f.Count, ($parts -join '; '))
@@ -2356,7 +2381,7 @@ function Update-PimEngineItemFailures {
         $now = $NowUtc.ToUniversalTime().ToString('o')
         $existing = @()
         $raw = Get-PimSetting -Name 'EngineItemFailures'   # not read = nothing is written: the other scopes' items are kept
-        try { if ($raw) { $tmp = if ($raw -is [string]) { $raw | ConvertFrom-Json } else { $raw }; $existing = @($tmp) } } catch { $existing = @() }
+        if ($raw) { $tmp = if ($raw -is [string]) { $raw | ConvertFrom-Json -ErrorAction Stop } else { $raw }; $existing = @($tmp) }   # damaged text is not "empty": nothing is written, the warning below says so
         $prevByKey = @{}
         foreach ($e in @($existing | Where-Object { $_ -and "$($_.scope)" -eq $Scope })) { $prevByKey["$($e.key)"] = $e }
         $keep = New-Object System.Collections.Generic.List[object]

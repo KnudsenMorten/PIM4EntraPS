@@ -439,7 +439,8 @@ function New-PimSqlAdminGroupGuide {
 function Get-PimGraphGroupMemberIds {
     <#
       Object ids of a group's members, read through the TYPED casts (Graph fact 1: the untyped list
-      returned 0 service principals app-only) and unioned with the untyped list. Follows paging.
+      returned 0 service principals app-only) and unioned with the untyped list. Follows paging. An answer without a list, or a list
+      that does not end, THROWS, as for the owners: a member who was not read must never count as 'not there'.
     #>
     param([Parameter(Mandatory)][scriptblock]$Graph, [Parameter(Mandatory)][string]$GroupId)
     $ids = New-Object System.Collections.Generic.List[string]
@@ -447,16 +448,16 @@ function Get-PimGraphGroupMemberIds {
     foreach ($suffix in @('/microsoft.graph.servicePrincipal', '/microsoft.graph.user', '/microsoft.graph.group', '')) {
         $path = "/groups/$GroupId/members$suffix" + '?$select=id&$top=999'
         $guard = 0
-        while ($path -and $guard -lt 50) {
-            $guard++
+        while ($path) {
+            $guard++; if ($guard -gt 50) { throw "GET /groups/$GroupId/members : the list does not end" }
             $page = & $Graph -Method GET -Path $path
+            $has = if ($page -is [System.Collections.IDictionary]) { $page.Contains('value') } else { [bool]($null -ne $page -and $page.PSObject.Properties['value']) }
+            if (-not $has) { throw "GET /groups/$GroupId/members : the answer holds no list" }
             foreach ($o in @($page.value)) {
                 $id = "$($o.id)".Trim()
                 if ($id -and -not $seen.ContainsKey($id.ToLowerInvariant())) { $seen[$id.ToLowerInvariant()] = $true; [void]$ids.Add($id) }
             }
-            $next = ''
-            if ($page -and $page.PSObject.Properties['@odata.nextLink']) { $next = "$($page.'@odata.nextLink')" }
-            $path = if ($next) { $next } else { '' }
+            $path = "$($page.'@odata.nextLink')".Trim()
         }
     }
     return @($ids.ToArray())
@@ -904,7 +905,10 @@ function Invoke-PimSqlAdminGroup {
         $strangeOwn = @(Get-PimSqlAdminGroupStrangers -MemberIds $ownerIds -KnownIds $knownOwners)
         $strange = @(Get-PimSqlAdminGroupStrangers -MemberIds @($strangeIn + $strangeOwn) -KnownIds @())
         if ($strange.Count) {
-            $cmd = ".\tools\setup\Initialize-PimSqlAdminGroup.ps1 -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroup $(ConvertTo-PimCommandText $ResourceGroup) -SqlServerName $(ConvertTo-PimCommandText $SqlServerName) -GroupObjectId $("$($group.id)".Trim())$(if ($ReplaceAdministrator) { ' -ReplaceAdministrator' })"   # the id: a name can be changed by others
+            # the installation's own resource group; the SQL server's is named too when it is another one
+            $cmdRg = $(if ("$JobResourceGroup".Trim()) { "$JobResourceGroup".Trim() } else { $ResourceGroup })
+            $cmdSqlRg = $(if ($cmdRg -ine $ResourceGroup) { " -SqlResourceGroup $(ConvertTo-PimCommandText $ResourceGroup)" } else { '' })
+            $cmd = ".\tools\setup\Initialize-PimSqlAdminGroup.ps1 -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroup $(ConvertTo-PimCommandText $cmdRg)$cmdSqlRg -SqlServerName $(ConvertTo-PimCommandText $SqlServerName) -GroupObjectId $("$($group.id)".Trim())$(if ($ReplaceAdministrator) { ' -ReplaceAdministrator' })"   # the id: a name can be changed by others
             $st = Get-PimSqlAdminStrangersText -GroupName $GroupName -SqlServerName $SqlServerName -Names @($strange | ForEach-Object { Get-PimSqlAdminMemberName -Graph $Graph -ObjectId $_ }) -Ids $strange -MemberIds $strangeIn -OwnerIds $strangeOwn -Command $cmd
             $yes = $false
             if (-not $PlanOnly -and $guide -and $guide.ask) {

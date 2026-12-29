@@ -103,12 +103,14 @@ if ($r.state -ne 'ok') { throw "the support read path is not in place ($(@($r.li
 if ($r.rights -eq 'missing' -and -not $SkipGrant -and -not $WhatIfPreference) { throw 'a right of the read identity did not read back (see above) -- this needs an Owner / User Access Administrator of the resource group' }
 $oid = "$($r.reader.principalId)"; $cid = "$($r.reader.clientId)"
 
+$schemaWaits = [bool]$SkipDatabase   # until the database job has run
 # ---- 2. the read schema, through the install's own database job (inside the network) ---------------------------------------
 if ($SkipDatabase) { Note "-SkipDatabase: the read schema is deployed by the database job's next full run" }
 else {
     Step 'the read schema (pimsupportread) through the database job'
     $dbj = "$DbInitJobName".Trim()
     if (-not $dbj) { foreach ($j in @('caj-pim-dbinit', 'ca-pim-dbinit')) { if (-not $dbj -and (Get-PimArmAcaJob -SubscriptionId $S -ResourceGroup $ResourceGroup -Name $j -ErrorAsNull)) { $dbj = $j } } }
+    $schemaWaits = -not $WhatIfPreference
     if (-not $dbj) { Warn 'no database job (ca-pim-dbinit / caj-pim-dbinit) in this resource group -- the read schema waits for it (the updater creates the job)' }
     elseif ($WhatIfPreference) { Note "WhatIf: $dbj gets $($n.dbinitEnv) and one execution" }
     else {
@@ -128,7 +130,7 @@ else {
                 $status = if ($ex) { "$($ex.properties.status)" } else { '' }
                 if ($status -in @('Succeeded', 'Failed', 'Stopped', 'Degraded')) { break }
             }
-            if ($status -eq 'Succeeded') { Note "the database job deployed and read back the read schema (execution $($st.execution))" }
+            if ($status -eq 'Succeeded') { $schemaWaits = $false; Note "the database job deployed and read back the read schema (execution $($st.execution))" }
             else { Warn "the database job execution $($st.execution) ended '$status' -- its log names the step (support-read); the read stays unavailable until it succeeds" }
         }
     }
@@ -156,5 +158,5 @@ else {
     $reg = Register-PimSupportQueryIdentity -BaseUrl $InvardiaBaseUrl -InstallKey $key -InstallId $iid -ObjectId $oid -Http $http
     if ($reg.ok) { Note "registered: $($reg.reason)" } else { Warn "not registered: $($reg.reason) -- the in-cloud updater tries again on its next run" }
 }
-Write-Host "==> support read path ready: $($r.account)/$($n.queueName) -> $($n.jobName) as $($n.identityName) (rights: $($r.rights)). The Support app's Message Sender on the queue: Grant-PimSupportAccess.ps1." -ForegroundColor Green
+Write-Host "==> support read path ready$(if ($schemaWaits) { ' except the read schema: it waits for the database job' }): $($r.account)/$($n.queueName) -> $($n.jobName) as $($n.identityName) (rights: $($r.rights)). The Support app's Message Sender on the queue: Grant-PimSupportAccess.ps1." -ForegroundColor $(if ($schemaWaits) { 'Yellow' } else { 'Green' })
 exit 0

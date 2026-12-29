@@ -222,7 +222,7 @@ deployment is a supported choice) and no credentials lying around.
   update by hand instead, install without the updater and run the update command, which checks the same signed release
   before it deploys anything.
 - **Microsoft's security updates of the images arrive within about 15 minutes of their release at an installation with an install key.** ✅ 2026-11-24 (3.1) —
-  Invardia releases a security update of the base images to ring 0 first, and once it works there, to rings 1, 2 and 3
+  Invardia tests a security update of the base images and then releases it to all update rings
   at once. Every 15 minutes the installation asks Invardia whether such an update has been released to its update
   ring. A security update that keeps the same code and database is applied at once, without waiting for the nightly update and without
   stopping running jobs. A code release still waits for the nightly update. After each update only the images still in
@@ -368,6 +368,7 @@ deployment is a supported choice) and no credentials lying around.
 - **Removing the custom CA certificate keeps the secret.** ✅ 2026-12-12 (3.1) — Removing the custom CA certificate now disables the stored secret instead of deleting it.
 - **Private installs check their outbound path first.** ✅ 2026-11-04 (3.0) — A private install checks that its network has an outbound path before it creates the build pool, and names the step that is needed if not.
 - **The installer cleans up and checks first.** ✅ by 2026-12-19 (3.1) — The installer closes the SQL setup rule it opened even after a failure, and checks SuperAdmins and alert recipients before it creates anything.
+- **Setup takes back only the access it gave itself.** ✅ 2026-12-28 (3.1.119) — While setup works it opens the database for itself. Afterwards it removes only the database access and the firewall rule that it added, never what was there before. The audit log shows when it opened and closed them.
 
 ## 4. MSP
 - **Support sees where your environment lives.** ✅ 2026-10-10 — With an install key, the heartbeat names the
@@ -1011,6 +1012,7 @@ deployment is a supported choice) and no credentials lying around.
 - **Support access extensions are audited.** ✅ 2026-12-18 (3.1) — An extension of support access is recorded in the audit log with its reason.
 - **An unreadable sign-in proof setting is never "off".** ✅ 2026-12-18 (3.1) — A sign-in proof setting that cannot be read holds changes and tells admins to contact support; it is never treated as off.
 - **Changes to the sign-in proof setting are noticed.** ✅ 2026-12-18 (3.1) — PIM Manager notices when its sign-in proof setting is changed outside PIM Manager, records it and alerts once.
+- **No role, no access.** ✅ 2026-12-28 (3.1.119) — In a new installation, a person who signs in and has not been given a role sees nothing. An existing installation keeps its setting; an administrator can change it with one button under **Settings › Manager access & roles**.
 - **Your sign-in renews itself.** ✅ 2026-11-16 (3.1) — Your PIM Manager sign-in renews itself before it expires, and a workload role deleted after it was applied shows as a warning, not a failure.
 - **Unverified scope means no change.** ✅ by 2026-12-19 (3.1) — A change is refused when PIM Manager cannot verify the delegated admin's scope.
 - **Readers added under the right account.** ✅ 2026-10-10 (2.4) — Alert recipients and department owners whose mail address differs from their sign-in name are added as Readers under the right account.
@@ -1090,7 +1092,7 @@ deployment is a supported choice) and no credentials lying around.
 
 ## 11. GUI / Manager
 
-- **System Documentation: the architecture and security report of your installation.** ✅ 2026-11-26 (3.1) — **Operations > System Documentation** shows, read live, PIM Manager's own identities and the rights they hold with the reason (expected, missing, extra), the Azure resources and network exposure, the features, the data flows, the change history and the findings. Export it to PDF or JSON. Admin and SuperAdmin only. *(Changed 2026-11-26, 3.1: the page was called Environment report.)*
+- **System Documentation: the architecture and security report of your installation.** ✅ 2026-11-26 (3.1) — **Settings > Documentation**, tab System Documentation, shows, read live, PIM Manager's own identities and the rights they hold with the reason (expected, missing, extra), the Azure resources and network exposure, the features, the data flows, the change history and the findings. Export it to PDF or JSON. Admin and SuperAdmin only. *(Changed 2026-11-26, 3.1: the page was called Environment report.)*
 - **Security image release overview.** ✅ 2026-11-26 (3.1) — **Operations > Security image release overview** lists PIM Manager's own security image releases: when each Microsoft update was detected, when work started, when it first reached each update ring, and the hours between. A time that was not recorded shows as "not recorded", never a guess. Pick the last 7, 30, 90 or 365 days. Read-only, for every signed-in role.
 - **Access packages.** ✅ 2026-11-12 — Create access packages from the Create menu, see them in a list with their state, pause and resume them, and find them in the access map. Each package gets new groups of its own (their names end in -AP); existing groups are never used or renamed. When anything is in doubt, the package pauses and says why.
 - **Saving policy settings shows the whole way to the result.** ✅ 2026-11-12 — After you save your policy choices, the page shows the change being planned, then waiting for your approval (with Approve all on the same page), then approved and applied. Every policy change still waits for a SuperAdmin's approval of the exact plan; you can approve your own change.
@@ -2273,8 +2275,8 @@ deployment is a supported choice) and no credentials lying around.
 - **An admin requests their own account back, for a set time (Pro).** ✅ 2026-10-03 — A disabled admin, typically a
   consultant who is only switched on when needed, opens the access request portal, signs in with a one-time PIN sent to
   their contact address (valid for 15 minutes) and asks for the account to be enabled for a period, for example 24 hours.
-  Depending on the rule for that admin or department, the request is approved at once or waits for the department's
-  approver. When the period ends the account is switched off again by itself. Every request, approval and expiry is
+  Depending on the rule for that admin or department, the account is enabled when the person types a second code that PIM
+  Manager mails (from 3.1.120), or the request waits for the department's approver. When the period ends the account is switched off again by itself. Every request, approval and expiry is
   recorded in the audit trail.
 - **Ask for temporary access to more groups, removed automatically (Pro).** ✅ 2026-10-03 — From the same portal, an admin
   sees the permission groups you have chosen to offer and requests access to one they do not have yet. Approved access is

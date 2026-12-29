@@ -714,7 +714,7 @@ $engineHandler = {
     $__notChk = @($bad | Where-Object { $_.PSObject.Properties['notChecked'] -and $_.notChecked })
     if ($bad.Count -and -not $__notChk.Count -and (Get-Command Test-PimEngineFailuresAreAllTransient -ErrorAction SilentlyContinue)) {
         $__failedScopes = @($bad | Where-Object { [int]$_.errors -gt 0 })
-        $__allItems = @(Set-PimPersonNotFoundWait -NowUtc $now -Failures @($__failedScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) } }))   # PERSON-NOT-FOUND-1: waits in its first hour
+        $__allItems = @(Add-PimFailureFirstSeen -Failures @(Set-PimPersonNotFoundWait -NowUtc $now -Failures @($__failedScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) } })))   # WAIT-ENDS-1; PERSON-NOT-FOUND-1: waits in its first hour
         $__unboundAny = @($bad | Where-Object { "$($_.detail)" -match 'no provider for scope' }).Count
         if (-not $__unboundAny -and $__allItems.Count -and (Test-PimEngineFailuresAreAllTransient -Failures $__allItems -NowUtc $now)) {
             $sumW = @($res) | ForEach-Object { "$($_.scope):c$($_.create)/u$($_.update)/r$($_.remove)$(if ($_.PSObject.Properties['notRead'] -and [int]$_.notRead) { " (not read: $([int]$_.notRead))" })" }
@@ -734,7 +734,7 @@ $engineHandler = {
         $__rdScopes = @($bad | Where-Object { [int]$_.errors -gt 0 })
         $__rdUnbound = @($bad | Where-Object { "$($_.detail)" -match 'no provider for scope' }).Count
         $__rdUnitemised = @($bad | Where-Object { [int]$_.errors -le 0 -or -not $_.PSObject.Properties['failures'] -or @(@($_.failures) | Where-Object { $_ }).Count -lt [int]$_.errors }).Count
-        $__rdItems = @(Set-PimPersonNotFoundWait -NowUtc $now -Failures @($__rdScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) | Where-Object { $_ } } }))
+        $__rdItems = @(Add-PimFailureFirstSeen -Failures @(Set-PimPersonNotFoundWait -NowUtc $now -Failures @($__rdScopes | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) | Where-Object { $_ } } })))
         $__rdRows = @($__rdItems | Where-Object { Test-PimEngineFailureIsRowData $_ })
         $__rdRest = @($__rdItems | Where-Object { -not (Test-PimEngineFailureIsRowData $_) })
         $__rdHolds = @($__rdItems | Where-Object { Test-PimEngineFailureIsApprovalHold $_ }).Count
@@ -774,7 +774,8 @@ $engineHandler = {
             # 2026-09-12: "the eror msg was useless"). Say WHAT failed, grouped by cause, and where the
             # per-item detail and fixes are.
             $__items = @($failed | ForEach-Object { if ($_.PSObject.Properties['failures']) { @($_.failures) } })
-            $__summary = if ($__items.Count -and (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue)) { Format-PimFailureSummary -Failures $__items } else { '' }
+            if ($__items.Count -and (Get-Command Add-PimFailureFirstSeen -ErrorAction SilentlyContinue)) { $__items = @(Add-PimFailureFirstSeen -Failures $__items) }
+            $__summary = if ($__items.Count -and (Get-Command Format-PimFailureSummary -ErrorAction SilentlyContinue)) { Format-PimFailureSummary -Failures $__items -NowUtc $now } else { '' }
             if ($__summary) {
                 $parts += ("[" + (@($failed | ForEach-Object { "$($_.scope)" }) -join ', ') + "] " + $__summary)
             } else {

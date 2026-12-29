@@ -13,6 +13,21 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.120 -- 2026-12-29
+
+Type: Feature update
+
+- New: Access packages, the guided workflows and other pages adjust to your window. In the Delegation overview and the Access map you can drag the lower panel or fold it away, and PIM Manager remembers your choice.
+- New: PIM-only mode in Azure is now part of the list under Discovery & gaps. It shows the name of each subscription and says what the mode is for.
+- New: The menu has one entry, Documentation, with two tabs: How PIM Manager works and, for administrators, System Documentation. Old links still work.
+- New: A request that waits says why it waits, who can release it and, if you can't approve it yourself, why not.
+- New: If a request in the access request portal needs no approval, the person gets a code by mail and types it in the portal before access is given. Requests that need an approval work as before.
+- Fix: The top of the page shows the whole version number, for example 3.1.120, not only 3.1. A next run is no longer shown with a time in the past.
+- Fix: If you select Cancel while a guided workflow is still working, nothing more is added to your changes afterwards.
+- Fix: If a change waits for something that is not there, for example a group, the run counts as failed after two hours. Before, it could look fine for days.
+- Fix: The engine now also checks Invardia's signature on a support change that you approved. Defender role changes that support sent before this update must be sent again.
+- Fix: If nobody is SuperAdmin, setup gives access only to named people who never had access here before. It no longer gives access back to a person you removed.
+
 ## 3.1.119 -- 2026-12-28
 
 Type: Feature update

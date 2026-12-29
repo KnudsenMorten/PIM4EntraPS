@@ -5584,7 +5584,8 @@ function Invoke-PimUplinkCycle {
                 }
             } catch { try { $hb.PSObject.Properties.Remove('Sizing') } catch { } }
             # CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09; Invardia's uplink accepts it since back office 1.0.1726): TrustLayer
-            # { enabled; certs[<=10] { subject; thumbprint (SHA-256); notAfter }; notMounted[<=40]; invalidBlocks; readUtc } from the
+            # { enabled; certs[<=10] { subject; thumbprint (SHA-256); notAfter }; notMounted[<=40]; invalidBlocks; readUtc; state
+            # (ok | unreadable); reason (<= 200, only when unreadable) } from the
             # UPDATER's recorded fact (pim.Settings CustomerTrustState; the heartbeat reads no ARM, no vault). Not set = enabled
             # false with empty lists; no fact yet = left out (never invented). NEVER the PEM (a fact carrying one is refused whole).
             # ONE switch, ON by default: PIM_UPLINK_TRUSTLAYER=0 leaves it out. PROVEN as JSON (arrays) before it leaves.

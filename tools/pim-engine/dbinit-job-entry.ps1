@@ -631,7 +631,13 @@ try {
                 $jobTok = "$(Get-PimRestToken -Resource 'https://database.windows.net/')".Trim()
                 $jobTid = ''; if (Get-Command ConvertFrom-PimFirstAdminJwtPayload -ErrorAction SilentlyContinue) { $jobTid = "$((ConvertFrom-PimFirstAdminJwtPayload -Token $jobTok).tid)".Trim() }
                 if (-not (Test-PimAccessGrantGuid $jobTid)) { throw 'this job''s own tenant id could not be read from its token -- nothing written' }
+                # Nobody is SuperAdmin, but a person who has or had access here (it ran out, was lowered or taken away) does not get it back from setup's list.
+                $known = Get-PimAccessGrantKnownIds -ConnectionString $cs
+                if (-not $known.ok) { throw "who had access before could not be read ($($known.error)) -- nothing written" }
                 $ordered = @(@($incoming) | Where-Object { $_ } | Sort-Object { -(Get-PimAccessGrantRoleRank "$($_.role)") })
+                $skipped = @($ordered | Where-Object { @($known.ids) -contains "$($_.objectId)".Trim().ToLowerInvariant() })
+                foreach ($i in $skipped) { Say "access entry '$("$($i.identity)".Trim())' NOT granted: this person has or had access here before, and an update never gives it back" 'Yellow' }
+                $ordered = @($ordered | Where-Object { @($known.ids) -notcontains "$($_.objectId)".Trim().ToLowerInvariant() })
                 foreach ($i in $ordered) {
                     $iid = "$($i.identity)".Trim(); $ioid = "$($i.objectId)".Trim(); $irole = "$($i.role)".Trim()
                     if (-not (Test-PimAccessGrantGuid $ioid)) { Say "access entry '$iid' NOT granted: it carries no Entra object id (a name never authorises)" 'Red'; $failed++; continue }
@@ -642,6 +648,7 @@ try {
                 }
                 $cnt = Get-PimAccessGrantCounts -ConnectionString $cs
                 if (-not $cnt.ok) { Say "access NOT verified: the access table could not be read back ($($cnt.error))" 'Red'; $failed++ }
+                elseif ([int]$cnt.SuperAdmin -lt 1 -and $skipped.Count -and -not $ordered.Count) { Say 'NOBODY is SuperAdmin here now, so nobody can administer PIM Manager. The person who installed PIM Manager can run the installation again and becomes SuperAdmin. If that person is not there any more, ask Invardia support. The update goes on.' 'Red' }
                 elseif ([int]$cnt.SuperAdmin -lt 1) { Say 'the access table holds NO SuperAdmin after the step -- nobody can administer this environment' 'Red'; $failed++ }
                 else { Say ("access verified: $($cnt.total) grant(s), $($cnt.SuperAdmin) SuperAdmin (pim.AccessGrant)") 'Green' }
             }

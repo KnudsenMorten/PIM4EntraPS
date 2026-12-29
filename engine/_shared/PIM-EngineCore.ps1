@@ -1808,11 +1808,11 @@ function Invoke-PimEngineScope {
                     $__scRow = if ($op -eq 'Remove') { if ($item.PSObject.Properties['row'] -and $null -ne $item.row) { $item.row } elseif ($item.PSObject.Properties['live']) { $item.live } else { $null } } elseif ($item.PSObject.Properties['desired']) { $item.desired } else { $null }
                     $__scV = Test-PimEngineSupportChange -Commit (Resolve-PimEngineChangeCommit -Entity $entity -Op $op -Row $__scRow) -Refs @(@(Get-PimEngineItemStoreRefs -Entity $entity -Row $__scRow) + @(Get-PimEngineItemDerivedOrigins -Row $__scRow))
                 }
-            } catch { $__scV = @{ ok = $false; reason = "the check could not run ($((("$($_.Exception.Message)") -split "`n")[0]))"; commitId = ''; new = $false } }
+            } catch { $__scV = @{ ok = $false; reason = "the check could not run ($((("$($_.Exception.Message)") -split "`n")[0]))"; commitId = ''; new = $false; unread = $true } }
             if ($__scV -and -not $__scV.ok) {
                 $script:__skipped++
                 Write-Host ("    [support-change] {0} {1}: waits, {2}" -f $op, $item.key, $__scV.reason) -ForegroundColor Red
-                & $watchAdd $op $item 'waiting' ("held: Invardia support saved this change, but PIM could not confirm it ($($__scV.reason)). Save it again in PIM Manager, or ask Invardia support to send it again.")
+                & $watchAdd $op $item 'waiting' $(if ($__scV.unread) { "held: $($__scV.reason). The next run tries again; you have to do nothing." } else { "held: Invardia support saved this change, but PIM could not confirm it ($($__scV.reason)). Save it again in PIM Manager, or ask Invardia support to send it again." })
                 if ($__scV.new) { Write-PimEngineChangeAudit -Scope $Scope -Entity $entity -Op $op -Item $item -Result 'refused' -ErrorMessage ("support change not confirmed (commit $($__scV.commitId)): $($__scV.reason)") }
                 return
             }

@@ -553,6 +553,26 @@ function Get-PimAccessGrantCounts {
     return $o
 }
 
+function Get-PimAccessGrantKnownIds {
+    <#
+      Everybody who has a grant now, in force or run out, or had one before (pim.AccessGrantHistory). The database job asks: a person
+      setup once named, and whose access ended or was taken away, is not given it back by an update. @{ ok; ids (lower case); error }.
+    #>
+    param([AllowEmptyString()][string]$ConnectionString = '', [scriptblock]$Query = $null, [string]$Scope = (Get-PimAccessGrantScope))
+    $o = [ordered]@{ ok = $false; ids = @(); error = '' }
+    if (-not $Query) {
+        if (-not "$ConnectionString".Trim()) { $o.error = 'no SQL store is connected'; return $o }
+        $cs = $ConnectionString
+        $Query = { param($sql, $p) @(Invoke-PimSqlQuery -ConnectionString $cs -Sql $sql -Parameters $p) }
+    }
+    try {
+        $rows = @(& $Query "SELECT DISTINCT PrincipalObjectId AS id FROM pim.AccessGrant FOR SYSTEM_TIME ALL WHERE Scope = @scope;" @{ scope = $Scope })
+        $o.ids = @($rows | ForEach-Object { "$($_.id)".Trim().ToLowerInvariant() } | Where-Object { $_ })
+        $o.ok = $true
+    } catch { $o.error = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    return $o
+}
+
 function Get-PimAccessGrantSupportMark {
     <#
       PURE. SUPPORT-ADD-PERSON-1 point 5: the mark the Access page shows for a grant Invardia support wrote:

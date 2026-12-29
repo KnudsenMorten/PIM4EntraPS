@@ -144,7 +144,7 @@ function ConvertTo-PimCustomerTrustFact {
     }
     $o = [ordered]@{ enabled = [bool]$enabled; certs = [object[]]@($certs.ToArray()); notMounted = [string[]]@($nm.ToArray()); invalidBlocks = [int]$inv; readUtc = (Format-PimCtUtc $read) }
     # the secret is SET but this run could not read it -- kept LOCALLY (pim.Settings, the GUI) as unreadable + the
-    # reason; the heartbeat field carries only the agreed keys (New-PimUplinkTrustLayerField drops these two)
+    # reason; the heartbeat field says it as state + reason (New-PimUplinkTrustLayerField)
     if ($enabled -and "$(Get-PimCtField $f 'unreadable')" -match '^(?i)(true|1)$') {
         $why = ("$(Get-PimCtField $f 'unreadableReason')" -replace '[\r\n\t]+', ' ').Trim(); if ($why.Length -gt 200) { $why = $why.Substring(0, 200) }
         $o['unreadable'] = $true; $o['unreadableReason'] = $why
@@ -170,8 +170,13 @@ function New-PimUplinkTrustLayerField {
     if (-not $On) { return $null }
     $o = ConvertTo-PimCustomerTrustFact -Fact $Fact
     if ($null -ne $o) {
+        # Invardia's ruling 2026-12-28: state (ok | unreadable) and, when unreadable, the reason (at most 200 characters)
+        $bad = [bool]($o.Contains('unreadable') -and $o['unreadable'])
+        $why = "$($o['unreadableReason'])"
         foreach ($k in @('unreadable', 'unreadableReason', 'removedOutside', 'removedNames')) { $o.Remove($k) }   # the agreed keys only (Invardia's TrustLayer contract)
         foreach ($c in @($o.certs)) { if ($c -is [System.Collections.IDictionary] -and $c.Contains('weakBits')) { $c.Remove('weakBits') } }   # v7: local only
+        $o['state'] = $(if ($bad) { 'unreadable' } else { 'ok' })
+        if ($bad) { $o['reason'] = $(if ($why) { $why } else { 'the certificate could not be read' }) }
     }
     return $o
 }

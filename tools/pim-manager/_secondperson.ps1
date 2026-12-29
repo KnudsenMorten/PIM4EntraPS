@@ -45,6 +45,38 @@ function Test-PimManagerRequestSecondPerson {
     } catch { return $true }
 }
 
+function Get-PimManagerHeldText {
+    <#
+      HELD-REQUEST-REASON-1 (owner 2026-12-28). PURE. In plain words why a waiting request is held and who can release it.
+        -PersonOnly  a proposal only a SuperAdmin decides    -HasRows  a revoke that carries its assignments (else a SuperAdmin decides)
+        -NotYou      why the person who looks cannot approve it ('' = he can, or it was not asked)
+      -> @{ why; who; notYou }. It decides nothing: the routes do.
+    #>
+    param([string]$Action = '', [string]$Requestor = '', [bool]$SecondPerson = $true, [bool]$AppChange = $false, [bool]$PersonOnly = $false,
+          [bool]$HasRows = $false, [bool]$Expired = $false, [AllowNull()][AllowEmptyString()][string]$NotYou = '')
+    if ($Expired) { return [ordered]@{ why = 'It has expired. Nobody can approve it any more; ask for it again if it is still needed.'; who = ''; notYou = '' } }
+    $a = "$Action".Trim().ToLowerInvariant()
+    $why = $(if ($AppChange) { 'An application or Invardia support proposed this change. It is carried out only after a person has approved it.' }
+        else { switch ($a) {
+            'offboard'      { 'It ends the access of an administrator.' }
+            'disable'       { 'It switches off the account of an administrator.' }
+            'delete'        { 'It deletes the account of an administrator.' }
+            'admin-delete'  { 'A sponsor proposed to delete this account. A sponsor cannot do that alone.' }
+            'revoke'        { 'It takes access away from people.' }
+            'make-eligible' { 'It changes standing access into access that people must activate first.' }
+            'authoring'     { 'It is a sensitive change to who has access.' }
+            default         { 'This kind of change needs an approval.' }
+        } })
+    $who = $(if ($PersonOnly -or $a -eq 'make-eligible' -or ($a -eq 'revoke' -and -not $HasRows -and -not $AppChange)) { 'A SuperAdmin' }
+        elseif (-not $AppChange -and $a -in @('offboard', 'disable', 'delete', 'admin-delete', 'revoke')) { 'An Admin with permission over the target, or a SuperAdmin' }
+        else { 'An Admin or a SuperAdmin' })
+    $req = "$Requestor".Trim()
+    $who += $(if ($AppChange) { '.' }
+        elseif ($SecondPerson) { $(if ($req) { ", but not $req, who asked for it." } else { ', but not the person who asked for it.' }) }
+        else { '. The person who asked may approve it too, with that same right.' })
+    return [ordered]@{ why = $why; who = $who; notYou = "$NotYou".Trim() }
+}
+
 function Test-PimManagerBulkConfirm {
     <#
       PURE. One person confirms a large change alone: he typed the number of rows he saw, and the page sends the hash of the plan he saw

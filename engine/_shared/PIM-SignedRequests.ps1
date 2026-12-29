@@ -407,6 +407,18 @@ function New-PimSupportChangeEvidence {
     return [pscustomobject]@{ appId = "$AppId".Trim().ToLowerInvariant(); signedRequest = "$Header".Trim(); bodyB64 = [Convert]::ToBase64String([byte[]]$BodyBytes) }
 }
 
+function New-PimSupportChangeApprovalEvidence {
+    <# PURE. SUPPORT-APPROVED-VERIFIED-1: what is kept with a support change that a person of this install approved: a pointer to the signed request, which was
+       kept when it ARRIVED ('action:<requestId>'), and the object id of the person who approved it (in the column that holds the application's id for a signed
+       request). The pointer proves nothing itself: the engine verifies the request it points to and that person's role. The database writes its time. #>
+    param([Parameter(Mandatory)][string]$RequestId, [AllowEmptyString()][string]$ApproverObjectId = '')
+    $rid = "$RequestId".Trim().ToLowerInvariant()
+    if ($rid -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'an approved support change names the signed request it came from -- nothing was saved' }
+    $by = "$ApproverObjectId".Trim().ToLowerInvariant()
+    if ($by -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'an approved support change names the person who approved it -- nothing was saved' }
+    return [pscustomobject]@{ appId = $by; signedRequest = "approved:$rid"; bodyB64 = '' }
+}
+
 $script:PimSupportChangeInsertSql = 'INSERT INTO pim.SupportChangeRequests (CommitId, AppId, SignedRequest, BodyB64) SELECT @sc, @sa, @sr, @sb WHERE NOT EXISTS (SELECT 1 FROM pim.SupportChangeRequests WHERE CommitId = @sc);'
 
 function Add-PimSupportChangeEvidenceTx {

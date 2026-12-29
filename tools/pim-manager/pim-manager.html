@@ -338,7 +338,7 @@
   /* Free edition (operator 2026-09-26): a Pro page is listed, dimmed, tagged PRO; a click opens the Free vs Pro page. */
   .nav-group-item.pro-locked, #tabs .tab.pro-locked { opacity:.55; }
   .pro-tag { display:inline-block; margin-left:6px; padding:0 4px; border:1px solid currentColor; border-radius:3px; font-size:9.5px; font-weight:700; letter-spacing:.04em; line-height:14px; vertical-align:1px; }
-  #proupgradeBody table.pro-cmp { border-collapse:collapse; width:100%; max-width:980px; font-size:13px; }
+  #proupgradeBody table.pro-cmp { border-collapse:collapse; width:100%; font-size:13px; }
   #proupgradeBody table.pro-cmp th, #proupgradeBody table.pro-cmp td { border-bottom:1px solid #d0d7de; padding:6px 10px; text-align:left; vertical-align:top; }
   #proupgradeBody table.pro-cmp td.pro-yes, #proupgradeBody table.pro-cmp td.pro-no { text-align:center; width:90px; }
   #proupgradeBody table.pro-cmp td.pro-yes { color:#1a7f37; font-weight:700; }
@@ -680,7 +680,7 @@
   #mapDetail .map-who-row button { margin-left:0; padding:0 8px; font-size:11px; }
   #mapDetail .map-mk { margin-top:8px; }
   #mapDetail .map-mk-body:empty { display:none; }
-  #mapDetail .map-mk-body { margin-top:6px; padding:6px 8px; border:1px solid #d0d7de; border-radius:6px; background:#fff; max-width:900px; }
+  #mapDetail .map-mk-body { margin-top:6px; padding:6px 8px; border:1px solid #d0d7de; border-radius:6px; background:#fff; }
   #mapDetail .map-mk-body select { font-size:12px; max-width:320px; }
   #mapDetail .map-cmp { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px 12px; margin-top:6px; }
   #mapDetail .map-cmp h4 { margin:4px 0 2px; font-size:11.5px; }
@@ -729,10 +729,6 @@
                               background:#dafbe1; border:1px solid #4ac26b; color:#0a3622; }
   #mapDetail .map-drop-note.warn { background:#fff8c5; border-color:#d4a72c; color:#4d2d00; }
   #mapDetail .map-drop-note.rm { background:#ffebe9; border-color:#ff8182; color:#82071e; }
-  /* The link actions lead the detail bar, on their own line, in the primary style -- they used to
-     trail the node summary as ghost buttons and were not found. */
-  #mapDetail .map-act { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 7px 0; }
-  #mapDetail .map-act button { font-size:12.5px; padding:4px 12px; }
   #mapDetail .map-pick { margin-top:8px; border:1px solid #d0d7de; border-radius:6px; background:#fff; max-width:560px; }
   #mapDetail .map-pick-title { padding:6px 9px 0 9px; font-size:12px; font-weight:600; }
   #mapDetail .map-pick-title span { font-weight:400; color:#57606a; }
@@ -767,13 +763,13 @@
   #mapDetail .map-pick.rm { border-color:#ff8182; }
   #mapDetail .map-pick.rm .map-pick-title { color:#82071e; }
   #mapDetail .map-pick.rm .map-pick-item:hover { background:#ffebe9; }
-  #mapDetail .map-act button.map-act-remove, #mapLinkBtns button.map-act-remove {
+  #mapLinkBtns button.map-act-remove {
     background:#cf222e; border-color:#b21f28; color:#fff; }
-  #mapDetail .map-act button.map-act-remove:hover, #mapLinkBtns button.map-act-remove:hover { background:#a40e26; }
+  #mapLinkBtns button.map-act-remove:hover { background:#a40e26; }
   /* The +/- sign (operator 2026-09-22: "hard to read + -"). The emoji glyphs it replaced were drawn
      in their OWN colours on a solid button; this is a plain character in the button's white, given a
      boxed, heavier treatment so it reads as a sign rather than punctuation. */
-  #mapDetail .map-act button .map-act-sign, #mapLinkBtns button .map-act-sign {
+  #mapLinkBtns button .map-act-sign {
     display:inline-block; min-width:15px; margin-right:7px; padding:0 3px; border-radius:4px;
     background:rgba(255,255,255,.22); color:#fff; font-weight:800; font-size:13.5px; line-height:16px; text-align:center; }
   #mapDetail .map-pick-empty { padding:8px 9px; font-size:11.5px; color:#57606a; }
@@ -793,6 +789,22 @@
   #mapDetail, #dgvDetail { flex:0 0 auto; position:relative; z-index:12; padding:9px 14px;
                border-top:2px solid #0969da; background:#f6f8fa; box-shadow:0 -4px 12px rgba(27,31,36,.10);
                font-size:12px; color:#1a1a1a; min-height:38px; max-height:34vh; overflow:auto; }
+  /* PANEL-MINIMIZE-1 (owner 2026-12-28: "it should be possible to minimize this as it takes all the page"): the height is the
+     person's own (the grip above the panel, --panel-h, kept per browser). Without a choice the 34vh above holds, so the board
+     keeps more than half; a choice never leaves the board less than 300px of the window for the page's head and the board. */
+  #mapDetail, #dgvDetail { box-sizing:border-box; max-height:min(var(--panel-h, 34vh), max(96px, calc(100vh - 300px))); }
+  #mapDetail.sized.has-sel, #dgvDetail.sized.has-sel:not(.collapsed) { box-sizing:border-box; height:min(var(--panel-h, 34vh), max(96px, calc(100vh - 300px))); }
+  #mapDetail.collapsed { display:none; }      /* its bar stays, with the name of what is selected */
+  .pim-panel-bar { flex:0 0 auto; display:flex; align-items:center; gap:10px; background:#f6f8fa; border-top:1px solid #d0d7de; font-size:12px; color:#24292f; }
+  .pim-panel-grip { flex:1 1 60px; align-self:stretch; min-height:9px; cursor:ns-resize; touch-action:none; display:flex; align-items:center; justify-content:center; }
+  .pim-panel-grip::before { content:''; width:44px; height:0; border-top:3px solid #afb8c1; border-radius:2px; }
+  .pim-panel-grip:hover::before, .pim-panel-grip:focus-visible::before { border-top-color:#0969da; }
+  .pim-panel-bar.folded .pim-panel-grip { cursor:default; }
+  .pim-panel-bar.folded .pim-panel-grip::before { display:none; }
+  .pim-panel-name { flex:0 1 auto; min-width:0; padding-left:14px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pim-panel-name:empty { display:none; }
+  .pim-panel-toggle { flex:0 0 auto; margin:3px 14px 3px 0; padding:2px 10px; font-size:11.5px; background:#fff; color:#24292f; border:1px solid #d0d7de; border-radius:6px; cursor:pointer; }
+  .pim-panel-toggle:hover { border-color:#0969da; color:#0969da; }
   #mapDetail.has-sel, #dgvDetail.has-sel { background:#ffffff; }
   /* While a Give/Remove session is open the bar is unmistakable: blue for giving, red for removing. */
   #mapDetail.picking { border-top-color:#1a7f37; background:#f2fbf5; }
@@ -1226,12 +1238,29 @@
   /* New tab (wizard launcher) */
   #newTab { display:none; }
   #newTab.active { display:flex; flex-direction:column; padding:22px 26px; gap:18px; overflow:auto; background:#ffffff; }
-  #newTab .new-intro { font-size:13px; color:#1a1a1a; max-width:780px; line-height:1.6; }
+  #newTab .new-intro { font-size:13px; color:#1a1a1a; line-height:1.6; }
   #newTab .new-intro b { color:#0969da; }
-  .wiz-cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:14px; max-width:1100px; }
+  /* PAGE-WIDTH-1 (owner 2026-12-28: "why is this page so cramped and not using all view" / "it should adjust"): the ONE
+     width rule. A page, a form, a card or a table that fills a page carries .page-wide: it takes the whole window and
+     adjusts to it. .page-cards lays the cards of a form page side by side as far as they fit; .page-text keeps a readable
+     line length for running text; .fld (fieldRow) keeps one field from becoming absurdly wide -- fields stand beside each
+     other instead. Never a fixed page width again (tests/Test-PimPageLayout.ps1 refuses one; a dialog may have one). */
+  .docs-tabs { flex:0 0 auto; display:flex; gap:4px; padding:10px 18px 0; border-bottom:1px solid #d0d7de; }
+  .docs-tabs:empty { display:none; }
+  #docsTab.active, #envreportTab.active { flex-direction:column; }
+  #docsTab > #docsBody, #envreportTab > #envReportBody { min-height:0; }
+  .docs-tabs button { background:none; border:0; border-bottom:2px solid transparent; border-radius:0; padding:6px 12px; font-size:13px; color:#57606a; cursor:pointer; }
+  .docs-tabs button[aria-selected="true"] { color:#1f2328; font-weight:600; border-bottom-color:#0969da; }
+  .page-wide { width:100%; max-width:none; box-sizing:border-box; }
+  .page-cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap:14px; align-items:start; }
+  .page-text, .pcIntro, .act-p, .act-guide { max-width:900px; }
+  .fld { max-width:640px; }
+  .home-tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); gap:12px; }
+  .home-tiles .home-tile { height:100%; box-sizing:border-box; }
+  .wiz-cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:14px; }
   /* The two layers of the model (DIRECT / INDIRECT) as headings over the tiles,
      so the menu reads like the architecture instead of like a list of artefacts. */
-  .wiz-group-hdr { max-width:1100px; margin:22px 0 10px; font-size:13px; font-weight:700; color:#0969da;
+  .wiz-group-hdr { margin:22px 0 10px; font-size:13px; font-weight:700; color:#0969da;
                    display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .wiz-group-hdr:first-of-type { margin-top:6px; }
   .wiz-step-num { display:inline-flex; align-items:center; justify-content:center; width:22px; height:22px;
@@ -1377,7 +1406,7 @@
      settings catalog -- nothing per setting is written in the page). */
   .pim-info-btn { font-size:10.5px; font-weight:400; line-height:1.3; padding:0 7px; margin:0 0 0 6px; border:1px solid #d0d7de; border-radius:10px; background:#f6f8fa; color:#0969da; cursor:pointer; vertical-align:middle; text-transform:none; letter-spacing:0; }
   .pim-info-btn:hover, .pim-info-btn[aria-expanded="true"] { background:#ddf4ff; border-color:#54aeff; }
-  .pim-info-panel { margin:6px 0 8px; padding:8px 10px; border:1px solid #54aeff; border-left-width:4px; border-radius:6px; background:#f6fbff; font-size:12px; color:#24292f; font-weight:400; text-transform:none; letter-spacing:0; white-space:normal; max-width:820px; grid-column:1 / -1; flex-basis:100%; box-sizing:border-box; }
+  .pim-info-panel { margin:6px 0 8px; padding:8px 10px; border:1px solid #54aeff; border-left-width:4px; border-radius:6px; background:#f6fbff; font-size:12px; color:#24292f; font-weight:400; text-transform:none; letter-spacing:0; white-space:normal; grid-column:1 / -1; flex-basis:100%; box-sizing:border-box; }
   .pim-info-panel .pim-info-h { font-weight:600; font-size:12.5px; margin-bottom:4px; }
   .pim-info-panel dl { margin:0; display:grid; grid-template-columns:170px 1fr; gap:3px 10px; }
   .pim-info-panel dt { color:#57606a; font-weight:600; }
@@ -1394,7 +1423,7 @@
   table.acct-grid > tbody > tr.acct-row.acct-flagged > td { background:#fff8f6; }
   table.acct-grid > tbody > tr.acct-row.acct-picked > td { background:#ddf4ff; }
   table.acct-grid > tbody > tr.acct-row:hover > td { background:#eaf2ff; }
-  .acct-actions { display:flex; flex-wrap:wrap; gap:6px; max-width:760px; }
+  .acct-actions { display:flex; flex-wrap:wrap; gap:6px; }
   .acct-actions-who { width:100%; font-size:11px; font-weight:700; color:#0969da; }
   /* 101.5 (e): the row's Actions menu -- Give access + Enable / Disable stay on the row, the rest opens from here */
   .acct-more { position:relative; display:inline-block; }
@@ -1420,7 +1449,7 @@
   .gs-hint { color:#57606a; font-size:12px; margin:6px 0; }
   .gs-facts { font-size:12.5px; margin:0 0 8px; }
   /* PIM 100.93 -- Policy settings (Templates > Policy settings and the Get Started step "Policies") */
-  .pcIntro { color:#57606a; font-size:12px; margin-bottom:10px; max-width:980px; }
+  .pcIntro { color:#57606a; font-size:12px; margin-bottom:10px; }
   .pcHolds { border:1px solid #d4a72c; border-left:4px solid #bf8700; background:#fff8c5; border-radius:6px; padding:8px 10px; font-size:12.5px; margin:0 0 10px; }
   .pcReadOnly { border:1px solid #d0d7de; background:#f6f8fa; border-radius:6px; padding:6px 10px; font-size:12.5px; color:#57606a; margin:0 0 10px; }
   .pcQuick { margin:0 0 12px; font-size:12.5px; }
@@ -1476,7 +1505,7 @@
   .gsStaged { margin:4px 0 8px; padding:8px 10px; border:1px solid #d4a72c; background:#fff8c5; border-radius:6px; font-size:12.5px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   .gsExtra:empty { display:none; }
   .gsExtra { margin-bottom:10px; }
-  #activatorBody { max-width:1100px; font-size:12.5px; color:#24292f; }
+  #activatorBody { font-size:12.5px; color:#24292f; }
   .act-head { display:flex; justify-content:space-between; gap:16px; align-items:flex-start; margin-bottom:10px; flex-wrap:wrap; }
   .act-title { font-size:16px; font-weight:600; margin-bottom:2px; }
   .act-sub, .act-dim { color:#57606a; font-size:12px; }
@@ -1497,8 +1526,8 @@
   .act-state.ok, #activatorBody .ok { color:#1a7f37; }
   .act-state.open, #activatorBody .bad { color:#cf222e; }
   #activatorBody .warn { color:#9a6700; }
-  .act-p { margin:0 0 10px; line-height:1.45; max-width:900px; }
-  .act-tbl { border-collapse:collapse; width:100%; max-width:900px; }
+  .act-p { margin:0 0 10px; line-height:1.45; }
+  .act-tbl { border-collapse:collapse; width:100%; }
   .act-tbl td { padding:7px 8px; border-top:1px solid #eaeef2; vertical-align:top; }
   .act-form { display:grid; grid-template-columns:190px minmax(0, 560px); gap:7px 12px; align-items:center; margin:4px 0 10px; }
   .act-form input:not([type=checkbox]):not([type=radio]), .act-form select, .act-ext textarea, .act-ext select, .act-ext input:not([type=checkbox]) { font-size:12.5px; padding:4px 7px; border:1px solid #d0d7de; border-radius:5px; background:#fff; box-sizing:border-box; }
@@ -1506,17 +1535,17 @@
   .act-num { width:90px; }
   .act-row { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; }
   .act-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
-  .act-log { margin:8px 0; padding:8px 10px; background:#f6f8fa; border:1px solid #d0d7de; border-radius:6px; font-size:12px; max-width:900px; }
+  .act-log { margin:8px 0; padding:8px 10px; background:#f6f8fa; border:1px solid #d0d7de; border-radius:6px; font-size:12px; }
   .act-more { margin-top:8px; font-size:12px; }
   /* 97.2 (owner 2026-10-08): commands only, shown open, each with to whom it deploys; a group picker per channel */
-  .act-cmd { margin:4px 0 10px; max-width:900px; }
+  .act-cmd { margin:4px 0 10px; }
   .act-deploys { font-size:12px; margin:2px 0 0; }
   .act-pick { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; margin:4px 0 6px; font-size:12.5px; }
   .act-pick-l { min-width:260px; font-weight:600; }
   .act-copy-sm { font-size:11px; padding:1px 7px; margin-left:4px; }
   .act-pick input { font-size:12.5px; padding:4px 7px; border:1px solid #d0d7de; border-radius:5px; }
   .act-more > summary { cursor:pointer; color:#0969da; }
-  .act-code { position:relative; max-width:1000px; }
+  .act-code { position:relative; }
   .act-code pre { background:#f6f8fa; border:1px solid #d0d7de; border-radius:6px; padding:8px 64px 8px 10px; font-size:11.5px; white-space:pre-wrap; word-break:break-all; margin:6px 0; }
   .act-code .actCopy { position:absolute; top:5px; right:5px; font-size:11px; }
   .act-exts { display:grid; grid-template-columns:repeat(auto-fit, minmax(380px, 1fr)); gap:12px; margin:6px 0; }
@@ -1527,7 +1556,7 @@
   .act-kv > span:nth-child(odd) { color:#57606a; font-weight:600; }
   .act-kv textarea { width:100%; resize:vertical; }
   .act-kv code { word-break:break-all; }
-  .act-guide { margin:4px 0 6px 18px; padding:0; line-height:1.55; max-width:900px; }
+  .act-guide { margin:4px 0 6px 18px; padding:0; line-height:1.55; }
   .act-setname { font-weight:600; margin-top:8px; }
   .act-nav { display:flex; gap:8px; align-items:center; margin-top:14px; padding-top:10px; border-top:1px solid #eaeef2; }
   /* External companies (operator 2026-10-07: "whre is the edit button"): a row reads as text until Edit. */
@@ -1784,10 +1813,10 @@
        audit sources. Tiles are real-data-or-honest-empty (no dead tiles): each is
        backed by /api/home (fast tiles) + /api/home?include=heavy (live tiles), and
        every tile links to the tab that owns its detail. -->
-  <div id="getstartedTab" class="tab-panel"><div id="getStartedScrollBody"><div id="getStartedBody" style="max-width:1100px;margin:0 auto;"></div></div></div>
+  <div id="getstartedTab" class="tab-panel"><div id="getStartedScrollBody"><div id="getStartedBody" class="page-wide"></div></div></div>
   <div id="activatorTab" class="tab-panel"><div id="activatorScrollBody"><div id="activatorBody"></div></div></div>
   <!-- PIM 100.157: Documentation (Settings menu) -- the pages shipped with this version, rendered by the Manager. -->
-  <div id="docsTab" class="tab-panel"><div style="flex:1 1 auto; overflow:auto; padding:14px 18px;" id="docsBody"></div></div>
+  <div id="docsTab" class="tab-panel"><div class="docs-tabs" role="tablist" aria-label="Documentation"></div><div style="flex:1 1 auto; overflow:auto; padding:14px 18px;" id="docsBody"></div></div>
   <!-- WHATS-NEW-1 (framework): What's new (Settings menu, beside Documentation) -- drawn by Invardia's shared renderer. -->
   <div id="whatsnewTab" class="tab-panel"><div style="flex:1 1 auto; overflow:auto; padding:14px 18px;" id="whatsnewBody"></div></div>
 <div id="apirefTab" class="tab-panel"><div style="flex:1 1 auto; overflow:auto; padding:14px 18px;" id="apirefBody"></div></div>
@@ -1878,6 +1907,7 @@
     </div>
     <div id="mapMatrix" style="display:none;"></div>
     </div><!-- /#mapScroll -->
+    <div class="pim-panel-bar" id="mapPanelBar"><span class="pim-panel-name" id="mapPanelName"></span><span class="pim-panel-grip" id="mapGrip" role="separator" aria-orientation="horizontal" aria-controls="mapDetail" tabindex="0" aria-label="Height of the panel below" title="Drag to change the height of the panel below. Double click gives the normal height back."></span><button type="button" class="pim-panel-toggle" id="mapCollapse" style="display:none;"></button></div>
     <div id="mapDetail"><span class="empty">Nothing selected.</span></div>
   </div>
 
@@ -1909,7 +1939,7 @@
          by the question the operator actually has rather than by the name of
          the row they will end up writing.
          =================================================================== -->
-    <div class="new-intro">
+    <div class="new-intro page-text">
       Start from what you want to do. Each guided workflow picks the right configuration file(s) and composes
       names from the naming convention &mdash; no manual file or column knowledge required.
       Nothing is saved until you press <b>Commit all</b> under <b>Pending changes</b>.
@@ -2341,8 +2371,9 @@
       <div style="color:#57606a;font-size:12px;">Loading external companies&hellip;</div>
     </div>
   </div>
-  <!-- §12.8 ENV-REPORT-1: Operations > System Documentation (Admin / SuperAdmin). The report itself renders in an iframe. -->
+  <!-- §12.8 ENV-REPORT-1: Settings > Documentation, tab System Documentation (Admin / SuperAdmin). The report itself renders in an iframe. -->
   <div id="envreportTab" class="tab-panel">
+    <div class="docs-tabs" role="tablist" aria-label="Documentation"></div>
     <div style="flex:1 1 auto; overflow:auto; padding:14px 18px;" id="envReportBody">
       <div style="color:#57606a;font-size:12px;">Loading&hellip;</div>
     </div>
@@ -2560,6 +2591,7 @@
       </div>
     </div>
     </div><!-- /#revScroll -->
+    <div class="pim-panel-bar" id="dgvPanelBar" style="display:none;"><span class="pim-panel-grip" id="dgvGrip" role="separator" aria-orientation="horizontal" aria-controls="dgvDetail" tabindex="0" aria-label="Height of the panel below" title="Drag to change the height of the panel below. Double click gives the normal height back."></span></div>
     <div id="dgvDetail" style="display:none;"><span class="empty">Nothing selected &mdash; click a person, group or role above to see its live assignments.</span></div>
     <div id="revResultsPane" style="display:none"></div>
   </div>
@@ -2609,7 +2641,7 @@
   const PIM_TOKEN = document.querySelector('meta[name=pim-token]').content;
   const PIM_MODE  = document.querySelector('meta[name=pim-mode]').content;  // 'server' | 'static'
 
-  pimShortVersionBadge();   // PUB-8: the header names the minor; the full version is its tooltip
+  pimVersionBadge();   // the header shows the whole version, three parts (owner 2026-12-28)
 
   // pendingChanges keyed by csv base name -> { rows: [...], baseline: [...], header: [...], deletes: Set<rowIdx> }
   // Only present once a CSV has been touched in the grid or via a graph-delete action.
@@ -3635,7 +3667,7 @@
         // SEC-IMAGE-OVERVIEW-1 (owner 2026-11-25, his name: "Security image release overview"): read-only, from Invardia.
         { tab: 'secimagereleases', label: 'Security image release overview', desc: 'PIM\'s own security image releases: detected, work started, the first time on each ring and the hours between -- "not recorded" where a time is missing' },
         // §12.8 ENV-REPORT-1 (owner 2026-10-09: "documentation ... architecture and security info from the customer env ... exportable to pdf").
-        { tab: 'envreport', label: 'System Documentation', desc: 'The architecture and security report of this environment -- identities, the permissions PIM Manager holds and declares, Azure resources, features, data flows, change history and findings. Export PDF / JSON (Admin / SuperAdmin)' },
+        // ONE-DOCUMENTATION-MENU-1 (owner 2026-12-28): the System Documentation (tab 'envreport') is the second tab of Settings > Documentation.
       ] },
     { id: 'audit', label: 'Settings',
       title: 'Configuration, who may use this Manager, and emergency access',
@@ -3652,7 +3684,7 @@
         // published documentation, always the latest set (Invardia hosts one current set per product at /docs/pim-manager/).
         // ... and SHIPPED inside each release (owner: "pim must also ship docs inside the gui"), so a private-network install
         // reads them too; the published set stays one link away inside the page.
-        { tab: 'docs', label: 'Documentation', desc: 'Architecture, security design, guards, SQL access, releases and every setting -- the pages shipped with this version' },
+        { tab: 'docs', label: 'Documentation', desc: 'How PIM Manager works -- architecture, security design, guards and every setting -- and the System Documentation of this environment, with PDF / JSON export' },
         // WHATS-NEW-1 (framework, owner 2026-11-13): What's new -- the Help area of this menu, beside Documentation. Every role.
         { tab: 'whatsnew', label: "What's new", desc: 'The new features and fixes of every release, newest first' },
         // APIDOC-1 (owner 2026-10-31): the API + MCP reference of the running version, filtered to the signed-in role.
@@ -3992,6 +4024,7 @@
   // switchTab and whenever a badge changes (the badge mirror keeps a group's
   // attention dot + the item's count honest).
   function syncNavGroups(activeTab) {
+    if (activeTab === 'envreport') activeTab = 'docs';   // one menu entry for both documentation tabs
     if (!document.body.classList.contains('js-nav-grouped')) return;
     document.querySelectorAll('#navGroups .nav-group').forEach(grp => {
       let groupActive = false, groupAttn = false;
@@ -4163,6 +4196,7 @@
     syncNavGroups(name);
     try { pimExportRefresh(); pimApplyNameMask(name); } catch (_) { }   // 100.67: the Export menu + hidden names follow the page
     if (name === 'home') renderHome();
+    if (name === 'docs' || name === 'envreport') docsTabsPaint(name);   // ONE-DOCUMENTATION-MENU-1
     if (name === 'docs') renderDocsPage();   // PIM 100.157
     if (name === 'whatsnew') renderWhatsNewPage();   // WHATS-NEW-1
     if (name === 'apiref') renderApiRefPage();   // APIDOC-1
@@ -4543,7 +4577,7 @@
     // is simply too small now. width:100% makes the table USE the width it is given; the cap stays, far
     // wider, so an ultrawide does not stretch rows to an unreadable line length.
     h += acctBulkBarHtml(rows);
-    h += '<table class="set-table acct-grid" style="width:100%;max-width:1900px;"><tr>' +
+    h += '<table class="set-table acct-grid page-wide"><tr>' +
          '<th style="width:26px;"><input type="checkbox" id="acctSelAll" title="Select every account shown (central admins are read-only and left out)"></th>' +
          '<th>Admin</th><th>Type</th>' +
          // 🔴 71.24 (operator 2026-09-16: "in the admin overview i need to see which sponsor dept an
@@ -4866,11 +4900,11 @@
     const rfaKnown = ['', 'Off', 'Approval', 'Auto'];
     h += lbl('Request for authorization (RFA)',
       '<select class="acctEditFldTop acctRfaSel" data-k="rfaMode" style="width:230px;">' +
-        [['', 'Use the department\'s setting (default: Approval)'], ['Approval', 'Approval -- a department owner must approve'], ['Auto', 'Auto -- enabled at once, no approval'], ['Off', 'Off -- cannot use the portal']]
+        [['', 'Use the department\'s setting (default: Approval)'], ['Approval', 'Approval -- a department owner must approve'], ['Auto', 'Auto -- enabled with a code sent by mail, no approval'], ['Off', 'Off -- cannot use the portal']]
           .map(o => '<option value="' + esc(o[0]) + '"' + (o[0].toLowerCase() === rfaCur.toLowerCase() ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') +
         (rfaKnown.map(x => x.toLowerCase()).indexOf(rfaCur.toLowerCase()) < 0 ? '<option value="' + esc(rfaCur) + '" selected>' + esc(rfaCur) + ' (not valid -- RFA is off)</option>' : '') +
       '</select>' +
-      '<div style="color:#57606a;font-size:10.5px;max-width:240px;">A disabled admin signs in to the RFA portal with a one-time PIN sent by mail and asks to be enabled for a few hours. <b>Auto</b>: enabled at once. <b>Approval</b>: one of the department\'s owners approves first. A consultant from a registered company always needs approval, unless this is set to Auto.</div>' +
+      '<div style="color:#57606a;font-size:10.5px;max-width:240px;">A disabled admin signs in to the RFA portal with a one-time PIN sent by mail and asks to be enabled for a few hours. <b>Auto</b>: PIM Manager mails a code, and the account is enabled when the person types it in the portal. <b>Approval</b>: one of the department\'s owners approves first. A consultant from a registered company always needs approval, unless this is set to Auto.</div>' +
       (String(a.rfaWindowEndUtc || '').trim() ? '<div style="color:#116329;font-size:10.5px;max-width:240px;">Enabled through the RFA portal until <b>' + esc(fmtTime(a.rfaWindowEndUtc)) + '</b>; PIM disables it again then.</div>' : ''));
     // RFA-MODE-GUI-1: where the RFA PIN goes. Blank = the mail forwarding address above.
     h += lbl('RFA PIN e-mail',
@@ -5723,7 +5757,7 @@
     h += '<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">' +
          '<h2 style="margin:0;font-size:16px;">Temporary Access Pass</h2>' +
          '<button class="btn-sec" id="tapRefresh">Refresh list</button></div>';
-    h += '<div style="color:#57606a;font-size:12px;margin-bottom:12px;max-width:940px;">' +
+    h += '<div class="page-text" style="color:#57606a;font-size:12px;margin-bottom:12px;">' +
          'Every Entra admin account gets a pass (enforced; AD-only admins cannot hold one). Press <b>Check</b> on an admin to read the <b>live</b> state of their pass. ' +
          'An <b>EXPIRED</b> pass is not replaced automatically &mdash; it must be re-issued here. ' +
          // DOC-17 g / 71.19: the TAP goes to the admin's SPONSOR DEPARTMENT's owners (or the admin's own
@@ -5745,7 +5779,7 @@
            'You have read-only access here. Re-issuing a Temporary Access Pass requires the <b>Admin</b> role.</div>';
     }
 
-    h += '<table class="set-table" style="max-width:1100px;"><tr>' +
+    h += '<table class="set-table page-wide"><tr>' +
          '<th>Admin</th><th>TAP status</th><th>Created</th><th>Sends to</th><th>Lifetime</th><th></th></tr>';
     rows.forEach(a => {
       const upn = a.userPrincipalName;
@@ -5907,6 +5941,10 @@
     const h = Math.floor(age / 3600000);
     return h < 48 ? ' (computed ' + h + ' h ago)' : ' (computed ' + Math.floor(h / 24) + ' days ago)';
   }
+  // NEXT-RUN-PAST-1: the ONE wording of a "next run". A next run whose time has come (or comes within a minute) is
+  // "due now" -- never "2m ago", which reads as a run that already happened. fmt words a time that is still ahead.
+  function pimNextRunDue(iso) { const t = Date.parse(pimAsUtc(iso)); return !isNaN(t) && t - Date.now() < 60000; }
+  function pimNextRunText(iso, fmt) { return !iso ? '' : (pimNextRunDue(iso) ? 'due now' : fmt(iso)); }
   function homeFmtWhen(iso) {
     if (!iso || !String(iso).trim()) return '';
     const d = new Date(pimAsUtc(iso)); if (isNaN(d.getTime())) return String(iso);
@@ -6125,7 +6163,7 @@
     const clickable = opts.tab ? ' home-tile-link" data-tab="' + esc(opts.tab) + '" role="button" tabindex="0' : '';
     const lines = (opts.lines || []).map(l => '<div style="font-size:11.5px;color:#57606a;margin-top:2px;">' + l + '</div>').join('');
     const linkHint = opts.tab ? '<div style="font-size:11px;color:#0969da;margin-top:8px;">Open ' + esc(opts.tab === 'map' ? 'Delegation Map' : opts.tab === 'coverage' ? 'Discovery & gaps' : opts.tab.charAt(0).toUpperCase() + opts.tab.slice(1)) + ' &rarr;</div>' : '';
-    return '<div class="home-tile' + clickable + '" style="border:1px solid #d0d7de;border-left:4px solid ' + bar + ';border-radius:8px;padding:12px 14px;background:#fff;min-width:210px;">' +
+    return '<div class="home-tile' + clickable + '" style="border:1px solid #d0d7de;border-left:4px solid ' + bar + ';border-radius:8px;padding:12px 14px;background:#fff;min-width:0;">' +
       '<div style="font-size:11px;text-transform:uppercase;letter-spacing:.4px;color:#57606a;font-weight:600;">' + esc(opts.title) + '</div>' +
       '<div style="font-size:26px;font-weight:700;line-height:1.1;margin-top:4px;color:' + bar + ';">' + (opts.value != null ? (typeof opts.value === 'number' ? fmtNum(opts.value) : opts.value) : '&mdash;') + '</div>' +
       (opts.sub ? '<div style="font-size:12px;color:#24292f;margin-top:2px;">' + opts.sub + '</div>' : '') +
@@ -6343,7 +6381,7 @@
     // "Checking permissions..." for good.
     const miss = (d.missingRequired || []).filter(m => m && typeof m === 'object');
     if (miss.length) {
-      inner += '<table class="set-table" style="margin-top:8px;max-width:820px;"><tr><th>Missing permission</th><th>What it blocks</th></tr>';
+      inner += '<table class="set-table page-wide" style="margin-top:8px;"><tr><th>Missing permission</th><th>What it blocks</th></tr>';
       miss.forEach(m => { inner += '<tr><td style="font-family:ui-monospace,monospace;font-size:11px;">' + escapeHtml(m.role) +
                                    '</td><td style="font-size:11.5px;">' + escapeHtml(m.capability) + '</td></tr>'; });
       inner += '</table>';
@@ -6362,7 +6400,7 @@
       inner += '<details style="margin-top:8px;" open><summary style="cursor:pointer;font-weight:600;">How to fix: grant the missing permission(s)</summary>' +
         '<div style="margin:6px 0 4px 0;font-size:11.5px;color:#57606a;">The portal cannot grant these itself (it is read-only on purpose: an identity that ' +
         'can grant permissions could give itself anything). Download the script from Invardia and run it once in PowerShell as a Global Administrator:</div>' +
-        '<pre id="permFixScript" style="background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:8px;font-size:11px;white-space:pre-wrap;max-width:900px;">' +
+        '<pre id="permFixScript" class="page-wide" style="background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:8px;font-size:11px;white-space:pre-wrap;">' +
         escapeHtml(script) + '</pre><button id="permFixCopy" style="font-size:12px;">Copy script</button> ' + pimScriptDocLink('Grant-PimEnginePermissions') +
         '<div style="margin:4px 0 0 0;font-size:11.5px;color:#57606a;">' + escapeHtml(permFixHint(d)) + '</div></details>';
     }
@@ -6474,7 +6512,7 @@
     // tiles are computed (so it draws from the same data) and spliced in here.
     h += '<div id="homeAttnCallout"></div>';
 
-    h += '<div style="display:flex;flex-wrap:wrap;gap:12px;">';
+    h += '<div class="home-tiles">';
 
     // --- Engine & jobs health (scheduler) ---
     const j = t.jobs || {};
@@ -6492,7 +6530,7 @@
       if (j.skippedCount > 0) { homeAddAttn('info', j.skippedCount + ' job(s) not scheduled on this deployment (by design): ' + esc((j.skippedJobs || []).map(f => f.name).slice(0, 3).join(', ')), 'jobs'); }
       const lines = [];
       if (j.lastRun) lines.push('Last: <b>' + esc(j.lastRun.name) + '</b> ' + (j.lastRun.ok ? '<span style="color:#1f883d">ok</span>' : (j.lastRun.status === 'throttled' && !j.lastRun.throttleStuck) ? '<span style="color:#9a6700" title="' + esc(pimRetryWords(j.lastRun).tip) + '">' + esc(pimRetryWords(j.lastRun).retrying) + '</span>' : '<span style="color:#cf222e">failed</span>') + ' ' + esc(homeFmtWhen(j.lastRun.whenUtc)));
-      if (j.nextRun) lines.push('Next: <b>' + esc(j.nextRun.name) + '</b> ' + esc(homeFmtWhen(j.nextRun.whenUtc)) + (j.nextRun.synthesized ? ' (est.)' : ''));
+      if (j.nextRun) lines.push('Next: <b>' + esc(j.nextRun.name) + '</b> ' + esc(pimNextRunText(j.nextRun.whenUtc, homeFmtWhen)) + (j.nextRun.synthesized && !pimNextRunDue(j.nextRun.whenUtc) ? ' (est.)' : ''));
       // Drift (§26b): the last engine reconcile applied changes -> the
       // live estate had drifted from desired and was corrected; a clean delta = no drift.
       const dr = j.drift;
@@ -6879,9 +6917,9 @@
       encodeURIComponent(issueTitle) + '&body=' + encodeURIComponent(issueBody);
 
     body.innerHTML =
-      '<div style="max-width:760px;">' +
+      '<div class="page-wide">' +
         '<h2 style="margin:0 0 4px 0; font-size:18px;">Support</h2>' +
-        '<div style="color:#57606a; font-size:12.5px; margin-bottom:18px;">' +
+        '<div class="page-text" style="color:#57606a; font-size:12.5px; margin-bottom:18px;">' +
           'Found a bug or have a feature request? Report it on GitHub and it lands directly with the developer. ' +
           'The form is pre-filled with your Manager version and a few technical details (shown below). ' +
           '<b>GitHub issues are public</b> &mdash; nothing that identifies your tenant, your account or your role is included.' +
@@ -8243,7 +8281,12 @@
       const r = await api('POST', '/api/conformance/deploy', { templateId: confSel, whatIf });
       log.textContent = (r.log || '') + '\n' + ((r.rows||[]).map(x => `${x.Action} ${x.Workload}/${x.RoleName} -> ${x.GroupTag}`).join('\n'));
       if (whatIf) { document.getElementById('confLive').disabled = false; hint.textContent = 'Dry-run done — "Deploy live" unlocked.'; }
-      else { hint.textContent = 'Deployed. Reloading…'; document.getElementById('confLive').disabled = true; loadConfMatrix(); }
+      else {
+        const said = (r.warning ? r.warning + '\n' : '') + log.textContent;
+        hint.textContent = 'Deployed. Reloading…'; document.getElementById('confLive').disabled = true;
+        try { await loadConfMatrix(); } catch (_) { }   // it clears both texts first, so they are written after it; a page that can't be drawn again is no failed deploy
+        hint.textContent = r.warning || 'Deployed.'; log.textContent = said;
+      }
     } catch (e) { hint.textContent = 'Failed: ' + e.message; }
   }
 
@@ -8783,7 +8826,7 @@
       : 'mailto:' + contact + '?subject=' + encodeURIComponent('Buy PIM Manager Pro') + '&body=' + encodeURIComponent('Tenant: ' + ((d && d.tenantId) || '') + '\n');
     const row = (label, inFree) => '<tr><td>' + esc(label) + '</td>' +
       '<td class="' + (inFree ? 'pro-yes">&#10003;' : 'pro-no">&mdash;') + '</td><td class="pro-yes">&#10003;</td></tr>';
-    let h = '<div id="proUpgradePage" style="max-width:980px;">';
+    let h = '<div id="proUpgradePage" class="page-wide">';
     h += '<h2 style="margin:0 0 6px;">PIM Manager Pro <span class="pro-tag">PRO</span></h2>';
     if (wantedLabel) h += '<p style="margin:0 0 8px;font-size:14px;"><b>' + esc(wantedLabel) + '</b> is part of PIM Manager Pro' + (wantedMsp ? ' MSP, the edition for managing several tenants' : '') + '. <span id="proEditionLine">' + esc(pimEditionSentence(d)) + '</span></p>';
     h += '<p style="margin:0 0 12px;color:#57606a;">Everything in the free edition keeps working without a license. Pro adds the features below for your tenant, and the MSP edition for managing customer tenants -- MSP is available in Pro only.</p>';
@@ -9291,19 +9334,20 @@
     if (x == null) return x;
     return String(x).replace(/(^|[^\d.])(\d+\.\d+\.\d+)\.\d+(?![\d.])/g, '$1$2');
   }
-  // PUB-8 (3.1.99): the header badge names the MINOR ("v3.1"); the version with its patch is the badge's tooltip. Everything that
+  // VERSION-BADGE-FULL-1 (owner 2026-12-28 "it says 3.1 (not 3.1.119)" / "fix the badge"): the header badge shows the whole version
+  // ("v3.1.119"), never only the minor: two versions must not look the same. Everything that
   // COMPARES or REPORTS a version (the new-version bar, Support, What's new) reads the full one here, never the badge's text.
   function pimFullVersion() {
     const el = document.getElementById('versionBadge');
     return String((el && (el.getAttribute('data-full') || el.textContent)) || '').trim();
   }
-  function pimShortVersionBadge() {
+  function pimVersionBadge() {
     const el = document.getElementById('versionBadge');
     if (!el || el.getAttribute('data-full')) return;
-    const full = String(el.textContent || '').trim(), m = /^(v?)(\d+\.\d+)\.\d+(\.\d+)?$/.exec(full);
+    const full = String(el.textContent || '').trim(), m = /^(v?)(\d+\.\d+\.\d+)(\.\d+)?$/.exec(full);
     if (!m) return;   // not a version: shown as it is
     el.setAttribute('data-full', full);
-    el.title = 'Version ' + full.replace(/^v/i, '');
+    el.title = 'Version ' + m[2];
     el.textContent = m[1] + m[2];
   }
   // IMAGE-JOB-SHOWN-1: the job that installs Microsoft's security updates -- is it there, its last run, its result, and why not.
@@ -9955,7 +9999,7 @@
     const lastCell = (r) => r.lastSentUtc ? when(r.lastSentUtc) : grey('not sent yet');
     const nextCell = (r) => {
       if (!r.enabled) return grey('switched off');
-      if (r.nextRunUtc) return when(r.nextRunUtc) + (r.nextRunNote ? '<div style="color:#57606a;font-size:11px;">' + esc(r.nextRunNote) + '</div>' : '');
+      if (r.nextRunUtc) return pimNextRunText(r.nextRunUtc, when) + (r.nextRunNote ? '<div style="color:#57606a;font-size:11px;">' + esc(r.nextRunNote) + '</div>' : '');
       if (r.nextRunNote) return grey(r.nextRunNote);
       return grey(r.job ? 'not scheduled' : 'when it happens');
     };
@@ -11501,7 +11545,7 @@
     const C = d.counts || {}; const PC = C.permissions || {}; const FC = C.findings || {};
     const chip = (n, label, color) => '<span style="display:inline-block;margin:0 8px 4px 0;padding:3px 9px;border-radius:12px;border:1px solid ' + color + ';color:' + color + ';font-size:12px;"><b>' + erEsc(String(n || 0)) + '</b> ' + erEsc(label) + '</span>';
     body.innerHTML =
-      '<div style="margin-bottom:8px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Operations &middot; System Documentation</span></div>' +
+      '<div style="margin-bottom:8px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Settings &middot; Documentation &middot; System Documentation</span></div>' +
       '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px;">' +
         '<button type="button" class="btn" id="erPdf" style="background:#0969da;color:#fff;border-color:#0969da;">Export PDF</button>' +
         '<button type="button" class="btn-sec" id="erJson">Export JSON</button>' +
@@ -11652,7 +11696,7 @@
     if (!roleAtLeast('SuperAdmin')) { body.innerHTML = '<div style="padding:12px;border:1px solid #d0d7de;border-radius:8px;background:#f6f8fa;font-size:12.5px;color:#57606a;">Importing administrators is for a <b>SuperAdmin</b>. You are signed in as <b>' + esc(PIM_ROLE) + '</b>.</div>'; return; }
     const example = 'UserPrincipalName;DisplayName;Department;UsageLocation\nadm-jane.doe@example.com;ADM Jane Doe;IT;DK\nadm-john.smith@example.com;ADM John Smith;Finance;SE';
     let h = '<div style="margin-bottom:10px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Admin accounts · Import administrators</span></div>';
-    h += '<div class="set-card" style="max-width:1100px;"><h3 style="margin:0 0 6px;font-size:14px;">The format</h3>' +
+    h += '<div class="set-card page-wide"><h3 style="margin:0 0 6px;font-size:14px;">The format</h3>' +
       '<ol style="margin:0 0 8px 18px;padding:0;font-size:12.5px;line-height:1.6;color:#24292f;">' +
       '<li>The <b>first line is the header</b>: the column names below, in any order. Only <b>UserPrincipalName</b> is required.</li>' +
       '<li>Then <b>one administrator per line</b>.</li>' +
@@ -11665,7 +11709,7 @@
       '<div style="margin-top:8px;font-size:12px;">Example (semicolon-separated):</div>' +
       '<pre id="aiExample" style="margin:4px 0 0;padding:8px 10px;background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;font-size:12px;">' + esc(example) + '</pre>' +
       '<div style="margin-top:8px;"><button class="btn-sec" id="aiTemplate">Download the template (.csv)</button> <button class="btn-sec" id="aiUseExample">Paste the example</button></div></div>';
-    h += '<div class="set-card" style="max-width:1100px;margin-top:12px;"><h3 style="margin:0 0 6px;font-size:14px;">Your administrators</h3>' +
+    h += '<div class="set-card page-wide" style="margin-top:12px;"><h3 style="margin:0 0 6px;font-size:14px;">Your administrators</h3>' +
       '<div style="font-size:12px;color:#57606a;margin-bottom:6px;">Paste the text, or choose a .csv / .txt file.</div>' +
       '<textarea id="aiText" rows="8" style="width:100%;box-sizing:border-box;font-family:Consolas,monospace;font-size:12px;" placeholder="UserPrincipalName;DisplayName;Department"></textarea>' +
       '<div style="margin-top:6px;"><input type="file" id="aiFile" accept=".csv,.txt,.tsv,text/csv,text/plain"></div>' +
@@ -11792,8 +11836,8 @@
     const acc = CB_STATE.access;
     const latestReal = CB_STATE.backups.find(b => !b.noChange);
     let h = '<div style="margin-bottom:10px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Operations · Backups &amp; restore</span></div>';
-    h += '<div class="set-card" style="max-width:1200px;"><h3 style="margin:0 0 4px;font-size:14px;">Configuration backups</h3>' +
-      '<div style="color:#57606a;font-size:12.5px;line-height:1.5;margin-bottom:8px;max-width:1050px;">A backup holds the whole configuration at one moment: departments, external companies and consultants, admins, every group definition and delegation, workload bindings, templates, the settings (<b>never a secret</b>), the break-glass list and emergency override, the job schedule, feature gates, rings and the MSP registry. ' +
+    h += '<div class="set-card page-wide"><h3 style="margin:0 0 4px;font-size:14px;">Configuration backups</h3>' +
+      '<div class="page-text" style="color:#57606a;font-size:12.5px;line-height:1.5;margin-bottom:8px;">A backup holds the whole configuration at one moment: departments, external companies and consultants, admins, every group definition and delegation, workload bindings, templates, the settings (<b>never a secret</b>), the break-glass list and emergency override, the job schedule, feature gates, rings and the MSP registry. ' +
       'It is taken <b>every day</b> by the <code>config-backup</code> job; an unchanged configuration is recorded as <b>no change</b> instead of a copy. ' +
       'Kept for <b id="cbRetLine">' + fmtNum(CB_STATE.retentionDays) + ' days</b>; <b>pinned</b> backups are kept longer. Never in a backup: secrets, the audit trail, the change journal, caches and run logs.</div>';
     if (acc.backupNow) h += '<div style="margin-bottom:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><input id="cbNote" placeholder="Note (optional), e.g. before the reorganisation" style="width:320px;" maxlength="400"> <button class="primary" id="cbNow" type="button">Back up now</button> <span id="cbMsg" style="font-size:12.5px;"></span></div>';
@@ -11816,8 +11860,8 @@
     }
     if (!acc.restore) h += '<div style="margin-top:8px;font-size:12px;color:#57606a;">Restoring from a backup is for a <b>SuperAdmin</b>.</div>';
     h += '</div>';
-    h += '<div id="cbRetHost" class="set-card" style="max-width:1200px;margin-top:12px;"></div>';
-    h += '<div id="cbRestore" style="max-width:1200px;margin-top:12px;"></div>';
+    h += '<div id="cbRetHost" class="set-card page-wide" style="margin-top:12px;"></div>';
+    h += '<div id="cbRestore" class="page-wide" style="margin-top:12px;"></div>';
     body.innerHTML = h;
     renderConfigBackupRetentionCard(document.getElementById('cbRetHost'));
     const msg = (t, bad) => { const m = document.getElementById('cbMsg'); if (m) { m.textContent = t; m.style.color = bad ? '#cf222e' : '#1a7f37'; } };
@@ -11980,7 +12024,7 @@
     let h = '<div style="margin-bottom:10px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Reviews &amp; controls · External companies (consultants)</span>' +
       (canEdit ? '' : ' <span style="margin-left:8px;font-size:11px;color:#57606a;">(read-only — Admin required to edit)</span>') + '</div>';
     h += '<div class="set-card"><h3 style="margin:0 0 4px;font-size:14px;">External companies &amp; their contacts</h3>' +
-      '<div style="color:#57606a;font-size:12.5px;margin-bottom:10px;line-height:1.5;max-width:1000px;">Each company that supplies consultants has <b>1-2 contacts</b> &mdash; a consultancy manager, a support / helpdesk address. ' +
+      '<div class="page-text" style="color:#57606a;font-size:12.5px;margin-bottom:10px;line-height:1.5;">Each company that supplies consultants has <b>1-2 contacts</b> &mdash; a consultancy manager, a support / helpdesk address. ' +
       'On the review cadence they get an <b>access-review mail</b> listing every consultant of their company with access here; they open the link in the mail and sign in with a <b>one-time code</b> sent to their address and confirm each person, or say they no longer work for them &mdash; that account is then <b>offboarded</b>. ' +
       'Unanswered after 21 days = disabled. A consultant is an admin whose <b>Company</b> is set to the company (Admin accounts &rsaquo; Company).</div>';
     h += '<table class="set-table" id="coTbl" style="width:100%;"><thead><tr><th>Company</th><th>Contacts (1-2 e-mail addresses)</th><th>Sponsor department</th><th>Review</th><th>Consultants</th><th>Notes</th><th></th></tr></thead><tbody>';
@@ -12180,7 +12224,7 @@
     // Invardia 2026-11-25: the same three choices as on the admin row. RFA-DEFAULT-APPROVAL-1 (owner 2026-11-25: "by default a
     // disabled admin should be approved by the linked dept"): a department with no mode set IS Approval and shows as such.
     const rfaDeptSel = (cur, dis) => { const c = String(cur || '').trim().toLowerCase() || 'approval'; return `<select class="setDeptRfa"${dis} style="width:260px;" title="Request for authorization: may this department's admins enable their disabled account from the RFA portal? An admin's own setting wins.">` +
-      [['Approval', 'Approval -- a department owner must approve (default)'], ['Auto', 'Auto -- enabled at once, no approval'], ['Off', 'Off -- cannot use the portal']]
+      [['Approval', 'Approval -- a department owner must approve (default)'], ['Auto', 'Auto -- enabled with a code sent by mail, no approval'], ['Off', 'Off -- cannot use the portal']]
         .map(o => `<option value="${esc(o[0])}"${c === o[0].toLowerCase() ? ' selected' : ''}>${esc(o[1])}</option>`).join('') +
       (['off', 'approval', 'auto'].indexOf(c) < 0 ? `<option value="${esc(cur)}" selected>${esc(cur)} (not valid -- off)</option>` : '') + `</select>`; };
     // RFA-MODE-GUI-1: the window lengths (hours) a requester may pick; blank = 8, 24 and 72 hours.
@@ -12746,6 +12790,12 @@
           h.push(`<span class="apprExecMsg" data-id="${esc(r.id)}" style="font-size:12px;"></span>`);
           h.push(`</div>`);
         }
+        // HELD-REQUEST-REASON-1: why it waits and who can release it, in the server's words
+        if (r.status === 'Pending' && r.held && r.held.why) {
+          h.push('<div class="appr-held" style="margin-top:8px;font-size:12.5px;"><b>Why it waits:</b> ' + esc(r.held.why) +
+            (r.held.who ? '<br><b>Who can release it:</b> ' + esc(r.held.who) : '') +
+            (r.held.notYou ? '<br><span style="color:#bc4c00;">You cannot approve it: ' + esc(r.held.notYou) + '</span>' : '') + '</div>');
+        }
         // Decision controls (checker; Pending only; approver != requestor).
         if (r.status === 'Pending') {
           if (canDecide) {
@@ -12755,7 +12805,7 @@
             h.push(`<button class="apprDenyBtn" data-id="${esc(r.id)}" style="background:#cf222e;color:#fff;border:none;border-radius:6px;padding:5px 12px;cursor:pointer;">Deny</button>`);
             h.push(`<span class="apprMsg" data-id="${esc(r.id)}" style="font-size:12px;"></span>`);
             h.push(`</div>`);
-          } else if (r.isRequestor) {
+          } else if (r.isRequestor && !r.expired && !(r.held && /may approve it too/.test(r.held.who || ''))) {
             h.push(`<div style="margin-top:8px;font-size:12px;color:#bc4c00;">You raised this request, and another administrator must approve it. A SuperAdmin decides under <b>Settings &gt; Approvals &amp; policy</b> whether a second person is needed.</div>`);
           } else if (!_apprData.canDecide) {
             h.push(`<div style="margin-top:8px;font-size:12px;color:#8c959f;">Admin role required to approve or deny.</div>`);
@@ -13063,23 +13113,23 @@
     try { d = await api('GET', '/api/rfa/requests'); } catch (e) { host.innerHTML = '<div style="color:#cf222e;">Could not load the access requests: ' + escapeHtml(e.message || String(e)) + '</div>'; return; }
     try { cr = await api('GET', '/api/company-reviews'); } catch (_) { cr = null; }
     const fmt = function (v) { return v ? escapeHtml(fmtTime(v)) : ''; };   // BRAND-2.10: local time
-    const stColor = { 'pending-approval': '#9a6700', approved: '#0969da', active: '#1a7f37', 'cancel-requested': '#9a6700', ended: '#57606a', cancelled: '#57606a', expired: '#57606a', denied: '#cf222e', rejected: '#cf222e', failed: '#cf222e' };
+    const stColor = { 'waiting-code': '#9a6700', 'pending-approval': '#9a6700', approved: '#0969da', active: '#1a7f37', 'cancel-requested': '#9a6700', ended: '#57606a', cancelled: '#57606a', expired: '#57606a', denied: '#cf222e', rejected: '#cf222e', failed: '#cf222e' };
     // Operator 2026-10-05 ("this page is ugly, lack of spacing, font"): the page reads like Settings -- one card per
     // section, the reading table (not the monospace edit grid), body text at the normal size, room between sections.
-    const card = 'class="set-card" style="max-width:1200px;"';
-    const sub = 'style="color:#57606a;font-size:12.5px;margin:0 0 10px;line-height:1.5;max-width:900px;"';
-    let h = '<div style="max-width:1200px;margin-bottom:14px;"><h2 style="margin:0 0 6px;font-size:18px;">Access requests</h2>' +
+    const card = 'class="set-card page-wide"';
+    const sub = 'class="page-text" style="color:#57606a;font-size:12.5px;margin:0 0 10px;line-height:1.5;"';
+    let h = '<div class="page-wide" style="margin-bottom:14px;"><h2 style="margin:0 0 6px;font-size:18px;">Access requests</h2>' +
       '<div class="pro-lic-banner" data-feature="rfa.portal"></div>' +
       '<p ' + sub + '>A disabled admin -- typically an external consultant -- asks to have the account <b>enabled for a set time</b>. ' +
-      'Auto-approved departments enable it at once; otherwise any one <b>Owner of the department (internal)</b> decides within 24 hours. ' +
+      'In a department that needs no approval, the person confirms the request with a <b>code sent by mail</b>, and the account is then enabled. If the code cannot be sent, or approval is needed, any one <b>Owner of the department (internal)</b> decides within 24 hours. ' +
       'When the time is up the account is disabled again (its roles are kept). ServiceNow can request through the API.</p></div>';
-    if (!d.enabled) h += '<div style="max-width:1200px;background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:12.5px;">The request portal is <b>switched off</b> (Settings &gt; Features: <i>Request for authorization (RFA) portal</i>, Pro). Nothing is taken in until it is on.</div>';
-    else if (!d.deployed) h += '<div style="max-width:1200px;background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:12.5px;">The public request portal is <b>not deployed</b> yet (no RFA store in the settings below). IT overrides still work.</div>';
+    if (!d.enabled) h += '<div class="page-wide" style="background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:12.5px;">The request portal is <b>switched off</b> (Settings &gt; Features: <i>Request for authorization (RFA) portal</i>, Pro). Nothing is taken in until it is on.</div>';
+    else if (!d.deployed) h += '<div class="page-wide" style="background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:12.5px;">The public request portal is <b>not deployed</b> yet (no RFA store in the settings below). IT overrides still work.</div>';
     // Operator 2026-10-05 ("add link to portal also"): where the people who ask for access go.
     const portalUrl = String((d.settings && d.settings.portalUrl) || '').trim();
     // (no regex literal with '//' here: the source-scope scanner reads it as a comment -- Test-PimAssertionScope)
     if (d.enabled && d.deployed && portalUrl.toLowerCase().indexOf('https:' + '//') === 0) {
-      h += '<div id="rfaPortalLink" class="set-card" style="max-width:1200px;border-left:4px solid #0969da;">' +
+      h += '<div id="rfaPortalLink" class="set-card page-wide" style="border-left:4px solid #0969da;">' +
            '<h3 style="margin:0 0 4px;font-size:14px;">Request portal</h3>' +
            '<div style="color:#57606a;font-size:12.5px;margin-bottom:8px;">Give this link to the consultants and admins who ask for access.</div>' +
            '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;"><a href="' + escapeHtml(portalUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(portalUrl) + '</a> ' +
@@ -13102,7 +13152,7 @@
       h += '<tr><td>' + fmt(r.requestedUtc) + '</td><td>' + escapeHtml(r.upn || '') + (r.reason ? '<div style="color:#57606a;font-size:11px;">' + escapeHtml(r.reason) + '</div>' : '') + '</td>' +
            '<td>' + escapeHtml(r.department || '') + '</td><td>' + escapeHtml(r.company || '') + '</td><td>' + what + '</td>' +
            '<td>' + escapeHtml(r.source === 'api' ? 'API (' + (r.externalRef || '') + ')' : (r.source === 'override' ? 'IT override (' + (r.requestedBy || '') + ')' : 'portal')) + '</td>' +
-           '<td><span style="color:' + (stColor[r.state] || '#57606a') + ';font-weight:600;">' + escapeHtml(r.state || '') + '</span><div style="color:#57606a;font-size:11px;">' + escapeHtml(r.statusText || '') + (r.decidedBy && r.decidedBy !== 'auto' ? ' -- ' + escapeHtml(r.decidedBy) : '') + '</div></td>' +
+           '<td><span style="color:' + (stColor[r.state] || '#57606a') + ';font-weight:600;">' + escapeHtml(r.state === 'waiting-code' ? 'waiting for the code' : (r.state || '')) + '</span><div style="color:#57606a;font-size:11px;">' + escapeHtml(r.state === 'waiting-code' ? 'A code was mailed to the person, who types it in the portal within 15 minutes.' : (r.statusText || '')) + (r.decidedBy && r.decidedBy !== 'auto' ? ' -- ' + escapeHtml(r.decidedBy) : '') + '</div></td>' +
            '<td style="white-space:nowrap;">' + act + '</td></tr>';
     }
     h += '</tbody></table><div id="rfaMsg" style="margin-top:8px;font-size:12.5px;"></div></div>';
@@ -13139,7 +13189,7 @@
     h += '</div>';   // the Consultants & companies card
     // §82/§90 (operator 2026-10-02): the broker settings and the applications allowed on the API live in Settings > RFA
     // broker & API (renderRfaBrokerSection); this page is for the requests and reviews.
-    if (d.isSuperAdmin) h += '<div style="max-width:1200px;color:#57606a;font-size:12.5px;margin:4px 0 0;">The broker settings and the applications allowed on the API are under <a href="#" id="rfaToSettings">Settings &gt; RFA broker &amp; API</a>.</div>';
+    if (d.isSuperAdmin) h += '<div class="page-text" style="color:#57606a;font-size:12.5px;margin:4px 0 0;">The broker settings and the applications allowed on the API are under <a href="#" id="rfaToSettings">Settings &gt; RFA broker &amp; API</a>.</div>';
     host.innerHTML = h;
     try { renderMspLicenceBanners(); } catch (_) { }
     rfaFillAdminPicker();
@@ -13150,7 +13200,7 @@
       try { const r = await api('POST', '/api/rfa/decide', { id: b.dataset.id, decision: dec, note: note }); msg(r.note || 'Recorded.'); renderAccessRequests(); } catch (e) { msg(e.message || String(e), true); }
     });
     host.querySelectorAll('.rfaEnd').forEach(b => b.onclick = async function () {
-      if (!confirm('End this window now? The account is disabled on the engine\'s next run.')) return;
+      if (!confirm('End this request now? If the account was switched on for it, the engine disables it on its next run.')) return;
       try { const r = await api('POST', '/api/rfa/end', { id: b.dataset.id }); msg(r.note || 'Ending.'); renderAccessRequests(); } catch (e) { msg(e.message || String(e), true); }
     });
     const ov = document.getElementById('rfaOvGo');
@@ -13440,7 +13490,7 @@
       '<div style="color:#57606a;font-size:12px;margin-bottom:6px;">The public access request portal + REST API (the broker). The engine pulls requests from the store of the broker; nothing on the public side can reach PIM.</div>';
     const s = d.settings || {};
     h += '<h3 style="margin:18px 0 4px;">Broker settings</h3>' +
-         '<div style="display:grid;grid-template-columns:200px 1fr;gap:6px;max-width:760px;align-items:center;">' +
+         '<div style="display:grid;grid-template-columns:200px minmax(0, 640px);gap:6px;align-items:center;">' +
          '<label>RFA store account' + settingInfoBtn('RfaBroker.StoreAccount') + '</label><input id="rfaSetAcct" value="' + escapeHtml(s.storeAccount || '') + '" placeholder="set by the RFA deploy">' +
          '<label>Public portal URL' + settingInfoBtn('RfaBroker.PortalUrl') + '</label><input id="rfaSetUrl" value="' + escapeHtml(s.portalUrl || '') + '" placeholder="https://...">' +
          '<label>API applications (client ids)' + settingInfoBtn('RfaBroker.ApiAppIds') + '</label><input id="rfaSetApps" value="' + escapeHtml((s.apiAppIds || []).join(', ')) + '" placeholder="ServiceNow\'s Entra app id, comma separated">' +
@@ -13454,8 +13504,8 @@
          '</div><button id="rfaSetSave" style="margin-top:6px;">Save settings</button>' +
          // RFA-API-TOKENS-1 (owner 2026-11-15): how other systems sign in -- a Microsoft Entra application token only
          '<h3 style="margin:18px 0 4px;">How other systems sign in</h3><div class="pro-lic-banner" data-feature="api.broker"></div>' +
-         '<div style="color:#57606a;font-size:12px;margin-bottom:6px;max-width:760px;">The API accepts a Microsoft Entra application token only: the calling application is listed above and holds the app role <code>Requests.Submit</code> on the PIM access request API. It gets its token with a managed identity, or else a certificate. The API is described at <code>' + escapeHtml((s.portalUrl || 'https://<portal>') + '/api/v1/openapi.json') + '</code>. <a href="#" id="rfaAuthDoc">How to authenticate</a></div>' +
-         '<div id="rfaKeyNotice" style="display:none;max-width:760px;margin:6px 0;padding:8px 10px;border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;font-size:12.5px;"></div>';
+         '<div class="page-text" style="color:#57606a;font-size:12px;margin-bottom:6px;">The API accepts a Microsoft Entra application token only: the calling application is listed above and holds the app role <code>Requests.Submit</code> on the PIM access request API. It gets its token with a managed identity, or else a certificate. The API is described at <code>' + escapeHtml((s.portalUrl || 'https://<portal>') + '/api/v1/openapi.json') + '</code>. <a href="#" id="rfaAuthDoc">How to authenticate</a></div>' +
+         '<div id="rfaKeyNotice" class="page-text" style="display:none;margin:6px 0;padding:8px 10px;border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;font-size:12.5px;"></div>';
     h += '<div id="rfaSetMsg" style="margin-top:8px;"></div></div>';
     host.innerHTML = h;
     try { renderMspLicenceBanners(); } catch (_) { }
@@ -14837,25 +14887,56 @@
   // job stored (GET /api/azure-pim-only, every edition). READ ONLY: PIM Manager never changes the policy. The texts come from the
   // server (Get-PimAzPimOnlyPanel), never written here; the "On. PIM Manager's own assignments are not affected" line stays off
   // until the live proof (a constant on the server).
+  // PIM-ONLY-MODE-MERGE-1 (owner 2026-12-28: "why does it show subs like this" / "merge it into the exising page"): no box of its
+  // own. Each subscription is a row of the list (Status "PIM-only mode", by its NAME); above the list stands one summary line with
+  // "What is this?". On the opening view (Gap) only a subscription where Azure would refuse the engine is listed; Show lists all.
+  // Without a list (Community, nothing read yet, a failed read) the states stand under the summary line.
+  let COV_PIMONLY = null;
+  const COV_PIMONLY_STATUS = 'PIM-only mode';
+  function covPimOnlyRows() {
+    const p = COV_PIMONLY;
+    if (!p || !p.ok || !p.read) return [];
+    return asList(p.rows).filter(r => r && r.subscriptionId).map(r => ({
+      key: 'azure|pim-only|' + r.subscriptionId, workload: 'Azure', item: String(r.name || r.subscriptionId), itemId: '/subscriptions/' + r.subscriptionId,
+      coveredBy: [], status: COV_PIMONLY_STATUS, reason: String(r.text || ''), pimOnly: String(r.state || 'unknown'), warn: !!r.warn
+    })).sort((a, b) => (a.warn === b.warn ? a.item.localeCompare(b.item) : (a.warn ? -1 : 1)));
+  }
   async function covRenderPimOnly(body) {
     if (!body) return;
     let p = null;
     try { p = await api('GET', '/api/azure-pim-only'); } catch (_) { p = null; }
-    const old = document.getElementById('covPimOnly'); if (old) old.remove();
-    if (!p || !p.ok) return;
-    const rows = asList(p.rows);
-    if (p.read && !rows.length && !asList(p.managementGroups).length && !p.error) return;   // no Azure scope is defined: nothing to show
-    const box = document.createElement('div');
-    box.id = 'covPimOnly';
-    const warn = rows.some(r => r && r.warn);
-    box.style.cssText = 'margin:0 0 12px 0;padding:10px 12px;border:1px solid ' + (warn ? '#bc4c00' : '#d0d7de') + ';border-radius:6px;font-size:12px;';
-    const head = '<b>' + escapeHtml(p.title || '') + '</b>' + (p.read && p.checkedUtc ? ' &mdash; read ' + escapeHtml(fmtTime(p.checkedUtc)) : '');
-    if (!p.read) { box.innerHTML = head + '<div style="margin-top:4px;">' + escapeHtml(p.note || '') + '</div>'; body.insertBefore(box, body.firstChild); return; }
-    const tr = r => '<tr data-state="' + escapeHtml(r.state || '') + '"><td style="word-break:break-all;">' + escapeHtml(r.subscriptionId || '') + '</td><td' + (r.warn ? ' style="color:#bc4c00;font-weight:600;"' : '') + '>' + escapeHtml(r.text || '') + '</td></tr>';
-    box.innerHTML = head +
-      (rows.length ? '<table class="grid" style="font-size:11.5px;margin:6px 0;"><thead><tr><th>Subscription</th><th>State</th></tr></thead><tbody>' + rows.map(tr).join('') + '</tbody></table>' : '') +
-      (p.error ? '<div style="color:#9a6700;">' + escapeHtml(p.error) + '</div>' : '');
-    body.insertBefore(box, body.firstChild);
+    const had = covPimOnlyRows().length;
+    COV_PIMONLY = p;
+    if (COV_FILTER.status === COV_PIMONLY_STATUS && !covPimOnlyRows().length) COV_FILTER.status = 'Gap';   // nothing left to filter on
+    covPimOnlyPaint(body);
+    if (document.getElementById('covTbody') && COV_DATA && (had || covPimOnlyRows().length)) covRenderRows(body, COV_DATA, roleAtLeast('Admin'));
+  }
+  // The summary line and the filter entries, drawn from what was read last (a new draw of the page calls it again).
+  function covPimOnlyPaint(body) {
+    const p = COV_PIMONLY, esc = escapeHtml;
+    let box = document.getElementById('covPimOnly');
+    const line = !p || !p.ok ? '' : String((p.read ? p.summary : p.note) || '');
+    if (!line && !(p && p.ok && p.error)) { if (box) box.innerHTML = ''; return; }
+    if (!box) { box = document.createElement('div'); box.id = 'covPimOnly'; box.style.cssText = 'font-size:12px;margin-bottom:8px;'; body.appendChild(box); }
+    const rows = covPimOnlyRows(), warn = rows.some(r => r.warn), hasList = !!document.getElementById('covTbody');
+    box.innerHTML = '<span class="covPimOnlySum"' + (warn ? ' style="color:#bc4c00;font-weight:600;"' : '') + '>' + esc(line) + '</span>' +
+      (p.read && p.checkedUtc ? ' <span style="color:#57606a;">Read ' + esc(fmtTime(p.checkedUtc)) + '.</span>' : '') +
+      (rows.length && hasList ? ' <button type="button" class="covPimOnlyShow" title="List every subscription with its state" style="font-size:11px;padding:1px 8px;">Show</button>' : '') +
+      (p.error ? '<div style="color:#9a6700;">' + esc(p.error) + '</div>' : '') +
+      (p.what ? '<details class="covPimOnlyWhat"><summary style="cursor:pointer;color:#0969da;">' + esc(p.whatTitle || '') + '</summary><div class="page-text" style="color:#57606a;margin-top:2px;">' + esc(p.what) + '</div></details>' : '') +
+      (rows.length && !hasList ? rows.map(r => '<div class="covPimOnlyState" data-state="' + esc(r.pimOnly) + '" title="' + esc(r.itemId) + '"' + (r.warn ? ' style="color:#bc4c00;"' : '') + '><b>' + esc(r.item) + '</b>: ' + esc(r.reason) + '</div>').join('') : '');
+    const show = box.querySelector('.covPimOnlyShow');
+    if (show) show.onclick = () => { COV_FILTER.status = COV_PIMONLY_STATUS; COV_FILTER.workload = ''; COV_FILTER.text = ''; covRenderPage(body, COV_DATA, ''); };
+    const sfNow = document.getElementById('covFilterStatus');
+    if (!rows.length) { if (sfNow) sfNow.value = COV_FILTER.status; return; }
+    const add = (id, value, label, cur) => {
+      const sel = document.getElementById(id); if (!sel) return;
+      if (!Array.from(sel.options).some(o => o.value === value)) { const o = document.createElement('option'); o.value = value; sel.appendChild(o); }
+      Array.from(sel.options).find(o => o.value === value).textContent = label;
+      sel.value = cur;
+    };
+    add('covFilterStatus', COV_PIMONLY_STATUS, COV_PIMONLY_STATUS + ' (' + rows.length + ')', COV_FILTER.status);
+    add('covFilterWorkload', 'Azure', 'Azure', COV_FILTER.workload);
   }
   // §79.1 (operator 2026-09-25): "make daily check if the actual azure resource exist and role exist and report it if it
   // doesn't exist anymore, so delegation can be removed in pim". The 'target-check' job's result, at the TOP of the page
@@ -14902,9 +14983,11 @@
   function covVisibleRows(d) {
     const t = String(COV_FILTER.text || '').trim().toLowerCase();
     // 100.100: an ignored gap is off the default list -- it shows only under Status = Ignored.
-    return asList(d && d.rows).filter(r => r &&
+    // PIM-ONLY-MODE-MERGE-1: a subscription where Azure would refuse the engine also stands on the opening view (Gap).
+    const po = covPimOnlyRows();
+    return po.filter(r => r.warn).concat(asList(d && d.rows), po.filter(r => !r.warn)).filter(r => r &&
       (!COV_FILTER.workload || r.workload === COV_FILTER.workload) &&
-      (COV_FILTER.status ? r.status === COV_FILTER.status : r.status !== 'Ignored') &&
+      (COV_FILTER.status ? (r.status === COV_FILTER.status || (COV_FILTER.status === 'Gap' && r.warn && r.pimOnly)) : r.status !== 'Ignored') &&
       (!t || (String(r.item || '') + ' ' + String(r.reason || '') + ' ' + asList(r.coveredBy).join(' ')).toLowerCase().indexOf(t) >= 0));
   }
   function covUnitsOf(r) { return (r && r.status === 'Gap' && r.proposal) ? asList(r.proposal.units).filter(u => u && u.id) : []; }
@@ -14978,6 +15061,8 @@
         '<span class="covSource" data-read="' + (s.read ? '1' : '0') + '" style="padding:3px 8px;border:1px solid ' + (s.read ? '#d0d7de' : '#d4a72c') + ';border-radius:12px;background:' + (s.read ? '#f6f8fa' : '#fff8c5') + ';" title="' + esc((s.source || '') + (s.readUtc ? ' -- read ' + fmtTime(s.readUtc) : '') + (s.note ? ' -- ' + s.note : '') + (s.read ? '' : ' -- ' + (s.reason || 'could not be read'))) + '">' +
         '<b>' + esc(s.workload || '') + '</b> ' + (s.read ? ('&#10003; ' + esc(String(s.items || 0)) + ' read') : '<span style="color:#9a6700;font-weight:600;">not read</span>') + '</span>').join('') + '</div>');
     }
+    // PIM-ONLY-MODE-MERGE-1: one summary line for Microsoft's PIM-only mode (filled below and by covRenderPimOnly).
+    h.push('<div id="covPimOnly" style="font-size:12px;margin-bottom:8px;"></div>');
     // Filters.
     const workloads = Array.from(new Set(rowsAll.map(r => r.workload).filter(Boolean)));
     h.push('<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:12px;">' +
@@ -15005,6 +15090,7 @@
       '<th style="width:18px;"></th>' + (canStage ? '<th style="width:24px;" title="stage this gap&rsquo;s proposal"></th>' : '') +
       '<th>Workload</th><th>Item</th><th>Status</th><th>Delegated by</th><th>Why</th>' + (canIgnore ? '<th style="width:92px;"></th>' : '') + '</tr></thead><tbody id="covTbody"></tbody></table>');
     body.innerHTML = h.join('');
+    covPimOnlyPaint(body);
     covRenderNotRead(document.getElementById('covNotRead'), d);          // 100.100
     if (rowsAll.some(r => /^power\s*bi$/i.test(String((r && r.workload) || '').trim()))) pbiAdminNoteInto(document.getElementById('covPbiAdmin'));   // 100.142
     // REQ-U (prereqs). PIM 100.108 (e): a workload this report could NOT read is never counted as ready in that line.
@@ -15045,7 +15131,7 @@
     const shown = document.getElementById('covShown');
     // 100.100: the ignored gaps are their own list (Status = Ignored) -- "N of M" counts the list that is shown.
     const ignView = COV_FILTER.status === 'Ignored';
-    const pool = asList(d.rows).filter(r => r && (ignView ? r.status === 'Ignored' : r.status !== 'Ignored'));
+    const pool = covPimOnlyRows().concat(asList(d.rows)).filter(r => r && (ignView ? r.status === 'Ignored' : r.status !== 'Ignored'));
     const ignN = asList(d.rows).filter(r => r && r.status === 'Ignored').length;
     if (shown) shown.textContent = fmtNum(vis.length) + ' of ' + fmtNum(pool.length) + ' shown' + (!ignView && ignN ? ' · ' + fmtNum(ignN) + ' ignored (Status: Ignored shows them)' : '');
     const canIgnore = canStage && covCanIgnore(d);
@@ -15056,7 +15142,7 @@
       const open = COV_OPEN.has(r.key);
       const pend = units.filter(u => !covUnitStaged(u));
       const selN = pend.filter(u => COV_SEL.has(u.id)).length;
-      const color = COV_STATUS_STYLE[r.status] || '#57606a';
+      const color = (r.pimOnly && r.warn) ? '#bc4c00' : (COV_STATUS_STYLE[r.status] || '#57606a');
       // Ignore (a gap) / Bring back (an ignored gap): a decision about this list only -- nothing changes in the tenant.
       let act = '';
       // TRUST-1 point 2: a row carried from the last complete read of its workload is SHOWN with its date, never actionable
@@ -15080,7 +15166,7 @@
           // REQ-W: an amber one-liner when the proposal's workload role assignment would be held (filled below).
           (units.length ? ' <span class="cov-held-row" data-spec="' + esc(JSON.stringify(Array.from(new Set([].concat.apply([], units.map(covUnitPrereqSpecs)))))) + '"></span>' : '') + '</td>' +
         '<td>' + esc(asList(r.coveredBy).slice(0, 2).join(', ')) + (asList(r.coveredBy).length > 2 ? ' <span style="color:#57606a;">+' + (asList(r.coveredBy).length - 2) + '</span>' : '') + '</td>' +
-        '<td style="color:#57606a;">' + esc(ignNote) + esc(String(r.reason || '').length > 110 ? String(r.reason).substring(0, 110) + '…' : String(r.reason || '')) + '</td>' +
+        '<td style="color:#57606a;">' + esc(ignNote) + esc(String(r.reason || '').length > 110 && !r.pimOnly ? String(r.reason).substring(0, 110) + '…' : String(r.reason || '')) + '</td>' +
         (canIgnore ? '<td class="covAct" style="white-space:nowrap;">' + act + '</td>' : '') + '</tr>');
       const det = [];
       det.push('<div style="font-size:12px;padding:4px 0;"><b>' + esc(covStatusLabel(r.status)) + '</b> &mdash; ' + esc(ignNote) + esc(r.reason || '') + '</div>');
@@ -15494,7 +15580,7 @@
     // Drives the REAL scheduler (Get-PimJobSchedule). Toggle the daily-summary /
     // tier-report mails (and the other jobs) on/off + set cadence.
     h.push('<div id="jobScheduleSection" style="margin-bottom:16px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Scheduled mails &amp; jobs</span>');
-    h.push('<div style="color:#57606a;font-size:11.5px;margin:4px 0 8px;max-width:980px;">' +
+    h.push('<div class="page-text" style="color:#57606a;font-size:11.5px;margin:4px 0 8px;">' +
       'When each job runs, and whether it runs at all. <b>Run now</b>, run history and failures are on <a href="#" class="jobSchedGoJobs">Jobs &amp; status</a>. ' +
       '<a href="#" id="jobSchedMore">What do these columns mean?</a>' +
       '<div id="jobSchedMoreBox" style="display:none;margin-top:6px;">' +
@@ -15504,7 +15590,7 @@
       '</div></div>');
     if (sched && sched.cadenceJob && sched.cadence) {
       const pub = (sched.cadenceJob === 'publish');
-      h.push('<div id="govCadNote" style="color:#57606a;font-size:11.5px;margin:0 0 8px;max-width:980px;padding:6px 10px;border:1px solid #54aeff;border-radius:6px;background:#ddf4ff;">' +
+      h.push('<div id="govCadNote" class="page-text" style="color:#57606a;font-size:11.5px;margin:0 0 8px;padding:6px 10px;border:1px solid #54aeff;border-radius:6px;background:#ddf4ff;">' +
         // 2026-09-22 (operator: "a lot of text, not user friendly") -- two short sentences, not five,
         // keeping the two facts that change what an operator does: it is not a scheduler job (so the
         // button is not instant), and on a managing tenant a commit already asks for a publish.
@@ -15522,7 +15608,7 @@
       const su = sched.softwareUpdate;
       // 2026-09-22 (operator: "a lot of text, not user friendly") -- the SECOND schedule in one line,
       // with the deployment detail behind a toggle for whoever needs it.
-      h.push('<div id="swUpdateNote" style="color:#57606a;font-size:11.5px;margin:0 0 10px;max-width:980px;padding:6px 10px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;">' +
+      h.push('<div id="swUpdateNote" class="page-text" style="color:#57606a;font-size:11.5px;margin:0 0 10px;padding:6px 10px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;">' +
         '<b>' + escapeHtml(su.label || 'Software update') + '</b> &mdash; the second schedule: it updates the SOFTWARE, ' +
         'runs <b>' + escapeHtml(su.schedule || '') + '</b>' + (su.ring ? (' on ring <b>' + escapeHtml(String(su.ring)) + '</b>') : '') +
         ', and is set with the deployment, not here. <a href="#" id="swUpdateMore">details</a>' +
@@ -17357,7 +17443,7 @@
   }
   // Small mobile-friendly labelled input/select row.
   function fieldRow(label, inner) {
-    return `<label style="display:flex;flex-direction:column;gap:3px;flex:1 1 220px;min-width:0;font-size:12px;color:#57606a;">` +
+    return `<label class="fld" style="display:flex;flex-direction:column;gap:3px;flex:1 1 220px;min-width:0;font-size:12px;color:#57606a;">` +
       `<span>${escapeHtml(label)}</span>${inner}</label>`;
   }
 
@@ -17887,7 +17973,7 @@
         'Pickers are populated from the live catalog (existing groups, the Entra-role cache, known admins) &mdash; no free-text guessing.</div></div>' +
       // IMP-17: filled when the read-only Access map hands a node over.
       '<div id="aFromMap" style="display:none;margin-bottom:12px;padding:8px 11px;border:1px solid #0969da;border-left:4px solid #0969da;border-radius:6px;background:#ddf4ff;font-size:12px;"></div>' +
-      '<div style="display:flex;flex-direction:column;gap:14px;max-width:760px;">' +
+      '<div class="page-wide page-cards">' +
         // 2026-10-02: "Give a group one or more Entra roles" + "Create an Administrative Unit" moved to Create access.
         // Clone definition
         '<div class="auth-card" style="padding:12px;border:1px solid #d0d7de;border-radius:8px;background:#fff;">' +
@@ -18722,7 +18808,7 @@
       '<div style="font-weight:600;' + (k.complete ? 'color:#1a7f37;' : 'color:#7d4e00;') + '">' + (compact ? 'Mail (optional): ' : 'What mail needs: ') +
       escapeHtml(k.complete ? (waitingN ? "every prerequisite is in place -- the engine job's send right is proven at its first send" : 'every prerequisite is in place and proven') : String(k.summary || '').replace(/^mail:\s*/, '')) + '</div>';
     if (compact && k.complete && !waitingN) return h + '</div>';
-    h += '<table class="set-table mailCheckTable" style="margin-top:4px;max-width:900px;">';
+    h += '<table class="set-table mailCheckTable page-wide" style="margin-top:4px;">';
     // compact (Overview) and complete: only the info line(s) -- the green ones need no room there
     k.lines.filter(l => l && typeof l === 'object' && !(compact && k.complete && l.state !== 'waiting')).forEach(l => {
       const mk = mark[l.state] || mark.unknown;
@@ -19732,7 +19818,7 @@
     if (!v) { body.innerHTML = stateError('The policy settings could not be read', err || 'no answer from the server'); return; }
     if (!PC_PAGE) PC_PAGE = pcNewState('page', v); else pcAdopt(PC_PAGE, v);
     body.innerHTML =
-      '<div style="max-width:1180px;">' +
+      '<div class="page-wide">' +
         '<div style="font-size:16px;font-weight:600;margin-bottom:2px;">Policy settings</div>' +
         '<div class="pcIntro">PIM Manager never changes a policy on its own. For every setting you choose between <b>Microsoft default</b>, <b>PIM Manager recommendation</b> (what the bound <a href="#" class="pcGoTemplates">policy template</a> says) and <b>Keep current</b>. ' +
           'A setting without a choice is left exactly as it is. A change that comes from a choice is held until a SuperAdmin approves it on <a href="#" class="pcGoApprovalsTop">' + escapeHtml(attentionPageName('approvals')) + '</a>.</div>' +
@@ -21037,7 +21123,7 @@
       // popup's tenant switcher. This environment is always the first; empty = this tenant only.
       '<div class="act-h2">More tenants (optional)</div>' +
       '<div class="act-p">For admins who work in several tenants: the PIM Activator lists each tenant here in its tenant switcher. A JSON array, one entry per tenant: <code>name</code>, <code>tenantId</code>, <code>clientId</code> (the PIM Activator app in THAT tenant) and optionally <code>defaultJustification</code>, <code>defaultDurationHours</code>, <code>prefix</code>, <code>entraPrefix</code>, <code>azurePrefix</code>, <code>groupNameFilter</code>, <code>entraGroupRegex</code>, <code>azureGroupRegex</code>, <code>bulkActivateConfirmThreshold</code>. This environment is always the first tenant. Empty = this tenant only. The Intune and server commands carry it.</div>' +
-      '<textarea id="actTenants" rows="6" style="width:100%;max-width:900px;font-family:Consolas,monospace;font-size:12px;" placeholder="[ ]">' + escapeHtml(d.additionalTenants ? actPrettyJson(d.additionalTenants) : '') + '</textarea>' +
+      '<textarea id="actTenants" class="page-text" rows="6" style="width:100%;font-family:Consolas,monospace;font-size:12px;" placeholder="[ ]">' + escapeHtml(d.additionalTenants ? actPrettyJson(d.additionalTenants) : '') + '</textarea>' +
       '<div class="act-actions"><button id="actTenantsSample" class="btn-sec">Fill a sample</button>' +
         (d.canSetTargets ? '<button id="actTenantsSave" class="primary">Save the tenants</button>' : '<span class="act-dim">(an Admin saves the tenants)</span>') +
         '<span id="actTenantsMsg" class="act-dim"></span></div>';
@@ -21221,7 +21307,7 @@
     body.innerHTML =
       '<div style="margin-bottom:12px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Onboarding</span>' +
         '<div style="color:#57606a;font-size:11.5px;margin-top:3px;">Guest invite + self-service consultant toggle. Both compose <b>pending</b> change records; the engine applies them. The B2B invitation is QUEUED as an action: the engine sends it after it is committed under Pending changes -- nothing is sent from this page.</div></div>' +
-      '<div style="display:flex;flex-direction:column;gap:14px;max-width:760px;">' +
+      '<div class="page-wide page-cards">' +
         // Guest invite
         '<div style="padding:12px;border:1px solid #d0d7de;border-radius:8px;background:#fff;">' +
           '<b style="font-size:13px;">Invite a guest into the delegation model</b>' +
@@ -21339,6 +21425,7 @@
       const base = c.entity;
       const payload = c.payload;
       const data = await loadCsv(base);
+      _wizStop();   // cancelled while the table was read
       ensurePending(base, data.header, data.rows);
       const p = pendingChanges[base];
       // Ensure every payload column exists in the header.
@@ -21872,7 +21959,7 @@
     const dl = rlDatalistOptions();
     body.innerHTML =
       '<div style="margin-bottom:10px;"><span style="font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:#0969da;font-weight:600;">Role Lookup</span>' +
-        '<div style="color:#1a1a1a;font-size:12px;margin-top:4px;max-width:720px;line-height:1.5;">' +
+        '<div class="page-text" style="color:#1a1a1a;font-size:12px;margin-top:4px;line-height:1.5;">' +
           'Answer the three role questions every admin asks &mdash; <b>what does this role do</b>, ' +
           '<b>who can activate it</b>, and <b>how do two roles compare</b> &mdash; all read-only. ' +
           'A misspelled role no longer errors out: you get ranked <i>did you mean&hellip;</i> suggestions.' +
@@ -21920,7 +22007,7 @@
           b.onclick = () => cb(b.getAttribute('data-role'));
         });
       }, 0);
-      return '<div style="border:1px solid #d4a72c;background:#fff8c5;border-radius:6px;padding:9px 11px;margin-top:8px;max-width:720px;">' +
+      return '<div class="page-wide" style="border:1px solid #d4a72c;background:#fff8c5;border-radius:6px;padding:9px 11px;margin-top:8px;">' +
         '<div style="font-weight:600;font-size:12px;color:#54470a;margin-bottom:4px;">Did you mean&hellip;</div>' +
         '<div>' + chips + '</div></div>';
     }
@@ -21999,7 +22086,7 @@
       setTimeout(rlWireCombos, 0);
       p.innerHTML =
         '<div style="color:#57606a;font-size:11px;margin-bottom:8px;">Live Graph read &middot; <b>read-only</b> &mdash; finds every directory role that grants a resource action, <b>ranked least-privilege first</b> (fewest total actions). Supports a <code>namespace/*</code> wildcard.</div>' +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;max-width:760px;">' +
+        '<div class="page-wide" style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;">' +
           fieldRow('Resource action', '<input id="baAction" type="text" placeholder="microsoft.directory/users/basic/update" style="min-width:380px;">') +
           '<button id="baGo" class="primary" style="flex:0 0 auto;">Find roles</button>' +
         '</div><div id="baOut" style="margin-top:12px;"></div>';
@@ -22025,7 +22112,7 @@
         if (!matches.length) {
           h.push('<div style="color:#57606a;font-size:12px;">No role grants this action.</div>');
         } else {
-          h.push('<table style="border-collapse:collapse;font-size:12px;width:100%;max-width:920px;"><thead><tr style="text-align:left;border-bottom:1px solid #d0d7de;">' +
+          h.push('<table class="page-wide" style="border-collapse:collapse;font-size:12px;"><thead><tr style="text-align:left;border-bottom:1px solid #d0d7de;">' +
             '<th style="padding:4px 8px;">Role (narrowest first)</th><th style="padding:4px 8px;">Total actions</th><th style="padding:4px 8px;">Matched on</th></tr></thead><tbody>');
           for (const mrow of matches) {
             const ma = Array.isArray(mrow.matchedActions) ? mrow.matchedActions : [];
@@ -22085,7 +22172,7 @@
         if (!reachers.length) {
           h.push('<div style="color:#57606a;font-size:12px;">No one can currently activate this role &mdash; nothing in the delegation model grants it.</div>');
         } else {
-          h.push('<table style="border-collapse:collapse;font-size:12px;width:100%;max-width:920px;"><thead><tr style="text-align:left;border-bottom:1px solid #d0d7de;">' +
+          h.push('<table class="page-wide" style="border-collapse:collapse;font-size:12px;"><thead><tr style="text-align:left;border-bottom:1px solid #d0d7de;">' +
             '<th style="padding:4px 8px;">Who</th><th style="padding:4px 8px;">Purpose</th><th style="padding:4px 8px;">Path (how access is granted)</th></tr></thead><tbody>');
           for (const rc of reachers) {
             h.push('<tr style="border-bottom:1px solid #eaeef2;">' +
@@ -22114,7 +22201,7 @@
       setTimeout(rlWireCombos, 0);
       p.innerHTML =
         '<div style="color:#57606a;font-size:11px;margin-bottom:8px;">Engine-backed &middot; pick two roles and see who can activate <b>both</b>, and who can activate <b>only one</b>.</div>' +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;max-width:760px;">' +
+        '<div class="page-wide" style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;">' +
           fieldRow('Role A', '<input id="cmpA" data-combo="1" type="text" placeholder="Global Administrator" list="rpRoleList">') +
           fieldRow('Role B', '<input id="cmpB" data-combo="1" type="text" placeholder="Privileged Role Administrator" list="rpRoleList">') +
           '<button id="cmpGo" class="primary" style="flex:0 0 auto;">Compare</button>' +
@@ -23468,7 +23555,7 @@
         // Next run: synthesized (computed from cadence) is shown but marked with ~.
         let nextCell;
         if (!j.enabled) { nextCell = '<span style="color:#8c959f;">—</span>'; }
-        else if (j.nextRunUtc) { nextCell = (j.nextRunSynthesized ? '~' : '') + jobTimeAgo(j.nextRunUtc); }
+        else if (j.nextRunUtc) { nextCell = (j.nextRunSynthesized && !pimNextRunDue(j.nextRunUtc) ? '~' : '') + pimNextRunText(j.nextRunUtc, jobTimeAgo); }
         else { nextCell = '<span style="color:#8c959f;">—</span>'; }
         const logBtn = j.lastRunId
           ? ('<button class="ghost jobLogBtn" data-runid="' + esc0(j.lastRunId) + '" data-name="' + esc0(j.name) + '" data-running="' + (j.inProgress ? '1' : '0') + '" style="font-size:11px;">Logs</button>')
@@ -24115,7 +24202,7 @@
       h += stateEmpty(all.length ? 'No runs match' : 'No finished runs recorded yet',
                       all.length ? 'Clear the filter or untick "failures only".' : 'The scheduler has not recorded a run that this Manager can read.');
     } else {
-      h += '<table class="set-table" style="max-width:1180px;"><tr><th>Result</th><th>Job</th><th>When</th><th>Duration</th><th>What happened</th><th></th></tr>';
+      h += '<table class="set-table page-wide"><tr><th>Result</th><th>Job</th><th>When</th><th>Duration</th><th>What happened</th><th></th></tr>';
       runs.forEach(r => {
         const dur = (r.durationMs >= 1000) ? fmtNum(Math.round(r.durationMs / 100) / 10) + 's' : (fmtNum(r.durationMs || 0) + 'ms');
         const res = pimRunWarns(r) ? '<span class="engLogWarn" style="color:#9a6700;font-weight:600;" title="' + esc(pimRunWarnTip(r)) + '">' + esc(pimRunWarnText(r)) + '</span>'
@@ -24174,7 +24261,7 @@
       '<div style="font-size:13px;font-weight:600;margin-bottom:4px;">Groups waiting for adoption (' + items.length + ')</div>' +
       '<div style="font-size:12px;color:#57606a;margin-bottom:8px;">A group with a name PIM Manager defines exists in Entra ID, but PIM Manager did not create it. ' +
         'PIM Manager does not use it until an administrator adopts it. Adopt it only if it is the right group; otherwise rename or delete it in Entra ID and PIM Manager creates its own.</div>' +
-      '<table class="set-table" style="max-width:1180px;"><tr><th>Group name</th><th>Group in Entra ID</th><th>Why it waits</th><th></th></tr>';
+      '<table class="set-table page-wide"><tr><th>Group name</th><th>Group in Entra ID</th><th>Why it waits</th><th></th></tr>';
     items.forEach(it => {
       const why = it.pinnedId ? ('PIM Manager manages another group under this name (' + esc(it.pinnedId) + ')') : 'PIM Manager did not create it';
       h += '<tr><td style="font-weight:600;">' + esc(it.name || '') + '</td><td style="font-family:monospace;font-size:11.5px;">' + esc(it.liveId || '') + '</td>' +
@@ -26503,6 +26590,16 @@
     pimWhatsNewApplyBadge(false);
   }
   var PIM_DOCS_PUBLISHED = 'https://invardia.com/docs/pim-manager/';
+  // ONE-DOCUMENTATION-MENU-1 (owner 2026-12-28: "looks weird o have documentation in both menus"): one menu entry, two tabs. Each tab keeps
+  // its own address (?tab=docs, ?tab=envreport) and its own roles: who may not read the System Documentation does not see its tab.
+  function docsTabsPaint(cur) {
+    const mayReport = roleAtLeast('Admin') && PIM_ROLE !== 'Demo' && isFeatureEnabled('envreport');
+    const tabs = [['docs', 'How PIM Manager works']].concat(mayReport ? [['envreport', 'System Documentation']] : []);
+    document.querySelectorAll('.docs-tabs').forEach(host => {
+      host.innerHTML = tabs.map(t => '<button type="button" role="tab" data-docs-tab="' + t[0] + '" aria-selected="' + (t[0] === cur) + '">' + t[1] + '</button>').join('');
+      host.querySelectorAll('button').forEach(b => { b.onclick = () => { if (b.dataset.docsTab !== cur) switchTab(b.dataset.docsTab); }; });
+    });
+  }
   async function renderDocsPage(slug) {
     const body = document.getElementById('docsBody');
     if (!body) return;
@@ -26865,7 +26962,7 @@
       const note = proFeatureNoticeHtml((d && d.fault) ? d : lic, 'reports.management') || ('<div class="pro-lic-note" data-state="locked" data-feature="reports.management" style="border-radius:8px;padding:8px 12px;font-size:12.5px;background:#fff1e5;border:1px solid #bc4c00;color:#762c00;">&#x1F512; <b>Pro -- Management report requires a PIM Manager Pro licence</b>' + (d && d.proMessage ? ' -- ' + esc(d.proMessage) : '') + '</div>');
       h.push('<div id="mgmtProNote" style="margin-bottom:10px;">' + note + '</div>');
     }
-    h.push('<div class="set-card" id="mgmtWizard" style="max-width:860px;"><h3 style="margin:0 0 6px;font-size:14px;">1. What goes in</h3>');
+    h.push('<div class="set-card page-wide" id="mgmtWizard"><h3 style="margin:0 0 6px;font-size:14px;">1. What goes in</h3>');
     sections.forEach(s => {
       h.push('<label style="display:block;margin:4px 0;font-size:12.5px;"><input type="checkbox" class="mgmtSec" value="' + esc(s.id) + '" checked> <b>' + esc(s.title) + '</b> <span style="color:#57606a;">&mdash; ' + esc(s.description || '') + '</span></label>');
     });
@@ -26879,7 +26976,7 @@
     // the monthly report
     const mo = (d && d.monthly) || { enabled: false, recipients: [] };
     const latest = d && d.latest;
-    h.push('<div class="set-card" id="mgmtMonthly" style="max-width:860px;margin-top:12px;"><h3 style="margin:0 0 6px;font-size:14px;">Monthly management report</h3>' +
+    h.push('<div class="set-card page-wide" id="mgmtMonthly" style="margin-top:12px;"><h3 style="margin:0 0 6px;font-size:14px;">Monthly management report</h3>' +
       '<div style="color:#57606a;font-size:12px;margin-bottom:6px;">Every month, after the 1st, the full report for the last month is built once, kept here for download and mailed (attached) to the recipients below. Off until you switch it on.</div>');
     if (d && d.canEdit) {
       // More info + the switch-on question come from the settings catalog (framework 12.9 SETTING-INFO-1): data-setting-key
@@ -32822,6 +32919,9 @@
   // does NOT discard.
   // ===================================================================
   let _wizCtx = null;
+  // WIZ-CANCEL-1: the wizard whose Finish is running. Cancel while it works ends it: nothing is staged after that.
+  let _wizFinishing = null;
+  function _wizStop() { if (_wizFinishing && _wizFinishing.cancelled) throw new Error('cancelled'); }
   function wizSteps(opts) {
     _wizCtx = {
       title: opts.title,
@@ -32952,6 +33052,7 @@
       markBadges();
     }
     document.getElementById('wizBg').style.display = 'none';
+    if (discardStaged) _wizCtx.cancelled = true;
     document.removeEventListener('keydown', _wizKey);
     const bar = document.getElementById('wizErrBar'); if (bar) bar.textContent = '';
     _wizCtx = null;
@@ -32989,12 +33090,14 @@
     // with what it is doing.
     const slow = setTimeout(() => _wizErr('Still working -- nothing is staged yet. If something fails, it is said here.', { note: true }), 6000);
     let failed = null;
-    try { await _wizCtx.onFinish(_wizCtx.state, _wizCtx); }
+    const ctx = _wizCtx; _wizFinishing = ctx;
+    try { await ctx.onFinish(ctx.state, ctx); }
     catch (e) { failed = e; }
-    finally { clearTimeout(slow); if (fb) { fb.disabled = false; fb.textContent = fbLabel; } }
+    finally { _wizFinishing = null; clearTimeout(slow); if (fb) { fb.disabled = false; fb.textContent = fbLabel; } }
+    if (ctx.cancelled || _wizCtx !== ctx) return;   // cancelled while it worked: the page stays where the person is
     if (failed) { _wizErr('Failed: ' + failed.message, { sticky: true }); return; }
     _wizErr('', { note: true });
-    _wizCtx.stagedRows = []; // success -- don't discard on close
+    ctx.stagedRows = []; // success -- don't discard on close
     await _wizClose(false);
     switchTab('save');
   };
@@ -33232,6 +33335,7 @@
     // 🔑 A first install is exactly when a definitions CSV does not exist yet, so this is the
     // NORMAL path on a new tenant -- the one where the operator has least idea what went wrong.
     // The row itself carries every column it needs, so fall back to its own keys.
+    _wizStop();
     let data = null;
     // BUG-264: only "this table does not exist" (404) falls back. A load that timed out / lost its connection / failed
     // on the server staged the row against an EMPTY baseline with no baseRowsHash -- and Commit is a full-set replace the
@@ -33241,6 +33345,7 @@
       if (!e || e.status !== 404) throw new Error('could not read ' + base + ' -- nothing was staged. ' + ((e && e.message) || ''));
       data = null;
     }
+    _wizStop();   // cancelled while the table was read
     const header = (data && Array.isArray(data.header) && data.header.length) ? data.header : Object.keys(rowObj);
     const rows   = (data && Array.isArray(data.rows)) ? data.rows : [];
     ensurePending(base, header, rows);
@@ -34157,7 +34262,7 @@
     const canEdit = !!(v && v.canEdit);
     body.innerHTML =
       '<h2 style="margin:0 0 4px;font-size:16px;">Custom workloads</h2>' +
-      '<div style="color:#57606a;font-size:12px;max-width:900px;margin-bottom:10px;">Your own workloads -- an application PIM has no connector for, such as <b>SAP</b>. ' +
+      '<div class="page-text" style="color:#57606a;font-size:12px;margin-bottom:10px;">Your own workloads -- an application PIM has no connector for, such as <b>SAP</b>. ' +
       'A custom workload is <b>group-only</b>: PIM creates and maintains one Entra permission group per role (its name from your naming, its tier from the role), ' +
       'nests it and makes people <b>eligible</b> through PIM for Groups with its activation policy -- and the application gives access to whoever is an active member ' +
       '(an SSO group claim, SCIM provisioning or the application\'s own role mapping). PIM never calls the application. Drift, access reviews, offboarding and reports treat these groups like every other permission group.</div>' +
@@ -34523,7 +34628,7 @@
     const h = [];
     v = ptNormalizeView(v);
     const kindWords = { group: 'group definitions', directoryRole: 'Entra ID role rows', azureRole: 'Azure resource role rows' };
-    h.push('<div style="max-width:1100px;">');
+    h.push('<div class="page-wide">');
     h.push('<div style="font-size:16px;font-weight:600;margin-bottom:2px;">Policy templates</div>');
     // Edit controls only for a SuperAdmin the server also says may edit (it re-checks every write).
     const canEdit = !!(v && v.canEdit) && PIM_ROLE === 'SuperAdmin';
@@ -35520,7 +35625,8 @@
           const old = pimAccessRow(s._memberships, p.person, p.tag);
           if (!old) { await wuxStage(base, row); continue; }
           // The pair has a line that says Remove. One line per person and group: that line is changed, no second one is added.
-          if (!pendingChanges[base]) { const d = await loadCsv(base); ensurePending(base, d.header, d.rows); }
+          if (!pendingChanges[base]) { const d = await loadCsv(base); _wizStop(); ensurePending(base, d.header, d.rows); }
+          _wizStop();   // cancelled: the line that says Remove stays as it is
           const pc = pendingChanges[base];
           const line = pimAccessRow(pc.rows.filter((_, i) => !pc.deletes.has(i)), p.person, p.tag);
           for (const k of Object.keys(row)) { if (k === 'Username') continue; if (!pc.header.includes(k)) pc.header.push(k); line[k] = row[k]; }
@@ -36134,6 +36240,7 @@
     if (!isServer) throw new Error('guest onboarding needs the running Manager (the invitation is computed server-side) -- nothing was staged.');
     const firstTag = s.roleGroupSel.size ? [...s.roleGroupSel][0] : '';
     let r;
+    _wizStop();   // cancelled before the invitation is queued
     try {
       r = await api('POST', '/api/onboarding/guest-invite', {
         email: email, displayName: display, firstName: String(s.first || '').trim(), lastName: String(s.last || '').trim(),
@@ -36149,6 +36256,10 @@
     }
     if (!r || r.ok === false) {
       throw new Error('the guest invitation was refused: ' + ((r && (r.reason || r.error)) || 'no reason given') + ' -- nothing was staged.');
+    }
+    if (_wizFinishing && _wizFinishing.cancelled) {
+      if (r.inviteQueued !== false) { try { alert('You cancelled, but the invitation to ' + email + ' was already put in the Queue. Remove it there if it should not be sent. No account and no access were added to your changes.'); } catch (_) { } }
+      _wizStop();
     }
     await stageOnboardingChanges(r.changes || []);
     // The invitation itself is a QUEUED action the engine sends after commit; if the server could not queue
@@ -36296,7 +36407,7 @@
                   exRes.textContent = 'Looking up ' + u + '…';
                   let r = null, first = true;
                   try {
-                    r = await pimLookupRetry(() => { const rt = first ? '&retry=1' : ''; first = false; return api('GET', '/api/admin-accounts/existing-lookup?upn=' + encodeURIComponent(u) + rt, undefined, { timeoutMs: 20000 }); },
+                    r = await pimLookupRetry(() => { if (!exRes.isConnected) throw new Error('stopped'); const rt = first ? '&retry=1' : ''; first = false; return api('GET', '/api/admin-accounts/existing-lookup?upn=' + encodeURIComponent(u) + rt, undefined, { timeoutMs: 20000 }); },
                       () => { exRes.textContent = 'Still looking for ' + u + ' in Microsoft Entra ID (' + pimLookupTook((Date.now() - t0) / 1000) + '). Usually about a minute, at most about 5 minutes.'; }, 100);
                   } catch (e) {
                     if (e && e.status === 404) { exRes.textContent = (e.body && e.body.error) || ('no account with this UPN -- PIM never creates an existing-account.'); return; }
@@ -36789,6 +36900,7 @@
           // created over or changed -- the change fails with one plain line). The call also starts the lookup, so the answer is
           // usually there before the commit.
           try { chk = await api('GET', '/api/admin-accounts/upn-check?upn=' + encodeURIComponent(upn), undefined, { timeoutMs: 10000 }); } catch (_) { chk = null; }
+          _wizStop();   // cancelled during the check: no question about a wizard that is closed
           if (chk && chk.verdict === 'blocked') {
             if (window.confirm(chk.message + '\n\nUse ' + upn + ' as an existing account (office user) instead?')) {
               s.adminType = 'existing-account'; s.existingUpn = upn;
@@ -36854,7 +36966,7 @@
     if (isServer) {
       let first = true, told = false;   // PEOPLE-SEARCH-1: Finish asks a failed look again, says once that it is looking, and goes on
       try {
-        found = await pimLookupRetry(() => { const rt = first ? '&retry=1' : ''; first = false; return api('GET', '/api/admin-accounts/existing-lookup?upn=' + encodeURIComponent(upn) + rt, undefined, { timeoutMs: 20000 }); },
+        found = await pimLookupRetry(() => { _wizStop(); const rt = first ? '&retry=1' : ''; first = false; return api('GET', '/api/admin-accounts/existing-lookup?upn=' + encodeURIComponent(upn) + rt, undefined, { timeoutMs: 20000 }); },
           () => { if (!told) { told = true; if (typeof sharedToast === 'function') { try { sharedToast('PIM is looking ' + upn + ' up in Microsoft Entra ID -- usually about a minute, at most about 5 minutes. This goes on by itself.'); } catch (_) {} } } }, 60);
       }
       catch (e) { throw new Error(String(e && e.message ? e.message : e) || ("'" + upn + "': no account with this UPN -- PIM never creates an existing-account.")); }
@@ -38878,6 +38990,7 @@
     // REQ 100.96: the graph's detail panel is a sibling UNDER the scroll area (not inside #revGraph) -- shown with the graph.
     const det = document.getElementById('dgvDetail');
     if (det) det.style.display = showGraph ? '' : 'none';
+    dgvPanelBarShow();
   }
 
   // BUG-97. Owns the four count chips so that "not known yet" can never be rendered as 0.
@@ -40370,9 +40483,53 @@
   // staging of delegation ROWS (MAP_LINK_ACTIONS, pendingChanges), which this view must not have; the box, path and wire
   // primitives and every style are shared.
   // ===================================================================
+  // ----- PANEL-MINIMIZE-1 -- the panel under a board (Access map, Delegation overview) -------------------------------------
+  // Dragged in height by the grip above it, folded to one line; both kept per browser (localStorage). A browser that keeps
+  // nothing shows the normal height. The height is a share of the window (vh), so it also fits another window size.
+  const PIM_PANEL_MIN_VH = 10, PIM_PANEL_MAX_VH = 75;
+  function pimPanelGet(key) { try { return localStorage.getItem(key) || ''; } catch (_) { return ''; } }
+  function pimPanelPut(key, value) { try { if (value === '') localStorage.removeItem(key); else localStorage.setItem(key, value); } catch (_) { } }
+  function pimPanelSetHeight(panel, vh) {
+    const ok = vh >= PIM_PANEL_MIN_VH && vh <= PIM_PANEL_MAX_VH;
+    if (ok) panel.style.setProperty('--panel-h', vh + 'vh'); else panel.style.removeProperty('--panel-h');
+    panel.classList.toggle('sized', ok);               // without a choice the panel is as high as its text, 34vh at most
+    return ok;
+  }
+  function pimPanelGripWire(gripId, panelId, key) {
+    const grip = document.getElementById(gripId), panel = document.getElementById(panelId);
+    if (!grip || !panel) return;
+    const clamp = v => Math.round(Math.min(PIM_PANEL_MAX_VH, Math.max(PIM_PANEL_MIN_VH, v)) * 10) / 10;
+    const folded = () => panel.classList.contains('collapsed');
+    const nowVh = () => panel.getBoundingClientRect().height / (window.innerHeight || 1) * 100;
+    const keep = vh => { if (pimPanelSetHeight(panel, vh)) pimPanelPut(key, String(vh)); };
+    pimPanelSetHeight(panel, parseFloat(pimPanelGet(key)));
+    let from = null;                                   // { y, vh, last } while dragging
+    grip.addEventListener('pointerdown', (e) => {
+      if (e.button || folded()) return;
+      from = { y: e.clientY, vh: nowVh(), last: null };
+      try { grip.setPointerCapture(e.pointerId); } catch (_) { }
+      e.preventDefault();
+    });
+    grip.addEventListener('pointermove', (e) => {
+      if (!from) return;
+      from.last = clamp(from.vh + (from.y - e.clientY) / (window.innerHeight || 1) * 100);
+      pimPanelSetHeight(panel, from.last);
+    });
+    const end = () => { if (from && from.last != null) keep(from.last); from = null; };
+    grip.addEventListener('pointerup', end);
+    grip.addEventListener('pointercancel', end);
+    grip.addEventListener('dblclick', () => { pimPanelSetHeight(panel, NaN); pimPanelPut(key, ''); });
+    grip.addEventListener('keydown', (e) => {
+      if ((e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || folded()) return;
+      e.preventDefault();
+      keep(clamp(nowVh() + (e.key === 'ArrowUp' ? 5 : -5)));
+    });
+  }
+
   const DGV = { sel: null, selEdge: null, model: null, focusMode: true, colFilter: null, lastEdges: null, hoverId: null, wired: false, detailCollapsed: false };
   // REQ 100.96: the detail panel's expand / collapse choice is kept for the browser session (a new selection keeps it).
-  try { DGV.detailCollapsed = (sessionStorage.getItem('pim.revoke.graph.detailCollapsed') === '1'); } catch (_) { }
+  DGV.detailCollapsed = (pimPanelGet('pim.revoke.graph.detailCollapsed') === '1');
+  pimPanelGripWire('dgvGrip', 'dgvDetail', 'pim.revoke.graph.detailHeight');
   const DGV_PERSON_DOT = { user: '#0969da', servicePrincipal: '#bc4c00', deleted: '#cf222e' };
   const DGV_COLF = [
     [['all', 'All'], ['user', 'People'], ['servicePrincipal', 'Apps'], ['deleted', 'Deleted']],
@@ -40655,6 +40812,7 @@
     const ft = document.getElementById('dgvFocusToggle'); if (ft) ft.style.display = 'none';
     const d = document.getElementById('dgvDetail');
     if (d) { d.classList.remove('has-sel', 'collapsed'); d.innerHTML = '<span class="empty">Nothing selected &mdash; click a person, group or role above (or a line) to see its live assignments and revoke what is not needed.</span>'; }
+    dgvPanelBarShow();
   }
   function dgvRowLine(r) {
     const queued = REV.revokeQueued.has(r.id);
@@ -40737,12 +40895,18 @@
     sync();
   }
   // REQ 100.96 (owner: "maybe also expand/collase button"): collapsed = the head line only, so the board gets the room.
-  // The choice is kept for the session and survives a new selection (dgvRenderDetail applies it to every render).
+  // The choice is kept per browser (PANEL-MINIMIZE-1) and survives a new selection (dgvRenderDetail applies it to every render).
+  // The grip above the panel stands there only while there is an open panel to size.
+  function dgvPanelBarShow() {
+    const bar = document.getElementById('dgvPanelBar'), d = document.getElementById('dgvDetail');
+    if (bar && d) bar.style.display = (d.style.display !== 'none' && d.classList.contains('has-sel') && !d.classList.contains('collapsed')) ? '' : 'none';
+  }
   function dgvApplyDetailCollapsed() {
     const d = document.getElementById('dgvDetail'), b = document.getElementById('dgvCollapse');
     if (!d) return;
     const on = !!DGV.detailCollapsed && !!b;   // nothing selected = one line already, no button, never collapsed
     d.classList.toggle('collapsed', on);
+    dgvPanelBarShow();
     if (b) {
       b.textContent = on ? '▴ Expand' : '▾ Collapse';
       b.setAttribute('aria-expanded', on ? 'false' : 'true');
@@ -40751,7 +40915,7 @@
   }
   function dgvSetDetailCollapsed(on) {
     DGV.detailCollapsed = !!on;
-    try { sessionStorage.setItem('pim.revoke.graph.detailCollapsed', on ? '1' : '0'); } catch (_) { }
+    pimPanelPut('pim.revoke.graph.detailCollapsed', on ? '1' : '0');
     dgvApplyDetailCollapsed();
     // Expanding takes room from the board's scroll area: keep the selected box in view (measured at 2000x650: after
     // Expand the selected box was below the area's edge and no box was on screen).
@@ -41188,7 +41352,7 @@
     const esc = escapeHtml;
     if (!host.dataset.built) {
       host.dataset.built = '1';
-      host.innerHTML = '<div style="display:flex;flex-direction:column;gap:14px;max-width:760px;">' +
+      host.innerHTML = '<div class="page-wide page-cards">' +
         // Bulk-attach
         '<div class="auth-card" style="padding:12px;border:1px solid #d0d7de;border-radius:8px;background:#fff;">' +
           '<b style="font-size:13px;">Give a group one or more Entra roles</b>' +
@@ -41557,7 +41721,7 @@
   }
   function apCalm(line, more) {
     return '<div class="ap-calm" style="margin:6px 0;font-size:12.5px;">' + line +
-      (more ? ' <details style="display:inline-block;margin-left:6px;"><summary style="cursor:pointer;color:#0969da;font-size:12px;">More info</summary><div style="color:#57606a;font-size:12px;max-width:760px;">' + escapeHtml(String(more)) + '</div></details>' : '') + '</div>';
+      (more ? ' <details style="display:inline-block;margin-left:6px;"><summary style="cursor:pointer;color:#0969da;font-size:12px;">More info</summary><div class="page-text" style="color:#57606a;font-size:12px;">' + escapeHtml(String(more)) + '</div></details>' : '') + '</div>';
   }
   async function apLoad(force) {
     if (!isServer) { AP_STATE.data = { ok: true, packages: [], enabled: true, marker: '-AP', catalog: 'PIM Manager', canWrite: false }; return AP_STATE.data; }
@@ -41598,12 +41762,12 @@
     if (!d) { host.innerHTML = apCalm('The access packages could not be read.', AP_STATE.err); return; }
     const mk = escapeHtml(d.marker || '-AP');
     let h = '<h3 style="margin:0 0 4px;">Access packages</h3>' +
-      '<div style="color:#57606a;font-size:12px;margin-bottom:10px;max-width:900px;">People request a package in Entra ID and get eligible membership of its groups; they still activate as usual. ' +
+      '<div class="page-text" style="color:#57606a;font-size:12px;margin-bottom:10px;">People request a package in Entra ID and get eligible membership of its groups; they still activate as usual. ' +
       'Each package gets its own <b>new</b> group (the name ends with <b>' + mk + '</b>), locked to the package. An existing group is never used or renamed. Anything in doubt pauses the package.</div>';
     if (d.enabled === false) h += apCalm('Access packages are switched off &mdash; nothing is built.', 'Switch them on under Settings > Approvals & policy > Groups. While they are off, the members of every package group follow the group rows like any other group.');
     if (d.licence && d.licence.ok === false) h += apCalm('This tenant has no Microsoft Entra ID Governance licence, so the packages are not built yet.', d.licence.reason);
     if (d.canWrite && !AP_STATE.creating) h += '<button type="button" class="btn" id="apCreateBtn" style="margin:6px 0 10px;">+ Create access package</button>';
-    if (AP_STATE.creating) h += '<div id="apCreateHost" style="border:1px solid #d0d7de;border-radius:6px;padding:10px 12px;margin:6px 0 12px;max-width:980px;"></div>';
+    if (AP_STATE.creating) h += '<div id="apCreateHost" class="page-wide" style="border:1px solid #d0d7de;border-radius:6px;padding:10px 12px;margin:6px 0 12px;"></div>';
     const pk = (d.packages || []);
     if (!pk.length) {
       h += '<div class="empty" style="color:#57606a;font-size:12.5px;">No access package yet.' + (d.canWrite ? ' Create one above.' : '') + '</div>';
@@ -41611,11 +41775,11 @@
       // AP-FILTER (owner 2026-11-16: "where do i filter on access packages"): one text box above the table narrows the rows by
       // package name, description or group name; remembered per viewer in localStorage 'pim.ap.filter'.
       if (AP_STATE.filter == null) { let f = ''; try { f = String(localStorage.getItem('pim.ap.filter') || ''); } catch (_) { f = ''; } AP_STATE.filter = f.slice(0, 200); }
-      h += '<div class="ap-filter-bar" style="margin:4px 0 6px;display:flex;align-items:center;gap:6px;max-width:1100px;">' +
+      h += '<div class="ap-filter-bar page-wide" style="margin:4px 0 6px;display:flex;align-items:center;gap:6px;">' +
         '<input type="text" id="apFilter" class="map-col-text" style="width:22em;" autocomplete="off" placeholder="Filter packages (name, description or group)..." aria-label="Filter packages" title="Show only the packages whose name, description or group name contains this text. Esc clears it." value="' + escapeHtml(AP_STATE.filter) + '">' +
         '<button type="button" id="apFilterX" class="map-col-text-x" title="Clear the filter" aria-label="Clear the filter">&times;</button>' +
         '<span id="apFilterN" class="map-col-text-n"></span></div>';
-      h += '<table class="set-table" id="apTable" style="width:100%;max-width:1100px;font-size:12.5px;"><thead><tr><th>Package</th><th>Its new groups</th><th>Approval / access ends</th><th>State</th></tr></thead><tbody>';
+      h += '<table class="set-table page-wide" id="apTable" style="font-size:12.5px;"><thead><tr><th>Package</th><th>Its new groups</th><th>Approval / access ends</th><th>State</th></tr></thead><tbody>';
       for (const p of pk) {
         const groups = (p.groups || []).map(g => escapeHtml(g.name || g.tag)).join('<br>');
         const pol = (String(p.approval || '').toLowerCase() === 'none' ? 'No approval' : 'Approval') + ' &middot; ' + (p.maxDays && p.maxDays !== '0' ? escapeHtml(p.maxDays) + ' days' : 'no end date');
@@ -42253,6 +42417,7 @@
   function mapDropResult(res) {
     const d = document.getElementById('mapDetail');
     if (!d || !res) return;
+    mapPanelReveal();
     // ONE note, not a pile. Clicking the same thing three times produced three identical warnings
     // stacked down the page (operator screenshot, 2026-09-22) -- which reads as three problems.
     d.querySelectorAll('.map-drop-note').forEach(n => n.remove());
@@ -42442,6 +42607,8 @@
     const dEmpty = document.getElementById('mapDetail');
     dEmpty.classList.remove('has-sel', 'picking', 'picking-remove');
     dEmpty.innerHTML = '<span class="empty">Nothing selected &mdash; click a person, group or permission above to see what it reaches and to give or remove access.</span>';
+    MAP.panelShown = false;
+    mapPanelApply();
     if (!keep) mapApplySearch();
   }
 
@@ -42469,6 +42636,7 @@
     const m = MAP.model || buildMapModel();
     // MAP-SCALE 101.2: a multi-selection is anchored on the selection; selecting something outside it ends it.
     if (MAP.multi && MAP.multi.size && !MAP.multi.has(id)) mapMultiClear(true);
+    if (!rerendered) MAP.panelShown = false;   // PANEL-MINIMIZE-1: a new selection follows the person's own choice again
     MAP.sel = id;
     const down = mapBfs(id, m.fwd, 'target');     // everything this node grants
     const up   = mapBfs(id, m.back, 'source');    // everyone who reaches this node
@@ -42553,6 +42721,39 @@
       requestAnimationFrame(() => { if (MAP.sel === id && MAP.lastEdges) mapDrawWires(MAP.lastEdges); });
     }
   }
+
+  // PANEL-MINIMIZE-1 (owner 2026-12-28: "in the access mapper it would also be nize to minimize the button box ... as it blocks
+  // some info"): folded, only the bar with the selected name is left. What the board has to SAY is never folded away: a
+  // give / remove session, a refused drop or a note opens the panel for that moment (mapPanelReveal); the choice stays.
+  MAP.panelFolded = (pimPanelGet('pim.map.detailCollapsed') === '1');
+  function mapPanelApply() {
+    const d = document.getElementById('mapDetail'), bar = document.getElementById('mapPanelBar'), b = document.getElementById('mapCollapse'), nm = document.getElementById('mapPanelName');
+    if (!d || !bar || !b || !nm) return;
+    const n = MAP.sel && MAP.model && MAP.model.byId[MAP.sel];
+    const can = !!n && !MAP.assign;
+    const on = can && !!MAP.panelFolded && !MAP.panelShown;
+    d.classList.toggle('collapsed', on);
+    bar.style.display = (n || MAP.assign) ? '' : 'none';     // nothing selected: one line, nothing to size or fold
+    bar.classList.toggle('folded', on);
+    nm.textContent = on ? String(n.label || n.id) : '';
+    b.style.display = can ? '' : 'none';
+    b.textContent = on ? '▴ Expand' : '▾ Collapse';
+    b.setAttribute('aria-expanded', on ? 'false' : 'true');
+    b.title = on ? 'Show the details of the selected item again' : 'Fold this panel to one line, so the board gets the room';
+  }
+  function mapPanelReveal() { MAP.panelShown = true; mapPanelApply(); }
+  (function mapPanelWire() {
+    pimPanelGripWire('mapGrip', 'mapDetail', 'pim.map.detailHeight');
+    const b = document.getElementById('mapCollapse');
+    if (b) b.onclick = () => {
+      MAP.panelFolded = !document.getElementById('mapDetail').classList.contains('collapsed');
+      MAP.panelShown = false;
+      pimPanelPut('pim.map.detailCollapsed', MAP.panelFolded ? '1' : '0');
+      mapPanelApply();
+      const s = document.querySelector('#mapBoard .map-item.sel'); if (s && s.scrollIntoView) s.scrollIntoView({ block: 'nearest' });
+    };
+    mapPanelApply();
+  })();
 
   // The detail bar's height changes without a re-selection (the picker opens, a staged note is
   // added, a breakdown is expanded). Each of those moves the board, so each must redraw the wires.
@@ -42756,9 +42957,8 @@
     return '<span class="map-act-sign">' + s + '</span>';
   }
 
-  // The toolbar copy of those actions: same ids are NOT reused (a page may not repeat an id), the
-  // same modes are. Hidden when nothing is selected, when the selection cannot be linked, or for a
-  // role below Admin -- the same gate as the detail bar. Rendered rather than filled into two fixed
+  // Those actions, in the toolbar (the one place since PANEL-MINIMIZE-1). Hidden when nothing is selected, when the selection cannot be linked, or for a
+  // role below Admin. Rendered rather than filled into two fixed
   // slots, because a direct group now offers four actions (add/remove x people/permissions).
   function mapSetLinkButtons(id) {
     const host = document.getElementById('mapLinkBtns');
@@ -42772,6 +42972,7 @@
     host.style.display = acts.length ? 'inline-flex' : 'none';
     acts.forEach(a => {
       const b = document.createElement('button');
+      b.id = a.id;
       // A remove button is RED and says "remove"; giving stays the primary blue. Neither is ever the
       // other's colour, so the two directions cannot be confused before the click.
       b.className = (a.verb === 'remove') ? 'danger map-act-remove' : 'primary';
@@ -42816,6 +43017,7 @@
     if (!MAP.assign) return;
     const a = MAP.assign;
     MAP.assign = null;
+    MAP.panelShown = a.count > 0;   // what the session staged is said in the panel
     MAP.focusMode = true;
     const board = document.getElementById('mapBoard');
     board.classList.remove('assign-mode');
@@ -42824,6 +43026,7 @@
     const dBar = document.getElementById('mapDetail');
     if (dBar) { dBar.classList.remove('picking'); dBar.classList.remove('picking-remove'); }
     if (!silent && MAP.sel) mapSelect(MAP.sel, true);
+    mapPanelApply();
     if (!silent && a.count > 0) {
       const d = document.getElementById('mapDetail');
       const rm = (a.verb === 'remove');
@@ -43409,13 +43612,8 @@
     // operator's reply was "i dont see button ... not clear". They are now `primary`, they lead the
     // detail bar instead of trailing it, and the same actions also sit in the TOOLBAR with the other
     // buttons (mapSetLinkButtons). A control nobody finds is a control that does not exist.
-    if (isServer && roleAtLeast('Admin') && MAP_LINK_ACTIONS[n.kind]) {
-      const lead = MAP_LINK_ACTIONS[n.kind]
-        .map(x => '<button id="' + x.id + '" class="' + (x.verb === 'remove' ? 'danger map-act-remove' : 'primary') +
-                  '" title="' + escapeHtml(x.title) + '">' + mapActionSign(x) + escapeHtml(x.label) + '</button>')
-        .join(' ');
-      d.innerHTML = '<div class="map-act">' + lead + '</div>' + d.innerHTML;
-    }
+    // PANEL-MINIMIZE-1 (owner 2026-12-28): they stand there ONCE, in the toolbar, which stays on screen when this panel is
+    // folded. The second copy in this panel took the board's room and is gone.
     // BREAKDOWN under the summary.
     // ADMIN selection => the mapper LINK is admin -> its DIRECT role group(s)
     // (immediate forward neighbours that are role-group nodes), NOT the flat
@@ -43455,16 +43653,8 @@
     // its entry point is how a feature quietly disappears.
     const cb = document.getElementById('mapBtnChange');
     if (cb) cb.onclick = () => { PIM_AUTHORING_FOCUS = id; switchTab('authoring'); };
-    // REQ-MAP-LINK: wired HERE, with the hand-off button, because every `d.innerHTML +=` above
-    // (the direct-groups / targets breakdowns) re-parses the pane and drops any handler bound
-    // earlier. Binding at the end is the difference between a button and a decoration.
-    for (const kind of Object.keys(MAP_LINK_ACTIONS)) {
-      for (const a of MAP_LINK_ACTIONS[kind]) {
-        const b = document.getElementById(a.id);
-        if (b) b.onclick = () => mapBeginAssign(id, a.mode, a.verb);   // the button's own direction
-      }
-    }
-    mapSetLinkButtons(id);   // the same actions, in the toolbar with the other buttons
+    mapSetLinkButtons(id);   // REQ-MAP-LINK: give / remove, in the toolbar with the other buttons
+    mapPanelApply();         // PANEL-MINIMIZE-1: folded or open, as the person left it
     const link = d.querySelector('a[data-base]');
     if (link) link.onclick = () => { switchTab('grid'); openGrid(link.dataset.base); };
     // "Rename or delete this group": the same record type, but landed ON that group's row.
@@ -44261,6 +44451,7 @@
   }
   function mapBulkNote(html, rm) {
     const d = document.getElementById('mapDetail'); if (!d) return;
+    mapPanelReveal();
     d.querySelectorAll('.map-drop-note').forEach(x => x.remove());
     const note = document.createElement('div');
     note.className = 'map-drop-note map-bulk-note' + (rm ? ' rm' : '');
@@ -44287,6 +44478,7 @@
     }
     const d = document.getElementById('mapDetail'); if (!d) return;
     d.querySelectorAll('.map-bulk-pick').forEach(x => x.remove());
+    mapPanelReveal();
     const wrap = document.createElement('div');
     wrap.className = 'map-pick rm map-bulk-pick';
     const list = Array.from(cnt.entries()).map(([id, k]) => ({ id: id, k: k, label: (m.byId[id].label || id) }))

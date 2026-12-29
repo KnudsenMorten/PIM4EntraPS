@@ -11,8 +11,10 @@
        change that keeps failing is tried until then, and then no more, with one alert. Applied in time = confirmed for good;
     d. one use: nonce and requestId belong to ONE change (pim.SupportChangeUses). The same request under another change is refused.
 
-  Which changes: a commit the Invardia Support app made itself (InitiatedBy 'app:<id>', no approver). One a person of the install
-  approved is that person's decision and is judged as theirs. A commit made before this install had the store is not judged.
+  Which changes: a commit the Invardia Support app made itself (InitiatedBy 'app:<id>', no approver), and one a person of the install
+  approved (SUPPORT-APPROVED-VERIFIED-1, Invardia ruling 2026-12-28: the person's approval does not replace the signature). That commit
+  is the person's and carries a pointer to the signed request, which was kept when it arrived; the 24 hours then count from the
+  approval, and the engine checks who approved it (Test-PimSupportChangeApproval). A commit made before this install had the store is not judged, nor one approved before 3.1.120 (it has no pointer).
   A change that does not verify is held with its reason; the rest of the run goes on. In every signed-request mode.
 
   SUPPORT-ADD-PERSON-1 + SUPPORT-SETTABLE-1 run here too, as the queued engine action 'support-request': the engine reads what to do
@@ -34,8 +36,23 @@ if ($PSVersionTable.PSVersion -ge [version]'7.2' -and -not (Get-Command Test-Sup
 }
 
 function Get-PimSupportChangeLateHours { <# PURE. LITERAL (framework point 6c). #> return 24 }
-function Get-PimSupportChangeEndedReason { <# PURE. #> return "its signed request ended more than $(Get-PimSupportChangeLateHours) hours ago and the change was not carried out in that time" }
+function Get-PimSupportApprovedMaxDays { <# PURE. LITERAL. The longest a signed request may wait for a person's approval and its execution. #> return 14 }
+function Get-PimSupportApprovedHardDays { <# PURE. LITERAL. No approved change is carried out later than this many days past the signed expiresAt. #> return 15 }
+function Get-PimSupportApprovedEnd {
+    <# PURE. When an approved change's time is over: 24 hours after the approval, and never later than 15 days past the signed expiresAt (Invardia ruling 2026-12-29). #>
+    param([Parameter(Mandatory)][datetime]$ApprovedUtc, [Parameter(Mandatory)][datetime]$ExpiresUtc)
+    $a = $ApprovedUtc.AddHours((Get-PimSupportChangeLateHours)); $h = $ExpiresUtc.AddDays((Get-PimSupportApprovedHardDays))
+    if ($h -lt $a) { return $h }; return $a
+}
+function Get-PimSupportApprovedRequestId {
+    <# PURE. The request id a kept record points to when a person approved the change ('approved:<requestId>'), else ''. #>
+    param([AllowNull()][object]$Evidence)
+    if ($null -ne $Evidence -and "$($Evidence.SignedRequest)" -match '^approved:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$') { return $Matches[1] }
+    return ''
+}
+function Get-PimSupportChangeEndedReason { <# PURE. #> param([bool]$Approved = $false) if ($Approved) { return "it was approved more than $(Get-PimSupportChangeLateHours) hours ago and was not carried out in that time" }; return "its signed request ended more than $(Get-PimSupportChangeLateHours) hours ago and the change was not carried out in that time" }
 function Get-PimSupportChangeHeldSettingName { <# PURE. LITERAL. The support commits the engine holds, so each is audited once. #> return 'SupportChangeHeld' }
+function Get-PimSupportApprovedCommitId { <# PURE. The evidence key of a queued support action a person approved: when that was. #> param([Parameter(Mandatory)][string]$RequestId) return ('approved:' + "$RequestId".Trim().ToLowerInvariant()) }
 function Get-PimSupportActionCommitId { <# PURE. The evidence key of a queued support action. #> param([Parameter(Mandatory)][string]$RequestId) return ('action:' + "$RequestId".Trim().ToLowerInvariant()) }
 
 function Test-PimSupportAppCommit {
@@ -115,6 +132,29 @@ function Get-PimSupportChangeInstall {
 
 # ---- the checks -------------------------------------------------------------------------------------------------------------------
 
+function Test-PimSupportChangeApproval {
+    <#
+      SUPPORT-APPROVED-VERIFIED-1 (Invardia ruling 2026-12-29, condition 3): did a person whose role allows it approve THIS request? Read by
+      the engine itself: the approval request that names -RequestId (approved, asked for by the application, decided by a person), and the
+      role that person (-ApproverObjectId, kept with the approval) has NOW in pim.AccessGrant: Admin or SuperAdmin, only SuperAdmin for a
+      change that adds a person or that only a SuperAdmin may decide (its kind ends in '-superadmin').
+      -> '' = yes, else the reason. THROWS on a failed read (the change waits).
+    #>
+    param([string]$ConnectionString = '', [Parameter(Mandatory)][string]$RequestId, [AllowEmptyString()][string]$ApproverObjectId = '', [string]$Action = '')
+    if (-not (Test-PimGuidText "$ApproverObjectId".Trim())) { return 'it is not known who approved it' }
+    $all = Get-PimSqlSetting -ConnectionString $ConnectionString -Name 'ApprovalRequests'; if ($all -is [string]) { $all = $all | ConvertFrom-Json }
+    $rq = @(@($all) | Where-Object { $_ -and $_.detail -and ("$($_.detail.requestId)".Trim() -ieq $RequestId -or "$($_.detail.payload.requestId)".Trim() -ieq $RequestId) -and "$($_.status)" -cin @('Approved', 'Executed') })[0]
+    if ($null -eq $rq) { return 'no approved request in PIM Manager names it' }
+    $by = "$($rq.approver)".Trim()
+    if ("$($rq.requestor)" -notlike 'app:*' -or -not $by -or $by -like 'app:*') { return 'it was not approved by a person' }
+    $tid = "$(Get-PimTenantId)".Trim(); if (-not (Test-PimGuidText $tid)) { throw 'the id of this tenant is not known' }
+    $g = Find-PimAccessGrant -ConnectionString $ConnectionString -ObjectId "$ApproverObjectId".Trim() -TenantId $tid
+    if (-not $g.ok) { throw "the approver's role could not be read: $($g.error)" }
+    $need = if ($Action -ceq 'access-add' -or $rq.detail.personOnly -eq $true -or "$($rq.detail.kind)" -like '*-superadmin') { @('SuperAdmin') } else { @('Admin', 'SuperAdmin') }
+    if (-not $g.found -or "$($g.role)" -cnotin $need) { return "the person who approved it does not have the role for it ($($need -join ' or '))" }
+    return ''
+}
+
 function Test-PimSupportChangeEvidence {
     <#
       Points a - d for ONE change (-CommitId), from its evidence. -> @{ ok; reason; first (this is its first use); parsed (what the
@@ -124,9 +164,18 @@ function Test-PimSupportChangeEvidence {
       late: past those 24 hours. Never throws: a check that cannot run is a refusal.
     #>
     param([AllowNull()][object]$Evidence, [Parameter(Mandatory)][string]$CommitId, [Parameter(Mandatory)][hashtable]$Install, [string]$ConnectionString = '', [datetime]$NowUtc = [datetime]::UtcNow, [switch]$NoClaim, [scriptblock]$Applied = $null)
-    $o = @{ ok = $false; reason = ''; first = $false; late = $false; ended = $false; parsed = $null; requestId = ''; requestedBy = ''; ticket = ''; nonce = ''; statedReason = '' }
+    $o = @{ ok = $false; reason = ''; first = $false; late = $false; ended = $false; approved = $false; parsed = $null; requestId = ''; requestedBy = ''; ticket = ''; nonce = ''; statedReason = '' }
     try {
         if ($null -eq $Evidence) { $o.reason = 'no signed request from Invardia is kept for it'; return $o }
+        # a person approved it: the record points to the signed request, kept when it arrived. THAT one is verified, at ITS time of arrival.
+        $apprRid = Get-PimSupportApprovedRequestId $Evidence; $apprUtc = $null; $apprBy = ''
+        if ($apprRid) {
+            $apprBy = "$($Evidence.AppId)"
+            $o.approved = $true; $apprUtc = ConvertTo-PimSupportUtc $Evidence.ReceivedUtc
+            if ($null -eq $apprUtc) { $o.reason = 'the time it was approved is not known'; return $o }
+            $Evidence = Get-PimSupportChangeEvidence -ConnectionString $ConnectionString -CommitId (Get-PimSupportActionCommitId -RequestId $apprRid)
+            if ($null -eq $Evidence -or (Get-PimSupportApprovedRequestId $Evidence)) { $o.reason = 'no signed request from Invardia is kept for what was approved'; return $o }
+        }
         $got = ConvertTo-PimSupportUtc $Evidence.ReceivedUtc
         if ($null -eq $got) { $o.reason = 'the time it was received is not known'; return $o }
         $bytes = $null; try { $bytes = [Convert]::FromBase64String("$($Evidence.BodyB64)") } catch { $o.reason = 'its stored body cannot be read'; return $o }
@@ -139,13 +188,24 @@ function Test-PimSupportChangeEvidence {
         $v = Test-PimSupportChangeRequest -Header "$($Evidence.SignedRequest)" -BodyBytes $bytes -Action $ask.action -Target $ask.target -Install $Install.ids -ConsentLevel 'setup' -BodyTicket $ask.ticket -NowUtc $got -ClaimNonce $note
         if (-not $v.ok) { $o.reason = "Invardia's signature on it does not verify: $($v.reason)"; return $o }
         $o.requestId = "$($v.requestId)"; $o.requestedBy = "$($v.requestedBy)"; $o.ticket = "$($v.ticket)"; $o.nonce = "$($held.nonce)"; $o.statedReason = "$($v.statedReason)"; $o.parsed = $ask
+        if ($o.approved) {
+            if ($o.requestId.Trim() -ine $apprRid) { $o.reason = 'the approval names another request than the one Invardia signed'; return $o }
+            if ($apprUtc -lt $got -or $apprUtc -gt $got.AddDays((Get-PimSupportApprovedMaxDays))) { $o.reason = "it was not approved within $(Get-PimSupportApprovedMaxDays) days after the signed request arrived"; return $o }
+            if ($apprUtc -gt $NowUtc.ToUniversalTime()) { throw 'the approval is dated after now' }   # never carried out before its approval; the next run looks again
+        }
         # d. whose request is it?
         $by = Get-PimSupportChangeUse -ConnectionString $ConnectionString -Nonce $held.nonce -RequestId $held.requestId
         if ($by -and $by -cne $CommitId) { $o.reason = 'its signed request was already used for another change'; return $o }
         $o.first = (-not $by)
         # c. the 24 hours, until it is applied: used but never carried out = its time ends as well
-        $o.late = ($NowUtc.ToUniversalTime() -gt ([datetime]$held.exp).AddHours((Get-PimSupportChangeLateHours)))
-        if ($o.late -and ($o.first -or -not $Applied -or -not (& $Applied))) { $o.ended = $true; $o.reason = Get-PimSupportChangeEndedReason; return $o }
+        $end = if ($o.approved) { Get-PimSupportApprovedEnd -ApprovedUtc $apprUtc -ExpiresUtc ([datetime]$held.exp) } else { ([datetime]$held.exp).AddHours((Get-PimSupportChangeLateHours)) }
+        $o.late = ($NowUtc.ToUniversalTime() -gt $end)
+        if ($o.late -and ($o.first -or -not $Applied -or -not (& $Applied))) { $o.ended = $true; $o.reason = (Get-PimSupportChangeEndedReason -Approved $o.approved); return $o }
+        # who approved it, until it is carried out (late here = it was carried out in time)
+        if ($o.approved -and -not $o.late -and ($o.first -or -not $Applied -or -not (& $Applied))) {
+            $why = Test-PimSupportChangeApproval -ConnectionString $ConnectionString -RequestId $apprRid -ApproverObjectId $apprBy -Action $ask.action
+            if ($why) { $o.reason = $why; return $o }
+        }
         if ($o.first) {
             # today's level, before its first use only
             if (-not (Test-PimSupportChangeLevel -Level $Install.level -Action $ask.action)) { $o.reason = "this install's support level ('$("$($Install.level)")') does not allow it"; return $o }
@@ -233,15 +293,20 @@ function Test-PimSupportChangeRow {
 # ---- the engine's question, per change ----------------------------------------------------------------------------------------------
 
 function Get-PimSupportChangeRowsSql {
-    <# PURE. Per row a support commit EVER touched: the latest commit on it (a system write is none), with what it wrote, what the row holds now and since when this store keeps evidence. #>
+    <# PURE. Per row a support commit EVER touched: the latest commit on it (a system write is none), with what it wrote, what the row holds now and since when this store keeps evidence.
+       -OneRow: the same answer for ONE stored row (@e, @k), for a run that could not read the whole list. #>
+    param([switch]$OneRow)
+    $from = if ($OneRow) { '(SELECT @e AS Entity, @k AS [Key]) k' } else { "(SELECT Entity, [Key] FROM pim.CommitJournal WHERE InitiatedBy LIKE N'app:%'
+      UNION SELECT c.Entity, c.[Key] FROM pim.CommitJournal c JOIN pim.SupportChangeRequests s ON s.CommitId = c.CommitId) k" }
     return @"
 IF OBJECT_ID('pim.CommitJournal') IS NOT NULL AND OBJECT_ID('pim.SupportChangeRequests') IS NOT NULL
-SELECT l.Entity, l.[Key], l.CommitId, l.CommittedUtc, l.Op, l.BeforeJson, l.AfterJson, l.InitiatedBy, l.ApprovedBy, r.DataJson,
+SELECT l.Entity, l.[Key], l.CommitId, l.CommittedUtc, l.Op, l.BeforeJson, l.AfterJson, l.InitiatedBy, l.ApprovedBy, r.DataJson, ISNULL(e.Linked, 0) AS SupportApproved,
        (SELECT TOP 1 DATEADD(MINUTE, DATEDIFF(MINUTE, GETDATE(), GETUTCDATE()), create_date) FROM sys.tables WHERE object_id = OBJECT_ID('pim.SupportChangeRequests')) AS StoreSince
-FROM (SELECT DISTINCT Entity, [Key] FROM pim.CommitJournal WHERE InitiatedBy LIKE N'app:%') k
+FROM $from
 CROSS APPLY (SELECT TOP 1 c.* FROM pim.CommitJournal c WHERE c.Entity = k.Entity AND c.[Key] = k.[Key] AND LOWER(LTRIM(RTRIM(ISNULL(c.Source, N'')))) NOT IN (N'', N'system') ORDER BY c.Id DESC) l
 LEFT JOIN pim.Rows r ON r.Entity = l.Entity AND r.[Key] = l.[Key]
-WHERE l.InitiatedBy LIKE N'app:%' AND LTRIM(RTRIM(ISNULL(l.ApprovedBy, N''))) = N'';
+OUTER APPLY (SELECT TOP 1 1 AS Linked FROM pim.SupportChangeRequests s WHERE s.CommitId = l.CommitId AND s.SignedRequest LIKE N'approved:%') e
+WHERE e.Linked = 1 OR (l.InitiatedBy LIKE N'app:%' AND LTRIM(RTRIM(ISNULL(l.ApprovedBy, N''))) = N'');
 "@
 }
 
@@ -253,10 +318,29 @@ function Get-PimSupportChangeRun {
     try {
         $st.cs = "$(Get-PimSignedRequestStoreCs)"
         $rows = @(if ($global:PIM_SupportChangeRowSeam) { $global:PIM_SupportChangeRowSeam } elseif ($st.cs.Trim()) { Invoke-PimSqlQuery -ConnectionString $st.cs -Sql (Get-PimSupportChangeRowsSql) })
-        foreach ($r in $rows) { if ($r -and (Test-PimSupportAppCommit $r)) { $st.rows[(ConvertTo-PimSignedRequestRowRef -Entity "$($r.Entity)" -Key "$($r.Key)")] = $r } }
+        foreach ($r in $rows) { if ($r -and ((Test-PimSupportAppCommit $r) -or "$($r.SupportApproved)" -in @('1', 'True'))) { $st.rows[(ConvertTo-PimSignedRequestRowRef -Entity "$($r.Entity)" -Key "$($r.Key)")] = $r } }
     } catch { $st.error = ("$($_.Exception.Message)" -split "`n")[0] }
     $global:PIM_SupportChangeRun = $st
     return $st
+}
+
+function Read-PimSupportChangeOneRow {
+    <# The list could not be read for this scope: asks the store about ONE row and keeps the answer for the scope. -> '' (read: what support asked for is in
+       the run's rows, nothing there = not support's), or why it could not be read. After two rows in a row that could not be read, or six in all, no more are
+       asked in this scope, so a store that is down does not hold the run up. Test seam: $global:PIM_SupportChangeOneRowSeam (entity, key -> row). Never throws. #>
+    param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)][string]$Entity, [Parameter(Mandatory)][string]$Key)
+    $rk = ConvertTo-PimSignedRequestRowRef -Entity $Entity -Key $Key
+    if ($null -eq $State.asked) { $State.asked = @{} }
+    if ($State.asked[$rk]) { return '' }
+    if ([int]$State.oneFails -ge 2 -or [int]$State.allFails -ge 6) { return "$($State.error)" }
+    try {
+        $rows = @(if ($global:PIM_SupportChangeOneRowSeam -is [scriptblock]) { & $global:PIM_SupportChangeOneRowSeam $Entity $Key }
+                  elseif ("$($State.cs)".Trim()) { Invoke-PimSqlQuery -ConnectionString $State.cs -Sql (Get-PimSupportChangeRowsSql -OneRow) -Parameters @{ e = $Entity; k = $Key } }
+                  else { throw "$($State.error)" })
+        foreach ($r in $rows) { if ($r) { $State.rows[$rk] = $r } }
+        $State.asked[$rk] = $true; $State.oneFails = 0
+        return ''
+    } catch { $State.oneFails = 1 + [int]$State.oneFails; $State.allFails = 1 + [int]$State.allFails; return ("$($_.Exception.Message)" -split "`n")[0] }
 }
 
 function Test-PimEngineSupportChange {
@@ -268,12 +352,21 @@ function Test-PimEngineSupportChange {
     #>
     param([object[]]$Refs = @(), [AllowNull()][object]$Commit = $null, [datetime]$NowUtc = [datetime]::UtcNow)
     $st = Get-PimSupportChangeRun
+    # a failed read is tried again, three times in a run
+    if ($st.error -and [int]$st.tries -lt 3) { $n = [int]$st.tries + 1; $global:PIM_SupportChangeRun = $null; $st = Get-PimSupportChangeRun; $st.tries = $n }
+    $ask = @(@($Refs) | Where-Object { $null -ne $_ }); if ($Commit -and "$($Commit.Entity)" -and "$($Commit.Key)") { $ask += @{ entity = "$($Commit.Entity)"; key = "$($Commit.Key)" } }
     if ($st.error) {
-        if (-not (Test-PimSupportAppCommit $Commit)) { return $null }
-        return @{ ok = $false; reason = "what Invardia support saved could not be read ($($st.error))"; commitId = "$($Commit.CommitId)"; entity = "$($Commit.Entity)"; key = "$($Commit.Key)"; new = $false }
+        # still not read: every stored row behind THIS change is asked about by itself, with the same question. One of them not to be read = nobody
+        # knows if support asked for it, so the change waits for the next run; all of them read = judged below as always.
+        foreach ($r in $ask) {
+            if (-not "$($r.entity)".Trim() -or -not "$($r.key)".Trim()) { continue }
+            $w = Read-PimSupportChangeOneRow -State $st -Entity "$($r.entity)" -Key "$($r.key)"
+            if (-not $w) { continue }
+            if (-not $st.warned) { $st.warned = $true; Write-Warning "[support-change] what Invardia support asked for could not be read ($w): a change that may be support's waits for the next run" }
+            return @{ ok = $false; unread = $true; reason = "it could not be checked if Invardia support asked for this change ($w)"; commitId = "$(if ($Commit) { $Commit.CommitId })"; entity = "$($r.entity)"; key = "$($r.key)"; new = $false }
+        }
     }
     if (-not $st.rows.Count) { return $null }
-    $ask = @($Refs); if ($Commit -and "$($Commit.Entity)" -and "$($Commit.Key)") { $ask += @{ entity = "$($Commit.Entity)"; key = "$($Commit.Key)" } }
     $seen = @{}; $ans = $null; $good = @()
     foreach ($r in $ask) {
         if ($null -eq $r) { continue }
@@ -291,7 +384,7 @@ function Test-PimEngineSupportChange {
             $v = $st.verdicts[$cid]
             if ($v.ok -and $v.late -and -not (Get-PimSupportChangeAppliedRows -State $st -CommitId $cid).ContainsKey($rk)) {
                 # another row of the same change was carried out in time; this one never was
-                $ans = @{ ok = $false; ended = $true; reason = (Get-PimSupportChangeEndedReason); commitId = $cid; entity = "$($j.Entity)"; key = "$($j.Key)"; new = $false }
+                $ans = @{ ok = $false; ended = $true; reason = (Get-PimSupportChangeEndedReason -Approved ([bool]$v.approved)); commitId = $cid; entity = "$($j.Entity)"; key = "$($j.Key)"; new = $false }
             } elseif ($v.ok) {
                 $fl = $null
                 if ($v.first -and $v.parsed.kind -eq 'fix') { $fk = "$($v.parsed.target['failureId'])"; if (-not $fk) { $fk = "$($v.parsed.target['itemKey'])" }; $fl = @(@(Get-PimEngineItemFailures) | Where-Object { $_ -and "$($_.key)" -ceq $fk })[0] }
@@ -563,7 +656,10 @@ function Invoke-PimQueueSupportRequest {
     $call = if ($Graph) { $Graph } else { { param($m, $path, $body, $all) if ($all) { Invoke-PimGraph -All -Path $path } else { Invoke-PimGraph -Method $m -Path $path } } }
     try {
         $inst = Get-PimSupportChangeInstall -ConnectionString $ConnectionString -NowUtc $NowUtc
-        $v = Test-PimSupportChangeEvidence -Evidence (Get-PimSupportChangeEvidence -ConnectionString $ConnectionString -CommitId $cid) -CommitId $cid -Install $inst -ConnectionString $ConnectionString -NowUtc $NowUtc -NoClaim
+        # SUPPORT-APPROVED-VERIFIED-1: a person approved it = its 24 hours count from the approval; the signed request itself is verified either way
+        $ev = Get-PimSupportChangeEvidence -ConnectionString $ConnectionString -CommitId (Get-PimSupportApprovedCommitId -RequestId $rid)
+        if ($null -eq $ev) { $ev = Get-PimSupportChangeEvidence -ConnectionString $ConnectionString -CommitId $cid }
+        $v = Test-PimSupportChangeEvidence -Evidence $ev -CommitId $cid -Install $inst -ConnectionString $ConnectionString -NowUtc $NowUtc -NoClaim
         if (-not $v.ok) { return (& $end 'refused' "$($v.reason) -- nothing was changed" $false ($v.reason -match '^the check could not run')) }
         if ($v.requestId -ine $rid) { return (& $end 'refused' 'the signed request is another one than the queue entry names -- nothing was changed') }
         $script:__srAct = $v.parsed.action
@@ -664,18 +760,19 @@ function Test-PimSupportDefenderRoleAction {
     <#
       Point b for the one directory action support can queue itself ('create-defender-role'): the role and its permissions are worked
       out AGAIN from the failure the signed request names and PIM's own definition, and must be exactly what the queue entry says.
-      -Entry: the queue entry. An entry a person approved ('app:' is not who queued it) = $null, that person decided. -> @{ ok; retry; reason }.
+      -Entry: the queue entry. One a person approved is verified the same way (SUPPORT-APPROVED-VERIFIED-1), its 24 hours from the
+      approval; one that names no signed request is refused, whoever queued it. -> @{ ok; retry; reason }.
     #>
     param([Parameter(Mandatory)][object]$Entry, [string]$ConnectionString = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $p = $Entry.payload; $rid = "$($p.requestId)".Trim().ToLowerInvariant()
-    $who = @($Entry.by, $Entry.requestedBy, $Entry.enqueuedBy, $Entry.committedBy | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
-    if (-not $rid -and -not @($who | Where-Object { $_ -match '^(?i)app:' }).Count) { return $null }
     $no = { param($w, $r = $false) @{ ok = $false; retry = $r; reason = $w } }
     if (-not (Test-PimGuidText $rid)) { return (& $no 'no signed request from Invardia is kept for it') }
     try {
         $cid = Get-PimSupportActionCommitId -RequestId $rid
         $inst = Get-PimSupportChangeInstall -ConnectionString $ConnectionString -NowUtc $NowUtc
-        $v = Test-PimSupportChangeEvidence -Evidence (Get-PimSupportChangeEvidence -ConnectionString $ConnectionString -CommitId $cid) -CommitId $cid -Install $inst -ConnectionString $ConnectionString -NowUtc $NowUtc -NoClaim
+        $ev = Get-PimSupportChangeEvidence -ConnectionString $ConnectionString -CommitId (Get-PimSupportApprovedCommitId -RequestId $rid)
+        if ($null -eq $ev) { $ev = Get-PimSupportChangeEvidence -ConnectionString $ConnectionString -CommitId $cid }
+        $v = Test-PimSupportChangeEvidence -Evidence $ev -CommitId $cid -Install $inst -ConnectionString $ConnectionString -NowUtc $NowUtc -NoClaim
         if (-not $v.ok) { return (& $no $v.reason ($v.reason -match '^the check could not run')) }
         if ($v.parsed.kind -ne 'fix' -or "$($v.parsed.target['fixId'])" -cne 'create-defender-role') { return (& $no 'the signed request asks for another change') }
         $fk = "$($v.parsed.target['failureId'])"; if (-not $fk) { $fk = "$($v.parsed.target['itemKey'])" }

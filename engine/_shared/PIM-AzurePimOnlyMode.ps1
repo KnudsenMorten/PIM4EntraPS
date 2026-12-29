@@ -210,7 +210,50 @@ function Get-PimAzPimOnlyTexts {
         reasonNotRead    = 'the policy assignments could not be read'
         reasonNoRight    = 'PIM Manager has no right to read this subscription'
         reasonNotUnderst = 'the answer could not be understood'
+        # PIM-ONLY-MODE-MERGE-1 (owner 2026-12-28): the summary line above the Discovery & gaps list and its explanation
+        # (page texts, approved by PIM 2026-12-28).
+        summaryOne    = 'PIM-only mode in Azure, 1 subscription: {0}.'
+        summaryMany   = 'PIM-only mode in Azure, {0} subscriptions: {1}.'
+        summaryNone   = 'PIM-only mode in Azure: PIM Manager reads it per subscription, and no subscription is managed here.'
+        summaryBlock  = "Azure will refuse PIM Manager's engine in {0} of them."
+        summaryBlockOne = "Azure will refuse PIM Manager's engine there."
+        countOff      = '{0} off'
+        countAudit    = '{0} recording only'
+        countOn       = '{0} on'
+        countUnknown  = '{0} not known'
+        whatTitle     = 'What is this?'
+        what          = 'PIM-only mode is a Microsoft setting in Azure. When it is on, Azure refuses role assignments that are made outside PIM, except where the setting allows it. When it only records, nothing is blocked. PIM Manager reads the setting once a day and never changes it. You only need to act where the list says that Azure will refuse the engine of PIM Manager.'
     }
+}
+
+function Get-PimAzPimOnlySubscriptionNames {
+    <#
+      PURE. Subscription id (lower case) -> its display name, from the tenant list 'azure-scopes' (items { scopePath; type;
+      displayName }). A subscription without a name of its own is left out, so the caller shows the id. $null = @{}.
+    #>
+    param([AllowNull()][object]$ScopeList)
+    $names = @{}
+    if ($null -eq $ScopeList) { return $names }
+    foreach ($i in @($ScopeList.items | Where-Object { $_ })) {
+        if ("$($i.scopePath)".Trim() -notmatch '(?i)^/subscriptions/([0-9a-f-]{36})/?$') { continue }
+        $id = $Matches[1].ToLowerInvariant(); $n = "$($i.displayName)".Trim()
+        if ($n -and $n -ne $id -and $n -notmatch '(?i)^/subscriptions/') { $names[$id] = $n }
+    }
+    return $names
+}
+
+function Get-PimAzPimOnlySummary {
+    <# PURE. The one line above the list, from the panel's rows (state, warn): how many subscriptions are in which state. #>
+    param([AllowEmptyCollection()][object[]]$Rows = @())
+    $tx = Get-PimAzPimOnlyTexts; $all = @($Rows | Where-Object { $_ })
+    if (-not $all.Count) { return $tx.summaryNone }
+    $parts = @(foreach ($c in @(@('off', $tx.countOff), @('audit', $tx.countAudit), @('deny-*', $tx.countOn), @('unknown', $tx.countUnknown))) {
+        $n = @($all | Where-Object { "$($_.state)" -like $c[0] }).Count
+        if ($n) { $c[1] -f $n }
+    })
+    $blocked = @($all | Where-Object { $_.warn }).Count
+    if ($all.Count -eq 1) { return (($tx.summaryOne -f ($parts[0] -replace '^1 ', '')) + $(if ($blocked) { " $($tx.summaryBlockOne)" } else { '' })) }
+    return (($tx.summaryMany -f $all.Count, ($parts -join ', ')) + $(if ($blocked) { ' ' + ($tx.summaryBlock -f $blocked) } else { '' }))
 }
 
 function Get-PimAzPimOnlyReasonText {
@@ -296,14 +339,16 @@ function ConvertTo-PimAzPimOnlyRecord {
 function Get-PimAzPimOnlyPanel {
     <#
       PURE. The GET /api/azure-pim-only body from the stored record: { ok; title; read; checkedUtc; error; managementGroups[];
-      rows = { subscriptionId; mode; state; text; warn } }. state: off | audit | deny-blocked | deny-on | deny-with-right | unknown.
+      summary; whatTitle; what; rows = { subscriptionId; name; mode; state; text; warn } }. name = the subscription's display
+      name from -Names (Get-PimAzPimOnlySubscriptionNames), '' when none is known (the page then shows the id).
+      state: off | audit | deny-blocked | deny-on | deny-with-right | unknown.
       The approved Deny-with-right sentence only when -ShowDenyWithRight (the constant; off until the live proof).
     #>
-    param([AllowNull()][object]$Record, [bool]$ShowDenyWithRight = $script:PimAzPimOnlyShowDenyWithRight)
+    param([AllowNull()][object]$Record, [bool]$ShowDenyWithRight = $script:PimAzPimOnlyShowDenyWithRight, [AllowNull()][hashtable]$Names = @{})
     $tx = Get-PimAzPimOnlyTexts
     if ($Record -is [string] -and "$Record".Trim()) { try { $Record = $Record | ConvertFrom-Json } catch { $Record = $null } }
     if ($null -eq $Record -or -not (ConvertTo-PimAzPimOnlyStamp $Record.checkedUtc)) {
-        return [ordered]@{ ok = $true; title = $tx.title; read = $false; checkedUtc = ''; error = ''; note = $tx.notRead; managementGroups = @(); rows = @() }
+        return [ordered]@{ ok = $true; title = $tx.title; read = $false; checkedUtc = ''; error = ''; note = "$($tx.title): $($tx.notRead)"; summary = ''; whatTitle = $tx.whatTitle; what = $tx.what; managementGroups = @(); rows = @() }
     }
     $rows = @(foreach ($s in @($Record.subscriptions | Where-Object { $_ })) {
         $st = 'unknown'; $text = ''
@@ -319,25 +364,29 @@ function Get-PimAzPimOnlyPanel {
             }
             default { $st = 'unknown'; $text = ($tx.notKnown -f $why) }
         }
-        [ordered]@{ subscriptionId = "$($s.subscriptionId)"; mode = "$($s.mode)"; state = $st; text = $text; warn = ($st -eq 'deny-blocked') }
+        $id = "$($s.subscriptionId)"
+        [ordered]@{ subscriptionId = $id; name = $(if ($Names) { "$($Names[$id.ToLowerInvariant()])" } else { '' }); mode = "$($s.mode)"; state = $st; text = $text; warn = ($st -eq 'deny-blocked') }
     })
     return [ordered]@{ ok = $true; title = $tx.title; read = $true; checkedUtc = (ConvertTo-PimAzPimOnlyStamp $Record.checkedUtc); error = $(if ("$($Record.error)".Trim()) { $tx.notKnown -f (Get-PimAzPimOnlyReasonText -Why "$($Record.error)") } else { '' }); note = ''
+                       summary = $(if (-not @($rows).Count -and -not @($Record.managementGroups | Where-Object { "$_".Trim() }).Count) { '' } else { Get-PimAzPimOnlySummary -Rows $rows }); whatTitle = $tx.whatTitle; what = $tx.what
                        managementGroups = @($Record.managementGroups | Where-Object { "$_".Trim() }); rows = @($rows) }
 }
 
 function Get-PimAzPimOnlyNotice {
     <#
       PURE. (c) The Home warning (Get-PimManagerHealthNotices): one amber, non-blocking line PER subscription where Deny would refuse
-      the engine's right, in the approved form "PIM-only mode in Azure, subscription <id>: " + the Deny-without sentence; none = @().
+      the engine's right, in the approved form "PIM-only mode in Azure, subscription <name>: " + the Deny-without sentence; none = @().
+      -Names: the display names; a subscription without a known name is named by its id.
       No mail of its own. Ids 'azure-pim-only-deny-<subscription id>'.
     #>
-    param([AllowNull()][object]$Record)
+    param([AllowNull()][object]$Record, [AllowNull()][hashtable]$Names = @{})
     if ($Record -is [string] -and "$Record".Trim()) { try { $Record = $Record | ConvertFrom-Json } catch { $Record = $null } }
     if ($null -eq $Record) { return @() }
     $tx = Get-PimAzPimOnlyTexts
     return @(@($Record.subscriptions) | Where-Object { $_ -and "$($_.mode)" -eq 'deny' -and $_.blocksEngine -eq $true } | ForEach-Object {
+        $nm = $(if ($Names) { "$($Names["$($_.subscriptionId)".ToLowerInvariant()])" } else { '' }); if (-not $nm) { $nm = "$($_.subscriptionId)" }
         [ordered]@{ id = "azure-pim-only-deny-$($_.subscriptionId)"; sev = 'amber'; tab = 'coverage'; blocking = $false
-                    text = (($tx.noticePrefix -f "$($_.subscriptionId)") + $tx.denyNoRight) } })
+                    text = (($tx.noticePrefix -f $nm) + $tx.denyNoRight) } })
 }
 
 function Invoke-PimAzPimOnlyJob {

@@ -622,6 +622,11 @@ if (Test-Path -LiteralPath $_ctStateLib) { . $_ctStateLib }
 # the Discovery & gaps panel, the Home warning). The Manager never reads Azure for it and never changes the policy.
 $_pimOnlyLib = Join-Path $solutionRoot 'engine\_shared\PIM-AzurePimOnlyMode.ps1'
 if (Test-Path -LiteralPath $_pimOnlyLib) { . $_pimOnlyLib }
+function Get-PimManagerAzSubscriptionNames {
+    # PIM-ONLY-MODE-MERGE-1: subscription id -> name, from the stored tenant list (never a live read). A name only helps the reader:
+    # a list that cannot be read gives @{} and the id is shown.
+    try { return (Get-PimAzPimOnlySubscriptionNames -ScopeList (Get-PimTenantCacheEntry -Kind 'azure-scopes')) } catch { return @{} }
+}
 # DB-JOB-ALERT-1: the Dashboard lines from what the scheduler's 'database-job-check' job stored. The Manager never reads Azure for it.
 $_dbJobWatchLib = Join-Path $solutionRoot 'engine\_shared\PIM-DbJobWatch.ps1'
 if (Test-Path -LiteralPath $_dbJobWatchLib) { . $_dbJobWatchLib }
@@ -5880,6 +5885,7 @@ function Invoke-PimManagerSafeCommit {
         # SUPPORT-CHANGE-SIGNED-1 point 6: a change the Support app saves itself carries its signed request, in the same transaction; none = not saved
         $__sup = $null
         if ($script:CurrentRequestApp -and $script:CurrentRequestApp.supportCommit -eq $true) { $__sup = $script:CurrentSupportEvidence; if ($null -eq $__sup) { throw 'a support change is saved only with the request Invardia signed -- nothing was saved' } }
+        elseif ("$script:CurrentApprovedSupportRequest".Trim()) { $__sup = New-PimSupportChangeApprovalEvidence -RequestId "$script:CurrentApprovedSupportRequest" -ApproverObjectId "$script:CurrentApprovedSupportBy" }   # SUPPORT-APPROVED-VERIFIED-1: the engine verifies the request it points to
         $__jctx = New-PimCommitJournalContext -CommitId $commitId -Source $Source -InitiatedBy "$who" -ApprovedBy $Approver -UndoOf $UndoOf -Attribution $__attr -Signatures $__sigs -SupportChange $__sup
     }
     # §88: say how long the SQL part of a commit took and how much it really wrote, so a slow commit can be measured.
@@ -11836,7 +11842,10 @@ function Get-PimManagerHealthNotices {
     # sees only this; Pro also the panel on Discovery & gaps). No record yet adds nothing here; a failed read is counted.
     try {
         if (Get-Command Get-PimAzPimOnlyNotice -ErrorAction SilentlyContinue) {
-            foreach ($__po in @(Get-PimAzPimOnlyNotice -Record (Get-PimManagerSettingObject -Name (Get-PimAzPimOnlySettingName)))) { if ($__po) { $out.Add($__po) } }
+            $__poRec = Get-PimManagerSettingObject -Name (Get-PimAzPimOnlySettingName)
+            # the names are read only when there is a line to name (this runs on every attention read)
+            $__poNames = $(if (@(Get-PimAzPimOnlyNotice -Record $__poRec).Count) { Get-PimManagerAzSubscriptionNames } else { @{} })
+            foreach ($__po in @(Get-PimAzPimOnlyNotice -Record $__poRec -Names $__poNames)) { if ($__po) { $out.Add($__po) } }
         }
     } catch { & $missed }
     # DB-JOB-ALERT-1: the database setup job was started or changed outside an update (7 days). A check that has not succeeded for
@@ -15722,6 +15731,7 @@ function Invoke-Server {
             # Hosted: capture THIS request's Easy Auth principal for role resolution.
             # AUTH-MODERN-1: which token proved THIS request (bearer | access-token | id-token-fallback | '') and the token itself
             $script:CurrentRequestTokenPath = ''; $script:CurrentRequestToken = ''; $script:CurrentRequestTokenKind = ''
+            $script:CurrentSupportRequestId = ''; $script:CurrentApprovedSupportRequest = ''; $script:CurrentApprovedSupportBy = ''
             $script:CurrentSupportEvidence = $null   # SUPPORT-ENGINE-VERIFY-1: what a Support request kept for the engine, per request
             $script:CurrentRequestApp = $null; $script:CurrentRequestOid = ''; $script:CurrentRequestTid = ''
             if ($script:PimHosted) { try { $script:CurrentRequestPrincipal = Get-PimEasyAuthPrincipal -Request $ctx.Request } catch { $script:CurrentRequestPrincipal = $null; $script:CurrentRequestOid = ''; $script:CurrentRequestTid = '' } }
@@ -16031,12 +16041,24 @@ function Invoke-PimManagerGetRouteApprovals {
                     $rApp = $false; try { $rApp = [bool](Test-PimManagerAppChangeRequest -Request $r) } catch { $rApp = $true }
                     $spKey = "$("$($r.action)".Trim().ToLowerInvariant())|$rApp"
                     if (-not $spByAction.ContainsKey($spKey)) { $spByAction[$spKey] = [bool](Test-PimManagerRequestSecondPerson -Action "$($r.action)" -AppChange:$rApp) }
-                    $apvOk = $true; $rSelf = [bool](-not $spByAction[$spKey])
+                    $apvOk = $true; $apvL = $null; $rSelf = [bool](-not $spByAction[$spKey])
                     if ("$($r.status)" -eq 'Pending' -and -not $expired -and (Get-Command Test-PimApprovalApproverAllowed -ErrorAction SilentlyContinue)) {
                         try { $apvL = Test-PimApprovalApproverAllowed -Request $r -Decision 'approve'; $apvOk = [bool]$apvL.allowed } catch { $apvOk = $false }
                     }
                     $sepOk = $true
                     try { $sepOk = [bool](Test-PimApprovalSeparationOk -Requestor "$($r.requestor)" -Approver "$me" -AllowSelfApprove $rSelf) } catch {}
+                    # HELD-REQUEST-REASON-1: why it waits, who can release it, and why not the one who looks (the approve step's own words)
+                    $held = $null
+                    if ("$($r.status)" -eq 'Pending') { try {
+                        $hNot = ''; $hOnly = $false
+                        if ($rApp) {
+                            $hOnly = -not (Test-PimManagerAppChangeApprover -Request $r -Identity 'held-text-check' -Role 'Admin').allowed
+                            $hChk = Test-PimManagerAppChangeApprover -Request $r -Identity "$me" -Role "$((Get-PimManagerRole).role)" -IsApp ([bool]$script:CurrentRequestApp)
+                            if (-not $hChk.allowed) { $hNot = "$($hChk.reason)" }
+                        } elseif (-not $apvOk) { $hNot = "$(if ($apvL) { $apvL.reason })" }
+                        $hRows = [bool]($r.PSObject.Properties['detail'] -and $r.detail -and @(@(Get-PimDownlinkValue -Object $r.detail -Key 'rows') | Where-Object { $null -ne $_ }).Count)
+                        $held = Get-PimManagerHeldText -Action "$($r.action)" -Requestor "$($r.requestor)" -SecondPerson (-not $rSelf) -AppChange $rApp -PersonOnly $hOnly -HasRows $hRows -Expired $expired -NotYou $hNot
+                    } catch { $held = $null } }
                     $out.Add([ordered]@{
                         id            = "$($r.id)"
                         requestor     = "$($r.requestor)"
@@ -16058,6 +16080,7 @@ function Invoke-PimManagerGetRouteApprovals {
                         # Per-item: can THIS caller decide it (Pending + separation-of-duties)?
                         canDecideThis = ([bool](Test-PimManagerRoleAtLeast -Minimum 'Admin') -and "$($r.status)" -eq 'Pending' -and -not $expired -and $sepOk -and $apvOk)
                         isRequestor   = $isRequestor
+                        held          = $held
                     })
                 }
                 $pendCount = @($all | Where-Object { "$($_.status)" -eq 'Pending' }).Count
@@ -25800,17 +25823,23 @@ function Handle-Request {
                         try { [void](Start-PimManagerTickNow -Reason "conformance-deploy:$($tpl.templateId)") } catch { }
                     }
                     # The version stamp records what was COMMITTED as desired state (the engine applies it).
-                    Set-PimTemplateState -TenantId $confTenant -TemplateId "$($tpl.templateId)" -Version $tv -AppliedBy "$((Get-PimManagerRole).identity)" -NowUtc ([datetime]::UtcNow) | Out-Null
+                    # The rows are saved by now, so a stamp that fails is SAID and audited -- never a 500 that reads as "nothing was saved".
+                    $stampWarn = ''
+                    try { Set-PimTemplateState -TenantId $confTenant -TemplateId "$($tpl.templateId)" -Version $tv -AppliedBy "$((Get-PimManagerRole).identity)" -NowUtc ([datetime]::UtcNow) | Out-Null }
+                    catch {
+                        $stampWarn = "The change is saved, but the template version was not recorded: $($_.Exception.Message) This page can go on showing the old version. Deploy again to record it; nothing is added twice."
+                        Write-Warning "  [conformance] template version NOT recorded: $($_.Exception.Message)"
+                    }
                     # Stamp THIS tenant's rollout ring in the state document so the fleet
                     # matrix ([H8]) can read the ring of an instance it is not the
                     # active one for. Best-effort; never blocks the deploy -- but not silent.
                     try { [void](Set-PimTemplateStateRing -TenantId $confTenant -Ring ([int]$confRing)) }
                     catch { Write-Warning "  [conformance] ring stamp NOT saved: $($_.Exception.Message)" }
-                    Write-PimManagerAuditEvent -Action 'conformance.template.deploy' -Target "$($tpl.templateId)" -After @{ templateVersion = $tv; tenantRing = $confRing; tenantRingSource = $confRingSource; tenantRingReason = $confRingReason; added = @($plan.adds).Count; alreadyPresent = @($plan.present).Count }
+                    Write-PimManagerAuditEvent -Action 'conformance.template.deploy' -Target "$($tpl.templateId)" -After @{ templateVersion = $tv; tenantRing = $confRing; tenantRingSource = $confRingSource; tenantRingReason = $confRingReason; added = @($plan.adds).Count; alreadyPresent = @($plan.present).Count; versionRecorded = (-not $stampWarn) }
                     Write-JsonResponse -Response $resp -Status 200 -Body ([ordered]@{
                         ok = $true; whatIf = $false; queued = $true; rows = @($rows)
                         added = @($plan.adds).Count; alreadyPresent = @($plan.present).Count
-                        snapshotId = $(if ($commitRes) { "$($commitRes.snapshotId)" } else { '' })
+                        snapshotId = $(if ($commitRes) { "$($commitRes.snapshotId)" } else { '' }); warning = $stampWarn
                         note = $(if (@($plan.adds).Count) { "Committed $(@($plan.adds).Count) workload binding(s) to the desired state. The engine applies them on its next run -- nothing in the tenant has changed yet." } else { 'Every in-scope binding is already in the desired state; nothing to commit.' })
                     })
                     return 200
@@ -26294,7 +26323,7 @@ function Handle-Request {
             $script:lastHeartbeat = Get-Date
             try {
                 $poRec = Get-PimManagerSettingObject -Name (Get-PimAzPimOnlySettingName)
-                Write-JsonResponse -Response $resp -Status 200 -Body (Get-PimAzPimOnlyPanel -Record $poRec)
+                Write-JsonResponse -Response $resp -Status 200 -Body (Get-PimAzPimOnlyPanel -Record $poRec -Names (Get-PimManagerAzSubscriptionNames))
                 return 200
             } catch {
                 Write-JsonResponse -Response $resp -Status 503 -Body @{ ok = $false; rows = @(); error = "the stored PIM-only mode result could not be read: $($_.Exception.Message)" }

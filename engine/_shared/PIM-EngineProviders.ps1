@@ -6034,19 +6034,22 @@ function Get-PimGroupsPolicyDesiredSet {
     $out = New-Object System.Collections.Generic.List[object]
     $defined = @{}
     $addOwner = {
-        param($gn, $gid, $tpl, $isBaseline)
+        param($gn, $gid, $tpl, $isBaseline, $from = @())
         if (-not $tpl.rules.ContainsKey('Owner') -or $null -eq $tpl.rules['Owner']) { return }
         $ob = $tpl.rules['Owner']
         $pick = { param($k) if ($ob -is [System.Collections.IDictionary]) { $ob[$k] } elseif ($ob.PSObject.Properties[$k]) { $ob.$k } else { $null } }
         $out.Add([pscustomobject]@{ GroupName=$gn; GroupId=$gid; PolicyRole='owner'; Baseline=[bool]$isBaseline; ManageApproval=$false; Owners=''; ApproverIds=@(); TemplateId=$tpl.id
             Approval=$null; Enablement=(& $pick 'Enablement'); EnablementLegacy=$null; Expiration=(& $pick 'Expiration')
-            Notification=@(Resolve-PimTemplateNotifications -Entries @(& $pick 'Notification')) })
+            Notification=@(Resolve-PimTemplateNotifications -Entries @(& $pick 'Notification')); pimDerivedFrom=@($from) })
     }
+    $__canDerive = [bool](Get-Command New-PimEngineDerivedOrigin -ErrorAction SilentlyContinue)
     foreach ($g in (Get-PimGroupPolicyDefinitionRows)) {
         # blank PolicyTemplate -> the group default, Groups_Standard (formerly 'default'): every managed group gets the baseline
         $tplId = Get-PimRowProp -Row $g -Names @('PolicyTemplate')
         $tpl = Get-PimEnginePolicyTemplate -Id $tplId; if (-not $tpl) { continue }
         $defined["$($g.GroupName)".ToLowerInvariant()] = $true
+        # SIGNED-REQ-DERIVED-1: both policies come from the group's definition row (it names the template)
+        $__from = if ($__canDerive) { @(@(New-PimEngineDerivedOrigin -Row $g) | Where-Object { $null -ne $_ }) } else { @() }
         $hasApproval = $tpl.rules.ContainsKey('Approval')
         $expiration = if ($tpl.rules.ContainsKey('Expiration')) { $tpl.rules['Expiration'] } else { $null }
         $notify     = if ($tpl.rules.ContainsKey('Notification')) { @(Resolve-PimTemplateNotifications -Entries @($tpl.rules['Notification'])) } else { $null }
@@ -6060,10 +6063,10 @@ function Get-PimGroupsPolicyDesiredSet {
         # approvers is rejected by Graph ('InvalidPolicy'), so resolve through the full chain.
         $approverIds = if ($hasApproval) { @(Resolve-PimGroupOwnerIds -Row $g | ForEach-Object { $_ }) } else { @() }
         $__mrow = [pscustomobject]@{ GroupName=$g.GroupName; GroupId=''; PolicyRole='member'; Baseline=$false; ManageApproval=$true; Owners=$g.Owners; ApproverIds=$approverIds; TemplateId=$tpl.id; Approval=$(if ($hasApproval) { $tpl.rules['Approval'] } else { $null }); Enablement=$enablement; EnablementLegacy=$enLegacy; Expiration=$expiration; Notification=$notify
-            GroupTag=(Get-PimRowProp -Row $g -Names @('GroupTag')) }
+            GroupTag=(Get-PimRowProp -Row $g -Names @('GroupTag')); pimDerivedFrom=$__from }
         if ($__ovRt -and $hasApproval -and (Test-PimEmergencyOverrideRowInScope -Row $__mrow -Override $__ovRt.override)) { $__mrow = ConvertTo-PimEmergencyOverrideDesired -Row $__mrow }
         $out.Add($__mrow)
-        & $addOwner $g.GroupName '' $tpl $false
+        & $addOwner $g.GroupName '' $tpl $false $__from
     }
     if (Test-PimPolicyBaselineEnabled) {
         $base = @(Get-PimBaselineGroupTargets -DefinedNames $defined)
@@ -6118,6 +6121,9 @@ function Get-PimGroupPolicyDefinitionRows {
         $life = "$(Get-PimRowProp -Row $r -Names @('Lifecycle'))".Trim()
         if ($life -match '(?i)^retire') { continue }        # being deleted -- do not re-police it
         if ($seen.ContainsKey($gn.ToLowerInvariant())) { continue }
+        # the entity it was read from, never one the stored row names itself (its origin is what a support change is checked by)
+        if ($r -is [System.Collections.IDictionary]) { $r = [pscustomobject]$r } else { $r = $r.PSObject.Copy() }
+        $r | Add-Member -NotePropertyName SourceEntity -NotePropertyValue 'PIM-Definitions-Resources' -Force
         [void]$list.Add($r)
     }
     return $list.ToArray()
