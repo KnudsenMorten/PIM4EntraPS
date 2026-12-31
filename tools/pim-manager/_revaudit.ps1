@@ -856,6 +856,21 @@ function Test-PimRevauditQueueCommit {
             return [pscustomobject]@{ allowed = $false; reason = $why; refused = $ref; checked = $meE.Count; needsSuperAdmin = $true }
         }
     }
+    # ADMIN-TAKEOVER-1: a new one-time pass is judged for the person who COMMITS it too, from the rows as they are now.
+    $passes = @(Get-PimRevauditQueuePasses -Entries @(@($Entries) | Where-Object { $null -ne $_ -and $want.ContainsKey("$($_.id)".Trim().ToLowerInvariant()) }))
+    if ($passes.Count) {
+        $lists = Get-PimRevauditPassLists -DelegatedContext $DelegatedContext
+        $pRef = @(foreach ($p in $passes) {
+            $pv = Test-PimRevauditPassRequest -Upn $(if ($p.upn) { $p.upn } else { '(no name)' }) -Lists $lists
+            if ($pv.allowed -and ($pv.known -or $lists.caller.isSuperAdmin)) { continue }
+            $why = $(if ($pv.allowed) { "'$($p.upn)' is not on the list of administrators any more. Ask a SuperAdmin." } else { "$($pv.reason)" })
+            [ordered]@{ id = "$($p.id)"; principal = "$($p.upn)"; type = 'tap-reset'; code = $(if ($pv.allowed) { 'unknown' } else { "$($pv.code)" }); reason = $why }
+        })
+        if ($pRef.Count) {
+            $msg = 'Nothing was committed. ' + (@($pRef | ForEach-Object { "$($_.reason)" } | Select-Object -Unique -First 3) -join ' ')
+            return [pscustomobject]@{ allowed = $false; reason = $msg; refused = $pRef; checked = $passes.Count; needsSuperAdmin = $true; caller = $lists.caller }
+        }
+    }
     foreach ($e in @($Entries)) {
         if ($null -eq $e -or -not $want.ContainsKey("$($e.id)".Trim().ToLowerInvariant())) { continue }
         if ("$($e.entity)" -ne 'PIM-Action-Revoke') { continue }
@@ -996,8 +1011,371 @@ function Write-PimRevauditRefusalAudit {
     $ca = Get-PimRevauditCallerAudit -Caller $(if ($Verdict.PSObject.Properties['caller']) { $Verdict.caller } else { $null })
     foreach ($r in @($Verdict.refused)) {
         try {
-            Write-PimManagerAuditEvent -Action "revoke.refused.$Stage" -Target ("{0} | {1}" -f "$($r.principal)", "$($r.type)") -Result 'refused' `
+            Write-PimManagerAuditEvent -Action $(if ("$($r.type)" -eq 'tap-reset') { "tap.refused.$Stage" } else { "revoke.refused.$Stage" }) -Target ("{0} | {1}" -f "$($r.principal)", "$($r.type)") -Result 'refused' `
                 -After ([ordered]@{ id = "$($r.id)"; code = "$($r.code)"; reason = "$($r.reason)"; stage = $Stage; callerRole = "$($ca.callerRole)"; callerScope = "$($ca.callerScope)" })
         } catch { Write-Warning "[revoke] the refusal could not be audited: $($_.Exception.Message)" }
+    }
+}
+
+# ----------------------------------------------------------------------------------------------------------------------
+# ADMIN-TAKEOVER-1: a new one-time pass goes to the address on the administrator's row. Who may change where that mail goes,
+# and who may ask for or commit a pass, follows THE SAME level rule as removing (Test-PimRevauditAdminTarget). Every road asks
+# here: the edit form, the save page and everything that commits through it, the alert recipients, the pass and its commit.
+# ----------------------------------------------------------------------------------------------------------------------
+function Get-PimRevauditMailText {
+    # PURE. The five fields that decide where mail about an administrator goes, as one text in one spelling: FALSE = blank,
+    # capitals do not count.
+    param([AllowNull()][object]$Row)
+    $get = { param($n) if ($Row -is [System.Collections.IDictionary]) { "$($Row[$n])".Trim().ToLowerInvariant() } elseif ($Row -and $Row.PSObject.Properties[$n]) { "$($Row.PSObject.Properties[$n].Value)".Trim().ToLowerInvariant() } else { '' } }
+    $t = foreach ($n in 'MailForwardAddress', 'ManagerEmail', 'ContactEmail') { $v = & $get $n; if ($v -match '^(false|no|0|none|n/a)$') { '' } else { $v } }
+    return ((@($t) + $(if ((& $get 'ForwardMailsToContact') -match '^(true|yes|1)$') { 'on' } else { '' }) + (& $get 'Department')) -join "`n")
+}
+
+function Get-PimRevauditOwnerIndex {
+    # PURE. Department rows -> @{ lower department -> owners text }: the same columns, in the same order, as the mail itself reads.
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Rows = @())
+    $h = @{}
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $n = Get-PimRevauditRowValue $r @('Department', 'DepartmentName', 'Name')
+        if ($n) { $h[$n.ToLowerInvariant()] = Get-PimRevauditRowValue $r @('Owners', 'DeptOwner', 'DepartmentOwner', 'ManagerEmail') }
+    }
+    return $h
+}
+
+function Get-PimRevauditListText {
+    # PURE. A list of addresses, or a department index, as one text that does not depend on order or capitals.
+    param([AllowNull()][object]$List)
+    if ($List -is [hashtable]) { return ((@($List.Keys) | Sort-Object | ForEach-Object { "$_=$("$($List[$_])".Trim().ToLowerInvariant())" }) -join "`n") }
+    return ((@($List) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique) -join "`n")
+}
+
+function Compare-PimRevauditMailTargets {
+    <#
+      PURE. What a change does to every administrator (a person = all rows with the same UPN, so a second row or a row taken off
+      and added again is seen too). One entry per person that changes: @{ name; rows (as stored before); fields (one of the five
+      fields); moved (the mail goes to other addresses); gone (off the list); relevel (another level can be read); added (new);
+      level (the strongest); unreadable; oldTo; newTo }. -FieldsOnly: moved / oldTo / newTo are not worked out.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$AdminsBefore = @(), [AllowNull()][AllowEmptyCollection()][object[]]$AdminsAfter = @(),
+          [hashtable]$OwnersBefore = @{}, [hashtable]$OwnersAfter = @{}, [AllowNull()][AllowEmptyCollection()][string[]]$AlertsBefore = @(),
+          [AllowNull()][AllowEmptyCollection()][string[]]$AlertsAfter = @(), [switch]$FieldsOnly)
+    $val = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { "$($r[$n])".Trim() } elseif ($r.PSObject.Properties[$n]) { "$($r.PSObject.Properties[$n].Value)".Trim() } else { '' } }
+    $group = {
+        param($list)
+        $h = [ordered]@{}
+        foreach ($r in @($list)) {
+            if ($null -eq $r) { continue }
+            $k = (& $val $r 'UserPrincipalName').ToLowerInvariant(); if (-not $k) { $k = (& $val $r 'UserName').ToLowerInvariant(); if ($k) { $k = "user:$k" } }
+            if (-not $k) { continue }
+            if (-not $h.Contains($k)) { $h[$k] = New-Object System.Collections.Generic.List[object] }
+            $h[$k].Add($r)
+        }
+        return $h
+    }
+    $mailText = { param($list) ((@(foreach ($r in $list) { Get-PimRevauditMailText -Row $r }) | Sort-Object -Unique) -join "`n--`n") }
+    $lvlText = { param($list) ((@(foreach ($r in $list) { "$(& $val $r 'Level')|$(& $val $r 'DisplayName')" }) | Sort-Object -Unique) -join "`n") }
+    $levels = { param($list) @(foreach ($r in $list) { $l = Get-PimRevauditAdminLevel -AdminRow $r; if ($null -eq $l) { '?' } else { "$l" } }) | Sort-Object -Unique }
+    $goesTo = {
+        param($list, $owners, $alerts)
+        @(foreach ($r in $list) { @((Get-PimAdminMailRecipientPlan -Row $r -DepartmentOwners $owners -AlertRecipients @($alerts)).recipients) }) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique
+    }
+    $around = (-not $FieldsOnly) -and ((Get-PimRevauditListText $OwnersBefore) -ne (Get-PimRevauditListText $OwnersAfter) -or (Get-PimRevauditListText $AlertsBefore) -ne (Get-PimRevauditListText $AlertsAfter))
+    $was = & $group $AdminsBefore; $now = & $group $AdminsAfter
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($k in @($was.Keys)) {
+        $b = $was[$k].ToArray(); $a = $(if ($now.Contains($k)) { $now[$k].ToArray() } else { $null })
+        $e = @{ name = ($k -replace '^user:', ''); rows = $b; fields = $false; moved = $false; gone = ($null -eq $a); relevel = $false; added = $false; level = $null; unreadable = $false; oldTo = @(); newTo = @() }
+        if (-not $e.gone) {
+            $e.fields = (& $mailText $b) -cne (& $mailText $a)
+            if ((& $lvlText $b) -cne (& $lvlText $a)) { $e.relevel = ((@(& $levels $b) -join ',') -ne (@(& $levels $a) -join ',')) }
+            if (-not $FieldsOnly -and ($e.fields -or $around)) {
+                $e.oldTo = @(& $goesTo $b $OwnersBefore $AlertsBefore); $e.newTo = @(& $goesTo $a $OwnersAfter $AlertsAfter)
+                $e.moved = ((@($e.oldTo) -join ';') -ne (@($e.newTo) -join ';'))
+            }
+        }
+        if (-not ($e.fields -or $e.moved -or $e.gone -or $e.relevel)) { continue }
+        $lv = @(& $levels $b); $e.unreadable = ($lv -contains '?')
+        $known = @($lv | Where-Object { $_ -ne '?' } | ForEach-Object { [int]$_ } | Sort-Object); if ($known.Count) { $e.level = $known[0] }
+        $out.Add($e)
+    }
+    foreach ($k in @($now.Keys)) { if (-not $was.Contains($k)) { $out.Add(@{ name = ($k -replace '^user:', ''); rows = $now[$k].ToArray(); fields = $false; moved = $false; gone = $false; relevel = $false; added = $true; level = $null; unreadable = $false; oldTo = @(); newTo = @() }) } }
+    return $out.ToArray()
+}
+
+function Get-PimRevauditMailCaller {
+    # The caller of this request as the level rule reads them, a delegated administrator included. When the profiles cannot be
+    # read, scopeError is set: nobody but a SuperAdmin acts then.
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Admins = @(), [AllowNull()][object]$DelegatedContext = $null)
+    $role = $null; try { $role = Get-PimManagerRole } catch { $role = $null }
+    $scope = $null; try { $scope = Get-PimManagerCallerScope } catch { $scope = $null }
+    $c = ConvertTo-PimRevauditCaller -Role $role -Scope $scope -DelegatedContext $DelegatedContext
+    if ($c.isSuperAdmin) { return $c }
+    if ("$($c.role)" -ne 'Delegated' -and (Get-Command Read-PimPortalProfiles -ErrorAction SilentlyContinue)) {
+        try {
+            [void]@(Read-PimPortalProfiles)
+            if ((Get-Command Get-PimPortalProfileSource -ErrorAction SilentlyContinue) -and "$(Get-PimPortalProfileSource)" -eq 'sql-invalid') { $c.scopeError = 'the delegated profiles could not be read' }
+        } catch { $c.scopeError = 'the delegated profiles could not be read' }
+    }
+    $c.level = Get-PimRevauditCallerLevel -Profile $c.profile -Identity $c.identity -Admins @($Admins)
+    return $c
+}
+
+function Test-PimRevauditMailAct {
+    <#
+      PURE. May this caller do this to this person? -Act mail (change where their mail goes) | pass (a new one-time pass) |
+      take-out (off the list) | level (write another level). The decision is Test-PimRevauditAdminTarget's; only the words are
+      for the page. A person's own account: a pass yes, their own mail address no (that needs somebody else). -SkipScope: the
+      caller's area was checked by the road itself. Returns @{ allowed; code; reason }.
+    #>
+    param([AllowNull()][hashtable]$Caller, [object[]]$Rows = @(), [ValidateSet('mail', 'pass', 'take-out', 'level')][string]$Act = 'mail', [switch]$SkipScope)
+    $no = { param($c, $r) @{ allowed = $false; code = $c; reason = $r } }
+    if ($Caller -and [bool]$Caller.isSuperAdmin) { return @{ allowed = $true; code = 'superadmin'; reason = '' } }
+    $people = @(@($Rows) | Where-Object { $null -ne $_ })
+    if ($null -eq $Caller -or -not $people.Count) { return (& $no 'not-known' 'It is not known who asks, or for whom. Ask a SuperAdmin.') }
+    $who = Get-PimRevauditRowValue $people[0] @('UserPrincipalName', 'UserName')
+    $do = switch ($Act) { 'mail' { 'change where their mail goes' } 'pass' { 'ask for a new one-time pass for them' } 'take-out' { 'take them off the list' } default { 'change their level' } }
+    if ("$($Caller.scopeError)".Trim()) { return (& $no 'scope-unknown' "Your own area could not be read just now, so only a SuperAdmin may $do.") }
+    if (Find-PimRevauditAdminRow -Admins $people -Names @("$($Caller.identity)")) {
+        if ($Act -eq 'pass') { return @{ allowed = $true; code = 'own'; reason = '' } }
+        if ($Act -eq 'take-out') { return (& $no 'own-account' "You can't take your own administrator account off the list. Ask another administrator at your level, or a SuperAdmin.") }
+        return (& $no 'own-account' "You can't change where mail about your own administrator account goes. Ask another administrator at your level, or a SuperAdmin.")
+    }
+    $as = @{ role = "$($Caller.role)"; identity = "$($Caller.identity)"; isSuperAdmin = $false; profile = $Caller.profile; level = $Caller.level }
+    if ($SkipScope) { $as.role = 'Admin'; $as.profile = $null }
+    elseif ($null -ne $as.profile) {
+        # the area first: somebody outside it is not named, and their level is not told
+        foreach ($p in $people) {
+            $names = @(@((Get-PimRevauditRowValue $p @('UserPrincipalName')), (Get-PimRevauditRowValue $p @('UserName'))) | Where-Object { $_ })
+            if (-not @($names | Where-Object { Test-PimPortalCanManageAdmin -Profile $as.profile -AdminName $_ }).Count) { return (& $no 'out-of-scope' "This is about an administrator outside your area, so you may not $do. Ask a SuperAdmin.") }
+        }
+    }
+    foreach ($p in $people) {
+        $v = Test-PimRevauditAdminTarget -Caller $as -AdminRow $p -Action remove
+        if ($v.allowed) { continue }
+        $l = Get-PimRevauditAdminLevel -AdminRow $p
+        $say = switch ("$($v.code)") {
+            'more-privileged'      { "'$who' has a higher level ($l) than you ($($as.level)), so you may not $do. Ask an administrator at that level, or a SuperAdmin." }
+            'caller-level-unknown' { "Your own level is not set and '$who' is at level $l, so you may not $do. Ask a SuperAdmin." }
+            'level-unknown'        { "The level of '$who' can't be read, so only a SuperAdmin may $do." }
+            'role'                 { "You need the Admin role to $do." }
+            default                { "You may not $do. Ask a SuperAdmin." }
+        }
+        return (& $no "$($v.code)" $say)
+    }
+    return @{ allowed = $true; code = 'ok'; reason = '' }
+}
+
+function Get-PimRevauditAlertReceivers {
+    # The alert recipients: the last ones who get mail about an administrator. THROWS when they cannot be read.
+    [void](Get-PimManagerSetting -Name 'Alerting')
+    return @(@((Get-PimAlertingConfig).recipients) + @(Get-PimRevauditAlertKnob) | Where-Object { "$_".Trim() })
+}
+
+function Get-PimRevauditAlertKnob {
+    # The alert recipients set outside the alerts page: they get the same mail (Get-PimSafetyAlertRecipients).
+    if (-not (Get-Command Get-PimSafetyKnob -ErrorAction SilentlyContinue)) { return }
+    "$(@(Get-PimSafetyKnob -Name 'PIM_AlertRecipient') -join ';')" -split '[|;,]' | ForEach-Object { "$_".Trim() } | Where-Object { $_ }
+}
+
+function Test-PimRevauditMailGate {
+    <#
+      THE GATE of every road that can change where mail about an administrator goes. Give what the road changes: the administrator
+      rows, the department rows or the alert recipients, before and after; the rest is read here. A SuperAdmin is never stopped.
+      What cannot be read refuses (503). Returns { allowed; status; code; reason; refused; moved; caller; road; unread }.
+      -moved = whose mail goes elsewhere: Send-PimRevauditMailNotice tells the old receivers once the change is saved.
+    #>
+    param([Parameter(Mandatory)][string]$Road, [AllowNull()][AllowEmptyCollection()][object[]]$AdminsBefore, [AllowNull()][AllowEmptyCollection()][object[]]$AdminsAfter,
+          [AllowNull()][AllowEmptyCollection()][object[]]$DepartmentsBefore, [AllowNull()][AllowEmptyCollection()][object[]]$DepartmentsAfter,
+          [AllowNull()][AllowEmptyCollection()][string[]]$AlertsAfter, [AllowNull()][object]$DelegatedContext = $null)
+    $o = [pscustomobject]@{ allowed = $true; status = 200; code = 'no-change'; reason = ''; refused = @(); moved = @(); caller = $null; road = $Road; unread = $false }
+    $byAdmins = $PSBoundParameters.ContainsKey('AdminsAfter'); $byDepts = $PSBoundParameters.ContainsKey('DepartmentsAfter')
+    $people = @(); $ownB = @{}; $ownA = @{}; $alB = @(); $alA = @()
+    if ($byAdmins) {
+        $people = @(Compare-PimRevauditMailTargets -AdminsBefore $AdminsBefore -AdminsAfter $AdminsAfter -FieldsOnly)
+        if (-not $people.Count) { return $o }
+    } elseif ($byDepts) {
+        $ownB = Get-PimRevauditOwnerIndex -Rows $DepartmentsBefore; $ownA = Get-PimRevauditOwnerIndex -Rows $DepartmentsAfter
+        if ((Get-PimRevauditListText $ownB) -eq (Get-PimRevauditListText $ownA)) { return $o }
+    }
+    $central = @()
+    try {
+        if ($byAdmins) { $central = @((Read-PimRows -BaseName 'Account-Definitions-Admins-Central' -NoScope).rows) }   # the caller may stand there themself
+        if (-not $byAdmins) {
+            $alB = @(Get-PimRevauditAlertReceivers); $alA = $(if ($byDepts) { $alB } else { @(@($AlertsAfter) + @(Get-PimRevauditAlertKnob) | Where-Object { "$_".Trim() }) })
+            if (-not $byDepts) {
+                if ((Get-PimRevauditListText $alB) -eq (Get-PimRevauditListText $alA)) { return $o }
+                $ownB = Get-PimRevauditOwnerIndex -Rows @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows); $ownA = $ownB
+            }
+            $AdminsBefore = @(@((Read-PimRows -BaseName 'Account-Definitions-Admins' -NoScope).rows) + @((Read-PimRows -BaseName 'Account-Definitions-Admins-Central' -NoScope).rows))
+            $people = @(Compare-PimRevauditMailTargets -AdminsBefore $AdminsBefore -AdminsAfter $AdminsBefore -OwnersBefore $ownB -OwnersAfter $ownA -AlertsBefore $alB -AlertsAfter $alA)
+            if (-not $people.Count) { return $o }
+        } elseif (@($people | Where-Object { $_.fields }).Count) {
+            $alB = @(Get-PimRevauditAlertReceivers)
+            $ownB = Get-PimRevauditOwnerIndex -Rows @((Read-PimRows -BaseName 'PIM-Definitions-Departments' -NoScope).rows)
+            $people = @(Compare-PimRevauditMailTargets -AdminsBefore $AdminsBefore -AdminsAfter $AdminsAfter -OwnersBefore $ownB -OwnersAfter $ownB -AlertsBefore $alB -AlertsAfter $alB)
+        }
+    } catch {
+        $o.unread = $true; $o.caller = Get-PimRevauditMailCaller -Admins $AdminsBefore -DelegatedContext $DelegatedContext
+        if ($o.caller.isSuperAdmin) { $o.code = 'superadmin'; return $o }
+        $o.allowed = $false; $o.status = 503; $o.code = 'list-unreadable'
+        $o.reason = 'Nothing was saved. Who gets the mail about administrators could not be read just now. Try again in a few minutes, or ask a SuperAdmin.'
+        $names = @($people | Where-Object { $_.fields } | ForEach-Object { $_.name }); if (-not $names.Count) { $names = @('administrators') }
+        $o.refused = @($names | ForEach-Object { @{ who = $_; code = 'list-unreadable'; reason = $o.reason } })
+        return $o
+    }
+    $o.caller = Get-PimRevauditMailCaller -Admins @(@($AdminsBefore) + $central) -DelegatedContext $DelegatedContext
+    $o.moved = @($people | Where-Object { $_.moved })
+    if ($o.caller.isSuperAdmin) { $o.code = 'superadmin'; return $o }
+    $isDeleg = ("$($o.caller.role)" -eq 'Delegated')
+    $ref = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $people) {
+        if ($p.added) { continue }
+        $v = $null
+        if ($p.fields -or $p.moved) { $v = Test-PimRevauditMailAct -Caller $o.caller -Rows $p.rows -Act mail -SkipScope:$isDeleg }
+        if ($p.gone) { $v = Test-PimRevauditMailAct -Caller $o.caller -Rows $p.rows -Act take-out -SkipScope }
+        # the own level is judged below; another person's is never written down (or up) by somebody the level rule would stop
+        if ($p.relevel -and (-not $v -or $v.allowed) -and -not (Find-PimRevauditAdminRow -Admins $p.rows -Names @("$($o.caller.identity)"))) { $v = Test-PimRevauditMailAct -Caller $o.caller -Rows $p.rows -Act level -SkipScope }
+        if ($v -and -not $v.allowed) { $ref.Add(@{ who = $p.name; code = $v.code; reason = $v.reason }) }
+    }
+    if ($byAdmins) {
+        # no level of one's own counts as level 2: that is what the level rule lets such a caller do
+        $lvB = $(if ($null -ne $o.caller.level) { [int]$o.caller.level } else { 2 })
+        $lvA = Get-PimRevauditCallerLevel -Profile $o.caller.profile -Identity $o.caller.identity -Admins @(@($AdminsAfter) + $central); if ($null -eq $lvA) { $lvA = 2 }
+        if ([int]$lvA -lt $lvB) { $ref.Add(@{ who = "$($o.caller.identity)"; code = 'own-level'; reason = 'This change would give you a higher level yourself. Ask a SuperAdmin.' }) }
+    }
+    if ($ref.Count) {
+        $o.allowed = $false; $o.status = 403; $o.refused = $ref.ToArray(); $o.code = "$($ref[0].code)"
+        $say = @($o.refused | ForEach-Object { "$($_.reason)" } | Select-Object -Unique)
+        $o.reason = 'Nothing was saved. ' + (@($say | Select-Object -First 3) -join ' ') + $(if ($say.Count -gt 3) { " And $($say.Count - 3) more like this." } else { '' })
+    } else { $o.code = 'ok' }
+    return $o
+}
+
+function Write-PimRevauditMailRefusal {
+    # Answers a refusal of the gate and records it, one audit row per person. Returns the HTTP status.
+    param([Parameter(Mandatory)][object]$Gate, [Parameter(Mandatory)][object]$Response, [string]$Base = '')
+    $ca = Get-PimRevauditCallerAudit -Caller $Gate.caller
+    foreach ($r in @($Gate.refused)) {
+        try {
+            Write-PimManagerAuditEvent -Action 'admin.mail.refused' -Target "$($r.who)" -Result 'refused' `
+                -After ([ordered]@{ code = "$($r.code)"; reason = "$($r.reason)"; road = "$($Gate.road)"; callerRole = "$($ca['callerRole'])"; callerScope = "$($ca['callerScope'])"; callerLevel = "$($ca['callerLevel'])" })
+        } catch { Write-Warning "[admin-mail] the refusal could not be audited: $($_.Exception.Message)" }
+    }
+    $b = [ordered]@{ ok = $false; error = "$($Gate.reason)"; gate = 'mail-level'; code = "$($Gate.code)"
+                     refused = @($Gate.refused | ForEach-Object { [ordered]@{ who = $(if ("$($_.code)" -eq 'out-of-scope') { '' } else { "$($_.who)" }); code = "$($_.code)"; reason = "$($_.reason)" } }) }
+    if ($Base) { $b['base'] = $Base }
+    Write-JsonResponse -Response $Response -Status ([int]$Gate.status) -Body $b
+    return [int]$Gate.status
+}
+
+function Send-PimRevauditMailNotice {
+    <#
+      After the save: tells the old receivers and the SuperAdmins that mail about an administrator now goes elsewhere (everybody a
+      SuperAdmin moved; else only people at the caller's own level or above), and records it per person. Returns the sentence for
+      the page ('' = nobody's mail moved). NEVER throws: the change stays saved.
+    #>
+    param([AllowNull()][object]$Gate)
+    try {
+        if ($null -eq $Gate) { return '' }
+        if ($Gate.unread) {
+            $say = 'Nobody was told by mail: who got this mail before could not be read. Tell them yourself.'
+            Write-PimManagerAuditEvent -Action 'admin.mail.moved' -Target 'administrators' -Result 'ok' -After ([ordered]@{ road = "$($Gate.road)"; told = $false; note = $say })
+            return $say
+        }
+        $cl = $Gate.caller.level; $byGroup = [ordered]@{}
+        foreach ($p in @($Gate.moved)) {
+            if (-not ($Gate.caller.isSuperAdmin -or $p.unreadable -or $null -eq $p.level -or $null -eq $cl -or [int]$p.level -le [int]$cl)) { continue }
+            $k = "$(@($p.oldTo) -join ';')>$(@($p.newTo) -join ';')"
+            if (-not $byGroup.Contains($k)) { $byGroup[$k] = New-Object System.Collections.Generic.List[object] }
+            $byGroup[$k].Add($p)
+        }
+        $by = Get-PimManagerActorName; $notes = New-Object System.Collections.Generic.List[string]; $n = 0
+        foreach ($k in @($byGroup.Keys)) {
+            $g = $byGroup[$k].ToArray(); $n++
+            $t = $(if ($n -le 50) { Send-PimManagerMailMovedNotice -People @($g | ForEach-Object { $_.name }) -OldReceivers @($g[0].oldTo) -NewReceivers @($g[0].newTo) -By $by }
+                   else { @{ told = $false; queueId = ''; note = 'Not everybody was told by mail: more than 50 mails were needed. The audit has the full list.' } })
+            if (-not $notes.Contains("$($t.note)")) { $notes.Add("$($t.note)") }
+            foreach ($p in $g) {
+                Write-PimManagerAuditEvent -Action 'admin.mail.moved' -Target "$($p.name)" -Result 'ok' -Before ([ordered]@{ to = @($p.oldTo) }) `
+                    -After ([ordered]@{ to = @($p.newTo); by = $by; road = "$($Gate.road)"; level = $(if ($null -ne $p.level) { "L$($p.level)" } else { '' }); told = [bool]$t.told; handedOver = [bool]$t.handedOver; queueId = "$($t.queueId)"; note = "$($t.note)" })
+            }
+        }
+        return ($notes.ToArray() -join ' ')
+    } catch {
+        Write-Warning "[admin-mail] the old receivers were not told: $($_.Exception.Message)"
+        return 'It is not known whether everybody was told by mail. Tell them yourself.'
+    }
+}
+
+function Get-PimRevauditPassLists {
+    # Who asks, and every administrator (the managing tenant's too): read once per request. @{ ok; rows; caller }.
+    param([AllowNull()][object]$DelegatedContext = $null)
+    $l = @{ ok = $true; rows = @(); caller = $null }
+    try { $l.rows = @(@((Read-PimRows -BaseName 'Account-Definitions-Admins' -NoScope).rows) + @((Read-PimRows -BaseName 'Account-Definitions-Admins-Central' -NoScope).rows)) }
+    catch { $l.ok = $false; $l.rows = @() }
+    $l.caller = Get-PimRevauditMailCaller -Admins $l.rows -DelegatedContext $DelegatedContext
+    return $l
+}
+
+function Test-PimRevauditPassRequest {
+    # May the caller have a new one-time pass made for -Upn? @{ allowed; known; status; code; reason }. An unknown account is
+    # allowed here with known = $false: the route has its own answer for it, and gives the same one for 'out-of-scope'.
+    param([Parameter(Mandatory)][string]$Upn, [Parameter(Mandatory)][hashtable]$Lists)
+    $rows = @(@($Lists.rows) | Where-Object { $null -ne $_ -and "$($_.UserPrincipalName)".Trim() -ieq "$Upn".Trim() })
+    if ($Lists.caller.isSuperAdmin) { return @{ allowed = $true; known = [bool]$rows.Count; status = 200; code = 'superadmin'; reason = '' } }
+    if (-not $Lists.ok) { return @{ allowed = $false; known = $false; status = 503; code = 'list-unreadable'; reason = 'The list of administrators could not be read just now. Nothing was changed. Try again in a few minutes, or ask a SuperAdmin.' } }
+    if (-not $rows.Count) { return @{ allowed = $true; known = $false; status = 200; code = 'unknown'; reason = '' } }
+    $v = Test-PimRevauditMailAct -Caller $Lists.caller -Rows $rows -Act pass
+    if ($v.allowed) {
+        $em = Test-PimRevauditIsEmergency -Upn $Upn
+        if ($em -eq 'yes') { return @{ allowed = $false; known = $true; status = 403; code = 'emergency-account'; reason = "'$Upn' is an emergency account. Only a SuperAdmin can have a new one-time pass made for it." } }
+        if ($em) { return @{ allowed = $false; known = $true; status = 503; code = 'emergency-unreadable'; reason = "The list of emergency accounts could not be read just now, so it is not known whether '$Upn' is one. Nothing was changed. Try again in a few minutes, or ask a SuperAdmin." } }
+    }
+    return @{ allowed = [bool]$v.allowed; known = $true; status = $(if ($v.allowed) { 200 } else { 403 }); code = "$($v.code)"; reason = "$($v.reason)" }
+}
+
+function Test-PimRevauditIsEmergency {
+    # Is this an emergency account? 'yes' | '' (no) | 'unread' (the list, or the object id that a listed id is compared with).
+    param([Parameter(Mandatory)][string]$Upn)
+    $u = "$Upn".Trim().ToLowerInvariant()
+    try { $s = Get-PimBreakGlassAccountStatus -ConnectionString "$(Get-PimManagerStoreCs)" -NoCache } catch { return 'unread' }
+    if ($null -eq $s -or -not $s.storeConfigured -or -not $s.storeOk) { return 'unread' }
+    $list = @(@($s.accounts) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+    if ($list -contains $u) { return 'yes' }
+    if (-not @($list | Where-Object { $_ -notmatch '@' }).Count) { return '' }
+    $id = Get-PimManagerStoredUserId -Upn $u
+    if ($id -eq '-') { return '' }
+    if (-not $id) { return 'unread' }
+    return $(if ($list -contains $id) { 'yes' } else { '' })
+}
+
+function Set-PimRevauditPassBySuperAdmin {
+    # A SuperAdmin commits: the waiting passes say so, for the engine, which reads the emergency accounts again. THROWS.
+    param([Parameter(Mandatory)][string]$ConnectionString, [AllowEmptyCollection()][string[]]$Ids = @())
+    foreach ($i in $Ids) {
+        [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Parameters @{ i = [guid]$i } `
+            -Sql "UPDATE pim.ChangeQueue SET Payload = JSON_MODIFY(Payload, '$.bySuperAdmin', CAST(1 AS bit)) WHERE Id = @i AND Status = 'pending' AND Entity = 'PIM-Action-Tap'")
+    }
+}
+
+function Write-PimRevauditPassRefusalAudit {
+    param([Parameter(Mandatory)][string]$Upn, [Parameter(Mandatory)][hashtable]$Verdict, [AllowNull()][hashtable]$Caller)
+    $ca = Get-PimRevauditCallerAudit -Caller $Caller
+    try {
+        Write-PimManagerAuditEvent -Action 'tap.reset.refused' -Target $Upn -Result 'refused' `
+            -After ([ordered]@{ code = "$($Verdict.code)"; reason = "$($Verdict.reason)"; callerRole = "$($ca['callerRole'])"; callerScope = "$($ca['callerScope'])"; callerLevel = "$($ca['callerLevel'])" })
+    } catch { Write-Warning "[tap] the refusal could not be audited: $($_.Exception.Message)" }
+}
+
+function Get-PimRevauditQueuePasses {
+    # PURE. The queue entries that make a new one-time pass: @( @{ id; upn } ).
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Entries = @())
+    foreach ($e in @($Entries)) {
+        if ($null -eq $e) { continue }
+        $p = $e.payload; if ($p -is [string]) { try { $p = $p | ConvertFrom-Json } catch { $p = $null } }
+        if ("$($e.entity)" -ne 'PIM-Action-Tap' -and (Get-PimRevauditRowValue $p @('type')) -ne 'tap-reset') { continue }
+        $u = Get-PimRevauditRowValue $p @('userPrincipalName'); if (-not $u) { $u = "$($e.key)".Trim() }
+        @{ id = "$($e.id)"; upn = $u }
     }
 }

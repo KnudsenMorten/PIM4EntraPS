@@ -261,7 +261,7 @@ function Test-PimPawDetectionEnabled {
         $v = $global:PIM_PawDetection
         if ($null -eq $v) { $v = $global:PIM_EnforcePaw }
     }
-    if ($null -eq $v -or "$v".Trim() -eq '') { return $false }   # OFF by default (opt-in)
+    if ($null -eq $v -or "$v".Trim() -eq '') { return ("$($global:PIM_SettingsReadState)" -eq 'failed') }   # OFF by default (opt-in); settings that could not be read are not "off"
     return [bool]$v
 }
 

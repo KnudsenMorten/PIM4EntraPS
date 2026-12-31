@@ -117,6 +117,28 @@ function Get-PimGraphRoleGrantPlan {
     return $out
 }
 
+function Get-PimGraphRightMissingText {
+    <#
+      One sentence: what does not work without this Graph right. The words are the approved rights list's own
+      (PIM-RightsList.ps1 Get-PimRightsGraphPurpose); only the ones written for us and not for a reader have their own here.
+      '' = a right PIM Manager does not ask for.
+    #>
+    param([Parameter(Mandatory)][string]$Role)
+    $own = @{
+        'AppRoleAssignment.ReadWrite.All'     = 'Lets a new SuperAdmin sign in to PIM Manager, lets other systems send access requests, and gives roles in enterprise applications'
+        'RoleManagement.ReadWrite.Defender'   = 'Gives roles in Defender'
+        'DeviceManagementRBAC.ReadWrite.All'  = 'Gives roles in Intune'
+        'PrivilegedAccess-CustomExt.Read.All' = 'Shows Microsoft''s own PIM extensions on the page Policy templates'
+    }
+    $for = "$($own[$Role])"
+    if (-not $for) {
+        if (-not (Get-Command Get-PimRightsGraphPurpose -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-RightsList.ps1') }
+        $for = "$(Get-PimRightsGraphPurpose -Role $Role)".Trim()
+    }
+    if (-not $for) { return '' }
+    return "Without this right PIM Manager cannot do this: $for."
+}
+
 function Format-PimGraphGrantLine {
     <#
       PURE. The grant report line of one plan item, in the declared list's words. -Outcome overrides the plan's own word for
@@ -129,7 +151,7 @@ function Format-PimGraphGrantLine {
         'present' { return "[OK]      $r" }
         default {
             if ($Outcome -eq 'granted') { return "[GRANTED] $r$fn (read back)" }
-            if ($Outcome -eq 'fail')    { return "[FAIL]    $r$(if ("$Reason".Trim()) { " -- $("$Reason".Trim())" })" }
+            if ($Outcome -eq 'fail')    { return "[FAIL]    $r$(if ("$Reason".Trim()) { " -- $("$Reason".Trim().TrimEnd('.'))." }) $(Get-PimGraphRightMissingText -Role $r)".TrimEnd() }
             return "[GRANT]   $r$fn"
         }
     }

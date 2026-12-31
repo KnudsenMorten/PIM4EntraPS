@@ -813,6 +813,11 @@ try {
             } catch { Say "support-legacy-owner: not done ($($_.Exception.Message)) -- the standing db_owner stays; the updater asks again" 'Yellow' }
         }
     }
+    # UPDATER-TWO-USERS-1: a SuperAdmin's yes on the page to take the rights of one earlier user of the update job away. No yes = nothing
+    if (-not $failed -and -not $supportOnly -and -not $grantsOnly -and (Get-Command Invoke-PimSqlOldUpdaterYes -ErrorAction SilentlyContinue)) {
+        $oy = Invoke-PimSqlOldUpdaterYes -ConnectionString $cs
+        if ($oy.line) { Say $oy.line $(if ($oy.state -eq 'done') { 'Green' } else { 'Yellow' }) }
+    }
     # SCHEMA-OWNER-1: how the database's protection is NOW, after every step. This job sees every right; the update job may not, so it uses
     # the answer this leaves (Get-PimSqlRightsCheckSql).
     if (-not $supportOnly -and (Get-Command Invoke-PimSqlStoreCheck -ErrorAction SilentlyContinue)) {

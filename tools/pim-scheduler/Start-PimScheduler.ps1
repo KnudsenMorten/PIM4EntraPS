@@ -99,6 +99,7 @@ trap { if (Get-Command Complete-PimStartupLog -ErrorAction SilentlyContinue) { t
 # 🔒 IDENTITY-TIERS-1 / SUPPORT-APP-1: the tick is the engine at runtime -- its own MI / SPN + certificate, never a client
 # secret, never a setup session's deploy identity. Refused before the first token, with the reason.
 Assert-PimRuntimeIdentity -Role engine -OwnIdentityGiven:([bool]("$ClientId".Trim() -or $UseManagedIdentity))
+. "$shared\PIM-AuthDiagnostics.ps1"   # P2-LICENCE-1: a refused call names the right that is missing (PIM-Rest.ps1)
 . "$shared\PIM-InstallNames.ps1"      # CR5 step 1 (PIM 100.149): every resource name of this install from one resolver
 . "$shared\PIM-SchemaQuiesce.ps1"     # SCHEMA-QUIESCE-818: the tick skips while the updater holds it for a database update
 . "$shared\PIM-PortalAccess.ps1"      # Get-PimPolicySetting (config-driven schedule)
@@ -768,6 +769,7 @@ $engineHandler = {
                        (@($unbound | ForEach-Object { "$($_.detail)" }) -join '; ') +
                        "). This job is a no-op. Registered scopes: " + ($known -join ', '))
         }
+        $__licBack = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['licenceBack'] -and $_.licenceBack } | ForEach-Object { "$($_.scope): $($_.licenceBack)" }) -join '; '   # P2-LICENCE-1
         if ($failed.Count) {
             $n = (@($failed) | Measure-Object -Property errors -Sum).Sum
             # 🔴 The old message pointed the reader at per-item log lines in a container log the Manager cannot show (operator,
@@ -786,6 +788,7 @@ $engineHandler = {
         }
         if ($__notChk.Count) { $parts += (@($__notChk | ForEach-Object { "$($_.detail)" }) -join '; ') }   # named also beside a failed item
         if (-not $parts.Count) { $parts += (@($bad | ForEach-Object { "$($_.detail)" }) -join '; ') }
+        if ($__licBack) { $parts += $__licBack }
         # §100.45: how much this run DID apply. A failed run that applied something is a partial apply -- a real failure even
         # when its only errors are throttling (Test-PimRunFailureTransient reads "applied=N").
         $__appliedN = 0; foreach ($__x in @($res)) { if ($__x -and $__x.PSObject.Properties['applied']) { $__appliedN += [int]$__x.applied } }
@@ -812,6 +815,8 @@ $engineHandler = {
         $omNotes = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['ownerMigration'] -and $null -ne $_.ownerMigration } | ForEach-Object { $t = Format-PimGroupOwnerMigrationRunSummary -Plan $_.ownerMigration; if ($t) { "$($_.scope): $t" } })
         if ($omNotes.Count) { $tail += ' | ' + ($omNotes -join '; ') }
     }
+    $__licBack = @(@($res) | Where-Object { $_ -and $_.PSObject.Properties['licenceBack'] -and $_.licenceBack } | ForEach-Object { "$($_.scope): $($_.licenceBack)" }) -join '; '   # P2-LICENCE-1
+    if ($__licBack) { $tail += " | $__licBack" }
     if ($notChk.Count) { $tail += ' | ' + ($notChk -join '; ') }
     if ($warns.Count) { $tail += " | $($warns.Count) warning(s): " + (@($warns | Select-Object -First 5) -join '; ') + $(if ($warns.Count -gt 5) { "; +$($warns.Count - 5) more (see the run's log)" } else { '' }) }
     if ($__rrMode) {

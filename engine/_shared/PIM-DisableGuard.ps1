@@ -41,6 +41,11 @@ Set-StrictMode -Off
 # IMP-03: the one visible way to swallow a non-fatal error (loaded defensively --
 # this file is dot-sourced standalone by its own suite).
 if (-not (Get-Command Write-PimSwallowed -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Swallow.ps1') }
+# ALERT-FINDS-SOMEBODY-1: who gets an alert, and the list of alerts. A run that the planner did not start (an engine run by hand, the job
+# of a managed customer) did not have them, so it did not know the people set on the page and kept no record of its alerts.
+foreach ($__dgNeed in @('New-PimAlertRecord', 'PIM-AlertFeed.ps1'), @('Get-PimAlertReceivers', 'PIM-JobAlert.ps1')) {
+    if (-not (Get-Command $__dgNeed[0] -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot $__dgNeed[1]))) { . (Join-Path $PSScriptRoot $__dgNeed[1]) }
+}
 
 # =============================================================================
 # SEC-07 -- ONE reader for every safety knob. DATA-PIM-003 (framework DATA-IN-SQL-1, 2026-12-22): the knobs live in
@@ -482,8 +487,11 @@ function Select-PimDisableRemovals {
 
     # Desired identities, domain-independent.
     $desiredLocals = @{}
+    $keyOf = [bool]((Get-Command Get-PimAdminRowKey -ErrorAction SilentlyContinue) -and (Get-Command Test-PimAdminRowIsCentral -ErrorAction SilentlyContinue))
     foreach ($d in @($Desired)) {
         if ($null -eq $d) { continue }
+        # SAME-NAME-1: a shared administrator is only the account at its own address, never somebody else with that name
+        if ($keyOf -and (Test-PimAdminRowIsCentral -Row $d)) { $lp = Get-PimAdminRowKey -Row $d; if ($lp) { $desiredLocals[$lp] = $true }; continue }
         foreach ($k in 'userPrincipalName','UserPrincipalName','UPN','upn','UserName','Username') {
             $p = $d.PSObject.Properties[$k]
             if ($p -and "$($p.Value)".Trim()) {
@@ -523,7 +531,7 @@ function Select-PimDisableRemovals {
         #    while its identity IS desired: a key mismatch (BUG-13's shape, e.g. a second
         #    verified domain). Excluding it is the safe reading, and it is REPORTED
         #    because a key mismatch is a defect to fix, not a condition to live with.
-        $lp = Get-PimUpnLocalPart -Upn $upn
+        $lp = if ($keyOf) { Get-PimAdminRowKey -Row ([pscustomobject]@{ UserPrincipalName = $upn }) } else { Get-PimUpnLocalPart -Upn $upn }
         if ($desiredLocals.ContainsKey($lp)) { [void]$attributable.Add($upn); continue }
 
         # 3. UNMANAGED -- genuinely absent from the desired set. 71.21/71.22: REPORTED ONLY.
@@ -846,8 +854,8 @@ function Get-PimRemoveBudgetWayThrough {
     $s = "$Scope".Trim()
     # CODE REVIEW 2 FIXES 2026-10-13 (owner decision 60): the offboarding pass, a group DELETE from the queue and a managed
     # tenant's retractions now record a REAL hold -- released by a SuperAdmin on Operations > Guards, for exactly that list.
-    if ($s -in @('AdminOffboarding', 'GroupDelete') -or $s -like 'Downlink-*') {
-        $what = switch -Wildcard ($s) { 'AdminOffboarding' { 'offboardings' } 'GroupDelete' { 'group deletes' } default { 'rows the managing tenant stopped sending' } }
+    if ($s -in @('AdminOffboarding', 'GroupDelete', 'TakeBack', 'ActiveDirectory', 'ActiveDirectoryServers') -or $s -like 'Downlink-*') {
+        $what = switch -Wildcard ($s) { 'AdminOffboarding' { 'offboardings' } 'GroupDelete' { 'group deletes' } 'TakeBack' { 'rights that are taken back' } 'ActiveDirectory*' { 'people who would be taken out of Active Directory groups' } default { 'rows the managing tenant stopped sending' } }
         $mail = ("Let a SuperAdmin approve exactly this list: open Operations &gt; Guards, read the held {0} and release that plan -- the next run applies exactly those, whatever their number. Nothing is applied before that." -f $what)
         return [pscustomobject]@{ kind = 'release'; mail = $mail; todo = ("Read the held {0} on Operations > Guards and let a SuperAdmin release exactly that plan" -f $what)
                                   action = ("Open Operations > Guards: a SuperAdmin reads the held {0} and releases exactly that plan for one run." -f $what) }
@@ -915,13 +923,15 @@ function Test-PimRemoveBudgetAllowed {
 # only in the Manager is paged too.
 # =============================================================================
 function Get-PimSafetyAlertRecipients {
-    [CmdletBinding()] param()
+    # -Unread: a [ref] that gets the reason when the list set on the page could not be read
+    [CmdletBinding()] param([AllowNull()][ref]$Unread)
     $out = New-Object System.Collections.Generic.List[string]
     $add = { param($v) $t = "$v".Trim(); if ($t -and -not (@($out) | Where-Object { $_ -ieq $t })) { $out.Add($t) } }
     foreach ($x in ("$(Get-PimSafetyKnob -Name 'PIM_AlertRecipient')" -split '[|;,]')) { & $add $x }   # SEC-07: one reader
     if (Get-Command Get-PimJobAlertingConfig -ErrorAction SilentlyContinue) {
-        try { foreach ($x in @((Get-PimJobAlertingConfig).recipients)) { & $add $x } }
-        catch { Write-Warning "[engine] the Manager's alert recipients (pim.Settings['Alerting']) could not be read: $($_.Exception.Message)" }
+        try { $cfg = Get-PimJobAlertingConfig; foreach ($x in @($cfg.recipients)) { & $add $x }; if ("$($cfg.unread)".Trim()) { throw "$($cfg.unread)" } }
+        catch { if ($Unread) { $Unread.Value = "$($_.Exception.Message)" }
+             Write-Warning "[engine] the Manager's alert recipients (pim.Settings['Alerting']) could not be read: $($_.Exception.Message)" }
     }
     return $out.ToArray()
 }
@@ -956,14 +966,29 @@ function Send-PimSafetyAlert {
         # more addresses than the alert recipients (each once): the SuperAdmins, when only they can act
         [string[]]$AlsoTo = @()
     )
-    $res = [ordered]@{ status = ''; sent = 0; recipients = @(); failures = @(); detail = '' }
+    $res = [ordered]@{ status = ''; sent = 0; recipients = @(); failures = @(); detail = ''; unread = $false }
     try {
-        $to = @(Get-PimSafetyAlertRecipients)
+        $listUnread = ''
+        $to = @(Get-PimSafetyAlertRecipients -Unread ([ref]$listUnread))
         foreach ($x in @($AlsoTo)) { $x = "$x".Trim(); if ($x -and -not @($to | Where-Object { "$_" -ieq $x }).Count) { $to += $x } }
+        $cs = $null; $key = $null; $toAdmins = $false
+        if (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null } }
+        # ALERT-FINDS-SOMEBODY-1: what a safety check held back is always serious: nobody set = the SuperAdmins get it
+        if (-not $to.Count -and (Get-Command Get-PimAlertReceivers -ErrorAction SilentlyContinue)) {
+            $w = Get-PimAlertReceivers -Unread $listUnread -Serious -Key (Get-PimAlertDedupeKey -Event $Event -Title $Title -Detail $Detail) -ConnectionString "$cs"
+            $to = @($w.to); $toAdmins = [bool]$w.superAdmins
+            if (-not $to.Count) {
+                $res.unread = "$($w.reason)".StartsWith((Get-PimAlertListUnreadText))
+                if ($cs -and -not $w.known) {
+                    try { [void](Write-PimAlertFeedSql -ConnectionString $cs -Record (New-PimAlertRecord -Event $Event -Title $Title -Detail $Detail -LinkTab $Tab -SendResult @{ fired = $true; sent = 0; recipients = @(); reason = "$($w.reason)"; failed = $true } -Instance 'engine')) }
+                    catch { Write-Warning "[engine] safety alert '$Title' reached nobody, and that could not be recorded in the alert feed ($($_.Exception.Message))." }
+                }
+            }
+        }
         $res.recipients = $to
         if (-not $to.Count) {
-            $res.status = 'no-recipient'
-            $res.detail = "NO alert recipient is configured (PIM_AlertRecipient, or Manager > Alerting recipients) -- '$Title' could NOT be emailed"
+            $res.status = $(if ($res.unread) { 'failed' } else { 'no-recipient' })
+            $res.detail = $(if ($res.unread) { "$(Get-PimAlertListUnreadText) ($listUnread), so '$Title' is NOT emailed yet" } else { "NO alert recipient is configured (PIM_AlertRecipient, or Manager > Alerting recipients) -- '$Title' could NOT be emailed" })
             try { Write-Host "  [engine] $($res.detail)" -ForegroundColor Red } catch { }
             return [pscustomobject]$res
         }
@@ -976,20 +1001,21 @@ function Send-PimSafetyAlert {
             }
             return [pscustomobject]$res
         }
-        # Debounce against the shared alert feed, so a breaker that stays tripped does not mail every tick.
-        $cs = $null; $key = $null
-        if (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null } }
-        if ($DebounceMinutes -gt 0 -and $cs -and (Get-Command Test-PimAlertDebounced -ErrorAction SilentlyContinue) -and
+        # Debounce against the shared alert feed, so a breaker that stays tripped does not mail every tick. ALERT-NOT-TWICE-1: who was refused is still tried again.
+        $turn = $null; $had = @(); $meant = $to
+        if ($DebounceMinutes -gt 0 -and $cs -and (Get-Command Get-PimAlertTurn -ErrorAction SilentlyContinue) -and
             (Get-Command Read-PimAlertFeedSql -ErrorAction SilentlyContinue) -and (Get-Command Get-PimAlertDedupeKey -ErrorAction SilentlyContinue)) {
             try {
                 $key = Get-PimAlertDedupeKey -Event $Event -Title $Title -Detail $Detail
-                if (Test-PimAlertDebounced -Feed (Read-PimAlertFeedSql -ConnectionString $cs) -DedupeKey $key -DebounceMinutes $DebounceMinutes) {
+                $turn = Get-PimAlertTurn -ConnectionString $cs -Key $key -To $to -DebounceMinutes $DebounceMinutes
+                if ($turn.nothing) {
                     $res.status = 'debounced'
                     $res.detail = "'$Title' was already alerted within the last $DebounceMinutes minute(s) -- not re-sent"
                     try { Write-Host "  [engine] $($res.detail)" -ForegroundColor DarkYellow } catch { }
                     return [pscustomobject]$res
                 }
-            } catch { }
+                $had = @($turn.had); $to = @($turn.to); $meant = @($had) + @($turn.tell) + @($to)
+            } catch { $turn = $null }
         }
         $tokens = @{
             AlertTitle  = $Title
@@ -1009,8 +1035,14 @@ function Send-PimSafetyAlert {
         }
         if ("$Changed".Trim()) { $tokens['AlertChanged'] = "$Changed" }
         $fails = New-Object System.Collections.Generic.List[string]
-        foreach ($r in $to) {
-            $why = ''
+        $isHold = { param($x) (Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason ("$x" -replace '^[^:]*:\s*', '')) }
+        $isOpen = { param($x) (Get-Command Test-PimMailNotKnown -ErrorAction SilentlyContinue) -and (Test-PimMailNotKnown -Reason "$x") }
+        if ($turn) { foreach ($r in $turn.tell) { $fails.Add("${r}: $(Get-PimMailNotKnownText)") } }
+        $now = $to; $asked = $toAdmins -or ($turn -and ($turn.recorded -or $had.Count)); $say = @{}   # somebody has it already = the SuperAdmins need not step in
+        while ($true) {
+          foreach ($r in $now) {
+            $why = ''; $ok = $false
+            if ($turn) { $say["$r"] = 'asked'; Set-PimAlertReceipt -ConnectionString $cs -Key $key -Say $say; $say = @{} }
             try {
                 $m = Send-PimNotifyMail -Type 'alert-notice' -Tokens $tokens -Recipient $r -Attachments @($Attachments)
                 $ok = $false
@@ -1018,17 +1050,33 @@ function Send-PimSafetyAlert {
                 elseif ($m -and $m.PSObject.Properties['sent']) { $ok = [bool]$m.sent; $why = "$($m.reason)" }
                 else { $why = 'the mail sender returned no result' }
                 if ($ok) { $res.sent++ } else { $fails.Add("${r}: $(if ($why) { $why } else { 'not sent' })") }
-            } catch { $fails.Add("${r}: $($_.Exception.Message)") }
+            } catch { $why = "$($_.Exception.Message)"; $fails.Add("${r}: $why") }
+            $say["$r"] = $(if ($ok) { 'got' } elseif (& $isOpen $why) { 'open' } else { 'no' })
+          }
+          # ALERT-FINDS-SOMEBODY-1: everybody who is set was refused (they have left, the address is wrong) = the SuperAdmins get it
+          if ($asked -or $res.sent -or @($fails | Where-Object { (& $isHold $_) -or (& $isOpen $_) }).Count -or -not (Get-Command Get-PimAlertSuperAdmins -ErrorAction SilentlyContinue)) { break }
+          $asked = $true
+          $now = @((Get-PimAlertSuperAdmins -ConnectionString "$cs" -Except $to).to)
+          if (-not $now.Count) { break }
+          $to = @($to) + $now; $meant = @($meant) + $now; $toAdmins = $true
         }
+        $res.recipients = $meant
+        if ($turn -and $say.Count) { Set-PimAlertReceipt -ConnectionString $cs -Key $key -Say $say }
         $res.failures = $fails.ToArray()
-        if ($res.sent -and -not $fails.Count) { $res.status = 'sent' } elseif ($res.sent) { $res.status = 'partial' } else { $res.status = 'failed' }
-        if ($res.sent) { try { Write-Host ("  [engine] safety alert emailed to {0} of {1} recipient(s)" -f $res.sent, $to.Count) -ForegroundColor Yellow } catch { } }
-        if ($fails.Count) {
+        if ($turn -and -not $res.sent -and -not $turn.tell.Count -and ($turn.recorded -or -not $to.Count)) {
+            # nothing new to tell: the list has it already, or everybody has the mail and only the list still has to say so
+            $res.status = 'debounced'; $res.detail = "'$Title' was already alerted within the last $DebounceMinutes minute(s)$(if ($fails.Count) { ", and still NOT delivered to: $($fails -join '; ')" })"
+            try { Write-Host "  [engine] $($res.detail)" -ForegroundColor DarkYellow } catch { }
+            if (-not $had.Count) { Set-PimAlertReceipt -ConnectionString $cs -Key $key -Done; return [pscustomobject]$res }
+        }
+        elseif (($res.sent -or $had.Count) -and -not $fails.Count) { $res.status = 'sent' } elseif ($res.sent -or $had.Count) { $res.status = 'partial' } else { $res.status = 'failed' }
+        if ($res.sent) { try { Write-Host ("  [engine] safety alert emailed to {0} of {1} recipient(s)" -f $res.sent, $meant.Count) -ForegroundColor Yellow } catch { } }
+        if ($fails.Count -and $res.status -ne 'debounced') {
             $res.detail = "safety alert '$Title' was NOT sent to: " + ($fails -join '; ')
             try { Write-Host "  [engine] $($res.detail)" -ForegroundColor Red } catch { }
             try { Write-Warning $res.detail } catch { }
             if (Get-Command Write-PimSwallowed -ErrorAction SilentlyContinue) {
-                $cons = if ($res.sent) { "the safety alert '$Title' reached only $($res.sent) of $($to.Count) recipient(s)" } else { "the safety alert '$Title' was NOT sent -- nobody is being paged for this trip" }
+                $cons = if ($res.sent + $had.Count) { "the safety alert '$Title' reached only $($res.sent + $had.Count) of $($meant.Count) recipient(s)" } else { "the safety alert '$Title' was NOT sent -- nobody is being paged for this trip" }
                 Write-PimSwallowed -Scope $SwallowScope -ErrorRecord $null -Consequence ($cons + ' (' + ($fails -join '; ') + ')')
             }
         }
@@ -1037,9 +1085,12 @@ function Send-PimSafetyAlert {
             try {
                 # Nothing delivered for a real fault (not a deliberate mail hold) = 'failed': the debounce then lets the
                 # next tick try again instead of reading this attempt as "already alerted".
-                $realFail = @($fails | Where-Object { -not ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason ("$_" -replace '^[^:]*:\s*', ''))) }).Count
-                $sr = [ordered]@{ event = $Event; fired = $true; sent = $res.sent; recipients = @($to); reason = ($fails -join '; '); failed = ($res.sent -eq 0 -and $realFail -gt 0) }
+                # Not known whether one of them has it = not tried again either: that could be the second mail.
+                $refused = @($fails | Where-Object { -not (& $isHold $_) -and -not (& $isOpen $_) } | ForEach-Object { ("$_" -split ': ', 2)[0] })
+                $realFail = $refused.Count; if (@($fails | Where-Object { & $isOpen $_ }).Count) { $realFail = 0 }
+                $sr = [ordered]@{ event = $Event; fired = $true; sent = $res.sent + $had.Count; recipients = @($meant); reason = ($fails -join '; '); refused = $refused; toSuperAdmins = ($toAdmins -and $res.sent + $had.Count -gt 0); failed = ($res.sent + $had.Count -eq 0 -and $realFail -gt 0) }
                 [void](Write-PimAlertFeedSql -ConnectionString $cs -Record (New-PimAlertRecord -Event $Event -Title $Title -Detail $Detail -LinkTab $Tab -SendResult $sr -Instance 'engine'))
+                if ($turn) { Set-PimAlertReceipt -ConnectionString $cs -Key $key -Done }
             } catch { Write-Warning "[engine] safety alert '$Title' was raised but NOT recorded in the alert feed ($($_.Exception.Message))." }
         }
     } catch {
@@ -1148,13 +1199,15 @@ function Write-PimDisableAbortAlert {
     # so the operator + monitoring see it. NEVER throws (an alert failure must not mask
     # the abort, which is the safe outcome).
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][object]$Decision, [switch]$PassThru)
+    # -Waits: only the named accounts wait for a yes, the others of this run went on (HYBRID-LEAVER-1, the first look)
+    param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][object]$Decision, [switch]$PassThru, [switch]$Waits)
     if ($Decision.PSObject.Properties['settingsUnread']) {
         Write-PimSettingsWait -Area $Scope
         if ($PassThru) { return [pscustomobject]@{ sent = $false; skipped = $true; reason = (Get-PimSettingsWaitText) } }
         return
     }
-    $msg = ("[engine] {0}: account-disable pass ABORTED by safety guard [{1}] -- {2}. Disabled NOTHING this run." -f $Scope, $Decision.tripped, $Decision.reason)
+    $many = [int]$(if ($Decision.PSObject.Properties['toDisable']) { $Decision.toDisable } else { 0 })
+    $msg = if ($Waits) { "[engine] {0}: {1} wait{2} for a SuperAdmin -- {3}." -f $Scope, $(if ($many -eq 1) { 'one account' } else { "$many accounts" }), $(if ($many -eq 1) { 's' } else { '' }), $Decision.reason } else { "[engine] {0}: account-disable pass ABORTED by safety guard [{1}] -- {2}. Disabled NOTHING this run." -f $Scope, $Decision.tripped, $Decision.reason }
     Write-Host $msg -ForegroundColor Red
     try { if (Get-Command Write-Warning -ErrorAction SilentlyContinue) { Write-Warning $msg } } catch {}
     # IMP-03: the two channels below stay non-rethrowing -- BUG-01's whole point is that
@@ -1178,20 +1231,20 @@ function Write-PimDisableAbortAlert {
     $strictD = if (Get-Command Get-PimGuardStrictTripText -ErrorAction SilentlyContinue) { Get-PimGuardStrictTripText -GuardId 'engine.disable-guard' } else { @{ text = '' } }
     # LEAVER-HOLD-MAIL-1: too many disables in one run = a hold of named people (only where the hold was recorded; else the words below)
     $lv = $null
-    if ("$($Decision.tripped)" -eq 'mass-disable' -and "$Scope" -match '^(Admins|AdminOffboarding)\b' -and (Get-Command Send-PimLeaverHoldMail -ErrorAction SilentlyContinue)) {
-        $lv = Send-PimLeaverHoldMail -Limit ([int]$(if ($Decision.PSObject.Properties['maxCount']) { $Decision.maxCount } else { 0 })) `
+    if ("$($Decision.tripped)" -eq 'mass-disable' -and "$Scope" -match '^(Admins|AdminOffboarding|HybridAd)\b' -and (Get-Command Send-PimLeaverHoldMail -ErrorAction SilentlyContinue)) {
+        $lv = Send-PimLeaverHoldMail -Own:("$Scope" -match '^HybridAd\b') -Limit ([int]$(if ($Decision.PSObject.Properties['maxCount']) { $Decision.maxCount } else { 0 })) `
                 -Reasons $(if ($Decision.PSObject.Properties['people']) { $Decision.people } else { $null })
     }
     $r = if ($lv -and $lv.handled) { [pscustomobject]@{ status = $lv.status; sent = [int]$lv.sent; recipients = @(); failures = @(); detail = '' } } else { Send-PimSafetyAlert -SwallowScope 'disable-abort-alert-mail' `
-            -Title ("account-disable circuit breaker tripped -- {0} [{1}]" -f $Scope, $Decision.tripped) -Detail $(if ($strictD.text) { "$msg $($strictD.text)" } else { $msg }) `
+            -Title $(if ($Waits) { 'accounts in the own directory wait for a SuperAdmin' } else { "account-disable circuit breaker tripped -- {0} [{1}]" -f $Scope, $Decision.tripped }) -Detail $(if ($strictD.text) { "$msg $($strictD.text)" } else { $msg }) `
             -Who 'Customer' -Status 'Held back' `
-            -Problem ("Disabling accounts in '{0}' was held back by a safety check: no account was disabled" -f $Scope) `
-            -Todo 'Open Jobs > Engine logs & errors and check why so many accounts would be disabled before the next run' }
+            -Problem $(if ($Waits) { "$(if ($many -eq 1) { 'One account waits' } else { "$many accounts wait" }) for a SuperAdmin and $(if ($many -eq 1) { 'is' } else { 'are' }) still on in Active Directory" } else { "Disabling accounts in '{0}' was held back by a safety check: no account was disabled" -f $Scope }) `
+            -Todo $(if ($Waits) { 'Check the names on Operations > Guards and release the list there' } elseif ($many -eq 1) { 'Open Jobs > Engine logs & errors and check why this account would be disabled before the next run' } else { "Open Jobs > Engine logs & errors and check why $(if ($many) { "these $many" } else { 'the' }) accounts would be disabled before the next run" }) }
     # GUARD-1: state + audit 'guard.event.trip' + telemetry (the mail above IS this guard's mail)
     if (Get-Command Invoke-PimGuardTrip -ErrorAction SilentlyContinue) {
         $dm = @{}; foreach ($k in 'toDisable', 'scanned') { if ($Decision.PSObject.Properties[$k]) { $dm[$k] = $Decision.$k } }
         [void](Invoke-PimGuardTrip -GuardId 'engine.disable-guard' -Outcome halted -Area $Scope -Job 'engine' -CallerMailed `
-            -Title ("account-disable stopped in {0} [{1}]" -f $Scope, $Decision.tripped) -Detail $msg -ActionText 'Open Jobs > Engine logs & errors; the run disabled nothing.' `
+            -Title $(if ($Waits) { "accounts wait for a SuperAdmin in {0}" -f $Scope } else { "account-disable stopped in {0} [{1}]" -f $Scope, $Decision.tripped }) -Detail $msg -ActionText $(if ($Waits) { 'Check the names on Operations > Guards and release the list there.' } else { 'Open Jobs > Engine logs & errors; the run disabled nothing.' }) `
             -Measured $dm -HeldCount ([int]$(if ($Decision.PSObject.Properties['toDisable']) { $Decision.toDisable } else { 0 })))
     }
     if ($PassThru) { return $r }

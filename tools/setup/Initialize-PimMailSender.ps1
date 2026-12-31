@@ -475,7 +475,7 @@ try {
 $GH = @{ Authorization = "Bearer $graphTok"; 'Content-Type' = 'application/json; charset=utf-8' }
 function Gr {
     param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, [object]$Body)
-    $u = if ($Path -like 'http*') { $Path } else { "https://graph.microsoft.com/beta/$Path" }
+    $u = if ($Path -match '^https?://') { Get-PimNextPage -Next $Path -From 'https://graph.microsoft.com' } else { "https://graph.microsoft.com/beta/$Path" }
     $a = @{ Method = $Method; Uri = $u; Headers = $GH }
     # MAIL-UTF8-1: the JSON body goes out as UTF-8 bytes (charset=utf-8 in $GH)
     if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20)) }

@@ -70,7 +70,7 @@ function ConvertTo-PimSupportModuleMarkNumber {
 # literal fails the suite. The signed procedure [pimsupport].[usp_SupportSqlVersion] answers the INSTALLED one (EXECUTE: the
 # updater's role only). ok = equal; differs = older (or other) objects -> the refresh (SUPPORT-OBJECTS-REFRESH-1); missing = no
 # such procedure (an install before 3.1.93); unknown = not read.
-function Get-PimSupportConsentSqlHash { <# PURE. LITERAL. = Get-PimSupportJitSqlHash of this release. #> return 'be1be757268cff5705204af4409de29bbf506de0821204c3d0c28f4905df07b0' }
+function Get-PimSupportConsentSqlHash { <# PURE. LITERAL. = Get-PimSupportJitSqlHash of this release. #> return 'a80904bd1c67e578a6676e165feaefd50fbdd2415873e7ed14feddc532d5be1d' }
 function Get-PimSupportConsentSqlVersionCall { <# PURE. The ONE read of the version procedure (a literal). #> return 'EXEC [pimsupport].[usp_SupportSqlVersion];' }
 function Get-PimSupportConsentSqlVersion {
     <#

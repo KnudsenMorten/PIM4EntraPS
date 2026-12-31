@@ -464,7 +464,13 @@ function Get-PimPermissionHealth {
     # 🪤 OPTIONAL MUST NOT DRAG THE VERDICT RED. `ok` means "core PIM works" -- a tenant that never
     # bought Intune or Defender is HEALTHY, and saying otherwise trains people to ignore the banner.
     # The optional set is reported separately as "these workloads are off".
-    $ok = ($missingReq.Count -eq 0 -and $azureOk -and $mailOk -and -not $rootReaderMissing -and -not $dirMissing.Count)
+    # RIGHT-NOT-READ-1: a needed right that could not be read is not "in order" and not "missing": it is named as not checked.
+    $unread = @(
+        if (-not $dirChecked) { 'the Entra roles of the engine (' + (@(Get-PimRequiredDirectoryRoles | ForEach-Object { $_.role }) -join ', ') + ')' }
+        if ($RootReaderHeld -isnot [bool]) { 'the Azure role Reader at the tenant root' }
+        if (-not $azureNotNeeded -and -not $azureHeld -and $RootUaaHeld -isnot [bool]) { 'the Azure role User Access Administrator at the tenant root' }
+    )
+    $ok = ($missingReq.Count -eq 0 -and $azureOk -and $mailOk -and -not $rootReaderMissing -and -not $dirMissing.Count -and -not $unread.Count)
     # §97: no Reader at the root = Discovery is blind to Azure. AMBER while no Azure delegation is defined (nothing the
     # engine must apply depends on it), RED once one is (or the count is unknown -- a gap is never hidden by a failed read).
     $rootReaderRed = ($rootReaderMissing -and -not $azureNotNeeded)
@@ -490,6 +496,7 @@ function Get-PimPermissionHealth {
     if ($dirMissing.Count)  { $parts += ('the Entra role ' + (@($dirMissing | ForEach-Object { $_.role }) -join ', ') + ' is missing') }
     if (-not $azureOk)      { $parts += 'no Azure role-management scope' }
     if ($rootReaderMissing) { $parts += 'Discovery cannot see Azure (no Reader at the tenant root)' }
+    if ($unread.Count)      { $parts += "not checked: $($unread -join ', ')" }
     if (-not $mailConfigured) { $parts += 'no mail sender configured' }
     elseif ($mailUnknown)   { $parts += 'mail not verified' }
     elseif (-not $mailOk)   { $parts += 'mail send FAILS' }
@@ -500,6 +507,7 @@ function Get-PimPermissionHealth {
         # §97: the only gap is the root Reader and nothing Azure is delegated -> amber, said as what it is, not BLOCKED.
         # ADMIN-DISABLE-PROTECTED-1 (b): a missing engine directory role is never "Core PIM OK" -- every branch below asks for none
         elseif ($dirMissing.Count) { ("Core functionality is BLOCKED -- " + ($parts -join ', ')) }
+        elseif ($unread.Count -and -not $missingReq.Count -and $azureOk -and -not $rootReaderRed) { 'Not every permission could be checked -- could not be read: ' + ($unread -join ', ') }
         elseif (-not $missingReq.Count -and $azureOk -and $rootReaderMissing -and -not $rootReaderRed -and -not $mailBroken -and -not $mailUnknown) { 'Core PIM OK -- Discovery: Azure not visible (grant Reader at the tenant root)' }
         # Operator 2026-10-04 (internal: "critical Core functionality is BLOCKED -- mail not verified" while every permission
         # was held): a sender that is configured but not yet PROVEN is a warning by design (above), so the headline must not
@@ -517,7 +525,9 @@ function Get-PimPermissionHealth {
     } else {
         # Say "missing permissions" only when a permission IS missing -- a mail-only problem is not a permission gap.
         $d = if ($missingReq.Count -or -not $azureOk -or $rootReaderRed -or $dirMissing.Count) { "$IdentityName is missing REQUIRED permissions, so the engine CANNOT complete work it reports as scheduled." }
+             elseif ($unread.Count) { "Every permission of $IdentityName that could be read is there." }
              else { "$IdentityName holds every required Graph and Azure permission." }
+        if ($unread.Count) { $d += "  Not known: " + ($unread -join ', ') + ". This says nothing about whether it is missing. The engine reads it again by itself; press Verify permissions later to see it." }
         if ($caps.Count)   { $d += "  Blocked: " + ($caps -join '; ') + "." }
         if (-not $azureOk) { $d += "  Azure resource roles cannot be assigned at any scope (needs User Access Administrator, typically at the tenant root management group)." }
         if (-not $mailConfigured) { $d += "  No sender mailbox is configured, so TAP delivery and every notification are dead." }
@@ -551,6 +561,7 @@ function Get-PimPermissionHealth {
     [pscustomobject]@{
         featureOffHeld = @($featureOffHeld)
         ok = $ok; severity = $severity; indeterminate = $false
+        notChecked = @($unread)
         identity = $IdentityName
         missingRequired = @($missingReq | ForEach-Object { & $shape $_ })
         missingOptional = @($missingOpt | ForEach-Object { & $shape $_ })

@@ -23,8 +23,9 @@
 # --- the constants (Invardia confirmed 2026-10-09: page = <base><Script>/ with a trailing slash; index = <base>) -------
 $script:PimScriptDocBaseUrl     = 'https://invardia.com/docs/pim/scripts/'
 $script:PimSupportScriptBaseUrl = 'https://invardia.com/support/pim/'
-# ONE-LINE-INSTALL (owner 2026-11-02): the installer launcher is a file of the public release (a release asset)
-$script:PimInstallReleaseDownloadBase = 'https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/'
+# FOLDER-CHECKED-1 (Invardia 2026-12-29): both editions show Invardia's address for the installer launcher: Community this folder, Pro the
+# support base above. The file of the public GitHub release stays for older printed lines and is shown nowhere
+$script:PimInstallCommunityBaseUrl = 'https://invardia.com/support/pim/community/'
 $script:PimSupportScriptSumsUrl = 'https://invardia.com/support/pim/SHA256SUMS.txt'
 
 # --- the version the banner names (PIM 100.52, owner 2026-10-10: "do you provide the version in all scripts, so i
@@ -133,12 +134,11 @@ function Get-PimScriptDocUrl {
 }
 
 function Get-PimSupportScriptUrl {
-    # PURE. The published standalone copy: <support base><Script>.ps1 -- except the installer launcher, which is a file of
-    # the public GitHub release itself (ONE-LINE-INSTALL, owner 2026-11-02: line 1 downloads it from the release, never
-    # from invardia.com), under a stable name so .../releases/latest/download/<name> always answers.
+    # PURE. The published standalone copy: <support base><Script>.ps1 -- except the installer launcher, whose Community
+    # copy has its own folder there (Pro: Get-PimInstallCommandLines).
     param([Parameter(Mandatory)][string]$Script)
     $name = Get-PimScriptDocName -Script $Script
-    if ($name -eq 'Start-PimManagerInstall') { return "$script:PimInstallReleaseDownloadBase$name.ps1" }
+    if ($name -eq 'Start-PimManagerInstall') { return "$script:PimInstallCommunityBaseUrl$name.ps1" }
     if (Test-HybridWorkerHostScript -Script $name) { return ($script:HybridWorkerHostSupportBaseUrl + $name + '.ps1') }   # HYBRID-WORKER-1: one shared path
     return ($script:PimSupportScriptBaseUrl + $name + '.ps1')
 }
@@ -165,6 +165,14 @@ function Get-PimSupportScriptCommand {
     if (-not $runs.Count) { $runs = @(".\$file") }
     foreach ($r in $runs) { $lines.Add("$r") }
     return $lines.ToArray()
+}
+
+function Get-PimInstallCommandLines {
+    # PURE. FOLDER-CHECKED-1: the two lines that install PIM Manager, for the edition: both from Invardia, each edition its own copy.
+    param([string]$Edition = 'Community')
+    $lines = @(Get-PimSupportScriptCommand -Script 'Start-PimManagerInstall' -Run ".\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'")
+    if ("$Edition" -eq 'Pro') { $lines[0] = $lines[0].Replace($script:PimInstallCommunityBaseUrl, $script:PimSupportScriptBaseUrl) }
+    return $lines
 }
 
 function Get-PimSupportScriptDocLine {

@@ -54,6 +54,10 @@
     NOT in the CSV -- including rows added or edited in the Manager since go-live -- is DELETED.
     Only for a deliberate re-seed. Without it the import adds by key and never deletes.
 
+.PARAMETER ConfirmRemovedRows
+    The yes to a -ReplaceExistingEntityRows that takes away every line of a list, or more lines of one list than the commit limit:
+    the number of lines that would go, as the refusal says it. Without it, or with another number, nothing is written.
+
 .PARAMETER ValidateOnly
     Run the pre-import check and stop. No SQL connection, nothing written. Returns the check result.
 
@@ -98,6 +102,8 @@ param(
     [switch]$SeedSettings = $true,
     # BUG-201: the explicit, NAMED override for re-importing an entity whose store already holds rows (see .PARAMETER).
     [switch]$ReplaceExistingEntityRows,
+    # EVERY-RIGHT-GOES-1: the yes to the number of lines a replace would take away (see .PARAMETER)
+    [int]$ConfirmRemovedRows = -1,
     # Report which files WOULD be imported, and which are ignored, without touching SQL at all.
     # Answering "will this pick up my data?" should not require a database.
     [switch]$ListOnly,
@@ -612,6 +618,30 @@ if ($collisions.Count) {
     }
 }
 
+# EVERY-RIGHT-GOES-1 (Invardia 2026-12-29): a full-set replace that takes away every line of a list, or more of one list than a save
+# on the page may, first says how many and which, for ALL lists together and before anything is written. The yes is that number.
+if ($ReplaceExistingEntityRows) {
+    . (Join-Path $shared 'PIM-ManagerWriteGuards.ps1')
+    $wasSeen = @{}   # SAVE-ONLY-OWN-1: a list that changes after this count is not replaced
+    $goTotal = 0; $goLines = [System.Collections.Generic.List[string]]::new(); $goAsk = $false
+    foreach ($base in $plans.Keys) {
+        $was = @(Read-PimMigrateStoreRows -ConnectionString $ConnectionString -Entity $base)
+        $wasSeen[$base] = @($was | ForEach-Object { $_.row })
+        $new = @{}; foreach ($r in @($plans[$base].rows)) { $k = "$(Get-PimStoreRowKey -Base $base -Row $r)".Trim().ToLowerInvariant(); if ($k) { $new[$k] = $true } }
+        $gone = @($was | Where-Object { -not $new.ContainsKey("$($_.key)".Trim().ToLowerInvariant()) })
+        $goAny = (Get-PimCommitLostRights -Base $base -BeforeRows @($was | ForEach-Object { $_.row }) -AfterRows @($plans[$base].rows))
+        if (-not $gone.Count -and -not $goAny.all) { continue }
+        $n = [Math]::Max($gone.Count, $(if ($goAny.all) { $goAny.count } else { 0 }))
+        $goTotal += $n
+        if ($goAny.all -or -not (Test-PimCommitDeltaGuard -BeforeCount $was.Count -AfterCount @($plans[$base].rows).Count -RemoveCount $gone.Count).allowed) { $goAsk = $true }
+        $goLines.Add(("{0}: {1} of {2} line(s) would go: {3}{4}" -f $base, $n, $was.Count, (@($gone | Select-Object -First 10 | ForEach-Object { $_.key }) -join ', '), $(if ($gone.Count -gt 10) { ', ...' } else { '' })))
+    }
+    if ($goAsk -and $ConfirmRemovedRows -ne $goTotal) {
+        foreach ($l in $goLines) { Write-Host "  [migrate] $l" -ForegroundColor Red }
+        if (-not $WhatIfPreference) { throw ("Migrate-PimToSql: -ReplaceExistingEntityRows would take away {0} line(s) that are in the store now. Nothing was written. {1}. If that is really meant, run it again with -ConfirmRemovedRows {0}." -f $goTotal, ($goLines -join '; ')) }
+    }
+}
+
 # =====================================================================================================
 # REQ-G 3) WRITE: add (and, only with -OnKeyConflict Overwrite, update) BY KEY. Never a delete.
 # =====================================================================================================
@@ -628,7 +658,7 @@ foreach ($base in $plans.Keys) {
         if ($ReplaceExistingEntityRows) {
             if ($p.existing -gt 0) { Write-Host ("  [migrate] {0}: -ReplaceExistingEntityRows -- REPLACING {1} existing row(s); rows not in {2} will be DELETED" -f $base, $p.existing, $p.file) -ForegroundColor Red }
             if ($PSCmdlet.ShouldProcess("$base ($(@($p.rows).Count) rows)", 'REPLACE -> pim.Rows')) {
-                $res = Set-PimSqlEntityRowsTransactional -ConnectionString $ConnectionString -Entity $base -Base $base -Rows @($p.rows)
+                $res = Set-PimSqlEntityRowsTransactional -ConnectionString $ConnectionString -Entity $base -Base $base -Rows @($p.rows) -SeenRows @($wasSeen[$base])
                 Write-Host ("  [migrate] {0}: {1} rows -> SQL (full-set replace, {2} removed)" -f $base, $res.rowCount, $res.removed) -ForegroundColor Green
                 $report.Add([pscustomobject]@{ entity = $base; rows = $res.rowCount; added = $null; updated = $null; unchanged = $null; kept = 0; removed = $res.removed })
             } else {

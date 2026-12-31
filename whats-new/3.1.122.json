@@ -1,0 +1,46 @@
+{
+  "version": "3.1.122",
+  "date": "2026-12-30",
+  "type": "security",
+  "summary": "A right you take back stays away, a person who leaves is finished only when Microsoft shows it, and a failed update is handled more safely.",
+  "new": [
+    {
+      "title": "Taken back stays away",
+      "text": "If your company takes back a right that a managing company shares with you, it stays away. It does not come back with the next package from the managing company."
+    },
+    {
+      "title": "People who leave",
+      "text": "What a person had counts as gone only when Microsoft no longer shows it. Until then PIM Manager asks again, and the Jobs page says what is still open."
+    },
+    {
+      "title": "First password in your own Active Directory",
+      "text": "A new administrator must change the first password at the first sign-in. While the mail with the password can't be sent, the account stays switched off. After three tries the SuperAdmins get a mail."
+    },
+    {
+      "title": "A clearer mail when your yes is needed",
+      "text": "If PIM Manager sees an account in your own Active Directory for the first time and it should be off, it asks for your yes first. The mail names the account and says why it waits and what to do."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A failed update",
+      "text": "If a new version does not work in your installation, the earlier version comes back only when that is safe. If it can't come back, you get a mail the same night, and the next newer version is installed automatically."
+    },
+    {
+      "title": "Groups without the P2 licence",
+      "text": "If PIM Manager can't see who can use a group because the licence is missing, it does not delete the group. An emergency account could depend on it."
+    },
+    {
+      "title": "The server worker",
+      "text": "A new version of the server worker is put in place completely before the old one goes. A folder with a changed or missing file is replaced by the released one."
+    },
+    {
+      "title": "The check of your lines",
+      "text": "The check no longer stops with an error when a line names an unknown administrator and nobody on the list has a sign-in name."
+    },
+    {
+      "title": "Restoring a copy",
+      "text": "A restore no longer ends with an error because of a right that it left out on purpose. It names that right."
+    }
+  ]
+}

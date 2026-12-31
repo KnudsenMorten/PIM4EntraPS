@@ -119,7 +119,10 @@ function Invoke-PimInvardiaManifestPull {
     $__pimPullOff = [bool]($FeatureUpdatesOff -and $__pimPullRun)
     $__pimPullSeam = { param($m, $u, $b, $h)
         if (($__pimPullRun -or $__pimPullOff) -and $b -is [System.Collections.IDictionary]) { $b2 = [ordered]@{}; foreach ($k in $b.Keys) { $b2[$k] = $b[$k] }; if ($__pimPullRun) { $b2['runningVersion'] = $__pimPullRun }; if ($__pimPullOff) { $b2['featureUpdatesOff'] = $true }; $b = $b2 }
-        $a = & $__pimPullInner $m $u $b $h; $__pimPullLast.ans = $a; $a }
+        $a = & $__pimPullInner $m $u $b $h
+        # NO-RELEASE-IN-THE-ANSWER-1: "all well" with nothing readable in it (a cut line, a page of a firewall) is no answer
+        if ([int](Get-PimInvardiaAnswerField $a 'status') -eq 200 -and $null -eq (Get-PimInvardiaAnswerField $a 'body')) { $a = @{ status = 0; body = $null; error = 'the answer had nothing in it that could be read' } }
+        $__pimPullLast.ans = $a; $a }
     $rr = Invoke-PimInvardiaRetry -Retry $Retry -RetryNoAnswer $true -Sleep $Sleep -What 'the manifest pull' -Call {
         $__pimPullLast.ans = $null
         $pp = Invoke-InvardiaManifestPull -Product $script:PimInvardiaProduct -Http $__pimPullSeam -BaseUrl $BaseUrl -InstallKey $InstallKey -LicenceText $LicenceText -Kind $Kind -Ring $Ring -InstallId $InstallId
@@ -602,10 +605,12 @@ function Save-PimInvardiaArchive {
 }
 function Invoke-PimInvardiaArchiveGet {
     <# The real seam: one download to -OutFile, @{ status; error; retryAfter }. A non-2xx is a status, never a throw. #>
-    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$OutFile, [int]$TimeoutSeconds = 300)
+    # -Headers: the install key of an earlier release's own address; it is never sent on to another address (no redirect is followed then)
+    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$OutFile, [int]$TimeoutSeconds = 300, [hashtable]$Headers = @{})
     try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.ServicePointManager]::SecurityProtocol } catch { }
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSeconds -ErrorAction Stop
+        $agMore = @{}; if ($Headers.Count) { $agMore = @{ Headers = $Headers; MaximumRedirection = 0 } }
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSeconds -ErrorAction Stop @agMore
         return @{ status = 200; error = ''; retryAfter = '' }
     } catch {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
@@ -1192,8 +1197,11 @@ function Invoke-PimInvardiaCommunityPull {
     if ($cRun) { $url = "$url`?runningVersion=$([uri]::EscapeDataString($cRun))" }
     if ($FeatureUpdatesOff -and $cRun) { $url = "$url&featureUpdatesOff=true" }   # never without runningVersion (422)
     $rr = Invoke-PimInvardiaRetry -Retry $Retry -RetryNoAnswer $true -Sleep $Sleep -What 'the Community pull' -Call {
-        try { if ($Http) { & $Http $url } else { Invoke-PimInvardiaCommunityHttp -Url $url } }
-        catch { @{ status = 0; body = $null; error = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+        try { $ca = $(if ($Http) { & $Http $url } else { Invoke-PimInvardiaCommunityHttp -Url $url }) }
+        catch { $ca = @{ status = 0; body = $null; error = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+        # NO-RELEASE-IN-THE-ANSWER-1, as for the Pro pull
+        if ([int](Get-PimInvardiaAnswerField $ca 'status') -eq 200 -and $null -eq (Get-PimInvardiaAnswerField $ca 'body')) { $ca = @{ status = 0; body = $null; error = 'the answer had nothing in it that could be read' } }
+        $ca
     }
     $r = $rr.answer; $attempt = $rr.attempts - 1
     $st = [int]$r.status
@@ -1307,6 +1315,7 @@ function Get-PimInvardiaCommunityTarget {
     $v = Test-PimInvardiaManifest -Response $p.body -TrustedKeys $TrustedKeys -Kind 'community' -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Ring $ringN
     if (-not $v.ok) { $res.reason = $v.reason; return $res }
     $res.served = $true; $res.manifestVersion = "$($v.version)"; $res.sequence = $v.sequence; $res.reason = $v.reason
+    $res['signed'] = @($p.body)   # UPDATE-WAY-BACK-1: the answer as it was signed (the update job keeps it)
     # IMAGE-PATCH-FOR-RUNNING-CODE-1 point 4: the ring's version when it may be taken, else a verified image-only patch
     $patch = $null
     if ($pRun) { $ipx = Get-PimInvardiaAnswerField $p.body 'imagePatch'; if ($null -ne $ipx) { $patch = Get-PimInvardiaImagePatchChoice -ImagePatch $ipx -RunningVersion $pRun -AppliedSequence $AppliedSequence -TrustedKeys $TrustedKeys -Kind 'community' -Ring $ringN } }
@@ -1319,6 +1328,7 @@ function Get-PimInvardiaCommunityTarget {
         'ahead'     { $res.ok = $true; $res.ahead = $true; $res.version = $v.version; return $res }
         'patch'     { $v = $sel.v; $res.sequence = $v.sequence; $res.imagePatch = $true; $res.patchOf = $pRun }
     }
+    if ($res.imagePatch) { $res['signed'] += $ipx }
     $res.manifest = $v.manifest   # COMMUNITY-IMAGE-PATCH-1 (b): the verified manifest taken (the ring's or the image patch's) -> the update job's image-only decision (one rule with Pro)
     $res.version = $v.version
     if ("$LastBuiltVersion".Trim() -eq $v.version) { $res.ok = $true; $res.reason = "$($v.reason) -- already built here"; return $res }
@@ -1425,6 +1435,8 @@ function Resolve-PimInvardiaAppliedSequence {
                                     the caller refuses a lower manifest sequence as NEEDS ATTENTION (it cannot tell a ring
                                     move from a replay), and accepts an equal or higher one (that is the old rule anyway)
                'none'               nothing recorded
+               'unread'             something is recorded that is not a number: applied = the highest number there is, so NO release
+                                    passes the replay check anywhere, and the caller stops and says which value it could not read
       🔒 Never guesses a ring for a legacy value: without evidence, a lower sequence still does not pass.
     #>
     # Not named $Env: that is the environment-variable drive, and shadowing it is a trap for the next editor.
@@ -1434,15 +1446,21 @@ function Resolve-PimInvardiaAppliedSequence {
         if ($JobEnv -is [System.Collections.IDictionary]) { if ($JobEnv.Contains($n)) { return "$($JobEnv[$n])".Trim() }; return '' }
         $p = $JobEnv.PSObject.Properties[$n]; if ($p) { return "$($p.Value)".Trim() }; return '' }
     $res = @{ applied = 0; unprovenLegacy = 0; source = 'none'; variable = (Get-PimInvardiaSequenceVariableName -Ring $Ring -Kind $Kind); reason = '' }
+    $unread = { param($n, $had)
+        $res.applied = [int]::MaxValue; $res.source = 'unread'
+        $res.reason = "the number of the last installed release could not be read ($n holds '$had', which is not a number), so nothing is installed. Put the right number in $n on the update job, or ask support"
+        return $res }
     $ringN = -1; [void][int]::TryParse("$Ring".Trim(), [ref]$ringN)
     $x = 0
     if ($res.variable -and [int]::TryParse((& $get $res.variable), [ref]$x) -and $x -ge 0) {
         $res.applied = $x; $res.source = 'ring'; $res.reason = "applied sequence for ring $ringN`: $x ($($res.variable))"; return $res
     }
+    if ($res.variable -and (& $get $res.variable)) { return (& $unread $res.variable (& $get $res.variable)) }
     # The Community channel has its own counter and no legacy single value (it started with the per-ring variables).
     if ($Kind -eq 'community') { $res.reason = "no applied Community sequence recorded for ring $ringN yet"; return $res }
-    $legacy = 0
-    if (-not ([int]::TryParse((& $get 'PIM_UPDATE_INVARDIA_SEQ'), [ref]$legacy) -and $legacy -gt 0)) { $res.reason = "no applied sequence recorded for ring $ringN yet"; return $res }
+    $legacy = 0; $had = & $get 'PIM_UPDATE_INVARDIA_SEQ'
+    if ($had -and -not ([int]::TryParse($had, [ref]$legacy) -and $legacy -ge 0)) { return (& $unread 'PIM_UPDATE_INVARDIA_SEQ' $had) }
+    if ($legacy -le 0) { $res.reason = "no applied sequence recorded for ring $ringN yet"; return $res }
     $lr = -1
     if ([int]::TryParse((& $get 'PIM_UPDATE_INVARDIA_SEQ_RING'), [ref]$lr)) {
         if ($lr -eq $ringN) { $res.applied = $legacy; $res.source = 'legacy-same-ring'; $res.reason = "applied sequence $legacy (PIM_UPDATE_INVARDIA_SEQ, recorded for ring $lr)"; return $res }
@@ -1578,6 +1596,7 @@ function Get-PimInvardiaUpdateTarget {
     $v = Test-PimInvardiaManifest -Response $p.body -TrustedKeys $TrustedKeys -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Ring $ringN
     if (-not $v.ok) { $res.reason = $v.reason; return $res }
     $res.served = $true; $res.manifestVersion = "$($v.version)"
+    $res['signed'] = @($p.body)   # UPDATE-WAY-BACK-1: the answer as it was signed (the update job keeps it)
     $res.manifest = $v.manifest   # COMMUNITY-IMAGE-PATCH-1 (b): the verified manifest -> the update job's image-only decision
     if ($v.manifest -and $v.manifest.PSObject.Properties['wave'] -and "$($v.manifest.wave)".Trim()) { $res.wave = "$($v.manifest.wave)".Trim() }
     if ($UnprovenLegacySequence -gt 0 -and $v.sequence -lt $UnprovenLegacySequence) {
@@ -1607,6 +1626,7 @@ function Get-PimInvardiaUpdateTarget {
         'ahead'     { $res.ok = $true; $res.ahead = $true; $res.version = $v.version; return $res }
         'patch'     { $v = $sel.v; $res.sequence = $v.sequence; $res.imagePatch = $true; $res.patchOf = $pRun }
     }
+    if ($res.imagePatch) { $res['signed'] += $ipx }
     $res.manifest = $v.manifest   # the verified manifest TAKEN (the ring's or the image patch's) -> the update job's image-only decision
     $res.version = $v.version
     if ("$LastBuiltVersion".Trim() -eq $v.version) { $res.ok = $true; $res.reason = "$($v.reason) -- already built here"; return $res }
@@ -1621,4 +1641,137 @@ function Get-PimInvardiaUpdateTarget {
         $res.ok = $true; $res.contextPath = $ctx
         return $res
     } finally { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
+}
+
+# ---- UPDATE-WAY-BACK-1 (decided by Invardia 2026-12-29): the way back to the version before, also when its image is gone --------------
+# Invardia names only the newest release of a ring, so each answer is KEPT as it was signed. When a version stops working later, the
+# version before it is fetched again from its own address and proven as always: signature, size, SHA-256, the version inside.
+# A version Invardia took back (a signed manifest with "rollback": true names a lower one) is never the way back; what cannot be read
+# is not a way back either.
+function Get-PimSignedReleasesKeptSetting { <# PURE. LITERAL. { lost; releases: [ { kind; ring; manifestB64; signature; keyId } ] } #> return 'SignedReleasesKept' }
+
+function Get-PimSignedReleaseKept {
+    <# PURE (given the trusted keys). The kept answers, each one proven again -> @{ read; lost; why; entries = @{ kind; ring; rollback; verified; raw } }.
+       missing = nothing is stored at all (a new installation, or somebody deleted it). read $false = the list, or one of its answers, cannot be trusted any more. lost = that has happened before. #>
+    param([AllowNull()][object]$Stored, [object[]]$TrustedKeys = $script:PimInvardiaUpdateTrustedKeys)
+    $r = @{ read = $true; lost = $false; missing = (-not $Stored -or ($Stored -is [string] -and -not $Stored.Trim())); why = ''; entries = @() }
+    $o = $Stored
+    foreach ($n in 1, 2) { if ($o -is [string]) { if (-not $o.Trim()) { return $r }; try { $o = $o | ConvertFrom-Json -ErrorAction Stop } catch { $o = $null } } }
+    if ($null -eq $Stored) { return $r }
+    if ($o -isnot [System.Management.Automation.PSCustomObject] -or -not $o.PSObject.Properties['releases']) {
+        $r.read = $false; $r.why = 'the list of versions this installation got from Invardia could not be read'; return $r
+    }
+    $r.lost = [bool]($o.PSObject.Properties['lost'] -and $o.lost)
+    foreach ($e in @($o.releases)) {
+        if ($null -eq $e) { continue }
+        $rn = -1; $v = $null
+        if ("$($e.kind)" -cin 'code', 'community' -and [int]::TryParse("$($e.ring)", [ref]$rn) -and $rn -in 0..3) {
+            try { $v = Test-PimInvardiaManifest -Response @{ manifestB64 = "$($e.manifestB64)"; signature = "$($e.signature)"; keyId = "$($e.keyId)"; downloadUrl = $script:PimInvardiaDefaultBase } -TrustedKeys $TrustedKeys -Kind "$($e.kind)" -Ring $rn } catch { $v = $null }
+        }
+        if (-not $v -or -not $v.ok) { $r.read = $false; $r.why = 'one of the versions this installation got from Invardia no longer carries a good signature'; continue }
+        $rb = $v.manifest.PSObject.Properties['rollback']
+        $r.entries += @{ kind = "$($e.kind)"; ring = $rn; rollback = [bool]($rb -and $rb.Value -is [bool] -and $rb.Value); verified = $v
+            raw = [ordered]@{ kind = "$($e.kind)"; ring = $rn; manifestB64 = "$($e.manifestB64)"; signature = "$($e.signature)"; keyId = "$($e.keyId)" } }
+    }
+    return $r
+}
+
+function Add-PimSignedReleaseKept {
+    <# PURE (given the trusted keys). The kept list with -Signed (answers of Invardia) in it -> the JSON to store, '' = nothing new. The newest
+       eight stay, and the newest eight that took a version back. What can no longer be trusted goes, and that is remembered (lost). #>
+    param([AllowNull()][object]$Stored, [AllowEmptyCollection()][object[]]$Signed = @(), [Parameter(Mandatory)][ValidateSet('code', 'community')][string]$Kind, [Parameter(Mandatory)][int]$Ring,
+          [object[]]$TrustedKeys = $script:PimInvardiaUpdateTrustedKeys)
+    $was = Get-PimSignedReleaseKept -Stored $Stored -TrustedKeys $TrustedKeys
+    $all = @($was.entries); $new = $false
+    foreach ($s in @($Signed)) {
+        if ($null -eq $s) { continue }
+        $one = [ordered]@{ kind = $Kind; ring = $Ring; manifestB64 = "$(Get-PimInvardiaAnswerField $s 'manifestB64')"; signature = "$(Get-PimInvardiaAnswerField $s 'signature')"; keyId = "$(Get-PimInvardiaAnswerField $s 'keyId')" }
+        $n = Get-PimSignedReleaseKept -Stored (ConvertTo-Json -InputObject @{ releases = @($one) } -Depth 4 -Compress) -TrustedKeys $TrustedKeys
+        if (-not $n.read -or -not $n.entries.Count) { continue }
+        $x = $n.entries[0]
+        if (@($all | Where-Object { $_.kind -ceq $x.kind -and $_.ring -eq $x.ring -and $_.verified.sequence -eq $x.verified.sequence -and $_.verified.version -ceq $x.verified.version }).Count) { continue }
+        $all = @($x) + $all; $new = $true
+    }
+    if (-not $new -and $was.read) { return '' }
+    $order = @($all | Sort-Object { $_.verified.sequence } -Descending)
+    $keep = @(@($order | Where-Object { -not $_.rollback } | Select-Object -First 8) + @($order | Where-Object { $_.rollback } | Select-Object -First 8))
+    return (ConvertTo-Json -InputObject ([ordered]@{ lost = [bool]($was.lost -or -not $was.read); releases = @($keep | ForEach-Object { $_.raw }) }) -Depth 4 -Compress)
+}
+
+function Get-PimUpdateWayBackDecision {
+    <# PURE (given the trusted keys). May this installation go back to -Version, which it ran before? -> @{ ok; takenBack; verified; why }.
+       verified = its own signed release, kept here ($null = not kept: it can only be put back while its image is still there).
+       Nothing kept at all = no: a deleted list must not make a version good that Invardia took back.
+       -Leaving: the version that WORKED here and does not any more. PIM Manager never goes back past a security release: not when that version, or one between
+       the two, is one, and not when that is not known. Not given = the update itself failed, so that version was never in use.
+       securityFloor (signed, in the release that is left) = the newest security release at or below it: never back below it. Not in it (a release of before that
+       field) = every version between the two has to be kept here; one that is not is "not known". Over a change of series (3.1.x to 3.2.0) that can never be told: nothing
+       here says which number was the last one of the earlier series. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Version, [AllowNull()][object]$Stored, [Parameter(Mandatory)][ValidateSet('code', 'community')][string]$Kind, [Parameter(Mandatory)][int]$Ring,
+          [AllowEmptyString()][string]$Leaving = '', [object[]]$TrustedKeys = $script:PimInvardiaUpdateTrustedKeys)
+    $r = @{ ok = $false; takenBack = $false; verified = $null; why = '' }
+    $to = "$Version".Trim()
+    if ($to -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $r.why = 'which version ran before is not known'; return $r }
+    $k = Get-PimSignedReleaseKept -Stored $Stored -TrustedKeys $TrustedKeys
+    if (-not $k.read) { $r.why = "whether Invardia took version $to back is not known: $($k.why)"; return $r }
+    if ($k.missing) { $r.why = "whether Invardia took version $to back is not known: nothing is kept here about the versions Invardia gave"; return $r }
+    $own = @($k.entries | Where-Object { $_.kind -ceq $Kind -and $_.ring -eq $Ring -and -not $_.rollback -and $_.verified.version -ceq $to } | Sort-Object { $_.verified.sequence }) | Select-Object -Last 1
+    if (-not $own) { $own = @($k.entries | Where-Object { $_.kind -ceq $Kind -and $_.ring -eq $Ring -and $_.verified.version -ceq $to } | Sort-Object { $_.verified.sequence }) | Select-Object -Last 1 }
+    # taken back: a signed rollback to a lower version, unless Invardia released this version again after it (a higher sequence, same ring)
+    $gone = @($k.entries | Where-Object { $_.rollback -and (Compare-PimReleaseVersion $_.verified.version $to) -lt 0 -and
+            -not ($own -and $_.kind -ceq $Kind -and $_.ring -eq $Ring -and $own.verified.sequence -gt $_.verified.sequence) }) | Select-Object -First 1
+    if ($gone) { $r.takenBack = $true; $r.why = "Invardia took version $to back"; return $r }
+    if (-not $own -and $k.lost) { $r.why = "whether Invardia took version $to back is not known: what was kept about it could not be read"; return $r }
+    if ("$Leaving".Trim()) {
+        # x.y.z only: a fourth number is a newer Microsoft image under the same code, and going back keeps the newest of those
+        $from = $(if ("$Leaving" -match '^\s*v?(\d+\.\d+\.\d+)') { $Matches[1] } else { '' })
+        $code = @($k.entries | Where-Object { "$($_.verified.version)" -match '^\d+\.\d+\.\d+$' })
+        $safe = @($code | Where-Object { $from -and (Compare-PimReleaseVersion $_.verified.version $to) -gt 0 -and (Compare-PimReleaseVersion $_.verified.version $from) -le 0 -and "$($_.verified.manifest.lane)".Trim() -ieq 'security' }) | Select-Object -First 1
+        if ($safe) { $r.why = "version $($safe.verified.version) is a security release, and PIM Manager never goes back past one"; return $r }
+        $left = @($code | Where-Object { $_.verified.version -ceq $from })
+        if (-not $left.Count) { $r.why = "whether version $Leaving is a security release is not known, and PIM Manager never goes back past one"; return $r }
+        $floors = @($left | ForEach-Object { $_.verified.manifest.PSObject.Properties['securityFloor'] } | Where-Object { $_ })
+        foreach ($f in $floors) {
+            if ($f.Value -isnot [string] -or $f.Value -cnotmatch '\A\d+\.\d+\.\d+\z' -or (Compare-PimReleaseVersion $f.Value $from) -gt 0) { $r.why = "which security release is the newest one up to version $from is not known, and PIM Manager never goes back past one"; return $r }
+            if ((Compare-PimReleaseVersion $f.Value $to) -gt 0) { $r.why = "version $($f.Value) is a security release, and PIM Manager never goes back past one"; return $r }
+        }
+        if (-not $floors.Count) {
+            # step by step from the one to the other, always the next number
+            $at = [version](($to -split '\.')[0..2] -join '.'); $end = [version]$from; $have = @($code | ForEach-Object { "$($_.verified.version)" })
+            while ($at -lt $end) {
+                $next = @([version]::new($at.Major, $at.Minor, $at.Build + 1)) | Where-Object { $_ -le $end -and $have -ccontains "$_" } | Select-Object -First 1
+                if (-not $next) { $r.why = "between version $to and version $from there is a release this installation never got, whether it is a security release is not known, and PIM Manager never goes back past one"; return $r }
+                $at = $next
+            }
+        }
+    }
+    if ($own) { $r.verified = $own.verified }
+    $r.ok = $true
+    return $r
+}
+
+function Get-PimUpdateWayBackSource {
+    <# Fetch an earlier release again from where it came the first time and prove it: -Verified = Get-PimUpdateWayBackDecision's. Community: the address in
+       the signed manifest; Pro: Invardia's address of that version, with the install key. -> @{ ok; contextPath; reason }. Never throws. #>
+    param([Parameter(Mandatory)][hashtable]$Verified, [Parameter(Mandatory)][ValidateSet('code', 'community')][string]$Kind, [AllowEmptyString()][string]$BaseUrl = '', [AllowEmptyString()][string]$InstallKey = '',
+          [AllowEmptyString()][AllowNull()][string]$InstallId = '', [string]$WorkDir = ([IO.Path]::GetTempPath()), [bool]$Retry = $true, [scriptblock]$Sleep, [scriptblock]$Get)
+    $r = @{ ok = $false; contextPath = ''; reason = '' }; $ver = "$($Verified.version)"
+    $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim().TrimEnd('/') } else { $script:PimInvardiaDefaultBase }
+    $url = "$base/api/updates/$($script:PimInvardiaProduct)/code/$ver/archive"; $hd = @{}
+    if ($Kind -eq 'code') {
+        if (-not "$InstallKey".Trim()) { $r.reason = 'this installation has no install key'; return $r }
+        $hd['X-Invardia-Install-Key'] = "$InstallKey".Trim(); if ("$InstallId".Trim()) { $hd['X-Invardia-Install-Id'] = "$InstallId".Trim() }
+    } elseif ($Verified.manifest.PSObject.Properties['url'] -and "$($Verified.manifest.url)".Trim()) { $url = "$($Verified.manifest.url)".Trim() }
+    if ($url -notmatch '^(?i)https://') { $r.reason = 'its address is not https'; return $r }
+    $zip = Join-Path $WorkDir "$($script:PimInvardiaProduct)-back-$ver.zip"; $ctx = Join-Path $WorkDir "pim-src-$ver.tar.gz"
+    if (-not $Get) { $Get = { param($Url, $OutFile, $TimeoutSeconds) Invoke-PimInvardiaArchiveGet -Url $Url -OutFile $OutFile -TimeoutSeconds $TimeoutSeconds -Headers $hd } }
+    try {
+        $d = Save-PimInvardiaArchive -Url $url -OutFile $zip -ExpectedSha256 "$($Verified.sha256)" -ExpectedSize ([int64]$Verified.size) -Retry $Retry -Sleep $Sleep -Get $Get
+        if (-not $d.ok) { $r.reason = "$($d.reason)"; return $r }
+        $c = if ($Kind -eq 'code') { ConvertTo-PimBuildContextFromZip -ZipPath $zip -OutFile $ctx -Version $ver } else { ConvertTo-PimBuildContextFromCommunityZip -ZipPath $zip -OutFile $ctx -Version $ver }
+        if (-not $c.ok) { $r.reason = "$($c.reason)"; return $r }
+        $r.ok = $true; $r.contextPath = $ctx
+    } catch { $r.reason = (("$($_.Exception.Message)") -split "`n")[0] }
+    finally { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
+    return $r
 }

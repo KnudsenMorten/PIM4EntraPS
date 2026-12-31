@@ -196,6 +196,10 @@ if (-not $r.changed) {
     $result.ok = $true; $result.reason = 'the stored list already matches -- nothing written'
     Write-ResultFile; Write-Host "RESULT: OK -- $($result.reason)" -ForegroundColor Green; exit 0
 }
+# EMERGENCY-LIST-NAME-1: this route works without Microsoft. What PIM Manager does not know is said, never taken as fine.
+$known = @(); try { . (Join-Path $sol 'engine\_shared\PIM-DirectoryPrincipals.ps1'); $known = @(Get-PimDirectoryUserIds -ConnectionString $cs -Upns @($r.added) -Ids @($r.added) | ForEach-Object { $_.upn; $_.id }) } catch { $known = @() }
+$unchecked = @(@($r.added) | Where-Object { $known -notcontains "$_".ToLowerInvariant() }); $result['notChecked'] = $unchecked
+if ($unchecked.Count) { Note "NOT CHECKED at Microsoft: $($unchecked -join ', '). Check the spelling. The next run looks, and Home and a mail say so when a name is not found." 'Yellow' }
 $result.ok = $true
 $result.reason = "stored and read back: $(@($r.accounts).Count) account(s); audited as '$actor' (ActorSource setup)"
 Write-ResultFile

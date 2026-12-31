@@ -1,0 +1,50 @@
+{
+  "version": "3.1.121",
+  "date": "2026-12-29",
+  "type": "feature",
+  "summary": "A clean-up removes only access that PIM Manager gave itself, people who leave are handled more completely, and the page says when something was not done.",
+  "new": [
+    {
+      "title": "A clean-up removes only what PIM Manager gave",
+      "text": "A clean-up removes only access that PIM Manager gave itself. What somebody else gave stays, and the page names it. A line that says Remove, and a person who left, still lose the access that the line names."
+    },
+    {
+      "title": "People who leave",
+      "text": "A person who leaves now also loses direct roles and group ownership that a line names. At the first run after this update that also happens for people who left earlier. The Jobs page names them."
+    },
+    {
+      "title": "End dates are announced",
+      "text": "An end date without a time counts until the end of that day in your time zone. Before access ends because of a date, the page names it at least 24 hours ahead."
+    },
+    {
+      "title": "Emergency accounts are checked",
+      "text": "If a name on the list of emergency accounts is not found in Entra ID, Home says so and you get one mail. An emergency override always ends and puts back every group."
+    },
+    {
+      "title": "Groups and administrators with the same name",
+      "text": "An existing group with the name of a definition is used only if the highest administrators could have made it; others wait for your yes. If two administrators share a user name, Home says which name to change."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Done means done",
+      "text": "A removal, a large save and an update are shown as done only when PIM Manager has seen the result. Until then the page says what is still open."
+    },
+    {
+      "title": "Who may change whom",
+      "text": "An administrator can no longer change, or get a pass for, a person with more access than they have themselves. Mail settings are for a SuperAdmin."
+    },
+    {
+      "title": "Nothing newer is overwritten",
+      "text": "If two people change the same line, the second is told. Before an older copy is put back, the page names the newer lines that would go and asks for your yes."
+    },
+    {
+      "title": "Alerts find somebody",
+      "text": "Alerts go to the SuperAdmins when nobody else is set, each person gets a mail once, and a mail that could not be sent is sent later."
+    },
+    {
+      "title": "Updating or installing by hand",
+      "text": "A start or update file that you saved before this version stops once and names the command that goes on. An installation asks Invardia for the signed version before it changes anything."
+    }
+  ]
+}

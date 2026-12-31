@@ -526,7 +526,7 @@ function Get-PimAccessPackageGroupDoubt {
       The doubt about ONE resolved group of a package, or '' when there is none. Read-only (never pins, never holds):
         * the name is in the run's duplicate / adopt-held register: a group PIM did not create carries it;
         * the adopted-group record (GroupObjectPins) is readable and does not pin this name to this id: PIM cannot prove it created it.
-      No store, or the one-time pin migration still running = no record to judge by: no doubt from it (the engine's own rule).
+      Not in the record = the same rule as in the engine (Get-PimGroupUseReason). No store = nothing to judge by: no doubt from it.
     #>
     param([string]$Name, [string]$Id)
     $k = "$Name".Trim().ToLowerInvariant()
@@ -536,10 +536,12 @@ function Get-PimAccessPackageGroupDoubt {
     }
     if ($k -and "$Id".Trim() -and (Get-Command Get-PimGroupPinState -ErrorAction SilentlyContinue)) {
         $st = $null; try { $st = Get-PimGroupPinState } catch { return "the record of the groups PIM Manager created could not be read ($($_.Exception.Message))" }
-        if ($st -and $st.available -and -not $st.migrating) {
+        if ($st -and $st.available) {
             $pin = "$($st.pins[$k])"
+            if ($pin -ieq "$Id".Trim()) { return '' }
+            try { if (Get-PimGroupUseReason -Name $Name -Id $Id -PinnedId $pin) { return '' } } catch { return "the record of the groups PIM Manager created could not be read ($($_.Exception.Message))" }
             if (-not $pin) { return "PIM Manager has no record that it created the group '$Name' -- a group of that name is not used for a package" }
-            if ($pin -ine "$Id".Trim()) { return "the group '$Name' in Entra ID is not the one PIM Manager created for this package" }
+            return "the group '$Name' in Entra ID is not the one PIM Manager created for this package"
         }
     }
     return ''
@@ -1482,9 +1484,11 @@ function Invoke-PimAccessPackageRemove {
     $full = Invoke-PimGraph -Path "$em/accessPackages/$($l.Id)?`$expand=assignmentPolicies"
     foreach ($p in @($full.assignmentPolicies)) { if ($null -ne $p -and "$($p.id)".Trim()) { Invoke-PimGraph -Method DELETE -Path "$em/assignmentPolicies/$($p.id)" | Out-Null } }
     Invoke-PimGraph -Method DELETE -Path "$em/accessPackages/$($l.Id)" | Out-Null
-    $still = $null
-    try { $still = Invoke-PimGraph -Path "$em/accessPackages/$($l.Id)" } catch { if (-not (Test-PimNotFoundAnswer -Message "$($_.Exception.Message)")) { throw } }
-    if ($still -and "$($still.id)".Trim()) { throw "AccessPackages: $what is still there after its delete" }
+    # GONE-IS-NOT-GUESSED-1: only a 404 is gone; without an answer the record keeps the package and the next run looks again
+    $still = $true; $unread = ''
+    try { $unread = Get-PimRestObjectFault -Answer (Invoke-PimGraph -Path "$em/accessPackages/$($l.Id)") } catch { if (-not (Test-PimNotFoundAnswer -Message "$($_.Exception.Message)")) { throw }; $still = $false }
+    if ($unread) { throw "AccessPackages: it could not be read whether $what is still there after its delete ($unread). It stays on the list and is looked at again at the next run" }
+    if ($still) { throw "AccessPackages: $what is still there after its delete" }
     $state = Get-PimAccessPackageBindingRecord
     if (-not $state.ok) { throw "AccessPackages: the binding record could not be read: $($state.error)" }
     [void](Remove-PimAccessPackageBindingEntry -Record $state.record -PackageId "$($l.Id)" -Reason 'the package was retired')
@@ -1496,7 +1500,7 @@ function Invoke-PimAccessPackageRemove {
 function Remove-PimAccessPackageAssignmentsOfPrincipal {
     <#
       Offboarding: a person's package assignment would bring their access back, so it ends with the rest, audited. Only this install's packages; none recorded = no call.
-      An unreadable record is an error of the offboarding step, never silence. Returns @{ ended; errors }.
+      An unreadable record is an error of the offboarding step, never silence. Returns @{ ended; errors; asked }: asked = what Microsoft said yes to, looked at again by a later run (GONE-WHEN-SEEN-GONE-1).
     #>
     # -OnlyIds / -OnlyPackages: only these assignments, or the assignments of these packages (what an earlier try left open).
     param([Parameter(Mandatory)][string]$PrincipalId, [string[]]$OnlyIds = @(), [string[]]$OnlyPackages = @())
@@ -1505,7 +1509,7 @@ function Remove-PimAccessPackageAssignmentsOfPrincipal {
     if (-not $state.ok) { return [pscustomobject]@{ ended = 0; errors = @("the access package record could not be read: $($state.error)") } }
     if (-not $state.record.packages.Count) { return [pscustomobject]@{ ended = 0; errors = @() } }
     $em = Get-PimEntitlementManagementPath   # v1.0 until the access-package beta range (the release after 3.1.99), reason: beta serves the older access-package API (GRAPH-BETA-1, Invardia 2026-12-18)
-    $ended = 0; $errors = New-Object System.Collections.Generic.List[string]
+    $ended = 0; $errors = New-Object System.Collections.Generic.List[string]; $asked = [System.Collections.Generic.List[object]]::new()
     foreach ($k in @($state.record.packages.Keys)) {
         $p = $state.record.packages[$k]
         try {
@@ -1514,7 +1518,7 @@ function Remove-PimAccessPackageAssignmentsOfPrincipal {
                 $item = [pscustomobject]@{ key = ("assignment|{0}|{1}" -f $p.name, $a.id).ToLowerInvariant(); live = [pscustomobject]@{ apKind = 'assignment'; AssignmentId = "$($a.id)"; PackageId = "$($p.id)"; PackageName = "$($p.name)"; principalId = $PrincipalId } }
                 try {
                     Invoke-PimGraph -Method POST -Path "$em/assignmentRequests" -Body ([ordered]@{ requestType = 'adminRemove'; assignment = [ordered]@{ id = "$($a.id)" } }) | Out-Null
-                    $ended++
+                    $ended++; $asked.Add(@{ kind = 'package'; groupId = "$($p.id)"; scheduleId = "$($a.id)"; name = "the access package $($p.name)"; since = [datetime]::UtcNow })
                     if (Get-Command Write-PimEngineChangeAudit -ErrorAction SilentlyContinue) { Write-PimEngineChangeAudit -Scope 'AccessPackages' -Entity (Get-PimAccessPackageEntityName) -Op 'Remove' -Item $item -Result 'ok' }
                 } catch {
                     $errors.Add("end assignment $($a.id) of package '$($p.name)': $($_.Exception.Message)")
@@ -1523,7 +1527,7 @@ function Remove-PimAccessPackageAssignmentsOfPrincipal {
             }
         } catch { $errors.Add("read assignments of package '$($p.name)': $($_.Exception.Message)") }
     }
-    return [pscustomobject]@{ ended = $ended; errors = $errors.ToArray() }
+    return [pscustomobject]@{ ended = $ended; errors = $errors.ToArray(); asked = $asked.ToArray() }
 }
 
 function New-PimAccessPackagesProvider {

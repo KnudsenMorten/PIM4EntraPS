@@ -20,10 +20,15 @@ function Test-PimGraphRowLive {
     # retired definition (Lifecycle=Retire...) and a removed assignment (Action=Remove) are history, not access.
     param([AllowNull()][object]$Row)
     if ($null -eq $Row) { return $false }
-    $f = { param($n) if ($Row -is [System.Collections.IDictionary]) { "$($Row[$n])".Trim() } elseif ($Row.PSObject.Properties[$n]) { "$($Row.$n)".Trim() } else { '' } }
-    if ((& $f 'AccountStatus') -ieq 'Deleted') { return $false }
-    if ((& $f 'Lifecycle') -match '(?i)^retire') { return $false }
-    if ((& $f 'Action') -ieq 'Remove') { return $false }
+    # asked twice for every line of a large company: no script block for each field (PAGE-NEVER-WAITS-1)
+    if ($Row -is [System.Collections.IDictionary]) { $status = $Row['AccountStatus']; $life = $Row['Lifecycle']; $action = $Row['Action'] }
+    else {
+        $p = $Row.PSObject.Properties
+        $status = $(if ($p['AccountStatus']) { $p['AccountStatus'].Value }); $life = $(if ($p['Lifecycle']) { $p['Lifecycle'].Value }); $action = $(if ($p['Action']) { $p['Action'].Value })
+    }
+    if ("$status".Trim() -ieq 'Deleted') { return $false }
+    if ("$life".Trim() -match '(?i)^retire') { return $false }
+    if ("$action".Trim() -ieq 'Remove') { return $false }
     return $true
 }
 

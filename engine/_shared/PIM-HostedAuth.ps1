@@ -87,6 +87,22 @@ function Get-PimJwtParts {
     }
 }
 
+function Test-PimJwksAskAgain {
+    # PURE. KEYS-CHANGED-1, for the page and for the request portal. Is a token signed with a key that is not in the set we have (-Jwks)? Microsoft can
+    # change its keys at any moment, so they are then asked for at once, not only after the hour. At most once a minute (-Asked = when it was done
+    # before), also when that try failed or gave nothing new: many false sign-ins can't make us ask all the time. The name of the key is read from the
+    # token as it is; whether the token is good is decided afterwards, as always. -Token: a token, or a whole Authorization header.
+    param([AllowEmptyCollection()][AllowEmptyString()][string[]]$Token = @(), [Parameter(Mandatory)][datetime]$Now, [AllowNull()][object]$Jwks, [AllowNull()][AllowEmptyCollection()][object[]]$Asked = @())
+    $last = @($Asked | Where-Object { $_ } | Sort-Object)[-1]
+    if ($last -and $Now -lt $last.AddSeconds(60)) { return $false }
+    $known = @($Jwks.keys | ForEach-Object { "$($_.kid)" })
+    foreach ($t in $Token) {
+        $parts = Get-PimJwtParts -Token ("$t" -replace '^\s*Bearer\s+', '')
+        if ($parts -and "$($parts.header.kid)".Trim() -and "$($parts.header.kid)" -cnotin $known) { return $true }
+    }
+    return $false
+}
+
 function Get-PimJwtAppOnlyReason {
     <#
       PURE. SEC-89: is this (already parsed) token an APPLICATION's token rather than a person's? Every path that

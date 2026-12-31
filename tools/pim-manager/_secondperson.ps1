@@ -146,13 +146,17 @@ function Send-PimManagerSuperAdminNotice {
       queues ONE request and the engine sends it. NEVER throws: the change stands, and the answer says who was told.
       Returns { told; recipients; without; queueId; note } -- note = the sentence the page shows.
     #>
-    param([Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][string]$Detail, [string]$Headline = '', [string]$Tab = 'settings')
+    param([Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][string]$Detail, [string]$Headline = '', [string]$Tab = 'settings', [string]$Except = '',   # -Except: the one who did it
+          # ADMIN-TAKEOVER-1: where all mail goes was changed. -Before = Get-PimManagerMailRoute from before it: this mail goes that way,
+          # to each person's own address. It is handed over, not sent yet: told stays $false, the engine records the rest.
+          [AllowNull()][hashtable]$Before = $null)
     $no = { param($why) [ordered]@{ told = $false; recipients = 0; without = @(); queueId = ''; note = "Nobody was told by mail: $why. Tell the other SuperAdmins yourself." } }
     try {
         $sa = Get-PimManagerSuperAdminAddresses
         if (-not $sa.ok) { return (& $no 'the list of SuperAdmins could not be read') }
-        if (-not @($sa.addresses).Count) { return (& $no 'no SuperAdmin has a mail address in PIM Manager') }
-        $block = Get-PimManagerMailBlock
+        if ("$Except".Trim()) { $sa.addresses = @(@($sa.addresses) | Where-Object { $_ -ne "$Except".Trim() }) }
+        if (-not @($sa.addresses).Count) { return (& $no "no $(if ("$Except".Trim()) { 'other ' })SuperAdmin has a mail address in PIM Manager") }
+        $block = $(if ($Before) { Get-PimManagerMailWayBlock -Way $Before.way } else { Get-PimManagerMailBlock })
         if ($block) { return (& $no $block) }
         $tc = $null; try { $tc = Get-PimManagerTenantContext } catch { $tc = $null }
         $tokens = @{
@@ -162,14 +166,199 @@ function Send-PimManagerSuperAdminNotice {
             WhenUtc = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
             AlertWho = 'Customer'; AlertStatus = 'Warning'; AlertProblem = $Detail; AlertTodo = 'Check that this was intended.'; AlertFindings = @()
         }
-        $q = Add-PimManagerNotifyRequest -MailType 'alert-notice' -Tokens $tokens -Recipients @($sa.addresses) -Event 'setting-change'
+        $q = Add-PimManagerNotifyRequest -MailType 'alert-notice' -Tokens $tokens -Recipients @($sa.addresses) -Event $(if ($Before) { 'mail-route-change' } else { 'setting-change' }) -Route $(if ($Before) { @{ before = $Before.way } } else { $null })
         if (-not $q -or -not $q.queued) { return (& $no 'the mail could not be handed to the engine') }
         $n = @($sa.addresses).Count
-        $note = $(if ($n -eq 1) { 'The engine mails the SuperAdmin about it' } else { "The engine mails all $n SuperAdmins about it" }) + ', within a few minutes.'
+        if ($Before) {
+            $note = "A mail to the other SuperAdmin$(if ($n -gt 1) { 's' }), each at their own address, is handed over to the engine. It goes out the way mail was sent before this change, within a few minutes."
+            if (@($Before.way.allowlist).Count) { $note += ' But PIM Manager mailed only the addresses on its allow list, so some may not get it.' }
+            if (@($sa.without).Count) { $note += " Not told, no mail address: $(@($sa.without) -join ', ')." }
+            return [ordered]@{ told = $false; handedOver = $true; recipients = $n; without = @($sa.without); queueId = "$($q.id)"; note = $note }
+        }
+        $note = $(if ("$Except".Trim()) { "The engine mails the other SuperAdmin$(if ($n -gt 1) { 's' }) about it" } elseif ($n -eq 1) { 'The engine mails the SuperAdmin about it' } else { "The engine mails all $n SuperAdmins about it" }) + ', within a few minutes.'
         $det = Get-PimManagerMailDetour; if ($det) { $note += " But $det." }
         if (@($sa.without).Count) { $note += " Not told, no mail address: $(@($sa.without) -join ', ')." }
         return [ordered]@{ told = $true; recipients = $n; without = @($sa.without); queueId = "$($q.id)"; note = $note }
     } catch { return (& $no 'the mail could not be made') }
+}
+
+function Send-PimManagerMailMovedNotice {
+    <#
+      ADMIN-TAKEOVER-1: mail about an administrator (a new one-time pass too) now goes to other addresses. Tells the people who got
+      it before, and every SuperAdmin, each at their own address (never "all mail to one address"). Never the pass. The engine sends it
+      and records whether the mail server took it. NEVER throws. Returns { told = $false; handedOver; queueId; note }.
+    #>
+    param([string[]]$People = @(), [string[]]$OldReceivers = @(), [string[]]$NewReceivers = @(), [string]$By = '')
+    $no = { param($why) @{ told = $false; queueId = ''; note = "Nobody was told by mail: $why. Tell the people who got this mail before, and a SuperAdmin, yourself." } }
+    try {
+        $sa = Get-PimManagerSuperAdminAddresses
+        $to = @(@(@($OldReceivers) + @($sa.addresses)) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+        if (-not $to.Count) { return (& $no $(if ($sa.ok) { 'there was no address before, and no SuperAdmin has one in PIM Manager' } else { 'there was no address before, and the list of SuperAdmins could not be read' })) }
+        $block = Get-PimManagerMailBlock
+        if ($block) { return (& $no $block) }
+        $h = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }
+        $new = @(@($NewReceivers) | Where-Object { "$_".Trim() })
+        $tokens = @{
+            People = (& $h (@($People) -join ', ')); ChangedBy = (& $h $By); PortalTab = 'accounts'
+            NewReceivers = (& $h $(if ($new.Count) { $new -join ', ' } else { 'nobody (no address is set)' }))
+            WhenUtc = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+        }
+        $q = Add-PimManagerNotifyRequest -MailType 'mail-receiver-change' -Tokens $tokens -Recipients $to -Event 'mail-receiver-change' -Route @{ before = $null }
+        if (-not $q -or -not $q.queued) { return (& $no 'the mail could not be handed to the engine') }
+        $note = 'A mail about the new address is handed over to the engine for ' + $(if (@($OldReceivers).Count) { 'the people who got this mail before' + $(if (@($sa.addresses).Count) { ' and the SuperAdmins' } else { '' }) } else { 'the SuperAdmins' }) + ', each at their own address. It goes out within a few minutes.'
+        if (-not $sa.ok) { $note += ' The SuperAdmins were not told: their list could not be read.' }
+        try { if (@((Get-PimManagerEmailControlsStored).allowlist).Count) { $note += ' But PIM Manager mails only the addresses on its allow list, so some may not get it.' } } catch { }
+        if (@($sa.without).Count) { $note += " Not told, no mail address: $(@($sa.without) -join ', ')." }
+        return @{ told = $false; handedOver = $true; queueId = "$($q.id)"; note = $note }
+    } catch { return (& $no 'the mail could not be made') }
+}
+
+# ---- ADMIN-TAKEOVER-1, second part: who changes where ALL mail goes -----------------------------------------------------------
+# The sender, "all mail to one address" and the templates that carry a pass or a sign-in link are a SuperAdmin's. Each change is
+# in the audit and the other SuperAdmins get a mail. A value from before the update is shown once to a SuperAdmin, on Home.
+function Get-PimManagerSuperAdminTemplates {
+    # The credential mails, the mails with a link to sign in with, and the warning that somebody's mail goes elsewhere.
+    return @(@(Get-PimNotifyCredentialMailTypes) + @('rfa-notice', 'approval-request', 'approval-escalation', 'access-review-reminder', 'mail-receiver-change'))
+}
+
+function Test-PimManagerIsSuperAdmin {
+    # The signed-in person's own role. An application with the Admin role passes the ordinary role check on a settings page, not this one.
+    try { return ("$((Get-PimManagerRole).role)" -eq 'SuperAdmin') } catch { return $false }
+}
+
+function Get-PimManagerMailRouteWhy { 'Only a SuperAdmin can change this, because it decides who gets one-time passes and sign-in links.' }
+
+function Write-PimManagerMailRouteRefusal {
+    # Answers 403 and records it. Returns the status.
+    param([Parameter(Mandatory)][object]$Response, [Parameter(Mandatory)][string]$What)
+    $why = "$(Get-PimManagerMailRouteWhy) Nothing was saved."
+    try { Write-PimManagerAuditEvent -Action 'mail.route.refused' -Target $What -Result 'refused' -After ([ordered]@{ role = "$((Get-PimManagerRole).role)"; reason = $why }) }
+    catch { Write-Warning "[mail] the refusal could not be audited: $($_.Exception.Message)" }
+    Write-JsonResponse -Response $Response -Status 403 -Body ([ordered]@{ ok = $false; error = $why; superAdminRequired = $true })
+    return 403
+}
+
+function Get-PimManagerMailRoute {
+    <# Where all mail goes now, as stored: @{ ok; mode; sender; relay; redirect; templates = @{ type -> hash }; way }. ok = $false when any
+       of it could not be read (never "nothing is set"). way = what the engine needs to send a mail exactly so later, or $null; never a
+       password, only the name of its place. NEVER throws. #>
+    $o = @{ ok = $false; mode = ''; sender = ''; relay = ''; redirect = ''; templates = @{}; way = $null }
+    try {
+        $o.mode = "$(ConvertTo-PimMailMode -Value (Get-PimManagerSetting -Name 'MailMode'))"
+        $o.sender = "$(Get-PimManagerSetting -Name 'MailSender')".Trim().Trim('"')
+        $raw = Get-PimManagerSetting -Name 'SmtpRelay'
+        $rc = $null
+        if ($raw) { $rc = (ConvertTo-PimSmtpRelayConfig -Value $raw).config; $o.relay = "$($rc.host):$($rc.port)$(if ("$($rc.from)".Trim()) { " as $($rc.from)" })" }
+        $pend = ConvertTo-PimSmtpFromPending -Value (Get-PimManagerSetting -Name (Get-PimSmtpFromPendingSettingName))
+        if ($pend -and "$($pend.from)".Trim()) { $o.relay += ", new address waiting for its test mail: $($pend.from)" }
+        $ec = Get-PimManagerEmailControlsStored
+        if ($ec.readFailed) { return $o }
+        $o.redirect = "$($ec.redirectAllTo)".Trim()
+        $wm = $o.mode; if (-not $wm) { $wm = "$(ConvertTo-PimMailMode -Value $env:PIM_MailMode)" }; if (-not $wm) { $wm = 'sharedMailbox' }
+        $o.way = @{ mode = $wm; sender = $(if ($o.sender) { $o.sender } else { "$($global:PIM_MailSender)".Trim() }); relay = $rc
+                    allowlist = @(@($ec.allowlist) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+        $doc = ConvertTo-PimMailTemplateStoreDocument (Get-PimManagerSetting -Name (Get-PimMailTemplateStoreName))
+        foreach ($t in Get-PimManagerSuperAdminTemplates) {
+            $e = Get-PimMailTemplateEffective -Type $t -Document $doc -TemplateDir (Join-Path $solutionRoot 'templates/mail')
+            $o.templates[$t] = $(if ($e) { Get-PimMailTemplateHash -Text "$($e.text)" } else { '' })
+        }
+        $o.ok = $true
+    } catch { $o.ok = $false }
+    return $o
+}
+
+function Get-PimManagerMailWayBlock {
+    # '' when a mail can still go out the way mail was sent before a change; else why not.
+    param([AllowNull()][hashtable]$Way = $null)
+    try { $ec = Get-PimManagerEmailControlsStored; if ($ec -and -not $ec.readFailed -and [bool]$ec.killSwitch) { return 'all mail is switched off in PIM Manager' } } catch { }
+    if (-not $Way) { return 'the mail settings from before this change could not be read' }
+    if ($Way.mode -eq 'none') { return 'mail was switched off before this change' }
+    if ($Way.mode -eq 'smtp') {
+        $c = ConvertTo-PimSmtpRelayConfig -Value $Way.relay
+        if (-not $c.ok) { return 'the mail server from before this change was not set up completely' }
+        if (-not "$(Get-PimSmtpFromAddress -MailSender $Way.sender -Config $c.config)".Trim()) { return 'no mail sender was set up before this change' }
+        return ''
+    }
+    if (-not "$($Way.sender)".Trim()) { return 'no mail sender was set up before this change' }
+    return ''
+}
+
+function Compare-PimManagerMailRoute {
+    # PURE. What changed, in words for a mail and the record: @( @{ what; before; after } ).
+    param([Parameter(Mandatory)][hashtable]$Before, [Parameter(Mandatory)][hashtable]$After)
+    $say = { param($v, $none) if ("$v".Trim()) { "$v" } else { $none } }
+    if ($Before.mode -ne $After.mode) { @{ what = 'How mail is sent'; before = (& $say $Before.mode 'not set'); after = (& $say $After.mode 'not set') } }
+    if ($Before.sender -ne $After.sender) { @{ what = 'The sender'; before = (& $say $Before.sender 'not set'); after = (& $say $After.sender 'not set') } }
+    if ($Before.relay -ne $After.relay) { @{ what = 'The mail server'; before = (& $say $Before.relay 'not set'); after = (& $say $After.relay 'not set') } }
+    if ($Before.redirect -ne $After.redirect) { @{ what = 'Where all mail goes'; before = (& $say $Before.redirect 'to each person'); after = (& $say $After.redirect 'to each person') } }
+    foreach ($t in @($After.templates.Keys | Sort-Object)) { if ("$($Before.templates[$t])" -ne "$($After.templates[$t])") { @{ what = "The text of the mail '$t'"; before = 'the earlier text'; after = 'a new text' } } }
+}
+
+function Send-PimManagerMailRouteNotice {
+    <# After a save: when where all mail goes has changed, tells the OTHER SuperAdmins, the way mail was sent before the change, and
+       records it (told = $false: the engine's own record says whether the mail server took it). Returns the sentence for the page
+       ('' = nothing changed). NEVER throws: the change stays saved. #>
+    param([Parameter(Mandatory)][hashtable]$Before, [string]$Road = '')
+    try {
+        $now = Get-PimManagerMailRoute
+        $list = @()
+        if ($Before.ok -and $now.ok) { $list = @(Compare-PimManagerMailRoute -Before $Before -After $now); if (-not $list.Count) { return '' } }
+        else { $list = @(@{ what = 'The mail settings'; before = 'could not be read'; after = 'saved again' }) }
+        $by = Get-PimManagerActorName
+        $detail = "$by changed how PIM Manager sends mail. " + (@($list | ForEach-Object { "$($_.what): from $($_.before) to $($_.after)." }) -join ' ') + ' One-time passes and sign-in links go this way too.'
+        $me = ''; try { $me = "$((Get-PimManagerRole).identity)" } catch { }
+        $n = Send-PimManagerSuperAdminNotice -Title 'How PIM Manager sends mail was changed' -Detail $detail -Except $me -Before $Before
+        Write-PimManagerAuditEvent -Action 'mail.route.changed' -Target 'mail' -Result 'ok' -Before ([ordered]@{ changes = @($list | ForEach-Object { "$($_.what): $($_.before)" }) }) `
+            -After ([ordered]@{ changes = @($list | ForEach-Object { "$($_.what): $($_.after)" }); by = $by; road = $Road; told = [bool]$n.told; handedOver = [bool]$n.handedOver; queueId = "$($n.queueId)"; note = "$($n.note)" })
+        return "$($n.note)"
+    } catch {
+        Write-Warning "[mail] the other SuperAdmins were not told: $($_.Exception.Message)"
+        return 'It is not known whether the other SuperAdmins were told by mail. Tell them yourself.'
+    }
+}
+
+function Get-PimManagerMailImportRefusals {
+    # The items of a settings import that would change where all mail goes: @( @{ name; reason } ). Asked when the caller is not a SuperAdmin.
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Items = @())
+    foreach ($it in @($Items)) {
+        if ($null -eq $it -or "$($it.state)" -eq 'same') { continue }
+        $hit = $false
+        if ("$($it.name)" -eq 'EmailControls') {
+            $hit = "$(Get-PimFeatureCatalogValue -Object $it.current -Key 'redirectAllTo')".Trim() -ne "$(Get-PimFeatureCatalogValue -Object $it.value -Key 'redirectAllTo')".Trim()
+        } elseif ("$($it.name)" -eq 'MailTemplates') {
+            $a = ConvertTo-PimMailTemplateStoreDocument $it.current; $b = ConvertTo-PimMailTemplateStoreDocument $it.value
+            foreach ($t in Get-PimManagerSuperAdminTemplates) {
+                $x = $a.templates[$t]; $y = $b.templates[$t]
+                if ((Get-PimMailTemplateHash -Text "$(if ($x) { $x.body })") -ne (Get-PimMailTemplateHash -Text "$(if ($y) { $y.body })")) { $hit = $true }
+            }
+        } elseif ("$($it.name)" -in @('MailMode', 'MailSender', 'MailSenderAddress', 'SmtpRelay', 'MailboxSetup')) { $hit = $true }
+        if ($hit) { [pscustomobject]@{ name = "$($it.name)"; reason = (Get-PimManagerMailRouteWhy) } }
+    }
+}
+
+function Get-PimManagerMailRouteView {
+    # GET /api/mail-route: shown once, to the first SuperAdmin after the update. Unreadable = shown, said, and shown again next time.
+    if (-not (Test-PimManagerIsSuperAdmin)) { return [ordered]@{ ok = $true; shown = $false } }
+    $seen = $null
+    try { $seen = Get-PimManagerSetting -Name 'MailRouteSeen' } catch { return [ordered]@{ ok = $true; shown = $true; known = $false; text = 'Where PIM Manager sends all mail could not be read. It is shown again next time.' } }
+    if ($seen -and "$($seen.by)".Trim()) { return [ordered]@{ ok = $true; shown = $false } }
+    $r = Get-PimManagerMailRoute
+    if (-not $r.ok) { return [ordered]@{ ok = $true; shown = $true; known = $false; text = 'Where PIM Manager sends all mail could not be read. It is shown again next time.' } }
+    return [ordered]@{ ok = $true; shown = $true; known = $true; mode = $r.mode; sender = $r.sender; relay = $r.relay; redirect = $r.redirect
+        text = $(if ($r.redirect) { "All mail goes to one address: $($r.redirect)." } else { 'All mail goes to each person it is for.' }) }
+}
+
+function Set-PimManagerMailRouteSeen {
+    # POST /api/mail-route/seen { sender; relay; redirect } = what the person saw. Returns @{ status; body }.
+    param([AllowNull()][object]$Body)
+    if (-not (Test-PimManagerIsSuperAdmin)) { return @{ status = 403; body = @{ ok = $false; error = 'Only a SuperAdmin can confirm this.' } } }
+    $r = Get-PimManagerMailRoute
+    if (-not $r.ok) { return @{ status = 503; body = @{ ok = $false; error = 'Where all mail goes could not be read just now. It is shown again next time.' } } }
+    if ("$($Body.sender)".Trim() -ne $r.sender -or "$($Body.relay)".Trim() -ne "$($r.relay)".Trim() -or "$($Body.redirect)".Trim() -ne $r.redirect) { return @{ status = 409; body = @{ ok = $false; error = 'This has changed since you saw it. Look at it again.' } } }
+    $by = Get-PimManagerActorName
+    Set-PimManagerSetting -Name 'MailRouteSeen' -Value ([ordered]@{ by = $by; atUtc = [datetime]::UtcNow.ToString('o'); sender = $r.sender; relay = $r.relay; redirect = $r.redirect })
+    Write-PimManagerAuditEvent -Action 'mail.route.seen' -Target 'mail' -Result 'ok' -After ([ordered]@{ by = $by; sender = $r.sender; relay = $r.relay; redirect = $r.redirect })
+    return @{ status = 200; body = @{ ok = $true } }
 }
 
 function Get-PimManagerMailDetour {
@@ -227,6 +416,7 @@ function ConvertTo-PimManagerNoticeState {
     if ($st -eq 'failed' -and $said -match 'sent to (\d+) of (\d+) recipient' -and [int]$Matches[1] -gt 0) {
         return (& $r 'partly' "The mail about the last change was sent to only $($Matches[1]) of $($Matches[2]) SuperAdmins. $tell" $true)
     }
+    if ($st -eq 'failed' -and (Test-PimMailNotKnown -Reason $said)) { return (& $r 'unknown' $dontKnow $true) }
     if ($st -in @('failed', 'discarded')) { return (& $r 'failed' "The mail about the last change was not sent, so nobody was told. $tell" $true) }
     return (& $r 'unknown' $dontKnow $true)
 }

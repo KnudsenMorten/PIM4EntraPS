@@ -83,6 +83,19 @@ param(
 )
 #requires -Version 5.1
 $ErrorActionPreference = 'Stop'
+# FOLDER-CHECKED-1: no program is built from a folder that was not checked against what Invardia signed. No switch passes this,
+# also not -OverrideRingGate: that one is about which version goes where.
+if (-not $WhatIfPreference) {
+    $pimTree = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    . (Join-Path $pimTree 'engine/_shared/InvardiaUpdate.verify.ps1')
+    . (Join-Path $pimTree 'engine/_shared/PIM-CheckedRelease.ps1')
+    $pimChecked = Test-PimCheckedRelease -Root $pimTree
+    if (-not $pimChecked.ok) {
+        . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
+        Write-PimNotCheckedLines -Root $pimTree -Reason $pimChecked.reason -Edition $(if ($pimChecked.kind -eq 'code') { 'Pro' } else { 'Community' })
+        throw "Nothing was installed: the folder '$pimTree' was not checked ($($pimChecked.reason))"
+    }
+}
 
 # 🔴 SCOPE THE BUILD, DO NOT MUTATE THE MACHINE. -SubscriptionId was only ever applied inside the
 # SPN-login path via `az account set`, so a caller that was already logged in (the normal case)
@@ -165,11 +178,15 @@ function Invoke-BuildRest([string]$ContextPath) {
     $reg = Find-PimArmAcr -SubscriptionId $sub -Name $AcrName
     if (-not $reg -or "$($reg.id)" -notmatch '(?i)/resourceGroups/([^/]+)/') { throw "registry '$AcrName' was not found in subscription $sub$(if ($global:PimSetupRestLastError) { " ($($global:PimSetupRestLastError))" })." }
     $rg = $Matches[1]
-    $b = Invoke-PimAcrRestBuild -SubscriptionId $sub -ResourceGroup $rg -RegistryName $AcrName -ContextPath $ContextPath `
+    # the updater's own build with its one more try after a fault that goes away by itself; a refusal is not tried again
+    $again = { param($failed, $reason, $kind) Warn "  Microsoft did not answer as it should ($reason) -- the build is tried once more in a minute" }
+    try {
+      $b = Invoke-PimAcrRestBuildWithRetry -SubscriptionId $sub -ResourceGroup $rg -RegistryName $AcrName -ContextPath $ContextPath `
             -ImageNames @("$ImageRepo`:$ImageTag") -DockerFilePath $Dockerfile -Arguments @{ PIM_MANAGER_CONTENT_HASH = "$contentHash" } `
-            -AgentPoolName "$AcrAgentPool".Trim() -OnPoll { param($st) Info "  ACR run: $st" }
+            -AgentPoolName "$AcrAgentPool".Trim() -OnPoll { param($st) Info "  ACR run: $st" } -OnRetry $again
+    } catch { throw (Get-PimAcrBuildFailureText -Text "$($_.Exception.Message) $($_.ErrorDetails.Message)") }
     $out = @("run $($b.runId): $($b.status) after $($b.seconds)s ($($b.bytes) bytes uploaded)")
-    if (-not $b.ok) { $out | Out-Host; throw "ACR build failed (run $($b.runId): $($b.status))." }
+    if (-not $b.ok) { $out | Out-Host; throw (Get-PimAcrBuildFailureText -Text $(if ("$($b.detail)".Trim()) { $b.detail } else { "the build ended as $($b.status)" }) -Attempts $b.attempts -RunId $b.runId) }
     try {
         $run = Invoke-PimArm -Method GET -Path ((Get-PimAcrRegistryPath -SubscriptionId $sub -ResourceGroup $rg -RegistryName $AcrName) + "/runs/$($b.runId)") -ApiVersion '2019-06-01-preview'
         foreach ($img in @($run.properties.outputImages)) { if ("$($img.digest)" -match '^sha256:[0-9a-f]{64}$') { $out += "$($img.tag): digest: $($img.digest)" } }

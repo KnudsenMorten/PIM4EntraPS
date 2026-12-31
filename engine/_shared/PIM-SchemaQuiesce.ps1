@@ -32,7 +32,7 @@ Set-StrictMode -Off
 function Get-PimSchemaQuiesceWaitMinutes  { <# PURE. LITERAL. The longest the updater waits for running PIM jobs before it defers. #> return 20 }
 function Get-PimSchemaQuiescePollSeconds  { <# PURE. LITERAL. How often it reads the executions again while it waits. #> return 30 }
 function Get-PimSchemaQuiesceHoldMinutes  { <# PURE. LITERAL. A hold expires by itself after this (an updater that died cannot stop the engine longer). #> return 90 }
-function Get-PimSchemaQuiesceStaleRunHours { <# PURE. LITERAL. A 'Running' execution older than this is presumed hung and does not block. #> return 24 }
+function Get-PimSchemaQuiesceStaleRunHours { <# PURE. LITERAL. A 'Running' execution older than this is presumed hung and does not block. LONG-RUN-1: a job may work for 7 days (then Azure ends it), so only after that; a hung one is found by ROLL-HUNG-1. #> return 169 }
 function Get-PimSchemaHoldSettingName     { <# PURE. LITERAL. The pim.Settings row the scheduled jobs read at their start. #> return 'UpdateSchemaHold' }
 function Get-PimSchemaQuiesceRoles        { <# PURE. LITERAL. The install roles whose jobs must be quiet before a schema change. #> return @('engine', 'requests', 'publish', 'downlink', 'asbuilt', 'dbinit') }
 

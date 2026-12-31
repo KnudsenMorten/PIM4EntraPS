@@ -183,7 +183,9 @@ $base = 'https://graph.microsoft.com/beta/deviceManagement/deviceHealthScripts'
 
 # find an existing Remediation with this exact name
 $all = @(); $resp = Invoke-PaGraph GET "$base`?`$select=id,displayName"
-$all += @($resp.value); while ($resp.'@odata.nextLink') { $resp = Invoke-PaGraph GET $resp.'@odata.nextLink'; $all += @($resp.value) }
+$all += @($resp.value); while ($resp.'@odata.nextLink') {
+    if (([uri]"$($resp.'@odata.nextLink')").GetLeftPart('Authority') -ine 'https://graph.microsoft.com') { throw 'the rest of the list is said to be at another address, and that is not asked: the list was not read' }   # NEXTLINK-HOST-PIN-1
+    $resp = Invoke-PaGraph GET $resp.'@odata.nextLink'; $all += @($resp.value) }
 $match = @($all | Where-Object { "$($_.displayName)" -eq $Name })
 if ($match.Count -gt 1) { throw "More than one Remediation is named '$Name' -- rename or delete the extras first (refusing to guess which to update)." }
 

@@ -13,6 +13,35 @@ Project home: https://github.com/KnudsenMorten/PIM4EntraPS
 ---
 
 <!-- next release entry goes here -->
+## 3.1.122 -- 2026-12-30
+
+Type: Security update
+
+- New: If your company takes back a right that a managing company shares with you, it stays away. It does not come back with the next package from the managing company.
+- New: What a person had counts as gone only when Microsoft no longer shows it. Until then PIM Manager asks again, and the Jobs page says what is still open.
+- New: A new administrator must change the first password at the first sign-in. While the mail with the password can't be sent, the account stays switched off. After three tries the SuperAdmins get a mail.
+- New: If PIM Manager sees an account in your own Active Directory for the first time and it should be off, it asks for your yes first. The mail names the account and says why it waits and what to do.
+- Fix: If a new version does not work in your installation, the earlier version comes back only when that is safe. If it can't come back, you get a mail the same night, and the next newer version is installed automatically.
+- Fix: If PIM Manager can't see who can use a group because the licence is missing, it does not delete the group. An emergency account could depend on it.
+- Fix: A new version of the server worker is put in place completely before the old one goes. A folder with a changed or missing file is replaced by the released one.
+- Fix: The check no longer stops with an error when a line names an unknown administrator and nobody on the list has a sign-in name.
+- Fix: A restore no longer ends with an error because of a right that it left out on purpose. It names that right.
+
+## 3.1.121 -- 2026-12-29
+
+Type: Feature update
+
+- New: A clean-up removes only access that PIM Manager gave itself. What somebody else gave stays, and the page names it. A line that says Remove, and a person who left, still lose the access that the line names.
+- New: A person who leaves now also loses direct roles and group ownership that a line names. At the first run after this update that also happens for people who left earlier. The Jobs page names them.
+- New: An end date without a time counts until the end of that day in your time zone. Before access ends because of a date, the page names it at least 24 hours ahead.
+- New: If a name on the list of emergency accounts is not found in Entra ID, Home says so and you get one mail. An emergency override always ends and puts back every group.
+- New: An existing group with the name of a definition is used only if the highest administrators could have made it; others wait for your yes. If two administrators share a user name, Home says which name to change.
+- Fix: A removal, a large save and an update are shown as done only when PIM Manager has seen the result. Until then the page says what is still open.
+- Fix: An administrator can no longer change, or get a pass for, a person with more access than they have themselves. Mail settings are for a SuperAdmin.
+- Fix: If two people change the same line, the second is told. Before an older copy is put back, the page names the newer lines that would go and asks for your yes.
+- Fix: Alerts go to the SuperAdmins when nobody else is set, each person gets a mail once, and a mail that could not be sent is sent later.
+- Fix: A start or update file that you saved before this version stops once and names the command that goes on. An installation asks Invardia for the signed version before it changes anything.
+
 ## 3.1.120 -- 2026-12-29
 
 Type: Feature update

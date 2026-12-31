@@ -19,7 +19,7 @@
   Modes (see PIM-EngineCore):
      -Mode Full              whole-scope reconcile (create/update + prune removals)
      -Mode Delta             create/update everything that differs (no prune)
-     -Mode Delta -FromQueue  apply ONLY the pending commit-queue (entity,key) changes
+     -Mode Delta -FromQueue  carry out ONLY the changes somebody confirmed; nothing confirmed = it says so and ends with 0
 
 .EXAMPLE
   .\Invoke-PimEngineCore.ps1 -Scope All -Mode Delta
@@ -143,6 +143,7 @@ if ($global:PIM_ActiveScenario) {
 # never a client secret, never the setup / deploy identity a setup session left in this process. Refused here, before
 # the first token, with the reason; from here on Get-PimRestToken refuses any secret in this process too.
 Assert-PimRuntimeIdentity -Role engine -OwnIdentityGiven:([bool]"$ClientId".Trim())
+. "$shared\PIM-AuthDiagnostics.ps1"   # P2-LICENCE-1: a refused call names the right that is missing (PIM-Rest.ps1)
 . "$shared\PIM-SqlStore.ps1"
 . "$shared\PIM-AuditEvent.ps1"        # REQ 100.42 / BUG: Write-PimAuditEvent, the engine's audit writer -- it lived only in the deleted PIM-Functions.psm1, which this entry point never loaded, so every guarded engine audit call (account.create, tap.create, approval.*, license.blocked, rfa.*) was a silent no-op
 $global:PIM_AuditRequired = $true    # AUDIT-1: a real run makes no change whose audit row cannot be written (Assert-PimAuditBeforeWrite)
@@ -175,6 +176,22 @@ if (Test-Path -LiteralPath "$shared\..\hybrid-ad\PIM-HybridAdCleanup.ps1") { . "
 # pim.Settings['Filters'], and Build-PimContext loads the raw groups/AUs/role catalog without it.
 Register-PimDefaultEngineProviders
 $global:PIM_EngineSqlCs = Get-PimSqlConnectionString
+# GROUP-SAME-NAME-1: started by hand, or by the fetch job of a managed company, nobody gives the engine the settings functions the
+# planned job has (Start-PimScheduler.ps1). It then takes them itself, from the store it was started with: without them it does
+# not know which groups are its own, and sees no approval, hold or limit.
+$__ownSettings = -not (Get-Command Get-PimSetting -ErrorAction SilentlyContinue)
+if (-not (Get-Command Get-PimSetting -ErrorAction SilentlyContinue)) {
+    function Get-PimSetting { param([Parameter(Mandatory)][string]$Name) Get-PimSqlSetting -ConnectionString $global:PIM_EngineSqlCs -Name $Name }
+}
+if (-not (Get-Command Set-PimSetting -ErrorAction SilentlyContinue)) {
+    function Set-PimSetting { param([Parameter(Mandatory)][string]$Name, [object]$Value) Set-PimSqlSetting -ConnectionString $global:PIM_EngineSqlCs -Name $Name -Value $Value }
+}
+if (-not (Get-Command Get-PimSettingRaw -ErrorAction SilentlyContinue)) {
+    function Get-PimSettingRaw { param([Parameter(Mandatory)][string]$Name) Get-PimSqlSettingRaw -ConnectionString $global:PIM_EngineSqlCs -Name $Name }
+}
+if (-not (Get-Command Set-PimSettingIfUnchanged -ErrorAction SilentlyContinue)) {
+    function Set-PimSettingIfUnchanged { param([Parameter(Mandatory)][string]$Name, [string]$NewValueJson, [string]$ExpectedValueJson) [int](Set-PimSqlSettingIfUnchanged -ConnectionString $global:PIM_EngineSqlCs -Name $Name -NewValueJson $NewValueJson -ExpectedValueJson $ExpectedValueJson) }
+}
 
 $idLabel = if ($global:PIM_ClientId) { "SPN $($global:PIM_ClientId)" + $(if ($global:PIM_CertThumbprint) { " (cert $($global:PIM_CertThumbprint.Substring(0,8))...)" } else { '' }) } else { 'managed identity / ambient' }
 Write-Host "==> PIM4EntraPS engine" -ForegroundColor Cyan
@@ -236,6 +253,11 @@ if (-not $env:PIM_SkipPreflight) {
     } catch { throw "Preflight FAILED: could not authenticate to the tenant / resolve the organization (check PIM_TenantId / PIM_ClientId / PIM_CertThumbprint or MI): $($_.Exception.Message)" }
 }
 
+# GROUP-SAME-NAME-1: the stored settings (limits, switches, mail), as the planned job reads them at its start. Not read = nothing is touched.
+if ($__ownSettings -and [int](Import-PimSettingsFromStore -ConnectionString $global:PIM_EngineSqlCs) -lt 0) {
+    throw "The settings of PIM Manager could not be read from $($global:PIM_SqlServer)/$($global:PIM_SqlDatabase). Nothing was changed. Check the connection to the database and start the engine again."
+}
+
 # WEB-AUTH-SELF-CHECK-1 (framework, binding) / AUTH-MODERN-1: before the engine verifies any signed request, the token library
 # (Microsoft.IdentityModel, hash-pinned) is proven end to end on three made-up tokens (accepted / another key refused / alg none
 # refused) through the SAME function the checks use. Only when signed requests are on (off = nothing is verified, nothing to
@@ -246,7 +268,64 @@ if (-not $WhatIf -and (Get-Command Test-PimSignedRequestSelfCheckNeeded -ErrorAc
     if (-not $__sc.ok) { exit 1 }
 }
 
-$res = Invoke-PimEngine -Scope $Scope -Mode $Mode -WhatIf:$WhatIf -Prune:$Prune -FromQueue:$FromQueue
+if ($FromQueue) {
+    # COMMIT-BY-HAND-1: the locks of the planned jobs (PIM-JobLanes.ps1, loaded by PIM-Scheduler.ps1), so nothing is done twice.
+    . "$shared\PIM-Scheduler.ps1"
+    $__hand = "by-hand-$(Resolve-PimSchedulerOwner)"
+    $__take = Invoke-PimEngineQueueTake -ConnectionString $global:PIM_EngineSqlCs -Owner $__hand -WhatIf:$WhatIf
+    if ($__take.error) { throw "The confirmed changes were not carried out: $($__take.error). They still wait." }
+    foreach ($__n in $__take.notDone) { Write-Warning "NOT carried out: $__n" }
+    if ($__take.actions) { Write-Host "    $($__take.actions) confirmed action(s), such as rights taken back, are carried out by the planned job, not by this run." -ForegroundColor Yellow }
+    $res = @()
+    if (@($__take.changes).Count) {
+        Write-Host "    $(@($__take.changes).Count) confirmed change(s)$(if ($WhatIf) { ' would be carried out' } else { ' put in place; the engine now carries them out' })." -ForegroundColor Cyan
+        $__gate = $global:PIM_ScopeGateHook; $__beat = $global:PIM_LeaseHeartbeat
+        try {
+            if (-not $WhatIf) {
+                # one area at a time, renewed while the run works, exactly as a planned run over several areas
+                $script:PimScopeGateCtx = @{ owner = $__hand; runId = [guid]::NewGuid().ToString('N'); job = 'commit-by-hand'; ttl = 15; current = '' }
+                $global:PIM_LeaseHeartbeat = [pscustomobject]@{ owner = $__hand; ttl = 15; lastUtc = [datetime]::UtcNow; lost = $false; locks = $true; legacyLease = $false }
+                $global:PIM_ScopeGateHook = { param($s) Invoke-PimScopeGate -Scope $s }
+            }
+            $res = Invoke-PimEngine -Changes @($__take.changes) -Scope $Scope -Mode $Mode -WhatIf:$WhatIf -Prune:$Prune
+        } finally {
+            if (-not $WhatIf) { [void](Remove-PimAreaLocks -Owner $__hand) }
+            $global:PIM_ScopeGateHook = $__gate; $global:PIM_LeaseHeartbeat = $__beat; $script:PimScopeGateCtx = $null
+        }
+    }
+    elseif ($__take.busy) { Write-Host "    Nothing was carried out by this run: '$($__take.busy)' is working on the confirmed changes now." -ForegroundColor Yellow }
+    else { Write-Host '    Nothing was carried out: no change to a list is confirmed and waiting.' -ForegroundColor Cyan }
+} else {
+    # BY-HAND-WAITS-1: a run started by hand does not work on something another run (its lock, PIM-JobLanes.ps1) works on. It waits a few
+    # minutes in all, then leaves that part alone and says who works. It takes no lock itself. The fetch job of a managed company is not
+    # a run by hand, and a caller that has its own gate keeps it.
+    $__gate = $global:PIM_ScopeGateHook; $__until = @{ utc = $null }
+    $__byHand = -not $WhatIf -and $__gate -isnot [scriptblock] -and "$($MyInvocation.ScriptName)" -notmatch '[\\/]PIM-Downlink\.ps1$'
+    try {
+        if ($__byHand) {
+            $global:PIM_ScopeGateHook = {
+                param($s)
+                . "$shared\PIM-Scheduler.ps1"   # in this block only: the engine does not see these functions
+                $area = Get-PimEngineScopeArea -Scope $s; $said = $false
+                while ($true) {
+                    $script:PimExecStatusCache = @{}; $now = [datetime]::UtcNow; $locks = Get-PimSchedulerLocksRaw; $who = ''
+                    if ($locks.Backend -eq 'error') { $who = "it is not known who works ($($locks.Error))" }
+                    else {
+                        # a lock whose run has ended counts as free (as in Request-PimAreaLocks); one that ran out too
+                        $c = Get-PimLockConflict -Map $locks.Map -Areas @($area) -Owner '' -NowUtc $now -AliveExecutions (Get-PimAliveExpiredExecutions -Map $locks.Map -NowUtc $now)
+                        if ($c -and -not (Test-PimSchedulerLeaseHolderGone -Lease $c -Status (Get-PimLockHolderStatus -Execution $c.execution))) { $who = "another run is still working on it: $("$($c.job)" -replace '^job:', '')" }
+                    }
+                    if (-not $who) { return [pscustomobject]@{ ok = $true; detail = '' } }
+                    if (-not $__until.utc) { $__until.utc = $now.AddSeconds(120) }
+                    if ($now -ge $__until.utc) { return [pscustomobject]@{ ok = $false; detail = "$who. Nothing was done here; start it again later" } }
+                    if (-not $said) { Write-Host "    $s waits: $who" -ForegroundColor DarkYellow; $said = $true }
+                    Start-Sleep -Seconds 5
+                }
+            }
+        }
+        $res = Invoke-PimEngine -Scope $Scope -Mode $Mode -WhatIf:$WhatIf -Prune:$Prune
+    } finally { $global:PIM_ScopeGateHook = $__gate }
+}
 
 # --- discovery sweep + per-type auto-create policy (§8) ------------
 # Run on a normal full/delta sweep (NOT a commit-triggered -FromQueue run, which only
@@ -285,3 +364,5 @@ if ($script:__transcript) { try { Stop-Transcript | Out-Null } catch {} }
 $tot
 # 71.13: a run held ONLY for approval is not a failed run.
 if ($tot.errors -and $tot.outcome -ne 'held') { exit 1 }
+if ($FromQueue -and @($__take.notDone).Count) { exit 1 }   # a confirmed change that was not put in place
+if ($__byHand -and @($res | Where-Object { $_ -and $_.PSObject.Properties['skippedReason'] -and "$($_.skippedReason)" -match 'Nothing was done here' }).Count) { exit 1 }   # BY-HAND-WAITS-1: a part was left alone

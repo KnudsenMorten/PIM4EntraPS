@@ -484,8 +484,11 @@ deployment is a supported choice) and no credentials lying around.
   account (a SuperAdmin, an Admin, or a delegated operator for admins at or below its own level,
   who types DELETE to confirm — that confirmation is the approval). The engine then deletes the
   account once: sessions revoked first, never a break-glass account, never an enabled account the
-  disable safety brake did not allow, **at most five per run**, and on a managed tenant a delete sent
-  by the managing tenant only disables the account. Entra keeps a deleted user restorable for 30
+  disable safety brake did not allow, **at most five per run**. On a managed tenant, an admin account
+  that comes from the managing tenant is only disabled, until a SuperAdmin of the managing tenant
+  approves the delete of exactly that one account (types DELETE and gives a reason). The managed tenant
+  then deletes at most one such account per run, and never an account that was there before PIM Manager.
+  Entra keeps a deleted user restorable for 30
   days, and the path can be switched off per environment (`PIM_ADMIN_ACCOUNT_DELETE=0`). It also
   **never disables an account merely because it is absent from your definitions** — a
   live administrator account you have not defined is **reported** in every run so you can see it,
@@ -1109,11 +1112,12 @@ deployment is a supported choice) and no credentials lying around.
   |---|---|---|---|
   | **Stop managing** | the delegation **row** | the row leaves the product; the access stays exactly as it is and nobody loses anything | yes — add the row back |
   | **Remove** | the **access** that row grants | that exact assignment is taken away on the next run, then the row is deleted (it is a one-time instruction) | no |
-  | **Revoke** | the **live** assignment, now | taken away immediately — but the delegation is untouched, so if it still says *Assign* the access is **created again** on the next run | no, but it comes back unless you also Remove |
+  | **Revoke** | the **live** assignment, now | taken away immediately. When a row gives this **person** exactly that Entra role for the whole tenant, or that place in a group, the row goes too and the access stays away. For any other assignment, such as one that a **group** has, the row stays: while it says *Assign*, the access is **created again** on the next run | no. For a person: add the row again. For a group: it comes back unless you also Remove |
   | **Delete** | the **group** itself | roles removed, members taken out, group deleted | no |
 
-  The last line of that table is the one that used to surprise people: revoking alone does not make access
-  stay away. The revoke screen now says so, and every removal dialog shows the table so the right act is
+  **Revoke** is the word that used to surprise people. What you revoke for a person stays away, and the
+  history shows which row was taken out. What you revoke for a group comes back while the row of the group
+  says *Assign*. The revoke screen says so, and every removal dialog shows the table so the right act is
   one click away.
 
 - **Take a delegation away, from the list or from the map.** ✅ 2026-09-22 — a delegation row now has a
@@ -1376,7 +1380,11 @@ deployment is a supported choice) and no credentials lying around.
   **rolled back automatically** and your data is left exactly as it was, with a clear message telling
   you the commit was reversed — never a half-applied, half-changed state. And if you commit something
   and then change your mind, the new **Backups / Undo** view on the Review & Save tab lists the recent
-  pre-commit snapshots per data set and lets you **roll back to any of them** in one click. The most
+  pre-commit snapshots per data set and lets you **roll back to any of them**. Before an older copy is put
+  back, the page names every row that is newer than the copy and would go, and in the lists that give
+  access also who would get a right again. Nothing is put back until you say yes to exactly those rows. A
+  copy of today's list is made first; when that is not possible, nothing is put back. Where a save needs a
+  second person, putting back an older copy needs one too. The most
   recent backups are kept automatically (older ones are pruned), so the safety net stays tidy.
 - **Pending changes — one queue for everything waiting on you.** ✅ 2026-09-12, refined through
   ✅ 2026-09-14 — every change that has not reached the tenant yet sits in **one queue** on the
@@ -2170,8 +2178,10 @@ deployment is a supported choice) and no credentials lying around.
     `RemoveTypeLeftovers` setting once you have reviewed what it would remove.
   - **On-premises AD admins work as in v1.** Admins whose platform is Active Directory are created and
     kept up to date in AD, in the organisational unit and with the names your naming settings produce.
-    Their initial password is mailed to the owner's office address and is never stored or logged; they
-    are never touched in Entra ID and raise no cloud-only warnings.
+    The first password is random and goes by mail to the person's own address when the account has one,
+    otherwise to the owners of the department. When nobody was ever named, the people who receive the alerts
+    get it; when nobody can receive it, no account is made. When the mail is refused, the account is switched off, and the next run makes a new password and tries again.
+    The password is never stored or logged. These accounts are never touched in Entra ID and raise no cloud-only warnings.
   - **PIM for Active Directory, run by a hybrid worker.** ✅ 2026-09-30 — a small domain-joined
     Azure VM, which the setup builds in its own network peered to your domain controllers (no public IP),
     replaces the older PIM-for-AD scripts. PIM groups marked for Active Directory are mirrored to AD
@@ -2885,6 +2895,8 @@ Two jobs talk to Invardia. Both are **on by default** in a new installation, and
   ✅ 2026-11-22 (3.1) — It also names the version the shipped documentation describes, the
   database's size tier, space used, statistics state and whether its size is pinned, and the state of the first
   SuperAdmin hand-over. No names or object ids are sent.
+  🟡 3.1.121 — It also says whether PIM Manager has written down which groups are its own, and since when (`GroupsRecord`).
+  No name, no object id and no number of groups is sent.
 
 Apart from these two jobs, a Pro installation pulls its updates from Invardia at the nightly update, and the **Get
 support** button sends a ticket — only when a person presses it, and only what that person saw and confirmed.
@@ -2930,10 +2942,10 @@ finally the two app registrations (the Manager sign-in and the deploy identity).
 
 ### Install: two lines
 
-The first line downloads the installer from the public release; the second runs it with your tenant and subscription.
+The first line downloads the installer from Invardia; the second runs it with your tenant and subscription.
 
 ```powershell
-Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
 .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'
 ```
 

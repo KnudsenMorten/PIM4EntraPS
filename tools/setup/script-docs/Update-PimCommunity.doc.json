@@ -11,12 +11,12 @@
   ],
   "changes": [
     { "target": "This computer", "action": "create", "object": "a new folder PIM4EntraPS-<version> next to the current one, holding the verified release -- only with -Apply and when a newer release is approved for the ring", "scope": "this computer", "why": "The release is unpacked from the archive whose size and SHA-256 match the signed manifest, never from an unchecked download.", "undo": "Delete the folder; the previous release folder is untouched." },
-    { "target": "PIM resource group (via Invoke-PimDeployAll.ps1)", "action": "update", "object": "the PIM Manager / engine containers, the database schema (additive) and any step the deploy finds out of date -- only with -Apply", "scope": "this installation", "why": "Rolls the new version. The schema is upgraded additively before the new version starts, and a failed health check rolls the Manager back.", "undo": "Run the previous release folder's Update-PimCommunity.ps1 -SkipPull -Apply; the deploy rolls that version back in." }
+    { "target": "PIM resource group (via Invoke-PimDeployAll.ps1)", "action": "update", "object": "the PIM Manager / engine containers, the database schema (additive) and any step the deploy finds out of date -- only with -Apply", "scope": "this installation", "why": "Rolls the new version. The schema is upgraded additively before the new version starts, and a failed health check rolls the Manager back.", "undo": "A failed health check puts the version before back by itself. To go back later, write to Invardia support (support@invardia.com): an older version is never installed from a folder." }
   ],
   "parameters": [
     { "name": "TenantId", "required": false, "default": null, "help": "Which saved deploy profile to use when there is more than one on this machine." },
     { "name": "ProfilePath", "required": false, "default": null, "help": "A saved deploy profile to use directly (written by a successful Invoke-PimDeployAll.ps1 -Apply)." },
-    { "name": "SkipPull", "required": false, "default": false, "help": "Re-run the deploy on the code you already have (no release is read or downloaded)." },
+    { "name": "SkipPull", "required": false, "default": false, "help": "Only show the plan of the code you already have (no release is read or downloaded). It installs nothing: with -Apply it is refused, because this folder was not checked against what Invardia signed." },
     { "name": "Apply", "required": false, "default": false, "help": "Download the verified release and deploy it. Without it nothing changes: the target version is reported and the deploy plan printed." },
     { "name": "AcceptBaselineChange", "required": false, "default": false, "help": "Accept a new version that changes the policy baseline. The update refuses such a version and names this switch; give it for that one run when the change is intended. It is never saved into the profile." },
     { "name": "Edition", "required": false, "default": "Community", "help": "Community (Invardia's anonymous Community channel) or Pro (the licence feed: needs -InstallKey and -LicencePath)." },
@@ -25,7 +25,8 @@
     { "name": "LicencePath", "required": false, "default": null, "help": "Pro only: the Invardia-issued licence file." },
     { "name": "BaseUrl", "required": false, "default": "https://invardia.com", "help": "Invardia's address." },
     { "name": "AllowMajor", "required": false, "default": false, "help": "Take a MAJOR version jump on purpose; refused otherwise." },
-    { "name": "DeployArgs", "required": false, "default": null, "help": "Extra parameters for the release's deploy (a hashtable), for a parameter a newer release added. Never saved." }
+    { "name": "Version", "required": false, "default": "the version Invardia has released now", "help": "The version to update to, by number: only the version Invardia has released now. An older version cannot be installed." },
+    { "name": "DeployArgs", "required": false, "default": null, "help": "Extra parameters for the release's deploy (a hashtable). A value given here goes before the saved one, and after a successful update it is the saved one. It cannot change which installation is updated (TenantId, SubscriptionId, ResourceGroup) or how the command runs (Apply, WhatIf, Confirm, ValidateOnly, AcceptBaselineChange, StepRunner)." }
   ],
   "readsOnly": [
     "the saved deploy profile (%LOCALAPPDATA%\\pim\\deploy-profiles\\<tenant>-*.json, or -ProfilePath) and the applied-release record next to it",
@@ -37,6 +38,6 @@
     "login.microsoftonline.com, management.azure.com, graph.microsoft.com and the PIM resources (the deploy; see Invoke-PimDeployAll)"
   ],
   "whatIf": "Reads the saved profile and reports the version; with -SkipPull reads nothing else ('no pull -- -SkipPull'); runs the deploy as a -WhatIf plan ('DEPLOY-ALL PLAN (WHATIF ...', 'WHATIF / PLAN-ONLY -- no changes made'). -WhatIf wins over -Apply: nothing is downloaded. Nothing is changed.",
-  "undo": "Run the previous release folder's Update-PimCommunity.ps1 -SkipPull -Apply; the deploy rolls that version back in.",
+  "undo": "A failed health check puts the version before back by itself. To go back later, write to Invardia support (support@invardia.com): an older version is never installed from a folder.",
   "docUrl": "https://invardia.com/docs/pim/scripts/Update-PimCommunity/"
 }

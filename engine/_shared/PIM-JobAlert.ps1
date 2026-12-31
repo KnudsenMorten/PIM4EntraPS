@@ -259,17 +259,70 @@ function Get-PimJobAlertField {
 # groups first, then memberships, owners and policies -- and an item that fails between them is not a problem yet. For
 # $script:PimAlertSettleMinutes after the last change to the desired state, failure and drift alerts are HELD (logged, not
 # mailed). A failure that is still there after the window is mailed then (it was never sent, so no debounce holds it).
+# ALERT-NOT-HELD-LONG-1: only a job that BEGAN to fail within those minutes waits. A job that fails for longer did not fail
+# because of the last save, so people who save all day do not keep it quiet. What waits is written on the run, and the next
+# tick after the window mails it when the job still fails (Send-PimHeldJobAlerts): a daily job has no next run to do that.
 # A HOLD (a safety breaker waiting for approval) is never delayed: the rollout itself waits for it.
 # ---------------------------------------------------------------------------
 $script:PimAlertSettleMinutes = 45
 
 function Test-PimAlertSettling {
-    # PURE. Is a commit at $LastChangeUtc still rolling out at $NowUtc?
-    param([AllowNull()][object]$LastChangeUtc, [datetime]$NowUtc = [datetime]::UtcNow, [int]$SettleMinutes = $script:PimAlertSettleMinutes)
+    # PURE. Is a commit at $LastChangeUtc still rolling out at $NowUtc? -FailingSinceUtc = when the trouble began: older than the window = no longer.
+    param([AllowNull()][object]$LastChangeUtc, [datetime]$NowUtc = [datetime]::UtcNow, [int]$SettleMinutes = $script:PimAlertSettleMinutes, [AllowNull()][object]$FailingSinceUtc)
     if ($null -eq $LastChangeUtc -or $SettleMinutes -le 0) { return $false }
+    if ($FailingSinceUtc -is [datetime] -and ($NowUtc.ToUniversalTime() - $FailingSinceUtc.ToUniversalTime()).TotalMinutes -ge $SettleMinutes) { return $false }
     $lc = ([datetime]$LastChangeUtc).ToUniversalTime()
     $age = ($NowUtc.ToUniversalTime() - $lc).TotalMinutes
     return ($age -ge 0 -and $age -lt $SettleMinutes)
+}
+
+function Test-PimJobAlertWaits {
+    <#
+      Does the alert of this failed run wait for a save that is still being carried out? @{ waits; change }. A hold, a throttled streak, a
+      warning and a critical job (the end of an emergency) never wait: see the notes in Invoke-PimJobRunAlert.
+    #>
+    param([Parameter(Mandatory)][object]$Run)
+    $o = @{ waits = $false; change = $null }
+    if ("$(Get-PimJobAlertField -Item $Run -Name 'type')".Trim().ToLowerInvariant() -in @(Get-PimAlertCriticalJobTypes)) { return $o }
+    if ("$(Get-PimJobAlertField -Item $Run -Name 'status')".Trim().ToLowerInvariant() -in @('held', 'throttled', 'warning')) { return $o }
+    $since = Get-PimJobAlertField -Item $Run -Name 'failSinceUtc'
+    if (-not "$since".Trim()) { $since = Get-PimJobAlertField -Item $Run -Name 'startedUtc' }
+    $since = $(if (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue) { Get-PimUtcStamp $since } else { $null })
+    $o.change = Get-PimLastDesiredChangeUtc
+    $o.waits = [bool](Test-PimAlertSettling -LastChangeUtc $o.change -FailingSinceUtc $since)
+    return $o
+}
+
+function Set-PimRunAlertHeld {
+    <# ALERT-NOT-HELD-LONG-1. Writes on the run that its alert still has to go out (or no longer has to). NEVER throws. #>
+    param([Parameter(Mandatory)][object]$Run, [bool]$Held)
+    if ($Run -is [System.Collections.IDictionary] -or -not "$(Get-PimJobAlertField -Item $Run -Name 'runId')".Trim() -or -not (Get-Command Add-PimJobRunRecord -ErrorAction SilentlyContinue)) { return }
+    try {
+        $Run | Add-Member -NotePropertyName alertHeld -NotePropertyValue $Held -Force
+        [void](Add-PimJobRunRecord -Run $Run -Attempts 16)
+    } catch { Write-Warning "[alert] it could not be written down that the alert of '$(Get-PimJobAlertField -Item $Run -Name 'name')' waits: $($_.Exception.Message)" }
+}
+
+function Send-PimHeldJobAlerts {
+    <#
+      ALERT-NOT-HELD-LONG-1. Once per tick: a job whose alert waited, whose time is over and which STILL fails is mailed now, by the same
+      road (and the same once a day) as every alert. A job that is well again is not mailed. Returns the names. NEVER throws.
+    #>
+    param()
+    $told = New-Object System.Collections.Generic.List[string]
+    try {
+        if (-not (Get-Command Get-PimJobRunHistory -ErrorAction SilentlyContinue)) { return @() }
+        $all = @(Get-PimJobRunHistory)
+        foreach ($n in @($all | Where-Object { $_.PSObject.Properties['alertHeld'] -and [bool]$_.alertHeld } | ForEach-Object { "$($_.name)" } | Select-Object -Unique)) {
+            $last = @($all | Where-Object { "$($_.name)" -eq $n -and "$($_.finishedUtc)".Trim() -and "$($_.status)" -notin @('running', 'skipped', 'unimplemented', 'interrupted', 'cancelled') })[0]
+            if (-not $last -or "$($last.status)" -ne 'failed' -or -not ($last.PSObject.Properties['alertHeld'] -and [bool]$last.alertHeld)) { continue }
+            if ((Test-PimJobAlertWaits -Run $last).waits) { continue }
+            Set-PimRunAlertHeld -Run $last -Held $false   # first: another engine that looks now does not mail it too
+            [void](Invoke-PimJobRunAlert -Run $last)
+            $told.Add($n)
+        }
+    } catch { Write-Warning "[alert] the alerts that waited could not be looked at: $($_.Exception.Message)" }
+    return @($told.ToArray())
 }
 
 function Get-PimLastDesiredChangeUtc {
@@ -340,9 +393,11 @@ function Test-PimJobAlertCustomerQuiet {
     <#
       PURE. Rule 3: is this alert one the customer is NOT mailed about? @{ quiet; reason }. Quiet only for a FAILED or WARNING
       run whose every cause (at least one) is missing-licence / no-data-source / throttled, or a fix that is already in the
-      running version (fixedIn <= -RunningVersion; an unreadable version never makes it quiet). A HELD run is never quiet.
+      running version (fixedIn <= -RunningVersion; an unreadable version never makes it quiet). A HELD run is never quiet, nor
+      a critical job: while it fails approval can still be off, whatever the cause.
     #>
     param([Parameter(Mandatory)][object]$Run, [object[]]$Causes = @(), [string]$RunningVersion = '')
+    if ("$(Get-PimJobAlertField -Item $Run -Name 'type')".Trim().ToLowerInvariant() -in @(Get-PimAlertCriticalJobTypes)) { return [pscustomobject]@{ quiet = $false; reason = '' } }
     $status = "$(Get-PimJobAlertField -Item $Run -Name 'status')".Trim().ToLowerInvariant()
     $cs = @(@($Causes) | Where-Object { $null -ne $_ })
     if ($status -notin @('failed', 'warning') -or -not $cs.Count) { return [pscustomobject]@{ quiet = $false; reason = '' } }
@@ -403,14 +458,16 @@ function Add-PimJobAlertCodes {
 }
 
 function Test-PimUplinkJobRunningNow {
-    <# Is the uplink job running right now in another execution (a live 'job:uplink' lock)? Then IT sends the run. Never throws. #>
+    <# Is the uplink job running right now in another execution (a live 'job:uplink' lock)? Then IT sends the run. Never throws.
+       $null = not known, the locks could not be read (LOCKS-NOT-UNDERSTOOD-1): never an answer of "no". #>
     param([datetime]$NowUtc = [datetime]::UtcNow)
     try {
         if (-not (Get-Command Get-PimSchedulerLocksRaw -ErrorAction SilentlyContinue) -or -not (Get-Command Test-PimAreaLockLive -ErrorAction SilentlyContinue)) { return $false }
-        $map = (Get-PimSchedulerLocksRaw).Map
+        $lk = Get-PimSchedulerLocksRaw; $map = $lk.Map
+        if ("$($lk.Backend)" -eq 'error') { return $null }
         if ($null -eq $map) { return $false }
         foreach ($k in @($map.Keys)) { $l = $map[$k]; if ($l -and "$($l.job)" -eq 'job:uplink' -and (Test-PimAreaLockLive -Lock $l -NowUtc $NowUtc)) { return $true } }
-    } catch { }
+    } catch { return $null }
     return $false
 }
 
@@ -433,7 +490,9 @@ function Invoke-PimJobAlertUplinkFirst {
         if ($recent.Count -ge 6) { $out.reason = 'six flushes in 10 minutes already -- the hourly uplink sends it'; return [pscustomobject]$out }
         if (-not $Flush) {
             if (-not (Get-Command Invoke-PimUplinkJob -ErrorAction SilentlyContinue)) { $out.reason = 'no uplink in this process'; return [pscustomobject]$out }
-            if (Test-PimUplinkJobRunningNow -NowUtc $now) { $out.reason = 'the uplink job is running now and sends this run'; return [pscustomobject]$out }
+            $busy = Test-PimUplinkJobRunningNow -NowUtc $now
+            if ($null -eq $busy) { $out.reason = 'it is not known whether the uplink job is running now, because the job locks could not be read -- the hourly uplink sends this run'; return [pscustomobject]$out }
+            if ($busy) { $out.reason = 'the uplink job is running now and sends this run'; return [pscustomobject]$out }
             $Flush = { Invoke-PimUplinkJob -MaxPerCycle 5 -PauseMs 0 }
         }
         $script:PimAlertUplinkFlushTimes.Add($now)
@@ -615,12 +674,12 @@ function Invoke-PimJobRunAlert {
         # SETTLING: a failure during a commit's rollout is held, not mailed (a HOLD is never delayed).
         # §100.45: nor is a THROTTLED streak's one "stuck" mail (it is decided on the crossing run only; held = lost).
         # PIM 100.75: nor a WARNING (telemetry not delivered has nothing to do with a commit's rollout; its debounce is a day).
-        if ("$(Get-PimJobAlertField -Item $Run -Name 'status')".Trim().ToLowerInvariant() -notin @('held', 'throttled', 'warning')) {
-            $lastChange = Get-PimLastDesiredChangeUtc
-            if (Test-PimAlertSettling -LastChangeUtc $lastChange) {
-                Write-Host ("[alert] '{0}' failed while the commit of {1:u} is still rolling out -- not mailed now; mailed if it still fails after {2} minutes" -f (Get-PimJobAlertField -Item $Run -Name 'name'), $lastChange, $script:PimAlertSettleMinutes) -ForegroundColor DarkYellow
-                return 'settling'
-            }
+        # The end of an emergency (a critical job) waits for nobody: approval is still off while it fails.
+        $wait = Test-PimJobAlertWaits -Run $Run
+        if ($wait.waits) {
+            Write-Host ("[alert] '{0}' failed while the commit of {1:u} is still rolling out -- not mailed now; mailed if it still fails after {2} minutes" -f (Get-PimJobAlertField -Item $Run -Name 'name'), $wait.change, $script:PimAlertSettleMinutes) -ForegroundColor DarkYellow
+            Set-PimRunAlertHeld -Run $Run -Held $true
+            return 'settling'
         }
 
         # 2026-09-21 (operator: "this email is impossible to read" / "this email needs more details, which policies and
@@ -683,6 +742,8 @@ function Invoke-PimJobRunAlert {
         if (Get-Command Send-PimJobAlertViaNotify -ErrorAction SilentlyContinue) {
             $am = @{}; if (Get-Command Get-PimAlertMailArgs -ErrorAction SilentlyContinue) { $am = Get-PimAlertMailArgs -Command 'Send-PimJobAlertViaNotify' -Who $mail.who -Status $mail.status -Problem $mail.problem -Todo $mail.todo }
             $r = Send-PimJobAlertViaNotify -Event $d.event -Title $mail.title -Detail $mail.detailHtml -Headline $mail.headline -Action $mail.actionHtml -DebounceMinutes $DebounceMinutes @am
+            # the list of people could not be read: this alert is tried again by the next tick, also when the job itself runs once a day
+            if ("$($global:PIM_LastJobAlertResult.reason)".StartsWith((Get-PimAlertListUnreadText))) { Set-PimRunAlertHeld -Run $Run -Held $true }
             if ($r) { return 'notify' }
             return 'none'
         }
@@ -693,6 +754,49 @@ function Invoke-PimJobRunAlert {
         Write-Warning ("job-failure alert could not be raised: {0}" -f $_.Exception.Message)
         return 'none'
     } finally { if ($groupLock) { if ($groupOwned) { try { $groupLock.ReleaseMutex() } catch { Write-Verbose 'the alert lock was already free' } }; $groupLock.Dispose() } }
+}
+
+function Get-PimAlertListUnreadText { <# PURE. LITERAL. The start of the reason of an alert that waits because nobody can say who gets it. #> return 'the list of people who get alerts could not be read' }
+function Get-PimAlertSeriousEvents { <# PURE. LITERAL. The alerts that go to the SuperAdmins when nobody else gets them. #> return @('engine-failure', 'break-glass', 'sign-in-proof', 'database-job') }
+
+function Get-PimAlertSuperAdmins {
+    <# The SuperAdmins of PIM Manager who can sign in, as mail addresses. @{ to; why }: why = what could not be read. NEVER throws. #>
+    param([AllowEmptyString()][string]$ConnectionString = '', [string[]]$Except = @())
+    $o = @{ to = @(); why = '' }
+    if (-not "$ConnectionString".Trim()) { return $o }
+    try {
+        if (-not (Get-Command Get-PimAccessGrantSuperAdmins -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-AccessGrant.ps1') }
+        $sa = Get-PimAccessGrantSuperAdmins -ConnectionString $ConnectionString
+        if (-not $sa.ok) { $o.why = "the SuperAdmins could not be read ($($sa.error))"; return $o }
+        $o.to = @($sa.all | Where-Object { $_.usable } | ForEach-Object { "$($_.name)".Trim() } | Where-Object { $_ -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' -and $_ -notmatch '#EXT#' -and $_ -notin $Except } | Select-Object -Unique)
+    } catch { $o.why = "the SuperAdmins could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    return $o
+}
+
+function Get-PimAlertReceivers {
+    <#
+      ALERT-FINDS-SOMEBODY-1. THE ONE PLACE that answers who gets an alert (Send-PimJobAlertViaNotify, Send-PimSafetyAlert, Send-PimManagerAlert).
+        @{ to; superAdmins; reason; known }
+      -Set = the people who are set. Nobody is set, and it is a serious alert = the SuperAdmins. -Unread = the list could not be read: that is
+      not "nobody": the first try waits (reason = Get-PimAlertListUnreadText), a next try of a serious alert goes to the SuperAdmins.
+      to empty = nobody gets it, and reason says why. known = that is in the list of alerts already (one line a day, not one per run).
+    #>
+    param([AllowEmptyCollection()][string[]]$Set = @(), [AllowEmptyString()][string]$Unread = '', [switch]$Serious, [string]$Key = '', [AllowEmptyString()][string]$ConnectionString = '', [AllowNull()][object[]]$Feed)
+    $o = @{ to = @(@($Set) | Where-Object { "$_".Trim() }); superAdmins = $false; reason = ''; known = $false }
+    if ($o.to.Count) { return $o }
+    if ($null -eq $Feed) { $Feed = @(); if ("$ConnectionString".Trim() -and (Get-Command Read-PimAlertFeedSql -ErrorAction SilentlyContinue)) { try { $Feed = @(Read-PimAlertFeedSql -ConnectionString $ConnectionString) } catch { $Feed = @() } } }
+    $since = [datetime]::UtcNow.AddDays(-1)
+    $before = @($Feed | Where-Object { $_ -and $Key -and (Get-PimUtcStamp (Get-PimJobAlertField -Item $_ -Name 'ts')) -ge $since -and
+            (Get-PimAlertDedupeKey -Event "$($_.event)" -Title "$($_.title)" -Detail "$($_.detail)") -eq $Key } | ForEach-Object { "$($_.reason)" })
+    $o.reason = $(if ("$Unread".Trim()) { Get-PimAlertListUnreadText } else { 'nobody is set to receive alerts' })
+    $waits = "$Unread".Trim() -and -not @($before | Where-Object { $_.StartsWith($o.reason) }).Count
+    if ($Serious -and -not $waits) {
+        $sa = Get-PimAlertSuperAdmins -ConnectionString $ConnectionString
+        if ($sa.to.Count) { $o.to = $sa.to; $o.superAdmins = $true; return $o }
+        if ($sa.why) { $o.reason += ", and $($sa.why)" }
+    }
+    $o.known = @($before | Where-Object { $_ -eq $o.reason }).Count -gt 0
+    return $o
 }
 
 function Get-PimJobAlertingConfig {
@@ -713,7 +817,7 @@ function Get-PimJobAlertingConfig {
     foreach ($e in $catalog) { $events[$e] = $true }
     # 100.40 (f): the PRODUCT default per event from the one table (PIM-SettingDefaults.ps1), also when no row is stored
     if (Get-Command Get-PimAlertEventDefaults -ErrorAction SilentlyContinue) { $evDef = Get-PimAlertEventDefaults; foreach ($e in $catalog) { if ($evDef.Contains($e)) { $events[$e] = [bool]$evDef[$e] } } }
-    $out = [ordered]@{ recipients = @(); events = $events }
+    $out = [ordered]@{ recipients = @(); events = $events; unread = '' }   # unread: why the list could not be read; '' = it was read (or there is none)
 
     $cs = $ConnectionString
     if (-not "$cs".Trim() -and (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) {
@@ -723,9 +827,9 @@ function Get-PimJobAlertingConfig {
     if (-not (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue)) { return $out }
 
     $raw = $null
-    try { $raw = Get-PimSqlSetting -ConnectionString $cs -Name 'Alerting' } catch { return $out }
+    try { $raw = Get-PimSqlSetting -ConnectionString $cs -Name 'Alerting' } catch { $out.unread = "$((("$($_.Exception.Message)") -split "`n")[0])"; return $out }
     if (-not $raw) { return $out }
-    if ($raw -is [string]) { try { $raw = $raw | ConvertFrom-Json } catch { return $out } }
+    if ($raw -is [string]) { try { $raw = $raw | ConvertFrom-Json } catch { $out.unread = 'what is stored is damaged'; return $out } }
 
     $rec = Get-PimJobAlertField -Item $raw -Name 'recipients'
     # support fix a3a3205c (SUP-2026-01113, 2026-12-15): an entry the Manager stored pipe-joined ("a@x|b@y", its list format) is TWO
@@ -784,17 +888,42 @@ function Send-PimJobAlertViaNotify {
     }
     $cfg = Get-PimJobAlertingConfig -ConnectionString $cs
     if (-not ($cfg.events.ContainsKey($Event) -and $cfg.events[$Event])) { & $__tell @{ off = 1; reason = 'the event is switched off on the Alerting page' }; return $false }
-    if (@($cfg.recipients).Count -eq 0) { & $__tell @{ held = 1; reason = 'nobody is set to receive alerts' }; return $false }
+    $key = $(if (Get-Command Get-PimAlertDedupeKey -ErrorAction SilentlyContinue) { Get-PimAlertDedupeKey -Event $Event -Title $Title -Detail $Detail } else { '' })
+    $serious = $Event -in @(Get-PimAlertSeriousEvents)
+    $plan = Get-PimAlertReceivers -Set @($cfg.recipients) -Unread "$($cfg.unread)" -Serious:$serious -Key $key -ConnectionString "$cs"
+    # what every record of this alert says about who got it
+    $keep = {
+        param([hashtable]$w)
+        if (-not $cs -or -not (Get-Command New-PimAlertRecord -ErrorAction SilentlyContinue) -or -not (Get-Command Write-PimAlertFeedSql -ErrorAction SilentlyContinue)) { return }
+        try {
+            $result = @{ event = $Event; fired = $true } + $w
+            [void](Write-PimAlertFeedSql -ConnectionString $cs -Record (New-PimAlertRecord -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -SendResult $result -Instance 'scheduler'))
+            if ($turn) { Set-PimAlertReceipt -ConnectionString $cs -Key $key -Done }
+        } catch {
+            # Same as the Manager's feed write: the alert went out, the record did not. Warn rather
+            # than fail -- turning a delivered alert into an error would be worse -- but do not let
+            # the audit trail disagree with reality in silence.
+            Write-Warning "[jobalert] '$Event' was raised but NOT recorded in the alert feed ($($_.Exception.Message))."
+        }
+    }
+    $turn = $null; $had = @()
+    if (-not $plan.to.Count) {
+        # ALERT-FINDS-SOMEBODY-1: nobody gets it = it is in the list of alerts, with the reason. 'failed' = it does not count as told, so a next run tries again.
+        $unread = "$($plan.reason)".StartsWith((Get-PimAlertListUnreadText))
+        if (-not $plan.known) { & $keep @{ sent = 0; recipients = @(); reason = "$($plan.reason)"; failed = $true } }
+        & $__tell $(if ($unread) { @{ failed = 1; reason = "$($plan.reason)" } } else { @{ held = 1; reason = "$($plan.reason)" } })
+        return $unread
+    }
 
     # Debounce against the shared feed so a job failing every 5 minutes does not mail
-    # every 5 minutes. Best-effort: no store means no debounce, not no alert.
+    # every 5 minutes. Best-effort: no store means no debounce, not no alert. ALERT-NOT-TWICE-1: who was refused is still tried again.
     if ($DebounceMinutes -gt 0 -and $cs -and
-        (Get-Command Test-PimAlertDebounced -ErrorAction SilentlyContinue) -and
+        (Get-Command Get-PimAlertTurn -ErrorAction SilentlyContinue) -and
         (Get-Command Read-PimAlertFeedSql   -ErrorAction SilentlyContinue)) {
         try {
-            $key = Get-PimAlertDedupeKey -Event $Event -Title $Title -Detail $Detail
-            $feed = @(Read-PimAlertFeedSql -ConnectionString $cs)
-            if (Test-PimAlertDebounced -Feed $feed -DedupeKey $key -DebounceMinutes $DebounceMinutes) {
+            $turn = Get-PimAlertTurn -ConnectionString $cs -Key $key -To @($plan.to) -DebounceMinutes $DebounceMinutes
+            if ($turn.nothing) {
+                $feed = @(Read-PimAlertFeedSql -ConnectionString $cs)
                 # the same alert a moment ago (newest first): did THAT one go out?
                 $__was = @($feed | Where-Object { $_ -and (Get-PimAlertDedupeKey -Event "$($_.event)" -Title "$($_.title)" -Detail "$($_.detail)") -eq $key })[0]
                 if ($__was -and "$($__was.sent)".Trim() -eq '0') {
@@ -804,7 +933,8 @@ function Send-PimJobAlertViaNotify {
                 } else { & $__tell @{ repeat = 1 } }
                 return $true
             }
-        } catch {}
+            $had = @($turn.had)
+        } catch { $turn = $null }
     }
 
     $tokens = @{
@@ -820,41 +950,48 @@ function Send-PimJobAlertViaNotify {
         # PIM 100.105: the four words of the alert table (empty = the mail's safe default) and its findings
         AlertWho = "$Who"; AlertStatus = "$Status"; AlertProblem = "$Problem"; AlertTodo = "$Todo"; AlertFindings = @($Findings)
     }
-    $sent = 0; $lastReason = ''; $heldN = 0; $failedN = 0
+    $sent = 0; $lastReason = ''; $heldN = 0; $failedN = 0; $refused = @(); $went = $false; $asked = [bool]($turn -and ($turn.recorded -or $had.Count)); $say = @{}   # somebody has it already = the SuperAdmins need not step in
     # MAIL-2 item 2: each recipient's Notifications -- this alert on/off and their severity floor, read at send time.
-    $alertRcpts = @($cfg.recipients)
-    if ((Get-Command Get-PimMailNotificationPrefsFromStore -ErrorAction SilentlyContinue) -and (Get-Command Select-PimNotificationRecipients -ErrorAction SilentlyContinue)) {
+    $open = @($(if ($turn) { $turn.tell })); $alertRcpts = @($(if ($turn) { $turn.to } else { $plan.to }))
+    if ($alertRcpts.Count -and (Get-Command Get-PimMailNotificationPrefsFromStore -ErrorAction SilentlyContinue) -and (Get-Command Select-PimNotificationRecipients -ErrorAction SilentlyContinue)) {
         $alertRcpts = @((Select-PimNotificationRecipients -Prefs (Get-PimMailNotificationPrefsFromStore) -Recipients $alertRcpts -Type $Event -Kind 'alert').keep)
-        if (-not $alertRcpts.Count) { & $__tell @{ off = 1; reason = 'every recipient switched this alert off' }; return $true }   # handled: every recipient switched this alert off (or it is below their floor)
+        if (-not $alertRcpts.Count -and -not $had.Count -and -not $open.Count) { & $__tell @{ off = 1; reason = 'every recipient switched this alert off' }; return $true }   # handled: every recipient switched this alert off (or it is below their floor)
     }
-    foreach ($rcpt in $alertRcpts) {
-        try {
-            $r = Send-PimNotifyMail -Type 'alert-notice' -Tokens $tokens -Recipient $rcpt
-            if ($r.sent) { $sent++ }
-            else {
-                if ($r.reason) { $lastReason = "$($r.reason)" }
-                if ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason "$($r.reason)")) { $heldN++ } else { $failedN++ }
-            }
-        } catch { $lastReason = "$($_.Exception.Message)"; $failedN++ }
+    $now = $alertRcpts
+    while ($true) {
+        foreach ($rcpt in $now) {
+            $why = ''; $n = $failedN
+            if ($turn) { $say["$rcpt"] = 'asked'; Set-PimAlertReceipt -ConnectionString $cs -Key $key -Say $say; $say = @{} }
+            try { $r = Send-PimNotifyMail -Type 'alert-notice' -Tokens $tokens -Recipient $rcpt; if ($r.sent) { $sent++; $say["$rcpt"] = 'got'; continue }; $why = "$($r.reason)" }
+            catch { $why = "$($_.Exception.Message)" }
+            if ($why) { $lastReason = $why }
+            if ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason $why)) { $heldN++ }
+            elseif ((Get-Command Test-PimMailNotKnown -ErrorAction SilentlyContinue) -and (Test-PimMailNotKnown -Reason $why)) { $open += "$rcpt" }
+            else { $failedN++ }
+            $say["$rcpt"] = $(if ($open -contains "$rcpt") { 'open' } else { 'no' })
+            if ($failedN -gt $n) { $refused += "$rcpt" }
+        }
+        # ALERT-FINDS-SOMEBODY-1: everybody who is set was refused (they have left, the address is wrong) = the SuperAdmins get it
+        if ($asked -or -not $serious -or $sent -or $heldN -or $open.Count -or -not $failedN) { break }
+        $asked = $true
+        $now = @((Get-PimAlertSuperAdmins -ConnectionString "$cs" -Except $alertRcpts).to)
+        if (-not $now.Count) { break }
+        $alertRcpts = @($alertRcpts) + $now; $went = $true
     }
-    & $__tell @{ sent = $sent; held = $heldN; failed = $failedN; reason = $lastReason }
+    $toAdmins = [bool]($plan.superAdmins -or ($went -and $sent))
+    if ($turn -and $say.Count) { Set-PimAlertReceipt -ConnectionString $cs -Key $key -Say $say }
+    if (($sent -or $had.Count) -and $refused.Count) { $lastReason = "not delivered to $($refused -join ', '): $lastReason" }
+    if ($open.Count) { $lastReason = $(if ($refused.Count) { "$lastReason; " }) + "$($open -join ', '): $(Get-PimMailNotKnownText)" }
+    $all = $sent + $had.Count
+    & $__tell $(if ($turn -and $turn.recorded -and -not ($sent + $heldN + $failedN + $open.Count)) { @{ repeat = 1 } } else { @{ sent = $sent; held = $heldN; failed = ($failedN + $open.Count); reason = $lastReason } })
+    # the list of alerts names the one who is still refused already: nothing new to put in it
+    if ($turn -and $turn.recorded -and -not $all -and -not $open.Count) { Set-PimAlertReceipt -ConnectionString $cs -Key $key -Done; return $true }
 
     # Record the proof in the shared feed, so a scheduled-run alert is as auditable
     # as a GUI one. Without this the tick would notify people with no record of it.
-    if ($cs -and (Get-Command New-PimAlertRecord -ErrorAction SilentlyContinue) -and
-                 (Get-Command Write-PimAlertFeedSql -ErrorAction SilentlyContinue)) {
-        try {
-            # 'failed' (nothing delivered, a real fault, not a hold): the debounce skips it, so the next run tries again.
-            $result = [ordered]@{ event = $Event; fired = $true; sent = $sent; recipients = @($alertRcpts); reason = "$lastReason"; failed = ($sent -eq 0 -and $failedN -gt 0) }   # R6-06: after their Notifications
-            $rec = New-PimAlertRecord -Event $Event -Title $Title -Detail $Detail -LinkTab $LinkTab -SendResult $result -Instance 'scheduler'
-            [void](Write-PimAlertFeedSql -ConnectionString $cs -Record $rec)
-        } catch {
-            # Same as the Manager's feed write: the alert went out, the record did not. Warn rather
-            # than fail -- turning a delivered alert into an error would be worse -- but do not let
-            # the audit trail disagree with reality in silence.
-            Write-Warning "[jobalert] '$Event' was raised but NOT recorded in the alert feed ($($_.Exception.Message))."
-        }
-    }
+    # 'failed' (nothing delivered, a real fault, not a hold): the debounce skips it, so the next run tries again. Not when it is not known
+    # whether one of them has it: then a next try could be the second mail. Recipients: after their Notifications (R6-06).
+    & $keep @{ sent = $all; recipients = @($had) + @($(if ($turn) { $turn.tell })) + @($alertRcpts); reason = "$lastReason"; refused = @($refused); toSuperAdmins = $toAdmins; failed = ($all -eq 0 -and $failedN -gt 0 -and -not $open.Count) }
     return $true
 }
 

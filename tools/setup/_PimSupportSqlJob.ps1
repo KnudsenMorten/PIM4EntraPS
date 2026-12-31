@@ -150,6 +150,8 @@ try {
         $c.Open()
         try { $cmd = $c.CreateCommand(); $cmd.CommandText = $Query; $cmd.CommandTimeout = 120; return $cmd.ExecuteScalar() } finally { $c.Close() }
     }
+    # who opened it, also when it was open already and is opened again: every opening says it (the marker in the database keeps only the first)
+    $openedBy = { $o = (ConvertTo-PimSupportJitText -Text "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)" -Max 120); if ($o) { $o } else { 'not said by the program that opened it' } }
     # every grant and every revoke is audited: a log line always, and a row in the audit table when the image has the writer
     $jobAudit = {
         param($Record)
@@ -211,7 +213,7 @@ try {
             $g = Invoke-PimSupportJitGrant -Sql $sql -Level 'setup' -SessionLevel $sessLevel -Hours (Get-PimSupportJitMaxHours) -UntilUtc "$($env:PIM_SUPPORTSQL_JIT_UNTIL)" -Reason "$($env:PIM_SUPPORTSQL_JIT_REASON)" -Ticket "$($env:PIM_SUPPORTSQL_JIT_TICKET)" -OpenedBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
             if (-not $g.ok) { $cp.Add("the open: $($g.problem)") }
             try { & $jobAudit ([pscustomobject][ordered]@{ action = (Get-PimSupportGrantAuditAction -Grant $g); target = 'the Support app''s database user'; source = 'job:consent'; level = "$($g.level)"; requested = 'setup'; sessionLevel = $sessLevel; consented = "$($g.consented)"
-                                                             grantId = "$($g.grantId)"; untilUtc = "$($g.untilUtc)"; result = $(if ($g.ok) { 'ok' } else { 'failed' }); detail = "$($g.problem)" }) }
+                                                             grantId = "$($g.grantId)"; untilUtc = "$($g.untilUtc)"; openedBy = (& $openedBy); reason = "$($env:PIM_SUPPORTSQL_JIT_REASON)"; ticket = "$($env:PIM_SUPPORTSQL_JIT_TICKET)"; result = $(if ($g.ok) { 'ok' } else { 'failed' }); detail = "$($g.problem)" }) }
             catch { Write-SupportSqlLine ('WARNING the audit record of the open could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         } elseif ($action -eq 'close-admin') {
             $cl = Invoke-PimSupportJitRevoke -Sql $sql -Mode 'all' -Source 'job' -Audit $jobAudit -Quiet
@@ -259,7 +261,7 @@ try {
         if ($level -notin @('troubleshoot', 'setup')) { throw "PIM_SUPPORTSQL_JIT_LEVEL '$($env:PIM_SUPPORTSQL_JIT_LEVEL)' is not troubleshoot or setup -- nothing was given" }
         $g = Invoke-PimSupportJitGrant -Sql $sql -Level $level -Hours $hours -Reason "$($env:PIM_SUPPORTSQL_JIT_REASON)" -Ticket "$($env:PIM_SUPPORTSQL_JIT_TICKET)" -OpenedBy "$($env:PIM_SUPPORTSQL_JIT_OPENED_BY)"
         try { & $jobAudit ([pscustomobject][ordered]@{ action = (Get-PimSupportGrantAuditAction -Grant $g); target = 'the Support app''s database user'; source = 'job'; level = "$($g.level)"; requested = "$($g.requested)"; consented = "$($g.consented)"
-                                                         grantId = "$($g.grantId)"; untilUtc = "$($g.untilUtc)"; result = $(if ($g.ok) { 'ok' } else { 'failed' }); detail = "$($g.problem)" }) }
+                                                         grantId = "$($g.grantId)"; untilUtc = "$($g.untilUtc)"; openedBy = (& $openedBy); reason = "$($env:PIM_SUPPORTSQL_JIT_REASON)"; ticket = "$($env:PIM_SUPPORTSQL_JIT_TICKET)"; result = $(if ($g.ok) { 'ok' } else { 'failed' }); detail = "$($g.problem)" }) }
         catch { Write-SupportSqlLine ('WARNING the audit record of the grant could not be written: ' + ((("$($_.Exception.Message)" -split "`n")[0]).Trim())) }
         $problem = "$($g.problem)"; if (-not $problem -and $sweepBad) { $problem = "the sweep before the grant: $(@($sw0.problems) -join '; ')" }
         $result = [ordered]@{ ok = [bool]($g.ok -and -not $sweepBad); state = $(if (-not $g.ok) { 'failed' } elseif ($g.extended) { 'extended' } elseif ($g.level -eq 'setup' -and $g.preExisting) { 'pre-existing' } elseif ($g.level -eq 'setup') { 'granted' } else { 'read-only' })

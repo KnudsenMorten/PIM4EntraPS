@@ -141,6 +141,7 @@ function Invoke-PaGraph {
         if (-not $All) { break }
         $next = Get-PaProp $page '@odata.nextLink'
         if (-not $next) { break }
+        if (([uri]"$next").GetLeftPart('Authority') -ine ([uri]$uri).GetLeftPart('Authority')) { throw 'the rest of the list is said to be at another address, and that is not asked: the list was not read' }   # NEXTLINK-HOST-PIN-1
         $page = & $send 'GET' "$next" $null
     }
     $items.ToArray()

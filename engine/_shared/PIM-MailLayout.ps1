@@ -1194,6 +1194,7 @@ function Get-PimMailTypeInfo {
         'approval-escalation'    { return @{ topic = 'Approval needed'; summary = 'A delegation waits for your approval: the first approver did not decide in time, so it has come to you. Nothing is granted until you decide. Approve or deny it in PIM Manager with the button below; a reply to this mail does not decide it.'; label = 'Review and approve' } }
         'discovery-notice'       { return @{ topic = 'Discovery'; summary = 'For your information: Discovery found new items that PIM Manager does not manage yet. No action is needed. You can look at them in Discovery and gaps whenever it suits you.'; label = 'Open Discovery and gaps' } }
         'emergency-override'     { return @{ topic = 'Emergency override'; summary = 'An emergency override is active on a group, so approval is switched off for it until the override ends. Nothing else was changed. Please check that it was expected.'; label = 'Open in PIM Manager' } }
+        'mail-receiver-change'   { return @{ topic = 'Administrator mail'; summary = 'Mail about an administrator now goes to another address. A new one-time pass for them would go there too. Please check that this was meant.'; label = 'Open in PIM Manager' } }
         'new-admin'              { return @{ topic = 'Welcome'; summary = 'A new admin account was created. Its sign-in details follow in a separate mail; there is nothing else to do.'; label = 'Open in PIM Manager' } }
         'new-permission'         { return @{ topic = 'Permission change'; summary = 'A permission of a group changed. This is for your information; you do not need to do anything unless you did not expect it.'; label = 'Open in PIM Manager' } }
         'new-role'               { return @{ topic = 'Role assignment'; summary = 'A role was assigned. This is for your information; you do not need to do anything unless you did not expect it.'; label = 'Open in PIM Manager' } }
@@ -1223,6 +1224,7 @@ function Get-PimMailTypeSeverity {
         'get-started-reminder'     { return 'Action needed' }
         'pending-actions-reminder' { return 'Action needed' }
         'emergency-override'       { return 'Warning' }
+        'mail-receiver-change'     { return 'Warning' }
         'update-outcome'           { return (Get-PimMailSeverityWord "$($tk['Outcome'])") }
     }
     return ''
@@ -1300,6 +1302,7 @@ function Get-PimMailSeverityCatalog {
         [pscustomobject]@{ kind = 'emergency-override';       source = 'template'; severity = 'Warning';       old = 'Warning';       rule = 'approval is switched off on a group: check soon that it was expected' }
         [pscustomobject]@{ kind = 'get-started-reminder';     source = 'template'; severity = 'Action needed'; old = 'Action needed'; rule = 'a required setup step is open' }
         [pscustomobject]@{ kind = 'management-report';        source = 'template'; severity = 'Information';   old = 'Information';   rule = 'a report' }
+        [pscustomobject]@{ kind = 'mail-receiver-change';     source = 'template'; severity = 'Warning';       old = 'Warning';       rule = 'where mail about an administrator goes has changed: check soon that it was meant' }
         [pscustomobject]@{ kind = 'new-admin';                source = 'template'; severity = 'Information';   old = 'Information';   rule = 'a notice' }
         [pscustomobject]@{ kind = 'new-permission';           source = 'template'; severity = 'Information';   old = 'Information';   rule = 'a notice' }
         [pscustomobject]@{ kind = 'new-role';                 source = 'template'; severity = 'Information';   old = 'Information';   rule = 'a notice' }

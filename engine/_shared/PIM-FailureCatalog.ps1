@@ -54,7 +54,25 @@
 #>
 #Requires -Version 5.1
 
+if (-not (Get-Command Get-PimRefusalText -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-GraphErrors.ps1') }   # P2-LICENCE-1
+
 $script:PimFailureRules = @(
+    # EMERGENCY-EVERY-ROAD-1: before the other rules, because the message can carry the raw answer that could not be read
+    @{ code = 'EMERGENCY-ACCOUNT-KEPT'
+       match = { param($m, $row) "$m" -match '^\W*EMERGENCY-ACCOUNT-KEPT:' }
+       title = 'An emergency (break-glass) account keeps its access'
+       cause = 'A line, or a clean-up, would take access away from an account on the list of emergency accounts, or from a group it gets its access through. PIM Manager never does that.'
+       remedy = 'Take the line that removes the access out of PIM Manager. If the account must lose it, a SuperAdmin first takes the account off the list of emergency accounts (Settings > Break-glass).'
+       retryable = $false; severity = 'data'
+       fixes = @() }
+    @{ code = 'EMERGENCY-LIST-NOT-READ'
+       match = { param($m, $row) "$m" -match '^\W*EMERGENCY-LIST-NOT-READ:' }
+       title = 'Nothing is taken away: the emergency accounts could not be checked'
+       cause = 'The list of emergency accounts, or who is in a group, could not be read. Without that PIM Manager cannot tell whether an emergency account would lose access, so it takes nothing away.'
+       remedy = 'Nothing to do at first: the next run tries again. If it stays, the message says what could not be read.'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+
     # OFFBOARD-REFUSED-1: an access or a sign-in session PIM Manager takes away is still there. Before the other rules: the message
     # carries Microsoft's raw answer, which the rules for permission, throttling and new objects would match.
     @{ code = 'ACCESS-NOT-REMOVED'
@@ -62,6 +80,24 @@ $script:PimFailureRules = @(
        title = 'An access is not removed yet, or sign-in sessions are not ended yet'
        cause = 'PIM Manager asked Microsoft to remove an access or to end the sign-in sessions of an admin. Microsoft refused it, or the check afterwards did not confirm it.'
        remedy = 'PIM Manager tries again on every run until it is done. If it is still here after a day, read Microsoft''s answer on this item. If the person must lose the access now, remove the access or end the sessions in the Microsoft Entra admin center.'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+
+    # P2-LICENCE-1 (3.1.121): only Microsoft's own code or sentence for it
+    @{ code = 'P2-LICENCE-MISSING'
+       match = { param($m, $row) Test-PimP2LicenceMissing -Message "$m" }
+       title = 'The Microsoft Entra ID P2 licence of the company is missing'
+       cause = 'Microsoft refused this because the company has no Entra ID P2 licence (it ran out or was taken away). Without it PIM Manager cannot see, give or take away access that is eligible or has an end date, and nobody can activate it.'
+       remedy = 'Renew the licence in the Microsoft 365 admin center (Billing > Licenses). The next run then goes on by itself: it gives what is missing and puts the end dates back.'
+       retryable = $true; severity = 'environment'
+       fixes = @() }
+
+    # NO-PASS-IS-SAID-1 (3.1.121): before the other rules, because the message can carry Microsoft's raw answer
+    @{ code = 'ADMIN-NO-WORKING-PASS'
+       match = { param($m, $row) "$m" -match '(^|[^A-Za-z0-9-])ADMIN-NO-WORKING-PASS:' -or "$m" -match 'a TAP was issued but its mail did NOT go out' }
+       title = 'This administrator can not sign in yet, or that is not known'
+       cause = 'A new administrator signs in the first time with a one-time pass. For this person the mail with the pass did not go out, the pass does not work any more, or Microsoft did not let PIM Manager read it. PIM Manager makes no second pass by itself.'
+       remedy = 'Read on this item which of the three it is. No pass, or a dead one: choose Reset TAP for this person on Accounts & TAP, when mail works. Not readable: check the rights of the engine under Get Started > Engine permissions. The item goes away by itself when the person has a pass that works, or an own way to sign in.'
        retryable = $true; severity = 'environment'
        fixes = @() }
 
@@ -799,6 +835,24 @@ $script:PimFailureRules = @(
        retryable = $false; severity = 'data'
        fixes = @() }
 
+    # ROW-WORD-UNKNOWN-1: a row with a word this version does not know is never guessed at (Get-PimRowUnknownWord).
+    @{ code = 'ROW-WORD-UNKNOWN'
+       match = { param($m, $row) $m -match 'ROW-WORD-UNKNOWN' }
+       title = 'A line has a word PIM Manager does not know, so it was not carried out'
+       cause = 'The action, the kind of right or the place in this line is a word this version does not know (a typing mistake, an import, or a line made by a newer version). PIM Manager does not guess what it means. Nothing was given and nothing was taken away for this line.'
+       remedy = 'Correct the word in the line (the message says which words are possible) or delete the line, then commit.'
+       retryable = $false; severity = 'data'
+       fixes = @() }
+
+    # RULES-BEFORE-PEOPLE-1: nobody is put in a new group before its own rules are in place (Assert-PimGroupRulesInPlace).
+    @{ code = 'GROUP-RULES-WAIT'
+       match = { param($m, $row) $m -match 'GROUP-RULES-WAIT' }
+       title = 'The group is new and its rules are not in place yet, so nobody was put in it'
+       cause = 'A new group starts with the standard rules of Microsoft. The rules of your company (approval, sign-in with MFA, how long a right is on) are set first; until then nobody gets in the group. The message says which rules are missing, or what could not be read.'
+       remedy = 'Usually nothing: the next run sets the rules and gives the access. If it stays, look at the item of the group policy on the same page, or at a rule change that waits for approval.'
+       retryable = $true; severity = 'transient'
+       fixes = @() }
+
     # ---- REQ-U wave 2: Defender XDR custom roles (DefenderXdrRoles, PIM-WorkloadRoles.ps1) -----------
     @{ code = 'DEFENDER-PERMISSION-PREREQUISITE'
        match = { param($m, $row) $m -match '(?i)DEFENDER-PERMISSION-PREREQUISITE' }
@@ -1085,6 +1139,9 @@ function Get-PimFailureCodeTable {
         ,@('GROUP-POLICY-MASS-HOLD',           'pim-grd-0102',   'held-for-approval', 'customer', '',      '2.4.638')
         ,@('ENTRA-POLICY-MASS-HOLD',           'pim-grd-0103',   'held-for-approval', 'customer', '',      '2.4.638')
         ,@('REMOVE-BUDGET-HELD',               'pim-grd-0104',   'held-for-approval', 'customer', '',      '2.4.638')
+        # EMERGENCY-EVERY-ROAD-1 (3.1.121): what an emergency account keeps, and what waits because that could not be checked
+        ,@('EMERGENCY-ACCOUNT-KEPT',           'pim-grd-0105',   'held-for-approval', 'customer', '',      '3.1.121')
+        ,@('EMERGENCY-LIST-NOT-READ',          'pim-grd-0106',   'held-for-approval', 'customer', '',      '3.1.121')
         ,@('AZ-POLICY-RULE-FAILED',            'pim-az-0101',    'customer-config',   'customer', '',      '2.4.638')
         ,@('AZ-SUB-PLACEHOLDER',               'pim-az-0102',    'customer-config',   'customer', '',      '2.4.638')
         ,@('AZ-SUB-NOT-FOUND',                 'pim-az-0103',    'target-missing',    'customer', '',      '2.4.638')
@@ -1108,12 +1165,14 @@ function Get-PimFailureCodeTable {
         ,@('ACCESS-NOT-REMOVED',               'pim-entra-0109', 'upstream-error',    'customer', '',      '3.1.113')
         ,@('ACCESS-TOO-NEW',                   'pim-entra-0110', 'upstream-error',    'nobody',   '',      '3.1.114')
         ,@('PERSON-NOT-FOUND',                 'pim-entra-0111', 'target-missing',    'customer', '',      '3.1.116')
+        ,@('ROW-WORD-UNKNOWN',                 'pim-entra-0112', 'customer-config',   'customer', '',      '3.1.121')
         ,@('DUPLICATE-GROUP-NAME',             'pim-grp-0101',   'customer-config',   'customer', '',      '2.4.638')
         ,@('GROUP-POLICY-NOT-READY',           'pim-grp-0102',   'replication-delay', 'nobody',   '',      '2.4.638')
         ,@('GROUP-NOT-CREATED-YET',            'pim-grp-0103',   'replication-delay', 'nobody',   '',      '2.4.638')
         ,@('GROUP-POLICY-UNREADABLE',          'pim-grp-0104',   'upstream-error',    'product',  '',      '2.4.638')
         ,@('GROUP-ADOPT-HELD',                 'pim-grp-0105',   'customer-config',   'customer', '',      '2.4.672')
         ,@('ACCESS-PACKAGE-REMOVE-HELD',       'pim-grp-0106',   'customer-config',   'customer', '',      '3.0.71')
+        ,@('GROUP-RULES-WAIT',                 'pim-grp-0107',   'replication-delay', 'nobody',   '',      '3.1.121')
         ,@('DEFENDER-ROLE-CREATE-PENDING',     'pim-def-0101',   'replication-delay', 'nobody',   '',      '2.4.638')
         ,@('DEFENDER-PERMISSION-PREREQUISITE', 'pim-def-0102',   'customer-config',   'customer', '',      '2.4.638')
         ,@('DEFENDER-ROLE-AMBIGUOUS',          'pim-def-0103',   'customer-config',   'customer', '',      '2.4.638')
@@ -1142,6 +1201,7 @@ function Get-PimFailureCodeTable {
         ,@('ADMIN-NOT-CREATED-YET',            'pim-tap-0101',   'replication-delay', 'nobody',   '',      '2.4.638')
         ,@('TAP-TENANT-POLICY',                'pim-tap-0102',   'customer-config',   'customer', '',      '2.4.638')
         ,@('TAP-NO-RECIPIENT',                 'pim-tap-0103',   'customer-config',   'customer', '',      '2.4.638')
+        ,@('ADMIN-NO-WORKING-PASS',            'pim-tap-0104',   'customer-config',   'customer', '',      '3.1.121')
         ,@('AD-CLEANUP-RIGHT-MISSING',         'pim-ad-0101',    'permission',        'customer', '',      '2.4.638')
         # support fix 2ebc74ea / SUP-2026-01049 (3.1.93): every outcome of the server-onboarding job has its own code
         # (Get-PimHybridAdServerOutcomeClass); no-access is the customer's (one script + gpupdate, with its Solution)
@@ -1217,6 +1277,8 @@ function Get-PimFailureCodeTable {
         # AUDIT-1 (3.1.118): no audit record, no change; and a change whose record was not closed
         ,@('AUDIT-NOT-RECORDED',               'pim-eng-0118',   'settings-unreachable', 'nobody', '',     '3.1.118')
         ,@('AUDIT-END-NOT-RECORDED',           'pim-eng-0119',   'settings-unreachable', 'nobody', '',     '3.1.118')
+        # P2-LICENCE-1 (3.1.121): the company's Entra ID P2 licence is gone. Never 'missing-licence': that class is not mailed to the customer
+        ,@('P2-LICENCE-MISSING',               'pim-eng-0120',   'customer-config',   'customer', '',      '3.1.121')
         # ACCESS-COPY-WARN-REPORT-1 (3.1.109): the updater's copy of who may use PIM Manager did not complete (tried on every run)
         ,@('UPDATE-ACCESS-COPY-FAILED',        'pim-upd-0117',   'settings-unreachable', 'nobody', '',     '3.1.109')
         # ACCESS-ROLL-STUCK-1 (3.1.109, Invardia's ruling): both are warnings of the updater's register-once report, no customer action.
@@ -1618,6 +1680,16 @@ function Get-PimFailureSolutionCatalog {
             affected = 'Nothing was changed. The role was NOT given over the whole tenant.'
             steps = @('Open Advanced View (grid): add the same group and role to PIM-Assignments-Roles-AUs with the administrative unit, delete the row in PIM-Assignments-Roles-Groups, and commit in Pending changes.')
             after = $next }
+        'ROW-WORD-UNKNOWN' = @{ short = 'a line has a word PIM Manager does not know'
+            what = 'A line has a word PIM Manager does not know, so it was not carried out: {item}.'
+            affected = 'Nothing was given and nothing was taken away for this line. The other lines are applied.'
+            steps = @('Open Advanced View (grid), correct the word in the line (Action: Assign, Update or Remove; AssignmentType: Eligible or Active; PermissionScope: Global or Scoped) or delete the line, and commit in Pending changes.')
+            after = $next }
+        'GROUP-RULES-WAIT' = @{ short = 'a new group waits for its own rules before anybody is put in it'
+            what = 'A new group waits for its own rules before anybody is put in it: {item}.'
+            affected = 'The people of this group do not have the new access yet. Everything else is applied.'
+            steps = @('Usually nothing: the next run sets the rules and gives the access. If it stays, look on the same page for the policy of this group, and in Approvals for a rule change that waits.')
+            after = $next }
         'DEFENDER-PERMISSION-PREREQUISITE' = @{ short = 'Defender XDR refused a permission because what it depends on is not in place'
             what = 'Defender XDR refused a permission of a custom role, because what it depends on is not in place: {item}.'
             affected = 'Nothing was created for this row. Everything else is applied.'
@@ -1695,6 +1767,17 @@ function Get-PimFailureSolutionCatalog {
             steps = @('If the removals are intended: open Guards and release the held run (a SuperAdmin), or commit the removals in smaller batches.',
                       'If they are not intended: undo the Remove rows in Advanced View (grid) and commit in Pending changes.')
             after = 'After the release the next run removes them and the status turns OK by itself.' }
+        'EMERGENCY-ACCOUNT-KEPT' = @{ short = 'an emergency (break-glass) account keeps its access'
+            what = 'An emergency (break-glass) account would lose access, so PIM Manager did not take it away: {item}.'
+            affected = 'The emergency account still has the access. Everything else in the run went on.'
+            steps = @('If it must keep the access: take the line that removes it out of PIM Manager and commit in Pending changes.',
+                      'If it must lose the access: a SuperAdmin first takes the account off the list of emergency accounts (Settings > Break-glass).')
+            after = 'The next run follows what you chose, and the status turns OK by itself.' }
+        'EMERGENCY-LIST-NOT-READ' = @{ short = 'nothing is taken away while the emergency accounts cannot be checked'
+            what = 'PIM Manager could not check whether an emergency (break-glass) account would lose access, so nothing was taken away: {item}.'
+            affected = 'Access that should go is still there. Access that is given is not affected.'
+            steps = @('Wait for the next run. If it stays, open Jobs > Engine logs & errors: the message names what could not be read.')
+            after = 'As soon as it can be read, the next run takes the access away and the status turns OK by itself.' }
         'AD-CLEANUP-RIGHT-MISSING' = @{ short = 'the hybrid worker may not delete groups in Active Directory yet'
             what = 'Active Directory refused the approved deletion of old PIM groups, because the hybrid worker may not delete groups in the OU for new AD groups yet: {item}.'
             affected = 'Nothing was deleted in Active Directory. The groups and their members stay as they are; everything else the worker does keeps working.'
@@ -1718,6 +1801,16 @@ function Get-PimFailureSolutionCatalog {
             affected = 'Discovery shows nothing for Azure. Access that is already defined keeps working.'
             steps = @('Open Get Started > Engine permissions and run the shown command as a Global Administrator: it gives the engine identity Reader (read-only) at the tenant root management group.')
             after = 'Azure is read on the next discovery run and the status turns OK by itself.' }
+        'ADMIN-NO-WORKING-PASS' = @{ short = 'an administrator can not sign in yet, or that is not known'
+            what = 'A new administrator has no one-time pass that works, or it could not be read: {item}.'
+            affected = 'Only this person: he or she can not sign in yet. Everything else goes on.'
+            steps = @('Open Access > Admin accounts and choose Reset TAP for this person. When the message says that it could not be read, check Get Started > Engine permissions first.')
+            after = 'The status turns OK by itself when the person has a pass that works, or an own way to sign in.' }
+        'P2-LICENCE-MISSING' = @{ short = 'the Microsoft Entra ID P2 licence of the company is missing'
+            what = 'The Microsoft Entra ID P2 licence of your company is missing (it ran out or was taken away), so Microsoft refuses the requests of PIM Manager: {item}.'
+            affected = 'Access that is eligible or has an end date is not given, changed or taken away, and nobody can activate it. People who leave are still switched off.'
+            steps = @('Renew the licence, or buy it again, in the Microsoft 365 admin center (Billing > Licenses).')
+            after = 'The next run gives what is missing, puts the end dates back, and the status turns OK by itself.' }
         'PERMISSION-DENIED' = @{ short = 'the engine identity lacks a permission'
             what = 'Microsoft refused a change because the engine identity lacks a permission: {item}.'
             affected = 'That change is not made. Everything the identity is allowed to do is applied.'
@@ -2215,7 +2308,7 @@ function Test-PimEngineFailureIsRowData {
     if ($null -eq $Failure) { return $false }
     $g = { param($n) if ($Failure -is [System.Collections.IDictionary]) { $Failure[$n] } else { $p = $Failure.PSObject.Properties[$n]; if ($p) { $p.Value } else { $null } } }
     $code = "$(& $g 'code')".Trim().ToUpperInvariant()
-    if (-not $code -or $code -eq 'UNCLASSIFIED') { return $false }
+    if (-not $code -or $code -in @('UNCLASSIFIED', 'P2-LICENCE-MISSING')) { return $false }   # a missing licence is no fault of the row
     if (Test-PimEngineFailureIsApprovalHold $Failure) { return $false }
     if ("$(& $g 'severity')" -eq 'transient' -and [bool](& $g 'retryable')) { return $false }
     if ("$(& $g 'op')".Trim() -ieq 'Remove') { return $false }
@@ -2329,6 +2422,9 @@ function Format-PimFailureSummary {
                 $m = ("$($g.Group[0].message)" -replace '\s+', ' ').Trim()
                 if ($m.Length -gt 220) { $m = $m.Substring(0, 217) + '...' }
                 if ($m) { ": $m" } else { '' }
+            } elseif ("$($g.Name)" -eq 'PERMISSION-DENIED') {   # P2-LICENCE-1: the right by its name
+                $m = @($g.Group | ForEach-Object { Get-PimMissingRightNames -Message "$($_.message)" } | Where-Object { $_ } | Select-Object -Unique) -join '; '
+                if ($m) { " (the right it needs: $m)" } else { '' }
             } else { '' }
             $fixTxt = ''
             if ($fixable -and (Test-PimFailureAutoFixRunnable -Code "$($g.Name)" -ApiOpen $AutoFixRunnable)) { $fixTxt = ' -- auto-fix available' }
@@ -2450,6 +2546,13 @@ function Test-PimEngineFailureIsApprovalHold {
     return [bool](Get-PimApprovalHoldProvider -Code $code)
 }
 
+function Get-PimEmergencyNotOursText {
+    # PURE. The one sentence, on the page, in the mail and in the job, for groups the emergency switch can not work on. -NoRecord: the first full pass over the groups was not there yet.
+    param([Parameter(Mandatory)][string[]]$Name, [switch]$NoRecord)
+    $one = $Name.Count -eq 1; $it = if ($one) { 'it' } else { 'them' }
+    return ("The emergency switch does not work on {0}: PIM Manager did not make {1}, and nobody has said yes to {2} yet. Approval stays on there. Press Adopt on Jobs > Engine logs & errors if {3}. While the emergency is on, PIM Manager then switches {2} by itself.{4}" -f (@($Name | ForEach-Object { "'$_'" }) -join ', '),
+        $(if ($one) { 'this group' } else { 'these groups' }), $it, $(if ($one) { 'it is the right group' } else { 'they are the right groups' }), $(if ($NoRecord) { ' Adopt can be used after the first full run of the groups job, within about 10 minutes.' } else { '' }))
+}
 function Get-PimEngineRunOutcome {
     <#
       PURE. Classify one engine run (the per-scope results of Invoke-PimEngine / Invoke-PimEngineScope, or

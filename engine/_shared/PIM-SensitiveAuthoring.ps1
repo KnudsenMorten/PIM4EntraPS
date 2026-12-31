@@ -171,11 +171,21 @@ function Test-PimRowIsGuest {
 # engine acts on (PIM-EngineProviders.ps1 Get-PimAdminStatusDecision / Test-PimAdminOffboarded):
 #   AccountStatus = Disabled | Revoked | Removed | Deleted -> disabled (Revoked / Removed also revoke sessions)
 #   Lifecycle     = Retire*                       -> offboarded (disable, sessions, memberships)
-#   AutoDisableDate / OffboardDate (legacy name) at or before NOW -> offboarded
+#   AutoDisableDate / OffboardDate (legacy name) that is over NOW -> offboarded (a date without a time: when that day is over)
 # Operator decision (2026-09-18): such a write IS an offboard, so it goes through the offboard
 # approval (a second administrator), never straight into the desired state.
 # ---------------------------------------------------------------------------
 $script:PimAdminDisablingColumns = @('AccountStatus', 'Lifecycle', 'AutoDisableDate', 'OffboardDate')
+
+if (-not (Get-Command ConvertTo-PimEndDateUtc -ErrorAction SilentlyContinue) -and $PSScriptRoot) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
+
+function Get-PimDisablingCell {
+    # One cell of an admin row as text. A moment keeps its zone: as plain text it would be read on the clock of the company.
+    param([AllowNull()][object]$Row, [Parameter(Mandatory)][string]$Column)
+    $v = if ($Row -is [System.Collections.IDictionary]) { $Row[$Column] } elseif ($null -ne $Row -and $Row.PSObject.Properties[$Column]) { $Row.PSObject.Properties[$Column].Value } else { $null }
+    if ($v -is [datetime] -and $v.Kind -ne [DateTimeKind]::Unspecified) { return $v.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+    return "$(Get-PimAuthoringCell $Row $Column)".Trim()
+}
 
 function Test-PimAdminDisablingValue {
     # PURE. Does this ONE admin-row cell, on its own, make the engine disable the account on its
@@ -190,16 +200,9 @@ function Test-PimAdminDisablingValue {
     if ($c -ieq 'AccountStatus') { return ($v -match '(?i)^(disabled|revoked|deleted|removed)$') }   # Deleted (§96.5 D1 a) and Removed (D1 b, remove from PIM) are held like a disable
     if ($c -ieq 'Lifecycle')     { return ($v -match '(?i)^retire') }
     if ($c -ieq 'AutoDisableDate' -or $c -ieq 'OffboardDate') {
-        $parsed = $null
-        if (Get-Command Resolve-PimDateExpression -ErrorAction SilentlyContinue) { try { $parsed = Resolve-PimDateExpression -Expression $v } catch { $parsed = $null } }
-        if (-not $parsed -and (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { try { $parsed = Get-PimUtcStamp $v } catch { $parsed = $null } }
-        if (-not $parsed) {
-            $d = [datetime]::MinValue
-            $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
-            if ([datetime]::TryParse($v, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$d)) { $parsed = $d }
-        }
-        if (-not $parsed) { return $true }
-        return (([datetime]$parsed).ToUniversalTime() -le $NowUtc.ToUniversalTime())
+        $parsed = $null; try { $parsed = ConvertTo-PimEndDateUtc -Value $v } catch { $parsed = $null }   # END-OF-DAY-1: today is not over yet
+        if ($null -eq $parsed) { return $true }
+        return ($parsed -le $NowUtc.ToUniversalTime())
     }
     return $false
 }
@@ -249,9 +252,9 @@ function Get-PimAdminDisableHolds {
         if ($k -and $byKey.ContainsKey($k)) { $old = $byKey[$k] }
         $held = [ordered]@{}; $restored = [ordered]@{}
         foreach ($col in $script:PimAdminDisablingColumns) {
-            $nv = "$(Get-PimAuthoringCell $a $col)".Trim()
+            $nv = Get-PimDisablingCell $a $col
             $ov = ''
-            if ($null -ne $old) { $ov = "$(Get-PimAuthoringCell $old $col)".Trim() }
+            if ($null -ne $old) { $ov = Get-PimDisablingCell $old $col }
             if ($nv -ieq $ov) { continue }                                          # not changed
             if (-not (Test-PimAdminDisablingValue -Column $col -Value $nv -NowUtc $NowUtc)) { continue }
             # Already disabling before (a past date moved to another past date, Disabled -> Disabled):
@@ -368,7 +371,7 @@ function Get-PimAuthoringSensitivity {
         $rowDisables = {
             param($r)
             foreach ($col in $script:PimAdminDisablingColumns) {
-                if (Test-PimAdminDisablingValue -Column $col -Value "$(Get-PimAuthoringCell $r $col)") { return $true }
+                if (Test-PimAdminDisablingValue -Column $col -Value (Get-PimDisablingCell $r $col)) { return $true }
             }
             return $false
         }

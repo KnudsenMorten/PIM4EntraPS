@@ -523,6 +523,43 @@ function Get-PimUpdateNowOtherRunning {
     return $false
 }
 
+function Get-PimUpdateNowFirstRunning {
+    <#
+      PURE. Which of the runs that work now goes on: the NAME of the one that started first; at the same second the smallest name.
+      Every run reads the same list and gets the same answer. '' when that cannot be told: no list, this run is not in it, or a
+      start time is missing. The same runs count as in Get-PimUpdateNowOtherRunning; this run itself always counts.
+    #>
+    param([AllowNull()][object[]]$Executions, [AllowNull()][AllowEmptyString()][string]$OwnExecution = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $own = "$OwnExecution".Trim(); $stale = Get-PimUpdateNowStaleRunHours
+    if ($null -eq $Executions -or -not $own) { return '' }
+    $first = ''; $firstSec = [long]0; $ownSeen = $false
+    foreach ($e in @($Executions | Where-Object { $null -ne $_ })) {
+        $n = "$($e.name)".Trim()
+        if ($n -eq $own) { $ownSeen = $true }
+        else {
+            if ("$($e.status)" -notmatch '^(?i)(Running|Processing|Unknown)$') { continue }
+            if ($null -ne $e.startUtc -and ($NowUtc.ToUniversalTime() - $e.startUtc).TotalHours -ge $stale) { continue }
+        }
+        if (-not $n -or $null -eq $e.startUtc) { return '' }
+        $sec = [long][math]::Floor($e.startUtc.Ticks / [timespan]::TicksPerSecond)
+        if (-not $first -or $sec -lt $firstSec -or ($sec -eq $firstSec -and [string]::CompareOrdinal($n, $first) -lt 0)) { $first = $n; $firstSec = $sec }
+    }
+    if (-not $ownSeen) { return '' }
+    return $first
+}
+
+function Get-PimUpdateNowOtherGoesFirst {
+    <#
+      PURE. ONE-NIGHT-RUN-1 for the 15-minute run: must it leave the update to another run? $null when the runs cannot be read; $false when no
+      other run works, or when this one started first (the nightly run then stops for it); else $true, also when it cannot be told who was first.
+    #>
+    param([AllowNull()][object[]]$Executions, [AllowNull()][AllowEmptyString()][string]$OwnExecution = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $other = Get-PimUpdateNowOtherRunning -Executions $Executions -OwnExecution $OwnExecution -NowUtc $NowUtc
+    if ($other -ne $true) { return $other }
+    $first = Get-PimUpdateNowFirstRunning -Executions $Executions -OwnExecution $OwnExecution -NowUtc $NowUtc
+    return [bool](-not $first -or $first -ne "$OwnExecution".Trim())
+}
+
 # ---- the signal ------------------------------------------------------------------------------------------------------
 function ConvertFrom-PimUpdateNowSignal {
     <# PURE. Invardia's answer body -> @{ ok; updateNow; version; raisedAt (UTC or $null); scope (ring|environment); by }. #>
@@ -1228,12 +1265,13 @@ function Invoke-PimUpdateNowQuickCheck {
              -Signal { param($ETag) } -> @{ status; body; etag }   (the old GET /signal: only when -Head is not given, or
                                                        /head named a FORCE; a /head 404 is a refusal, never a fallback)
              -GetState { } -> the stored state   -SetState { param($o) }   -IsRunning { } -> $true | $false | $null
+             -OtherGoesFirst { } -> the same three: must this run leave the update to the other one (not given = -IsRunning's answer)
       -UpdateWindow (PIM_UPDATE_WINDOW) / -NightlyUtc: the window an apply='window' expedite waits for (Get-PimUpdateWindowState).
       No retry inside one execution: the next 15-minute slot is the retry.
     #>
     param([bool]$Enabled = $false, [AllowEmptyString()][string]$InstallKey = '', [AllowEmptyString()][string]$Ring = '',
           [AllowEmptyString()][string]$RunningVersion = '', [bool]$Hold = $false, [bool]$StrictActive = $false, [AllowEmptyString()][string]$StrictUntil = '',
-          [scriptblock]$Head, [scriptblock]$Signal, [scriptblock]$GetState, [scriptblock]$SetState, [scriptblock]$IsRunning,
+          [scriptblock]$Head, [scriptblock]$Signal, [scriptblock]$GetState, [scriptblock]$SetState, [scriptblock]$IsRunning, [scriptblock]$OtherGoesFirst,
           [AllowEmptyString()][string]$UpdateWindow = '', [AllowEmptyString()][string]$NightlyUtc = '', [datetime]$NowUtc = [datetime]::UtcNow,
           # UPDATE-NOW-FORCE-1: the customer's own switches (a force never overrides them; it reports instead)
           [bool]$UpdatesFeatureOn = $true, [bool]$JobsFeatureOn = $true, [bool]$UpdaterDisabled = $false,
@@ -1471,7 +1509,7 @@ function Invoke-PimUpdateNowQuickCheck {
         }
         # OWNER 2026-11-09: "we have no guards anywhere that blocks updates. strict mode lowers guards in the solution" --
         # -StrictActive is accepted for older callers and IGNORED: guard Strict mode never holds an update.
-        $running = $null; if ($IsRunning) { try { $running = & $IsRunning } catch { $running = $null } }
+        $running = $null; $goesFirst = $(if ($OtherGoesFirst) { $OtherGoesFirst } else { $IsRunning }); if ($goesFirst) { try { $running = & $goesFirst } catch { $running = $null } }
         if ($running -is [bool] -and $running) { & $save "update now: signal for $who ($($sig.version)), but another updater execution is running -- not started"; return $res }
         if (-not ($running -is [bool])) { & $save "update now: signal for $who ($($sig.version)), but the updater's executions could not be read -- not started"; return $res }
         $res.run = $true
@@ -1902,4 +1940,86 @@ function Invoke-PimUpdateNowSelfCronUpdate {
         $res.detail = $(if ($m -match '(?i)OperationInProgress|active provisioning operation') { "update now: the updater's job is busy -- its cron is set on the next full run" } else { "update now: the updater's cron was not changed ($m) -- the next full run tries again" })
         return $res
     }
+}
+
+# ---- UPDATE-WAY-BACK-1 (decided by Invardia 2026-12-29): the version that stopped working here ------------------------------------
+function Get-PimUpdateBrokenSetting { <# PURE. LITERAL. { version; sequence; wentBackTo; why; retry; triedUtc; noticeKey; noticeUtc } #> return 'UpdateBrokenHere' }
+function ConvertFrom-PimUpdateBroken {
+    <# PURE. That setting as stored (JSON text or an object) -> a hashtable with all its fields and read ($false = stored, but not readable). #>
+    param([AllowNull()][object]$Stored)
+    $r = @{ read = $true; version = ''; sequence = 0; wentBackTo = ''; why = ''; retry = $false; triedUtc = ''; noticeKey = ''; noticeUtc = '' }
+    $o = $Stored
+    foreach ($n in 1, 2) { if ($o -is [string]) { if (-not $o.Trim()) { return $r }; try { $o = $o | ConvertFrom-Json -ErrorAction Stop } catch { $r.read = $false; return $r } } }
+    if ($null -eq $o) { return $r }
+    if ($null -eq (Get-PimUpdateNowField $o 'version')) { $r.read = $false; return $r }
+    foreach ($k in 'version', 'wentBackTo', 'why', 'noticeKey') { $r[$k] = "$(Get-PimUpdateNowField $o $k)".Trim() }
+    foreach ($k in 'triedUtc', 'noticeUtc') { $d = ConvertTo-PimUpdateNowUtc (Get-PimUpdateNowField $o $k); if ($null -ne $d) { $r[$k] = ([datetime]$d).ToString('o') } }
+    $n = 0; if ([int]::TryParse("$(Get-PimUpdateNowField $o 'sequence')", [ref]$n)) { $r.sequence = $n }
+    $r.retry = ("$(Get-PimUpdateNowField $o 'retry')" -eq 'True')
+    return $r
+}
+function Get-PimUpdateBrokenHold {
+    <# PURE. Is -TargetVersion the version that stopped working here, so that it is not taken again by itself? -> @{ hold; text }. It is taken again
+       when Invardia releases it again (a higher -Sequence) or a person asks for it (-Asked). -Record: ConvertFrom-PimUpdateBroken's. #>
+    param([Parameter(Mandatory)][hashtable]$Record, [AllowEmptyString()][string]$TargetVersion = '', [int]$Sequence = 0, [AllowEmptyString()][string]$RunningVersion = '', [bool]$Asked = $false)
+    $r = @{ hold = $false; text = '' }; $to = "$TargetVersion".Trim(); $run = "$RunningVersion".Trim()
+    if (-not $to -or $Asked -or $to -eq $run -or ((Get-PimUpdateCodeVersion $to) -and (Get-PimUpdateCodeVersion $to) -eq (Get-PimUpdateCodeVersion $run) -and $to -notmatch '^\d+\.\d+\.\d+\.\d+$')) { return $r }
+    if (-not $Record.read) {
+        $r.hold = $true; $r.text = "Version $to is not installed now: which version stopped working here before could not be read, so it is not known whether it is this one. PIM Manager stays on $run and looks again at the next update."
+        return $r
+    }
+    if (-not $Record.version -or $Record.version -cne $to -or $Sequence -gt $Record.sequence) { return $r }
+    $r.hold = $true; $r.text = "Version $to $(if ($Record.why -like 'it did not start*') { "did not start here $(Get-PimUpdateFirstStartMax) times in a row" } else { 'stopped working here' }), so it is not installed again by itself. PIM Manager runs version $run. The next newer version is installed as usual."
+    return $r
+}
+function Get-PimUpdateFirstStartSetting { <# PURE. LITERAL. { version; sequence; failed; cameUp } #> return 'UpdateFirstStart' }
+function Get-PimUpdateFirstStartMax { <# PURE. LITERAL. A new version that did not start this many times in a row is not tried again by itself. #> return 3 }
+function ConvertFrom-PimUpdateFirstStart {
+    <# PURE. How the newest version started here, as stored (JSON text or an object). cameUp = its page answered healthy at least once. trying = it was being put on and the run has not said yet how that ended. read $false = stored, but not readable. #>
+    param([AllowNull()][object]$Stored)
+    $r = @{ read = $true; version = ''; sequence = 0; failed = 0; cameUp = $false; trying = $false }
+    if ($null -eq $Stored -or ($Stored -is [string] -and -not $Stored.Trim())) { return $r }
+    $o = ConvertFrom-PimUpdateNowStored $Stored
+    if ($null -eq $o -or $null -eq (Get-PimUpdateNowField $o 'version')) { $r.read = $false; return $r }
+    $r.version = "$(Get-PimUpdateNowField $o 'version')".Trim(); $r.cameUp = ("$(Get-PimUpdateNowField $o 'cameUp')" -eq 'True'); $r.trying = ("$(Get-PimUpdateNowField $o 'trying')" -eq 'True')
+    foreach ($k in 'sequence', 'failed') { $n = 0; if ([int]::TryParse("$(Get-PimUpdateNowField $o $k)", [ref]$n)) { $r[$k] = $n } }
+    return $r
+}
+function Add-PimUpdateFirstStart {
+    <# PURE. That note after one more try of -Version (-CameUp: its page answered healthy; -Trying: it is about to be put on, so the count stays as it is). The count is of one release: another version, or the same one released again, starts at one. #>
+    param([Parameter(Mandatory)][hashtable]$Record, [Parameter(Mandatory)][string]$Version, [int]$Sequence = 0, [switch]$CameUp, [switch]$Trying)
+    $same = ($Record.read -and $Record.version -ceq $Version -and $Record.sequence -eq $Sequence)
+    if ($Trying) { return [ordered]@{ version = $Version; sequence = $Sequence; failed = $(if ($same) { [int]$Record.failed } else { 0 }); cameUp = $false; trying = $true } }
+    return [ordered]@{ version = $Version; sequence = $Sequence; failed = $(if ($CameUp) { 0 } elseif ($same) { [int]$Record.failed + 1 } else { 1 }); cameUp = [bool]$CameUp }
+}
+function Get-PimUpdateWorkedImagesSetting { <# PURE. LITERAL. { "<version>": { digest; utc } }: the image of each version that worked here, by its fingerprint #> return 'ImagesThatWorked' }
+function Add-PimUpdateWorkedImage {
+    <# PURE. That list with -Version in it -> the JSON to store, '' = nothing new. The newest eight stay. -Fresh: the version was put on in this run, so its image is
+       the one that counts; else the one that was noted first stays: a name in the registry can be given to another image. #>
+    param([AllowNull()][object]$Stored, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][AllowEmptyString()][string]$Digest, [switch]$Fresh, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($Digest -notmatch '^sha256:[0-9a-f]{64}$') { return '' }
+    $all = [ordered]@{}; $o = ConvertFrom-PimUpdateNowStored $Stored
+    if ($o -is [System.Management.Automation.PSCustomObject]) { foreach ($p in $o.PSObject.Properties) { $all[$p.Name] = [ordered]@{ digest = "$($p.Value.digest)"; utc = $(if ($p.Value.utc -is [datetime]) { $p.Value.utc.ToUniversalTime().ToString('o') } else { "$($p.Value.utc)" }) } } }
+    if ($all.Contains($Version) -and (-not $Fresh -or $all[$Version].digest -ceq $Digest)) { return '' }
+    $all[$Version] = [ordered]@{ digest = $Digest; utc = $NowUtc.ToUniversalTime().ToString('o') }
+    $keep = [ordered]@{}; foreach ($k in @($all.Keys | Sort-Object { $all[$_].utc } -Descending | Select-Object -First 8)) { $keep[$k] = $all[$k] }
+    return (ConvertTo-Json -InputObject $keep -Depth 4 -Compress)
+}
+function Test-PimUpdateWorkedImage {
+    <# PURE. Is -Digest the image of -Version that worked here? Not noted, not readable or another one = $false. #>
+    param([AllowNull()][object]$Stored, [Parameter(Mandatory)][string]$Version, [AllowEmptyString()][string]$Digest = '')
+    $o = ConvertFrom-PimUpdateNowStored $Stored
+    if ($o -isnot [System.Management.Automation.PSCustomObject] -or -not $Digest) { return $false }
+    $p = $o.PSObject.Properties[$Version]
+    return [bool]($p -and "$($p.Value.digest)" -ceq $Digest)
+}
+function Get-PimUpdateWayBackRetry {
+    <# PURE. Must this 15-minute check run the whole update, because the version before could not be put back yet? At most once in 50 minutes. -> @{ retry; line } #>
+    param([Parameter(Mandatory)][hashtable]$Record, [AllowNull()][object]$OtherRunning = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $r = @{ retry = $false; line = '' }
+    if (-not $Record.read -or -not $Record.retry -or $OtherRunning -ne $false) { return $r }
+    $at = ConvertTo-PimUpdateNowUtc $Record.triedUtc
+    if ($null -ne $at -and ($NowUtc.ToUniversalTime() - $at).TotalMinutes -ge 0 -and ($NowUtc.ToUniversalTime() - $at).TotalMinutes -lt 50) { return $r }
+    $r.retry = $true; $r.line = "version $($Record.version) does not work here and the version before it is not back yet -- tried again now"
+    return $r
 }

@@ -572,6 +572,23 @@ function Get-PimNotifyCredentialMailTypes {
     @('tap-delivery', 'ad-password-delivery')
 }
 
+function ConvertTo-PimNotifyMailWay {
+    <#
+      PURE. ADMIN-TAKEOVER-1: the 'route' of a queued mail -> how THIS mail goes, or $null for the ordinary way. Only the two warnings
+      about where mail goes have one: each goes to the person's own address, never to "all mail to one address". 'before' = the setting
+      from before the change (mode, sender, mail server, allow list); without it the mail goes by today's setting.
+      Returns @{ before; mode; sender; relay; allowlist }.
+    #>
+    param([Parameter(Mandatory)][string]$MailType, [string]$Event = '', [AllowNull()][object]$Route = $null)
+    if ($null -eq $Route) { return $null }
+    if ($MailType -ne 'mail-receiver-change' -and -not ($MailType -eq 'alert-notice' -and $Event -eq 'mail-route-change')) { return $null }
+    $f = { param($o, $n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $was = & $f $Route 'before'
+    if ($null -eq $was) { return @{ before = $false; mode = ''; sender = ''; relay = $null; allowlist = @() } }
+    return @{ before = $true; mode = "$(& $f $was 'mode')"; sender = "$(& $f $was 'sender')".Trim(); relay = (& $f $was 'relay')
+              allowlist = @(@(& $f $was 'allowlist') | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+}
+
 function New-PimNotifyMailAction {
     <#
       PURE. SECURE-WEB-1 (3.1.26): the payload of ONE queued notify request the web app hands to the engine (pim.ChangeQueue,
@@ -580,7 +597,7 @@ function New-PimNotifyMailAction {
       @{ name; contentType; bytes } travel as base64. Throws on a credential mail kind or no recipient (nothing is queued).
     #>
     param([Parameter(Mandatory)][string]$MailType, [hashtable]$Tokens = @{}, [string[]]$Recipients = @(), [object[]]$Attachments = @(),
-          [string]$Event = '', [string]$RaisedBy = '', [datetime]$NowUtc = [datetime]::UtcNow)
+          [string]$Event = '', [string]$RaisedBy = '', [datetime]$NowUtc = [datetime]::UtcNow, [AllowNull()][object]$Route = $null)
     if ((Get-PimNotifyCredentialMailTypes) -contains "$MailType") { throw "a '$MailType' mail carries a credential and is sent only by the engine itself -- it is never queued" }
     $to = @(@($Recipients) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if (-not $to.Count) { throw 'no recipient -- nothing to queue' }
@@ -588,8 +605,10 @@ function New-PimNotifyMailAction {
     $att = @(@($Attachments) | Where-Object { $_ } | ForEach-Object {
         $b = $null; if ($_ -is [System.Collections.IDictionary]) { $b = $_['bytes'] } elseif ($_.PSObject.Properties['bytes']) { $b = $_.bytes }
         @{ name = "$($_.name)"; contentType = "$($_.contentType)"; base64 = $(if ($b) { [Convert]::ToBase64String([byte[]]$b) } else { '' }) } })
-    return [ordered]@{ type = 'notify-mail'; mailType = "$MailType"; tokens = $tk; recipients = $to; attachments = $att
+    $act = [ordered]@{ type = 'notify-mail'; mailType = "$MailType"; tokens = $tk; recipients = $to; attachments = $att
                        event = "$Event"; raisedBy = "$RaisedBy"; raisedUtc = $NowUtc.ToUniversalTime().ToString('o') }
+    if ($null -ne $Route) { $act['route'] = $Route }   # ConvertTo-PimNotifyMailWay
+    return $act
 }
 
 function Save-PimMailNotSentReport {
@@ -638,8 +657,11 @@ function Send-PimNotifyMail {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Type, [Parameter(Mandatory)][hashtable]$Tokens, [string]$Recipient, [switch]$WhatIf,
           # §79.14: files to attach -- each @{ name; contentType; bytes = [byte[]] } (a CAB workbook on a policy hold).
-          [object[]]$Attachments = @())
+          [object[]]$Attachments = @(),
+          # ADMIN-TAKEOVER-1: only from ConvertTo-PimNotifyMailWay: to the person's own address, by the setting from before a change
+          [AllowNull()][hashtable]$Way = $null)
     $rcpt = $Recipient
+    $wayBefore = [bool]($Way -and $Way.before)
 
     # --- AUTHORITATIVE EMAIL CONTROLS: hydrate from SQL pim.Settings before sending,
     # so a COLD-booted scheduled job / engine run honours the GUI-saved kill switch /
@@ -671,7 +693,7 @@ function Send-PimNotifyMail {
     # 2) Override/redirect target -- $global:PIM_MailRedirectAllTo handled below
     #    (existing behaviour). 3) Allowlist: when $global:PIM_MailAllowlist is a
     #    non-empty set, a recipient NOT on it (after redirect resolution) is dropped.
-    if ($global:PIM_MailRedirectAllTo -and "$($global:PIM_MailRedirectAllTo)".Trim()) {
+    if (-not $Way -and $global:PIM_MailRedirectAllTo -and "$($global:PIM_MailRedirectAllTo)".Trim()) {
         $redir = "$($global:PIM_MailRedirectAllTo)".Trim()
         if ($rcpt -and $rcpt -ne $redir) { $Tokens = @{} + $Tokens; $Tokens['RedirectedFrom'] = $rcpt; Write-Host "  [Mail] redirect: '$rcpt' -> $redir" -ForegroundColor DarkYellow }
         $rcpt = $redir
@@ -682,7 +704,7 @@ function Send-PimNotifyMail {
     # rule is that they all get the mail). They are carried as one ';'-joined string so every caller keeps its signature,
     # and split here into one message with several toRecipients -- one mail, one TAP code, all the owners.
     $rcptList = @("$rcpt" -split '[;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $allow = @($global:PIM_MailAllowlist | Where-Object { "$_".Trim() })
+    $allow = @($(if ($wayBefore) { $Way.allowlist } else { $global:PIM_MailAllowlist }) | Where-Object { "$_".Trim() })
     if ($allow.Count -gt 0 -and $rcptList.Count) {
         $allowLc = @($allow | ForEach-Object { "$_".Trim().ToLowerInvariant() })
         $kept = @($rcptList | Where-Object { $allowLc -contains "$_".ToLowerInvariant() })
@@ -836,6 +858,7 @@ function Send-PimNotifyMail {
     # 'none' is checked BEFORE -WhatIf on purpose: Test-PimTapMailReady probes with -WhatIf, and a switched-off environment
     # must answer "not sent" there too (the trap that function's docstring describes for a missing sender).
     $mailMode = if (Get-Command Get-PimMailMode -ErrorAction SilentlyContinue) { Get-PimMailMode } else { 'sharedMailbox' }
+    if ($wayBefore) { $sender = "$($Way.sender)"; $mailMode = "$($Way.mode)" }
     if ($mailMode -eq 'none') {
         # MAIL-OFF-1 (2026-11-17): switched off on purpose -- not sent, ONE info line a day, no proof written (a stale
         # 'failed' proof must never make a deliberate "no mail" look broken); off = $true tells a caller it is deliberate.
@@ -857,7 +880,7 @@ function Send-PimNotifyMail {
     }
     if ($WhatIf -or $global:WhatIfMode) { return @{ sent = $false; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = 'whatif' } }
     if ($mailMode -eq 'smtp') {
-        $relay = Get-PimSmtpRelayConfig
+        $relay = $(if ($wayBefore) { ConvertTo-PimSmtpRelayConfig -Value $Way.relay } else { Get-PimSmtpRelayConfig })
         if (-not $relay.ok) {
             $why = 'the SMTP relay is not configured correctly: ' + (@($relay.errors.Values) -join ' ')
             Write-Warning "  [Mail] $why -- rendered only, not sent."
@@ -870,14 +893,15 @@ function Send-PimNotifyMail {
         $smtpFrom = if (Get-Command Get-PimSmtpFromAddress -ErrorAction SilentlyContinue) { Get-PimSmtpFromAddress -MailSender $sender -Config $relay.config } else { "$($relay.config.from)" }
         # ONE-SENDER-1 A1 (Invardia 2026-11-26): ONLY the engine's test mail of a PENDING From sets this (Invoke-PimMailEngineTest)
         # -- that one send goes out as the new From; every other mail keeps the relay's current From
-        $smtpFromOv = "$($global:PIM_SmtpFromOverride)".Trim()
+        $smtpFromOv = $(if ($wayBefore) { '' } else { "$($global:PIM_SmtpFromOverride)".Trim() })
         if ($smtpFromOv) { $smtpFrom = $smtpFromOv; $smtpConfig = [ordered]@{}; foreach ($__k in @($relay.config.Keys)) { $smtpConfig[$__k] = $relay.config[$__k] }; $smtpConfig['from'] = $smtpFromOv }
         else { $smtpConfig = $relay.config }
         # MAIL-UTF8-1: what leaves PIM is a document that declares UTF-8 ($r.BodyHtml, the rendered content, stays as it is)
         $sm = Send-PimSmtpMail -Config $smtpConfig -Recipients $rcptList -Subject $r.Subject -BodyHtml (ConvertTo-PimMailHtmlDocument -Html $r.BodyHtml) -BodyText $r.BodyText -Attachments $Attachments -From $smtpFrom
         if (-not $sm.sent) { Write-Warning "  [Mail] send failed ($Type -> $rcpt) via SMTP relay: $($sm.reason)" }
         # a FAILED test of a pending From is not a failure of the From mail goes out as -- no send proof for it
-        if (-not $smtpFromOv -or $sm.sent) { Save-PimMailSendProof -Ok ([bool]$sm.sent) -Reason "$($sm.reason)" -Mode 'smtp' -Sender "$smtpFrom" }
+        # nor does a mail by the earlier setting prove anything about today's
+        if (-not $wayBefore -and (-not $smtpFromOv -or $sm.sent)) { Save-PimMailSendProof -Ok ([bool]$sm.sent) -Reason "$($sm.reason)" -Mode 'smtp' -Sender "$smtpFrom" }
         # 3.1.71 I4: 'from' = the From this send went out as (Complete-PimSmtpFromPending settles a pending From only on it)
         return @{ sent = [bool]$sm.sent; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = "$($sm.reason)"; sentAs = 'smtp'; from = "$smtpFrom" }
     }
@@ -907,7 +931,7 @@ function Send-PimNotifyMail {
             if (-not $gate.allow) {
                 $why = "not sent: $($gate.reason) -- PIM Manager > Get Started > Mail sender shows the fix"
                 Write-Warning "  [Mail] $why ($Type -> $rcpt)"
-                Save-PimMailSendProof -Ok $false -Reason "$why" -Mode 'sharedMailbox' -Sender $sender
+                if (-not $wayBefore) { Save-PimMailSendProof -Ok $false -Reason "$why" -Mode 'sharedMailbox' -Sender $sender }
                 return @{ sent = $false; refused = $true; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = $why; sentAs = $sendAs.kind }
             }
             if ($gate.observe -and -not $script:PimMailScopeObserveLogged) { $script:PimMailScopeObserveLogged = $true; Write-Host "  [Mail] sending as $sender; the scope is not verified yet ($($gate.reason))" }
@@ -919,7 +943,7 @@ function Send-PimNotifyMail {
     if ($sendAs.kind -eq 'managed-identity') { $graphArgs['UseManagedIdentity'] = $true }
     try {
         Invoke-PimGraph @graphArgs | Out-Null
-        Save-PimMailSendProof -Ok $true -Mode 'sharedMailbox' -Sender $sender
+        if (-not $wayBefore) { Save-PimMailSendProof -Ok $true -Mode 'sharedMailbox' -Sender $sender }
         return @{ sent = $true; recipient = $rcpt; subject = $r.Subject; rendered = $r; sentAs = $sendAs.kind }
     }
     catch {
@@ -939,7 +963,7 @@ function Send-PimNotifyMail {
         $denied = Get-PimMailSendDenialMessage -Identity $sendAs -Sender $sender -ErrorText $em -ObservedAppId $obs -ObjectId $denOid -TenantId "$($global:PIM_TenantId)"
         $why = if ($denied) { $denied } else { $em }
         Write-Warning "  [Mail] send failed ($Type -> $rcpt) as $($sendAs.label): $why"
-        Save-PimMailSendProof -Ok $false -Reason "$why" -Mode 'sharedMailbox' -Sender $sender
+        if (-not $wayBefore) { Save-PimMailSendProof -Ok $false -Reason "$why" -Mode 'sharedMailbox' -Sender $sender }
         return @{ sent = $false; recipient = $rcpt; subject = $r.Subject; rendered = $r; reason = $why; sentAs = $sendAs.kind }
     }
 }

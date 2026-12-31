@@ -97,6 +97,11 @@ function Get-PimDriftItemLabel {
         if (-not $nm) { $nm = "$Key".Trim() }
         if ($nm) { return "administrative unit $nm" }
     }
+    # OWNER-NAMED-1: who is owner of which group, by name: an owner who is not in the lists stays owner, so this line and the mail about it are where it is told
+    if ("$Scope" -eq 'GroupOwners' -and "$(Get-PimDriftSnapshotField $Row 'OwnerId')".Trim()) {
+        $nm = "$(Get-PimDriftSnapshotField $Row 'PrincipalName')".Trim(); if (-not $nm) { $nm = "unresolved principal $(Get-PimDriftSnapshotField $Row 'OwnerId')" }
+        return "$nm -> owner of group $(Get-PimDriftSnapshotField $Row 'GroupName')"
+    }
     if (-not $LabelFn) { return '' }
     try { return "$(Get-PimFailureItemLabel -Key "$Key" -Row $Row)" } catch { return '' }
 }
@@ -392,7 +397,9 @@ function Invoke-PimDriftSnapshot {
     # Kept apart from the drift document (it is large and the Drift page does not need it); complete = every scope read.
     $script:PimLastManagedLive = Get-PimManagedLiveSet -ScopeResults @($results.ToArray()) -NowUtc $NowUtc
     $sw.Stop()
-    return (ConvertTo-PimDriftSnapshotDocument -ScopeResults @($results.ToArray()) -NowUtc $NowUtc -DurationSeconds $sw.Elapsed.TotalSeconds)
+    $doc = ConvertTo-PimDriftSnapshotDocument -ScopeResults @($results.ToArray()) -NowUtc $NowUtc -DurationSeconds $sw.Elapsed.TotalSeconds
+    Add-PimDriftGroupAbout -Doc $doc
+    return $doc
 }
 
 function Get-PimManagedLiveSet {
@@ -483,6 +490,16 @@ function Add-PimDriftPayloadNames {
         foreach ($pc in @(@(Get-PimDriftSnapshotField $r 'plan') | Where-Object { $null -ne $_ })) {
             $pl = Get-PimDriftSnapshotField $pc 'payload'
             if ($null -eq $pl) { continue }
+            $own = "$(Get-PimDriftSnapshotField $pl 'OwnerId')".Trim()   # OWNER-NAMED-1: a line about the owner of a group knows only the id
+            if ($own) {
+                $who = Resolve-PimDriftPrincipalName -Id $own -Cache $cache -Owned $null
+                if ($who) {
+                    $copy = if ($pl -is [System.Collections.IDictionary]) { [pscustomobject]$pl } else { $pl | Select-Object * }
+                    Add-Member -InputObject $copy -NotePropertyName PrincipalName -NotePropertyValue "$($who.name)" -Force
+                    if ($pc -is [System.Collections.IDictionary]) { $pc['payload'] = $copy } else { $pc.payload = $copy }
+                }
+                continue
+            }
             $prin = "$(Get-PimDriftSnapshotField $pl 'principalId')".Trim()
             $gid  = "$(Get-PimDriftSnapshotField $pl 'groupId')".Trim()
             # REQ-AU-DRIFT-1 (2.4.455): an AU-scoped role row names its group by id and its AU by the scope path -- stamp the
@@ -1291,6 +1308,44 @@ function Test-PimDriftAlertDue {
 # pim.Settings['DriftIgnores'] as { scope; key; label; type; reason; by; atUtc }, listed on the Drift page with who and
 # why, and reversible (un-ignore). An ignored finding is left out of the counts, the total and the drift mail; the
 # engine is unaffected (ignoring is about what the operator is SHOWN, never about what PIM applies).
+function Get-PimDriftGroupAboutText {
+    # PURE. What the Drift page says of a group that is found extra, BEFORE somebody can delete it. -Made: ours | other | unread; -Owners / -People: $null = could not be read.
+    param([string]$Made, [AllowNull()][object]$Owners, [AllowNull()][object]$People)
+    $no = @(if ($Made -notin 'ours', 'other') { 'who made this group' }; if ($null -eq $Owners) { 'who owns it' }; if ($null -eq $People) { 'how many people are in it' })
+    $t = @(
+        if ($Made -eq 'other') { 'PIM Manager did not make this group.' } elseif ($Made -eq 'ours') { 'PIM Manager has used this group before.' }
+        if ($null -ne $Owners) { if ("$Owners".Trim()) { "Owner: $("$Owners".Trim())." } else { 'It has no owner.' } }
+        if ($null -ne $People) { switch ([int]$People) { 0 { 'Nobody is in it.' } 1 { '1 person is in it or can ask for it.' } default { "$_ people are in it or can ask for it." } } }
+        if ($no.Count) { "It could not be read $($no -join ', or '). The group can not be deleted until that is known. Press Check now to try again." }
+    )
+    return ($t -join ' ')
+}
+
+function Add-PimDriftGroupAbout {
+    <#
+      Puts at every group that can be deleted on the Drift page: did PIM Manager make or use THIS group (by its object id, never by
+      its name alone), who owns it, how many people are in it. Read here, because the Manager itself never asks Entra ID.
+      Something that could not be read is known = $false: the page says so and the server refuses the delete.
+    #>
+    param([AllowNull()][object]$Doc)
+    foreach ($s in @(@(Get-PimDriftSnapshotField $Doc 'scopes') | Where-Object { $null -ne $_ -and "$(Get-PimDriftSnapshotField $_ 'scope')" -eq 'Groups' })) {
+        foreach ($it in @(@(Get-PimDriftSnapshotField $s 'items') | Where-Object { $_ -is [System.Collections.IDictionary] })) {
+            $gd = Get-PimDriftSnapshotField $it 'groupDelete'; $gid = "$(Get-PimDriftSnapshotField $gd 'groupId')".Trim(); $gnm = "$(Get-PimDriftSnapshotField $gd 'groupName')".Trim()
+            if (-not $gid) { continue }
+            if (Get-Command Invoke-PimSchedulerLeaseHeartbeat -ErrorAction SilentlyContinue) { try { [void](Invoke-PimSchedulerLeaseHeartbeat) } catch { } }
+            $made = 'unread'; $own = $null; $ppl = $null
+            try {
+                $pin = Get-PimGroupPinState
+                if ($pin.available -and -not $pin.unread) { $made = if (@($pin.pins.Values) -contains $gid -or (Get-PimGroupOursReason -Name $gnm -Id $gid)) { 'ours' } else { 'other' } }
+            } catch { $made = 'unread'; Write-Verbose "who made the group $gid : $($_.Exception.Message)" }
+            try { $own = Get-PimGroupOwnerNames -Id $gid } catch { $own = $null }
+            try { $ppl = Get-PimGroupPeopleCount -Id $gid } catch { $ppl = $null }
+            $it['groupAbout'] = [ordered]@{ groupId = $gid; made = $made; owners = $own; people = $ppl
+                known = ($made -ne 'unread' -and $null -ne $own -and $null -ne $ppl); text = (Get-PimDriftGroupAboutText -Made $made -Owners $own -People $ppl) }
+        }
+    }
+}
+
 function Get-PimDriftIgnoreKey { param([string]$Scope, [string]$Key) return ("$Scope|$Key").Trim().ToLowerInvariant() }
 
 function Get-PimDriftIgnores {

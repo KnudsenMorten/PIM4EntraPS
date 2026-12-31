@@ -65,24 +65,24 @@ function Get-PimConfigBackupSettingDenyList {
                      # ENFORCE-SAFE-WAY-1 (3.1.97): the signed-request mode changes only through POST /api/signed-requests/mode (7 clean
                      # days before enforce; leaving enforce is mailed)
                      'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex')
-        state    = @('AccessGrantMigration', 'EnvSuperAdminBinding', 'EnvAdminBinding', 'DepartmentOwnerBinding', 'UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken',
-                     'EngineRightLeftSaid', 'SqlAdminPeopleSaid', 'UpdateWatchdogUnread',   # what was already said or counted: an old copy would silence it
+        state    = @('AccessGrantMigration', 'EnvSuperAdminBinding', 'EnvAdminBinding', 'DepartmentOwnerBinding', 'UpdateState', 'UpdateBegun', 'UpdateNowState', 'UpdateNowAudited', 'UpdateSwitchMarks', 'SecurityReleaseTaken', 'SignedReleasesKept', 'UpdateBrokenHere', 'UpdateFirstStart', 'ImagesThatWorked',
+                     'EngineRightLeftSaid', 'SqlAdminPeopleSaid', 'UpdateWatchdogUnread', 'UpdaterSupportSweepProblem', 'UplinkSupportSweepProblem',   # what was already said or counted: an old copy would silence it
                      'SchedulerTriggers', 'JobRunHistory', 'ConvergenceState', 'EngineItemFailures',
                      'HybridWorkerHeartbeat', 'HybridAdSyncLive', 'HybridAdSyncLiveWatch', 'RecalcSignature', 'RecalcEntitySignatures',
-                     'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'DriftAlertState', 'DatabaseJobCheck', 'UplinkState', 'LicenceRequestState',
+                     'CommitWatch', 'CommitOutcomes', 'AlertFeed', 'AlertReceipts', 'DriftAlertState', 'DatabaseJobCheck', 'UplinkState', 'LicenceRequestState',
                      'UnmanagedAdmins', 'AzResPolicyMassHold', 'AzResPolicyMassChangeApproval', 'GroupsPolicyMassHold',
                      'GroupsPolicyMassChangeApproval', 'EntraRolePolicyMassHold', 'EntraRolePolicyMassChangeApproval',   # CODE REVIEW 2 (2026-10-13): a restore never brings back a policy hold or approval
                      'RemoveRowAbsentSeen', 'TenantCacheState', 'RingOrder', 'WorkloadPrereqs', 'CutoverState', 'PendingChanges',
                      'ApprovalRequests', 'GuardTrips', 'RunWaits', 'AccessReviewCampaigns', 'AccessReviewCycleState', 'AccessReviewReminders',
-                     'AutoExtendDecisions', 'AccessEndState', 'AutoExtendOutlook', 'CompanyReviewCampaigns', 'OwnerReviews', 'RfaRequests',
-                     'DiscoveryBaseline', 'DiscoveryRoleBaseline', 'DownlinkIntents', 'DownlinkIntentsApplied', 'DownlinkApplied',
-                     'EngineDesiredCounts', 'AdminOffboardState', 'AdminSessionsOwed', 'AdminAccountSeen', 'ConformanceTemplateState', 'AccessPackageBindings',
+                     'AutoExtendDecisions', 'AccessEndState', 'AccessEndsKnown', 'AutoExtendOutlook', 'CompanyReviewCampaigns', 'OwnerReviews', 'RfaRequests',
+                     'DiscoveryBaseline', 'DiscoveryRoleBaseline', 'DownlinkIntents', 'DownlinkIntentsApplied', 'TakenBackHere', 'SharedNamesNotTaken', 'SharedPeopleNotGiven', 'SharedPackageRefused', 'DownlinkApplied',
+                     'EngineDesiredCounts', 'AdminOffboardState', 'AdminSessionsOwed', 'AdminAccountSeen', 'AdminAccountKnown', 'ConformanceTemplateState', 'AccessPackageBindings',
                      'DefenderRoleCreatePending', 'IntakeRequests', 'LifecycleEscalationLog', 'ChangeQueue', 'DesiredState',
                      'DockerBuildRequest', 'SchedulerState', 'SchedulerLease',
                      # PIM 100.119 B1: the guards' own records. An old copy written over the live one would make a consumed or
                      # revoked approval / release ACTIVE again (used = []), and move a limit with no 'guard.limit' audit.
                      # A limit is set by a SuperAdmin on the Guards page, never by a restore.
-                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'SupportProposalMailState', 'GuardLimits',
+                     'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AdminTapHeld', 'PassReceivers', 'SupportProposalMailState', 'GuardLimits',
                      # review 1 fixes 2026-10-13 (decision 54): a restored delete pin would make a tombstone ACTIVE again
                      'AdminDeletePins',
                      # PIM 100.123: the AD clean-up / server-group approvals and the worker's own records -- an old approval restored would be usable again
@@ -107,9 +107,24 @@ function Test-PimConfigBackupSecretName {
     return ($n -match '(?i)(secret|passw|passphrase|^pwd$|token|api[-_]?keys?$|^apikey|private[-_]?key|signing[-_]?key|install[-_]?key|connection[-_]?string|credential|webhook|^sas$|sas[-_]?(token|url|uri)$|account[-_]?key|shared[-_]?access[-_]?key|pfx|^key$|cert(ificate)?[-_]?(data|blob|pem|base64)$)')
 }
 
+function Test-PimConfigBackupWriteAddress {
+    <# PURE. ADDRESS-IS-A-KEY-1. True when a text holds an address that is itself a key: whoever has it can write into a chat channel or start a
+       flow, whatever the setting is called. Known by the address: the incoming addresses of the chat services, a path /webhook(s)/<long part>,
+       and any address that carries a signature or a key. #>
+    param([AllowNull()][object]$Value)
+    if (-not ($Value -is [string]) -or $Value -notmatch '(?i)https://') { return $false }
+    foreach ($m in [regex]::Matches($Value, '(?i)https://[^\s"''<>]+')) {
+        $u = $m.Value -replace '(?i)&amp;', '&'
+        if ($u -match '(?i)^https://([^/?#]+\.)?webhook\.office\.com/.' -or $u -match '(?i)^https://outlook\.office(365)?\.com/webhook' -or $u -match '(?i)^https://hooks\.slack(-gov)?\.com/.') { return $true }
+        if ($u -match '(?i)^https://[^?#]*/(incoming)?webhooks?/[^?#]{16,}') { return $true }
+        if ($u -match '(?i)[?&;](sig|signature|code|key|token|access_token|api[-_]?key)=[A-Za-z0-9%/+=_.~-]{16,}') { return $true }
+    }
+    return $false
+}
+
 function Test-PimConfigBackupSecretValue {
     <# PURE. True when a string VALUE looks like a secret whatever its name: a PIM API key, a JWT, a SAS signature, a
-       connection string carrying a key / password, a PEM private key. #>
+       connection string carrying a key / password, a PEM private key, an address that lets others write (ADDRESS-IS-A-KEY-1). #>
     param([AllowNull()][object]$Value)
     if ($null -eq $Value -or -not ($Value -is [string])) { return $false }
     $s = "$Value"
@@ -119,6 +134,7 @@ function Test-PimConfigBackupSecretValue {
     if ($s -match '(?i)(^|[?&;])sig=[A-Za-z0-9%/+=]{16,}') { return $true }
     if ($s -match '(?i)(AccountKey|Password|Pwd|SharedAccessKey|client_secret)\s*=') { return $true }
     if ($s -match '-----BEGIN [A-Z ]*PRIVATE KEY-----') { return $true }
+    if (Test-PimConfigBackupWriteAddress -Value $s) { return $true }
     return $false
 }
 
@@ -474,8 +490,8 @@ function Get-PimConfigBackupSettingRestoreResult {
       PURE. The value a settings restore WRITES, and what could not be put back. The backup's value (a deep copy -- a list
       stays a list, also with ONE item) with every secret the backup could not hold taken from the CURRENT value (the
       redacted paths of that setting), so a restore never blanks a key or a webhook.
-        * an OBJECT path ("teams.webhookUrl") is put back as it always was: from the current value when it has it, nothing
-          when it does not (there is no secret to keep);
+        * an OBJECT path ("teams.webhookUrl") is put back from the current value when it has it. When it does not (or it is
+          empty) there is nothing to keep: it is listed in notRestored, inList = $false, so a person fills it in again;
         * a path INSIDE A LIST ("[0].key", "a[2].b" -- BUG-BACKUP-LIST-KEY) is put back from the current value BY INDEX, and
           ONLY while the list still lines up: at every list on the way the backup and the current value hold the same
           number of items, and the current item at that index has the field. Otherwise the path is NOT restored and is
@@ -491,12 +507,14 @@ function Get-PimConfigBackupSettingRestoreResult {
     $copy = Copy-PimConfigBackupValue -Value $Backup
     $isObj = { param($x) $null -ne $x -and -not ($x -is [string]) -and -not ($x -is [System.Collections.IEnumerable]) -and $x -is [System.Management.Automation.PSCustomObject] }
     $isList = { param($x) $null -ne $x -and $x -is [System.Collections.IList] }
+    $again = 'the backup does not hold it, because it is a password, a key or an address that lets others write. Fill it in again if it was in use'
     foreach ($p in @($RedactedPaths | Where-Object { "$_".Trim() })) {
         if ("$p" -notmatch '\[') {
             # OBJECT path -- unchanged behaviour
             $parts = @("$p" -split '\.')
             $src = $Current; $ok = $true
             foreach ($seg in $parts) { if ($null -ne $src -and $src -is [System.Management.Automation.PSCustomObject] -and $src.PSObject.Properties[$seg]) { $src = $src.PSObject.Properties[$seg].Value } else { $ok = $false; break } }
+            if (-not $ok -or $null -eq $src -or "$src" -eq '') { $notRestored.Add(@{ path = "$p"; reason = $again; inList = $false }) }
             if (-not $ok) { continue }
             $dst = $copy
             for ($i = 0; $i -lt $parts.Count - 1; $i++) {
@@ -508,7 +526,7 @@ function Get-PimConfigBackupSettingRestoreResult {
             if (-not $ok -or -not ($dst -is [System.Management.Automation.PSCustomObject])) { continue }
             $last = $parts[$parts.Count - 1]
             if ($dst.PSObject.Properties[$last]) { $dst.PSObject.Properties[$last].Value = $src } else { $dst | Add-Member -NotePropertyName $last -NotePropertyValue $src }
-            $restored.Add("$p")
+            if ("$src" -ne '') { $restored.Add("$p") }
             continue
         }
         # LIST path -- by index, only while the backup and the current value line up
@@ -630,7 +648,7 @@ function Get-PimConfigBackupSettingRestoreRoute {
     param([Parameter(Mandatory)][string]$Name)
     if ((Test-PimConfigBackupSettingExcluded -Name $Name).excluded) { return 'none' }
     if ($Name -ieq 'BreakGlassAccounts') { return 'breakglass' }
-    if ($Name -ieq 'EmergencyOverride') { return 'none' }
+    if ($Name -in 'EmergencyOverride', 'EmergencyHistoryCheck', 'BreakGlassAccountIds', 'EmergencyAccountHeld', 'EmergencyAccountsLook') { return 'none' }   # the last three are notes of the engine, not settings
     # ACCESS-ROLLBACK-1: the old access list. The access table decides; an older copy of the list would read as "removed under an earlier version".
     if ($Name -ieq 'ManagerAccess') { return 'none' }
     return 'direct'
@@ -675,8 +693,10 @@ function Invoke-PimConfigBackupSettingsRestore {
       name are refused here. BUG-BACKUP-LIST-KEY: a setting with a redacted field inside a list that cannot be put back (the
       list no longer lines up with the current one) is NOT written -- skipped with the paths; a list item that was itself a
       secret stays out as before and is listed in notRestored.
+      A setting that is itself such a secret now, and is not in the backup, is left as it is (skipped): the backup never holds it, so
+      "not in the backup" says nothing about it.
       Returns @{ written = @(names); skipped = @(@{ name; reason [; paths] }); errors = @(@{ name; error });
-                 notRestored = @(@{ name; path; reason }) }.
+                 notRestored = @(@{ name; path; reason }); kept = @(@{ name; path }) = left as it is now, the backup does not hold it }.
     #>
     param([Parameter(Mandatory)][hashtable]$Backup, [string[]]$Names = @(), [Parameter(Mandatory)][scriptblock]$Reader,
           [Parameter(Mandatory)][scriptblock]$Writer, [scriptblock]$Audit = $null)
@@ -684,7 +704,7 @@ function Invoke-PimConfigBackupSettingsRestore {
     $items = @{}; if ($ent) { foreach ($i in @($ent.items)) { $items["$($i.key)".ToLowerInvariant()] = $i } }
     $red = @(if ($ent) { @($ent.redacted) } else { @() })
     $written = New-Object System.Collections.Generic.List[string]; $skipped = New-Object System.Collections.Generic.List[object]; $errors = New-Object System.Collections.Generic.List[object]
-    $notRestored = New-Object System.Collections.Generic.List[object]
+    $notRestored = New-Object System.Collections.Generic.List[object]; $kept = New-Object System.Collections.Generic.List[object]
     foreach ($n in @($Names | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() } | Select-Object -Unique)) {
         $route = Get-PimConfigBackupSettingRestoreRoute -Name $n
         if ($route -ne 'direct') {
@@ -710,18 +730,20 @@ function Invoke-PimConfigBackupSettingsRestore {
                     continue
                 }
                 foreach ($x in @($rr.notRestored)) { $notRestored.Add(@{ name = $n; path = "$($x.path)"; reason = "$($x.reason)" }) }
+                foreach ($x in @($rr.restored)) { $kept.Add(@{ name = $n; path = "$x" }) }
                 $nv = $rr.value
                 $json = if ($null -eq $nv) { $null } else { ConvertTo-Json -InputObject $nv -Depth 30 -Compress }
                 & $Writer $n $json
                 if ($Audit) { & $Audit $n (Remove-PimConfigBackupSecrets -Value $cur).value $bv }
             } else {
+                if ((Remove-PimConfigBackupSecrets -Value $cur).dropAll) { $skipped.Add(@{ name = $n; reason = 'a backup never holds this one, because it is a password, a key or an address that lets others write. It stays as it is now' }); continue }
                 & $Writer $n $null
                 if ($Audit) { & $Audit $n (Remove-PimConfigBackupSecrets -Value $cur).value $null }
             }
             $written.Add($n)
         } catch { $errors.Add(@{ name = $n; error = "$($_.Exception.Message)" }) }
     }
-    return @{ written = @($written.ToArray()); skipped = @($skipped.ToArray()); errors = @($errors.ToArray()); notRestored = @($notRestored.ToArray()) }
+    return @{ written = @($written.ToArray()); skipped = @($skipped.ToArray()); errors = @($errors.ToArray()); notRestored = @($notRestored.ToArray()); kept = @($kept.ToArray()) }
 }
 
 function Test-PimConfigBackupItemRedacted {
@@ -748,7 +770,7 @@ function New-PimConfigBackupRestoreRowPlan {
       A changed / removed / added row whose backup copy is REDACTED (a secret the backup could not hold) is never restored
       by this path -- writing it would blank the secret -- and makes the plan refused (ok = $false, refused[] says which).
       Returns @{ entity; ok; refused; items = @(@{ key; json; op = Keep|Modify|Add }); beforeCount; afterCount; adds;
-      modifies; removes; removedKeys }.
+      modifies; removes; removedKeys; seen = the stored texts this plan was made on (SAVE-ONLY-OWN-1) }.
     #>
     param([Parameter(Mandatory)][hashtable]$Diff, [object[]]$LiveItems = @(), [object[]]$BackupItems = @(), [string[]]$BackupRedacted = @())
     $entity = "$($Diff.entity)"
@@ -783,7 +805,8 @@ function New-PimConfigBackupRestoreRowPlan {
         $items.Add(@{ key = $k; json = "$($b.json)"; op = 'Add' }); $adds++
     }
     return @{ entity = $entity; ok = ($refused.Count -eq 0); refused = @($refused.ToArray()); items = @($items.ToArray())
-              beforeCount = $live.Count; afterCount = $items.Count; adds = $adds; modifies = $mods; removes = $removedKeys.Count; removedKeys = @($removedKeys.ToArray()) }
+              beforeCount = $live.Count; afterCount = $items.Count; adds = $adds; modifies = $mods; removes = $removedKeys.Count; removedKeys = @($removedKeys.ToArray())
+              seen = @($live | ForEach-Object { "$($_.json)" }) }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1089,6 +1112,13 @@ function Invoke-PimConfigBackupRestoreCommit {
     $holds = New-Object System.Collections.Generic.List[object]
     foreach ($p in $plans) {
         $g = Test-PimCommitDeltaGuard -BeforeCount ([int]$p.beforeCount) -AfterCount ([int]$p.afterCount) -RemoveCount ([int]$p.removes)
+        # EVERY-RIGHT-GOES-1: a copy in which every right is marked Action = Remove takes them all away, though no row goes
+        if ($g.allowed -and ([int]$p.modifies + [int]$p.removes) -gt 0 -and "$($p.entity)" -like 'PIM-Assignments-*') {
+            $toRow = { param($x) ConvertFrom-PimConfigBackupJson -Json $x.json }
+            $now = @(Get-PimConfigBackupLiveRowItems -ConnectionString $ConnectionString -Entity "$($p.entity)" | ForEach-Object { & $toRow $_ })
+            $lost = Get-PimCommitLostRights -Base "$($p.entity)" -BeforeRows $now -AfterRows @($p.items | ForEach-Object { & $toRow $_ })
+            if ($lost.all) { $g = Test-PimCommitDeltaGuard -BeforeCount $lost.count -AfterCount 0 -RemoveCount $lost.count }
+        }
         if (-not $g.allowed) { $holds.Add([ordered]@{ entity = "$($p.entity)"; rule = "$($g.rule)"; reason = "$($g.reason)"; removeCount = [int]$g.removeCount; limit = [int]$g.limit; removedKeys = @($p.removedKeys) }) }
     }
     if ($holds.Count) {
@@ -1116,7 +1146,10 @@ function Invoke-PimConfigBackupRestoreCommit {
         foreach ($p in $todo) {
             $rows = @($p.items | ForEach-Object { ConvertFrom-PimConfigBackupJson -Json $_.json } | Where-Object { $null -ne $_ })
             try {
-                $w = Set-PimSqlEntityRowsTransactional -ConnectionString $ConnectionString -Entity "$($p.entity)" -Base "$($p.entity)" -Rows $rows -AllowEmpty
+                # SAVE-ONLY-OWN-1: only when the list is still the one the plan was made on
+                $asSeen = @{}
+                if ($p -is [System.Collections.IDictionary] -and $p.Contains('seen')) { $asSeen.SeenRows = @(@($p.seen) | Where-Object { "$_".Trim() } | ForEach-Object { ConvertFrom-Json -InputObject $_ }) }
+                $w = Set-PimSqlEntityRowsTransactional -ConnectionString $ConnectionString -Entity "$($p.entity)" -Base "$($p.entity)" -Rows $rows -AllowEmpty @asSeen
                 $one = [ordered]@{ entity = "$($p.entity)"; adds = [int]$p.adds; modifies = [int]$p.modifies; removes = [int]$p.removes; rowCount = $(if ($w -and $null -ne $w.rowCount) { [int]$w.rowCount } else { $rows.Count }) }
                 $written.Add($one)
                 Write-PimConfigBackupAudit -ConnectionString $ConnectionString -Actor $Actor -ActorSource $ActorSource -Action 'config.restore' -Target "rows:$($p.entity)" `

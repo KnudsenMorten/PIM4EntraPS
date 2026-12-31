@@ -1080,8 +1080,9 @@ function Test-PimAdminName {
 function Test-PimGroupName {
     # Validate a PIM group display name / tag. If PimGroupTagRegex is set it wins
     # (strict tag check); otherwise we assert the canonical group grammar shape.
-    [CmdletBinding()] param([Parameter(Mandatory)][string]$Name)
-    $conv = Get-PimNamingConvention
+    # -Convention: Get-PimNamingConvention as the caller read it once for a whole list; left out = read here.
+    [CmdletBinding()] param([Parameter(Mandatory)][string]$Name, [AllowNull()][hashtable]$Convention)
+    $conv = if ($Convention) { $Convention } else { Get-PimNamingConvention }
     if ("$($conv.PimGroupTagRegex)".Trim()) {
         return ([regex]::new($conv.PimGroupTagRegex, 'IgnoreCase')).IsMatch("$Name")
     }

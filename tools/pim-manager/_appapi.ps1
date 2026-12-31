@@ -68,7 +68,7 @@ function Invoke-PimManagerAppSettingsExport {
         }
         $out = [ordered]@{
             format = "$($doc.format)"; formatVersion = $doc.formatVersion; productVersion = "$($doc.productVersion)"; source = "$($doc.source)"; exportedUtc = "$($doc.exportedUtc)"
-            sections = [pscustomobject]$secs; readOnly = [pscustomobject]$ro
+            sections = [pscustomobject]$secs; readOnly = [pscustomobject]$ro; withheld = @($doc.withheld)
             personOnly = @($poIn.ToArray() | Select-Object -Unique); secretsWithheld = (Get-PimManagerAppSecretMarker)
             note = 'Every setting is here; secret values are withheld. Person-only settings are listed under personOnly / readOnly and an import refuses to change them.'
         }
@@ -103,6 +103,9 @@ function Invoke-PimManagerAppSettingsImport {
     $items = @(Get-PimManagerAppImportItems -Items @($plan.items))
     $ro = if ($docIn) { Get-PimManagerAppBodyProp $docIn 'readOnly' } else { $null }
     $ref = Get-PimManagerAppImportRefusal -Items $items -ReadOnlyIncoming $ro -Reader $reader
+    # ADMIN-TAKEOVER-1: where all mail goes is a SuperAdmin's, also in an import
+    $mailRef = @(Get-PimManagerMailImportRefusals -Items $items)
+    if ($mailRef.Count) { $ref = [pscustomobject]@{ refused = @(@($ref.refused) + $mailRef); any = $true } }
     $apply = @(Get-PimManagerAppBodyProp $body 'apply' | Where-Object { "$_".Trim() } | ForEach-Object { "$_" })
     $po = Get-PimManagerAppPersonOnlySettings
     # the direction rule per setting (owner 2026-11-16): a weakening of a tier-1 setting is HELD for a SuperAdmin
@@ -132,12 +135,15 @@ function Invoke-PimManagerAppSettingsImport {
         return 409
     }
     $written = New-Object System.Collections.Generic.List[string]; $errors = New-Object System.Collections.Generic.List[string]
-    foreach ($it in @($items | Where-Object { $_.state -ne 'same' -and (-not $apply.Count -or $_.name -in $apply) })) {
+    $come = @($items | Where-Object { $_.state -ne 'same' -and (-not $apply.Count -or $_.name -in $apply) })
+    try { Save-PimManagerImportedSettings -Items $come } catch {
+        $why = "$($_.Exception.Message)"
+        Write-PimManagerAuditEvent -Action 'settings.import' -Target 'settings' -After ([ordered]@{ via = 'api-app'; app = (Get-PimManagerAppActor); settings = @($come | ForEach-Object { $_.name }); error = $why }) -Result 'failed'
+        Write-JsonResponse -Response $Response -Status 500 -Body ([ordered]@{ ok = $false; error = "Nothing was imported, all settings are as they were. This one could not be saved: $why"; written = @(); errors = @($why); items = $diffOut })
+        return 500
+    }
+    foreach ($it in $come) {
         try {
-            Set-PimManagerSetting -Name $it.name -Value $it.value
-            if ($it.name -eq 'NamingConventions' -and $global:PIM_NamingConventions -is [hashtable] -and $it.value) {
-                foreach ($p in $it.value.PSObject.Properties) { $global:PIM_NamingConventions[$p.Name] = $p.Value }
-            }
             Write-PimManagerAuditEvent -Action 'settings.import' -Target "settings:$($it.name)" -Before @{ value = (ConvertTo-PimManagerAppRedactedValue -Value $it.current) } -After @{ value = (ConvertTo-PimManagerAppRedactedValue -Value $it.value); via = 'api-app'; app = (Get-PimManagerAppActor); source = "$($plan.source)" } -Result 'ok'
             $written.Add($it.name)
         } catch { $errors.Add("$($it.name): $($_.Exception.Message)") }
@@ -264,7 +270,7 @@ function Test-PimManagerAppChangeApprover {
     # a support proposal that only a person may decide (Test-PimManagerAppSupportFieldChange): a SuperAdmin only
     $po = $false; try { $po = ([bool]($Request.detail.personOnly) -or "$($Request.detail.kind)" -in @((Get-PimManagerPersonOnlyChangeKind), (Get-PimManagerPersonOnlyDefenderKind), (Get-PimManagerSupportAccessAddKind))) } catch { $po = $false }
     if ($po -and "$Role" -ne 'SuperAdmin') { return (& $no 403 'Only a SuperAdmin approves this change: it decides who has a right in PIM Manager, who may approve, who receives an access pass or a notice, or it touches a break-glass account.') }
-    if ($Request -and "$($Request.requestor)".Trim().ToLowerInvariant() -eq "$Identity".Trim().ToLowerInvariant()) { return (& $no 403 'The maker of a request never approves it.') }
+    if ($Request -and (Test-PimSamePerson -A "$($Request.requestor)" -B $Identity)) { return (& $no 403 'The maker of a request never approves it.') }
     return [pscustomobject]@{ allowed = $true; status = 200; reason = '' }
 }
 

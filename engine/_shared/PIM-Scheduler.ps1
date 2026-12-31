@@ -721,6 +721,7 @@ function Merge-PimJobSchedule {
         $e = $d.PSObject.Copy()
         if ($storedByName.ContainsKey("$($d.name)")) {
             $ov = $storedByName["$($d.name)"]
+            if ("$($d.type)" -eq 'emergency-override') { $out.Add($e); continue }   # never slower and never off: an emergency always ends
             if ($ov.PSObject.Properties['enabled'])         { try { $e.enabled = [bool]$ov.enabled } catch { } }
             if ($ov.PSObject.Properties['intervalMinutes']) { try { $e.intervalMinutes = [int]$ov.intervalMinutes } catch { } }
         }
@@ -1985,10 +1986,12 @@ function Initialize-PimDefaultJobHandlers {
         }
 
         $ds = $null; $act = $null; $errDetail = ''
-        try { $ds = Invoke-PimSqlCommit -ConnectionString $cs -AppliedBy 'scheduler' }
+        # 'Scheduled jobs' is off: only the confirmed removals go on (Get-PimJobThatAlwaysGoesOn)
+        $onlyRemovals = [bool]($job.PSObject.Properties['onlyRemovals'] -and $job.onlyRemovals)
+        try { if (-not $onlyRemovals) { $ds = Invoke-PimSqlCommit -ConnectionString $cs -AppliedBy 'scheduler' } }
         catch { $errDetail = "desired-state drain failed: $($_.Exception.Message)" }
         if (Get-Command Invoke-PimQueueActionDrain -ErrorAction SilentlyContinue) {
-            try { $act = Invoke-PimQueueActionDrain -ConnectionString $cs -AppliedBy 'scheduler' }
+            try { $act = Invoke-PimQueueActionDrain -ConnectionString $cs -AppliedBy 'scheduler' -OnlyRemovals:$onlyRemovals }
             catch { $errDetail = ("$errDetail action drain failed: $($_.Exception.Message)").Trim() }
         }
 
@@ -2034,10 +2037,27 @@ function Initialize-PimDefaultJobHandlers {
         }
         # 🔑 A FAILED ENTRY IS REPORTED, NOT SWALLOWED. The whole point of §65.8 is that a queued
         # action whose failure nobody sees is worse than a synchronous one that throws.
-        [pscustomobject]@{ ran=$true; applied=$applied; failed=$failed; retrying=$retrying
+        # JOB-SAYS-WHAT-FAILED-1: a list that could not be carried out = the job failed. A change that was refused for good = a warning, and it is named.
+        $sum = "queue-apply: applied=$applied failed=$failed retrying=$retrying; $pending awaiting operator commit"
+        if ($errDetail) { throw "The list of confirmed changes could not be read or carried out, so what is on it still waits: $errDetail ($sum)" }
+        $left = @(@(@($ds.results) + @($act.results)) | Where-Object { $_ -and "$($_.outcome)" -in @('failed', 'unrecorded', 'committed', 'held') })
+        $name = { param($x) if ($x.PSObject.Properties['what'] -and "$($x.what)".Trim()) { "$($x.what)" } else { "$($x.entity) $($x.key)" } }
+        $lines = @($left | Select-Object -First 5 | ForEach-Object {
+            $why = if ($_.PSObject.Properties['detail'] -and "$($_.detail)".Trim()) { "$($_.detail)" } else { "$($_.error)" }
+            if ($why.Length -gt 300) { $why = $why.Substring(0, 300) + '...' }
+            "$(& $name $_) ($(switch ("$($_.outcome)") { 'committed' { 'tried again' } 'held' { 'on hold' } default { 'not done' } }): $why)" })
+        if ($left.Count -gt 5) { $lines += "and $($left.Count - 5) more" }
+        $o = [pscustomobject]@{ ran=$true; applied=$applied; failed=$failed; retrying=$retrying
             pendingProposals=$pending
-            detail=("queue-apply: applied=$applied failed=$failed retrying=$retrying; $pending awaiting operator commit" + $(if ($errDetail) { " -- $errDetail" } else { '' }))
+            detail=($sum + $(if ($lines.Count) { " -- $($lines -join '; ')" } else { '' }))
             whatIf=$false }
+        $bad = @($left | Where-Object { "$($_.outcome)" -in @('failed', 'unrecorded') })
+        if ($bad.Count) {
+            $names = @($bad | Select-Object -First 5 | ForEach-Object { & $name $_ }); if ($bad.Count -gt 5) { $names += "and $($bad.Count - 5) more" }
+            $o | Add-Member -NotePropertyMembers ([ordered]@{ warning = $true; warningKind = 'change-not-done'
+                warningSummary = "PIM Manager could not carry out: $($names -join '; '). The reason is with the change in Pending changes, where it can be started again." })
+        }
+        $o
     }
     # (1) Daily summary of delegation/assignment changes -- read this month's audit jsonl,
     # fold into a 24h digest, render + send to the configured digest recipients.
@@ -2499,7 +2519,7 @@ function Get-PimJobRunRefusal {
     if ($null -eq $ans) { return $null }
     # and read again for EVERY refusal (never cached): a store that cannot be read now is doubt as well
     $rf2 = $false
-    if (Get-Command Get-PimFeatureGateState -ErrorAction SilentlyContinue) { try { $rf2 = [bool](Get-PimFeatureGateState).readFailed } catch { $rf2 = $true } }
+    if (Test-Path -LiteralPath 'Function:\Get-PimFeatureGateState') { try { $rf2 = [bool](Get-PimFeatureGateState).readFailed } catch { $rf2 = $true } }
     if ($rf2) { return $null }
     return $ans
 }
@@ -2521,7 +2541,7 @@ function Get-PimJobRunRefusalCore {
     if ($null -eq $Cache) { $Cache = @{} }
     $label = {
         param($k)
-        $e = $null; if (Get-Command Get-PimFeatureCatalogEntry -ErrorAction SilentlyContinue) { try { $e = Get-PimFeatureCatalogEntry -Key $k } catch { $e = $null } }
+        $e = $null; if (Test-Path -LiteralPath 'Function:\Get-PimFeatureCatalogEntry') { try { $e = Get-PimFeatureCatalogEntry -Key $k } catch { $e = $null } }
         if ($e -and "$($e.label)".Trim()) { "$($e.label)" } else { "$k" }
     }
     $offAnswer = {
@@ -2546,7 +2566,7 @@ function Get-PimJobRunRefusalCore {
     #    from the DEFAULTS, not from what is persisted -- refuse nothing then (the run is followed and its record says the rest)
     if (-not $Cache.ContainsKey('readFailed')) {
         $rf = $false
-        if (Get-Command Get-PimFeatureGateState -ErrorAction SilentlyContinue) { try { $rf = [bool](Get-PimFeatureGateState).readFailed } catch { $rf = $true } }
+        if (Test-Path -LiteralPath 'Function:\Get-PimFeatureGateState') { try { $rf = [bool](Get-PimFeatureGateState).readFailed } catch { $rf = $true } }
         $Cache['readFailed'] = $rf
     }
     if ($Cache['readFailed']) { return $null }
@@ -2555,11 +2575,11 @@ function Get-PimJobRunRefusalCore {
     if ($lt -in $script:PimHybridWorkerJobTypes) {
         if ((& $enabled 'hybrid.ad') -eq $false) { return (& $offAnswer 'hybrid.ad') }
     }
-    if (-not (Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue)) { return $null }
+    if (-not (Test-Path -LiteralPath 'Function:\Test-PimFeatureAvailable')) { return $null }   # asked for every job: Get-Command takes milliseconds each time
     # 2. 'Scheduled jobs' (the dispatcher's next gate: the combined gate, enabled AND licensed)
     $ckS = 'av:scheduler.jobs'
     if (-not $Cache.ContainsKey($ckS)) { $sv = $null; try { $sv = [bool](Test-PimFeatureAvailable -Key 'scheduler.jobs' -Quiet) } catch { $sv = $null }; $Cache[$ckS] = $sv }
-    if ($Cache[$ckS] -eq $false) { return (& $offAnswer 'scheduler.jobs') }
+    if ($Cache[$ckS] -eq $false -and $lt -ne 'emergency-override') { return (& $offAnswer 'scheduler.jobs') }   # an emergency always ends
     # 3. a job that IS a Pro feature, without a Pro licence
     foreach ($pk in @(Get-PimJobProFeatureKeys -Type $type -Job $Job)) {
         if (-not (Get-Command Test-PimFeatureProLicence -ErrorAction SilentlyContinue)) { break }
@@ -2616,6 +2636,33 @@ function ConvertTo-PimHybridWorkerRefusal {
     return ("[HYBRID-WORKER-NO-CREDENTIAL] Nothing was done in Active Directory: {0}, and this hybrid worker cannot work in it: {1}. Check the account the hybrid worker runs as, and run the hybrid worker setup again on that server. PIM Manager tries again by itself." -f $(if ($waiting) { $waiting } else { 'work is waiting' }), $(if ($why) { $why.TrimEnd('.') } else { 'no usable account' }))
 }
 
+function Get-PimJobThatAlwaysGoesOn {
+    <#
+      What still goes on when 'Scheduled jobs' is switched off, because standing still would leave access open: the emergency
+      (it always ends), support access whose end has passed (onlySupportEnd), and a removal somebody confirmed -- then only the
+      removals of the waiting list (onlyRemovals).
+      Returns the job to run, or $null.
+    #>
+    param([Parameter(Mandatory)][object]$Job)
+    if ("$($Job.type)" -eq 'emergency-override') { return $Job }
+    # SUPPORT-ENDS-FIRST-1: only when something is past its end, or when that could not be read. Nothing is reported.
+    if ("$($Job.type)" -eq 'uplink' -and (Get-Command Get-PimSupportJitState -ErrorAction SilentlyContinue) -and "$($global:PIM_SqlConnectionString)".Trim()) {
+        $sa = Get-PimSupportJitState -Sql { param($q) Invoke-PimSqlScalar -ConnectionString $global:PIM_SqlConnectionString -Sql $q }
+        if ($sa.installed -eq $false -or ($sa.read -and [int]$sa.expiredOpen -le 0)) { return $null }
+        $only = $Job.PSObject.Copy(); $only | Add-Member -NotePropertyName onlySupportEnd -NotePropertyValue $true -Force
+        return $only
+    }
+    if ("$($Job.type)" -ne 'queue-apply' -or -not (Get-Command Get-PimQueueRemovalTypes -ErrorAction SilentlyContinue) -or -not "$($global:PIM_SqlConnectionString)".Trim()) { return $null }
+    try {
+        $waits = @(Get-PimSqlQueue -ConnectionString $global:PIM_SqlConnectionString -Status 'committed' -Kind 'Action' | Where-Object { "$($_.payload.type)".Trim() -in @(Get-PimQueueRemovalTypes) }).Count
+        if (-not $waits -and (Get-Command Get-PimStoppedQueueAction -ErrorAction SilentlyContinue)) { $waits = @(Get-PimStoppedQueueAction -ConnectionString $global:PIM_SqlConnectionString -OnlyRemovals).Count }   # STOPPED-HALFWAY-1
+    }
+    catch { Write-Warning "[scheduler] 'Scheduled jobs' is off, and it could not be read whether a confirmed removal waits: $($_.Exception.Message)"; return $null }
+    if (-not $waits) { return $null }
+    $only = $Job.PSObject.Copy(); $only | Add-Member -NotePropertyName onlyRemovals -NotePropertyValue $true -Force
+    return $only
+}
+
 function Invoke-PimScheduledJob {
     param([Parameter(Mandatory)][object]$Job, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WhatIf, [string]$CorrelationId = '')
     # BUG-92 -- OUT OF SCOPE IS NOT A FAILURE, and it is checked BEFORE the handler lookup.
@@ -2657,9 +2704,11 @@ function Invoke-PimScheduledJob {
     #    column. Scope (above) then disabled (here) then implementation (below) runs from the
     #    most deliberate cause to the least.
     if (Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue) {
-        if (-not (Test-PimFeatureAvailable -Key 'scheduler.jobs' -Quiet)) {
+        $goesOn = $null
+        if (-not (Test-PimFeatureAvailable -Key 'scheduler.jobs' -Quiet) -and -not ($goesOn = Get-PimJobThatAlwaysGoesOn -Job $Job)) {
             return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$true; ran=$false; detail="feature 'scheduler.jobs' disabled -- skipped"; skippedFeature='scheduler.jobs'; ranUtc=$NowUtc.ToString('o') }
         }
+        if ($goesOn) { $Job = $goesOn }
         if (Test-PimJobLicenceUnread -Job $Job) {
             return [pscustomobject]@{ name="$($Job.name)"; type="$($Job.type)"; ok=$true; ran=$false; licenceUnread=$true; detail=$script:PimJobLicenceUnreadText; ranUtc=$NowUtc.ToString('o') }
         }
@@ -3452,7 +3501,9 @@ function Get-PimJobsStatus {
     foreach ($hr in $history) { $hn = "$($hr.name)"; if (-not $runsByName.ContainsKey($hn)) { $runsByName[$hn] = New-Object System.Collections.ArrayList }; [void]$runsByName[$hn].Add($hr) }
     $acks = @(Get-PimRunAcknowledgements)        # [M6] muted runIds (failure/overdue signals cleared)
     # §95.2o: the lanes, read ONCE for the view -- which areas are held by which run, and which Run now presses are queued.
-    $lockMap = $null; try { $lockMap = (Get-PimSchedulerLocksRaw).Map } catch { $lockMap = $null }
+    # LOCKS-NOT-UNDERSTOOD-1: not known what is being worked on = no job starts, and the row says so
+    $lockMap = $null; $locksUnread = ''
+    try { $lockRaw = Get-PimSchedulerLocksRaw; if ("$($lockRaw.Backend)" -eq 'error') { $locksUnread = "$($lockRaw.Error)" } else { $lockMap = $lockRaw.Map } } catch { $locksUnread = "the job locks could not be read: $($_.Exception.Message)" }
     $pendTrig = @(); try { $pendTrig = @(Get-PimPendingTriggers) } catch { $pendTrig = @() }
     $jobScopeRead = $false; $jobScopeOnce = $null
     $rrCache = @{}       # NO-SILENT-ACTION-1: one gate read per feature key for the whole view (Get-PimJobRunRefusal)
@@ -3676,7 +3727,12 @@ function Get-PimJobsStatus {
                 $waitingSince = if ($queuedSince) { $queuedSince } else { "$persistNext" }
             } elseif ($ls -and $ls.capReached) { $waitingSlot = $true; $waitingSince = if ($queuedSince) { $queuedSince } else { "$persistNext" } }
         }
-        if ($waitingFor -or $waitingSlot -or $queued) { $od = [pscustomobject]@{ overdue = $false; expectedUtc = $od.expectedUtc; overdueByMinutes = 0; reason = 'waiting' } }
+        $waitingWhy = ''
+        if ($locksUnread -and ($queued -or $dueNow) -and -not $inProg -and -not $outOfScope -and -not $featOff) {
+            $waitingWhy = "Not started: PIM Manager cannot see which jobs are running now, so it starts nothing. It looks again at every run, and the job starts when it can. The reason: $locksUnread."
+            $waitingSince = if ($queuedSince) { $queuedSince } else { "$persistNext" }
+        }
+        if ($waitingFor -or $waitingSlot -or $queued -or $waitingWhy) { $od = [pscustomobject]@{ overdue = $false; expectedUtc = $od.expectedUtc; overdueByMinutes = 0; reason = 'waiting' } }
         # PIM 100.48 (owner 2026-10-10 / 2026-10-13: "people dont undersand what overdue means"): a run that starts a few minutes
         # late is NORMAL -- 'overdue' stays in the data as a quiet "next run waiting", never a badge or a banner. Only a job that
         # is genuinely STUCK (no run for more than 3x its interval AND at least an hour) needs attention.
@@ -3789,6 +3845,7 @@ function Get-PimJobsStatus {
             waitingFor         = "$waitingFor"
             waitingArea        = "$waitingArea"
             waitingForSlot     = [bool]$waitingSlot
+            waitingWhy         = "$waitingWhy"
             waitingSinceUtc    = "$waitingSince"
             interruptedCount   = $interruptedRuns.Count
             # §100.45: throttled runs in the recent window, and whether the latest run's throttled streak is STUCK
@@ -3822,7 +3879,7 @@ function Get-PimJobsStatus {
         # 71.13: jobs with a standing HOLD (needs approval) -- counted under "needs attention", never under failing.
         heldCount    = @($rows | Where-Object { $_.needsApproval }).Count
         # §95.2o: runs waiting for an area (or a free slot) and Run now presses queued -- shown, never counted as attention
-        waitingCount = @($rows | Where-Object { $_.waitingFor -or $_.waitingForSlot }).Count
+        waitingCount = @($rows | Where-Object { $_.waitingFor -or $_.waitingForSlot -or $_.waitingWhy }).Count
         queuedCount  = @($rows | Where-Object { $_.queued }).Count
         laneCap      = (Get-PimLaneCap)
         total        = $rows.Count
@@ -3986,6 +4043,7 @@ function New-PimEngineRunResult {
         if (@($w | Where-Object { $_ -match '\[LAST-GLOBAL-ADMIN\]' }).Count) { $adm += "$sc|last" } elseif (@($w | Where-Object { $_ -match '\[ADMIN-CHECK-RETRY\]' }).Count) { $adm += "$sc|retry" }
     }
     if (-not $Fields.Contains('notChecked')) { $o.notChecked = @($ncTxt); if ($ncTxt.Count) { $o.detail = "$($o.detail) | $($ncTxt -join '; ')" } }
+    $o.unreadScopes = @(if (-not $WhatIf) { Get-PimScopesWithUnread -Results @($Results) })
     $o.checkedScopes = @(if (-not $WhatIf) { $chk }); $o.notCheckedScopes = @($nc); $o.adminHolds = @(if (-not $WhatIf) { $adm })
     # DRIFT-LINE-TRUE-1: 'ran' only says that the job ran. appliedChanges = what this run really changed; changesLeft = what it planned and did
     # not change (create / update / remove are PLANNED counts). $null = not known: a scope without the number, a scope not checked, a plan.
@@ -4085,6 +4143,28 @@ function Add-PimRunAdminFields {
     return $Run
 }
 
+function Set-PimTrialRunMark {
+    <#
+      TRIAL-CLOSES-NOTHING-1. Both completion paths pass their record through here. A trial run (-WhatIf) that went well is 'skipped': it says
+      nothing about the health of the job. Here it says so in its own words, names no scope and no step as good, and closes only what a trial
+      run opened: an on-premises worker that stands on plan only has no other runs. The failure of a real run stays open until a real run did its work.
+    #>
+    param([Parameter(Mandatory)][object]$Run, [switch]$Trial)
+    if (-not $Trial) { return $Run }
+    $Run | Add-Member -NotePropertyName trialRun -NotePropertyValue $true -Force
+    foreach ($k in 'scopes', 'stepsOk') { if ($Run.PSObject.Properties[$k]) { $Run.$k = @() } }
+    if ("$($Run.status)" -ne 'skipped') { return $Run }
+    $Run.detail = "Trial run, nothing was changed. $($Run.detail)".Trim()
+    $trials = 0; $real = $null
+    foreach ($h in @(Get-PimJobRunHistory -Name "$($Run.name)")) {
+        if ("$($h.runId)" -eq "$($Run.runId)" -or -not "$($h.finishedUtc)".Trim() -or "$($h.status)" -in @('running', 'skipped', 'unimplemented', 'interrupted', 'cancelled')) { continue }
+        if ("$($h.status)" -eq 'failed' -and $h.PSObject.Properties['trialRun'] -and [bool]$h.trialRun) { $trials++; continue }
+        $real = $h; break
+    }
+    if ($trials -and ($null -eq $real -or "$($real.status)" -eq 'completed')) { $Run.status = 'completed' }
+    return $Run
+}
+
 function Write-PimJobRunRecord {
     # Persist a finished run (called from the tick for every scheduled + trigger run).
     # 'ran' reflects whether the handler actually did work (vs a logged no-op stub);
@@ -4092,7 +4172,7 @@ function Write-PimJobRunRecord {
     # LASTRUN-VERSION-1: -Version / -ModelMark = what the run STARTED under (the tick reads both before the job runs); not
     # passed = this process's version (Get-PimRunningVersion) and no mark (an older caller: firstOfModel stays unknown).
     param([Parameter(Mandatory)][object]$Job, [Parameter(Mandatory)][object]$Result, [datetime]$StartedUtc = [datetime]::UtcNow, [switch]$Trigger, [string]$Reason = '', [string]$RunId = '',
-          [AllowNull()][AllowEmptyString()][string]$Version, [AllowNull()][AllowEmptyString()][string]$ModelMark)
+          [AllowNull()][AllowEmptyString()][string]$Version, [AllowNull()][AllowEmptyString()][string]$ModelMark, [switch]$Trial)
     $fin = [datetime]::UtcNow
     $startVer = if ($PSBoundParameters.ContainsKey('Version')) { "$Version".Trim() } else { (Get-PimRunningVersion) }
     $inner = if ($Result.PSObject.Properties['result']) { $Result.result } else { $null }
@@ -4125,7 +4205,8 @@ function Write-PimJobRunRecord {
         # this deployment does not run has nothing to answer for either way (BUG-112).
         # 71.13: 'held' is a FIFTH outcome -- the run did its work and a safety breaker HELD a change set for an
         # operator's approval. Never 'completed' (that would hide the approval), never 'failed' (nothing broke).
-        status      = $(if (($Result.PSObject.Properties['outOfScope'] -and $Result.outOfScope) -or ($Result.ok -and $inner -and $inner.PSObject.Properties['outOfScope'] -and $inner.outOfScope)) { 'skipped' } elseif ($unimplemented) { 'unimplemented' } elseif ($held) { 'held' } elseif ($warnR) { 'warning' } elseif ($Result.ok) { 'completed' } else { 'failed' })
+        # TRIAL-CLOSES-NOTHING-1: a trial run (nothing is changed) that went well is 'skipped': it says nothing about the job, so an earlier failure stays open
+        status      = $(if ($Trial -and $Result.ok) { 'skipped' } elseif (($Result.PSObject.Properties['outOfScope'] -and $Result.outOfScope) -or ($Result.ok -and $inner -and $inner.PSObject.Properties['outOfScope'] -and $inner.outOfScope)) { 'skipped' } elseif ($unimplemented) { 'unimplemented' } elseif ($held) { 'held' } elseif ($warnR) { 'warning' } elseif ($Result.ok) { 'completed' } else { 'failed' })
         held        = [bool]$held
         heldCount   = $(if ($held -and $inner.PSObject.Properties['heldCount']) { [int]$inner.heldCount } else { 0 })
         warning     = [bool]$warnR
@@ -4161,6 +4242,7 @@ function Write-PimJobRunRecord {
     # which scopes were checked, and what the administrator check holds in which (a run the cadence skipped has no handler result: its own counts)
     $rec = Add-PimRunAdminFields -Run $rec -Inner $(if ($null -ne $inner) { $inner } else { $Result })
     $rec = Add-PimRunStepFields -Run $rec -Job $Job   # 2.4.646: stepsOk / failedSteps per provider (Invardia StepsOk)
+    $rec = Set-PimTrialRunMark -Run $rec -Trial:$Trial   # TRIAL-CLOSES-NOTHING-1
     $rec = Set-PimRunThrottleState -Run $rec   # §100.45: throttling is a retry, not a failure -- one rule for every job
     $rec = Set-PimRunFailureStreak -Run $rec -Job $Job   # ALERT-QUIET-1: failed N in a row + the job's interval
     # PIM 100.143: more rounds for a FINISHED record, and one that still could not be written is handed over (retried
@@ -4291,7 +4373,10 @@ function Close-PimStaleRunningRecords {
             $pv = Get-PimPlatformEventVerdict -Run $r -Execution $ex -Events $PlatformEvents
             if ($pv) { return $pv }
             $ps = if ("$PlatformStatus".Trim()) { "$PlatformStatus".Trim() } elseif ($ex) { Get-PimLockHolderStatus -Execution $ex } else { '' }
-            Get-PimInterruptedRunVerdict -Run $r -CurrentVersion $CurrentVersion -PlatformStatus $ps -Execution $ex -NowUtc $now -TimeLimitSeconds $limit
+            $iv = Get-PimInterruptedRunVerdict -Run $r -CurrentVersion $CurrentVersion -PlatformStatus $ps -Execution $ex -NowUtc $now -TimeLimitSeconds $limit
+            # LOCK-NO-ANSWER-1: said on the Jobs page
+            if ($ByLocks -and $ex -and -not $ps -and "$($iv.cause)" -eq 'unknown') { $iv.detail = "$($iv.detail) Azure gave no answer whether it still worked, so its work was kept for it a while longer and is free for the next run now." }
+            $iv
         }
         Update-PimJobRunHistory -Mutate {
             param($all)
@@ -4307,6 +4392,8 @@ function Close-PimStaleRunningRecords {
             ,@($all | ForEach-Object {
                 if ($ids.ContainsKey("$($_.runId)") -and "$($_.status)" -eq 'running') {
                     $v = & $verdictOf $_
+                    # CANCEL-IS-READ-BACK-1: a person asked to stop it, and now it has stopped = cancelled
+                    if ($_.PSObject.Properties['stopAskedBy'] -and "$($_.stopAskedBy)".Trim() -and "$($v.cause)" -in @('stopped', 'unknown')) { $closed.causes += 'cancelled'; return (New-PimCancelledRunRecord -Run $_ -By "$($_.stopAskedBy)" -NowUtc $now) }
                     # Add-Member -Force, never `$_.x = `: a record written by an older build may lack a field, and one failed
                     # assignment would abort the whole close (nothing closed, nothing said).
                     $_ | Add-Member -NotePropertyName status -NotePropertyValue "$($v.status)" -Force
@@ -4431,7 +4518,7 @@ function Invoke-PimJobForceStart {
         scope       = $(if ($Job.PSObject.Properties['scope']) { "$($Job.scope)" } else { '' })
         ok          = [bool]$res.ok
         ran         = $ran
-        status      = $(if (($res.PSObject.Properties['outOfScope'] -and $res.outOfScope) -or ($res.ok -and $inner -and $inner.PSObject.Properties['outOfScope'] -and $inner.outOfScope)) { 'skipped' } elseif ($unimpl) { 'unimplemented' } elseif ($heldF) { 'held' } elseif ($warnF) { 'warning' } elseif ($res.ok) { 'completed' } else { 'failed' })   # BUG-92 / BUG-114 / 71.13 / 100.75
+        status      = $(if ($WhatIf -and $res.ok) { 'skipped' } elseif (($res.PSObject.Properties['outOfScope'] -and $res.outOfScope) -or ($res.ok -and $inner -and $inner.PSObject.Properties['outOfScope'] -and $inner.outOfScope)) { 'skipped' } elseif ($unimpl) { 'unimplemented' } elseif ($heldF) { 'held' } elseif ($warnF) { 'warning' } elseif ($res.ok) { 'completed' } else { 'failed' })   # BUG-92 / BUG-114 / 71.13 / 100.75
         held        = [bool]$heldF
         heldCount   = $(if ($heldF -and $inner.PSObject.Properties['heldCount']) { [int]$inner.heldCount } else { 0 })
         warning     = [bool]$warnF
@@ -4454,6 +4541,7 @@ function Invoke-PimJobForceStart {
     if ($fsModel) { $rec | Add-Member -NotePropertyName modelMark -NotePropertyValue $fsModel -Force }
     $rec = Add-PimRunAdminFields -Run $rec -Inner $inner   # which scopes were checked, and what the administrator check holds in which
     $rec = Add-PimRunStepFields -Run $rec -Job $Job   # 2.4.646, as Write-PimJobRunRecord
+    $rec = Set-PimTrialRunMark -Run $rec -Trial:$WhatIf   # TRIAL-CLOSES-NOTHING-1, as Write-PimJobRunRecord
     $rec = Set-PimRunThrottleState -Run $rec   # §100.45, as Write-PimJobRunRecord
     $rec = Set-PimRunFailureStreak -Run $rec -Job $Job   # ALERT-QUIET-1, as Write-PimJobRunRecord
     Add-PimJobRunRecord -Run $rec
@@ -5094,12 +5182,22 @@ function Get-PimNotCheckedWarnScopes {
         "$($r.scope)"
     })
 }
+function Get-PimScopesWithUnread {
+    # PURE over an engine run's per-scope results. The scopes that ran, but in which something could not be read: rows wait there, or a removal
+    # is not proven. They are no clean pass: the scope is not "reconciled cleanly", and its own job looks again.
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results = @())
+    return @(foreach ($r in @($Results)) {
+        if ($null -eq $r -or -not "$($r.scope)".Trim()) { continue }
+        if (@($r.unreadGroups | Where-Object { "$_".Trim() }).Count -or [int]$r.notRead -gt 0 -or @($r.warnings | Where-Object { "$_" -match '\[(GROUP-NOT-READ|LOOKUP-REFUSED|SCOPE-UNKNOWN|NOT-PROVEN-DONE)\]' }).Count) { "$($r.scope)".Trim() }
+    })
+}
 function Get-PimRunCleanScopes {
-    # The canonical scopes a CLEAN engine run reconciled (minus the ones it did not check); @() for anything else.
+    # The canonical scopes a CLEAN engine run reconciled (minus the ones it did not check, or could not read in full); @() for anything else.
     param([Parameter(Mandatory)][object]$Job, [AllowNull()][object]$Result)
     if ("$($Job.type)" -notin @('engine-delta', 'engine-full')) { return @() }
     if (-not (Test-PimEngineRunClean -Result $Result)) { return @() }
     $skip = @(Get-PimNotCheckedScopeKeys -Result $Result)
+    if ($Result.result.PSObject.Properties['unreadScopes']) { $skip += @($Result.result.unreadScopes | ForEach-Object { "$_".Trim().ToLowerInvariant() }) }
     return @(@(Get-PimEngineJobScopeKeys -Job $Job) | Where-Object { $_ -notin $skip })
 }
 function ConvertTo-PimRunStepId {
@@ -5344,7 +5442,7 @@ function Invoke-PimTickJobRun {
         }
         $out.result = $res
         # (2) its record, the moment it ends. A record that cannot be built never takes the run's result with it.
-        try { Write-PimJobRunRecord -Job $Job -Result $res -StartedUtc $started -Trigger:$isTrig -Reason $Reason -RunId $runId -Version $runStartVer -ModelMark $runStartModel | Out-Null }
+        try { Write-PimJobRunRecord -Job $Job -Result $res -StartedUtc $started -Trigger:$isTrig -Reason $Reason -RunId $runId -Version $runStartVer -ModelMark $runStartModel -Trial:$WhatIf | Out-Null }
         catch { Write-Warning "[scheduler] the run record of '$name' could not be written: $($_.Exception.Message)" }
         # (3) its own stamps (scheduled) / its trigger (trigger), BEFORE the locks go -- so no other execution can start it again.
         if ($Kind -eq 'scheduled') {
@@ -5370,7 +5468,7 @@ function Invoke-PimTickJobRun {
             if ($script:PimTriggersKept -isnot [hashtable]) { $script:PimTriggersKept = @{} }
             $script:PimTriggersKept["$TriggerKey"] = [datetime]::UtcNow
             Write-Host "[scheduler] ${name}: its trigger stays queued, the sign-in proof setting could not be read" -ForegroundColor DarkYellow
-        } elseif ($isTrig -and "$TriggerKey".Trim()) {
+        } elseif ($isTrig -and "$TriggerKey".Trim() -and -not $WhatIf) {   # TRIAL-CLOSES-NOTHING-1: after a trial run it still waits
             # BUG-275: the removal is one compare-and-set, so a trigger queued while it is written survives.
             [void](Update-PimJobTriggerList -Mutate { param($cur) @($cur) | Where-Object { "$($_.type)|$($_.scope)|$($_.requestedUtc)" -ne $TriggerKey } })
         }
@@ -5572,7 +5670,7 @@ function Invoke-PimSchedulerTick {
 
     # (a) WATERMARK: desired config changed out-of-band -> enqueue an immediate recompute.
     $wm = Get-PimChangeWatermark
-    if (-not $secondary -and (Test-PimWatermarkChanged -LastSeen $lastWm -Current $wm)) {
+    if (-not $secondary -and -not $WhatIf -and (Test-PimWatermarkChanged -LastSeen $lastWm -Current $wm)) {
         Add-PimJobTrigger -Type 'engine-delta' -Scope 'All' -Reason 'watermark' -NowUtc $now | Out-Null
         $lastWm = $wm
     }
@@ -5587,7 +5685,7 @@ function Invoke-PimSchedulerTick {
         elseif ((Get-Command Get-PimSqlConnectionString -ErrorAction SilentlyContinue) -and ("$($global:PIM_SqlServer)".Trim() -or "$($global:PIM_SqlConnStringVault)".Trim())) {
             try { $sqlCs = Get-PimSqlConnectionString } catch { $sqlCs = $null }
         }
-        if ($sqlCs) { try { [void](Invoke-PimSqlChangeDetector -ConnectionString $sqlCs -Scope 'All' -Reason 'sql-change') } catch { } }
+        if ($sqlCs -and -not $WhatIf) { try { [void](Invoke-PimSqlChangeDetector -ConnectionString $sqlCs -Scope 'All' -Reason 'sql-change') } catch { } }
     }
 
     # IN-TICK PICKUP (operator 2026-09-13: "why 20 min ... we need things as fast as possible"). Triggers and
@@ -5665,6 +5763,11 @@ function Invoke-PimSchedulerTick {
         # ...and the MAIN tick does not record a hybrid job the live hybrid worker owns: its "delegated" row would land in
         # the same run history as the worker's real result and the Jobs view would flip between the two.
         if (-not $secondary -and (Get-PimHybridWorkerDelegation -Type "$($j.type)" -NowUtc $now)) { continue }
+        # SUPPORT-ENDS-FIRST-1: this job is switched off on the Jobs page. Nothing is reported then, but ended support access still goes.
+        if ("$($j.type)" -eq 'uplink' -and -not $secondary -and $j.PSObject.Properties['enabled'] -and -not $j.enabled) {
+            $goesOn = $j.PSObject.Copy(); $goesOn.enabled = $true
+            if ((Test-PimJobDue -Job $goesOn -NowUtc $now) -and ($goesOn = Get-PimJobThatAlwaysGoesOn -Job $goesOn)) { $j = $goesOn }
+        }
         if (Test-PimJobDue -Job $j -NowUtc $now) {
             # The slot this run fills: the stored next-run, or this tick when it was never scheduled.
             $slot = $null
@@ -5702,6 +5805,9 @@ function Invoke-PimSchedulerTick {
             }
         }
     }
+    # (c1) an alert that waited for a save to be carried out is mailed when its time is over and its job is still failing
+    # (PIM-JobAlert.ps1). A daily job has no next run that could do it. It never breaks the tick.
+    if (-not $secondary -and -not $WhatIf -and (Get-Command Send-PimHeldJobAlerts -ErrorAction SilentlyContinue)) { [void](Send-PimHeldJobAlerts) }
     # (c2) R1-04: staged changes the stored rows already carry out leave the shared list here, before anything counts or mails
     # them. Reading the list in the Manager used to do this; a read writes nothing now. It never breaks the tick.
     if (-not $secondary -and (Get-Command Invoke-PimSharedPendingTickCleanup -ErrorAction SilentlyContinue)) {
@@ -5743,7 +5849,9 @@ function Invoke-PimSchedulerTick {
         if ($esr) { $results.Add($esr) }
     }
     # §95.2o: the stamps are MERGED, never a whole-state overwrite -- another execution's newer stamps are kept.
-    [void](Save-PimSchedulerJobStamps -Jobs @($Jobs) -RanNames @($ranNames.ToArray()) -LastWatermark $lastWm -NowUtc $now)
+    # TRIAL-CLOSES-NOTHING-1: a trial run did none of the jobs, so they stay due. Only an on-premises worker that stands on plan only keeps
+    # the times of its own jobs: nobody else runs them there, and without the times it would plan all of them every five minutes.
+    if (-not $WhatIf -or $secondary) { [void](Save-PimSchedulerJobStamps -Jobs @($Jobs) -RanNames @($ranNames.ToArray()) -LastWatermark $lastWm -NowUtc $now) }
     return $results.ToArray()
     }
     finally {

@@ -6,7 +6,7 @@
 
 .DESCRIPTION
     Loaded by Start-PimManagerInstall.ps1 (inlined into both published copies by Build-PimSupportScripts; only the Pro copy --
-    $script:PimInstallChannel = 'pro' -- calls it, the Community copy keeps its GitHub path exactly as it was).
+    $script:PimInstallChannel = 'pro' -- calls it; the Community copy takes its file from GitHub and Invardia's signature from Get-PimInstallCommunityChoice).
 
       1. SIGN-IN   the person's own browser sign-in (auth code + PKCE on the localhost loopback, the Azure CLI first-party
                    public client id over REST -- the same client PIM-Rest uses, so no module, no az, never device code), for
@@ -27,12 +27,14 @@
 #Requires -Version 5.1
 
 . (Join-Path $PSScriptRoot '../../engine/_shared/InvardiaUpdate.verify.ps1')
+. (Join-Path $PSScriptRoot '../../engine/_shared/PIM-CheckedRelease.ps1')   # FOLDER-CHECKED-1: the check of a release folder
 . (Join-Path $PSScriptRoot '../../engine/_shared/PIM-InvardiaRetry.ps1')   # UPDATE-RETRY-AFTER-1: one implementation, the updater's
 . (Join-Path $PSScriptRoot '_PimLoopbackAnswer.ps1')
 . (Join-Path $PSScriptRoot '../../engine/_shared/PIM-InstallNames.ps1')   # 3.1.84: the updater job by every name it carries (pure; inlined)
 
 $script:PimInstallProBaseUrl = 'https://invardia.com'
 $script:PimInstallProProduct = 'pim-manager'
+$script:PimInstallSupportMail = 'support@invardia.com'
 $script:PimInstallArmAudience = 'https://management.azure.com'
 # the Microsoft Azure CLI first-party public client APP ID, used over REST (not the az program) -- pre-authorised for ARM in
 # every tenant; the same id PIM-Rest's browser sign-in uses (Get-PimInteractiveClientId)
@@ -151,16 +153,18 @@ function ConvertFrom-PimInstallProPackageAnswer {
 function Invoke-PimInstallProHttp {
     <# The real seam: one GET with the bearer token, 60 s, @{ status; body; error; retryAfter }. A non-2xx is a status, never a
        throw; the error text never carries the token; retryAfter = the Retry-After header as sent ('' = none). #>
-    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Token)
+    # -Token '' = asked without a sign-in (the free edition's channel)
+    param([Parameter(Mandatory)][string]$Url, [AllowEmptyString()][string]$Token = '')
     try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.ServicePointManager]::SecurityProtocol } catch { }
     try {
-        $r = Invoke-WebRequest -Uri $Url -Method GET -Headers @{ Authorization = "Bearer $Token"; Accept = 'application/json'; 'User-Agent' = 'PIM-Manager-Installer' } -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
+        $h = @{ Accept = 'application/json'; 'User-Agent' = 'PIM-Manager-Installer' }; if ($Token) { $h['Authorization'] = "Bearer $Token" }
+        $r = Invoke-WebRequest -Uri $Url -Method GET -Headers $h -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
         $b = $null; if ("$($r.Content)".Trim()) { try { $b = "$($r.Content)" | ConvertFrom-Json } catch { $b = $null } }
         return @{ status = [int]$r.StatusCode; body = $b; error = '' }
     } catch {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
         $b = $null; try { $t = "$($_.ErrorDetails.Message)".Trim(); if ($t.StartsWith('{')) { $b = $t | ConvertFrom-Json } } catch { $b = $null }
-        $e = ((("$($_.Exception.Message)") -split "`n")[0]); if ($e.Contains($Token)) { $e = 'the request failed' }
+        $e = ((("$($_.Exception.Message)") -split "`n")[0]); if ($Token -and $e.Contains($Token)) { $e = 'the request failed' }
         $ra = ''; try { $ra = Get-PimInvardiaRetryAfterHeader -Response $_.Exception.Response } catch { $ra = '' }
         return @{ status = $code; body = $b; error = $e; retryAfter = $ra }
     }
@@ -265,9 +269,11 @@ function Get-PimInstallResumeChoice {
         -TreeVersion that tree's VERSION file ('' = none)                   -Channel     'community' | 'pro' (this copy)
         -WantVersion the version this launcher installs now ('' = not known yet: folderOk tells whether the folder is still a
                      candidate, and the caller asks again with the version once GitHub / the ring has named it)
+        -Sha256 / -WantSha256  the SHA-256 of the file that folder came from, and the one Invardia signed: they must be the same
       Returns @{ reuse; folderOk; tree; version; edition; line } (line '' = nothing to say yet).
     #>
-    param([AllowNull()][object]$Note, [string]$Tree = '', [string]$TreeVersion = '', [Parameter(Mandatory)][string]$Channel, [string]$WantVersion = '')
+    param([AllowNull()][object]$Note, [string]$Tree = '', [string]$TreeVersion = '', [Parameter(Mandatory)][string]$Channel, [string]$WantVersion = '',
+          [string]$Sha256 = '', [string]$WantSha256 = '')
     $norm = { param($v) "$v".Trim().TrimStart('v') }
     $ch = "$Channel".Trim().ToLowerInvariant()
     $prop = { param($o, $n) if ($null -eq $o) { return '' }; if ($o -is [System.Collections.IDictionary]) { return "$($o[$n])" }; $pp = $o.PSObject.Properties[$n]; if ($pp) { "$($pp.Value)" } else { '' } }
@@ -289,8 +295,61 @@ function Get-PimInstallResumeChoice {
         $res.line = Get-PimInstallResumeLine -BeforeVersion $nVer -BeforeEdition $nEd -NowVersion $want -NowEdition $ch
         return $res
     }
+    if (-not "$WantSha256".Trim() -or "$Sha256".Trim() -ne "$WantSha256".Trim()) {
+        $res.line = "Resume: the release downloaded before is not the file Invardia signed for $nVer, so the release is downloaded again. The installation keeps its own progress, so it continues where it stopped."
+        return $res
+    }
     $res.reuse = $true
     $res.line = "Resume: using the release downloaded before ($nVer $(Get-PimInstallEditionName $nEd)) in $Tree -- nothing is downloaded."
+    return $res
+}
+
+function Get-PimInstallTreeSha {
+    <# FIRST-INSTALL-SIGNED-1: one SHA-256 over every file (path + content) of a release folder. '' = not readable or empty. #>
+    param([Parameter(Mandatory)][string]$Root)
+    try {
+        $top = (Get-Item -LiteralPath $Root -ErrorAction Stop).FullName.TrimEnd('\', '/')
+        $files = [string[]]@(Get-ChildItem -LiteralPath $top -Recurse -File -Force -ErrorAction Stop | ForEach-Object { $_.FullName.Substring($top.Length + 1) })
+        if (-not $files.Count) { return '' }
+        [Array]::Sort($files, [StringComparer]::Ordinal)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $list = foreach ($f in $files) {
+                $fs = [IO.File]::OpenRead((Join-Path $top $f))
+                try { $f + '|' + (-join ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') })) } finally { $fs.Dispose() }
+            }
+            return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($list -join "`n"))) | ForEach-Object { $_.ToString('x2') }))
+        } finally { $sha.Dispose() }
+    } catch { return '' }
+}
+
+function Get-PimInstallCommunityChoice {
+    <#
+      FIRST-INSTALL-SIGNED-1: which Community version a first installation takes, and which SHA-256 Invardia signed for it. The same
+      signed answer the update at night reads: GET /api/updates/pim-manager/community/<2|3>, without a sign-in, checked by
+      Test-InvardiaManifest. -Version = asked for by the person ('' = the version Invardia released). Seam -Http { param($Url) }.
+      Returns @{ ok; reason; version; sha256 (the signed one, always there when ok); newest (the version Invardia released); answer (the signed answer) }.
+      ok $false = nothing is installed: no release offered for the ring (204 / 404), a wrong signature, no answer, or a -Version that is
+      not the released one. Invardia signs the released version of a ring only: there is no signed record to ask for of an older one.
+    #>
+    param([ValidateRange(2, 3)][int]$Ring = 3, [string]$Version = '', [scriptblock]$Http, [scriptblock]$Sleep, [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys)
+    $res = @{ ok = $false; reason = ''; version = "$Version".Trim().TrimStart('v'); sha256 = ''; newest = ''; answer = $null }
+    $iccUrl = "$($script:PimInstallProBaseUrl)/api/updates/$($script:PimInstallProProduct)/community/$Ring"
+    $iccHttp = if ($Http) { $Http } else { { param($u) Invoke-PimInstallProHttp -Url $u } }
+    $a = Invoke-PimInstallProAsk -Sleep $Sleep -Call { try { & $iccHttp $iccUrl } catch { @{ status = 0; body = $null; error = 'the request failed' } } }
+    $st = [int]$a.status
+    if ($st -in 204, 404) {
+        $res.reason = "there is no version to install right now. Try again later, or write to Invardia support ($script:PimInstallSupportMail)"
+        return $res
+    }
+    if ($st -ne 200 -or -not $a.body) { $res.reason = "Invardia's signature of the release could not be read ($(if ($st) { "HTTP $st" } else { 'no answer from invardia.com' })). Try again in a few minutes"; return $res }
+    $v = Test-InvardiaManifest -Response $a.body -TrustedKeys $TrustedKeys -Kind 'community' -Product $script:PimInstallProProduct -Ring $Ring
+    if (-not $v.ok) { $res.reason = "the release is not signed by Invardia ($($v.reason))"; return $res }
+    $res.newest = "$($v.version)"; $res.answer = $a.body
+    if (-not $res.version) { $res.version = $res.newest }
+    if ($res.version -eq $res.newest) { $res.ok = $true; $res.sha256 = $v.sha256; return $res }
+    if ((Compare-InvardiaReleaseVersion $res.version $res.newest) -gt 0) { $res.reason = "Invardia has not released $($res.version); the newest released version is $($res.newest)"; return $res }
+    $res.reason = "$($res.version) is an older version and cannot be installed; the version that can be installed is $($res.newest) (run the command without -Version)"
     return $res
 }
 
@@ -301,9 +360,9 @@ function Get-PimInstallProPackage {
         -Http     { param($Url, $Token) } -> @{ status; body; error }                 default: Invoke-PimInstallProHttp
         -Download { param($Url, $OutFile) }                                         the launcher's own download
         -Sleep    { param($Seconds) }   the waits of UPDATE-RETRY-AFTER-1 (both asks and the download)   default: Start-Sleep
-      -ResumeFrom (framework installer rule 12, -Resume): @{ version; edition; tree } of the release downloaded before (the
+      -ResumeFrom (framework installer rule 12, -Resume): @{ version; edition; tree; sha256 } of the release downloaded before (the
       launcher's Get-PimInstallResumeChoice with folderOk). When it is the Pro package of exactly the version the ring serves
-      now, nothing is downloaded (reused = $true); otherwise its ONE line is printed and the package the ring serves now is
+      now, and the file that is signed for it, nothing is downloaded (reused = $true); otherwise its ONE line is printed and the package the ring serves now is
       downloaded.
       Returns @{ ok; reused; line (the reuse line); reason; dir; zip; version; sha256; size; token; expiresOn }. ok=$false -> reason is ONE calm
       sentence (never a token, never a link); the new folder is removed. Nothing is ever asked of GitHub.
@@ -362,9 +421,10 @@ function Get-PimInstallProPackage {
     if (-not $v.ok) { $res.reason = "the package Invardia sent did not verify ($($v.reason)) -- refused"; return $res }
     if ($v.hold) { $res.reason = "the release Invardia holds for ring $Ring cannot be installed by this command ($($v.reason))"; return $res }
     if ("$Version".Trim() -and "$($v.version)" -ne "$Version".Trim().TrimStart('v')) { $res.reason = "ring $Ring holds PIM Manager $($v.version), not $Version"; return $res }
+    $res.answer = $p.response
     # 3b. framework installer rule 12: -Resume reuses the package downloaded before only when the ring serves that version now
     if ($ResumeFrom) {
-        $rc = Get-PimInstallResumeChoice -Note $ResumeFrom -Tree "$($ResumeFrom.tree)" -Channel 'pro' -WantVersion "$($v.version)"
+        $rc = Get-PimInstallResumeChoice -Note $ResumeFrom -Tree "$($ResumeFrom.tree)" -Channel 'pro' -WantVersion "$($v.version)" -Sha256 "$($ResumeFrom.sha256)" -WantSha256 $v.sha256
         if ($rc.reuse) { $res.ok = $true; $res.reused = $true; $res.version = "$($v.version)"; $res.line = $rc.line; return $res }
         Write-Host $rc.line -ForegroundColor Yellow
     }

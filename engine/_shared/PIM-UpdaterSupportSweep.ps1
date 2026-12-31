@@ -163,7 +163,7 @@ function Invoke-PimUpdaterSupportSweep {
             if ($out.revoked) {
                 if ($a.PSObject.Properties['sessionsChecked'] -and [int]$a.sessionsChecked -ne 1) { $probs.Add("the Support app's open database sessions could not be seen -- a session opened before the end may keep the admin right until it reconnects") }
                 if ($a.PSObject.Properties['sessionsNotEnded'] -and [int]$a.sessionsNotEnded -gt 0) { $probs.Add("$([int]$a.sessionsNotEnded) open database session(s) of the Support app could NOT be ended ($("$($a.sessionError)".Trim()))") }
-            }
+            } elseif ($a.PSObject.Properties['cutPending'] -and [int]$a.cutPending -gt 0) { $probs.Add("an open database session of the Support app from before the end could NOT be ended -- it may keep the admin right until it reconnects") }
         }
         $out.problem = ($probs.ToArray() -join '; ')
         $out.ok = (-not $out.problem)

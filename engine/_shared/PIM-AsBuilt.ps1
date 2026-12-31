@@ -513,7 +513,16 @@ function Read-PimAsBuiltFacts {
         [scriptblock]$SqlServiceObjective = $null,
         [AllowNull()][object[]]$Endpoints = $null
     )
-    $rd = { param($n) try { ConvertTo-PimAsBuiltSettingValue -Name $n -Value (& $GetSetting $n) } catch { $null } }
+    # UNREAD-IS-NOT-NONE-1: a setting that could not be read, or whose text is damaged, is remembered; what it would answer is left out below.
+    $unread = @{}
+    $rd = {
+        param($n)
+        try {
+            $raw = & $GetSetting $n
+            if ($raw -is [string] -and $raw -match '^\s*[\[{"]') { [void](ConvertFrom-Json -InputObject $raw -ErrorAction Stop) }
+            ConvertTo-PimAsBuiltSettingValue -Name $n -Value $raw
+        } catch { $unread[$n] = $true; $null }
+    }
     $fo = { param($k) try { $r = & $FeatureOn $k; if ($null -eq $r) { $null } else { [bool]$r } } catch { $null } }
     $f = [ordered]@{}
     # answers that are the PRODUCT DEFAULT (nothing stored, so nobody chose them) -- printed marked "(default)" (owner 2026-10-10)
@@ -625,6 +634,11 @@ function Read-PimAsBuiltFacts {
             try { $f['endpoints'] = @(New-PimUplinkEndpoints -ManagerUrl $mgr -RfaPortalUrl $portal -ApiEnabled ([bool](& $pro 'api.broker')) -McpEnabled ([bool](& $pro 'mcp.server'))) } catch { $f['endpoints'] = @() }
         }
     }
+    $asks = @{
+        PendingSecondApprover = @('secondApprover'); GuardReleaseSecondPerson = @('guardReleaseSecondPerson'); OperationalPolicy = @('maxActivationHours'); Scenario = @('tenancy'); AccessReviewRules = @('accessReviews')
+        InvardiaInstallKey = @('telemetry'); AuditRetentionMonths = @('auditRetention', 'auditRetentionMonths'); ConfigBackupRetentionDays = @('configBackupRetentionDays')
+    }
+    foreach ($n in @($unread.Keys)) { foreach ($k in @($asks[$n] | Where-Object { $_ })) { $f.Remove($k); [void]$dflt.Remove($k) } }
     $f['defaults'] = @($dflt.ToArray())
     return [pscustomobject]$f
 }

@@ -4089,10 +4089,10 @@
     save:        { title: 'What this is & how to use it', what: 'Pending changes &mdash; the single commit point. Staged changes here are what the engine applies.', how: ['Review every staged row, then commit; nothing reaches the tenant until you do.'] },
     // 🔴 SAY THE THING THAT SURPRISES PEOPLE (operator, 2026-09-22: "how can i remove the delegation
     // - is that only done in the revoke or how ?"). A revoke is a ChangeQueue Kind='Action'
-    // (PIM-QueueActions.ps1) and is NEVER written to pim.Rows -- so the delegation row is untouched,
-    // and if it still says Assign the engine simply creates the access again on its next run. Revoke
-    // alone does not make access stay away; only Removing the row does.
-    revoke:      { title: 'What this is & how to use it', what: 'Delegation overview (All privileged permissions) &mdash; every privileged permission held in the tenant right now (Entra roles, Azure roles, PIM for Groups), and <b>revoke</b> what is not needed. Revoking is the most destructive operation in the Manager.', how: ['<b>Graph view</b> (the default) draws the live assignments like the Access map: people &rarr; the groups they are in &rarr; the groups those are nested in &rarr; the roles and scopes they reach. Click a box to collapse the board to its path and see its live assignments; tick the ones to take away and press <b>Revoke</b>. The graph only takes access away &mdash; to give access, use the Access map. <b>List view</b> shows the same assignments as a table. The filters above apply to both views, and the page remembers which view you used.', 'The page shows the stored read of the tenant (it refreshes on a schedule). While a new read is running it says <b>Loading current delegations&hellip;</b> with when it started, and updates by itself when the read is ready; <b>Refresh</b> asks for a new read only when none is already running.','Revoking is <b>queued</b>, not immediate: it lands in the Change queue, is committed on Pending changes and the engine removes the assignments on its next run &mdash; once applied it cannot be undone. Break-glass/emergency accounts are always protected (skipped), and a large batch requires a maker/checker approval (raised + approved on the Approvals tab) before it can run.', '<b>Revoking does NOT change the delegation that granted the access.</b> This page acts on the LIVE assignment in the tenant only; the delegation row is left exactly as it is. If that row still says Assign, the engine will create the access again on its next run. To make it stay away, also <b>Remove</b> the delegation &mdash; the &#x2296; on its row in <b>All records</b>, or on the <b>Access map</b>.'] },
+    // (PIM-QueueActions.ps1). TAKE-BACK-STAYS-1 (2026-12-29): when it is done, a row that gives this PERSON exactly that
+    // role or place in a group goes too, else the engine creates the access again on its next run. A right that
+    // a GROUP has comes from the row of the group, and that one stays: there only Removing the row does it.
+    revoke:      { title: 'What this is & how to use it', what: 'Delegation overview (All privileged permissions) &mdash; every privileged permission held in the tenant right now (Entra roles, Azure roles, PIM for Groups), and <b>revoke</b> what is not needed. Revoking is the most destructive operation in the Manager.', how: ['<b>Graph view</b> (the default) draws the live assignments like the Access map: people &rarr; the groups they are in &rarr; the groups those are nested in &rarr; the roles and scopes they reach. Click a box to collapse the board to its path and see its live assignments; tick the ones to take away and press <b>Revoke</b>. The graph only takes access away &mdash; to give access, use the Access map. <b>List view</b> shows the same assignments as a table. The filters above apply to both views, and the page remembers which view you used.', 'The page shows the stored read of the tenant (it refreshes on a schedule). While a new read is running it says <b>Loading current delegations&hellip;</b> with when it started, and updates by itself when the read is ready; <b>Refresh</b> asks for a new read only when none is already running.','Revoking is <b>queued</b>, not immediate: it lands in the Change queue, is committed on Pending changes and the engine removes the assignments on its next run &mdash; once applied it cannot be undone. Break-glass/emergency accounts are always protected (skipped), and a large batch requires a maker/checker approval (raised + approved on the Approvals tab) before it can run.', '<b>What was revoked stays away for a person:</b> when the access is gone, the row that gave this person exactly that role or place in a group is taken out too, and the history shows it. <b>For a group it does not:</b> a role or an Azure right that a group has comes from the row of that group. While that row says Assign, the engine creates it again on its next run. To make it stay away, also <b>Remove</b> that row &mdash; the &#x2296; in <b>All records</b>, or on the <b>Access map</b>.'] },
     approvals:   { title: 'What this is & how to use it', what: 'The maker/checker approval queue &mdash; the gate for sensitive changes (approver &ne; requestor).', how: ['Open a request to see the engine-derived plan, then approve or deny; offboarding never runs automatically.'] },
     accessreview:{ title: 'What this is & how to use it', what: 'Access reviews &mdash; scope, reviewers, recurrence and current status of each review.', how: ['Filter or search to find a review.', 'Open a review&rsquo;s evidence to record a decision (Approve / Deny / Don&rsquo;t know, with a justification) on a pending item &mdash; it is written to the review in Entra (needs AccessReview.ReadWrite.All). You can also send reminders and change reviewers.'] },
     grid:        { title: 'What this is & how to use it', what: 'All records &mdash; the raw records behind every screen, one record type at a time.', how: ['Pick a record type in the list on the left (the filter box narrows the list); its rows fill the rest of the page.', 'Edits stage into Pending changes for Pending changes; the list can be collapsed with the arrow to give the table the full width.'] },
@@ -4483,12 +4483,12 @@
     // ADMIN-DELETE-FEEDBACK (owner 2026-10-27: "i just deleted this admin but it still shows ... it should state that i have
     // staged it for deletion"): a delete whose pinned one-time delete has NOT run yet (deletePending, from the server) stays
     // in view, marked, until the account is gone -- then it is hidden like every deleted account.
-    const isRemoved = a => /^(removed|deleted)$/.test(String(a.accountStatus || '').toLowerCase()) && !a.deletePending;
+    const isRemoved = a => /^(removed|deleted)$/.test(String(a.accountStatus || '').toLowerCase()) && !a.deletePending && !a.stillOpen;
     const nRemoved = acctGridState.rows.filter(isRemoved).length;
     const active = acctGridState.showRemoved ? acctGridState.rows : acctGridState.rows.filter(a => !isRemoved(a));
     // 101.5 (b): office users (existing accounts) hidden by default -- one click ("Hide office users") shows them.
     acctGridState.staged = acctStagedSet();
-    const isOffice = a => acctFacets(a).type === 'existing';
+    const isOffice = a => acctFacets(a).type === 'existing' && !a.stillOpen;
     const nOffice = active.filter(isOffice).length;
     const chips = acctChips();
     // a ticked "office user" Type chip asks for exactly those rows, so it wins over the hide
@@ -4530,6 +4530,11 @@
     if (addedWaiting.length) {
       h += '<div class="acct-added-waiting" role="status" style="background:#eaeef2;border-radius:6px;padding:8px 10px;font-size:12px;color:#57606a;margin-bottom:10px;"><b>' + escapeHtml(addedWaiting.slice(0, 3).join(', ')) +
            (addedWaiting.length > 3 ? ' and ' + fmtNum(addedWaiting.length - 3) + ' more' : '') + '</b> ' + (addedWaiting.length === 1 ? 'is' : 'are') + ' added but not committed yet. The list shows an account after Commit all.</div>';
+    }
+    // ADMIN-SAME-NAME-1: names that have access but no line in this list
+    if ((d.asksNoLine || []).length) {
+      h += '<div class="acct-asks" role="status" style="background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;padding:8px 10px;font-size:12px;margin-bottom:10px;"><b>Not in this list, but they have access in PIM Manager:</b>' +
+           d.asksNoLine.map(n => acctAsksHtml({ userPrincipalName: n.account, needsAnswer: [n] })).join('') + '</div>';
     }
     // Framework §12.6: the Pro Business admin-cap banner (from 90%; filled from /api/license by renderAdminLicenceBanners).
     h += '<div class="admin-lic-banner" data-page="admins" style="display:none;margin-bottom:10px;"></div>';
@@ -4589,7 +4594,7 @@
          // 🔴 71.23 (operator 2026-09-16: "i need to have this field on the admin overview so i cna
          // devine an AutoDisableDate"). The date the engine disables this account -- and nothing more
          // than disable: PIM never deletes an account.
-         '<th title="On this date the engine DISABLES the account, revokes its sessions and removes its PIM access. Auto-disable never deletes the account.">Auto-disable</th>' +
+         '<th title="After this day the engine DISABLES the account, revokes its sessions and removes its PIM access. Auto-disable never deletes the account.">Auto-disable</th>' +
          // 97.1 (owner 2026-10-08: "remove this manager mail, as we dont use that anymore. we link the manager to a dept and
          // link the admin to a dept"): no ManagerEmail column -- mail (TAP included) goes to the sponsor department's owners.
          // A stored ManagerEmail is kept (the editor no longer sends it, and the server leaves a field not sent untouched).
@@ -4679,7 +4684,7 @@
             ' title="DELETE the account in Entra ID and remove every delegation it has (SuperAdmin, Admin, or a delegated operator for admins at or below its level; you type DELETE to confirm -- your delete IS the approval; Entra keeps it restorable for 30 days)." style="font-size:11px;color:#cf222e;border-color:#cf222e;">Delete account</button> ' : '')) +
           // REQ-ADM-UNMANAGE-1: out of PIM, Entra untouched (the account and its access stay; Import brings it back).
           '<button class="btn-sec acctUnmanage" data-upn="' + escapeHtml(a.userPrincipalName) + '" data-user="' + escapeHtml(a.userName || '') + '"' + dis(roleAtLeast('Admin') && !a.readOnly) +
-            ' title="Take this admin out of PIM: every row that names it leaves the desired state. Nothing changes in Entra -- the account and the access it holds stay (listed as unmanaged / drift; Import brings it back)." style="font-size:11px;">Stop managing</button> ' +
+            ' title="Take this administrator out of PIM Manager. Nothing changes at Microsoft: the account and the access it has now stay, and no later run takes them away. Import under Unmanaged admin accounts brings it back." style="font-size:11px;">Stop managing</button> ' +
           '<button class="btn-sec acctEditTop" data-upn="' + escapeHtml(a.userPrincipalName) + '"' + (a.readOnly ? ' disabled' : '') +
             ' title="' + (a.readOnly ? escapeHtml(a.readOnlyWhy || 'read-only') + ' -- change it on the managing tenant' : 'Change display name, office user email (where mail for this admin is forwarded), company, department, manager, or whether it is synced to managed tenants.') + '" style="font-size:11px;">Edit</button>' +
           '</div></details>' +
@@ -4892,8 +4897,8 @@
       // date EXPRESSION (e.g. FirstDayNextMonth) cannot be shown in a date picker: it is named and KEPT unless a date is picked.
       '<input class="acctEditFldTop" data-k="autoDisableDate" type="date" data-orig="' + esc(add) + '" value="' + (/^\d{4}-\d{2}-\d{2}/.test(add) ? esc(add.slice(0, 10)) : '') + '" style="width:150px;">' +
       (add && !/^\d{4}-\d{2}-\d{2}/.test(add) ? '<div style="color:#57606a;font-size:10.5px;">now: <code>' + esc(add) + '</code> (kept unless you pick a date)</div>' : '') +
-      '<div style="color:#57606a;font-size:10.5px;max-width:240px;">On this date the account is <b>disabled</b>, its sessions revoked and its PIM access removed. <b>Auto-disable never deletes the account.</b> Leave blank for none.</div>' +
-      (a.autoDisableConflict ? '<div style="color:#cf222e;font-size:10.5px;max-width:240px;">This row also carries the old <code>OffboardDate</code> with a different date, so the engine refuses it. Saving here clears the old column.</div>' : ''));
+      '<div style="color:#57606a;font-size:10.5px;max-width:240px;">The last day. After it the account is <b>disabled</b>, its sessions revoked and its PIM access removed. <b>Auto-disable never deletes the account.</b> Leave blank for none.</div>' +
+      (a.autoDisableConflict ? '<div style="color:#cf222e;font-size:10.5px;max-width:240px;">This row also carries the old <code>OffboardDate</code> with a different date. The earliest of the two counts. Saving here clears the old column.</div>' : ''));
     // RFA-MODE-GUI-1 (owner 2026-11-25: "fix it in the gui so i can config this"): who may use the RFA portal. Blank = the
     // department decides (its own RFA mode; none = off).
     const rfaCur = String(a.rfaMode || '').trim();
@@ -5102,7 +5107,7 @@
   // §77.20: ring 0 = dev, 1 = test, 2 = broad. Ring N reaches managed tenants whose own ring is N or LOWER
   // (Test-PimRingReaches: tenant ring <= row ring) -- promote 0 -> 1 -> 2 to widen.
   function replRingLabel(v, kind) {
-    if (v === '') return kind === 'admin' ? '-- none --' : 'Any ring -- every managed tenant';
+    if (v === '') return kind === 'admin' ? '-- none --' : '-- no ring chosen --';
     // §91.3: the DEFINED rings (PIM_RINGS), named as the operator named them. The three default rings keep their familiar words.
     if (pimRingsAreDefault()) {
       if (v === '0') return 'Ring 0 (dev) -- dev tenants only';
@@ -5297,7 +5302,7 @@
   function acctIsAdOnly(a) { return acctFacets(a || {}).platform === 'ad'; }
   function acctSeenWords(a) {
     const s = (a && a.accountSeen) || {}, t = s.atUtc ? fmtTime(s.atUtc) : '';
-    if (s.state === 'on' || s.state === 'off') return { head: s.state === 'on' ? 'On' : 'Off', sub: (s.by === 'pim' ? 'switched ' + s.state + ' by PIM ' : 'read ') + t, colour: s.state === 'on' ? '#1a7f37' : '#cf222e' };
+    if (s.state === 'on' || s.state === 'off') return { head: s.state === 'on' ? 'On' : 'Off', sub: (s.by === 'pim' ? 'switched ' + s.state + ' by PIM ' : s.by === 'outside' ? 'switched off outside PIM Manager, read ' : 'read ') + t, colour: s.state === 'on' ? '#1a7f37' : '#cf222e' };
     // an admin of on-premises Active Directory need not exist in Entra: a reading there says nothing about its AD account
     if (acctIsAdOnly(a) && s.state !== 'unread') return { head: 'In Active Directory only', sub: s.state === 'gone' ? 'not in Entra, read ' + t : 'no reading in Entra yet', colour: '#57606a' };
     if (s.state === 'gone') return { head: 'Not found in Entra', sub: 'read ' + t, colour: '#9a6700' };
@@ -5307,13 +5312,21 @@
     const w = acctSeenWords(a), saved = String(a.accountStatus || 'Enabled').trim();
     return '<span style="font-weight:600;color:' + w.colour + ';">' + escapeHtml(w.head) + '</span>' +
       '<div style="font-weight:400;font-size:10.5px;color:#57606a;">' + escapeHtml(w.sub) + '</div>' +
-      (/^enabled$/i.test(saved) ? '' : '<div style="font-weight:400;font-size:10.5px;color:#57606a;">Set to ' + escapeHtml(saved) + ' in PIM</div>');
+      (/^enabled$/i.test(saved) ? '' : '<div style="font-weight:400;font-size:10.5px;color:#57606a;">Set to ' + escapeHtml(saved) + ' in PIM</div>') +
+      (a.stillOpen ? '<div style="font-weight:400;font-size:10.5px;color:#9a6700;white-space:normal;max-width:360px;">' + escapeHtml(a.stillOpen) + '</div>' : '') +   // LEAVER-NOT-OURS-1
+      acctAsksHtml(a);
+  }
+  function acctAsksHtml(a) {
+    return (a.needsAnswer || []).map(n => '<div style="font-weight:400;font-size:10.5px;color:#9a6700;white-space:normal;max-width:360px;">' + escapeHtml(n.text) +
+        ({ 'switched-off-outside': ' Is that not right?', 'other-account': ' Is it the same person?' }[n.kind] || '') +
+        (n.kind === 'unread' ? '' : ' <button class="btn-sec acctAnswer" data-upn="' + escapeHtml(a.userPrincipalName) + '" data-answer="' + (n.kind === 'other-account' ? 'same-person' : 'switch-on') + '" data-account="' + escapeHtml(n.account || '') + '" data-id="' + escapeHtml(n.objectId || '') + '"' +
+          (roleAtLeast('SuperAdmin') ? '' : ' disabled title="Only a SuperAdmin can do this"') + '>' + (n.kind === 'other-account' ? 'Yes, same person' : 'Switch on again') + '</button>') + '</div>').join('');
   }
   function acctAutoDisableCell(a) {
     const esc = escapeHtml;
     if (a.autoDisableConflict) {
-      return '<span style="color:#cf222e;font-weight:600;" title="' + esc(a.autoDisableWhy || '') + '">conflict &mdash; not applied</span>' +
-             '<div style="color:#cf222e;font-size:10.5px;">two different dates (AutoDisableDate + OffboardDate). Clear one.</div>';
+      return '<span style="color:#cf222e;font-weight:600;">' + esc(String(a.autoDisableDate || '')) + '</span>' +
+             '<div style="color:#cf222e;font-size:10.5px;white-space:normal;max-width:300px;">' + esc(a.autoDisableWhy || '') + '</div>';
     }
     const d = String(a.autoDisableDate || a.offboardDate || '').trim();
     if (!d) return '<span style="color:#8c959f;" title="No auto-disable date. This account stays enabled until someone sets a date or changes its status.">&mdash;</span>';
@@ -5321,7 +5334,8 @@
     let colour = '#57606a', note = '';
     if (a.autoDisablePast) {
       const s = a.accountSeen || {};
-      if (a.existingAccount) note = 'date passed, PIM removes its PIM access only';
+      if (a.stillOpen) { colour = '#9a6700'; note = 'date passed, see what is still open under Status'; }
+      else if (a.existingAccount) note = 'date passed, PIM removes its PIM access only';
       else if (s.state === 'off') note = 'date passed, the account is off (' + esc((s.by === 'pim' ? 'switched off by PIM ' : 'read ') + fmtTime(s.atUtc)) + ')';
       else if (s.state === 'on') { colour = '#cf222e'; note = 'date passed, the account was still on when PIM read it ' + esc(fmtTime(s.atUtc)); }
       else if (s.state === 'gone' && !acctIsAdOnly(a)) note = 'date passed, the account is not found in Entra';
@@ -5329,7 +5343,7 @@
     }
     else if (a.autoDisableSoon) { colour = '#bc4c00'; note = 'due within 14 days'; }
     // ADMIN-EXISTING-ACCOUNT: for an existing office account the date removes its PIM memberships ONLY.
-    let h = '<span style="color:' + colour + ';font-weight:600;" title="' + (a.existingAccount ? 'Existing account (office user): on this date the engine removes its PIM memberships only. The account itself is never disabled or deleted.' : 'On this date the engine disables the account, revokes its sessions and removes its PIM access. Auto-disable never deletes the account.') + '">' + esc(short) + '</span>';
+    let h = '<span style="color:' + colour + ';font-weight:600;" title="' + (a.existingAccount ? 'Existing account (office user): after this day the engine removes its PIM memberships only. The account itself is never disabled or deleted.' : 'After this day the engine disables the account, revokes its sessions and removes its PIM access. Auto-disable never deletes the account.') + '">' + esc(short) + '</span>';
     if (note) h += '<div style="color:' + colour + ';font-size:10.5px;font-weight:400;">' + note + '</div>';
     if (a.autoDisableLegacy) h += '<div style="color:#bc4c00;font-size:10.5px;" title="' + esc(a.autoDisableWhy || '') + '">from the old column OffboardDate &mdash; rename it</div>';
     return h;
@@ -5495,6 +5509,14 @@
     document.querySelectorAll('.acctDisableStrip').forEach(b => { b.onclick = () => acctStageStatus([{ upn: b.dataset.upn, userName: b.dataset.user }], 'Disabled', true); });
     document.querySelectorAll('.acctDelete').forEach(b => { b.onclick = () => acctStageDelete([{ upn: b.dataset.upn, userName: b.dataset.user }]); });
     document.querySelectorAll('.acctRemoveFromPim').forEach(b => { b.onclick = () => acctStageRemoveFromPim([{ upn: b.dataset.upn, userName: b.dataset.user }]); });
+    // ADMIN-OFF-BY-HAND-1 + ADMIN-SAME-NAME-1: the answer is written down, the next run does it
+    document.querySelectorAll('.acctAnswer').forEach(b => { b.onclick = async () => {
+      const same = b.dataset.answer === 'same-person';
+      if (!window.confirm(same ? 'Is the new account ' + b.dataset.upn + ' the same person as before? It then gets all access that the lines of this name give.' : 'Switch ' + b.dataset.upn + ' on again?')) return;
+      b.disabled = true;
+      try { const r = await api('POST', '/api/admin-accounts/answer', { userPrincipalName: b.dataset.upn, answer: b.dataset.answer, account: b.dataset.account, objectId: b.dataset.id }); b.parentElement.textContent = (r && r.note) || 'Saved.'; }
+      catch (e) { b.disabled = false; window.alert((e.body && e.body.error) || e.message); }
+    }; });
     const shr = document.getElementById('acctShowRemoved');
     if (shr) shr.onchange = () => { acctGridState.showRemoved = !!shr.checked; renderAccountGrid(container); };
     // §35.6: two surfaces, ONE workflow. This jump is what stops the grid and the wizard from
@@ -6438,6 +6460,7 @@
     if (j.ok !== true) out.push('failed jobs');
     else if (!j.historyCount) out.push('failed jobs (no run is recorded yet)');
     if (v.ok !== true) out.push('validation errors');
+    else if (v.status === 'checking') out.push('validation errors (being checked)');
     if (gp.ok !== true) out.push('coverage gaps');
     else if (gp.available !== false && !gp.checked) out.push('coverage gaps (not checked yet)');
     else if ((gp.notRead || []).length) out.push('coverage gaps in a part that was not read');
@@ -6448,6 +6471,44 @@
     if (hl.ok === false || hl.notChecked) out.push('the state of the settings');
     if (!PIM_ATTENTION || (Array.isArray(PIM_ATTENTION.errors) && PIM_ATTENTION.errors.length)) out.push('what waits for a person');
     return out;
+  }
+  // Where PIM Manager sends all mail today: the server shows it once, until a SuperAdmin says they have seen it.
+  async function renderHomeMailRoute() {
+    const host = document.getElementById('homeMailRoute');
+    if (!host || !roleAtLeast('SuperAdmin')) return;
+    let r;
+    try { r = await api('GET', '/api/mail-route'); }
+    catch (_) { r = { shown: true, known: false, text: 'Where PIM Manager sends all mail could not be read. It is shown again next time.' }; }
+    if (!r || !r.shown) { host.innerHTML = ''; return; }
+    const esc = escapeHtml, box = '<div class="homeMailRoute" role="status" style="padding:10px 12px;background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;margin-bottom:12px;font-size:13px;line-height:1.6;">';
+    if (!r.known) { host.innerHTML = box + esc(r.text) + '</div>'; return; }
+    const how = r.mode === 'none' ? 'Mail is switched off.' : 'Sender: <b>' + esc(r.sender || 'not set') + '</b>.' + (r.mode === 'smtp' && r.relay ? ' Mail server: <b>' + esc(r.relay) + '</b>.' : '');
+    host.innerHTML = box + '<b>Is this where your mail should go?</b><br>' + esc(r.text) + ' ' + how + ' One-time passes and sign-in links go this way too. If this is not right, change it in Settings &gt; Mail &amp; alerting.' +
+      '<div style="margin-top:8px;"><button id="homeMailRouteSeen">I have seen this</button> <span id="homeMailRouteMsg" style="color:#cf222e;"></span></div></div>';
+    document.getElementById('homeMailRouteSeen').onclick = async (ev) => {
+      ev.target.disabled = true;
+      try { await api('POST', '/api/mail-route/seen', { sender: r.sender, relay: r.relay, redirect: r.redirect }); host.innerHTML = ''; }
+      catch (e) { const m = document.getElementById('homeMailRouteMsg'); if (m) m.textContent = e.message; ev.target.disabled = false; }
+    };
+  }
+  // PAGE-NEVER-WAITS-1: the card of the check of all lines. While the lines are being checked, or could not be checked, it says so with the
+  // last known result and its time -- never green and never "clean", because that is not known.
+  function homeValidationTile(v) {
+    const esc = escapeHtml, has = v.errors != null;
+    const n = (c, one, many) => (c || 0) + ' ' + ((c || 0) === 1 ? one : many);
+    const last = has ? 'last known: ' + n(v.errors, 'error', 'errors') + ', ' + n(v.warnings, 'warning', 'warnings') + (v.ranAtUtc ? ' (' + esc(homeFmtWhen(v.ranAtUtc)) + ')' : '') : 'there is no earlier result';
+    if (v.ok === false) return homeTile({ title: 'Validation', value: 'n/a', tone: 'neutral', tab: 'validate', sub: esc(v.note || v.error || 'unavailable'), lines: v.error ? [last] : [] });
+    if (v.status === 'checking') return homeTile({ title: 'Validation findings', value: '&hellip;', tone: v.errors > 0 ? 'red' : 'neutral', tab: 'validate', sub: 'being checked', lines: [last] });
+    return homeTile({
+      title: 'Validation findings',
+      // PIM 100.85 (owner 2026-10-11: "168 errors is wrong, it is 168 warnings" -> "168 warnings, 0 errors"): ONE number in
+      // words -- the errors when there are any (red), else the warnings (amber); the other count is a line underneath.
+      value: String(v.errors > 0 ? v.errors : (v.warnings || 0)),
+      sub: v.errors > 0 ? (v.errors === 1 ? 'error' : 'errors') : ((v.warnings || 0) === 1 ? 'warning' : 'warnings'),
+      tone: v.errors > 0 ? 'red' : (v.warnings > 0 ? 'amber' : 'green'),
+      tab: 'validate',
+      lines: [v.errors > 0 ? ((v.warnings || 0) + ((v.warnings || 0) === 1 ? ' warning' : ' warnings')) : '0 errors', esc(v.errors ? 'must fix before commit' : (v.warnings ? 'review recommended' : 'clean')), v.ranAtUtc ? ('checked ' + esc(homeFmtWhen(v.ranAtUtc))) : '']
+    });
   }
   async function renderHome() {
     const body = document.getElementById('homeBody');
@@ -6504,6 +6565,7 @@
     // slow Graph read never delays the rest of the overview.
     // §97.3 / framework §12.5: what BLOCKS work and waits for a person -- the first line on the page (GET /api/attention).
     h += '<div id="homeBlockingLine"></div>';
+    h += '<div id="homeMailRoute"></div>';   // where all mail goes today: once, to the first SuperAdmin after the update
     h += '<div id="homePermBanner" style="margin-bottom:12px;"></div>';
     // 96.5: "Daily reconcile PAUSED by <who> since <time>: <reason>" -- filled asynchronously, empty when not paused.
     h += '<div id="homeReconcileBanner"></div>';
@@ -6556,33 +6618,27 @@
     }
 
     // --- Validation errors/warnings (preflight) ---
-    const v = t.validation || {};
-    if (v.ok === false) {
-      h += homeTile({ title: 'Validation', value: 'n/a', tone: 'neutral', tab: 'validate', sub: esc(v.note || v.error || 'unavailable') });
-    } else {
-      if (v.errors > 0) { homeAddAttn('red', v.errors + ' validation error(s) must be fixed before commit', 'validate'); }
-      h += homeTile({
-        title: 'Validation findings',
-        // PIM 100.85 (owner 2026-10-11: "168 errors is wrong, it is 168 warnings" -> "168 warnings, 0 errors"): ONE number in
-        // words -- the errors when there are any (red), else the warnings (amber); the other count is a line underneath.
-        value: String(v.errors > 0 ? v.errors : (v.warnings || 0)),
-        sub: v.errors > 0 ? (v.errors === 1 ? 'error' : 'errors') : ((v.warnings || 0) === 1 ? 'warning' : 'warnings'),
-        tone: v.errors > 0 ? 'red' : (v.warnings > 0 ? 'amber' : 'green'),
-        tab: 'validate',
-        lines: [v.errors > 0 ? ((v.warnings || 0) + ((v.warnings || 0) === 1 ? ' warning' : ' warnings')) : '0 errors', esc(v.errors ? 'must fix before commit' : (v.warnings ? 'review recommended' : 'clean')), v.ranAtUtc ? ('checked ' + esc(homeFmtWhen(v.ranAtUtc))) : '']
-      });
-    }
+    const v = t.validation = t.validation || {};
+    const homeValAttn = () => { if (v.errors > 0) homeAddAttn('red', v.errors + ' validation error(s) must be fixed before commit' + (v.status === 'checking' || v.ok === false ? ' (last known, being checked again)' : ''), 'validate', 'validation'); };
+    homeValAttn();
+    h += '<div id="homeValTile" style="display:contents;">' + homeValidationTile(v) + '</div>';
 
     // --- Break-glass ---
     const bg = t.breakGlass || {};
     // Break-glass lives on Settings now (2026-09-14); the Settings tab carries the emergency badge, set here too so the
     // nav shows it from the landing page without Settings having been opened.
-    if (bg.active) { homeAddAttn('red', 'Break-glass (emergency override) is ACTIVE &mdash; the approval gate is bypassed', 'emergency'); }
-    pimEmergencyBadge(!!bg.active);
+    const bgOpen = (bg.stillOff || []).filter(Boolean);   // the emergency is over, and Microsoft has not shown approval as back yet
+    if (bg.active && bg.running !== false) { homeAddAttn('red', 'Break-glass (emergency override) is ACTIVE &mdash; the approval gate is bypassed', 'emergency'); }
+    if (bgOpen.length) { homeAddAttn('red', 'The emergency is over, but approval is still off on ' + esc(bgOpen.join(', ')) + ' &mdash; PIM Manager keeps trying to put it back', 'emergency'); }
+    const bgLook = (bg.look || []).filter(Boolean);       // open since an earlier emergency, and the template asks for no approval now
+    if (bgLook.length) { homeAddAttn('amber', 'Look at ' + (bgLook.length === 1 ? 'this one: ' : 'these: ') + esc(bgLook.join(', ')) + ' &mdash; approval was switched off in an earlier emergency and never came back, and the template asks for none now. PIM Manager changed nothing', 'emergency'); }
+    if (bg.ok === false) { homeAddAttn('amber', 'It is not known whether an emergency is on &mdash; approval may be off on some groups', 'emergency'); }
+    pimEmergencyBadge(!!(bg.active || bgOpen.length));
     // Break-glass ACCOUNT list: a change that waits for approval (shown whatever the approvalsPreview flag says, because the
     // Approvals tab may be hidden). By a second SuperAdmin only while that setting is on (SECOND-PERSON-OPTIONAL-1).
     const bgc = t.breakGlassChange || {};
-    const bgLines = bg.active ? ['expires ' + esc(homeFmtWhen(bg.expiresAtUtc)), bg.reason ? esc(bg.reason) : ''] : [];
+    const bgOnlyOpen = bgOpen.length > 0 && bg.running === false;
+    const bgLines = bg.active ? [(bgOnlyOpen ? 'ended ' : 'expires ') + esc(homeFmtWhen(bg.expiresAtUtc)), bg.reason ? esc(bg.reason) : ''] : [];
     if (bgc.open) {
       homeAddAttn('amber', 'Break-glass account change awaiting approval' + (bgc.secondPerson === false ? '' : ' by another SuperAdmin') + ' (raised by ' + esc(bgc.maker || 'unknown') + ', +' + (bgc.added || 0) + ' / &minus;' + (bgc.removed || 0) +
         ', expires ' + esc(homeFmtWhen(bgc.expiresUtc)) + ')' + (bgc.canApprove ? ' &mdash; you can approve it' : ''), 'emergency');
@@ -6590,9 +6646,9 @@
     }
     h += homeTile({
       title: 'Break-glass',
-      value: bg.active ? 'ACTIVE' : (bg.ok === false ? 'n/a' : 'off'),   // REPORTS-TRUE-1: a failed read is not "off"
-      tone: bg.active ? 'red' : (bgc.open ? 'amber' : (bg.ok === false ? 'neutral' : 'green')),
-      sub: bg.active ? ('by ' + esc(bg.activatedBy || 'unknown')) : (bg.ok === false ? 'not known: ' + esc(bg.error || 'could not be read') : 'no emergency override'),
+      value: bgOnlyOpen ? 'STILL OPEN' : (bg.active ? 'ACTIVE' : (bg.ok === false ? 'n/a' : 'off')),   // REPORTS-TRUE-1: a failed read is not "off"
+      tone: (bg.active || bgOnlyOpen) ? 'red' : (bgc.open || bgLook.length ? 'amber' : (bg.ok === false ? 'neutral' : 'green')),
+      sub: bgOnlyOpen ? ('approval still off on ' + bgOpen.length + (bgOpen.length === 1 ? ' group' : ' groups')) : bg.active ? ('by ' + esc(bg.activatedBy || 'unknown')) : (bg.ok === false ? 'not known: ' + esc(bg.error || 'could not be read') : 'no emergency override'),
       tab: 'settings',
       lines: bgLines
     });
@@ -6703,6 +6759,7 @@
     h += homeLegendHtml();
 
     body.innerHTML = h;
+    renderHomeMailRoute();
     // 100.67 (b): the show-names toggle + the name mask; 100.68: the impact counters; the page's export (impact + attention).
     try { pimApplyNameMask('home'); } catch (_) { }
     try { pimDemoMarkSet(!!d.demoData); } catch (_) { }
@@ -6740,6 +6797,20 @@
     };
     renderHome.__paintAttn = () => { if (document.getElementById('homeAttnCallout')) homePaintAttn(); };
     homePaintAttn();
+    // PAGE-NEVER-WAITS-1: the lines are being checked: this card and its line above follow when the result is there.
+    if (v.status === 'checking') {
+      const card = document.getElementById('homeValTile');
+      api('GET', '/api/preflight', undefined, { timeoutMs: 1200000 }).then(r => {
+        const s = (r && r.summary) || {};
+        Object.assign(v, { ok: true, status: 'done', errors: s.errors || 0, warnings: s.warnings || 0, infos: s.infos || 0, ranAtUtc: r.ranAt });
+      }, e => { v.ok = false; v.status = 'failed'; v.error = 'could not be checked: ' + e.message; }).then(() => {
+        if (!card || !document.body.contains(card)) return;   // the page was drawn again meanwhile
+        for (let i = attnItems.length - 1; i >= 0; i--) if (attnItems[i].id === 'validation') attnItems.splice(i, 1);
+        homeValAttn();
+        card.innerHTML = homeValidationTile(v);
+        homePaintAttn();
+      });
+    }
 
     // wire tile + call-out rows -> tab navigation
     function homeWireLinks() {
@@ -7643,7 +7714,7 @@
     body.querySelectorAll('.dl-clear').forEach(b => b.onclick = async () => {
       const tid = b.dataset.tid;
       if (!confirm('Remove every projection rule for this relationship?\n\nWith no rules, EVERY role the managing tenant publishes will project here.')) return;
-      try { await api('PUT', '/api/downlink/policy', { tenantId: tid, policy: [] }); renderDownlink(); }
+      try { const r = await api('PUT', '/api/downlink/policy', { tenantId: tid, policy: [] }); await renderDownlink(); if (r && r.note) showOut(tid, true, r.note); }
       catch (e) { showOut(tid, false, (e && e.message) || String(e)); }
     });
     body.querySelectorAll('.dl-dry').forEach(b => b.onclick = async () => {
@@ -9747,7 +9818,7 @@
     if (canEdit) {
       h += `<div style="margin-top:10px;"><button class="btn" id="emSave">Save email controls</button> <span class="setMsg" id="emMsg"></span></div>`;
     } else {
-      h += `<div style="margin-top:8px;font-size:11.5px;color:#57606a;">(read-only &mdash; SuperAdmin role required to edit)</div>`;
+      h += `<div style="margin-top:8px;font-size:11.5px;color:#57606a;">Only a SuperAdmin can change this, because it decides who gets one-time passes and sign-in links.</div>`;
     }
     host.innerHTML = h;
     if (!canEdit) return;
@@ -9768,7 +9839,7 @@
         const st = pimEmailControlsApply(r);
         const same = st && (!clearKill || r.killSwitchStored === false) && st.killSwitch === value.killSwitch && st.redirectAllTo === value.redirectAllTo && st.allowlist.join('\n') === value.allowlist.join('\n');
         c = Object.assign({}, c, st || {});
-        msg.textContent = same ? 'Saved ✓ (read back from the store)' : 'Not saved as sent: the store holds the values now shown.';
+        msg.textContent = same ? 'Saved ✓ (read back from the store)' + (r.mailNote ? ' ' + r.mailNote : '') : 'Not saved as sent: the store holds the values now shown.';
         msg.style.color = same ? '#116329' : '#cf222e';
       }
       catch (ex) {
@@ -9915,9 +9986,15 @@
   // ===================================================================
   let pimAlertNotifOpenNext = false;   // a mail's "Change what you receive" link (?tab=settings&section=notifications)
   // What the server says about Manager access after a recipient save: who was added as a Reader, who keeps access.
+  // Who is told by mail that an administrator's mail now goes to another address, or why nobody is: the server's own words.
+  function pimMailNoteHtml(r) {
+    const t = r && r.mailNote ? String(r.mailNote) : '';
+    return t ? '<div class="mail-moved-note" style="padding:6px 10px;background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;margin:4px 0;">' + escapeHtml(t) + '</div>' : '';
+  }
   function pimReaderNoteHtml(r) {
     if (!r) return '';
     const esc = escapeHtml; const parts = [];
+    if (r.mailNote) parts.push(pimMailNoteHtml(r));
     const added = Array.isArray(r.addedAsReader) ? r.addedAsReader : [];
     if (added.length) parts.push('<div style="padding:6px 10px;background:#ddf4ff;border:1px solid #54aeff;border-radius:6px;margin-bottom:4px;"><b>' + esc(added.join(', ')) + '</b> ' + (added.length === 1 ? 'was' : 'were') + ' not a PIM Manager user and ' + (added.length === 1 ? 'was' : 'were') + ' <b>added as Reader</b>, so the links in their mails open. No existing role was changed.</div>');
     const keep = Array.isArray(r.removedKeepAccess) ? r.removedKeepAccess : [];
@@ -11948,7 +12025,10 @@
       if (!window.confirm('Restore ' + names.length + ' setting(s) from backup ' + id + ' now?\n\n' + names.join('\n'))) return;
       try {
         const res = await api('POST', '/api/config-backups/' + encodeURIComponent(id) + '/restore-settings', { names: names });
-        rmsg('Restored: ' + ((res && res.written) || []).join(', ') + (((res && res.skipped) || []).length ? ' &middot; not restored: ' + res.skipped.map(s => escapeHtml(s.name + ' (' + s.reason + ')')).join('; ') : ''));
+        rmsg('Restored: ' + ((res && res.written) || []).join(', ') + (res && res.mailNote ? ' &middot; ' + escapeHtml(res.mailNote) : '') + (((res && res.skipped) || []).length ? ' &middot; not restored: ' + res.skipped.map(s => escapeHtml(s.name + ' (' + s.reason + ')')).join('; ') : '')
+          // ADDRESS-IS-A-KEY-1: what the backup does not hold is said: it stayed as it is, or a person fills it in again
+          + (((res && res.kept) || []).length ? ' &middot; kept as it is now, not from the backup: ' + res.kept.map(s => escapeHtml(s.name + ' ' + s.path)).join('; ') : '')
+          + (((res && res.notRestored) || []).length ? '<div style="color:#9a6700;">Look at: ' + res.notRestored.map(s => escapeHtml(s.name + ' ' + s.path + ' (' + s.reason + ')')).join('; ') + '</div>' : ''));
       } catch (e) { rmsg('Settings not restored: ' + e.message, true); }
     };
     host.querySelectorAll('.cbBg').forEach(btn => {
@@ -12231,6 +12311,15 @@
     const rfaDurInp = (cur, dis) => `<input class="setDeptRfaDur" value="${esc(String(cur || '').split('|').filter(Boolean).join(', '))}"${dis} placeholder="8, 24, 72" style="width:90px;" title="How long an admin may ask to be enabled for, in hours (1-744). Blank = 8, 24 and 72 hours.">`;
     h += `<table class="set-table" id="setDeptsTbl"><tr><th>Department</th><th>Owners / approvers (UPNs)</th><th>Contact</th><th>Notes</th><th>RFA mode</th><th title="How long an admin may ask to be enabled for, in hours">RFA hours</th>${canEdit ? '<th></th>' : ''}</tr>`;
     { const deps = (s.departments || []); pimExportSet('departments', 'Departments & owners', () => [pimExportRows('Departments', [['Department', 'name'], ['Owners / approvers', d => Array.isArray(d.owners) ? d.owners.join('; ') : (d.owners || '')], ['Contact', 'contact'], ['Notes', 'notes']], deps)]); }   // 100.67
+    // PASS-RECEIVER-SEEN-1: an owner who can't receive a pass is named beside the owners, before somebody needs one.
+    const passSaid = {}; (s.passReceivers || []).forEach(n => { passSaid[String(n.department || '').toLowerCase()] = n; });
+    const passNote = d => { const n = passSaid[String(d.name || '').toLowerCase()]; if (!n) return '';
+      const t = n.state === 'none' ? 'No owner can receive a pass, so new administrators of this department get none: ' + n.text + '. Choose another owner, or give the administrator an own mail address. The account of a shared mailbox is usually switched off.'
+        : n.state === 'some' ? 'The other owners receive the pass, but not everybody: ' + n.text + '.'
+        : n.state === 'unread' ? 'Not checked whether the owners can receive a pass: ' + n.text + '. The next run tries again.'
+        : 'Whether the owners can receive a pass: ' + n.text + '.';
+      return `<div class="deptPassNote" style="color:${n.state === 'none' || n.state === 'some' ? '#bc4c00' : '#57606a'};font-size:11px;max-width:260px;">${esc(t)}</div>`; };
+    if (s.passReceiversError) h = h.replace('<table class="set-table" id="setDeptsTbl">', () => `<div class="deptPassNote" style="color:#57606a;font-size:11.5px;">Not checked whether the owners can receive a pass: ${esc(s.passReceiversError)}</div><table class="set-table" id="setDeptsTbl">`);
     (s.departments || []).forEach(d => {
       const owners = Array.isArray(d.owners) ? d.owners.join('; ') : (d.owners || '');
       h += `<tr class="deptRow">` +
@@ -12239,7 +12328,7 @@
           // RFA-DEFAULT-APPROVAL-1 (Invardia 2026-11-25): Approval is the default, so a department without owners leaves its
           // admins' requests with nobody to approve them -- said here, where the owners are set.
           ((!String(owners).trim() && String(d.rfaMode || '').trim().toLowerCase() !== 'off' && String(d.rfaMode || '').trim().toLowerCase() !== 'auto')
-            ? `<div class="deptNoRfaOwner" style="color:#bc4c00;font-size:11px;max-width:260px;">No owner can receive RFA approvals -- add an owner, or requests from this department's admins reach nobody.</div>` : '') +
+            ? `<div class="deptNoRfaOwner" style="color:#bc4c00;font-size:11px;max-width:260px;">No owner can receive RFA approvals -- add an owner, or requests from this department's admins reach nobody.</div>` : '') + passNote(d) +
           `</td>` +
         `<td><input class="setDeptContact" value="${esc(d.contact || '')}"${ro} style="width:200px"></td>` +
         `<td><input class="setDeptNotes" value="${esc(d.notes || '')}"${ro} style="width:160px"></td>` +
@@ -12348,7 +12437,7 @@
           if (approval) req.guardApproval = approval;
           return api('PUT', '/api/settings/departments', req);
         });
-        _deptOwnerLastResult = pimDeptOwnerReaderResultHtml(SETTINGS_DATA && SETTINGS_DATA.ownerReaders, ch.admin);
+        _deptOwnerLastResult = pimMailNoteHtml(SETTINGS_DATA) + pimDeptOwnerReaderResultHtml(SETTINGS_DATA && SETTINGS_DATA.ownerReaders, ch.admin);
         const res = document.getElementById('deptOwnerResult'); if (res) res.innerHTML = _deptOwnerLastResult;
         msg.textContent = 'Saved ✓'; msg.style.color = '#116329';
         // "Also create an admin account": the admin-account wizard opens pre-filled for the (first) ticked owner; the others
@@ -12378,7 +12467,7 @@
         if (r.settings) SETTINGS_DATA = r.settings;
         const sm = r.summary || {};
         msg.textContent = `Imported ✓ created ${sm.created || 0}, updated ${sm.updated || 0}, skipped ${sm.skipped || 0}`;
-        _deptOwnerLastResult = pimDeptOwnerReaderResultHtml(r.ownerReaders, []);   // PIM 100.24: who was added as Reader
+        _deptOwnerLastResult = pimMailNoteHtml(r) + pimDeptOwnerReaderResultHtml(r.ownerReaders, []);   // PIM 100.24: who was added as Reader
         msg.style.color = '#116329';
         setTimeout(renderDepartmentsPage, 900);
       } catch (e) { msg.textContent = 'Failed: ' + e.message; msg.style.color = '#cf222e'; }
@@ -12401,7 +12490,7 @@
           if (r.settings) SETTINGS_DATA = r.settings;
           const sm = r.summary || {};
           msg.textContent = `Imported ✓ created ${sm.created || 0}, updated ${sm.updated || 0}, renamed ${sm.renamed || 0}`;
-          _deptOwnerLastResult = pimDeptOwnerReaderResultHtml(r.ownerReaders, []);   // PIM 100.24: who was added as Reader
+          _deptOwnerLastResult = pimMailNoteHtml(r) + pimDeptOwnerReaderResultHtml(r.ownerReaders, []);   // PIM 100.24: who was added as Reader
           msg.style.color = '#116329';
           setTimeout(renderDepartmentsPage, 900);
         } catch (e) { msg.textContent = 'Failed: ' + e.message; msg.style.color = '#cf222e'; }
@@ -12592,7 +12681,11 @@
     s = s || {};
     const nk = 'Not known';
     let full = nk, color = '#9a6700';
-    if (s.state === 'open') {
+    if (s.state === 'open' && s.connectionLeft === 'yes') {
+      full = 'Taken back, but a connection from before is still open and can still change things'; color = '#cf222e';
+    } else if (s.connectionLeft === 'maybe') {
+      full = 'Taken back. It is not known whether a connection from before is still open';
+    } else if (s.state === 'open') {
       full = !s.untilUtc ? 'Open, with no end time' : (s.ended ? 'Still open. It should have ended ' : 'Open until ') + fmtTime(s.untilUtc, { zone: true });
       color = (s.ended || !s.untilUtc) ? '#cf222e' : '#9a6700';
     } else if (s.state === 'closed') { full = 'Not open'; color = '#1a7f37'; }
@@ -12606,6 +12699,16 @@
       '<div>Can read: <b id="supportDbRead">' + read + '</b></div>' +
       '<div>Level you agreed to: <b id="supportDbConsent">' + consent + '</b></div></div>';
   }
+  // SUPPORT-ENDS-FIRST-1: said before somebody gives support access, never a refusal. Nothing to say = nothing shown.
+  function supportEndHtml(e, s) {
+    if (!e || e.byItself === true || (s && s.setUp === false)) return '';
+    const byHand = 'Close it by hand when support is done: run <code>Invoke-PimSupportSqlAccessJob.ps1</code> with <code>-CloseSupportAccess</code> (https://invardia.com/support/pim/Invoke-PimSupportSqlAccessJob.ps1).';
+    const no = e.byItself === false;
+    return '<div id="supportEndNote" data-state="' + (no ? 'no' : 'unknown') + '" style="font-size:12px;margin-bottom:8px;padding:6px 10px;background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;">' +
+      (no ? '<b>Full access will not end by itself now.</b> ' + (e.why ? escapeHtml(e.why) + ' No other job took it back in the last ' + escapeHtml(String(e.hours)) + ' hours.'
+          : 'The jobs that take it back have not run in the last ' + escapeHtml(String(e.hours)) + ' hours' + (e.lastUtc ? ' (last run ' + escapeHtml(fmtTime(e.lastUtc, { zone: true })) + ')' : '') + '.') + ' You can still give support access. '
+          : '<b>It is not known whether full access will end by itself.</b> It could not be read when the jobs that take it back last ran. You can still give support access. ') + byHand + '</div>';
+  }
   // owner 2026-11-16: how Invardia support fixes are applied (SupportFixMode) -- a SuperAdmin decides; everyone else reads it.
   async function renderSettingsSupportFixSection(host) {
     if (!host) return;
@@ -12615,7 +12718,7 @@
     const dis = (d && d.canWrite) ? '' : ' disabled';
     host.innerHTML = '<div class="set-card"><h3 style="margin:0 0 6px 0;font-size:14px;">Support access</h3>' +
       '<div style="font-size:12px;color:#57606a;margin-bottom:6px;">Invardia support fixes known problems on a support ticket. Your admins get a mail for every fix.</div>' +
-      supportDbAccessHtml(d && d.supportDb) +
+      supportDbAccessHtml(d && d.supportDb) + supportEndHtml(d && d.supportEnd, d && d.supportDb) +
       '<label style="font-size:13px;">Fixes by Invardia support' + settingInfoBtn('SupportFixMode') + ': <select id="setSupportFixMode"' + dis + '>' +
       '<option value="approve"' + (mode === 'approve' ? ' selected' : '') + '>Wait for approval by your admins (default)</option>' +
       '<option value="auto"' + (mode === 'auto' ? ' selected' : '') + '>Apply automatically</option></select></label>' +
@@ -14330,6 +14433,8 @@
             // §79.3: a changed item says WHAT differs (live -> desired), from the engine's plan.
             ((it.type === 'changed' && it.detail) ? '<div style="color:#9a6700;font-size:11px;">' + esc(it.detail) + '</div>' : '') +
             ((it.label && it.label !== it.key) ? '<div style="color:#8c959f;font-size:10.5px;font-family:Consolas,monospace;">' + esc(it.key) + '</div>' : '') +
+            // before the click: who made the group, who owns it, how many people are in it
+            ((it.type === 'extra' && driftGroupDeleteOf(it)) ? '<div class="driftGroupAbout" style="color:#9a6700;font-size:11px;">' + esc(driftGroupAboutOf(it).text) + '</div>' : '') +
             // §79.4 (operator 2026-09-25: "it should be possible to have a ignore button so findings can be ignored and not shown").
             // REQ-DRIFT-2 + DRIFT-EXTRAS (100.12, owner 2026-10-09): an EXTRA has exactly three explicit choices -- Import into PIM
             // (stage the PIM row that defines it, so PIM manages the EXISTING object), Delete (a queued revoke; for a whole group
@@ -14743,6 +14848,12 @@
     if (rt && rt.groupId && rt.row && rt.row.GroupName) return { groupId: String(rt.groupId), groupName: String(rt.row.GroupName) };
     return null;
   }
+  // PURE: what the last check read about that group -> { known, text }. A check from before this version did not read it.
+  function driftGroupAboutOf(it) {
+    const a = it && it.groupAbout;
+    if (a && a.text) return { known: a.known === true, text: String(a.text) };
+    return { known: false, text: 'It is not known yet who made this group, who owns it and how many people are in it. The group can not be deleted until that is known. Press Check now.' };
+  }
   // 🔒 PIM 100.22 (d) (owner 2026-10-09: "delete must go into the queue with extra commit" / "queue + own commit, then delete").
   // DELETE a whole GROUP that is an extra = ONE red DELETE item in the change queue (POST /api/drift/group-delete), after a typed
   // DELETE and the tier-0 warning. It is committed ON ITS OWN ("Commit this DELETE" in the Change queue -- Commit all and Commit
@@ -14750,15 +14861,18 @@
   // off, within the removal budget and behind the prefix / unique-name / not-defined / break-glass guards.
   async function driftGroupDeleteExtras(its, say) {
     { const rvWhy = pimRevauditDriftReason(pimRevauditRoleName()); if (rvWhy) { say(rvWhy, true); return false; } }   // lane revaudit, decision (30): an extra GROUP too -- the server refuses it as well
-    const stage = (its || []).filter(it => driftGroupDeleteOf(it) && !DRIFT_QUEUED.has(String(it._sel || (it.scope + '|' + it.key))));
-    if (!stage.length) { say('Already queued for deletion -- commit it on its own in the Change queue (Commit this DELETE).', false); return false; }
+    const asked = (its || []).filter(it => driftGroupDeleteOf(it) && !DRIFT_QUEUED.has(String(it._sel || (it.scope + '|' + it.key))));
+    if (!asked.length) { say('Already queued for deletion -- commit it on its own in the Change queue (Commit this DELETE).', false); return false; }
+    const stage = asked.filter(it => driftGroupAboutOf(it).known);   // the server refuses the others as well
+    const bad = asked.filter(it => !driftGroupAboutOf(it).known).map(it => driftGroupDeleteOf(it).groupName + ': ' + driftGroupAboutOf(it).text);
+    if (!stage.length) { say('Nothing queued for deletion: ' + bad.join('; '), true); return false; }
     const names = stage.map(s => driftGroupDeleteOf(s).groupName);
     const tier0 = names.filter(n => /(^|[-_])t0([-_]|$)|tier.?0|global.?admin|privilegedrole|rootowner|highpriv/i.test(n));
-    const typed = window.prompt('DELETE ' + stage.length + ' group(s) from the tenant?\n\n' + names.slice(0, 8).map(n => '- ' + n).join('\n') + (names.length > 8 ? '\n...' : '') +
+    const typed = window.prompt('DELETE ' + stage.length + ' group(s) from the tenant?\n\n' + stage.slice(0, 8).map(s => '- ' + driftGroupDeleteOf(s).groupName + ': ' + driftGroupAboutOf(s).text).join('\n') + (names.length > 8 ? '\n... and ' + (names.length - 8) + ' more. The page says the same about each of them.' : '') +
       (tier0.length ? '\n\nWARNING: ' + tier0.length + ' of them look like TIER-0 / highly privileged groups. Deleting one removes every member and every role it holds. If your own infrastructure code created it, delete it THERE instead, or it will simply be created again.' : '') +
       '\n\nEach group becomes ONE red DELETE item in the change queue. Nothing happens until you commit it ON ITS OWN (Commit this DELETE in the Change queue -- Commit all skips it). The engine then empties and deletes the group on its next run, also when group retirement is switched off. To keep it, use Import into PIM or Ignore instead.\n\nType DELETE to queue the deletion:', '');
     if (String(typed || '').trim() !== 'DELETE') { say('Nothing queued for deletion.', false); return false; }
-    let n = 0, unstaged = 0; const bad = [];
+    let n = 0, unstaged = 0;
     for (const s of stage) {
       const g = driftGroupDeleteOf(s);
       // an Import of the same group staged a moment ago would make PIM DEFINE it (and the engine refuses to delete a defined
@@ -16007,6 +16121,7 @@
     }
     if (d && d.requestError) h.push('<div class="bgErr" style="color:#cf222e;font-size:12px;margin-bottom:6px;">' + esc(String(d.requestError)) + '</div>');
     if (d && d.note) h.push('<div style="color:#9a6700;font-size:11.5px;margin-bottom:6px;">' + esc(String(d.note)) + '</div>');
+    if (d && d.lookNote) h.push('<div style="color:#9a6700;font-size:11.5px;margin-bottom:6px;">' + esc(String(d.lookNote)) + '</div>');
     if (legacy.length) {
       h.push('<div style="font-size:11.5px;margin-bottom:6px;">Also protected (from the legacy environment setting, not editable here): ' + legacy.map(a => '<code>' + esc(a) + '</code>').join(', ') + '</div>');
     }
@@ -16121,13 +16236,13 @@
         const r = await api('PUT', '/api/settings/breakglass-accounts', body);
         if (r && r.applied) {   // 200: saved. The note says who was told by mail, or that nobody was.
           say(String(r.note || 'Saved.'), false); if (r.told === false) msg.style.color = '#9a6700';
-          setTimeout(() => renderSettingsBreakGlassSection(host), r.told === false ? 8000 : 2500);
+          setTimeout(() => renderSettingsBreakGlassSection(host), (r.told === false || r.nameNote) ? 8000 : 2500);
           return;
         }
         // 202: a REQUEST was raised; nothing is applied until another SuperAdmin approves it.
         say('Request raised -- awaiting approval by another SuperAdmin' + ((r && r.expiresUtc) ? ' (expires ' + homeFmtWhen(r.expiresUtc) + ')' : '') + '. Nothing has changed yet.' +
-          ((r && r.onlySuperAdmin && r.request && r.request.onlySuperAdminNote) ? ' ' + String(r.request.onlySuperAdminNote) : ''), false);
-        setTimeout(() => renderSettingsBreakGlassSection(host), 1500);
+          ((r && r.onlySuperAdmin && r.request && r.request.onlySuperAdminNote) ? ' ' + String(r.request.onlySuperAdminNote) : '') + ((r && r.nameNote) ? ' ' + String(r.nameNote) : ''), false);
+        setTimeout(() => renderSettingsBreakGlassSection(host), (r && r.nameNote) ? 8000 : 1500);
       } catch (e) {
         // The server's words, verbatim -- it knows why (403 role, 400 invalid UPN / no change, 409 empty / open request / list changed, 503 no store).
         say((e && e.body && e.body.error) ? String(e.body.error) : String((e && e.message) || e), true);
@@ -16150,15 +16265,34 @@
     return pimSupportCmd('Set-PimEmergencyPassphrase', [run + ' -UseSignedInAccount']);
   }
   var _emLastNote = '';   // the last activate/restore outcome, in the server's words (kept across the re-render)
-  async function renderSettingsEmergencySection(host) {
+  let _emShown = '', _emTimer = null;
+  // An open page follows the emergency by itself: every 15 seconds while Emergency access is on the screen, and it draws the card again only
+  // when something changed and nobody is typing in it.
+  function pimWatchEmergency() {
+    if (_emTimer) return;
+    _emTimer = setInterval(async () => {
+      const tab = document.querySelector('#tabs .tab.active'), card = document.getElementById('setEmergencyOverride');
+      if (!card || !card.parentElement || document.hidden || !tab || tab.dataset.tab !== 'emergency') return;
+      let now; try { now = await api('GET', '/api/emergency-status'); } catch (_) { now = { known: false, active: null }; }
+      if (JSON.stringify(now) === _emShown) return;
+      const typed = [...card.querySelectorAll('#govEmPass, #govEmScope, #govEmReason')].some(e => e.value || e === document.activeElement);
+      if (typed && !now.active) return;
+      renderSettingsEmergencySection(card.parentElement, now);
+    }, 15000);
+  }
+  async function renderSettingsEmergencySection(host, got) {
     if (!host) return;
     const esc = escapeHtml;
-    let emergency = { active: false };
-    try { emergency = await api('GET', '/api/emergency-status'); } catch (_) {}
+    let emergency = got || { known: false, active: null };
+    if (!got) { try { emergency = await api('GET', '/api/emergency-status'); } catch (_) {} }
+    _emShown = JSON.stringify(emergency); pimWatchEmergency();
+    const emUnknown = emergency.known === false;
+    const emOpen = (emergency.stillOff || []).filter(Boolean);
+    const emRunning = !!emergency.active && emergency.running !== false;
     const emNoteHtml = _emLastNote ? '<div class="govEmNote" style="margin-top:6px;padding:6px 10px;border:1px solid #d4a72c;background:#fff8c5;border-radius:6px;font-size:12px;">' + esc(_emLastNote) + '</div>' : '';
-    pimEmergencyBadge(!!emergency.active);
+    pimEmergencyBadge(!!(emergency.active || emOpen.length));
     const h = [];
-    h.push('<div class="set-card" id="setEmergencyOverride" style="border-color:' + (emergency.active ? '#cf222e' : '#d0d7de') + ';"><h3 style="margin:0 0 4px;font-size:14px;color:#cf222e;">Emergency override (break-glass)</h3>');
+    h.push('<div class="set-card" id="setEmergencyOverride" style="border-color:' + (emergency.active || emOpen.length ? '#cf222e' : '#d0d7de') + ';"><h3 style="margin:0 0 4px;font-size:14px;color:#cf222e;">Emergency override (break-glass)</h3>');
     // SETTINGS-CLARITY (owner 2026-11-10: "unclear to many including me" / "what to do where?"): two sentences on top --
     // what it does and that nobody gets new access. How it works inside (the passphrase check and its lockout, the record,
     // the engine switching approval off on each scoped group's MEMBER policy and mailing the owners, the restore at expiry,
@@ -16194,12 +16328,38 @@
       }
     }
     if (emNoteHtml) h.push(emNoteHtml);
-    if (emergency.active) {
-      h.push(`<div style="margin-top:6px;padding:10px;border:1px solid #cf222e;border-radius:6px;background:#fff5f5;font-size:12.5px;">` +
-        `<b>ACTIVE</b> &mdash; approval disabled on <b>${esc((emergency.scopeGroupTags || []).filter(Boolean).join(', ') || 'ALL approval-protected groups')}</b> ` +
-        `until <b>${esc(fmtTime(emergency.expiresAtUtc))}</b> (by ${esc(emergency.activatedBy || '')}; reason: ${esc(emergency.reason || '-')}). ` +
-        `Engine-applied so far: ${esc(((emergency.appliedGroups || []).filter(Boolean).join(', ')) || '(pending next engine run)')}` +
-        `${PIM_ROLE === 'SuperAdmin' ? ' <button id="govEmRestore" style="margin-left:8px;">Restore now</button>' : ''}</div>`);
+    // the groups the switch can not work on: before the click, and while it is on
+    const emNot = emergency.notOurs || {}, emNotG = (emNot.groups || []).filter(Boolean);
+    if (emNot.text) {
+      h.push('<div class="govEmNotOurs" style="margin-top:6px;padding:8px 10px;border:1px solid ' + (emNotG.length ? '#cf222e' : '#d4a72c') + ';border-radius:6px;background:' + (emNotG.length ? '#fff5f5' : '#fff8c5') + ';font-size:12.5px;">' + esc(emNot.text) +
+        (emNotG.length ? ' <button type="button" class="btn-sec" id="govEmAdopt" style="margin-left:6px;">Open the waiting groups</button>' : '') + '</div>');
+    }
+    if (emUnknown) {
+      h.push('<div class="govEmUnknown" style="margin-top:6px;padding:10px;border:1px solid #d4a72c;border-radius:6px;background:#fff8c5;font-size:12.5px;">' +
+        esc(emergency.error || 'It is not known whether an emergency is on: the page could not be asked. Approval may be off on some groups. Try again in a minute.') + '</div>');
+    }
+    if (emOpen.length) {
+      h.push('<div class="govEmStillOff" style="margin-top:6px;padding:10px;border:1px solid #cf222e;border-radius:6px;background:#fff5f5;font-size:12.5px;">' +
+        '<b style="color:#cf222e;">Approval is still off</b> on <b>' + esc(emOpen.join(', ')) + '</b>. The emergency is over, but Microsoft has not shown that approval is back on ' + (emOpen.length === 1 ? 'this group' : 'these groups') + '. ' +
+        'PIM Manager tries again every minute. If it stays, look at the job &ldquo;emergency-override&rdquo; on Health for the reason, or switch approval on for ' + (emOpen.length === 1 ? 'it' : 'them') + ' in the Entra admin center.' +
+        (PIM_ROLE === 'SuperAdmin' && !emRunning ? ' <button id="govEmRestore" style="margin-left:8px;">Try again now</button>' : '') + '</div>');
+    } else if (emergency.ending) {
+      h.push('<div class="govEmEnding" style="margin-top:6px;padding:8px 10px;border:1px solid #d4a72c;border-radius:6px;background:#fff8c5;font-size:12px;">An emergency is over. PIM Manager is making sure that approval is on again; this line goes away when that is done.</div>');
+    }
+    const emLook = (emergency.look || []).filter(Boolean);
+    if (emLook.length) {
+      h.push('<div class="govEmLook" style="margin-top:6px;padding:8px 10px;border:1px solid #d4a72c;border-radius:6px;background:#fff8c5;font-size:12px;"><b>Look at ' + (emLook.length === 1 ? 'this one' : 'these') + ':</b> ' + esc(emLook.join(', ')) + '. ' +
+        'Approval was switched off in an earlier emergency and never came back, and the template asks for none now. PIM Manager changed nothing. Should somebody approve here? Then give the group a template with approval, and switch approval on for it in the Entra admin center.</div>');
+    }
+    if (emRunning) {
+      const list = (emergency.emergencies || []).length ? emergency.emergencies : [emergency];
+      h.push('<div style="margin-top:6px;padding:10px;border:1px solid #cf222e;border-radius:6px;background:#fff5f5;font-size:12.5px;">' +
+        list.map(e => `<div><b>ACTIVE</b> &mdash; approval disabled on <b>${esc((e.scopeGroupTags || []).filter(Boolean).join(', ') || 'ALL approval-protected groups')}</b>${emNotG.length ? ', but <b>not on ' + esc(emNotG.join(', ')) + '</b>' : ''} ` +
+        `until <b>${esc(fmtTime(e.expiresAtUtc))}</b> (by ${esc(e.activatedBy || '')}; reason: ${esc(e.reason || '-')}). ` +
+        `Engine-applied so far: ${esc(((e.appliedGroups || []).filter(Boolean).join(', ')) || '(pending next engine run)')}</div>`).join('') +
+        `${PIM_ROLE === 'SuperAdmin' ? ' <button id="govEmRestore" style="margin-top:6px;">Restore now</button>' : ''}</div>`);
+    } else if (emUnknown) {
+      // nothing can be switched on while it is not known what is on
     } else if (PIM_ROLE === 'SuperAdmin') {
       // Short labels (SETTINGS-CLARITY). While no passphrase is set up every input and the button are DISABLED (greyed),
       // with the reason as their tooltip -- they must not look usable when an activation would be refused.
@@ -16214,6 +16374,8 @@
         emField('Reason (goes to the audit trail and the owners’ mail)', `<input type="text" id="govEmReason" placeholder="e.g. SEV1 incident #1234" style="min-width:220px;"${off}>`) +
         `<button id="govEmActivate"${off} style="background:#cf222e;color:#fff;border:1px solid #cf222e;border-radius:5px;padding:6px 12px;cursor:pointer;${ppMissing ? 'opacity:.5;cursor:not-allowed;' : ''}">Disable approval</button>` +
         `<span id="govEmStatus" style="color:#57606a;font-size:11.5px;"></span></div>` +
+        `<div id="govEmAll" hidden style="margin-top:8px;padding:8px 10px;border:1px solid #cf222e;border-radius:6px;background:#fff5f5;font-size:12.5px;"><span id="govEmAllText"></span> ` +
+        `<button type="button" id="govEmAllYes" style="margin-left:6px;background:#cf222e;color:#fff;border:1px solid #cf222e;border-radius:5px;padding:4px 10px;cursor:pointer;"></button> <button type="button" class="btn-sec" id="govEmAllNo">No</button></div>` +
         `<div style="color:#57606a;font-size:11px;margin-top:4px;">Nothing is in effect when you press the button: the engine starts ${PIM_ENGINE_STARTS}, and applies it then. Watch "Engine-applied so far" fill in above.</div>`);
     } else {
       h.push('<div style="margin-top:6px;color:#57606a;font-size:12px;">Inactive. Activation requires the SuperAdmin role + the emergency passphrase.</div>');
@@ -16224,11 +16386,25 @@
     const cpy = document.getElementById('govEmSetupCopy');
     if (cpy) cpy.onclick = () => { const el = document.getElementById('govEmSetupCmd'); try { navigator.clipboard.writeText(el ? el.textContent : ''); sharedToast('Copied'); } catch (_) { } };
     const act = document.getElementById('govEmActivate');
-    if (act && !act.disabled) act.onclick = async () => {
+    // EMERGENCY-ALL-GROUPS-YES-1: no group chosen -> the server says how many groups that is, and only a second click on that number sends the yes
+    const allBox = document.getElementById('govEmAll');
+    let allGroups = null;
+    const askAll = n => {
+      allGroups = n; if (!allBox) return;
+      allBox.hidden = !n; if (!n) return;
+      document.getElementById('govEmAllText').innerHTML = 'You chose no group. Switch approval off on <b>' + (n === 1 ? 'the one group' : 'all ' + n + ' groups') + '</b> that ask' + (n === 1 ? 's' : '') + ' for approval?';
+      document.getElementById('govEmAllYes').textContent = 'Yes, ' + (n === 1 ? 'this 1 group' : 'all ' + n + ' groups');
+    };
+    ['govEmPass', 'govEmHours', 'govEmScope'].forEach(id => { const el = document.getElementById(id); if (el) el.addEventListener('input', () => askAll(null)); });
+    const allNo = document.getElementById('govEmAllNo');
+    if (allNo) allNo.onclick = () => { askAll(null); const st = document.getElementById('govEmStatus'); st.textContent = 'Nothing was switched off.'; st.style.color = '#57606a'; };
+    const sendEmergency = async (yesTo) => {
       const status = document.getElementById('govEmStatus');
-      status.textContent = 'activating...';
+      status.textContent = 'activating...'; status.style.color = '#57606a';
+      askAll(null);
       try {
         const r = await api('POST', '/api/emergency', {
+          allGroups: !!yesTo, allGroupsCount: yesTo || null,
           passcode: document.getElementById('govEmPass').value,
           hours: parseInt(document.getElementById('govEmHours').value, 10) || 4,
           scopeGroupTags: document.getElementById('govEmScope').value.split(';').map(s => s.trim()).filter(Boolean),
@@ -16240,12 +16416,22 @@
           ? ('QUEUED, not yet in effect: ' + (r.note || 'the engine applies it on its next run') + (r.expiresAtUtc ? ' (expires ' + fmtTime(r.expiresAtUtc) + ')' : ''))
           : ('Recorded' + (r && r.expiresAtUtc ? ' until ' + fmtTime(r.expiresAtUtc) : '') + (r && r.note ? ' -- ' + r.note : ''));
         await renderSettingsEmergencySection(host);
-      } catch (e2) { status.textContent = 'Not activated: ' + ((e2 && e2.body && e2.body.error) || e2.message); status.style.color = '#cf222e'; }
+      } catch (e2) {
+        const eb = (e2 && e2.body) || {};
+        if (eb.askAllGroups && eb.allGroupsCount) askAll(eb.allGroupsCount);
+        if (eb.askAllGroups && !yesTo) { status.textContent = 'Nothing is switched off yet.'; return; }
+        status.textContent = 'Not activated: ' + (eb.error || e2.message); status.style.color = '#cf222e';
+      }
     };
+    if (act && !act.disabled) act.onclick = () => sendEmergency(null);
+    const allYes = document.getElementById('govEmAllYes');
+    if (allYes) allYes.onclick = () => { if (allGroups) return sendEmergency(allGroups); };
+    const adp = document.getElementById('govEmAdopt');
+    if (adp) adp.onclick = () => switchTab('enginelogs');
     const rst = document.getElementById('govEmRestore');
     if (rst) rst.onclick = async () => {
       // A failed restore used to be swallowed; a successful one is QUEUED (approval stays off until the engine runs).
-      try { const rr = await api('POST', '/api/emergency-restore'); _emLastNote = 'Restore QUEUED, not yet in effect: ' + ((rr && rr.note) || 'the engine re-applies the normal approval policy on its next run'); }
+      try { const rr = await api('POST', '/api/emergency-restore'); _emLastNote = (rr && rr.queued === false) ? (rr.note || 'No emergency is on. Nothing was changed.') : 'Restore QUEUED, not yet in effect: ' + ((rr && rr.note) || 'the engine re-applies the normal approval policy on its next run'); }
       catch (e3) { _emLastNote = 'Restore FAILED: ' + ((e3 && e3.body && e3.body.error) || e3.message); }
       renderSettingsEmergencySection(host);
     };
@@ -16264,7 +16450,7 @@
     const secs = (cat && cat.sections) || [];
     let h = '<div class="set-card" id="setCopyCard"><h3 style="margin:0 0 4px;font-size:14px;">Copy settings to another environment</h3>' +
       '<div style="color:#57606a;font-size:11.5px;margin:2px 0 8px;">Export the sections you pick to a file here (for example on the managing tenant), then import it on another environment. ' +
-      'The import shows every setting as <b>current &rarr; new</b> and writes only what you tick. Never copied: who may use the Manager, approvers, break-glass accounts, the licence, deployment rings, and the admin account domain.</div>' +
+      'The import shows every setting as <b>current &rarr; new</b> and writes only what you tick. Never copied: who may use the Manager, approvers, break-glass accounts, the licence, deployment rings, the admin account domain, and who receives the alerts.</div>' +
       '<div style="display:flex;flex-wrap:wrap;gap:6px 18px;margin-bottom:8px;">' +
       secs.map(s => '<label style="font-size:12px;"><input type="checkbox" class="copySec" value="' + esc(s.id) + '"' + (s.id === 'naming' ? ' checked' : '') + '> ' + esc(s.label) + '</label>').join('') +
       '</div><button class="btn" id="copyExport">Export selected</button> <span id="copyExpMsg" style="font-size:12px;"></span>';
@@ -16321,7 +16507,9 @@
         : (keys.length ? keys.slice(0, 12).map(k => '<div><code>' + esc(k) + '</code>: ' + esc(short(pick(it.current, k))) + ' &rarr; <b>' + esc(short(pick(it.incoming, k))) + '</b></div>').join('') + (keys.length > 12 ? '<div>… and ' + (keys.length - 12) + ' more</div>' : '')
         : esc(short(it.current)) + ' &rarr; <b>' + esc(short(it.incoming)) + '</b>'));
       h += '<tr' + (same ? ' style="opacity:.6;"' : '') + '><td><input type="checkbox" class="copyPick" value="' + esc(it.name) + '"' + (same ? ' disabled' : ' checked') + '></td>' +
-        '<td>' + esc(it.label) + '</td><td><code>' + esc(it.name) + '</code></td><td>' + what + '</td></tr>';
+        '<td>' + esc(it.label) + '</td><td><code>' + esc(it.name) + '</code></td><td>' + what +
+        // ADDRESS-IS-A-KEY-1: the file never holds an address that lets anybody write into a channel
+        ((it.fillIn || []).length ? '<div style="color:#9a6700;">Not in the file, because it works like a key: <code>' + it.fillIn.map(esc).join('</code>, <code>') + '</code>. Fill it in here after the import.</div>' : '') + '</td></tr>';
     });
     h += '</table>';
     const n = items.filter(i => i.state !== 'same').length;
@@ -16336,7 +16524,7 @@
       ap.disabled = true;
       try {
         const r = await api('POST', '/api/settings/import', { document: doc, dryRun: false, apply });
-        am.textContent = 'Imported: ' + (r.written || []).join(', ') + '. Reloading settings…'; am.style.color = '#116329';
+        am.textContent = 'Imported: ' + (r.written || []).join(', ') + '.' + (r.mailNote ? ' ' + r.mailNote : '') + ' Reloading settings…'; am.style.color = '#116329';
         setTimeout(() => { try { renderSettings(); } catch (_) { } }, 900);
       } catch (e) { am.textContent = 'Import failed: ' + e.message; am.style.color = '#cf222e'; ap.disabled = false; }
     };
@@ -17068,7 +17256,8 @@
       const srcLabel = t.source === 'store'
         ? '<b style="color:#0969da;">customized</b> (saved here)'
         : 'shipped default';
-      const actions = canMailEdit
+      const saOnly = !!t.superAdminOnly && !roleAtLeast('SuperAdmin');
+      const actions = saOnly ? '<span style="color:#57606a;white-space:normal;">' + esc(mail.readOnlyWhy || 'Only a SuperAdmin can change this.') + '</span>' : canMailEdit
         ? `<button class="govMailEdit" data-type="${esc(t.type)}">Edit&hellip;</button>` +
           (t.customized ? ` <button class="govMailReset" data-type="${esc(t.type)}" data-src="${esc(t.source || '')}">Reset</button>` : '')
         : '<span style="color:#8c959f;">Admin to edit</span>';
@@ -17118,14 +17307,14 @@
       (document.getElementById('govMailCancel') || {}).onclick = () => { ed.style.display = 'none'; ed.innerHTML = ''; };
       (document.getElementById('govMailSave') || {}).onclick = async () => {
         const m = document.getElementById('govMailMsg'); m.textContent = 'Saving…'; m.style.color = '#57606a';
-        try { await api('PUT', '/api/mail-template', { type, body: document.getElementById('govMailBody').value }); m.textContent = 'Saved ✓ (no rebuild needed)'; m.style.color = '#116329'; renderMailTemplatesSection(host); }
+        try { const sv = await api('PUT', '/api/mail-template', { type, body: document.getElementById('govMailBody').value }); m.textContent = 'Saved ✓ (no rebuild needed)'; m.style.color = '#116329'; await renderMailTemplatesSection(host); if (sv && sv.mailNote) sharedToast(sv.mailNote); }
         catch (e) { m.textContent = e.message; m.style.color = '#cf222e'; }
       };
     });
     host.querySelectorAll('.govMailReset').forEach(btn => btn.onclick = async () => {
       const type = btn.getAttribute('data-type');
       if (!confirm('Reset the "' + type + '" mail template to the shipped default? Your customization will be removed.')) return;
-      try { await api('DELETE', '/api/mail-template?type=' + encodeURIComponent(type)); renderMailTemplatesSection(host); }
+      try { const rs = await api('DELETE', '/api/mail-template?type=' + encodeURIComponent(type)); await renderMailTemplatesSection(host); if (rs && rs.mailNote) sharedToast(rs.mailNote); }
       catch (e) { alert(e.message); }
     });
   }
@@ -19005,7 +19194,7 @@
     say('Checking the mailbox...');
     let used;
     // GRAPH-PICKER: a mailbox the engine has not stored yet is looked up first (202 lookupPending) -- asked again, calmly
-    try { used = await pimLookupRetry(() => api('POST', '/api/settings/mail/mailbox/use', {}), say); }
+    try { used = await pimLookupRetry(() => api('POST', '/api/settings/mail/mailbox/use', {}), say); if (used && used.mailNote) sharedToast(used.mailNote); }
     catch (e) { const b = e && e.body; return { errors: (b && b.errors) ? b.errors : { _: 'Not saved: ' + gsErrText(e) } }; }
     if (used && used.lookupPending) return { errors: { _: PIM_LOOKUP_STILL } };
     if (m && used) { m.sender = used.sender; m.mode = 'sharedMailbox'; }
@@ -19044,6 +19233,12 @@
     root.querySelectorAll('input[name="mailMode"]').forEach(r => r.addEventListener('change', show));
     show();
     mailRelayPwWire(root);   // SECRETS-WRITE: the SuperAdmin's Set relay password
+    // how mail is sent is a SuperAdmin's: everybody else reads it, and sees why
+    if (m && m.canWrite === false) {
+      root.querySelectorAll('.mailModeOpt input, .mailSec input:not([name="mailTestTo"]), .mailSec select, .mbxSaveBtn, .mbxCheckBtn').forEach(el => { el.disabled = true; });
+      const tst = root.querySelector('.mailTestBtn'); if (tst) { tst.textContent = 'Send a test mail'; if (!m.canTest) tst.disabled = true; }
+      const note = root.querySelector('.mailNote'); if (note && !root.querySelector('.mailReadOnly')) note.insertAdjacentHTML('afterend', '<div class="gs-hint mailReadOnly">' + escapeHtml(String(m.readOnlyWhy || '')) + '</div>');
+    }
     pimWireSearchables(root);   // WIZARD-1: the mailbox domain is a type-to-search list (Settings AND Get Started)
     // MAIL-NAMING: the command is rebuilt from step 1's fields as they are typed, and shown once a name is filled in
     const live = () => {
@@ -19097,6 +19292,7 @@
   }
   // Save through PUT /api/settings/mail -> { wrote, note, state } | { errors }. Nothing changed -> { wrote: false }.
   async function mailSetupSave(root, m) {
+    if (m && m.canWrite === false) return { wrote: false };
     const body = mailSetupCollect(root, m);
     // MAIL-NAMING: in shared-mailbox mode step 1 is saved too -- when its fields were changed on this page
     let mbNote = '';
@@ -19118,6 +19314,7 @@
       let note = body.mode === 'smtp' ? 'SMTP relay saved.' : (body.mode === 'none' ? 'Saved: mail is not set up (on purpose).' : 'Shared mailbox saved.');
       if (r && r.password && r.password.stored === false) note += ' The password was NOT stored: ' + r.password.reason + ' -- run the Key Vault command shown here.';
       else if (r && r.password && r.password.stored) note += ' Password stored in Key Vault.';
+      if (r && r.mailNote) note += ' ' + r.mailNote;
       if (r && r.fromNote) note += ' ' + r.fromNote;   // ONE-SENDER-1 A1: the new From is pending until its test mail passes
       return { wrote: true, note: note, state: r, passwordRefused: !!(r && r.password && r.password.stored === false) };
     } catch (e) {
@@ -19175,7 +19372,7 @@
     catch (e) { host.innerHTML = '<div style="color:#cf222e;font-size:12px;">Could not read how mail is sent: ' + escapeHtml(gsErrText(e)) + '</div>'; return; }
     const canWrite = !!(m && m.canWrite);
     host.innerHTML = '<form class="mailSetupForm" novalidate autocomplete="off"><div class="gsProblem" role="alert" style="display:none;"></div>' + mailSetupFieldsHtml(m, 'setMail') +
-      (canWrite ? '<div style="margin-top:8px;"><button type="button" class="primary mailSaveBtn">Save</button></div>' : '<div class="gs-hint">Only an Admin can change how mail is sent.</div>') + '</form>';
+      (canWrite ? '<div style="margin-top:8px;"><button type="button" class="primary mailSaveBtn">Save</button></div>' : '') + '</form>';
     const form = host.querySelector('.mailSetupForm');
     mailSetupWire(form, m);
     form.addEventListener('submit', (e) => e.preventDefault());
@@ -19191,7 +19388,7 @@
     const sb = form.querySelector('.mailSaveBtn'); if (sb) sb.onclick = async () => { sb.disabled = true; try { if (await save()) await renderMailTransportCard(); } finally { if (sb.isConnected) sb.disabled = false; } };
     const tb = form.querySelector('.mailTestBtn');
     if (tb) {
-      if (!canWrite) tb.disabled = true;
+      if (!canWrite && !(m && m.canTest)) tb.disabled = true;
       tb.onclick = async () => {
         tb.disabled = true;
         try {
@@ -19209,7 +19406,7 @@
     // MAIL-NAMING: the two shared-mailbox sub-steps, the same functions as Get Started
     const mbs = form.querySelector('.mbxSaveBtn'), mbc = form.querySelector('.mbxCheckBtn');
     if (!canWrite) { if (mbs) mbs.disabled = true; if (mbc) mbc.disabled = true; }
-    if (mbs) mbs.onclick = async () => {
+    if (canWrite && mbs) mbs.onclick = async () => {
       mbs.disabled = true; gsClearErrors(form);
       try { const r = await mailboxSave(form, m, true); if (r.errors) { gsShowErrors(form, r.errors); say('Not saved.', true); } else { say(r.note || 'Saved.'); GET_STARTED_LAST = null; } }
       finally { if (mbs.isConnected) mbs.disabled = false; }
@@ -20252,7 +20449,8 @@
       load: async (c) => (c && c.mail) || api('GET', '/api/settings/mail'),   // the read of a moment ago, not the same one twice
       body: (c, m) => {
         const k = m && m.checks; const later = c.confirm && c.confirm['mail-later'];
-        return mailCheckLinesHtml(k, false) + mailSetupFieldsHtml(m, 'gsMail') +
+        const who = (m && m.canWrite === false) ? '<div class="gs-hint mailWhoMust" style="font-weight:600;">A SuperAdmin must do this step. Ask one to open Get Started, or go on with the next step.</div>' : '';
+        return who + mailCheckLinesHtml(k, false) + mailSetupFieldsHtml(m, 'gsMail') +
           ((k && !k.complete) ? '<div class="gs-actions"><button type="button" class="gsAction btn-sec" data-act="later"' + (later ? ' disabled title="Already skipped -- you are reminded later"' : '') + '>Skip for now</button> <span class="gsActMsg"></span></div>' +
             '<div class="gs-hint">' + (later ? 'Skipped for now by ' + escapeHtml(String(later.by || '')) + '. ' : '') + 'Mail is optional: skipped, this step does not count as open -- but Admins are reminded when they sign in until every line above is green. Without mail, TAP codes, approvals and alerts are not delivered.</div>' : '');
       },
@@ -20328,6 +20526,7 @@
           let note = 'Department ' + name + ' saved.';
           if (orr.added && orr.added.length) note += ' ' + orr.added.join(', ') + ' added as Reader in PIM Manager (their normal account).';
           if (orr.error) note += ' ' + orr.error;
+          if (SETTINGS_DATA && SETTINGS_DATA.mailNote) note += ' ' + SETTINGS_DATA.mailNote;
           if (adminOn && owners.length) { note += ' The admin-account wizard is open for ' + owners[0] + '.'; try { pimOpenOwnerAdminWizard(owners[0], name); } catch (_) { } }
           return { wrote: true, note: note };
         }
@@ -20343,7 +20542,7 @@
             if (r && r.lookupPending) { x.say(PIM_LOOKUP_STILL); return; }
             if (r && r.settings) SETTINGS_DATA = r.settings;
             const sm = (r && r.summary) || {};
-            sharedToast('Imported from Entra: ' + (sm.created || 0) + ' created, ' + (sm.updated || 0) + ' updated, ' + (sm.skipped || 0) + ' skipped.');
+            sharedToast('Imported from Entra: ' + (sm.created || 0) + ' created, ' + (sm.updated || 0) + ' updated, ' + (sm.skipped || 0) + ' skipped.' + (r && r.mailNote ? ' ' + r.mailNote : ''));
             GET_STARTED_LAST = null; await x.rerender();
           } catch (e) { x.say('Not imported: ' + gsErrText(e), true); }
         }
@@ -22324,7 +22523,7 @@
     }
     let bg = '#eaeef2', fg = '#57606a', label = 'idle';
     if (j.inProgress || j.status === 'running') { bg = '#dafbe1'; fg = '#1a7f37'; label = 'running'; }
-    else if (j.status === 'skipped') { bg = '#eaeef2'; fg = '#57606a'; label = 'not run here'; }
+    else if (j.status === 'skipped') { bg = '#eaeef2'; fg = '#57606a'; label = /^Trial run, /.test(String(j.lastResult || '')) ? 'trial run' : 'not run here'; }
     // BUG-114: "no-op" means "there was nothing to do" -- the answer an operator most wants to
     // be true. A placeholder handler must not borrow it. This says what is actually the case.
     else if (j.status === 'unimplemented') { bg = '#fff1d6'; fg = '#9a6700'; label = 'not implemented'; }
@@ -22719,11 +22918,12 @@
       // §70.23: a configuration commit is already in the store. Say that, and say what happens next -- the
       // operator's question was exactly "where did it go and what now?".
       else if (st === 'saved')    { result = '<span style="color:#1a7f37;">saved to desired state</span><div style="color:#57606a;font-size:11px;">the engine applies it on its next run</div>'; }
-      else if (st === 'applied')  { result = '<span style="color:#1a7f37;">applied ' + pimUtcHtml(e.appliedUtc) + '</span>' + (e.appliedBy ? ('<div style="color:#57606a;font-size:11px;">by ' + esc(e.appliedBy) + '</div>') : ''); }
+      else if (st === 'applied')  { result = '<span style="color:#1a7f37;">applied ' + pimUtcHtml(e.appliedUtc) + '</span>' + (e.appliedBy ? ('<div style="color:#57606a;font-size:11px;">by ' + esc(e.appliedBy) + '</div>') : '') +
+        (/still has this role through a group/.test(e.lastError || '') ? '<div style="color:#bc4c00;font-size:11px;">The person still has this role through a group: take the person out of that group to end it.</div>' : ''); }
       else if (e.attempts > 0 || e.lastError) { result = (e.attempts > 0 ? '<span style="color:#bc4c00;">attempt ' + e.attempts + '</span>' : '') + (e.lastError ? ('<div style="color:#57606a;font-size:11px;">' + esc(e.lastError) + '</div>') : ''); }
       h.push('<tr style="border-bottom:1px solid #eaeef2;">' +
         '<td style="padding:6px 8px;vertical-align:top;">' + sel + '</td>' +
-        '<td style="padding:6px 8px;vertical-align:top;"><b style="color:' + (tone[st] || '#57606a') + ';">' + esc(st) + '</b>' +
+        '<td style="padding:6px 8px;vertical-align:top;"><b style="color:' + (tone[st] || '#57606a') + ';">' + esc(e.mailNotKnown ? 'not known' : st) + '</b>' +
           '<div style="color:#57606a;font-size:11px;">' + esc(e.kind || '') + ' / ' + esc(e.origin || '') + '</div></td>' +
         '<td style="padding:6px 8px;vertical-align:top;">' + what + '</td>' +
         '<td style="padding:6px 8px;vertical-align:top;">' + (e.by ? esc(e.by) : '<span class="queueByMissing" style="color:#8c959f;font-style:italic;">not recorded (queued before 2.4.329)</span>') + '</td>' +
@@ -22735,6 +22935,7 @@
           // 🔒 PIM 100.22 (d) (owner: "queue + own commit, then delete"): a group DELETE has its OWN commit -- never ticked into
           // Commit selected / Commit all (the server marks it not committable there and skips it if sent).
           (e.ownCommittable ? '<div><button class="queueOwnCommitBtn" style="font-size:11px;padding:1px 8px;margin-top:2px;color:#fff;background:#cf222e;border-color:#cf222e;" data-id="' + esc(e.id) + '" data-what="' + esc(e.display || e.key || '') + '" title="Commit ONLY this deletion. The engine deletes the group on its next run (also when group retirement is switched off), within the removal budget and every guard.">Commit this DELETE</button></div>' : '') +
+          (e.mailNotKnown ? '<div><button class="queueMailAgainBtn btn-sec" style="font-size:11px;padding:1px 8px;margin-top:2px;" data-id="' + esc(e.id) + '" title="It is not known whether anybody got this mail. Send it again.">Send again</button></div>' : '') +
           (discardable ? '<div><button class="queueRemoveBtn btn-sec" style="font-size:11px;padding:1px 8px;margin-top:2px;" data-id="' + esc(e.id) + '" title="Take this entry out of the queue. It is never applied; it stays in the history with your name and reason.">Remove from queue</button></div>' : '') +
           // MAKE-ELIGIBLE-1 (Invardia ruling 2026-12-19 (3)): an applied "make eligible" can be undone for 30 days (a SuperAdmin; the server decides)
           (meUndoOffered(e) ? '<div><button class="queueMeUndoBtn btn-sec" style="font-size:11px;padding:1px 8px;margin-top:2px;" data-id="' + esc(e.id) + '" data-what="' + esc(e.display || e.key || '') + '" title="Give the standing access back, with the same scope and end date as before (within 30 days).">Undo: make active again</button></div>' : '') +
@@ -22766,6 +22967,15 @@
         b.disabled = true;
         try { await api('POST', '/api/make-eligible/undo', { queueId: b.dataset.id, justification: String(why).trim() }); alert('Staged. Commit it under Pending changes.'); }
         catch (err) { alert('Not undone: ' + ((err && err.body && err.body.error) || (err && err.message) || 'unknown error')); }
+        rerender();
+      };
+    });
+    document.querySelectorAll('.queueMailAgainBtn').forEach(function (b) {
+      b.onclick = async function () {
+        if (!confirm('Send this mail again?\n\nIt is not known whether it went out the first time, so somebody may get it twice.')) return;
+        b.disabled = true;
+        try { await api('POST', '/api/queue/send-again', { id: b.dataset.id }); }
+        catch (e) { alert('Not sent again: ' + ((e && e.body && e.body.error) || (e && e.message) || 'unknown error')); }
         rerender();
       };
     });
@@ -23410,7 +23620,7 @@
     if (j.needsApproval) return 1;
     if (j.stuck) return 2;   // PIM 100.48: genuinely stuck -- a merely late run is not sorted up
     if (j.inProgress) return 3;
-    if (j.waitingFor || j.waitingForSlot || j.queued) return 4;
+    if (j.waitingFor || j.waitingForSlot || j.waitingWhy || j.queued) return 4;
     return 5;
   }
   function jobLaneBadge(j) {
@@ -23418,7 +23628,10 @@
     const since = j.waitingSinceUtc || j.queuedSinceUtc || '';
     const at = since ? (' (since ' + esc0(fmtTime(since)) + ')') : '';
     let label = '', tip = '';
-    if (j.waitingFor) {
+    if (j.waitingWhy) {
+      label = 'waiting -- it cannot be seen what is running' + at;
+      tip = j.waitingWhy;
+    } else if (j.waitingFor) {
       label = (j.queued ? 'queued -- starts when ' + esc0(j.waitingFor) + ' has finished' : 'waiting for ' + esc0(j.waitingFor)) + at;
       tip = 'Another run (' + j.waitingFor + ') is working on the same area (' + (j.waitingArea || '') + '). Two runs never write the same area at once; this one starts as soon as that run has finished. This is normal -- nothing to do.';
     } else if (j.waitingForSlot) {
@@ -24231,7 +24444,8 @@
       });
       h += '</table>';
     }
-    body.innerHTML = '<div id="engAdoptHost"></div><div id="engFailHost" style="margin-bottom:22px;"></div>' + h;
+    body.innerHTML = '<div id="engOldUpdHost"></div><div id="engAdoptHost"></div><div id="engFailHost" style="margin-bottom:22px;"></div>' + h;
+    try { await renderOldUpdatersInto(document.getElementById('engOldUpdHost')); } catch (e) { /* never break the run list */ }
     try { await renderGroupAdoptInto(document.getElementById('engAdoptHost')); } catch (e) { /* never break the run list */ }
     try { await renderEngineFailuresInto(document.getElementById('engFailHost'), { failedRuns: failed.length, unackedRuns: unacked }); } catch (e) { /* never break the run list */ }
     const fi = document.getElementById('engLogFilter');
@@ -24249,6 +24463,35 @@
   // Every edition (the hold is in every edition), so it lives on this free page, not on the Pro Discovery & gaps page.
   // Shown only when something waits.
   // ---------------------------------------------------------------------
+  // UPDATER-TWO-USERS-1: the database user the update job had before it got its present identity still has rights. Shown only then. A SuperAdmin's
+  // yes names one user (POST /api/database/old-updaters); the database job takes its rights away, the page changes none.
+  async function renderOldUpdatersInto(host) {
+    if (!host) return;
+    const esc = escapeHtml;
+    let d;
+    try { d = await api('GET', '/api/database/old-updaters'); } catch (e) { host.innerHTML = '<div style="font-size:12px;color:#57606a;margin-bottom:12px;">Not checked: earlier database users of the update job.</div>'; return; }
+    const items = asList(d && d.items);
+    if (!items.length) { host.innerHTML = ''; return; }
+    const may = roleAtLeast('SuperAdmin');
+    const open = items.some(it => !it.keeps);   // nothing to decide = a plain line, no warning and no button
+    host.innerHTML = '<div id="engOldUpdCard" style="border:1px solid ' + (open ? '#d4a72c;background:#fff8c5;' : '#d0d7de;background:#f6f8fa;') + 'border-radius:8px;padding:12px 14px;margin-bottom:16px;">' +
+      '<div style="font-size:13px;font-weight:600;margin-bottom:4px;">An earlier database user of the update job still has rights</div>' +
+      items.map(it => '<div style="font-size:12px;margin-top:8px;">' + esc(it.text || '') + (it.answer && !it.keeps ? '<div style="margin-top:4px;color:#9a6700;">' + esc(it.answer) + '</div>' : '') + '<div style="margin-top:6px;">' +
+        (it.asked ? 'Said yes. The database job takes the rights away on its next start.'
+          : it.keeps ? (/It keeps its rights, because/.test(it.text || '') ? '' : 'It keeps its rights: ' + esc(it.keeps) + '.')
+          : (may ? '<button class="btn-sec engOldUpdBtn" data-name="' + esc(it.name || '') + '" data-now="' + esc(it.now || '') + '" style="font-size:11px;">Take the rights of ' + esc(it.name || '') + ' away</button>' : 'A SuperAdmin can take the rights away.')) + '</div></div>').join('') + '</div>';
+    host.querySelectorAll('.engOldUpdBtn').forEach(b => {
+      b.onclick = async () => {
+        const go = await pimConfirm({ title: 'Take the rights of ' + b.dataset.name + ' away?', body: 'Only this database user loses its rights. The update job keeps working as ' + b.dataset.now + '.',
+          more: [{ label: 'Before you say yes', text: 'Check that nothing else of your own signs in to the database as ' + b.dataset.name + '.' }], okLabel: 'Take the rights away', danger: true });
+        if (!go) return;
+        b.disabled = true;
+        try { await api('POST', '/api/database/old-updaters', { name: b.dataset.name }); await renderOldUpdatersInto(host); }
+        catch (e) { b.disabled = false; await pimConfirm({ title: 'Nothing was changed', body: (e && e.body && e.body.error) || e.message || 'unknown error', okLabel: 'Close' }); }
+      };
+    });
+  }
+
   async function renderGroupAdoptInto(host) {
     if (!host) return;
     const esc = escapeHtml;
@@ -24260,17 +24503,35 @@
     let h = '<div id="engAdoptCard" style="border:1px solid #d4a72c;background:#fff8c5;border-radius:8px;padding:12px 14px;margin-bottom:16px;">' +
       '<div style="font-size:13px;font-weight:600;margin-bottom:4px;">Groups waiting for adoption (' + items.length + ')</div>' +
       '<div style="font-size:12px;color:#57606a;margin-bottom:8px;">A group with a name PIM Manager defines exists in Entra ID, but PIM Manager did not create it. ' +
-        'PIM Manager does not use it until an administrator adopts it. Adopt it only if it is the right group; otherwise rename or delete it in Entra ID and PIM Manager creates its own.</div>' +
-      '<table class="set-table page-wide"><tr><th>Group name</th><th>Group in Entra ID</th><th>Why it waits</th><th></th></tr>';
+        'PIM Manager does not use it until an administrator adopts it. Adopt it only if it is the right group; otherwise rename or delete it in Entra ID and PIM Manager creates its own.' +
+        (items.length > 1 ? ' After a new installation without the old database the groups PIM Manager made before can wait here too: look at the list, then adopt them all at once.' : '') + '</div>' +
+      '<table class="set-table page-wide"><tr><th>Group name</th><th>Group in Entra ID</th><th>Owned by</th><th>People in it</th><th>Why it waits</th><th></th></tr>';
     items.forEach(it => {
       const why = it.pinnedId ? ('PIM Manager manages another group under this name (' + esc(it.pinnedId) + ')') : 'PIM Manager did not create it';
+      const owners = it.owners == null ? 'Not read yet' : (esc(it.owners) || 'Nobody');
+      const people = it.people == null ? 'Not read yet' : esc(String(it.people));
       h += '<tr><td style="font-weight:600;">' + esc(it.name || '') + '</td><td style="font-family:monospace;font-size:11.5px;">' + esc(it.liveId || '') + '</td>' +
-        '<td style="font-size:12px;">' + why + '</td><td>' +
+        '<td style="font-size:12px;">' + owners + '</td><td style="font-size:12px;">' + people + '</td><td style="font-size:12px;">' + why + '</td><td>' +
         (canAdopt ? '<button class="btn-sec engAdoptBtn" data-name="' + esc(it.name || '') + '" data-id="' + esc(it.liveId || '') + '" style="font-size:11px;">Adopt</button>'
                   : '<span style="color:#57606a;font-size:11.5px;" title="An Admin or SuperAdmin adopts a group.">Admin adopts</span>') + '</td></tr>';
     });
-    h += '</table></div>';
+    h += '</table>' + (canAdopt && items.length > 1 ? '<div style="margin-top:10px;"><button class="btn-sec" id="engAdoptAll">Adopt all ' + items.length + ' groups</button></div>' : '') + '</div>';
     host.innerHTML = h;
+    const all = host.querySelector('#engAdoptAll');
+    if (all) all.onclick = async () => {
+      const go = await pimConfirm({ title: 'Adopt all ' + items.length + ' groups?', body: 'PIM Manager uses these groups from the next run and gives each what its definition grants. Did you look at who owns them and how many people are in them?',
+        more: [{ label: 'Groups', text: items.map(it => it.name).join(', ') }, { label: 'Before you adopt', text: 'Anyone who can change the members of a group gets what its definition grants.' }],
+        okLabel: 'Adopt all ' + items.length, danger: true });
+      if (!go) return;
+      all.disabled = true;
+      let left = '';
+      try {
+        const r = await api('POST', '/api/groups/adopt', { items: items.map(it => ({ name: it.name, objectId: it.liveId })) });
+        left = asList(r && r.refused).map(x => x.name + ': ' + x.error).join(' ');
+      } catch (e) { left = (e && e.body && e.body.error) || e.message || 'unknown error'; }
+      if (left) await pimConfirm({ title: 'Not every group was adopted', body: left, okLabel: 'Close' });
+      await renderGroupAdoptInto(host);
+    };
     host.querySelectorAll('.engAdoptBtn').forEach(b => {
       b.onclick = async () => {
         const go = await pimConfirm({ title: 'Adopt this group?', body: 'PIM Manager uses "' + b.dataset.name + '" from the next run and gives it what the definition grants.',
@@ -25011,12 +25272,12 @@
     if (endMs <= nowMs) return 'This sign-in can\'t be renewed and has ended. Sign in again to continue.';
     return 'This sign-in can\'t be renewed and ends at ' + fmtTime(new Date(endMs).toISOString()).slice(-5) + '. Save your work first, then sign in again.';
   }
-  // PURE. The repair: the start file with -SignInOnly (it installs nothing). The free edition's copy is the one of its public release.
+  // PURE. The repair: the start file with -SignInOnly (it installs nothing). The free edition has its own copy, in the folder community.
   function pimSignInRepairCmd(ids, edition) {
     const s = ids || {}, v = (x, ph) => (String(x || '').trim() ? mailPsArg(x) : ph);
     const cmd = pimSupportCmd('Start-PimManagerInstall', ['.\\Start-PimManagerInstall.ps1 -TenantId ' + v(s.tenantId, "'<tenant id>'") + ' -SubscriptionId ' + v(s.subscriptionId, "'<subscription id>'") +
       ' -ResourceGroup ' + v(s.resourceGroup, "'<resource group>'") + ' -SignInOnly']);
-    return edition === 'community' ? cmd.replace(pimSupportScriptBase(), 'https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/') : cmd;
+    return edition === 'community' ? cmd.replace(pimSupportScriptBase(), pimSupportScriptBase() + 'community/') : cmd;
   }
   async function pimRenewRefused() {
     if (pimRenewClosed()) return;
@@ -25232,6 +25493,8 @@
   async function loadCsv(base, force) {
     if (!force && csvCache[base]) return csvCache[base];
     const data = await api('GET', '/api/csv/' + encodeURIComponent(base));
+    // STANDING-SHOWN-1: the note is for reading: it is kept beside the rows and never goes back with them
+    (data && data.rows || []).forEach(r => { if (r && r._standing) { (data.standing = data.standing || []).push({ who: String(r.Username || ''), tag: String(r.GroupTag || ''), text: String(r._standing) }); delete r._standing; } });
     csvCache[base] = data;
     return data;
   }
@@ -27578,7 +27841,13 @@
       if (baseByKey.has(k)) { const c0 = { key: k, op: 'modify', row: { ...r }, before: { ...baseByKey.get(k) } }; if (sk) c0.sourceKey = sk; out.push(c0); baseByKey.delete(k); }
       else { const c1 = { key: k, op: 'add', row: { ...r } }; if (sk) c1.sourceKey = sk; out.push(c1); }
     }
-    for (const [k, b] of baseByKey) out.push({ key: k, op: 'remove', before: { ...b } });
+    for (const [k, b] of baseByKey) {
+      const c2 = { key: k, op: 'remove', before: { ...b } };
+      const held = asList((SHARED.bases[base] || {}).changes).find(c => c && c.key === k && c.op === 'remove');
+      // STOP-MANAGING-1: this page's own mark, or the one a colleague staged this line with
+      if ((typeof pimStopManagingHas === 'function' && pimStopManagingHas(base, k)) || (held && held.stopManaging && String(held.by || '').toLowerCase() !== String(SHARED.me || '').toLowerCase())) c2.stopManaging = true;
+      out.push(c2);
+    }
     return out;
   }
   // Stored rows + every staged change of this entity = what everyone sees in Pending changes.
@@ -27779,6 +28048,7 @@
       }
     }
     for (const b of Object.keys(pendingChanges)) delete pendingChanges[b];
+    pimStopManagingForgetAll();
     try { for (const b of Object.keys(PENDING_UNDO_OF)) delete PENDING_UNDO_OF[b]; } catch (_) { }   // CONFIG-1.2
     await sharedPull();
     return { ok: !failed.length, failed: failed };
@@ -27793,18 +28063,22 @@
   }
 
   // Remove rows matching all (col,val) pairs in `criteria`. Returns count removed.
-  function removeRowsMatching(base, criteria) {
+  // -accessStays: a "Stop managing" (STOP-MANAGING-1); without it the access goes, also when the row was let go before.
+  function removeRowsMatching(base, criteria, accessStays) {
     const p = pendingChanges[base];
     if (!p) return 0;
     let n = 0;
     for (let i = 0; i < p.rows.length; i++) {
-      if (p.deletes.has(i)) continue;
       const row = p.rows[i];
       let allMatch = true;
       for (const k of Object.keys(criteria)) {
         if ((row[k] || '') !== (criteria[k] || '')) { allMatch = false; break; }
       }
-      if (allMatch) { p.deletes.add(i); n++; }
+      if (!allMatch) continue;
+      if (!accessStays) pimStopManagingForgetRow(base, row);
+      if (p.deletes.has(i)) continue;
+      p.deletes.add(i); n++;
+      if (accessStays) pimStopManagingMark(base, row);
     }
     return n;
   }
@@ -27865,15 +28139,16 @@
       await showConfirm('Nothing to delete', `<p>No matching rows found for <b>${escapeHtml(data.label || data.id)}</b>.</p>`, false);
       return;
     }
-    const msg = `<p>Deleting <b>${escapeHtml(data.label || data.id)}</b> will mark <b>${total}</b> row(s) for removal across <b>${impact.filter(x => x.count > 0).length}</b> CSV file(s):</p><ul>` +
+    const msg = (data.kind === 'admin' ? '<p><b>Nobody loses access.</b> The account and its access stay at Microsoft exactly as they are; PIM Manager no longer manages them.</p>' : '') +
+      `<p>${data.kind === 'admin' ? 'Stop managing' : 'Deleting'} <b>${escapeHtml(data.label || data.id)}</b> will take out <b>${total}</b> row(s) across <b>${impact.filter(x => x.count > 0).length}</b> CSV file(s):</p><ul>` +
       impact.filter(x => x.count > 0).map(x => `<li><b>${x.base}</b>: ${x.count} row(s)</li>`).join('') +
       `</ul><p style="color:#57606a">Nothing is saved yet &mdash; review and commit under <b>Pending changes</b>.</p>`;
-    const ok = await showConfirm('Delete node', msg, true);
+    const ok = await showConfirm(data.kind === 'admin' ? 'Stop managing' : 'Delete node', msg, true);
     if (!ok) return;
 
     for (const x of impact) {
       for (const c of x.criteria) {
-        removeRowsMatching(x.base, c);
+        removeRowsMatching(x.base, c, data.kind === 'admin');
       }
     }
     markBadges();
@@ -28011,6 +28286,7 @@
     for (const x of plan) {
       if (x.ai >= 0 && status) pa.rows[x.ai].AccountStatus = status;
       for (const i of x.del) pAsg.deletes.add(i);
+      if (pAsg) pAsg.rows.forEach(r => { if (isOne(r, x.id)) pimStopManagingForgetRow('PIM-Assignments-Admins', r); });   // here the access DOES go, also for a row let go before
     }
     markBadges();
     try { valRevalidateAfterFix(); } catch (_) { }
@@ -28031,15 +28307,16 @@
     const lines = plan.map(x => '<li><b>' + escapeHtml(x.base) + '</b>: ' + (x.deletes.length ? x.deletes.length + ' row(s) removed' : '') +
       (x.deletes.length && x.edits.length ? ', ' : '') + (x.edits.length ? x.edits.length + ' cell(s) without this name' : '') + '</li>').join('');
     const ok = await showConfirm('Stop managing ' + upn,
-      '<p><b>Stop managing</b> takes <b>' + escapeHtml(upn) + '</b> out of PIM: every row that names this admin leaves the desired state.</p><ul>' + lines + '</ul>' +
-      '<p><b>Nothing changes in Entra</b>: the account is not disabled or deleted, and the access it holds today stays. It is then listed under ' +
-      '<b>Unmanaged admin accounts</b> and its memberships as drift -- <b>Import</b> there brings it back. To take the access away as well, use ' +
+      '<p><b>Stop managing</b> takes <b>' + escapeHtml(upn) + '</b> out of PIM Manager: every line that names this administrator leaves the lists.</p><ul>' + lines + '</ul>' +
+      '<p><b>Nothing changes at Microsoft</b>: the account is not disabled or deleted, and it keeps exactly the access it has now. PIM Manager no longer looks after it: ' +
+      'no later run takes that access away, and none gives it back or ends it either. The account is then listed under <b>Unmanaged admin accounts</b>; <b>Import</b> there brings it back. ' +
+      'The account and its access lines are saved together: all of it, or nothing. To take the access away as well, use ' +
       '<b>Disable &amp; remove delegations</b> instead (the account stays, disabled, with no access).</p><p style="color:#57606a">Nothing is saved yet -- review and commit under <b>Pending changes</b>.</p>', true, 'Stop managing');
     if (!ok) return;
     for (const x of plan) {
       const p = pendingChanges[x.base];
       for (const e of x.edits) { if (p.rows[e.idx]) p.rows[e.idx][e.col] = e.to; }
-      for (const i of x.deletes) p.deletes.add(i);
+      for (const i of x.deletes) { p.deletes.add(i); pimStopManagingMark(x.base, p.rows[i]); }
     }
     markBadges();
     try { valRevalidateAfterFix(); } catch (_) { }
@@ -28403,6 +28680,18 @@
     else order = pimS2DefaultOrder(base, p, order);   // lane states2 (100.132): no sort chosen -- the rows with a problem first
     return order;
   }
+  // Puts all the names into one line's list to choose from, when a person opens it. The value of the line stays.
+  function pimFillLongChoices(main, sel) {
+    if (!sel || sel.tagName !== 'SELECT' || !sel.dataset.long) return;
+    const all = (main.__longChoices || {})[sel.dataset.col];
+    if (!all) return;
+    delete sel.dataset.long;
+    const now = sel.value, own = sel.querySelector('option[value="__PIM_CUSTOM__"]'), f = document.createDocumentFragment();
+    if (all.has(now)) Array.from(sel.options).forEach(o => { if (o !== own && o.value === now && now !== '') o.remove(); });
+    all.forEach(o => { if (o.value === '') return; const n = document.createElement('option'); n.value = o.value; n.textContent = o.label || o.value; if (o.title) n.title = o.title; f.appendChild(n); });
+    sel.insertBefore(f, own);
+    sel.value = now;
+  }
   function renderGrid(base) {
     const main = document.getElementById('gridMain');
     const p = pendingChanges[base];
@@ -28472,13 +28761,23 @@
         `<span style="margin-right:8px;">${escapeHtml(k)} <span class="cache-badge-slot" data-list-key="${escapeHtml(k)}"></span></span>`
       ).join('') + '</div>';
 
+    // PAGE-NEVER-WAITS-1: a list to choose from with very many names (all groups) is not written into every line -- 2000 lines
+    // were four million choices, and the browser stood still. The line gets the value it has; the names come when it is opened.
+    const longChoices = {};
+    for (const col in colSpecs) {
+      if (!(colSpecs[col].options.length > 100)) continue;
+      const m = longChoices[col] = new Map();
+      for (const o of colSpecs[col].options) if (!m.has(o.value)) m.set(o.value, o);
+    }
+
     const html = [];
     html.push(`<div class="grid-header">
       <div>
         <div class="grid-title">${escapeHtml(entityLabel(base))}</div>
         <div class="grid-sub"><code style="font-size:10.5px;color:#8c959f;" title="The storage key -- what this is called in the database and in the API">${escapeHtml(base)}</code>
           &nbsp;|&nbsp; ${p.rows.length - p.deletes.size} row(s) ${isDirty(base) ? '<span style="color:#9a6700">(pending changes)</span>' : ''}${showProvenance ? ('&nbsp;|&nbsp; <span style="color:#0550ae;" title="Rows the downlink put here (Owner = MSP). The rest are this tenant\'s own.">' + mspRowCount + ' from the managing tenant, ' + ((p.rows.length - p.deletes.size) - mspRowCount) + ' local</span>') : ''}
-          &nbsp;|&nbsp; <span style="color:#57606a;">click any cell to edit &middot; click a column header to sort</span>${__deptRecords ? ('&nbsp;|&nbsp; <span style="color:#57606a;" title="The departments themselves (name, owners, contact) are kept on Access &gt; Departments; this list holds the department groups.">' + __deptRecords + ' department(s) and their owners are on Access &gt; Departments</span>') : ''}</div>
+          ${csvCache[base] && csvCache[base].damagedNote ? '&nbsp;|&nbsp; <b style="color:#cf222e;">' + escapeHtml(csvCache[base].damagedNote) + '</b>' : ''}
+          &nbsp;|&nbsp; <span style="color:#57606a;">click any cell to edit &middot; click a column header to sort</span>${__deptRecords ? ('&nbsp;|&nbsp; <span style="color:#57606a;" title="The departments themselves (name, owners, contact) are kept on Access &gt; Departments; this list holds the department groups.">' + __deptRecords + ' department(s) and their owners are on Access &gt; Departments</span>') : ''}${(cache.standing || []).length ? ('<div style="color:#bc4c00;font-size:12px;margin-top:4px;">On request here, but the standing access is still there at Microsoft: ' + cache.standing.slice(0, 5).map(s => '<b title="' + escapeHtml(s.text) + '">' + escapeHtml(s.who + ' / ' + s.tag) + '</b>').join(', ') + (cache.standing.length > 5 ? ' and ' + (cache.standing.length - 5) + ' more' : '') + '. Take it back on the page Drift.</div>') : ''}</div>
       </div>
       <div class="toolbar">
         <input id="gridFilter" type="search" placeholder="filter rows…" autocomplete="off" value="${escapeHtml(gridView(base).filter)}" style="padding:3px 8px;font-size:12px;border:1px solid #d0d7de;border-radius:6px;width:200px;" title="Show only rows whose cells contain this text">
@@ -28672,8 +28971,8 @@
         const canRetireL = !deleted && PIM_GROUP_DEF_ENTITIES.indexOf(base) >= 0;
         // 🔴 "how can i remove the delegation - is that only done in the revoke or how ?" ... "nobody
         // knows how to do that" (operator, 2026-09-22). It was not on any screen: the ✕ only stops
-        // managing the row, Maintenance & Revoke acts on LIVE assignments and leaves the row alone
-        // (so the engine re-creates the access), and the one act that really takes it away --
+        // managing the row, Maintenance & Revoke acts on LIVE assignments (and at that time left the row
+        // alone, so the engine re-created the access), and the one act that really takes it away --
         // Action=Remove, the engine's targeted removal -- could only be typed into the cell by
         // somebody who already knew the field existed. Now it is a button.
         const isRemoveRow = String(row.Action || '').trim().toLowerCase() === 'remove';
@@ -28758,7 +29057,8 @@
             ? '<option value=""' + (v === '' ? ' selected' : '') + '>' + escapeHtml(spec.blankLabel || '(blank)') + '</option>'
             : '<option value="" disabled' + (v === '' ? ' selected' : '') + '>(empty)</option>'];
           let matched = false;
-          for (const o of spec.options) {
+          const long = longChoices[col];
+          for (const o of (long ? (long.has(v) ? [long.get(v)] : []) : spec.options)) {
             const sel = (o.value === v);
             if (sel) matched = true;
             optHtml.push(`<option value="${escapeHtml(o.value)}"${sel ? ' selected' : ''}${o.title ? ' title="' + escapeHtml(o.title) + '"' : ''}>${escapeHtml(o.label || o.value)}</option>`);
@@ -28768,7 +29068,7 @@
             optHtml.push(`<option value="${escapeHtml(v)}" selected>${escapeHtml(ul || (v + ' ' + (spec.unknownSuffix || '(current)')))}</option>`);
           }
           optHtml.push('<option value="__PIM_CUSTOM__">Custom value...</option>');
-          html.push(`<td class="${tdCls}" data-col="${escapeHtml(col)}" ${tdTitle}><select class="cell-select" data-col="${escapeHtml(col)}">${optHtml.join('')}</select></td>`);
+          html.push(`<td class="${tdCls}" data-col="${escapeHtml(col)}" ${tdTitle}><select class="cell-select" data-col="${escapeHtml(col)}"${long ? ' data-long="1"' : ''}>${optHtml.join('')}</select></td>`);
         } else {
           html.push(`<td class="${tdCls}" contenteditable="${deleted ? 'false' : 'true'}" data-col="${escapeHtml(col)}" ${tdTitle}>${escapeHtml(v)}</td>`);
         }
@@ -28792,6 +29092,11 @@
       html.push('</tbody></table>');
     }
     main.innerHTML = html.join('');
+    main.__longChoices = longChoices;
+    if (!main.__longBound) {   // once for the table; before the list opens, by mouse or by keyboard
+      main.__longBound = true;
+      ['pointerdown', 'mousedown', 'focusin'].forEach(e => main.addEventListener(e, ev => pimFillLongChoices(main, ev.target), true));
+    }
     pimGridRetireBannerBind();
     pimS2AfterRender(base, p);   // lane states2 (100.132): the states of the groups / accounts, read when old
     // PIM 100.117: read the switch when this list has groups waiting to be deleted; only the note above the table is
@@ -28924,15 +29229,16 @@
           // alone leaves rows addressing a group that no longer exists -- which the engine can only
           // report as unresolvable, one run later, far from the click that caused it.
           if (!(await confirmGroupDeleteWithDependents(base, idx))) return;
+          if ((await pimS2OfferAdminMemberships(base, [idx])) < 0) return;   // an administrator's access lines go along; said no = nothing is staged
           p.deletes.add(idx);
-          await pimS2OfferAdminMemberships(base, [idx]);   // lane states2 (100.132): an admin row's memberships, asked once
+          pimStopManagingMark(base, p.rows[idx]);
           // Per spec: per-row delete also clears that row from selection
           // (deleted rows can't be selected).
           if (p.selection) p.selection.delete(idx);
           // REQ-REV-DOWN-1: a replicated row also asks whether the managed tenants should lose it.
           await maybeAskWithdrawDownlink(base, p.rows[idx], pimRowKeyForIntent(base, p.rows[idx]) || ('row ' + (idx + 1)));
         }
-        else if (b.dataset.act === 'undelete') p.deletes.delete(idx);
+        else if (b.dataset.act === 'undelete') { p.deletes.delete(idx); pimStopManagingForgetRow(base, p.rows[idx]); }
         else if (b.dataset.act === 'clone') {
           // Insert a copy of the row right above the cloned row so it's easy to spot.
           const copy = { ...p.rows[idx] };
@@ -29137,7 +29443,7 @@
           ? (changed + ' row(s) set to "' + label + '"' +
              (widened ? ' -- ' + widened + ' now REACH your managed tenants' : '') +
              (narrowed ? ' -- ' + narrowed + ' no longer published (tenants keep what they have and report it)' : '') +
-             (noRing ? ' -- ⚠ ' + noRing + ' of them have NO RING and would reach nobody: set "Move to ring" as well' : '') +
+             (noRing ? ' -- ⚠ ' + noRing + ' of them have NO RING and will not be saved: set "Move to ring" as well' : '') +
              '. Review under Pending changes.')
           : '';
         if (changed > 0) markBadges();
@@ -29221,13 +29527,13 @@
           return;
         }
         const msg = `<p>Take <b>${go.length}</b> row(s) out of <b>${escapeHtml(entityLabel(base))}</b>?</p>` + blockHtml +
-          `<p><b>Nothing is deleted and nobody loses access.</b> The live group and the access it grants stay exactly as they are — PIM simply stops managing them.</p>` +
+          `<p><b>Nothing is deleted and nobody loses access.</b> The access stays at Microsoft exactly as it is; PIM Manager no longer manages it, and no later run takes it away.</p>` +
           `<p style="color:#57606a">Which word do you want?</p>${pimVerbsTableHtml()}` +
           `<p style="color:#57606a">Nothing happens until you <b>Commit</b> under <b>Pending changes</b>.</p>`;
         const ok = await showConfirm('Take these rows out of PIM', msg, true);
         if (!ok) return;
-        for (const i of go) p.deletes.add(i);
-        await pimS2OfferAdminMemberships(base, go);   // lane states2 (100.132): the admins' memberships, asked once
+        if ((await pimS2OfferAdminMemberships(base, go)) < 0) return;   // the administrators' access lines go along; said no = nothing is staged
+        for (const i of go) { p.deletes.add(i); pimStopManagingMark(base, p.rows[i]); }
         p.selection.clear();
         markBadges();
         renderGrid(base);
@@ -29261,7 +29567,7 @@
         if (!go) return false;
       }
       const fresh = await loadCsv(base, true);
-      delete pendingChanges[base];
+      delete pendingChanges[base]; pimStopManagingForget(base);
       ensurePending(base, fresh.header, fresh.rows);
       markBadges();
       if (currentGridBase === base) renderGrid(base);
@@ -29554,6 +29860,21 @@
   // 2.4.462: the order entities are written in. DEFINITIONS first: an assignment names a group a definition declares, and the
   // entities are separate writes -- written the other way round, a definition the server then refused left assignments stored
   // that point at nothing (internal 2026-09-29: two assignment entities saved, the department definition refused).
+  // STOP-MANAGING-1: an administrator that is no longer managed took its access lines along in the save of the accounts. They leave
+  // this page's own pending set too, on the rows as they are stored now; every other edit of that list stays.
+  async function pimDropLetGoLines(r) {
+    for (const g of asList(r && r.letGo)) {
+      const p = pendingChanges[g.base];
+      const fresh = await loadCsv(g.base, true);
+      if (!p) continue;
+      const mine = pendingFinalRows(g.base);
+      if (!mine) { delete pendingChanges[g.base]; delete SAVE_DIFFS[g.base]; continue; }   // nothing else is staged there
+      const gone = new Set(asList(g.keys).map(k => String(k).trim().toLowerCase()));
+      const stays = x => !gone.has(pendingRowKey(g.base, x));
+      rebasePendingEntry(g.base, { header: p.header, baseline: (p.baseline || []).filter(stays), rows: mine.filter(stays), deletes: [] }, fresh);
+      if (!isDirty(g.base)) { delete pendingChanges[g.base]; delete SAVE_DIFFS[g.base]; }
+    }
+  }
   function commitOrder(bases) {
     const rank = (b) => /^(PIM|Account)-Definitions-/.test(b) ? 0 : (/^PIM-Assignments-/.test(b) ? 2 : 1);
     return bases.map((b, i) => ({ b, i })).sort((x, y) => (rank(x.b) - rank(y.b)) || (x.i - y.i)).map(x => x.b);
@@ -29708,6 +30029,8 @@
         }
         if (r && r.offboardHeld) heldAll.push({ base: base, body: r });
         if (r && r.commitId) commitWatchIds.push(r.commitId);
+        pimStopManagingForget(base);
+        await pimDropLetGoLines(r);   // STOP-MANAGING-1: these lines went in the same save; they are not saved a second time
         wrote.push(Object.assign(commitWriteSummary(base, r), { lines: _lines, late: !!(r && r.confirmedAfterTimeout) }));
         delete SAVE_DIFFS[base];
         // Refresh local cache + reset pending.
@@ -29765,7 +30088,7 @@
       return '<li><b>' + escapeHtml(w.base) + '</b> &mdash; ' + w.adds + ' added, ' + w.removes + ' removed, ' +
              w.modifies + ' changed (' + w.rowCount + ' rows now)' +
              (w.late ? ' <span style="color:#57606a">(saved -- confirmed with the server after it took longer than the page waits)</span>' : '') +
-             commitChangeListHtml(w.lines, 10) + '</li>';
+             commitChangeListHtml(w.lines, 10) + pimMailNoteHtml(w) + '</li>';
     }).join('');
     let summaryHtml = '<b>Committed ' + totalChanges + ' configuration change' + (totalChanges === 1 ? '' : 's') +
       '</b> to the desired state across ' + wrote.length + ' entit' + (wrote.length === 1 ? 'y' : 'ies') + '.' +
@@ -29880,6 +30203,7 @@
     const el = commitWatchBox();
     const tot = { total: 0 };
     (commits || []).forEach(c => (c.keys || []).forEach(k => { tot[k.state] = (tot[k.state] || 0) + 1; tot.total++; }));
+    (commits || []).forEach(c => { if (c.moreKeys) { const s = c.done ? 'live' : 'saved'; tot[s] = (tot[s] || 0) + c.moreKeys; tot.total += c.moreKeys; } });
     const done = (tot.live || 0) + (tot.stored || 0) + (tot.superseded || 0);
     const busy = (tot.saved || 0) + (tot.applied || 0) + (tot.waiting || 0);
     const head = !commits ? 'Commit watcher' :
@@ -29900,7 +30224,7 @@
           (k.reason && k.state !== 'live' && k.state !== 'stored' ? '<div style="color:#57606a;font-size:11px;">' + escapeHtml(k.reason) + '</div>' : '') + '</div>').join('');
         const liveN = (c.keys || []).filter(k => k.state === 'live' || k.state === 'stored' || k.state === 'superseded').length;
         return '<div style="margin-top:8px;"><b>' + escapeHtml(c.entity) + '</b> <span style="color:#57606a;">' + liveN + ' of ' + (c.keys || []).length + ' live' +
-          (c.moreKeys ? ' (+' + c.moreKeys + ' more not tracked)' : '') + '</span>' + rows + '</div>';
+          (c.moreKeys ? ' (+' + c.moreKeys + ' more, ' + (c.done ? 'live' : 'live when a whole run finds nothing left to do') + ')' : '') + '</span>' + rows + '</div>';
       }).join('');
     }
     el.innerHTML = '<div style="padding:10px 12px;">' +
@@ -29935,6 +30259,25 @@
   const TRUST_ROWSRC_KEY = 'pim.trustRowSources.v1';
   function trustRowSourceMap() { try { const v = JSON.parse(localStorage.getItem(TRUST_ROWSRC_KEY) || '{}'); return (v && typeof v === 'object') ? v : {}; } catch (_) { return {}; } }
   function trustRowSource(base, changeKey) { const m = trustRowSourceMap(); return (m[base] && m[base][changeKey]) ? String(m[base][changeKey]) : ''; }
+  // STOP-MANAGING-1: the lines taken out by a button that promises that nobody loses access ("Stop managing"). Kept per row like the
+  // source above, sent with the staged change, and with the commit: the server then lets the line go and asks for no removal.
+  // A line that is no longer taken out, or whose access is removed after all (pimStopManagingForget), loses the mark.
+  const STOP_MANAGING_KEY = 'pim.stopManaging.v1';
+  function pimStopManagingMap() { try { const v = JSON.parse(localStorage.getItem(STOP_MANAGING_KEY) || '{}'); return (v && typeof v === 'object') ? v : {}; } catch (_) { return {}; } }
+  function pimStopManagingSave(m) { try { localStorage.setItem(STOP_MANAGING_KEY, JSON.stringify(m)); } catch (_) { } }
+  function pimStopManagingHas(base, key) { const m = pimStopManagingMap(); return !!(m[base] && m[base][String(key || '').toLowerCase()]); }
+  function pimStopManagingMark(base, row) {
+    if (!/^PIM-Assignments-/.test(base) || String((row && row.Action) || '').trim().toLowerCase() === 'remove') return;
+    const k = pendingRowKey(base, row); if (!k) return;
+    const m = pimStopManagingMap(); m[base] = m[base] || {}; m[base][k] = 1; pimStopManagingSave(m);
+  }
+  function pimStopManagingForget(base, isIt) {
+    const m = pimStopManagingMap(); if (!m[base]) return;
+    for (const k of Object.keys(m[base])) if (!isIt || isIt(k)) delete m[base][k];
+    pimStopManagingSave(m);
+  }
+  function pimStopManagingForgetRow(base, row) { const k = pendingRowKey(base, row); if (k) pimStopManagingForget(base, x => x === k); }
+  function pimStopManagingForgetAll() { for (const b of Object.keys(pimStopManagingMap())) pimStopManagingForget(b); }
   function trustSourceAdd(base, key, row) {
     try { if (!key) return; const m = trustSourceMap(); const l = Array.isArray(m[base]) ? m[base] : []; if (l.indexOf(key) < 0) l.push(key); m[base] = l; localStorage.setItem(TRUST_SOURCES_KEY, JSON.stringify(m)); } catch (_) { }
     try {
@@ -29949,6 +30292,7 @@
   function commitPutBody(base, finalRows) {
     const b = { rows: finalRows };
     const srcK = trustSourcesOf(base); if (srcK.length) b.sourceKeys = srcK;
+    const goK = pendingDelta(base).filter(c => c.op === 'remove' && c.stopManaging).map(c => c.key); if (goK.length) b.stopManaging = goK;   // STOP-MANAGING-1
     if (pendingChanges[base] && pendingChanges[base].baseRowsHash) b.baseRowsHash = pendingChanges[base].baseRowsHash;
     // CONFIG-1.2 / §96.2: a staged undo labels this base's commit with the commit it reverses (journal UndoOf, Source undo).
     if (pendingChanges[base] && PENDING_UNDO_OF[base]) b.undoOf = PENDING_UNDO_OF[base];
@@ -29986,8 +30330,8 @@
       return '<div class="ga-guard" data-key="' + escapeHtml(g.key || '') + '" data-guard="' + escapeHtml(g.guardId || '') + '" style="border:1px solid #d0d7de;border-radius:8px;padding:10px 12px;margin:0 0 10px;">' +
         '<div class="ga-title" style="font-weight:700;">' + escapeHtml(g.title || g.guardId || '') + '</div>' +
         '<div class="ga-text" style="margin:4px 0;">' + escapeHtml(g.text || '') + '</div>' +
-        '<div class="ga-numbers" style="color:#57606a;font-size:12.5px;">In this list: <b class="ga-count">' + n + '</b> &middot; limit: <b class="ga-limit">' + (Number(g.limit) || 0) + '</b></div>' +
-        '<details class="ga-items"' + (n <= 30 ? ' open' : '') + '><summary style="cursor:pointer;font-size:12.5px;">What would be removed (' + n + ')</summary>' +
+        (g.rule === 'restore-names' ? '' : '<div class="ga-numbers" style="color:#57606a;font-size:12.5px;">In this list: <b class="ga-count">' + n + '</b> &middot; limit: <b class="ga-limit">' + (Number(g.limit) || 0) + '</b></div>') +
+        '<details class="ga-items"' + (n <= 30 ? ' open' : '') + '><summary style="cursor:pointer;font-size:12.5px;">' + (g.rule === 'restore-names' ? 'What would change (' : 'What would be removed (') + n + ')</summary>' +
         '<ul style="margin:4px 0 4px 18px;padding:0;font-size:12px;max-height:240px;overflow:auto;">' + rows + '</ul>' +
         (g.allShown === false ? '<div class="ga-cut" style="color:#cf222e;font-size:12px;">Only the first ' + (Number(g.labelsShown) || labels.length) + ' of ' + n + ' are listed here.</div>' : '') +
         '</details></div>';
@@ -30182,7 +30526,7 @@
   // What one entity's commit PUT wrote (the per-entity line of the "committed" summary).
   function commitWriteSummary(base, r) {
     return { base: base, adds: Number((r && r.adds) || 0), removes: Number((r && r.removes) || 0),
-             modifies: Number((r && r.modifies) || 0), rowCount: Number((r && r.rowCount) || 0) };
+             modifies: Number((r && r.modifies) || 0), rowCount: Number((r && r.rowCount) || 0), mailNote: String((r && r.mailNote) || '') };
   }
 
   function showOffboardHeldRefusal(status, base, e, wrote) {
@@ -30386,6 +30730,7 @@
       return;
     }
     for (const b of Object.keys(pendingChanges)) delete pendingChanges[b];
+    pimStopManagingForgetAll();
     try { for (const b of Object.keys(PENDING_UNDO_OF)) delete PENDING_UNDO_OF[b]; } catch (_) { }   // CONFIG-1.2
     markBadges();
     renderSaveTab();
@@ -30415,6 +30760,7 @@
     try {
       const r = await api('POST', '/api/pending-discard-all', { reason: String(why).trim(), expectCount: sm.total });
       for (const b of Object.keys(pendingChanges)) delete pendingChanges[b];
+      pimStopManagingForgetAll();
       try { for (const b of Object.keys(PENDING_UNDO_OF)) delete PENDING_UNDO_OF[b]; } catch (_) { }
       try { persistPendingDraft(); } catch (_) { }
       await sharedPull();
@@ -30526,7 +30872,7 @@
         try {
           // PIM 100.119: a restore that takes many rows out (or empties the table) is approved in the guard box.
           const res = await pimWithGuardApproval(base, 'restored', approval => api('POST', '/api/backups/restore', approval ? { base: base, id: id, guardApproval: approval } : { base: base, id: id }));
-          status.textContent = 'Rolled back ' + base + ' to ' + id + ' (' + (res.rowCount || 0) + ' row(s)).'; status.className = 'ok';
+          status.textContent = 'Rolled back ' + base + ' to ' + id + ' (' + (res.rowCount || 0) + ' row(s)).' + (res.mailNote ? ' ' + res.mailNote : ''); status.className = 'ok';
           await loadCsv(base, true);
           if (pendingChanges[base]) delete pendingChanges[base];
           markBadges();
@@ -30628,10 +30974,18 @@
     }, (typeof delayMs === 'number' && delayMs > 0) ? delayMs : 400);
   }
 
-  async function runPreflight(opts) {
-    if (!isServer) return null;
-    if (VAL_STATE.inFlight) return VAL_STATE.report;
+  // Asked again while a check is under way: that one may have read the lines before the last change, so one more follows, for all who asked.
+  function runPreflight(opts) {
+    if (!isServer) return Promise.resolve(null);
+    if (!VAL_STATE.inFlight) return (VAL_STATE.running = runPreflightNow(opts));
+    if (!VAL_STATE.follows) VAL_STATE.follows = VAL_STATE.running.catch(() => null).then(() => { VAL_STATE.follows = null; return runPreflight(opts); });
+    return VAL_STATE.follows;
+  }
+  async function runPreflightNow(opts) {
     VAL_STATE.inFlight = true;
+    VAL_STATE.last = VAL_STATE.report || VAL_STATE.last || null;   // PAGE-NEVER-WAITS-1: shown with its time while the lines are being checked
+    if (document.getElementById('validateTab').classList.contains('active')) renderValidateTab();
+    if (document.getElementById('saveTab').classList.contains('active')) renderSaveValBanner();
     try {
       // BUG-106: validate the state the COMMIT WOULD PRODUCE, not the one it replaces.
       // Sending the pending rows is what breaks the deadlock -- the errors that block Save
@@ -30650,8 +31004,8 @@
         }
       } catch (_) { /* never let the overlay break validation itself */ }
       const r = Object.keys(pending).length
-        ? await api('POST', '/api/preflight', { pending })
-        : await api('GET', '/api/preflight');
+        ? await api('POST', '/api/preflight', { pending }, { timeoutMs: 1200000 })
+        : await api('GET', '/api/preflight', undefined, { timeoutMs: 1200000 });
       VAL_STATE.report = r;
       VAL_STATE.rowRefs = refs;
     } catch (e) {
@@ -30686,12 +31040,17 @@
   }
 
   function renderValidateTab() {
-    const r = VAL_STATE.report;
+    // PAGE-NEVER-WAITS-1: while the lines are being checked the old findings are not listed (their fix buttons could meet another line),
+    // only their number and time; and the page never says that all is well before it is known.
+    const r = VAL_STATE.inFlight ? null : VAL_STATE.report;
     const results = document.getElementById('valResults');
     const ranAt = document.getElementById('valRanAt');
     const cacheStatus = document.getElementById('valCacheStatus');
     if (!r) {
-      results.innerHTML = '<div class="v-empty">' + (VAL_STATE.inFlight ? 'Validating...' : 'No report yet. Click <b>Re-run</b>.') + '</div>';
+      const l = VAL_STATE.last, ls = l && l.summary;
+      results.innerHTML = '<div class="v-empty">' + (VAL_STATE.inFlight ? 'The lines are being checked. ' + (ls
+        ? 'Last known result, from ' + escapeHtml(l.ranAt) + ': ' + ls.errors + ' error(s), ' + ls.warnings + ' warning(s).' : 'There is no earlier result on this page.') + ' You can go on working meanwhile.'
+        : 'No report yet. Click <b>Re-run</b>.') + '</div>';
       ['valChipAllN','valChipErrN','valChipWarnN','valChipInfoN','valChipAckN','valCountErr','valCountWarn','valCountInfo'].forEach(id => {
         const el = document.getElementById(id); if (el) el.textContent = '0';
       });
@@ -30820,6 +31179,7 @@
       'PIM-STALE-002':  'The message says exactly what was checked and when: an AU definition with no display name (error), an AU that does not exist yet and will be created on the next engine run (info), or a cache too old to judge (info — refresh the tenant cache).',
       'PIM-AZ-PLACEHOLDER-001': 'The scope is a template placeholder (all-zeros or not a GUID) and can never be applied. Replace it with a real subscription / management group, or remove the row — Jobs › Engine logs & errors offers "Remove this row" when the engine has already failed on it.',
       'PIM-STALE-003':  'A long-unused grant may still be legitimate. Review it, then remove the assignment if it is genuinely dead.',
+      'PIM-STATUS-002': 'PIM Manager does not know this word, so the account stays as it is. Whether this person should be off or on is your decision: choose Disabled or Enabled.',
       'PIM-STATUS-001': 'The MSP variant requires a CISO-issued StatusChangeCode. Obtain the code and enter it — it cannot be generated here.',
       'PIM-TIER-001':   'This is a privilege-escalation path and the resolution is a security decision: lower the admin’s reach, or raise their tier deliberately.',
       'PIM-TIER-002':   'Tier-mixing is allowed, just noisy in audits. Align the tiers if you want it clean, or acknowledge the finding.',
@@ -31307,7 +31667,8 @@
   //   REMOVE        -> Action=Remove. The core's TARGETED removal (GetRemoveRows / -RemoveRows in
   //                    PIM-EngineCore) removes exactly that live item, in EVERY mode, then
   //                    Complete-PimRemoveRows deletes the row -- a Remove row is a one-time task.
-  //   REVOKE        -> a ChangeQueue Kind='Action' (PIM-QueueActions.ps1), NEVER written to pim.Rows.
+  //   REVOKE        -> a ChangeQueue Kind='Action' (PIM-QueueActions.ps1). A row that gives this PERSON exactly that right goes
+  //                    when it is done (TAKE-BACK-STAYS-1); the row of a GROUP stays.
   //                    So the delegation row is untouched: if it still says Assign, the next engine
   //                    run re-creates the access. That is the trap this table exists to stop.
   //   DELETE        -> Lifecycle=Retire -> GroupRetirement (order 92) deletes the GROUP OBJECT.
@@ -31315,7 +31676,7 @@
   const PIM_VERBS = [
     { verb: 'Stop managing', where: 'the ✕ on a row, or the button above the list',
       acts: 'the delegation ROW',
-      does: 'the row leaves PIM. The access stays exactly as it is and nobody loses anything — PIM simply stops reconciling it.',
+      does: 'the row leaves PIM. The access stays exactly as it is and nobody loses anything — PIM Manager no longer manages it, and no later run takes it away.',
       use: 'somebody else owns this from now on',
       undo: 'yes — add the row back' },
     { verb: 'Remove', where: 'the ⊖ on a delegation row (sets Action=Remove)',
@@ -31325,9 +31686,9 @@
       undo: 'no — add the delegation again to give it back' },
     { verb: 'Revoke', where: 'Reviews &amp; controls › Delegation overview (All privileged permissions)',
       acts: 'the LIVE assignment in the tenant, now',
-      does: 'takes the access away immediately (queued + audited). It does NOT change the delegation row — so if the row still says Assign, the engine puts the access back on its next run.',
-      use: 'take it away right now; then Remove the row so it stays away',
-      undo: 'no — but it comes back unless the row is Removed too' },
+      does: 'takes the access away immediately (queued + audited). The row that gave a person exactly this role or place in a group goes too, so it stays away. The row of a GROUP stays: while it says Assign, the engine puts what the group has back on its next run.',
+      use: 'take it away right now; for what a group has, also Remove the row',
+      undo: 'no — add the delegation again to give it back' },
     { verb: 'Delete', where: 'the \u{1F5D1} on a group-definition row',
       acts: 'the GROUP object in Entra ID',
       does: 'removes the roles the group holds, empties it, and deletes the group. Refused while any delegation or live assignment still uses it.',
@@ -31386,7 +31747,7 @@
     for (let i = 0; i < p.rows.length && out.length < max; i++) {
       const r = p.rows[i];
       if (!r) continue;
-      if (dels.has && dels.has(i)) { out.push('stop managing (the row leaves PIM, access stays): ' + label(r)); continue; }
+      if (dels.has && dels.has(i)) { out.push(((PIM_DELEGATION_ENTITIES.indexOf(base) < 0 || pimStopManagingHas(base, pendingRowKey(base, r))) ? 'stop managing (the row leaves PIM, access stays): ' : 'REMOVE the access: ') + label(r)); continue; }
       const act = String(r.Action || '').trim().toLowerCase();
       if (act === 'remove') { out.push('REMOVE the access: ' + label(r)); continue; }
       if (String(r.Lifecycle || '').trim().toLowerCase() === 'retire') { out.push('DELETE the group in Entra ID: ' + label(r)); continue; }
@@ -31900,6 +32261,7 @@
       '<p style="color:#57606a;">Nothing is saved yet -- review and commit under <b>Pending changes</b>.</p>';
     const ok = (opts && opts.confirmed === true) ? true : await showConfirm(title, body, true, deleteGroup ? 'Remove delegations and delete' : 'Remove delegations');
     if (!ok) return;
+    for (const x of xrefs) pimStopManagingForget(x.base, k => k.split('|').some(part => tagSet.has(part)));   // here the access DOES go
     for (const x of plan) { const px = pendingChanges[x.base]; for (const i of x.idx) px.deletes.add(i); }
     if (deleteGroup) {
       if (p.header && p.header.indexOf('Lifecycle') < 0) p.header.push('Lifecycle');
@@ -32497,6 +32859,9 @@
     const r = VAL_STATE.report;
     if (!r || !r.summary) { bar.innerHTML = ''; return; }
     const s = r.summary;
+    if (VAL_STATE.inFlight && !(s.errors > 0)) {   // PAGE-NEVER-WAITS-1: "no errors" is not said before it is known
+      bar.innerHTML = '<div style="font-size:11.5px;color:#57606a;margin:2px 0 6px;">The lines are being checked.</div>'; return;
+    }
     if (s.errors > 0 && VAL_STATE.blockOnErrors) {
       bar.innerHTML = '<div class="save-val-banner err">' +
         '<span>&#9888; <b>' + s.errors + '</b> validation error(s) &mdash; Save is blocked.</span>' +
@@ -45257,6 +45622,7 @@
       // §79.13: join the SHARED pending changes (every administrator's), then send up anything this browser held
       // locally from before (a one-time migration of the old per-browser draft), and keep pulling.
       try { await sharedPull(); await sharedFlush(); } catch (_) { }
+      if (PIM_DATA && PIM_DATA.damagedNote) sharedToast(PIM_DATA.damagedNote, true);
       setInterval(() => { sharedPull().catch(() => { }); }, 8000);
       // Auto-run the pre-flight validator once on page load so the
       // Review & Save gate + the Validate badge are populated before
@@ -47915,10 +48281,8 @@
   // ---- an admin row taken out: its memberships (owner 2026-10-13, screenshot of a commit refused with PIM-FK-002) -------
   // Taking an admin row out while PIM-Assignments-Admins rows still name it is refused at commit (PIM-FK-002 -- right, and
   // unchanged). So the page counts those rows when the row is taken out (the row's x, "Take N row(s) out of PIM", the
-  // state's own button) and asks ONCE whether they go too. Yes = they are staged as rows taken out in the same step (rows
-  // only: for an account that is gone nothing happens in the tenant; for one that exists it is the ordinary staged removal,
-  // with every commit check and guard). No = only the admin row is staged, and the commit refuses as before. Nothing is
-  // taken out without the click.
+  // state's own button) and says ONCE that they go too, in the same step and without anybody losing access (STOP-MANAGING-1).
+  // No = nothing is staged. Nothing is taken out without the click.
   async function pimS2AdminMemberships(adminRows) {
     const want = new Set();
     (adminRows || []).forEach(r => {
@@ -47941,7 +48305,8 @@
     });
     return out;
   }
-  // Resolves the number of memberships staged as taken out (0 when there were none or the person said no).
+  // Resolves the number of memberships staged as taken out (0 when there were none, -1 when the person said no).
+  // STOP-MANAGING-1: the lines always leave together with the administrator, and the access stays.
   async function pimS2OfferAdminMemberships(base, idxs) {
     if (base !== 'Account-Definitions-Admins' || !isServer) return 0;
     const p = pendingChanges[base];
@@ -47953,14 +48318,13 @@
     const who = names.length === 1 ? names[0] : (names.length + ' administrators');
     const n = deps.length;
     const html = '<p id="s2MemAsk" data-count="' + n + '"><b>' + escapeHtml(who) + (names.length === 1 ? ' has ' : ' have ') + n + ' membership' + (n === 1 ? '' : 's') +
-      ' in PIM Manager</b> -- take ' + (n === 1 ? 'it' : 'them') + ' out too?</p>' +
+      ' in PIM Manager.</b> ' + (n === 1 ? 'It leaves' : 'They leave') + ' the lists together with the administrator.</p>' +
       '<p>' + deps.slice(0, 8).map(d => escapeHtml(String(d.row.Username || d.row.UserName || '') + ' -> ' + String(d.row.GroupTag || '') + (d.row.AssignmentType ? ' (' + d.row.AssignmentType + ')' : ''))).join('<br>') + (n > 8 ? '<br>...' : '') + '</p>' +
-      '<p style="color:#57606a">Yes = these membership rows are taken out in the same step. For an account that is gone nothing happens in the tenant; ' +
-      'for one that still exists the membership is removed by the next engine run, under the normal commit checks. No = only the administrator row is ' +
-      'taken out, and the commit refuses it while a membership still names it. Nothing happens until you <b>Commit</b> under <b>Pending changes</b>.</p>';
-    const yes = await showConfirm('Take the memberships out too?', html, true, 'Yes, take ' + (n === 1 ? 'it' : 'them') + ' out too');
-    if (!yes) return 0;
-    deps.forEach(d => { const pd = pendingChanges[d.base]; if (pd) { pd.deletes.add(d.idx); if (pd.selection) pd.selection.delete(d.idx); } });
+      '<p><b>Nobody loses access.</b> The account and this access stay at Microsoft exactly as they are; PIM Manager no longer manages them, and no later run takes them away.</p>' +
+      '<p style="color:#57606a">To take the access away as well, cancel and use <b>Disable &amp; remove delegations</b>. Nothing happens until you <b>Commit</b> under <b>Pending changes</b>.</p>';
+    const yes = await showConfirm('Stop managing', html, true, 'Stop managing');
+    if (!yes) return -1;
+    deps.forEach(d => { const pd = pendingChanges[d.base]; if (pd) { pd.deletes.add(d.idx); pimStopManagingMark(d.base, pd.rows[d.idx]); if (pd.selection) pd.selection.delete(d.idx); } });
     try { markBadges(); } catch (_) { }
     return n;
   }
@@ -47979,7 +48343,7 @@
         const p = pendingChanges[base];
         if (!p || isNaN(idx) || p.deletes.has(idx)) return;
         const n = await pimS2OfferAdminMemberships(base, [idx]);
-        if (!n) return;               // said no: nothing is staged from this button
+        if (n < 0) return;            // said no: nothing is staged from this button
         p.deletes.add(idx);
         if (p.selection) p.selection.delete(idx);
         try { markBadges(); } catch (_) { }

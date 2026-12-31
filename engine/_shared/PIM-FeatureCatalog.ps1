@@ -275,7 +275,7 @@ function Resolve-PimFeatureGate {
     $raw = $Raw
     if ($raw -is [string]) {
         $s = "$raw".Trim()
-        if ($s) { try { $raw = $s | ConvertFrom-Json } catch { $raw = $null; $warnings.Add('FeatureGates store value is not valid JSON; using defaults.') } }
+        if ($s) { try { $raw = $s | ConvertFrom-Json } catch { $raw = $null; $ReadFailed = $true; $warnings.Add('FeatureGates store value is not valid JSON; using defaults.') } }
         else { $raw = $null }
     }
     # Overrides may be nested under a 'gates' key (the shape we persist) or a flat
@@ -403,6 +403,9 @@ function Get-PimFeatureStoreValue {
 function Get-PimFeatureGateState {
     # The resolved gate map (defaults + persisted overrides). Cheap to call; reads
     # the store each time so a toggle takes effect on the next engine/job run.
+    # PAGE-NEVER-WAITS-1: inside ONE answer of the Manager (a GET, see Get-PimAdminMailAlertRecipients) it is read once.
+    $held = $global:PIM_OneAnswerReads
+    if ($held -is [hashtable] -and $held.ContainsKey('featureGates')) { return $held['featureGates'] }
     $raw = $null; $readFailed = $false
     # IMP-03: the reader below already reports a chain that failed outright; this
     # catch is the belt-and-braces one (it must never throw into a gate check).
@@ -414,7 +417,11 @@ function Get-PimFeatureGateState {
                 -Consequence 'gate map resolved from DEFAULTS -- advanced features stay off regardless of what is persisted'
         }
     }
-    return (Resolve-PimFeatureGate -Raw $raw -ReadFailed:$readFailed)
+    $state = Resolve-PimFeatureGate -Raw $raw -ReadFailed:$readFailed
+    # SETTINGS-UNREAD-GIVES-NOTHING-1: a stored text that cannot be used is a failed read too (counted: Get-PimSecondApproverState)
+    if ($state.readFailed -and -not $readFailed) { $global:PIM_FeatureStoreReadFailures = 1 + [int]$global:PIM_FeatureStoreReadFailures }
+    if ($held -is [hashtable] -and -not $state.readFailed) { $held['featureGates'] = $state }
+    return $state
 }
 
 # ---------------------------------------------------------------------------

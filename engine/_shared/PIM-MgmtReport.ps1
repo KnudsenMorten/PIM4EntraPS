@@ -305,6 +305,7 @@ function Get-PimMgmtReportDefaultReaders {
             $p = $null
             if (Get-Command Get-PimEngineOperationalPolicy -ErrorAction SilentlyContinue) { $p = Get-PimEngineOperationalPolicy }
             else { throw 'the operational policy library is not loaded in this process' }
+            if ("$(Get-PimMgmtReportField $p 'unread')") { throw "$(Get-PimMgmtReportField $p 'unread')" }
             $v = Get-PimMgmtReportField $p 'value'; if ($null -eq $v) { $v = $p }
             $m = Get-PimMgmtReportField $v 'mfaOnActivation'
             if ($null -eq $m) { throw 'the operational policy carries no MFA setting' }

@@ -54,6 +54,9 @@ param(
     [string]$CertThumbprint = '',
     [scriptblock]$SmokeCommand = $null      # test seam: param($SmokeArgs) -> exit code
 )
+# NEW-TESTS-ONLY-1 (owner: no old test runs, in any run; Invardia 2026-12-29): without a check of the caller this script would start an old test file, so it stops here, before anything is read or rolled.
+# The put-back of our own installation gives its own check (-SmokeCommand) and works as before.
+if (-not $SmokeCommand) { Write-Host 'REFUSED: Invoke-PimPostRollSmoke.ps1 would start an old test of PIM Manager, and those do not run any more (NEW-TESTS-ONLY-1). Give -SmokeCommand. Nothing was started.' -ForegroundColor Red; exit 2 }
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 if ($EnvironmentsFile) {

@@ -52,7 +52,7 @@ function Invoke-PimPendingCheckJob {
     if (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null } }
     if (-not $cs) { throw '[pending-check] no SQL store -- the shared pending changes and the queue cannot be read' }
     $doc = $null
-    if (Get-Command Read-PimSharedPendingStore -ErrorAction SilentlyContinue) { $doc = (Read-PimSharedPendingStore -ConnectionString $cs).doc }
+    if (Get-Command Read-PimSharedPendingStore -ErrorAction SilentlyContinue) { $spSt = Read-PimSharedPendingStore -ConnectionString $cs; if ($spSt.unreadable) { throw "[pending-check] $(Get-PimSharedPendingUnreadableText)" }; $doc = $spSt.doc }
     $queue = @()
     if (Get-Command Get-PimSqlQueue -ErrorAction SilentlyContinue) { try { $queue = @(Get-PimSqlQueue -ConnectionString $cs -Status 'pending') } catch { $queue = @() } }
     $f = @(Get-PimPendingCheckFindings -Doc $doc -Queue $queue -NowUtc $NowUtc -MinAgeHours $MinAgeHours)

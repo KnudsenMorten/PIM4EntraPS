@@ -8,17 +8,21 @@
 
   What is NEVER copied (tenant-specific or security-relevant): who may use the Manager (ManagerAccess), approvers,
   break-glass accounts, the licence / edition, the deployment scenario and rings, the MSP link, secrets. Inside Naming,
-  the admin account DOMAIN (AdminAccountUpnSuffix) is this tenant's verified domain, so an import keeps the target's.
+  the admin account DOMAIN (AdminAccountUpnSuffix) is this tenant's verified domain, so an import keeps the target's. Inside
+  Alerting, the people and the channel that receive the alerts are the target's own too. An address that lets anybody write
+  into a channel is never in the file, whatever the setting is called (ADDRESS-IS-A-KEY-1): the file names it in 'withheld', an
+  import keeps the target's own, and says when there is none and it has to be filled in.
 
   PURE except for the -Reader scriptblock ({ param($Name) <stored value or $null> }). PS 5.1-safe.
 #>
 Set-StrictMode -Off
+if (-not (Get-Command Test-PimConfigBackupWriteAddress -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-ConfigBackup.ps1') }
 
 $script:PimSettingsTransferFormat = 'pim4entraps-settings'
 $script:PimSettingsTransferSections = [ordered]@{
     naming          = @{ label = 'Naming conventions, admin prefixes and environment suffixes'; names = @('NamingConventions') }
     filters         = @{ label = 'Filters';                                                       names = @('Filters') }
-    alerting        = @{ label = 'Alerting (recipients and events)';                              names = @('Alerting') }
+    alerting        = @{ label = 'Alerting (which events; who receives them stays as it is)';     names = @('Alerting') }
     email           = @{ label = 'Email controls';                                                names = @('EmailControls') }
     features        = @{ label = 'Features (feature customization and Manager tabs)';             names = @('FeatureGates', 'FeatureFlags') }
     policyTemplates = @{ label = 'Policy templates and their defaults';                           names = @('PolicyTemplates', 'PolicyTemplateDefaults') }
@@ -28,7 +32,14 @@ $script:PimSettingsTransferSections = [ordered]@{
     templatePacks   = @{ label = 'Permission template packs (active / disabled)';                 names = @('TemplateState') }
 }
 # Keys inside a copied setting that belong to the TARGET tenant and are kept on import.
-$script:PimSettingsTransferLocalKeys = @{ NamingConventions = @('AdminAccountUpnSuffix', 'DirectGroupDimension') }
+$script:PimSettingsTransferLocalKeys = @{
+    NamingConventions = @('AdminAccountUpnSuffix', 'DirectGroupDimension')
+    Alerting          = @('recipients', 'digestRecipients', 'tierReportRecipients', 'webhookUrl', 'webhookKind')   # IMPORT-COMPANY-1: who receives mail here stays as it is
+}
+
+# The same keys are not in the exported file, but for these settings it is this list (who receives the alerts is in the file, to read; an import does
+# not take it over).
+$script:PimSettingsTransferNotInFile = @{ Alerting = @('webhookUrl') }
 
 function Get-PimSettingsTransferCatalog {
     @($script:PimSettingsTransferSections.Keys | ForEach-Object {
@@ -58,24 +69,50 @@ function Remove-PimSettingsTransferLocalKeys {
     return [pscustomobject]$o
 }
 
+function Get-PimSettingsFileValue {
+    # PURE. The value as it goes into the file: without the keys that never do, and without an address that is itself a key (its place goes to -Withheld).
+    param([string]$Name, [AllowNull()][object]$Value, [string]$Path = '', [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Withheld)
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $never = @(if ($script:PimSettingsTransferNotInFile.ContainsKey($Name)) { $script:PimSettingsTransferNotInFile[$Name] } else { $script:PimSettingsTransferLocalKeys[$Name] })
+        $o = [ordered]@{}
+        foreach ($p in $Value.PSObject.Properties) {
+            if (-not $Path -and $p.Name -in $never) { continue }
+            $at = if ($Path) { "$Path.$($p.Name)" } else { $p.Name }
+            if (Test-PimConfigBackupWriteAddress -Value $p.Value) { $Withheld.Add("${Name}:$at"); continue }
+            $o[$p.Name] = Get-PimSettingsFileValue -Name $Name -Value $p.Value -Path $at -Withheld $Withheld
+        }
+        return [pscustomobject]$o
+    }
+    if ($Value -is [array]) {
+        $l = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt $Value.Count; $i++) {
+            if (Test-PimConfigBackupWriteAddress -Value $Value[$i]) { $Withheld.Add("${Name}:$Path[$i]"); continue }
+            $l.Add((Get-PimSettingsFileValue -Name $Name -Value $Value[$i] -Path "$Path[$i]" -Withheld $Withheld))
+        }
+        return , $l.ToArray()
+    }
+    return $Value
+}
+
 function New-PimSettingsExport {
     # The export document for the given sections (all when none). Unknown section ids are reported, never guessed.
     param([string[]]$Sections, [Parameter(Mandatory)][scriptblock]$Reader, [string]$ProductVersion = '', [string]$Source = '')
     $want = @($Sections | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
     if (-not $want.Count) { $want = @($script:PimSettingsTransferSections.Keys) }
     $unknown = @($want | Where-Object { -not $script:PimSettingsTransferSections.Contains($_) })
-    $out = [ordered]@{}
+    $out = [ordered]@{}; $withheld = New-Object System.Collections.Generic.List[string]
     foreach ($sec in @($want | Where-Object { $script:PimSettingsTransferSections.Contains($_) })) {
         $vals = [ordered]@{}
         foreach ($n in $script:PimSettingsTransferSections[$sec].names) {
             $v = ConvertTo-PimSettingsTransferValue -Value (& $Reader $n)
-            if ($null -ne $v) { $vals[$n] = Remove-PimSettingsTransferLocalKeys -Name $n -Value $v }
+            if (Test-PimConfigBackupWriteAddress -Value $v) { $withheld.Add("${n}:"); continue }
+            if ($null -ne $v) { $vals[$n] = Get-PimSettingsFileValue -Name $n -Value $v -Withheld $withheld }
         }
         $out[$sec] = $vals
     }
     [pscustomobject]@{
         format = $script:PimSettingsTransferFormat; formatVersion = 1; productVersion = "$ProductVersion"; source = "$Source"
-        exportedUtc = [datetime]::UtcNow.ToString('o'); sections = [pscustomobject]$out; unknownSections = $unknown
+        exportedUtc = [datetime]::UtcNow.ToString('o'); sections = [pscustomobject]$out; unknownSections = $unknown; withheld = $withheld.ToArray()
     }
 }
 
@@ -96,8 +133,9 @@ function Get-PimSettingsTransferDiff {
 function Get-PimSettingsImportPlan {
     <#
       What an import would write. Returns @{ ok; error; source; exportedUtc; items = @({ section; label; name; state; changedKeys;
-      current; incoming; value }) } where state = 'new' | 'changed' | 'same', and value = what WOULD be stored (the incoming
-      value with the target's local keys put back). A document that is not an export is refused (ok=$false).
+      current; incoming; value; fillIn }) } where state = 'new' | 'changed' | 'same', and value = what WOULD be stored (the incoming
+      value with the target's local keys, and what the file says it withheld, put back). fillIn = the withheld places for which this
+      environment has nothing either: a person fills them in. A document that is not an export is refused (ok=$false).
     #>
     param([AllowNull()][object]$Document, [string[]]$Sections, [Parameter(Mandatory)][scriptblock]$Reader)
     $doc = $Document
@@ -125,10 +163,16 @@ function Get-PimSettingsImportPlan {
                 foreach ($k in $keep) { $cp = $cur.PSObject.Properties[$k]; if ($cp -and $null -ne $cp.Value -and "$($cp.Value)" -ne '') { $o[$k] = $cp.Value } }
                 $val = [pscustomobject]$o
             }
+            $fill = @()
+            $gone = @($doc.withheld | Where-Object { "$_".StartsWith("${name}:", [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$_".Substring($name.Length + 1) } | Where-Object { $_ })
+            if ($gone.Count -and $null -ne $val) {
+                $rr = Get-PimConfigBackupSettingRestoreResult -Backup $val -Current $cur -RedactedPaths $gone
+                $val = $rr.value; $fill = @($rr.notRestored | ForEach-Object { "$($_.path)" })
+            }
             $diff = @(Get-PimSettingsTransferDiff -Current $cur -Incoming $val)
             $state = if ($null -eq $cur) { 'new' } elseif ($diff.Count) { 'changed' } else { 'same' }
             $items.Add([pscustomobject]@{ section = $sec; label = "$($script:PimSettingsTransferSections[$sec].label)"; name = $name; state = $state
-                                          changedKeys = $diff; current = $cur; incoming = $inc; value = $val })
+                                          changedKeys = $diff; current = $cur; incoming = $inc; value = $val; fillIn = $fill })
         }
     }
     [pscustomobject]@{ ok = $true; error = ''; source = "$($doc.source)"; productVersion = "$($doc.productVersion)"; exportedUtc = "$($doc.exportedUtc)"; items = $items.ToArray() }

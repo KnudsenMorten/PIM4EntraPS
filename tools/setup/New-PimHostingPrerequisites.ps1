@@ -412,10 +412,10 @@ if ("$($subObj.tenantId)".Trim() -and "$($subObj.tenantId)".Trim() -ine "$Tenant
 # Graph + ARM callers for the SQL admin group step (_PimSqlAdminGroup.ps1's contract: param($Method, $Path, $Body), throw
 # "<METHOD> <path> -> HTTP <code> : <detail>") -- over the same REST session, never an az context.
 $prereqGraph = { param([string]$Method = 'GET', [string]$Path, [object]$Body)
-    $u = if ($Path -match '^https://') { $Path } else { "https://graph.microsoft.com/beta$Path" }
+    $u = if ($Path -match '^https?://') { Get-PimNextPage -Next $Path -From 'https://graph.microsoft.com' } else { "https://graph.microsoft.com/beta$Path" }
     Invoke-PimSetupRest -Method $Method -Url $u -Body $Body -Resource 'graph' }
 $prereqArm = { param([string]$Method = 'GET', [string]$Path, [object]$Body)
-    $u = if ($Path -match '^https://') { $Path } else { "https://management.azure.com$Path" }
+    $u = if ($Path -match '^https?://') { Get-PimNextPage -Next $Path -From 'https://management.azure.com' } else { "https://management.azure.com$Path" }
     Invoke-PimSetupRest -Method $Method -Url $u -Body $Body -Resource 'arm' }
 # Print a REST failure the way az printed its stderr, and go on (the call sites that ignored az's exit code).
 function Write-PrereqRestNote { param([string]$Text) if ("$Text".Trim()) { Write-Host "    $Text" -ForegroundColor DarkYellow } }

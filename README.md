@@ -44,11 +44,11 @@ PIM Manager gives you **one governed model in your own tenant**:
 
 You need **PowerShell 7** and an account that is **Owner of the Azure subscription** and **Privileged Role
 Administrator** in Entra ID. You sign in in your browser: no app secret, no certificate, no Azure CLI and no PowerShell
-modules. Open a new PowerShell 7 window and run the two lines: line 1 downloads the installer from the public release on
-GitHub, line 2 runs it with your tenant and subscription. There is no key, licence or settings file in the command.
+modules. Open a new PowerShell 7 window and run the two lines: line 1 downloads the installer from Invardia,
+line 2 runs it with your tenant and subscription. There is no key, licence or settings file in the command.
 
 ```powershell
-Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
 .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'
 ```
 

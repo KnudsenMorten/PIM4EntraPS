@@ -92,7 +92,8 @@ function Test-PimWithinConvergenceGrace {
 # ===========================================================================
 # ADMIN-SEEN-1 -- the record of what PIM read about each admin account in Entra (on, off, not found) and when.
 # One entry per account: object id, or 'name:<upn>' for an account Microsoft says is not there -> { upn; state; atUtc; by }.
-# state = on | off | gone. by = 'read' (read from Entra) or 'pim' (PIM switched it, and Microsoft accepted that).
+# state = on | off | gone. by = 'read' (read from Entra), 'pim' (PIM switched it, and Microsoft accepted that) or
+# 'outside' (off, and it was not PIM that did it). An id 'ad:<name>' = an account in the company's own Active Directory.
 # These three functions are PURE. The record is for the Admin accounts page: nothing in the engine may use it for a decision.
 # ===========================================================================
 function ConvertFrom-PimAdminSeenRecord {
@@ -118,7 +119,7 @@ function ConvertTo-PimAdminSeenEntry {
     $at = Get-PimUtcStamp $AtUtc
     if ($null -eq $at -or $at -gt $NowUtc.AddMinutes(10) -or $at -lt $NowUtc.AddDays(-180)) { return }
     if ($s -eq 'gone') { $i = '' } elseif (-not $i) { return }
-    [pscustomobject]@{ id = $i; upn = $u; state = $s; atUtc = $at; by = $(if ($By -eq 'pim') { 'pim' } else { 'read' }) }
+    [pscustomobject]@{ id = $i; upn = $u; state = $s; atUtc = $at; by = $(if ($By -in 'pim', 'outside') { $By } else { 'read' }) }
 }
 
 function Merge-PimAdminSeen {
@@ -136,6 +137,9 @@ function Merge-PimAdminSeen {
     $out = @{}; $byUpn = @{}
     foreach ($x in $order) {
         $e = $x.e; $k = if ($e.id) { $e.id } else { "name:$($e.upn)" }
+        # an account of the company's own directory: what the worker read there says more than what Microsoft has under that name
+        $was = if ($byUpn.ContainsKey($e.upn)) { "$($byUpn[$e.upn])" } else { '' }
+        if ($was -like 'ad:*' -and $k -notlike 'ad:*' -and (Get-PimUtcStamp $out[$was].atUtc) -gt $e.atUtc.AddDays(-2)) { continue }
         if ($byUpn.ContainsKey($e.upn) -and $byUpn[$e.upn] -ne $k) { $out.Remove($byUpn[$e.upn]) }
         if ($out.ContainsKey($k) -and $out[$k].upn -ne $e.upn) { $byUpn.Remove($out[$k].upn) }
         $out[$k] = @{ upn = $e.upn; state = $e.state; atUtc = $e.atUtc.ToString('o'); by = $e.by }
@@ -185,13 +189,57 @@ function Get-PimAdminSeenView {
 #     OffboardDate into it when AutoDisableDate is blank, and then drops OffboardDate. One
 #     idempotent pass migrates a whole store, and afterwards the both-set state cannot arise
 #     from the store at all.
-#   * BOTH SET AND DIFFERENT -> REFUSED, never guessed. A row that says two different things
-#     about when an account gets disabled is a data error, and picking one of them silently is
-#     how an account gets disabled on a date nobody chose. The row is skipped by the sweep and
-#     reported (validator PIM-OFF-002, engine warning), naming the admin and both values.
-#     Both set to the SAME value is not a conflict -- there is nothing to guess.
+#   * BOTH SET AND DIFFERENT -> the EARLIEST counts, and it is said (END-DATES-1, 2026-12-29). Until 3.1.120 such a row was
+#     refused, and the access never ended. It is still named with both values (validator PIM-OFF-002, engine warning, page), so
+#     that somebody clears the wrong one. One of the two that nobody can read: the other one counts.
+#     Both set to the SAME value is not a conflict.
 #
 # Returns @{ value; source ('auto'|'legacy'|'none'); legacy; conflict; reason }.
+if (-not (Get-Command ConvertTo-PimWallUtc -ErrorAction SilentlyContinue) -and $PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-DateExpression.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-DateExpression.ps1') }
+
+function Get-PimCompanyZone {
+    # END-OF-DAY-1. The time zone of the company: the setting the mails use (TimeZone). Not set = the clock of this machine (UTC in Azure), on which
+    # the page shows an end date too. A name this machine does not know is said once, and then its own clock counts.
+    $id = if (Get-Command Get-PimMailTimeZoneId -ErrorAction SilentlyContinue) { "$(Get-PimMailTimeZoneId)".Trim() } elseif ($global:PIM_NamingConventions -is [System.Collections.IDictionary]) { "$($global:PIM_NamingConventions['TimeZone'])".Trim() } else { '' }
+    if (-not $id) { return [System.TimeZoneInfo]::Local }
+    try { return [System.TimeZoneInfo]::FindSystemTimeZoneById($id) } catch {
+        if ($global:PIM_ZoneNotKnown -ne $id) { $global:PIM_ZoneNotKnown = $id; Write-Warning "The time zone '$id' from the settings is not known on this machine. End dates are read on its own clock ($([System.TimeZoneInfo]::Local.Id))." }
+        return [System.TimeZoneInfo]::Local
+    }
+}
+
+function ConvertTo-PimEndDateUtc {
+    # END-OF-DAY-1: THE one reading of an end date, for the page, the engine, the offboarding, the reminders and the company's own directory. An end date as
+    # it stands on a line (a date, a date expression, or a moment) -> the moment in UTC at which the access is over, or $null when nobody can read it.
+    # A date without a time counts until the end of that day in the company's time zone; with a time it is that time there; a moment with its own zone stays.
+    # Give it the untouched cell (.raw): a moment that went through text has lost its zone.
+    param([AllowNull()][object]$Value)
+    if ($Value -is [datetime]) { if ($Value.Kind -eq [DateTimeKind]::Unspecified) { return (ConvertTo-PimWallUtc -Wall $Value -Zone (Get-PimCompanyZone)) }; return $Value.ToUniversalTime() }
+    $t = "$Value".Trim(); if (-not $t) { return $null }
+    $zone = Get-PimCompanyZone
+    try { return ([datetime](Resolve-PimDateExpression -Expression $t -EndZone $zone)).ToUniversalTime() } catch { }
+    $d = Get-PimUtcStamp $t   # a date as somebody writes it in this country
+    if ($null -eq $d) { return $null }
+    if ($t -notmatch ':' -and $d -eq $d.Date) { return (ConvertTo-PimWallUtc -Wall $d.AddDays(1).AddSeconds(-1) -Zone $zone) }
+    return $d
+}
+
+function Get-PimEndDateDay {
+    # The last day of an end date as people read it (yyyy-MM-dd in the company's time zone); '' when there is none or nobody can read it.
+    param([AllowNull()][object]$Value)
+    $u = ConvertTo-PimEndDateUtc -Value $Value; if ($null -eq $u) { return '' }
+    return [System.TimeZoneInfo]::ConvertTimeFromUtc($u, (Get-PimCompanyZone)).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-PimAdminEndDateFault {
+    # END-DATES-1. '' = the end date of this line is one clear date, or there is none. Else what is wrong with it, for the run, the page and the mail.
+    param([AllowNull()][object]$Row)
+    $p = Get-PimAdminAutoDisableDate -Row $Row
+    if ("$($p.value)".Trim() -and $null -eq (ConvertTo-PimEndDateUtc -Value $p.raw)) { return "the end date '$($p.value)' can't be read, so the access does not end by itself. Write a date, for example 2026-09-30." }
+    if ($p.conflict) { return $p.reason }
+    return ''
+}
+
 function Get-PimAdminAutoDisableDate {
     [CmdletBinding()] param([AllowNull()][object]$Row)
     # 🪤 `raw` is the UNTOUCHED cell value, and it matters. pwsh 7's ConvertFrom-Json hands a date
@@ -215,9 +263,12 @@ function Get-PimAdminAutoDisableDate {
     $new = "$newRaw".Trim()
     $old = "$oldRaw".Trim()
     if ($new -and $old -and ($new -ne $old)) {
+        $newAt = ConvertTo-PimEndDateUtc -Value $newRaw; $oldAt = ConvertTo-PimEndDateUtc -Value $oldRaw
+        $useOld = ($null -ne $oldAt -and ($null -eq $newAt -or $oldAt -lt $newAt))
         return [pscustomobject]@{
-            value = ''; raw = ''; source = 'none'; legacy = $true; conflict = $true
-            reason = "this row carries BOTH AutoDisableDate '$new' AND the legacy OffboardDate '$old', and they disagree. PIM will not guess which date disables the account: clear OffboardDate (AutoDisableDate is the column now), then re-run."
+            pair = (@($newRaw, $oldRaw | ForEach-Object { if ($_ -is [datetime]) { $_.ToUniversalTime().ToString('o') } else { "$_".Trim() } }) -join '|')   # these two dates, to remember what was said about them
+            value = $(if ($useOld) { $old } else { $new }); raw = $(if ($useOld) { $oldRaw } else { $newRaw }); source = $(if ($useOld) { 'legacy' } else { 'auto' }); legacy = $true; conflict = $true
+            reason = "this line has two different end dates: AutoDisableDate '$new' and OffboardDate '$old' (the old column). '$(if ($useOld) { $old } else { $new })' counts, the earliest one that can be read. Clear the wrong one."
         }
     }
     if ($new) { return [pscustomobject]@{ value = $new; raw = $newRaw; source = 'auto'; legacy = [bool]$old; conflict = $false; reason = '' } }

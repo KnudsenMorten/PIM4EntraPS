@@ -225,13 +225,15 @@ function Test-PimAreaLockLive {
 # DESIGN (SI's rule, 2026-10-15: "heartbeat for dead, report for slow, a person for stop"): a lock whose TTL has passed is
 # still HELD while the platform reports its execution Running / Processing (the per-tick cached execution-status read the
 # lanes already use, Get-PimLockHolderStatus; the tick's identity holds 'Reader' on its own job, BUG-268). An execution
-# that ENDED, or a status that cannot be read, keeps today's rule (the TTL decides). A slow run is never stopped here;
+# that ENDED keeps the TTL rule. NO ANSWER is not "ended" (LOCK-NO-ANSWER-1): the lock is held one more lock time, the
+# platform is asked again at every try, and only then the lock is free. A slow run is never stopped here;
 # the no-progress report (100.166 c) names it.
 # WHY NOT a background heartbeat (a timer / runspace renewing the lock row during long calls): it adds a second writer
 # with its own SQL token and connection racing the main thread's compare-and-set on the same row, and it would keep a
 # truly HUNG process looking alive forever. The status guard is read-only, adds no writer, cannot deadlock, and it
 # answers the actual question -- is that execution still there? -- instead of trusting a timer.
 $script:PimLockAliveStatuses = @('Running', 'Processing')
+$script:PimLockNoAnswerMinutes = 15   # LOCK-NO-ANSWER-1: one more lock time, never without end
 
 function Test-PimAreaLockHeld {
     <#
@@ -250,7 +252,8 @@ function Get-PimAliveExpiredExecutions {
     <#
       The executions named by locks that are PAST their TTL but whose execution the platform still reports Running /
       Processing: @{ <execution> = <status> }. -Status: param([string]$Execution) -> status ('' = unknown); default
-      Get-PimLockHolderStatus (cached per tick, '' for this process's own execution). Never throws; unknown = not alive.
+      Get-PimLockHolderStatus (cached per tick, '' for this process's own execution). Never throws. Unknown = 'no answer', and
+      alive for one more lock time after the lock ran out (LOCK-NO-ANSWER-1); after that not alive.
     #>
     param([System.Collections.IDictionary]$Map, [Parameter(Mandatory)][datetime]$NowUtc, [scriptblock]$Status)
     $out = @{}
@@ -263,17 +266,21 @@ function Get-PimAliveExpiredExecutions {
         $st = ''
         try { $st = if ($Status) { "$(& $Status $e)".Trim() } else { "$(Get-PimLockHolderStatus -Execution $e)".Trim() } } catch { $st = '' }
         if ($st -in $script:PimLockAliveStatuses) { $out[$e] = $st }
+        elseif (-not $st -and (Test-PimAreaLockLive -Lock $l -NowUtc $NowUtc.AddMinutes(-$script:PimLockNoAnswerMinutes))) { $out[$e] = 'no answer' }
     }
     return $out
 }
 
 function ConvertFrom-PimLocksJson {
     # The stored lock document -> an ordered hashtable area -> lock object. Accepts JSON text (once or twice encoded) or a parsed object.
-    param([AllowNull()][object]$Value)
+    # -Strict (LOCKS-NOT-UNDERSTOOD-1): a document that is there and cannot be understood throws, so nobody takes it for "nothing is taken".
+    param([AllowNull()][object]$Value, [switch]$Strict)
     $map = [ordered]@{}
-    $o = $Value
-    if ($o -is [string]) { $s = "$o".Trim(); if (-not $s) { return $map }; try { $o = $s | ConvertFrom-Json } catch { return $map }; if ($o -is [string]) { try { $o = $o | ConvertFrom-Json } catch { return $map } } }
-    if ($null -eq $o -or -not $o.PSObject.Properties['areas'] -or $null -eq $o.areas) { return $map }
+    $o = $Value; $no = 'the stored list cannot be understood'
+    if ($o -is [string]) { $s = "$o".Trim(); if (-not $s) { return $map }; try { $o = $s | ConvertFrom-Json } catch { if ($Strict) { throw $no }; return $map }; if ($o -is [string]) { try { $o = $o | ConvertFrom-Json } catch { if ($Strict) { throw $no }; return $map } } }
+    if ($null -eq $o) { return $map }
+    if ($Strict -and -not ($o -is [pscustomobject] -and (-not @($o.PSObject.Properties).Count -or ($o.PSObject.Properties['areas'] -and ($null -eq $o.areas -or $o.areas -is [pscustomobject]))))) { throw $no }
+    if (-not $o.PSObject.Properties['areas'] -or $null -eq $o.areas) { return $map }
     foreach ($p in $o.areas.PSObject.Properties) { if ($p.Value) { $map[$p.Name] = $p.Value } }
     return $map
 }
@@ -301,7 +308,17 @@ function Get-PimSchedulerLocksRaw {
         elseif ((Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue) -and (Get-Command Set-PimSqlSettingIfUnchanged -ErrorAction SilentlyContinue)) {
             try {
                 $raw = Get-PimSqlSettingRaw -ConnectionString $cs -Name $name
-                return @{ Raw = $raw; Map = (ConvertFrom-PimLocksJson -Value $raw); Backend = 'sql'; Cs = $cs; Name = $name; Error = '' }
+                $map = $null
+                try { $map = ConvertFrom-PimLocksJson -Value $raw -Strict }
+                catch {
+                    # LOCKS-NOT-UNDERSTOOD-1: not understood is not free. It heals by itself: a lock that is not renewed lasts minutes, so a list
+                    # nobody has written for an hour says nothing about today, and a new one is started.
+                    $old = Invoke-PimSqlScalar -ConnectionString $cs -Sql 'SELECT DATEDIFF(minute, UpdatedUtc, SYSUTCDATETIME()) FROM pim.Settings WHERE Name = @n' -Parameters @{ n = $name }
+                    if ($null -eq $old -or $old -is [DBNull] -or [int]$old -lt 60) { throw "$($_.Exception.Message); a new list is started when it is an hour old" }
+                    Write-Warning '[lanes] the list of job locks could not be understood and is more than an hour old -- a new list is started.'
+                    $map = [ordered]@{}
+                }
+                return @{ Raw = $raw; Map = $map; Backend = 'sql'; Cs = $cs; Name = $name; Error = '' }
             } catch { $err = "$($_.Exception.Message)"; Write-Verbose "[lanes] lock read failed: $err" }
         } else { $err = 'the SQL setting functions are not loaded in this process' }
         return @{ Raw = $null; Map = [ordered]@{}; Backend = 'error'; Cs = $cs; Name = $name; Error = "the job locks could not be read: $err" }
@@ -1084,7 +1101,11 @@ function Invoke-PimNoProgressCheck {
           [scriptblock]$AliveStatus, [AllowNull()][object[]]$Runs = $null, [scriptblock]$GetSetting = $null, [scriptblock]$SetSetting = $null)
     $reported = New-Object System.Collections.Generic.List[object]
     try {
-        $map = (Get-PimSchedulerLocksRaw).Map
+        $lk = Get-PimSchedulerLocksRaw; $map = $lk.Map
+        if ("$($lk.Backend)" -eq 'error') {   # LOCKS-NOT-UNDERSTOOD-1: not read is not "no run stands still"
+            Write-Host "[scheduler] it is not known whether a run stands still: $($lk.Error). The next turn looks again." -ForegroundColor DarkYellow
+            return @()
+        }
         $alive = Get-PimAliveExpiredExecutions -Map $map -NowUtc $NowUtc -Status $AliveStatus
         $hist = $Runs
         if ($null -eq $hist) { $hist = @(); if (Get-Command Get-PimJobRunHistory -ErrorAction SilentlyContinue) { try { $hist = @(Get-PimJobRunHistory) } catch { $hist = @() } } }
@@ -1298,17 +1319,19 @@ function Invoke-PimRunWaitStep {
 function Get-PimJobLaneState {
     <#
       For the Manager (Jobs page, Run now): is this job free to start, or what is it waiting for?
-      @{ conflict = @{ area; job; sinceUtc } | $null; capReached; busy; live = <owners> }. -Map: a lock map already read.
+      @{ conflict = @{ area; job; sinceUtc } | $null; capReached; busy; live = <owners>; unread }. -Map: a lock map already read.
+      unread = why it is not known what is being worked on ('' = known): nothing starts then, and nothing is called free.
     #>
     param([Parameter(Mandatory)][object]$Job, [System.Collections.IDictionary]$Map, [datetime]$NowUtc = [datetime]::UtcNow)
-    if ($null -eq $Map) { $Map = (Get-PimSchedulerLocksRaw).Map }
+    $unread = ''
+    if ($null -eq $Map) { $r = Get-PimSchedulerLocksRaw; $Map = $r.Map; if ("$($r.Backend)" -eq 'error') { $unread = "$($r.Error)" } }
     $a = Get-PimJobAreas -Job $Job
     $want = @($a.job) + $(if ($a.perScope) { @() } else { @($a.areas) })
     $conf = Get-PimLockConflict -Map $Map -Areas $want -Owner '' -NowUtc $NowUtc
     $live = @(Get-PimLiveLockOwners -Map $Map -NowUtc $NowUtc -SlotsOnly)
     $cap = Get-PimLaneCap
     # UPLINK-SLOT-1: an own-slot job (the uplink) never waits for a free slot
-    return [pscustomobject]@{ conflict = $conf; capReached = [bool](-not $conf -and -not $a.ownSlot -and $live.Count -ge $cap); busy = $live.Count; cap = $cap; live = $live; areas = @($a.areas) }
+    return [pscustomobject]@{ conflict = $conf; capReached = [bool](-not $conf -and -not $a.ownSlot -and $live.Count -ge $cap); busy = $live.Count; cap = $cap; live = $live; areas = @($a.areas); unread = $unread }
 }
 
 function Get-PimCoveringCleanRun {
@@ -1856,6 +1879,7 @@ function Save-PimSchedulerJobStamps {
 # next normal turn, as a NEW run. Other jobs of the same execution stop with it; the scheduler closes those the normal way
 # (platform Stopped = interrupted, runs again). The Manager never runs the engine (section 22): it only asks the platform.
 $script:PimJobCancelApi = '2025-01-01'
+$script:PimJobCancelLooks = 6   # CANCEL-IS-READ-BACK-1: how often a run that was asked to stop is read before the page says that it still works
 
 function Get-PimJobCancelTarget {
     <#
@@ -1917,9 +1941,13 @@ function Invoke-PimJobCancel {
         -Job      the job's schedule entry (its interval) -- a scheduled run's next turn is set from it
       Order: the platform stops the execution FIRST; only a stop that landed (or an execution that had already ended, 404)
       makes the record 'cancelled' -- a refused stop changes nothing, so a run that keeps going is never shown cancelled.
+      CANCEL-IS-READ-BACK-1: after the stop the execution is READ (a few times, some seconds). Still working = nothing is written
+      as cancelled and its locks stay; the record only notes who asked, and it becomes cancelled when the run has ended
+      (Close-PimStaleRunningRecords). An error on the stop while the execution has stopped = cancelled. A run whose own end is
+      already in the history keeps that end.
       Then the cancelled run's area locks are released (its execution is gone). Never throws.
       Returns @{ ok; code; status; message; moreInfo; run; execution; alsoStopped[] }.
-        code: cancelled | not-running | no-execution | not-configured | other-job | not-allowed | error | not-recorded
+        code: cancelled | stopping | finished | not-running | no-execution | not-configured | other-job | not-allowed | error | not-recorded
     #>
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][scriptblock]$Arm, [object[]]$History, [string]$TickJobId = '',
           [string]$By = '', [datetime]$NowUtc = [datetime]::UtcNow, [object]$Job)
@@ -1929,8 +1957,11 @@ function Invoke-PimJobCancel {
         $t = Get-PimJobCancelTarget -Name $Name -History $hist -TickJobId $TickJobId
         if (-not $t.ok) { $res.code = $t.code; $res.message = $t.message; return [pscustomobject]$res }
         $run = $t.run; $exec = $t.execution; $res.execution = $exec
-        $note = ''
-        try { [void](& $Arm 'POST' ('{0}/executions/{1}/stop?api-version={2}' -f $t.jobId, $exec, $script:PimJobCancelApi)) }
+        $note = ''; $said = $null; $isOver = $false
+        # what Azure says about the execution now ('' = no answer)
+        $look = { $s = ''; try { $a = @(& $Arm 'GET' ('{0}/executions/{1}?api-version={2}' -f $t.jobId, $exec, $script:PimJobCancelApi)) | Select-Object -Last 1; if ($a -and $a.PSObject.Properties['properties'] -and $a.properties) { $s = "$($a.properties.status)".Trim() } } catch { $s = '' }; $s }
+        $over = { param($s) Test-PimSchedulerLeaseHolderGone -Lease ([pscustomobject]@{ execution = $exec }) -Status $s }
+        try { $said = @(& $Arm 'POST' ('{0}/executions/{1}/stop?api-version={2}' -f $t.jobId, $exec, $script:PimJobCancelApi)) | Select-Object -Last 1 }
         catch {
             $m = "$($_.Exception.Message)"
             if ($m -match '(?i)\b403\b|AuthorizationFailed|forbidden') {
@@ -1939,7 +1970,8 @@ function Invoke-PimJobCancel {
                 $res.moreInfo = ("The Manager's identity needs the action Microsoft.App/jobs/stop/action on the engine job (scope: that job only). Without it the run keeps going and finishes by itself. Platform answer: {1}" -f $t.jobName, $m.Substring(0, [Math]::Min(200, $m.Length)))
                 return [pscustomobject]$res
             }
-            if ($m -match '(?i)\b404\b|NotFound') { $note = 'Its execution had already ended' }
+            if ($m -match '(?i)\b404\b|NotFound') { $note = 'Its execution had already ended'; $isOver = $true }
+            elseif (& $over (& $look)) { $isOver = $true }   # the answer was an error, but the run has stopped
             else {
                 $res.code = 'error'
                 $res.message = 'The engine run could not be stopped. Nothing was changed.'
@@ -1947,42 +1979,79 @@ function Invoke-PimJobCancel {
                 return [pscustomobject]$res
             }
         }
+        # NEVER RESUMED: the next tick must not start the same work again at once. A trigger run's trigger is removed only when
+        # its run ENDS (so it would be drained again); a scheduled run's slot is stamped only when it ends (so it would look
+        # due). Both are done here, as the run's end: the trigger(s) it was draining go, the job's next turn = now + interval.
+        $noResume = {
+            $resumeNote = ''
+            $isTrig = [bool]($run.PSObject.Properties['trigger'] -and [bool]$run.trigger)
+            try {
+                if ($isTrig) {
+                    $rs = Get-PimUtcStamp "$($run.startedUtc)"
+                    [void](Update-PimJobTriggerList -Mutate {
+                        param($cur)
+                        @($cur) | Where-Object {
+                            $tq = Get-PimUtcStamp "$($_.requestedUtc)"
+                            -not ("$($_.type)" -eq "$($run.type)" -and "$($_.scope)" -eq "$($run.scope)" -and ($null -eq $rs -or $null -eq $tq -or $tq -le $rs)) } })
+                } elseif ($Job) {
+                    $jc = $Job.PSObject.Copy()
+                    $nr = (Get-PimNextRunAfterRun -Job $jc -ScheduledUtc $NowUtc -StartedUtc $NowUtc -FinishedUtc $NowUtc.ToUniversalTime()).ToString('o')
+                    foreach ($kv in @(@('lastRunUtc', "$($run.startedUtc)"), @('lastFinishedUtc', $NowUtc.ToUniversalTime().ToString('o')), @('nextRunUtc', $nr))) { $jc | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force }
+                    [void](Save-PimSchedulerJobStamps -Jobs @($jc) -RanNames @("$Name") -NowUtc $NowUtc)
+                }
+            } catch { $resumeNote = " (its next turn could not be set: $($_.Exception.Message))" }
+            $resumeNote
+        }
+        if (-not $isOver -and $said -and $said.PSObject.Properties['status']) { $isOver = [bool](& $over "$($said.status)") }
+        if (-not $isOver) {
+            $st = ''
+            for ($i = 0; $i -lt $script:PimJobCancelLooks; $i++) {
+                if ($i) { Start-Sleep -Milliseconds 1500 }
+                $st = & $look
+                if ($st -notin $script:PimLockAliveStatuses) { break }
+            }
+            if ($st -in $script:PimLockAliveStatuses) {
+                $who = $(if ("$By".Trim()) { "$By".Trim() } else { 'a SuperAdmin' }); $at = $NowUtc.ToUniversalTime().ToString('o'); $askedId = "$($run.runId)"
+                Update-PimJobRunHistory -Attempts 16 -Mutate {
+                    param($all)
+                    ,@(@($all) | ForEach-Object {
+                            if ("$($_.runId)" -eq $askedId -and "$($_.status)" -eq 'running') { $_ | Add-Member -NotePropertyName stopAskedBy -NotePropertyValue $who -Force; $_ | Add-Member -NotePropertyName stopAskedUtc -NotePropertyValue $at -Force }
+                            $_ })
+                }
+                [void](& $noResume)
+                $res.code = 'stopping'; $res.run = $run
+                $res.message = "Azure was asked to stop the run of $Name, but it still works. It is not cancelled yet."
+                $res.moreInfo = 'No other run begins on its work meanwhile. This page shows it as cancelled when it has ended. If it still works in a few minutes, press Cancel again.'
+                return [pscustomobject]$res
+            }
+        }
         $cancelled = New-PimCancelledRunRecord -Run $run -By $By -NowUtc $NowUtc -Note $note
         $rid = "$($run.runId)"
         $also = @(@($hist) | Where-Object { $_ -and "$($_.status)" -eq 'running' -and "$($_.runId)" -ne $rid -and $_.PSObject.Properties['execution'] -and "$($_.execution)" -eq $exec } | ForEach-Object { "$($_.name)" } | Select-Object -Unique)
         $script:PimRunHistoryWriteOk = $true
+        $seen = @{ end = $null }
         Update-PimJobRunHistory -Attempts 16 -Mutate {
             param($all)
             $all = @($all)
+            # the run wrote its own end while Cancel was at work: that end is the truth, it is not written over
+            $seen.end = @($all | Where-Object { "$($_.runId)" -eq $rid -and "$($_.status)" -ne 'running' -and "$($_.finishedUtc)".Trim() }) | Select-Object -First 1
+            if ($seen.end) { return $null }
             ,@(@($cancelled) + @($all | Where-Object { "$($_.runId)" -ne $rid }))
         }
         $res.run = $cancelled; $res.alsoStopped = $also
+        if ($seen.end) {
+            $res.ok = $true; $res.code = 'finished'; $res.status = "$($seen.end.status)"; $res.run = $seen.end
+            $res.message = "The run of $Name ended by itself before it was stopped, so it is not cancelled. The page shows how it ended."
+            if ($also.Count) { $res.moreInfo = "Stopped with it (they run again on their next turn): $($also -join ', ')." }
+            return [pscustomobject]$res
+        }
         if (-not $script:PimRunHistoryWriteOk) {
             $res.code = 'not-recorded'; $res.status = 'cancelled'
             $res.message = "The run of $Name was stopped, but it could not be recorded as cancelled yet."
             $res.moreInfo = 'The scheduler closes it as interrupted by the platform stop; it then runs again on its next turn.'
             return [pscustomobject]$res
         }
-        # NEVER RESUMED: the next tick must not start the same work again at once. A trigger run's trigger is removed only when
-        # its run ENDS (so it would be drained again); a scheduled run's slot is stamped only when it ends (so it would look
-        # due). Both are done here, as the run's end: the trigger(s) it was draining go, the job's next turn = now + interval.
-        $resumeNote = ''
-        $isTrig = [bool]($run.PSObject.Properties['trigger'] -and [bool]$run.trigger)
-        try {
-            if ($isTrig) {
-                $rs = Get-PimUtcStamp "$($run.startedUtc)"
-                [void](Update-PimJobTriggerList -Mutate {
-                    param($cur)
-                    @($cur) | Where-Object {
-                        $tq = Get-PimUtcStamp "$($_.requestedUtc)"
-                        -not ("$($_.type)" -eq "$($run.type)" -and "$($_.scope)" -eq "$($run.scope)" -and ($null -eq $rs -or $null -eq $tq -or $tq -le $rs)) } })
-            } elseif ($Job) {
-                $jc = $Job.PSObject.Copy()
-                $nr = (Get-PimNextRunAfterRun -Job $jc -ScheduledUtc $NowUtc -StartedUtc $NowUtc -FinishedUtc $NowUtc.ToUniversalTime()).ToString('o')
-                foreach ($kv in @(@('lastRunUtc', "$($run.startedUtc)"), @('lastFinishedUtc', $NowUtc.ToUniversalTime().ToString('o')), @('nextRunUtc', $nr))) { $jc | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force }
-                [void](Save-PimSchedulerJobStamps -Jobs @($jc) -RanNames @("$Name") -NowUtc $NowUtc)
-            }
-        } catch { $resumeNote = " (its next turn could not be set: $($_.Exception.Message))" }
+        $resumeNote = "$(& $noResume)"
         $own = if ($run.PSObject.Properties['owner']) { "$($run.owner)".Trim() } else { '' }
         # The whole execution is gone, so are its locks. A release that does not land is SAID: the locks then expire by
         # their own TTL (or the next run finds their execution ended and takes them over) -- the job is only delayed.

@@ -1163,7 +1163,7 @@ function Get-PimUplinkOutcomeAction {
         $allCustomer = (@($kinds | Where-Object { $_ -ne 'customer-config' }).Count -eq 0)
         if ($allCustomer) {
             $r.actionBy = 'customer'
-            $allHold = (@($codes | Where-Object { "$_" -ne 'REMOVE-BUDGET-HELD' -and "$_" -notmatch '-MASS-HOLD$' }).Count -eq 0)
+            $allHold = (@($codes | Where-Object { "$_" -notin @('REMOVE-BUDGET-HELD', 'EMERGENCY-ACCOUNT-KEPT', 'EMERGENCY-LIST-NOT-READ') -and "$_" -notmatch '-MASS-HOLD$' }).Count -eq 0)
             if ($allHold) { $r.outcome = 'held' }
             # the owner's condition (100.99): a REMOVAL that did not happen -- the access is still there -- stays failed
             elseif ($NotRemoved -gt 0) { $r.outcome = 'failed' }
@@ -2703,7 +2703,7 @@ function Get-PimUplinkTenantCapabilities {
 function Get-PimUplinkStateFieldNames {
     <# PURE. The structured fields, in the order the heartbeat adds them (a literal: child-scope safe). #>
     # FirstAdminSeed (FIRST-SUPERADMIN-1, Invardia's contract accepts it as a SOFT key, deployed 2026-11-20)
-    return @('Security', 'Collections', 'Jobs', 'Convergence', 'Mail', 'UpdatePending', 'SqlAccess', 'FeaturesChanged', 'SignIn', 'BuildPool', 'Update', 'Database', 'FirstAdminSeed')
+    return @('Security', 'Collections', 'Jobs', 'Convergence', 'Mail', 'UpdatePending', 'SqlAccess', 'FeaturesChanged', 'SignIn', 'BuildPool', 'Update', 'Database', 'FirstAdminSeed', 'GroupsRecord')
 }
 
 function Get-PimUplinkStateFieldSwitch {
@@ -4618,6 +4618,17 @@ function Get-PimUplinkStateFields {
             if ($null -ne $__sfV) { $out['FirstAdminSeed'] = $__sfV }
         } catch { Write-Warning "[uplink] FirstAdminSeed could not be built: $($_.Exception.Message)" }
     }
+    if ((& $__sfOn 'GroupsRecord') -and $GetSetting) {
+        # GROUP-SAME-NAME-1: { done; atUtc } -- did the groups job have its first full pass (since 2.4.672 it writes down its groups then), and when. No name, no
+        # id, no count. Not readable = left out (soft); PIM_UPLINK_GROUPSRECORD=0 switches it off.
+        try {
+            $__sfV = & $GetSetting 'GroupObjectPins'; if ($__sfV -is [string] -and "$__sfV".Trim()) { $__sfV = "$__sfV" | ConvertFrom-Json -ErrorAction Stop }
+            $__sfGr = [ordered]@{ done = [bool]"$__sfV".Trim() }
+            $__sfAt = ConvertTo-PimUplinkMarkText $(if ($__sfV -is [System.Collections.IDictionary]) { $__sfV['migratedUtc'] } elseif ($__sfV) { $__sfV.migratedUtc })
+            if ($__sfGr.done -and $__sfAt) { $__sfGr['atUtc'] = $__sfAt }
+            $out['GroupsRecord'] = [pscustomobject]$__sfGr
+        } catch { Write-Warning "[uplink] GroupsRecord could not be read: $($_.Exception.Message)" }
+    }
     return $out
 }
 
@@ -6387,6 +6398,43 @@ function Invoke-PimUplinkJob {
     $cs = $null
     if (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = $null } }
     if (-not $cs) { if (-not $on) { return [pscustomobject]@{ ran = $false; whatIf = [bool]$WhatIf; detail = $offDetail } }; throw '[uplink] no SQL store -- the telemetry state cannot be read' }
+    # SEC-92 ALIGN (framework SECAUDIT-1a 4c): EVERY run of this job SWEEPS -- every time-limited support grant past its end
+    # is taken back through the SIGNED procedure (the engine needs EXECUTE only, never db_owner), audited (pim.AuditEvents,
+    # actor engine:uplink), LOUD when it cannot (a warning line + a WARNING run: the run report carries it to Invardia). The
+    # state after it (read-only access, open grants, opened / closed in 24 h, half-done grants) goes into this run's report
+    # and, on the identified heartbeat, into supportSqlAccess. An install without the support-session step: 'not installed'.
+    # SUPPORT-ENDS-FIRST-1: it goes BEFORE every reason to return or to stop. Ended support access is taken back also where nothing is sent:
+    # no connection to Invardia (Community), no licence, the support link off, or a report that fails.
+    $jitSweep = $null; $jitState = $null
+    if ("$cs".Trim() -and (Get-Command Invoke-PimSupportJitSweep -ErrorAction SilentlyContinue) -and (Get-Command Invoke-PimSqlScalar -ErrorAction SilentlyContinue) -and -not $PostUpdate) {
+        $jitQ = { param($q) Invoke-PimSqlScalar -ConnectionString $cs -Sql $q }
+        $jitAud = $null
+        if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { $jitAud = { param($a) Write-PimAuditEvent -Action "$($a.action)" -Target "$($a.target)" -After $a -Result "$($a.result)" -Actor 'engine:uplink' } }
+        try { $jitSweep = Invoke-PimSupportJitSweep -Sql $jitQ -Source 'heartbeat' -Audit $jitAud -Quiet } catch { $jitSweep = $null; Write-Warning "[uplink] support access sweep stopped: $($_.Exception.Message)" }
+        try { $jitState = Get-PimSupportJitState -Sql $jitQ } catch { $jitState = $null }
+        if ($jitSweep) { foreach ($jw in @($jitSweep.problems)) { Write-Host "  [uplink] support access: $jw" -ForegroundColor Yellow } }
+        # SUPPORT-ENDS-FIRST-1: the page asks whether this job can end support access. A run that could not is written down, and cleared
+        # by the first run that can (the update job does the same: UpdaterSupportSweepProblem). 'null' = no problem.
+        $jitWhy = $(if (-not $jitSweep) { 'the support access sweep stopped' } else { "$(@($jitSweep.problems) -join '; ')".Trim() })
+        if (-not $WhatIf) {
+            try {
+                $jitWas = Get-PimSqlSettingRaw -ConnectionString $cs -Name 'UplinkSupportSweepProblem'
+                $jitNow = $(if ($jitWhy) { ConvertTo-Json -InputObject $jitWhy -Compress } else { 'null' })
+                if ("$jitWas" -cne $jitNow -and ($jitWhy -or "$jitWas".Trim())) { Set-PimSqlSetting -ConnectionString $cs -Name 'UplinkSupportSweepProblem' -ValueJson $jitNow }
+            } catch { Write-Warning "[uplink] the result of the support access sweep could not be written down: $($_.Exception.Message)" }
+        }
+    }
+    # what a run that sends nothing says about it: only when something was taken back, or needs a look
+    $jitLook = [bool](($jitSweep -or $jitState) -and (Test-PimSupportJitNeedsLook -Sweep $jitSweep -State $jitState))
+    $jitQuiet = {
+        param([string]$Text)
+        $did = [bool]($jitSweep -and @($jitSweep.revoked).Count)
+        if ($did -or $jitLook) { $Text += " -- $(Get-PimSupportJitStateSummary -Sweep $jitSweep -State $jitState)" }
+        [pscustomobject]@{ ran = $did; whatIf = [bool]$WhatIf; detail = $Text; warning = $jitLook
+                           warningKind = $(if ($jitLook) { 'support-access' } else { '' }); warningSummary = $(if ($jitLook) { 'support access needs a look' } else { '' }) }
+    }
+    # The scheduled jobs, or this job, are switched off: only the end of support access goes on (Get-PimJobThatAlwaysGoesOn).
+    if ($Job -and $Job.PSObject.Properties['onlySupportEnd'] -and $Job.onlySupportEnd) { return (& $jitQuiet 'Only the end of support access was looked at: the scheduled jobs, or this job, are switched off') }
     # DATA-PIM-011: which parts may be sent, read from the store now. Not readable = none of the switchable parts goes this time.
     [void](Update-PimUplinkSwitchCache -ConnectionString "$cs")
     # PLAIN scriptblocks, never .GetNewClosure() (Test-PimHybridWorker L19): they read $cs / $WhatIf through dynamic scope.
@@ -6443,7 +6491,7 @@ function Invoke-PimUplinkJob {
         if (-not $ccLic -and $lic -and "$($lic.Status)".Trim() -and "$($lic.Status)" -ne 'Missing') { $ccLic = $true }
         $ccEd = ''; try { $ccEdV = & $get 'InstallEdition'; if ($ccEdV -is [string]) { $ccEd = $ccEdV } } catch { $ccEd = '' }
         $ccGate = Get-PimCommunityContactGate -HasKey ([bool]"$key".Trim()) -ProHere $proHere -HasLicenceFile $ccLic -InstallEdition $ccEd -Choice (Get-PimCommunityConnectChoice -GetSetting $get)
-        if (-not $ccGate.allowed) { return [pscustomobject]@{ ran = $false; whatIf = [bool]$WhatIf; detail = $(if ($on) { "Invardia support link: nothing sent -- $($ccGate.reason)" } else { $offDetail }) } }
+        if (-not $ccGate.allowed) { return (& $jitQuiet $(if ($on) { "Invardia support link: nothing sent -- $($ccGate.reason)" } else { $offDetail })) }
     }
     # 100.10: the setup report -- its own switch (feature 'telemetry.setup', ON by default; it only ever sends with an install key).
     $setupOn = [bool]((Get-Command Test-PimFeatureAvailable -ErrorAction SilentlyContinue) -and (Test-PimFeatureAvailable -Key 'telemetry.setup' -Quiet))
@@ -6666,20 +6714,7 @@ function Invoke-PimUplinkJob {
     # invoked by the cycle ONLY when the identified heartbeat is due. The engine's OWN identity (Invoke-PimRest: the managed
     # identity in a container), the PIM database connection this job already uses -- no new right. Time-bounded: no retry on
     # 429 / 5xx, each call at most 15 s (twice on a timeout), the whole check at most Get-PimUplinkSupportSqlAccessBudgetSec.
-    # SEC-92 ALIGN (framework SECAUDIT-1a 4c): EVERY run of this job SWEEPS -- every time-limited support grant past its end
-    # is taken back through the SIGNED procedure (the engine needs EXECUTE only, never db_owner), audited (pim.AuditEvents,
-    # actor engine:uplink), LOUD when it cannot (a warning line + a WARNING run: the run report carries it to Invardia). The
-    # state after it (read-only access, open grants, opened / closed in 24 h, half-done grants) goes into this run's report
-    # and, on the identified heartbeat, into supportSqlAccess. An install without the support-session step: 'not installed'.
-    $jitSweep = $null; $jitState = $null
-    if ("$cs".Trim() -and (Get-Command Invoke-PimSupportJitSweep -ErrorAction SilentlyContinue) -and (Get-Command Invoke-PimSqlScalar -ErrorAction SilentlyContinue) -and -not $PostUpdate) {
-        $jitQ = { param($q) Invoke-PimSqlScalar -ConnectionString $cs -Sql $q }
-        $jitAud = $null
-        if (Get-Command Write-PimAuditEvent -ErrorAction SilentlyContinue) { $jitAud = { param($a) Write-PimAuditEvent -Action "$($a.action)" -Target "$($a.target)" -After $a -Result "$($a.result)" -Actor 'engine:uplink' } }
-        try { $jitSweep = Invoke-PimSupportJitSweep -Sql $jitQ -Source 'heartbeat' -Audit $jitAud -Quiet } catch { $jitSweep = $null; Write-Warning "[uplink] support access sweep stopped: $($_.Exception.Message)" }
-        try { $jitState = Get-PimSupportJitState -Sql $jitQ } catch { $jitState = $null }
-        if ($jitSweep) { foreach ($jw in @($jitSweep.problems)) { Write-Host "  [uplink] support access: $jw" -ForegroundColor Yellow } }
-    }
+    # The state of the support access after this run's sweep ($jitState, read at the start of the job) goes along in supportSqlAccess.
     $ssaSb = $null
     if ($on -and "$key".Trim() -and (Test-PimUplinkSupportSqlAccessOn) -and (Get-Command Invoke-PimRest -ErrorAction SilentlyContinue) -and -not $PostUpdate) {
         $ssaJobCs = $cs; $ssaJobNow = $NowUtc; $ssaJobJit = $jitState
@@ -6712,8 +6747,10 @@ function Invoke-PimUplinkJob {
     $plField = $null
     if ($on -and "$key".Trim() -and $runsRead -and (Get-Command New-PimUplinkPipelineField -ErrorAction SilentlyContinue) -and (Test-PimUplinkPipelineOn -Value (Get-PimUplinkSwitchText -Name 'PIPELINE') -Ring $ring)) {
         try {
-            $plProg = $null; $plLocks = $null
-            if (Get-Command Get-PimSchedulerLocksRaw -ErrorAction SilentlyContinue) { try { $plLocks = (Get-PimSchedulerLocksRaw).Map; $plProg = Get-PimLongRunProgressMap -Map $plLocks } catch { $plProg = $null; $plLocks = $null } }
+            $plProg = $null; $plLocks = $null; $plUnread = ''
+            if (Get-Command Get-PimSchedulerLocksRaw -ErrorAction SilentlyContinue) {
+                try { $plRaw = Get-PimSchedulerLocksRaw; if ("$($plRaw.Backend)" -eq 'error') { $plUnread = "$($plRaw.Error)" } else { $plLocks = $plRaw.Map; $plProg = Get-PimLongRunProgressMap -Map $plLocks } } catch { $plProg = $null; $plLocks = $null }
+            }
             # STALL-1 (framework 8.18 "STALLED is not died"): every live run that is stalled NOW (no progress for 60 min, or
             # more than twice its usual length) -> Pipeline.stalledSteps (Invardia's Fleet display; its contract is closed, so
             # only { step; sinceUtc; lastProgressUtc }). A state, not an event: on every heartbeat while the stall lasts, gone
@@ -6730,7 +6767,10 @@ function Invoke-PimUplinkJob {
             }
             # PROGRESS-TICK-1 + TELEMETRY-SAME-1: the step, its done / total and the expected end, from the same locks
             $plSteps = $null; if ($null -ne $plLocks -and (Test-PimPipelineProgressOn -Value (Get-PimUplinkSwitchText -Name 'PROGRESS'))) { try { $plSteps = Get-PimLongRunStepMap -Map $plLocks } catch { $plSteps = $null } }
-            $plField = New-PimUplinkPipelineField -Runs $runs -UpdateState $us -Progress $plProg -NowUtc $NowUtc -Stalled $plStall -StepMap $plSteps
+            # LOCKS-NOT-UNDERSTOOD-1: a Pipeline without stalledSteps reads as "no run stands still". The locks not read = that is not known = no
+            # Pipeline in this heartbeat, as when the runs could not be read.
+            if ($plUnread) { Write-Host "  [uplink] Pipeline is left out of this heartbeat: whether a run stands still is not known ($plUnread)" -ForegroundColor Yellow }
+            else { $plField = New-PimUplinkPipelineField -Runs $runs -UpdateState $us -Progress $plProg -NowUtc $NowUtc -Stalled $plStall -StepMap $plSteps }
             $plNormal = Get-PimPipelineNormalRunMinutes -Runs $runs   # HEARTBEAT-FIELDS v15
             if ($plField -and $null -ne $plNormal) { $plField | Add-Member -NotePropertyName 'normalRunMinutes' -NotePropertyValue ([int]$plNormal) -Force }
             if ($plField -and $plField.PSObject.Properties['longRun'] -and "$($plField.longRun.state)" -ne 'ok') {

@@ -110,7 +110,7 @@ function Invoke-SctRest {
         throw "$Method $(($Url -split '\?')[0]) -> HTTP $code : $msg"
     }
 }
-if (-not $Arm) { $Arm = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-SctRest -Resource 'https://management.azure.com' -Method $Method -Url $(if ($Path -match '^https://') { $Path } else { "https://management.azure.com$Path" }) -Body $Body } }
+if (-not $Arm) { $Arm = { param([string]$Method = 'GET', [string]$Path, $Body) Invoke-SctRest -Resource 'https://management.azure.com' -Method $Method -Url $(if ($Path -match '^https?://') { Get-PimNextPage -Next $Path -From 'https://management.azure.com' } else { "https://management.azure.com$Path" }) -Body $Body } }
 if (-not $Kv) { $Kv = { param([string]$Method = 'GET', [string]$Url, $Body) Invoke-SctRest -Resource 'https://vault.azure.net' -Method $Method -Url $Url -Body $Body } }
 if (-not $Sleep) { $Sleep = { param($s) Start-Sleep -Seconds $s } }
 

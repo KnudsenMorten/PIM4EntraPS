@@ -66,6 +66,16 @@ function ConvertTo-PimAccountStateKey {
     return $s.ToLowerInvariant()
 }
 
+function ConvertTo-PimAccountStateEngineKey {
+    # PURE. The key the engine wrote down (a problem, a record of what it did, a finding of its read). SAME-NAME-1: a key with an address is the
+    # shared administrator's, or another account that is only compared by its whole address. It stays whole, so it never counts for the own person
+    # with that name. -OwnUpns: the addresses of the lines on this page; such a key is that line's.
+    param([AllowNull()][string]$Name, [AllowNull()][hashtable]$OwnUpns)
+    $s = "$Name".Trim().ToLowerInvariant()
+    if ($s -match '@' -and -not ($OwnUpns -and $OwnUpns.ContainsKey($s))) { return $s }
+    return (ConvertTo-PimAccountStateKey -Name $s)
+}
+
 function Read-PimAccountStateRows {
     # The stored admin rows with the time each was last committed (__updatedUtc). THROWS when the store cannot be read.
     param([Parameter(Mandatory)][string]$ConnectionString)
@@ -85,12 +95,12 @@ function Read-PimAccountStateRows {
 function Read-PimAccountStateEvidenceRows {
     # The stored evidence that an admin account existed, rows @{ name; kind; firstUtc; lastUtc } (as the group reader).
     # THROWS when the store cannot be read. Read-only.
-    param([Parameter(Mandatory)][string]$ConnectionString)
+    param([Parameter(Mandatory)][string]$ConnectionString, [AllowNull()][hashtable]$OwnUpns)
     $out = New-Object System.Collections.Generic.List[object]
     $led = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "IF OBJECT_ID('pim.ManagedKeys') IS NOT NULL SELECT [Key] AS AcctKey, FirstSeenUtc FROM pim.ManagedKeys WHERE LOWER(Scope) = 'admins'" -Parameters @{})
     foreach ($r in $led) {
         if ($null -eq $r -or -not "$($r.AcctKey)".Trim()) { continue }
-        $out.Add([pscustomobject]@{ name = (ConvertTo-PimAccountStateKey -Name "$($r.AcctKey)"); kind = 'ledger'; firstUtc = $r.FirstSeenUtc; lastUtc = $r.FirstSeenUtc })
+        $out.Add([pscustomobject]@{ name = (ConvertTo-PimAccountStateEngineKey -Name "$($r.AcctKey)" -OwnUpns $OwnUpns); kind = 'ledger'; firstUtc = $r.FirstSeenUtc; lastUtc = $r.FirstSeenUtc })
     }
     $app = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Parameters @{} -Sql @"
 IF OBJECT_ID('pim.CommitApplied') IS NOT NULL
@@ -101,7 +111,7 @@ GROUP BY LOWER(LiveKey), Result
 "@)
     foreach ($r in $app) {
         if ($null -eq $r -or -not "$($r.AcctKey)".Trim()) { continue }
-        $out.Add([pscustomobject]@{ name = (ConvertTo-PimAccountStateKey -Name "$($r.AcctKey)"); kind = "$($r.Result)".Trim().ToLowerInvariant(); firstUtc = $r.FirstUtc; lastUtc = $r.LastUtc })
+        $out.Add([pscustomobject]@{ name = (ConvertTo-PimAccountStateEngineKey -Name "$($r.AcctKey)" -OwnUpns $OwnUpns); kind = "$($r.Result)".Trim().ToLowerInvariant(); firstUtc = $r.FirstUtc; lastUtc = $r.LastUtc })
     }
     return $out.ToArray()
 }
@@ -115,7 +125,7 @@ function Read-PimAccountStateMemberships {
 
 function ConvertFrom-PimAccountStateFailures {
     # PURE. The RAW 'EngineItemFailures' text -> @{ ok; error; byKey = @{ key -> record } } for scope Admins. Unreadable = ok $false.
-    param([AllowNull()][string]$Raw)
+    param([AllowNull()][string]$Raw, [AllowNull()][hashtable]$OwnUpns)
     $out = @{ ok = $true; error = ''; byKey = @{} }
     if ($null -eq $Raw -or "$Raw".Trim() -eq '' -or "$Raw".Trim() -eq 'null') { return $out }
     try {
@@ -127,7 +137,7 @@ function ConvertFrom-PimAccountStateFailures {
             $sp = $f.PSObject.Properties['scope']; $kp = $f.PSObject.Properties['key']
             if (-not $sp -or -not $kp) { throw 'a stored item has no scope or no key' }
             if ("$($sp.Value)".Trim() -ine 'Admins') { continue }
-            $k = ConvertTo-PimAccountStateKey -Name "$($kp.Value)"
+            $k = ConvertTo-PimAccountStateEngineKey -Name "$($kp.Value)" -OwnUpns $OwnUpns
             if (-not $k) { continue }
             $out.byKey[$k] = [ordered]@{ code = (Get-PimGroupStateField -Row $f -Name 'code'); title = (Get-PimGroupStateField -Row $f -Name 'title')
                 message = (Get-PimGroupStateField -Row $f -Name 'message'); op = (Get-PimGroupStateField -Row $f -Name 'op')
@@ -147,7 +157,7 @@ function ConvertFrom-PimAccountStatePins {
         if ($o -is [string]) { $o = ConvertFrom-PimGroupStateJson -Text "$o" }
         if ($null -eq $o -or $o -is [ValueType] -or $o -is [string] -or -not $o.PSObject.Properties['pins']) { throw "the stored 'AdminDeletePins' record has no pins list" }
         foreach ($p in @($o.pins)) {
-            if ($null -eq $p) { continue }
+            if ($null -eq $p -or (Get-PimGroupStateField -Row $p -Name 'source') -ieq 'central') { continue }   # central = about a shared administrator, who is not on this page
             $k = ConvertTo-PimAccountStateKey -Name (Get-PimGroupStateField -Row $p -Name 'key')
             if ($k) { $out.byKey[$k] = $p }   # stored in time order: the last one is the latest
         }
@@ -160,7 +170,7 @@ function Read-PimAccountStateDrift {
       PURE over the stored 'drift' document. -> @{ status = 'fresh' | 'old' | 'none' | 'no-time' | 'unreadable' | 'scope-not-checked';
       readUtc; ageHours; maxAgeHours; error; text; missing = @{ key }; changed = @{ key }; extra = @{ key -> label } }.
     #>
-    param([AllowNull()][object]$Doc, [AllowNull()][string]$ReadError = '', [Parameter(Mandatory)][datetime]$NowUtc)
+    param([AllowNull()][object]$Doc, [AllowNull()][string]$ReadError = '', [Parameter(Mandatory)][datetime]$NowUtc, [AllowNull()][hashtable]$OwnUpns)
     $maxAge = [int](Get-PimGroupStateMaxReadAgeHours)
     $o = [ordered]@{ status = 'none'; readUtc = ''; ageHours = $null; maxAgeHours = $maxAge; error = ''; text = ''; missing = @{}; changed = @{}; extra = @{}; count = 0 }
     if ("$ReadError".Trim()) { $o.status = 'unreadable'; $o.error = "$ReadError"; return $o }
@@ -185,7 +195,7 @@ function Read-PimAccountStateDrift {
     $items = if ($sc -is [System.Collections.IDictionary]) { $sc['items'] } else { $sc.items }
     foreach ($it in @($items)) {
         if ($null -eq $it) { continue }
-        $k = ConvertTo-PimAccountStateKey -Name (Get-PimGroupStateField -Row $it -Name 'key')
+        $k = ConvertTo-PimAccountStateEngineKey -Name (Get-PimGroupStateField -Row $it -Name 'key') -OwnUpns $OwnUpns
         if (-not $k) { continue }
         switch ((Get-PimGroupStateField -Row $it -Name 'type').ToLowerInvariant()) {
             'missing' { $o.missing[$k] = $true }
@@ -377,6 +387,7 @@ function Get-PimAccountStates {
         return $base
     }
     $sources['rows'] = [ordered]@{ ok = $true; error = '' }
+    $ownUpns = @{}; foreach ($row in @($rows)) { $x = if ($null -ne $row) { "$(Get-PimGroupStateField -Row $row -Name 'UserPrincipalName')".Trim().ToLowerInvariant() }; if ($x) { $ownUpns[$x] = $true } }
 
     # ---- 2. staged / queued -------------------------------------------------------------------------------------------
     $stagedOk = $true; $stagedErr = ''; $stagedByKey = @{}
@@ -429,7 +440,7 @@ function Get-PimAccountStates {
             if ($null -eq $dDoc -and (Get-Command Get-PimTenantCacheReadError -ErrorAction SilentlyContinue)) { $w = "$(Get-PimTenantCacheReadError -Kind 'drift')"; if ($w.Trim()) { throw $w } }
         }
     } catch { $dErr = "$($_.Exception.Message)"; if (-not $dErr.Trim()) { $dErr = 'the read failed' } }
-    $drift = Read-PimAccountStateDrift -Doc $dDoc -ReadError $dErr -NowUtc $now
+    $drift = Read-PimAccountStateDrift -Doc $dDoc -ReadError $dErr -NowUtc $now -OwnUpns $ownUpns
     $drift.text = switch ("$($drift.status)") {
         'fresh'             { "The administrator accounts were read on $($drift.readUtc) (the engine's own read; $($drift.extra.Count) admin-named account(s) without a row)." }
         'old'               { "The last read of the administrator accounts is from $($drift.readUtc) ($($drift.ageHours) hours ago) -- too old to say which accounts exist." }
@@ -444,12 +455,12 @@ function Get-PimAccountStates {
     $fail = $null
     try {
         $rawF = if ($ReadFailures) { & $ReadFailures } else { Get-PimSqlSettingRaw -ConnectionString (& $cs) -Name 'EngineItemFailures' }
-        $fail = ConvertFrom-PimAccountStateFailures -Raw $(if ($null -eq $rawF) { $null } else { "$rawF" })
+        $fail = ConvertFrom-PimAccountStateFailures -Raw $(if ($null -eq $rawF) { $null } else { "$rawF" }) -OwnUpns $ownUpns
     } catch { $fail = @{ ok = $false; error = "$($_.Exception.Message)"; byKey = @{} } }
     $sources['failures'] = [ordered]@{ ok = [bool]$fail.ok; error = "$($fail.error)" }
     $evid = @{ ok = $true; error = '' }; $evBy = @{}
     try {
-        $evRows = if ($ReadEvidence) { & $ReadEvidence } else { Read-PimAccountStateEvidenceRows -ConnectionString (& $cs) }
+        $evRows = if ($ReadEvidence) { & $ReadEvidence } else { Read-PimAccountStateEvidenceRows -ConnectionString (& $cs) -OwnUpns $ownUpns }
         $evBy = ConvertTo-PimGroupStateEvidence -Rows @($evRows)
     } catch { $evid = @{ ok = $false; error = "$($_.Exception.Message)" }; $evBy = @{} }
     $sources['evidence'] = [ordered]@{ ok = [bool]$evid.ok; error = "$($evid.error)" }
@@ -460,7 +471,7 @@ function Get-PimAccountStates {
     } catch { $pins = @{ ok = $false; error = "$($_.Exception.Message)"; byKey = @{} } }
     $sources['pins'] = [ordered]@{ ok = [bool]$pins.ok; error = "$($pins.error)" }
     # the memberships each admin still has in PIM Manager (PIM-Assignments-Admins rows naming it): a gone account's rows
-    # are taken out together with them (the commit refuses an admin row taken out while a membership still names it, PIM-FK-002)
+    # leave the lists together with them, in one save and without taking the access away (STOP-MANAGING-1)
     $memOk = $true; $memErr = ''; $memBy = @{}
     try {
         $mRows = if ($ReadMemberships) { & $ReadMemberships } else { Read-PimAccountStateMemberships -ConnectionString (& $cs) }

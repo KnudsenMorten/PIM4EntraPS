@@ -346,6 +346,10 @@ function Invoke-PimRegistryPruneRest {
             try { [void](Invoke-RestMethod -Method GET -Uri "https://$LoginServer/v2/$Repository/manifests/$Arg" -Headers @{ Authorization = "Bearer $script:PimRegistryPruneToken"; Accept = (($script:PimRegistryPruneIndexTypes + @('application/vnd.docker.distribution.manifest.v2+json', 'application/vnd.oci.image.manifest.v1+json')) -join ', ') } -TimeoutSec 60); return $true }
             catch { $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }; if ($code -eq 404) { return $false }; throw }
         }
+        'digest' {
+            # the fingerprint of the image that stands under the tag $Arg now
+            return "$((Invoke-RestMethod -Method GET -Uri "https://$LoginServer/acr/v1/$Repository/_tags/$Arg" -Headers @{ Authorization = "Bearer $script:PimRegistryPruneToken" } -TimeoutSec 60).tag.digest)".Trim().ToLowerInvariant()
+        }
         'children' {
             $h = @{ Authorization = "Bearer $script:PimRegistryPruneToken"; Accept = ($script:PimRegistryPruneIndexTypes -join ', ') }
             $r = ConvertFrom-PimRegistryBody (Invoke-RestMethod -Method GET -Uri "https://$LoginServer/v2/$Repository/manifests/$Arg" -Headers $h -TimeoutSec 60)
@@ -385,6 +389,17 @@ function Resolve-PimLastBuiltVersion {
         if (Invoke-PimRegistryPruneRest -Op 'tag' -LoginServer $LoginServer -Repository $Repository -Arg $v) { return @{ version = $v; detail = '' } }
         return @{ version = ''; detail = "$v was built here, but its image is no longer in the registry -- it is built again" }
     } catch { return @{ version = $v; detail = "whether the image of $v is still in the registry could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+
+function Get-PimRegistryTagDigest {
+    <# The fingerprint (sha256:...) of the image under the tag -Version now, '' = it could not be read. Never throws. #>
+    param([AllowEmptyString()][string]$Version = '', [AllowEmptyString()][string]$LoginServer = '', [AllowEmptyString()][string]$Repository = '')
+    if (-not "$Version".Trim() -or -not $LoginServer -or -not $Repository) { return '' }
+    try {
+        $script:PimRegistryPruneToken = "$((Invoke-PimRegistryPruneRest -Op 'token' -LoginServer $LoginServer -Repository $Repository).token)"
+        $d = "$(Invoke-PimRegistryPruneRest -Op 'digest' -LoginServer $LoginServer -Repository $Repository -Arg "$Version".Trim())"
+        return $(if ($d -match '^sha256:[0-9a-f]{64}$') { $d } else { '' })
+    } catch { return '' }
 }
 
 function Get-PimRegistryTokenActions {

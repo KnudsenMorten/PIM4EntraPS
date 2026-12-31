@@ -757,21 +757,77 @@ function Invoke-PimManagerSettingsRoute {
     return @{ status = 405; body = [ordered]@{ ok = $false; error = 'method not allowed' } }
 }
 
+function Get-PimManagerSupportEndReason {
+    <#
+      PURE. What a job wrote down about its last try to end support access (UpdaterSupportSweepProblem, UplinkSupportSweepProblem), in plain
+      words; '' = it did what it had to do. The stored text itself never leaves the server. A missing audit row alone did not stop the end.
+    #>
+    param([AllowNull()][object]$Problem)
+    $left = @("$Problem" -split '; ' | Where-Object { "$_".Trim() -and "$_" -notmatch '^\s*the audit record of ' }) -join '; '
+    if (-not $left) { return '' }
+    if ($left -match '(?i)permission was denied|do(es)? not have permission') { return 'it has no right to do that in the database' }
+    if ($left -match '(?i)could not be taken back') { return 'the database refused it' }
+    if ($left -match '(?i)database session') { return 'a connection of support that was still open could not be closed' }
+    return 'its last try did not succeed'
+}
+function Get-PimManagerSupportEnd {
+    <#
+      SUPPORT-ENDS-FIRST-1: will full support access end by itself here? Two jobs take it back when its time is over: the planned job
+      'uplink' (every hour) and the update job (every 15 minutes). Read only, never throws, refuses nothing. Returns
+        byItself  $true  one of the two ran in the last 'hours' hours and could do it
+                  $false neither did, and both were read (no run recorded at all = did not run)
+                  $null  not known: something could not be read and no such run was seen
+        lastUtc   the newest run that could do it, '' = none
+        why       a job ran in that time and could not do it: which one and why, in plain words, '' = no such job
+    #>
+    param([string]$ConnectionString = '', [datetime]$NowUtc = ([datetime]::UtcNow))
+    $o = [ordered]@{ byItself = $null; lastUtc = ''; hours = 3; why = '' }
+    $seen = New-Object System.Collections.Generic.List[datetime]; $read = $true; $from = $NowUtc.ToUniversalTime().AddHours(-$o.hours)
+    $why = New-Object System.Collections.Generic.List[string]
+    try {
+        $could = Get-PimManagerSupportEndReason (Get-PimSqlSetting -ConnectionString $ConnectionString -Name 'UplinkSupportSweepProblem')
+        $raw = Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'JobRunHistory'
+        $runs = if ("$raw".Trim()) { ConvertFrom-PimStoredJsonValue -Raw $raw } else { @() }
+        foreach ($run in @($runs)) {
+            # a run that was stopped, or only a trial, took nothing back
+            if (-not $run -or "$($run.name)" -ne 'uplink' -or "$($run.status)" -in @('interrupted', 'cancelled', 'skipped', 'unimplemented')) { continue }
+            if ($could) { $at = Get-PimUtcStamp $run.startedUtc; if ($at -and $at -ge $from -and -not $why.Count) { $why.Add("The planned job ran, but $could.") }; continue }
+            $at = Get-PimUtcStamp $run.startedUtc; if ($at) { $seen.Add($at) }
+        }
+    } catch { $read = $false }
+    try {
+        $rec = Get-PimSqlSetting -ConnectionString $ConnectionString -Name (Get-PimUpdateStateSettingName)
+        if ($rec -is [string]) { throw 'the record of the update job is not complete' }
+        $could = Get-PimManagerSupportEndReason (Get-PimSqlSetting -ConnectionString $ConnectionString -Name 'UpdaterSupportSweepProblem')
+        if ($rec) {   # empty until the first run
+            $at = Get-PimUtcStamp (Get-PimUpdateStateField -Object $rec -Key 'tsUtc')
+            if ($at -and -not $could) { $seen.Add($at) } elseif ($at -and $at -ge $from) { $why.Add("The update job ran, but $could.") }
+        }
+    } catch { $read = $false }
+    $o.why = $why.ToArray() -join ' '
+    $last = @($seen | Sort-Object -Descending)[0]
+    if ($last) { $o.lastUtc = $last.ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture) }
+    if ($last -and $last -ge $NowUtc.ToUniversalTime().AddHours(-$o.hours)) { $o.byItself = $true } elseif ($read) { $o.byItself = $false }
+    return $o
+}
+
 function Get-PimManagerSupportDbAccess {
     <#
       R8-07: what Invardia support can do in the database NOW, for the Support access card. Read only, through the signed state
       procedure the web identity may already run (Get-PimSupportJitState). Never throws. Returns
-        state       open    a time-limited grant is recorded as open, or the support user holds db_owner without one
-                    closed  neither -- only from a complete answer of the database
+        state       open    a time-limited grant is recorded as open, the support user holds db_owner without one, or a connection from
+                            before the end is still open and keeps the right (connectionLeft)
+                    closed  none of these -- only from a complete answer of the database
                     unknown anything else (no answer, an error, a half answer, support access not set up here): never "closed"
         untilUtc    the recorded end of an open grant ('' = none recorded); ended = that end has passed and it is still open
         consent     none | read | troubleshoot | setup, '' = not known
         readAccess  $true / $false = the support user can read the database, $null = not known
         setUp       $false = the time-limited support access is not set up here, $null = not known
+        connectionLeft  yes | maybe (the connections cannot be seen from here; state is then unknown), '' = no
       No error text, app id or user name leaves this function. -Scalar { param($Sql) } is the test seam.
     #>
     param([string]$ConnectionString = '', [scriptblock]$Scalar = $null, [datetime]$NowUtc = ([datetime]::UtcNow))
-    $o = [ordered]@{ state = 'unknown'; untilUtc = ''; ended = $false; consent = ''; readAccess = $null; setUp = $null }
+    $o = [ordered]@{ state = 'unknown'; untilUtc = ''; ended = $false; consent = ''; readAccess = $null; setUp = $null; connectionLeft = '' }
     try {
         if (-not (Get-Command Get-PimSupportJitState -ErrorAction SilentlyContinue)) { return $o }
         $sdaCs = $ConnectionString; $sdaScalar = $Scalar
@@ -792,7 +848,11 @@ function Get-PimManagerSupportDbAccess {
             $o.state = 'open'
             $end = ConvertFrom-PimSupportJitUtc $st.jitUntil
             if ($end) { $o.untilUtc = Format-PimSupportJitUtc -Utc $end; $o.ended = [bool]($end -le $NowUtc.ToUniversalTime()) }
+        } elseif ($st.connectionsLeft -gt 0) {
+            $o.state = 'open'; $o.connectionLeft = 'yes'
+        } elseif ($null -eq $st.connectionsLeft) {
+            $o.connectionLeft = 'maybe'
         } else { $o.state = 'closed' }
         return $o
-    } catch { return [ordered]@{ state = 'unknown'; untilUtc = ''; ended = $false; consent = ''; readAccess = $null; setUp = $null } }
+    } catch { return [ordered]@{ state = 'unknown'; untilUtc = ''; ended = $false; consent = ''; readAccess = $null; setUp = $null; connectionLeft = '' } }
 }

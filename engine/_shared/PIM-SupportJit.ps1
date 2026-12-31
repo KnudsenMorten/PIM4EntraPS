@@ -185,6 +185,9 @@ BEGIN
         LastError   NVARCHAR(400)      NULL);
     CREATE UNIQUE INDEX UX_PimSupportGrantMarker_Open ON [$s].[GrantMarker] (UserSid, RoleName) WHERE RevokedUtc IS NULL;
 END
+-- SUPPORT-CONNECTION-LEFT-1 (3.1.121): the role is taken back, and a connection of this user from before this time may still be open and
+-- keep the right. NULL = nothing left to cut. In the clock of the server, as login_time in sys.dm_exec_sessions.
+IF COL_LENGTH(N'[$s].[GrantMarker]', N'CutBefore') IS NULL ALTER TABLE [$s].[GrantMarker] ADD CutBefore DATETIME2(3) NULL;
 -- MIGRATION v1 -> v2 (OPEN-01): the consent words none | read | owner become none | troubleshoot | setup, MAPPED, never
 -- widened (read -> troubleshoot, owner -> setup). The column grows to hold them. Dynamic SQL: the batch compiles on either shape.
 IF COL_LENGTH(N'[$s].[Consent]', N'ConsentLevel') < 40
@@ -380,7 +383,8 @@ BEGIN
             -- ONLY a role the grant ADDED (not pre-existing), and only the role the marker names
             IF @pre = 0 AND @user IS NOT NULL AND @role = N'db_owner' AND IS_ROLEMEMBER(@role, @user) = 1
             BEGIN SET @s = N'ALTER ROLE ' + QUOTENAME(@role) + N' DROP MEMBER ' + QUOTENAME(@user) + N';'; EXEC sys.sp_executesql @s; END
-            UPDATE [$s].[GrantMarker] SET RevokedUtc = @now, RevokedBy = LEFT(ISNULL(@Source, N'unknown'), 20), Attempts = Attempts + 1, LastError = NULL
+            UPDATE [$s].[GrantMarker] SET RevokedUtc = @now, RevokedBy = LEFT(ISNULL(@Source, N'unknown'), 20), Attempts = Attempts + 1, LastError = NULL,
+                   CutBefore = CASE WHEN @pre = 0 THEN SYSDATETIME() END
              WHERE MarkerId = @id;
             COMMIT TRANSACTION;
             IF NOT EXISTS (SELECT 1 FROM @sids WHERE UserSid = @sid) INSERT INTO @sids (UserSid) VALUES (@sid);
@@ -405,10 +409,19 @@ BEGIN
                                THEN 1 ELSE 0 END;
     DECLARE @notEnded INT = 0, @killErr NVARCHAR(400) = NULL, @lg NVARCHAR(256), @olg NVARCHAR(256);
     DECLARE @killed TABLE (SessionId INT, LoginName NVARCHAR(256), OriginalLogin NVARCHAR(256));
+    -- also what an earlier close could not cut: a connection from before that close, of a user with no open grant now
+    DECLARE @left TABLE (UserSid VARBINARY(85) PRIMARY KEY, CutBefore DATETIME2(3));
+    INSERT INTO @left (UserSid, CutBefore)
+        SELECT g.UserSid, MAX(g.CutBefore) FROM [$s].[GrantMarker] g WHERE g.CutBefore IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM [$s].[GrantMarker] o WHERE o.UserSid = g.UserSid AND o.RevokedUtc IS NULL) GROUP BY g.UserSid;
     DECLARE k CURSOR LOCAL FAST_FORWARD FOR
         SELECT es.session_id, es.login_name, es.original_login_name FROM sys.dm_exec_sessions es
          WHERE es.session_id <> @@SPID AND es.is_user_process = 1
-           AND EXISTS (SELECT 1 FROM @sids x WHERE x.UserSid = es.original_security_id OR x.UserSid = es.security_id);
+           AND EXISTS (SELECT 1 FROM @sids x WHERE x.UserSid = es.original_security_id OR x.UserSid = es.security_id)
+        UNION
+        SELECT es.session_id, es.login_name, es.original_login_name FROM sys.dm_exec_sessions es
+         WHERE es.session_id <> @@SPID AND es.is_user_process = 1
+           AND EXISTS (SELECT 1 FROM @left x WHERE es.login_time <= x.CutBefore AND (x.UserSid = es.original_security_id OR x.UserSid = es.security_id));
     OPEN k; FETCH NEXT FROM k INTO @spid, @lg, @olg;
     WHILE @@FETCH_STATUS = 0
     BEGIN
@@ -417,7 +430,9 @@ BEGIN
         FETCH NEXT FROM k INTO @spid, @lg, @olg;
     END
     CLOSE k; DEALLOCATE k;
-    SELECT (SELECT @Mode AS mode, (SELECT COUNT(*) FROM @done) AS found, @ended AS sessionsEnded, @notEnded AS sessionsNotEnded,
+    -- nothing is left only when the connections could be seen and every one was ended; else the next run tries again
+    IF @canSee = 1 AND @notEnded = 0 UPDATE [$s].[GrantMarker] SET CutBefore = NULL WHERE CutBefore IS NOT NULL AND UserSid IN (SELECT UserSid FROM @left);
+    SELECT (SELECT (SELECT COUNT(*) FROM [$s].[GrantMarker] g WHERE g.CutBefore IS NOT NULL AND g.UserSid IN (SELECT UserSid FROM @left)) AS cutPending, @Mode AS mode, (SELECT COUNT(*) FROM @done) AS found, @ended AS sessionsEnded, @notEnded AS sessionsNotEnded,
                    @canSee AS sessionsChecked, @killErr AS sessionError,
                    (SELECT SessionId AS id, LoginName AS login, OriginalLogin AS originalLogin FROM @killed FOR JSON PATH) AS endedSessions,
                    (SELECT GrantId AS grantId, RoleName AS role, UserName AS userName, CONVERT(NVARCHAR(20), ExpiresUtc, 126) + N'Z' AS expiresUtc,
@@ -438,10 +453,25 @@ BEGIN
     DECLARE @app UNIQUEIDENTIFIER, @consent NVARCHAR(20), @sid VARBINARY(16), @user SYSNAME, @setBy NVARCHAR(120);
     SELECT @app = SupportAppId, @consent = ConsentLevel, @setBy = SetBy FROM [$s].[Consent] WHERE Id = 1;
     IF @app IS NOT NULL BEGIN SET @sid = CAST(@app AS VARBINARY(16)); SELECT @user = name FROM sys.database_principals WHERE sid = @sid; END
+    -- SUPPORT-CONNECTION-LEFT-1: a grant is closed, and a connection from before may still hold the right. cutPending = grants of which that is
+    -- not settled; connectionsLeft = how many such connections there are, left out when this signature may not see them.
+    DECLARE @pending INT = 0, @connections INT = 0;
+    SELECT @pending = COUNT(*) FROM [$s].[GrantMarker] g WHERE g.CutBefore IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM [$s].[GrantMarker] o WHERE o.UserSid = g.UserSid AND o.RevokedUtc IS NULL);
+    IF @pending > 0
+    BEGIN
+        IF EXISTS (SELECT 1 FROM fn_my_permissions(NULL, N'SERVER') WHERE permission_name = N'VIEW SERVER STATE')
+           OR (CONVERT(INT, SERVERPROPERTY('EngineEdition')) IN (5, 8) AND EXISTS (SELECT 1 FROM fn_my_permissions(NULL, N'DATABASE') WHERE permission_name = N'VIEW DATABASE STATE'))
+            SELECT @connections = COUNT(*) FROM sys.dm_exec_sessions es WHERE es.session_id <> @@SPID AND es.is_user_process = 1
+               AND EXISTS (SELECT 1 FROM [$s].[GrantMarker] g WHERE es.login_time <= g.CutBefore AND (g.UserSid = es.original_security_id OR g.UserSid = es.security_id)
+                              AND NOT EXISTS (SELECT 1 FROM [$s].[GrantMarker] o WHERE o.UserSid = g.UserSid AND o.RevokedUtc IS NULL));
+        ELSE SET @connections = NULL;
+    END
     -- v2: readOnly = the standing read role pim_support_read; appId + userExists (does the Support user exist at all) and
     -- legacyReader (still in v1's db_datareader) let the updater decide from facts, never from a guess.
     -- v6 (SUPPORT-OBJECTS-REFRESH-1): moduleMark = this module's own version line, a constant (the updater compares it).
     SELECT (SELECT ISNULL(@consent, N'none') AS consented,
+                   @pending AS cutPending, @connections AS connectionsLeft,
                    N'$m' AS moduleMark,
                    CONVERT(NVARCHAR(36), @app) AS appId,
                    -- R8-02: the customer withdrew the support access here (the support access script, -Remove): never re-created from the channel
@@ -938,6 +968,9 @@ function Invoke-PimSupportJitRevoke {
     if (@($rv | Where-Object { $_.roleRemoved }).Count) {
         if ($res.sessionsChecked -eq $false) { & $loud "this $Source run could not see the Support app's open database sessions (no right to see other sessions) -- a session opened before the end may keep the admin right until it reconnects" }
         if ($res.sessionsNotEnded -gt 0) { & $loud "$($res.sessionsNotEnded) open database session(s) of the Support app could NOT be ended in this $Source run ($("$($a.sessionError)".Trim())) -- they may keep the admin right until they reconnect" }
+    } elseif ($a.PSObject.Properties['cutPending'] -and [int]$a.cutPending -gt 0) {
+        # SUPPORT-CONNECTION-LEFT-1: closed by an earlier run that could not cut every open session, and this run could not either
+        & $loud "support access was taken back earlier, and an open database session of the Support app from before could NOT be ended in this $Source run $(if ($res.sessionsNotEnded -gt 0) { "($("$($a.sessionError)".Trim()))" } else { '(no right to see other sessions)' }) -- it may keep the admin right until it reconnects; every run tries again"
     }
     $still = @(@($op | ForEach-Object { $_.expiresUtc }) | Where-Object { $_ } | Sort-Object)
     $res.jitOpen = [bool]($op.Count -gt 0)
@@ -956,11 +989,12 @@ function Get-PimSupportJitState {
     <#
       The state through the SIGNED read procedure (the engine / web identities may not see other users themselves). Never
       throws. Returns { installed; read; consented; readOnly; inOwner; jitOpen; jitUntil; openMarkers; expiredOpen; halfDone;
-      opened24h; closed24h; problem }. read = $false + problem: not determined (never a guess).
+      opened24h; closed24h; connectionsLeft; problem }. read = $false + problem: not determined (never a guess).
+      connectionsLeft: open connections that keep a right already taken back; $null = there may be some, they cannot be seen.
     #>
     param([AllowNull()][scriptblock]$Sql)
     $o = [ordered]@{ installed = $null; read = $false; consented = ''; appId = ''; userExists = $null; readOnly = $null; legacyReader = $null; inOwner = $null; jitOpen = $null; jitUntil = ''; openMarkers = 0; expiredOpen = 0
-                     halfDone = 0; opened24h = 0; closed24h = 0; foreignObjects = 0; problem = '' }
+                     halfDone = 0; opened24h = 0; closed24h = 0; foreignObjects = 0; connectionsLeft = 0; problem = '' }
     if (-not $Sql) { $o.problem = 'no database session'; return [pscustomobject]$o }
     try {
         $a = ConvertFrom-PimSupportJitAnswer (& $Sql "EXEC [$(Get-PimSupportJitSchemaName)].[usp_SupportState];")
@@ -974,6 +1008,7 @@ function Get-PimSupportJitState {
         $o.openMarkers = [int]$a.openMarkers; $o.expiredOpen = [int]$a.expiredOpen; $o.halfDone = [int]$a.halfDone
         $o.opened24h = [int]$a.opened24h; $o.closed24h = [int]$a.closed24h
         if ($a.PSObject.Properties['foreignObjects']) { $o.foreignObjects = [int]$a.foreignObjects }
+        if ($a.PSObject.Properties['cutPending'] -and [int]$a.cutPending -gt 0) { $o.connectionsLeft = $(if ($a.PSObject.Properties['connectionsLeft'] -and $null -ne $a.connectionsLeft) { [int]$a.connectionsLeft } else { $null }) }
         $o.jitOpen = ($o.openMarkers -gt 0)
         $u = ConvertFrom-PimSupportJitUtc $a.jitUntil; $o.jitUntil = if ($u -and $o.jitOpen) { Format-PimSupportJitUtc -Utc $u } else { '' }
     } catch {
@@ -993,6 +1028,7 @@ function Get-PimSupportJitStateSummary {
         $p.Add("opened $($State.opened24h) / closed $($State.closed24h) in 24 h")
         $p.Add($(if ($State.jitOpen) { "open until $($State.jitUntil)" } else { 'none open' }))
         if ($State.halfDone) { $p.Add("$($State.halfDone) half-done") }
+        if ([int]$State.connectionsLeft -gt 0) { $p.Add("$($State.connectionsLeft) open connection(s) from before the end NOT cut") }
         if ($State.foreignObjects) { $p.Add("$($State.foreignObjects) UNEXPECTED object(s) in the support schema") }
         if ($State.consented -and $State.consented -ne 'none' -and -not $State.readOnly) { $p.Add('the read-only access is MISSING') }
     }
@@ -1004,7 +1040,7 @@ function Test-PimSupportJitNeedsLook {
     # grant past its end, or a consenting install without its read-only access (4a).
     param([AllowNull()]$Sweep, [AllowNull()]$State)
     if ($Sweep -and (@($Sweep.failed).Count -or @($Sweep.problems).Count)) { return $true }
-    if ($State -and $State.read -and ($State.halfDone -gt 0 -or $State.expiredOpen -gt 0 -or $State.foreignObjects -gt 0)) { return $true }
+    if ($State -and $State.read -and ($State.halfDone -gt 0 -or $State.expiredOpen -gt 0 -or $State.foreignObjects -gt 0 -or [int]$State.connectionsLeft -gt 0)) { return $true }
     if ($State -and $State.read -and $State.consented -and $State.consented -ne 'none' -and -not $State.readOnly) { return $true }
     return $false
 }

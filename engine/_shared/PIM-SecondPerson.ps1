@@ -229,10 +229,52 @@ function Test-PimSecondPersonChangeOpen {
     return [bool]([datetimeoffset]::Parse("$($Request.expiresUtc)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime -gt $NowUtc.ToUniversalTime())
 }
 
+function Get-PimPersonDirectory {
+    <# The stored admin accounts, as PIM Manager reads them (kept for 15 seconds: a list of requests asks many times). @() in a process
+       without the page. THROWS when they cannot be read: then it is not known who somebody is, and nothing is approved. #>
+    if (-not (Get-Command Read-PimRows -ErrorAction SilentlyContinue)) { return @() }
+    $k = $global:PIM_PersonDirectory
+    if ($k -is [hashtable] -and $k.cs -eq "$($script:PimSqlCs)" -and ([datetime]::UtcNow - $k.at).TotalSeconds -lt 15) { return @($k.rows) }
+    try { $rows = @((Read-PimRows -BaseName 'Account-Definitions-Admins' -NoScope).rows) }
+    catch { throw "PIM Manager could not read the admin accounts, so it cannot check that another person approves this. Nothing was approved. Try again in a few minutes. ($($_.Exception.Message))" }
+    $global:PIM_PersonDirectory = @{ cs = "$($script:PimSqlCs)"; at = [datetime]::UtcNow; rows = $rows }
+    return @($rows)
+}
+
+function Test-PimSamePerson {
+    <#
+      OTHER-ACCOUNT-SAME-PERSON-1. Do two sign-in names belong to ONE person? THE ONE comparison for every "another person must say yes".
+        * the same name; or
+        * an admin account whose own address (ContactEmail, MailForwardAddress) is the other sign-in name; or
+        * two admin accounts with one and the same address -- unless both carry a first and a last name and these differ
+          (two people behind one shared mailbox).
+      -Admins: the stored admin rows; not given = read here (THROWS when they cannot be read).
+    #>
+    param([string]$A = '', [string]$B = '', [AllowNull()][object[]]$Admins = $null)
+    $a1 = "$A".Trim().ToLowerInvariant(); $b1 = "$B".Trim().ToLowerInvariant()
+    if (-not $a1 -or -not $b1) { return $false }
+    if ($a1 -eq $b1) { return $true }
+    if ($a1 -like 'app:*' -or $b1 -like 'app:*') { return $false }
+    if ($null -eq $Admins) { $Admins = @(Get-PimPersonDirectory) }
+    $get = { param($r, $n) if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($n)) { return "$($r[$n])".Trim().ToLowerInvariant() }; return '' }; $p = $r.PSObject.Properties[$n]; if ($p) { "$($p.Value)".Trim().ToLowerInvariant() } else { '' } }
+    $who = { param($name)
+        $o = @{ mail = @(); full = '' }
+        foreach ($r in @($Admins)) {
+            if ($null -eq $r -or (& $get $r 'UserPrincipalName') -ne $name) { continue }
+            $o.mail = @(@((& $get $r 'ContactEmail'), (& $get $r 'MailForwardAddress')) | Where-Object { $_ -like '*@*' })
+            $f = & $get $r 'FirstName'; $l = & $get $r 'LastName'; if ($f -and $l) { $o.full = "$f $l" }
+        }
+        $o }
+    $pa = & $who $a1; $pb = & $who $b1
+    if ($pa.mail -contains $b1 -or $pb.mail -contains $a1) { return $true }
+    if (-not @($pa.mail | Where-Object { $pb.mail -contains $_ }).Count) { return $false }
+    return (-not ($pa.full -and $pb.full -and $pa.full -ne $pb.full))
+}
+
 function Test-PimSecondPersonSamePerson {
-    # PURE. The same sign-in name, or the same object id. Either one is enough.
+    # The same person (Test-PimSamePerson), or the same object id. Either one is enough.
     param([string]$A = '', [string]$AOid = '', [string]$B = '', [string]$BOid = '')
-    if ("$A".Trim() -and "$A".Trim() -ieq "$B".Trim()) { return $true }
+    if (Test-PimSamePerson -A $A -B $B) { return $true }
     return [bool]("$AOid".Trim() -and "$AOid".Trim() -ieq "$BOid".Trim())
 }
 

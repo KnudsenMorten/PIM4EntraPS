@@ -36,6 +36,15 @@
     pwsh 7 dropped the same login twice on the build host.
 .PARAMETER SourceLabel
     Names the source in the audit marker (e.g. 'the internal environment 2026-10-02 19:01 BACPAC').
+.PARAMETER FromTenantId
+    Only for a backup that is not of the target company (or when the script can't see whose it is): the tenant id of the company the backup is
+    from. Without it such a backup is refused and nothing is written. Who receives alerts and mail then stays as it is in the target.
+.PARAMETER BringBack
+    The plan names every person and every right that comes in, and apart from those what was removed in the target on purpose since the backup was
+    made. What was removed stays away. To bring it back too, give the code that the plan shows below that list, together with -Apply. The code stands
+    for exactly that list: when the list has changed, nothing is written and you look at the plan again.
+    When the target's change history can't be read or does not reach back to the date of the copy, every person and right that is not there now is in
+    that list too, because it may have been removed there before. An empty target needs no code.
 .PARAMETER Apply / -ResumeEngine
     -Apply writes (and pauses the engine). -ResumeEngine only switches the scheduled jobs back on.
 .EXAMPLE
@@ -52,6 +61,8 @@ param(
     [string]$CertThumbprint = '',
     [string]$SourceLabel = 'backup',
     [string]$BackupDir = (Join-Path ([IO.Path]::GetTempPath()) 'pim-import-backup'),
+    [string]$FromTenantId = '',
+    [string]$BringBack = '',
     [switch]$Apply,
     [switch]$ResumeEngine
 )
@@ -107,13 +118,76 @@ if ($ResumeEngine) {
 if (-not $SourceConnectionString) { throw '-SourceConnectionString is required (the restored backup database)' }
 $src = New-Object System.Data.SqlClient.SqlConnection $SourceConnectionString; $src.Open()
 
+# ---- IMPORT-COMPANY-1: whose backup is this? ---------------------------------------------------------------------
+$found = @(); $unread = ''
+try {
+    if (-not [int](Invoke-Sql $src "SELECT CASE WHEN OBJECT_ID('pim.AccessGrant') IS NULL THEN 0 ELSE 1 END b").Rows[0].b) { throw 'it is from before PIM Manager kept that' }
+    $found = @((Invoke-Sql $src 'SELECT DISTINCT LOWER(CONVERT(NVARCHAR(36), PrincipalTenantId)) t FROM pim.AccessGrant').Rows | ForEach-Object { "$($_.t)" })
+} catch { $unread = "$($_.Exception.Message)" }
+$company = Get-PimImportCompanyCheck -Found $found -Target $TargetTenantId -Said $FromTenantId -Unread $unread
+Say $company.text $(if ($company.ok) { 'Gray' } else { 'Yellow' })
+if (-not $company.ok -and $Apply) {
+    $src.Close(); $tgt.Close()
+    throw "nothing was taken over: $($company.text)"
+}
+
 # ---- read both sides ---------------------------------------------------------------------------------------------
 $sRows = @((Invoke-Sql $src 'SELECT Entity, [Key], DataJson, UpdatedUtc FROM pim.Rows').Rows)
 $tRows = @((Invoke-Sql $tgt 'SELECT Entity, [Key] FROM pim.Rows').Rows)
 $rowPlan = Get-PimImportRowPlan -Source $sRows -Target $tRows
+# IMPORT-NAMES-1: what was removed in the target on purpose is named and stays away, unless the yes (-BringBack) is for exactly those names.
+$removedHere = $null; $since = ''; $whyNot = ''; $copyDay = ''; $reaches = $false; $fromTheStart = $false
+try {
+    if (-not [int](Invoke-Sql $tgt "SELECT CASE WHEN OBJECT_ID('pim.CommitJournal') IS NULL THEN 0 ELSE 1 END b").Rows[0].b) { throw 'the target keeps no history of its changes' }
+    $removedHere = @{}
+    foreach ($r in (Invoke-Sql $tgt "SELECT Entity, [Key], InitiatedBy, CommittedUtc FROM (SELECT Entity, [Key], Op, InitiatedBy, CommittedUtc, ROW_NUMBER() OVER (PARTITION BY Entity, [Key] ORDER BY Id DESC) AS n FROM pim.CommitJournal) x WHERE n = 1 AND Op = N'Remove'").Rows) {
+        $removedHere["$($r.Entity)|$($r.Key)".ToLowerInvariant()] = @{ by = "$($r.InitiatedBy)"; when = ([datetime]$r.CommittedUtc).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
+    }
+    # since when the history knows: since its table is there, or an older entry of a database that was put back
+    $h = (Invoke-Sql $tgt @"
+SELECT (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, GETDATE(), GETUTCDATE()), create_date) FROM sys.tables WHERE object_id = OBJECT_ID('pim.CommitJournal')) AS made,
+       (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, GETDATE(), GETUTCDATE()), create_date) FROM sys.tables WHERE object_id = OBJECT_ID('pim.Rows')) AS store,
+       (SELECT MIN(CommittedUtc) FROM pim.CommitJournal) AS firstChange, (SELECT MIN(UpdatedUtc) FROM pim.Rows) AS firstLine
+"@).Rows[0]
+    if ($h.made -is [DBNull] -or $h.store -is [DBNull]) { throw 'it could not be read since when the target keeps the history of its changes' }
+    $made = [datetime]$h.made; $sinceUtc = $made
+    if ($h.firstChange -isnot [DBNull] -and [datetime]$h.firstChange -lt $sinceUtc) { $sinceUtc = [datetime]$h.firstChange }
+    $since = $sinceUtc.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+    # made together with the target itself, and nothing in the target is older: then it knows every removal there ever was here
+    $fromTheStart = ($made - [datetime]$h.store).TotalMinutes -lt 60 -and $sinceUtc -ge $made.AddMinutes(-60) -and ($h.firstLine -is [DBNull] -or [datetime]$h.firstLine -ge $made.AddMinutes(-60))
+    $c = (Invoke-Sql $src 'SELECT (SELECT MAX(UpdatedUtc) FROM pim.Rows) AS a, (SELECT MAX(Ts) FROM pim.AuditEvents) AS b').Rows[0]
+    $copyUtc = [datetime]::MinValue; foreach ($x in $c.a, $c.b) { if ($x -isnot [DBNull] -and [datetime]$x -gt $copyUtc) { $copyUtc = [datetime]$x } }
+    $copyDay = $copyUtc.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+    $reaches = $fromTheStart -or $sinceUtc -le $copyUtc
+} catch { $removedHere = $null; $reaches = $false; $whyNot = "$($_.Exception.Message)" }
+# an empty installation: nobody and no right is here, and none was removed. Then there is nothing to bring back.
+$isPersonOrRight = { param($e) "$e" -like 'Account-Definitions-*' -or "$e" -like 'PIM-Assignments-*' }
+$empty = -not @($tRows | Where-Object { & $isPersonOrRight $_.Entity }).Count -and ($null -eq $removedHere -or -not @($removedHere.Keys | Where-Object { & $isPersonOrRight $_ }).Count)
+if ($empty -and $null -eq $removedHere) { $removedHere = @{} }
+$live = @{}; foreach ($r in $tRows) { $live["$($r.Entity)|$($r.Key)".ToLowerInvariant()] = $true }
+$split = Split-PimImportRemovedHere -Rows $rowPlan.insert -Removed $removedHere -LiveKeys $live -NotKnown:(-not $reaches -and -not $empty)
 $sSet = @{}; foreach ($r in (Invoke-Sql $src 'SELECT Name, ValueJson FROM pim.Settings').Rows) { $sSet["$($r.Name)"] = "$($r.ValueJson)" }
 $tSet = @{}; foreach ($r in (Invoke-Sql $tgt 'SELECT Name, ValueJson FROM pim.Settings').Rows) { $tSet["$($r.Name)"] = "$($r.ValueJson)" }
-$setPlan = @(foreach ($n in @($sSet.Keys | Sort-Object)) { Get-PimImportSettingAction -Name $n -SourceJson $sSet[$n] -TargetJson $(if ($tSet.ContainsKey($n)) { $tSet[$n] } else { '' }) })
+$setPlan = @(foreach ($n in @($sSet.Keys | Sort-Object)) { Get-PimImportSettingAction -Name $n -SourceJson $sSet[$n] -TargetJson $(if ($tSet.ContainsKey($n)) { $tSet[$n] } else { '' }) -SameCompany:(-not $company.other) })
+if ($company.other) { foreach ($s in @($setPlan | Where-Object { $_.name -in 'Alerting', 'EmailControls' -and $_.action -notin 'same', 'skip' })) { $s.action = 'skip'; $s.note = 'who receives mail here stays as it is' } }
+$held = @($split.held | ForEach-Object { @{ label = $_.label; why = $_.why } })
+$mayOpen = @()
+foreach ($s in $setPlan) { foreach ($p in @(Get-PimImportSettingPeople -Name $s.name -SourceJson $sSet[$s.name] -TargetJson $(if ($tSet.ContainsKey($s.name)) { $tSet[$s.name] } else { '' }))) { if ($empty) { $mayOpen += "$($s.name)|$p" } else { $held += @{ label = "$($s.name)|$p"; why = 'may open PIM Manager again; not in the list of the target' } } } }
+$code = $(if ($held.Count) { Get-PimImportBringBackCode -Labels @($held | ForEach-Object { $_.label }) } else { '' })
+$back = [bool]"$BringBack".Trim()
+if ($back -and "$BringBack".Trim() -ine $code) {
+    $src.Close(); $tgt.Close()
+    throw "nothing was written: the code '$("$BringBack".Trim())' is not the code of the list of what was removed here. $(if ($code) { 'The list has changed or the code is wrong. Run the script without -Apply, look at the names, and use the code it shows.' } else { 'There is nothing in that list now: leave -BringBack out.' })"
+}
+if (-not $back -and $held.Count) {
+    $rowPlan.insert = @($split.come)
+    foreach ($h in $split.held) { $rowPlan.perEntity["$($h.row.Entity)"].insert-- }
+    foreach ($s in $setPlan) { if (@($held | Where-Object { $_.label -like "$($s.name)|*" }).Count -and $s.action -in 'copy', 'union') { $s.action = 'skip'; $s.note = 'the people in it are named below' } }
+}
+# TAKEN-BACK-HERE-1: which rights of the managing company were taken back is not known, so none of them comes in
+$noNotes = @($setPlan | Where-Object { $_.action -eq 'stop' })
+$stopped = @(if ($noNotes.Count) { $rowPlan.insert | Where-Object { "$($_.Entity)" -eq 'PIM-Assignments-Admins' -and "$((ConvertFrom-PimImportJson "$($_.DataJson)").Owner)".Trim() -ieq 'MSP' } })
+if ($stopped.Count) { $rowPlan.insert = @($rowPlan.insert | Where-Object { $stopped -notcontains $_ }); $rowPlan.perEntity['PIM-Assignments-Admins'].insert -= $stopped.Count }
 $audit = (Invoke-Sql $src 'SELECT COUNT(*) c, MIN(Ts) mn, MAX(Ts) mx, MIN(Id) idmin, MAX(Id) idmax FROM pim.AuditEvents').Rows[0]
 $marker = "import:$SourceLabel|audit:$($audit.idmin)-$($audit.idmax)"
 $already = [int](Invoke-Sql $tgt "SELECT COUNT(*) c FROM pim.AuditEvents WHERE Action='environment.import' AND Target=@t" @{ t = $marker }).Rows[0].c
@@ -127,6 +201,31 @@ $queue = @((Invoke-Sql $src 'SELECT Status, COUNT(*) c FROM pim.ChangeQueue GROU
 Say "=== PLAN: $SourceLabel -> $TargetServer ===" 'Cyan'
 Say ("rows: {0} to insert, {1} already in the target (left alone)" -f $rowPlan.insert.Count, $rowPlan.conflict.Count)
 foreach ($e in @($rowPlan.perEntity.Keys | Sort-Object)) { Say ("  {0,-40} insert {1,4}  present {2,4}" -f $e, $rowPlan.perEntity[$e].insert, $rowPlan.perEntity[$e].conflict) }
+# who comes in and who gets a right, by name: the first ones here, everybody in a file
+$comes = @(@($rowPlan.insert | Where-Object { & $isPersonOrRight $_.Entity } | ForEach-Object { "$($_.Entity)|$($_.Key)" }) + $mayOpen | Sort-Object)
+$listFile = ''
+if ($comes.Count -or $held.Count) {
+    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+    $listFile = Join-Path $BackupDir "pim-import-names-$([datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')).txt"
+    $text = @("People and rights that come in ($($comes.Count)):") + $comes + @('', "$(if ($back) { 'Removed here or not known, and brought in' } else { 'Removed here or not known, and NOT brought in' }) ($($held.Count)):") + @($held | ForEach-Object { "$($_.label)   ($($_.why))" })
+    [IO.File]::WriteAllLines($listFile, [string[]]$text, (New-Object System.Text.UTF8Encoding $false))
+}
+Say ("people and rights that come in: {0}" -f $comes.Count)
+foreach ($x in @($comes | Select-Object -First 20)) { Say "  $x" }
+if ($comes.Count -gt 20) { Say "  and $($comes.Count - 20) more, all in $listFile" }
+if ($empty) { Say 'nobody and no right is in the target yet, so nothing is brought back' }
+elseif ($whyNot) { Say "what was removed here could not be read ($whyNot): a person or right that is not here now comes in only with your yes" 'Yellow' }
+elseif ($fromTheStart) { Say "what was removed here is known since $since, the day this installation was made" }
+elseif ($reaches) { Say "what was removed here is known since $since; the copy is from $copyDay" }
+else { Say "what was removed here is known since $since only, and the copy is older ($copyDay): a person or right that is not here now may have been removed before, so it comes in only with your yes" 'Yellow' }
+if ($held.Count) {
+    Say ("{0}: {1}" -f $(if ($back) { 'removed here or not known, and BROUGHT IN with your yes' } else { 'removed here or not known, NOT brought in' }), $held.Count) 'Yellow'
+    foreach ($x in @($held | Select-Object -First 20)) { Say "  $($x.label)   ($($x.why))" 'Yellow' }
+    if ($held.Count -gt 20) { Say "  and $($held.Count - 20) more, all in $listFile" 'Yellow' }
+    if (-not $back) { Say "to bring back exactly these too: -Apply -BringBack $code" 'Yellow' }
+}
+if ($listFile) { Say "the whole list: $listFile" }
+foreach ($n in $noNotes) { Say "NOT brought in: $($n.name) ($($n.note)). So $($stopped.Count) right(s) of the managing company stay out too: $((@($stopped | ForEach-Object { $_.Key } | Select-Object -First 20)) -join ', ')" 'Yellow' }
 foreach ($a in 'copy', 'merge', 'union', 'replace', 'skip') {
     $l = @($setPlan | Where-Object { $_.action -eq $a })
     if ($l.Count) { Say ("settings {0,-8} {1,3}: {2}" -f $a, $l.Count, (($l | ForEach-Object { if ($_.note -and $a -eq 'union') { "$($_.name) ($($_.note))" } else { $_.name } }) -join ', ')) }
@@ -196,19 +295,26 @@ try {
                 ts = $a.Ts; ri = $a.RunId; ci = $a.CorrelationId; ac = $a.Actor; as = $a.ActorSource; an = $a.Action; tg = $a.Target; bj = $a.BeforeJson; aj = $a.AfterJson; rs = $a.Result; wi = $a.WhatIf } -Tx $tx -NonQuery)
             $nAudit++
         }
-        $after = [ordered]@{ source = $SourceLabel; rowsInserted = $rowPlan.insert.Count; rowsPresent = $rowPlan.conflict.Count; auditAppended = $nAudit; auditRange = "$($audit.mn) .. $($audit.mx)"; snapshots = $newSnap.Count
+        $after = [ordered]@{ source = $SourceLabel; fromTenant = $company.from; rowsInserted = $rowPlan.insert.Count; rowsPresent = $rowPlan.conflict.Count; auditAppended = $nAudit; auditRange = "$($audit.mn) .. $($audit.mx)"; snapshots = $newSnap.Count; leftOut = $(if ($back) { 0 } else { $held.Count })
                              settings = [ordered]@{ copy = @($setPlan | ? { $_.action -eq 'copy' } | % { $_.name }); merge = @($setPlan | ? { $_.action -eq 'merge' } | % { $_.name }); union = @($setPlan | ? { $_.action -eq 'union' } | % { $_.name }); replace = @($setPlan | ? { $_.action -eq 'replace' } | % { $_.name }); skip = @($setPlan | ? { $_.action -eq 'skip' } | % { $_.name }) }
                              settingsBackupFile = $bk; enginePaused = $true }
         [void](Invoke-Sql $tgt "INSERT pim.AuditEvents (Actor, ActorSource, Action, Target, AfterJson, Result) VALUES (@a, 'setup', 'environment.import', @t, @j, 'ok')" @{ a = "$me"; t = $marker; j = ($after | ConvertTo-Json -Depth 6 -Compress) } -Tx $tx -NonQuery)
+    }
+    if ($held.Count) {
+        $names = [ordered]@{ source = $SourceLabel; count = $held.Count; code = $code; names = @($held | Select-Object -First 200 | ForEach-Object { $_.label }); list = $listFile }
+        [void](Invoke-Sql $tgt "INSERT pim.AuditEvents (Actor, ActorSource, Action, Target, AfterJson, Result) VALUES (@a, 'setup', @n, @t, @j, @r)" @{ a = "$me"; n = $(if ($back) { 'environment.import.brought-back' } else { 'environment.import.left-out' }); t = $marker; j = ($names | ConvertTo-Json -Depth 4 -Compress); r = $(if ($back) { 'ok' } else { 'refused' }) } -Tx $tx -NonQuery)
     }
     $tx.Commit()
 } catch { try { $tx.Rollback() } catch { }; Say "FAILED -- rolled back, the target is as before (the engine stays PAUSED): $($_.Exception.Message)" 'Red'; throw }
 
 # ---- verify --------------------------------------------------------------------------------------------------------
 $miss = 0; $tKeys = @{}; foreach ($r in (Invoke-Sql $tgt 'SELECT Entity, [Key] FROM pim.Rows').Rows) { $tKeys["$($r.Entity)|$($r.Key)".ToLowerInvariant()] = $true }
-foreach ($r in $sRows) { if (-not $tKeys.ContainsKey("$($r.Entity)|$($r.Key)".ToLowerInvariant())) { $miss++ } }
+$out = @{}; if (-not $back) { foreach ($h in $held) { $out["$($h.label)".ToLowerInvariant()] = $true } }
+$stay = @{}; foreach ($h in $stopped) { $stay["$($h.Entity)|$($h.Key)".ToLowerInvariant()] = $true }   # kept out by name above, so not missing
+foreach ($r in $sRows) { if ($out.ContainsKey("$($r.Entity)|$($r.Key)".ToLowerInvariant()) -or $stay.ContainsKey("$($r.Entity)|$($r.Key)".ToLowerInvariant())) { continue }; if (-not $tKeys.ContainsKey("$($r.Entity)|$($r.Key)".ToLowerInvariant())) { $miss++ } }
 $imp = [int](Invoke-Sql $tgt "SELECT COUNT(*) c FROM pim.AuditEvents WHERE Action='environment.import' AND Target=@t" @{ t = $marker }).Rows[0].c
-Say ("verified: every source row is in the target ({0} missing), import marker {1}, engine paused" -f $miss, $(if ($imp) { 'present' } else { 'MISSING' })) $(if ($miss -or -not $imp) { 'Red' } else { 'Green' })
+if ($out.Count) { Say ("left out because it was removed here or that is not known: {0} (see {1})" -f $out.Count, $listFile) 'Yellow' }
+Say ("verified: every source row that comes in is in the target ({0} missing), import marker {1}, engine paused" -f $miss, $(if ($imp) { 'present' } else { 'MISSING' })) $(if ($miss -or -not $imp) { 'Red' } else { 'Green' })
 Say 'NEXT: review in the Manager, then resume the engine: Settings > Features > Scheduled jobs, or this script -ResumeEngine' 'Yellow'
 $src.Close(); $tgt.Close()
 if ($miss -or -not $imp) { exit 1 }

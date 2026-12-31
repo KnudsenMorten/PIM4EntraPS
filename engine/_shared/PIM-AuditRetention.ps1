@@ -84,6 +84,42 @@ SELECT @candidates AS candidates, (SELECT COUNT_BIG(*) FROM pim.AuditEvents WHER
 "@
 }
 
+function Get-PimDatabaseRoom {
+    <# DB-ROOM-1: how full the database is -> @{ known; warning; text }. Azure gives the limit of the database, another server the limit of its file.
+       No limit = nothing to warn about. Not readable = known $false, and the text says so. NEVER throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $r = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql @"
+SELECT SUM(CAST(FILEPROPERTY(name, 'SpaceUsed') AS BIGINT)) * 8192 AS usedBytes,
+       COALESCE(CAST(DATABASEPROPERTYEX(DB_NAME(), 'MaxSizeInBytes') AS BIGINT), CASE WHEN MIN(max_size) < 0 THEN -1 ELSE SUM(CAST(max_size AS BIGINT)) * 8192 END) AS maxBytes
+  FROM sys.database_files WHERE type_desc = 'ROWS';
+"@)[0]
+        $used = [int64]$r.usedBytes; $max = [int64]$r.maxBytes
+        if ($max -le 0) { return @{ known = $true; warning = $false; text = '' } }
+        $pct = [int][Math]::Floor(100.0 * $used / $max)
+        if ($pct -lt 90) { return @{ known = $true; warning = $false; text = '' } }
+        return @{ known = $true; warning = $true; text = "the database is almost full: $pct % of its largest size is used. When it is full, nothing can be saved any more. Give it a larger size in Azure" }
+    } catch { return @{ known = $false; warning = $false; text = "how full the database is could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+}
+
+function Add-PimDatabaseRoom {
+    <# DB-ROOM-1: puts what Get-PimDatabaseRoom says on the job's result (the Jobs page shows it), and mails it, at most once a week. #>
+    param([Parameter(Mandatory)][object]$Result, [string]$ConnectionString = '', [switch]$WhatIf)
+    if (-not $ConnectionString) { return $Result }
+    $room = Get-PimDatabaseRoom -ConnectionString $ConnectionString
+    if (-not $room.text) { return $Result }
+    $Result.detail = "$($room.text). $($Result.detail)"
+    if ($room.warning) {
+        $Result | Add-Member -NotePropertyName warning -NotePropertyValue $true -Force
+        if (-not $WhatIf -and (Get-Command Send-PimJobAlertCounted -ErrorAction SilentlyContinue)) {
+            # no number in the mail text: the same words are the same alert
+            [void](Send-PimJobAlertCounted -Alert @{ Event = 'engine-failure'; Title = 'The database of PIM Manager is almost full'; DebounceMinutes = 10080; Who = 'Customer'; Status = 'Warning'
+                Detail = 'When it is full, nothing can be saved any more: no change on the page, and no access given or taken away by PIM Manager.'; Problem = 'The database of PIM Manager is almost full'; Todo = 'Give the database a larger size in Azure' })
+        }
+    }
+    return $Result
+}
+
 function Invoke-PimAuditRetentionJob {
     <#
       The 'audit-retention' job. Keep-forever (the default) does nothing and says so. Otherwise it deletes the rows older
@@ -95,9 +131,10 @@ function Invoke-PimAuditRetentionJob {
     if (-not $cs -and (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) { try { $cs = Get-PimSqlSettingsConnectionString } catch { $cs = '' } }
     if (-not $cs -and -not $Query) { throw '[audit-retention] no SQL store -- the audit trail cannot be read' }
     $months = if ($Query) { & $Query 'months' $null } else { Get-PimAuditRetentionMonths -ConnectionString $cs }
+    $roomCs = if ($Query) { '' } else { $cs }   # DB-ROOM-1: this daily job also looks how full the database is
     if (-not $months) {
-        return [pscustomobject]@{ ran = $true; deleted = 0; months = 0; whatIf = [bool]$WhatIf
-            detail = 'audit retention: keep every row (AuditRetentionMonths not set) -- nothing deleted' }
+        return Add-PimDatabaseRoom -ConnectionString $roomCs -WhatIf:$WhatIf -Result ([pscustomobject]@{ ran = $true; deleted = 0; months = 0; whatIf = [bool]$WhatIf
+            detail = 'audit retention: keep every row (AuditRetentionMonths not set) -- nothing deleted' })
     }
     if ($WhatIf) {
         $sql = 'SELECT COUNT_BIG(*) AS candidates, DATEADD(MONTH, -@m, SYSUTCDATETIME()) AS cutoffUtc FROM pim.AuditEvents WHERE Ts < DATEADD(MONTH, -@m, SYSUTCDATETIME());'
@@ -112,6 +149,6 @@ function Invoke-PimAuditRetentionJob {
         if ($Query) { [void](& $Query 'audit' $after) }
         else { Write-PimSqlAuditEvent -ConnectionString $cs -Actor 'audit-retention' -ActorSource 'scheduler' -Action 'audit.retention' -Target 'pim.AuditEvents' -After $after }
     } catch { Write-Warning "[audit-retention] the retention run could not be recorded in the trail: $($_.Exception.Message)" }
-    [pscustomobject]@{ ran = $true; deleted = $deleted; remaining = [int64]$r.remaining; months = $months; whatIf = $false
-        detail = ("audit retention: deleted {0} row(s) older than {1} months{2}" -f $deleted, $months, $(if ([int64]$r.remaining -gt 0) { " ($([int64]$r.remaining) left for the next run)" } else { '' })) }
+    Add-PimDatabaseRoom -ConnectionString $roomCs -Result ([pscustomobject]@{ ran = $true; deleted = $deleted; remaining = [int64]$r.remaining; months = $months; whatIf = $false
+        detail = ("audit retention: deleted {0} row(s) older than {1} months{2}" -f $deleted, $months, $(if ([int64]$r.remaining -gt 0) { " ($([int64]$r.remaining) left for the next run)" } else { '' })) })
 }

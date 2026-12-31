@@ -1364,8 +1364,11 @@ function Invoke-PimUpdaterAccessGrantStep {
             if ($agDeny.ok) {
                 # refused to PIM's own roles is not yet in force: nobody may be able to get past it (the check above), and that must have been read
                 Say "  Manager access ($When): direct writes to the access table are refused ($($agDeny.how)): $($agDeny.reason)$(if ("$($agChk.state)" -eq 'ok') { "; in force ($($agChk.rights))" } else { '; NOT confirmed as in force, see the database check' })" $(if ("$($agChk.state)" -eq 'ok') { 'DarkGray' } else { 'Yellow' })
+                # UPDATER-TWO-USERS-1: a yes to take the rights of an earlier user of this job away waits: the database job does it
+                $agYes = $null; try { $agYes = Get-PimSqlOldUpdaterYes -ConnectionString $agCs } catch { $agYes = $null }
+                if ($agYes -and @($agChk.oldUsers | ForEach-Object { "$($_.name)" }) -contains "$($agYes.name)") { Say "  Manager access ($When): $((Invoke-PimUpdaterAccessGrantDenyJob -Cs $agCs -When $When -Wait "waiting for the database job to take the rights of '$($agYes.name)' away, as $($agYes.by) said yes" -Still 'that is still not done').line)" 'Yellow' }
                 # what this job may not see, the database job reads: the same starts and the same limit as for the refusal; never holds an update
-                if ("$($agChk.problems)" -match '(^|; )waits: ') { Say "  Manager access ($When): $((Invoke-PimUpdaterAccessGrantDenyJob -Cs $agCs -When $When -Wait 'waiting for the database job to read what this job may not see' -Still 'that is still not read').line)" 'Yellow' }
+                elseif ("$($agChk.problems)" -match '(^|; )waits: ') { Say "  Manager access ($When): $((Invoke-PimUpdaterAccessGrantDenyJob -Cs $agCs -When $When -Wait 'waiting for the database job to read what this job may not see' -Still 'that is still not read').line)" 'Yellow' }
                 # the signed read procedure is an earlier version's (an older release was here in between): the database job writes this one's again
                 elseif (Test-PimSqlAccessFactsBehind -ConnectionString $agCs -Query { param($c0, $sql) @(Invoke-PimSqlQuery -ConnectionString $agCs -Sql $sql) }) {
                     $agFj = Invoke-PimUpdaterAccessGrantDenyJob -Cs $agCs -When $When -Wait "the database's read procedure is an earlier version's or has no signature; waiting for the database job to write it again" -Still "that is still so"
@@ -1576,6 +1579,16 @@ Say "environment $rg (subscription $sub)" 'Cyan'
 # precisely the runs that end early.
 $script:PimUpdateStartedUtc = [datetime]::UtcNow
 $script:PimTelemetrySent    = $false
+# UPDATE-STOP-IS-SAID-1: an error nobody expected ends this run, and it is written down and shown as a failed update like every other
+# failure (the page and Invardia read the recorded outcome; without one the page went on saying what the night before had said).
+trap {
+    $stopWhy = (("$($_.Exception.Message)") -split "`n")[0]
+    try { Say "the update stopped on an error: $stopWhy" 'Red'; if ("$($_.InvocationInfo.PositionMessage)") { Say "  $(("$($_.InvocationInfo.PositionMessage)" -split "`n")[0])" 'DarkGray' } } catch { }
+    if (Get-Command Send-PimUpdateOutcome -ErrorAction SilentlyContinue) {
+        try { Send-PimUpdateOutcome -Action 'failed' -Outcome 'failed' -ToVersion $(if ($plan) { "$($plan.version)" } else { '' }) -ErrorText "the update stopped on an error: $stopWhy" } catch { Say "  it could not be written down: $($_.Exception.Message)" 'Yellow' }
+    }
+    exit 1
+}
 # §71.43 -- what the ring said THIS run, and what was running when it started. Filled in as the run
 # learns them; both start empty so a run that exits before reading the channel records '' rather than a
 # value carried over from something else.
@@ -1680,6 +1693,31 @@ function Send-PimUpdateOutcome {
     if ($script:PimUpdatesSwitch -and $Action -eq 'rolled' -and $Outcome -eq 'ok' -and -not ($roll -and $roll.rolled)) { $Action = 'none' }
     # ...and an installation whose switches could not be read two recorded runs in a row needs a look (the first time: no alert)
     if ($script:PimUpdatesSwitch -and "$($script:PimUpdatesSwitch.reason)" -eq 'unreadable' -and $script:PimUpdatesSwitch['repeat'] -and $Outcome -eq 'ok') { $Outcome = 'attention'; $ErrorText = "$($script:PimUpdatesSwitch.line)" }
+    # UPDATE-WAY-BACK-1: a run that put the version before back, or could not, says so; so does one that left out a version that broke here
+    if (-not $script:PimTelemetrySent) {
+        if ($script:PimWayBack -and $Outcome -eq 'ok') {
+            $wbW = $script:PimWayBack; $ErrorText = "Version $($wbW.from) of PIM Manager stopped working here, and version $($wbW.to) was put back. " +
+                $(if ((Get-PimUpdateCodeVersion $wbW.to) -and (Compare-PimUpdateNowVersion -A (Get-PimUpdateCodeVersion $wbW.to) -B '3.1.121') -ge 0) { "Version $($wbW.from) is not installed again by itself; the next newer version is." }
+                  else { "Version $($wbW.to) does not remember this, so it tries version $($wbW.from) again at its next update, normally the next night." })
+            [void](Save-PimUpdaterBroken -Set @{ retry = $false; triedUtc = [datetime]::UtcNow.ToString('o') })
+            $Outcome = 'attention'; $script:PimUpdTrackRolledBack = $true; Say $ErrorText 'Yellow'   # at Invardia this run ends as a way back, not as an update
+            Send-PimUpdaterNotice -Key "$($wbW.from)|$($wbW.to)|back" -Title "PIM Manager went back to version $($wbW.to)" -Detail $ErrorText -Result 'ok'
+        } elseif ($script:PimWayBack -and $Outcome -eq 'failed' -and $roll -and $roll.rolled -and $roll.healthy) {
+            # the page works again on the version before; a part that stayed behind is moved by the next run (retry stays on)
+            $ErrorText = "Version $($script:PimWayBack.from) of PIM Manager stopped working here, and version $($script:PimWayBack.to) was put back, but not on every part: $ErrorText"
+        } elseif ($script:PimWayBack -and $Outcome -eq 'failed') {
+            $ErrorText = "$ErrorText -- " + (Stop-PimUpdaterNoWayBack -Version "$($script:PimWayBack.to)" -Why ((("$ErrorText") -split "`n")[0]) -Retry $true -Sequence ([int]$script:PimWayBack.sequence))
+        } elseif ($script:PimBrokenHold -and $Outcome -in 'ok', 'ahead') {
+            $Outcome = 'attention'; $ErrorText = "$($script:PimBrokenHold.text)"
+            if ((Read-PimUpdaterBroken).retry) { [void](Save-PimUpdaterBroken -Set @{ retry = $false }) }
+        }
+        elseif ($Outcome -eq 'ok' -and "$($script:PimRunningVersion)") {
+            # the version that had stopped working here works again
+            $wbR = Read-PimUpdaterBroken; $wbNow = Get-PimUpdateCodeVersion (ConvertTo-PimUpdateStateVersion $(if ($Action -eq 'rolled' -and "$ToVersion") { "$ToVersion" } else { "$($script:PimRunningVersion)" }))
+            $wbWas = Get-PimUpdateCodeVersion $wbR.version   # or a newer one runs now: the note is over
+            if ($wbR.read -and $wbR.version -and $wbNow -and $wbWas -and (Compare-PimUpdateNowVersion -A $wbNow -B $wbWas) -ge 0) { [void](Save-PimUpdaterBroken -Set @{ version = ''; sequence = 0; wentBackTo = ''; why = ''; retry = $false; noticeKey = '' }) }
+        }
+    }
     # SHARED-IMAGE-JOB-ADOPT-1: the mid-roll marker this run set before the Manager roll is cleared HERE -- every exit path after
     # the roll (healthy, rolled back, a job left behind) comes here. Two exceptions ($script:PimIuPhaseHold): the healthy path
     # holds it until its revision clean-up is done (cleared at the end of the run), and a run that could not write the code
@@ -1691,6 +1729,17 @@ function Send-PimUpdateOutcome {
     }
     if ($script:PimTelemetrySent) { return }        # one record per run, never two
     $script:PimTelemetrySent = $true
+    # SETTINGS-WRITE-FAILED-1: the version works, a later write of its settings does not
+    $sntT = $(if ($roll -is [hashtable] -and "$($roll['settingsNotTaken'])") { "$($roll['settingsNotTaken'])" } elseif (-not ($roll -and $roll.rolled)) { "$($script:PimSettingsNotTaken)" } else { '' })
+    if ($sntT -and $Outcome -in 'ok', 'ahead') { Say $sntT 'Yellow'; $Outcome = 'attention'; $ErrorText = $sntT }
+    # UPDATE-REALLY-SERVES-1: a run that moved nothing is not "good" either while the newest version does not answer
+    if ($Outcome -in 'ok', 'ahead' -and $Action -ne 'rolled' -and "$managerApp" -and "$sub" -and "$rg") {
+        $osv = Wait-PimAcaRevisionReady -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
+        if (-not $osv.ready) {
+            Say "PIM Manager: $($osv.detail)" 'Red'
+            $Outcome = $(if ($osv.read) { 'failed' } else { 'attention' }); $ErrorText = "PIM Manager: $($osv.detail)"
+        }
+    }
     # PRIVATE-NO-TLS-INSPECT-1 (framework point 2): an error that shows a firewall inspecting or dropping TLS (an EOF / reset
     # in a TLS call, a certificate not from a public authority) is said as that, with the source subnet and its hosts --
     # never only the bare error. The updater runs in the Container Apps subnet: its own hosts are probed once (TLS handshake
@@ -1798,7 +1847,7 @@ function Send-PimUpdateOutcome {
                         -Action $Action -Outcome $Outcome -ErrorText $ErrorText -Previous $prev `
                         -Source "$($env:PIM_UPDATE_SOURCE)" -WaitingSinceUtc $WaitingSinceUtc -SqlAccess $script:PimSqlAccessVerdict -SignIn $script:PimSignInLayer -EnginePermissions $script:PimEnginePermissionCheck -SetupFacts $script:PimSetupFacts `
                         -BuildPool $script:PimBuildPoolState -NoBuildPool:([bool]$script:PimBuildPoolNone) -Retry $Retry `
-                        -RollRetry $(if ($PartialRoll -and (Get-Command New-PimUpdateRollRetryInfo -ErrorAction SilentlyContinue)) { New-PimUpdateRollRetryInfo -Previous $prev -TargetVersion "$ToVersion" } else { $null }) -WaitReason $WaitReason -UpdatesOff "$(if ($script:PimUpdatesSwitch) { $script:PimUpdatesSwitch.reason })" `
+                        -RollRetry $(if ($PartialRoll -and -not $script:PimWayBack -and (Get-Command New-PimUpdateRollRetryInfo -ErrorAction SilentlyContinue)) { New-PimUpdateRollRetryInfo -Previous $prev -TargetVersion "$ToVersion" } else { $null }) -WaitReason $WaitReason -UpdatesOff "$(if ($script:PimUpdatesSwitch) { $script:PimUpdatesSwitch.reason })" `
                         -DurationSeconds ([int]([datetime]::UtcNow - $script:PimUpdateStartedUtc).TotalSeconds)
         $saved = Save-PimUpdateState -ConnectionString $csState -Record $stateRec
         if ($saved.ok) { Say "update state: recorded ring '$($stateRec.ring)' / $Outcome in pim.Settings" 'DarkGray' }
@@ -2534,6 +2583,184 @@ function Get-PimUpdaterSwitchVerdict {
     $vt = @(); if ($SignedRollback) { try { $vt = @(Get-PimSecurityTakenVersion -Stored (Get-PimSqlSettingRaw -ConnectionString (Get-PimUpdaterStoreCsHealed) -Name (Get-PimSecurityTakenSetting))) } catch { $vt = @() } }
     return (Get-PimUpdateSwitchDecision -State $vs -TargetVersion $Version -RunningVersion "$($script:PimRunningVersion)" -Forced ([bool]$script:PimUpdateForce) -Rollback $Rollback -BegunVersion $script:PimUpdateBegun -Lane $Lane -SignedRollback $SignedRollback -SecurityTaken $vt)
 }
+# ---- UPDATE-WAY-BACK-1 (decided by Invardia 2026-12-29) -- A VERSION THAT STOPS WORKING LATER ------------------------------------------
+# The version before it comes back by itself: its image when the registry still has it, else its signed release fetched again and built
+# (PIM-InvardiaUpdate.ps1 has the rules). The broken version is written down first and not taken again by itself (PIM-UpdateNow.ps1).
+$script:PimWayBack = $null      # this run goes back: @{ from; to; why }
+$script:PimSettingsNotTaken = ''
+$script:PimBrokenHold = $null   # this run keeps the version that runs: the one offered stopped working here before
+function Read-PimUpdaterBroken {
+    $rbCs = "$(Get-PimUpdaterStoreCsHealed)"
+    try { if (-not $rbCs.Trim()) { throw 'no store' }; return (ConvertFrom-PimUpdateBroken -Stored (Get-PimSqlSettingRaw -ConnectionString $rbCs -Name (Get-PimUpdateBrokenSetting))) }
+    catch { Say "  which version stopped working here before could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow'; $rbN = ConvertFrom-PimUpdateBroken -Stored ''; $rbN.read = $false; return $rbN }
+}
+function Get-PimUpdaterBrokenHold {
+    <# Is -Version the one that stopped working here, so that this run leaves it out? A person who asks for it AT THIS installation gets it. #>
+    param([AllowEmptyString()][string]$Version = '', [int]$Sequence = 0)
+    $bhAsk = [bool]($script:PimUpdateForce -or ($script:PimUpdateNowSignal -and $script:PimUpdateNowSignal.updateNow -and "$($script:PimUpdateNowSignal.scope)" -eq 'environment'))
+    return (Get-PimUpdateBrokenHold -Record (Read-PimUpdaterBroken) -TargetVersion $Version -Sequence $Sequence -RunningVersion "$($script:PimRunningVersion)" -Asked $bhAsk)
+}
+function Save-PimUpdaterBroken {
+    <# -Set over what is stored. $true = written. #>
+    param([Parameter(Mandatory)][hashtable]$Set)
+    try {
+        $sbR = Read-PimUpdaterBroken; $sbO = [ordered]@{}
+        foreach ($k in 'version', 'sequence', 'wentBackTo', 'why', 'retry', 'triedUtc', 'noticeKey', 'noticeUtc') { $sbO[$k] = $(if ($Set.ContainsKey($k)) { $Set[$k] } else { $sbR[$k] }) }
+        Set-PimSqlSetting -ConnectionString "$(Get-PimUpdaterStoreCsHealed)" -Name (Get-PimUpdateBrokenSetting) -ValueJson (ConvertTo-Json -InputObject $sbO -Compress)
+        return $true
+    } catch { Say "  could not be written down: $((("$($_.Exception.Message)") -split "`n")[0])" 'Yellow'; return $false }
+}
+function Test-PimUpdaterMayGoBack {
+    <# '' = this earlier image may be put back, else why not. -Leaving: the version that is left and that was in use here (Get-PimUpdateWayBackDecision). #>
+    param([AllowEmptyString()][string]$Image = '', [AllowEmptyString()][string]$Leaving = '')
+    $mgV = "$((Split-PimImageReference -Image $Image).tag)".Trim()
+    # an image without a version is a newer Microsoft image under some code: known when it is the one this run started on
+    if ($mgV -notmatch '^\d+\.\d+\.\d+' -and $Image -and $Image -ceq "$(Get-PimAcaAppImage -App $app -ContainerName $container)") { $mgV = "$($script:PimRunningVersion)".Trim() }
+    $mgB = Read-PimUpdaterBroken
+    if ($mgV -notmatch '^\d+\.\d+\.\d+') {
+        # its version is not known: only where nothing was ever taken back and nothing broke
+        $mgK = Get-PimSignedReleaseKept -Stored (Get-PimSqlSettingRaw -ConnectionString "$(Get-PimUpdaterStoreCsHealed)" -Name (Get-PimSignedReleasesKeptSetting))
+        return $(if (-not $Leaving -and $mgB.read -and -not $mgB.version -and $mgK.read -and -not $mgK.missing -and -not $mgK.lost -and -not @($mgK.entries | Where-Object { $_.rollback }).Count) { '' } else { 'which version that image is could not be read' })
+    }
+    if (-not $mgB.read) { return 'which version stopped working here before could not be read' }
+    if ($mgB.version -and $mgB.version -ceq $mgV) { return "version $mgV stopped working here before" }
+    $mgRing = -1; if (-not [int]::TryParse("$ring", [ref]$mgRing)) { $mgRing = -1 }
+    $mgD = Get-PimUpdateWayBackDecision -Version $mgV -Stored (Get-PimSqlSettingRaw -ConnectionString "$(Get-PimUpdaterStoreCsHealed)" -Name (Get-PimSignedReleasesKeptSetting)) -Kind $(if ($updSource -eq 'invardia-community') { 'community' } else { 'code' }) -Ring $mgRing -Leaving $Leaving
+    return "$($mgD.why)"
+}
+function Save-PimUpdaterFirstStart {
+    <# Write down how a new version started here: -CameUp = its page answered healthy, else it did not start and the version before is back. The third time in a row
+       it is left out like a version that broke (Get-PimUpdaterBrokenHold), and that is mailed. -Trying = it is about to be put on: a run that is stopped after this
+       leaves that word behind, and the next run then counts the version as in use. Returns what to add to the text of the run. Never throws. #>
+    param([Parameter(Mandatory)][string]$Version, [switch]$CameUp, [switch]$Trying, [string]$BackTo = "$($script:PimRunningVersion)")   # -BackTo: the version that runs again
+    if ($script:PimWayBack -or -not (Get-PimUpdateCodeVersion $Version)) { return '' }
+    try {
+        $fsCs = "$(Get-PimUpdaterStoreCsHealed)"
+        $fsWas = ConvertFrom-PimUpdateFirstStart -Stored (Get-PimSqlSettingRaw -ConnectionString $fsCs -Name (Get-PimUpdateFirstStartSetting))
+        if (($CameUp -or $Trying) -and $fsWas.read -and $fsWas.cameUp -and $fsWas.version -ceq $Version) { return '' }   # written down already
+        $fsN = Add-PimUpdateFirstStart -Record $fsWas -Version $Version -Sequence ([int]$script:PimInvardiaSequence) -CameUp:$CameUp -Trying:$Trying
+        Set-PimSqlSetting -ConnectionString $fsCs -Name (Get-PimUpdateFirstStartSetting) -ValueJson (ConvertTo-Json -InputObject $fsN -Compress)
+        if ($CameUp -or $Trying) { return '' }
+        $fsMax = Get-PimUpdateFirstStartMax
+        if ($fsN.failed -lt $fsMax) { return " Version $BackTo runs again. Version $Version is tried again at the next planned update (try $($fsN.failed) of $fsMax)." }
+        if (-not (Save-PimUpdaterBroken -Set @{ version = $Version; sequence = [int]$script:PimInvardiaSequence; wentBackTo = $BackTo; why = "it did not start here $fsMax times in a row"; retry = $false; triedUtc = [datetime]::UtcNow.ToString('o') })) { return '' }
+        $fsText = "Version $Version of PIM Manager did not start here $fsMax times in a row, so it is not tried again by itself. PIM Manager runs version $BackTo. The next newer version is installed as usual."
+        Send-PimUpdaterNotice -Key "$Version|start" -Title "Version $Version of PIM Manager could not be installed" -Detail $fsText
+        return " $fsText"
+    } catch { Say "  how version $Version started could not be written down ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow'; return '' }
+}
+function Send-PimUpdaterNotice {
+    <# One audit row and one mail to the people who get alerts (the engine sends it), once a day for the same matter. Never throws. #>
+    param([Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][string]$Detail, [string]$Todo = '', [string]$Result = 'failed')
+    try {
+        $noR = Read-PimUpdaterBroken; $noAt = ConvertTo-PimUpdateNowUtc $noR.noticeUtc
+        if ($noR.noticeKey -ceq $Key -and $null -ne $noAt -and ([datetime]::UtcNow - $noAt).TotalHours -lt 20) { return }
+        $noCs = "$(Get-PimUpdaterStoreCsHealed)"; $noBy = $(if ("$selfJob".Trim()) { "$selfJob" } else { 'updater' }); $noUtc = [datetime]::UtcNow.ToString('o')
+        Write-PimSqlAuditEvent -ConnectionString $noCs -Actor $noBy -ActorSource 'update' -Action 'update.way-back' -Target "version $($script:PimRunningVersion)" -After @{ title = $Title; detail = $Detail } -Result $Result
+        $noCh = New-PimChange -Entity 'PIM-Action-NotifyMail' -Key ('alert-notice|update-way-back|' + [guid]::NewGuid().ToString('N').Substring(0, 8)) -Op 'Update' -Kind 'Action' -Origin 'Authorised' -By $noBy `
+                    -Justification "mail 'alert-notice' (update) raised by the update run; the engine sends it" -Payload ([pscustomobject][ordered]@{
+                type = 'notify-mail'; mailType = 'alert-notice'; recipientsFrom = 'alerting'; recipients = @(); attachments = @(); event = 'engine-failure'; raisedBy = $noBy; raisedUtc = $noUtc
+                tokens = [ordered]@{ AlertTitle = $Title; AlertEvent = 'engine-failure'; AlertDetail = $Detail; AlertTab = 'settings'; AlertHeadline = $Title; AlertAction = $Todo
+                    AlertWho = $(if ($Todo) { 'Customer' } else { 'Nobody' }); AlertStatus = 'Warning'; AlertProblem = $Detail; AlertTodo = $Todo; AlertAct = $(if ($Todo) { '' } else { 'No' }) } })
+        Add-PimSqlQueueChange -ConnectionString $noCs -Change $noCh
+        $noCm = @(Set-PimSqlQueueCommitted -ConnectionString $noCs -Ids @("$($noCh.id)") -By $noBy)
+        if (-not @($noCm | Where-Object { $_.committed }).Count) { throw 'the mail was not queued' }
+        [void](Save-PimUpdaterBroken -Set @{ noticeKey = $Key; noticeUtc = $noUtc })
+    } catch { Say "  the message about it could not be sent ($((("$($_.Exception.Message)") -split "`n")[0])) -- tried again at the next run" 'Yellow' }
+}
+function Test-PimUpdaterManagerHealthy {
+    # Healthy = the app provisioned AND has an active revision the platform reports as running.
+    # 🪤 'Running' is NOT the only healthy value: a scaled app reports RunningAtMaxScale, and an
+    # app at min-replicas 0 with no traffic reports neither. Treat only the explicitly bad ones as
+    # bad, or this check fails every healthy scale-to-zero environment at 03:00.
+    # R5-07 (review round 1): a revision still Activating / Processing is NOT healthy yet -- waited for (at most 3 min, every
+    # 15 s), and still starting at the end = not healthy (Get-PimAcaRevisionHealthVerdict).
+    $hv = 'starting'
+    foreach ($hcTry in 1..13) {
+        $rev = Get-PimAcaActiveRevision -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
+        if (-not $rev) { return $false }
+        $hv = Get-PimAcaRevisionHealthVerdict -RunningState "$($rev.properties.runningState)"
+        if ($hv -ne 'starting') { break }
+        if ($hcTry -lt 13) { Start-Sleep -Seconds 15 }
+    }
+    return ($hv -eq 'healthy')
+}
+function Get-PimUpdaterBrokenLook {
+    <# Did the version that runs work here before, and is it SEEN that it does not work now? $null = no (or a newer version comes now, which replaces it;
+       an update that never finished has its own way back, in the roll). -> @{ image; why } #>
+    param([AllowEmptyString()][string]$PlanVersion = '')
+    $blRun = Get-PimUpdateCodeVersion "$($script:PimRunningVersion)"; $blTo = Get-PimUpdateCodeVersion $PlanVersion
+    if (-not $blRun -or -not $app -or ($blTo -and (Compare-PimReleaseVersion $blTo $blRun) -gt 0)) { return $null }
+    $blSt = $null; try { $blSt = Read-PimUpdateState -ConnectionString "$(Get-PimUpdaterStoreCsHealed)" } catch { $blSt = $null }
+    $blImg = "$(Get-PimAcaAppImage -App $app -ContainerName $container)"
+    if (-not $blImg) { return $null }
+    # an update writes down the whole image it put on, a quiet night only the version
+    $blGood = "$(Get-PimUpdateStateField -Object $blSt -Key 'lastSuccessVersion')".Trim()
+    if ($blGood -cne $blImg -and (Get-PimUpdateCodeVersion (ConvertTo-PimUpdateStateVersion $blGood)) -ne $blRun -and (Get-PimUpdateCodeVersion (Read-PimUpdaterBroken).wentBackTo) -ne $blRun) { return $null }
+    try { $blL = Invoke-PimAcaRoll -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -Image $blImg -ContainerName $container -TimeoutSeconds 300 -LookOnly -HealthCheck { Test-PimUpdaterManagerHealthy } }
+    catch { Say "  whether PIM Manager works could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'Yellow'; return $null }
+    if ("$($blL['settingsNotTaken'])") { $script:PimSettingsNotTaken = "$($blL['settingsNotTaken'])" }
+    if (-not $blL.broken) { return $null }
+    return @{ image = $blImg; why = ("$($blL.reason)" -split "`n")[0] }
+}
+function Resolve-PimUpdaterWayBack {
+    <# What brings the version before back -> @{ plan (as Get-PimUpdateSourcePlan's; $null = nothing does); version; context; why; retry }. retry = trying again helps. #>
+    param([Parameter(Mandatory)][hashtable]$Look)
+    $o = @{ plan = $null; version = ''; context = ''; why = ''; retry = $false }
+    try {
+        $wtN = Get-PimAcaPreviousImageTags; $wtWas = "$(Get-PimIuTagValue -Tags $app.tags -Name $wtN.image)".Trim(); $wtFor = "$(Get-PimIuTagValue -Tags $app.tags -Name $wtN.for)".Trim()
+        # the note counts while the same code runs, also when Microsoft's part of the image was renewed since
+        if (-not $wtWas -or (Get-PimUpdateCodeVersion "$((Split-PimImageReference -Image $wtFor).tag)") -ne (Get-PimUpdateCodeVersion "$($script:PimRunningVersion)")) {
+            $wtP = Get-PimAcaPreviousImage -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -App $app -Image $Look.image -ContainerName $container
+            $wtWas = "$($wtP.image)"; if (-not $wtWas) { $o.why = "which version ran before is not known ($($wtP.why))"; return $o }
+        }
+        $wtV = "$((Split-PimImageReference -Image $wtWas).tag)".Trim(); $o.version = $wtV
+        if (-not (Get-PimUpdateCodeVersion $wtV)) { $o.why = 'which version ran before is not known'; return $o }
+        if ((Compare-PimReleaseVersion $wtV "$($script:PimRunningVersion)") -ge 0) { $o.why = "the version that ran before it ($wtV) is not an earlier one"; return $o }
+        $wtNo = Test-PimUpdaterMayGoBack -Image $wtWas; if ($wtNo) { $o.why = $wtNo; return $o }
+        $wtKind = $(if ($updSource -eq 'invardia-community') { 'community' } else { 'code' })
+        $wtD = Get-PimUpdateWayBackDecision -Version $wtV -Stored (Get-PimSqlSettingRaw -ConnectionString "$(Get-PimUpdaterStoreCsHealed)" -Name (Get-PimSignedReleasesKeptSetting)) -Kind $wtKind -Ring ([int]"$ring") -Leaving "$($script:PimRunningVersion)"
+        if (-not $wtD.ok) { $o.why = "$($wtD.why)"; return $o }
+        $wtImg = "$loginServer/${imageRepo}:$wtV"
+        $wtR = Resolve-PimLastBuiltVersion -LastBuiltVersion $wtV -LoginServer $loginServer -Repository $imageRepo
+        # by its fingerprint, never by its name alone: a name in the registry can stand on another image by now
+        $wtSame = [bool]($wtR.version -and -not $wtR.detail -and (Test-PimUpdateWorkedImage -Stored (Get-PimSqlSettingRaw -ConnectionString "$(Get-PimUpdaterStoreCsHealed)" -Name (Get-PimUpdateWorkedImagesSetting)) -Version $wtV -Digest (Get-PimRegistryTagDigest -Version $wtV -LoginServer $loginServer -Repository $imageRepo)))
+        if ($wtSame) { $o.plan = @{ action = 'roll'; version = $wtV; image = $wtImg; reason = "back to $wtV, which is still in the registry" }; return $o }
+        if (-not $wtD.verified) { $o.why = "$(if ($wtR.version) { 'it is not certain that its image is still the one that worked here' } else { 'its image is gone' }), and its signed release was not kept here (an installation keeps it from version 3.1.121 on)"; return $o }
+        $wtS = Get-PimUpdateWayBackSource -Verified $wtD.verified -Kind $wtKind -BaseUrl "$invBase" -InstallKey "$invKey" -InstallId "$invId" -Retry ([bool]$script:PimInvardiaRetryOn)
+        if (-not $wtS.ok) { $o.why = "version $wtV could not be fetched again: $($wtS.reason)"; $o.retry = $true; return $o }
+        $o.context = $wtS.contextPath; $o.plan = @{ action = 'build'; version = $wtV; image = $wtImg; reason = "back to ${wtV}: its signed release was fetched again" }
+    } catch { $o.plan = $null; $o.retry = $true; $o.why = "the version before could not be looked up ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    return $o
+}
+function Stop-PimUpdaterNoAnswer {
+    <# A run that ends because Invardia gave no usable answer looks at the page first: a page that is down is said and mailed, whatever the answer was. '' = the page is not seen to be down. #>
+    param([Parameter(Mandatory)][string]$Why)
+    if (-not (Get-PimUpdaterBrokenLook)) { return '' }
+    return (Stop-PimUpdaterNoWayBack -Why "Invardia gave no usable answer ($Why)" -Retry $true -Sequence ([int]$script:PimInvardiaApplied))
+}
+function Send-PimUpdaterNotBack {
+    # The page does not work on -Version and the version before was not put back (-Reason: the roll's own words): said the same night
+    param([Parameter(Mandatory)][string]$Version, [AllowEmptyString()][string]$Reason = '')
+    if ($Reason -notmatch 'NOT put back|ROLLBACK FAILED|FAILED \(') { return }
+    Send-PimUpdaterNotice -Key "$Version||roll" -Title 'PIM Manager does not work, and the version before is not back' -Detail "Version $Version of PIM Manager does not work here: $((($Reason) -split "`n")[0]). The update tries again by itself every night."
+}
+function Stop-PimUpdaterNoWayBack {
+    <# The version that runs does not work and the version before does not come back in this run: write it down, say it, mail it. Returns the text for the record. #>
+    param([AllowEmptyString()][string]$Version = '', [Parameter(Mandatory)][string]$Why, [bool]$Retry = $false, [int]$Sequence = 0)
+    $nbRun = "$($script:PimRunningVersion)"
+    $nbSet = @{ why = $Why; retry = $Retry; triedUtc = [datetime]::UtcNow.ToString('o') }
+    # an installation that went back and whose earlier version breaks too: the version it came from stays the one that is left out
+    if (-not $nbRun -or (Read-PimUpdaterBroken).wentBackTo -cne $nbRun) { $nbSet['version'] = $nbRun; $nbSet['sequence'] = $Sequence; $nbSet['wentBackTo'] = '' }
+    [void](Save-PimUpdaterBroken -Set $nbSet)
+    $nbText = "Version $nbRun of PIM Manager does not work here any more, and $(if ($Version) { "version $Version, which ran before it," } else { 'the version before it' }) was not put back: $Why."
+    Say $nbText 'Red'
+    # a run of its own at Invardia, which ends as failed: that opens the ticket there. A run that is open already stays the one
+    if ($script:PimUpdTrack) { try { [void](Open-PimUpdateTrack -Track $script:PimUpdTrack -FromVersion (Get-PimUpdTrackFromVersion) -ToVersion $Version) } catch { } }
+    Send-PimUpdaterNotice -Key "$nbRun|$Version|$(if ($Retry) { 'again' } else { 'stays' })" -Title 'PIM Manager does not work, and the version before is not back' `
+        -Detail ($nbText + $(if ($Retry) { ' It is tried again by itself.' } else { ' A newer version is installed by itself as soon as there is one.' }))   # UPDATE-COMPLETE-1: never a step for the customer
+    return $nbText
+}
 function Write-PimUpdaterOrderAudit {
     # UPDATE-NOW-AUDIT-1: one audit row per 'update now' / forced update (Add-PimUpdateNowAudit). Returns $true the first time.
     param([AllowNull()][hashtable]$Signal, [Parameter(Mandatory)][string]$Outcome, [string[]]$Switches = @())
@@ -2562,6 +2789,7 @@ function Get-PimUpdateNowRingApproval {
             $ringN = -1; if (-not [int]::TryParse($ring, [ref]$ringN) -or $ringN -lt 0 -or $ringN -gt 3) { return @{ version = ''; reason = "no update ring ('$ring')" } }
             if (-not "$lic".Trim()) { return @{ version = ''; reason = 'no licence in the store' } }
             $seq = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring
+            if ($seq.source -eq 'unread') { return @{ version = ''; reason = "$($seq.reason)" } }
             # INV-S16: the install's lasting id, READ from the store (the updater never creates one); none = no header
             $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { $iid = Resolve-PimInvardiaInstallId -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $Cs -Name $n } }
             $p = Invoke-PimInvardiaManifestPull -Http { param($m, $u, $bd, $h) Invoke-PimLicenceHttp -Method $m -Url $u -Body $bd -Headers $h } `
@@ -2580,6 +2808,7 @@ function Get-PimUpdateNowRingApproval {
             # is the SIGNED Community manifest (anonymous channel, kind community, its own watermark), read without a download.
             $b = ''; try { $b = "$(Get-PimSqlSetting -ConnectionString $Cs -Name 'LicenceRequestBaseUrl')".Trim() } catch { }
             $seq = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring -Kind 'community'
+            if ($seq.source -eq 'unread') { return @{ version = ''; reason = "$($seq.reason)" } }
             return (Get-PimInvardiaCommunityApproval -BaseUrl $b -Ring $ring -AppliedSequence ([int]$seq.applied) -RunningVersion "$($script:PimRunningVersion)")
         }
         # UPDATE-SIGNED-ONLY-1: the unsigned storage-container channel was removed -- only the signed Invardia manifests approve.
@@ -2606,6 +2835,7 @@ function Get-PimUpdateNowPatchApproval {
             if (-not "$lic".Trim()) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- no licence in the store; not started" } }
             $k = Resolve-PimInvardiaInstallKey -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $Cs -Name $n }
             $seq = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring
+            if ($seq.source -eq 'unread') { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- $($seq.reason)" } }
             if ([int]$seq.unprovenLegacy -gt 0) { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- the replay watermark needs a decision (see the nightly run); not started" } }
             $iid = ''; if (Get-Command Resolve-PimInvardiaInstallId -ErrorAction SilentlyContinue) { $iid = Resolve-PimInvardiaInstallId -GetSetting { param($n) Get-PimSqlSetting -ConnectionString $Cs -Name $n } }
             $p = Invoke-PimInvardiaManifestPull -Http { param($m, $u, $bd, $h) Invoke-PimLicenceHttp -Method $m -Url $u -Body $bd -Headers $h } `
@@ -2615,6 +2845,7 @@ function Get-PimUpdateNowPatchApproval {
         }
         if ($updSource -eq 'invardia-community') {
             $seq = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring -Kind 'community'
+            if ($seq.source -eq 'unread') { return @{ ok = $false; version = ''; sequence = 0; line = "$pre -- $($seq.reason)" } }
             $p = Invoke-PimInvardiaCommunityPull -BaseUrl $b -Ring $ringN -RunningVersion "$($script:PimRunningVersion)"
             if ($p.busy) { $script:PimInvardiaBusy = $true }
             return (Get-PimUpdateNowPatchDecision -Status ([int]$p.status) -Body $p.body -PullReason "$($p.reason)" -AppliedSequence ([int]$seq.applied) -Kind 'community' @dArgs)
@@ -2823,6 +3054,10 @@ try {
                   -SeedSettings { Import-PimSettingsSeed -ConnectionString $msCs -Seed $msSeed } `
                   -PolicyTemplates { Initialize-PimPolicyTemplateStore -ConnectionString $msCs -TemplateDir (Join-Path $solRoot 'templates/policy') -Actor 'system:updater' } `
                   -ReadBreakGlass { @(Get-PimSqlSetting -ConnectionString $msCs -Name 'BreakGlassAccounts') <# DATA-PIM-003: the stored list only; an env list is imported once, step 2-ds #> } `
+                  -ReadSqlAdminGroup {
+                      $msOwner = Get-PimDbInitAdminGroup -Arm { param($m, $p, $b) Invoke-PimArm -Method $m -Path $p } -ResourceGroupId "/subscriptions/$sub/resourceGroups/$rg" -SqlServer $(if ("$($env:PIM_SqlServer)".Trim()) { "$($env:PIM_SqlServer)".Trim() } else { "$($global:PIM_SqlServer)".Trim() })
+                      if ($msOwner.isGroup -ne $false) { $msOwner.groupId }
+                  } `
                   -ActivatorAppNames $msAct -SqlAdminGroupName $msGrp
         if ($ms.ran) {
             foreach ($l in @($ms.lines)) { Say "  manager start steps: $l" $(if ("$l" -match 'FAILED|not written') { 'Yellow' } else { 'DarkGray' }) }
@@ -3356,7 +3591,7 @@ function Invoke-PimUpdaterEngineCheck {
         $ec = Invoke-PimEngineStoppedCheck -NotStopped @(if ($Scan) { $Scan.stopFailed }) -ReadPlanned $ecPlanned `
             -ReadJob { Invoke-PimArm -Method GET -Path "$ecBase/$tickJob" -ApiVersion $script:PimAcaApi } `
             -ReadExecutions { ,@(Invoke-PimArm -Method GET -Path "$ecBase/$tickJob/executions" -ApiVersion $script:PimAcaApi -All) } `
-            -ReadLocks { ConvertFrom-PimLocksJson -Value (Get-PimSqlSettingRaw -ConnectionString $ecCs -Name 'SchedulerLocks') } `
+            -ReadLocks { ConvertFrom-PimLocksJson -Strict -Value (Get-PimSqlSettingRaw -ConnectionString $ecCs -Name 'SchedulerLocks') } `
             -GetSetting { Get-PimSqlSetting -ConnectionString $ecCs -Name (Get-PimEngineStoppedSettingName) } `
             -SetSetting { param($v) Set-PimSqlSetting -ConnectionString $ecCs -Name (Get-PimEngineStoppedSettingName) -ValueJson (ConvertTo-Json -InputObject $v -Depth 4 -Compress) } `
             -Start { Start-PimAcaJobExecution -SubscriptionId $sub -ResourceGroup $rg -Name $tickJob -Waits @(0) }
@@ -3437,6 +3672,7 @@ if ($unKind.kind -eq 'quick') {
                -UpdateWindow "$($env:PIM_UPDATE_WINDOW)" -NightlyUtc $unNightly `
                -GetState $unGet -SetState $unSet `
                -IsRunning { Get-PimUpdateNowOtherRunning -Executions $unExecs -OwnExecution $unOwnExec } `
+               -OtherGoesFirst { Get-PimUpdateNowOtherGoesFirst -Executions $unExecs -OwnExecution $unOwnExec } `
                -Switches {
                    # UPDATE-NOW-FORCE-1: the customer's own switches, read ONLY when a force arrived. This execution runs, so the
                    # updater job is not disabled. Unreadable = $null = FAIL CLOSED: the force is not started (L-F13: the quick
@@ -3487,7 +3723,7 @@ if ($unKind.kind -eq 'quick') {
                 $unRtHead = $(if ($null -ne $unQ.signal -and "$($unQ.signal.source)" -eq 'head') { "$($unQ.signal.version)" } else { '' })
                 $unRtExp = [bool]($null -ne $unQ.signal -and $unQ.signal.updateNow -and -not $unSwStop)
                 $unRtArgs = @{ State = $unRtState; RunningVersion = "$($script:PimRunningVersion)"; Expedite = $unRtExp
-                               Hold = ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1'); OtherRunning = (Get-PimUpdateNowOtherRunning -Executions $unExecs -OwnExecution $unOwnExec) }
+                               Hold = ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1'); OtherRunning = (Get-PimUpdateNowOtherGoesFirst -Executions $unExecs -OwnExecution $unOwnExec) }
                 $unRt = Get-PimUpdateRetryDecision @unRtArgs -HeadVersion $unRtHead
                 $unRtAp = $null
                 if ($unRt.reason -eq 'no-head') {
@@ -3526,7 +3762,7 @@ if ($unKind.kind -eq 'quick') {
                 $unLoAtt = $null
                 $unLoJit = $null; try { if ($scRun -and $scRun.record) { $unLoJit = $scRun.record.jitOpen } } catch { $unLoJit = $null }
                 $unLoArgs = @{ TrimRecord = $unLoTrim; Record = $unLoRec; JitOpen = $unLoJit; Expedite = [bool]($null -ne $unQ.signal -and $unQ.signal.updateNow -and -not $unSwStop)
-                               Hold = ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1'); OtherRunning = (Get-PimUpdateNowOtherRunning -Executions $unExecs -OwnExecution $unOwnExec); Mode = "$($env:PIM_SUPPORT_LEGACY_OWNER)" }
+                               Hold = ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1'); OtherRunning = (Get-PimUpdateNowOtherGoesFirst -Executions $unExecs -OwnExecution $unOwnExec); Mode = "$($env:PIM_SUPPORT_LEGACY_OWNER)" }
                 $unLo = Get-PimSupportLegacyOwnerQuickDecision @unLoArgs
                 if ($unLo.retry) {
                     # pending: the last attempt is read only now (an install with nothing pending never reads it)
@@ -3536,6 +3772,11 @@ if ($unKind.kind -eq 'quick') {
                 if ($unLo.retry) { $unRt = [pscustomobject]@{ retry = $true; reason = 'legacy-owner-pending'; line = "$($unLo.line)"; heldUtc = $null; headVersion = ''; waitMinutes = (Get-PimUpdateRetryQuiesceWaitMinutes); attempt = 0 } }
                 elseif ("$($unLo.line)") { Say $unLo.line 'DarkGray' }
             } catch { $unLo = $null }
+        }
+        # UPDATE-WAY-BACK-1: PIM Manager does not work and the version before is not back yet -- this check tries again
+        if ($unEnabled -and -not ($unRt -and $unRt.retry) -and "$unCs".Trim()) {
+            $unWb = Get-PimUpdateWayBackRetry -Record (Read-PimUpdaterBroken) -OtherRunning (Get-PimUpdateNowOtherGoesFirst -Executions $unExecs -OwnExecution $unOwnExec)
+            if ($unWb.retry) { $unRt = [pscustomobject]@{ retry = $true; reason = 'way-back'; line = $unWb.line; heldUtc = $null; headVersion = ''; waitMinutes = (Get-PimUpdateRetryQuiesceWaitMinutes); attempt = 0 } }
         }
         if ($unRt -and $unRt.retry) {
             Say $unRt.line 'Cyan'
@@ -3599,8 +3840,13 @@ if ($unKind.kind -eq 'quick') {
     if ($unKind.kind -eq 'nightly' -and (Get-PimUpdateNowOtherRunning -Executions $unExecs -OwnExecution $unOwnExec) -eq $true) {
         # Never two updater executions at once: the one running is an update-now update (or a hand-started one) -- it IS
         # tonight's update. Unreadable executions do not stop the nightly run (as before).
-        Say 'nightly: another execution of the updater is running -- it is tonight''s update; this one stops.' 'Yellow'
-        exit 0
+        # ONE-NIGHT-RUN-1: runs that see each other never all stop. The one that started first goes on, the others stop.
+        $unFirst = Get-PimUpdateNowFirstRunning -Executions $unExecs -OwnExecution $unOwnExec
+        if (-not $unFirst -or $unFirst -ne $unOwnExec) {
+            Say "nightly: another execution of the updater is running -- $(if ($unFirst) { "$unFirst started first and is" } else { 'which one started first cannot be read; the other one is' }) tonight's update; this one stops." 'Yellow'
+            exit 0
+        }
+        Say 'nightly: another execution of the updater is running too -- this one started first and goes on; the other one stops.' 'DarkGray'
     }
     # The updater's OWN cron: an existing install gets its 15-minute cron here, on its next full run. SEC-PATCH-PIPELINE-1 pt 9:
     # ALWAYS the quarter-hour slot (the security check), whatever PIM_UPDATE_NOW says -- a daily-only or any other cron is
@@ -3813,7 +4059,15 @@ if ($updFrozen) {
     # value is honoured only with evidence of its ring (Resolve-PimInvardiaAppliedSequence has the migration rules).
     $seqRes = Resolve-PimInvardiaAppliedSequence -JobEnv ([Environment]::GetEnvironmentVariables()) -Ring $ring -Kind $(if ($invCommunity) { 'community' } else { 'code' })
     $script:PimInvardiaApplied = [int]$seqRes.applied
-    Say "Invardia replay watermark: $($seqRes.reason)" 'DarkGray'
+    Say "Invardia replay watermark: $($seqRes.reason)" $(if ($seqRes.source -eq 'unread') { 'Red' } else { 'DarkGray' })
+    # UPDATE-LAST-NUMBER-UNREAD-1: not read is not "none yet" -- nothing is installed, and the run says what it could not read
+    if ($seqRes.source -eq 'unread') {
+        $script:PimRingApproved = ''; $script:PimRingApprovedReason = "$($seqRes.reason)"
+        Invoke-PimUpdaterRingFreeSteps -Phase 'before-outcome'
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ErrorText "$($seqRes.reason)"
+        Invoke-PimUpdaterRingFreeSteps -Phase 'after-outcome'
+        exit 1
+    }
     # SHARED-IMAGE-JOB-ADOPT-1: "already built here" counts only while the image is still in the registry (the shared job cleans it up
     # too): gone = fetched and built again, never a roll to an image that is not there. The Manager running it = it is there.
     if ($script:PimIuAdopt -and $lastBuilt -and (ConvertTo-PimIuCodeVersion -Value $lastBuilt) -cne (ConvertTo-PimIuCodeVersion -Value "$($script:PimRunningVersion)")) {
@@ -3825,6 +4079,17 @@ if ($updFrozen) {
     $hk = @(@("$($script:PimRunningVersion)", $lastBuilt, "$($env:PIM_UPDATE_LAST_GOOD)", "$($script:PimIuFloor)") | ForEach-Object { ConvertTo-PimUpdateVersion -Value $_ } | Where-Object { $_ } | Sort-Object -Descending)
     if ($hk.Count) { $highestKnown = "$($hk[0])" }
     $allowMajor = ("$($env:PIM_UPDATE_ALLOW_MAJOR)".Trim() -eq '1')   # PUB-8: the owner's planned major, for one run
+    # UPDATE-WAY-BACK-1: busy, not usable or refused: each of them ends the run below, so the page is looked at first
+    if (-not $invCommunity -and $script:PimRingAuth -and ($script:PimRingAuth.malformed -or $script:PimRingAuth.refused -or $script:PimRingAuth.busy -or $script:PimInvardiaBusy) -and "$invKey".Trim()) {
+        $raDown = Stop-PimUpdaterNoAnswer -Why "$($script:PimRingAuth.line)"
+        if ($raDown) {
+            $script:PimRingApproved = ''; $script:PimRingApprovedReason = "Invardia: $($script:PimRingAuth.line)"
+            Invoke-PimUpdaterRingFreeSteps -Phase 'before-outcome'
+            Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ErrorText "Invardia: $($script:PimRingAuth.line) -- $raDown"
+            Invoke-PimUpdaterRingFreeSteps -Phase 'after-outcome'
+            exit 1
+        }
+    }
     # RING-AUTHORITY-1 4(c): a MALFORMED head answer (a 200 without a usable ring) changes nothing this run -- no update, no
     # fallback to the own ring -- and is said once in the run record (attention, exit 0); the next run asks again.
     if (-not $invCommunity -and $script:PimRingAuth -and $script:PimRingAuth.malformed -and "$invKey".Trim()) {
@@ -3868,7 +4133,7 @@ if ($updFrozen) {
                 -RunningVersion "$($script:PimRunningVersion)" -LastBuiltVersion $(if ($lastBuiltGone) { '' } else { $lastBuilt }) -Ring $ring `
                 -HighestKnownVersion $highestKnown -AllowMajor:$allowMajor `
                 -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
-                -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop } `
+                -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop -and -not (Get-PimUpdaterBrokenHold -Version "$fv" -Sequence ([int]$fm.sequence)).hold } `
                 -FeatureUpdatesOff $invOff `
                 -SecurityOnly:([bool]($script:PimHeldSecPatch -and $script:PimHeldSecPatch.apply))   # SEC-LANE-HOLD-1: held = the image-only patch only
     } else {
@@ -3880,7 +4145,7 @@ if ($updFrozen) {
             -UnprovenLegacySequence ([int]$seqRes.unprovenLegacy) -HighestKnownVersion $highestKnown `
             -AllowMajor:$allowMajor `
             -Retry ([bool]$script:PimInvardiaRetryOn) -PatchRunningVersion "$($script:PimRunningVersion)" `
-            -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop } `
+            -FetchWhen { param($fv, $fm) -not (Get-PimUpdaterSwitchVerdict -Version "$fv" -Lane (Get-PimUpdateManifestLane -Verified $fm -Version "$fv")).stop -and -not (Get-PimUpdaterBrokenHold -Version "$fv" -Sequence ([int]$fm.sequence)).hold } `
             -FeatureUpdatesOff $invOff `
             -SecurityOnly:([bool]($script:PimHeldSecPatch -and $script:PimHeldSecPatch.apply))   # SEC-LANE-HOLD-1: held = the image-only patch only
     }
@@ -3897,6 +4162,11 @@ if ($updFrozen) {
     }
     $script:PimRingApproved = "$($t.version)"; $script:PimRingApprovedReason = "Invardia: $($t.reason)"
     $script:PimInvardiaAhead = [bool]$t.ahead
+    # UPDATE-WAY-BACK-1: without Invardia's answer it is not known whether the version before was taken back. Every exit below looks at the page first
+    if ($t.noKey -or $t.attention -or -not $t.ok) {
+        $wbText = Stop-PimUpdaterNoAnswer -Why "$($t.reason)"
+        if ($wbText) { Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ErrorText "Invardia: $($t.reason) -- $wbText"; exit 1 }
+    }
     if ($t.noKey) {
         # 🔒 100.69 -- NO INSTALL KEY YET IS WAITING, NOT FAILED (a trial environment, 2026-10-11: a run ~5 min after install, before
         # the tick's install-key job claimed the key, exited 1 -> execution Failed + failure telemetry, and nothing was wrong).
@@ -3934,6 +4204,13 @@ if ($updFrozen) {
             Set-PimSqlSetting -ConnectionString $csInv -Name 'ReleaseWave' -ValueJson ($waveRec | ConvertTo-Json -Depth 4 -Compress)
             if ($waveRec.wave) { Say "Invardia: served as wave '$($waveRec.wave.name)' ($($waveRec.wave.version), ring $($waveRec.wave.ring))" 'Cyan' }
         } catch { Say "  release wave not recorded: $($_.Exception.Message)" 'Yellow' }
+    }
+    # UPDATE-WAY-BACK-1: every answer is kept as it was signed: the way back to it when a later version stops working
+    if (@($t['signed']).Count) {
+        try {
+            $ksV = Add-PimSignedReleaseKept -Stored (Get-PimSqlSettingRaw -ConnectionString $csInv -Name (Get-PimSignedReleasesKeptSetting)) -Signed @($t['signed']) -Kind $(if ($invCommunity) { 'community' } else { 'code' }) -Ring ([int]"$ring")
+            if ($ksV) { Set-PimSqlSetting -ConnectionString $csInv -Name (Get-PimSignedReleasesKeptSetting) -ValueJson $ksV }
+        } catch { Say "  what Invardia signed for this installation was not kept ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next run keeps it" 'Yellow' }
     }
     $targetVer = "$($t.version)"
     if ($t['nothingWhileOff']) {
@@ -4001,6 +4278,18 @@ if ($plan.action -ne 'none') {
                 else { @{ action = 'none'; version = ''; image = ''; reason = $swGate.text } }
     }
 }
+# UPDATE-WAY-BACK-1: the version that stopped working here is not taken again by itself (only a newer one, the same one released again, or
+# a person who asks for it at this installation): the rest of the run goes on as on a night with nothing new
+if ($plan.action -ne 'none') {
+    $wbHold = Get-PimUpdaterBrokenHold -Version "$($plan.version)" -Sequence ([int]$script:PimInvardiaSequence)
+    if ($wbHold.hold) {
+        Say $wbHold.text 'Yellow'; $script:PimBrokenHold = $wbHold
+        $script:PimInvardiaSequence = 0; $script:PimInvardiaContext = ''; $script:PimInvardiaManifest = $null; $script:PimInvardiaRollbackMarked = $false; $script:PimInvardiaAhead = $false
+        $lastBuilt = Get-PimUpdateCodeVersion "$($script:PimRunningVersion)"; $lastBuiltGone = $false
+        $plan = if ($lastBuilt) { Get-PimUpdateSourcePlan -TargetVersion "$($script:PimRunningVersion)" -SourceUrlTemplate $srcUrlTpl -LastBuiltVersion "$($script:PimRunningVersion)" -LoginServer $loginServer -Repository $imageRepo }
+                else { @{ action = 'none'; version = ''; image = ''; reason = $wbHold.text } }
+    }
+}
 # SHARED-IMAGE-JOB-ADOPT-1: the ring approves the code this install already runs, and the shared job put a newer Microsoft image
 # under it -- the target is that running image (nothing built, nothing rolled back to the release's own image; a job left on
 # another image is moved to it). Get-PimIuKeepImage ('' = the plan stands). While the shared job is between its swap and its proof
@@ -4013,6 +4302,47 @@ if ($script:PimIuAdopt -and $plan.action -ne 'none') {
         $plan.reason = "$($plan.version) already runs here, on a newer Microsoft image -- kept$(if ($plan.action -eq 'none') { '; the shared image update is still proving it' })"
         $script:PimIuMidProofHold = ($plan.action -eq 'none')
     }
+}
+
+# UPDATE-WAY-BACK-1: the version that runs worked here and does not any more -- the version before it comes back, page and jobs
+# Invardia's own signed step back goes first, also past a security release: the plan is that version already
+$wbSigned = ($script:PimInvardiaRollbackMarked -and $plan.action -ne 'none' -and (Get-PimUpdateCodeVersion "$($plan.version)") -ne (Get-PimUpdateCodeVersion "$($script:PimRunningVersion)"))
+if ($wbSigned) {
+    Say "Invardia's signed step back: $($script:PimRunningVersion) -> $($plan.version)" 'Yellow'
+    try { Write-PimSqlAuditEvent -ConnectionString "$(Get-PimUpdaterStoreCsHealed)" -Actor 'Invardia' -ActorSource 'update' -Action 'update.way-back' -Target "version $($script:PimRunningVersion)" -After @{ title = "Invardia decided to go back from version $($script:PimRunningVersion) to $($plan.version)"; decidedBy = 'Invardia'; signed = $true; sequence = [int]$script:PimInvardiaSequence } -Result 'ok' }
+    catch { Say "  the step back could not be written in the history: $((("$($_.Exception.Message)") -split "`n")[0])" 'Yellow' }
+}
+$wbLook = $(if ($script:PimIuMidProofHold -or $wbSigned) { $null } else { Get-PimUpdaterBrokenLook -PlanVersion "$($plan.version)" })
+if ($wbLook) {
+    Say "PIM Manager $($script:PimRunningVersion) worked here and does not any more: $($wbLook.why)" 'Red'
+    $wbSeq = $(if ("$($plan.version)" -ceq "$($script:PimRunningVersion)" -and [int]$script:PimInvardiaSequence -gt [int]$script:PimInvardiaApplied) { [int]$script:PimInvardiaSequence } else { [int]$script:PimInvardiaApplied })
+    # held, or updates switched off: nothing moves by itself, it is only said, with how to go back
+    $wbHeld = ("$($env:PIM_UPDATE_HOLD)".Trim() -eq '1'); $wbSw = Get-PimUpdaterSwitchState
+    if (-not $script:PimUpdateForce -and ($wbHeld -or -not $wbSw.read -or @($wbSw.off).Count)) {
+        $wbN = Get-PimAcaPreviousImageTags; $wbV = "$((Split-PimImageReference -Image "$(Get-PimIuTagValue -Tags $app.tags -Name $wbN.image)").tag)".Trim(); $wbTo = $(if ($wbV) { "version $wbV" } else { 'the version before' })
+        $wbWhy = $(if ($wbHeld) { 'this installation is held, so no version is changed by itself' } elseif ($wbSw.read) { 'updates are switched off at this installation, so no version is changed by itself' } else { 'it could not be read whether updates are switched on here' })
+        $wbDo = $(if ($wbHeld) { "To go back to ${wbTo} the hold has to go first, which Invardia does. The next update run then puts it back." }
+                  else { "To go back to ${wbTo} updates have to be on (Settings > Features & edition > Feature customization). The next nightly update then puts it back." })
+        $wbText = Stop-PimUpdaterNoWayBack -Version $wbV -Why "$($wbWhy). $($wbDo.TrimEnd('.'))" -Retry (-not $wbHeld -and -not $wbSw.read) -Sequence $wbSeq
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ErrorText $wbText
+        exit 1
+    }
+    $wb = Resolve-PimUpdaterWayBack -Look $wbLook
+    # written down BEFORE anything moves: else the broken version would be taken again the next time
+    if ($wb.plan -and -not (Save-PimUpdaterBroken -Set @{ version = "$($script:PimRunningVersion)"; sequence = $wbSeq; wentBackTo = "$($wb.version)"; why = "$($wbLook.why)"; retry = $true; triedUtc = [datetime]::UtcNow.ToString('o') })) {
+        $wb.plan = $null; $wb.retry = $true; $wb.why = "it could not be written down that version $($script:PimRunningVersion) stopped working"
+    }
+    if (-not $wb.plan) {
+        if ($wb.context) { Remove-Item -LiteralPath $wb.context -Force -ErrorAction SilentlyContinue }
+        $wbText = Stop-PimUpdaterNoWayBack -Version "$($wb.version)" -Why "$($wb.why)" -Retry ([bool]$wb.retry) -Sequence $wbSeq
+        Send-PimUpdateOutcome -Action 'none' -Outcome 'failed' -ToVersion "$($wb.version)" -ErrorText $wbText
+        exit 1
+    }
+    $plan = $wb.plan; $script:PimWayBack = @{ from = "$($script:PimRunningVersion)"; to = "$($wb.version)"; why = "$($wbLook.why)"; sequence = $wbSeq }
+    # the applied sequence stays: an older manifest is still refused
+    $script:PimInvardiaSequence = 0; $script:PimInvardiaContext = "$($wb.context)"; $script:PimInvardiaManifest = $null; $script:PimInvardiaRollbackMarked = $false; $script:PimInvardiaAhead = $false
+    $script:PimBrokenHold = $null; $script:PimIuKeep = ''; $script:PimIuKeepVersion = ''
+    if (-not $srcUrlTpl) { $srcUrlTpl = 'invardia://pim-manager-src-{version}' }
 }
 
 if ($plan.action -eq 'none') {
@@ -4049,7 +4379,8 @@ $runningVer = if ($ref) { "$($ref.tag)" } else { '' }
 if (-not $runningVer -and "$($script:PimIuFloor)") { $runningVer = "$($script:PimIuFloor)"; Say "the code version of the running image is not proven -- the approved release is compared with $runningVer, the highest this install is known to have had" 'Yellow' }
 $dg = Get-PimUpdateDowngradeDecision -TargetVersion "$($plan.version)" -RunningVersion $runningVer `
           -LastBuiltVersion $lastBuilt -LastGoodImage "$($env:PIM_UPDATE_LAST_GOOD)" -Ring $ring `
-          -AllowDowngrade:([bool]$script:PimInvardiaRollbackMarked) -UpdateJobName $selfJob
+          -AllowDowngrade:([bool]($script:PimInvardiaRollbackMarked -or $script:PimWayBack -or $script:PimBrokenHold)) -UpdateJobName $selfJob
+if ($dg.overridden -and -not $script:PimInvardiaRollbackMarked) { $dg.message = "on purpose on $($plan.version), not the highest version this installation had"; $dg.detail = $(if ($script:PimWayBack) { "$($script:PimWayBack.from) stopped working here." } else { "$($script:PimBrokenHold.text)" }) }
 # §95.4 + ROLLBACK-MARKER-1: Invardia's rollback is a NEW, HIGHER, SIGNED sequence naming an older version AND carrying
 # "rollback": true inside the signed bytes -- the owner's deliberate decision, so it may go down. A higher sequence without
 # the mark (the ring's next release after a wave) stays put ('ahead'). Never on a first pull (nothing applied yet = no proof
@@ -4173,10 +4504,12 @@ if ($plan.action -eq 'build') {
         Set-PimUpdTrackStage -Stage 'build'
         Say ("building $imageRepo`:$($plan.version) in $($reg.registryName) (the registry builds; this job only asks)" + $(if ($pool) { " on agent pool '$pool'" } else { '' }))
         # UPDATER-ACR-PUSH-RETRY (owner 2026-10-23): a push that failed on the network / a registry 5xx is retried once.
-        $b = Invoke-PimAcrRestBuildWithRetry -SubscriptionId $sub -ResourceGroup $rg -RegistryName $reg.registryName `
+        # REGISTRY-REFUSED-1: a registry (or a build pool) that refuses throws; that is a failed build like any other: recorded and shown
+        $b = try { Invoke-PimAcrRestBuildWithRetry -SubscriptionId $sub -ResourceGroup $rg -RegistryName $reg.registryName `
                 -ContextPath $ctx -ImageNames @("$imageRepo`:$($plan.version)") -AgentPoolName $pool `
                 -OnPoll { param($s) Say "  build $s" 'DarkGray' } `
                 -OnRetry { param($r, $why, $kind) if ("$kind" -eq 'build') { Say "  build $($r.status) after $($r.seconds)s$(if ("$($r.runId)") { " (run $($r.runId))" }): $why -- a passing registry fault; building once more in 60 s" 'Yellow' } else { Say "  build $($r.status) after $($r.seconds)s (run $($r.runId)): the push to the registry failed ($why) -- a registry-side fault; building once more in 60 s" 'Yellow' } }
+        } catch { @{ ok = $false; status = 'Failed'; refused = $true; runId = ''; seconds = 0; attempts = 1; detail = "the container registry of this installation did not take the build: $((("$($_.Exception.Message)") -split "`n")[0])" } }
         if (-not $b.ok) {
             Stop-PimUpdaterIfSuperseded -Stage 'after the build wait'   # UPDATE-SUPERSEDED-1: never "failed" over a newer success
             Say "  BUILD $($b.status) after $($b.seconds)s (run $($b.runId))" 'Red'
@@ -4585,7 +4918,7 @@ if (-not $schemaOk) {
 # would freeze a fleet at 03:00 over a failed download, and would make the gate impossible to roll
 # out in the first place.
 Set-PimUpdTrackStage -Stage 'apply'     # OPEN-13: the roll -- its desired-state gate, the Manager, then every job
-$blAccept = ("$($env:PIM_UPDATE_ACCEPT_BASELINE_CHANGE)".Trim() -eq '1')
+$blAccept = ("$($env:PIM_UPDATE_ACCEPT_BASELINE_CHANGE)".Trim() -eq '1' -or [bool]$script:PimWayBack)   # UPDATE-WAY-BACK-1: the version before ran here with these rules
 try {
     $tgtBaseline = $null; $blSigned = $false; $blWhy = ''
     if ("$srcUrlTpl".Trim() -and (Test-PimInvardiaSourceAddress -SourceUrl $srcUrlTpl)) {
@@ -4708,53 +5041,65 @@ Say "rolling $managerApp -> $targetImg"
 # PIM_Bootstrap_Cpu_Manager / PIM_Bootstrap_Memory_Manager on this job wins) the SAME write raises it: one write, one
 # restart, never an image PATCH followed by a size PATCH (the second is refused 409 OperationInProgress).
 $mgrSizeEnv = @{}; foreach ($ev in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $mgrSizeEnv["$($ev.Key)"] = "$($ev.Value)" }
-$roll = Invoke-PimAcaRoll -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -Image $targetImg `
-                          -ContainerName $container -Resize { param($rzContainer, $rzApp) Get-PimManagerAppResize -Container $rzContainer -App $rzApp -Environment $mgrSizeEnv } -CodeVersion $iuWriteCode -HealthCheck {
-    # Healthy = the app provisioned AND has an active revision the platform reports as running.
-    # 🪤 'Running' is NOT the only healthy value: a scaled app reports RunningAtMaxScale, and an
-    # app at min-replicas 0 with no traffic reports neither. Treat only the explicitly bad ones as
-    # bad, or this check fails every healthy scale-to-zero environment at 03:00.
-    # R5-07 (review round 1): a revision still Activating / Processing is NOT healthy yet -- waited for (at most 3 min, every
-    # 15 s), and still starting at the end = not healthy (Get-PimAcaRevisionHealthVerdict).
-    $hv = 'starting'
-    foreach ($hcTry in 1..13) {
-        $rev = Get-PimAcaActiveRevision -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp
-        if (-not $rev) { return $false }
-        $hv = Get-PimAcaRevisionHealthVerdict -RunningState "$($rev.properties.runningState)"
-        if ($hv -ne 'starting') { break }
-        if ($hcTry -lt 13) { Start-Sleep -Seconds 15 }
-    }
-    ($hv -eq 'healthy')
+# UPDATE-WAY-BACK-1: the page is on this version already, so it was in use and the rule for a version that worked counts -- unless it is written down that it never
+# answered here. No note (the run was stopped, the note could not be written, or an earlier updater put it on) = it was in use. "Being tried" = the run that put it on
+# was stopped before it could say how that ended: also in use, so a security release stays, that is said, and the next newer version is installed as usual.
+$rlLeaves = ''
+if ("$(Get-PimAcaAppImage -App $app -ContainerName $container)" -ceq $targetImg) {
+    $rlCode = Get-PimUpdateCodeVersion "$($plan.version)"; $rlNever = $false
+    try {
+        $rlCs = "$(Get-PimUpdaterStoreCsHealed)"; $rlF = ConvertFrom-PimUpdateFirstStart -Stored (Get-PimSqlSettingRaw -ConnectionString $rlCs -Name (Get-PimUpdateFirstStartSetting))
+        $rlGood = Get-PimUpdateCodeVersion (ConvertTo-PimUpdateStateVersion "$(Get-PimUpdateStateField -Object (Read-PimUpdateState -ConnectionString $rlCs) -Key 'lastSuccessVersion')")
+        $rlNever = [bool]($rlF.read -and -not $rlF.cameUp -and -not $rlF.trying -and $rlF.version -and (Get-PimUpdateCodeVersion $rlF.version) -eq $rlCode -and $rlGood -ne $rlCode)
+    } catch { $rlNever = $false }
+    if (-not $rlNever) { $rlLeaves = "$($plan.version)" }
 }
+[void](Save-PimUpdaterFirstStart -Version "$($plan.version)" -Trying)   # before the image is changed
+$roll = Invoke-PimAcaRoll -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -Image $targetImg `
+                          -ContainerName $container -Resize { param($rzContainer, $rzApp) Get-PimManagerAppResize -Container $rzContainer -App $rzApp -Environment $mgrSizeEnv } -CodeVersion $iuWriteCode -MayGoBack { param($Image) Test-PimUpdaterMayGoBack -Image $Image -Leaving $rlLeaves } -HealthCheck { Test-PimUpdaterManagerHealthy }
 
 if ($roll.reason) { Say "  $($roll.reason)" 'DarkGray' }
+Say "  versions in Azure: newest '$($roll.latestRevision)', ready '$($roll.latestReadyRevision)' -- $($roll.serves)" 'DarkGray'
 if ($roll.resized) {
     Say ("  sizing: $($roll.sizeDetail) -- in the same write as the image" + $(if ($roll.sizeConfirmed) { '; read back' } else { '; the size did NOT read back -- checked again below' })) $(if ($roll.sizeConfirmed) { 'Cyan' } else { 'Yellow' })
 }
+if (($roll.rolled -or $roll.alreadyOnImage) -and $roll.healthy -eq $true) { [void](Save-PimUpdaterFirstStart -Version "$($plan.version)" -CameUp) }
+if ($roll.healthy -eq $true -and $targetImg -ceq "$loginServer/${imageRepo}:$($plan.version)") {
+    # the fingerprint of the image that works here: the way back to it later
+    try {
+        $wkCs = "$(Get-PimUpdaterStoreCsHealed)"; $wkJ = Add-PimUpdateWorkedImage -Stored (Get-PimSqlSettingRaw -ConnectionString $wkCs -Name (Get-PimUpdateWorkedImagesSetting)) -Version "$($plan.version)" -Digest (Get-PimRegistryTagDigest -Version "$($plan.version)" -LoginServer $loginServer -Repository $imageRepo) -Fresh:([bool]$roll.rolled)
+        if ($wkJ) { Set-PimSqlSetting -ConnectionString $wkCs -Name (Get-PimUpdateWorkedImagesSetting) -ValueJson $wkJ }
+    } catch { Say "  the image that works here was not written down ($((("$($_.Exception.Message)") -split "`n")[0])) -- the next run tries again" 'Yellow' }
+}
+# also when the run that put it on was killed and this one puts the version before back: a version that stops the update job each time is left out after three times
+$rlTries = $(if ($roll.rolledBack) { Save-PimUpdaterFirstStart -Version "$($plan.version)" -BackTo $(if ($roll.alreadyOnImage) { "$((Split-PimImageReference -Image "$($roll.from)").tag)" } else { "$($script:PimRunningVersion)" }) } else { '' })
 if ($roll.rolled -and $roll.healthy -eq $false) {
     Say "  UNHEALTHY after the roll -- rolled back: $($roll.rolledBack)" 'Red'
+    Send-PimUpdaterNotBack -Version "$($plan.version)" -Reason "$($roll.reason)"
     # OPEN-13: the health check failed; a roll back ends the run rollback -> done "rolled back"
     Set-PimUpdTrackStage -Stage 'health'; $script:PimUpdTrackRolledBack = [bool]$roll.rolledBack
     # SUP-2026-00424 (2026-11-05): the reason rides along, so the failure catalog tells a health check that could not READ
     # the app (UPDATE-HEALTH-UNREAD) from a version that really was unhealthy (UPDATE-ROLLED-BACK) -- never UNCLASSIFIED.
-    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText ("unhealthy after the roll; rolledBack=$($roll.rolledBack)" + $(if ("$($roll.reason)".Trim()) { "; $((("$($roll.reason)") -split "`n")[0])" }))
+    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText ("unhealthy after the roll; rolledBack=$($roll.rolledBack)" + $(if ("$($roll.reason)".Trim()) { "; $((("$($roll.reason)") -split "`n")[0])" }) + $rlTries)
     exit 1
 }
 if (-not $roll.rolled -and $roll.reason -notmatch 'already on this image') {
     Say "  the Manager did NOT roll: $($roll.reason)" 'Red'
+    Send-PimUpdaterNotBack -Version "$($plan.version)" -Reason "$($roll.reason)"
     # R5-01 (review round 1): a failed provision is now rolled back by Invoke-PimAcaRoll; the run records it
     $script:PimUpdTrackRolledBack = [bool]$roll.rolledBack
-    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText "the Manager did not roll: $($roll.reason)"
+    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText "the Manager did not roll: $($roll.reason)$rlTries"
     exit 1
 }
 # R5-01 (review round 1): "already on this image" was returned healthy=$true without a check, so a Manager whose roll
 # failed the night before was recorded rolled/ok and the jobs were rolled onto it. Now the roll health-checks it; not
-# healthy (or not verified) = the run fails here, BEFORE any job moves. Nothing to roll back to: the previous image is
-# not known on this path (the failed roll's own run already put it back when it could).
+# healthy (or not verified) = the run fails here, BEFORE any job moves. UPDATE-KILLED-NO-WAY-BACK-1: the roll itself has put back
+# what ran before it when it could (an update that was stopped, or a version that broke later); its reason says so, or why not.
 if ($roll.alreadyOnImage -and $roll.healthy -ne $true) {
+    Send-PimUpdaterNotBack -Version "$($plan.version)" -Reason "$($roll.reason)"
     Say "  the Manager is already on $targetImg but is NOT healthy: $($roll.reason)" 'Red'
-    Set-PimUpdTrackStage -Stage 'health'
-    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText ("unhealthy: the Manager is already on the target image but not healthy; $((("$($roll.reason)") -split "`n")[0])")
+    Set-PimUpdTrackStage -Stage 'health'; $script:PimUpdTrackRolledBack = [bool]$roll.rolledBack
+    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -ToVersion "$($plan.version)" -ErrorText ("$(if ($roll.rolledBack) { 'unhealthy after the roll; rolledBack=True' } else { 'unhealthy' }): the Manager is already on the target image but not healthy; $((("$($roll.reason)") -split "`n")[0])$rlTries")
     exit 1
 }
 
@@ -4976,6 +5321,9 @@ try {
 $verifyWhy = @()
 $notVerified = @(Get-PimAcaNotVerified -SubscriptionId $sub -ResourceGroup $rg -TargetImage $targetImg -Jobs @($verifyJobs | Where-Object { $_ -notin $jobFailed }) -Apps @($verifyApps | Where-Object { $_ -notin $jobFailed }))
 foreach ($nv in $notVerified) { $jobFailed += $nv.name; $verifyWhy += "$($nv.name) $($nv.why)"; Say "  $($nv.name) NOT verified on the new build: $($nv.why)" 'Yellow' }
+# UPDATE-REALLY-SERVES-1: the steps after the roll write the Manager app too (its size, sign-in, secrets), and each write is a new version
+$mgrServes = Wait-PimAcaRevisionReady -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -Image $targetImg -ContainerName "$container" -OrServes $(if ("$($roll['settingsNotTaken'])") { $targetImg } else { '' })
+if (-not $mgrServes.ready) { $jobFailed += $managerApp; $verifyWhy += "$managerApp $($mgrServes.detail)"; Say "  $managerApp NOT verified on the new build: $($mgrServes.detail)" 'Yellow' }
 if (-not $notVerified.Count) { Say "  read back: every other job and app runs $targetImg and is healthy" 'DarkGray' }
 # DEPLOY-3 (Invardia ruling 2026-12-17): the shared image job moves BEFORE this job stamps itself -- step 2e-iu below (moved AND read back).
 
@@ -5115,6 +5463,14 @@ if ($jobFailed.Count) {
     Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -PartialRoll -ToVersion "$($roll.to)" -ErrorText "still on the previous build: $($jobFailed -join ', ')$(if ($iuComp.failed) { ", $($iuComp.job)" })$(if ($verifyWhy.Count) { " -- not verified: $($verifyWhy -join '; ')" })"
     exit 1
 }
+# UPDATE-REALLY-SERVES-1: the last look before this run says "good" (the trim above can write the Manager app once more)
+$mgrServes = Wait-PimAcaRevisionReady -SubscriptionId $sub -ResourceGroup $rg -Name $managerApp -Image $targetImg -ContainerName "$container" -OrServes $(if ("$($roll['settingsNotTaken'])") { $targetImg } else { '' })
+if (-not $mgrServes.ready) {
+    Say "NOT GOOD YET -- ${managerApp}: $($mgrServes.detail)" 'Red'
+    Send-PimUpdateOutcome -Action 'rolled' -Outcome 'failed' -PartialRoll -ToVersion "$($roll.to)" -ErrorText "still on the previous build: $managerApp -- not verified: $($mgrServes.detail)"
+    exit 1
+}
+Say "versions in Azure: newest '$($mgrServes.latest)', ready '$($mgrServes.latestReady)'" 'DarkGray'
 # B8: a deferred SELF-stamp is reported, but it is not a failed update -- see the block above.
 if ("$selfStampDeferred".Trim()) {
     Say "UPDATED. One deferred item: this job re-stamps itself on its next run." 'Yellow'
@@ -5125,7 +5481,7 @@ if ("$selfStampDeferred".Trim()) {
 # signal; that is why 'ok' is reported as loudly as 'failed'.
 # 📌 A deferred self-stamp (B8) is still an OK outcome: the environment rolled and is healthy.
 # OPEN-13: health = the Manager reached a healthy running revision (checked by the roll) and every job is on the new build.
-Set-PimUpdTrackStage -Stage 'health' -Message (Get-PimUpdaterHealthText -Component $iuComp -SelfDeferred $selfStampDeferred)
+Set-PimUpdTrackStage -Stage 'health' -Message "$(Get-PimUpdaterHealthText -Component $iuComp -SelfDeferred $selfStampDeferred) (newest version $($mgrServes.latest), ready version $($mgrServes.latestReady))"
 if ($iuComp.failed) { Say "UPDATED, except $($iuComp.job): not on the new build yet ($($iuComp.failed)) -- the 15-minute check tries again." 'Yellow' }
 # SHARED-IMAGE-JOB-ADOPT-1: the marker stays on through the clean-ups below (the shared job writes the same apps and registry)
 $iuTagsLate = [bool]$script:PimIuPhaseHold; $script:PimIuPhaseHold = $true
@@ -5300,6 +5656,8 @@ if ($script:PimIuPhaseSet -and -not $iuTagsLate) {
 # exit code -- a follow-up that could not start costs one night's delay, not a failed update.
 $fu = Get-PimUpdaterFollowUpDecision -SelfImageBefore $selfImageBefore -TargetImage $targetImg `
         -Stamped $selfStamped -Disable "$($env:PIM_UPDATE_NO_FOLLOWUP)"
+# UPDATE-WAY-BACK-1: never after going back. The updater of the version before can be one that does not know that note, and would install the broken version again at once
+if ($script:PimWayBack) { $fu = @{ start = $false; reason = 'this run went back to the version before' } }
 if ($fu.start) {
     Say "follow-up: $($fu.reason)" 'Cyan'
     $st = Start-PimAcaJobExecution -SubscriptionId $sub -ResourceGroup $rg -Name $selfJob

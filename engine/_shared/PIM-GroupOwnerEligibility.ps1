@@ -307,7 +307,7 @@ function Get-PimGroupOwnersEligibleLive {
     }
     $sched = New-Object System.Collections.Generic.List[object]
     $groups = @{}
-    foreach ($d in @($Ctx['GroupOwners.desired'])) { if ($d -and "$($d.GroupName)") { $groups["$($d.GroupName)".ToLowerInvariant()] = "$($d.GroupName)" } }
+    foreach ($d in @(@($Ctx['GroupOwners.desired']) + @($Ctx['ownersGone']))) { if ($d -and "$($d.GroupName)") { $groups["$($d.GroupName)".ToLowerInvariant()] = "$($d.GroupName)" } }
     Clear-PimGroupScheduleReadError
     foreach ($gn in @($groups.Values)) {
         $gid = Resolve-PimLiveGroupIdByName $gn
@@ -429,6 +429,13 @@ function Invoke-PimGroupOwnerUpdate {
     $oid = "$($d.OwnerId)"
     $plan = $Ctx['GroupOwners.ownerMigration']
     if ($a.removePermanent) {
+        # EMERGENCY-EVERY-ROAD-1: a permanent owner that is an emergency account is not made an eligible one
+        $em = if (Get-Command Update-PimBreakGlassAccountIds -ErrorAction SilentlyContinue) { Update-PimBreakGlassAccountIds } else { [pscustomobject]@{ any = $true; readable = $false; why = 'the list of emergency accounts could not be used in this run (PIM-BreakGlassAccounts.ps1 is not loaded)'; ids = @() } }
+        $emWhy = if (-not $em.any) { '' } elseif (-not $em.readable) { "the permanent owner is kept: $($em.why)" } elseif (@($em.ids) -contains $oid.ToLowerInvariant()) { "the emergency (break-glass) account $($em.nameOf[$oid.ToLowerInvariant()]) stays permanent owner" } else { '' }
+        if ($emWhy) {
+            Add-PimGroupOwnerScopeWarning -Ctx $Ctx -Message ("'{0}': {1}" -f $d.GroupName, $emWhy)
+            return [pscustomobject]@{ pimApplied = $false; reason = $emWhy }
+        }
         $b = Get-PimGroupOwnerMigrationBudget -Ctx $Ctx
         if (-not $b.allowed) { return [pscustomobject]@{ pimApplied = $false; reason = "owner migration held by the removal budget: $($b.reason)" } }
     }

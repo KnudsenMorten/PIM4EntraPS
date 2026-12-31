@@ -395,6 +395,32 @@ function Invoke-PimEmptyDesiredGuard {
     }
 }
 
+function Get-PimEmptyDesiredOurs {
+    <#
+      EVERY-RIGHT-GOES-1 (Invardia 2026-12-29). PURE. A list is empty: the live keys a clean-up would take away because of it, i.e. the
+      ones PIM Manager gave itself (-Ledger) that no removal line asks for. None = nothing was ever given there, or all of it is
+      taken away on purpose: then an empty list is the normal, silent case.
+    #>
+    param([AllowEmptyCollection()][string[]]$LiveKeys = @(), [AllowNull()][hashtable]$Ledger, [AllowEmptyCollection()][string[]]$RemoveKeys = @())
+    $plain = { param($k) "$k".Trim().ToLowerInvariant() -replace '\|(eligible|active)?$', '' }
+    $asked = @{}; foreach ($k in @($RemoveKeys)) { $asked[(& $plain $k)] = $true }
+    return @(@($LiveKeys) | Where-Object { "$_".Trim() -and $null -ne $Ledger -and $Ledger.ContainsKey("$_".Trim().ToLowerInvariant()) -and -not $asked.ContainsKey((& $plain $_)) })
+}
+
+function Send-PimEmptyDesiredTrip {
+    <# EVERY-RIGHT-GOES-1. The mail and the Guards page: a run did not take away every right of a list because the list is empty. NEVER throws. #>
+    param([Parameter(Mandatory)][string]$Scope, [int]$Ours, [int]$Live, [switch]$Known)
+    # -Known: held since an earlier run. Mailed then: once is enough; not mailed then (no mail server, a failure): again now.
+    if ($Known) {
+        try { $t = Get-PimSetting -Name $script:PimGuardSetting; if ($t -is [string]) { $t = $t | ConvertFrom-Json }; if ("$($t.'engine.empty-desired'.lastMailUtc)".Trim()) { return } } catch { return }
+    }
+    [void](Invoke-PimGuardTrip -GuardId 'engine.empty-desired' -Outcome refused -Area $Scope -Job 'engine' -HeldCount $Ours `
+        -Title ("{0}: the list is empty, so nothing was taken away ({1} right(s) PIM Manager gave are still there)" -f $Scope, $Ours) `
+        -Detail ("The {0} list has no line at all, while PIM Manager gave {1} of the {2} right(s) that are there now. An empty list is not an order to take everything away: the run took nothing away." -f $Scope, $Ours, $Live) `
+        -ActionText 'If the lines are gone by mistake, put them back (Backups). If all of it really must go, a SuperAdmin releases it on the Guards page.' `
+        -Measured @{ desired = 0; ours = $Ours; live = $Live })
+}
+
 # 'licence-check' (2026-10-05; PIM 100.72 (4): telemetry, no longer the GUARD-1 'msp.licence'). The MSP publish / pull jobs
 # REFUSE without a Pro licence (Invoke-PimMspLicenseGate) -- but they run as least-privilege identities that cannot keep state
 # or send mail, so a refusal there was a log line only. The tick's 'licence-check' job asks the same question for THIS

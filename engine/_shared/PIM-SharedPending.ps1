@@ -37,6 +37,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Test-PimSamePerson -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-SecondPerson.ps1') }   # Test-PimSamePerson: one person can have two accounts
 
 $script:PimSharedPendingSettingName = 'PendingChanges'
 $script:PimSharedPendingOps = @('add', 'modify', 'remove')
@@ -214,6 +215,8 @@ function ConvertTo-PimSharedPendingChange {
     # of the change's content (Get-PimSharedPendingChangeSig): an echo without it is still the same change.
     $sk = "$(Get-PimSharedPendingField $Change 'sourceKey')".Trim()
     if ($sk -and $sk.Length -le 400 -and $sk -match '^(coverage|drift):') { $o['sourceKey'] = $sk }
+    # STOP-MANAGING-1: this line is taken out by "Stop managing" -- the access stays. Whoever commits it, it is not a removal.
+    if ($op -eq 'remove' -and (Get-PimSharedPendingField $Change 'stopManaging') -eq $true) { $o['stopManaging'] = $true }
     return $o
 }
 
@@ -257,7 +260,8 @@ function Merge-PimSharedPendingChanges {
             $c = $cur[$k]
             $mine = ("$($c.by)".Trim().ToLowerInvariant() -eq $me)
             $same = ((Get-PimSharedPendingChangeSig $c) -ceq (Get-PimSharedPendingChangeSig $s))
-            if ($same) { $out.Add($c); continue }
+            # STOP-MANAGING-1: the same line taken out, but now with (or without) its access staying: that is another change
+            if ($same -and $c.Contains('stopManaging') -eq $s.Contains('stopManaging')) { $out.Add($c); continue }
             if (-not $mine) { $locked.Add([ordered]@{ key = $k; by = "$($c.by)"; atUtc = "$($c.atUtc)"; reason = 'changed' }); continue }
             # TRUST-1 round 6 F2: an edit of a row staged from a finding is still from that finding -- its source key stays
             if (-not $s.Contains('sourceKey') -and $c.Contains('sourceKey')) { $s['sourceKey'] = $c['sourceKey'] }
@@ -444,7 +448,9 @@ function Test-PimSharedPendingSecondApprover {
     )
     if ($Mode -eq 'off') { return [pscustomobject]@{ allowed = $true; reason = 'second approver not required (off)'; own = @() } }
     $me = "$Committer".Trim().ToLowerInvariant()
-    $own = @(@($Carried) | Where-Object { $_ -and "$(Get-PimSharedPendingField $_ 'by')".Trim().ToLowerInvariant() -eq $me })
+    $mine = @{}   # OTHER-ACCOUNT-SAME-PERSON-1: the person, not only the sign-in name (each name is looked up once)
+    foreach ($by in @(@($Carried) | Where-Object { $_ } | ForEach-Object { "$(Get-PimSharedPendingField $_ 'by')".Trim().ToLowerInvariant() } | Select-Object -Unique)) { $mine[$by] = [bool](Test-PimSamePerson -A $by -B $me) }
+    $own = @(@($Carried) | Where-Object { $_ -and $mine["$(Get-PimSharedPendingField $_ 'by')".Trim().ToLowerInvariant()] })
     $own = @($own) + @(@($Direct) | Where-Object { $null -ne $_ })
     if ($Mode -eq 'sensitive') { $own = @($own | Where-Object { & $IsSensitive $_ }) }
     $direct = ($Mode -eq 'all' -and $Uncarried -gt 0)
@@ -491,18 +497,26 @@ function ConvertFrom-PimSharedPendingDoc {
 function Read-PimSharedPendingStore {
     param([Parameter(Mandatory)][string]$ConnectionString)
     $raw = Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name (Get-PimSharedPendingSettingName)
-    [pscustomobject]@{ raw = $raw; doc = (ConvertTo-PimSharedPendingDoc $raw) }
+    # PENDING-UNREADABLE-1: text that is there but cannot be read is not "nothing prepared": a colleague's work may be in it
+    $bad = $false
+    if ("$raw".Trim()) { try { $o = ConvertFrom-PimSharedPendingJson "$raw"; $bad = ($o -is [string] -or $o -is [array] -or $o -is [ValueType]) } catch { $bad = $true } }
+    [pscustomobject]@{ raw = $raw; doc = (ConvertTo-PimSharedPendingDoc $raw); unreadable = $bad }
+}
+
+function Get-PimSharedPendingUnreadableText {
+    'The list of prepared changes is damaged and cannot be read. What a colleague prepared may still be in it, so nothing was written over it. Please contact support to have the list repaired.'
 }
 
 function Update-PimSharedPendingStore {
     <#
       Read -> mutate -> compare-and-swap, retried when another writer got in between (up to -Attempts). -Mutate gets the
       document hashtable and returns $true to write it or $false to leave the store as it is; it may put its outcome in
-      $Doc['__result']. Returns { ok; written; doc; result; reason }. ok=$false only when every attempt lost the race.
+      $Doc['__result']. Returns { ok; written; doc; result; reason }. ok=$false when every attempt lost the race, or when the stored text cannot be read.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Mutate, [int]$Attempts = 5)
     for ($i = 0; $i -lt $Attempts; $i++) {
         $st = Read-PimSharedPendingStore -ConnectionString $ConnectionString
+        if ($st.unreadable) { return [pscustomobject]@{ ok = $false; written = $false; doc = $null; result = $null; reason = (Get-PimSharedPendingUnreadableText) } }
         $doc = $st.doc
         $write = [bool](& $Mutate $doc)
         $result = $doc['__result']; [void]$doc.Remove('__result')
@@ -576,7 +590,9 @@ function Get-PimSharedPendingView {
     <# R1-04: what a READ shows -- the stored document without the changes the stored rows already carry out. Writes NOTHING.
        The store itself is cleaned by a write (staging, a commit, a discard) and by the scheduler's tick. Returns { cleared; doc }. #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$ReadRows)
-    $doc = (Read-PimSharedPendingStore -ConnectionString $ConnectionString).doc
+    $st = Read-PimSharedPendingStore -ConnectionString $ConnectionString
+    if ($st.unreadable) { throw (Get-PimSharedPendingUnreadableText) }
+    $doc = $st.doc
     $n = [int](Clear-PimSharedPendingCarried -Doc $doc -ReadRows $ReadRows)
     if ($n) { $doc.version = [int]$doc.version + 1 }
     [pscustomobject]@{ cleared = $n; doc = $doc }
@@ -594,7 +610,7 @@ function Invoke-PimSharedPendingTickCleanup {
         $rows = { param($b) @(Get-PimSqlRows -ConnectionString $cs -Entity $b) }
         if ($WhatIf) { $v = Get-PimSharedPendingView -ConnectionString $cs -ReadRows $rows; return [pscustomobject]@{ ok = $true; cleared = 0; detail = "$($v.cleared) staged change(s) already carried out (WhatIf: left as they are)" } }
         $r = Invoke-PimSharedPendingReconcile -ConnectionString $cs -ReadRows $rows
-        if (-not $r.ok) { return [pscustomobject]@{ ok = $false; cleared = 0; detail = 'the staged changes kept changing -- tried again at the next tick' } }
+        if (-not $r.ok) { return [pscustomobject]@{ ok = $false; cleared = 0; detail = $(if ((Read-PimSharedPendingStore -ConnectionString $cs).unreadable) { Get-PimSharedPendingUnreadableText } else { 'the staged changes kept changing -- tried again at the next tick' }) } }
         return [pscustomobject]@{ ok = $true; cleared = [int]$r.cleared; detail = "$([int]$r.cleared) staged change(s) already carried out, taken off the list" }
     } catch { return [pscustomobject]@{ ok = $false; cleared = 0; detail = "the staged changes could not be checked: $($_.Exception.Message)" } }
 }

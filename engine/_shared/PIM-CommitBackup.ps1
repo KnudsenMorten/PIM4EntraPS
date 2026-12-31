@@ -18,8 +18,8 @@ if (-not (Get-Command Get-PimUtcStamp -ErrorAction SilentlyContinue)) { . (Join-
 #      survives a crash, keeping only the last N (Get-PimBackupRetentionPlan).
 #   2. TRANSACTIONAL APPLY  -- Invoke-PimCommitTransaction applies the whole change
 #      set all-or-nothing. The actual write is an injectable -ApplyScript; on ANY
-#      failure mid-apply it runs the injectable -RestoreScript (restore the
-#      snapshot) and rethrows a clear error, so the store is left exactly as before.
+#      failure mid-apply the write undoes itself (its own transaction) and a clear
+#      error is thrown. The snapshot is never put back by itself (SAVE-ONLY-OWN-1).
 #   3. UNDO / ROLLBACK      -- Restore-from-snapshot replays a stored snapshot back
 #      over the entity (Get-PimSnapshotRestorePlan is the pure planner), letting an
 #      operator reverse the last commit from the Manager.
@@ -129,17 +129,16 @@ function Invoke-PimCommitTransaction {
     #   1. (caller already built $Snapshot from the pre-commit rows)
     #   2. persist the snapshot   -> & $SaveSnapshotScript $Snapshot
     #   3. apply the change set    -> & $ApplyScript            (the real write)
-    #   4. on ANY failure in (3):  -> & $RestoreScript $Snapshot (put it back)
-    #                                 then rethrow a clear, prefixed error.
+    #   4. on ANY failure in (3): rethrow a clear, prefixed error. Nothing is put back.
     #   5. on success: prune old snapshots -> & $PruneScript    (best-effort)
-    # The snapshot is saved BEFORE the apply so a crash between (2) and (4) still
-    # leaves a restorable copy on disk/in SQL. RestoreScript MUST be all-or-nothing
-    # itself (it replays a known-good full-set), so the worst case is "restored to
-    # the pre-commit state", never a half-state.
+    # The snapshot is saved BEFORE the apply so a person can undo the save later.
+    # SAVE-ONLY-OWN-1: ApplyScript MUST be all-or-nothing itself (one database transaction),
+    # so a refused save has written nothing. The snapshot is NOT put back: that list is
+    # older than what somebody else may have saved in the meantime, and putting it back
+    # returned access that was just taken away.
     param(
         [Parameter(Mandatory)][object]$Snapshot,
         [Parameter(Mandatory)][scriptblock]$ApplyScript,
-        [Parameter(Mandatory)][scriptblock]$RestoreScript,
         [scriptblock]$SaveSnapshotScript,
         [scriptblock]$PruneScript
     )
@@ -148,7 +147,6 @@ function Invoke-PimCommitTransaction {
         snapshotId  = "$($Snapshot.id)"
         entity      = "$($Snapshot.entity)"
         applied     = $false
-        restored    = $false
         rowsAffected = 0
         error       = $null
     }
@@ -162,7 +160,7 @@ function Invoke-PimCommitTransaction {
         }
     }
 
-    # 2) apply the change set; on failure restore and rethrow.
+    # 2) apply the change set; on failure rethrow.
     try {
         $applyRes = & $ApplyScript
         $result.applied = $true
@@ -178,16 +176,9 @@ function Invoke-PimCommitTransaction {
             foreach ($__n in 'commands', 'batches', 'roundTrips') { if ($null -ne (& $get $__n)) { $result[$__n] = [int](& $get $__n) } }
         }
     } catch {
-        $applyErr = "$($_.Exception.Message)"
-        # roll back to the snapshot -- the whole point of [M1].
-        $restoreErr = $null
-        try { [void](& $RestoreScript $Snapshot); $result.restored = $true }
-        catch { $restoreErr = "$($_.Exception.Message)" }
-        if ($result.restored) {
-            $result.error = "commit failed and was ROLLED BACK to the pre-commit snapshot ($($Snapshot.id)); store is unchanged. Cause: $applyErr"
-        } else {
-            $result.error = "commit failed AND rollback ALSO failed -- store may be inconsistent. Restore snapshot $($Snapshot.id) manually. Apply error: $applyErr. Restore error: $restoreErr"
-        }
+        if ((Get-Command Test-PimSqlListChangedError -ErrorAction SilentlyContinue) -and (Test-PimSqlListChangedError -ErrorRecord $_)) { throw }   # says itself what to do
+        $result.error = if ($_.Exception.Data -and $_.Exception.Data.Contains('PimCommitUnknown')) { "the database did not answer to the last step of this save, so it is not known whether it was saved. Load the list again and look before you save once more. Cause: $($_.Exception.Message)" }
+                        else { "commit failed and was ROLLED BACK: nothing of it was saved. Cause: $($_.Exception.Message)" }
         throw [System.Exception]::new($result.error)
     }
 

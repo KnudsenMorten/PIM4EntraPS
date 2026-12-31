@@ -278,6 +278,20 @@ $pimCli = @{}
 foreach ($pk in @($PSBoundParameters.Keys)) { $pimCli[$pk] = $PSBoundParameters[$pk] }
 $here = $PSScriptRoot
 $sol = Split-Path -Parent (Split-Path -Parent $here)
+# FOLDER-CHECKED-1 (decided by Invardia 2026-12-29): nothing is installed from a folder that was not checked against what Invardia
+# signed. Checked again here, before any other file of the folder is loaded, and then Invardia is asked whether it still offers this
+# release (Test-PimReleaseNow). A plan (-WhatIf) and the checks (-PreflightOnly) go on.
+if (-not $WhatIfPreference -and -not $PreflightOnly) {
+    . (Join-Path $sol 'engine/_shared/InvardiaUpdate.verify.ps1')
+    . (Join-Path $sol 'engine/_shared/PIM-CheckedRelease.ps1')
+    $pimChecked = Test-PimCheckedRelease -Root $sol
+    if ($pimChecked.ok) { $pimChecked = & { . (Join-Path $here '_PimReleaseNow.ps1'); Test-PimReleaseNow -Checked $pimChecked -TenantId "$TenantId" } }
+    if (-not $pimChecked.ok) {
+        . (Join-Path $here '_PimScriptDoc.ps1')
+        Write-PimNotCheckedLines -Root $sol -Reason $pimChecked.reason -Asked:([bool]$pimChecked.asked) -Edition $(if ("$Edition" -in 'Pro', 'Trial' -or $pimChecked.kind -eq 'code') { 'Pro' } else { 'Community' })
+        $global:LASTEXITCODE = 3; exit 3
+    }
+}
 . (Join-Path $here '_PimGuidedInstall.ps1')
 . (Join-Path $here '_PimSignedIn.ps1')
 . (Join-Path $here '_PimAcaEnvironment.ps1')   # ENV-CAPACITY-1: a failed environment is never 'there'

@@ -1244,7 +1244,27 @@ function Wait-PimRestBackoff {
   if ($Seconds -le 0) { return }
   $b = Get-PimRestBudget
   if ($b) { & $b.wait $b $Seconds $What; return }
-  Start-Sleep -Seconds $Seconds
+  # PAGE-WAIT-CAP-1: the page answers one request at a time, so one of them never waits longer than this for a busy Microsoft
+  $pw = $global:PIM_PageWait
+  if ($pw -is [hashtable]) {
+    if ($Seconds -gt [double]$pw.left) { throw "Microsoft is busy and asks to wait. Try again in a few minutes. ($What)" }
+    $pw.left = [double]$pw.left - $Seconds
+  }
+  # RETRY-AFTER-1: Microsoft may ask for minutes. The locks of the running job are kept alive in the meantime.
+  for ($left = $Seconds; $left -gt 0; $left -= 60) {
+    Start-Sleep -Seconds ([Math]::Min(60, $left))
+    if ($left -gt 60 -and $global:PIM_LeaseHeartbeat -and (Get-Command Invoke-PimSchedulerLeaseHeartbeat -ErrorAction SilentlyContinue)) { [void](Invoke-PimSchedulerLeaseHeartbeat -Waiting) }
+  }
+}
+function Get-PimRestRetryAfter {
+  # RETRY-AFTER-1. How many seconds the service asked to wait (its Retry-After: seconds or a time), 0 = it did not say. PowerShell 7 gives the
+  # answer's headers in another form than Windows PowerShell, where the name is looked up.
+  param($ErrorRecord)
+  $s = 0; $hd = $null; try { $hd = $ErrorRecord.Exception.Response.Headers } catch { }
+  if ($null -eq $hd) { return 0 }
+  try { $ra = $hd.RetryAfter; if ($ra.Delta) { $s = [int][Math]::Ceiling($ra.Delta.TotalSeconds) } elseif ($ra.Date) { $s = [int][Math]::Ceiling(($ra.Date.UtcDateTime - [datetime]::UtcNow).TotalSeconds) } } catch { }
+  if (-not $s) { try { [void][int]::TryParse("$($hd['Retry-After'])", [ref]$s) } catch { } }
+  return [Math]::Max(0, $s)
 }
 function Test-PimRestTimeoutError {
   # pwsh 7: HttpClient's timeout surfaces as TaskCanceledException / TimeoutException ("The request was canceled due to the
@@ -1412,18 +1432,32 @@ function Test-PimAcaWriteApiRefusal {
 }
 # NO-LIST-IS-NOT-READ-1: a list that is asked for and answered without a list was not read. It is asked for once more, then it is an
 # error like any other refused read -- also on a later page: a list is read whole or not at all.
+# GONE-IS-NOT-GUESSED-1: the same for one object (Get-PimRestObjectFault). "Gone" is said only on a real 404 for that object, or on a
+# whole list without it. Everything else is "not read": nothing is closed or written down as gone, and the next run looks again.
 function Get-PimRestListFault {
-  <# PURE. '' = -Answer carries a list (an empty one too), or is one object or number (some addresses name one; what an object holds is what
-     $select asks for, so it can lack an id); else what is wrong with it. -NextPage: a page after the first is always a list. #>
-  param([AllowNull()][object]$Answer, [switch]$NextPage)
+  <# PURE. '' = -Answer carries a list (an empty one too), or is one object or number (some addresses name one); else what is wrong with it.
+     One object has an id, a name or a type, or a field that the address (-Url) asks for with $select: {} and {"count":0} are neither a list
+     nor an object. Another service than Microsoft Graph and Azure names its objects in its own way. -NextPage: a page after the first is always a list. #>
+  param([AllowNull()][object]$Answer, [switch]$NextPage, [string]$Url = '')
   if ($null -eq $Answer -or ($Answer -is [string] -and -not $Answer.Trim())) { return 'no content' }
   if ($Answer -is [System.Collections.IList]) { if ($NextPage) { return 'no list' }; return '' }
   if ($Answer -is [string] -or $Answer -is [ValueType]) { if (-not $NextPage -and "$Answer" -match '^\s*\d+\s*$') { return '' }; return 'no list' }   # .../$count is a number
   $names = if ($Answer -is [System.Collections.IDictionary]) { @($Answer.Keys) } else { @($Answer.PSObject.Properties.Name) }
+  $names = @($names | Where-Object { "$_".Trim() })
   if ($names -contains 'value') { if ($null -eq $Answer.value) { return 'an empty value instead of a list' }; return '' }
   if ($names -contains 'error') { return 'an error instead of a list' }
-  if (-not $NextPage -and @($names | Where-Object { "$_" -notlike '@odata.*' }).Count) { return '' }
+  $ofOne = @('id', 'name', '@odata.type', '@odata.id') + @(if ("$Url" -match '[?&]\$select=([^&]+)') { $Matches[1] -split ',|%2C' | ForEach-Object { $_.Trim() } })
+  if ("$Url" -match '^https?://' -and "$Url" -notmatch '^https?://(graph\.microsoft\.com|management\.azure\.com)/') { $ofOne += @($names | Where-Object { "$_" -notlike '@odata.*' }) }
+  if (-not $NextPage -and @($names | Where-Object { $ofOne -contains $_ }).Count) { return '' }
   return 'no list'
+}
+function Get-PimRestObjectFault {
+  <# PURE. '' = -Answer is the ONE object that was asked for (it has its id; Azure: its name), else what is wrong with it, in words a person reads.
+     A fault is "not read", never "gone": only a 404 for that object says that it is gone. #>
+  param([AllowNull()][object]$Answer)
+  if ($null -eq $Answer -or ($Answer -is [string] -and -not $Answer.Trim())) { return 'Microsoft answered without content' }
+  if ($Answer -is [string] -or $Answer -is [ValueType] -or $Answer -is [System.Collections.IList] -or -not "$($Answer.id)$($Answer.name)".Trim()) { return 'Microsoft answered with something else' }
+  return ''
 }
 function Get-PimRestAddressShape {
   <# PURE. An address without what it is about: no id, no name, no filter value. /groups/<id>/members?$filter=x -> /groups/{id}/members?$filter.
@@ -1463,7 +1497,65 @@ function Write-PimNoListSummary {
   $n = 0; $h = 0; foreach ($k in $c.Keys) { $n += $c[$k].n; $h += $c[$k].helped }
   Write-Host ("[GRAPH-NO-LIST] {0}: {1} read(s) answered without a list, asking again helped for {2}: {3}" -f $Run, $n, $h, (@($c.Keys | Sort-Object | ForEach-Object { "$_ x$($c[$_].n)" }) -join '; ')) -ForegroundColor DarkYellow
 }
+function Get-PimNextPage {
+  <# PURE. NEXTLINK-HOST-PIN-1. The address of the next page of a list, when it stands at the same service as the question (-From): the same
+     scheme, host and port (":443" is the port of https). Azure Resource Manager, over https, also names other ports ("management.azure.com:24582")
+     and may name one of its own regional hosts: followed as given. Any other address THROWS: it is never called with our sign-in, and the list was not read -- never the end of the list. #>
+  param([Parameter(Mandatory)][string]$Next, [Parameter(Mandatory)][string]$From)
+  $f = [uri]$From; $n = $null
+  $azure = $f.Scheme -eq 'https' -and $f.Host -ieq 'management.azure.com'
+  if ([uri]::TryCreate($f, $Next, [ref]$n) -and $n.Scheme -eq $f.Scheme -and ($n.Port -eq $f.Port -or $azure) -and
+      ($n.Host -ieq $f.Host -or ($azure -and $n.Host -like '*.management.azure.com'))) { return $(if ($Next -match '^https?://') { $Next } else { $n.AbsoluteUri }) }
+  throw (Get-PimNoListText -Url $From -Fault "the rest of it is said to be at another address, $(if ($n) { "$($n.Scheme)://$($n.Authority)" } else { 'which cannot be read' }), and that is not asked")
+}
 function Get-PimNoListText { <# PURE. The error of a list that did not come. #> param([string]$Method = 'GET', [string]$Url, [string]$Fault) return "$Method $Url -> NO-LIST: the service answered without the list that was asked for ($Fault)" }
+
+function Get-PimMailNotKnownText { <# PURE. LITERAL. #> return 'it is not known whether the mail went out, so it is not sent again' }
+function Test-PimMailNotKnown {
+  <# PURE. MAIL-NOT-TWICE-1. Does this reason of a mail that was not confirmed say that it may have arrived? Then nothing sends it again. #>
+  param([AllowEmptyString()][string]$Reason = '')
+  return $Reason.Contains((Get-PimMailNotKnownText))
+}
+
+function Get-PimMadeLookup {
+  <#
+    PURE. MADE-ONCE-1. How to look whether Microsoft made what this request asks for: the address to read, or '' when this request is not one
+    of those. Only the things of which Microsoft keeps two when it is asked twice, and which tell when they were made; an account and a unit
+    are in it because their second request is refused although the first one did it, or because two of them would stay.
+  #>
+  param([string]$Method, [string]$Url, [AllowNull()][object]$Content)
+  if ($Method -ne 'POST' -or $Url -notmatch '^https://graph\.microsoft\.com/(v1\.0|beta)/(groups|users|applications|directory/administrativeUnits|administrativeUnits)/?$') { return '' }
+  $c = $Content; if ($c -is [string]) { try { $c = $c | ConvertFrom-Json } catch { return '' } }
+  $g = { param($n) if ($c -is [System.Collections.IDictionary]) { "$($c[$n])".Trim() } elseif ($c -and $c.PSObject.Properties[$n]) { "$($c.$n)".Trim() } else { '' } }
+  $key = $(if ($Url -match '/users/?$') { 'userPrincipalName' } else { 'displayName' })
+  $name = & $g $key; if (-not $name) { return '' }
+  $filter = "$key eq '$($name.Replace("'", "''"))'"
+  $nick = & $g 'mailNickname'; if ($nick -and $Url -match '/groups/?$') { $filter += " and mailNickname eq '$($nick.Replace("'", "''"))'" }
+  $more = $(if ($key -eq 'userPrincipalName') { '&$select=id,displayName,userPrincipalName,mailNickname,accountEnabled,userType,createdDateTime' } else { '' })
+  return "$($Url.TrimEnd('/'))?`$filter=$([uri]::EscapeDataString($filter))$more"
+}
+
+function Find-PimMadeObject {
+  <#
+    MADE-ONCE-1. The answer to a request that makes something was an error or did not come. Was it made? The object, or $null = it is not
+    there (looked twice: Microsoft shows a new object a few seconds late). THROWS when that is not known: nothing is asked for a second time then.
+  #>
+  param([Parameter(Mandatory)][string]$Lookup, [Parameter(Mandatory)][datetime]$SinceUtc, [Parameter(Mandatory)][string]$What, [string]$Resource = 'graph', [hashtable]$Headers = @{}, [switch]$UseManagedIdentity)
+  $since = $SinceUtc.AddMinutes(-2)
+  foreach ($try in 1, 2) {
+    Wait-PimRestBackoff -Seconds 5 -What "looking whether $What was carried out"
+    try { $there = @(Invoke-PimRest -Url $Lookup -Resource $Resource -Headers $Headers -All -MaxRetry 2 -UseManagedIdentity:$UseManagedIdentity | Where-Object { $_ -and $_.id }) }
+    catch { throw "$What -> the service answered with an error or not at all, and whether it was made could not be read, so it is not asked for again now: $($_.Exception.Message)" }
+    foreach ($o in $there) {
+      $made = $null
+      if ($o.createdDateTime -is [datetime]) { $made = $o.createdDateTime.ToUniversalTime() }
+      elseif ("$($o.createdDateTime)".Trim()) { try { $made = [datetimeoffset]::Parse("$($o.createdDateTime)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch { $made = $null } }
+      if ($null -eq $made) { throw "$What -> the service answered with an error or not at all. One with this name is there now, but not whether it is the new one, so it is not asked for again now." }
+      if ($made -ge $since) { return $o }
+    }
+  }
+  return $null
+}
 
 function Invoke-PimRest {
   [CmdletBinding()]
@@ -1496,6 +1588,7 @@ function Invoke-PimRest {
   $next = $Url; $page = 1; $noList = ''
   while ($next) {
     $attempt = 0; $netTry = 0
+    $firstAsked = [datetime]::UtcNow; $lookup = Get-PimMadeLookup -Method $Method -Url $next -Content $Body
     while ($true) {
       # WORKLOAD-PREREQS-BUDGET-1: a caller's budget (if any) is checked before EVERY call, page and retry -- and OUTSIDE the
       # try below, so a spent budget is never mistaken for a call failure and retried.
@@ -1505,6 +1598,8 @@ function Invoke-PimRest {
         # continuous AD sync for 22 hours (process alive, task "Running", IgnoreNew -> never restarted). Every call is bounded now.
         # WORKLOAD-PREREQS-BUDGET-1: and never past a caller's budget (Get-PimRestCallTimeoutSec = the normal bound without one).
         $args = @{ Method = $Method; Uri = $next; Headers = $h; TimeoutSec = (Get-PimRestCallTimeoutSec) }
+        # HALF-ANSWER-1: on PowerShell 7 that bound ends when the answer begins. An answer that stops halfway is ended by this one (7.4 and later).
+        $irm = Get-Command Invoke-RestMethod; if ($irm.Parameters -and $irm.Parameters.ContainsKey('OperationTimeoutSeconds')) { $args.OperationTimeoutSeconds = $args.TimeoutSec }
         # (see Get-PimRestErrorBody / Get-PimRestErrorDetail above for the failure path)
         if ($null -ne $Body -and $Method -ne 'GET') {
           # MAIL-WIRE-1 (3.1.20, 2026-11-12): the body goes as UTF-8 BYTES with 'charset=utf-8' -- since ~17:55Z Graph sendMail
@@ -1532,6 +1627,15 @@ function Invoke-PimRest {
         $isReplDelay = ($code -eq 400 -and "$errBody" -match 'PrincipalNotFound|does not exist in the directory')
         # a call that hit -TimeoutSec is retried ONCE (a second full wait is the most a stuck endpoint may cost), then fails
         $isTimeout = (-not $code) -and (Test-PimRestTimeoutError -ErrorRecord $_)
+        # MADE-ONCE-1 / MAIL-NOT-TWICE-1: an error of the service, or no answer, does not say that nothing was done. A mail is not handed over
+        # again (nobody can look whether it went); a new group, account or app is looked for first, and only asked for again when it is not there.
+        if ($Method -eq 'POST' -and ($isTimeout -or $code -ge 500 -or ((-not $code) -and -not (Test-PimRestNetworkError -ErrorRecord $_ -Method $Method)))) {
+          if ($next -match '/sendMail(\?|$)') { throw "$Method $next -> $(if ($code) { "HTTP $code : $(Get-PimRestErrorDetail -Body $errBody)" } else { "no answer: $((("$($_.Exception.Message)") -split "`n")[0])" }) -- $(Get-PimMailNotKnownText)" }
+          if ($lookup) {
+            $found = Find-PimMadeObject -Lookup $lookup -SinceUtc $firstAsked -What "$Method $next" -Resource $Resource -Headers $Headers -UseManagedIdentity:$UseManagedIdentity
+            if ($found) { $resp = $found; break }
+          }
+        }
         if ($isTimeout -and $attempt -lt 1) { $attempt++; continue }
         if ($isTimeout) { throw "$Method $next -> timed out after $(Get-PimRestTimeoutSec) s (twice) -- the service did not answer" }
         # UPDATER-ARM-RETRY: a one-off network fault (no HTTP status) is tried again with a short backoff (5, 10, 20 s)
@@ -1541,7 +1645,7 @@ function Invoke-PimRest {
         if (($code -eq 429 -or $code -ge 500 -or $isReplDelay) -and $attempt -lt $MaxRetry) {
           if ($code -eq 429 -or $code -ge 500) { Add-PimRestRetryCount -Code ([int]$code) -Resource $Resource }   # §33.0 round 2
           $wait = [Math]::Min(60, [Math]::Pow(2, $attempt + 1))
-          try { $ra = [int]("$($_.Exception.Response.Headers['Retry-After'])"); if ($ra -gt 0) { $wait = $ra } } catch {}
+          $ra = Get-PimRestRetryAfter -ErrorRecord $_; if ($ra -gt 0) { $wait = [Math]::Min(900, $ra) }   # as long as the service said, at most a quarter of an hour
           Wait-PimRestBackoff -Seconds ([int]$wait) -What "HTTP $code backoff (Retry-After) of $Method $next"; $attempt++; continue
         }
         # section 9 missing-role hint: on a 403 / insufficient-privileges, append the EXACT
@@ -1549,7 +1653,7 @@ function Invoke-PimRest {
         # guessing. Best-effort: only when the hint helper is loaded (PIM-Functions /
         # PIM-AuthDiagnostics dot-sourced) and the failure is a permissions failure.
         $hintText = ''
-        if (Get-Command Get-PimMissingRoleHint -ErrorAction SilentlyContinue) {
+        if ("$code" -ne '401' -and (Get-Command Get-PimMissingRoleHint -ErrorAction SilentlyContinue)) {   # 401 = the sign-in, not a right
             try {
                 $appOnly = -not [bool]$global:PIM_Interactive
                 $h = Get-PimMissingRoleHint -Path $next -StatusCode ([int]("$code")) -ErrorBody "$errBody" -AppOnly:$appOnly
@@ -1569,9 +1673,7 @@ function Invoke-PimRest {
         # needs more -- e.g. a policy-rule PATCH that adds the request-id and what it sent (Invoke-PimPolicyRulePatch).
         # 100.50: the Retry-After of that failure too (seconds; 0 = none) -- an ARM write refused with 409 OperationInProgress
         # is waited out by Invoke-PimArmBusyRetry (PIM-ArmContainerApps.ps1), which honours it when the service sent one.
-        $raLast = 0
-        try { $d = $_.Exception.Response.Headers.RetryAfter.Delta; if ($d) { $raLast = [int][Math]::Ceiling($d.TotalSeconds) } } catch { }
-        if (-not $raLast) { try { [void][int]::TryParse("$($_.Exception.Response.Headers['Retry-After'])", [ref]$raLast) } catch { } }
+        $raLast = Get-PimRestRetryAfter -ErrorRecord $_
         $global:PimLastRestError = [pscustomobject]@{ method = $Method; url = $next; status = $code; body = "$errBody"; atUtc = [datetime]::UtcNow; retryAfter = $raLast }
         if ($detail) { throw "$Method $next -> HTTP $code : $detail$hintText" }
         throw "$Method $next -> HTTP $code : (no error body returned by the service)$hintText"
@@ -1580,7 +1682,7 @@ function Invoke-PimRest {
     # PROGRESS-TICK-1: one more answered call / page of a guarded tick (in memory; PIM-JobLanes.ps1)
     if ($global:PIM_LeaseHeartbeat -and (Get-Command Add-PimRunReadTick -ErrorAction SilentlyContinue)) { Add-PimRunReadTick }
     if (-not $All) { return $resp }
-    $fault = Get-PimRestListFault -Answer $resp -NextPage:($page -gt 1)   # NO-LIST-IS-NOT-READ-1
+    $fault = Get-PimRestListFault -Answer $resp -NextPage:($page -gt 1) -Url $next   # NO-LIST-IS-NOT-READ-1
     if ($fault -and -not $noList -and $Method -eq 'GET') { $noList = $fault; Wait-PimRestBackoff -Seconds 2 -What "asking again for the list of $next"; continue }
     if ($fault -or $noList) { Add-PimNoListAnswer -Method $Method -Url $next -Status '2xx' -Page $page -Fault $(if ($fault) { $fault } else { $noList }) -Helped (-not $fault) }
     if ($fault) { throw (Get-PimNoListText -Method $Method -Url $next -Fault $fault) }
@@ -1589,6 +1691,7 @@ function Invoke-PimRest {
     $next = $null
     if ($resp.'@odata.nextLink') { $next = $resp.'@odata.nextLink' }
     elseif ($resp.nextLink)      { $next = $resp.nextLink }
+    if ($next) { $next = Get-PimNextPage -Next $next -From $Url }   # NEXTLINK-HOST-PIN-1
   }
   return $agg.ToArray()
 }
@@ -1623,7 +1726,7 @@ function Invoke-PimGraph {
   # GRAPH-BETA-1 (owner 2026-12-18: "use graph beta, so get all migrated over"): EVERY Graph call goes to beta. -Beta is kept so
   # older callers still bind; it changes nothing any more. Get-PimGraphBase is the one place the address is written.
   $base = Get-PimGraphBase
-  $url = if ($Path -match '^https?://') { $Path } else { "$base$Path" }
+  $url = if ($Path -match '^https?://') { Get-PimNextPage -Next $Path -From $base } else { "$base$Path" }   # a caller that turns the pages itself: NEXTLINK-HOST-PIN-1
   Invoke-PimRest -Method $Method -Url $url -Body $Body -Resource 'graph' -All:$All -Headers $Headers -UseManagedIdentity:$UseManagedIdentity
 }
 function Test-PimGraphBatchReadsEnabled {
@@ -1667,7 +1770,7 @@ function Invoke-PimGraphBatchGet {
     $was = ''
     while ($true) {
       $pg = Invoke-PimGraph -Path $p
-      $fault = Get-PimRestListFault -Answer $pg -NextPage:($Page -gt 1)
+      $fault = Get-PimRestListFault -Answer $pg -NextPage:($Page -gt 1) -Url $p
       if ($fault -and -not $was) { $was = $fault; if ($script:PimBatchSleep -is [scriptblock]) { & $script:PimBatchSleep 2 } else { Wait-PimRestBackoff -Seconds 2 -What 'asking again for a list' }; continue }
       if ($was) { Add-PimNoListAnswer -Url $p -Status '2xx' -Page $Page -Fault $was -Helped (-not $fault) }
       if ($fault) { throw (Get-PimNoListText -Url $p -Fault $fault) }
@@ -1762,7 +1865,7 @@ function Invoke-PimGraphBatchGet {
         }
         $body = $br.body
         if ($status -ge 200 -and $status -lt 300) {
-          $fault = Get-PimRestListFault -Answer $body
+          $fault = Get-PimRestListFault -Answer $body -Url $Paths[$idx]
           if ($fault) { $noList[$idx] = @{ fault = $fault; status = $status }; $pending.Add($idx); continue }   # asked for again like one that was not answered
           $items = New-Object System.Collections.Generic.List[object]
           $pg = $body; $ok = $true; $err = $null; $pageNo = 1
@@ -1871,6 +1974,9 @@ function Get-PimArmActiveRoleAssignmentsViaArg {
     $opts = @{ '$top' = $PageSize; resultFormat = 'objectArray' }
     if ($skipToken) { $opts['$skipToken'] = $skipToken }
     $resp = Invoke-PimArm -Method POST -Path '/providers/Microsoft.ResourceGraph/resources' -ApiVersion '2021-03-01' -Body @{ query = $kql; options = $opts }
+    # GONE-IS-NOT-GUESSED-1: no rows in the answer, or cut off without a way to the rest = not read. A last page that is whole says so.
+    $argFault = if ($null -eq $resp -or $resp -is [string] -or $null -eq $resp.data) { 'no list' } elseif ("$($resp.resultTruncated)" -ieq 'true' -and -not "$($resp.'$skipToken')".Trim()) { 'only a part of the list' } else { '' }
+    if ($argFault) { throw (Get-PimNoListText -Method 'POST' -Url '/providers/Microsoft.ResourceGraph/resources' -Fault $argFault) }
     foreach ($r in @($resp.data)) {
       if ($null -eq $r) { continue }
       $guid = "$($r.roleGuid)"; if (-not $guid) { $guid = ("$($r.roleDefinitionId)" -split '/')[-1] }
@@ -1891,7 +1997,7 @@ function Get-PimArmActiveRoleAssignmentsViaArg {
 
 function Invoke-PimArm {
   param([string]$Method='GET',[Parameter(Mandatory)][string]$Path,[object]$Body,[string]$ApiVersion='2022-04-01',[switch]$All,[hashtable]$Headers=@{})
-  $url = if ($Path -match '^https?://') { $Path } else { "https://management.azure.com$Path" }
+  $url = if ($Path -match '^https?://') { Get-PimNextPage -Next $Path -From 'https://management.azure.com' } else { "https://management.azure.com$Path" }
   if ($url -notmatch 'api-version=') { $url += ($(if ($url -match '\?') {'&'} else {'?'}) + "api-version=$ApiVersion") }
   Invoke-PimRest -Method $Method -Url $url -Body $Body -Resource 'arm' -All:$All -Headers $Headers
 }
@@ -1899,7 +2005,7 @@ function Invoke-PimPowerBI {
   # PIM 100.142: -MaxRetry passes through, so the admin-api client (Invoke-PimPowerBiAdminRequest, PIM-WorkloadConnectors.ps1)
   # can own the 429 handling (the admin api allows 200 requests per hour). The default (5) is unchanged for every other caller.
   param([string]$Method='GET',[Parameter(Mandatory)][string]$Path,[object]$Body,[switch]$All,[hashtable]$Headers=@{},[int]$MaxRetry=5)
-  $url = if ($Path -match '^https?://') { $Path } else { "https://api.powerbi.com/v1.0/myorg$Path" }
+  $url = if ($Path -match '^https?://') { Get-PimNextPage -Next $Path -From 'https://api.powerbi.com' } else { "https://api.powerbi.com/v1.0/myorg$Path" }
   Invoke-PimRest -Method $Method -Url $url -Body $Body -Resource 'powerbi' -All:$All -Headers $Headers -MaxRetry $MaxRetry
 }
 
@@ -2012,6 +2118,21 @@ function Split-PimMailRecipients {
   @("$Raw" -split '[|;,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
 
+function Get-PimAdminMailAlertRecipients {
+  # PAGE-NEVER-WAITS-1: who gets the alerts, read ONCE for one answer of the Manager. The loop there puts an empty list in
+  # $global:PIM_OneAnswerReads before a GET and takes it away after it. Everywhere else (the engine, a save) it is $null: read each time.
+  # A page with 1500 administrators asked the store 1500 times, and everybody waited behind it. A failed read = nobody.
+  $held = $global:PIM_OneAnswerReads
+  if ($held -is [hashtable] -and $held.ContainsKey('alertRecipients')) { return @($held['alertRecipients']) }
+  $alert = @()
+  try {
+    if (Get-Command Get-PimSafetyAlertRecipients -ErrorAction SilentlyContinue) { $alert = @(Get-PimSafetyAlertRecipients) }
+    elseif (Get-Command Get-PimAlertingConfig -ErrorAction SilentlyContinue) { $alert = @((Get-PimAlertingConfig).recipients) }
+  } catch { $alert = @() }
+  if ($held -is [hashtable]) { $held['alertRecipients'] = $alert }
+  return $alert
+}
+
 function Get-PimAdminMailRecipientPlan {
   <#
     🔑 71.19 -- THE SPONSOR IS A DEPARTMENT, NOT A PERSON (operator, 2026-09-16: *"the logic is that an admin is linked
@@ -2040,7 +2161,8 @@ function Get-PimAdminMailRecipientPlan {
                department; reason; legacy = [bool] }.
   #>
   [CmdletBinding()]
-  param([AllowNull()][object]$Row, [hashtable]$DepartmentOwners = $null)
+  # -AlertRecipients: the last fallback as the caller read it (a comparison of before and after); absent = read here.
+  param([AllowNull()][object]$Row, [hashtable]$DepartmentOwners = $null, [AllowNull()][AllowEmptyCollection()][string[]]$AlertRecipients)
   $out = [ordered]@{ recipients = @(); recipient = ''; source = 'none'; department = ''; reason = ''; legacy = $false }
   if ($null -eq $Row) { $out['reason'] = 'no admin row'; return $out }
   $get = {
@@ -2102,10 +2224,7 @@ function Get-PimAdminMailRecipientPlan {
   #    replicated admin arrived in a managed tenant without anyone being told. Reported as 'alert-recipients' so the screens
   #    still say "set a sponsor department" for the proper route.
   $alert = @()
-  try {
-    if (Get-Command Get-PimSafetyAlertRecipients -ErrorAction SilentlyContinue) { $alert = @(Get-PimSafetyAlertRecipients) }
-    elseif (Get-Command Get-PimAlertingConfig -ErrorAction SilentlyContinue) { $alert = @((Get-PimAlertingConfig).recipients) }
-  } catch { $alert = @() }
+  if ($PSBoundParameters.ContainsKey('AlertRecipients')) { $alert = @($AlertRecipients) } else { $alert = @(Get-PimAdminMailAlertRecipients) }
   $alert = @($alert | ForEach-Object { "$_".Trim() } | Where-Object { & $isAddr $_ } | Select-Object -Unique)
   if ($alert.Count) {
     $out['recipients'] = @($alert); $out['recipient'] = $alert[0]; $out['source'] = 'alert-recipients'
@@ -2113,6 +2232,111 @@ function Get-PimAdminMailRecipientPlan {
     return $out
   }
   return $out
+}
+
+function Get-PimMailAccountState {
+  <#
+    PASS-RIGHT-PERSON-1: is there still somebody behind this address? Asked of Microsoft: an account (address, sign-in name or another
+    address of it), else a group. Returns @{ state; why }:
+      ok      an account that is on, a group, a mail contact, or an address outside this company (Microsoft can't know everybody there)
+      off     the account is switched off      gone    an address of this company that no account, group or contact has (a dynamic
+                                                       distribution list and a public folder can't be seen, so they count as this)
+      unread  no answer: never taken for "ok" and never for "gone"
+    An answer is kept for two minutes, so one run asks once per owner. -Reader { param($path) } = how Microsoft is asked.
+  #>
+  param([Parameter(Mandatory)][string]$Address, [scriptblock]$Reader = { param($path) Invoke-PimGraph -All -Path $path })
+  $a = "$Address".Trim()
+  if (-not ($script:PimMailAccountStates -is [hashtable])) { $script:PimMailAccountStates = @{} }
+  $kept = $script:PimMailAccountStates[$a]
+  if ($kept -and ([datetime]::UtcNow - $kept.at).TotalSeconds -lt 120) { return $kept.answer }
+  $answer = $null
+  try {
+    $q = $a.Replace("'", "''")
+    $byName = [uri]::EscapeDataString("mail eq '$q' or userPrincipalName eq '$q'")
+    $byOther = [uri]::EscapeDataString("proxyAddresses/any(p:p eq 'smtp:$q')")
+    $groupBy = [uri]::EscapeDataString("mail eq '$q' or proxyAddresses/any(p:p eq 'smtp:$q')")
+    $users = @(& $Reader "/users?`$filter=$byName&`$select=id,userPrincipalName,mail,accountEnabled" | Where-Object { $_ })
+    if (-not $users.Count) { $users = @(& $Reader "/users?`$filter=$byOther&`$select=id,userPrincipalName,mail,accountEnabled" | Where-Object { $_ }) }
+    if ($users.Count) {
+      if (@($users | Where-Object { "$($_.accountEnabled)" -eq 'True' }).Count) { $answer = @{ state = 'ok'; why = '' } }
+      elseif (@($users | Where-Object { "$($_.accountEnabled)" -ne 'False' }).Count) { return @{ state = 'unread'; why = "it could not be read whether the account of '$a' is on" } }
+      else { $answer = @{ state = 'off'; why = "the account of '$a' is switched off" } }
+    } elseif (@(& $Reader "/groups?`$filter=$groupBy&`$select=id,mail" | Where-Object { $_ }).Count) { $answer = @{ state = 'ok'; why = '' } }
+    elseif (@(& $Reader "/contacts?`$filter=$groupBy&`$select=id,mail" | Where-Object { $_ }).Count) { $answer = @{ state = 'ok'; why = '' } }
+    else {
+      $own = @(& $Reader "/organization?`$select=id,verifiedDomains" | ForEach-Object { $_.verifiedDomains } | ForEach-Object { "$($_.name)".Trim() } | Where-Object { $_ })
+      if (-not $own.Count) { return @{ state = 'unread'; why = "it could not be read whether '$a' still has an account" } }
+      $answer = if ($own -contains ($a -split '@')[-1]) { @{ state = 'gone'; why = "'$a' was not found at Microsoft (the person left, the address is wrong, or it is a dynamic distribution list, which can't be looked up)" } } else { @{ state = 'ok'; why = '' } }
+    }
+  } catch {
+    Write-Warning "  [mail] it could not be read whether '$a' still has an account: $($_.Exception.Message)"
+    return @{ state = 'unread'; why = "it could not be read whether '$a' still has an account" }
+  }
+  $script:PimMailAccountStates[$a] = @{ at = [datetime]::UtcNow; answer = $answer }
+  return $answer
+}
+
+function Get-PimPassRecipientPlan {
+  <#
+    PASS-RIGHT-PERSON-1: who gets a PASS or a first PASSWORD of this administrator. The order is the one of Get-PimAdminMailRecipientPlan;
+    what is stricter here, because whoever reads this mail can sign in:
+      * the departments could not be read (-DepartmentOwners $null) and the person has no own address: nobody. Not read is not "no owner".
+      * an owner written as a name, an owner who left and an owner who is switched off get nothing; the other owners do.
+      * owners are written, but none of them can get it: nobody. The alert recipients are for a person for whom nobody was ever named.
+    The person's own address (ForwardMailsToContact + MailForwardAddress) is used as it is written: it may be in another company.
+    -AccountState { param($address) } -> Get-PimMailAccountState. Left out (a page that only shows it): Microsoft is not asked.
+    Returns the plan, with .held = $true when nobody gets it although somebody is named or may be; .reason says why, for a person to read.
+  #>
+  param([AllowNull()][object]$Row, [AllowNull()][hashtable]$DepartmentOwners, [scriptblock]$AccountState)
+  $dept = ''; $who = ''
+  if ($null -ne $Row) { $dept = "$($Row.Department)".Trim(); $who = "$($Row.UserPrincipalName)".Trim(); if (-not $who) { $who = "$($Row.UserName)".Trim() } }
+  $hold = { param($why) [ordered]@{ recipients = @(); recipient = ''; source = 'none'; department = $dept; reason = $why; legacy = $false; held = $true } }
+  $unread = $dept -and $null -eq $DepartmentOwners
+  $owners = if ($null -eq $DepartmentOwners) { @{} } else { $DepartmentOwners.Clone() }
+  $plan = Get-PimAdminMailRecipientPlan -Row $Row -DepartmentOwners $owners
+  if ("$($plan.source)" -eq 'forward') { return $plan }
+  if ($unread) { return (& $hold "the list of departments could not be read, so it is not known who the owners of '$dept' are") }
+
+  $written = @(if ($dept) { Split-PimMailRecipients "$($owners[$dept])" })
+  $good = @(); $bad = @(); $notRead = $false
+  foreach ($o in $written) {
+    if (-not (Test-PimMailForwardAddressIsReal -Value $o)) { $bad += "'$o' is not a mail address"; continue }
+    $s = if ($AccountState) { & $AccountState $o } else { @{ state = 'ok' } }
+    if ("$($s.state)" -eq 'ok') { $good += $o } else { $bad += "$($s.why)"; if ("$($s.state)" -notin 'off', 'gone') { $notRead = $true } }
+  }
+  $fix = 'Correct the owners of the department (Access > Departments & owners), or give this administrator an own mail address'
+  if ($notRead -and -not $good.Count) { return (& $hold "no owner of the department '$dept' can get it now: $($bad -join '; ')") }
+  if ($bad.Count) { $owners[$dept] = $good -join ';'; $plan = Get-PimAdminMailRecipientPlan -Row $Row -DepartmentOwners $owners }
+  if ("$($plan.source)" -eq 'manager-legacy' -and $AccountState) {
+    $s = & $AccountState "$($plan.recipient)"
+    if ("$($s.state)" -ne 'ok') { return (& $hold "nobody can get the mail about ${who}: $(@($bad + "$($s.why)") -join '; '). $fix") }
+  }
+  if ($bad.Count -and "$($plan.source)" -notin 'department', 'manager-legacy') { return (& $hold "no owner of the department '$dept' can get it: $($bad -join '; '). $fix") }
+  if ($bad.Count) { $plan['reason'] = "$($plan.reason). Left out: $($bad -join '; ')"; Write-Host "  [mail] ${who}: left out of the mail with the pass: $($bad -join '; ')" -ForegroundColor DarkYellow }
+  return $plan
+}
+
+function Get-PimPassReceiverNotes {
+  <#
+    PASS-RECEIVER-SEEN-1, PURE: which departments have an owner who can't receive a pass, for Home and the page of the departments.
+    -Departments: { name; owners (list) } as they are now, so a corrected owner is gone from the page at once. -Seen: what the last run
+    read per owner (Save-PimPassReceivers): address -> { state; why }.
+    Returns { department; state; text }: none = no owner can receive it, some = the others do, unread = it could not be read,
+    waiting = the next run looks. A department without owners is not named here.
+  #>
+  param([AllowEmptyCollection()][object[]]$Departments = @(), [AllowNull()][System.Collections.IDictionary]$Seen)
+  if ($null -eq $Seen) { $Seen = @{} }
+  foreach ($d in @($Departments | Where-Object { $null -ne $_ })) {
+    $bad = @(); $good = 0; $unread = @(); $new = 0
+    foreach ($o in @($d.owners | ForEach-Object { "$_".Trim() } | Where-Object { $_ })) {
+      if (-not (Test-PimMailForwardAddressIsReal -Value $o)) { $bad += "'$o' is a name, not a mail address"; continue }
+      $s = $Seen[$o.ToLowerInvariant()]
+      switch ("$($s.state)") { 'ok' { $good++ } 'unread' { $unread += "$($s.why)" } '' { $new++ } default { $bad += "$($s.why)" } }
+    }
+    $state = if ($good) { if ($bad.Count -or $unread.Count) { 'some' } } elseif ($unread.Count) { 'unread' } elseif ($new) { 'waiting' } elseif ($bad.Count) { 'none' }
+    if (-not $state) { continue }
+    [pscustomobject]@{ department = "$($d.name)"; state = $state; text = ((@($bad) + @($unread) + @(if ($state -eq 'waiting') { 'not checked yet, the next run looks' })) -join '; ') }
+  }
 }
 
 function Test-PimAdminMailboxForwardingEnabled {

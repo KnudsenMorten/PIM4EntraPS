@@ -48,6 +48,18 @@ function Get-PimOwnerRowValue {
     return ''
 }
 
+if (-not (Get-Command ConvertTo-PimEndDateUtc -ErrorAction SilentlyContinue) -and $PSScriptRoot) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }
+
+function Test-PimOwnerPersonLeft {
+    # PURE. Has somebody said that this person left: a status that switches the account off, Retire, or Offboard (its mark LeftBy with LeftUtc, as long as
+    # the end date is still that moment)? The same rule as the engine's Test-PimAdminSaidLeft. A passed end date alone is not that.
+    param([AllowNull()][object]$Row)
+    if ("$(Get-PimOwnerRowValue $Row @('AccountStatus'))".Trim() -match '(?i)^(disabled|revoked|removed|deleted)$') { return $true }
+    if ("$(Get-PimOwnerRowValue $Row @('Lifecycle'))".Trim() -match '(?i)^retire') { return $true }
+    $at = Get-PimUtcStamp (Get-PimAdminAutoDisableDate -Row $Row).raw
+    return ($null -ne $at -and [bool]"$(Get-PimOwnerRowValue $Row @('LeftBy'))".Trim() -and (Get-PimUtcStamp (Get-PimOwnerRowValue $Row @('LeftUtc'))) -eq $at)
+}
+
 function ConvertTo-PimOwnerDate {
     # A cell value -> UTC [datetime] or $null. [datetime] as is (pwsh 7 hands JSON dates over parsed); text as
     # yyyy-MM-dd[Thh:mm[:ss]][Z] in the invariant culture. A date EXPRESSION (FirstDayNextMonth ...) is resolved by the
@@ -87,15 +99,16 @@ function Get-PimOwnerPeople {
         $newRaw = Get-PimOwnerRowValue $r @('AutoDisableDate'); $oldRaw = Get-PimOwnerRowValue $r @('OffboardDate')
         $dRaw = if ("$newRaw".Trim()) { $newRaw } else { $oldRaw }
         $conflict = ("$newRaw".Trim() -and "$oldRaw".Trim() -and ("$newRaw".Trim() -ne "$oldRaw".Trim()))
-        $d = if ($conflict) { $null } else { ConvertTo-PimOwnerDate $dRaw }
+        $d = if ($conflict) { $null } else { ConvertTo-PimEndDateUtc -Value $dRaw }   # END-OF-DAY-1: the moment the access is over
         $days = if ($d) { [int][math]::Floor(($d - $now).TotalDays) } else { $null }
         $why = ''
-        if ($conflict) { $why = 'this person carries two different auto-disable dates -- ask a PIM administrator to correct it' }
+        if (Test-PimOwnerPersonLeft -Row $r) { $why = 'this person has left, so the end date cannot be made later here -- a PIM administrator can give the access again' }
+        elseif ($conflict) { $why = 'this person carries two different auto-disable dates -- ask a PIM administrator to correct it' }
         elseif (-not "$dRaw".Trim()) { $why = 'no auto-disable date is set -- there is nothing to extend' }
         elseif (-not $d) { $why = "the auto-disable date '$dRaw' is not a plain date -- ask a PIM administrator" }
         $out.Add([pscustomobject]@{
             userName = $un; upn = $upn; displayName = "$(Get-PimOwnerRowValue $r @('DisplayName'))".Trim(); department = $dept
-            autoDisableDate = $(if ($d) { $d.ToString('yyyy-MM-dd') } else { '' }); daysLeft = $days
+            autoDisableDate = $(if ($d) { Get-PimEndDateDay -Value $dRaw } else { '' }); daysLeft = $days
             accountStatus = "$(Get-PimOwnerRowValue $r @('AccountStatus'))".Trim(); canExtend = (-not $why); extendWhy = $why
         }) | Out-Null
     }
@@ -105,7 +118,7 @@ function Get-PimOwnerPeople {
 function Test-PimOwnerExtendRequest {
     <#
       Is "extend this person's auto-disable date to -NewDate" allowed? Returns @{ ok; reason; value (yyyy-MM-dd); before }.
-      Allowed only when: the row has a readable auto-disable date; -NewDate is a plain date; it is LATER than that date;
+      Allowed only when: the person has not left; the row has a readable auto-disable date; -NewDate is a plain date; it is LATER than that date;
       it is after today; and it is at most -MaxDays from today. Everything else is refused with a reason a business user
       can act on -- never silently clamped.
     #>

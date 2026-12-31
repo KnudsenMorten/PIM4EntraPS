@@ -54,6 +54,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Test-PimSamePerson -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-SecondPerson.ps1') }   # Test-PimSamePerson: one person can have two accounts
 
 if (-not (Get-Command Get-PimBreakGlassListHash -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-BreakGlassAccounts.ps1') }
 
@@ -290,7 +291,7 @@ function Resolve-PimBreakGlassChangeDecision {
     $now = $NowUtc.ToUniversalTime()
     $ex = Resolve-PimBreakGlassChangeExpiry -Request $r -NowUtc $now
     if ($ex.changed) { return (& $o $false 'expired' 'the request expired before it was approved -- raise a new request' $ex.request) }
-    $isMaker = ((ConvertTo-PimBreakGlassIdentityKey -Identity $Actor) -eq (ConvertTo-PimBreakGlassIdentityKey -Identity $r.maker))
+    $isMaker = (Test-PimSamePerson -A $Actor -B "$($r.maker)")   # OTHER-ACCOUNT-SAME-PERSON-1: the person, not only the sign-in name
     $n = [ordered]@{}; foreach ($k in $r.Keys) { $n[$k] = $r[$k] }
     if ($Decision -eq 'cancel') {
         if (-not $isMaker) { return (& $o $false 'not-maker' ("only the maker ({0}) can cancel this request -- reject it instead" -f $r.maker) $r) }
@@ -339,7 +340,7 @@ function Get-PimBreakGlassCheckerCandidates {
         if ($k -and -not $supers.Contains($k)) { $supers.Add($k) }
     }
     $mk = ConvertTo-PimBreakGlassIdentityKey -Identity $Maker
-    return [string[]]@($supers.ToArray() | Where-Object { $_ -ne $mk })
+    return [string[]]@($supers.ToArray() | Where-Object { $_ -ne $mk -and -not ($mk -and (Test-PimSamePerson -A $_ -B $mk)) })
 }
 
 # ---- store adapter (compare-and-set over pim.Settings) -----------------------------------------
@@ -475,9 +476,11 @@ function Invoke-PimBreakGlassChangeApproval {
         [Parameter(Mandatory)][string]$Checker,
         [string]$Note = '',
         [datetime]$NowUtc = [datetime]::UtcNow,
-        [switch]$AllowSelfApprove      # PIM 100.138: ONLY when ApprovalSelfApprove is ON (the caller reads it, fail-closed)
+        [switch]$AllowSelfApprove,     # PIM 100.138: ONLY when ApprovalSelfApprove is ON (the caller reads it, fail-closed)
+        # RECORD-FIRST-1: { param($Request) } -> the audit row of this change (Get-PimSqlRecordInsert), saved together with the list
+        [scriptblock]$Record = $null
     )
-    $mk = { param($ok, $code, $reason, $req, $acc) [pscustomobject]@{ ok = [bool]$ok; code = $code; reason = $reason; request = $req; accounts = @($acc) } }
+    $mk = { param($ok, $code, $reason, $req, $acc) [pscustomobject]@{ ok = [bool]$ok; code = $code; reason = $reason; request = $req; accounts = @($acc); recorded = [bool]($ok -and $null -ne $Record) } }
     $state = Get-PimBreakGlassStoredListState -ConnectionString $ConnectionString
     $rec = Get-PimBreakGlassChangeRecordRaw -ConnectionString $ConnectionString
     $dec = Resolve-PimBreakGlassChangeDecision -Request $rec.request -RequestId $RequestId -Actor $Checker -Decision approve -CurrentHash $state.hash -Note $Note -NowUtc $NowUtc -AllowSelfApprove:$AllowSelfApprove
@@ -495,7 +498,8 @@ function Invoke-PimBreakGlassChangeApproval {
     $final.closedBy = "$Checker"; $final.closedUtc = $NowUtc.ToUniversalTime().ToString('o')
     $code = 'applied'; $reason = ''; $readBack = @()
     try {
-        [void](Set-PimBreakGlassAccountList -ConnectionString $ConnectionString -Accounts @($final.proposed) -ExpectedSnapshotHash $final.snapshotHash)
+        $withRecord = @{}; if ($Record) { $withRecord.Record = [hashtable](& $Record $final) }
+        [void](Set-PimBreakGlassAccountList -ConnectionString $ConnectionString -Accounts @($final.proposed) -ExpectedSnapshotHash $final.snapshotHash @withRecord)
         $back = Get-PimBreakGlassStoredListState -ConnectionString $ConnectionString
         $readBack = @($back.accounts)
         if ($back.hash -ne (Get-PimBreakGlassListHash -Accounts $final.proposed)) {

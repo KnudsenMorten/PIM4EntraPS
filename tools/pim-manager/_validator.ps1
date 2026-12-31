@@ -68,7 +68,8 @@ if (-not (Get-Command Test-PimAdminIsExistingAccount -ErrorAction SilentlyContin
 function Test-PimValidatorRowIsExistingAccount {
     param([object]$Row)
     if ($null -eq $Row) { return $false }
-    if (Get-Command Test-PimAdminIsExistingAccount -ErrorAction SilentlyContinue) { return [bool](Test-PimAdminIsExistingAccount -Row $Row) }
+    # Test-Path, not Get-Command: many rules ask this for every administrator, and Get-Command takes milliseconds each time (PAGE-NEVER-WAITS-1)
+    if (Test-Path -LiteralPath 'Function:\Test-PimAdminIsExistingAccount') { return [bool](Test-PimAdminIsExistingAccount -Row $Row) }
     $v = if ($Row -is [System.Collections.IDictionary]) { "$($Row['AdminType'])" } elseif ($Row.PSObject.Properties['AdminType']) { "$($Row.AdminType)" } else { '' }
     return ("$v".Trim() -match '^(?i)(existing(-account)?|office-user)$')
 }
@@ -232,13 +233,9 @@ function Test-PimRowIsBlank {
     # how the engines read these CSVs).
     param([Parameter(Mandatory)][AllowNull()][object]$Row)
     if ($null -eq $Row) { return $true }
-    $keys = @()
-    if ($Row -is [System.Collections.IDictionary]) { $keys = @($Row.Keys) }
-    else { $keys = @($Row.PSObject.Properties.Name) }
-    foreach ($k in $keys) {
-        $v = Get-PimRowValue -Row $Row -Column $k
-        if ($null -ne $v -and "$v".Length -gt 0) { return $false }
-    }
+    # every rule asks this for every line: the values themselves, without a call for each column
+    if ($Row -is [System.Collections.IDictionary]) { foreach ($v in $Row.Values) { if ("$v".Length -gt 0) { return $false } } }
+    else { foreach ($p in $Row.PSObject.Properties) { if ("$($p.Value)".Length -gt 0) { return $false } } }
     return $true
 }
 
@@ -368,7 +365,8 @@ function Invoke-PimPreflightValidation {
     # deliberately narrowing the convention, and it must not be silently widened by this change.
     $groupTagTest = $null
     if (-not $groupTagRegex -and (Get-Command Test-PimGroupName -ErrorAction SilentlyContinue)) {
-        $groupTagTest = { param($t) try { [bool](Test-PimGroupName -Name "$t") } catch { $true } }
+        $groupNameConv = $null; try { $groupNameConv = Get-PimNamingConvention } catch { $groupNameConv = $null }   # once, not per group
+        $groupTagTest = { param($t) try { [bool](Test-PimGroupName -Name "$t" -Convention $groupNameConv) } catch { $true } }
     }
     if (-not $groupTagRegex -and -not $groupTagTest) {
         $groupTagRegex = [regex]::new('^(PIM-)?.+-L[0-9]+-T[0-2]-(CP|WDP|MP|APP|USER)-(ID|RES|DAT)(-S_[A-Za-z0-9]+)?$', 'IgnoreCase')
@@ -895,7 +893,7 @@ function Invoke-PimPreflightValidation {
     # ------------------------------------------------------------------
     if ($loaded.ContainsKey('PIM-Assignments-Admins')) {
         $rows = $loaded['PIM-Assignments-Admins'].rows
-        $knownUpns = @(@($adminIndex.Values | ForEach-Object { $_.Upn }) + @($centralAdminList)) | Where-Object { $_ }
+        $knownUpns = @(@(@($adminIndex.Values | ForEach-Object { $_.Upn }) + @($centralAdminList)) | Where-Object { $_ })   # the outer @( ): nobody with a sign-in name = an empty list, not nothing
         for ($i = 0; $i -lt $rows.Count; $i++) {
             $r = $rows[$i]
             if (Test-PimRowIsBlank -Row $r) { continue }
@@ -1301,7 +1299,7 @@ function Invoke-PimPreflightValidation {
     # A host that has not loaded the engine runtime gets the same map inline.
     $wlKindOf = {
         param([string]$w)
-        if (Get-Command ConvertTo-PimWorkloadBindingKind -ErrorAction SilentlyContinue) { return (ConvertTo-PimWorkloadBindingKind -Workload $w) }
+        if (Test-Path -LiteralPath 'Function:\ConvertTo-PimWorkloadBindingKind') { return (ConvertTo-PimWorkloadBindingKind -Workload $w) }
         $n = ("$w".Trim().ToLowerInvariant()) -replace '[^a-z0-9]', ''
         if (-not $n) { return '' }
         if ($n -in @('intune', 'microsoftintune', 'endpointmanager', 'mem', 'intunerbac')) { return 'intune' }
@@ -1591,6 +1589,24 @@ function Invoke-PimPreflightValidation {
     }
 
     # ------------------------------------------------------------------
+    # PIM-STATUS-002 (STATUS-WORD-UNKNOWN-1): a status the engine does not know. It leaves the account as it is
+    # (Get-PimAdminStatusDecision), so somebody who wrote 'Suspended' thinks the account is off and it is on.
+    # ------------------------------------------------------------------
+    if ($loaded.ContainsKey('Account-Definitions-Admins')) {
+        $rows = $loaded['Account-Definitions-Admins'].rows
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $r = $rows[$i]
+            if (Test-PimRowIsBlank -Row $r) { continue }
+            $st = "$(Get-PimRowValue -Row $r -Column 'AccountStatus')".Trim()
+            if (-not $st -or $st -in @('Enabled', 'Disabled', 'Revoked', 'Removed', 'Deleted')) { continue }
+            $upn = "$(Get-PimRowValue -Row $r -Column 'UserPrincipalName')".Trim(); if (-not $upn) { $upn = "$(Get-PimRowValue -Row $r -Column 'UserName')".Trim() }
+            [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-STATUS-002' -Csv 'Account-Definitions-Admins' -Row $i -Column 'AccountStatus' `
+                -Message "AccountStatus '$st' for '$upn' is a word PIM Manager does not know, so the account is left as it is: if it is on now, it stays on." `
+                -Suggestion "Use Disabled to switch the account off, or Enabled to keep it on."))
+        }
+    }
+
+    # ------------------------------------------------------------------
     # PIM-STATUS-001: AccountStatus Disabled/Revoked but no StatusChangeCode
     # in MSP variant.
     # ------------------------------------------------------------------
@@ -1722,13 +1738,14 @@ function Invoke-PimPreflightValidation {
                 $deptIdx[$dn.ToLowerInvariant()] = $dow
             }
         }
+        $alertTo = @(Get-PimAdminMailAlertRecipients)   # once, not per administrator: that took a minute at 1500 (PAGE-NEVER-WAITS-1)
         $rows = $loaded['Account-Definitions-Admins'].rows
         for ($i = 0; $i -lt $rows.Count; $i++) {
             $r = $rows[$i]
             if (Test-PimRowIsBlank -Row $r) { continue }
             if (Test-PimValidatorRowIsAdOnly -Row $r) { continue }
             $who = (Get-PimRowValue -Row $r -Column 'UserPrincipalName').Trim(); if (-not $who) { $who = (Get-PimRowValue -Row $r -Column 'UserName').Trim() }
-            $plan = Get-PimAdminMailRecipientPlan -Row $r -DepartmentOwners $deptIdx
+            $plan = Get-PimAdminMailRecipientPlan -Row $r -DepartmentOwners $deptIdx -AlertRecipients $alertTo
             if ("$($plan.source)" -eq 'none') {
                 [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-MAIL-001' -Csv 'Account-Definitions-Admins' -Row $i -Column 'Department' `
                     -Message "'$who' has no mail recipient: $($plan.reason). A Temporary Access Pass is enforced for every Entra admin and the engine REFUSES to issue one it cannot deliver, so this admin would never be able to sign in." `
@@ -1862,7 +1879,7 @@ function Invoke-PimPreflightValidation {
                 if ($repKind -ne 'admin') {
                     foreach ($w in @($chk.warnings)) {
                         if ("$w" -match '^Ring ') {
-                            [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-MSP-005' -Csv $repEnt -Row $i -Column 'Ring' -Message "'$label' -- $w" -Suggestion 'Use a whole-number Ring (0, 1, 2, ...), or leave it blank (not narrowed by ring).'))
+                            [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-MSP-005' -Csv $repEnt -Row $i -Column 'Ring' -Message "'$label' -- $w" -Suggestion 'Choose ring 0 (dev), 1 (test) or 2 (broad = all managed tenants at once). The row keeps working until you do.'))
                         } elseif ("$w" -match 'no managed tenant carries') {
                             [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-MSP-002' -Csv $repEnt -Row $i -Column 'Target' -Message "'$label' -- $w" -Suggestion "Pick tags from the managed tenants' tags."))
                         }
@@ -1951,14 +1968,13 @@ function Invoke-PimPreflightValidation {
 
             # Phase 5: offboarding columns
             # 🔴 71.23 -- AutoDisableDate (legacy name: OffboardDate). Three cases, in order:
-            #   BOTH names set and different -> ERROR. The engine refuses the row rather than
-            #     guessing which date disables the account, so the Manager must say so too.
+            #   BOTH names set and different -> ERROR. The earliest date counts (END-DATES-1); somebody clears the wrong one.
             #   only the legacy name         -> WARNING to rename (the row still works).
             #   unreadable date expression   -> ERROR (the sweep skips it: the account is NOT disabled).
             $offPlan = Get-PimAdminAutoDisableDate -Row $r
             if ($offPlan.conflict) {
                 [void]$violations.Add((New-PimViolation -Severity 'error' -Code 'PIM-OFF-002' -Csv 'Account-Definitions-Admins' -Row $i -Column 'AutoDisableDate' `
-                    -Message "'$upn' carries BOTH AutoDisableDate and the legacy OffboardDate, with different dates. PIM will NOT guess which one disables the account, so this admin is skipped entirely by the auto-disable sweep." `
+                    -Message "'$upn': $($offPlan.reason)" `
                     -Suggestion "Keep the date you mean in AutoDisableDate and clear OffboardDate."))
             } elseif ($offPlan.source -eq 'legacy') {
                 [void]$violations.Add((New-PimViolation -Severity 'warning' -Code 'PIM-OFF-003' -Csv 'Account-Definitions-Admins' -Row $i -Column 'OffboardDate' `
@@ -2336,7 +2352,7 @@ function Invoke-PimPreflightValidation {
             $tag = (Get-PimRowValue -Row $r -Column 'GroupTag').Trim()
             $gnm = (Get-PimRowValue -Row $r -Column 'GroupName').Trim()
             if (-not $tag -and -not $gnm) { continue }
-            $ents = @(if (Get-Command Get-PimWorkloadBindingEntities -ErrorAction SilentlyContinue) { Get-PimWorkloadBindingEntities -Kind $kind }
+            $ents = @(if (Test-Path -LiteralPath 'Function:\Get-PimWorkloadBindingEntities') { Get-PimWorkloadBindingEntities -Kind $kind }
                       elseif ($kind -eq 'intune') { 'PIM-Assignments-Intune', 'PIM-Assignments-Workloads' }
                       elseif ($kind -eq 'defender') { 'PIM-Assignments-Defender', 'PIM-Assignments-Workloads' }
                       else { 'PIM-Assignments-Workloads' })

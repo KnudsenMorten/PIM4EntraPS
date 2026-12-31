@@ -3,23 +3,26 @@
 <#
 .SYNOPSIS
   Install PIM Manager with one command: download the public PIM Manager release into a new folder, check the download, and run its guided installer (Install-PimManager) with the parameters you give.
-  Two short lines: line 1 downloads this file from the public release, line 2 runs the install with your values.
+  Two short lines: line 1 downloads this file from Invardia, line 2 runs the install with your values.
 
 .DESCRIPTION
-  The ONE file a person downloads to install PIM Manager. It is a file of the public PIM Manager release on GitHub:
-  line 1 downloads it, line 2 runs it with your values (see the examples). It:
+  The ONE file a person downloads to install PIM Manager. Invardia gives it out, the same file as in the
+  public PIM Manager release on GitHub: line 1 downloads it, line 2 runs it with your values (see the examples). It:
     1. checks that this file is the one published with its release -- a difference stops here, nothing is installed;
-    2. reads the public release from GitHub (the latest, or -Version), and downloads its zip into a NEW, empty folder in
-       the temp folder;
-    3. checks the download against the release -- a difference stops here, the folder is removed and nothing is installed;
+    2. asks Invardia which version is released now, and downloads that release from GitHub into a NEW, empty folder in the
+       temp folder. No version released, or no answer from Invardia: it says so and installs nothing. An older version cannot
+       be installed;
+    3. checks that the download is the file Invardia signed -- a difference stops here, the folder is removed and nothing is
+       installed;
     4. unpacks it and runs tools/setup/Install-PimManager.ps1 FROM that folder with exactly the parameters you gave (the
        same parameters as Install-PimManager; its help has the details), and ends with its exit code;
-    5. prints where the files are. -Resume uses that folder again (no new download) only when it holds the SAME edition
-       and the same version this copy installs now; the folder is remembered per tenant and subscription in the temp
-       folder. When it is gone (a new Cloud Shell session), or holds another edition or version, -Resume says so in one
-       line and downloads the release again -- the installation's own progress is kept in its state folder, so it still
+    5. prints where the files are. -Resume uses that folder again (no new download) only when it holds the SAME edition,
+       the same version this copy installs now and, file by file, what Invardia signed for it (the download is kept beside it); the folder is remembered per tenant and
+       subscription in the temp folder. When it is gone (a new Cloud Shell session), or holds another edition or version,
+       -Resume says so in one line and downloads the release again -- the installation's own progress is kept in its state folder, so it still
        continues where it stopped.
-  -ReleasePath <folder> runs the installer from a release you already have (nothing is downloaded).
+  -ReleasePath is no longer used: nothing is installed from a folder that was not checked in the same run. It says so and shows
+  the two lines that install PIM Manager.
   The copy Invardia gives Pro and trial customers does steps 2-3 with Invardia instead of GitHub: you sign in in the browser
   (an administrator of -TenantId), it asks Invardia for the PIM Manager Pro package of your update ring for that tenant, checks
   that Invardia sealed it (its signed manifest) and the download's size and SHA-256 against it, and then runs the installer from it the same
@@ -27,8 +30,8 @@
 
   Browser sign-in (your own administrator account): no Azure CLI, no PowerShell modules, no secret, no certificate, no
   key and no licence in the command. PowerShell 7 (Azure Cloud Shell, or PowerShell 7 on Windows, macOS or Linux). Only
-  -TenantId and -SubscriptionId are needed. The edition comes with the file, never with a parameter: the copy of the
-  public GitHub release installs PIM Manager Community (free); the copy Invardia gives Pro and trial customers installs
+  -TenantId and -SubscriptionId are needed. The edition comes with the file, never with a parameter: the
+  Community copy installs PIM Manager Community (free); the copy Invardia gives Pro and trial customers installs
   PIM Manager Pro, without a licence -- the installation asks Invardia for its licence by itself right after the
   install. A new install follows update ring 3 (broad) unless -UpdateRing 2 is given; running it again keeps the install's ring. The Invardia Support app is named by its id with
   -SupportAppId, never found by name: it then gets 'troubleshoot' access unless -SupportAccess names another level;
@@ -42,28 +45,28 @@
   Install-PimManager's help has the details.
 
   Exit codes: those of Install-PimManager (0 done, 1 a step failed -- fix it and -Resume, 2 a check failed -- nothing was
-  changed, 3 bad answers -- nothing was changed); 3 also when the release cannot be read or a check of the download fails.
+  changed, 3 bad answers -- nothing was changed); 3 also when Invardia has no version to install, the release cannot be read or a check of the download fails.
 
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'
   The most common: PIM Manager Community in your own subscription, signed in in the browser, every other answer a default.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -WhatIf
   To see the plan first: the checks run, then every step the installation would take is printed, and nothing is changed.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Location westeurope -ResourceGroup rg-pim-manager -SuperAdmins 'admin1@contoso.com','admin2@contoso.com' -AlertRecipients 'pim-alerts@contoso.com'
   When you choose the region and the resource group yourself, and name the PIM Manager administrators and who gets the alerts.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -FirstSuperAdminUpn 'admin1@contoso.com' -ViaSupportApp
   Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the customer's first PIM Manager administrator.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Resume
-  After a stop: run the same command with -Resume; the downloaded release is used again and finished steps are skipped.
+  After a stop: run the same command with -Resume; the downloaded release is checked and used again, and finished steps are skipped.
 
 .NOTES
   Requirements:
@@ -71,6 +74,7 @@
     Role: Owner on the target subscription (Azure); Privileged Role Administrator and Application Administrator
           (Microsoft Entra); Exchange Administrator only for the mail sender (optional).
     Hosts: github.com, api.github.com, objects.githubusercontent.com, release-assets.githubusercontent.com (the release);
+           invardia.com (the signature of the release);
            the Pro copy instead: login.microsoftonline.com (your browser sign-in) and invardia.com (the Pro package and the
            short-lived download link it names);
            then the installer's: login.microsoftonline.com, management.azure.com, graph.microsoft.com,
@@ -141,9 +145,9 @@ param(
     [switch]$ConnectToInvardia,
     [switch]$NoConnectToInvardia,
     # --- this launcher's own ---
-    # the release to install (e.g. 3.0.5); default: the latest public release
+    # the release to install (e.g. 3.0.5): only the version Invardia has released now; default: that version
     [string]$Version = '',
-    # a folder that already holds the unpacked release: nothing is downloaded
+    # FOLDER-CHECKED-1: no longer used. Nothing is installed from a folder that this run did not check against Invardia's signature
     [string]$ReleasePath = '',
     # only the last step, on an installation that is already there: complete the sign-in app (nothing is installed)
     [switch]$SignInOnly,
@@ -169,7 +173,7 @@ $ErrorActionPreference = 'Stop'
 # for Invardia (Build-PimSupportScripts) says 'pro'. Trial and Pro are the same install -- Invardia decides by the licence.
 $script:PimInstallChannel = 'community'   # INSTALL-CHANNEL: 'community' (the GitHub release copy) | 'pro' (the copy handed to Invardia)
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')     # framework 12.7: the version line + the transcript (inlined in the published file)
-. (Join-Path $PSScriptRoot '_PimInstallProPackage.ps1')   # PRO-PACKAGE-FROM-INVARDIA: the Pro copy's download (inlined; only 'pro' calls it)
+. (Join-Path $PSScriptRoot '_PimInstallProPackage.ps1')   # PRO-PACKAGE-FROM-INVARDIA: the Pro copy's download, and the signature check of both copies (inlined)
 . (Join-Path $PSScriptRoot '_PimSignInFinish.ps1')   # the last step: the sign-in app scope + its consent to itself (inlined)
 $null = Start-PimScriptRun -Script 'Start-PimManagerInstall'
 $launchCode = 0
@@ -219,6 +223,14 @@ try {
 
     # one pass; a stop on the way sets $launchCode and leaves it with 'break' (the exit code is set after the transcript closes)
     do {
+    # ---------------------------------------------------------------- FOLDER-CHECKED-1: never from a folder somebody names
+    # Only the folder this run has checked itself is handed to the installer, inside this script ($tree). No switch can set it.
+    $tree = ''
+    if ("$ReleasePath".Trim()) {
+        Write-Host "Nothing was installed. The folder '$ReleasePath' was not checked against what Invardia signed, so it is not used. These two lines download the released version, check it and install it:" -ForegroundColor Red
+        foreach ($l in @(Get-PimInstallCommandLines -Edition "$script:PimInstallChannel")) { Write-Host "  $l" }
+        $launchCode = 3; break
+    }
     # ---------------------------------------------------------------- INSTALL-1 ALIGN (6): -ViaSupportApp needs the session
     # Without the switch nothing changes (a Support-app session is still used when there is one). With it, the run stops
     # here -- before anything is downloaded -- unless Connect-InvardiaSupport connected THIS tenant in this window.
@@ -232,10 +244,10 @@ try {
     }
     # ---------------------------------------------------------------- 0. this file is the one its release publishes
     # A downloaded copy carries the release version it was published with; a copy run from a release folder or the source
-    # tree carries none and is already part of that tree. -ReleasePath downloads nothing, so it is not checked here.
+    # tree carries none and is already part of that tree.
     # The Pro copy is not a GitHub release file (Invardia hands it out with its own SHA256SUMS), so it is not checked here.
     $selfVer = if ("$TestSelfVersion".Trim()) { "$TestSelfVersion".Trim() } else { "$($script:PimScriptDocVersion)".Trim() }
-    if ($selfVer -and -not "$ReleasePath".Trim() -and "$script:PimInstallChannel" -ne 'pro') {
+    if ($selfVer -and "$script:PimInstallChannel" -ne 'pro') {
         $selfRel = $null
         try { $selfRel = & $GetRelease (& $releaseUrl $selfVer) } catch { $selfRel = $null; Write-Verbose "$($_.Exception.Message)" }
         if (-not $selfRel) { Write-Host "The PIM Manager release $selfVer could not be read from GitHub. Check the network and run the command again." -ForegroundColor Red; $launchCode = 3; break }
@@ -247,14 +259,9 @@ try {
         Write-Host "$selfAsset matches the one published with release $selfVer"
     }
 
-    # ---------------------------------------------------------------- 1. the release folder: given, remembered, or new
-    $tree = ''
+    # ---------------------------------------------------------------- 1. the release folder: remembered, or new
     $resumeChoice = $null
-    if ("$ReleasePath".Trim()) {
-        $tree = & $findTree ([IO.Path]::GetFullPath("$ReleasePath".Trim()))
-        if (-not $tree) { Write-Host "The folder '$ReleasePath' does not hold a PIM Manager release (tools/setup/Install-PimManager.ps1 is not there)." -ForegroundColor Red; $launchCode = 3; break }
-        Write-Host "Using the release in $tree (nothing is downloaded)."
-    } elseif ($Resume -and (Test-Path -LiteralPath $notePath)) {
+    if ($Resume -and (Test-Path -LiteralPath $notePath)) {
         # FRAMEWORK INSTALLER RULE 12 (OPEN-24): the folder of the first run is reused ONLY for the SAME edition AND the
         # version this launcher installs now (Get-PimInstallResumeChoice decides; the version is compared again below once
         # GitHub / the ring has named it). Otherwise: ONE line, a fresh download -- the install's own progress is in its
@@ -265,10 +272,17 @@ try {
             $rTree = & $findTree "$($note.path)"
             if ($rTree) { $rTreeVer = $(try { "$([IO.File]::ReadAllText((Join-Path $rTree 'VERSION')))".Trim() } catch { '' }) }
         }
-        $resumeChoice = Get-PimInstallResumeChoice -Note $note -Tree $rTree -TreeVersion $rTreeVer -Channel "$script:PimInstallChannel" -WantVersion "$Version"
-        if ($resumeChoice.reuse) { $tree = $resumeChoice.tree; Write-Host $resumeChoice.line }   # -Version names the release downloaded before
+        $resumeChoice = Get-PimInstallResumeChoice -Note $note -Tree $rTree -TreeVersion $rTreeVer -Channel "$script:PimInstallChannel"
+        # FIRST-INSTALL-SIGNED-1: the note says only where the folder is. The folder is compared with the downloaded file that is kept
+        # beside it, and that file with the SHA-256 Invardia signs in this run (below). Anything else = download again
+        $rZipSha = if ($resumeChoice.folderOk) { Get-PimCheckedZipSha -Root $rTree } else { '' }
+        $rDiff = if ($resumeChoice.folderOk) { Get-PimCheckedFolderDifference -Root $rTree } else { '' }
+        if ($rDiff) {
+            Write-Host "Resume: the files of the first run cannot be used ($rDiff), so the release is downloaded again. The installation continues where it stopped." -ForegroundColor Yellow
+            $resumeChoice = $null
+        }
         elseif ("$($resumeChoice.line)".Trim()) { Write-Host $resumeChoice.line -ForegroundColor Yellow; $resumeChoice = $null }
-        # else: the folder is still a candidate -- decided below once GitHub / the ring names the version it serves now
+        # else: the folder is still a candidate -- decided below, once Invardia has said which version it signed, and which file
     }
     $proHandoff = $null
     if (-not $tree -and "$script:PimInstallChannel" -eq 'pro') {
@@ -292,10 +306,11 @@ try {
         }
         # -Resume (rule 12): the ring is asked which version it serves now; the package of the first run is reused only when
         # it is that version (one sign-in either way, handed to the installer below)
-        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Sleep $InvardiaSleep -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
+        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Sleep $InvardiaSleep -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree; sha256 = $rZipSha } } else { $null })
         if (-not $pro.ok) { Write-Host "PIM Manager Pro could not be downloaded from Invardia: $($pro.reason). Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
         if ($pro.reused) {
             $tree = $resumeChoice.tree
+            Save-PimCheckedRelease -KeptIn (Find-PimCheckedReleaseFolder -Root $tree) -Answer $pro.answer
             Write-Host $pro.line
         } else {
             # SUPPORT-DL-1 launcher exception: say what was downloaded and from where (never the short-lived link itself)
@@ -307,6 +322,7 @@ try {
             $tree = & $findTree $unpack
             if (-not $tree) { Write-Host "The PIM Manager Pro package $($pro.version) does not hold tools/setup/Install-PimManager.ps1. Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
             $treeVer = $(try { "$([IO.File]::ReadAllText((Join-Path $tree 'VERSION')))".Trim() } catch { '' })
+            Save-PimCheckedRelease -Folder $unpack -Zip $pro.zip -Answer $pro.answer
             if ($treeVer -and $treeVer -ne $pro.version) { Write-Host "The package holds version $treeVer, not the signed $($pro.version). Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
             if (-not $WhatIfPreference) {
                 try { [IO.File]::WriteAllText($notePath, ([ordered]@{ path = $tree; version = $pro.version; edition = 'pro'; savedUtc = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json), (New-Object Text.UTF8Encoding($false))) } catch { Write-Verbose "$($_.Exception.Message)" }
@@ -320,20 +336,28 @@ try {
         }
         $pro.token = ''
     } elseif (-not $tree) {
-        $relUrl = & $releaseUrl $Version
+        # FIRST-INSTALL-SIGNED-1: Invardia's signature first, as the update at night does; GitHub is only where the file comes from.
+        $icHttp = if ($InvardiaHttp) { { param($u) & $InvardiaHttp $u '' } } else { $null }
+        $signed = Get-PimInstallCommunityChoice -Ring $(if ("$UpdateRing".Trim()) { [int]"$UpdateRing".Trim() } else { 3 }) -Version "$Version" -Http $icHttp -Sleep $InvardiaSleep
+        if (-not $signed.ok) { Write-Host "PIM Manager was not installed: $($signed.reason)." -ForegroundColor Red; $launchCode = 3; break }
+        $relUrl = & $releaseUrl $signed.version
         $rel = $null
         try { $rel = & $GetRelease $relUrl } catch { $rel = $null; Write-Verbose "$($_.Exception.Message)" }
         if (-not $rel) { Write-Host "The PIM Manager release could not be read from GitHub ($relUrl). Check the network and run the command again." -ForegroundColor Red; $launchCode = 3; break }
         $relVer = "$($rel.tag_name)".Trim().TrimStart('v')
-        # -Resume (rule 12): the release of the first run is reused only when it IS the release GitHub serves now
-        $rc2 = if ($resumeChoice) { Get-PimInstallResumeChoice -Note @{ version = $resumeChoice.version; edition = $resumeChoice.edition } -Tree $resumeChoice.tree -Channel "$script:PimInstallChannel" -WantVersion $relVer } else { $null }
-        if ($rc2 -and $rc2.reuse) { $tree = $rc2.tree; Write-Host $rc2.line }
+        # -Resume (rule 12): the release of the first run is reused only when it IS the version and the file Invardia signed
+        $rc2 = if ($resumeChoice) { Get-PimInstallResumeChoice -Note @{ version = $resumeChoice.version; edition = $resumeChoice.edition } -Tree $resumeChoice.tree -Channel "$script:PimInstallChannel" -WantVersion $relVer -Sha256 $rZipSha -WantSha256 $signed.sha256 } else { $null }
+        if ($rc2 -and $rc2.reuse) {
+            $tree = $rc2.tree; Write-Host $rc2.line
+            Save-PimCheckedRelease -KeptIn (Find-PimCheckedReleaseFolder -Root $tree) -Answer $signed.answer
+        }
         elseif ($rc2) { Write-Host $rc2.line -ForegroundColor Yellow }
         if (-not $tree) {
             $asset = @(@($rel.assets) | Where-Object { "$($_.name)" -match '^PIM4EntraPS-v[0-9][0-9A-Za-z.+-]*\.zip$' }) | Select-Object -First 1
             if (-not $asset -or -not "$($asset.browser_download_url)".Trim()) { Write-Host "The release $relVer has no PIM Manager zip to download." -ForegroundColor Red; $launchCode = 3; break }
             $published = & $publishedSha $asset
             if (-not $published) { Write-Host "The release $relVer does not publish the checksum of its zip, so it cannot be checked. Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
+            if ($signed.sha256 -ne $published) { Write-Host "The release $relVer on GitHub is not the one Invardia signed. Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
             $dir = Join-Path $tempRoot ("pim-manager-release-{0}-{1}" -f $relVer, [guid]::NewGuid().ToString('N').Substring(0, 6))
             [void][IO.Directory]::CreateDirectory($dir)
             $zip = Join-Path $dir 'release.zip'
@@ -346,13 +370,14 @@ try {
                 try { [IO.Directory]::Delete($dir, $true) } catch { }
                 $launchCode = 3; break
             }
-            Write-Host "SHA-256 $got -- matches the SHA-256 the release publishes"
+            Write-Host "SHA-256 $got -- matches the SHA-256 the release publishes and the one Invardia signed"
             $unpack = Join-Path $dir 'release'
             if (-not ('System.IO.Compression.ZipFile' -as [type])) { Add-Type -AssemblyName System.IO.Compression.FileSystem }
             [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpack)
             $tree = & $findTree $unpack
             if (-not $tree) { Write-Host "The release $relVer does not hold tools/setup/Install-PimManager.ps1." -ForegroundColor Red; $launchCode = 3; break }
             $treeVer = $(try { "$([IO.File]::ReadAllText((Join-Path $tree 'VERSION')))".Trim() } catch { '' })
+            Save-PimCheckedRelease -Folder $unpack -Zip $zip -Answer $signed.answer
             if ("$Version".Trim() -and $treeVer -and $treeVer -ne "$Version".Trim().TrimStart('v')) { Write-Host "The release holds version $treeVer, not $Version." -ForegroundColor Red; $launchCode = 3; break }
             # -WhatIf writes nothing outside this new temp folder: the note is written by a real run only
             if (-not $WhatIfPreference) {

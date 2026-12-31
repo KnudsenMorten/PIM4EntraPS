@@ -72,6 +72,8 @@ $script:PimRoleHintByPath = @(
     # is the §58 "a finding is only as good as its remedy" defect in the diagnostics themselves.
     # The broad role is kept as the documented alternative for tenants still on it.
     @{ match = 'roleManagement/directory/roleAssignmentSchedule';            appRoles = @('RoleAssignmentSchedule.ReadWrite.Directory','RoleEligibilitySchedule.ReadWrite.Directory (or the broader RoleManagement.ReadWrite.Directory)'); pimRoles = @('Privileged Role Administrator') }
+    @{ match = 'roleManagement/directory/roleEligibilitySchedule';           appRoles = @('RoleEligibilitySchedule.ReadWrite.Directory (or the broader RoleManagement.ReadWrite.Directory)'); pimRoles = @('Privileged Role Administrator') }
+    @{ match = 'roleManagement/directory/roleAssignments';                   appRoles = @('RoleManagement.Read.All'); pimRoles = @('Privileged Role Administrator') }
     @{ match = 'roleManagement/directory/roleDefinitions';                    appRoles = @('RoleManagement.Read.All','Directory.Read.All'); pimRoles = @('Privileged Role Administrator') }
     @{ match = 'roleManagement/defender';                                     appRoles = @('SecurityAdministrator (Defender Unified RBAC, portal-activated per tenant)'); pimRoles = @('Security Administrator') }
     @{ match = 'deviceManagement/roleAssignments';                           appRoles = @('DeviceManagementRBAC.ReadWrite.All'); pimRoles = @('Intune Administrator') }

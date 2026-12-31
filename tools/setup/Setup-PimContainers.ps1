@@ -367,6 +367,19 @@ function Warn($m){ Write-Host "    $m" -ForegroundColor Yellow }
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $solRoot = Split-Path -Parent (Split-Path -Parent $here)   # ...\PIM4EntraPS
 
+# FOLDER-CHECKED-1: no program is put on from a folder that was not checked against what Invardia signed. No switch passes this,
+# also not -OverrideRingGate: that one is about which version goes where.
+if (-not $WhatIfPreference) {
+    $pimTree = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    . (Join-Path $pimTree 'engine/_shared/InvardiaUpdate.verify.ps1')
+    . (Join-Path $pimTree 'engine/_shared/PIM-CheckedRelease.ps1')
+    $pimChecked = Test-PimCheckedRelease -Root $pimTree
+    if (-not $pimChecked.ok) {
+        . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
+        Write-PimNotCheckedLines -Root $pimTree -Reason $pimChecked.reason -Edition $(if ($pimChecked.kind -eq 'code') { 'Pro' } else { 'Community' })
+        throw "Nothing was installed: the folder '$pimTree' was not checked ($($pimChecked.reason))"
+    }
+}
 # Shared setup helpers (banner, region guard, Grant-PimMiSql/Graph, DNS, GSA guidance,
 # Set-PimSqlNoAutoPause) + the engine REST/SQL cores the SQL grant needs.
 . "$here\_PimSetupShared.ps1"

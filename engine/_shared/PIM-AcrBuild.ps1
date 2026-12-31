@@ -904,7 +904,7 @@ function Get-PimAcrBuildTransientCause {
     $rules = @(
         @{ cause = 'throttled';          reason = 'the registry asked to slow down (429)'; rx = '(?i)\b429\b|too many requests|TOOMANYREQUESTS|\bthrottl' }
         @{ cause = 'arm-409';            reason = 'Azure answered 409 Conflict';           rx = '(?i)\bHTTP 409\b|\b409\b[^\r\n]{0,40}\bConflict\b|\bConflict\b[^\r\n]{0,40}\b409\b' }
-        @{ cause = 'image-pull-timeout'; reason = 'a registry connection timed out';      rx = '(?i)Client\.Timeout exceeded|request canceled while waiting for connection|awaiting headers|i/o timeout|TLS handshake timeout|context deadline exceeded' }
+        @{ cause = 'image-pull-timeout'; reason = 'a registry connection timed out';      rx = '(?i)Client\.Timeout exceeded|HttpClient\.Timeout of|connection attempt failed|request canceled while waiting for connection|awaiting headers|i/o timeout|TLS handshake timeout|context deadline exceeded' }
         @{ cause = 'server-error';       reason = 'the registry dropped the connection or answered 5xx'
            rx = '(?i)connection reset|unexpected EOF|:\s*EOF\b|(HTTP|status|code)[^\r\n]{0,12}\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Time-?out|Internal Server Error' }
     )
@@ -1019,6 +1019,28 @@ function Invoke-PimAcrRestBuildWithRetry {
     $b['transientCause'] = $(if ($b.ok) { '' } else { $tCause })
     $b['buildFault']     = $(if ($b.ok) { '' } else { $bFault })
     $b
+}
+
+function Get-PimAcrBuildFailureText {
+    <#
+      PURE. Setup's one message for a build that did not end: the cause in plain words, what to do next, then Azure's own words.
+      -Text: the error line / log line / exception; -Attempts: how often it was tried; -RunId: '' when no run was started.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Text, [int]$Attempts = 1, [string]$RunId = '')
+    $t = (("$Text" -replace '\s+', ' ').Trim()); if ($t.Length -gt 600) { $t = $t.Substring(0, 600) + ' ...' }
+    $tr = Get-PimAcrBuildTransientCause -Text $t; if (-not $tr.transient) { $tr = Test-PimAcrPushTransient -Text $t }
+    $why = if ($t -match '(?i)TasksOperationsNotAllowed') {
+        'Microsoft does not let this subscription build container images. Ask Microsoft support (Azure portal, Help + support) to allow ACR Tasks for the subscription, then run the same command again.'
+    } elseif ($t -match '(?i)LocationNotAvailable|NoRegisteredProviderFound|No registered resource provider|not (currently )?(available|supported|offered) (in|for) (this |the |your )?(selected )?(region|location)') {
+        'The region of the container registry has no build service at Microsoft. Start setup again with another region (-Location).'
+    } elseif ($t -match '(?i)\bunauthori[sz]ed\b|\bdenied\b|\bforbidden\b|AuthorizationFailed|\b(HTTP|status|code)\b[^\r\n]{0,12}\b40[13]\b|is not allowed access|authentication required|does not have authorization') {
+        'Microsoft refused the build: the account that installs lacks a right on the container registry, or the registry is closed to it. Sign in as an Owner of the subscription, then run the same command again.'
+    } elseif ($tr.transient) {
+        "Microsoft did not answer as it should ($($tr.reason)), also when it was tried $Attempts times. This mostly goes away by itself: wait 15 minutes, then run the same command again."
+    } else {
+        'The build stopped. Run the same command again; when it stops here again, send this message to Invardia support.'
+    }
+    return "The program could not be built. $why$(if ($t) { " Azure said: $t" })$(if ("$RunId".Trim()) { " (build run $("$RunId".Trim()))" })"
 }
 
 function Split-PimImageReference {

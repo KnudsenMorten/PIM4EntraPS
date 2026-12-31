@@ -412,7 +412,7 @@ function Get-PimPrereqFabricTenantSettings {
         $guard++
         $r = Invoke-PimRest -Url $url -Resource 'https://api.fabric.microsoft.com'
         foreach ($s in @($r.value)) { if ($s) { $all.Add($s) } }
-        $url = if ($r -and $r.PSObject.Properties['continuationUri'] -and "$($r.continuationUri)".Trim()) { "$($r.continuationUri)" } else { $null }
+        $url = if ($r -and $r.PSObject.Properties['continuationUri'] -and "$($r.continuationUri)".Trim()) { Get-PimNextPage -Next "$($r.continuationUri)" -From $url } else { $null }
     }
     return $all.ToArray()
 }

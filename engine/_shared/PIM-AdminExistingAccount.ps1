@@ -219,6 +219,49 @@ function Test-PimAdminAccountNameIsPims {
     return $false
 }
 
+function Get-PimAdminSharedOrigin {
+    <#
+      PURE. LEAVER-NOT-OURS-1: whose is the account of a shared administrator (a central row)?
+        ''        the row is not a shared one;
+        ours      PIM Manager wrote down that it made the account;
+        not-ours  it was here before PIM Manager made one: written down by the Admins job at the first fetch;
+        unknown   fetched for the first time, and nothing is written down yet, or our list could not be read (-CreatedByPim $null or empty);
+        old       fetched before this was kept (no FirstFetchUtc on the row) and nothing is written down: it counts as ours, as it always did.
+    #>
+    param([AllowNull()][object]$Row, [string]$Upn = '', [AllowNull()][hashtable]$CreatedByPim)
+    if ($null -eq $Row) { return '' }
+    $get = { param($n) if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($n)) { "$($Row[$n])".Trim() } } elseif ($Row.PSObject.Properties[$n]) { "$($Row.$n)".Trim() } }
+    if ("$(& $get 'AdminSource')" -ine 'central') { return '' }
+    $u = "$Upn".Trim(); if (-not $u) { $u = "$(& $get 'UserPrincipalName')" }
+    $e = if ($CreatedByPim -and $u) { $CreatedByPim[$u.ToLowerInvariant()] } else { $null }
+    if ($e) { if ("$($e.notOurs)" -ieq 'True') { return 'not-ours' }; return 'ours' }
+    if ("$(& $get 'FirstFetchUtc')") { return 'unknown' }
+    return 'old'
+}
+
+function Test-PimAdminMadeInHistory {
+    <#
+      MADE-BEFORE-THE-LIST-1. The list of the accounts PIM Manager made is kept since 3.1.12; the history has every account it made since the first
+      version 2 ('account.create'). $true = the history says PIM Manager made this account and did not delete it since; $false = it does not say so,
+      or there is no database here; $null = the history could not be read. Read once for all names, kept five minutes. Never throws.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Upn)
+    $k = "$Upn".Trim().ToLowerInvariant()
+    if (-not $k -or -not (Get-Command Invoke-PimSqlQuery -ErrorAction SilentlyContinue) -or -not (Get-Command Get-PimAdminLifecycleStoreCs -ErrorAction SilentlyContinue)) { return $false }
+    try {
+        $cs = "$(Get-PimAdminLifecycleStoreCs)".Trim(); if (-not $cs) { return $false }
+        $c = $script:PimAdminMadeHistory
+        if (-not $c -or $c.cs -ne $cs -or ([datetime]::UtcNow - $c.at).TotalMinutes -gt 5) {
+            $m = @{}
+            foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $cs -CommandTimeoutSec 120 -Sql "IF OBJECT_ID('pim.AuditEvents') IS NOT NULL SELECT Target, MAX(CASE WHEN Action = 'account.create' THEN Id ELSE 0 END) AS Made, MAX(CASE WHEN Action = 'account.delete' THEN Id ELSE 0 END) AS Gone FROM pim.AuditEvents WHERE Action IN ('account.create', 'account.delete') AND Result = 'ok' AND WhatIf = 0 GROUP BY Target")) {
+                if ($r -and [long]$r.Made -gt [long]$r.Gone) { $m["$($r.Target)".Trim().ToLowerInvariant()] = $true }
+            }
+            $c = $script:PimAdminMadeHistory = @{ cs = $cs; at = [datetime]::UtcNow; map = $m }
+        }
+        return [bool]$c.map[$k]
+    } catch { Write-Warning "  [admins] ${k}: the history could not be read, so it is not known whether PIM Manager made this account: $($_.Exception.Message)"; return $null }
+}
+
 function Test-PimAdminRowAccountIsForeign {
     <#
       Is the account this NORMAL admin row names one PIM did NOT create (see the block above)? $true = refuse every write to
@@ -231,7 +274,7 @@ function Test-PimAdminRowAccountIsForeign {
     if (Test-PimAdminIsExistingAccount -Row $Row) { return $false }
     $src = ''
     if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains('AdminSource')) { $src = "$($Row['AdminSource'])" } } elseif ($Row.PSObject.Properties['AdminSource']) { $src = "$($Row.AdminSource)" }
-    if ($src.Trim() -ieq 'central') { return $false }
+    if ($src.Trim() -ieq 'central') { return ((Get-PimAdminSharedOrigin -Row $Row -Upn $Upn -CreatedByPim $CreatedByPim) -in 'not-ours', 'unknown') }   # unknown: nothing is changed until it is known
     $u = "$Upn".Trim()
     if (-not $u) {
         foreach ($n in @('UserPrincipalName', 'userPrincipalName', 'UPN')) {
@@ -241,13 +284,16 @@ function Test-PimAdminRowAccountIsForeign {
         }
     }
     if (-not $u) { return $false }
-    if ($CreatedByPim -and $CreatedByPim.ContainsKey($u.ToLowerInvariant())) { return $false }
-    return ((Test-PimAdminAccountNameIsPims -Upn $u) -eq $false)
+    if ($CreatedByPim -and $CreatedByPim.ContainsKey($u.ToLowerInvariant()) -and "$($CreatedByPim[$u.ToLowerInvariant()].notOurs)" -ine 'True') { return $false }
+    if ((Test-PimAdminAccountNameIsPims -Upn $u) -ne $false) { return $false }
+    if ($CreatedByPim -and "$($CreatedByPim[$u.ToLowerInvariant()].notOurs)" -ieq 'True') { return $true }
+    return (-not (Test-PimAdminMadeInHistory -Upn $u))   # MADE-BEFORE-THE-LIST-1
 }
 
 function Get-PimAdminForeignAccountText {
     # The ONE plain line for a refused normal admin row whose account exists and is not PIM's (owner 2026-11-12).
-    param([string]$Upn)
+    param([string]$Upn, [switch]$Shared)   # -Shared: a shared administrator (Get-PimAdminSharedOrigin)
+    if ($Shared) { return ("{0} was already here before PIM Manager made an account for this shared administrator -- the account is not changed; PIM Manager only gives and takes its rights" -f "$Upn".Trim()) }
     return ("{0} already exists and was not created by PIM -- not changed; mark it AdminType=existing-account to give it delegations" -f "$Upn".Trim())
 }
 

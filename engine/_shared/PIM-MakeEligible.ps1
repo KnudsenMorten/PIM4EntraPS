@@ -808,6 +808,7 @@ function Invoke-PimQueueMakeEligible {
     $ot = ($ot -replace '^#?microsoft\.graph\.', '').ToLowerInvariant()
     if ($ot -notin @('user', 'group')) {
         if ($ot) { return (& $no "$label is a $ot. An application or service identity cannot activate access, so its standing access is not made eligible -- nothing was changed" $true) }
+        if ($o -isnot [System.Collections.IDictionary]) { $of = Get-PimRestObjectFault -Answer $o; if ($of) { return (& $no "$label could not be read ($of) -- nothing was changed; retried" $false) } }
         return (& $no "what kind of principal $label is could not be established -- nothing was changed" $true)
     }
     if ($kind -eq 'pim-for-groups') {
@@ -928,8 +929,8 @@ function Invoke-PimQueueMakeEligible {
             $bgList = if ($BreakGlassAccounts) { @(& $BreakGlassAccounts) } else {
                 if (-not (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContinue)) { throw 'the break-glass list reader is not loaded' }
                 $bgs = Get-PimBreakGlassAccountStatus -ConnectionString "$ConnectionString" -NoCache
-                if (-not $bgs -or ($bgs.storeConfigured -and -not $bgs.storeOk)) { throw "the break-glass list could not be read$(if ($bgs) { " ($($bgs.error))" })" }
-                @($bgs.accounts)
+                if (-not $bgs -or ($bgs.storeConfigured -and -not $bgs.readable)) { throw "the break-glass list could not be read$(if ($bgs) { " ($($bgs.why))" })" }
+                @($bgs.protected)
             }
             # S3: the other entries (fail closed: not readable = refused, retried)
             $others = if ($OtherConverting) { @(& $OtherConverting) } else {
@@ -1114,6 +1115,7 @@ function Invoke-PimQueueMakeEligibleUndo {
         if ("$($_.Exception.Message)" -match '(?i)Request_ResourceNotFound|ResourceNotFound|\b404\b|does not exist') { return (& $no "$label no longer exists -- nothing was changed" $true) }
         return (& $no "the principal could not be read -- nothing was changed; retried" $false)
     }
+    $of = Get-PimRestObjectFault -Answer $o; if ($of) { return (& $no "$label could not be read ($of) -- nothing was changed; retried" $false) }
     $ot = ''; if ($o -is [System.Collections.IDictionary]) { $ot = "$($o['@odata.type'])" } elseif ($o -and $o.PSObject.Properties['@odata.type']) { $ot = "$($o.'@odata.type')" }
     if (($ot -replace '^#?microsoft\.graph\.', '').ToLowerInvariant() -notin @('user', 'group')) { return (& $no "$label is not a person or a group -- nothing was changed" $true) }
     $start = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')

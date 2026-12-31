@@ -11,9 +11,18 @@
 #   <anchor> := FirstDayNextMonth | FirstWorkdayNextMonth
 #             | FirstDayNextWeek  | FirstWorkdayNextWeek
 #   <offset> := +<n>d | -<n>d                (calendar days, applied AFTER the anchor resolves)
-#   <time>   := HH:mm                        (tenant-local; omitted = 00:00)
+#   <time>   := HH:mm                        (tenant-local; omitted = 00:00, and for an END date = the end of that day)
 #
 # Workday = Mon-Fri (holiday calendars are a documented non-goal for now).
+
+function ConvertTo-PimWallUtc {
+    # PURE. What a clock on the wall shows in this time zone -> UTC. An hour that is there twice (the clocks go back) = the later one; an hour
+    # that is not there (the clocks go forward) = the moment the clock jumped over it.
+    param([Parameter(Mandatory)][datetime]$Wall, [Parameter(Mandatory)][System.TimeZoneInfo]$Zone)
+    $w = [datetime]::SpecifyKind($Wall, [System.DateTimeKind]::Unspecified)
+    if ($Zone.IsInvalidTime($w)) { return [datetime]::SpecifyKind($w - $Zone.BaseUtcOffset, [System.DateTimeKind]::Utc) }
+    return [System.TimeZoneInfo]::ConvertTimeToUtc($w, $Zone)
+}
 
 function Resolve-PimDateExpression {
     <#
@@ -35,12 +44,19 @@ function Resolve-PimDateExpression {
 
     .PARAMETER ReferenceDate
         'Now' for anchor calculations -- injectable for tests. Local time.
+
+    .PARAMETER EndZone
+        END-OF-DAY-1. The text is the date on which something ENDS, read on the clock of this time zone: without a time of day it is the last
+        second of that day, with one it is that time. Only ConvertTo-PimEndDateUtc (PIM-DateSafe.ps1) asks for it.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Expression,
-        [datetime]$ReferenceDate = (Get-Date)
+        [datetime]$ReferenceDate = (Get-Date),
+        [System.TimeZoneInfo]$EndZone
     )
+    $zone = if ($EndZone) { $EndZone } else { [System.TimeZoneInfo]::Local }
+    if ($EndZone -and -not $PSBoundParameters.ContainsKey('ReferenceDate')) { $ReferenceDate = [System.TimeZoneInfo]::ConvertTimeFromUtc([datetime]::UtcNow, $EndZone) }
 
     $grammarHint = "Expected: Now | <anchor>[+/-Nd][@HH:mm] | yyyy-MM-dd[@HH:mm], where <anchor> is FirstDayNextMonth, FirstWorkdayNextMonth, FirstDayNextWeek or FirstWorkdayNextWeek (e.g. 'FirstWorkdayNextMonth-3d@08:00')."
 
@@ -48,15 +64,15 @@ function Resolve-PimDateExpression {
     if (-not $s) { throw "Empty date expression. $grammarHint" }
 
     if ($s -match '^(?i)now$') {
-        return [datetime]::SpecifyKind($ReferenceDate, [System.DateTimeKind]::Local).ToUniversalTime()
+        return (ConvertTo-PimWallUtc -Wall $ReferenceDate -Zone $zone)
     }
 
     # Peel @HH:mm off the end
-    $timeHour = 0; $timeMin = 0
+    $timeHour = 0; $timeMin = 0; $hasTime = $false
     if ($s -match '^(.*?)\s*@\s*(\d{1,2}):(\d{2})$') {
         $s        = $Matches[1].Trim()
         $timeHour = [int]$Matches[2]
-        $timeMin  = [int]$Matches[3]
+        $timeMin  = [int]$Matches[3]; $hasTime = $true
         if ($timeHour -gt 23 -or $timeMin -gt 59) { throw "Invalid time '$timeHour`:$($Matches[3])' in date expression '$Expression'. $grammarHint" }
     }
 
@@ -104,6 +120,13 @@ function Resolve-PimDateExpression {
             # Not grammar -- fall back to the v2.2.0 natural-language resolver
             # (already UTC), then to a plain cast, so pre-existing CSV values
             # ('2026-07-01 08:00', 'tomorrow 9am', ...) keep working.
+            if ($EndZone) {
+                $c = [datetime]::MinValue
+                try { $c = [datetime]$Expression } catch { throw "Cannot parse date expression '$Expression'. $grammarHint" }
+                if ($c.Kind -ne [System.DateTimeKind]::Unspecified) { return $c.ToUniversalTime() }
+                if ($Expression -notmatch ':' -and $c -eq $c.Date) { $c = $c.AddDays(1).AddSeconds(-1) }
+                return (ConvertTo-PimWallUtc -Wall $c -Zone $zone)
+            }
             if (Get-Command Resolve-PimTapStartDateTime -ErrorAction SilentlyContinue) {
                 $legacy = $null
                 try { $legacy = Resolve-PimTapStartDateTime -InputValue $Expression } catch { $legacy = $null }
@@ -118,5 +141,6 @@ function Resolve-PimDateExpression {
     }
 
     $result = $anchor.Date.AddDays($offsetDays).AddHours($timeHour).AddMinutes($timeMin)
-    return [datetime]::SpecifyKind($result, [System.DateTimeKind]::Local).ToUniversalTime()
+    if ($EndZone -and -not $hasTime) { $result = $result.AddDays(1).AddSeconds(-1) }   # the last second of that day, also when the clocks change
+    return (ConvertTo-PimWallUtc -Wall $result -Zone $zone)
 }

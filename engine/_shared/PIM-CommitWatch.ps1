@@ -94,7 +94,7 @@ function Get-PimCommitFieldChanges {
     $short = { param($v) $s = "$v".Trim(); if (-not $s) { '(blank)' } elseif ($s.Length -gt 60) { $s.Substring(0, 57) + '...' } else { $s } }
     $out = @()
     foreach ($k in @(@($a.Keys) + @($b.Keys) | Select-Object -Unique | Sort-Object)) {
-        if ($k -in @('__pimRowNo', 'RfaRequestId', 'UpdatedUtc')) { continue }
+        if ($k -in @('__pimRowNo', 'RfaRequestId', 'RfaEndUtc', 'UpdatedUtc')) { continue }
         $x = "$($a[$k])".Trim(); $y = "$($b[$k])".Trim()
         if ($x -ceq $y) { continue }
         $out += ('{0}: {1} -> {2}' -f $k, (& $short $x), (& $short $y))
@@ -115,6 +115,7 @@ function New-PimCommitWatchRecord {
         platform = [bool](@(Get-PimCommitWatchEntityScopes -Entity $Entity).Count)
         keys = @($ch | Select-Object -First $script:PimCommitWatchMaxKeys | ForEach-Object { [pscustomobject]@{ key = "$($_.key)"; op = "$($_.op)"; fields = @(if ($_.PSObject.Properties["fields"]) { $_.fields }) } })
         moreKeys = $more
+        moreRemoves = $(if ($more) { @($ch | Select-Object -Skip $script:PimCommitWatchMaxKeys | Where-Object { "$($_.op)" -eq 'remove' }).Count } else { 0 })
     }
 }
 
@@ -240,7 +241,7 @@ function Get-PimCommitWatchNextCommitUtc {
 function Get-PimCommitWatchStatus {
     <#
       PURE. A commit record + the outcome store -> { id; entity; committedUtc; by; total; counts{state:n}; done; keys[] }.
-      done = every key is live / stored / failed (nothing left to wait for).
+      done = every key is live / stored / failed (nothing left to wait for), also those not followed by name (moreKeys).
       -Outcomes = @{ items = @{ 'entity|key' = {state;action;reason;atUtc} }; history = @{ 'entity|key' = @( {..}, ... ) };
                      covered = @{ entity = utc } }
       -KeyIndex ADMIN-DISABLE-PROTECTED-1 (d): New-PimCommitWatchKeyIndex over every commit record (the CommitWatch document),
@@ -277,6 +278,11 @@ function Get-PimCommitWatchStatus {
     })
     $counts = [ordered]@{}; foreach ($k in $keys) { $counts[$k.state] = 1 + [int]$counts[$k.state] }
     $done = -not @($keys | Where-Object { $_.state -in @('saved', 'applied', 'waiting') }).Count
+    # BIG-COMMIT-DONE-1: what is not followed by name is done only after a clean run over the whole list after the commit (with lines taken out: a whole run)
+    if ($done -and [int]$Record.moreKeys -and $Record.platform) {
+        $restAt = ConvertFrom-PimCommitWatchUtc $(if ([int]$Record.moreRemoves -or @($keys | Where-Object { $_.op -eq 'remove' }).Count) { $covFull } else { $cov })
+        $done = [bool]($at -and $restAt -and $restAt -gt $at)
+    }
     return [pscustomobject]@{ id = "$($Record.id)"; entity = "$($Record.entity)"; committedUtc = "$($Record.committedUtc)"; by = "$($Record.by)"
                               total = $keys.Count + [int]$Record.moreKeys; counts = $counts; done = $done; keys = $keys; moreKeys = [int]$Record.moreKeys }
 }
@@ -328,15 +334,21 @@ function Add-PimCommitWatchRecord {
 }
 
 function Get-PimCommitWatchKeysWanted {
-    # PURE. 'entity|key' for every key of a record that is still in flight -- the engine records outcomes for these only.
+    # PURE. 'entity|key' for every key the engine keeps an outcome of: still in flight, or the page would say something else without it.
+    # WHAT-IS-DONE-STAYS-1: a change in place kept its outcome for one run only and then counted as 'saved' again, while another
+    # change of the same commit waited. After a clean whole run the run itself is the proof, and the outcome may go: the list stays small.
     param([object[]]$Records = @(), [AllowNull()][object]$Outcomes, [datetime]$NowUtc = [datetime]::UtcNow)
     $want = @{}
     # the later-commit index ONCE for all records (never rebuilt per record -- 3.1.69 review, performance)
     $kix = New-PimCommitWatchKeyIndex -Records $Records
+    $bare = if ($Outcomes) { @{ covered = $Outcomes.covered; coveredFull = $Outcomes.coveredFull } } else { $null }
     foreach ($r in @($Records)) {
         if (-not $r.platform) { continue }
         $st = Get-PimCommitWatchStatus -Record $r -Outcomes $Outcomes -NowUtc $NowUtc -KeyIndex $kix
         foreach ($k in @($st.keys | Where-Object { $_.state -in @('saved', 'applied', 'waiting') })) { $want["$($r.entity)|$($k.key)"] = $true }
+        if ($null -eq $bare) { continue }
+        $without = @((Get-PimCommitWatchStatus -Record $r -Outcomes $bare -NowUtc $NowUtc -KeyIndex $kix).keys); $i = 0   # the same keys in the same order
+        foreach ($k in @($st.keys)) { if ("$($k.state)" -ne "$($without[$i].state)") { $want["$($r.entity)|$($k.key)"] = $true }; $i++ }
     }
     return $want
 }

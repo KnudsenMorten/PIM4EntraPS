@@ -44,6 +44,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Test-PimSamePerson -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-SecondPerson.ps1') }   # Test-PimSamePerson: one person can have two accounts
 if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 
 # IMP-03: the one visible way to swallow a non-fatal error (loaded defensively --
@@ -268,7 +269,7 @@ function Test-PimApprovalSeparationOk {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Requestor, [Parameter(Mandatory)][string]$Approver, [object]$AllowSelfApprove = $null)
     if (Test-PimApprovalSelfApproveAllowed -Override $AllowSelfApprove) { return $true }
-    return ("$Requestor".Trim().ToLowerInvariant() -ne "$Approver".Trim().ToLowerInvariant())
+    return (-not (Test-PimSamePerson -A $Requestor -B $Approver))   # OTHER-ACCOUNT-SAME-PERSON-1: the person, not only the sign-in name
 }
 
 function Resolve-PimGateApprovalDecision {

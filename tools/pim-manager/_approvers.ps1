@@ -51,8 +51,8 @@ function Test-PimApprovalApproverDecision {
     $me = "$($Caller.identity)".Trim()
     if (-not $me -or $me -eq '<unauthenticated>') { return (& $mk $false 'not-signed-in' 'Only a signed-in person can approve this request.' 403) }
     $req = "$($Request.requestor)".Trim()
-    if (($SecondPerson -or $act -eq 'admin-delete') -and $req -and [string]::Equals($req, $me, [StringComparison]::OrdinalIgnoreCase)) {
-        return (& $mk $false 'self' ("You asked for this {0} yourself, so another person with permission over the target, or another SuperAdmin, must approve it." -f $act) 403)
+    if (($SecondPerson -or $act -eq 'admin-delete') -and $req -and (Test-PimSamePerson -A $req -B $me)) {
+        return (& $mk $false 'self' ("You asked for this {0} yourself$(if ($req -ine $me) { ", with your other account $req" }), so another person with permission over the target, or another SuperAdmin, must approve it." -f $act) 403)
     }
     $isSuper = [bool]$Caller.isSuperAdmin
     if (-not $isSuper -and (Get-Command Test-PimGuardSuperAdminRole -ErrorAction SilentlyContinue)) { $isSuper = [bool](Test-PimGuardSuperAdminRole -Role "$($Caller.role)") }

@@ -2406,7 +2406,7 @@
         "enabled": "When set: Shared mailbox needs the sender mailbox filled in; SMTP relay needs server, port and From address. The PIM Manager uses the new choice at once; scheduled jobs and the engine pick it up on their next run. Choosing None makes every send return 'not sent' -- new admin accounts then cannot receive their TAP by mail, and the engine reports that instead of pretending it was delivered.",
         "disabled": "At the default (Shared mailbox) and with no sender mailbox set, mail is rendered but not sent, and the Alerting card and Get Started show 'configure to enable'.",
         "risk": "None (or a broken relay) silently stops all PIM mail, including alerts about failures and TAP codes for new admins. The None option only appears in the form when mail is already off, so in practice you switch between Shared mailbox and SMTP relay. Reversible: pick another mode and save; mails that were not sent meanwhile are not re-sent.",
-        "requires": "Admin role in PIM Manager. Shared mailbox: an Exchange Online plan and a one-time setup by an Exchange or Global Administrator that grants Mail.Send scoped to that one mailbox (never tenant-wide). SMTP relay: a reachable relay and, if it needs sign-in, the password in Key Vault. The Email alerting feature (Settings > Feature customization) must be on, or nothing is sent in any mode.",
+        "requires": "SuperAdmin role in PIM Manager. Shared mailbox: an Exchange Online plan and a one-time setup by an Exchange or Global Administrator that grants Mail.Send scoped to that one mailbox (never tenant-wide). SMTP relay: a reachable relay and, if it needs sign-in, the password in Key Vault. The Email alerting feature (Settings > Feature customization) must be on, or nothing is sent in any mode.",
         "recommended": "Shared mailbox -- no password to manage, and the send right is limited to one mailbox. Use SMTP relay only when your organisation requires all mail to leave through its own relay.",
         "docUrl": "https://invardia.com/docs/pim/settings/Mail.Mode/"
       }
@@ -2426,7 +2426,7 @@
         "enabled": "When set: the PIM Manager sends from this mailbox immediately; the engine and scheduled jobs use it from their next run. A changed address makes the earlier test-mail proof stale, so Get Started shows the step as not done until a new test mail succeeds.",
         "disabled": "When blank: in Shared mailbox mode nothing is sent -- mails are rendered only, TAP delivery is refused as 'no sender configured', and alerts show 'configure to enable'.",
         "risk": "If the identity may not send as this mailbox (the setup script was not run for it), every send fails with a permission error -- the Mail check and the test mail show it. Clearing the field in the form does not clear the stored address; enter another address instead. Reversible at any time.",
-        "requires": "Admin role in PIM Manager. Mail mode Shared mailbox. The setup script (run once by an Exchange or Global Administrator, browser sign-in) must have scoped Mail.Send for the engine identity to exactly this mailbox (only the engine sends mail; the PIM Manager web app holds no send right). A shared mailbox needs no licence once the tenant has an Exchange Online plan.",
+        "requires": "SuperAdmin role in PIM Manager. Mail mode Shared mailbox. The setup script (run once by an Exchange or Global Administrator, browser sign-in) must have scoped Mail.Send for the engine identity to exactly this mailbox (only the engine sends mail; the PIM Manager web app holds no send right). A shared mailbox needs no licence once the tenant has an Exchange Online plan.",
         "recommended": "Let the setup script create a dedicated shared mailbox with your own naming, so the send right covers only that one mailbox and nothing else in your tenant. The Exchange scope and role-assignment names follow the mailbox name (-ScopeName / -AssignmentNamePrefix to choose them yourself).",
         "docUrl": "https://invardia.com/docs/pim/settings/Mail.SharedMailbox/"
       }
@@ -2446,7 +2446,7 @@
         "enabled": "When set: every PIM mail -- including TAP codes for new admin accounts -- is handed to this server. The PIM Manager uses it at once; the engine and scheduled jobs from their next run. Port 465 (implicit TLS) is refused; use 587 with STARTTLS. A changed server makes the earlier test-mail proof stale.",
         "disabled": "When blank: SMTP relay mode cannot be saved, and an environment left in SMTP mode without a valid relay renders mail but sends nothing, reporting 'the SMTP relay is not configured correctly'.",
         "risk": "Your relay receives the content of every PIM mail, including one-time TAP codes, so it must be a server you trust and control. A wrong host or a firewall in between makes every send fail (shown in the Mail check and the test mail). Reversible: correct the server or switch back to Shared mailbox.",
-        "requires": "Admin role in PIM Manager. Mail mode SMTP relay. Outbound network access from the PIM Manager and the engine to that host and port. A From address is also required.",
+        "requires": "SuperAdmin role in PIM Manager. Mail mode SMTP relay. Outbound network access from the PIM Manager and the engine to that host and port. A From address is also required.",
         "recommended": "Use your organisation's authenticated relay on port 587 with STARTTLS, and send a test mail after every change.",
         "docUrl": "https://invardia.com/docs/pim/settings/Mail.SmtpServer/"
       }
@@ -2474,7 +2474,7 @@
         "enabled": "When set to None: mail, the relay user name and password, and any TAP codes travel unencrypted between PIM Manager and the relay. Takes effect for the PIM Manager at once and for the engine and jobs on their next run.",
         "disabled": "At the default (STARTTLS): the connection is upgraded to TLS before the relay sign-in and the message are sent; a relay that does not offer STARTTLS makes the send fail.",
         "risk": "None exposes the relay password and the mail content, including one-time TAP codes, to anyone who can see the network path. Use it only for an internal relay on a network you control. Reversible: switch back to STARTTLS and save.",
-        "requires": "Admin role in PIM Manager. Mail mode SMTP relay with a server configured.",
+        "requires": "SuperAdmin role in PIM Manager. Mail mode SMTP relay with a server configured.",
         "recommended": "STARTTLS. Choose None only for an internal relay that cannot do TLS and accepts no sign-in.",
         "docUrl": "https://invardia.com/docs/pim/settings/Mail.SmtpSecurity/"
       }
@@ -2494,7 +2494,7 @@
         "enabled": "When set: every relay mail is sent from this address -- by the PIM Manager at once, by the engine and jobs from their next run. A changed address makes the earlier test-mail proof stale.",
         "disabled": "When blank: SMTP relay settings cannot be saved; the form and the server both refuse it.",
         "risk": "If the relay or your mail protection (SPF/DMARC) does not accept this address, mails are refused or land in spam -- TAP codes and alerts then do not arrive. Reversible: change the address and send a test mail.",
-        "requires": "Admin role in PIM Manager. Mail mode SMTP relay. The relay must allow sending as this address.",
+        "requires": "SuperAdmin role in PIM Manager. Mail mode SMTP relay. The relay must allow sending as this address.",
         "recommended": "A dedicated address in your own domain that the relay is permitted to send for, so recipients can recognise and trust PIM mail.",
         "docUrl": "https://invardia.com/docs/pim/settings/Mail.SmtpFrom/"
       }
@@ -2514,7 +2514,7 @@
         "enabled": "When set: at every send the PIM Manager and the engine read the password from that Key Vault secret and sign in to the relay with the user name. Typing a new password replaces the secret; leaving the box empty keeps the existing one. If PIM Manager may not write the vault, the save tells you and shows a one-time command (browser sign-in) for someone who may.",
         "disabled": "When the user name is blank: PIM Manager connects to the relay without signing in (an anonymous internal relay). A password without a user name is refused.",
         "risk": "If the identities cannot read the secret, or the secret is empty, every relay send fails with that reason (the Mail check shows it). A wrong vault name or a rotated password at the relay has the same effect. Reversible: correct the values or store a new password.",
-        "requires": "Admin role in PIM Manager. Mail mode SMTP relay. The PIM Manager and engine identities need Key Vault Secrets User on the secret to read it; the PIM Manager needs permission to write secrets in that vault to store a typed password (otherwise use the provided command).",
+        "requires": "SuperAdmin role in PIM Manager. Mail mode SMTP relay. The PIM Manager and engine identities need Key Vault Secrets User on the secret to read it; the PIM Manager needs permission to write secrets in that vault to store a typed password (otherwise use the provided command).",
         "recommended": "Use an authenticated relay with a dedicated service account, keep the password in the environment's own Key Vault under the default secret name, and rotate it there.",
         "docUrl": "https://invardia.com/docs/pim/settings/Mail.SmtpCredentials/"
       }
@@ -3223,8 +3223,8 @@
       "confirmOff": false,
       "info": {
         "what": "If nobody can sign in, use your break-glass accounts in Microsoft Entra: this override works on top of the sign-in and never replaces it. In an incident it switches off the approval step on group member activation for the groups you choose, for 1 to 24 hours, so people who are already eligible can activate at once without waiting for an approver. Use it when the normal approvers cannot be reached and access is needed now. It grants nothing: nobody gets access they are not already eligible for, and people still activate through PIM.",
-        "enabled": "When you press Disable approval: 1) your passphrase is checked against a salted, slow hash kept in this installation's database (never the passphrase itself); 5 wrong attempts lock activation for 15 minutes, and every attempt is audited. 2) The override (groups, who, why, until when) is recorded and the engine starts at once. 3) Within about a minute the engine switches approval off on the member activation policy of each chosen group, mails each group's owners and audits every change.",
-        "disabled": "At the end time, or when a SuperAdmin presses Restore now, the engine applies each group's policy template in full again, so approval is back on. The restore is audited.",
+        "enabled": "Type the groups you need. When you leave the groups empty, the page first says how many groups ask for approval, and nothing happens until you say yes to exactly that number; the yes and the number are in the audit trail. When you press Disable approval: 1) your passphrase is checked against a salted, slow hash kept in this installation's database (never the passphrase itself); 5 wrong attempts lock activation for 15 minutes, and every attempt is audited. 2) The override (groups, who, why, until when) is recorded and the engine starts at once. 3) Within about a minute the engine switches approval off on the member activation policy of each chosen group, mails each group's owners and audits every change.",
+        "disabled": "At the end time, or when a SuperAdmin presses Restore now, the engine puts approval back on each group and looks at Microsoft whether it is back. A group where it is not back yet stays on this page, by name, and PIM Manager tries again every minute. This also happens when the planned jobs are switched off or the licence has ended. A second emergency joins the first: each has its own groups and its own end. The restore is audited.",
         "risk": "While it is on, an eligible member of a chosen group activates without an approver, so choose as few groups as the incident needs and as few hours as possible. Microsoft Entra role policies and Azure resource policies are not touched. Without a passphrase set up, activation is refused.",
         "requires": "SuperAdmin and the emergency passphrase. The passphrase is set up once per installation by an administrator who is a member of the installation's SQL admin group (and Reader on its resource group) with the command the card shows. It works the moment the command finishes.",
         "recommended": "Set up the passphrase now, before an incident, and keep it with your emergency access instructions. Leave the override off except in an incident.",

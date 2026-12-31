@@ -358,6 +358,8 @@ function Invoke-PimSetupArm {
         [switch]$ErrorAsNull,
         [switch]$NotFoundStrict
     )
+    # NEXTLINK-HOST-PIN-1: a full address only at Azure itself (the check comes with PIM-Rest.ps1, as Invoke-PimRest does)
+    if ($Path -match '^https?://' -and (Get-Command Get-PimNextPage -ErrorAction SilentlyContinue)) { $Path = Get-PimNextPage -Next $Path -From 'https://management.azure.com' }
     $url = if ($Path -match '^https?://') { $Path } else { "https://management.azure.com$Path" }
     if ($url -notmatch '[?&]api-version=') { $url += ($(if ($url -match '\?') { '&' } else { '?' }) + "api-version=$ApiVersion") }
     Invoke-PimSetupRest -Method $Method -Url $url -Body $Body -Resource 'arm' -All:$All -NotFoundOk:$NotFoundOk -ErrorAsNull:$ErrorAsNull -NotFoundStrict:$NotFoundStrict
@@ -391,6 +393,7 @@ function Invoke-PimSetupGraph {
     )
     $base = if ($Beta) { 'https://graph.microsoft.com/beta' } else { $script:PimSetupGraph }
     if (-not $base) { $base = 'https://graph.microsoft.com/beta' }
+    if ($Path -match '^https?://' -and (Get-Command Get-PimNextPage -ErrorAction SilentlyContinue)) { $Path = Get-PimNextPage -Next $Path -From $base }   # NEXTLINK-HOST-PIN-1
     $url = if ($Path -match '^https?://') { $Path } else { "$base$Path" }
     Invoke-PimSetupRest -Method $Method -Url $url -Body $Body -Resource 'graph' -All:$All -NotFoundOk:$NotFoundOk -ErrorAsNull:$ErrorAsNull -Headers $Headers
 }

@@ -169,13 +169,113 @@ WHERE c.CommittedUtc > @t ORDER BY c.Id
     return $null
 }
 
+# ---- P2-LICENCE-1 (3.1.121): the end dates, for when the company's Entra ID P2 licence was away and is back ----
+# pim.Settings 'AccessEndsKnown' = { v; gaps = { <scope> = since }; ends = { <line key> = end } }, PIM Manager's own record. ends = the end of each
+# time-limited access as it was last seen. gaps = the scopes Microsoft refused because the licence is missing. In the first runs after that, what
+# is given again ends when it ended before, and access that lost its end at Microsoft gets it back.
+$script:PimKnownEnds = $null; $script:PimKnownEndsScope = ''; $script:PimEndsPutBack = @{}
+
+function Read-PimKnownEnds {
+    <# @{ raw; gaps; ends }. THROWS when the store does not answer. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $raw = "$(Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'AccessEndsKnown')"; $o = ConvertTo-PimAutoExtendObject $raw
+    $out = @{ raw = $raw; gaps = @{}; ends = @{} }
+    foreach ($part in 'gaps', 'ends') {
+        $v = Get-PimAutoExtendField $o $part
+        if ($null -ne $v -and $v -isnot [string]) { foreach ($p in @($v.PSObject.Properties)) { $t = ConvertTo-PimAccessEndText $p.Value; if ($t) { $out[$part]["$($p.Name)"] = $t } } }
+    }
+    return $out
+}
+
+function Get-PimKnownEnds {
+    <# The record for this process, read at most every two minutes. Not readable: no gap is known in this run, and the log says so. #>
+    if ($script:PimKnownEnds -and ([datetime]::UtcNow - $script:PimKnownEnds.at).TotalSeconds -lt 120) { return $script:PimKnownEnds.rec }
+    $rec = @{ raw = ''; gaps = @{}; ends = @{} }; $cs = Get-PimAccessEndConnection
+    if ($cs) { try { $rec = Read-PimKnownEnds -ConnectionString $cs } catch { Write-Warning "[auto-extend] the record of end dates could not be read ($($_.Exception.Message)) -- the next run reads it again." } }
+    $script:PimKnownEnds = @{ at = [datetime]::UtcNow; rec = $rec }
+    return $rec
+}
+
+function Save-PimKnownEnds {
+    <# Reads the record again, lets -Change { param($rec) } change it and writes it when it differs. Never throws: the next run saves it. #>
+    param([Parameter(Mandatory)][scriptblock]$Change)
+    $script:PimKnownEnds = $null; $cs = Get-PimAccessEndConnection; if (-not $cs) { return }
+    try {
+        for ($i = 0; $i -lt 6; $i++) {
+            $rec = Read-PimKnownEnds -ConnectionString $cs; & $Change $rec
+            $o = [ordered]@{ v = 1; gaps = [ordered]@{}; ends = [ordered]@{} }
+            foreach ($part in 'gaps', 'ends') { foreach ($k in @($rec[$part].Keys | Sort-Object)) { $o[$part][$k] = $rec[$part][$k] } }
+            $json = ConvertTo-Json -InputObject $o -Depth 4 -Compress
+            if ($json -ceq $rec.raw -or (-not $rec.raw -and -not $rec.gaps.Count -and -not $rec.ends.Count)) { return }
+            if ([int](Set-PimSqlSettingIfUnchanged -ConnectionString $cs -Name 'AccessEndsKnown' -NewValueJson $json -ExpectedValueJson $(if ($rec.raw) { $rec.raw } else { $null })) -ge 1) { return }
+            Start-Sleep -Milliseconds (40 * ($i + 1))
+        }
+        Write-Warning '[auto-extend] the record of end dates changed under every attempt -- the next run saves it.'
+    } catch { Write-Warning "[auto-extend] the record of end dates was not saved (the next run saves it): $($_.Exception.Message)" }
+}
+
+function Start-PimKnownEnds { <# A pass over -Scope starts. #> param([string]$Scope) $script:PimKnownEndsScope = $Scope; $script:PimEndsPutBack = @{} }
+
+function Save-PimLicenceGap {
+    <# Microsoft refused this scope because the Entra ID P2 licence is missing: from now on until it is back. #>
+    param([Parameter(Mandatory)][string]$Scope)
+    if ($Scope -notin (Get-PimAccessEndScopes)) { return }
+    if ((Get-PimKnownEnds).gaps[$Scope]) { return }
+    $since = [datetime]::UtcNow.ToString('o')
+    Save-PimKnownEnds -Change { param($rec) if (-not $rec.gaps[$Scope]) { $rec.gaps[$Scope] = $since } }
+}
+
+function Get-PimEndFromBeforeGap {
+    <# The end this access had before the licence went, while that gap is not worked off yet; else $null. #>
+    param([Parameter(Mandatory)][string]$Key)
+    if (-not $script:PimKnownEndsScope) { return $null }
+    $rec = Get-PimKnownEnds
+    if (-not $rec.gaps[$script:PimKnownEndsScope] -or -not $rec.ends[$Key]) { return $null }
+    return (Get-PimUtcStamp $rec.ends[$Key]).ToUniversalTime()
+}
+
+function Get-PimDaysToOldEnd { <# PURE. Whole days until -EndUtc, never beyond it; 0 = it has passed (or is less than a day away). #> param([datetime]$EndUtc, [datetime]$NowUtc) return [int][math]::Max(0, [math]::Floor(($EndUtc - $NowUtc.ToUniversalTime()).TotalDays)) }
+
+function Complete-PimKnownEnds {
+    <#
+      Called with what this run saw live and is about to give. Keeps the ends for later. After a gap: what is given again gets the end it had, and the
+      text for the page. The gap is over when a full look finds nothing to put back any more. Returns @{ create; said }.
+    #>
+    param([Parameter(Mandatory)][string]$Scope, [object[]]$Create = @(), [hashtable]$Seen = @{}, [switch]$WhatIf, [switch]$Partial, [datetime]$NowUtc = [datetime]::UtcNow)
+    $rec = Get-PimKnownEnds; $gap = [bool]$rec.gaps[$Scope]; $old = 0; $said = ''; $out = @($Create)
+    if ($gap -and $Scope -ne 'GroupOwners') {
+        $out = @(foreach ($i in $out) {
+            if (-not $i) { continue }
+            $end = if ((Get-PimAssignmentIntent -Row $i.desired).permanent) { $null } else { Get-PimEndFromBeforeGap -Key (Get-PimAutoExtendRowKey -Row $i.desired).ToLowerInvariant() }
+            $left = if ($end) { Get-PimDaysToOldEnd -EndUtc $end -NowUtc $NowUtc } else { 0 }
+            if ($left -lt 1 -or $left -ge (Get-PimAssignmentIntent -Row $i.desired).days) { $i; continue }
+            $d = $i.desired | Select-Object *; $d | Add-Member -NotePropertyName NumOfDaysWhenExpire -NotePropertyValue "$left" -Force
+            $c = $i | Select-Object *; $c.desired = $d; $old++; $c
+        })
+    }
+    $back = $script:PimEndsPutBack.Count
+    if ($gap -and ($out.Count -or $back)) { $said = "the Microsoft Entra ID P2 licence is back: $($out.Count) missing access(es) are given again$(if ($old) { " ($old of them until the end date they had)" }) and $back end date(s) are put back" }
+    if (-not $WhatIf) {
+        $done = $gap -and -not $Partial -and -not $old -and -not $back; $seenNow = @{}; foreach ($k in @($Seen.Keys)) { $seenNow[$k] = $Seen[$k] }
+        $changed = $done -or @($seenNow.Keys | Where-Object { $s = $seenNow[$_]; if ($s.permanent) { $rec.ends[$_] -and (-not $gap -or $done) } else { $rec.ends[$_] -ne (ConvertTo-PimAccessEndText $s.end) } }).Count
+        if ($changed) {
+            Save-PimKnownEnds -Change { param($r)
+                if ($done) { $r.gaps.Remove($Scope) }
+                foreach ($k in @($seenNow.Keys)) { if (-not $seenNow[$k].permanent) { $r.ends[$k] = ConvertTo-PimAccessEndText $seenNow[$k].end } elseif (-not $gap -or $done) { $r.ends.Remove($k) } }
+                if (-not $r.gaps.Count) { foreach ($k in @($r.ends.Keys)) { if ((Get-PimUtcStamp $r.ends[$k]) -lt $NowUtc.ToUniversalTime()) { $r.ends.Remove($k) } } }
+            }
+        }
+    }
+    return @{ create = $out; said = $said }
+}
+
 function Split-PimAccessEndCreates {
     <#
       Called by the engine between the diff and the writes, for the scopes whose access has an end date. Takes out of -Create (and, for a
       group owner, -Update) what a person's Deny has ended. Returns @{ create; update; held = @(@{ item; reason }); unreadable }.
     #>
-    param([Parameter(Mandatory)][string]$Scope, [string]$Entity = '', [object[]]$Create = @(), [object[]]$Update = @(), [switch]$WhatIf, [datetime]$NowUtc = [datetime]::UtcNow)
-    $out = @{ create = @($Create); update = @($Update); held = @(); unreadable = '' }
+    param([Parameter(Mandatory)][string]$Scope, [string]$Entity = '', [object[]]$Create = @(), [object[]]$Update = @(), [switch]$WhatIf, [switch]$Partial, [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = @{ create = @($Create); update = @($Update); held = @(); unreadable = ''; licenceBack = '' }
     if ($Scope -notin (Get-PimAccessEndScopes)) { return $out }
     $now = $NowUtc.ToUniversalTime(); $today = $now.ToString('yyyy-MM-dd'); $patch = @{}
     $st = Get-PimAccessEndStore
@@ -185,7 +285,7 @@ function Split-PimAccessEndCreates {
         $n = $st.notes[$k]; $s = $script:PimAccessEndSeen[$k]
         if ($n -and -not $n.bad -and (Test-PimAccessEndActive $n) -and ($s.permanent -or $s.end.ToString('yyyy-MM-dd') -gt ([datetime]::ParseExact($n.endDate, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)).AddDays(1).ToString('yyyy-MM-dd'))) { $n.spentUtc = $now.ToString('o'); $patch[$k] = @{ spentUtc = $n.spentUtc } }
     }
-    $script:PimAccessEndSeen = @{}; $script:__aeOutlook = $null
+    $seen = $script:PimAccessEndSeen; $script:PimAccessEndSeen = @{}; $script:__aeOutlook = $null
     $held = [System.Collections.Generic.List[object]]::new()
     $judge = { param($item)
         $d = $item.desired; $owner = ''
@@ -226,6 +326,8 @@ function Split-PimAccessEndCreates {
     $out.create = @(foreach ($c in @($Create)) { if ($c) { $x = & $judge $c; if ($null -ne $x) { $x } } })
     if ($Scope -eq 'GroupOwners') { $out.update = @(foreach ($u in @($Update)) { if ($u) { if ($u.live -and $u.live.PSObject.Properties['eligible'] -and $u.live.eligible) { $u } else { $x = & $judge $u; if ($null -ne $x) { $x } } } }) }
     $out.held = $held.ToArray()
+    $known = Complete-PimKnownEnds -Scope $Scope -Create @($out.create) -Seen $seen -WhatIf:$WhatIf -Partial:$Partial -NowUtc $now   # P2-LICENCE-1
+    $out.create = @($known.create); $out.licenceBack = $known.said
     if (-not $st.ok) { $out.unreadable = $(if ($out.held.Count) { $st.why } else { '' }) }
     elseif ($cs -and -not $WhatIf -and ($patch.Count -or $st.dirty)) {
         try { if (-not (Save-PimAccessEndNotes -ConnectionString $cs -Patch $patch)) { Write-Warning '[auto-extend] the record of denied access changed under every attempt -- the next run saves it.' } }

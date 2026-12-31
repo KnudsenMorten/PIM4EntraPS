@@ -270,6 +270,19 @@ if (Test-Path $notifyLib) { . $notifyLib }
 # default-safe: if neither switch is given, DetectOnly wins.
 if (-not $Apply) { $DetectOnly = $true }
 if ($DetectOnly -and $Apply) { throw "Pass either -DetectOnly or -Apply, not both." }
+# FOLDER-CHECKED-1: no program is built or put on from a folder that was not checked against what Invardia signed. No switch passes this,
+# also not -OverrideRingGate: that one is about which version goes where.
+if ($Apply -and -not $WhatIfPreference) {
+    $pimTree = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    . (Join-Path $pimTree 'engine/_shared/InvardiaUpdate.verify.ps1')
+    . (Join-Path $pimTree 'engine/_shared/PIM-CheckedRelease.ps1')
+    $pimChecked = Test-PimCheckedRelease -Root $pimTree
+    if (-not $pimChecked.ok) {
+        . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
+        Write-PimNotCheckedLines -Root $pimTree -Reason $pimChecked.reason -Edition $(if ($pimChecked.kind -eq 'code') { 'Pro' } else { 'Community' })
+        throw "Nothing was installed: the folder '$pimTree' was not checked ($($pimChecked.reason))"
+    }
+}
 
 # ---- s31: a -Scenario resolves the update source + managed hosting, overriding -Source ----
 # The build/roll SUB-scripts (Build-PimManagerImage / Update-PimContainers) only know git-pull |

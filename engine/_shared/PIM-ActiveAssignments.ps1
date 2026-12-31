@@ -28,6 +28,7 @@
 Set-StrictMode -Off
 if (-not (Get-Command Get-PimTimeSortKey -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-DateSafe.ps1') }   # Get-PimTimeSortKey: times are sorted as times
 if (-not (Get-Command Get-PimEngineStartsWithin -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Wake.ps1') }   # the one text for how soon the engine starts
+if (-not (Get-Command Get-PimRestObjectFault -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Rest.ps1') }   # what counts as not read
 
 # The job type + the pim.TenantCache kind, named once.
 $script:PimActiveAssignmentsSnapshotJobType   = 'active-assignments-snapshot'
@@ -110,14 +111,16 @@ function Get-PimActiveAssignmentsGraphItems {
     # 100.31 SNAPSHOT-OOM (2026-10-09). Emit a Graph collection's items to the PIPELINE one page at a time, following
     # @odata.nextLink. `Invoke-PimGraph -All` aggregates every page first; a consumer that projects as it goes
     # (`Get-PimActiveAssignmentsGraphItems -Path ... | ForEach-Object { <project> }`) then holds one raw page, not the
-    # whole collection plus its projection. A response with no `value` (an invoker that already returns the items)
-    # is emitted as is. Errors throw, exactly like Invoke-PimGraph.
+    # whole collection plus its projection. An invoker that already returns the items: they are
+    # emitted as is. Errors throw, exactly like Invoke-PimGraph -All -- also an answer without a list, which is asked for once more first.
     param([Parameter(Mandatory)][string]$Path)
-    $next = $Path
+    $next = $Path; $page = 1; $again = $false
     while ($next) {
         $resp = Invoke-PimGraph -Path $next
-        $next = $null
-        if ($null -eq $resp) { break }
+        $fault = Get-PimRestListFault -Answer $resp -NextPage:($page -gt 1) -Url $next   # NO-LIST-IS-NOT-READ-1
+        if ($fault -and -not $again) { $again = $true; Start-Sleep -Seconds 2; continue }
+        if ($fault) { throw (Get-PimNoListText -Url $next -Fault $fault) }
+        $next = $null; $page++; $again = $false
         if (($resp -isnot [array]) -and $resp.PSObject -and $resp.PSObject.Properties['value']) {
             foreach ($v in @($resp.value)) { if ($null -ne $v) { $v } }
             $nl = $resp.PSObject.Properties['@odata.nextLink']
@@ -1051,6 +1054,7 @@ function Get-PimActiveAssignmentsAppPermissionRows {
         foreach ($appId in @($byApp.Keys)) {
             $spResp = Invoke-PimGraph -Path ("/servicePrincipals?`$filter=appId eq '{0}'&`$select=id,displayName,appRoles" -f $appId)
             $reads++
+            $spFault = Get-PimRestListFault -Answer $spResp; if ($spFault) { throw (Get-PimNoListText -Url '/servicePrincipals' -Fault $spFault) }   # not read is not "the API is not here"
             $sps = if ($null -ne $spResp -and ($spResp -isnot [array]) -and $spResp.PSObject.Properties['value']) { @($spResp.value) } else { @($spResp) }
             $sp = @($sps | Where-Object { $_ -and "$($_.id)" })[0]
             if (-not $sp) { continue }   # the API is not in this tenant: nothing can hold its permissions
@@ -1138,9 +1142,13 @@ function Get-PimAzureEligibilitySchedules {
                                     $err = "$($_.Exception.Message)"; break
                                 }
                             }
+                            # no list in the answer = not read (the shared check is not loaded in here): this subscription is read once more, by itself
+                            if (-not $err -and ($null -eq $resp -or $resp -is [string] -or $null -eq $resp.value)) { $err = 'the answer had no list' }
                             if ($err) { break }
                             foreach ($v in @($resp.value)) { if ($null -ne $v) { $got.Add($v) } }
                             $next = "$($resp.nextLink)"
+                            # NEXTLINK-HOST-PIN-1: another address is not asked from here; this subscription is read once more, by itself
+                            if ($next -and $next -notmatch '^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?/') { $err = 'the next page is said to be at another address' }
                         }
                         @{ sub = $sid; ok = (-not $err); items = $got; error = $err }
                     }
@@ -1335,7 +1343,7 @@ function Invoke-PimActiveAssignmentsSnapshot {
         Write-Host ("  [revoke] azure-rbac: {0} row(s) carried forward ({1})" -f $carriedN, $azReason) -ForegroundColor DarkGray
     } else {
         $azRows = @()
-        $argDone = $false
+        $argDone = $false; $argHalf = ''
         if ((Get-Command Get-PimArmActiveRoleAssignmentsViaArg -ErrorAction SilentlyContinue) -and (Get-Command Invoke-PimArm -ErrorAction SilentlyContinue)) {
             $azStart = $rows.Count
             try {
@@ -1348,6 +1356,7 @@ function Invoke-PimActiveAssignmentsSnapshot {
                 Write-Host ("  [revoke] azure-rbac: {0} role assignment(s) from one Resource Graph query" -f ($rows.Count - $azStart)) -ForegroundColor DarkGray
             } catch {
                 Write-Warning ("  [revoke] Resource Graph role-assignment query failed ({0}) -- falling back to the per-subscription read." -f $_.Exception.Message)
+                if ("$($_.Exception.Message)" -match '-> NO-LIST:') { $argHalf = "$($_.Exception.Message)" }
                 if ($rows.Count -gt $azStart) { $rows.RemoveRange($azStart, $rows.Count - $azStart) }
                 $azRows = @()
                 $restArm = [bool](Get-Command Invoke-PimArm -ErrorAction SilentlyContinue)
@@ -1358,7 +1367,11 @@ function Invoke-PimActiveAssignmentsSnapshot {
             # REST: active role-assignment-schedule-instances at each subscription scope (ARM has no tenant-wide list).
             try {
                 $subs = @(Invoke-PimArm -Path '/subscriptions' -ApiVersion '2020-01-01' -All)
-                if ($subs.Count -eq 0) {
+                if ($subs.Count -eq 0 -and $argHalf) {
+                    # Azure answered, and the answer was not whole: that is "not read", never "this company has no Azure" (Split-PimActiveAssignmentsSurfaceErrors)
+                    & $addErr 'azure-rbac' "the Azure rights could not be read, and there was no subscription to read them from in another way: $argHalf" ''
+                    $azOk = $false
+                } elseif ($subs.Count -eq 0) {
                     Write-Warning "  [revoke] ARM returned 0 subscriptions for this identity -- Azure RBAC rows will be empty (engine SPN has no subscription scope / no Reader)."
                     [void]$surfaceErrors.Add([ordered]@{ surface = 'azure-rbac'; error = 'ARM returned 0 subscriptions visible to the engine identity.'
                         hint = 'Grant the engine SPN at least Reader on the target subscription(s) so Azure-RBAC active assignments can be enumerated.' })
@@ -2327,7 +2340,7 @@ function Update-PimActiveAssignmentsSnapshotMarks {
         $bg = @()
         if (-not $BreakGlass) { $BreakGlass = { if (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContinue) { Get-PimBreakGlassAccountStatus } else { $null } } }
         $bgS = $null; try { $bgS = & $BreakGlass } catch { $bgS = $null }
-        if ($null -ne $bgS -and -not ([bool]$bgS.storeConfigured -and -not [bool]$bgS.storeOk)) { $bg = @(@($bgS.accounts) | Where-Object { $_ }) }
+        if ($null -ne $bgS -and -not ([bool]$bgS.storeConfigured -and -not [bool]$bgS.storeOk)) { $bg = @(@($(if ($bgS.PSObject.Properties['protected']) { $bgS.protected } else { $bgS.accounts })) | Where-Object { $_ }) }
         $mk = Get-PimActiveAssignmentMarksKey -ManagedStamp $mlStamp -ManagedKnown $true -BreakGlass @($bg)
         $r = & $Sync $ConnectionString $SnapshotId $mk $true @($bg)
         return (& $res $true ([bool]$r.updated) ([int]$r.changed) '')

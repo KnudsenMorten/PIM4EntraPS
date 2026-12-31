@@ -380,7 +380,7 @@ function Get-PimSqlKnownTextHashes {
         'pim.TR_SupportChangeRequests_Received' = '224158ffa0c008bbbb6c44543827a7c7559eb63a9a78cc1321a229e2f23695ba'
         'pim.TR_SupportChangeUses_AppendOnly' = 'd58821d82e76bbf5844ad51f08a97eaa7a7e7a4fb6c07a1429986b91585518a4'
         'pim.usp_AccessFacts' = '9dad57ce7fed640cfa0ede5069af3afa99f25b8ca73038ae5f22839022b809a8', 'b5e613924c366d68255eb07a65047ae65efe99e4c5b15eeebc75cb9c6f7f4a8c'
-        'pim.usp_AccessGrantSet' = 'dcff016397f3a9350f5ccf44743f4ea4122d4d098bbfa12e5b91669ad86d809c'
+        'pim.usp_AccessGrantSet' = '6e67e5d50db8bbcd71edcd5ebd28655c7bb0b24f355a951be8c77dbf7b91b7d5', 'dcff016397f3a9350f5ccf44743f4ea4122d4d098bbfa12e5b91669ad86d809c'
         'pim.usp_ApplyAccess' = 'a23911154a81d2c427dc25740ad24bf3d4a408555470efeef94891bc873dc3d8', 'cf66977dfcd0af9b4d0b87fb8a449b7f6b3b68baf63912c886d91cc5e5a3b8cb'
         'pim.usp_AsBuiltUploadKey' = '58395aea4dc7ffcee01b69c7f34eee75cc35cebc0592f9e9aeb94c26e6f1190e'
         'pim.usp_DatabaseStats' = 'a74556964cc225e3698c8f2b9056b033d3c890c7eea9a7b346bcfcab8be49176'
@@ -391,9 +391,9 @@ function Get-PimSqlKnownTextHashes {
         'pim.vw_PublishJobControl' = '7e8a85620e4e3365ade8a8bae9037f910343ca1c8f19ee87163499274e5da90a', '44018dbaf34dda6d1c6f7b1b6e27ad7f70b5d465dd87ef3e7c4ead176f8b0b3e', '46f64ba4802c5c6cb7b111b1e8fdfc18ba59e04897963f839f93cd1e07115b18', 'e5b4ff77af1f0954aceb2be8bfc0b1d9d5a35f771e673f33b3504c56755fc436', '391235ca680f6bc5c6a55017ab2710337c1692898bc24adbab90b0a732bdab03'
         'pim.vw_PublishJobLastRun' = 'ff8cfd9fd88cbe605d32eae554cc20540d5607af8b3936875024669d852ad437'
         'pimsupport.usp_SupportGrant' = '0db88463dbb9c2b6ee2c17d54ab580fdf07391ce3f669d2348c9c1d89d1e9a93', '6923fcee5d7695bcd30eb6a546c067a6599ed2430f28c2491c07cd472f3ffaf1', 'a2c4163d2851e3106219503fa58558e3e906321f039470a579ee144e1de67b05', 'ef83b4367f10df1dfde2405016827d81397ab7fe6683220ec877b8313dc5082b', '529fc57a5cb748f8b0a0d4c2179c206c16e06b69398d2918e2cc12b620edfed7'
-        'pimsupport.usp_SupportRevoke' = '2311b05a3a7cc8ead8f787fd52ccb1528dcfe5c8b2ddb77c2859c67bce62a660', '98560d3b9edf15b83a2a4bc3f6c570ec4f63690c2186b38989b9072a2510c88f', 'd0df7c17f0b1b9abd8e71052ff26f0f71045b4460940fda7aee13c39a744ac3b', '3b8190469361489d8866b4488601593dffeb0ad03bb0eee5e6207b06a13214a7', '455e8116b47f581df1ad9e8a0f846b8952fd815237ada7aded6dc9b0f2e73d40'
-        'pimsupport.usp_SupportSqlVersion' = '7d3b01a046b88ade169faaa54bbe92989e64daeb7562884194c29c46a13f879d', '9e16b82c50ac49bfbbd694b8acdb74f4a963561d50de550cc984d5f6ab0aa1f0', 'ab3c12ae13a8b0ed18e687bc20a2cb207ccd9868ddcc67789b25732191350271', '024ef22097cd8ffb8e673041835bba1363fcf3df48890dfdca14b110afa15c08'
-        'pimsupport.usp_SupportState' = '5582738f2ef80bc4fd715769ddfa941468ae99661bdf08c8fa106de30ec3179c', '1de1919577681bde6af5b25ccdbd80187ae84c3f8c558ff1afb7e85faa58aa87', '30af6e090e9cbf63d1f5971c86975a47e58dd7d2244ae47f31e28d320e2e53e0', 'c48d10002f759e996efe098e26799aca330ef47302fbeb9c202c4171eb88fd3a', '9259aed0886593db344be1af160481a8851eb08bdc9a6b9392212fddaa7a3f0d', 'c22e8459cf1cb8ba0f38832feff03d0dc234550a317043d4a2f349f7758c5030', '61bb828fcf924ab3c71c74b93a5a7b28d1edbc6bc5d896c8419b19d26a6ff248', 'a4b206ae7ed8d67c590623e3945aaf41ec64d2035704b23d661b2b2599725909'
+        'pimsupport.usp_SupportRevoke' = '2311b05a3a7cc8ead8f787fd52ccb1528dcfe5c8b2ddb77c2859c67bce62a660', '98560d3b9edf15b83a2a4bc3f6c570ec4f63690c2186b38989b9072a2510c88f', 'd0df7c17f0b1b9abd8e71052ff26f0f71045b4460940fda7aee13c39a744ac3b', '3b8190469361489d8866b4488601593dffeb0ad03bb0eee5e6207b06a13214a7', '455e8116b47f581df1ad9e8a0f846b8952fd815237ada7aded6dc9b0f2e73d40', '6a2bee8f9e22a7bef2c0dd87dc9e52155f71b0aa24c39dec1c1ac65a281b5b64'
+        'pimsupport.usp_SupportSqlVersion' = '7d3b01a046b88ade169faaa54bbe92989e64daeb7562884194c29c46a13f879d', '9e16b82c50ac49bfbbd694b8acdb74f4a963561d50de550cc984d5f6ab0aa1f0', 'ab3c12ae13a8b0ed18e687bc20a2cb207ccd9868ddcc67789b25732191350271', '024ef22097cd8ffb8e673041835bba1363fcf3df48890dfdca14b110afa15c08', '28a34771ba239d9655b8d7dffb18a60a40af46f54a7f784578c2c09785e09176'
+        'pimsupport.usp_SupportState' = '5582738f2ef80bc4fd715769ddfa941468ae99661bdf08c8fa106de30ec3179c', '1de1919577681bde6af5b25ccdbd80187ae84c3f8c558ff1afb7e85faa58aa87', '30af6e090e9cbf63d1f5971c86975a47e58dd7d2244ae47f31e28d320e2e53e0', 'c48d10002f759e996efe098e26799aca330ef47302fbeb9c202c4171eb88fd3a', '9259aed0886593db344be1af160481a8851eb08bdc9a6b9392212fddaa7a3f0d', 'c22e8459cf1cb8ba0f38832feff03d0dc234550a317043d4a2f349f7758c5030', '61bb828fcf924ab3c71c74b93a5a7b28d1edbc6bc5d896c8419b19d26a6ff248', 'a4b206ae7ed8d67c590623e3945aaf41ec64d2035704b23d661b2b2599725909', '819920174afcd4020bd90cff5388f1c5ccfda0a5eb83ac9d8dc8d749441d26d7'
         'pimsupportread.SupportQueryAuditVisible' = '194d0ed1460befe4b5eeecc7d8fce73fcfa9828331942ceb6b2c21a502e54120'
         'pimsupportread.usp_SupportQueryJournal' = 'b1c1f3a0dba010191157182cee234f749a8ca93f7e0354838df8c7e79d4bc5bf'
         'pimsupportread.v_AccessMapCounts' = 'f9dddf959776483161fd78d2a45ebc34983b6fa991202280e703d7215a5a6acb'
@@ -481,6 +481,124 @@ function Get-PimSqlHiddenFromMeSql {
 
 function Get-PimSqlRightsSeenName { <# PURE. LITERAL. The property on the schema pim that keeps the database job's answer about the rights. #> return 'PIM_DatabaseRights' }
 
+function Get-PimSqlUpdaterUsersName { <# PURE. LITERAL. The property on the schema pim that keeps who the update job signs in as, and who it was before. #> return 'PIM_DatabaseUpdaters' }
+function Get-PimSqlCodeInPlaceName { <# PURE. LITERAL. The property on the schema pim that keeps which of PIM's texts this release has in place. #> return 'PIM_DatabaseCode' }
+function Get-PimSqlOldUpdaterYesName { <# PURE. LITERAL. pim.Settings: a SuperAdmin's yes to take the rights of ONE earlier user of the update job away. #> return 'OldUpdaterYes' }
+
+function Get-PimSqlOwnTextHashes {
+    <#
+      PURE (reads PIM's own files). The hash of THIS release's text of PIM's procedures and triggers: { name; hash }. Only a text whose hash is
+      also on the list of shipped texts is in it, so a text that is worked out wrongly here is left out, never compared. Views are not in it
+      (they are written inside another batch).
+    #>
+    if ($script:PimSqlOwnTextHashes) { return $script:PimSqlOwnTextHashes }
+    $known = Get-PimSqlKnownTextHashes; $mods = Get-PimSqlSchemaOwnerModules; $sha = [Security.Cryptography.SHA256]::Create(); $ws = [char[]]@(' ', "`n")
+    $script:PimSqlOwnTextHashes = @(foreach ($k in $mods.Keys) {
+        if ($k -notlike 'pim.*') { continue }
+        $t = "$($mods[$k])".Replace("`r`n", "`n"); $i = $t.IndexOf('CREATE', [StringComparison]::OrdinalIgnoreCase); if ($i -lt 0) { continue }
+        $t = $t.Substring($i + 6).Trim($ws) -creplace '^OR ALTER', ''
+        $h = (@($sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($t.Trim($ws))) | ForEach-Object { $_.ToString('x2') }) -join '')
+        if (@($known[$k]) -contains $h) { [pscustomobject]@{ name = $k; hash = $h } }
+    })
+    return $script:PimSqlOwnTextHashes
+}
+
+function Get-PimSqlUpdaterUsersSql {
+    <#
+      PURE. UPDATER-TWO-USERS-1, a part of Get-PimSqlRightsCheckSql's batch. Who is the update job, and who was it before?
+        #own      the record, a property on the schema pim (only who may ALTER that schema writes it): the current user of the update job, from
+                  the update job's OWN sign-in, and the earlier ones. A new sign-in makes the one before it an earlier one.
+        @curName  the current one; NULL = not known, and then everything is judged as if there was no record
+        @left     the earlier ones that still have rights; @tell = the same, the first time only
+      A record of before this version: an earlier one counts when it was there and PIM's own history has something the update job did under
+      that name, before the current user was made. A name with another SID, or no longer in the role, counts for nothing.
+      An earlier one is a finding AGAIN, on every run from then on (usedUtc, why), when the update job signs in with it again, or when one of
+      PIM's texts that this release had in place is gone, off, older or not PIM's. Who did that is not in the database; the finding names
+      every earlier user that could.
+      KNOWN LIMITS: a view that is put back to an older text of PIM and a changed table are not seen here. Who may write the property can
+      also change it.
+    #>
+    [CmdletBinding()] param()
+    $q = { param([string]$t) $t.Replace("'", "''") }
+    $pu = Get-PimSqlUpdaterUsersName; $pc = Get-PimSqlCodeInPlaceName
+    $own = (@("(N'', N'')") + @(Get-PimSqlOwnTextHashes | ForEach-Object { "(N'$($_.name)', N'$($_.hash)')" })) -join ', '
+    $utc = { param([string]$c) "DATEADD(MINUTE, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), $c)" }
+    # run apart: a database without the history, or with an older one, never stops the check
+    $before = "INSERT INTO #own SELECT u.name, CONVERT(NVARCHAR(180), p.sid, 1), 0, N'', N'', N'', N'', N'', N'' FROM #upd u JOIN sys.database_principals p ON p.principal_id = u.id " +
+        "CROSS JOIN (SELECT TOP 1 n.create_date AS made FROM #own c JOIN sys.database_principals n ON n.name COLLATE DATABASE_DEFAULT = c.name WHERE c.cur = 1) x " +
+        "WHERE NOT EXISTS (SELECT 1 FROM #own o WHERE o.name = u.name) AND EXISTS (SELECT 1 FROM pim.AuditEvents a WHERE a.ActorSource = N'update' AND a.Actor = u.name AND a.Ts >= $(& $utc 'p.create_date') AND a.Ts < $(& $utc 'x.made'));"
+    $keep = { param([string]$prop, [string]$var)
+        "IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 3 AND major_id = SCHEMA_ID(N'pim') AND name = N'$prop') EXEC sys.sp_updateextendedproperty @name = N'$prop', @value = $var, @level0type = N'SCHEMA', @level0name = N'pim'; " +
+        "ELSE EXEC sys.sp_addextendedproperty @name = N'$prop', @value = $var, @level0type = N'SCHEMA', @level0name = N'pim';" }
+    return @"
+DECLARE @own NVARCHAR(3700), @curName NVARCHAR(128), @code NVARCHAR(3700), @names NVARCHAR(3000), @back NVARCHAR(MAX), @left NVARCHAR(MAX), @tell NVARCHAR(MAX), @w NVARCHAR(MAX), @w1 NVARCHAR(3700), @noWrite BIT = 0,
+        @me NVARCHAR(128) = USER_NAME(), @mySid NVARCHAR(180) = (SELECT CONVERT(NVARCHAR(180), sid, 1) FROM sys.database_principals WHERE principal_id = DATABASE_PRINCIPAL_ID());
+CREATE TABLE #own (name NVARCHAR(128) COLLATE DATABASE_DEFAULT, sid NVARCHAR(180) COLLATE DATABASE_DEFAULT, cur BIT, sinceUtc NVARCHAR(30) COLLATE DATABASE_DEFAULT, lastUtc NVARCHAR(30) COLLATE DATABASE_DEFAULT, goneUtc NVARCHAR(30) COLLATE DATABASE_DEFAULT,
+    usedUtc NVARCHAR(30) COLLATE DATABASE_DEFAULT, why NVARCHAR(500) COLLATE DATABASE_DEFAULT, toldUtc NVARCHAR(30) COLLATE DATABASE_DEFAULT);
+CREATE TABLE #code (name NVARCHAR(300) COLLATE DATABASE_DEFAULT, own BIT);
+BEGIN TRY
+    SELECT @own = CONVERT(NVARCHAR(3700), value) FROM sys.extended_properties WHERE class = 3 AND major_id = SCHEMA_ID(N'pim') AND name = N'$pu';
+    IF ISJSON(@own) = 1 INSERT INTO #own SELECT name, sid, cur, ISNULL(sinceUtc, N''), lastUtc, goneUtc, usedUtc, why, toldUtc FROM OPENJSON(@own, N'`$.users')
+        WITH (name NVARCHAR(128), sid NVARCHAR(180), cur BIT, sinceUtc NVARCHAR(30), lastUtc NVARCHAR(30), goneUtc NVARCHAR(30), usedUtc NVARCHAR(30), why NVARCHAR(500), toldUtc NVARCHAR(30)) WHERE name <> N'' AND sid <> N'';
+    IF @upd = 1 AND @mySid IS NOT NULL AND DATABASE_PRINCIPAL_ID() <> 1 AND ISNULL(IS_ROLEMEMBER(N'pim_updater'), 0) = 1
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM #own WHERE name = @me AND sid = @mySid)
+        BEGIN
+            DELETE FROM #own WHERE name = @me;
+            UPDATE #own SET cur = 0, goneUtc = @at WHERE cur = 1;
+            INSERT INTO #own VALUES (@me, @mySid, 1, @at, @at, N'', N'', N'', N'');
+        END;
+        UPDATE #own SET lastUtc = @at WHERE name = @me;
+        UPDATE #own SET usedUtc = @at, why = N'the update job signed in with it again' WHERE name = @me AND cur = 0;
+    END
+    ELSE IF @upd = 1 BEGIN DELETE FROM #own; SET @noWrite = 1; END;   -- it does not know itself: nothing in the record counts
+    IF @full = 1
+    BEGIN
+        DELETE o FROM #own o WHERE NOT EXISTS (SELECT 1 FROM #upd u JOIN sys.database_principals p ON p.principal_id = u.id WHERE u.name = o.name AND CONVERT(NVARCHAR(180), p.sid, 1) = o.sid);
+        IF OBJECT_ID(N'pim.AuditEvents') IS NOT NULL AND EXISTS (SELECT 1 FROM #own WHERE cur = 1) AND EXISTS (SELECT 1 FROM #upd u WHERE NOT EXISTS (SELECT 1 FROM #own o WHERE o.name = u.name))
+        BEGIN BEGIN TRY EXEC sys.sp_executesql N'$(& $q $before)'; END TRY BEGIN CATCH IF XACT_STATE() <> 0 ROLLBACK TRANSACTION; END CATCH; END;
+    END;
+    SELECT @curName = name FROM #own WHERE cur = 1;
+    IF @curName IS NULL BEGIN DELETE FROM #own; SET @noWrite = 1; END;
+    -- PIM's texts that this release had in place: which of them is not so any more?
+    INSERT INTO #code SELECT v.n, CASE WHEN $(Get-PimSqlTextHashSql -Definition 'm.definition') COLLATE DATABASE_DEFAULT = v.h THEN 1 ELSE 0 END FROM (VALUES $own) AS v(n, h) JOIN sys.sql_modules m ON m.object_id = OBJECT_ID(v.n) WHERE v.n <> N'' AND m.definition IS NOT NULL;
+    SELECT @code = CONVERT(NVARCHAR(3700), value) FROM sys.extended_properties WHERE class = 3 AND major_id = SCHEMA_ID(N'pim') AND name = N'$pc';
+    SET @names = CASE WHEN ISJSON(@code) = 1 AND @rel <> N'' AND JSON_VALUE(@code, N'`$.release') = @rel THEN ISNULL(JSON_VALUE(@code, N'`$.names'), N'') ELSE N'' END;
+    SELECT @back = STRING_AGG(CONVERT(NVARCHAR(MAX), x.n), N', ') WITHIN GROUP (ORDER BY x.n) FROM (
+        SELECT s.value COLLATE DATABASE_DEFAULT AS n FROM STRING_SPLIT(@names, N'|') s WHERE s.value <> N'' AND NOT EXISTS (SELECT 1 FROM #code c WHERE c.own = 1 AND c.name = s.value COLLATE DATABASE_DEFAULT)
+           AND (EXISTS (SELECT 1 FROM #code c WHERE c.name = s.value COLLATE DATABASE_DEFAULT) OR NOT EXISTS (SELECT 1 FROM #bad WHERE t LIKE N'unread: %'))
+        UNION SELECT SUBSTRING(t, 6, 300) FROM #bad WHERE t LIKE N'off: pim.%' AND CHARINDEX(N'|' + SUBSTRING(t, 6, 300) + N'|', @names) > 0
+        UNION SELECT SUBSTRING(t, 10, 300) FROM #bad WHERE t LIKE N'changed: pim.%') x;
+    IF @back IS NOT NULL UPDATE #own SET usedUtc = @at, why = N'PIM''s code in the database was changed after that (' + LEFT(@back, 300) + N')' WHERE cur = 0 AND usedUtc = N'';
+    IF (@upd = 1 OR @full = 1) AND @rel <> N''
+    BEGIN
+        SELECT @w = N'|' + STRING_AGG(CONVERT(NVARCHAR(MAX), x.n), N'|') WITHIN GROUP (ORDER BY x.n) + N'|' FROM (SELECT name AS n FROM #code WHERE own = 1 UNION SELECT value COLLATE DATABASE_DEFAULT FROM STRING_SPLIT(@names, N'|') WHERE value <> N'') x;
+        IF @w <> @names BEGIN SET @w1 = (SELECT 1 AS v, @rel AS release, @w AS names FOR JSON PATH, WITHOUT_ARRAY_WRAPPER); $(& $keep $pc '@w1') END;
+    END;
+    SELECT @left = (SELECT o.name, @curName AS now, CASE WHEN o.usedUtc <> N'' THEN o.why ELSE N'' END AS used,
+            N'The database user ''' + o.name + N''' was the user of the update job before ''' + @curName + N'''. The update job does not use it any more' + CASE WHEN o.usedUtc = N'' THEN N', but it can still ' ELSE N'. After that: ' + o.why + N'. It can still ' END
+            + CASE WHEN EXISTS (SELECT 1 FROM #str s WHERE s.name = o.name AND s.via = N'db_owner') THEN N'do everything in PIM Manager''s database' WHEN EXISTS (SELECT 1 FROM #str s WHERE s.name = o.name AND s.via = N'db_ddladmin') THEN N'change PIM Manager''s data, tables and code' ELSE N'change PIM Manager''s data' END
+            + N'. PIM Manager takes no right away by itself. What to do: a SuperAdmin says yes under Jobs > Engine logs & errors, and only the rights of this user are taken away.' AS text
+        FROM #own o WHERE o.cur = 0 ORDER BY o.name FOR JSON PATH);
+    IF @upd = 1 OR @full = 1
+    BEGIN
+        SELECT @tell = (SELECT name FROM #own WHERE cur = 0 AND usedUtc = N'' AND toldUtc = N'' FOR JSON PATH);
+        UPDATE #own SET toldUtc = @at WHERE cur = 0 AND usedUtc = N'' AND toldUtc = N'';
+        SET @w = (SELECT 1 AS v, JSON_QUERY((SELECT name, sid, cur, sinceUtc, lastUtc, goneUtc, usedUtc, why, toldUtc FROM #own ORDER BY cur DESC, name FOR JSON PATH)) AS users FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+        IF LEN(@w) > 3700 THROW 51090, N'too many users of the update job to keep', 1;
+        SET @w1 = @w;
+        IF @noWrite = 0 AND @w1 <> ISNULL(@own, N'') BEGIN $(& $keep $pu '@w1') END;
+    END;
+END TRY
+BEGIN CATCH
+    -- not read or not kept: nothing in the record counts, everybody is judged as before
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+    DELETE FROM #own; SELECT @curName = NULL, @left = NULL, @tell = NULL;
+END CATCH;
+IF @curName IS NOT NULL SET @cur = ISNULL((SELECT MAX(id) FROM #upd WHERE name = @curName), CASE WHEN @curName = @me THEN DATABASE_PRINCIPAL_ID() END);
+"@
+}
+
 function Get-PimSqlStoreRelease {
     <# The release of this copy of PIM (its VERSION file), '' when it cannot be read. #>
     try { return "$([IO.File]::ReadAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION')))".Trim() } catch { return '' }
@@ -502,8 +620,9 @@ function Get-PimSqlRightsCheckSql {
                Invoke-PimSqlAccessConverge does not follow them; read by who sees every member, the small update job says the stored answer.
                -StoredNamesUnread: the settings table is there and could not be read
         waits: (update job) what it cannot see has not been read for this release
-      Not reported: dbo, the CURRENT update job, the support session and the signers. An older user of the update job that is still there is
-      reported: the update job knows itself, the database job knows it by -UpdaterName (or it is the only member of pim_updater).
+      Not reported: dbo, the CURRENT update job, the support session and the signers. The update job knows itself and leaves that for the
+      database job (Get-PimSqlUpdaterUsersSql); without it: -UpdaterName, or the only member of pim_updater. An EARLIER user of the update
+      job that PIM knows from its own record is no finding while it is not used any more. Anybody else in that role is reported on every run.
       WHO SEES WHAT (measured, Test-PimDatabaseRightsRealSql [M]): anybody sees the members of the built-in roles by name. A right given to
       somebody else and a member of PIM's own roles are left out without a word unless the reader is db_owner. So a reader that sees all of
       it answers itself, and one that is no update job leaves the answer, its time and release as a property on the schema pim: only who may
@@ -533,18 +652,23 @@ INSERT INTO #str SELECT id, ISNULL(USER_NAME(id), N'user ' + CONVERT(NVARCHAR(12
 CREATE TABLE #upd (id INT, name NVARCHAR(128) COLLATE DATABASE_DEFAULT);
 INSERT INTO #upd SELECT member_principal_id, USER_NAME(member_principal_id) FROM sys.database_role_members WHERE USER_NAME(role_principal_id) = N'pim_updater';
 SET @cur = CASE WHEN @upd = 1 OR @full = 0 THEN DATABASE_PRINCIPAL_ID() ELSE COALESCE((SELECT principal_id FROM sys.database_principals WHERE name = N'$cur' AND type <> 'R'), (SELECT MAX(id) FROM #upd HAVING COUNT(*) = 1)) END;
+$(Get-PimSqlUpdaterUsersSql)
 -- who may: that one, the support session, the signers
 CREATE TABLE #may (id INT PRIMARY KEY);
 INSERT INTO #may SELECT p.principal_id FROM sys.database_principals p WHERE p.principal_id = 1 OR p.name = N'pim_updater' OR (p.name = N'invardia-support' AND p.type <> 'R')
     OR (p.type = 'C' AND (p.name LIKE N'pim[_]access[_]signer%' OR p.name LIKE N'pim[_]facts[_]signer%' OR p.name LIKE N'pimsupport[_]signer%'))
     OR p.principal_id = @cur;
 UPDATE #str SET may = 1 WHERE id IN (SELECT id FROM #may) OR ((name = N'invardia-support' OR name LIKE N'pimsupport[_]signer%') AND NOT EXISTS (SELECT 1 FROM sys.database_principals p WHERE p.principal_id = #str.id AND p.type = 'R'));
+UPDATE #str SET may = 1 WHERE name = @curName;
+-- an earlier user of the update job: only for the roles PIM itself gave it, and only while it is not used any more
+UPDATE s SET may = 1 FROM #str s JOIN #own o ON o.name = s.name WHERE o.cur = 0 AND o.usedUtc = N'' AND s.direct = 1 AND s.via IN (N'db_owner', N'db_ddladmin');
+INSERT INTO #bad SELECT 1, N'user: ' + name + N' was the user of the update job before, and ' + why + N' (' + usedUtc + N')' FROM #own WHERE cur = 0 AND usedUtc <> N'';
 INSERT INTO #bad SELECT DISTINCT 1, N'user: ' + name + N' can change PIM''s database code (' + via + N')' FROM #str WHERE may = 0 AND direct = 1;
 INSERT INTO #bad SELECT DISTINCT 1, N'user: ' + USER_NAME(m.member_principal_id) + N' runs PIM Manager and the update job (one database user), so it can change PIM''s database code'
   FROM sys.database_role_members m WHERE USER_NAME(m.role_principal_id) = N'pim_updater'
    AND EXISTS (SELECT 1 FROM sys.database_role_members x WHERE x.member_principal_id = m.member_principal_id AND USER_NAME(x.role_principal_id) IN (N'pim_web', N'pim_engine'));
 SELECT @members = N'|' + ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX), name), N'|') WITHIN GROUP (ORDER BY name), N'') + N'|' FROM (SELECT DISTINCT name FROM #str WHERE direct = 1 AND name <> N'invardia-support' AND name NOT LIKE N'pimsupport[_]signer%') x;
-IF @full = 1 INSERT INTO #bad SELECT 1, N'user: ' + name + CASE WHEN @cur IS NULL THEN N' is one of several users in the update job''s role' ELSE N' is not the current user of the update job, and still in its role' END FROM #upd WHERE id <> ISNULL(@cur, -1);
+IF @full = 1 INSERT INTO #bad SELECT 1, N'user: ' + name + CASE WHEN @cur IS NULL THEN N' is one of several users in the update job''s role' ELSE N' is not the current user of the update job, and still in its role' END FROM #upd WHERE id <> ISNULL(@cur, -1) AND NOT EXISTS (SELECT 1 FROM #own o WHERE o.cur = 0 AND o.usedUtc = N'' AND o.name = #upd.name);
 INSERT INTO #bad SELECT 3, N'lacks: ' + v.r + N' has no ' + v.p + N' on ' + REPLACE(v.t, N'SCHEMA::', N'schema ') FROM (VALUES $lk) AS v(r, p, t, ts)
  WHERE v.r <> N''
    AND (v.ts = 1 OR CASE WHEN v.t LIKE N'SCHEMA::%' THEN SCHEMA_ID(SUBSTRING(v.t, 9, 128)) ELSE OBJECT_ID(v.t) END IS NOT NULL);
@@ -609,8 +733,12 @@ BEGIN
     -- one line per finding: together they are longer than a line may be
     INSERT INTO #bad SELECT 2, LEFT(value, 600) + N' (as the database job read it at ' + ISNULL(LEFT(JSON_VALUE(@seen, N'`$.atUtc'), 30), N'?') + N')' FROM STRING_SPLIT(REPLACE(ISNULL(JSON_VALUE(@seen, N'`$.problems'), N''), N'; ', NCHAR(1)), NCHAR(1)) WHERE value <> N'';
     -- who else is in the update job's own role: only this one knows which of them it is
-    INSERT INTO #bad SELECT 1, N'user: ' + value + N' is not the current user of the update job, and still in its role' FROM STRING_SPLIT(ISNULL(JSON_VALUE(@seen, N'`$.updaters'), N''), N'|') WHERE value <> N'' AND value <> USER_NAME() COLLATE DATABASE_DEFAULT;
-    IF ISNULL(ISJSON(@seen), 0) <> 1 OR @rel = N'' OR ISNULL(JSON_VALUE(@seen, N'`$.release'), N'') <> @rel OR ISNULL(JSON_VALUE(@seen, N'`$.v'), N'') <> N'1'
+    INSERT INTO #bad SELECT 1, N'user: ' + value + N' is not the current user of the update job, and still in its role' FROM STRING_SPLIT(ISNULL(JSON_VALUE(@seen, N'`$.updaters'), N''), N'|') WHERE value <> N'' AND value <> ISNULL(@curName, @me) COLLATE DATABASE_DEFAULT
+       AND NOT EXISTS (SELECT 1 FROM #own o WHERE o.cur = 0 AND o.usedUtc = N'' AND o.name = value COLLATE DATABASE_DEFAULT);
+    -- ... and an answer of before this one signed in for the first time: the database job looks once whether they are earlier users
+    IF EXISTS (SELECT 1 FROM #own c JOIN STRING_SPLIT(ISNULL(JSON_VALUE(@seen, N'`$.updaters'), N''), N'|') s ON s.value <> N'' AND NOT EXISTS (SELECT 1 FROM #own o WHERE o.name = s.value COLLATE DATABASE_DEFAULT)
+                WHERE c.cur = 1 AND ISNULL(JSON_VALUE(@seen, N'`$.atUtc'), N'') COLLATE DATABASE_DEFAULT < c.sinceUtc)
+       OR ISNULL(ISJSON(@seen), 0) <> 1 OR @rel = N'' OR ISNULL(JSON_VALUE(@seen, N'`$.release'), N'') <> @rel OR ISNULL(JSON_VALUE(@seen, N'`$.v'), N'') <> N'1'
        OR EXISTS (SELECT 1 FROM #str WHERE direct = 1 AND name <> N'invardia-support' AND name NOT LIKE N'pimsupport[_]signer%' AND CHARINDEX(N'|' + name + N'|', ISNULL(JSON_VALUE(@seen, N'`$.members'), N'')) = 0)
         INSERT INTO #bad SELECT 6, N'waits: the rights of the database users, which the database job reads' + CASE WHEN ISJSON(@seen) = 1 THEN N' (last read at ' + ISNULL(JSON_VALUE(@seen, N'`$.atUtc'), N'?') + N' by release ' + ISNULL(JSON_VALUE(@seen, N'`$.release'), N'?') + N')' ELSE N'' END;
 END;
@@ -673,14 +801,14 @@ BEGIN TRY
     SET @found = CASE WHEN ISJSON(@rec) = 1 THEN ISNULL(JSON_VALUE(@rec, N'`$.found'), N'') ELSE N'' END;
     -- the same finding on the next run is one line, not a new one
     IF @kept <> N'' AND CHARINDEX(N'Z ' + LEFT(@kept, 900), @found) <> 21 - 1 SET @found = LEFT(@at + N' ' + LEFT(@kept, 900) + CASE WHEN @found = N'' THEN N'' ELSE N' | ' + @found END, 3900);
-    SET @rec = (SELECT 1 AS v, @state AS state, @at AS atUtc, @p AS problems, @ns AS notSeen, @found AS found FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+    SET @rec = (SELECT 1 AS v, @state AS state, @at AS atUtc, @p AS problems, @ns AS notSeen, @found AS found, JSON_QUERY(@left) AS oldUsers FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
     UPDATE pim.Settings SET ValueJson = @rec, UpdatedUtc = SYSUTCDATETIME() WHERE Name = N'$record';
     IF @@ROWCOUNT = 0 INSERT INTO pim.Settings (Name, ValueJson, UpdatedUtc) VALUES (N'$record', @rec, SYSUTCDATETIME());
 END TRY
 BEGIN CATCH
     IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
 END CATCH;
-SELECT @state AS state, @p AS problems, ISNULL(@found, N'') AS found,
+SELECT @state AS state, @p AS problems, ISNULL(@found, N'') AS found, ISNULL(@left, N'') AS oldUsers, ISNULL(@tell, N'') AS tell,
        CASE WHEN @full = 1 THEN N'every right read by this job itself' WHEN ISJSON(@seen) = 1 THEN N'the members of the built-in roles read by this job itself, every other right by the database job at ' + ISNULL(JSON_VALUE(@seen, N'`$.atUtc'), N'?') ELSE N'' END AS rights;
 "@
     return "EXEC sys.sp_executesql N'$(& $q $sql.Replace("`r`n", "`n"))';"
@@ -688,11 +816,12 @@ SELECT @state AS state, @p AS problems, ISNULL(@found, N'') AS found,
 
 function Invoke-PimSqlStoreCheck {
     <#
-      Runs Get-PimSqlStoreCheckSql. NEVER throws. Returns { state; problems; found; rights; lines }; state 'failed' = no answer. What is not
+      Runs Get-PimSqlStoreCheckSql. NEVER throws. Returns { state; problems; found; rights; oldUsers; lines }; state 'failed' = no answer. What is not
       'ok' is never good: 'not-all' and 'failed' say that nobody knows. It repairs nothing. -UpdateJob: the update job asks; never 'skip'.
     #>
     [CmdletBinding()] param([AllowEmptyString()][string]$ConnectionString = '', [Parameter(Mandatory)][scriptblock]$Query, [switch]$UpdateJob)
-    $o = [ordered]@{ state = 'failed'; problems = ''; found = ''; rights = ''; lines = @() }
+    # oldUsers: the earlier users of the update job that still have rights ({ name; now; used; text }); a line names each of them once, not on every run
+    $o = [ordered]@{ state = 'failed'; problems = ''; found = ''; rights = ''; oldUsers = @(); lines = @() }; $tell = @()
     $noText = @(Get-PimSqlOwnTextMissing)
     if ($noText.Count -and -not $UpdateJob) { $o.state = 'skip'; return [pscustomobject]$o }   # the database job and the update job have every file
     try {
@@ -707,9 +836,27 @@ function Invoke-PimSqlStoreCheck {
         } catch { $lackNo = $true }
         # no settings table or no record = no stored names; there, and not readable = unread
         $named = @(); $namedNo = $false; try { $named = @(Get-PimSqlAccessStoredNames -Json "$(@(& $Query $ConnectionString "IF OBJECT_ID(N'pim.Settings') IS NOT NULL SELECT ValueJson AS v FROM pim.Settings WHERE Name = N'InstallNames';")[0].v)") } catch { $namedNo = $true }
+        # UPDATER-TWO-USERS-1: what the last look said about each earlier user stays, when this sign-in may not see it itself
+        $said = @{}
+        try { foreach ($u in @(("$(@(& $Query $ConnectionString "IF OBJECT_ID(N'pim.Settings') IS NOT NULL SELECT ValueJson AS v FROM pim.Settings WHERE Name = N'$(Get-PimSqlStoreCheckSettingName)';")[0].v)" | ConvertFrom-Json).oldUsers)) { if ($u -and $u.PSObject.Properties['keeps']) { $said["$($u.name)"] = "$($u.keeps)" } } } catch { $said = @{} }
         $r = @(& $Query $ConnectionString (Get-PimSqlStoreCheckSql -UpdateJob:$UpdateJob -Release (Get-PimSqlStoreRelease) -UpdaterName $un -Lacks $lack -LacksUnread:$lackNo -StoredNames $named -StoredNamesUnread:$namedNo))[0]
         if ($null -eq $r -or -not "$($r.state)") { throw 'the database gave no answer' }
         foreach ($k in 'state', 'problems', 'found', 'rights') { $o[$k] = "$($r.$k)" }
+        if ("$($r.oldUsers)") { $o.oldUsers = @("$($r.oldUsers)" | ConvertFrom-Json | ForEach-Object { $_ }) }
+        if ($o.oldUsers.Count) {
+            foreach ($u in $o.oldUsers) {
+                # keeps = why its rights stay ('' = a SuperAdmin's yes would be carried out). Not looked at = not in the record, and the page offers nothing
+                $k = $null
+                try { $lk = @(& $Query $ConnectionString (Get-PimSqlOldUpdaterRightsOffSql -UserName "$($u.name)" -LookOnly))[0]; if ($lk -and [int]$lk.sees -eq 1) { $k = "$($lk.refused)" } } catch { $k = $null }
+                if ($null -eq $k -and $said.ContainsKey("$($u.name)")) { $k = $said["$($u.name)"] }
+                if ($null -eq $k) { continue }
+                $u | Add-Member -NotePropertyName keeps -NotePropertyValue $k -Force
+                if ($k) { $u.text = ("$($u.text)" -replace '(?s) What to do: .*$', '') + " What to do: nothing. It keeps its rights, because $k." }
+            }
+            $js = (ConvertTo-Json -InputObject @($o.oldUsers) -Depth 5 -Compress).Replace("'", "''")
+            [void]@(& $Query $ConnectionString "UPDATE pim.Settings SET ValueJson = JSON_MODIFY(ValueJson, '`$.oldUsers', JSON_QUERY(N'$js')) WHERE Name = N'$(Get-PimSqlStoreCheckSettingName)' AND ISJSON(ValueJson) = 1; SELECT 1 AS ok;")
+        }
+        if ("$($r.tell)") { $tell = @("$($r.tell)" | ConvertFrom-Json | ForEach-Object { "$($_.name)" }) }
         if ($UpdateJob -and $o.state -eq 'skip') { $o.state = 'not-all' }
     } catch { $o.problems = "$((("$($_.Exception.Message)") -split "`n")[0])" }
     $o.lines = @(switch ($o.state) {
@@ -717,8 +864,82 @@ function Invoke-PimSqlStoreCheck {
         'not-all' { "database check: not everything could be read$(if ($o.problems) { ": $($o.problems)" })" }
         'failed'  { "database check: could not be made ($($o.problems))" }
         default   { }
-    })
+    }; foreach ($u in @($o.oldUsers | Where-Object { $tell -contains "$($_.name)" })) { "database check: $($u.text)" })
     return [pscustomobject]$o
+}
+
+function Get-PimSqlOldUpdaterYes {
+    <# The open yes of a SuperAdmin for an earlier user of the update job: { name; by; askedUtc; state = asked }. $null = none. THROWS when it cannot be read. #>
+    [CmdletBinding()] param([Parameter(Mandatory)][string]$ConnectionString)
+    $raw = "$(@(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "IF OBJECT_ID(N'pim.Settings') IS NOT NULL SELECT ValueJson AS v FROM pim.Settings WHERE Name = N'$(Get-PimSqlOldUpdaterYesName)';")[0].v)"
+    if (-not $raw.Trim()) { return $null }
+    $y = $raw | ConvertFrom-Json
+    if ("$($y.state)" -cne 'asked' -or -not "$($y.name)") { return $null }
+    if ($y.askedUtc -is [datetime]) { $y.askedUtc = $y.askedUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    return $y
+}
+
+function Get-PimSqlOldUpdaterRightsOffSql {
+    <#
+      PURE. One batch, one row { refused; took }. Takes ONE earlier user of the update job out of the roles an installation gave it, all or nothing. Refused,
+      and nothing changed: PIM's own record does not know that user (name and SID) as an earlier one, the current user of the update job does not
+      have its own rights, the page or the engine has no user of its own but this one (the user of the pull job is not the engine's), the update job signed in with the earlier one last, it has
+      broad rights and none of the page or the engine (then the page or the engine may live on those), or something is signed in with it now or that can not be seen. The user itself, its other rights and everybody else stay.
+    #>
+    # -LookOnly: only the answer, nothing is changed; sees = 0: this sign-in may not see who is in which role, so its answer counts for nothing
+    [CmdletBinding()] param([Parameter(Mandatory)][string]$UserName, [switch]$LookOnly)
+    if ($UserName -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}$') { throw "Get-PimSqlOldUpdaterRightsOffSql: '$UserName' is not a safe database user name." }
+    return @"
+SET NOCOUNT ON; SET XACT_ABORT ON; SET LOCK_TIMEOUT 5000;
+DECLARE @n NVARCHAR(128) = N'$UserName', @own NVARCHAR(3700), @no NVARCHAR(300) = N'', @took NVARCHAR(400) = N'', @s NVARCHAR(MAX);
+SELECT @own = CONVERT(NVARCHAR(3700), value) FROM sys.extended_properties WHERE class = 3 AND major_id = SCHEMA_ID(N'pim') AND name = N'$(Get-PimSqlUpdaterUsersName)';
+DECLARE @live INT = -1;   -- its open connections, -1 = this sign-in may not see them
+IF HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DATABASE STATE') = 1
+BEGIN TRY SELECT @live = COUNT(*) FROM sys.dm_exec_sessions s JOIN sys.database_principals p ON p.sid = s.security_id WHERE p.name = @n AND s.database_id = DB_ID() AND s.session_id <> @@SPID; END TRY BEGIN CATCH SET @live = -1; END CATCH;
+CREATE TABLE #o (name NVARCHAR(128) COLLATE DATABASE_DEFAULT, cur BIT, lastUtc NVARCHAR(30) COLLATE DATABASE_DEFAULT);
+IF ISJSON(@own) = 1 INSERT INTO #o SELECT o.name, o.cur, o.lastUtc FROM OPENJSON(@own, N'`$.users') WITH (name NVARCHAR(128), sid NVARCHAR(180), cur BIT, lastUtc NVARCHAR(30)) o
+    JOIN sys.database_principals p ON p.name COLLATE DATABASE_DEFAULT = o.name COLLATE DATABASE_DEFAULT AND CONVERT(NVARCHAR(180), p.sid, 1) COLLATE DATABASE_DEFAULT = o.sid COLLATE DATABASE_DEFAULT WHERE p.type NOT IN ('R', 'C') AND p.principal_id > 4;
+IF NOT EXISTS (SELECT 1 FROM #o WHERE name = @n AND cur = 0) SET @no = N'PIM Manager''s own record does not know it as an earlier user of the update job';
+ELSE IF NOT EXISTS (SELECT 1 FROM #o WHERE cur = 1 AND IS_ROLEMEMBER(N'pim_updater', name) = 1 AND (IS_ROLEMEMBER(N'db_ddladmin', name) = 1 OR IS_ROLEMEMBER(N'db_owner', name) = 1)) SET @no = N'the current user of the update job does not have its own rights yet';
+ELSE IF EXISTS (SELECT 1 FROM #o x JOIN #o c ON c.cur = 1 WHERE x.name = @n AND x.lastUtc > c.lastUtc) SET @no = N'the update job signed in with it last';
+ELSE IF USER_NAME() = @n OR NOT EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = DATABASE_PRINCIPAL_ID(N'pim_web') AND member_principal_id <> DATABASE_PRINCIPAL_ID(@n)) SET @no = N'the page of PIM Manager does not have its own rights yet and may sign in with it';
+ELSE IF NOT EXISTS (SELECT 1 FROM sys.database_role_members WHERE role_principal_id = DATABASE_PRINCIPAL_ID(N'pim_engine') AND member_principal_id <> DATABASE_PRINCIPAL_ID(@n)
+    AND ISNULL(IS_ROLEMEMBER(N'pim_downlink', USER_NAME(member_principal_id)), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'pim_hybrid', USER_NAME(member_principal_id)), 0) = 0) SET @no = N'the engine of PIM Manager does not have its own rights yet and may sign in with it';
+ELSE IF ISNULL(IS_ROLEMEMBER(N'pim_web', @n), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'pim_engine', @n), 0) = 0 AND (IS_ROLEMEMBER(N'db_owner', @n) = 1 OR IS_ROLEMEMBER(N'db_datareader', @n) = 1 OR IS_ROLEMEMBER(N'db_datawriter', @n) = 1)
+    SET @no = N'it has broad rights in the whole database and none of the page or the engine, so it is not certain that nothing signs in with it any more';
+ELSE IF @live < 0 SET @no = N'it can not be seen whether something is signed in with it';
+ELSE IF @live > 0 SET @no = N'something is signed in with it at this moment';
+ELSE IF $(if ($LookOnly) { '1 = 0' } else { '1 = 1' })
+BEGIN
+    SELECT @s = STRING_AGG(N'ALTER ROLE ' + QUOTENAME(r.name) + N' DROP MEMBER ' + QUOTENAME(@n) + N';', N' '), @took = ISNULL(STRING_AGG(r.name, N', '), N'')
+      FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id
+     WHERE m.member_principal_id = DATABASE_PRINCIPAL_ID(@n) AND r.name IN (N'pim_updater', N'db_ddladmin', N'db_owner', N'db_datareader', N'db_datawriter');
+    IF @s IS NOT NULL BEGIN BEGIN TRANSACTION; EXEC sys.sp_executesql @s; COMMIT TRANSACTION; END;
+    IF IS_ROLEMEMBER(N'pim_updater', @n) = 1 OR IS_ROLEMEMBER(N'db_ddladmin', @n) = 1 OR IS_ROLEMEMBER(N'db_owner', @n) = 1 THROW 51091, N'it is still in a role of the update job after it was taken out', 1;
+END;
+SELECT @no AS refused, @took AS took, CONVERT(INT, ISNULL(HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DEFINITION'), 0)) AS sees;
+"@
+}
+
+function Invoke-PimSqlOldUpdaterYes {
+    <#
+      UPDATER-TWO-USERS-1. The DATABASE JOB carries out a SuperAdmin's yes (page Jobs > Engine logs & errors): the rights of the one earlier user of the
+      update job that it names are taken away, and nobody else's. No yes = nothing is done. The answer is kept beside the yes and in the
+      history. A step that failed is tried again by the next run of the job. NEVER throws. Returns { state = none | done | refused | failed; line }.
+    #>
+    [CmdletBinding()] param([Parameter(Mandatory)][string]$ConnectionString)
+    $r = [ordered]@{ state = 'none'; line = '' }
+    try {
+        $y = Get-PimSqlOldUpdaterYes -ConnectionString $ConnectionString
+        if (-not $y) { return [pscustomobject]$r }
+        $a = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql (Get-PimSqlOldUpdaterRightsOffSql -UserName "$($y.name)"))[0]
+        if ($null -eq $a) { throw 'the database gave no answer' }
+        if ("$($a.refused)") { $r.state = 'refused'; $r.line = "The rights of '$($y.name)' were not taken away: $($a.refused)." }
+        else { $r.state = 'done'; $r.line = "The rights of '$($y.name)', an earlier user of the update job, were taken away$(if ("$($a.took)") { " ($($a.took))" }), as $($y.by) said yes." }
+        Set-PimSqlSetting -ConnectionString $ConnectionString -Name (Get-PimSqlOldUpdaterYesName) -ValueJson (ConvertTo-Json -Compress -InputObject ([ordered]@{ name = "$($y.name)"; by = "$($y.by)"; askedUtc = "$($y.askedUtc)"; state = $r.state; text = $r.line; doneUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }))
+        Write-PimSqlAuditEvent -ConnectionString $ConnectionString -Actor 'job:dbinit' -ActorSource 'job' -Action 'database.old-updater-user' -Target "database user [$($y.name)]" -After ([ordered]@{ state = $r.state; took = "$($a.took)"; askedBy = "$($y.by)"; text = $r.line }) -Result $r.state
+    } catch { $w = (("$($_.Exception.Message)") -split "`n")[0]; if ($r.state -eq 'none') { $r.state = 'failed'; $r.line = "The rights of an earlier user of the update job were not taken away: $w. The next run of this job tries it again." } else { $r.line += " The answer could not be kept: $w" } }
+    return [pscustomobject]$r
 }
 
 function Get-PimSqlTriggersOnSql {

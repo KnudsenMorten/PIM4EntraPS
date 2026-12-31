@@ -391,6 +391,19 @@ if (-not "$SubscriptionId".Trim()) {
            "is how a roll was once aimed at another company's subscription.")
 }
 $SubscriptionId = "$SubscriptionId".Trim()
+# FOLDER-CHECKED-1: no program is put on from a folder that was not checked against what Invardia signed. No switch passes this,
+# also not -OverrideRingGate: that one is about which version goes where.
+if (-not $WhatIfPreference -and -not $Rollback -and -not "$RollbackImage".Trim()) {   # before the first question to Azure; going back is no release
+    $pimTree = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    . (Join-Path $pimTree 'engine/_shared/InvardiaUpdate.verify.ps1')
+    . (Join-Path $pimTree 'engine/_shared/PIM-CheckedRelease.ps1')
+    $pimChecked = Test-PimCheckedRelease -Root $pimTree
+    if (-not $pimChecked.ok) {
+        . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
+        Write-PimNotCheckedLines -Root $pimTree -Reason $pimChecked.reason -Edition $(if ($pimChecked.kind -eq 'code') { 'Pro' } else { 'Community' })
+        throw "Nothing was installed: the folder '$pimTree' was not checked ($($pimChecked.reason))"
+    }
+}
 # A calling deploy that already opened a REST session (Connect-PimSetupRest) is used as it is. Otherwise this script opens
 # one for the person / session running it -- and puts the caller's PIM-Rest identity BACK when it ends (finally, at the
 # bottom): an unported caller (Invoke-PimUpdate) points those globals at its SQL admin identity between rolls, and a roller
@@ -1003,7 +1016,12 @@ if (-not $WhatIfPreference -and $rolled.Count -gt 0) {
     foreach ($app in $rolled) {
         $live = Get-PimRollAppLiveImage -Name $app
         $v = Test-PimImageDeployed -Expected $image -Running "$live".Trim()
-        if (-not $v.ok) { [void]$notOnImage.Add("$app -- $($v.reason)") }
+        if (-not $v.ok) { [void]$notOnImage.Add("$app -- $($v.reason)"); continue }
+        # UPDATE-REALLY-SERVES-1: the app names the new image at once, but Azure keeps the earlier version answering until the new one is ready
+        $sv = Wait-PimAcaRevisionReady -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $app -TimeoutSeconds 600 `
+                -ReadApp { Get-PimArmAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name } `
+                -ReadRevision { param($Revision) Get-PimArmAcaRevision -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -Revision $Revision }
+        if (-not $sv.ready) { [void]$notOnImage.Add("$app -- $($sv.detail)") } else { Write-Host "  ${app}: $($sv.detail)" -ForegroundColor Green }
     }
     if ($notOnImage.Count -gt 0) {
         throw "Update-PimContainers: post-roll verification FAILED -- $($notOnImage.Count) app(s) are NOT running $image`: $($notOnImage -join '; '). The roll reported success but the live image disagrees; do NOT treat this deploy as done."

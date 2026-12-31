@@ -121,7 +121,7 @@ function New-PimManagerRuntimeIdentityRecord {
       loses an answer because one read failed. Shape = the Manager's (Save-PimManagerRuntimeIdentityRecord, 3.0.69).
     #>
     param([AllowNull()][object]$App, [AllowNull()][object]$Previous, [string[]]$ActivatorAppNames = @(), [string[]]$BreakGlassAccounts = @(),
-          [bool]$BreakGlassRead = $true, [string]$SqlAdminGroupName = '', [datetime]$NowUtc = [datetime]::UtcNow)
+          [bool]$BreakGlassRead = $true, [string]$SqlAdminGroupName = '', [string]$SqlAdminGroupId = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $prev = $Previous
     if ($prev -is [string]) { if ($prev.Trim()) { try { $prev = $prev | ConvertFrom-Json } catch { $prev = $null } } else { $prev = $null } }
     $pv = { param($n) if ($null -ne $prev -and $prev.PSObject.Properties[$n]) { $prev.$n } else { $null } }
@@ -133,7 +133,7 @@ function New-PimManagerRuntimeIdentityRecord {
     $act = @(@($ActivatorAppNames) | Where-Object { "$_".Trim() } | Select-Object -Unique)
     if (-not $act.Count) { $act = @(@(& $pv 'activatorAppNames') | Where-Object { "$_".Trim() }) }
     $bg = $(if ($BreakGlassRead) { @(@($BreakGlassAccounts) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -match '@' -and $_ -notmatch '^<' } | Select-Object -Unique | Select-Object -First 25) } else { @(@(& $pv 'breakGlassAccounts') | Where-Object { "$_".Trim() }) })
-    $grpId = Get-PimManagerAppEnvValue -App $App -Name 'PIM_SQL_ADMIN_GROUP_ID'
+    $grpId = if ("$SqlAdminGroupId".Trim()) { "$SqlAdminGroupId".Trim().ToLowerInvariant() } else { Get-PimManagerAppEnvValue -App $App -Name 'PIM_SQL_ADMIN_GROUP_ID' }
     return [ordered]@{
         appId = (& $keep $me.appId 'appId'); objectId = (& $keep $me.objectId 'objectId'); resourceId = (& $keep $me.resourceId 'resourceId'); name = (& $keep $me.name 'name')
         containerAppName = (& $keep "$(if ($App) { $App.name })" 'containerAppName'); productAppIds = @($prod)
@@ -147,11 +147,12 @@ function Invoke-PimManagerStartSteps {
       THE UPDATER'S STEP. Runs (E) (F) (I) when Test-PimManagerStartStepsDue says so, each READ BACK, then records the marker.
       Seams (all scriptblocks): -GetSetting { param($Name) } (the stored value; THROWS on a store error), -SetSetting
       { param($Name, $Json) }, -SeedSettings { -> added count } (E), -PolicyTemplates { -> Initialize-PimPolicyTemplateStore's
-      result } (F), -ReadBreakGlass { -> string[] } (THROWS when unreadable). Never throws. Returns @{ ran; ok; reason; lines[] }.
+      result } (F), -ReadBreakGlass { -> string[] } (THROWS when unreadable), -ReadSqlAdminGroup { -> the object id of the group
+      that is the administrator of the database server; '' = not known }. Never throws. Returns @{ ran; ok; reason; lines[] }.
     #>
     param([AllowNull()][object]$App, [string]$OwnVersion, [string]$RunningVersion, [hashtable]$Seed,
           [Parameter(Mandatory)][scriptblock]$GetSetting, [Parameter(Mandatory)][scriptblock]$SetSetting,
-          [scriptblock]$SeedSettings, [scriptblock]$PolicyTemplates, [scriptblock]$ReadBreakGlass,
+          [scriptblock]$SeedSettings, [scriptblock]$PolicyTemplates, [scriptblock]$ReadBreakGlass, [scriptblock]$ReadSqlAdminGroup,
           [string[]]$ActivatorAppNames = @(), [string]$SqlAdminGroupName = '', [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Force)
     $lines = New-Object System.Collections.Generic.List[string]
     try {
@@ -190,14 +191,17 @@ function Invoke-PimManagerStartSteps {
                 $prev = $null; try { $prev = & $GetSetting (Get-PimManagerRuntimeIdentityName) } catch { $prev = $null }
                 $bg = @(); $bgOk = $true
                 if ($ReadBreakGlass) { try { $bg = @(& $ReadBreakGlass) } catch { $bgOk = $false } } else { $bgOk = $false }
-                $rec = New-PimManagerRuntimeIdentityRecord -App $App -Previous $prev -ActivatorAppNames $ActivatorAppNames -BreakGlassAccounts $bg -BreakGlassRead $bgOk -SqlAdminGroupName $SqlAdminGroupName -NowUtc $NowUtc
+                # which group owns the database, by its id: it is known again when it gets another name (Get-PimQueueProtectedSqlAdminGroupIds)
+                $dbOwner = ''; if ($ReadSqlAdminGroup) { try { $dbOwner = "$(& $ReadSqlAdminGroup)".Trim() } catch { $dbOwner = '' } }
+                $rec = New-PimManagerRuntimeIdentityRecord -SqlAdminGroupId $dbOwner -App $App -Previous $prev -ActivatorAppNames $ActivatorAppNames -BreakGlassAccounts $bg -BreakGlassRead $bgOk -SqlAdminGroupName $SqlAdminGroupName -NowUtc $NowUtc
                 & $SetSetting (Get-PimManagerRuntimeIdentityName) ([pscustomobject]$rec | ConvertTo-Json -Depth 4 -Compress)
                 $back = & $GetSetting (Get-PimManagerRuntimeIdentityName)
                 if ($back -is [string] -and $back.Trim()) { try { $back = $back | ConvertFrom-Json } catch { } }
                 # recordedUtc is not compared as text: pwsh 7 reads it back as a [datetime]
                 $okI = ($null -ne $back -and "$($back.objectId)" -eq "$($rec.objectId)" -and "$($back.appId)" -eq "$($rec.appId)" -and "$($back.recordedBy)" -eq 'updater' -and
-                        "$($back.containerAppName)" -eq "$($rec.containerAppName)")
+                        "$($back.containerAppName)" -eq "$($rec.containerAppName)" -and "$($back.sqlAdminGroupId)" -eq "$($rec.sqlAdminGroupId)")
                 $steps['runtimeIdentity'] = $(if (-not $okI) { 'FAILED: the record did not read back as written' } elseif (-not "$($rec.objectId)") { 'recorded, but the web identity could not be read from the app (kept as recorded before)' } else { "recorded for $($rec.name) ($($rec.objectId)); read back" })
+                if ($ReadSqlAdminGroup -and -not $dbOwner) { $steps['runtimeIdentity'] += "; which group owns the database could not be read$(if ("$($rec.sqlAdminGroupId)") { ' (kept as recorded before)' })" }
             }
         } catch { $steps['runtimeIdentity'] = "FAILED: $((("$($_.Exception.Message)") -split "`n")[0])" }
         $allOk = -not @($steps.Values | Where-Object { "$_" -match '^FAILED' }).Count

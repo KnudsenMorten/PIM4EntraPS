@@ -102,6 +102,11 @@
       * NOT-SIGNED-WARNING-STALE (2026-11-03; owner: "we will newer sign a script"): scripts are never
         signed -- integrity is SHA256SUMS.txt. The build has no signing path, prints no signing warning, and the manifests
         and README.txt carry no signing text.
+      * our own notes (who decided something and when, quoted words, names of rules, decisions and tickets) are taken out of the
+        comments and the help of every output (_PimPublicNotes.ps1); the code stays token for token the same. The build stops when
+        one is left, when an output has CR in its line ends, or when the community start script of a whole hand-over is not byte for
+        byte the one in the release (-ReleaseInstaller; default: Start-PimManagerInstall.ps1 in the solution folder). So: first the
+        release (-Scripts Start-PimManagerInstall.ps1, its community copy goes into the release commit), then the hand-over.
       * README.txt: one line per script -- name, documentation page, SHA256 -- and the two-line download + run form (verification described apart).
 
 .EXAMPLE
@@ -123,7 +128,12 @@ param(
     # in it is a forbidden name in a published script, like the internal denylist's. Not on this machine = a warning.
     [string]$WordListPath = 'C:\ProgramData\Invardia\package-clean\words.txt',
     # PUB-10 (3.1.99): the earlier hand-over the README compares with. Default: the newest lower x.y.z folder beside -OutDir.
-    [string]$PreviousDir = ''
+    [string]$PreviousDir = '',
+    # The Community start script that is in the release (the one the public GitHub release hands out). A build of the whole hand-over stops when
+    # its own community copy is not byte for byte this file: the script compares itself with the release and stops for the customer when they differ.
+    [string]$ReleaseInstaller = '',
+    # A build to look at only: nothing is compared with the release.
+    [switch]$TryBuild
 )
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
@@ -132,6 +142,8 @@ $setup = $PSScriptRoot
 $tools = Split-Path $setup -Parent
 . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
 . (Join-Path $PSScriptRoot '_PimHandoverCompare.ps1')
+. (Join-Path $PSScriptRoot '_PimPublicNotes.ps1')
+$wholeHandover = -not $PSBoundParameters.ContainsKey('Scripts')
 $version = "$(Get-Content -Raw -LiteralPath (Join-Path (Split-Path $tools -Parent) 'VERSION'))".Trim()
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $docDir = Join-Path $setup 'script-docs'
@@ -145,6 +157,16 @@ $hostVersionFile = Join-Path $tools 'hybrid-worker-host\VERSION'
 $hostVersion = if (Test-Path -LiteralPath $hostVersionFile) { "$([IO.File]::ReadAllText($hostVersionFile))".Trim() } else { '' }
 $inScope = @{}
 foreach ($e in @($script:PimScriptDocScripts) + @($script:HybridWorkerHostDocScripts)) { $inScope[(Get-PimScriptDocName -Script $e.Path).ToLowerInvariant()] = $e }
+
+function Write-PimHandoverText {
+    # One text file of the hand-over: only LF as line ends, so the bytes are the same on every machine and in git. Refused with a note of our own in it.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Bom, [switch]$Strict)
+    $x = $Text.Replace("`r`n", "`n")
+    $bad = @(Get-PimPublicNoteProblems -Text $x -Name (Split-Path $Path -Leaf) -Strict:$Strict)
+    foreach ($n in @(Get-PimPublicNoteInCode -Text $x -Name (Split-Path $Path -Leaf))) { Write-Warning "a note of our own in a message of the code, take it out in the source: $n" }
+    if ($bad.Count) { throw "not handed over, $($bad.Count) problem(s): $(@($bad | Select-Object -First 25) -join '; ')" }
+    [IO.File]::WriteAllText($Path, $x, (New-Object System.Text.UTF8Encoding([bool]$Bom)))
+}
 
 function Read-PimScriptDocManifest {
     # The source manifest for one in-scope script, or $null when the script is not in scope. In scope + missing = throw.
@@ -236,7 +258,7 @@ function Set-PimInstallProExamples {
     <#
       PURE. INSTALL-LINES-EVERYWHERE (owner 2026-11-03: "make sure that cmdlets and docs are updated so trial, github,
       community knows what to write to install"). The Pro copy of Start-PimManagerInstall.ps1 must SHOW the Pro line 1:
-      inside the comment help only (up to the end of the first comment block), the GitHub download URL of the launcher becomes
+      inside the comment help only (up to the end of the first comment block), the Community download URL of the launcher becomes
       https://invardia.com/support/pim/Start-PimManagerInstall.ps1 and the first example's "PIM Manager Community" becomes
       "PIM Manager Pro (or trial)". Code after the help is never touched. The Community copy is left as committed.
     #>
@@ -244,8 +266,8 @@ function Set-PimInstallProExamples {
     $end = $Text.IndexOf('#>')
     if ($end -lt 0) { throw 'Start-PimManagerInstall.ps1 has no comment help -- nothing handed over' }
     $help = $Text.Substring(0, $end)
-    $gh = 'https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1'
-    if (-not $help.Contains($gh)) { throw 'Start-PimManagerInstall.ps1 help shows no GitHub line 1 to turn into the Pro line 1 -- nothing handed over' }
+    $gh = 'https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1'
+    if (-not $help.Contains($gh)) { throw 'Start-PimManagerInstall.ps1 help shows no Community line 1 to turn into the Pro line 1 -- nothing handed over' }
     $help = $help.Replace($gh, 'https://invardia.com/support/pim/Start-PimManagerInstall.ps1')
     $help = $help.Replace('The most common: PIM Manager Community in your own subscription', 'The most common: PIM Manager Pro (or trial) in your own subscription')
     return $help + $Text.Substring($end)
@@ -329,7 +351,12 @@ function Expand-PimSupportScript {
         $pairs = foreach ($f in @($m.Groups['list'].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
             $p = [IO.Path]::GetFullPath((Join-Path $BaseDir ($f -replace '/', '\')))
             if (-not (Test-Path -LiteralPath $p)) { throw "embedded file not found: $f (looked in $BaseDir)" }
-            "'$(Split-Path $p -Leaf)' = '$([Convert]::ToBase64String([IO.File]::ReadAllBytes($p)))'"
+            $b = [IO.File]::ReadAllBytes($p)
+            if ($p -match '(?i)\.ps1$') {
+                $pre = if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { [byte[]](0xEF, 0xBB, 0xBF) } else { [byte[]]@() }
+                $b = [byte[]]($pre + [Text.Encoding]::UTF8.GetBytes((Remove-PimPublicNotes -Text ([IO.File]::ReadAllText($p)) -Name $f)))
+            }
+            "'$(Split-Path $p -Leaf)' = '$([Convert]::ToBase64String($b))'"
         }
         "$($m.Groups['lhs'].Value) = @{ $($pairs -join '; ') }   # embedded by Build-PimSupportScripts: $($m.Groups['list'].Value)"
     })
@@ -346,7 +373,7 @@ function Expand-PimSupportScript {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$null, [ref]$null)
         $a = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and "$($n.Left.VariablePath.UserPath)" -ieq $want }, $true)
         if (-not $a) { throw "BUILD-EMBED-ASSIGNMENT: no assignment to `$$want in $($m.Groups['file'].Value)" }
-        "$($m.Groups['lhs'].Value) = '$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($a.Extent.Text)))'   # embedded by Build-PimSupportScripts: assignment `$$want from $(Split-Path $p -Leaf)"
+        "$($m.Groups['lhs'].Value) = '$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Remove-PimPublicNotes -Text $a.Extent.Text -Name $want))))'   # embedded by Build-PimSupportScripts: assignment `$$want from $(Split-Path $p -Leaf)"
     })
     $rx =[regex]('(?m)^(?<indent>[ \t]*)\.\s*\(Join-Path\s+\$PSScriptRoot\s+''(?<file>[^'']+\.ps1)''\)[^\r\n]*(?=\r?$)')
     return $rx.Replace($Text, {
@@ -612,14 +639,17 @@ function ConvertTo-PimPublicScriptText {
     $tokens = $null; $perr = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$perr)
     $sb = New-Object System.Text.StringBuilder $Text
+    $anyName = [regex]((@($rules | ForEach-Object { "(?:$($_[0]))" })) -join '|')
     foreach ($t in @(@($tokens) | Where-Object { $_.Kind -eq [System.Management.Automation.Language.TokenKind]::Comment } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
         $c = $t.Text
+        if (-not $anyName.IsMatch($c)) { continue }
         foreach ($r in $rules) { $c = [regex]::Replace($c, $r[0], $r[1]) }
         if ($c -ne $t.Text) { [void]$sb.Remove($t.Extent.StartOffset, $t.Extent.EndOffset - $t.Extent.StartOffset); [void]$sb.Insert($t.Extent.StartOffset, $c) }
     }
-    $out = $sb.ToString()
+    $out = Remove-PimPublicNotes -Text $sb.ToString() -Name $Name   # our own notes go too, and the line ends become LF
     $lines = $out -split "`n"
     foreach ($rx in Get-PimPublicScriptForbiddenNames) {
+        if (-not [regex]::IsMatch($out, $rx)) { continue }
         for ($i = 0; $i -lt $lines.Count; $i++) {
             # an embedded data table (BUILD-EMBED) is base64: letters in it are not names, a match there would be chance
             if ($lines[$i] -match '# embedded by Build-PimSupportScripts:') { continue }
@@ -697,7 +727,7 @@ function Invoke-PimSupportScriptBuild {
         $comDir = Join-Path $OutDir 'community'
         New-Item -ItemType Directory -Force -Path $comDir | Out-Null
         $comOut = Join-Path $comDir $name
-        [IO.File]::WriteAllText($comOut, (Set-PimInstallChannelStamp -Text $body -Channel 'community'), (New-Object System.Text.UTF8Encoding($true)))
+        Write-PimHandoverText -Path $comOut -Text (Set-PimInstallChannelStamp -Text $body -Channel 'community') -Bom -Strict
         $comErr = $null; $comAst = [System.Management.Automation.Language.Parser]::ParseFile($comOut, [ref]$null, [ref]$comErr)
         if (@($comErr).Count) { throw "community\$name does not parse after inlining: $($comErr[0].Message)" }
         $comDots = @($comAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot }, $true))
@@ -705,13 +735,18 @@ function Invoke-PimSupportScriptBuild {
         $fromRelease = @(". (Join-Path `$Tree 'engine/_shared/PIM-Rest.ps1')", ". (Join-Path `$Tree 'engine/_shared/PIM-ArmSetup.ps1')", ". (Join-Path `$Tree 'tools/setup/_PimSignedIn.ps1')")
         $comDots = @($comDots | Where-Object { $_.Extent.Text -cnotin $fromRelease })
         if ($comDots.Count) { throw "community\$name still dot-sources after inlining (line $($comDots[0].Extent.StartLineNumber): $($comDots[0].Extent.Text))" }
+        if ($wholeHandover -and -not $TryBuild) {
+            $relFile = if ("$ReleaseInstaller".Trim()) { $ReleaseInstaller } else { Join-Path $solDir $name }
+            if (-not (Test-Path -LiteralPath $relFile)) { throw "the start script of the release was not found ($relFile) -- nothing handed over: the release is made first" }
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $relFile).Hash -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $comOut).Hash) { throw "community\$name is not byte for byte the one in the release ($relFile) -- nothing handed over: make it again with -Scripts '$name', put it in the release, then build the hand-over (-TryBuild only looks)" }
+        }
         $comHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $comOut).Hash.ToLowerInvariant()
-        [IO.File]::WriteAllLines((Join-Path $comDir 'SHA256SUMS.txt'), @("$comHash  $name"))
+        Write-PimHandoverText -Path (Join-Path $comDir 'SHA256SUMS.txt') -Text "$comHash  $name`n"
         Write-Host "built community\$name (the GitHub release copy, sha256 $comHash)"
         $body = Set-PimInstallProExamples -Text (Set-PimInstallChannelStamp -Text $body -Channel 'pro')
     }
     $out = Join-Path $OutDir $name
-    [IO.File]::WriteAllText($out, $body, (New-Object System.Text.UTF8Encoding($true)))
+    Write-PimHandoverText -Path $out -Text $body -Bom
     # must still parse
     $errs = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile($out, [ref]$null, [ref]$errs)
     if (@($errs).Count) { throw "$name does not parse after inlining: $($errs[0].Message)" }
@@ -776,7 +811,7 @@ foreach ($d in $docs) {
         foreach ($k in 'signed', 'signer') { if ($o.Contains($k)) { $o.Remove($k) } }
     }
     $mf = Join-Path $OutDir "$($d.Name).doc.json"
-    [IO.File]::WriteAllText($mf, ($o | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+    Write-PimHandoverText -Path $mf -Text ($o | ConvertTo-Json -Depth 8)
     $sums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath $mf).Hash.ToLowerInvariant())  $($d.Name).doc.json")
 }
 # ---- HYBRID-WORKER-1 (Invardia decision B, 2026-11-29): the SHARED hybrid worker host scripts -> <OutDir>\hybrid-worker,
@@ -810,7 +845,7 @@ if (@($HostScripts).Count) {
         $o['sha256'] = $b.Sha
         foreach ($k in 'signed', 'signer') { if ($o.Contains($k)) { $o.Remove($k) } }
         $mf = Join-Path $hostDir "$($b.DocName).doc.json"
-        [IO.File]::WriteAllText($mf, ($o | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+        Write-PimHandoverText -Path $mf -Text ($o | ConvertTo-Json -Depth 8)
         $hSums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath $mf).Hash.ToLowerInvariant())  $($b.DocName).doc.json")
     }
     $hFirst = $hostBuilt[0].Name
@@ -820,7 +855,7 @@ if (@($HostScripts).Count) {
     $hPrevV = if ($hPrev) { [regex]::Match([IO.File]::ReadAllText((Join-Path $hPrev 'README.txt')), '^\W*Hybrid worker host (\d+\.\d+\.\d+)').Groups[1].Value } else { '' }
     $hItems = @(foreach ($x in $hostBuilt) { @{ Name = $x.Name; File = $x.Name; Page = $false }; @{ Name = $x.DocName; File = "$($x.DocName).doc.json"; Page = $true } })
     $hChange = @(Get-PimHandoverChangeLines -OutDir $hostDir -PreviousDir $hPrev -PreviousVersion $hPrevV -Version $hostVersion -Items $hItems)
-    @"
+    Write-PimHandoverText -Path (Join-Path $hostDir 'README.txt') -Text @"
 Hybrid worker host $hostVersion -- the shared host setup scripts for https://invardia.com/support/hybrid-worker/<file>
 The same scripts and parameters for every product's hybrid worker. Each file is self-contained (no other files needed).
 Documentation index: $($script:HybridWorkerHostDocBaseUrl)
@@ -837,9 +872,10 @@ $($hLines -join "`r`n")
 
 Manifests: <Script>.doc.json next to each script -- the source of each documentation page.
 Checksums: SHA256SUMS.txt (every file of this folder).
-"@ | Set-Content -LiteralPath (Join-Path $hostDir 'README.txt') -Encoding utf8
+
+"@
     $hSums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $hostDir 'README.txt')).Hash.ToLowerInvariant())  README.txt")
-    [IO.File]::WriteAllLines((Join-Path $hostDir 'SHA256SUMS.txt'), $hSums)
+    Write-PimHandoverText -Path (Join-Path $hostDir 'SHA256SUMS.txt') -Text (($hSums -join "`n") + "`n")
     # the top-level SHA256SUMS.txt covers these files too (its own SHA256SUMS.txt excepted, like community\)
     # review B (H): ONLY the files THIS build wrote (the folder's own SHA256SUMS lines) -- never a leftover of an earlier build
     # in a reused output folder
@@ -856,11 +892,11 @@ $change = @(Get-PimHandoverChangeLines -OutDir $OutDir -PreviousDir $prevDir -Pr
 $first = if ($built.Count) { $built[0] } else { 'Initialize-PimSqlAdminGroup.ps1' }
 # This README is PUBLISHED (invardia.com/support/pim/README.txt). Owner 2026-10-28: public text says what the product does and
 # never what it does not check; scripts are never signed (owner 2026-11-03), so it says nothing about signing.
-@"
+Write-PimHandoverText -Path (Join-Path $OutDir 'README.txt') -Text @"
 PIM Manager $version -- standalone support scripts for https://invardia.com/support/pim/<file>
 Each file is self-contained (no other files needed). Documentation index: $($script:PimScriptDocBaseUrl)
 
-Run a script -- two lines, download then run (owner 2026-10-11; never pipe to Invoke-Expression):
+Run a script -- two lines, download then run (never pipe to Invoke-Expression):
   Invoke-WebRequest https://invardia.com/support/pim/$first -OutFile $first
   .\$first -WhatIf
 
@@ -875,14 +911,15 @@ $($change -join "`r`n")
 Launchers (one file each that downloads a larger package, checks its SHA-256 and then runs it):
 $(if ($built -contains 'Start-PimManagerInstall.ps1') { '  Start-PimManagerInstall.ps1 -- installs PIM Manager from the full release package, which is too large to inline. It downloads the package of your update ring from invardia.com, checks its SHA-256 against Invardia''s release manifest for that version, prints what it downloaded and from where, and stops with nothing installed on a mismatch.' } else { '  (none in this build)' })
 
-Manifests: <Script>.doc.json next to each script (framework 12.7) -- the source of each documentation page.
+Manifests: <Script>.doc.json next to each script -- the source of each documentation page.
 Checksums: SHA256SUMS.txt (every file of this folder). Rebuilt with every PIM release that changes them (tools/setup/Build-PimSupportScripts.ps1).
 $(if ($hostBuilt.Count) { "The hybrid worker HOST setup (shared by every product, its own version $hostVersion) is published apart: $($script:HybridWorkerHostSupportBaseUrl) (folder hybrid-worker/ of this hand-over).`r`nHybrid worker host -- $($hChange -join "`r`n")" })
-"@ | Set-Content -LiteralPath (Join-Path $OutDir 'README.txt') -Encoding utf8
+
+"@
 # DLV-04 (framework 0.1 B (3), Invardia's alignment checklist 2026-11-03): SHA256SUMS.txt covers EVERY file of the hand-over --
 # the scripts, the manifests, README.txt and the community launcher copy (community/<name>; community\SHA256SUMS.txt keeps its
 # own one line for the GitHub release). Written last, so README.txt is hashed as handed over.
 $comCopy = Join-Path $OutDir 'community\Start-PimManagerInstall.ps1'
 if (Test-Path -LiteralPath $comCopy) { $sums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath $comCopy).Hash.ToLowerInvariant())  community/Start-PimManagerInstall.ps1") }
 $sums.Add("$((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $OutDir 'README.txt')).Hash.ToLowerInvariant())  README.txt")
-[IO.File]::WriteAllLines((Join-Path $OutDir 'SHA256SUMS.txt'), $sums)
+Write-PimHandoverText -Path (Join-Path $OutDir 'SHA256SUMS.txt') -Text (($sums -join "`n") + "`n")

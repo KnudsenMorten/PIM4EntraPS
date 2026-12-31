@@ -68,7 +68,7 @@ function New-PimAlertRecord {
         [datetime]$NowUtc = [datetime]::UtcNow
     )
     $ev = "$Event".Trim()
-    $fired = $false; $sent = 0; $recipients = @(); $reason = ''; $failed = $false
+    $fired = $false; $sent = 0; $recipients = @(); $reason = ''; $failed = $false; $toAdmins = $false; $refused = @()
     if ($null -ne $SendResult) {
         # 'fired' is read as text (a record may round-trip through JSON), so "False"/""
         # are NOT truthy -- only an explicit true/1/yes counts as fired.
@@ -83,6 +83,10 @@ function New-PimAlertRecord {
         if ($SendResult -is [System.Collections.IDictionary]) { if ($SendResult.Contains('recipients')) { $rc = $SendResult['recipients'] } }
         elseif ($SendResult.PSObject.Properties['recipients']) { $rc = $SendResult.PSObject.Properties['recipients'].Value }
         if ($rc) { $recipients = @($rc | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+        # who the mail could not be delivered to, and whether the SuperAdmins got it because nobody else did (ALERT-FINDS-SOMEBODY-1)
+        $toAdmins = ("$(Get-PimAlertFeedField -Item $SendResult -Name 'toSuperAdmins')".Trim() -eq 'True')
+        $rf = $null; if ($SendResult -is [System.Collections.IDictionary]) { $rf = $SendResult['refused'] } elseif ($SendResult.PSObject.Properties['refused']) { $rf = $SendResult.refused }
+        $refused = @(@($rf) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     }
     $sendState = if ($sent -gt 0) { 'sent' } elseif ($fired) { 'rendered' } else { 'suppressed' }
     [pscustomobject]@{
@@ -98,6 +102,8 @@ function New-PimAlertRecord {
         sendState   = $sendState
         reason      = "$reason"
         failed      = [bool]$failed
+        refused     = @($refused)
+        toSuperAdmins = [bool]$toAdmins
         whatIf      = [bool]$WhatIf
         tenantName  = "$TenantName"
         instance    = "$Instance"
@@ -128,7 +134,7 @@ function Test-PimAlertDebounced {
         [int]$DebounceMinutes = 60
     )
     if ($DebounceMinutes -le 0) { return $false }
-    $cutoff = $NowUtc.ToUniversalTime().AddMinutes(-1 * $DebounceMinutes)
+    $cutoff = $NowUtc.ToUniversalTime().AddMinutes(-1 * $DebounceMinutes); $day = $NowUtc.ToUniversalTime().AddDays(-1)
     foreach ($r in @($Feed)) {
         if ($null -eq $r) { continue }
         $ev = (Get-PimAlertFeedField -Item $r -Name 'event')
@@ -142,8 +148,21 @@ function Test-PimAlertDebounced {
         $ts = Get-PimUtcStamp $tsRaw   # IMP-02
         if ($null -eq $ts) { continue }
         if ($ts -ge $cutoff) { return $true }
+        # ALERT-FINDS-SOMEBODY-1: the SuperAdmins, who get it because nobody else does, get the same alert once a day
+        if ($ts -ge $day -and "$(Get-PimAlertFeedField -Item $r -Name 'toSuperAdmins')".Trim() -eq 'True') { return $true }
     }
     return $false
+}
+
+function Get-PimAlertRefusedReceivers {
+    # PURE: -Set = the people who are set for alerts. Those for whom the newest alert that was meant for them could not be delivered.
+    param([object[]]$Feed = @(), [string[]]$Set = @())
+    $rows = @(Select-PimAlertFeed -Feed $Feed -Take 0)
+    return @(foreach ($a in @($Set)) {
+        # one that only waits on the list says nothing yet
+        $last = @($rows | Where-Object { @($_.recipients) -contains $a -and $_.PSObject.Properties['refused'] -and ([int]$_.sent -gt 0 -or @($_.refused | Where-Object { $_ }).Count) })[0]
+        if ($last -and @($last.refused) -contains $a) { $a }
+    })
 }
 
 function Add-PimAlertToFeed {
@@ -294,6 +313,13 @@ function Read-PimAlertFeedSql {
     # that takes down the Home tile would be a worse failure than a short feed.
     param([Parameter(Mandatory)][string]$ConnectionString)
     $v = Get-PimSqlSetting -ConnectionString $ConnectionString -Name (Get-PimAlertFeedStoreName)
+    return @(ConvertFrom-PimAlertFeedValue -Value $v)
+}
+
+function ConvertFrom-PimAlertFeedValue {
+    # PURE: the stored value of the feed as its records, newest first. Nothing there, or not readable = none.
+    param([AllowNull()][object]$Value)
+    $v = $Value
     if (-not $v) { return @() }
     if ($v -is [string]) { try { $v = $v | ConvertFrom-Json } catch { return @() } }
     $inner = $null
@@ -307,19 +333,108 @@ function Read-PimAlertFeedSql {
 }
 
 function Write-PimAlertFeedSql {
-    # Prepend one record and persist the clamped feed. Read-modify-write, which is
-    # correct here: the Manager is the ONLY writer (verified -- no engine, job or
-    # setup path calls the feed writer), and it is a single container app, so there
-    # is no concurrent-append case to lose a record to.
+    # Prepend one record and persist the clamped feed. The page and every job write this list: it is saved only when nobody else saved in
+    # between, else it is read again and done again, so no alert falls out of it. THROWS when it could not be saved.
     param(
         [Parameter(Mandatory)][string]$ConnectionString,
         [Parameter(Mandatory)][object]$Record,
         [int]$MaxKeep = 500
     )
+    if ((Get-Command Set-PimSqlSettingIfUnchanged -ErrorAction SilentlyContinue) -and (Get-Command Get-PimSqlSettingRaw -ErrorAction SilentlyContinue)) {
+        foreach ($try in 1..40) {
+            $raw = Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name (Get-PimAlertFeedStoreName)
+            $next = @(Add-PimAlertToFeed -Record $Record -Feed @(ConvertFrom-PimAlertFeedValue -Value $raw) -MaxKeep $MaxKeep)
+            $json = ConvertTo-Json -InputObject @{ alerts = $next } -Depth 12 -Compress
+            if ([int](Set-PimSqlSettingIfUnchanged -ConnectionString $ConnectionString -Name (Get-PimAlertFeedStoreName) -NewValueJson $json -ExpectedValueJson "$raw") -eq 1) { return $next.Count }
+            Start-Sleep -Milliseconds (Get-Random -Minimum 5 -Maximum 60)
+        }
+        throw 'the list of alerts was changed by others again and again'
+    }
     $cur  = @(Read-PimAlertFeedSql -ConnectionString $ConnectionString)
     $next = @(Add-PimAlertToFeed -Record $Record -Feed $cur -MaxKeep $MaxKeep)
     Set-PimSqlSetting -ConnectionString $ConnectionString -Name (Get-PimAlertFeedStoreName) -Value @{ alerts = $next }
     return $next.Count
+}
+
+# ALERT-NOT-TWICE-1. Who got this alert already. The list of alerts says it as soon as the alert is in it. Until then, and when it could not
+# be put in it, pim.Settings 'AlertReceipts' = { "<hash of the alert>": { "<address>": "<state>|<time>" } } says it, written around each mail:
+#   asked = the mail is being sent (still so after ten minutes: that run was stopped, nobody knows)    open = not known whether it went out
+#   got   = it went out                                                                               no   = refused: it is tried again
+function Get-PimAlertReceiptHash {
+    # PURE: a short name for an alert.
+    param([Parameter(Mandatory)][string]$Key)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Key))) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+}
+
+function Set-PimAlertReceipt {
+    # Writes down what is known about the mails of one alert (-Say: address -> state). -Done: the alert is in the list of alerts, so this note goes.
+    # NEVER throws: what cannot be stored is kept in this process, and the alert itself still goes out.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Key, [hashtable]$Say = @{}, [switch]$Done)
+    $h = Get-PimAlertReceiptHash -Key $Key; $now = [datetime]::UtcNow
+    if (-not ($script:PimAlertReceiptsHere -is [hashtable])) { $script:PimAlertReceiptsHere = @{} }
+    if ($Done) { $script:PimAlertReceiptsHere.Remove($h) }
+    try {
+        [void](Edit-PimSqlSetting -ConnectionString $ConnectionString -Name 'AlertReceipts' -Change {
+                param($cur)
+                $all = [ordered]@{}
+                foreach ($p in @(if ($cur) { $cur.PSObject.Properties })) {
+                    $one = [ordered]@{}
+                    foreach ($q in @($p.Value.PSObject.Properties)) { $t = Get-PimUtcStamp (("$($q.Value)" -split '\|', 2)[1]); if ($null -ne $t -and $t -ge $now.AddDays(-1)) { $one[$q.Name] = "$($q.Value)" } }
+                    if ($one.Count) { $all[$p.Name] = $one }
+                }
+                if ($Done) { if ($all.Contains($h)) { $all.Remove($h) } }
+                else { if (-not $all.Contains($h)) { $all[$h] = [ordered]@{} }; foreach ($a in $Say.Keys) { $all[$h]["$a".ToLowerInvariant()] = "$($Say[$a])|$($now.ToString('o'))" } }
+                [pscustomobject]$all
+            })
+    } catch {
+        Write-Verbose "[alerts] who got the alert was not stored: $($_.Exception.Message)"
+        if (-not $Done) { if (-not $script:PimAlertReceiptsHere[$h]) { $script:PimAlertReceiptsHere[$h] = @{} }; foreach ($a in $Say.Keys) { $script:PimAlertReceiptsHere[$h]["$a".ToLowerInvariant()] = "$($Say[$a])|$($now.ToString('o'))" } }
+    }
+}
+
+function Get-PimAlertTurn {
+    <#
+      ALERT-NOT-TWICE-1. An alert is raised (again) for -To: who gets a mail now? @{ to; had; tell; recorded; nothing }.
+        to        never got it, for certain: a first time, or refused before
+        had       has it (only filled when the list of alerts does not say so yet)
+        tell      nobody knows whether this person has it: no second mail by itself, and that is said in the list of alerts
+        recorded  this alert is in the list of alerts, within -DebounceMinutes     nothing = no mail and nothing to write down
+      After -DebounceMinutes the same alert goes to everybody again. THROWS when the list of alerts could not be read.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Key, [string[]]$To = @(), [int]$DebounceMinutes = 60)
+    $now = [datetime]::UtcNow; $cut = $now.AddMinutes(-1 * $DebounceMinutes)
+    $feed = @(Read-PimAlertFeedSql -ConnectionString $ConnectionString)
+    $recorded = [bool]($feed.Count -and (Test-PimAlertDebounced -Feed $feed -DedupeKey $Key -NowUtc $now -DebounceMinutes $DebounceMinutes))
+    $cand = @($To)
+    if ($recorded) {
+        # only those the list names as not reached, and that no later line says have it. Went to the SuperAdmins instead = that was the answer.
+        $no = @{}; $yes = @{}
+        foreach ($r in $feed) {
+            if ($null -eq $r -or (Get-PimAlertDedupeKey -Event "$($r.event)" -Title "$($r.title)" -Detail "$($r.detail)") -ne $Key) { continue }
+            $ts = Get-PimUtcStamp (Get-PimAlertFeedField -Item $r -Name 'ts')
+            if ($null -eq $ts -or $ts -lt $cut -or (Get-PimAlertFeedField -Item $r -Name 'failed') -eq 'True' -or (Get-PimAlertFeedField -Item $r -Name 'toSuperAdmins') -eq 'True') { continue }
+            $ref = @(@($r.refused) | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
+            foreach ($a in @(@($r.recipients) | Where-Object { $_ })) { $a = "$a".ToLowerInvariant(); if ($ref -contains $a) { $no[$a] = $true } else { $yes[$a] = $true } }
+        }
+        $cand = @($To | Where-Object { $no["$_".ToLowerInvariant()] -and -not $yes["$_".ToLowerInvariant()] })
+    }
+    $note = @{}; $h = Get-PimAlertReceiptHash -Key $Key
+    try {
+        $all = Get-PimSqlSetting -ConnectionString $ConnectionString -Name 'AlertReceipts'
+        if ($all -is [string] -and $all.Trim()) { $all = $all | ConvertFrom-Json }
+        $p = $(if ($all) { $all.PSObject.Properties[$h] }); if ($p) { foreach ($q in @($p.Value.PSObject.Properties)) { $note[$q.Name] = "$($q.Value)" } }
+    } catch { Write-Verbose "[alerts] who got the alert was not read: $($_.Exception.Message)" }
+    if ($script:PimAlertReceiptsHere -is [hashtable] -and $script:PimAlertReceiptsHere[$h]) { foreach ($a in $script:PimAlertReceiptsHere[$h].Keys) { $note[$a] = $script:PimAlertReceiptsHere[$h][$a] } }
+    $mail = @(); $had = @(); $tell = @(); $busy = $false
+    foreach ($a in $cand) {
+        $s = "$($note["$a".ToLowerInvariant()])" -split '\|', 2; $ts = $(if ($s.Count -eq 2) { Get-PimUtcStamp $s[1] })
+        if ($null -eq $ts -or $ts -lt $cut -or $s[0] -eq 'no') { $mail += $a }
+        elseif ($s[0] -eq 'got') { $had += $a }
+        elseif ($s[0] -eq 'asked' -and $ts -gt $now.AddMinutes(-10)) { $busy = $true }   # another run is at it now
+        else { $tell += $a }
+    }
+    return @{ to = $mail; had = $had; tell = $tell; recorded = $recorded; nothing = (-not $mail.Count -and ($busy -or (-not $had.Count -and -not $tell.Count))) }
 }
 
 # The JSONL file adapter (Read-/Write-PimAlertFeedFile over output/alerts/pim-alerts.jsonl) was removed

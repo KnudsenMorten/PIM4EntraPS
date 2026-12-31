@@ -141,11 +141,21 @@ function Get-PimEngineOperationalPolicy {
       The normalized operational policy for an ENGINE process: $global:PIM_OperationalPolicy (test seam / a host that
       already knows), else the hydrated pim.Settings['OperationalPolicy'] ($global:PIM_NamingConventions -- the engine,
       scheduler and Manager all hydrate every setting there), else Get-PimSetting. Nothing stored = the shipped defaults.
+      SETTINGS-UNREAD-GIVES-NOTHING-1: settings that could not be read are not "nothing stored" -- the answer is then
+      the shortest times with MFA, and 'unread' says why. Get-PimEnginePolicyTemplates sets no policy at all on 'unread', so what
+      stands at Microsoft stays and nobody gets a shorter time from an answer that failed.
     #>
-    $raw = $null
+    $raw = $null; $why = ''
     if ($null -ne $global:PIM_OperationalPolicy) { $raw = $global:PIM_OperationalPolicy }
     elseif ($global:PIM_NamingConventions -is [System.Collections.IDictionary] -and $global:PIM_NamingConventions.Contains('OperationalPolicy')) { $raw = $global:PIM_NamingConventions['OperationalPolicy'] }
-    elseif (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) { try { $raw = Get-PimSetting -Name 'OperationalPolicy' } catch { $raw = $null } }
+    elseif (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) { try { $raw = Get-PimSetting -Name 'OperationalPolicy' } catch { $raw = $null; $why = "$($_.Exception.Message)" } }
+    if ($null -eq $raw -and "$($global:PIM_SettingsReadState)" -eq 'failed') { $why = 'the settings could not be read from the database' }
+    if ($raw -is [string] -and $raw.Trim()) { try { [void]($raw | ConvertFrom-Json -ErrorAction Stop) } catch { $why = 'what is stored is not readable' } }
+    if ($why) {
+        $v = (ConvertTo-PimNormalizedOperationalPolicy -Raw @{ expiry = @{ maxActivationDuration = $script:PimActivationDurationCatalog[0]; maxEligibilityDuration = $script:PimMaxEligibilityCatalog[0] }; mfaOnActivation = $true }).value
+        $v['unread'] = "the longest time the company allows could not be read ($why)"
+        return $v
+    }
     return (ConvertTo-PimNormalizedOperationalPolicy -Raw $raw).value
 }
 

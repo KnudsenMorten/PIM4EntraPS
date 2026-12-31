@@ -36,6 +36,7 @@
 #>
 
 Set-StrictMode -Off
+if (-not (Get-Command Test-PimSamePerson -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-SecondPerson.ps1') }   # Test-PimSamePerson: one person can have two accounts
 
 function Get-PimManagerApiAppSettingName { 'ManagerApiApps' }
 function Get-PimManagerApiAppChangeSettingName { 'ManagerApiAppsChange' }
@@ -350,7 +351,7 @@ function Resolve-PimManagerApiAppChangeDecision {
         $r.status = 'expired'; $r.closedUtc = $now.ToString('o'); $r.closeNote = 'expired before it was approved'
         return (& $o $false 'expired' 'the request expired -- raise a new one' $r)
     }
-    $isMaker = ("$Actor".Trim().ToLowerInvariant() -eq "$($r.maker)".Trim().ToLowerInvariant())
+    $isMaker = (Test-PimSamePerson -A $Actor -B "$($r.maker)")   # OTHER-ACCOUNT-SAME-PERSON-1: the person, not only the sign-in name
     $n = [ordered]@{}; foreach ($k in $r.Keys) { $n[$k] = $r[$k] }
     if ($Decision -eq 'cancel') {
         if (-not $isMaker) { return (& $o $false 'not-maker' 'only the SuperAdmin who raised the request can cancel it -- reject it instead' $r) }
@@ -453,9 +454,9 @@ function Get-PimManagerAppTierMap {
         (& $e 'PUT'    '^/api/settings/portal-branding$'           1 'setting'   'Admin' 'company name and support address shown in the portal')
         (& $e 'PUT'    '^/api/settings/pending-reminders$'         1 'setting'   'Admin' 'reminders about uncommitted changes')
         (& $e 'PUT'    '^/api/settings/activator-targets$'         1 'setting'   'Admin' 'the tenants the activator lists')
-        (& $e 'PUT'    '^/api/settings/mail$'                      1 'setting'   'Admin' 'the mail sender')
-        (& $e 'PUT'    '^/api/settings/mail/mailbox$'              1 'setting'   'Admin' 'the shared mailbox setup')
-        (& $e 'POST'   '^/api/settings/mail/mailbox/use$'          1 'setting'   'Admin' 'use the prepared shared mailbox')
+        (& $e 'PUT'    '^/api/settings/mail$'                      3 'security' '' 'how all mail is sent (one-time passes go this way): a SuperAdmin, never an application')
+        (& $e 'PUT'    '^/api/settings/mail/mailbox$'              3 'security' '' 'how all mail is sent (one-time passes go this way): a SuperAdmin, never an application')
+        (& $e 'POST'   '^/api/settings/mail/mailbox/use$'          3 'security' '' 'how all mail is sent (one-time passes go this way): a SuperAdmin, never an application')
         (& $e 'POST'   '^/api/settings/mail/test$'                 1 'setting'   'Admin' 'send a test mail')
         (& $e 'PUT'    '^/api/settings/email-controls$'            1 'setting'   'Admin' 'which product mails are sent')
         (& $e 'PUT'    '^/api/reports/management/settings$'        1 'setting'   'Admin' 'the management report')
@@ -659,9 +660,6 @@ function Get-PimManagerAppSettingDirectionMap {
         (& $r '^/api/settings/portal-branding$'           ''                         'free'  'free'     'free' 'free')
         (& $r '^/api/settings/pending-reminders$'         'PendingReminders'         'on-ok' 'free'     'free' 'free')
         (& $r '^/api/settings/activator-targets$'         'ActivatorTargets'         'free'  'free'     'free' 'free')
-        (& $r '^/api/settings/mail$'                      ''                         'free'  'free'     'free' 'free')
-        (& $r '^/api/settings/mail/mailbox$'              'MailboxSetup'             'free'  'free'     'free' 'free')
-        (& $r '^/api/settings/mail/mailbox/use$'          ''                         'free'  'free'     'free' 'free')
         (& $r '^/api/settings/mail/test$'                 ''                         'free'  'free'     'free' 'free')
         (& $r '^/api/settings/email-controls$'            'EmailControls'            'on-ok' 'free'     'free' 'grow-ok')
         (& $r '^/api/reports/management/settings$'        'ManagementReport'         'on-ok' 'free'     'free' 'grow-ok')
@@ -871,6 +869,7 @@ function ConvertTo-PimManagerAppRedactedValue {
     # to plain objects; arrays stay arrays.
     param([AllowNull()][object]$Value, [int]$Depth = 0)
     if ($null -eq $Value -or $Depth -gt 30) { return $Value }
+    if ($Value -is [string] -and (Get-Command Test-PimConfigBackupWriteAddress -ErrorAction SilentlyContinue) -and (Test-PimConfigBackupWriteAddress -Value $Value)) { return (Get-PimManagerAppSecretMarker) }   # ADDRESS-IS-A-KEY-1
     if ($Value -is [string] -or $Value -is [ValueType]) { return $Value }
     if ($Value -is [System.Collections.IDictionary]) {
         $o = [ordered]@{}
@@ -895,7 +894,7 @@ function Restore-PimManagerAppRedactedValue {
     $o = [ordered]@{}
     foreach ($n in $names) {
         $iv = & $get $Incoming $n; $cv = & $get $Current $n
-        if ((Test-PimManagerAppSecretKey -Name "$n") -and "$iv" -eq (Get-PimManagerAppSecretMarker)) { $o["$n"] = $cv }
+        if ($iv -is [string] -and $iv -eq (Get-PimManagerAppSecretMarker)) { $o["$n"] = $cv }   # under any name: an address is withheld by its value
         else { $o["$n"] = Restore-PimManagerAppRedactedValue -Incoming $iv -Current $cv -Depth ($Depth + 1) }
     }
     return [pscustomobject]$o

@@ -42,7 +42,7 @@ $script:PimTemplateFileZeroGuid = '00000000-0000-0000-0000-000000000000'
 # Columns that describe what happens to an account at run time, never what it IS: an export never carries them, and an
 # import refuses them (an imported CreateTAP=TRUE would hand out access passes).
 $script:PimTemplateFileRuntimeColumns = @{
-    'Account-Definitions-Admins' = @('CreateTAP', 'TAPStartDate', 'AccountStatus', 'AutoDisableDate', 'RfaWindowEndUtc')
+    'Account-Definitions-Admins' = @('CreateTAP', 'TAPStartDate', 'AccountStatus', 'AutoDisableDate', 'LeftBy', 'LeftUtc', 'RfaWindowEndUtc')
 }
 $script:PimTemplateFileMaxRows = 20000
 

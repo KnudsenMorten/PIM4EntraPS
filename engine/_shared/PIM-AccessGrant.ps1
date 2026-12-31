@@ -25,7 +25,7 @@
 
 Set-StrictMode -Off
 
-function Get-PimAccessGrantMarker { <# PURE. LITERAL. The procedure's version line. #> return 'pim-accessgrant v1' }
+function Get-PimAccessGrantMarker { <# PURE. LITERAL. The procedure's version line. #> return 'pim-accessgrant v2' }
 function Get-PimAccessGrantScope { <# PURE. LITERAL. The one scope PIM Manager uses today. #> return 'manager' }
 function Get-PimAccessGrantRoles { <# PURE. LITERAL. Lowest first. #> return @('Reader', 'Delegated', 'Admin', 'SuperAdmin') }
 function Get-PimAccessGrantActions { <# PURE. LITERAL. #> return @('add', 'change', 'remove', 'set') }
@@ -126,6 +126,83 @@ SELECT @st AS denyState;
 "@
 }
 
+function Get-PimAccessGrantOffSql {
+    <#
+      PURE. Which SuperAdmins can NOT sign in, as rows of @off (needs @now): Microsoft says the account is switched off or gone
+      (pim.DirectoryPrincipal, kept by the engine), or PIM Manager's own list of administrators says so. A SuperAdmin nobody
+      knows anything about counts as somebody who can. The one text for the procedure and for every reader. -When: only then.
+    #>
+    param([string]$When = '1 = 1')
+    $offRow = "(JSON_VALUE(j.d, '$.AccountStatus') IN (N'Disabled', N'Revoked', N'Removed', N'Deleted')
+             OR TRY_CONVERT(DATETIME2, ISNULL(NULLIF(JSON_VALUE(j.d, '$.AutoDisableDate'), N''), JSON_VALUE(j.d, '$.OffboardDate'))) <= @now)"
+    $rows = "pim.Rows AS r CROSS APPLY (SELECT CASE WHEN ISJSON(r.DataJson) = 1 THEN r.DataJson END AS d) AS j"
+    return @"
+DECLARE @off TABLE (id UNIQUEIDENTIFIER NOT NULL);
+    IF ($When) AND OBJECT_ID(N'pim.Rows') IS NOT NULL
+        INSERT INTO @off SELECT g.PrincipalObjectId FROM pim.AccessGrant AS g CROSS JOIN $rows
+         WHERE JSON_VALUE(j.d, '$.UserPrincipalName') = g.DisplayName AND g.Role = N'SuperAdmin' AND r.Entity = N'Account-Definitions-Admins' AND $offRow;
+    IF ($When) AND OBJECT_ID(N'pim.DirectoryPrincipal') IS NOT NULL
+    BEGIN
+        INSERT INTO @off SELECT g.PrincipalObjectId FROM pim.AccessGrant AS g JOIN pim.DirectoryPrincipal AS p
+            ON p.Kind = N'user' AND p.ObjectId = CONVERT(NVARCHAR(36), g.PrincipalObjectId)
+         WHERE g.Role = N'SuperAdmin' AND p.AccountEnabled = 0;
+        IF OBJECT_ID(N'pim.Rows') IS NOT NULL
+            INSERT INTO @off SELECT g.PrincipalObjectId FROM pim.AccessGrant AS g JOIN pim.DirectoryPrincipal AS p
+                ON p.Kind = N'user' AND p.ObjectId = CONVERT(NVARCHAR(36), g.PrincipalObjectId) CROSS JOIN $rows
+             WHERE JSON_VALUE(j.d, '$.UserPrincipalName') = p.UserPrincipalName AND g.Role = N'SuperAdmin' AND r.Entity = N'Account-Definitions-Admins' AND $offRow;
+    END
+"@
+}
+
+function Get-PimAccessGrantSuperAdmins {
+    <#
+      The active SuperAdmins, and who of them can sign in. @{ ok; absent; all = @( @{ id; tenantId; name; usable } ); error }. NEVER
+      throws. absent = this database has no table of its own for it yet: nobody is counted here.
+    #>
+    param([AllowEmptyString()][string]$ConnectionString = '', [scriptblock]$Query = $null)
+    $o = [pscustomobject]@{ ok = $false; absent = $false; all = @(); error = '' }
+    if (-not $Query) {
+        if (-not "$ConnectionString".Trim()) { $o.error = 'no SQL store is connected'; return $o }
+        $Query = { param($sql) @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql $sql) }
+    }
+    try {
+        $sql = @"
+SET NOCOUNT ON;
+IF OBJECT_ID(N'pim.AccessGrant') IS NULL SELECT CONVERT(NVARCHAR(36), NULL) AS id, CONVERT(NVARCHAR(36), NULL) AS tid, N'' AS nm, 0 AS usable;
+ELSE BEGIN
+    DECLARE @now DATETIME2 = SYSUTCDATETIME();
+    $(Get-PimAccessGrantOffSql)
+    SELECT LOWER(CONVERT(NVARCHAR(36), PrincipalObjectId)) AS id, LOWER(CONVERT(NVARCHAR(36), PrincipalTenantId)) AS tid, DisplayName AS nm,
+           CASE WHEN PrincipalObjectId IN (SELECT id FROM @off) THEN 0 ELSE 1 END AS usable
+      FROM pim.AccessGrant WHERE Scope = N'manager' AND Role = N'SuperAdmin' AND ValidFrom <= @now AND (ValidTo IS NULL OR ValidTo > @now);
+END
+"@
+        $rows = @(& $Query $sql | Where-Object { $_ })
+        $o.absent = [bool](@($rows).Count -eq 1 -and -not "$($rows[0].id)".Trim())
+        if (-not $o.absent) { $o.all = @($rows | ForEach-Object { [pscustomobject]@{ id = "$($_.id)"; tenantId = "$($_.tid)"; name = "$($_.nm)"; usable = [bool][int]"$($_.usable)" } }) }
+        $o.ok = $true
+    } catch { $o.error = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    return $o
+}
+
+function Get-PimLastSuperAdminLoss {
+    <#
+      PURE. -Accounts (@( @{ key; id; upn } )) are to be switched off or deleted together: which of them may not, because nobody who
+      can sign in would be SuperAdmin of PIM Manager any more? key -> the reason. -Supers: Get-PimAccessGrantSuperAdmins' answer. Not readable = all of them.
+    #>
+    param([Parameter(Mandatory)][object]$Supers, [AllowNull()][AllowEmptyCollection()][object[]]$Accounts = @())
+    $out = @{}; $list = @($Accounts | Where-Object { $_ })
+    if (-not $list.Count) { return $out }
+    if (-not $Supers.ok) { foreach ($a in $list) { $out["$($a.key)"] = "who is SuperAdmin of PIM Manager could not be read ($($Supers.error)), so this account waits" }; return $out }
+    $is = { param($a, $s) ("$($a.id)".Trim() -and "$($a.id)".Trim() -ieq $s.id) -or ("$($a.upn)".Trim() -and "$($a.upn)".Trim() -ieq "$($s.name)".Trim()) }
+    $left = @($Supers.all | Where-Object { $s = $_; $s.usable -and -not @($list | Where-Object { & $is $_ $s }).Count })
+    if ($left.Count) { return $out }
+    foreach ($a in $list) {
+        if (@($Supers.all | Where-Object { & $is $a $_ }).Count) { $out["$($a.key)"] = 'this is the last SuperAdmin of PIM Manager who can sign in. Add another SuperAdmin first (Settings > Manager access & roles)' }
+    }
+    return $out
+}
+
 function Get-PimAccessGrantProcedureText {
     <#
       PURE. pim.usp_AccessGrantSet -- THE ONLY WRITER of pim.AccessGrant. One grant per call:
@@ -135,12 +212,14 @@ function Get-PimAccessGrantProcedureText {
                 set     add or change, whichever applies (the importers and the first-install seed)
       Every rule is checked HERE (the caller is never trusted): the role word, a GUID object id + tenant id, a GrantedBy and an
       Actor. THE LAST-SUPERADMIN GUARD: a remove / a lower role / an end date on the last active SuperAdmin of the scope is
-      refused (THROW 51102) -- the rows are locked (UPDLOCK, HOLDLOCK) so two removals at once cannot both pass. The audit row
+      refused (THROW 51102) -- the rows are locked (UPDLOCK, HOLDLOCK) so two removals at once cannot both pass. Counted are the
+      people who can sign in (Get-PimAccessGrantOffSql), not the rows; and an end date in the future is refused when nobody
+      else stays SuperAdmin after that day. The audit row
       (pim.AuditEvents: actor, action access.grant.<action>, target, before, after) is written in the SAME transaction: a
       change that is not audited does not happen. An unchanged 'set' / 'change' writes nothing and audits nothing.
       Result: one row { action (added | changed | removed | unchanged); beforeJson; afterJson; grantId }.
     #>
-    $m = Get-PimAccessGrantMarker
+    $m = Get-PimAccessGrantMarker; $offSql = Get-PimAccessGrantOffSql -When "@oldRole = N'SuperAdmin'"
     return @"
 CREATE OR ALTER PROCEDURE [pim].[usp_AccessGrantSet]
     @Action            NVARCHAR(10),
@@ -187,15 +266,26 @@ BEGIN
                          FROM pim.AccessGrant WHERE GrantId = @gid FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
     IF @Action = N'add' AND @gid IS NOT NULL BEGIN ROLLBACK TRANSACTION; THROW 51107, N'usp_AccessGrantSet: this person already has a grant (use change).', 1; END
     IF @Action IN (N'change', N'remove') AND @gid IS NULL BEGIN ROLLBACK TRANSACTION; THROW 51108, N'usp_AccessGrantSet: this person has no grant.', 1; END
+    $offSql
     -- THE LAST-SUPERADMIN GUARD (never releasable): the last active SuperAdmin is never removed, lowered or ended.
     IF @gid IS NOT NULL AND @oldRole = N'SuperAdmin' AND (@oldTo IS NULL OR @oldTo > @now)
        AND (@Action = N'remove' OR ISNULL(@Role, N'') <> N'SuperAdmin' OR (@ValidTo IS NOT NULL AND @ValidTo <= @now))
        AND NOT EXISTS (SELECT 1 FROM pim.AccessGrant WITH (UPDLOCK, HOLDLOCK)
                         WHERE Scope = @Scope AND Role = N'SuperAdmin' AND GrantId <> @gid
-                          AND ValidFrom <= @now AND (ValidTo IS NULL OR ValidTo > @now))
+                          AND ValidFrom <= @now AND (ValidTo IS NULL OR ValidTo > @now)
+                          AND PrincipalObjectId NOT IN (SELECT id FROM @off))
     BEGIN
         ROLLBACK TRANSACTION;
-        THROW 51102, N'usp_AccessGrantSet: refused -- this is the last SuperAdmin. Add another SuperAdmin first.', 1;
+        THROW 51102, N'usp_AccessGrantSet: refused -- this is the last SuperAdmin who can sign in. Add another SuperAdmin first.', 1;
+    END
+    -- an end date takes the role away on that day: somebody else must still have it then
+    IF @oldRole = N'SuperAdmin' AND @Action <> N'remove' AND @ValidTo > @now AND (@oldTo IS NULL OR @ValidTo < @oldTo)
+       AND NOT EXISTS (SELECT GrantId FROM pim.AccessGrant WITH (UPDLOCK, HOLDLOCK)
+                        WHERE Scope = @Scope AND Role = N'SuperAdmin' AND GrantId <> @gid AND ValidFrom <= @now
+                          AND (ValidTo IS NULL OR ValidTo > @ValidTo) AND PrincipalObjectId NOT IN (SELECT id FROM @off))
+    BEGIN
+        ROLLBACK TRANSACTION;
+        THROW 51102, N'usp_AccessGrantSet: refused -- nobody else would be SuperAdmin after that day: this is the last SuperAdmin. Add another SuperAdmin first.', 1;
     END
     IF @Action = N'remove'
     BEGIN
@@ -1765,7 +1855,7 @@ function Invoke-PimAccessGrantMigration {
         }
         # 4. end (never delete) the copy's rows whose person left the old list -- after every add, so a swap never passes
         #    through "no SuperAdmin"
-        $ended = 0; $endFailed = 0
+        $ended = 0; $endFailed = 0; $emptyHeld = 0
         foreach ($k in @($curByKey.Keys)) {
             $row = $curByKey[$k]
             if ($planKeys.ContainsKey($k)) { continue }
@@ -1773,6 +1863,8 @@ function Invoke-PimAccessGrantMigration {
             if (Test-PimAccessGrantRowEnded -Row $row -NowUtc $NowUtc) { continue }
             $nm = "$(Get-PimAccessGrantField $row 'DisplayName')".Trim().ToLowerInvariant()
             if (($nm -and $heldNames.Contains($nm)) -or (& $envHeld $row)) { $held++; $heldKeys[$k] = $true; continue }
+            # EVERY-RIGHT-GOES-1: an old list without anybody in it is not an order to take everybody out (somebody from the settings is not in that list)
+            if (@($ma).Count -lt 1 -and "$(Get-PimAccessGrantField $row 'Reason')" -notmatch 'from env(SuperAdmins|Admins|Delegated)$') { $emptyHeld++; $heldKeys[$k] = $true; continue }
             $eg = @{ objectId = "$(Get-PimAccessGrantField $row 'PrincipalObjectId')".ToLowerInvariant(); tenantId = "$(Get-PimAccessGrantField $row 'PrincipalTenantId')".ToLowerInvariant()
                      role = "$(Get-PimAccessGrantField $row 'Role')"; displayName = "$(Get-PimAccessGrantField $row 'DisplayName')"; validTo = $NowUtc; source = 'ended' }
             if (-not $EndGrant) { $endFailed++; & $say "Manager access: one grant ($($eg.objectId), $($eg.role)) is no longer in the old list but was NOT ended (no end writer in this run)"; continue }
@@ -1780,6 +1872,7 @@ function Invoke-PimAccessGrantMigration {
             if ($r -and $r.ok) { if ("$($r.action)" -in @('changed', 'removed')) { $ended++ } }
             else { $endFailed++; & $say "Manager access: one grant ($($eg.objectId), $($eg.role)) is no longer in the old list but was NOT ended: $(if ($r) { $r.error } else { 'no answer' })" }
         }
+        if ($emptyHeld) { & $say "Manager access: WARNING the old access list is empty although $emptyHeld person(s) came from it -- nobody was ended because of it; a SuperAdmin takes somebody out in Settings > Manager access & roles" }
         if ($held) { & $say "Manager access: $held grant(s) held as they are this run (the directory lookup failed, or the Manager's admin names could not be read) -- the next run checks them again" }
         if ($kept) { & $say "Manager access: $kept grant(s) were not written by the copy and are left as they are" }
         if ($notAdded -or $notRaised) { & $say "Manager access: the access table decides who may use PIM Manager now -- $notAdded person(s) in the old list but not (or no longer) in the table were NOT added and $notRaised higher role(s) were NOT given from the old list; a SuperAdmin grants access in Settings > Manager access & roles" }

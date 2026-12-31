@@ -1,27 +1,30 @@
-﻿# PIM Manager 3.1.120 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, ../../engine/_shared/pim-invardiaretry.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1, pim-standardnames.ps1, _pimsigninfinish.ps1)
+﻿# PIM Manager 3.1.122 -- Start-PimManagerInstall.ps1, standalone (built by tools/setup/Build-PimSupportScripts.ps1; helpers inlined: _pimscriptdoc.ps1, _piminstallpropackage.ps1, ../../engine/_shared/invardiaupdate.verify.ps1, ../../engine/_shared/pim-checkedrelease.ps1, ../../engine/_shared/pim-invardiaretry.ps1, _pimloopbackanswer.ps1, ../../engine/_shared/pim-installnames.ps1, pim-standardnames.ps1, _pimsigninfinish.ps1)
 
 # BUILD-NO-OPTIONAL-LOADS
 
 <#
 .SYNOPSIS
   Install PIM Manager with one command: download the public PIM Manager release into a new folder, check the download, and run its guided installer (Install-PimManager) with the parameters you give.
-  Two short lines: line 1 downloads this file from the public release, line 2 runs the install with your values.
+  Two short lines: line 1 downloads this file from Invardia, line 2 runs the install with your values.
 
 .DESCRIPTION
-  The ONE file a person downloads to install PIM Manager. It is a file of the public PIM Manager release on GitHub:
-  line 1 downloads it, line 2 runs it with your values (see the examples). It:
+  The ONE file a person downloads to install PIM Manager. Invardia gives it out, the same file as in the
+  public PIM Manager release on GitHub: line 1 downloads it, line 2 runs it with your values (see the examples). It:
     1. checks that this file is the one published with its release -- a difference stops here, nothing is installed;
-    2. reads the public release from GitHub (the latest, or -Version), and downloads its zip into a NEW, empty folder in
-       the temp folder;
-    3. checks the download against the release -- a difference stops here, the folder is removed and nothing is installed;
+    2. asks Invardia which version is released now, and downloads that release from GitHub into a NEW, empty folder in the
+       temp folder. No version released, or no answer from Invardia: it says so and installs nothing. An older version cannot
+       be installed;
+    3. checks that the download is the file Invardia signed -- a difference stops here, the folder is removed and nothing is
+       installed;
     4. unpacks it and runs tools/setup/Install-PimManager.ps1 FROM that folder with exactly the parameters you gave (the
        same parameters as Install-PimManager; its help has the details), and ends with its exit code;
-    5. prints where the files are. -Resume uses that folder again (no new download) only when it holds the SAME edition
-       and the same version this copy installs now; the folder is remembered per tenant and subscription in the temp
-       folder. When it is gone (a new Cloud Shell session), or holds another edition or version, -Resume says so in one
-       line and downloads the release again -- the installation's own progress is kept in its state folder, so it still
+    5. prints where the files are. -Resume uses that folder again (no new download) only when it holds the SAME edition,
+       the same version this copy installs now and, file by file, what Invardia signed for it (the download is kept beside it); the folder is remembered per tenant and
+       subscription in the temp folder. When it is gone (a new Cloud Shell session), or holds another edition or version,
+       -Resume says so in one line and downloads the release again -- the installation's own progress is kept in its state folder, so it still
        continues where it stopped.
-  -ReleasePath <folder> runs the installer from a release you already have (nothing is downloaded).
+  -ReleasePath is no longer used: nothing is installed from a folder that was not checked in the same run. It says so and shows
+  the two lines that install PIM Manager.
   The copy Invardia gives Pro and trial customers does steps 2-3 with Invardia instead of GitHub: you sign in in the browser
   (an administrator of -TenantId), it asks Invardia for the PIM Manager Pro package of your update ring for that tenant, checks
   that Invardia sealed it (its signed manifest) and the download's size and SHA-256 against it, and then runs the installer from it the same
@@ -29,8 +32,8 @@
 
   Browser sign-in (your own administrator account): no Azure CLI, no PowerShell modules, no secret, no certificate, no
   key and no licence in the command. PowerShell 7 (Azure Cloud Shell, or PowerShell 7 on Windows, macOS or Linux). Only
-  -TenantId and -SubscriptionId are needed. The edition comes with the file, never with a parameter: the copy of the
-  public GitHub release installs PIM Manager Community (free); the copy Invardia gives Pro and trial customers installs
+  -TenantId and -SubscriptionId are needed. The edition comes with the file, never with a parameter: the
+  Community copy installs PIM Manager Community (free); the copy Invardia gives Pro and trial customers installs
   PIM Manager Pro, without a licence -- the installation asks Invardia for its licence by itself right after the
   install. A new install follows update ring 3 (broad) unless -UpdateRing 2 is given; running it again keeps the install's ring. The Invardia Support app is named by its id with
   -SupportAppId, never found by name: it then gets 'troubleshoot' access unless -SupportAccess names another level;
@@ -44,28 +47,28 @@
   Install-PimManager's help has the details.
 
   Exit codes: those of Install-PimManager (0 done, 1 a step failed -- fix it and -Resume, 2 a check failed -- nothing was
-  changed, 3 bad answers -- nothing was changed); 3 also when the release cannot be read or a check of the download fails.
+  changed, 3 bad answers -- nothing was changed); 3 also when Invardia has no version to install, the release cannot be read or a check of the download fails.
 
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'
   The most common: PIM Manager Community in your own subscription, signed in in the browser, every other answer a default.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -WhatIf
   To see the plan first: the checks run, then every step the installation would take is printed, and nothing is changed.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Location westeurope -ResourceGroup rg-pim-manager -SuperAdmins 'admin1@contoso.com','admin2@contoso.com' -AlertRecipients 'pim-alerts@contoso.com'
   When you choose the region and the resource group yourself, and name the PIM Manager administrators and who gets the alerts.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -FirstSuperAdminUpn 'admin1@contoso.com' -ViaSupportApp
   Through the Invardia Support app, after Connect-InvardiaSupport for this tenant: the installation runs as that app, so name the customer's first PIM Manager administrator.
 .EXAMPLE
-  Invoke-WebRequest https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
+  Invoke-WebRequest https://invardia.com/support/pim/community/Start-PimManagerInstall.ps1 -OutFile Start-PimManagerInstall.ps1
   .\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>' -Resume
-  After a stop: run the same command with -Resume; the downloaded release is used again and finished steps are skipped.
+  After a stop: run the same command with -Resume; the downloaded release is checked and used again, and finished steps are skipped.
 
 .NOTES
   Requirements:
@@ -73,12 +76,13 @@
     Role: Owner on the target subscription (Azure); Privileged Role Administrator and Application Administrator
           (Microsoft Entra); Exchange Administrator only for the mail sender (optional).
     Hosts: github.com, api.github.com, objects.githubusercontent.com, release-assets.githubusercontent.com (the release);
+           invardia.com (the signature of the release);
            the Pro copy instead: login.microsoftonline.com (your browser sign-in) and invardia.com (the Pro package and the
            short-lived download link it names);
            then the installer's: login.microsoftonline.com, management.azure.com, graph.microsoft.com,
            *.database.windows.net (port 1433), *.azurecr.io, outlook.office365.com (mail sender)
 
-    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.120; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
+    PERMISSIONS AND CHANGES (from Start-PimManagerInstall.ps1 manifest, PIM Manager 3.1.122; full page: https://invardia.com/docs/pim/scripts/Start-PimManagerInstall/)
     The person running it needs:
       - Owner [azureRbac, the target subscription] -- The installer it runs (Install-PimManager) creates the resource group and its resources and assigns Azure roles to the identities it creates (Contributor + User Access Administrator is the equivalent); its check stops before anything is created without it.
       - Privileged Role Administrator [entraRole, tenant] -- For the installer: Microsoft Graph application permissions for PIM Manager's identities and the SQL admin group. Without it the installation continues and ends with the command for the right person.
@@ -115,7 +119,7 @@ param(
     [string]$VnetAddressPrefix = '',
     [Parameter(DontShow)][string]$SubnetAddressPrefix = '',   # old name of -AppsSubnetPrefix (one release)
     [Parameter(DontShow)][string]$Exposure = '',              # old name: -Exposure internal = -PrivateNetwork (one release)
-    # --- PRIVATE NETWORK (framework INSTALL-1 item 5): SI's names, passed through unchanged; public without -PrivateNetwork ---
+    # PRIVATE NETWORK: SI's names, passed through unchanged; public without -PrivateNetwork
     [switch]$PrivateNetwork,
     [string]$VnetId = '',
     [string]$VnetName = '',
@@ -127,24 +131,24 @@ param(
     [string]$HubVnetId = '',
     [switch]$LinkZonesToHub,
     [switch]$PeerToHub,
-    # framework installer rule 11d (2026-11-04): the return route behind a hub firewall (private only, both or neither)
+    # The return route behind a hub firewall (private only, both or neither)
     [string[]]$InternalRanges = @(),
     [string]$FirewallIp = '',
     [ValidateSet('', 'external', 'internal')][string]$WebAppAccess = '',
-    # INSTALL-1 ALIGN: not documented any more (the copy decides the edition, $script:PimInstallChannel below). Accepted for
-    # ONE release so the 3.0.17 command lines keep working; when given it wins. Drop it in the next release.
+    # Not documented any more (the copy decides the edition, $script:PimInstallChannel below). Accepted for ONE release so the
+    # 3.0.17 command lines keep working; when given it wins. Drop it in the next release.
     [ValidateSet('', 'Community', 'Trial', 'Pro')][string]$Edition = '',
-    # framework INSTALL-1 point 4: NO literal default -- not given = a new install gets ring 3, a re-run keeps its ring
+    # NO literal default -- not given = a new install gets ring 3, a re-run keeps its ring
     [ValidateSet('', '2', '3')][string]$UpdateRing = '',
     [string]$KeyVaultName = '',
     [switch]$EngineAzureRootUserAccessAdmin,
-    # WEBAPP-ONDEMAND-1 point 2: run the PIM Manager website 24x7 (one replica always). Not given = on demand (the default):
+    # Run the PIM Manager website 24x7 (one replica always). Not given = on demand (the default):
     # the first page after a quiet period takes a few seconds. Changeable later in PIM Manager > Settings > Features & edition.
     [switch]$WebAppAlwaysOn,
     [string]$InstallId = '',
     [string]$SupportAppId = '',
     [ValidateSet('', 'troubleshoot', 'setup', 'asbuilt')][string]$SupportAccess = '',
-    # FIRST-SUPERADMIN-1: the customer's named administrator for an Invardia Support-app install (a lookup key; passed through)
+    # The customer's named administrator for an Invardia Support-app install (a lookup key; passed through)
     [string]$FirstSuperAdminUpn = '',
     [scriptblock]$Reporter,
     [string]$StatePath = '',
@@ -157,9 +161,9 @@ param(
     [switch]$ConnectToInvardia,
     [switch]$NoConnectToInvardia,
     # --- this launcher's own ---
-    # the release to install (e.g. 3.0.5); default: the latest public release
+    # the release to install (e.g. 3.0.5): only the version Invardia has released now; default: that version
     [string]$Version = '',
-    # a folder that already holds the unpacked release: nothing is downloaded
+    # No longer used. Nothing is installed from a folder that this run did not check against Invardia's signature
     [string]$ReleasePath = '',
     # only the last step, on an installation that is already there: complete the sign-in app (nothing is installed)
     [switch]$SignInOnly,
@@ -171,27 +175,23 @@ param(
     # --- the Pro copy's seams (PRO-PACKAGE-FROM-INVARDIA): the sign-in { param($TenantId) } and Invardia's answer { param($Url, $Token) }
     [scriptblock]$GetInstallToken,
     [scriptblock]$InvardiaHttp,
-    # INSTALL-1 point 4 seam: the ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
+    # The ARM read of the install's updater ring { param($Url, $Token) } -> @{ status; body; error }
     [scriptblock]$ArmHttp,
-    # UPDATE-RETRY-AFTER-1 seam: the wait when Invardia is busy { param($Seconds) }
+    # The wait when Invardia is busy { param($Seconds) }
     [scriptblock]$InvardiaSleep,
     # the last step seam: { param($Tree) } -> @{ ok; changed; reason }. A stubbed installer installed nothing: then there is nothing to finish
     [scriptblock]$FinishSignIn
 )
 #Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
-# INSTALL-1 ALIGN (owner 2026-11-02: "trial and pro are th same functionality. license is different in time (backend)"):
 # the ONE line that differs between the two copies. The repository and the GitHub release say 'community'; the copy built
 # for Invardia (Build-PimSupportScripts) says 'pro'. Trial and Pro are the same install -- Invardia decides by the licence.
 $script:PimInstallChannel = 'community'   # INSTALL-CHANNEL: 'community' (the GitHub release copy) | 'pro' (the copy handed to Invardia)
 # ===== BEGIN inlined helper: _PimScriptDoc.ps1 =====
 <#
 .SYNOPSIS
-    Framework 12.7 SCRIPT-DOC-1 + 12.10 item 11 -- the ONE place that knows where a PIM script's documentation page,
-    download and checksum list live, the command form every surface shows (line 1 download, line 2+ run -- owner
-    2026-10-11), and the run
-    frame every script a person runs uses (the first line "<Script> version <x.y.z> - documentation: <page>",
-    PIM 100.52, and a local transcript).
+    The ONE place that knows where a PIM script's documentation page, download and checksum list live, the command form every
+    surface shows, and the run frame every script a person runs uses.
 
 .DESCRIPTION
     PURE except Start-PimScriptRun / Stop-PimScriptRun (they print and start / stop a transcript in the temp folder).
@@ -206,26 +206,25 @@ $script:PimInstallChannel = 'community'   # INSTALL-CHANNEL: 'community' (the Gi
     -WhatIf run case under tests\script-docs\.
 #>
 
-# --- the constants (Invardia confirmed 2026-10-09: page = <base><Script>/ with a trailing slash; index = <base>) -------
+# The constants
 $script:PimScriptDocBaseUrl     = 'https://invardia.com/docs/pim/scripts/'
 $script:PimSupportScriptBaseUrl = 'https://invardia.com/support/pim/'
-# ONE-LINE-INSTALL (owner 2026-11-02): the installer launcher is a file of the public release (a release asset)
-$script:PimInstallReleaseDownloadBase = 'https://github.com/KnudsenMorten/PIM4EntraPS/releases/latest/download/'
+# Both editions show Invardia's address for the installer launcher: Community this folder, Pro the support base above. The
+# file of the public GitHub release stays for older printed lines and is shown nowhere
+$script:PimInstallCommunityBaseUrl = 'https://invardia.com/support/pim/community/'
 $script:PimSupportScriptSumsUrl = 'https://invardia.com/support/pim/SHA256SUMS.txt'
 
-# --- the version the banner names (PIM 100.52, owner 2026-10-10: "do you provide the version in all scripts, so i
-# can troubleshoot better"). Build-PimSupportScripts.ps1 rewrites the NEXT line in a standalone file to the version it was
-# built from (the marker comment is what it looks for); in the repository it stays empty and Get-PimScriptVersion reads
-# the solution's VERSION file next to this helper (tools\setup\..\..\VERSION).
-$script:PimScriptDocVersion = '3.1.120'   # BUILD-VERSION stamped by Build-PimSupportScripts
+# The version the banner names. Build-PimSupportScripts.ps1 rewrites the NEXT line in a standalone file to the version it was
+# built from (the marker comment is what it looks for); in the repository it stays empty and Get-PimScriptVersion reads the
+# solution's VERSION file next to this helper (tools\setup\..\..\VERSION).
+$script:PimScriptDocVersion = '3.1.122'   # BUILD-VERSION stamped by Build-PimSupportScripts
 $script:PimScriptDocHelperDir = "$PSScriptRoot"
 
-# --- HYBRID-WORKER-1 (owner 2026-11-29; Invardia decision B): the SHARED hybrid worker host scripts (tools\hybrid-worker-host)
-# are published at ONE product-neutral path with their OWN version (tools\hybrid-worker-host\VERSION). Their banner names
-# that version (Build-PimSupportScripts.ps1 stamps the NEXT line in a standalone copy; in the repository it stays empty and the
-# VERSION file is read), their page and download live under the hybrid-worker paths below. They are listed apart from PIM's
-# in-scope list: they are not PIM Manager scripts, and the PIM hand-over folder does not carry them (its 'hybrid-worker'
-# sub-folder does).
+# The SHARED hybrid worker host scripts (tools\hybrid-worker-host) are published at ONE product-neutral path with their OWN
+# version (tools\hybrid-worker-host\VERSION). Their banner names that version (Build-PimSupportScripts.ps1 stamps the NEXT
+# line in a standalone copy; in the repository it stays empty and the VERSION file is read), their page and download live
+# under the hybrid-worker paths below. They are listed apart from PIM's in-scope list: they are not PIM Manager scripts, and
+# the PIM hand-over folder does not carry them (its 'hybrid-worker' sub-folder does).
 $script:HybridWorkerHostScriptVersion = ''   # BUILD-HOST-VERSION
 $script:HybridWorkerHostDocBaseUrl     = 'https://invardia.com/docs/hybrid-worker/scripts/'
 $script:HybridWorkerHostSupportBaseUrl = 'https://invardia.com/support/hybrid-worker/'
@@ -234,7 +233,7 @@ $script:HybridWorkerHostDocScripts = @(
     @{ Path = 'hybrid-worker-host/New-HybridWorkerHost.ps1';        Standalone = $true; Product = 'hybrid-worker' }
     @{ Path = 'hybrid-worker-host/Set-HybridWorkerHostPeering.ps1'; Standalone = $true; Product = 'hybrid-worker' }
     @{ Path = 'hybrid-worker-host/Set-HybridWorkerHostEgress.ps1';  Standalone = $true; Product = 'hybrid-worker' }
-    @{ Path = 'hybrid-worker-host/Join-HybridWorkerHost.ps1';       Standalone = $true; Product = 'hybrid-worker' }   # HW-NAME-OU-1: the manual join
+    @{ Path = 'hybrid-worker-host/Join-HybridWorkerHost.ps1';       Standalone = $true; Product = 'hybrid-worker' }   # The manual join
 )
 
 # --- every script 12.7 covers: path relative to tools\ ; Standalone = published as one file by Build-PimSupportScripts --
@@ -257,15 +256,15 @@ $script:PimScriptDocScripts = @(
     @{ Path = 'setup/Import-PimSettings.ps1';                      Standalone = $false }
     @{ Path = 'setup/Set-PimManagerAccess.ps1';                    Standalone = $false }
     @{ Path = 'setup/Set-PimBreakGlassAccounts.ps1';               Standalone = $false }
-    @{ Path = 'setup/Set-PimEmergencyPassphrase.ps1';              Standalone = $true }    # SETTINGS-CLARITY 2026-11-10: the command Settings > Emergency access shows
+    @{ Path = 'setup/Set-PimEmergencyPassphrase.ps1';              Standalone = $true }    # The command Settings > Emergency access shows
     @{ Path = 'setup/Find-PimStrayTestObjects.ps1';                Standalone = $false }
-    @{ Path = 'setup/Move-PimIdentities.ps1';                      Standalone = $false }   # NAM-03 identity mover
+    @{ Path = 'setup/Move-PimIdentities.ps1';                      Standalone = $false }   # Identity mover
     @{ Path = 'setup/Rename-PimJobs.ps1';                          Standalone = $false }   # JOB-RENAME 3.0.68 job rename (create, prove, switch, disable)
-    @{ Path = 'setup/Move-PimSecretsToKeyVault.ps1';               Standalone = $false }   # SEC-10 mover: app / job secrets -> Key Vault references
+    @{ Path = 'setup/Move-PimSecretsToKeyVault.ps1';               Standalone = $false }   # App / job secrets -> Key Vault references
     @{ Path = 'setup/Set-PimLicense.ps1';                          Standalone = $true }
     @{ Path = 'pim-activator/Deploy-PimActivatorHybrid.ps1';       Standalone = $false }
     @{ Path = 'setup/Update-PimCommunity.ps1';                     Standalone = $false }
-    @{ Path = 'setup/Grant-PimSupportAccess.ps1';                  Standalone = $true }    # SITE-PARITY-1 row 12: the security pack tells the customer to run it (-Remove)
+    @{ Path = 'setup/Grant-PimSupportAccess.ps1';                  Standalone = $true }    # The security pack tells the customer to run it (-Remove)
     @{ Path = 'setup/Confirm-PimInstall.ps1';                      Standalone = $false }
     @{ Path = 'setup/Set-PimManagerCustomHost.ps1';                Standalone = $false }
     @{ Path = 'setup/Deploy-PimRfaBroker.ps1';                     Standalone = $false }
@@ -288,11 +287,11 @@ $script:PimScriptDocScripts = @(
     # self-contained on the machine they run on (a domain controller; the worker itself): published as one file each
     @{ Path = 'pim-hybrid-worker/Initialize-PimHybridWorkerAd.ps1'; Standalone = $true }
     @{ Path = 'pim-hybrid-worker/Install-PimHybridWorker.ps1';     Standalone = $true }
-    # INSTALL-SAMPLES (owner 2026-10-29): the one-file launcher of the installation (downloads the release, runs its installer)
+    # The one-file launcher of the installation (downloads the release, runs its installer)
     @{ Path = 'setup/Start-PimManagerInstall.ps1';                 Standalone = $true }
-    # V1-IMPORT-PUBLISHED (Invardia per 0.1 B, 2026-11-03): import a PIM version 1 data folder (check + preview by default)
+    # Import a PIM version 1 data folder (check + preview by default)
     @{ Path = 'setup/Import-PimV1Data.ps1';                        Standalone = $true }
-    # CUSTOMER-TRUST-LAYER-1 (owner 2026-12-09, name OK'd): the customer CA certificate, set up only with Invardia support
+    # The customer CA certificate, set up only with Invardia support
     @{ Path = 'setup/Set-PimCustomerTrustCa.ps1';                  Standalone = $true }
 )
 
@@ -304,7 +303,7 @@ function Get-PimScriptDocName {
 }
 
 function Test-HybridWorkerHostScript {
-    # PURE. HYBRID-WORKER-1: is this one of the shared hybrid worker host scripts (own page, download path and version)?
+    # PURE. Is this one of the shared hybrid worker host scripts (own page, download path and version)?
     param([Parameter(Mandatory)][string]$Script)
     $n = Get-PimScriptDocName -Script $Script
     return [bool](@($script:HybridWorkerHostDocScripts | Where-Object { (Get-PimScriptDocName -Script $_.Path) -ieq $n }).Count)
@@ -319,19 +318,18 @@ function Get-PimScriptDocUrl {
 }
 
 function Get-PimSupportScriptUrl {
-    # PURE. The published standalone copy: <support base><Script>.ps1 -- except the installer launcher, which is a file of
-    # the public GitHub release itself (ONE-LINE-INSTALL, owner 2026-11-02: line 1 downloads it from the release, never
-    # from invardia.com), under a stable name so .../releases/latest/download/<name> always answers.
+    # PURE. The published standalone copy: <support base><Script>.ps1 -- except the installer launcher, whose Community
+    # copy has its own folder there (Pro: Get-PimInstallCommandLines).
     param([Parameter(Mandatory)][string]$Script)
     $name = Get-PimScriptDocName -Script $Script
-    if ($name -eq 'Start-PimManagerInstall') { return "$script:PimInstallReleaseDownloadBase$name.ps1" }
-    if (Test-HybridWorkerHostScript -Script $name) { return ($script:HybridWorkerHostSupportBaseUrl + $name + '.ps1') }   # HYBRID-WORKER-1: one shared path
+    if ($name -eq 'Start-PimManagerInstall') { return "$script:PimInstallCommunityBaseUrl$name.ps1" }
+    if (Test-HybridWorkerHostScript -Script $name) { return ($script:HybridWorkerHostSupportBaseUrl + $name + '.ps1') }   # One shared path
     return ($script:PimSupportScriptBaseUrl + $name + '.ps1')
 }
 
 function Get-PimSupportScriptCommand {
     <#
-      PURE. The lines every surface shows for a published script (owner 2026-10-11, framework 12.10 item 11):
+      PURE. The lines every surface shows for a published script:
         Invoke-WebRequest <url> -OutFile <Script>.ps1        line 1: download the file from Invardia
         <-Run lines>                                          line 2 (and more if a flow needs them): the cmdlet(s)
       Never a checksum / comment line in the shown block, never pipe-to-execute: the documentation page is the link
@@ -344,8 +342,6 @@ function Get-PimSupportScriptCommand {
     $name = Get-PimScriptDocName -Script $Script
     $file = "$name.ps1"
     $lines = New-Object System.Collections.Generic.List[string]
-    # Owner 2026-10-11: TWO lines only -- line 1 downloads the file, line 2 runs it (the doc page is linked next to the
-    # command on every surface; SHA256SUMS.txt stays published for whoever wants to verify).
     $lines.Add("Invoke-WebRequest $(Get-PimSupportScriptUrl -Script $name) -OutFile $file")
     $runs = @(@($Run) | Where-Object { "$_".Trim() })
     if (-not $runs.Count) { $runs = @(".\$file") }
@@ -353,23 +349,30 @@ function Get-PimSupportScriptCommand {
     return $lines.ToArray()
 }
 
+function Get-PimInstallCommandLines {
+    # PURE. The two lines that install PIM Manager, for the edition: both from Invardia, each edition its own copy.
+    param([string]$Edition = 'Community')
+    $lines = @(Get-PimSupportScriptCommand -Script 'Start-PimManagerInstall' -Run ".\Start-PimManagerInstall.ps1 -TenantId '<tenant id>' -SubscriptionId '<subscription id>'")
+    if ("$Edition" -eq 'Pro') { $lines[0] = $lines[0].Replace($script:PimInstallCommunityBaseUrl, $script:PimSupportScriptBaseUrl) }
+    return $lines
+}
+
 function Get-PimSupportScriptDocLine {
-    # PURE. PIM 100.77 (owner 2026-10-11, "Yes, outside block"): the ONE plain line that goes UNDER a command block
-    # in PLAIN TEXT (an install event / install mail, "Send to customer", a console fix, a report), where no link can sit
-    # next to the block the way the Manager page shows it: "What does this script do: <the script's doc page>".
+    # PURE. The ONE plain line that goes UNDER a command block in PLAIN TEXT (an install event / install mail, "Send to customer",
+    # a console fix, a report), where no link can sit next to the block the way the Manager page shows it: "What does this script
+    # do: <the script's doc page>".
     param([Parameter(Mandatory)][string]$Script)
     return ('What does this script do: ' + (Get-PimScriptDocUrl -Script $Script))
 }
 
 function Add-PimSupportScriptDocLines {
     <#
-      PURE. PIM 100.77. Plain text that carries one or more published-script command blocks (the lines
-      Get-PimSupportScriptCommand returns: "Invoke-WebRequest <support base><Script>.ps1 -OutFile <Script>.ps1", then the
-      ".\<Script>.ps1 ..." run line(s)) -> the same text with Get-PimSupportScriptDocLine inserted directly UNDER each
-      block's last run line, at the block's indentation. The block itself is never changed (it stays exactly its download
-      line + run line(s), framework 12.10 item 11): the doc line is a separate line outside it. Idempotent (a block already
-      followed by its doc line is left alone); text without a block comes back unchanged; the newline style is kept.
-      Use it ONLY where text leaves the page as plain text -- the Manager page shows the link next to the block instead.
+      PURE. Plain text that carries one or more published-script command blocks (the lines Get-PimSupportScriptCommand
+      returns: "Invoke-WebRequest <support base><Script>.ps1 -OutFile <Script>.ps1", then the ".\<Script>.ps1 ..." run
+      line(s)) -> the same text with Get-PimSupportScriptDocLine inserted directly UNDER each block's last run line, at the
+      block's indentation. Idempotent (a block already followed by its doc line is left alone); text without a block comes
+      back unchanged; the newline style is kept. Use it ONLY where text leaves the page as plain text -- the Manager page
+      shows the link next to the block instead.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     $t = "$Text"
@@ -396,8 +399,8 @@ function Add-PimSupportScriptDocLines {
 function Get-PimScriptVersion {
     # The PIM version this script is: the build stamp in a standalone file, else the solution's VERSION file (resolved
     # from this helper's folder), else 'unknown' (a copied helper with nothing around it -- never a failure).
-    # HYBRID-WORKER-1: -Script naming a shared hybrid worker host script answers the HOST's own version instead -- its build
-    # stamp (BUILD-HOST-VERSION), else tools\hybrid-worker-host\VERSION next to this helper's folder, else 'unknown'.
+    # -Script naming a shared hybrid worker host script answers the HOST's own version instead -- its build stamp
+    # (BUILD-HOST-VERSION), else tools\hybrid-worker-host\VERSION next to this helper's folder, else 'unknown'.
     param([string]$Stamp = "$($script:PimScriptDocVersion)", [string]$HelperDir = "$($script:PimScriptDocHelperDir)", [string]$Script = '',
           [string]$HostStamp = "$($script:HybridWorkerHostScriptVersion)")
     if ("$Script".Trim() -and (Test-HybridWorkerHostScript -Script $Script)) {
@@ -432,14 +435,12 @@ function Get-PimScriptBannerText {
 
 function Write-PimScriptBanner {
     <#
-      PIM 100.52: the FIRST line every script a person runs prints -- its own name, version and documentation
-      page -- so a transcript a customer sends shows exactly what ran. Called by Start-PimScriptRun (every in-scope script
-      calls that first thing after loading its helpers), so it is written once, here.
-      Write-Host = the host / Information stream: Start-Transcript records it, the pipeline (JSON, -PassThru) never sees
-      it, -WhatIf does not change it.
-      Printed by the OUTERMOST script only: a script called by another in the same process (the owner flag is set until
-      the outer one's Stop-PimScriptRun) or in a child process it started (PIM_SCRIPT_BANNER_PID names a live parent)
-      prints nothing. Returns $true when it printed.
+      The FIRST line every script a person runs prints -- its own name, version and documentation page -- so a transcript a
+      customer sends shows exactly what ran. Called by Start-PimScriptRun (every in-scope script calls that first thing after
+      loading its helpers), so it is written once, here. Write-Host = the host / Information stream: Start-Transcript records
+      it, the pipeline (JSON, -PassThru) never sees it, -WhatIf does not change it. Printed by the OUTERMOST script only: a
+      script called by another in the same process (the owner flag is set until the outer one's Stop-PimScriptRun) or in a
+      child process it started (PIM_SCRIPT_BANNER_PID names a live parent) prints nothing. Returns $true when it printed.
     #>
     param([Parameter(Mandatory)][string]$Script)
     $name = Get-PimScriptDocName -Script $Script
@@ -456,9 +457,7 @@ function Write-PimScriptBanner {
 
 function Start-PimScriptRun {
     <#
-      12.7 + 12.10 item 11: call it right after the param block / helper loading, BEFORE anything else prints.
-      Starts a transcript in <temp>\pim-manager-logs\<Script>-<utc>.log (nothing else on disk; the temp folder is the
-      one place -WhatIf may write) and prints, as the first line, the banner (Write-PimScriptBanner, PIM 100.52:
+      Call it right after the param block / helper loading, BEFORE anything else prints.
       "<Script> version <x.y.z> - documentation: <doc page>"; the outermost script only), then "Log: <path>".
       Nested runs (one in-scope script calling another in the same process) keep the outer transcript.
       Returns the log path ('' when the transcript could not start -- the run goes on, with a warning).
@@ -479,7 +478,7 @@ function Start-PimScriptRun {
             $global:PimScriptRunOwner = $name
         } catch { $path = '' }
     }
-    $null = Write-PimScriptBanner -Script $name   # 100.52: "<Script> version <x.y.z> - documentation: <page>" (outermost only)
+    $null = Write-PimScriptBanner -Script $name   # "<Script> version <x.y.z> - documentation: <page>" (outermost only)
     if ($path) { Write-Host "Log: $path" } elseif ("$env:PIM_SCRIPT_NO_TRANSCRIPT" -ne '1') { Write-Warning 'No transcript could be started for this run.' }
     return $path
 }
@@ -489,7 +488,7 @@ function Stop-PimScriptRun {
     param([Parameter(Mandatory)][string]$Script)
     $name = Get-PimScriptDocName -Script $Script
     if ("$($global:PimScriptBannerOwner)" -eq $name) {
-        # 100.52: the outermost script is done -- the next script run in this session prints its banner again
+        # The outermost script is done -- the next script run in this session prints its banner again
         $global:PimScriptBannerOwner = $null
         if ("$env:PIM_SCRIPT_BANNER_PID" -eq "$PID") { $env:PIM_SCRIPT_BANNER_PID = $null }
     }
@@ -505,13 +504,11 @@ function Stop-PimScriptRun {
 # ===== BEGIN inlined helper: _PimInstallProPackage.ps1 =====
 <#
 .SYNOPSIS
-    PRO-PACKAGE-FROM-INVARDIA (2026-11-03; framework INSTALL-1 "github should be for community only" / "pro installs from
-    invardia"): the Pro copy of
-    Start-PimManagerInstall.ps1 takes the PIM Manager package from Invardia, never from GitHub.
+    The Pro copy of Start-PimManagerInstall.ps1 takes the PIM Manager package from Invardia, never from GitHub.
 
 .DESCRIPTION
     Loaded by Start-PimManagerInstall.ps1 (inlined into both published copies by Build-PimSupportScripts; only the Pro copy --
-    $script:PimInstallChannel = 'pro' -- calls it, the Community copy keeps its GitHub path exactly as it was).
+    $script:PimInstallChannel = 'pro' -- calls it; the Community copy takes its file from GitHub and Invardia's signature from Get-PimInstallCommunityChoice).
 
       1. SIGN-IN   the person's own browser sign-in (auth code + PKCE on the localhost loopback, the Azure CLI first-party
                    public client id over REST -- the same client PIM-Rest uses, so no module, no az, never device code), for
@@ -534,17 +531,14 @@ function Stop-PimScriptRun {
 <#
 .SYNOPSIS
   The product-NEUTRAL half of an Invardia update client: verify a signed update manifest and the archive it names.
-  Framework contract UPDATE-1 (one signer for every product); Invardia docs/DESIGN.md §10 (the manifest + the pull).
 
 .DESCRIPTION
-  SOURCE: the Invardia repo, framework/templates/update-verify/ (VERSION, SHA256SUMS.txt) -- the single source since
-  2026-12-12 (Invardia, products agreed). A change is made HERE first, then copied byte for byte by every product.
-  Copied BYTE-IDENTICAL into every product that takes updates from Invardia (PIM, SecurityInsight, EPS: engine/_shared/)
-  and pinned there by a whole-file drift test. So: NO product names, settings, environment variables or layouts in this
-  file -- the product is always PASSED IN (-Product). A product never edits its copy.
+  A change is made HERE first, then copied byte for byte by every product. Copied BYTE-IDENTICAL into every product that
+  takes updates from Invardia (PIM, SecurityInsight, EPS: engine/_shared/) and pinned there by a whole-file drift test. So:
+  NO product names, settings, environment variables or layouts in this file -- the product is always PASSED IN (-Product). A
+  product never edits its copy.
   1.0.0  the file as PIM wrote it (the platform 7a0109ae0), moved here unchanged.
-  1.0.1  a signed manifest that carries a top-level 'schema' field is REFUSED as a code manifest (framework
-         VENDOR-ONLY-PART-1: a vendor-part manifest, signed with the same key, can never pass as a code manifest).
+  1.0.1  a signed manifest that carries a top-level 'schema' field is REFUSED as a code manifest.
   1.0.2  the signed bytes must be one JSON object (an array, number or string is refused); #Requires -Version 5.1.
 
   * the trusted update-signing public keys, EMBEDDED (a key fetched at run time is never trusted);
@@ -558,11 +552,9 @@ function Stop-PimScriptRun {
 #>
 
 $script:InvardiaUpdateDefaultBase = 'https://invardia.com'
-# The trusted update-signing public keys (RSA, JWK n/e base64url), Invardia's list at GET /api/updates/keys, EMBEDDED.
-# Add a key here -- never remove the old one in the same release.
-# CN=Invardia-Updates (RSA 4096, valid to 2036-10-04, cert SHA-1 DDFF1C84930C290ECF234FB4C3F3C1D5B3F532F2), delivered by
-# the Invardia session 2026-10-04 and checked here against Invardia's committed public certificate (modulus identical).
-# Then verified against the LIVE GET https://invardia.com/api/updates/keys (same keyId, n and e).
+# The trusted update-signing public keys (RSA, JWK n/e base64url), Invardia's list at GET /api/updates/keys, EMBEDDED. Add a
+# key here -- never remove the old one in the same release. Then verified against the LIVE GET
+# https://invardia.com/api/updates/keys (same keyId, n and e).
 $script:InvardiaUpdateTrustedKeys = @(
     @{ keyId = 'https://kv-invardia-gml64wkoe7np.vault.azure.net/keys/invardia-updates'; e = 'AQAB'
        n = 'tLDrlMq1et3H3vIomcjokhFXfkkyaYVT2F-BByLGk8Pa7lrN7xd-53AbJ3keqv0ZZSQG_V0rKFxbt5b0m7YTNKbBUXvsgLLFQQbouDu-Am-8blzNBjIyDKoQKYKYaYfCbL3Tjdil7RD5pFNV6Qt3wW54jzhPEmyArr2xRjVUOg2WYQe9CpD_pd6-ww9dFlGQwtT_VJvLs0xcXsJkitfxe5tJ7PV8BUKoDpXJQNl6j2M6iqILxAujBxFB3_fGHEfooDJGWu1jkqp2mW2yXots_3ZtKUlnAmwANQNAsVWAxLq-8bLy6b3VTIvMMWw9JyZubBhU8OriW3OBKK6O2k5CV_-O5b0zf_TaQSr64Mq2VPtKkzY1weiFRlwDzEfq-aiLzr-HWx1tB43QEISNoBkrdhC-G9wjCQRgWSoINWbnL--2HOnwdivT9GRaJ38Mng9gqPdrPFfrv6t2ZIn6g5X9GOz_ua1Fi0WyfRJ1ICzzQgiivB0bBdlUtxfV89b0TXwIT9JynV7VYS9uv5H56IXpcuDaWzIueq6bVlWqk6p-cEMviDKMdaME3JW_Q-qNBCF1Q-cCAGl269KtFWQt2aLU2f50JkwW8h5slY1I05PXbJaX26n-Zu9pdrq-us3la8D1v_V9ehsR2s6Xj4cKZRZAURd5ut42R8h7EIe7K17KeZE' }
@@ -622,9 +614,8 @@ function Test-InvardiaManifest {
         ok=$false            refused (signature, shape, product, kind, replay) -- nothing moves
         ok=$true, hold=$true  verified, but the release asks for a manual step or a newer starting version -- nothing moves
     #>
-    # -Ring (framework UPDATE-1.7, 2026-10-06: the solution decides the ring, Invardia relays): the ring this environment
-    # asked for (0-3; every product caller passes the installation's own ring). A manifest for another ring, or one that names
-    # no ring, is refused. -1 = the caller names no ring.
+    # -Ring: the ring this environment asked for (0-3; every product caller passes the installation's own ring). A manifest for
+    # another ring, or one that names no ring, is refused. -1 = the caller names no ring.
     param([Parameter(Mandatory)][object]$Response, [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys,
           [string]$Kind = 'code', [int]$AppliedSequence = 0, [string]$RunningVersion = '', [Parameter(Mandatory)][string]$Product, [int]$Ring = -1)
     $no = { param($why) @{ ok = $false; hold = $false; reason = $why; version = ''; sequence = 0; sha256 = ''; size = 0; downloadUrl = ''; manifest = $null } }
@@ -639,8 +630,8 @@ function Test-InvardiaManifest {
     # string is refused.
     $mText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
     if (-not $mText.TrimStart().StartsWith('{') -or $m -isnot [System.Management.Automation.PSCustomObject]) { return (& $no 'the signed manifest is not a JSON object') }
-    # 1.0.1 (framework VENDOR-ONLY-PART-1): a code manifest never names a schema; one that does (a vendor-part manifest,
-    # signed with the same key) is refused here, whatever its other fields say.
+    # A code manifest never names a schema; one that does (a vendor-part manifest, signed with the same key) is refused here,
+    # whatever its other fields say.
     if ($m.PSObject.Properties['schema']) { return (& $no "the signed manifest carries a 'schema' field ('$($m.schema)') -- it is not a $Kind manifest") }
     if ("$($m.product)" -cne $Product) { return (& $no "the manifest is for '$($m.product)', not $Product") }
     if ("$($m.kind)" -cne $Kind) { return (& $no "the manifest is kind '$($m.kind)', not $Kind") }
@@ -652,8 +643,8 @@ function Test-InvardiaManifest {
     $sha = "$($m.sha256)".Trim().ToLowerInvariant(); if ($sha -notmatch '^[0-9a-f]{64}$') { return (& $no 'the manifest carries no SHA-256') }
     $seq = 0; if (-not [int]::TryParse("$($m.sequence)", [ref]$seq) -or $seq -lt 1) { return (& $no 'the manifest carries no sequence') }
     if ($seq -lt $AppliedSequence) { return (& $no "REPLAY refused: sequence $seq is lower than the $AppliedSequence already applied here") }
-    # F4 (framework UPDATE-1.5, 2026-10-05): the SIGNED size is required -- a manifest without it (or with 0) is refused,
-    # so the archive check below always compares the length, never only the hash.
+    # The SIGNED size is required -- a manifest without it (or with 0) is refused, so the archive check below always compares the
+    # length, never only the hash.
     $size = [int64]0; if (-not [int64]::TryParse("$($m.size)", [ref]$size) -or $size -lt 1) { return (& $no 'the manifest carries no archive size') }
     $url = "$(& $g $Response 'downloadUrl')".Trim()
     if ($url -notmatch '^https://') { return (& $no 'the download link is not https') }
@@ -684,8 +675,8 @@ function Get-InvardiaPullReason {
 
 function Invoke-InvardiaManifestPull {
     <# The pull. -Http { param($Method, $Url, $Body, $Headers) } -> @{ status; body; error } (the product's own HTTP helper). #>
-    # -Ring (UPDATE-1.7): the environment's OWN ring (0-3), set in the product; Invardia answers with what the product
-    # published for that ring (204 when nothing). Required -- Invardia answers 422 without it.
+    # -Ring: the environment's OWN ring (0-3), set in the product; Invardia answers with what the product published for that ring
+    # (204 when nothing). Required -- Invardia answers 422 without it.
     # -InstallId (Invardia S16): the install's own LASTING id, kept by the product. Sent as X-Invardia-Install-Id only when it
     # is a GUID (lower-cased); '' = no header. Never made up here -- a wrong id would lock the install key.
     param([Parameter(Mandatory)][string]$Product, [Parameter(Mandatory)][scriptblock]$Http, [string]$BaseUrl = '', [Parameter(Mandatory)][string]$InstallKey, [Parameter(Mandatory)][string]$LicenceText, [string]$Kind = 'code',
@@ -727,24 +718,152 @@ function Test-InvardiaArchiveFile {
 }
 
 # ===== END inlined helper: ../../engine/_shared/InvardiaUpdate.verify.ps1 =====
+# ===== BEGIN inlined helper: ../../engine/_shared/PIM-CheckedRelease.ps1 =====
+<#
+.SYNOPSIS
+    Is this folder, file by file, a release that Invardia signed?
+
+.DESCRIPTION
+    Who downloads a release (Start-PimManagerInstall.ps1, Update-PimCommunity.ps1) keeps two files beside the unpacked folder, in a
+    folder named checked-<name of that folder>: release.zip as it was downloaded, and signed-answer.json, Invardia's signed answer that
+    names it. Install-PimManager.ps1 and Invoke-PimDeployAll.ps1 look there and check everything again before they install:
+      1. the signature of the answer, with the key built into the product (InvardiaUpdate.verify.ps1);
+      2. the size and the SHA-256 of release.zip against the signed ones;
+      3. every file of the folder against release.zip: changed, missing or added = not the release.
+    The kept answer says that Invardia signed this release, not that it is still offered. So who installs asks Invardia again after
+    this, in the same run (Test-PimReleaseNow, tools/setup/_PimReleaseNow.ps1).
+    No switch and no variable takes the place of this. Reads only, except Save-PimCheckedRelease.
+    Needs InvardiaUpdate.verify.ps1 (loaded by the caller). Windows PowerShell 5.1 and PowerShell 7, no modules.
+#>
+
+function Get-PimCheckedReleaseFolder {
+    <# PURE. Where the two files of a release folder are kept: <parent>/checked-<name>. #>
+    param([Parameter(Mandatory)][string]$Folder)
+    $f = [IO.Path]::GetFullPath($Folder).TrimEnd('\', '/')
+    return (Join-Path ([IO.Path]::GetDirectoryName($f)) ('checked-' + [IO.Path]::GetFileName($f)))
+}
+
+function Find-PimCheckedReleaseFolder {
+    <# The folder with the two files for -Root (the folder that holds VERSION). A release can lie up to three folders deep in what was unpacked. '' = none. #>
+    param([Parameter(Mandatory)][string]$Root)
+    $at = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    for ($i = 0; $i -lt 4 -and $at; $i++) {
+        $up = [IO.Path]::GetDirectoryName($at); if (-not $up) { break }
+        $c = Get-PimCheckedReleaseFolder -Folder $at
+        if (Test-Path -LiteralPath $c -PathType Container) { return $c }
+        $at = $up
+    }
+    return ''
+}
+
+function Save-PimCheckedRelease {
+    <#
+      Keeps the two files for -Folder (what was unpacked). -KeptIn instead of -Folder: that place itself, for a release that is used
+      again; without -Zip only the answer is written again. The download link of the answer is left out: it can be a personal link.
+    #>
+    param([string]$Folder = '', [string]$KeptIn = '', [string]$Zip = '', [Parameter(Mandatory)][object]$Answer)
+    $dir = if ("$KeptIn".Trim()) { $KeptIn } else { Get-PimCheckedReleaseFolder -Folder $Folder }
+    [void][IO.Directory]::CreateDirectory($dir)
+    if ("$Zip".Trim()) {
+        $to = Join-Path $dir 'release.zip'
+        if ([IO.File]::Exists($to)) { [IO.File]::Delete($to) }
+        [IO.File]::Move([IO.Path]::GetFullPath($Zip), $to)
+    }
+    $keep = [ordered]@{ manifestB64 = "$($Answer.manifestB64)"; signature = "$($Answer.signature)"; keyId = "$($Answer.keyId)"; downloadUrl = 'https://invardia.com/' }
+    [IO.File]::WriteAllText((Join-Path $dir 'signed-answer.json'), ($keep | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+}
+
+function Get-PimCheckedZipSha {
+    <# The SHA-256 of the kept release.zip itself, read now. '' = it is gone. #>
+    param([Parameter(Mandatory)][string]$Root)
+    $dir = Find-PimCheckedReleaseFolder -Root $Root; if (-not $dir) { return '' }
+    $zip = Join-Path $dir 'release.zip'; if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { return '' }
+    $sha = [System.Security.Cryptography.SHA256]::Create(); $fs = [IO.File]::OpenRead($zip)
+    try { return ([BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant()) } finally { $fs.Dispose(); $sha.Dispose() }
+}
+
+function Get-PimCheckedFolderDifference {
+    <# Every file of -Root against the kept release.zip. '' = the same; else one plain sentence with the first difference. Never throws. #>
+    param([Parameter(Mandatory)][string]$Root)
+    try {
+        $dir = Find-PimCheckedReleaseFolder -Root $Root
+        $zip = if ($dir) { Join-Path $dir 'release.zip' } else { '' }
+        if (-not $zip -or -not (Test-Path -LiteralPath $zip -PathType Leaf)) { return 'the downloaded release is not kept beside it' }
+        if (-not ('System.IO.Compression.ZipFile' -as [type])) { Add-Type -AssemblyName System.IO.Compression; Add-Type -AssemblyName System.IO.Compression.FileSystem }
+        $top = (Get-Item -LiteralPath $Root -Force -ErrorAction Stop).FullName.TrimEnd('\', '/')
+        $left = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($f in @(Get-ChildItem -LiteralPath $top -Recurse -File -Force -ErrorAction Stop)) { [void]$left.Add($f.FullName.Substring($top.Length + 1).Replace('\', '/')) }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $z = [System.IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            # where the release begins inside the zip: the folder that holds tools/setup/Invoke-PimDeployAll.ps1 or Install-PimManager.ps1
+            $names = @($z.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            $mark = @($names | Where-Object { $_ -match '(^|/)tools/setup/(Install-PimManager|Invoke-PimDeployAll)\.ps1$' } | Sort-Object Length)[0]
+            if (-not $mark) { return 'the kept file is not a PIM Manager release' }
+            $pre = $mark -replace 'tools/setup/[^/]+$', ''
+            foreach ($e in $z.Entries) {
+                $n = $e.FullName.Replace('\', '/')
+                if ($n.EndsWith('/') -or -not $n.StartsWith($pre, [StringComparison]::Ordinal)) { continue }
+                $rel = $n.Substring($pre.Length)
+                if (-not $left.Remove($rel)) { return "$rel is missing" }
+                $a = $e.Open(); try { $want = [BitConverter]::ToString($sha.ComputeHash($a)) } finally { $a.Dispose() }
+                $b = [IO.File]::OpenRead((Join-Path $top $rel)); try { $got = [BitConverter]::ToString($sha.ComputeHash($b)) } finally { $b.Dispose() }
+                if ($want -ne $got) { return "$rel was changed" }
+            }
+        } finally { $z.Dispose(); $sha.Dispose() }
+        foreach ($x in $left) { return "$x is not part of the release" }
+        return ''
+    } catch { return "the folder could not be compared with the release ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+}
+
+function Test-PimCheckedRelease {
+    <# The whole check for -Root. Returns @{ ok; reason (one plain sentence part); version; kind; ring; sha256 }, the last four as signed. Never throws. #>
+    param([Parameter(Mandatory)][string]$Root, [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys)
+    $no = { param($why) @{ ok = $false; reason = $why; version = ''; kind = ''; ring = -1; sha256 = '' } }
+    try {
+        $dir = Find-PimCheckedReleaseFolder -Root $Root
+        $note = if ($dir) { Join-Path $dir 'signed-answer.json' } else { '' }
+        if (-not $note -or -not (Test-Path -LiteralPath $note -PathType Leaf)) { return (& $no 'there is no signed answer from Invardia beside it') }
+        $answer = [IO.File]::ReadAllText($note) | ConvertFrom-Json
+        # both editions: Community is signed as 'community', Pro as 'code'
+        $v = $null
+        foreach ($kind in 'community', 'code') { $v = Test-InvardiaManifest -Response $answer -TrustedKeys $TrustedKeys -Kind $kind -Product 'pim-manager'; if ($v.ok) { break } }
+        if (-not $v.ok) { return (& $no "the answer beside it is not signed by Invardia ($($v.reason))") }
+        $file = Test-InvardiaArchiveFile -Path (Join-Path $dir 'release.zip') -ExpectedSha256 $v.sha256 -ExpectedSize $v.size
+        if (-not $file.ok) { return (& $no "the release beside it is not the one Invardia signed ($($file.reason))") }
+        $diff = Get-PimCheckedFolderDifference -Root $Root
+        if ($diff) { return (& $no $diff) }
+        $ring = -1; if (-not [int]::TryParse("$($v.manifest.ring)", [ref]$ring)) { $ring = -1 }
+        return @{ ok = $true; reason = ''; version = "$($v.version)"; kind = "$($v.manifest.kind)"; ring = $ring; sha256 = "$($v.sha256)" }
+    } catch { return (& $no "it could not be checked ($((("$($_.Exception.Message)") -split "`n")[0]))") }
+}
+
+function Write-PimNotCheckedLines {
+    <# What the person reads when a folder is refused: that nothing was installed, why, and the two lines that do install. #>
+    # -Asked: the folder itself is right; Invardia was asked again just now
+    param([Parameter(Mandatory)][string]$Root, [string]$Reason = '', [string]$Edition = 'Community', [switch]$Asked)
+    $what = if ($Asked) { "Invardia was asked now whether the release in '$Root' may be installed" } else { "The folder '$Root' is not a release that was checked against what Invardia signed" }
+    Write-Host "Nothing was installed. $what$(if ("$Reason".Trim()) { ": $Reason" }). These two lines download the released version, check it and install it:" -ForegroundColor Red
+    foreach ($l in @(Get-PimInstallCommandLines -Edition $Edition)) { Write-Host "  $l" }
+}
+
+# ===== END inlined helper: ../../engine/_shared/PIM-CheckedRelease.ps1 =====
 # ===== BEGIN inlined helper: ../../engine/_shared/PIM-InvardiaRetry.ps1 =====
 <#
 .SYNOPSIS
-    UPDATE-RETRY-AFTER-1 (framework): the ONE implementation of "wait as the server asks" for every call PIM makes to Invardia.
 
 .DESCRIPTION
     Pure helpers and one loop, no other file needed. Loaded by PIM-InvardiaUpdate.ps1 (the updater, the licence and key calls)
     and by tools/setup/_PimInstallProPackage.ps1 (the installer's package download, inlined in the published launcher).
 #>
 
-# ---- UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04) ------
 # invardia.com answers an update call during its own deploy with 503 + Retry-After: 30, and a rate limit with 429 + Retry-After.
 # Every PIM call to Invardia's update platform (manifest pull, /head, /signal, the Community channel, the archive download,
 # the install-key claim, the installer's package and its download) on 503 / 429:
 #   * Retry-After <= 120 s (delay-seconds, or an IMF-fixdate HTTP date -- both RFC 9110 forms) -> wait it (30 s when the header
 #     is missing) and ask again, 3 attempts in all;
-#   * Retry-After  > 120 s ("slow down", e.g. a 429 saying 3600) OR UNPARSABLE (made precise 2026-12-04: "never a guessed
-#     default") -> give up THIS check at once; the next scheduled check asks;
+#   * Retry-After > 120 s ("slow down", e.g. a 429 saying 3600) OR UNPARSABLE -> give up THIS check at once; the next
+#     scheduled check asks;
 #   * then give up for this check as before -- and the check makes NO further Invardia call (busy = $true).
 # No retry (one call, its answer final) on: the 15-minute quick check's first call, a job-start wake-up check, and a "Run now"
 # started by a person. The nightly full run's calls DO wait and ask again (a miss costs a whole night).
@@ -764,10 +883,8 @@ function Get-PimInvardiaAnswerField {
 
 function Get-PimInvardiaRetryAfterSeconds {
     <#
-      PURE. Framework UPDATE-RETRY-AFTER-1 (made precise 2026-12-04: "Retry-After is read in BOTH RFC 9110 forms - delay-seconds
-      or an IMF-fixdate HTTP-date (converted to seconds from now); a value over 120 s, or unparsable, = give up this check and
-      try at the next run (never a guessed default)"). The Retry-After header value -> whole seconds (>= 0); -1 when the
-      header is MISSING (empty); -2 when it is there but UNPARSABLE (Get-PimInvardiaRetryStep gives up the check on -2).
+      PURE. The Retry-After header value -> whole seconds (>= 0); -1 when the header is MISSING (empty); -2 when it is there
+      but UNPARSABLE (Get-PimInvardiaRetryStep gives up the check on -2).
       Both forms of RFC 9110: delay-seconds (ANY run of digits; a huge value is capped at [int]::MaxValue, so it gives up at
       once) and an HTTP date in the exact IMF-fixdate form ('Fri, 04 Dec 2026 10:00:30 GMT', format 'r'; no loose parsing;
       a date in the past = 0). A [TimeSpan] (PowerShell 7's typed header) is read too. A READ 0 (or a past date) waits the
@@ -789,7 +906,7 @@ function Get-PimInvardiaRetryAfterSeconds {
         if ($s -ge [int]::MaxValue) { return [int]::MaxValue }
         return [int][Math]::Max(0, $s)
     }
-    return -2   # there, but neither delay-seconds nor an IMF-fixdate: UNPARSABLE (UPDATE-RETRY-AFTER-1: give up this check)
+    return -2   # there, but neither delay-seconds nor an IMF-fixdate: UNPARSABLE
 }
 
 function Get-PimInvardiaRetryStep {
@@ -799,8 +916,8 @@ function Get-PimInvardiaRetryStep {
         busy    = the answer was 503 / 429 (the check then makes no further Invardia call)
         giveUp  = '' (asked again, or nothing to retry) | 'no-retry' (this check makes one call) | 'attempts' (3 asked) |
                   'slow-down' (Retry-After above 120 s: never asked sooner than the next scheduled check)
-      Only 503 / 429 (Retry-After) are asked again -- and, with -RetryNoAnswer (the manifest pull and the Community pull, PIM's
-      UPD-RETRY of 2026-11-03), also 0 / 502 / 504 (no answer); every other answer is final.
+      Only 503 / 429 (Retry-After) are asked again -- and, with -RetryNoAnswer, also 0 / 502 / 504 (no answer); every other
+      answer is final.
     #>
     param([int]$Status, [AllowNull()][object]$RetryAfter, [int]$Attempt = 1, [bool]$Retry = $true, [bool]$RetryNoAnswer = $false,
           [int]$MaxAttempts = $script:PimInvardiaRetryMaxAttempts, [int]$CapSec = $script:PimInvardiaRetryCapSec,
@@ -817,7 +934,7 @@ function Get-PimInvardiaRetryStep {
         return $res
     }
     if ($busy -and $ra -eq -2) {
-        # UPDATE-RETRY-AFTER-1 (precise 2026-12-04): an UNPARSABLE Retry-After gives up this check -- never a guessed 30 s
+        # An UNPARSABLE Retry-After gives up this check -- never a guessed 30 s
         $res.giveUp = 'slow-down'
         $res.line = "Invardia asked to wait with a Retry-After that cannot be read ($what) -- not asked again in this check; the next scheduled check asks"
         return $res
@@ -832,7 +949,7 @@ function Get-PimInvardiaRetryStep {
 
 function Invoke-PimInvardiaRetry {
     <#
-      Runs -Call { } (-> an answer with 'status' and, when the server sent one, 'retryAfter') under UPDATE-RETRY-AFTER-1.
+      Runs -Call { } (-> an answer with 'status' and, when the server sent one, 'retryAfter').
       -Sleep { param($Seconds) } is the seam (default Start-Sleep). Returns @{ answer; attempts; busy; giveUp; waits; line }.
       Never throws for a throwing -Call: that is status 0 ('the request failed').
     #>
@@ -890,10 +1007,7 @@ function Get-PimInvardiaRetryAfterHeader {
 # Set-PimSmtpRelayPassword, Set-PimSqlTier), the engine-permissions grant and the Activator deploy scripts. The tools load the
 # identical copy in tools\setup (they may not load engine files). Build-PimSupportScripts inlines it into each published script.
 #
-# Owner 2026-10-30/31 ("people are reporting this error" -- "This site can't be reached"; "yes fix the sign-in page in all
-# scripts"), the same fix as Invardia's Wait-AuthCode: the old loops took the FIRST request -- often the browser's preload
-# of the address or its icon request -- and a request that never sent a line held the loop, and once the answer came the
-# listener stopped at once, so the browser's real load or a reload got "This site can't be reached". Now:
+# Now:
 #   1. only a request whose query carries code= or error= is the answer; the loop goes on until one comes;
 #   2. EVERY request gets a page (waiting / signed in / failed), never a closed connection;
 #   3. after the answer the listener keeps answering for -GraceSeconds (10), so a second load shows "Signed in" too;
@@ -972,13 +1086,12 @@ function Wait-PimLoopbackAnswer {
 # ===== END inlined helper: _PimLoopbackAnswer.ps1 =====
 # ===== BEGIN inlined helper: ../../engine/_shared/PIM-InstallNames.ps1 =====
 <#
-  PIM-InstallNames.ps1 -- framework §12.11c NAMING (CR5) item 6, PIM 100.149:
   EVERY resource / identity name of THIS installation is read from ONE place, never from a literal in code, so the old
   names (every install today) and the standard ones (caj-pim-engine, caj-pim-updater, ... for NEW installs, and for an
   existing install after JOB-RENAME 3.0.68 -- web apps are never renamed) work side by side.
 
-  🔒 Owner 2026-10-14: "but remember it must work for existing customers". TODAY'S NAME IS THE DEFAULT: an install with no
-  record and no variable resolves exactly the names it runs with now -- no migration, no rename, nothing to set.
+  TODAY'S NAME IS THE DEFAULT: an install with no record and no variable resolves exactly the names it runs with now -- no
+  migration, no rename, nothing to set.
 
   Resolution, per role (first that answers):
     1. the install record: pim.Settings 'InstallNames' { web; engine; updater; asbuilt; asbuiltIdentity; sqlAdminGroup;
@@ -998,10 +1111,9 @@ if (-not (Get-Command Get-PimStandardNameTable -ErrorAction SilentlyContinue)) {
     try {
 # ===== BEGIN inlined helper: PIM-StandardNames.ps1 =====
 <#
-  PIM-StandardNames.ps1 -- IDENTITY-NAMES-STANDARD-1: PIM's roles with their job / app and identity names, as the naming standard
-  has them. THE one list: PIM-IdentitySplit.ps1 (the setup step 'identity-names') and PIM-InstallNames.ps1 (which identity can never be
-  an old pull / SQL setup identity) read it. A data file as code, so the published one-file scripts carry it like every other helper.
-  A changed standard is changed HERE and nowhere else. PURE; literal; ASCII; PS 5.1-safe.
+  THE one list: PIM-IdentitySplit.ps1 (the setup step 'identity-names') and PIM-InstallNames.ps1 (which identity can never be
+  an old pull / SQL setup identity) read it. A data file as code, so the published one-file scripts carry it like every other
+  helper. A changed standard is changed HERE and nowhere else. PURE; literal; ASCII; PS 5.1-safe.
 #>
 function Get-PimStandardNameTable {
     <#
@@ -1044,29 +1156,28 @@ function Get-PimInstallNameDefaults {
         publish         = 'ca-pim-publish'
         downlink        = 'ca-pim-downlink-s6'
         requests        = 'ca-pim-rfa'
-        dbinit          = 'ca-pim-dbinit'      # OPEN-06: the in-network database job (manual trigger), every install
-        dbinitIdentity  = 'id-pim-dbinit'      # OPEN-06: its dedicated identity (created by the updater with the job)
+        dbinit          = 'ca-pim-dbinit'      # The in-network database job (manual trigger), every install
+        dbinitIdentity  = 'id-pim-dbinit'      # Its dedicated identity (created by the updater with the job)
     }
 }
 
 function Get-PimInstallNameRoles { return @((Get-PimInstallNameDefaults).Keys) }
 
-# ---- CR5 STEP 2 (framework §12.11c items 2-4, PIM 100.149 step 2) -- THE NEW NAMES, NEW INSTALLS ONLY ---------------------
+# THE NEW NAMES, NEW INSTALLS ONLY
 # Azure cannot rename a container app / job: an EXISTING install keeps today's names for good, and the record (above)
 # tells every reader which names it runs with. A NEW install takes these only when setup's switch is on
 # (-NewInstallNames / PIM_Setup_NewInstallNames, OFF by default -- with it off setup creates exactly today's names).
 function Get-PimInstallNameNewDefaults {
-    # PURE. The CR5 / NAMING-PROGRAMME-1 names (framework naming-standard.json, owner 2026-11-09): caj-pim-<purpose> JOBS,
-    # id-pim-<role> identities, grp-pim-<purpose> groups. WEB APPS ARE NEVER RENAMED (owner 2026-11-09): the Manager stays
-    # ca-pim-manager and the access request broker ca-pim-rfa -- at a new install too. The names an earlier step gave a new
-    # install (ca-pim-web, ca-pim-engine, ca-pim-requests) stay RECOGNISED (Get-PimInstallNameLegacyNames). JOB-RENAME
-    # (3.0.68, tools/setup/Rename-PimJobs.ps1) moves an existing install's jobs to these names.
+    # PURE. WEB APPS ARE NEVER RENAMED: the Manager stays ca-pim-manager and the access request broker ca-pim-rfa -- at a new
+    # install too. The names an earlier step gave a new install (ca-pim-web, ca-pim-engine, ca-pim-requests) stay RECOGNISED
+    # (Get-PimInstallNameLegacyNames). JOB-RENAME (3.0.68, tools/setup/Rename-PimJobs.ps1) moves an existing install's jobs to
+    # these names.
     return [ordered]@{
         web             = 'ca-pim-manager'
         engine          = 'caj-pim-engine'
         updater         = 'caj-pim-updater'
         asbuilt         = 'caj-pim-docs'       # "Installation documentation" (framework naming-standard.json, docs role)
-        asbuiltIdentity = 'id-pim-docs'        # owner 2026-11-09: the docs job runs as id-pim-docs (id-pim-asbuilt = today's name)
+        asbuiltIdentity = 'id-pim-docs'
         sqlAdminGroup   = 'grp-pim-sql-admins'
         publish         = 'caj-pim-publish'
         downlink        = 'caj-pim-downlink'
@@ -1077,9 +1188,8 @@ function Get-PimInstallNameNewDefaults {
 }
 
 function Get-PimInstallNameLegacyNames {
-    # PURE. Names a role carried at SOME install that are neither today's nor the standard one: the CR5 step-2 names new
-    # installs got 2026-11-04 .. 3.0.67 (ca-pim-web / ca-pim-engine / ca-pim-requests). A reader that FINDS a resource still
-    # answers to them (an install made with them keeps working); setup never gives them to a new install.
+    # PURE. A reader that FINDS a resource still answers to them (an install made with them keeps working); setup never gives them
+    # to a new install.
     return @{ web = @('ca-pim-web'); engine = @('ca-pim-engine'); requests = @('ca-pim-requests') }
 }
 
@@ -1092,9 +1202,7 @@ function Get-PimInstallNameSet {
 
 function Get-PimInstallNameCandidates {
     <#
-      PURE. Every name -Role can carry at ANY install (today's first, then the standard name, then the legacy CR5 names) --
-      for a reader that has no record and must FIND the resource (ops / support scripts, name-pattern discovery): an old
-      install answers to the first, a renamed / new one to the second, an install made 2026-11-04 .. 3.0.67 to the third.
+      PURE.
       -Preferred (a name the caller already knows) goes first.
     #>
     param([Parameter(Mandatory)][string]$Role, [AllowEmptyString()][string]$Preferred = '')
@@ -1117,21 +1225,18 @@ function Test-PimInstallNameIsRole {
 
 function Get-PimInstallIdentityNames {
     <#
-      PURE. framework §12.11c item 3: one identity per role, id-pim-<role>. RECORDED for the owner's CR8 build, NOT created
-      by setup: PIM's web app, engine job and updater run as their SYSTEM-assigned identities (an identity Azure names
-      after the resource -- ca-pim-web, ca-pim-engine, caj-pim-updater at a new install), and moving them to user-assigned
-      identities is the CR8 "one identity per role" change (token by client id, every grant on the new principal).
+      PURE. One identity per role, id-pim-<role>.
     #>
     return [ordered]@{ web = 'id-pim-web'; engine = 'id-pim-engine'; updater = 'id-pim-updater'; mcp = 'id-pim-mcp' }
 }
 
 function Test-PimNewInstallNamesSwitch {
     <#
-      The setup switch for CR5 step 2 -- ON BY DEFAULT since 2026-11-04 (framework §5.5 "THE AGREED LIST", owner: "fx tick ...
-      we dont use that"; wizard "On now"): a NEW install gets ca-pim-manager / caj-pim-engine / caj-pim-updater (3.0.68: the
-      web app is never renamed; jobs are caj-pim-<purpose>; before 3.0.68 ca-pim-web / ca-pim-engine). An EXISTING install
-      keeps its names whatever this says (Resolve-PimSetupInstallNameChoice reads the resource group). -Explicit (a bound
-      -NewInstallNames / a config value) wins; else $env:PIM_Setup_NewInstallNames, else $global:PIM_Setup_NewInstallNames:
+      The setup switch for CR5 step 2 -- ON BY DEFAULT: a NEW install gets ca-pim-manager / caj-pim-engine / caj-pim-updater
+      (3.0.68: the web app is never renamed; jobs are caj-pim-<purpose>; before 3.0.68 ca-pim-web / ca-pim-engine). An
+      EXISTING install keeps its names whatever this says (Resolve-PimSetupInstallNameChoice reads the resource group).
+      -Explicit (a bound -NewInstallNames / a config value) wins; else $env:PIM_Setup_NewInstallNames, else
+      $global:PIM_Setup_NewInstallNames:
       1 / true / yes / on = on, anything else given = off. Nothing given = ON.
     #>
     param([AllowNull()][object]$Explicit = $null)
@@ -1179,15 +1284,14 @@ function Resolve-PimSetupInstallNameChoice {
     return @{ useNew = $false; refused = $false; reason = "today's names (PIM_Setup_NewInstallNames is off)" }
 }
 
-# ---- CR5 ITEM 5 (framework §12.11c item 5) -- THE DISPLAY NAMES PEOPLE READ --------------------------------------------
+# THE DISPLAY NAMES PEOPLE READ
 # "Short code in Azure, full name where people read": the product is PIM Manager, never PIM4EntraPS. These helpers map a
 # display name PIM gave an object in earlier releases to the name it carries now, and back -- so every FINDER can look for
 # both (an object the update renamed must still be found by the setup scripts, and vice versa). Only names PIM itself gave
 # are mapped: a name a customer chose is never one of them. Kept: the mailbox ADDRESS, mailNickname, the Exchange scope.
 function Test-PimSenderOldDisplayName {
-    # PURE. Is -Name a display name PIM gave a SENDER MAILBOX before the owner's 'PIM Manager' (2026-10-18)?
-    # 'PIM4EntraPS Engine (notifications)', 'PIM4EntraPS Engine (<part>, notifications)', and the never-approved
-    # 'PIM Manager (notifications)' / 'PIM Manager (<part>, notifications)' that 2.4.647-2.4.650 wrote.
+    # PURE. 'PIM4EntraPS Engine (notifications)', 'PIM4EntraPS Engine (<part>, notifications)', and the never-approved 'PIM
+    # Manager (notifications)' / 'PIM Manager (<part>, notifications)' that 2.4.647-2.4.650 wrote.
     param([AllowEmptyString()][string]$Name)
     return [bool]("$Name".Trim() -match '^(?i)(PIM4EntraPS Engine|PIM Manager) \((.+, )?notifications\)$')
 }
@@ -1196,8 +1300,8 @@ function ConvertTo-PimNewDisplayName {
     # PURE. The display name an object PIM named in an earlier release carries now ('' = not one of PIM's old names).
     param([AllowEmptyString()][string]$Name)
     $s = "$Name".Trim()
-    # The SENDER MAILBOX (owner 2026-10-18 ~19:20Z): every one is 'PIM Manager' -- no '(notifications)', no install / ring
-    # part; the address tells them apart.
+    # The SENDER MAILBOX: every one is 'PIM Manager' -- no '(notifications)', no install / ring part; the address tells them
+    # apart.
     if (Test-PimSenderOldDisplayName $s) { return 'PIM Manager' }
     if ($s -match '^(?i)PIM4EntraPS Engine(?<r>( .*)?)$')  { return "PIM Manager Engine$($Matches['r'])" }
     if ($s -match '^(?i)PIM4EntraPS Deploy(?<r>( .*)?)$')  { return "PIM Manager Deploy$($Matches['r'])" }
@@ -1350,7 +1454,6 @@ function New-PimInstallNamesRecord {
     return @{ record = $out; changed = $changed }
 }
 
-# ---- MOVE-IDENTITIES-INSTALLNAMES-1 (2026-12-07, found at a test install) -----------------------------------------------
 # The identity mover switched the docs job to its standard identity id-pim-docs but left the install record naming
 # id-pim-asbuilt, so the updater's as-built converge put the old identity back and checked the old one's write right. The
 # mover now writes the moved role's identity name into the record THROUGH THE DATABASE JOB (PIM_DBINIT_INSTALL_NAMES, the
@@ -1421,7 +1524,6 @@ function Invoke-PimInstallNamesIdentityStep {
     return @{ ok = $true; changed = $m.changed; record = $back; lines = @($lines.ToArray()) }
 }
 
-# ---- NAMING-PROGRAMME-1 (framework naming-standard.json roles 'pull' + 'sqlsetup', Invardia 2026-12-12) -------------------
 # Two user-assigned identities of an install carry the installation token in their name today:
 #   the image-pull identity       id-pim-<token>      -> standard id-pim-pull      (its ONLY right: AcrPull on acrpim<token>)
 #   the private-SQL setup identity id-pim-sql-<token> -> standard id-pim-sqlsetup  (private SQL only: Entra admin of the SQL
@@ -1602,6 +1704,7 @@ function Test-PimSqlSetupAdminCurrent {
 
 $script:PimInstallProBaseUrl = 'https://invardia.com'
 $script:PimInstallProProduct = 'pim-manager'
+$script:PimInstallSupportMail = 'support@invardia.com'
 $script:PimInstallArmAudience = 'https://management.azure.com'
 # the Microsoft Azure CLI first-party public client APP ID, used over REST (not the az program) -- pre-authorised for ARM in
 # every tenant; the same id PIM-Rest's browser sign-in uses (Get-PimInteractiveClientId)
@@ -1610,7 +1713,7 @@ $script:PimInstallGuidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-
 
 function Resolve-PimInstallPackageRing {
     <#
-      PURE. INSTALL-1 point 4 + RING-AUTHORITY-1 (Invardia 2026-12-06): WHICH RING'S PACKAGE the Pro copy downloads.
+      PURE. WHICH RING'S PACKAGE the Pro copy downloads.
         -Given      the -UpdateRing the person typed ('' = not given)                          -> that ring, source 'given'
         -RecordRing Invardia's recorded ring for this install (-1 = no answer / not available)   -> that ring, source 'record'
         -Job        @{ ok; ring ('' = no updater job: a NEW install); reason } -- the install's ca-pim-update PIM_UPDATE_RING
@@ -1669,8 +1772,8 @@ function Get-PimInstallJobRing {
 }
 
 function Get-PimInstallProPackageUrl {
-    <# PURE. The package route for -Ring and -TenantId (lower-cased). -Ring -1 = NO ring: Invardia serves the install's
-       RECORDED ring (Invardia 1.0.1594, INSTALL-1 point 4 / RING-AUTHORITY-1) and names it in ring + ringSource. #>
+    <# PURE. The package route for -Ring and -TenantId (lower-cased). -Ring -1 = NO ring: Invardia serves the install's RECORDED
+       ring and names it in ring + ringSource. #>
     param([string]$BaseUrl = '', [Parameter(Mandatory)][ValidateRange(-1, 3)][int]$Ring, [Parameter(Mandatory)][string]$TenantId)
     $base = if ("$BaseUrl".Trim()) { "$BaseUrl".Trim().TrimEnd('/') } else { $script:PimInstallProBaseUrl }
     if ($Ring -lt 0) { return ("{0}/api/install/{1}/package?tenantId={2}" -f $base, $script:PimInstallProProduct, "$TenantId".Trim().ToLowerInvariant()) }
@@ -1679,8 +1782,7 @@ function Get-PimInstallProPackageUrl {
 
 function ConvertFrom-PimInstallProPackageAnswer {
     <#
-      THE ONE PLACE THAT KNOWS THE SHAPE OF INVARDIA'S ANSWER (PRO-PACKAGE-FROM-INVARDIA). FINAL shape from Invardia
-      2026-11-03 (apps/front/src/installpackage.ts), tests/Test-PimGuidedInstall.ps1 PP* pin it:
+      THE ONE PLACE THAT KNOWS THE SHAPE OF INVARDIA'S ANSWER (PRO-PACKAGE-FROM-INVARDIA).
         200  FLAT { product; version; sequence; ring; manifest; manifestB64; signature; keyId; downloadUrl; sha256; size } --
              the signature is over manifestB64's bytes with keyId's key (/api/updates/keys); the archive is then checked
              against the SIGNED manifest's sha256 + size (never the unsigned top-level copies). 'package' nesting still read.
@@ -1720,16 +1822,18 @@ function ConvertFrom-PimInstallProPackageAnswer {
 function Invoke-PimInstallProHttp {
     <# The real seam: one GET with the bearer token, 60 s, @{ status; body; error; retryAfter }. A non-2xx is a status, never a
        throw; the error text never carries the token; retryAfter = the Retry-After header as sent ('' = none). #>
-    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Token)
+    # -Token '' = asked without a sign-in (the free edition's channel)
+    param([Parameter(Mandatory)][string]$Url, [AllowEmptyString()][string]$Token = '')
     try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.ServicePointManager]::SecurityProtocol } catch { }
     try {
-        $r = Invoke-WebRequest -Uri $Url -Method GET -Headers @{ Authorization = "Bearer $Token"; Accept = 'application/json'; 'User-Agent' = 'PIM-Manager-Installer' } -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
+        $h = @{ Accept = 'application/json'; 'User-Agent' = 'PIM-Manager-Installer' }; if ($Token) { $h['Authorization'] = "Bearer $Token" }
+        $r = Invoke-WebRequest -Uri $Url -Method GET -Headers $h -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
         $b = $null; if ("$($r.Content)".Trim()) { try { $b = "$($r.Content)" | ConvertFrom-Json } catch { $b = $null } }
         return @{ status = [int]$r.StatusCode; body = $b; error = '' }
     } catch {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
         $b = $null; try { $t = "$($_.ErrorDetails.Message)".Trim(); if ($t.StartsWith('{')) { $b = $t | ConvertFrom-Json } } catch { $b = $null }
-        $e = ((("$($_.Exception.Message)") -split "`n")[0]); if ($e.Contains($Token)) { $e = 'the request failed' }
+        $e = ((("$($_.Exception.Message)") -split "`n")[0]); if ($Token -and $e.Contains($Token)) { $e = 'the request failed' }
         $ra = ''; try { $ra = Get-PimInvardiaRetryAfterHeader -Response $_.Exception.Response } catch { $ra = '' }
         return @{ status = $code; body = $b; error = $e; retryAfter = $ra }
     }
@@ -1737,11 +1841,11 @@ function Invoke-PimInstallProHttp {
 
 function Invoke-PimInstallProAsk {
     <#
-      UPDATE-RETRY-AFTER-1 for the installer. One call to Invardia (-Call { } -> @{ status; body; error; retryAfter }): on 503 /
-      429 it waits the seconds the answer names (30 when it names none) and asks again, three attempts in all. Above 120 s, or a
-      value that cannot be read = given up at once. -Once = one attempt. -Sleep { param($Seconds) } is the seam.
-      Returns the last answer with giveUp ('' | 'attempts' | 'slow-down' | 'no-retry').
-      The names are this function's own: the blocks run below Invoke-PimInvardiaRetry, which has a -Call and a -Sleep too.
+      One call to Invardia (-Call { } -> @{ status; body; error; retryAfter }): on 503 / 429 it waits the seconds the answer
+      names (30 when it names none) and asks again, three attempts in all. Above 120 s, or a value that cannot be read =
+      given up at once. -Once = one attempt. -Sleep { param($Seconds) } is the seam. Returns the last answer with giveUp (''
+      | 'attempts' | 'slow-down' | 'no-retry'). The names are this function's own: the blocks run below
+      Invoke-PimInvardiaRetry, which has a -Call and a -Sleep too.
     #>
     param([Parameter(Mandatory)][scriptblock]$Call, [scriptblock]$Sleep, [switch]$Once)
     $ipaCall = $Call; $ipaSleep = $Sleep
@@ -1814,7 +1918,7 @@ function Get-PimInstallEditionName {
 }
 
 function Get-PimInstallResumeLine {
-    <# PURE. Framework installer rule 12's ONE line when -Resume does NOT reuse the release downloaded before. #>
+    <# PURE. Installer rule 12's ONE line when -Resume does NOT reuse the release downloaded before. #>
     param([string]$BeforeVersion, [string]$BeforeEdition, [string]$NowVersion, [string]$NowEdition)
     $bv = if ("$BeforeVersion".Trim()) { "$BeforeVersion".Trim().TrimStart('v') } else { '(version not recorded)' }
     $nv = if ("$NowVersion".Trim()) { "$NowVersion".Trim().TrimStart('v') } else { 'the current release' }
@@ -1823,20 +1927,21 @@ function Get-PimInstallResumeLine {
 
 function Get-PimInstallResumeChoice {
     <#
-      FRAMEWORK INSTALLER RULE 12 (2026-11-04, "-Resume never reuses a different package"; PIM OPEN-24). PURE.
-      On -Resume the launcher reuses the release folder it downloaded before ONLY when that folder is still there, really
-      holds the version its note says, was downloaded by the SAME edition (the note's 'edition' = this copy's
+      PURE. On -Resume the launcher reuses the release folder it downloaded before ONLY when that folder is still there,
+      really holds the version its note says, was downloaded by the SAME edition (the note's 'edition' = this copy's
       $script:PimInstallChannel; a note without one -- an older launcher -- is never trusted), and -- when the version this
       launcher installs now is known (-WantVersion: -Version, or the release GitHub / the ring serves now) -- is that
-      version. Anything else: download afresh, say so in ONE line, and the installation continues from its OWN saved
-      progress (its state folder), which the download never touches.
+      version. Anything else: download afresh, say so in ONE line, and the installation continues from its OWN saved progress
+      (its state folder), which the download never touches.
         -Note        the folder note (path, version, edition) or $null      -Tree        the release tree found in note.path, or ''
         -TreeVersion that tree's VERSION file ('' = none)                   -Channel     'community' | 'pro' (this copy)
         -WantVersion the version this launcher installs now ('' = not known yet: folderOk tells whether the folder is still a
                      candidate, and the caller asks again with the version once GitHub / the ring has named it)
+        -Sha256 / -WantSha256  the SHA-256 of the file that folder came from, and the one Invardia signed: they must be the same
       Returns @{ reuse; folderOk; tree; version; edition; line } (line '' = nothing to say yet).
     #>
-    param([AllowNull()][object]$Note, [string]$Tree = '', [string]$TreeVersion = '', [Parameter(Mandatory)][string]$Channel, [string]$WantVersion = '')
+    param([AllowNull()][object]$Note, [string]$Tree = '', [string]$TreeVersion = '', [Parameter(Mandatory)][string]$Channel, [string]$WantVersion = '',
+          [string]$Sha256 = '', [string]$WantSha256 = '')
     $norm = { param($v) "$v".Trim().TrimStart('v') }
     $ch = "$Channel".Trim().ToLowerInvariant()
     $prop = { param($o, $n) if ($null -eq $o) { return '' }; if ($o -is [System.Collections.IDictionary]) { return "$($o[$n])" }; $pp = $o.PSObject.Properties[$n]; if ($pp) { "$($pp.Value)" } else { '' } }
@@ -1858,8 +1963,62 @@ function Get-PimInstallResumeChoice {
         $res.line = Get-PimInstallResumeLine -BeforeVersion $nVer -BeforeEdition $nEd -NowVersion $want -NowEdition $ch
         return $res
     }
+    if (-not "$WantSha256".Trim() -or "$Sha256".Trim() -ne "$WantSha256".Trim()) {
+        $res.line = "Resume: the release downloaded before is not the file Invardia signed for $nVer, so the release is downloaded again. The installation keeps its own progress, so it continues where it stopped."
+        return $res
+    }
     $res.reuse = $true
     $res.line = "Resume: using the release downloaded before ($nVer $(Get-PimInstallEditionName $nEd)) in $Tree -- nothing is downloaded."
+    return $res
+}
+
+function Get-PimInstallTreeSha {
+    <# One SHA-256 over every file (path + content) of a release folder. '' = not readable or empty. #>
+    param([Parameter(Mandatory)][string]$Root)
+    try {
+        $top = (Get-Item -LiteralPath $Root -ErrorAction Stop).FullName.TrimEnd('\', '/')
+        $files = [string[]]@(Get-ChildItem -LiteralPath $top -Recurse -File -Force -ErrorAction Stop | ForEach-Object { $_.FullName.Substring($top.Length + 1) })
+        if (-not $files.Count) { return '' }
+        [Array]::Sort($files, [StringComparer]::Ordinal)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $list = foreach ($f in $files) {
+                $fs = [IO.File]::OpenRead((Join-Path $top $f))
+                try { $f + '|' + (-join ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') })) } finally { $fs.Dispose() }
+            }
+            return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($list -join "`n"))) | ForEach-Object { $_.ToString('x2') }))
+        } finally { $sha.Dispose() }
+    } catch { return '' }
+}
+
+function Get-PimInstallCommunityChoice {
+    <#
+      Which Community version a first installation takes, and which SHA-256 Invardia signed for it. The same signed answer
+      the update at night reads: GET /api/updates/pim-manager/community/<2|3>, without a sign-in, checked by
+      Test-InvardiaManifest. -Version = asked for by the person ('' = the version Invardia released). Seam -Http {
+      param($Url) }. Returns @{ ok; reason; version; sha256 (the signed one, always there when ok); newest (the version
+      Invardia released); answer (the signed answer) }. ok $false = nothing is installed: no release offered for the ring
+      (204 / 404), a wrong signature, no answer, or a -Version that is not the released one. Invardia signs the released
+      version of a ring only: there is no signed record to ask for of an older one.
+    #>
+    param([ValidateRange(2, 3)][int]$Ring = 3, [string]$Version = '', [scriptblock]$Http, [scriptblock]$Sleep, [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys)
+    $res = @{ ok = $false; reason = ''; version = "$Version".Trim().TrimStart('v'); sha256 = ''; newest = ''; answer = $null }
+    $iccUrl = "$($script:PimInstallProBaseUrl)/api/updates/$($script:PimInstallProProduct)/community/$Ring"
+    $iccHttp = if ($Http) { $Http } else { { param($u) Invoke-PimInstallProHttp -Url $u } }
+    $a = Invoke-PimInstallProAsk -Sleep $Sleep -Call { try { & $iccHttp $iccUrl } catch { @{ status = 0; body = $null; error = 'the request failed' } } }
+    $st = [int]$a.status
+    if ($st -in 204, 404) {
+        $res.reason = "there is no version to install right now. Try again later, or write to Invardia support ($script:PimInstallSupportMail)"
+        return $res
+    }
+    if ($st -ne 200 -or -not $a.body) { $res.reason = "Invardia's signature of the release could not be read ($(if ($st) { "HTTP $st" } else { 'no answer from invardia.com' })). Try again in a few minutes"; return $res }
+    $v = Test-InvardiaManifest -Response $a.body -TrustedKeys $TrustedKeys -Kind 'community' -Product $script:PimInstallProProduct -Ring $Ring
+    if (-not $v.ok) { $res.reason = "the release is not signed by Invardia ($($v.reason))"; return $res }
+    $res.newest = "$($v.version)"; $res.answer = $a.body
+    if (-not $res.version) { $res.version = $res.newest }
+    if ($res.version -eq $res.newest) { $res.ok = $true; $res.sha256 = $v.sha256; return $res }
+    if ((Compare-InvardiaReleaseVersion $res.version $res.newest) -gt 0) { $res.reason = "Invardia has not released $($res.version); the newest released version is $($res.newest)"; return $res }
+    $res.reason = "$($res.version) is an older version and cannot be installed; the version that can be installed is $($res.newest) (run the command without -Version)"
     return $res
 }
 
@@ -1869,20 +2028,19 @@ function Get-PimInstallProPackage {
         -GetToken { param($TenantId) } -> @{ token; expiresOn } (or a token string)   default: Get-PimInstallSignInToken
         -Http     { param($Url, $Token) } -> @{ status; body; error }                 default: Invoke-PimInstallProHttp
         -Download { param($Url, $OutFile) }                                         the launcher's own download
-        -Sleep    { param($Seconds) }   the waits of UPDATE-RETRY-AFTER-1 (both asks and the download)   default: Start-Sleep
-      -ResumeFrom (framework installer rule 12, -Resume): @{ version; edition; tree } of the release downloaded before (the
-      launcher's Get-PimInstallResumeChoice with folderOk). When it is the Pro package of exactly the version the ring serves
-      now, nothing is downloaded (reused = $true); otherwise its ONE line is printed and the package the ring serves now is
-      downloaded.
-      Returns @{ ok; reused; line (the reuse line); reason; dir; zip; version; sha256; size; token; expiresOn }. ok=$false -> reason is ONE calm
-      sentence (never a token, never a link); the new folder is removed. Nothing is ever asked of GitHub.
+      -ResumeFrom: @{ version; edition; tree; sha256 } of the release downloaded before (the launcher's
+      Get-PimInstallResumeChoice with folderOk). When it is the Pro package of exactly the version the ring serves now, and
+      the file that is signed for it, nothing is downloaded (reused = $true); otherwise its ONE line is printed and the
+      package the ring serves now is downloaded. Returns @{ ok; reused; line (the reuse line); reason; dir; zip; version;
+      sha256; size; token; expiresOn }. ok=$false -> reason is ONE calm sentence (never a token, never a link); the new
+      folder is removed. Nothing is ever asked of GitHub.
     #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$TenantId, [ValidateRange(0, 3)][int]$Ring = 3, [string]$Version = '',
           [scriptblock]$GetToken, [scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$Download,
           [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys, [string]$BaseUrl = '', [string]$TempRoot = ([IO.Path]::GetTempPath()),
           [hashtable]$ResumeFrom,
-          # INSTALL-1 point 4: { param($Token) } -> Resolve-PimInstallPackageRing's answer, asked AFTER the one sign-in and
-          # BEFORE Invardia is asked; its ring replaces -Ring (none = -Ring as given)
+          # { param($Token) } -> Resolve-PimInstallPackageRing's answer, asked AFTER the one sign-in and BEFORE Invardia is asked; its
+          # ring replaces -Ring (none = -Ring as given)
           [scriptblock]$ResolveRing, [scriptblock]$Sleep)
     $res = @{ ok = $false; reused = $false; line = ''; reason = ''; dir = ''; zip = ''; version = ''; sha256 = ''; size = 0; token = ''; expiresOn = 0; ring = $Ring; ringSource = '' }
     $tid = "$TenantId".Trim().ToLowerInvariant()
@@ -1895,13 +2053,12 @@ function Get-PimInstallProPackage {
     $token = if ($tk -is [string]) { $tk } else { "$($tk.token)" }
     if (-not $token.Trim()) { $res.reason = 'the sign-in for the download did not complete (no token)'; return $res }
     $res.token = $token; $res.expiresOn = $(if ($tk -isnot [string]) { [long]"$($tk.expiresOn)" } else { 0 })
-    # 2. ask Invardia. INSTALL-1 point 4 / RING-AUTHORITY-1 (-ResolveRing = no -UpdateRing given): FIRST without a ring --
-    #    Invardia serves the install's RECORDED ring (ring 0 included) and names it (ring + ringSource, 1.0.1594). Only when
-    #    that route cannot answer (unreachable, 5xx, an answer without a ring) is the install's own ring read (-ResolveRing:
+    # 2. ask Invardia. Only when that route cannot answer (unreachable, 5xx, an answer without a ring) is the install's own ring
+    #    read (-ResolveRing:
     #    its updater job through ARM; a new install = 3; an unreadable ring stops -- never ring 3 by default) and the
     #    package asked for that ring. A refusal (401 / 403 / 404 ...) is a refusal, never a fallback.
-    #    UPDATE-RETRY-AFTER-1: a 503 / 429 waits as the answer says, three attempts. "Come back later" (over 120 s, or not
-    #    readable) ends the command at once: no second route is tried. Three times busy = the second route is asked ONCE.
+    #    A 503 / 429 waits as the answer says, three attempts. "Come back later" (over 120 s, or not readable) ends the command at
+    #    once: no second route is tried. Three times busy = the second route is asked ONCE.
     $a = $null; $p = $null; $proOnce = $false
     if ($ResolveRing) {
         $proUrl = Get-PimInstallProPackageUrl -BaseUrl $BaseUrl -Ring -1 -TenantId $tid
@@ -1931,9 +2088,10 @@ function Get-PimInstallProPackage {
     if (-not $v.ok) { $res.reason = "the package Invardia sent did not verify ($($v.reason)) -- refused"; return $res }
     if ($v.hold) { $res.reason = "the release Invardia holds for ring $Ring cannot be installed by this command ($($v.reason))"; return $res }
     if ("$Version".Trim() -and "$($v.version)" -ne "$Version".Trim().TrimStart('v')) { $res.reason = "ring $Ring holds PIM Manager $($v.version), not $Version"; return $res }
-    # 3b. framework installer rule 12: -Resume reuses the package downloaded before only when the ring serves that version now
+    $res.answer = $p.response
+    # 3b. -Resume reuses the package downloaded before only when the ring serves that version now
     if ($ResumeFrom) {
-        $rc = Get-PimInstallResumeChoice -Note $ResumeFrom -Tree "$($ResumeFrom.tree)" -Channel 'pro' -WantVersion "$($v.version)"
+        $rc = Get-PimInstallResumeChoice -Note $ResumeFrom -Tree "$($ResumeFrom.tree)" -Channel 'pro' -WantVersion "$($v.version)" -Sha256 "$($ResumeFrom.sha256)" -WantSha256 $v.sha256
         if ($rc.reuse) { $res.ok = $true; $res.reused = $true; $res.version = "$($v.version)"; $res.line = $rc.line; return $res }
         Write-Host $rc.line -ForegroundColor Yellow
     }
@@ -1971,10 +2129,10 @@ function Get-PimInstallProPackage {
 
       1. SCOPE     the sign-in app registration exposes api://<its own id> with the delegated scope 'user_impersonation' (the
                    sign-in asks for it). Not there -> added; everything already on the registration is kept.
-      2. CONSENT   the app's service principal holds ONE tenant-wide delegated grant to ITSELF, scope 'user_impersonation'.
-                   Microsoft renews the sign-in silently only with it. Not there -> made. Nothing wider, never to another API.
-                   Microsoft can answer HTTP 500 for hours when this consent was deleted once; the SAME scope with a space in front
-                   is accepted then (measured 2026-12-24). It is tried only after a 5xx on the plain text, never after a refusal.
+      2. CONSENT the app's service principal holds ONE tenant-wide delegated grant to ITSELF, scope 'user_impersonation'.
+                   Microsoft renews the sign-in silently only with it. Not there -> made. Nothing wider, never to another
+                   API. Microsoft can answer HTTP 500 for hours when this consent was deleted once; the SAME scope with a
+                   space in front is accepted then. It is tried only after a 5xx on the plain text, never after a refusal.
     Both are read back. Idempotent: a second run changes nothing. When a part cannot be made it says so in one plain sentence.
     The HTTP calls are passed in (-Graph / -Arm), so the logic is tested without a tenant.
 #>
@@ -2169,9 +2327,15 @@ try {
 
     # one pass; a stop on the way sets $launchCode and leaves it with 'break' (the exit code is set after the transcript closes)
     do {
-    # ---------------------------------------------------------------- INSTALL-1 ALIGN (6): -ViaSupportApp needs the session
-    # Without the switch nothing changes (a Support-app session is still used when there is one). With it, the run stops
-    # here -- before anything is downloaded -- unless Connect-InvardiaSupport connected THIS tenant in this window.
+    # No switch can set it.
+    $tree = ''
+    if ("$ReleasePath".Trim()) {
+        Write-Host "Nothing was installed. The folder '$ReleasePath' was not checked against what Invardia signed, so it is not used. These two lines download the released version, check it and install it:" -ForegroundColor Red
+        foreach ($l in @(Get-PimInstallCommandLines -Edition "$script:PimInstallChannel")) { Write-Host "  $l" }
+        $launchCode = 3; break
+    }
+    # With it, the run stops here -- before anything is downloaded -- unless Connect-InvardiaSupport connected THIS tenant in this
+    # window.
     $isa = $global:InvardiaSupportState
     if ($SignInOnly -and -not ("$TenantId".Trim() -and "$SubscriptionId".Trim())) {
         Write-Host '-SignInOnly needs -TenantId and -SubscriptionId. Nothing was changed.' -ForegroundColor Red; $launchCode = 3; break
@@ -2182,10 +2346,10 @@ try {
     }
     # ---------------------------------------------------------------- 0. this file is the one its release publishes
     # A downloaded copy carries the release version it was published with; a copy run from a release folder or the source
-    # tree carries none and is already part of that tree. -ReleasePath downloads nothing, so it is not checked here.
+    # tree carries none and is already part of that tree.
     # The Pro copy is not a GitHub release file (Invardia hands it out with its own SHA256SUMS), so it is not checked here.
     $selfVer = if ("$TestSelfVersion".Trim()) { "$TestSelfVersion".Trim() } else { "$($script:PimScriptDocVersion)".Trim() }
-    if ($selfVer -and -not "$ReleasePath".Trim() -and "$script:PimInstallChannel" -ne 'pro') {
+    if ($selfVer -and "$script:PimInstallChannel" -ne 'pro') {
         $selfRel = $null
         try { $selfRel = & $GetRelease (& $releaseUrl $selfVer) } catch { $selfRel = $null; Write-Verbose "$($_.Exception.Message)" }
         if (-not $selfRel) { Write-Host "The PIM Manager release $selfVer could not be read from GitHub. Check the network and run the command again." -ForegroundColor Red; $launchCode = 3; break }
@@ -2197,37 +2361,36 @@ try {
         Write-Host "$selfAsset matches the one published with release $selfVer"
     }
 
-    # ---------------------------------------------------------------- 1. the release folder: given, remembered, or new
-    $tree = ''
+    # ---------------------------------------------------------------- 1. the release folder: remembered, or new
     $resumeChoice = $null
-    if ("$ReleasePath".Trim()) {
-        $tree = & $findTree ([IO.Path]::GetFullPath("$ReleasePath".Trim()))
-        if (-not $tree) { Write-Host "The folder '$ReleasePath' does not hold a PIM Manager release (tools/setup/Install-PimManager.ps1 is not there)." -ForegroundColor Red; $launchCode = 3; break }
-        Write-Host "Using the release in $tree (nothing is downloaded)."
-    } elseif ($Resume -and (Test-Path -LiteralPath $notePath)) {
-        # FRAMEWORK INSTALLER RULE 12 (OPEN-24): the folder of the first run is reused ONLY for the SAME edition AND the
-        # version this launcher installs now (Get-PimInstallResumeChoice decides; the version is compared again below once
-        # GitHub / the ring has named it). Otherwise: ONE line, a fresh download -- the install's own progress is in its
-        # state folder, never in this release folder, so it still continues where it stopped.
+    if ($Resume -and (Test-Path -LiteralPath $notePath)) {
+        # The folder of the first run is reused ONLY for the SAME edition AND the version this launcher installs now
+        # (Get-PimInstallResumeChoice decides; the version is compared again below once GitHub / the ring has named it). Otherwise:
+        # ONE line, a fresh download -- the install's own progress is in its state folder, never in this release folder, so it still
+        # continues where it stopped.
         $note = $null; try { $note = [IO.File]::ReadAllText($notePath) | ConvertFrom-Json } catch { $note = $null }
         $rTree = ''; $rTreeVer = ''
         if ($note -and "$($note.path)".Trim() -and (Test-Path -LiteralPath "$($note.path)")) {
             $rTree = & $findTree "$($note.path)"
             if ($rTree) { $rTreeVer = $(try { "$([IO.File]::ReadAllText((Join-Path $rTree 'VERSION')))".Trim() } catch { '' }) }
         }
-        $resumeChoice = Get-PimInstallResumeChoice -Note $note -Tree $rTree -TreeVersion $rTreeVer -Channel "$script:PimInstallChannel" -WantVersion "$Version"
-        if ($resumeChoice.reuse) { $tree = $resumeChoice.tree; Write-Host $resumeChoice.line }   # -Version names the release downloaded before
+        $resumeChoice = Get-PimInstallResumeChoice -Note $note -Tree $rTree -TreeVersion $rTreeVer -Channel "$script:PimInstallChannel"
+        # The note says only where the folder is. The folder is compared with the downloaded file that is kept beside it, and that
+        # file with the SHA-256 Invardia signs in this run (below). Anything else = download again
+        $rZipSha = if ($resumeChoice.folderOk) { Get-PimCheckedZipSha -Root $rTree } else { '' }
+        $rDiff = if ($resumeChoice.folderOk) { Get-PimCheckedFolderDifference -Root $rTree } else { '' }
+        if ($rDiff) {
+            Write-Host "Resume: the files of the first run cannot be used ($rDiff), so the release is downloaded again. The installation continues where it stopped." -ForegroundColor Yellow
+            $resumeChoice = $null
+        }
         elseif ("$($resumeChoice.line)".Trim()) { Write-Host $resumeChoice.line -ForegroundColor Yellow; $resumeChoice = $null }
-        # else: the folder is still a candidate -- decided below once GitHub / the ring names the version it serves now
+        # else: the folder is still a candidate -- decided below, once Invardia has said which version it signed, and which file
     }
     $proHandoff = $null
     if (-not $tree -and "$script:PimInstallChannel" -eq 'pro') {
-        # PRO-PACKAGE-FROM-INVARDIA (framework INSTALL-1: "github should be for community only"): the Pro copy downloads the
-        # Pro package from Invardia after a browser sign-in -- the SAME signed manifest + zip its ring serves the updater,
-        # verified the same way. NO GitHub fallback: a failure is one calm line and exit 3.
-        # INSTALL-1 point 4 (Invardia 2026-12-06): the package of THIS installation's ring -- given -> as given; not given ->
-        # the install's own ring (its updater job, read through ARM with the same sign-in; Invardia's record once its package
-        # route offers it) -> 3 only for a NEW install. A re-run is never handed ring 3's package by default.
+        # The Pro copy downloads the Pro package from Invardia after a browser sign-in -- the SAME signed manifest + zip its ring
+        # serves the updater, verified the same way. NO GitHub fallback: a failure is one calm line and exit 3. A re-run is never
+        # handed ring 3's package by default.
         $proRing = if ("$UpdateRing".Trim()) { [int]"$UpdateRing".Trim() } else { 3 }
         $proRingResolve = $null
         if (-not "$UpdateRing".Trim()) {
@@ -2242,13 +2405,14 @@ try {
         }
         # -Resume (rule 12): the ring is asked which version it serves now; the package of the first run is reused only when
         # it is that version (one sign-in either way, handed to the installer below)
-        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Sleep $InvardiaSleep -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree } } else { $null })
+        $pro = Get-PimInstallProPackage -TenantId "$TenantId" -Ring $proRing -Version "$Version" -GetToken $GetInstallToken -Http $InvardiaHttp -Sleep $InvardiaSleep -Download $Download -TempRoot $tempRoot -ResolveRing $proRingResolve -ResumeFrom $(if ($resumeChoice) { @{ version = $resumeChoice.version; edition = $resumeChoice.edition; tree = $resumeChoice.tree; sha256 = $rZipSha } } else { $null })
         if (-not $pro.ok) { Write-Host "PIM Manager Pro could not be downloaded from Invardia: $($pro.reason). Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
         if ($pro.reused) {
             $tree = $resumeChoice.tree
+            Save-PimCheckedRelease -KeptIn (Find-PimCheckedReleaseFolder -Root $tree) -Answer $pro.answer
             Write-Host $pro.line
         } else {
-            # SUPPORT-DL-1 launcher exception: say what was downloaded and from where (never the short-lived link itself)
+            # Say what was downloaded and from where (never the short-lived link itself)
             Write-Host "PIM Manager Pro $($pro.version) -- downloaded from Invardia (invardia.com) into $($pro.dir)"
             Write-Host "SHA-256 $($pro.sha256) -- matches the SHA-256 Invardia signed"
             $unpack = Join-Path $pro.dir 'release'
@@ -2257,33 +2421,42 @@ try {
             $tree = & $findTree $unpack
             if (-not $tree) { Write-Host "The PIM Manager Pro package $($pro.version) does not hold tools/setup/Install-PimManager.ps1. Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
             $treeVer = $(try { "$([IO.File]::ReadAllText((Join-Path $tree 'VERSION')))".Trim() } catch { '' })
+            Save-PimCheckedRelease -Folder $unpack -Zip $pro.zip -Answer $pro.answer
             if ($treeVer -and $treeVer -ne $pro.version) { Write-Host "The package holds version $treeVer, not the signed $($pro.version). Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
             if (-not $WhatIfPreference) {
                 try { [IO.File]::WriteAllText($notePath, ([ordered]@{ path = $tree; version = $pro.version; edition = 'pro'; savedUtc = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json), (New-Object Text.UTF8Encoding($false))) } catch { Write-Verbose "$($_.Exception.Message)" }
             }
         }
-        # framework 8.13 INSTALL-HANDOFF: the person signed in once here -- the installer (same process) takes that ARM ACCESS
-        # token from PIM_HANDOFF_TOKENS (checked on its own claims there, removed from the environment at once). Never with
-        # -ViaSupportApp (the installer uses the Support session itself); never a refresh token.
+        # The person signed in once here -- the installer (same process) takes that ARM ACCESS token from PIM_HANDOFF_TOKENS (checked
+        # on its own claims there, removed from the environment at once). Never with -ViaSupportApp (the installer uses the Support
+        # session itself); never a refresh token.
         if (-not $ViaSupportApp -and "$($pro.token)".Trim() -and [long]$pro.expiresOn -gt 0) {
             $proHandoff = ([ordered]@{ 'https://management.azure.com/' = [ordered]@{ access_token = "$($pro.token)"; expires_on = [long]$pro.expiresOn } } | ConvertTo-Json -Compress)
         }
         $pro.token = ''
     } elseif (-not $tree) {
-        $relUrl = & $releaseUrl $Version
+        # Invardia's signature first, as the update at night does; GitHub is only where the file comes from.
+        $icHttp = if ($InvardiaHttp) { { param($u) & $InvardiaHttp $u '' } } else { $null }
+        $signed = Get-PimInstallCommunityChoice -Ring $(if ("$UpdateRing".Trim()) { [int]"$UpdateRing".Trim() } else { 3 }) -Version "$Version" -Http $icHttp -Sleep $InvardiaSleep
+        if (-not $signed.ok) { Write-Host "PIM Manager was not installed: $($signed.reason)." -ForegroundColor Red; $launchCode = 3; break }
+        $relUrl = & $releaseUrl $signed.version
         $rel = $null
         try { $rel = & $GetRelease $relUrl } catch { $rel = $null; Write-Verbose "$($_.Exception.Message)" }
         if (-not $rel) { Write-Host "The PIM Manager release could not be read from GitHub ($relUrl). Check the network and run the command again." -ForegroundColor Red; $launchCode = 3; break }
         $relVer = "$($rel.tag_name)".Trim().TrimStart('v')
-        # -Resume (rule 12): the release of the first run is reused only when it IS the release GitHub serves now
-        $rc2 = if ($resumeChoice) { Get-PimInstallResumeChoice -Note @{ version = $resumeChoice.version; edition = $resumeChoice.edition } -Tree $resumeChoice.tree -Channel "$script:PimInstallChannel" -WantVersion $relVer } else { $null }
-        if ($rc2 -and $rc2.reuse) { $tree = $rc2.tree; Write-Host $rc2.line }
+        # -Resume (rule 12): the release of the first run is reused only when it IS the version and the file Invardia signed
+        $rc2 = if ($resumeChoice) { Get-PimInstallResumeChoice -Note @{ version = $resumeChoice.version; edition = $resumeChoice.edition } -Tree $resumeChoice.tree -Channel "$script:PimInstallChannel" -WantVersion $relVer -Sha256 $rZipSha -WantSha256 $signed.sha256 } else { $null }
+        if ($rc2 -and $rc2.reuse) {
+            $tree = $rc2.tree; Write-Host $rc2.line
+            Save-PimCheckedRelease -KeptIn (Find-PimCheckedReleaseFolder -Root $tree) -Answer $signed.answer
+        }
         elseif ($rc2) { Write-Host $rc2.line -ForegroundColor Yellow }
         if (-not $tree) {
             $asset = @(@($rel.assets) | Where-Object { "$($_.name)" -match '^PIM4EntraPS-v[0-9][0-9A-Za-z.+-]*\.zip$' }) | Select-Object -First 1
             if (-not $asset -or -not "$($asset.browser_download_url)".Trim()) { Write-Host "The release $relVer has no PIM Manager zip to download." -ForegroundColor Red; $launchCode = 3; break }
             $published = & $publishedSha $asset
             if (-not $published) { Write-Host "The release $relVer does not publish the checksum of its zip, so it cannot be checked. Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
+            if ($signed.sha256 -ne $published) { Write-Host "The release $relVer on GitHub is not the one Invardia signed. Nothing was installed." -ForegroundColor Red; $launchCode = 3; break }
             $dir = Join-Path $tempRoot ("pim-manager-release-{0}-{1}" -f $relVer, [guid]::NewGuid().ToString('N').Substring(0, 6))
             [void][IO.Directory]::CreateDirectory($dir)
             $zip = Join-Path $dir 'release.zip'
@@ -2296,13 +2469,14 @@ try {
                 try { [IO.Directory]::Delete($dir, $true) } catch { }
                 $launchCode = 3; break
             }
-            Write-Host "SHA-256 $got -- matches the SHA-256 the release publishes"
+            Write-Host "SHA-256 $got -- matches the SHA-256 the release publishes and the one Invardia signed"
             $unpack = Join-Path $dir 'release'
             if (-not ('System.IO.Compression.ZipFile' -as [type])) { Add-Type -AssemblyName System.IO.Compression.FileSystem }
             [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpack)
             $tree = & $findTree $unpack
             if (-not $tree) { Write-Host "The release $relVer does not hold tools/setup/Install-PimManager.ps1." -ForegroundColor Red; $launchCode = 3; break }
             $treeVer = $(try { "$([IO.File]::ReadAllText((Join-Path $tree 'VERSION')))".Trim() } catch { '' })
+            Save-PimCheckedRelease -Folder $unpack -Zip $zip -Answer $signed.answer
             if ("$Version".Trim() -and $treeVer -and $treeVer -ne "$Version".Trim().TrimStart('v')) { Write-Host "The release holds version $treeVer, not $Version." -ForegroundColor Red; $launchCode = 3; break }
             # -WhatIf writes nothing outside this new temp folder: the note is written by a real run only
             if (-not $WhatIfPreference) {
@@ -2318,12 +2492,12 @@ try {
     foreach ($k in @('TenantId', 'SubscriptionId', 'Location', 'ResourceGroup', 'SuperAdmins', 'AlertRecipients', 'MailSender', 'PortalUsers', 'AllowAllMembers', 'VnetAddressPrefix', 'SubnetAddressPrefix', 'Exposure', 'Edition', 'UpdateRing', 'KeyVaultName', 'EngineAzureRootUserAccessAdmin', 'WebAppAlwaysOn', 'InstallId', 'SupportAppId', 'SupportAccess', 'FirstSuperAdminUpn', 'Reporter', 'StatePath', 'Resume', 'PreflightOnly', 'ViaSupportApp', 'ConnectToInvardia', 'NoConnectToInvardia')) {
         if ($PSBoundParameters.ContainsKey($k)) { $pass[$k] = $PSBoundParameters[$k] }
     }
-    # PRIVATE NETWORK (INSTALL-1 item 5): the network parameters, passed through unchanged
+    # PRIVATE NETWORK: the network parameters, passed through unchanged
     foreach ($k in @('PrivateNetwork', 'VnetId', 'VnetName', 'AppsSubnetName', 'AppsSubnetPrefix', 'EndpointsSubnetName', 'EndpointsSubnetPrefix', 'PrivateDnsZonesResourceGroupId', 'HubVnetId', 'LinkZonesToHub', 'PeerToHub', 'InternalRanges', 'FirewallIp', 'WebAppAccess')) {
         if ($PSBoundParameters.ContainsKey($k)) { $pass[$k] = $PSBoundParameters[$k] }
     }
-    # INSTALL-1 ALIGN: the edition comes from this copy (a given -Edition still wins for one release). The ring is passed
-    # only when given (INSTALL-1 point 4): the copy loop above already carries a bound -UpdateRing, nothing else is added.
+    # The edition comes from this copy (a given -Edition still wins for one release). The ring is passed only when given: the copy
+    # loop above already carries a bound -UpdateRing, nothing else is added.
     if (-not "$($pass['Edition'])".Trim()) { $pass['Edition'] = $(if ("$script:PimInstallChannel" -eq 'pro') { 'Pro' } else { 'Community' }) }
     if ($WhatIfPreference) { $pass['WhatIf'] = $true }
     $installer = Join-Path $tree 'tools/setup/Install-PimManager.ps1'
@@ -2351,7 +2525,7 @@ try {
     }
     } while ($false)
 } finally {
-    Stop-PimScriptRun -Script 'Start-PimManagerInstall'   # framework 12.7: "Log written: <path>" on every exit
+    Stop-PimScriptRun -Script 'Start-PimManagerInstall'   # "Log written: <path>" on every exit
 }
 $global:LASTEXITCODE = $launchCode
 exit $launchCode

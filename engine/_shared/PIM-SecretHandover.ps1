@@ -536,7 +536,9 @@ function Invoke-PimShoRelayNameMove {
                 $n++; $pg = & $Kv 'GET' $url $null
                 foreach ($v in @(Get-PimShoField $pg 'value')) { if ($v) { $items.Add($v) } }
                 $nx = "$(Get-PimShoField $pg 'nextLink')".Trim()
-                $url = if ($nx -and $nx.StartsWith("$base/", [System.StringComparison]::OrdinalIgnoreCase)) { $nx } else { '' }
+                # NEXTLINK-HOST-PIN-1: another address is not asked, and the list was not read -- never its end
+                if ($nx -and ([uri]$nx).GetLeftPart('Authority') -ine ([uri]$base).GetLeftPart('Authority')) { throw 'the next page of its versions is said to be at another address, so they were not read' }
+                $url = $nx
             }
             return , $items
         }

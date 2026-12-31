@@ -14,7 +14,10 @@
       AccessPackages                 the links into the package's groups
       GroupRetirement                the group with every link through it
       Admins / AdminOffboarding      the person; memberships only = the person's links into PIM's groups
-    The scopes named here are the whole list; queue actions (PIM-QueueActions.ps1) follow their own rules.
+      any of these four assignment scopes: a right that was given for good and now gets an end, or an earlier end (Get-PimLastGaEndDates)
+    The waiting list (PIM-QueueActions.ps1) asks the same question for every removal it carries out (Enter-PimLastGaAction).
+    Nobody takes it away but the time is over soon, or only one SuperAdmin of PIM Manager can still sign in: said once by mail and on the
+    Dashboard (Save-PimLastGaWatch).
     TWO STEPS: (1) Invoke-PimLastGlobalAdminGuard, while a scope is planned: holds what would leave nobody, marks what takes a link from
     somebody. (2) Test-PimLastGaBeforeWrite, at the first marked change of the scope: ONE more read for all of them, under one lock for the
     whole install, kept until the scope's changes are made -- two runs can never each take the other's last person.
@@ -29,14 +32,19 @@
 Set-StrictMode -Off
 if (-not (Get-Command Test-PimGroupNotPimOnboardedError -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PIM-GraphErrors.ps1'))) { . (Join-Path $PSScriptRoot 'PIM-GraphErrors.ps1') }
 
+foreach ($__lpNeed in @('Get-PimAccessGrantSuperAdmins', 'PIM-AccessGrant.ps1'), @('Save-PimDirectoryPrincipals', 'PIM-DirectoryPrincipals.ps1')) {   # who is SuperAdmin of PIM Manager, and whose account is switched off
+    if (-not (Get-Command $__lpNeed[0] -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot $__lpNeed[1]))) { . (Join-Path $PSScriptRoot $__lpNeed[1]) }
+}
+
 # literals as functions: the same answer whichever script the check is called from
 function Get-PimGlobalAdminRoleId { <# PURE. LITERAL. The Global Administrator role template. #> return '62e90394-69f5-4237-9190-012177145e10' }
 function Get-PimLastGaGuardId { <# PURE. LITERAL. #> return 'engine.last-global-admin' }
 function Get-PimLastGaMaxDepth { <# PURE. LITERAL. Groups in groups are followed this deep; deeper = not readable. #> return 10 }
 function Get-PimLastGaLastDays { <# PURE. LITERAL. Access that ends within this many days is not "somebody remains". #> return 30 }
+function Get-PimLastGaWarnDays { <# PURE. LITERAL. The last one's access ends within this many days: somebody is told. #> return 14 }
 function Get-PimLastGaBudgetSeconds { <# PURE. LITERAL. All reads of this check in one run together; longer = not readable. #> return 180 }
 function Get-PimLastGaLockSeconds { <# PURE. LITERAL. How long a run waits for another run's change; longer = the next run. #> return 20 }
-function Get-PimLastGaMailName { <# PURE. LITERAL. pim.Settings: { sentUtc; scopes: { <scope>: { basis; runs; sinceUtc; names; reason } } } #> return 'AdminCheckMail' }
+function Get-PimLastGaMailName { <# PURE. LITERAL. pim.Settings: { sentUtc; scopes: { <scope>: { basis; runs; sinceUtc; names; reason } }; watch: { ending | supers: { names; text; mailedUtc } } } #> return 'AdminCheckMail' }
 function Get-PimLastGaRoleNode { <# PURE. LITERAL. The role itself: the end of every chain in the map. #> return '!role' }
 function Get-PimLastGaClock { <# Seconds on a clock that only goes forward (the time budget; a test puts its own here). #> return ([double][System.Diagnostics.Stopwatch]::GetTimestamp() / [System.Diagnostics.Stopwatch]::Frequency) }
 
@@ -175,14 +183,16 @@ function Read-PimLastGaPaths {
 function Get-PimGlobalAdminHolders {
     <#
       Who holds Global Administrator now, and over which links. Read level by level: the role, then each level of groups, every group once.
-      @{ ok; holders = @( @{ userId; upn } ); map; gap = @{ kind = roles|members|eligible|principal|depth|time; why }; error; calls; trips }. NEVER throws.
+      @{ ok; holders = @( @{ userId; upn } ); map; until = id -> the end of access that ends soon; gap = @{ kind = roles|members|eligible|principal|depth|time; why }; error; calls; trips }. NEVER throws.
       Holders are people who can sign in (no disabled account, no guest, no app). The first read that fails ends it: not readable. No assignment
       of the role at all = not readable either (a tenant always has one). A deleted principal (404) is nobody; a group that is not onboarded to PIM has no
       eligible members. calls = Graph reads, trips = round trips (20 reads each).
+      No Entra ID P2 licence: Microsoft refuses the PIM lists. Eligible access can't be used then, so it counts as none, and the plain assignments and
+      members, which it still answers, decide. Those not readable = not readable.
     #>
     param([scriptblock]$Get = $null, [double]$Seconds = (Get-PimLastGaBudgetSeconds), [datetime]$NowUtc = [datetime]::UtcNow)
     $role = Get-PimLastGaRoleNode; $sel = '$select=id,userPrincipalName,accountEnabled,userType'
-    $res = [pscustomobject]@{ ok = $false; holders = @(); map = @{ edges = @{} }; gap = $null; error = ''; calls = 0; trips = 0 }
+    $res = [pscustomobject]@{ ok = $false; holders = @(); map = @{ edges = @{} }; until = @{}; gap = $null; error = ''; calls = 0; trips = 0 }
     $edges = $res.map.edges; $people = @{}; $kind = @{}; $end = (Get-PimLastGaClock) + $Seconds
     $id = { param($v) "$v".Trim().ToLowerInvariant() }
     $stop = { param($gapKind, $why) $res.gap = [pscustomobject]@{ kind = "$gapKind"; why = "$why" }; throw 'stop' }
@@ -197,7 +207,8 @@ function Get-PimGlobalAdminHolders {
     $person = { param($u) $k = & $id $u.id; if ($k) { $people[$k] = $u; $kind[$k] = 'user' } }
     $direct = { param($rows) foreach ($r in @($rows)) { if ($r -and "$($r.principalId)".Trim() -and "$($r.memberType)" -ine 'group' -and "$($r.accessId)" -ine 'owner') { $r } } }
     # an active link is read without its end; the schedules say it: principal -> does one of them last. Not in it = a plain assignment, it lasts.
-    $ends = { param($rows) $e = @{}; foreach ($r in @($rows)) { $k = & $id $r.principalId; $e[$k] = [bool]($e[$k] -or (Test-PimLastGaLasts -Row $r -NowUtc $NowUtc)) }; $e }
+    $soon = { param($r) $u = if ($r.endDateTime) { $r.endDateTime } else { $r.scheduleInfo.expiration.endDateTime }; try { $u = ConvertTo-PimLastGaUtc $u } catch { $u = $null }; if ($u) { $res.until[(& $id $r.principalId)] = $u } }
+    $ends = { param($rows) $e = @{}; foreach ($r in @($rows)) { $k = & $id $r.principalId; $l = Test-PimLastGaLasts -Row $r -NowUtc $NowUtc; $e[$k] = [bool]($e[$k] -or $l); if (-not $l) { & $soon $r } }; $e }
     # who is new among these principals: a person (read with the account's state), a group, an app, or deleted
     $know = { param([string[]]$ids)
         $new = @($ids | ForEach-Object { & $id $_ } | Where-Object { $_ -and -not $kind.ContainsKey($_) } | Select-Object -Unique)
@@ -221,11 +232,11 @@ function Get-PimGlobalAdminHolders {
     try {
         $f = [uri]::EscapeDataString("roleDefinitionId eq '$(Get-PimGlobalAdminRoleId)'")
         $a = & $ask @('roleAssignments', 'roleAssignmentScheduleInstances', 'roleEligibilityScheduleInstances' | ForEach-Object { "/roleManagement/directory/${_}?`$filter=$f" })
-        foreach ($x in $a) { if (-not $x.ok) { & $stop 'roles' $x.error } }
+        foreach ($n in 0..2) { if (-not $a[$n].ok -and -not ($n -ge 1 -and (Test-PimP2LicenceMissing -Message $a[$n].error))) { & $stop 'roles' $a[$n].error } }
         $atRoot = { param($rows) foreach ($r in @(& $direct $rows)) { if ("$($r.directoryScopeId)".Trim() -in @('', '/') -and (-not "$($r.roleDefinitionId)".Trim() -or (Test-PimIsGlobalAdminRole -Live $r))) { $r } } }
         $e = & $ends @(& $atRoot $a[1].items)
         foreach ($r in @(& $atRoot $a[0].items)) { $k = & $id $r.principalId; & $link $k $role 'a' (-not $e.ContainsKey($k) -or $e[$k]) }
-        foreach ($r in @(& $atRoot $a[2].items)) { & $link $r.principalId $role 'e' (Test-PimLastGaLasts -Row $r -NowUtc $NowUtc) }
+        foreach ($r in @(& $atRoot $a[2].items)) { $l = Test-PimLastGaLasts -Row $r -NowUtc $NowUtc; & $link $r.principalId $role 'e' $l; if (-not $l) { & $soon $r } }
         if ($edges.Count) { & $know @($edges.Keys) }
         $todo = @($edges.Keys | Where-Object { $kind[$_] -eq 'group' }); $done = @{}; $depth = 0
         while ($todo.Count) {
@@ -240,6 +251,7 @@ function Get-PimGlobalAdminHolders {
                 foreach ($j in 0..3) {
                     if ($ans[$j].ok -or (Test-PimLastGaNotFound -Message $ans[$j].error)) { continue }
                     if ($j -ge 2 -and (Test-PimGroupNotPimOnboardedError -Message $ans[$j].error)) { continue }     # not a PIM group: nothing to list
+                    if ($j -ge 2 -and (Test-PimP2LicenceMissing -Message $ans[$j].error)) { continue }
                     & $stop $(if ($j -eq 2) { 'eligible' } else { 'members' }) $ans[$j].error
                 }
                 $e = & $ends @(& $direct $ans[3].items)
@@ -254,7 +266,7 @@ function Get-PimGlobalAdminHolders {
     } catch { if (-not $res.gap) { $res.gap = [pscustomobject]@{ kind = 'roles'; why = "$($_.Exception.Message)" } } }
     finally { $global:PIM_RestBudget = $outer }
     $res.holders = @(foreach ($k in @($people.Keys)) { if ((Test-PimLastGaPersonCounts -User $people[$k]) -and (Get-PimLastGaUp -From $k -Map $res.map).ContainsKey($role)) { [pscustomobject]@{ userId = $k; upn = "$($people[$k].userPrincipalName)" } } })
-    $res.error = if ($res.gap) { $res.gap.why } elseif (-not @($edges.Keys | Where-Object { $edges[$_].ContainsKey($role) }).Count) { 'no assignment of Global Administrator was found' } else { '' }
+    $res.error = if ($res.gap) { Add-PimRefusalText -Message $res.gap.why } elseif (-not @($edges.Keys | Where-Object { $edges[$_].ContainsKey($role) }).Count) { 'no assignment of Global Administrator was found' } else { '' }
     $res.ok = (-not $res.error)
     return $res
 }
@@ -283,6 +295,70 @@ function Get-PimLastGaCandidates {
         foreach ($d in @($DisableUsers)) { if ($d) { & $one $d 'gone' $d.userId '' '' 'disable' } }
         foreach ($d in @($DeleteGroups)) { if ($d) { & $one $d 'gone' $d.groupId '' '' 'retire' } }
     )
+}
+
+function Get-PimLastGaEndDates {
+    <#
+      PURE. Which changes of an assignment take it away on a day: the line asks for an end where there is none, or for an earlier one within
+      Get-PimLastGaLastDays. -Update: the engine's update items. Returns them as removals for the guard, with the action 'end date'.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Update = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not (Get-Command Get-PimAssignmentIntent -ErrorAction SilentlyContinue)) { return @() }
+    return @(foreach ($u in @($Update)) {
+        if ($null -eq $u -or $null -eq $u.live -or $null -eq $u.desired) { continue }
+        $want = Get-PimAssignmentIntent -Row $u.desired; if ($want.permanent) { continue }
+        $has = Get-PimLiveScheduleWindow -Live $u.live
+        if (-not $has.known -or -not $has.permanent -and ([int]$want.days -ge (Get-PimLastGaLastDays) -or ($has.endUtc -and $has.endUtc -le $NowUtc.ToUniversalTime().AddDays([int]$want.days)))) { continue }
+        [pscustomobject]@{ key = "$($u.key)"; live = $u.live; action = 'end date' }
+    })
+}
+
+function Get-PimLastGaActionCandidates {
+    <# PURE. What one queued action (its payload) takes away, in the same words as a run: a role, a place in a group, a whole group. An owner of a group is no member. #>
+    param([AllowNull()][object]$Payload)
+    $p = $Payload; if ($null -eq $p) { return @() }
+    $half = "$($p.assignmentType)".Trim(); if (-not $half) { $half = "$($p.memberType)".Trim() }
+    $half = if ($half -match '^(?i)eligib') { 'Eligible' } else { 'Active' }
+    $live = [pscustomobject]@{ principalId = "$($p.principalId)"; groupId = "$($p.groupId)"; roleDefinitionId = "$($p.roleDefinitionId)"; AssignmentType = $half }
+    $one = @([pscustomobject]@{ key = "$($p.type)|$($p.principalId)|$($p.groupId)"; live = $live })
+    switch ("$($p.type)".Trim()) {
+        'entra-role-revoke'       { if ("$($p.directoryScopeId)".Trim() -in @('', '/')) { return @(Get-PimLastGaCandidates -Scope 'EntraRoles' -Remove $one) } }
+        'group-assignment-revoke' { if ("$($p.accessId)".Trim() -ine 'owner') { return @(Get-PimLastGaCandidates -Scope 'GroupMembers' -Remove $one) } }
+        'group-delete'            { return @(Get-PimLastGaCandidates -Scope 'GroupRetirement' -DeleteGroups @([pscustomobject]@{ key = "$($p.groupName)"; groupId = "$($p.groupId)" })) }
+    }
+    return @()
+}
+
+# ---- the waiting list
+
+function Enter-PimLastGaAction {
+    <#
+      A removal from the waiting list, right before it is made: would anybody be left as Global Administrator? The same question as a run, over
+      the same map and under the same lock, for active and eligible. $null = go ahead (then Exit-PimLastGaLock -Context when it is made). Else
+      the answer of the action: the last one = refused for good, with the name; not readable or another change is busy = it waits, with the
+      reason, and no try is counted. -Get: the reads of the caller.
+    #>
+    param([Parameter(Mandatory)][object]$Payload, [Parameter(Mandatory)][hashtable]$Context, [scriptblock]$Get = $null)
+    $cand = @(Get-PimLastGaActionCandidates -Payload $Payload); if (-not $cand.Count) { return $null }
+    $about = @('principalUpn', 'principalName', 'groupName' | ForEach-Object { "$($Payload.$_)".Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ', '
+    if (-not $about) { $about = "$($cand[0].from)" }
+    $wait = { param($why) [pscustomobject]@{ ok = $false; terminal = $false; noAttempt = $true; verification = 'none'
+        detail = "This removal ($about) waits, nothing was changed: PIM Manager could not check who would be left as Global Administrator. The reason: $why. It is tried again at the next run." } }
+    $st = Get-PimLastGaState -Context $Context
+    $holders = if ($Get) { { param($s) Get-PimGlobalAdminHolders -Get $Get -Seconds $s } } else { { param($s) Get-PimGlobalAdminHolders -Seconds $s } }
+    foreach ($look in 'first', 'locked') {     # the second look under the lock: only when it takes something from an administrator
+        if ($look -eq 'locked' -and -not (Enter-PimLastGaLock -State $st)) { return (& $wait 'another run was changing administrators at the same moment') }
+        $h = Read-PimLastGaHolders -Fresh -State $st -GetHolders $holders
+        if (-not $h.ok) { return (& $wait $h.error) }
+        $dec = Get-PimLastGlobalAdminDecision -Read $h -Candidates $cand
+        if (-not @($dec.touch).Count) { return $null }
+        if ($dec.block) {
+            $names = @($dec.losing | Select-Object -First 5) -join ', '
+            return [pscustomobject]@{ ok = $false; terminal = $true; refused = $true; verification = 'none'
+                detail = "REFUSED, nothing was changed: this removal ($about) would take away the last Global Administrator of your tenant$(if ($names) { ": $names" }). Only people who can sign in, with access that lasts more than $(Get-PimLastGaLastDays) days, count. Make another person Global Administrator first, then ask for this removal again." }
+        }
+    }
+    return $null
 }
 
 # ---- one run
@@ -592,7 +668,120 @@ function Update-PimLastGaMailState {
     $due = @(foreach ($s in @($sc.Keys)) { $e = $sc[$s]; if ("$($e.basis)" -eq 'last' -or [int]$e.runs -ge 3 -or ($now - (ConvertTo-PimLastGaUtc $e.sinceUtc)).TotalHours -ge 2) { $s } })
     $send = [bool](-not $Off -and $due.Count -gt 0 -and ($null -eq $sent -or ($now - $sent).TotalHours -ge 24))
     $before = if ($sent) { $sent.ToString('o') } else { '' }
-    return @{ send = $send; due = $due; sentBefore = $before; doc = [ordered]@{ sentUtc = $(if ($send) { $now.ToString('o') } else { $before }); scopes = $sc } }
+    $doc = [ordered]@{ sentUtc = $(if ($send) { $now.ToString('o') } else { $before }); scopes = $sc }
+    if ($old -and $old.watch) { $doc['watch'] = $old.watch }     # Save-PimLastGaWatch's own part
+    return @{ send = $send; due = $due; sentBefore = $before; doc = $doc }
+}
+
+function Test-PimLastGaMailOff {
+    <# The setting GuardAlertMail = off: no mail of this check. Not readable = the mail goes. #>
+    try { if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) { return ("$(Get-PimSetting -Name 'GuardAlertMail')".Trim().Trim('"') -match '^(?i)(off|false|0|no)$') } } catch { return $false }
+    return $false
+}
+
+function Read-PimLastGaSuperAdmins {
+    <#
+      The SuperAdmins of PIM Manager, after a look in the directory: is each account still there and switched on? What was found is kept for the
+      page and for the database's own rule (pim.DirectoryPrincipal). An account that is gone counts as switched off; when Microsoft knows none of them, or an answer
+      is missing, that is not believed and $null comes back. -Get: the test seam of the reads.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Get = $null)
+    $s = Get-PimAccessGrantSuperAdmins -ConnectionString $ConnectionString
+    if (-not $s.ok) { throw $s.error }
+    $mine = @($s.all | Where-Object { -not "$($global:PIM_TenantId)".Trim() -or $_.tenantId -ieq "$($global:PIM_TenantId)".Trim() })
+    if (@($s.all).Count -lt 2 -or -not $mine.Count) { return $s }
+    $a = @(Read-PimLastGaPaths -Get $Get -Paths @($mine | ForEach-Object { "/users/$($_.id)?`$select=id,userPrincipalName,displayName,accountEnabled" }))
+    $seen = 0; $rec = @(for ($i = 0; $i -lt $mine.Count; $i++) {
+        if ($a[$i].ok) { $u = @($a[$i].items)[0]; if ("$($u.id)" -ieq $mine[$i].id) { $seen++; $mine[$i].usable = ("$($u.accountEnabled)" -ine 'False'); ConvertTo-PimDirectoryPrincipalRecord -Kind 'user' -Object $u -Source 'superadmin-check' }; continue }
+        if (-not (Test-PimLastGaNotFound -Message $a[$i].error)) { return $null }
+        $mine[$i].usable = $false
+        ConvertTo-PimDirectoryPrincipalRecord -Kind 'user' -Object @{ id = $mine[$i].id; accountEnabled = $false } -Source 'superadmin-check' })
+    if (-not $seen) { return $null }
+    [void](Save-PimDirectoryPrincipals -ConnectionString $ConnectionString -Records $rec)
+    return $s   # usable = as the directory has it now: an account that must still be switched off can sign in until it is
+}
+
+function Get-PimLastGaWatchTexts {
+    <# PURE. What the Dashboard says of it: the texts of the stored state (Save-PimLastGaWatch), none = nothing to say. #>
+    param([AllowNull()][string]$StateText)
+    try { $w = if ("$StateText".Trim()) { ("$StateText" | ConvertFrom-Json).watch } } catch { $w = $null }
+    return @(foreach ($k in 'ending', 'supers') { if ($w -and "$($w.$k.text)".Trim()) { "$($w.$k.text)" } })
+}
+
+function Save-PimLastGaWatch {
+    <#
+      The end of a run: nobody takes it away, and still it is soon gone. (1) After a run of the role scopes: everybody who holds Global Administrator holds it with an end
+      within Get-PimLastGaWarnDays (what is renewed by itself was renewed in this run already). (2) After a run of Admins: several people are SuperAdmin of PIM Manager, and one or none of them can sign in.
+      Said once by mail (again after 7 days while it lasts, or when the names change) and kept for the Dashboard until it is solved. What could
+      not be read changes nothing of it. Never throws.
+    #>
+    param([AllowNull()][hashtable]$Context, [AllowNull()][AllowEmptyCollection()][object[]]$Results = @(), [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$GetHolders = $null, [scriptblock]$SendMail = $null)
+    if (-not (Get-Command Get-PimGuardStoreText -ErrorAction SilentlyContinue)) { return }
+    $new = @{}; $now = $NowUtc.ToUniversalTime()
+    try {
+        $roles = @($Results | Where-Object { $_ -and "$($_.scope)" -in @('EntraRoles', 'EntraRolesDirect') -and "$($_.skipReason)$($_.skippedReason)" -eq '' })
+        if ($roles.Count) {
+            $st = Get-PimLastGaState -Context $Context
+            $made = @($Results | Where-Object { $_ -and "$($_.scope)" -in @('EntraRoles', 'EntraRolesDirect', 'AdminMembers', 'GroupMembers', 'AccessPackages', 'Admins', 'GroupRetirement', 'AdminOffboarding') -and ([int]$_.create + [int]$_.update + [int]$_.remove) -gt 0 }).Count
+            $h = if ($st.read -and $st.read.ok -and -not $made) { $st.read } else { Read-PimLastGaHolders -Fresh -State $st -GetHolders $GetHolders }
+            if (-not $h.ok) { Write-Host "  [engine] whether somebody keeps Global Administrator was not looked at in this run: $($h.error)" -ForegroundColor DarkGray }
+            else {
+                $new['ending'] = $null; $dec = Get-PimLastGlobalAdminDecision -Read $h
+                if (-not @($dec.remaining).Count -and @($dec.losing).Count) {
+                    $later = 0; $who = @(foreach ($p in @($h.holders)) {
+                        $d = @((Get-PimLastGaUp -From $p.userId -Map $h.map).Keys | Where-Object { $h.until -and $h.until.ContainsKey($_) } | ForEach-Object { $h.until[$_] } | Sort-Object)[0]
+                        if ($d -and $d -gt $now.AddDays((Get-PimLastGaWarnDays))) { $later++ }
+                        "$($p.upn)$(if ($d) { " (ends $($d.ToString('yyyy-MM-dd')))" })" })
+                    if (-not $later) { $new['ending'] = @{ names = @($dec.losing | Sort-Object); title = 'The last Global Administrator of your tenant loses the role soon'; also = @()
+                        text = "In $(Get-PimLastGaWarnDays) days or less nobody is Global Administrator of your tenant any more. The access that ends: $(@($who | Select-Object -First 5) -join ', ')."
+                        todo = 'Give this person, or another one, Global Administrator without an end date (an emergency account is best).' } }
+                }
+            }
+        }
+    } catch { $new.Remove('ending'); Write-Warning "  [engine] whether somebody keeps Global Administrator could not be looked at ($($_.Exception.Message))" }
+    try {
+        $cs = "$(Get-PimGuardStoreCs)"
+        if ($cs.Trim() -and @($Results | Where-Object { $_ -and "$($_.scope)" -eq 'Admins' }).Count -and (Get-Command Get-PimAccessGrantSuperAdmins -ErrorAction SilentlyContinue)) {
+            $s = Read-PimLastGaSuperAdmins -ConnectionString $cs
+            if ($s -and $s.ok) {
+                $new['supers'] = $null; $in = @($s.all | Where-Object { $_.usable }); $out = @($s.all | Where-Object { -not $_.usable })
+                if ($out.Count -and $in.Count -le 1) {
+                    $new['supers'] = @{ names = @($out | ForEach-Object { $_.name } | Sort-Object); also = @($in | ForEach-Object { $_.name } | Where-Object { "$_" -match '^[^@\s]+@[^@\s]+$' })
+                        title = $(if ($in.Count) { 'Only one SuperAdmin of PIM Manager can still sign in' } else { 'No SuperAdmin of PIM Manager can sign in any more' })
+                        text = "$(if ($in.Count) { "Only one SuperAdmin of PIM Manager can still sign in: $($in[0].name)." } else { 'No SuperAdmin of PIM Manager can sign in any more.' }) Switched off or deleted: $(@($out | Select-Object -First 5 | ForEach-Object { $_.name }) -join ', ')."
+                        todo = 'Make another person SuperAdmin on Settings > Manager access & roles, and take the switched off ones out.' }
+                }
+            }
+        }
+    } catch { $new.Remove('supers'); Write-Warning "  [engine] which SuperAdmins of PIM Manager can sign in could not be looked at ($($_.Exception.Message))" }
+    if (-not $new.Count) { return }
+    try {
+        $name = Get-PimLastGaMailName; $was = Get-PimGuardStoreText -Name $name; $old = $null; try { if ("$was".Trim()) { $old = "$was" | ConvertFrom-Json } } catch { $old = $null }
+        $off = Test-PimLastGaMailOff; $watch = [ordered]@{}; $mails = @()
+        foreach ($k in 'ending', 'supers') {
+            $o = if ($old -and $old.watch) { $old.watch.$k }
+            if (-not $new.ContainsKey($k)) { if ($o) { $watch[$k] = $o }; continue }
+            $n = $new[$k]; if (-not $n) { continue }
+            $at = if ($o -and (@($o.names) -join ',') -eq (@($n.names) -join ',')) { ConvertTo-PimLastGaUtc $o.mailedUtc }
+            $go = [bool](-not $off -and (-not $at -or ($now - $at).TotalDays -ge 7))
+            $watch[$k] = [ordered]@{ names = @($n.names); text = $n.text; mailedUtc = $(if ($go) { $now.ToString('o') } elseif ($at) { $at.ToString('o') } else { '' }) }
+            if ($go) { $mails += @{ key = $k; m = $n } }
+        }
+        if (-not $watch.Count -and -not ($old -and $old.watch)) { return }
+        $doc = [ordered]@{ sentUtc = $(if ($old -and $old.sentUtc) { (ConvertTo-PimLastGaUtc $old.sentUtc).ToString('o') } else { '' }); scopes = $(if ($old -and $old.scopes) { $old.scopes } else { @{} }) }
+        if ($watch.Count) { $doc['watch'] = $watch }
+        $json = ConvertTo-Json -InputObject $doc -Depth 8 -Compress
+        if ([int](Set-PimGuardStoreText -Name $name -Json $json -Expected $was -Cas) -ne 1) { return }   # another run was faster: the next one looks again
+        if (-not $SendMail) { $SendMail = { param($a) if (-not (Get-Command Send-PimSafetyAlert -ErrorAction SilentlyContinue)) { return $false }; return ("$((Send-PimSafetyAlert @a).status)" -in @('sent', 'partial')) } }
+        $not = 0
+        foreach ($x in $mails) {
+            $n = $x.m; $enc = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }
+            Write-Host "  [engine] $($n.text)" -ForegroundColor Yellow
+            if (-not (& $SendMail @{ Title = $n.title; Headline = "$($n.title)."; Detail = (& $enc $n.text); Action = (& $enc $n.todo); Tab = $(if ($x.key -eq 'supers') { 'settings' } else { 'guards' }); DebounceMinutes = 0; SwallowScope = 'admin-check-mail'
+                Who = 'Customer'; Status = "Needs customer's action"; Problem = $n.title; Todo = $n.todo; AlsoTo = @($n.also) })) { $watch[$x.key].mailedUtc = ''; $not++ }
+        }
+        if ($not) { [void](Set-PimGuardStoreText -Name $name -Json (ConvertTo-Json -InputObject $doc -Depth 8 -Compress) -Expected $json -Cas) }   # not sent: the next run tries again
+    } catch { Write-Warning "  [engine] the notice about the last administrators was not handled ($($_.Exception.Message)) -- the next run looks again" }
 }
 
 function Save-PimLastGaRun {
@@ -605,7 +794,7 @@ function Save-PimLastGaRun {
     try {
         $name = Get-PimLastGaMailName; $was = Get-PimGuardStoreText -Name $name
         if (-not "$was".Trim() -and -not $st.held.Count) { return }
-        $off = $false; try { if (Get-Command Get-PimSetting -ErrorAction SilentlyContinue) { $off = ("$(Get-PimSetting -Name 'GuardAlertMail')".Trim().Trim('"') -match '^(?i)(off|false|0|no)$') } } catch { $off = $false }   # not readable = the mail goes
+        $off = Test-PimLastGaMailOff
         $u = Update-PimLastGaMailState -StateText $was -Held $st.held -Seen $seen -NowUtc $NowUtc -Off:$off
         $json = ConvertTo-Json -InputObject $u.doc -Depth 6 -Compress
         if ([int](Set-PimGuardStoreText -Name $name -Json $json -Expected $was -Cas) -ne 1 -or -not $u.send) { return }
@@ -618,6 +807,27 @@ function Save-PimLastGaRun {
         if (-not $SendMail) { $SendMail = { param($a) if (-not (Get-Command Send-PimSafetyAlert -ErrorAction SilentlyContinue)) { return $false }; return ("$((Send-PimSafetyAlert @a).status)" -in @('sent', 'partial')) } }
         if (-not (& $SendMail $mail)) { $u.doc.sentUtc = $u.sentBefore; [void](Set-PimGuardStoreText -Name $name -Json (ConvertTo-Json -InputObject $u.doc -Depth 6 -Compress) -Expected $json -Cas) }   # not sent: the next run tries again
     } catch { Write-Warning "  [engine] the administrator check's mail was not handled ($($_.Exception.Message)) -- what waits still waits, and stands on Operations > Guards" }
+}
+
+function Get-PimLastSuperAdminHolds {
+    <#
+      The engine is about to switch off or delete these accounts (@( @{ key; id; upn } )): key -> why one of them waits, because nobody who can sign in would be
+      SuperAdmin of PIM Manager any more (Get-PimLastSuperAdminLoss). Said in the log, in the guard's history and by mail (once a day).
+      No database, or none with its own table for it = nobody is SuperAdmin there: nothing waits. -PlanOnly: nothing is recorded.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Accounts = @(), [string]$Scope = '', [switch]$PlanOnly)
+    $cs = if (Get-Command Get-PimGuardStoreCs -ErrorAction SilentlyContinue) { "$(Get-PimGuardStoreCs)" } else { '' }
+    if (-not @($Accounts).Count -or -not $cs.Trim() -or -not (Get-Command Get-PimAccessGrantSuperAdmins -ErrorAction SilentlyContinue)) { return @{} }
+    $hold = Get-PimLastSuperAdminLoss -Supers (Get-PimAccessGrantSuperAdmins -ConnectionString $cs) -Accounts $Accounts
+    if (-not $hold.Count) { return $hold }
+    $names = @($Accounts | Where-Object { $hold.ContainsKey("$($_.key)") } | ForEach-Object { "$($_.upn)" }); $why = @($hold.Values)[0]
+    Write-Host ("[engine] {0,-20} LAST SUPERADMIN guard: {1} not switched off: {2}" -f $Scope, ($names -join ', '), $why) -ForegroundColor Red
+    if (-not $PlanOnly -and (Get-Command Invoke-PimGuardTrip -ErrorAction SilentlyContinue)) {
+        try { [void](Invoke-PimGuardTrip -GuardId 'manager.last-superadmin' -Outcome 'held' -Area $Scope -Job 'engine' -HeldCount $names.Count -Measured @{ held = $names.Count } -Title "$($names.Count) account(s) not switched off: PIM Manager would have no SuperAdmin who can sign in" `
+            -Detail "Waiting: $(@($names | Select-Object -First 25) -join ', '). Reason: $why." -ActionText 'Make another person SuperAdmin on Settings > Manager access & roles. The next run then goes on by itself. If an account must lose access now, disable it in Microsoft Entra.') }
+        catch { Write-Warning "  [engine] ${Scope}: the guard's history was not written ($($_.Exception.Message)) -- the account still waits" }
+    }
+    return $hold
 }
 
 function Test-PimLastSuperAdminRemoval {

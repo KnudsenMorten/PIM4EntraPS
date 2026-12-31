@@ -381,7 +381,8 @@ function Get-PimCommitJournalKeyHistory {
     if (-not "$ConnectionString".Trim()) { throw 'no SQL store to read the change journal from' }
     $json = ConvertTo-Json -InputObject @($want.Values) -Compress -Depth 3
     $rows = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Parameters @{ j = $json } -Sql @"
-SELECT c.Id, c.CommitId, c.CommittedUtc, c.Entity, c.[Key], c.Op, c.InitiatedBy, c.ApprovedBy, c.Source
+SELECT c.Id, c.CommitId, c.CommittedUtc, c.Entity, c.[Key], c.Op, c.InitiatedBy, c.ApprovedBy, c.Source,
+       CASE WHEN ISJSON(c.AfterJson) = 1 THEN JSON_VALUE(c.AfterJson, '$.Owner') END AS LineOwner
 FROM pim.CommitJournal c
 JOIN OPENJSON(@j) WITH (e NVARCHAR(100) '$.e', k NVARCHAR(400) '$.k') w ON c.Entity = w.e AND c.[Key] = w.k
 ORDER BY c.Id
@@ -390,6 +391,12 @@ ORDER BY c.Id
         $k = ("{0}|{1}" -f "$($r.Entity)", "$($r.Key)").ToLowerInvariant()
         if (-not $out.ContainsKey($k)) { $out[$k] = New-Object System.Collections.Generic.List[object] }
         $out[$k].Add($r)
+    }
+    # TAKEN-BACK-REALLY-1: before 3.1.121 a fetch from the managing company wrote its lines as 'system'. When such a line is taken back by a fetch of now, the
+    # older entries of that same line are the managing company's too. What was taken back by an earlier version keeps its old name: that is only reported.
+    foreach ($k in @($out.Keys)) {
+        if (-not @($out[$k] | Where-Object { "$($_.Source)" -eq 'msp-downlink' }).Count) { continue }
+        foreach ($r in $out[$k]) { if ("$($r.Source)" -eq 'system' -and "$($r.LineOwner)" -eq 'MSP') { $r.Source = 'msp-downlink' } }
     }
     $res = @{}; foreach ($k in @($out.Keys)) { $res[$k] = @($out[$k].ToArray()) }
     return $res

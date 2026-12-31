@@ -1,0 +1,17 @@
+<!-- subject: Mail about an administrator now goes to another address -->
+<!-- tokens: People, NewReceivers, ChangedBy, WhenUtc -->
+<!-- Sent to the people who got the mail about an administrator before, and to every SuperAdmin, when that mail starts to go to other addresses. To customize: edit it in the Manager (Settings > Mail templates); the edited copy is kept in SQL and is never overwritten by updates. -->
+<html>
+<body style="font-family:Segoe UI,Arial,sans-serif; color:#24292f; font-size:14px;">
+  <p>Hello,</p>
+  <p>Mail about the administrator below now goes to <b>another address</b>. A new one-time pass for them would go there too.</p>
+  <div style="margin:12px 0 14px 0; font-size:14px; line-height:21px;">
+    <div style="margin:0 0 6px 0;"><b>Administrator:</b> {{People}}</div>
+    <div style="margin:0 0 6px 0;"><b>Mail now goes to:</b> {{NewReceivers}}</div>
+    <div style="margin:0 0 6px 0;"><b>Changed by:</b> {{ChangedBy}}</div>
+    <div style="margin:0 0 6px 0;"><b>When:</b> {{WhenUtc}}</div>
+  </div>
+  <p><b>Was this not meant?</b> Ask a SuperAdmin at once to put the old address back, and to check that nobody asked for a new one-time pass for this administrator.</p>
+  <p style="color:#57606a;">If you expected this change, you do not need to do anything.</p>
+</body>
+</html>

@@ -952,6 +952,7 @@ function Grant-PimMiGraph {
             throw ("Grant-PimMiGraph: $($stillMissing.Count) of $($roles.Count) Graph app-roles are " +
                    "MISSING on identity $MiObjectId after the grant, so it cannot read/write the directory. " +
                    "Missing: " + (($stillMissing | ForEach-Object { $_.Key }) -join ', ') + ". " +
+                   $(if ($stillMissing.Count -le 5) { (@($stillMissing | ForEach-Object { "$($_.Key): $(Get-PimGraphRightMissingText -Role $_.Key)" }) -join ' ') + ' ' } else { '' }) +
                    "The deploying identity needs AppRoleAssignment.ReadWrite.All. Errors: " + ($failed -join ' | '))
         }
         throw ("Grant-PimMiGraph: $($failed.Count) Graph app-role assignment(s) failed for identity $MiObjectId " +

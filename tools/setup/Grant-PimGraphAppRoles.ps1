@@ -113,7 +113,7 @@ foreach ($p in $Permissions) {
         # Invoke-PimGraph kept for this POST), else the status text -- one line, no token
         $gErr = $_; $gBody = ''; try { if ($global:PimLastRestError -and "$($global:PimLastRestError.method)" -eq 'POST' -and "$($global:PimLastRestError.url)" -like '*appRoleAssignments*') { $gBody = "$($global:PimLastRestError.body)" } } catch { }
         if ($optional -contains $p) { Write-Host "  $(Get-PimGraphOptionalSkipLine -Name $p -Why "Graph refused it ($(Get-PimGraphRefusalText -ErrorRecord $gErr -Body $gBody))")" -ForegroundColor Yellow; $skipped++ }
-        else { Write-Host "  [FAIL]    $p -- $($gErr.Exception.Message)" -ForegroundColor Red; $failed++ }
+        else { Write-Host "  [FAIL]    $p -- $("$($gErr.Exception.Message)".Trim().TrimEnd('.')). $(Get-PimGraphRightMissingText -Role $p)" -ForegroundColor Red; $failed++ }
     }
 }
 if ($postedOk.Count) {
@@ -126,7 +126,7 @@ if ($postedOk.Count) {
     }
     foreach ($po in $postedOk) {
         if ($backIds -contains $po.id) { Write-Host "  [GRANTED] $($po.role) (read back)" -ForegroundColor Green; $granted++ }
-        else { Write-Host "  [FAIL]    $($po.role) -- POSTed but not found on read-back" -ForegroundColor Red; $failed++ }
+        else { Write-Host "  [FAIL]    $($po.role) -- POSTed but not found on read-back. $(Get-PimGraphRightMissingText -Role $po.role)" -ForegroundColor Red; $failed++ }
     }
 }
 Write-Host ("Done. granted=$granted already=$already failed=$failed invalid=$invalid skipped=$skipped") -ForegroundColor $(if ($failed) {'Yellow'} else {'Green'})

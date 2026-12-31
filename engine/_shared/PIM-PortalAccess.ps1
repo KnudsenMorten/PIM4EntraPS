@@ -42,6 +42,15 @@ function Get-PimPolicySetting {
     return $Default
 }
 
+function Test-PimPawRuleOn {
+    <# SETTINGS-UNREAD-GIVES-NOTHING-1. Is a rule for safe workstations on? Nothing stored = off (opt-in). Settings that could not be
+       read are not "nothing stored": the rule then counts as on, so nothing opens that the company may have closed. #>
+    param([Parameter(Mandatory)][string]$Name)
+    $v = Get-PimPolicySetting -Name $Name -Default $null
+    if ($null -eq $v) { return ("$($global:PIM_SettingsReadState)" -eq 'failed') }
+    return [bool]$v
+}
+
 function Resolve-PimServiceType {
     # Map a Workload/Service token to the coarse service axis used for scoping.
     param([AllowNull()][string]$Workload)
@@ -291,7 +300,7 @@ function Test-PimPawAllowed {
     # matched to the policy -> a required PAW level (or none). A more-privileged PAW
     # (lower level) may manage less-privileged work (RequestPawLevel <= required).
     param([Parameter(Mandatory)][int]$Tier, [string]$Plane, [int]$Level = 0, [Nullable[int]]$RequestPawLevel, [object[]]$Policy, [Nullable[bool]]$Enforce)
-    if ($null -eq $Enforce) { $Enforce = [bool](Get-PimPolicySetting -Name 'PawEnforcement' -Default $false) }
+    if ($null -eq $Enforce) { $Enforce = Test-PimPawRuleOn -Name 'PawEnforcement' }
     if (-not $Enforce) { return $true }
     $req = Get-PimRequiredPawLevel -Tier $Tier -Plane $Plane -Level $Level -Policy $Policy
     if ($null -eq $req) { return $true }                 # whole-network OK
@@ -312,7 +321,7 @@ function Test-PimPortalCanManageGroup {
         [switch]$IsSuperAdmin, [Nullable[int]]$RequestPawLevel, [Nullable[bool]]$EnforcePaw,
         [Nullable[bool]]$EnforcePawForSuperAdmin
     )
-    $enforce = if ($null -ne $EnforcePaw) { [bool]$EnforcePaw } else { [bool](Get-PimPolicySetting -Name 'PawEnforcement' -Default $false) }
+    $enforce = if ($null -ne $EnforcePaw) { [bool]$EnforcePaw } else { Test-PimPawRuleOn -Name 'PawEnforcement' }
     if ($enforce) {
         if ($null -eq $EnforcePawForSuperAdmin) { $EnforcePawForSuperAdmin = [bool](Get-PimPolicySetting -Name 'PawEnforcementForSuperAdmin' -Default $false) }  # default $false: never lock out super-admins
         $applies = if ($IsSuperAdmin) { [bool]$EnforcePawForSuperAdmin } else { $true }

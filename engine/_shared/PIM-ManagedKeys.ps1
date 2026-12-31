@@ -10,8 +10,8 @@
 
   THE FIX: a ledger of the live items PIM manages, per scope (pim.ManagedKeys). A key enters it only when the engine has
   MATCHED a live item to a desired row (nochange / update) or CREATED it from one; it leaves when PIM removes the item, or
-  when a complete live read no longer finds it. A prune removes ONLY ledger keys; every other live-not-desired item is
-  UNMANAGED -- reported, never removed. Targeted Action=Remove rows are not prunes (the row is the definition) and pass.
+  when a complete live read no longer finds it. A prune removes ONLY ledger keys, and of those only what PIM itself GAVE
+  (OURS-WHEN-GIVEN-1, Select-PimKeysGivenByUs); every other live-not-desired item is reported, never removed. Targeted Action=Remove rows are not prunes (the row is the definition) and pass.
   A provider whose desired and live keys do not correspond can never prune: nothing it reads ever enters the ledger.
   An unreadable ledger prunes nothing (fail safe).
 
@@ -108,6 +108,47 @@ WHERE NOT EXISTS (SELECT 1 FROM pim.ManagedKeys m WHERE m.Scope = @s AND m.[Key]
             -Sql "IF OBJECT_ID('pim.ManagedKeys') IS NOT NULL DELETE FROM pim.ManagedKeys WHERE Scope = @s AND [Key] IN (SELECT [value] FROM OPENJSON(@j))")
     }
     return [pscustomobject]@{ added = $a.Count; removed = $r.Count }
+}
+
+function Select-PimKeysGivenByUs {
+    <#
+      OURS-WHEN-GIVEN-1. Which of -Keys PIM Manager gave ITSELF, as @{ key(lower) -> $true }: the ledger says so (confirmed), or the
+      history does -- the newest finished change of that key is a create by the engine (an entry from before confirmations, or a run
+      whose own note failed). Only MATCHED, or answered "exists already" = somebody else gave it, or it was there before: not in the answer.
+      THROWS when one of the two could not be read (the caller then takes nothing).
+      In the test seam a plain $true is a key the test says is ours.
+      -All: every key PIM Manager gave in this scope and did not take back, also one the ledger does not have any more because no row names it. The value is
+      then the number of that line in the history (1 = older than the history). A removal that was written down later ends it, whatever the ledger says.
+      -Ever (with -All): is filled with every key PIM Manager ever gave here, also what was taken away since, key -> the number of the last gift.
+    #>
+    param([string]$ConnectionString, [Parameter(Mandatory)][string]$Scope, [string[]]$Keys = @(), [switch]$All, [hashtable]$Ever = @{})
+    $out = @{}; $ask = @{}; $sure = @{}
+    $recs = Get-PimManagedKeyRecords -ConnectionString $ConnectionString -Scope $Scope
+    $mem = if ($global:PIM_ManagedKeysStore -is [hashtable]) { $global:PIM_ManagedKeysStore["$Scope".Trim().ToLowerInvariant()] } else { $null }
+    if ($All) { $Keys = @($recs.Keys) }
+    foreach ($k in @($Keys)) {
+        $n = Get-PimManagedKeyNorm $k; if (-not $n -or -not $recs.ContainsKey($n)) { continue }
+        if ($recs[$n].confirmed -or ($mem -and $mem[$n] -is [bool])) { $out[$n] = $(if ($All) { [long]::MaxValue } else { $true }); $sure[$n] = $true } else { $ask[$n] = $true }
+    }
+    foreach ($n in $sure.Keys) { $Ever[$n] = [long]1 }
+    if ((-not $ask.Count -and -not $All) -or $null -ne $mem -or ($All -and $global:PIM_ManagedKeysStore -is [hashtable])) { return $out }
+    $s = "$Scope".Trim().ToLowerInvariant()
+    $rows = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -CommandTimeoutSec 120 -Parameters @{ c = "engine.$s.create"; r = "engine.$s.remove" } -Sql @"
+IF OBJECT_ID('pim.AuditEvents') IS NOT NULL
+SELECT x.K, MAX(CASE WHEN x.Action = @c THEN x.Id ELSE 0 END) AS Gave, MAX(CASE WHEN x.Action = @r THEN x.Id ELSE 0 END) AS Took
+FROM (SELECT Id, Action, LOWER(CASE WHEN ISJSON(AfterJson) = 1 THEN JSON_VALUE(AfterJson, '$.key') END) AS K
+      FROM pim.AuditEvents WHERE Action IN (@c, @r) AND Result = 'ok' AND WhatIf = 0) x
+WHERE x.K IS NOT NULL GROUP BY x.K
+"@)
+    if ($All) { foreach ($n in $sure.Keys) { $out[$n] = [long]1 } }
+    foreach ($r in $rows) {
+        if ($null -eq $r) { continue }
+        $n = Get-PimManagedKeyNorm "$($r.K)"
+        if ($All -and [long]$r.Gave) { $Ever[$n] = [long]$r.Gave }
+        if ($All -and $sure[$n]) { if ([long]$r.Took -ge [math]::Max([long]$r.Gave, 1)) { [void]$out.Remove($n) } elseif ([long]$r.Gave) { $out[$n] = [long]$r.Gave }; continue }
+        if ($n -and ($All -or $ask.ContainsKey($n)) -and [long]$r.Gave -gt [long]$r.Took -and -not $out[$n]) { $out[$n] = $(if ($All) { [long]$r.Gave } else { $true }) }
+    }
+    return $out
 }
 
 function Split-PimPruneByLedger {

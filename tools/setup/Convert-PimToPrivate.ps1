@@ -577,6 +577,16 @@ if ($cvPlanOnly) {
     exit 0
 }
 if ($cvProblems.Count) { Say 'REFUSED -- give the values above, then run again.' 'Red'; exit 1 }
+# FOLDER-CHECKED-1: a later step installs from this folder. Asked now, here and at Invardia (is this release still offered?), so that the stack is never
+# removed for an installation that is refused
+if (@($cvSteps | Where-Object { $_.child -eq 'Invoke-PimDeployAll' -and -not $_.skip }).Count) {
+    . (Join-Path $PSScriptRoot '../../engine/_shared/InvardiaUpdate.verify.ps1')
+    . (Join-Path $PSScriptRoot '../../engine/_shared/PIM-CheckedRelease.ps1')
+    $cvTree = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    $cvChecked = Test-PimCheckedRelease -Root $cvTree
+    if ($cvChecked.ok) { $cvChecked = & { . (Join-Path $PSScriptRoot '_PimReleaseNow.ps1'); Test-PimReleaseNow -Checked $cvChecked -TenantId $cvTid } }
+    if (-not $cvChecked.ok) { Write-PimNotCheckedLines -Root $cvTree -Reason $cvChecked.reason -Asked:([bool]$cvChecked.asked) -Edition $(if ($cvChecked.kind -eq 'code') { 'Pro' } else { 'Community' }); Say 'REFUSED -- nothing was changed. With -PreflightOnly behind the second line they only download the release, check it and name its folder (Release files). Run this command again from there.' 'Red'; exit 1 }
+}
 if ($cvState -and -not $Resume) {
     Say "REFUSED -- a conversion of this environment is already recorded in $statePath. Continue it with: $resumeBase" 'Red'
     Say '(Running the steps from the start again would remove the private environment the earlier run built.)' 'Red'

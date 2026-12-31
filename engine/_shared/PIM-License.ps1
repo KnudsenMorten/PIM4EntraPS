@@ -255,12 +255,14 @@ Function Set-PimLicense {
     # this marker until the updater is moved to Invardia's Pro channel (UPGRADE-TO-PRO-PATH-1: the install again with
     # -Edition Pro, or Deploy-PimUpdateJob.ps1 -UpdateSource Invardia -- Get-PimEditionUpgradeState names the command).
     # The held licence is read with the same trusted signer as the new one (the test seam), so the check below sees it.
-    $wasPro = $false
+    $wasPro = $false; $prev = $null
     try { $prev = if ($PublicCertB64) { Get-PimLicense -Refresh -PublicCertB64 $PublicCertB64 } else { Get-PimLicense -Refresh }; $wasPro = [bool](Test-PimLicenseIsProForTenant -License $prev -TenantId $TenantId).pro } catch { $wasPro = $false }
     # Review round 1: a licence that is not in force today (expired, or not started yet) never replaces one that makes this
     # environment Pro now -- storing it would switch every Pro feature off until its start date (or for good). It is still
     # stored where nothing in force is held (the issued document, its status shown in words).
     if ($wasPro -and "$($chk.Status)" -notin @('Valid', 'Grace')) { throw "licence NOT stored: it is $($chk.Status) ($($chk.Reason)), and the licence held now is in force -- it would switch Pro off" }
+    # HELD-UNREAD-1: not known what is held is not "nothing is held"
+    if ("$($chk.Status)" -notin @('Valid', 'Grace') -and ($null -eq $prev -or (Test-PimLicenceUnread -License $prev))) { throw "licence NOT stored: it is $($chk.Status) ($($chk.Reason)), and the licence held now could not be read -- try again later" }
     & $__setLic 'License' $LicenseText
     $script:PimLicenseCache = $null; $script:PimLicenseLastGood = $null
     if (-not $wasPro) {

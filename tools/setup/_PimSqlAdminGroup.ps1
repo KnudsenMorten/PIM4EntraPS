@@ -1778,6 +1778,9 @@ function New-PimSqlAdminGroupInvokers {
         param([string]$Base, [string]$Token)
         {
             param([string]$Method = 'GET', [string]$Path, [object]$Body)
+            # NEXTLINK-HOST-PIN-1, written out: this block does not see the functions of the script. Azure also names other ports and its regions.
+            if ($Path -match '^https?://' -and ([uri]$Path).GetLeftPart('Authority') -ine ([uri]$Base).GetLeftPart('Authority') -and
+                -not ($Base -eq 'https://management.azure.com' -and $Path -match '^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?/')) { throw 'the rest of the list is said to be at another address, and that is not asked: the list was not read' }
             $uri = if ($Path -match '^https://') { $Path } else { "$Base$Path" }
             $h = @{ Authorization = "Bearer $Token" }
             try {

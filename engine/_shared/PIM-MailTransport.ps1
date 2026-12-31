@@ -317,6 +317,22 @@ function New-PimSmtpClient {
     return $c
 }
 
+function Test-PimSmtpNothingSent {
+    <#
+      PURE. MAIL-NOT-TWICE-1. Is it certain that the relay did NOT take the mail? Yes: it refused the receiver, it was not reached, it refused
+      the sign-in or the encryption. Every other error can also come after it took the mail, so it is no: that mail may have arrived.
+    #>
+    param([AllowNull()][object]$Fault, [int]$Receivers = 1)   # one of several refused: the others have it
+    for ($x = $Fault; $x; $x = $x.InnerException) {
+        if ($x -is [System.Net.Mail.SmtpFailedRecipientException] -and $Receivers -gt 1) { return ($x -is [System.Net.Mail.SmtpFailedRecipientsException] -and @($x.InnerExceptions).Count -ge $Receivers) }
+        if ($x -is [System.Net.Mail.SmtpFailedRecipientException] -or $x -is [System.Security.Authentication.AuthenticationException]) { return $true }
+        if ($x -is [System.Net.Sockets.SocketException]) { return ("$($x.SocketErrorCode)" -in @('ConnectionRefused', 'HostNotFound', 'NoData', 'TryAgain', 'HostUnreachable', 'NetworkUnreachable', 'HostDown', 'NetworkDown', 'AddressNotAvailable')) }
+        if ($x -is [System.Net.Mail.SmtpException] -and "$($x.StatusCode)" -in @('MustIssueStartTlsFirst', 'ClientNotPermitted', 'CommandNotImplemented', 'CommandUnrecognized', 'BadCommandSequence', 'MailboxNameNotAllowed')) { return $true }
+        if ($x -is [System.FormatException] -or $x -is [System.ArgumentException]) { return $true }
+    }
+    return $false
+}
+
 function Send-PimSmtpMail {
     <#
       Send ONE rendered mail through the configured relay. Returns @{ sent; reason; sentAs = 'smtp' }; never throws (the
@@ -343,7 +359,10 @@ function Send-PimSmtpMail {
         $txt = "$($e.Message)"
         if ($e.InnerException) { $txt += " ($($e.InnerException.Message))" }
         if ($pw) { $txt = $txt.Replace("$pw", '***') }
-        return @{ sent = $false; sentAs = 'smtp'; reason = "SMTP relay $($Config.host):$($Config.port) refused or failed: $(($txt -split "`n")[0])" }
+        $why = "SMTP relay $($Config.host):$($Config.port) refused or failed: $(($txt -split "`n")[0])"
+        # MAIL-NOT-TWICE-1: an error that can also come after the relay took the mail
+        if ((Get-Command Get-PimMailNotKnownText -ErrorAction SilentlyContinue) -and -not (Test-PimSmtpNothingSent -Fault $e -Receivers @($Recipients).Count)) { $why += " -- $(Get-PimMailNotKnownText)" }
+        return @{ sent = $false; sentAs = 'smtp'; reason = $why }
     } finally {
         $pw = $null
         if ($msg) { try { $msg.Dispose() } catch { } }
@@ -599,7 +618,11 @@ function Get-PimMailCheck {
         else { & $add 'mail-no-tenantwide' 'No tenant-wide Graph Mail.Send' 'ok' 'neither sending identity holds it -- sending is scoped to the one mailbox' '' }
     }
     $rec = @(@(& $f 'alertRecipients') | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
-    if ($rec.Count) { & $add 'mail-alerts' 'Alert recipients' 'ok' ($rec -join ', ') '' }
+    # ALERT-FINDS-SOMEBODY-1: somebody who is set but whom the newest alert could not reach (left the company, a wrong address) is no "ok"
+    $gone = @(@(& $f 'alertRefused') | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -in $rec })
+    if ($rec.Count -and $gone.Count) { & $add 'mail-alerts' 'Alert recipients' 'failed' "$(if ($gone.Count -eq $rec.Count) { 'nobody who is set receives the alerts: ' })the newest alert could not be delivered to $($gone -join ', ')" 'Look whether this person still works here and whether the address is right: PIM Manager > Settings > Alerting > Recipients' }
+    elseif ("$(& $f 'alertUnread')".Trim()) { & $add 'mail-alerts' 'Alert recipients' 'unknown' "the list of people who get alerts could not be read ($(& $f 'alertUnread'))" 'PIM Manager > Settings > Alerting > Recipients: save the list again' }
+    elseif ($rec.Count) { & $add 'mail-alerts' 'Alert recipients' 'ok' ($rec -join ', ') '' }
     else { & $add 'mail-alerts' 'Alert recipients' 'missing' 'nobody receives the alerts' 'PIM Manager > Settings > Alerting > Recipients (Get Started > Alert recipients)' }
     # MAIL-STEP-PROOF: 'waiting' (the engine job's first send has not happened yet) is information, not an open item --
     # complete = every line ok OR waiting; proven = every line ok.

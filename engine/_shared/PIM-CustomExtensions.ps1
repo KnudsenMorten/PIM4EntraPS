@@ -167,7 +167,7 @@ function Read-PimCustomExtensions {
     param([scriptblock]$Get, [scriptblock]$GetMany, [AllowEmptyCollection()][object[]]$GroupPolicies = @())
     if (-not $Get) { $Get = { param($p, $a, $h) if ($null -eq $h) { $h = @{} }; if ($a) { @(Invoke-PimGraph -All -Path $p -Headers $h) } else { Invoke-PimGraph -Path $p -Headers $h } } }
     if (-not $GetMany) {
-        if ((Get-Command Invoke-PimGraphBatchGet -ErrorAction SilentlyContinue) -and -not $PSBoundParameters.ContainsKey('Get')) { $GetMany = { param([string[]]$ps) @(Invoke-PimGraphBatchGet -Paths $ps) } }
+        if ((Get-Command Invoke-PimGraphBatchGet -ErrorAction SilentlyContinue) -and -not $PSBoundParameters.ContainsKey('Get')) { $GetMany = { param([string[]]$ps) $all = Invoke-PimGraphBatchGet -Paths $ps; $all } }   # it returns its list in ONE piece: never @() around the call
         else { $GetMany = { param([string[]]$ps) @(foreach ($p in $ps) { try { @{ path = $p; ok = $true; body = (& $Get $p $false $null); error = '' } } catch { @{ path = $p; ok = $false; body = $null; error = "$($_.Exception.Message)" } } }) } }
     }
     $r = @{ Extensions = $null; ExtensionsError = ''; ExtensionsForbidden = $false; EntraPolicies = $null; EntraError = ''; GroupPolicies = $null; GroupError = ''; GroupsFailed = 0; GroupsSkipped = 0 }

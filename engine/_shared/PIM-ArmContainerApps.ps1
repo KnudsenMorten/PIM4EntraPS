@@ -174,7 +174,9 @@ function Set-PimAcaAppImage {
         # write, one new revision. A name the template does not carry is skipped (never added). Empty = today's write.
         [hashtable]$SidecarImages,
         # SHARED-IMAGE-JOB-ADOPT-1: the code this image carries -> the app's tags invardia-image / invardia-code-version in THIS write
-        [AllowEmptyString()][string]$CodeVersion = ''
+        [AllowEmptyString()][string]$CodeVersion = '',
+        # UPDATE-KILLED-NO-WAY-BACK-1: the image this write replaces -> written down as tags in THIS write (Get-PimAcaPreviousImage)
+        [AllowEmptyString()][string]$PreviousImage = ''
     )
     $app = Get-PimAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name
     if (-not $app) { throw "Set-PimAcaAppImage: container app '$Name' not found in $ResourceGroup." }
@@ -229,6 +231,14 @@ function Set-PimAcaAppImage {
     }
     $iuTg = Get-PimIuWriteTags -Existing $(if ($body['tags']) { $body['tags'] } else { $app.tags }) -CodeVersion $CodeVersion
     if ($iuTg) { $body['tags'] = $iuTg }
+    if ($PreviousImage -and $PreviousImage -ine $Image -and $PreviousImage.Length -le 256 -and $Image.Length -le 256) {
+        # a tag write replaces them all: every tag of the app goes with it
+        $pvTg = [ordered]@{}; $pvSrc = $(if ($body['tags']) { $body['tags'] } else { $app.tags })
+        if ($pvSrc -is [System.Collections.IDictionary]) { foreach ($k in @($pvSrc.Keys)) { $pvTg["$k"] = "$($pvSrc[$k])" } }
+        elseif ($null -ne $pvSrc) { foreach ($pr in $pvSrc.PSObject.Properties) { $pvTg[$pr.Name] = "$($pr.Value)" } }
+        $pvN = Get-PimAcaPreviousImageTags; $pvTg[$pvN.image] = $PreviousImage; $pvTg[$pvN.for] = $Image
+        $body['tags'] = $pvTg
+    }
     Invoke-PimArm -Method PATCH -Path (Get-PimAcaAppId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name) `
                   -Body $body -ApiVersion $script:PimAcaApi
 }
@@ -261,7 +271,7 @@ function Wait-PimAcaProvisioned {
 function Get-PimAcaRevisionHealthVerdict {
     <#
       PURE. R5-07 (review round 1): one revision's runningState -> 'healthy' | 'starting' | 'bad'.
-        Failed / Degraded                   bad
+        Failed / Degraded / ActivationFailed   bad
         Activating / Processing / Provisioning / Deprovisioning   starting -- NOT healthy yet (it used to count as healthy)
         anything else (Running, RunningAtMaxScale, and the empty state of an app scaled to zero with no traffic)  healthy
       Strictly "Running" would be wrong: a scaled app reports RunningAtMaxScale and a scale-to-zero app reports neither.
@@ -269,7 +279,7 @@ function Get-PimAcaRevisionHealthVerdict {
     #>
     param([AllowNull()][AllowEmptyString()][string]$RunningState)
     $s = "$RunningState".Trim()
-    if ($s -match '(?i)^(Failed|Degraded)$') { return 'bad' }
+    if ($s -match '(?i)^(Failed|Degraded|ActivationFailed)$') { return 'bad' }
     if ($s -match '(?i)^(Activating|Processing|Provisioning|Deprovisioning)') { return 'starting' }
     return 'healthy'
 }
@@ -300,19 +310,148 @@ function Get-PimAcaActiveRevision {
             if ($one -and $one.properties -and $one.properties.active) { return $one }
         }
     } catch { }
-    $revs = $null
-    for ($try = 1; $try -le 2 -and $null -eq $revs; $try++) {
-        try { $revs = @(Invoke-PimArm -Method GET -Path $path -ApiVersion $script:PimAcaApi -All) }
-        catch { if ($try -ge 2 -or "$($_.Exception.Message)" -notmatch '(?i)PaginationTokenExpired|pagination token') { throw } }
-    }
+    $revs = @(Get-PimAcaRevisionList -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name)
     @($revs | Where-Object { $_.properties.active }) |
         Sort-Object { try { [datetimeoffset]$_.properties.createdTime } catch { [datetimeoffset]::MinValue } } |
         Select-Object -Last 1
 }
 
-function Invoke-PimAcaRoll {
+function Get-PimAcaRevisionReadiness {
     <#
+      PURE. UPDATE-REALLY-SERVES-1: does the NEWEST version (revision) of an app serve? Azure keeps the earlier version answering until
+      the new one is ready, so an update is good only when latestReadyRevisionName equals latestRevisionName.
+      -> @{ read; ready; latest; latestReady; detail }. A name that is missing = not read = never ready. detail names both.
+    #>
+    param([AllowNull()][object]$App)
+    $l = ''; $r = ''
+    try { $l = "$($App.properties.latestRevisionName)".Trim(); $r = "$($App.properties.latestReadyRevisionName)".Trim() } catch { $l = ''; $r = '' }
+    if (-not $l) { return @{ read = $false; ready = $false; latest = $l; latestReady = $r; detail = 'Azure did not say which version is the newest, so it is not known whether the new version answers' } }
+    if ($l -ieq $r) { return @{ read = $true; ready = $true; latest = $l; latestReady = $r; detail = "the newest version ($l) is the one that answers ($r)" } }
+    return @{ read = $true; ready = $false; latest = $l; latestReady = $r
+              detail = "the newest version ($l) is not ready; " + $(if ($r) { "the earlier version ($r) still answers" } else { 'no version is ready' }) }
+}
+
+function Get-PimAcaRevisionList {
+    <# Every revision of an app. The list is read again once from the beginning when its paging token expires (ROLL-HEALTH-PAGING). #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name)
+    $path = (Get-PimAcaAppId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name) + '/revisions'
+    for ($try = 1; $try -le 2; $try++) {
+        try { return @(Invoke-PimArm -Method GET -Path $path -ApiVersion $script:PimAcaApi -All) }
+        catch { if ($try -ge 2 -or "$($_.Exception.Message)" -notmatch '(?i)PaginationTokenExpired|pagination token') { throw } }
+    }
+}
+
+function Get-PimAcaRevisionByName {
+    <# One revision: asked for by its name, else looked up in the list. $null = not there. Throws when neither can be read. #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Revision)
+    try {
+        $one = Invoke-PimArm -Method GET -Path ((Get-PimAcaAppId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name) + "/revisions/$Revision") -ApiVersion $script:PimAcaApi
+        if ($one -and $one.properties) { return $one }
+    } catch { }
+    @(Get-PimAcaRevisionList -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name | Where-Object { "$($_.name)" -ieq $Revision }) | Select-Object -First 1
+}
+
+function Wait-PimAcaRevisionReady {
+    <#
+      UPDATE-REALLY-SERVES-1: wait until the newest version of the app is the one that serves (Get-PimAcaRevisionReadiness), bounded.
+      -Image: the newest version must also run that image (its own template, not the app's). -OrServes: an earlier version that runs THIS
+      image and still answers is enough (after going back: people reach it). A newest version that Azure reports as failed ends the wait.
+      Reads only, never throws. -> @{ read; ready; latest; latestReady; detail }. Not readable (four reads in a row) = read $false, never ready.
+      -ReadApp / -ReadRevision: another client's reads (the setup scripts have their own sign-in).
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name,
+          [AllowEmptyString()][string]$Image = '', [AllowEmptyString()][string]$OrServes = '', [AllowEmptyString()][string]$ContainerName = '',
+          [int]$TimeoutSeconds = 300, [int]$PollSeconds = 10,
+          [scriptblock]$ReadApp = { Get-PimAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name },
+          [scriptblock]$ReadRevision = { param($Revision) Get-PimAcaRevisionByName -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -Revision $Revision })
+    $until = [datetime]::UtcNow.AddSeconds($TimeoutSeconds); $unread = 0
+    while ($true) {
+        $v = $null; $stop = $false
+        try {
+            $v = Get-PimAcaRevisionReadiness -App (& $ReadApp)
+            if ($v.ready -and $Image) {
+                $rv = & $ReadRevision $v.latest
+                $ri = if ($rv) { Get-PimAcaAppImage -App $rv -ContainerName $ContainerName } else { '' }
+                if (-not $rv) { $v.read = $false; $v.ready = $false; $v.detail = "the newest version ($($v.latest)) could not be read, so it is not known whether it is the new one" }
+                elseif ($ri -and $ri -ine $Image) { $v.ready = $false; $v.detail = "the version that answers ($($v.latestReady)) still runs $ri" }
+            }
+            elseif ($v.read -and -not $v.ready) {
+                if ($OrServes -and $v.latestReady) {
+                    $rv = & $ReadRevision $v.latestReady
+                    if ($rv -and (Get-PimAcaAppImage -App $rv -ContainerName $ContainerName) -ieq $OrServes) { $v.ready = $true; $v.detail = "the earlier version ($($v.latestReady)) answers" }
+                }
+                if (-not $v.ready) {
+                    $rv = & $ReadRevision $v.latest
+                    if ($rv -and ("$($rv.properties.runningState)" -match '(?i)^(Failed|ActivationFailed)$' -or "$($rv.properties.provisioningState)" -match '(?i)^Failed$')) { $stop = $true; $v.detail += '; Azure reports that the newest version failed to start' }
+                }
+            }
+        } catch {
+            $w = (("$($_.Exception.Message)") -split "`n")[0]
+            $v = @{ read = $false; ready = $false; latest = $(if ($v) { $v.latest } else { '' }); latestReady = $(if ($v) { $v.latestReady } else { '' }); detail = "whether the new version answers could not be read from Azure ($w)" }
+        }
+        if ($v.ready -or $stop) { return $v }
+        $unread = $(if ($v.read) { 0 } else { $unread + 1 })
+        if ($unread -ge 4 -or [datetime]::UtcNow -ge $until) { return $v }
+        Start-Sleep -Seconds $PollSeconds
+    }
+}
+
+function Get-PimAcaPreviousImageTags { <# PURE. LITERAL. What ran before an update, and the image it was written for. #> return @{ image = 'pim-previous-image'; for = 'pim-previous-image-for' } }
+
+function Get-PimAcaPreviousImage {
+    <#
+      UPDATE-KILLED-NO-WAY-BACK-1: which image ran before the one the app names now. First the note the update wrote IN THE SAME WRITE as
+      the new image (so it is there however the update ended); else Azure's own list of versions: the newest one with another image, only
+      when it is older than every version with this image, not a higher version, not failed (so a version that was itself put back never
+      leads forward again). Reads only, never throws. -> @{ image; why }: image '' = none, why says so.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name,
+          [Parameter(Mandatory)][AllowNull()][object]$App, [Parameter(Mandatory)][string]$Image, [AllowEmptyString()][string]$ContainerName = '')
+    $repo = Get-PimAcaImageRepo -Image $Image; $n = Get-PimAcaPreviousImageTags
+    $was = "$(Get-PimIuTagValue -Tags $App.tags -Name $n.image)".Trim(); $for = "$(Get-PimIuTagValue -Tags $App.tags -Name $n.for)".Trim()
+    if ($was -and $for -ieq $Image -and $was -ine $Image -and (Get-PimAcaImageRepo -Image $was) -ieq $repo) { return @{ image = $was; why = 'written down by the update' } }
+    try {
+        $rows = @(foreach ($r in @(Get-PimAcaRevisionList -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name)) {
+                $i = Get-PimAcaAppImage -App $r -ContainerName $ContainerName; $at = $null; try { $at = [datetimeoffset]$r.properties.createdTime } catch { $at = $null }
+                if ($i -and $at) { [pscustomobject]@{ image = $i; at = $at; name = "$($r.name)"; state = "$($r.properties.runningState) $($r.properties.provisioningState)" } } })
+    } catch { return @{ image = ''; why = "the earlier versions could not be read from Azure ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+    $other = @($rows | Where-Object { $_.image -ine $Image } | Sort-Object at) | Select-Object -Last 1
+    $first = @($rows | Where-Object { $_.image -ieq $Image } | Sort-Object at) | Select-Object -First 1
+    if (-not $other) { return @{ image = ''; why = 'Azure knows no earlier version' } }
+    if ((Get-PimAcaImageRepo -Image $other.image) -ine $repo) { return @{ image = ''; why = "the version before it ($($other.name)) runs an image from another place" } }
+    if (-not $first -or $other.at -ge $first.at) { return @{ image = ''; why = "the version made before it ($($other.name)) is not an earlier one" } }
+    if ($other.state -match '(?i)Failed') { return @{ image = ''; why = "the version before it ($($other.name)) had failed too" } }
+    $va = $null; $vb = $null
+    if ($other.image -notmatch '@' -and $other.image -match ':([^:/]+)$' -and [version]::TryParse($Matches[1], [ref]$va) -and $Image -notmatch '@' -and $Image -match ':([^:/]+)$' -and [version]::TryParse($Matches[1], [ref]$vb) -and $va -gt $vb) {
+        return @{ image = ''; why = "the version before it ($($other.image)) is a newer one, left on purpose" }
+    }
+    return @{ image = $other.image; why = "from Azure's list of versions ($($other.name))" }
+}
+
+function Restore-PimAcaAppImage {
+    <#
+      Put an earlier image back on an app and look who answers then. Never throws. -> @{ ok; serves; detail }: ok = the write was taken and
+      ended well; serves = people reach the earlier version (seen). -With: further arguments of Set-PimAcaAppImage.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$Name,
+          [Parameter(Mandatory)][string]$Image, [AllowEmptyString()][string]$ContainerName = '', [hashtable]$With = @{}, [int]$TimeoutSeconds = 600)
+    $raAt = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name }
+    try {
+        [void](Invoke-PimArmBusyRetry -Write { Set-PimAcaAppImage @raAt -Image $Image -ContainerName $ContainerName @With })
+        $st = Wait-PimAcaProvisioned @raAt -TimeoutSeconds $TimeoutSeconds
+    } catch { $st = "error: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    if ($st -notmatch '(?i)^Succeeded$') { return @{ ok = $false; serves = $false; detail = $st } }
+    $s = Wait-PimAcaRevisionReady @raAt -OrServes $Image -ContainerName $ContainerName -TimeoutSeconds ([Math]::Min(300, $TimeoutSeconds))
+    return @{ ok = $true; serves = [bool]$s.ready; detail = $s.detail }
+}
+
+function Invoke-PimAcaRoll {    <#
       Roll one app to an image, wait, health-check, and ROLL BACK on failure.
+
+      UPDATE-REALLY-SERVES-1: good only when the NEWEST version is the one that answers (Wait-PimAcaRevisionReady), before and
+      whatever -HealthCheck says; latestRevision / latestReadyRevision name both. UPDATE-KILLED-NO-WAY-BACK-1: an app that is already
+      on the image and broken (an update that was stopped, or a version that broke later) goes back to what ran before it. What
+      could not be read is never called good, and is no reason to go back on an app nothing was changed on.
 
       -HealthCheck is a scriptblock returning $true/$false. It is deliberately injected rather than
       hard-coded: the caller owns what "healthy" means, and an offline test can drive this whole
@@ -336,11 +475,19 @@ function Invoke-PimAcaRoll {
         # back with the Manager on a rollback. Only containers the app carries count. Empty = exactly today's roll.
         [hashtable]$SidecarImages,
         # SHARED-IMAGE-JOB-ADOPT-1: the target's code version, written with the image (and the OLD one with the image put back)
-        [AllowEmptyString()][string]$CodeVersion = ''
+        [AllowEmptyString()][string]$CodeVersion = '',
+        # UPDATE-WAY-BACK-1: { param($Image) } -> '' = this earlier image may be put back, else why not (a version Invardia took back, or
+        # one that stopped working here, never is). It throws = not known = not put back. Not given = every earlier image may.
+        [scriptblock]$MayGoBack,
+        # UPDATE-WAY-BACK-1: only look whether the app, already on -Image, works. Writes nothing; .broken = seen that it does not.
+        [switch]$LookOnly
     )
+    $mayNot = { param($Earlier) if (-not $MayGoBack) { return '' }; try { "$(& $MayGoBack $Earlier)" } catch { "whether it may be put back could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
     $result = @{ app = $Name; from = ''; to = $Image; rolled = $false; healthy = $null
                  rolledBack = $false; state = ''; reason = ''
-                 resized = $false; sizeFrom = ''; size = ''; sizeConfirmed = $null; sizeDetail = ''; sidecars = @{}; sidecarsFrom = @{} }
+                 resized = $false; sizeFrom = ''; size = ''; sizeConfirmed = $null; sizeDetail = ''; sidecars = @{}; sidecarsFrom = @{}
+                 latestRevision = ''; latestReadyRevision = ''; serves = '' }
+    $rollAt = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name }
 
     $app = Get-PimAcaApp -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name
     if (-not $app) { $result.reason = "container app '$Name' not found"; return $result }
@@ -365,22 +512,56 @@ function Invoke-PimAcaRoll {
         $result.reason = 'already on this image -- nothing to roll'
         $result.alreadyOnImage = $true
         $result.state = "$($app.properties.provisioningState)"
+        # an update that was stopped can leave Azure still at work: that is waited for, not judged
+        if ($result.state -match '(?i)^(InProgress|Waiting|Updating|Provisioning)$') { $result.state = Wait-PimAcaProvisioned @rollAt -TimeoutSeconds $TimeoutSeconds }
+        $broken = $false; $sv = $null
         if ($result.state -and $result.state -notmatch '(?i)^Succeeded$') {
-            $result.healthy = $false
+            $result.healthy = $false; $broken = $true
             $result.reason += "; but the app's provisioning state is '$($result.state)' -- NOT healthy (an earlier roll to this image did not finish)"
-            return $result
-        }
-        if ($HealthCheck) {
-            try { $result.healthy = [bool](& $HealthCheck) }
-            catch { $result.healthy = $false; $result.reason += "; health check threw: $($_.Exception.Message)" }
-            if ($result.healthy -eq $false -and $result.reason -notmatch 'health check threw') { $result.reason += '; but the health check FAILED -- NOT healthy' }
         } else {
-            $result.healthy = $null
-            $result.reason += '; NO health check was supplied -- unverified'
+            $sv = Wait-PimAcaRevisionReady @rollAt -Image $Image -ContainerName $ContainerName -TimeoutSeconds $TimeoutSeconds
+            $result.latestRevision = $sv.latest; $result.latestReadyRevision = $sv.latestReady; $result.serves = $sv.detail
+            if (-not $sv.ready) {
+                $result.healthy = $false; $broken = [bool]$sv.read
+                $result.reason += "; NOT healthy: $($sv.detail)"
+            } elseif ($HealthCheck) {
+                try { $result.healthy = [bool](& $HealthCheck); $broken = (-not $result.healthy) }
+                catch { $result.healthy = $false; $result.reason += "; health check threw: $($_.Exception.Message)" }
+                if ($broken) { $result.reason += "; but the health check FAILED -- NOT healthy (newest version $($sv.latest), ready version $($sv.latestReady))" }
+            } else {
+                $result.healthy = $null
+                $result.reason += '; NO health check was supplied -- unverified'
+            }
+        }
+        if ($broken -and $HealthCheck -and -not ($sv -and $sv.ready)) {
+            # SETTINGS-WRITE-FAILED-1: the version that answers runs this very image and works; only a later write of settings did not start
+            $was = Wait-PimAcaRevisionReady @rollAt -OrServes $Image -ContainerName $ContainerName -TimeoutSeconds 0
+            $ok = $false; if ($was.ready -and $was.latest -ine $was.latestReady) { try { $ok = [bool](& $HealthCheck) } catch { $ok = $false } }
+            if ($ok) {
+                $broken = $false; $result.healthy = $true; $result.latestRevision = $was.latest; $result.latestReadyRevision = $was.latestReady
+                $result['settingsNotTaken'] = "PIM Manager works, but a change of its settings in Azure did not start: the newest part ($($was.latest)) is not ready, and the one before it ($($was.latestReady)), on the same version, still answers. The changed settings are not in use."
+                $result.serves = $was.detail; $result.reason = "already on this image -- nothing to roll; $($result['settingsNotTaken'])"
+            }
+        }
+        if ($LookOnly) { $result['broken'] = $broken; return $result }
+        if ($broken) {
+            # nobody else puts it back: the update that changed it is gone
+            $prev = Get-PimAcaPreviousImage @rollAt -App $app -Image $Image -ContainerName $ContainerName
+            $prNo = $(if ($prev.image) { & $mayNot $prev.image } else { '' })
+            if (-not $prev.image) { $result.reason += "; NOT put back: $($prev.why)" }
+            elseif ($prNo) { $result.reason += "; NOT put back to $($prev.image): $prNo" }
+            else {
+                $result.from = $prev.image
+                $prCode = if ($CodeVersion -and $prev.image -notmatch '@' -and $prev.image -match ':([^:/]+)$') { ConvertTo-PimIuCodeVersion -Value $Matches[1] } else { '' }
+                $rb = Restore-PimAcaAppImage @rollAt -Image $prev.image -ContainerName $ContainerName -With @{ CodeVersion = "$prCode" } -TimeoutSeconds $TimeoutSeconds
+                $result.rolledBack = [bool]$rb.ok
+                $result.reason += $(if ($rb.ok) { "; put back to $($prev.image) ($($prev.why)); $($rb.detail)" } else { "; going back to $($prev.image) FAILED ($($rb.detail))" })
+            }
         }
         return $result
     }
 
+    if ($LookOnly) { $result.reason = "the app is not on $Image"; return $result }
     $rollResizeOut = @{}
     $setArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name; Image = $Image; ContainerName = $ContainerName; Resize = $Resize; ResizeOut = $rollResizeOut; CodeVersion = $CodeVersion }
     # what the image before the roll carries: its version tag, else (an image by digest) the code tag the app has now
@@ -390,7 +571,18 @@ function Invoke-PimAcaRoll {
         if (-not $codeBefore) { $codeBefore = Get-PimIuTagValue -Tags $app.tags -Name (Get-PimIuTagNames).code }
     }
     if ($scMove.Count) { $setArgs['SidecarImages'] = $scMove }
-    [void](Set-PimAcaAppImage @setArgs)
+    $setArgs['PreviousImage'] = "$($result.from)"   # in the SAME write: an update that is stopped at any moment after it leaves the way back
+    try { [void](Invoke-PimArmBusyRetry -Write { Set-PimAcaAppImage @setArgs }) }
+    catch {
+        # refused (or the answer was lost): what the app names NOW decides. Never an update that ends without a word.
+        $why = (("$($_.Exception.Message)") -split "`n")[0]; $now = ''; $nowRead = $true
+        try { $now = Get-PimAcaAppImage -App (Get-PimAcaApp @rollAt) -ContainerName $ContainerName } catch { $nowRead = $false }
+        if ($now -ine $Image) {
+            $result.healthy = $false; $result.state = 'refused'
+            $result.reason = "Azure did not take the new version: $why" + $(if (-not $nowRead -or -not $now) { ' -- and which version is set now could not be read; the next run looks again' } else { " -- $now stays" })
+            return $result
+        }
+    }
     $rollResize = $null; if ($rollResizeOut.ContainsKey('applied')) { $rollResize = $rollResizeOut['applied'] }
     $result.state = Wait-PimAcaProvisioned -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -TimeoutSeconds $TimeoutSeconds
     if ($result.state -notmatch '(?i)^Succeeded$') {
@@ -414,8 +606,19 @@ function Invoke-PimAcaRoll {
         } catch { $result.sizeConfirmed = $false }
     }
 
-    if ($result.rolled -and $HealthCheck) {
-        try { $result.healthy = [bool](& $HealthCheck) }
+    $sv = $null
+    if ($result.rolled) {
+        $sv = Wait-PimAcaRevisionReady @rollAt -Image $Image -ContainerName $ContainerName -TimeoutSeconds $TimeoutSeconds
+        $result.latestRevision = $sv.latest; $result.latestReadyRevision = $sv.latestReady; $result.serves = $sv.detail
+    }
+    if ($result.rolled -and -not $sv.ready) {
+        $result.healthy = $false
+        $result.reason = $(if ($sv.read) { $sv.detail } else { "health check threw: $($sv.detail)" })
+    } elseif ($result.rolled -and $HealthCheck) {
+        try {
+            $result.healthy = [bool](& $HealthCheck)
+            if (-not $result.healthy) { $result.reason = "Azure reports that the new version does not run well (newest version $($sv.latest), ready version $($sv.latestReady))" }
+        }
         catch { $result.healthy = $false; $result.reason = "health check threw: $($_.Exception.Message)" }
     } elseif ($result.rolled) {
         # No health check supplied is NOT health. Say so rather than imply a pass.
@@ -428,17 +631,16 @@ function Invoke-PimAcaRoll {
     $provisionFailed = (-not $result.rolled)
     if ((($result.rolled -and $result.healthy -eq $false) -or $provisionFailed) -and "$($result.from)".Trim()) {
         if ($provisionFailed) { $result.healthy = $false }
-        $backArgs = @{ SubscriptionId = $SubscriptionId; ResourceGroup = $ResourceGroup; Name = $Name; Image = $result.from; ContainerName = $ContainerName; CodeVersion = $codeBefore }
+        $rbNo = & $mayNot $result.from
+        if ($rbNo) { $result.reason += "; NOT put back to $($result.from): $rbNo"; return $result }
+        $backArgs = @{ CodeVersion = "$codeBefore" }
         if ($scFrom.Count) { $backArgs['SidecarImages'] = $scFrom }
-        try {
-            [void](Set-PimAcaAppImage @backArgs)
-            $back = Wait-PimAcaProvisioned -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $Name -TimeoutSeconds $TimeoutSeconds
-        } catch { $back = "error: $($_.Exception.Message)" }
-        $result.rolledBack = ($back -match '(?i)^Succeeded$')
+        $rb = Restore-PimAcaAppImage @rollAt -Image $result.from -ContainerName $ContainerName -With $backArgs -TimeoutSeconds $TimeoutSeconds
+        $result.rolledBack = [bool]$rb.ok
         if (-not $result.rolledBack) {
-            $result.reason += " AND THE ROLLBACK FAILED ('$back') -- this environment is on $Image unverified."
-        } elseif ($provisionFailed) {
-            $result.reason += " -- rolled back to $($result.from)"
+            $result.reason += " AND THE ROLLBACK FAILED ('$($rb.detail)') -- this environment is on $Image unverified."
+        } else {
+            $result.reason += " -- rolled back to $($result.from)" + $(if (-not $rb.serves) { "; not seen yet that it answers: $($rb.detail)" })
         }
     }
     $result
@@ -836,6 +1038,7 @@ function Get-PimAcaNotVerified {
                 if ($img -ine $TargetImage) { $why = "names '$img'" }
                 elseif ($st -match '(?i)^(Failed|Canceled)$') { $why = "its provisioning ended '$st'"; $final = $true }
                 elseif ($st -and $st -notmatch '(?i)^Succeeded$') { $why = "its provisioning is still '$st'" }
+                elseif ($c.kind -eq 'app' -and -not (Get-PimAcaRevisionReadiness -App $o).ready) { $why = (Get-PimAcaRevisionReadiness -App $o).detail }   # UPDATE-REALLY-SERVES-1
                 elseif ($c.kind -eq 'app') {
                     $rev = Get-PimAcaActiveRevision -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Name $c.name
                     $rImg = if ($rev) { "$(@($rev.properties.template.containers)[0].image)" } else { '' }

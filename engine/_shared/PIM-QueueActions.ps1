@@ -30,6 +30,14 @@ if (-not (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContin
     if (Test-Path -LiteralPath $__qaBgLib) { . $__qaBgLib }
 }
 
+if (-not (Get-Command Get-PimRestObjectFault -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'PIM-Rest.ps1') }   # what counts as not read
+
+# The last Global Administrator: a removal from the waiting list asks the same question as a run (Enter-PimLastGaAction).
+if (-not (Get-Command Enter-PimLastGaAction -ErrorAction SilentlyContinue)) {
+    $__qaLpLib = Join-Path $PSScriptRoot 'PIM-LastPrivileged.ps1'
+    if (Test-Path -LiteralPath $__qaLpLib) { . $__qaLpLib }
+}
+
 # MAKE-ELIGIBLE-1 (3.1.104): standing access made eligible -- the planner and the engine applier (Invoke-PimQueueMakeEligible).
 # Without the library a 'make-eligible' entry is refused (terminal), never applied half.
 if (-not (Get-Command Invoke-PimQueueMakeEligible -ErrorAction SilentlyContinue)) {
@@ -316,17 +324,64 @@ function Get-PimQueueActionType {
 function Resolve-PimQueuedTapRecipient {
     # The recipient is resolved at APPLY time from the CURRENT admin row (the office-user email may
     # have been corrected after the reset was queued), with the rule every other admin mail uses
-    # (Get-PimAdminMailRecipient). The recipient captured at queue time is the fallback only.
+    # (Get-PimPassRecipientPlan). ADMIN-TAKEOVER-1: no line = no address. The one noted at queue time is never used.
     param([Parameter(Mandatory)][object]$Payload)
     $upn = "$($Payload.userPrincipalName)".Trim()
-    if ($upn -and (Get-Command Get-PimDesiredRows -ErrorAction SilentlyContinue) -and (Get-Command Get-PimAdminMailRecipient -ErrorAction SilentlyContinue)) {
+    if ($upn -and (Get-Command Get-PimDesiredRows -ErrorAction SilentlyContinue) -and (Get-Command Get-PimEnginePassPlan -ErrorAction SilentlyContinue)) {
         try {
             $row = @(Get-PimDesiredRows -Entity 'Account-Definitions-Admins') |
                 Where-Object { "$($_.UserPrincipalName)".Trim() -ieq $upn } | Select-Object -First 1
-            if ($row) { $r = Get-PimAdminMailRecipient -Row $row; if ("$r".Trim()) { return "$r".Trim() } }
+            if ($row) { return "$((Get-PimEnginePassPlan -Row $row).recipient)".Trim() }
         } catch { Write-Verbose "tap-reset recipient lookup ($upn): $($_.Exception.Message)" }
     }
-    return "$($Payload.recipient)".Trim()
+    return ''
+}
+
+function Get-PimQueuedTapVerdict {
+    <#
+      ADMIN-TAKEOVER-1 (Invardia 2026-12-29: "no line, no pass"): may the engine make this pass NOW? Asked before the old pass is
+      touched, from the rows as they are now: the person is on the list and switched on, and an emergency account only when a
+      SuperAdmin asked for the pass or committed it (payload.bySuperAdmin). What cannot be read refuses. Changes nothing.
+      Returns @{ ok; reason; recipient } -- recipient = where the row sends the mail today ('' = nowhere).
+    #>
+    param([Parameter(Mandatory)][object]$Payload, [string]$ConnectionString = '', [scriptblock]$Graph)
+    $no = { param($why) @{ ok = $false; reason = $why; recipient = '' } }
+    $upn = "$($Payload.userPrincipalName)".Trim()
+    if (-not $upn) { return (& $no 'the request does not say for which administrator it is') }
+    $read = {
+        param($entity)
+        if ("$ConnectionString".Trim()) { return @(Get-PimSqlRows -ConnectionString $ConnectionString -Entity $entity) }
+        $r = @(Get-PimDesiredRowsFromStore -Entity $entity -AbsentIsResolved:($entity -like '*-Central'))
+        if (-not $global:PIM_DesiredResolved[$entity]) { throw 'the list could not be read' }
+        return $r
+    }
+    $mine = { param($rows) @($rows | Where-Object { $null -ne $_ -and "$($_.UserPrincipalName)".Trim() -ieq $upn }) }
+    try {
+        $rows = @(& $mine @(& $read 'Account-Definitions-Admins'))
+        $central = @(& $read 'Account-Definitions-Admins-Central')
+        if (-not $rows.Count) { $rows = @(& $mine $central) }   # the own line wins over the managing tenant's
+        $departments = @(& $read 'PIM-Definitions-Departments')   # unread departments would send the mail to somebody else
+    } catch {
+        Write-Warning "  [queue] tap-reset ${upn}: the list of administrators could not be read: $($_.Exception.Message)"
+        return (& $no 'the list of administrators could not be read')
+    }
+    if (-not $rows.Count) { return (& $no "'$upn' is no longer on the list of administrators") }
+    foreach ($r in $rows) {
+        try { $off = (Get-PimAdminStatusDecision -Row $r).blocksCreate -or (Test-PimAdminOffboarded -Row $r).offboard }
+        catch { return (& $no "it could not be read whether '$upn' is switched on") }
+        if ($off) { return (& $no "'$upn' is switched off or removed") }
+    }
+    if ("$($Payload.bySuperAdmin)" -ne 'True') {
+        $bg = Get-PimQueueActionBreakGlassRefusal -Payload $Payload -ConnectionString $ConnectionString -Graph $Graph -AnyType
+        if ($bg -and $bg.terminal) { return (& $no "'$upn' is an emergency account. Only a SuperAdmin can have a new pass made for it") }
+        if ($bg) { return (& $no "the list of emergency accounts could not be read, so it is not known whether '$upn' is one. A SuperAdmin can ask for the pass") }
+    }
+    # PASS-RIGHT-PERSON-1: an owner who left, is switched off or is written as a name gets no pass; nobody left to get it = the old one stays.
+    $owners = ConvertTo-PimDepartmentOwnerIndex -Rows $departments
+    $asked = if ($Graph) { @{ Reader = { param($path) & $Graph 'GET' $path $null $true } } } else { @{} }
+    $to = Get-PimPassRecipientPlan -Row $rows[0] -DepartmentOwners $owners -AccountState { param($a) Get-PimMailAccountState -Address $a @asked }
+    if ($to.held) { return (& $no "$($to.reason)") }
+    return @{ ok = $true; reason = ''; recipient = "$($to.recipient)".Trim() }
 }
 
 function Send-PimTapMail {
@@ -338,12 +393,12 @@ function Send-PimTapMail {
       minted a new one and then failed as "could NOT be mailed" -- a lockout manufactured by a missing
       name (found 2026-09-12). Returns $true ONLY when the send reports sent=true.
     #>
-    param([Parameter(Mandatory)][object]$Payload, [Parameter(Mandatory)][object]$Tap)
+    param([Parameter(Mandatory)][object]$Payload, [Parameter(Mandatory)][object]$Tap, [string]$Recipient = '')
     if (-not (Get-Command Send-PimNotifyMail -ErrorAction SilentlyContinue)) {
         Write-Warning "  [queue] tap-reset: the mail library (PIM-Notify.ps1) is not loaded in this host -- the TAP cannot be delivered."
         return $false
     }
-    $rcpt = Resolve-PimQueuedTapRecipient -Payload $Payload
+    $rcpt = $(if ($Recipient) { $Recipient } else { Resolve-PimQueuedTapRecipient -Payload $Payload })
     if (-not $rcpt) { Write-Warning "  [queue] tap-reset $($Payload.userPrincipalName): no recipient (office user email / manager)."; return $false }
     $mins = 0; [void][int]::TryParse("$($Tap.lifetimeInMinutes)", [ref]$mins)
     $start = $null
@@ -360,6 +415,19 @@ function Send-PimTapMail {
     if ("$($res.sent)" -match '(?i)true') { return $true }
     Write-Warning "  [queue] tap-reset $($Payload.userPrincipalName): mail to '$rcpt' did NOT go out: $($res.reason)"
     return $false
+}
+
+function New-PimQueueNotReadResult {
+    <# PURE. GONE-IS-NOT-GUESSED-1: the change was asked for, and the look afterwards brought no answer. Not done, not failed for good: the entry stays and the next run looks again. #>
+    param([Parameter(Mandatory)][string]$What, [string]$Why)
+    return [pscustomobject]@{ ok = $false; verification = 'indeterminate'; detail = "$What was asked to be removed, but it could not be read afterwards whether it is still there ($Why). It is looked at again at the next run" }
+}
+function Get-PimQueueAzureRightText {
+    <# PURE. "the Azure role 'Reader' of anna@... at /subscriptions/..." from what the entry holds. #>
+    param([AllowNull()][object]$Payload)
+    $one = { param([string[]]$Names) foreach ($n in $Names) { $v = "$($Payload.$n)".Trim(); if ($v) { return $v } } }
+    $role = & $one @('role', 'roleName'); $who = & $one @('principal', 'principalName', 'principalUpn', 'principalId'); $at = & $one @('scope')
+    return "the Azure role$(if ($role) { " '$role'" })$(if ($who) { " of $who" })$(if ($at) { " at $at" })"
 }
 
 function Invoke-PimQueueEligibleRevoke {
@@ -415,9 +483,10 @@ function Invoke-PimQueueEligibleRevoke {
             $body = @{ properties = @{ principalId=$prin; roleDefinitionId=$rdef; requestType='AdminRemove'; justification=$just } }
             try { & $Arm 'PUT' ("$scope/providers/Microsoft.Authorization/roleEligibilityScheduleRequests/$([guid]::NewGuid().ToString())?api-version=2020-10-01-preview") $body | Out-Null }
             catch { if (-not (& $isAbsent $_.Exception.Message)) { throw } }
-            $res = & $Arm 'GET' ("$scope/providers/Microsoft.Authorization/roleEligibilitySchedules?api-version=2020-10-01-preview&`$filter=principalId eq '$prin'") $null
-            if ($null -eq $res) { return [pscustomobject]@{ ok=$true; verification='verified'; detail='eligible Azure assignment is gone' } }
-            $items = if ($res.PSObject.Properties['value']) { @($res.value) } else { @($res) }
+            # every page ($All = $true): an answer without a list, or half a list, THROWS and is never an empty one
+            try { $res = & $Arm 'GET' ("$scope/providers/Microsoft.Authorization/roleEligibilitySchedules?api-version=2020-10-01-preview&`$filter=principalId eq '$prin'") $null $true }
+            catch { return (New-PimQueueNotReadResult -What (Get-PimQueueAzureRightText -Payload $p) -Why (("$($_.Exception.Message)" -split "`n")[0])) }
+            $items = if ($null -eq $res) { @() } elseif ($res.PSObject.Properties['value']) { @($res.value) } else { @($res) }
             $left = @($items | Where-Object { $_ -and "$($_.properties.roleDefinitionId)" -match [regex]::Escape($guidPart) -and ("$($_.properties.scope)".TrimEnd('/') -eq '' -or "$($_.properties.scope)".TrimEnd('/') -ieq $scope) })
             if ($left.Count -eq 0) { return [pscustomobject]@{ ok=$true; verification='verified'; detail='eligible Azure assignment is gone' } }
             return [pscustomobject]@{ ok=$false; verification='indeterminate'; detail='eligible Azure assignment still present on read-back' }
@@ -428,8 +497,8 @@ function Invoke-PimQueueEligibleRevoke {
 
 function Get-PimQueueActionBreakGlassTypes {
     # The action types that take access AWAY from a principal. A break-glass account must never lose it
-    # through the queue. (tap-reset issues a credential and guest-invite creates an account -- neither
-    # removes access, so neither is gated here.)
+    # through the queue. (guest-invite removes no access, so it is not gated here; tap-reset has its own rule: only for a
+    # SuperAdmin, Get-PimQueuedTapVerdict.)
     # MAKE-ELIGIBLE-1: making a break-glass account's standing access eligible takes its standing access away too.
     @('entra-role-revoke','group-assignment-revoke','azure-rbac-revoke','session-revoke','make-eligible')
 }
@@ -453,10 +522,19 @@ function Get-PimQueueProtectedSqlAdminGroupIds {
       33.0 item 5 (2026-10-20): the install's SQL admin group by OBJECT ID -- $env:PIM_SQL_ADMIN_GROUP_ID, else
       $global:PIM_SqlAdminGroupId (optional, a comma list allowed). The id survives a rename; the names above stay the
       protection when none is set (exactly as before). Lower-case, unique.
+      And the group that IS the administrator of our own database server: the updater reads its id there and writes it down
+      (pim.Settings 'ManagerRuntimeIdentity', PIM-ManagerStartSteps.ps1). THROWS when that note cannot be read.
     #>
+    param([string]$ConnectionString = '')
     $ids = New-Object System.Collections.Generic.List[string]
     foreach ($e in "$($env:PIM_SQL_ADMIN_GROUP_ID)", "$($global:PIM_SqlAdminGroupId)") {
         foreach ($x in @("$e" -split '[,;\s]+')) { if ("$x".Trim()) { $ids.Add("$x".Trim().ToLowerInvariant()) } }
+    }
+    $cs = "$ConnectionString".Trim(); if (-not $cs) { $cs = "$($global:PIM_SqlConnectionString)".Trim() }
+    if (-not $cs -and (Get-Command Get-PimSqlSettingsConnectionString -ErrorAction SilentlyContinue)) { $cs = "$(Get-PimSqlSettingsConnectionString)".Trim() }
+    if ($cs -and (Get-Command Get-PimSqlSetting -ErrorAction SilentlyContinue)) {
+        $own = "$((Get-PimSqlSetting -ConnectionString $cs -Name 'ManagerRuntimeIdentity').sqlAdminGroupId)".Trim()
+        if ($own) { $ids.Add($own.ToLowerInvariant()) }
     }
     return @($ids | Select-Object -Unique)
 }
@@ -523,7 +601,7 @@ function Get-PimQueueActionExistingAccountRefusal {
     $rows = $null
     try {
         if ($AdminRowsGiven -or $PSBoundParameters.ContainsKey('AdminRows')) { $rows = @($AdminRows) }
-        elseif ("$ConnectionString".Trim() -and (Get-Command Get-PimSqlRows -ErrorAction SilentlyContinue)) { $rows = @(Get-PimSqlRows -ConnectionString $ConnectionString -Entity 'Account-Definitions-Admins') }
+        elseif ("$ConnectionString".Trim() -and (Get-Command Get-PimSqlRows -ErrorAction SilentlyContinue)) { $rows = @(Get-PimSqlRows -ConnectionString $ConnectionString -Entity 'Account-Definitions-Admins') + @(Get-PimSqlRows -ConnectionString $ConnectionString -Entity 'Account-Definitions-Admins-Central') }
         elseif ($global:PIM_DesiredRows -is [System.Collections.IDictionary] -and $global:PIM_DesiredRows.Contains('Account-Definitions-Admins')) { $rows = @($global:PIM_DesiredRows['Account-Definitions-Admins']) }
     } catch {
         return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; existingAccount = $true; detail = "$type REFUSED at execution -- nothing was changed: the admin rows could not be read to rule out an existing account ($($_.Exception.Message)). It will be retried." }
@@ -533,15 +611,18 @@ function Get-PimQueueActionExistingAccountRefusal {
     foreach ($r in $rows) { if (Test-PimAdminIsExistingAccount -Row $r) { $u = Get-PimExistingAccountRowUpn -Row $r; if ($u) { $ex[$u.ToLowerInvariant()] = $true } } }
     # NO-OVERWRITE (owner 2026-11-12): a NORMAL row naming an account PIM did not create (no admin name of this install, not
     # central, not in PIM's record of created accounts) -- its credentials and sessions are not PIM's to change either.
-    $foreign = @{}
+    $foreign = @{}; $shared = @{}   # shared: UPN -> whose account a shared administrator has (Get-PimAdminSharedOrigin)
     if (Get-Command Test-PimAdminRowAccountIsForeign -ErrorAction SilentlyContinue) {
         $created = $null; if (Get-Command Get-PimAdminCreatedByPimMap -ErrorAction SilentlyContinue) { try { $created = Get-PimAdminCreatedByPimMap } catch { $created = $null } }
         foreach ($r in $rows) {
             if ($null -eq $r -or (Test-PimAdminIsExistingAccount -Row $r)) { continue }
             $fu = ''; foreach ($n in @('UserPrincipalName', 'userPrincipalName')) { if ($r -is [System.Collections.IDictionary]) { if ($r.Contains($n)) { $fu = "$($r[$n])".Trim() } } elseif ($r.PSObject.Properties[$n]) { $fu = "$($r.$n)".Trim() }; if ($fu) { break } }
-            if ($fu -and (Test-PimAdminRowAccountIsForeign -Row $r -Upn $fu -CreatedByPim $created)) { $foreign[$fu.ToLowerInvariant()] = $fu }
+            if ($fu -and (Test-PimAdminRowAccountIsForeign -Row $r -Upn $fu -CreatedByPim $created)) { $foreign[$fu.ToLowerInvariant()] = $fu; $shared[$fu.ToLowerInvariant()] = Get-PimAdminSharedOrigin -Row $r -Upn $fu -CreatedByPim $created }
         }
     }
+    # a shared administrator who is not sent any more has no row here, but it is still written down that the account is not ours
+    $named = @{}; foreach ($r in $rows) { if ($null -ne $r) { $named["$($r.UserPrincipalName)".Trim().ToLowerInvariant()] = $true } }
+    if ($created) { foreach ($k in @($created.Keys)) { if ("$($created[$k].notOurs)" -ieq 'True' -and -not $named.ContainsKey("$k")) { $foreign["$k"] = "$k"; $shared["$k"] = 'not-ours' } } }
     if ($ex.Count -eq 0 -and $foreign.Count -eq 0) { return $null }
     $upn = "$($Payload.userPrincipalName)".Trim()
     if (-not $upn -and "$($Payload.userId)".Trim() -and $Graph) {
@@ -553,9 +634,17 @@ function Get-PimQueueActionExistingAccountRefusal {
         return [pscustomobject]@{ ok = $false; terminal = $true; verification = 'none'; existingAccount = $true
             detail = "$type REFUSED -- nothing was changed: '$upn' is an existing account (office user). PIM manages its delegations only and $what." }
     }
+    if ($upn -and "$($shared[$upn.ToLowerInvariant()])" -eq 'unknown') {
+        return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; existingAccount = $true
+            detail = "$type REFUSED at execution -- nothing was changed: it is not known yet whether PIM Manager made the account '$upn', or it was here before. It will be retried." }
+    }
+    if ($upn -and $foreign.ContainsKey($upn.ToLowerInvariant()) -and -not "$($shared[$upn.ToLowerInvariant()])" -and $null -eq (Test-PimAdminMadeInHistory -Upn $upn)) {
+        return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; existingAccount = $true
+            detail = "$type REFUSED at execution -- nothing was changed: the history could not be read, so it is not known whether PIM Manager made the account '$upn'. It will be retried." }
+    }
     if ($upn -and $foreign.ContainsKey($upn.ToLowerInvariant())) {
         return [pscustomobject]@{ ok = $false; terminal = $true; verification = 'none'; existingAccount = $true
-            detail = "$type REFUSED -- $(Get-PimAdminForeignAccountText -Upn $upn)" }
+            detail = "$type REFUSED -- $(Get-PimAdminForeignAccountText -Upn $upn -Shared:([bool]"$($shared[$upn.ToLowerInvariant()])"))" }
     }
     return $null
 }
@@ -576,11 +665,13 @@ function Get-PimQueueActionBreakGlassRefusal {
                                                                     cannot be proven safe)
       Nothing in the directory is changed on any refusal.
     #>
-    param([Parameter(Mandatory)][object]$Payload, [string]$ConnectionString, [scriptblock]$Graph)
+    # -AnyType: the same question for an action that is not on the list of types (Get-PimQueuedTapVerdict).
+    param([Parameter(Mandatory)][object]$Payload, [string]$ConnectionString, [scriptblock]$Graph, [switch]$AnyType)
     $p = $Payload
     $type = "$($p.type)".Trim()
-    if ($type -notin (Get-PimQueueActionBreakGlassTypes)) { return $null }
-    $refuse = { param($terminal, $why) [pscustomobject]@{ ok=$false; terminal=[bool]$terminal; verification='none'; breakGlass=$true
+    if (-not $AnyType -and $type -notin (Get-PimQueueActionBreakGlassTypes)) { return $null }
+    # -unread: the list itself could not be read. That is no try of this action: it waits, however long it takes, and goes on by itself when the list can be read again.
+    $refuse = { param($terminal, $why, [switch]$unread) [pscustomobject]@{ ok=$false; terminal=[bool]$terminal; noAttempt=[bool]$unread; verification='none'; breakGlass=$true
         detail="$type REFUSED at execution -- nothing was changed: $why" } }
 
     if (-not (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContinue)) {
@@ -589,14 +680,13 @@ function Get-PimQueueActionBreakGlassRefusal {
     $st = $null
     # -NoCache: an account added to the list a moment ago (mid-incident) must protect the very next drain.
     try { $st = Get-PimBreakGlassAccountStatus -ConnectionString "$ConnectionString" -NoCache } catch { $st = $null }
-    if (-not $st) { return (& $refuse $false 'the break-glass account list could not be read. It will be retried.') }
+    if (-not $st) { return (& $refuse $false 'the break-glass account list could not be read. It will be retried.' -unread) }
     if ($st.storeConfigured -and -not $st.storeOk) {
         Write-Warning "  [queue] $type REFUSED: the break-glass account list is UNREADABLE ($($st.error)) -- nothing is revoked until it can be read."
-        return (& $refuse $false "the break-glass account list is UNREADABLE ($($st.error)), so the target cannot be proven NOT to be a break-glass account. It will be retried.")
+        return (& $refuse $false "the break-glass account list is UNREADABLE ($($st.error)), so the target cannot be proven NOT to be a break-glass account. It will be retried." -unread)
     }
     $ids = @(@($st.accounts) | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
     if ($ids.Count -eq 0) { return $null }
-
     # Every identifier the payload carries for its TARGET (never the queue entry's own id).
     $cand = New-Object System.Collections.Generic.List[string]
     foreach ($k in 'principalId','userId','principal','principalUpn','principalName','userPrincipalName','upn') {
@@ -615,11 +705,17 @@ function Get-PimQueueActionBreakGlassRefusal {
         }
     }
 
+    # EMERGENCY-EVERY-ROAD-1: the account ids behind those names too -- an account that got another name is still the same one.
+    # Only asked when the name alone did not settle it.
+    $bgKnown = Update-PimBreakGlassAccountIds -ConnectionString "$ConnectionString" -Graph $(if ($Graph) { { param($Path, $All) & $Graph 'GET' $Path $null $All }.GetNewClosure() })
+    $ids = @(@($ids) + @($bgKnown.protected) | Where-Object { "$_".Trim() } | Select-Object -Unique)
+    if (-not $bgKnown.readable) { return (& $refuse $false "$($bgKnown.why), so the target cannot be proven NOT to be a break-glass account. It will be retried." -unread) }
+
     # The list names accounts by UPN, the payload by object id only (an entry queued before names were
     # stored, or one whose label is a display name): resolve the id's UPN before acting. A principal that
     # is not a user (a group -- 404) cannot be a break-glass ACCOUNT; any other failure cannot be proven safe.
     $guidRx = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    $listHasUpn = @($ids | Where-Object { $_ -notmatch $guidRx }).Count -gt 0
+    $listHasUpn = @($ids | Where-Object { $_ -notmatch $guidRx }).Count -gt 0; $isPerson = $false
     $haveUpn    = @($cand | Where-Object { $_ -match '@' }).Count -gt 0
     $objId = "$($p.principalId)".Trim(); if (-not $objId) { $objId = "$($p.userId)".Trim() }
     if ($listHasUpn -and -not $haveUpn -and $objId) {
@@ -631,7 +727,7 @@ function Get-PimQueueActionBreakGlassRefusal {
             else { return (& $refuse $false "the target '$objId' could not be resolved to a UPN to check it against the break-glass list ($($_.Exception.Message)). It will be retried.") }
         }
         if (-not $notUser) {
-            $upn = "$($u.userPrincipalName)".Trim().ToLowerInvariant()
+            $upn = "$($u.userPrincipalName)".Trim().ToLowerInvariant(); $isPerson = [bool]$upn
             if (-not $upn) {
                 if ($null -eq $u) { $notUser = $true }
                 else { return (& $refuse $false "the target '$objId' resolved without a UPN, so it cannot be checked against the break-glass list. It will be retried.") }
@@ -640,6 +736,12 @@ function Get-PimQueueActionBreakGlassRefusal {
                 return (& $refuse $true "'$upn' ($objId) is a BREAK-GLASS account (pim.Settings BreakGlassAccounts). Break-glass accounts are never revoked by PIM -- remove it from the break-glass list first if this is really intended, then queue it again.")
             }
         }
+    }
+
+    $byId = @($cand | Where-Object { $bgKnown.nameOf[$_] }) | Select-Object -First 1
+    if ($byId) {
+        Write-Warning "  [queue] $type REFUSED: '$byId' is the BREAK-GLASS account '$($bgKnown.nameOf[$byId])'."
+        return (& $refuse $true "'$($bgKnown.nameOf[$byId])' ($byId) is a BREAK-GLASS account (pim.Settings BreakGlassAccounts). Break-glass accounts are never revoked by PIM -- remove it from the break-glass list first if this is really intended, then queue it again.")
     }
 
     # 🔴 R25-30 -- THE OTHER DIRECTION. The list names accounts by OBJECT ID (allowed, PIM-BreakGlassAccounts.ps1), the
@@ -666,6 +768,16 @@ function Get-PimQueueActionBreakGlassRefusal {
                 Write-Warning "  [queue] $type REFUSED: '$upnCand' is the BREAK-GLASS account '$rid'."
                 return (& $refuse $true "'$upnCand' ($rid) is a BREAK-GLASS account (pim.Settings BreakGlassAccounts). Break-glass accounts are never revoked by PIM -- remove it from the break-glass list first if this is really intended, then queue it again.")
             }
+        }
+    }
+    # EMERGENCY-EVERY-ROAD-1: the access stands on a GROUP, and an emergency account is in that group (also in a group inside it).
+    if ($objId -and -not $haveUpn -and -not $isPerson -and $type -in @('entra-role-revoke', 'group-assignment-revoke', 'azure-rbac-revoke', 'make-eligible')) {
+        if (-not $Graph) { return (& $refuse $false "who is in '$objId' cannot be read here, so it is not known whether a break-glass account is in it. It will be retried.") }
+        $gv = Get-PimEmergencyGroupVerdict -GroupId $objId -Known $bgKnown -Graph { param($Path, $All) & $Graph 'GET' $Path $null $All }.GetNewClosure()
+        if ($gv.state -eq 'unread') { return (& $refuse $false "$($gv.why), so it is not known whether a break-glass account has this access through the group. It will be retried.") }
+        if ($gv.state -ne 'none') {
+            Write-Warning "  [queue] $type REFUSED: the BREAK-GLASS account $($gv.names -join ', ') has this access through the group '$objId'."
+            return (& $refuse $true "the BREAK-GLASS account $($gv.names -join ', ') has this access through the group$(if ("$($p.principalName)".Trim()) { " '$("$($p.principalName)".Trim())'" }) ($objId). PIM never takes access away from a break-glass account. Take the account out of that group first, or a SuperAdmin takes it off the break-glass list, then queue it again.")
         }
     }
     return $null
@@ -743,6 +855,7 @@ function Invoke-PimQueueGroupDelete {
         5. the name is UNIQUE live (SEC-86: never delete one of two same-named groups)          -> else terminal
         6. no PIM definition names it now (an Import after the Delete wins: never delete a defined group) -> else terminal
         7. no break-glass account is a (transitive) member; an unreadable list refuses           -> terminal / retried
+        8. it is not the way of the last Global Administrator to that role (-LastAdmin, the caller's question) -> its answer
       Then the retirement steps (the group's directory role assignments, its members, the group) and a READ-BACK.
       Seams for tests: -Budget, -Prefixes, -DefinedGroupNames, -BreakGlassAccounts.
       Returns the action shape @{ ok; terminal; verification; detail }.
@@ -754,16 +867,19 @@ function Invoke-PimQueueGroupDelete {
         [object]$Budget,
         [string[]]$Prefixes,
         [scriptblock]$DefinedGroupNames,
-        [string[]]$BreakGlassAccounts
+        [string[]]$BreakGlassAccounts,
+        [scriptblock]$LastAdmin
     )
     $p = $Entry.payload
-    $refuse = { param($terminal, $why) [pscustomobject]@{ ok = $false; terminal = [bool]$terminal; verification = 'none'; detail = "group-delete REFUSED -- nothing was changed: $why" } }
+    $refuse = { param($terminal, $why, [switch]$unread) [pscustomobject]@{ ok = $false; terminal = [bool]$terminal; noAttempt = [bool]$unread; verification = 'none'; detail = "group-delete REFUSED -- nothing was changed: $why" } }
     $gid = "$($p.groupId)".Trim(); $gn = "$($p.groupName)".Trim()
     if (-not $gid -or -not $gn) { return (& $refuse $true 'the entry does not name the group (groupId + groupName) -- queue the Delete again from the Drift page') }
     if ("$($p.stagedFrom)".Trim() -ne 'drift-extra') { return (& $refuse $true "the entry was not staged by the Drift page's Delete (stagedFrom='$($p.stagedFrom)') -- PIM deletes only a group it staged for deletion") }
     # PIM 100.116 / framework 4.1b: the SQL admin group holds the Invardia Support app's standing access (and the database's
     # administrators) -- PIM never deletes it, whatever its prefix.
-    if (Test-PimQueueProtectedSqlAdminGroup -GroupName $gn -GroupId $gid) { return (& $refuse $true "'$gn' is the SQL admin group of this installation (the database's administrators and the Invardia Support app's standing access) -- PIM never deletes it") }
+    try { $ownerIds = @(Get-PimQueueProtectedSqlAdminGroupIds -ConnectionString $ConnectionString) }
+    catch { return (& $refuse $false "it could not be read which group is the administrator of the database server ($($_.Exception.Message)), so it is not known whether '$gn' is that group. It will be retried." -unread) }
+    if (Test-PimQueueProtectedSqlAdminGroup -GroupName $gn -GroupId $gid -Ids $ownerIds) { return (& $refuse $true "'$gn' is the SQL admin group of this installation (the database's administrators and the Invardia Support app's standing access) -- PIM never deletes it") }
 
     # 2. the removal budget (computed over the whole drain by Invoke-PimQueueActionDrain)
     if ($null -eq $Budget) {
@@ -817,18 +933,31 @@ function Invoke-PimQueueGroupDelete {
     if (@($defined | Where-Object { "$_".Trim() -ieq $gn }).Count) { return (& $refuse $true "'$gn' is now DEFINED in PIM (imported after the Delete was queued) -- PIM never deletes a group it defines. Discard this entry, or remove the definition first.") }
 
     # 7. break-glass: no break-glass account may lose this group's access with it
+    $bgKnown = $null
     if ($null -eq $BreakGlassAccounts) {
         if (-not (Get-Command Get-PimBreakGlassAccountStatus -ErrorAction SilentlyContinue)) { return (& $refuse $false 'the break-glass account library is not loaded in this engine, so the members cannot be proven NOT to include a break-glass account. It will be retried.') }
         $st = $null
         try { $st = Get-PimBreakGlassAccountStatus -ConnectionString "$ConnectionString" -NoCache } catch { $st = $null }
-        if (-not $st) { return (& $refuse $false 'the break-glass account list could not be read. It will be retried.') }
-        if ($st.storeConfigured -and -not $st.storeOk) { return (& $refuse $false "the break-glass account list is UNREADABLE ($($st.error)). It will be retried.") }
+        if (-not $st) { return (& $refuse $false 'the break-glass account list could not be read. It will be retried.' -unread) }
+        if ($st.storeConfigured -and -not $st.storeOk) { return (& $refuse $false "the break-glass account list is UNREADABLE ($($st.error)). It will be retried." -unread) }
         $BreakGlassAccounts = @($st.accounts)
+        if ($BreakGlassAccounts.Count) {   # the account ids behind the names, and who is in the group in any way (also as eligible member)
+            $bgGraph = { param($Path, $All) & $Graph 'GET' $Path $null $All }.GetNewClosure()
+            $bgKnown = Update-PimBreakGlassAccountIds -ConnectionString "$ConnectionString" -Graph $bgGraph
+            $BreakGlassAccounts = @($bgKnown.protected)
+        }
     }
     $bg = @($BreakGlassAccounts | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
     $tm = @(@(& $Graph 'GET' ("/groups/$gid/transitiveMembers?`$select=id,userPrincipalName") $null $true) | Where-Object { $_ })
     $hit = @($tm | Where-Object { ($bg -contains "$($_.id)".Trim().ToLowerInvariant()) -or ("$($_.userPrincipalName)".Trim() -and ($bg -contains "$($_.userPrincipalName)".Trim().ToLowerInvariant())) })
     if ($hit.Count) { return (& $refuse $true ("a BREAK-GLASS account is a member of '{0}' ({1}) -- PIM never takes access away from a break-glass account. Remove it from the group first (or from the break-glass list, if that is really intended), then queue the Delete again." -f $gn, (@($hit | ForEach-Object { if ("$($_.userPrincipalName)") { "$($_.userPrincipalName)" } else { "$($_.id)" } }) -join ', '))) }
+    if ($bgKnown) {
+        $gv = Get-PimEmergencyGroupVerdict -GroupId $gid -Known $bgKnown -Graph $bgGraph
+        if ($gv.state -eq 'unread') { return (& $refuse $false "$($gv.why), so it is not known whether a break-glass account is in the group. It will be retried.") }
+        if ($gv.state -ne 'none') { return (& $refuse $true ("a BREAK-GLASS account can use '{0}' ({1}) -- PIM never takes access away from a break-glass account. Take it out of the group first (or from the break-glass list, if that is really intended), then queue the Delete again." -f $gn, ($gv.names -join ', '))) }
+    }
+
+    if ($LastAdmin) { $lastNo = & $LastAdmin; if ($lastNo) { return $lastNo } }
 
     # --- every guard passed: the retirement steps (the same order as the GroupRetirement provider), then read back
     $warn = New-Object System.Collections.Generic.List[string]
@@ -846,12 +975,13 @@ function Invoke-PimQueueGroupDelete {
         }
     } catch { [void]$warn.Add("member read: $($_.Exception.Message)") }
     & $Graph 'DELETE' ("/groups/$gid") $null | Out-Null
-    $still = $null
-    try { $still = & $Graph 'GET' ("/groups/$gid`?`$select=id") $null }
-    catch { if ("$($_.Exception.Message)" -match '(?i)Request_ResourceNotFound|ResourceNotFound|\b404\b|does not exist') { $still = $null } else { $still = 'unknown' } }
+    # gone = Microsoft says 404 for this group. No answer, or one without the group = not read: the entry stays.
+    $isGone = $false; $unread = ''
+    try { $unread = Get-PimRestObjectFault -Answer (& $Graph 'GET' ("/groups/$gid`?`$select=id") $null) }
+    catch { if ("$($_.Exception.Message)" -match '(?i)Request_ResourceNotFound|ResourceNotFound|\b404\b|does not exist') { $isGone = $true } else { $unread = ("$($_.Exception.Message)" -split "`n")[0] } }
     $what = "'$gn' ($gid) DELETED from Entra ID: $nRa directory role assignment(s) and $nMem member(s) removed first$(if ($warn.Count) { "; $($warn.Count) warning(s): $(@($warn | Select-Object -First 3) -join '; ')" })"
-    if ("$still" -eq 'unknown') { return [pscustomobject]@{ ok = $true; verification = 'indeterminate'; detail = "$what -- the read-back could not be performed" } }
-    if ($null -eq $still) { return [pscustomobject]@{ ok = $true; verification = 'verified'; detail = "$what -- the group is gone (read back)" } }
+    if ($unread) { return (New-PimQueueNotReadResult -What "the group '$gn' ($gid)" -Why $unread) }
+    if ($isGone) { return [pscustomobject]@{ ok = $true; verification = 'verified'; detail = "$what -- the group is gone (read back)" } }
     return [pscustomobject]@{ ok = $false; verification = 'indeterminate'; detail = "$what, but the group is still present on read-back (directory may not have caught up) -- retried" }
 }
 
@@ -885,6 +1015,7 @@ function Invoke-PimQueueAlertNotice {
         'sent' { return (& $a $true $true "sent by the engine to $($r.sent) recipient(s)") }
         'no-recipient' { return (& $a $true $true 'no alert recipient is set in PIM Manager -- nobody was mailed; the change is in the audit trail') }
         'no-mailer' { return (& $a $false $false 'not sent yet: the mail sender is not loaded in this process') }
+        { $_ -eq 'failed' -and $r.unread } { return (& $a $false $false "not sent yet: $($r.detail)") }
         default { return (& $a $false $true "NOT sent to everybody ($($r.status); not retried, so nobody gets it twice): $($r.detail)") }
     }
 }
@@ -922,11 +1053,13 @@ function Invoke-PimQueueNotifyMail {
     $att = @(@(& $g 'attachments') | Where-Object { $_ -and "$($_.base64)".Trim() } | ForEach-Object { @{ name = "$($_.name)"; contentType = "$($_.contentType)"; bytes = [Convert]::FromBase64String("$($_.base64)") } })
     $to = @(@(& $g 'recipients') | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     if (-not $to.Count) { return [pscustomobject]@{ ok = $true; verification = 'none'; detail = "notify-mail '$type': no recipient -- nothing to send" } }
-    $send = if ($Sender) { $Sender } else { { param($t, $k, $r, $a) Send-PimNotifyMail -Type $t -Tokens $k -Recipient $r -Attachments @($a) } }
+    # ADMIN-TAKEOVER-1: a warning that mail goes elsewhere now goes to each person's own address, by the setting from before the change
+    $way = $null; if (Get-Command ConvertTo-PimNotifyMailWay -ErrorAction SilentlyContinue) { $way = ConvertTo-PimNotifyMailWay -MailType $type -Event "$(& $g 'event')".Trim() -Route (& $g 'route') }
+    $send = if ($Sender) { $Sender } else { { param($t, $k, $r, $a, $w) $x = @{}; if ($w) { $x['Way'] = $w }; Send-PimNotifyMail -Type $t -Tokens $k -Recipient $r -Attachments @($a) @x } }
     $ok = 0; $fails = New-Object System.Collections.Generic.List[string]
     foreach ($r in $to) {
         $res = $null
-        try { $res = & $send $type $tok $r $att } catch { $res = @{ sent = $false; reason = "$($_.Exception.Message)" } }
+        try { $res = & $send $type $tok $r $att $way } catch { $res = @{ sent = $false; reason = "$($_.Exception.Message)" } }
         $sent = $false; $why = ''
         if ($res -is [System.Collections.IDictionary]) { $sent = ("$($res['sent'])" -match '(?i)^true$'); $why = "$($res['reason'])" }
         elseif ($res -and $res.PSObject.Properties['sent']) { $sent = ("$($res.sent)" -match '(?i)^true$'); $why = "$($res.reason)" }
@@ -934,8 +1067,32 @@ function Invoke-PimQueueNotifyMail {
     }
     $evt = "$(& $g 'event')".Trim()
     $what = "notify-mail '$type'$(if ($evt) { " ($evt)" })"
-    if (-not $fails.Count) { return [pscustomobject]@{ ok = $true; verification = 'none'; detail = "$what sent by the engine to $ok recipient(s)" } }
-    return [pscustomobject]@{ ok = $false; terminal = $true; verification = 'none'; detail = "$what sent to $ok of $($to.Count) recipient(s) (not retried, so nobody gets it twice): $($fails -join '; ')" }
+    # MAIL-WAITS-1: nobody has it, that is certain, and nobody chose it: it keeps waiting and goes out when mail works again. The age above ends
+    # it. As soon as one person has it, or nobody knows whether one has it, it is not sent again: that would be the second mail.
+    $open = @($fails | Where-Object { $w = "$_" -replace '^[^:]*:\s*', ''
+            ((Get-Command Test-PimMailHoldReason -ErrorAction SilentlyContinue) -and (Test-PimMailHoldReason -Reason $w)) -or ((Get-Command Test-PimMailNotKnown -ErrorAction SilentlyContinue) -and (Test-PimMailNotKnown -Reason $w)) })
+    if ($ok -eq 0 -and $fails.Count -and -not $open.Count) {
+        # ALERT-FINDS-SOMEBODY-1: a serious alert and everybody who is set was refused = the SuperAdmins get it, and that is in the list of alerts
+        if ($type -ceq 'alert-notice' -and (Get-Command Get-PimAlertSuperAdmins -ErrorAction SilentlyContinue) -and $evt -in @(Get-PimAlertSeriousEvents)) {
+            $aCs = $null; try { $aCs = Get-PimSqlSettingsConnectionString } catch { $aCs = $null }
+            $got = @(foreach ($a in @((Get-PimAlertSuperAdmins -ConnectionString "$aCs" -Except $to).to)) { try { if ("$((& $send $type $tok $a $att $way).sent)" -eq 'True') { $a } } catch { Write-Verbose "the alert did not reach a SuperAdmin: $($_.Exception.Message)" } })
+            if ($got.Count) {
+                $said = "not delivered to $($to -join ', '), so it went to the SuperAdmins: $($fails -join '; ')"
+                try { [void](Write-PimAlertFeedSql -ConnectionString $aCs -Record (New-PimAlertRecord -Event $evt -Title "$($tok['AlertTitle'])" -Detail "$($tok['AlertDetail'])" -LinkTab "$($tok['AlertTab'])" -SendResult @{ fired = $true; sent = $got.Count; recipients = @($to) + $got; refused = @($to); toSuperAdmins = $true; reason = $said } -Instance 'engine')) }
+                catch { Write-Warning "[queue] the alert went to the SuperAdmins, but that is not in the list of alerts ($($_.Exception.Message))." }
+                return [pscustomobject]@{ ok = $true; verification = 'none'; told = $true; detail = "$what $said" }
+            }
+        }
+        return [pscustomobject]@{ ok = $false; terminal = $false; verification = 'none'; waits = $true; told = $false; detail = "$what is not sent yet, nobody has it. It is tried again at the next run, until it is $MaxAgeHours hours old: $($fails -join '; ')" }
+    }
+    # told: every mail was accepted by the mail server (the drain writes it in the audit)
+    if (-not $fails.Count) { return [pscustomobject]@{ ok = $true; verification = 'none'; told = $true; detail = "$what sent by the engine to $ok recipient(s)" } }
+    return [pscustomobject]@{ ok = $false; terminal = $true; verification = 'none'; told = $false; detail = "$what sent to $ok of $($to.Count) recipient(s) (not retried, so nobody gets it twice): $($fails -join '; ')" }
+}
+
+function Get-PimQueueRemovalTypes {
+    <# PURE. LITERAL. The queued actions that take a right away. Once somebody confirmed one it always goes on: a licence that has ended or jobs that are off never leave a person with the access. #>
+    return @('entra-role-revoke', 'azure-rbac-revoke', 'group-assignment-revoke')
 }
 
 function Invoke-PimQueueAction {
@@ -973,9 +1130,11 @@ function Invoke-PimQueueAction {
     # NEW-SUPERADMIN-SIGNIN: a new SuperAdmin -> the Manager's sign-in application (an ADD of one person's access; nothing is removed)
     if ($type -eq 'manager-signin-assign') { return (Invoke-PimQueueManagerSigninAssign -Payload $p -Graph $GraphInvoker -ConnectionString $ConnectionString) }
 
-    # REQ-Y (operator 2026-09-19: "revoke is pro", hard): a queued revoke of a current delegation needs a Pro licence at
-    # EXECUTION too (the Manager refuses to queue one without it; this covers an entry queued before). Refused before any
-    # directory call -- nothing changes -- and terminal: waiting does not produce a licence; re-queue once licensed.
+    # REQ-Y (operator 2026-09-19: "revoke is pro"): the Manager refuses to QUEUE a revoke without a Pro licence. One that was
+    # confirmed while there was a licence is carried out (R8 12, 2026-12-29): refusing it here left the person with the access.
+    # make-eligible and its undo also GIVE something, so they are still refused before any directory call, and terminal: waiting
+    # does not produce a licence; re-queue once licensed.
+
     if ($type -in @('entra-role-revoke', 'azure-rbac-revoke', 'group-assignment-revoke', 'make-eligible', 'make-eligible-undo') -and (Get-Command Test-PimFeatureProLicence -ErrorAction SilentlyContinue)) {
         $plRev = $null; $plWhy = ''
         try { $plRev = Test-PimFeatureProLicence -Key 'revoke.current' } catch { $plWhy = "$($_.Exception.Message)" }
@@ -985,6 +1144,7 @@ function Invoke-PimQueueAction {
             return [pscustomobject]@{ ok=$false; terminal=$false; noAttempt=$true; verification='none'
                 detail="$type waits -- nothing was changed: the licence could not be read just now. It is tried again at the next run." }
         }
+        if ($type -in @(Get-PimQueueRemovalTypes)) { $plRev = [pscustomobject]@{ required = $false; ok = $true } }   # it was confirmed: it goes on
         # a check that is not loaded or broke is a defect: every try counts, so it ends as 'failed', where a person sees it
         if (-not $plRev -or ($plRev.required -and -not $plRev.ok -and $plRev.PSObject.Properties['fault'] -and $plRev.fault)) {
             if (-not $plWhy) { $plWhy = if ($plRev) { "$($plRev.reason)" } else { 'it gave no answer' } }
@@ -1018,6 +1178,16 @@ function Invoke-PimQueueAction {
     catch { $bgRefusal = [pscustomobject]@{ ok=$false; terminal=$false; verification='none'; breakGlass=$true
                 detail="$type REFUSED at execution -- nothing was changed: the break-glass check itself failed ($($_.Exception.Message)). It will be retried." } }
     if ($bgRefusal) { return $bgRefusal }
+    # ADMIN-TAKEOVER-1: a new pass only for somebody who may have one now. Before any other look at the account: nothing is changed.
+    $tapNow = $null
+    if ($type -eq 'tap-reset') {
+        try { $tapNow = Get-PimQueuedTapVerdict -Payload $p -ConnectionString $ConnectionString -Graph $graph }
+        catch { $tapNow = @{ ok = $false; reason = "it could not be checked who this pass is for ($($_.Exception.Message))" } }
+        if (-not $tapNow.ok) {
+            return [pscustomobject]@{ ok=$false; terminal=$true; refused=$true; verification='none'
+                detail="REFUSED: no new pass was made and the old one was not touched. The reason: $($tapNow.reason)." }
+        }
+    }
     # PIM 100.116 / framework 4.1b: the Invardia Support app's access is never revoked by PIM (both halves: Active + Eligible).
     $supRefusal = $null
     try { $supRefusal = Get-PimQueueActionSupportAppRefusal -Payload $p -Graph $graph }
@@ -1068,12 +1238,25 @@ function Invoke-PimQueueAction {
     # tenant, not what was there before the revoke. Nothing in this function reads those caches.
     if (Get-Command Reset-PimAssignmentLiveCaches -ErrorAction SilentlyContinue) { Reset-PimAssignmentLiveCaches -GroupId "$($p.groupId)" }
 
+    # QUEUE-LAST-GA-1: would anybody be left as Global Administrator? Asked for an active and for an eligible right, for a place in a group and for a
+    # whole group (there after its own guards), right before the change. The lock it takes is kept until the change is made (finally below).
+    $lastGaCtx = @{}
+    $askLastGa = {
+        if (-not (Get-Command Enter-PimLastGaAction -ErrorAction SilentlyContinue)) {
+            return [pscustomobject]@{ ok=$false; terminal=$false; noAttempt=$true; verification='none'
+                detail="$type waits, nothing was changed: the check for the last Global Administrator is missing in this installation (PIM-LastPrivileged.ps1). It is tried again at the next run." }
+        }
+        $get = if ($GraphInvoker) { { param($path) & $graph 'GET' $path $null ($path -notmatch '^/(directoryObjects|users)/[^/?]+(\?|$)') } } else { $null }
+        return (Enter-PimLastGaAction -Payload $p -Context $lastGaCtx -Get $get)
+    }
+
     try {
+        if ($type -in @('entra-role-revoke', 'group-assignment-revoke')) { $lastNo = & $askLastGa; if ($lastNo) { return $lastNo } }
         switch ($type) {
 
             'group-delete' {
                 # PIM 100.22 (d): every guard + the deletion + the read-back live in Invoke-PimQueueGroupDelete.
-                return (Invoke-PimQueueGroupDelete -Entry $Entry -Graph $graph -ConnectionString $ConnectionString -Budget $GroupDeleteBudget)
+                return (Invoke-PimQueueGroupDelete -Entry $Entry -Graph $graph -ConnectionString $ConnectionString -Budget $GroupDeleteBudget -LastAdmin $askLastGa)
             }
 
             { $eligible -and $_ -in @('entra-role-revoke','group-assignment-revoke','azure-rbac-revoke') } {
@@ -1117,6 +1300,8 @@ function Invoke-PimQueueAction {
                     return [pscustomobject]@{ ok=$false; terminal=$true; verification='none'
                         detail='NOT revoked -- nothing was changed: this principal holds the role THROUGH A GROUP (inherited). Revoke its membership of that group, or the group''s own role assignment.' }
                 }
+                # LEFT-THROUGH-GROUP-1: the direct one goes, the one through a group stays: the result says so
+                $leftText = if ($viaGroup.Count) { '. The person still has this role through a group: take the person out of that group to end it' } else { '' }
                 $activated = @($inst | Where-Object { "$($_.assignmentType)" -eq 'Activated' -and "$($_.memberType)" -notin @('Inherited','Group') })
                 if ($inst.Count -and $activated.Count -eq $inst.Count) {
                     return [pscustomobject]@{ ok=$false; terminal=$true; verification='none'
@@ -1140,7 +1325,7 @@ function Invoke-PimQueueAction {
                     }
                     $legacy = @(@($la0) | Where-Object { $_ -and (-not "$($_.directoryScopeId)" -or "$($_.directoryScopeId)" -eq $scope) })
                     if (-not $legacy.Count) {
-                        return [pscustomobject]@{ ok=$true; verification='verified'; detail="assignment is gone (neither a PIM schedule nor a permanent assignment exists at scope $scope)" }
+                        return [pscustomobject]@{ ok=$true; verification='verified'; detail="assignment is gone (neither a PIM schedule nor a permanent assignment exists at scope $scope)$leftText" }
                     }
                     foreach ($la in $legacy) { & $graph 'DELETE' ("/roleManagement/directory/roleAssignments/$($la.id)") $null | Out-Null }
                 }
@@ -1148,8 +1333,8 @@ function Invoke-PimQueueAction {
                 $st0 = & $readAssignments
                 if ("$st0" -eq 'PRINCIPAL-GONE') { return [pscustomobject]@{ ok=$true; verification='verified'; detail="$how -- and the principal no longer exists, so it holds no role" } }
                 $still = @(@($st0) | Where-Object { $_ -and (-not "$($_.directoryScopeId)" -or "$($_.directoryScopeId)" -eq $scope) })
-                if ($null -eq $still) { return [pscustomobject]@{ ok=$true; verification='indeterminate'; detail="$how; the read-back could not be performed" } }
-                if (@($still).Count -eq 0) { return [pscustomobject]@{ ok=$true; verification='verified'; detail="$how -- assignment is gone" } }
+                if ($null -eq $still) { return [pscustomobject]@{ ok=$true; verification='indeterminate'; detail="$how; the read-back could not be performed$leftText" } }
+                if (@($still).Count -eq 0) { return [pscustomobject]@{ ok=$true; verification='verified'; detail="$how -- assignment is gone$leftText" } }
                 return [pscustomobject]@{ ok=$false; verification='indeterminate'; detail="$how, but it is still present on read-back (directory may not have caught up)" }
             }
 
@@ -1180,17 +1365,18 @@ function Invoke-PimQueueAction {
                     if (-not (& $absent $_.Exception.Message)) { throw }
                     return [pscustomobject]@{ ok=$true; verification='verified'; detail='role assignment was already gone -- nothing to remove' }
                 }
-                $still = $null
-                try { $still = & $arm 'GET' ("$id`?api-version=2022-04-01") $null }
+                $isGone = $false; $unread = ''
+                try { $unread = Get-PimRestObjectFault -Answer (& $arm 'GET' ("$id`?api-version=2022-04-01") $null) }
                 catch {
                     if (-not (& $absent $_.Exception.Message)) { throw }
-                    $still = $null
+                    $isGone = $true
                 }
-                # 🔑 A 404 on the read-back is the SUCCESS case here (the invoker may signal it by
-                # returning $null or by throwing; both are handled). "Already gone" is success for a
+                # 🔑 A 404 on the read-back is the SUCCESS case here. "Already gone" is success for a
                 # removal -- see the idempotence note at the top: a retry must not turn a completed
-                # revoke into a failure.
-                if ($null -eq $still) { return [pscustomobject]@{ ok=$true; verification='verified'; detail='role assignment is gone' } }
+                # revoke into a failure. GONE-IS-NOT-GUESSED-1: an answer without content is no 404 --
+                # the right can still be there, so the entry stays and it is looked at again.
+                if ($unread) { return (New-PimQueueNotReadResult -What (Get-PimQueueAzureRightText -Payload $p) -Why $unread) }
+                if ($isGone) { return [pscustomobject]@{ ok=$true; verification='verified'; detail='role assignment is gone' } }
                 return [pscustomobject]@{ ok=$false; verification='indeterminate'; detail='role assignment still present on read-back' }
             }
 
@@ -1205,8 +1391,7 @@ function Invoke-PimQueueAction {
                 # mailed, the account is locked out. So when the real mail path is in use, prove the
                 # mail can be delivered FIRST -- a refusal here changes nothing in the directory.
                 if (-not $MailInvoker -and (Get-Command Test-PimTapMailReady -ErrorAction SilentlyContinue)) {
-                    $rcptPre = Resolve-PimQueuedTapRecipient -Payload $p
-                    $ready = Test-PimTapMailReady -Recipient $rcptPre
+                    $ready = Test-PimTapMailReady -Recipient $tapNow.recipient
                     if (-not $ready.ok) {
                         return [pscustomobject]@{ ok=$false; terminal=$true; verification='none'
                             detail="TAP NOT reset -- nothing was changed, the existing pass is untouched: the new pass could not be mailed ($($ready.reason)). Fix mail delivery, then queue the reset again." }
@@ -1232,7 +1417,7 @@ function Invoke-PimQueueAction {
                 } else {
                     # No Get-Command gate: a gate on a name that did not exist is exactly how this
                     # silently failed every reset. Send-PimTapMail is defined in THIS file.
-                    try { $mailed = [bool](Send-PimTapMail -Payload $p -Tap $tap) } catch { $mailed = $false }
+                    try { $mailed = [bool](Send-PimTapMail -Payload $p -Tap $tap -Recipient $tapNow.recipient) } catch { $mailed = $false }
                 }
                 if (-not $mailed) {
                     # 🔴 A TAP THAT WAS ISSUED BUT NOT DELIVERED IS WORSE THAN ONE NEVER ISSUED: the
@@ -1332,7 +1517,12 @@ function Invoke-PimQueueAction {
                 $q = [uri]::EscapeDataString($email.Replace("'", "''"))
                 $lookup = { @(& $graph 'GET' ("/users?`$filter=mail eq '$q'&`$select=id,userPrincipalName,userType,mail") $null $true) }
                 $existing = $null
-                try { $existing = & $lookup } catch { $existing = $null }
+                # GUEST-LOOK-FIRST-1: no answer is not "not there". Without the answer nothing is sent, also when an earlier try may have sent it already.
+                try { $existing = & $lookup }
+                catch {
+                    return [pscustomobject]@{ ok=$false; terminal=$false; waits=$true; verification='none'
+                        detail="'$email' is not invited yet: PIM Manager could not look up whether this guest is there already, so nothing was sent. It is tried again at the next run. The reason: $((("$($_.Exception.Message)") -split "`n")[0])" }
+                }
                 $hit = @($existing | Where-Object { $_ -and "$($_.id)".Trim() }) | Select-Object -First 1
                 if ($hit) {
                     return [pscustomobject]@{ ok=$true; verification='verified'
@@ -1368,13 +1558,220 @@ function Invoke-PimQueueAction {
         }
     } catch {
         return [pscustomobject]@{ ok=$false; verification='none'; detail="$($_.Exception.Message)" }
-    }
+    } finally { if (Get-Command Exit-PimLastGaLock -ErrorAction SilentlyContinue) { Exit-PimLastGaLock -Context $lastGaCtx } }
 }
 
 # ---------------------------------------------------------------------------
 # Drain the committed ACTION entries. Mirrors Invoke-PimSqlCommit's contract exactly (§65.8):
 # per-entry outcome, conditional claim, bounded retries, failures retained and surfaced.
 # ---------------------------------------------------------------------------
+function Get-PimQueueActionLabel {
+    # PURE. One action in the words of the job's own line: what it is and for whom.
+    param([AllowNull()][object]$Payload)
+    $first = { param($names) foreach ($n in $names) { $v = if ($Payload -and $Payload.PSObject.Properties[$n]) { "$($Payload.$n)".Trim() } else { '' }; if ($v) { return $v } }; return '' }
+    $type = & $first @('type'); if (-not $type) { $type = 'an action without a type' }
+    $who = & $first @('principalUpn', 'userPrincipalName', 'upn', 'principalName', 'invitedUserEmailAddress', 'principalId', 'userId')
+    $on = & $first @('groupName', 'roleName', 'roleDefinitionName', 'mailType', 'name', 'scope')
+    return ($type + $(if ($who) { " for $who" }) + $(if ($on) { " ($on)" }))
+}
+
+function Get-PimStoppedQueueAction {
+    <#
+      STOPPED-HALFWAY-1. The actions that are marked as being carried out while nobody does: the engine stopped in the middle (an update, a
+      full memory, a killed job). An action takes minutes at most, so after an hour nothing works on it any more. Returns the entries.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$OnlyRemovals)
+    $old = @{}
+    foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "SELECT Id, CASE WHEN LastAttemptUtc < DATEADD(hour, -24, SYSUTCDATETIME()) OR LastAttemptUtc IS NULL THEN 1 ELSE 0 END AS TooOld FROM pim.ChangeQueue WHERE Kind = 'Action' AND Status = 'applying' AND (LastAttemptUtc IS NULL OR LastAttemptUtc < DATEADD(minute, -60, SYSUTCDATETIME()))")) {
+        if ($null -ne $r) { $old["$($r.Id)".ToLowerInvariant()] = [bool][int]$r.TooOld }
+    }
+    if (-not $old.Count) { return @() }
+    return @(foreach ($e in @(Get-PimSqlQueue -ConnectionString $ConnectionString -Status 'applying' -Kind 'Action')) {
+        if ($null -eq $e -or -not $old.ContainsKey("$($e.id)".ToLowerInvariant())) { continue }
+        if ($OnlyRemovals -and "$($e.payload.type)".Trim() -notin @(Get-PimQueueRemovalTypes)) { continue }
+        $e | Add-Member -NotePropertyName tooOld -NotePropertyValue $old["$($e.id)".ToLowerInvariant()] -Force -PassThru
+    })
+}
+
+function Restore-PimStoppedQueueAction {
+    <#
+      STOPPED-HALFWAY-1. What was stopped in the middle goes back on the waiting list and is carried out in this same run: every action looks
+      first at what is there. It ends as 'failed', with what a person can do, when that is not safe: a new pass (the first one may be with the
+      person already), an action that has had all its tries, and one of more than a day ago (what it asked for may be wrong by now, and
+      nothing of long ago is carried out all at once after an update). A mail that was stopped in the middle is never sent again by itself: it is not known
+      whether it went out, and a person can send it again on the page (Set-PimSqlQueueMailAgain). Returns the results of those that ended.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [int]$MaxAttempts = 3, [switch]$OnlyRemovals)
+    foreach ($e in @(Get-PimStoppedQueueAction -ConnectionString $ConnectionString -OnlyRemovals:$OnlyRemovals)) {
+        $type = "$($e.payload.type)".Trim(); $what = Get-PimQueueActionLabel -Payload $e.payload
+        $again = -not $e.tooOld -and $type -notin 'tap-reset', 'notify-mail' -and [int]$e.attempts -lt $MaxAttempts
+        $text = 'PIM Manager stopped while it was carrying this out'
+        $text += if ($again) { ', and it carries it out again.' } else { ', so it is not known whether it was done. Look whether it was, and ask for it again if it is still needed.' }
+        if ($type -eq 'notify-mail') { $text = "PIM Manager stopped while it was sending this mail: $(Get-PimMailNotKnownText) by itself. If nobody got it, press 'Send again' on the page Pending changes." }
+        $n = Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
+UPDATE pim.ChangeQueue SET Status=@st, LastError=@e
+ WHERE Id=@id AND Status='applying' AND (LastAttemptUtc IS NULL OR LastAttemptUtc < DATEADD(minute, -60, SYSUTCDATETIME()));
+"@ -Parameters @{ st = $(if ($again) { 'committed' } else { 'failed' }); e = $text; id = [guid]"$($e.id)" }
+        if ([int]$n -ne 1) { continue }   # somebody else was first
+        Write-Warning "  [queue] ${what}: $text"
+        if (Get-Command Write-PimSqlAuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-PimSqlAuditEvent -ConnectionString $ConnectionString -Actor 'engine' -ActorSource 'engine' -Action "queue.action.$type.stopped" -Target $what -After ([ordered]@{ queueId = "$($e.id)"; again = $again; attempt = [int]$e.attempts; detail = $text }) -Result 'error' -CorrelationId "$($global:PIM_JobCorrelationId)" }
+            catch { Write-Warning "  [audit] the stopped action $($e.id) was NOT recorded: $($_.Exception.Message)" }
+        }
+        if (-not $again) { [pscustomobject]@{ id = "$($e.id)"; type = $type; what = $what; outcome = 'failed'; verification = 'none'; detail = $text } }
+    }
+}
+
+function Get-PimQueueGoesOnTypes {
+    <# PURE. LITERAL. RECORD-FIRST-1. What is done also when its record cannot be written: taking access away, ending sign-ins, and a warning.
+       Everything else gives or changes something and is not done without its record. #>
+    return @(@(Get-PimQueueRemovalTypes) + @('session-revoke', 'notify-mail'))
+}
+
+function Get-PimQueueRecordOwedText { <# PURE. LITERAL. Stands behind the result of an action whose record is still to be written. #> return ' (The record of this in the history could not be written yet. It follows at the next turn.)' }
+
+function Write-PimQueueActionRecord {
+    <# The audit row of one action: who asked, who confirmed, what was done to whom, how it was verified. -Word: started | applied | refused | failed.
+       $true = it is written. NEVER throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][object]$Entry, [Parameter(Mandatory)][string]$Word,
+          [string]$Verification = '', [string]$Detail = '', [int]$Attempt = 0, [AllowNull()][object]$Told = $null, [string]$DoneUtc = '')
+    $e = $Entry; $pa = $e.payload; $type = "$($pa.type)".Trim()
+    try {
+        $what = @('principalUpn','principalName','upn','userPrincipalName','groupName','roleName','roleDefinitionName','scope','directoryScopeId','assignmentType') |
+            ForEach-Object { $v = if ($pa -and $pa.PSObject.Properties[$_]) { "$($pa.$_)".Trim() } else { '' }; if ($v) { "$_=$v" } }
+        $after = [ordered]@{ queueId = "$($e.id)"; told = $Told; requestedBy = $(if ("$($e.requestedBy)$($e.enqueuedBy)".Trim()) { "$($e.requestedBy)$($e.enqueuedBy)" } else { "$($e.by)" }); justification = "$($e.justification)"
+                             # PIM 100.22 (d): who authorised it and when (a group delete is its own commit)
+                             committedBy = "$($e.committedBy)"; committedUtc = "$($e.committedUtc)"; enqueuedUtc = "$($e.enqueuedUtc)"
+                             payload = $pa; verification = $Verification; detail = $Detail; attempt = $Attempt }
+        if ($DoneUtc) { $after['doneUtc'] = $DoneUtc }   # written later than the action
+        Write-PimSqlAuditEvent -ConnectionString $ConnectionString -Actor 'engine' -ActorSource 'engine' -Action "queue.action.$type.$Word" -Target ("${type}: " + (@($what) -join ', ')) -After $after `
+            -Result $(switch ($Word) { 'applied' { 'ok' } 'failed' { 'error' } default { $Word } }) -CorrelationId "$($global:PIM_JobCorrelationId)"
+        return $true
+    } catch { Write-Warning "  [audit] queued action $($e.id) was NOT recorded: $($_.Exception.Message)"; return $false }
+}
+
+function Complete-PimQueueOwedRecords {
+    <# RECORD-FIRST-1. An action that was done while its record could not be written says so in its own result; its record is written now, with
+       the time of the action. Not written again = it stays owed. NEVER throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $owed = Get-PimQueueRecordOwedText
+    try {
+        $rows = @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "SELECT Id, Status FROM pim.ChangeQueue WHERE Kind = 'Action' AND Status IN ('applied', 'failed', 'committed') AND RIGHT(LastError, LEN(@t)) = @t" -Parameters @{ t = $owed } | Where-Object { $_ })
+        foreach ($g in @($rows | Group-Object { "$($_.Status)" })) {
+            $ids = @($g.Group | ForEach-Object { "$($_.Id)" })
+            foreach ($e in @(Get-PimSqlQueue -ConnectionString $ConnectionString -Status $g.Name -Kind 'Action' | Where-Object { $_ -and "$($_.id)" -in $ids })) {
+                $text = "$($e.lastError)"; $text = $text.Substring(0, [math]::Max(0, $text.Length - $owed.Length))
+                if (-not (Write-PimQueueActionRecord -ConnectionString $ConnectionString -Entry $e -Word $(if ($g.Name -eq 'applied') { 'applied' } else { 'failed' }) -Detail $text -Attempt ([int]$e.attempts) -DoneUtc "$($e.lastAttemptUtc)")) { return }
+                [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql 'UPDATE pim.ChangeQueue SET LastError=@v WHERE Id=@id AND LastError=@o;' -Parameters @{ v = $text; o = "$($e.lastError)"; id = [guid]"$($e.id)" })
+            }
+        }
+    } catch { Write-Warning "  [audit] the records that are still to be written could not be looked up: $($_.Exception.Message)" }
+}
+
+function Get-PimQueueBudgetDecision {
+    <# The removal budget over everything of one kind that waits in the queue, decided once before the first of them: over it none is done
+       (never a part), it is mailed, and a SuperAdmin releases exactly this list on Operations > Guards. -> @{ budget (allowed, reason); held }. #>
+    param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$Operation, [string[]]$Keys = @(), [int]$Count = 0)
+    if (-not (Get-Command Test-PimRemoveBudgetAllowed -ErrorAction SilentlyContinue)) {
+        return @{ held = $false; budget = [pscustomobject]@{ allowed = $false; reason = "the removal budget (PIM-DisableGuard.ps1) is not loaded in this engine -- refusing to $Operation (fail closed)" } }
+    }
+    $held = $false
+    $b = Test-PimRemoveBudgetAllowed -ToRemove $Count -Scope $Scope -Scanned $Count -Operation $Operation
+    # CODE REVIEW 2 FIXES 2026-10-13 (owner decision 60: "every hold gets a SuperAdmin release"): over the budget it is a REAL hold
+    # (engine.remove-budget, exactly this list) that a SuperAdmin releases on Operations > Guards -- and the held entries STAY in the queue
+    # (committed, not claimed, not failed), so the drain after the release applies exactly them. They used to be refused as TERMINAL
+    # failures, which no release could ever bring back.
+    if (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue) {
+        if (-not $b.allowed) {
+            $g = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope $Scope -Keys $Keys -Count @($Keys).Count -RunKind 'queue' -Measured @{ toRemove = $Count; budget = [int]$b.budget }
+            if ($g.released -and @($Keys).Count -le [int]$g.release.raiseTo) {
+                Write-Host ("  [queue] {0}: the released plan goes ahead -- exactly these {1}" -f $Scope, @($Keys).Count) -ForegroundColor Magenta
+                $b = [pscustomobject]@{ allowed = $true; abort = $false; tripped = $null; reason = 'released for this drain'; toRemove = $Count; budget = [int]$b.budget; scope = $Scope; operation = $Operation; scanned = $Count }
+            } else { $held = $true }
+        } elseif (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue) { [void](Clear-PimGuardHold -GuardId 'engine.remove-budget' -Scope $Scope -RunKind 'queue') }
+    }
+    if (-not $b.allowed -and (Get-Command Write-PimRemoveBudgetAlert -ErrorAction SilentlyContinue)) { try { Write-PimRemoveBudgetAlert -Decision $b } catch { Write-Warning "  [queue] the removal-budget alert could not be sent: $($_.Exception.Message)" } }
+    return @{ held = $held; budget = $b }
+}
+
+function Get-PimQueueTakeBackOverLimit {
+    <#
+      PURE. TAKE-BACK-LIMIT-1. The waiting actions that take rights away from more PEOPLE than -Budget, while one person confirmed them. All rights
+      of one person count as one (somebody who leaves has many). What was confirmed as a whole on the page, with the number typed in or by a second
+      person (payload.bulkConfirmed), does not count, as long as there are not more of it than was confirmed. -> @{ entries; people }.
+    #>
+    param([AllowNull()][object[]]$Entries = @(), [int]$Budget = 5)
+    $all = @(@($Entries) | Where-Object { $_ -and "$($_.payload.type)".Trim() -in @(Get-PimQueueRemovalTypes) })
+    $plan = { param($e) if ($e.payload.PSObject.Properties['bulkConfirmed'] -and $e.payload.bulkConfirmed) { "$($e.payload.bulkConfirmed.plan)".Trim() } else { '' } }
+    $sure = @{}
+    foreach ($g in @($all | Where-Object { & $plan $_ } | Group-Object { & $plan $_ })) {
+        $n = 0; [void][int]::TryParse("$($g.Group[0].payload.bulkConfirmed.count)", [ref]$n); if ($g.Count -le $n) { $sure[$g.Name] = $true }
+    }
+    $who = { param($e) foreach ($n in 'principalId', 'principalUpn', 'principal') { if ($e.payload.PSObject.Properties[$n] -and "$($e.payload.$n)".Trim()) { return "$($e.payload.$n)".Trim().ToLowerInvariant() } }; return "$($e.id)" }
+    $over = @(); $people = 0
+    foreach ($g in @($all | Where-Object { -not $sure.ContainsKey((& $plan $_)) } | Group-Object { if ("$($_.committedBy)".Trim()) { "$($_.committedBy)".Trim().ToLowerInvariant() } else { "$($_.by)".Trim().ToLowerInvariant() } })) {
+        $n = @($g.Group | ForEach-Object { & $who $_ } | Select-Object -Unique).Count
+        if ($n -gt $Budget) { $over += @($g.Group); $people += $n }
+    }
+    return @{ entries = $over; people = $people }
+}
+
+function Remove-PimQueueTakenLine {
+    <#
+      TAKE-BACK-STAYS-1. A right was taken back on the page and is gone at Microsoft. Does a line in PIM Manager still give this person exactly that right
+      (the role itself, or the place in the group, in the same kind), the line goes too: else the next run gives it again, and the two go on for ever.
+      TAKEN-BACK-HERE-1. A line the managing company shares would come again with its next package: that right is written down first ('TakenBackHere').
+      Only a line that names the person. A right a group has is given by the line of the group: that one stays. A line that already says Remove stays:
+      the engine ends that one itself. In the history of changes as made by the engine ('take-back'): who asked stands with the order. Naming a person
+      here would count as a change by that person without a signed request (Measure-PimSignedProofGaps).
+      Returns the names of the lines that went. THROWS when it could not be looked up or was changed in between: the order is then tried again.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][object]$Entry, [Parameter(Mandatory)][scriptblock]$Graph)
+    $p = $Entry.payload; $person = "$($p.principalId)".Trim(); $list = ''
+    if ("$($p.type)" -eq 'entra-role-revoke' -and "$($p.directoryScopeId)".Trim() -in '', '/') { $list = 'PIM-Assignments-Roles-Direct' }
+    if ("$($p.type)" -eq 'group-assignment-revoke' -and "$($p.accessId)".Trim() -in '', 'member') { $list = 'PIM-Assignments-Admins' }
+    if (-not $list -or -not $person) { return @() }
+    $kind = "$($p.assignmentType)".Trim(); if (-not $kind) { $kind = "$($p.memberType)".Trim() }
+    $kind = if ($kind -in 'Eligible', 'Eligibility') { 'Eligible' } else { 'Active' }
+    $first = { param($Row, [string[]]$Names) foreach ($n in $Names) { $v = "$($Row.$n)".Trim(); if ($v) { return $v } }; return '' }
+    $read = { param($Where) foreach ($r in @(Invoke-PimSqlQuery -ConnectionString $ConnectionString -Sql "SELECT [Key], DataJson FROM pim.Rows WHERE $Where" -Parameters @{ e = $list })) { if ($r) { [pscustomobject]@{ key = "$($r.Key)"; text = "$($r.DataJson)"; row = ("$($r.DataJson)" | ConvertFrom-Json) } } } }
+    # no kind on the line = eligible, as when it is given
+    $lines = @(& $read 'Entity = @e' | Where-Object { $t = & $first $_.row 'AssignmentType'; "$($_.row.Action)".Trim() -ine 'Remove' -and $(if ($t) { $t } else { 'Eligible' }) -ieq $kind })
+    if (-not $lines.Count) { return @() }
+    $ask = { param($Path) try { & $Graph 'GET' $Path $null } catch { if ("$($_.Exception.Message)" -notmatch 'Request_ResourceNotFound|HTTP 404') { throw } } }   # not there (any more), or not a person
+    $u = & $ask "/users/$person`?`$select=id,userPrincipalName"; $upn = "$($u.userPrincipalName)".Trim(); if (-not $upn) { return @() }
+    # a line may also name the person by the short name: only when that name is this account and nobody else
+    $names = @($upn) + @(& $read "Entity IN ('Account-Definitions-Admins', 'Account-Definitions-Admins-Central') AND @e = @e" | Where-Object { "$($_.row.UserName)".Trim() } | Group-Object { "$($_.row.UserName)".Trim().ToLowerInvariant() } |
+            Where-Object { -not @($_.Group | Where-Object { "$($_.row.UserPrincipalName)".Trim() -ine $upn }).Count } | ForEach-Object Name)
+    $lines = @($lines | Where-Object { (& $first $_.row 'UserPrincipalName', 'Username', 'UserName', 'UPN') -in $names })
+    if (-not $lines.Count) { return @() }
+    if ($list -eq 'PIM-Assignments-Roles-Direct') {
+        $role = "$((& $ask "/roleManagement/directory/roleDefinitions/$(("$($p.roleDefinitionId)".Trim() -split '/')[-1])?`$select=id,displayName").displayName)".Trim()
+        $lines = @($lines | Where-Object { $role -and (& $first $_.row 'RoleDefinitionName', 'RoleName') -ieq $role })
+    } else {
+        $group = "$((& $ask "/groups/$("$($p.groupId)".Trim())?`$select=id,displayName").displayName)".Trim()
+        $tags = @(& $read "Entity LIKE 'PIM-Definitions-%' AND @e = @e" | Where-Object { $group -and "$($_.row.GroupName)".Trim() -ieq $group } | ForEach-Object { "$($_.row.GroupTag)".Trim() } | Where-Object { $_ })
+        $lines = @($lines | Where-Object { "$($_.row.GroupTag)".Trim() -in $tags })
+    }
+    if (-not $lines.Count) { return @() }
+    $theirs = @(if ($list -eq 'PIM-Assignments-Admins') { $lines | Where-Object { "$($_.row.Owner)".Trim() -ieq 'MSP' } })
+    if ($theirs.Count) {
+        $noted = "$(Get-PimSqlSettingRaw -ConnectionString $ConnectionString -Name 'TakenBackHere')".Trim()
+        if ($noted -and -not $noted.StartsWith('{')) { throw 'the list of rights that were taken back here is damaged' }
+        [void](Edit-PimSqlSetting -ConnectionString $ConnectionString -Name 'TakenBackHere' -Change { param($Stored)
+            $new = [ordered]@{}; if ($null -ne $Stored) { foreach ($q in @($Stored.PSObject.Properties)) { $new[$q.Name] = $q.Value } }
+            foreach ($l in $theirs) { $right = "$(& $first $l.row 'Username', 'UserName')|$("$($l.row.GroupTag)".Trim())"; $new[$right.ToLowerInvariant()] = [ordered]@{ right = $right; utc = [datetime]::UtcNow.ToString('o') } }
+            return $new })
+    }
+    $was = Set-PimCommitJournalContext -Context (New-PimCommitJournalContext -Source 'take-back')
+    try {
+        foreach ($l in $lines) {
+            if (-not (Invoke-PimSqlJournaledRowWrite -ConnectionString $ConnectionString -Entity $list -Key $l.key -Remove -IfStored $l.text)) { throw "the line '$($l.key)' was changed at the same moment" }
+            "$($l.key)$(if ($theirs -contains $l) { ' (shared by the managing company: not given again here until that company takes it back itself and gives it anew)' })"
+        }
+    } finally { [void](Set-PimCommitJournalContext -Context $was) }
+}
+
 function Invoke-PimQueueActionDrain {
     [CmdletBinding()]
     param(
@@ -1383,51 +1780,52 @@ function Invoke-PimQueueActionDrain {
         [string]$AppliedBy = '',
         [scriptblock]$GraphInvoker,
         [scriptblock]$ArmInvoker,
-        [scriptblock]$MailInvoker
+        [scriptblock]$MailInvoker,
+        [switch]$OnlyRemovals      # 'Scheduled jobs' is off: the confirmed removals go on, everything else keeps waiting
     )
+    $stopped = @(Restore-PimStoppedQueueAction -ConnectionString $ConnectionString -MaxAttempts $MaxAttempts -OnlyRemovals:$OnlyRemovals)
+    Complete-PimQueueOwedRecords -ConnectionString $ConnectionString
     $committed = @(Get-PimSqlQueue -ConnectionString $ConnectionString -Status 'committed' -Kind 'Action')
+    if ($OnlyRemovals) { $committed = @($committed | Where-Object { "$($_.payload.type)".Trim() -in @(Get-PimQueueRemovalTypes) }) }
     if ($committed.Count -eq 0) {
-        return [pscustomobject]@{ applied=0; failed=0; retrying=0; results=@() }
+        return [pscustomobject]@{ applied=0; failed=$stopped.Count; retrying=0; results=$stopped }
     }
     $who = if ("$AppliedBy".Trim()) { "$AppliedBy" } else { "$env:COMPUTERNAME" }
-    $results = New-Object System.Collections.Generic.List[object]
-    $applied = 0; $failedN = 0; $retrying = 0
+    $results = New-Object System.Collections.Generic.List[object]; foreach ($s in $stopped) { $results.Add($s) }
+    $applied = 0; $failedN = $stopped.Count; $retrying = 0
     # 🔒 PIM 100.22 (d): the removal budget (G4) over EVERY group delete this drain would carry out -- decided once, before the
     # first one, so a batch over the budget deletes NONE (never a partial mass-deletion) and the trip is mailed.
     $gdN = @($committed | Where-Object { "$($_.payload.type)".Trim() -eq 'group-delete' }).Count
     $gdBudget = $null; $gdHeld = $false
     if ($gdN -gt 0) {
-        if (Get-Command Test-PimRemoveBudgetAllowed -ErrorAction SilentlyContinue) {
-            $gdBudget = Test-PimRemoveBudgetAllowed -ToRemove $gdN -Scope 'GroupDelete' -Scanned $gdN -Operation 'delete group'
-            # CODE REVIEW 2 FIXES 2026-10-13 (owner decision 60: "every hold gets a SuperAdmin release"): over the budget the
-            # group deletes are a REAL hold (engine.remove-budget, scope GroupDelete, exactly these groups) that a SuperAdmin
-            # releases on Operations > Guards -- and the held entries STAY in the queue (committed, not claimed, not failed),
-            # so the drain after the release applies exactly them. They used to be refused as TERMINAL failures, which no
-            # release could ever bring back.
-            if (Get-Command Invoke-PimGuardHoldOrRelease -ErrorAction SilentlyContinue) {
-                $gdKeys = @($committed | Where-Object { "$($_.payload.type)".Trim() -eq 'group-delete' } | ForEach-Object { "delete-group|$("$($_.payload.groupName)".Trim().ToLowerInvariant())|$("$($_.payload.groupId)".Trim().ToLowerInvariant())" })
-                if (-not $gdBudget.allowed) {
-                    $gdG = Invoke-PimGuardHoldOrRelease -GuardId 'engine.remove-budget' -Scope 'GroupDelete' -Keys $gdKeys -Count $gdN -RunKind 'queue' -Measured @{ toRemove = $gdN; budget = [int]$gdBudget.budget }
-                    if ($gdG.released -and $gdN -le [int]$gdG.release.raiseTo) {
-                        Write-Host ("  [queue] GroupDelete: the released plan goes ahead -- exactly these {0} group delete(s)" -f $gdN) -ForegroundColor Magenta
-                        $gdBudget = [pscustomobject]@{ allowed = $true; abort = $false; tripped = $null; reason = 'released for this drain'; toRemove = $gdN; budget = [int]$gdBudget.budget; scope = 'GroupDelete'; operation = 'delete group'; scanned = $gdN }
-                    } else { $gdHeld = $true }
-                } elseif (Get-Command Clear-PimGuardHold -ErrorAction SilentlyContinue) { [void](Clear-PimGuardHold -GuardId 'engine.remove-budget' -Scope 'GroupDelete' -RunKind 'queue') }
-            }
-            if (-not $gdBudget.allowed -and (Get-Command Write-PimRemoveBudgetAlert -ErrorAction SilentlyContinue)) { try { Write-PimRemoveBudgetAlert -Decision $gdBudget } catch { Write-Warning "  [queue] the removal-budget alert could not be sent: $($_.Exception.Message)" } }
-        } else { $gdBudget = [pscustomobject]@{ allowed = $false; reason = 'the removal budget (PIM-DisableGuard.ps1) is not loaded in this engine -- refusing to delete groups (fail closed)' } }
+        $gdKeys = @($committed | Where-Object { "$($_.payload.type)".Trim() -eq 'group-delete' } | ForEach-Object { "delete-group|$("$($_.payload.groupName)".Trim().ToLowerInvariant())|$("$($_.payload.groupId)".Trim().ToLowerInvariant())" })
+        $gd = Get-PimQueueBudgetDecision -Scope 'GroupDelete' -Operation 'delete group' -Keys $gdKeys -Count $gdN
+        $gdBudget = $gd.budget; $gdHeld = $gd.held
+    }
+    # TAKE-BACK-LIMIT-1: the same for the rights of far more people than one person confirmed. They wait, nobody is left half done.
+    $tbHeld = @{}; $tbBudget = $null
+    if (@($committed | Where-Object { "$($_.payload.type)".Trim() -in @(Get-PimQueueRemovalTypes) }).Count) {
+        $tbLimit = if (Get-Command Get-PimRemoveBudget -ErrorAction SilentlyContinue) { [math]::Max(1, [int](Get-PimRemoveBudget)) } else { 5 }   # what one person confirmed for one person always goes on
+        $tb = Get-PimQueueTakeBackOverLimit -Entries $committed -Budget $tbLimit
+        $tbKeys = @($tb.entries | ForEach-Object { "take-back|$(Get-PimQueueActionLabel -Payload $_.payload)|$("$($_.key)".Trim().ToLowerInvariant())" })
+        $tbD = Get-PimQueueBudgetDecision -Scope 'TakeBack' -Operation 'take rights back of' -Keys $tbKeys -Count ([int]$tb.people)
+        if (@($tb.entries).Count -and -not $tbD.budget.allowed) { $tbBudget = $tbD.budget; foreach ($x in $tb.entries) { $tbHeld["$($x.id)"] = $true } }
     }
 
     foreach ($e in @($committed | Sort-Object { "$($_.enqueuedUtc)" })) {
         $id = [guid]"$($e.id)"
         # CODE REVIEW 2: a HELD group delete is not claimed and not failed -- it waits, committed, for the SuperAdmin's release.
         if ($gdHeld -and "$($e.payload.type)".Trim() -eq 'group-delete') {
-            $results.Add([pscustomobject]@{ id="$($e.id)"; outcome='held'; detail="group-delete HELD by the removal budget ($($gdBudget.reason)) -- nothing was changed; it stays queued$(if (-not $gdBudget.PSObject.Properties['settingsUnread']) { ' until a SuperAdmin releases exactly this list on Operations > Guards (scope GroupDelete)' })" })
+            $results.Add([pscustomobject]@{ id="$($e.id)"; what=(Get-PimQueueActionLabel -Payload $e.payload); outcome='held'; detail="group-delete HELD by the removal budget ($($gdBudget.reason)) -- nothing was changed; it stays queued$(if (-not $gdBudget.PSObject.Properties['settingsUnread']) { ' until a SuperAdmin releases exactly this list on Operations > Guards (scope GroupDelete)' })" })
+            continue
+        }
+        if ($tbHeld.ContainsKey("$($e.id)")) {
+            $results.Add([pscustomobject]@{ id="$($e.id)"; what=(Get-PimQueueActionLabel -Payload $e.payload); outcome='held'; detail="HELD by the removal budget: one person confirmed taking rights back of $($tb.people) people, more than the limit of $tbLimit ($($tbBudget.reason)) -- nothing was changed; it stays queued$(if (-not $tbBudget.PSObject.Properties['settingsUnread']) { ' until a SuperAdmin releases exactly this list on Operations > Guards (scope TakeBack)' })" })
             continue
         }
         # 🔒 CLAIM BEFORE ACTING. A directory action is not rollback-able, so the claim cannot live
         # in the same transaction as the effect the way a pim.Rows write can. Claiming FIRST means a
-        # crash mid-action leaves the entry 'applying' -- visible and attributable -- instead of
+        # crash mid-action leaves the entry 'applying' (Restore-PimStoppedQueueAction picks it up) instead of
         # letting a second drain issue the same revoke concurrently.
         $claimed = Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
 UPDATE pim.ChangeQueue
@@ -1439,6 +1837,15 @@ UPDATE pim.ChangeQueue
             continue
         }
 
+        # RECORD-FIRST-1: what gives or changes something is written down before it is done. Not written = not done, and no attempt counted.
+        if ("$($e.payload.type)".Trim() -notin @(Get-PimQueueGoesOnTypes) -and -not (Write-PimQueueActionRecord -ConnectionString $ConnectionString -Entry $e -Word 'started' -Attempt ([int]$e.attempts + 1))) {
+            $noRecord = 'Not done yet: PIM Manager could not write its record in the history first. It is tried again at the next turn.'
+            [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql "UPDATE pim.ChangeQueue SET Status='committed', Attempts=@n, LastError=@e WHERE Id=@id AND Status='applying';" -Parameters @{ n=[int]$e.attempts; e=$noRecord; id=$id })
+            $retrying++
+            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; what=(Get-PimQueueActionLabel -Payload $e.payload); outcome='committed'; verification='none'; detail=$noRecord })
+            continue
+        }
+
         $r = Invoke-PimQueueAction -Entry $e -GraphInvoker $GraphInvoker -ArmInvoker $ArmInvoker -MailInvoker $MailInvoker -ConnectionString $ConnectionString -GroupDeleteBudget $gdBudget
         if ($r.PSObject.Properties['noAttempt'] -and $r.noAttempt) {
             # nothing was tried: back in the queue with the attempts it had, and no audit row for an action that did not run
@@ -1446,35 +1853,34 @@ UPDATE pim.ChangeQueue
 UPDATE pim.ChangeQueue SET Status='committed', Attempts=@n, LastError=@e WHERE Id=@id AND Status='applying';
 "@ -Parameters @{ n=[int]$e.attempts; e="$($r.detail)"; id=$id })
             $retrying++
-            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; outcome='committed'; verification='none'; detail="$($r.detail)" })
+            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; what=(Get-PimQueueActionLabel -Payload $e.payload); outcome='committed'; verification='none'; detail="$($r.detail)" })
             continue
         }
+        # TAKE-BACK-STAYS-1: it is gone at Microsoft; the line that gives it goes too, before the order is called done
+        if ($r.ok -and "$($e.payload.type)".Trim() -in @(Get-PimQueueRemovalTypes)) {
+            $ask = if ($GraphInvoker) { $GraphInvoker } else { { param($m, $path, $body) Invoke-PimGraph -Method $m -Path $path } }
+            try {
+                $lines = @(Remove-PimQueueTakenLine -ConnectionString $ConnectionString -Entry $e -Graph $ask)
+                if ($lines.Count) { $r.detail = "$($r.detail). The line that gave it is taken out too, so it is not given again: $($lines -join '; ')" }
+            } catch {
+                $r = [pscustomobject]@{ ok = $false; verification = "$($r.verification)"; detail = "$($r.detail). But a line in PIM Manager may still give it, and that could not be looked up or changed ($("$($_.Exception.Message)" -replace '\s+', ' ')). Look at the line: while it says Assign, the right is given again" }
+            }
+        }
         $attempts = [int]$e.attempts + 1
+        $waits = [bool]($r.PSObject.Properties['waits'] -and $r.waits)   # MAIL-WAITS-1: no last try, and one row in the history for all its tries
         # 🔴 §70.15 LOG-03: the Manager audited only the REQUEST ("revoke.active-assignment" ok = QUEUED); the revoke,
         # TAP reset or session revoke the engine then EXECUTED left no audit event at all. One row per executed
         # action: who asked, what was done to whom, how it was verified, and the outcome.
-        try {
-            $pa = $e.payload
-            $what = @('principalUpn','principalName','upn','userPrincipalName','groupName','roleName','roleDefinitionName','scope','directoryScopeId','assignmentType') |
-                ForEach-Object { $v = if ($pa -and $pa.PSObject.Properties[$_]) { "$($pa.$_)".Trim() } else { '' }; if ($v) { "$_=$v" } }
-            if (Get-Command Write-PimSqlAuditEvent -ErrorAction SilentlyContinue) {
-                Write-PimSqlAuditEvent -ConnectionString $ConnectionString -Actor 'engine' -ActorSource 'engine' `
-                    -Action ("queue.action.$("$($pa.type)".Trim()).$(if ($r.ok) { 'applied' } else { 'failed' })") `
-                    -Target ("$("$($pa.type)".Trim()): " + (@($what) -join ', ')) `
-                    -After ([ordered]@{ queueId = "$($e.id)"; requestedBy = $(if ("$($e.requestedBy)$($e.enqueuedBy)".Trim()) { "$($e.requestedBy)$($e.enqueuedBy)" } else { "$($e.by)" }); justification = "$($e.justification)"
-                                        # PIM 100.22 (d): who authorised it and when (a group delete is its own commit)
-                                        committedBy = "$($e.committedBy)"; committedUtc = "$($e.committedUtc)"; enqueuedUtc = "$($e.enqueuedUtc)"
-                                        payload = $pa; verification = "$($r.verification)"; detail = "$($r.detail)"; attempt = $attempts }) `
-                    -Result $(if ($r.ok) { 'ok' } else { 'error' }) -CorrelationId "$($global:PIM_JobCorrelationId)"
-            }
-        } catch { Write-Warning "  [audit] queued action $($e.id) was NOT recorded: $($_.Exception.Message)" }
+        $word = if ($r.ok) { 'applied' } elseif ($r.PSObject.Properties['refused'] -and $r.refused) { 'refused' } else { 'failed' }
+        # RECORD-FIRST-1: it is done and its record is not there: the result says so, and the next turn writes it (Complete-PimQueueOwedRecords)
+        $owed = if ($waits -and $attempts -gt 1) { '' } elseif (Write-PimQueueActionRecord -ConnectionString $ConnectionString -Entry $e -Word $word -Verification "$($r.verification)" -Detail "$($r.detail)" -Attempt $attempts -Told $(if ($r.PSObject.Properties['told']) { [bool]$r.told } else { $null })) { '' } else { Get-PimQueueRecordOwedText }
 
         if ($r.ok) {
             [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
 UPDATE pim.ChangeQueue
    SET Status='applied', AppliedUtc=SYSUTCDATETIME(), LastError=@v
  WHERE Id=@id AND Status='applying';
-"@ -Parameters @{ id=$id; v="verification=$($r.verification): $($r.detail)" })
+"@ -Parameters @{ id=$id; v="verification=$($r.verification): $($r.detail)$owed" })
             $applied++
             # `type` lets the scheduler react to WHAT was applied (§70.1b: an applied revoke queues an active-assignments refresh).
             # `kind` (MAKE-ELIGIBLE-1): a make-eligible says which assignment kind it changed (an Azure one refreshes the Azure read).
@@ -1484,11 +1890,12 @@ UPDATE pim.ChangeQueue
             # but not delivered). Those go straight to 'failed' rather than burning attempts and
             # delaying the moment a human sees them.
             $next = if ($r.terminal -or $attempts -ge $MaxAttempts) { 'failed' } else { 'committed' }
+            if ($waits) { $next = 'committed' }
             [void](Invoke-PimSqlNonQuery -ConnectionString $ConnectionString -Sql @"
 UPDATE pim.ChangeQueue SET Status=@st, LastError=@e WHERE Id=@id AND Status='applying';
-"@ -Parameters @{ st=$next; e="$($r.detail)"; id=$id })
+"@ -Parameters @{ st=$next; e="$($r.detail)$owed"; id=$id })
             if ($next -eq 'failed') { $failedN++ } else { $retrying++ }
-            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; outcome=$next; verification="$($r.verification)"; detail="$($r.detail)" })
+            $results.Add([pscustomobject]@{ id="$($e.id)"; type="$($e.payload.type)"; what=(Get-PimQueueActionLabel -Payload $e.payload); outcome=$next; verification="$($r.verification)"; detail="$($r.detail)" })
         }
     }
     return [pscustomobject]@{ applied=$applied; failed=$failedN; retrying=$retrying; results=@($results.ToArray()) }

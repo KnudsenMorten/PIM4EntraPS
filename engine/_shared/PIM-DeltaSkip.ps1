@@ -280,9 +280,13 @@ function Get-PimDeltaSkipDateDue {
             $m = ConvertTo-PimDeltaSkipCellUtc $pv
             if (& $inWin $m) { return [pscustomobject]@{ due = $true; reason = (Format-PimDeltaSkipText "ProvisionDate of {0} reached at {1:yyyy-MM-dd HH:mm}Z" @($who, $m)) } }
             $adv = $null
-            if (Get-Command Get-PimAdminAutoDisableDate -ErrorAction SilentlyContinue) { try { $adv = (Get-PimAdminAutoDisableDate -Row $r).value } catch { $adv = $null } }
+            if (Get-Command Get-PimAdminAutoDisableDate -ErrorAction SilentlyContinue) { try { $adv = (Get-PimAdminAutoDisableDate -Row $r).raw } catch { $adv = $null } }
             if ($null -eq $adv -or -not "$adv".Trim()) { $adv = Get-PimDeltaSkipField $r 'AutoDisableDate'; if ($null -eq $adv -or -not "$adv".Trim()) { $adv = Get-PimDeltaSkipField $r 'OffboardDate' } }
-            $m = ConvertTo-PimDeltaSkipCellUtc $adv
+            $m = if (Get-Command ConvertTo-PimEndDateUtc -ErrorAction SilentlyContinue) { ConvertTo-PimEndDateUtc -Value $adv } else { ConvertTo-PimDeltaSkipCellUtc $adv }   # END-OF-DAY-1
+            if ($null -ne $m -and $m -le $now -and (Get-Command Get-PimAdminEndWait -ErrorAction SilentlyContinue)) {   # END-DATES-1: told first, and it ends later
+                $w = Get-PimAdminEndWait -Row $r -NowUtc $last
+                if ($w) { if (-not $w.endsUtc) { return [pscustomobject]@{ due = $true; reason = "the SuperAdmins still have to be told about the end date of $who" } }; $m = Get-PimUtcStamp $w.endsUtc }
+            }
             if (& $inWin $m) { return [pscustomobject]@{ due = $true; reason = (Format-PimDeltaSkipText "AutoDisableDate of {0} reached at {1:yyyy-MM-dd HH:mm}Z" @($who, $m)) } }
             $tv = Get-PimDeltaSkipField $r 'TAPStartDate'; if ($null -eq $tv -or -not "$tv".Trim()) { $tv = Get-PimDeltaSkipField $r 'TapStartDate' }
             $m = ConvertTo-PimDeltaSkipCellUtc $tv
@@ -467,6 +471,10 @@ function Get-PimDeltaSkipVerdict {
             $lead = 48; if (Get-Command Get-PimAdminTapLeadHours -ErrorAction SilentlyContinue) { try { $lead = [int](Get-PimAdminTapLeadHours) } catch { $lead = 48 } }
             $dateDue = Get-PimDeltaSkipDateDue -ScopeKeys $keys -AdminRows $adminRows -Outlook $outlook -LastRunUtc (Get-PimDeltaSkipField $state 'startedUtc') -NowUtc $NowUtc `
                          -TapLeadHours $lead -AdminRowsUnreadable:$adminBad -OutlookUnreadable:$outlookBad
+            if (-not $dateDue.due -and $keys -contains 'adminoffboarding') {   # GONE-WHEN-SEEN-GONE-1: access of a leaver that was asked for is looked at again by the next run
+                try { $obs = Get-PimSetting -Name 'AdminOffboardState'; if ($obs -isnot [string]) { $obs = ConvertTo-Json -InputObject $obs -Depth 6 -Compress }; $open = $obs -match '"accessAsked"' } catch { $open = $true }
+                if ($open) { $dateDue = [pscustomobject]@{ due = $true; reason = 'access of somebody who left was asked to be removed and was not seen gone yet' } }
+            }
         }
         $d = Get-PimDeltaSkipDecision -ScopeKeys $keys -Policy $pol -State $state -Signature $out.signature -Version $ver -NowUtc $NowUtc `
                  -FailingScopes $failing -PendingRemove $pendingRemove -DateDue $dateDue

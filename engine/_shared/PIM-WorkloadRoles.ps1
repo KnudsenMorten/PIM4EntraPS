@@ -151,7 +151,7 @@ function ConvertTo-PimDefenderDesiredBinding {
         Permissions        = (Get-PimWlRoleField -Row $Row -Names @('Permissions', 'AllowedResourceActions'))
         DataSources        = (Get-PimWlRoleField -Row $Row -Names @('DataSources', 'AppScopeIds'))
         AssignmentName     = (Get-PimWlRoleField -Row $Row -Names @('AssignmentName'))
-        Action             = 'Assign'
+        Action             = $(if ($__act = "$(Get-PimWlRoleField -Row $Row -Names @('Action'))".Trim()) { $__act } else { 'Assign' })   # ROW-WORD-UNKNOWN-1: judged by the engine
         SourceEntity       = $SourceEntity
     }
     # WORKLOAD-DUPKEY-1: the live role's id when the row names one -- a name several live roles share is then bound by this

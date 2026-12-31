@@ -238,7 +238,7 @@ function Invoke-CvGraph([string]$Path, [switch]$All) {
     $u = if ($Path -match '^https://') { $Path } else { "https://graph.microsoft.com/beta/$Path" }
     if (-not $All) { return (Invoke-RestMethod -Uri $u -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 60) }
     $items = @()
-    while ($u) { $r = Invoke-RestMethod -Uri $u -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 60; $items += @($r.value); $u = "$($r.'@odata.nextLink')" }
+    while ($u) { $r = Invoke-RestMethod -Uri $u -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 60; $items += @($r.value); $u = "$($r.'@odata.nextLink')"; if ($u) { $u = Get-PimNextPage -Next $u -From 'https://graph.microsoft.com' } }
     return $items
 }
 function New-CvStoreError([string]$Message) {

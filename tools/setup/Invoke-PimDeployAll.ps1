@@ -690,6 +690,38 @@ if ($PSBoundParameters.ContainsKey('Source')) { $PSBoundParameters['Source'] = $
 $env:PIM_DEPLOY_DEV_GATES = $(if ($RunDevGates) { '1' } else { '0' })
 
 $ErrorActionPreference = 'Stop'
+# FOLDER-CHECKED-1 (decided by Invardia 2026-12-29): nothing is installed from a folder that was not checked against what Invardia
+# signed. Checked again here, before any other file of the folder is loaded, and then Invardia is asked whether it still offers this
+# release (Test-PimReleaseNow). The plan (no -Apply, -WhatIf) and -ValidateOnly go on.
+if ($Apply -and -not $WhatIfPreference -and -not $ValidateOnly) {
+    function Get-PimDeployReleaseNow {
+        # the deploy identity this run was given, if any, is also the one that asks
+        $c = @{}
+        if (-not $UseSignedInAccount -and "$AdminAppId".Trim()) {
+            if ("$AdminKeyVaultCertId".Trim()) { $c = @{ ClientId = "$AdminAppId".Trim(); KeyVaultCertificateId = "$AdminKeyVaultCertId".Trim() } }
+            elseif ("$AdminCertPem".Trim()) { $c = @{ ClientId = "$AdminAppId".Trim(); CertificatePem = "$AdminCertPem".Trim() } }
+            elseif ("$AdminSecret".Trim()) { $c = @{ ClientId = "$AdminAppId".Trim(); ClientSecret = "$AdminSecret" } }
+        }
+        . (Join-Path $PSScriptRoot '_PimReleaseNow.ps1')
+        return (Test-PimReleaseNow -Checked $pimChecked -TenantId "$TenantId" -Credential $c)
+    }
+    $pimTree = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    . (Join-Path $pimTree 'engine/_shared/InvardiaUpdate.verify.ps1')
+    . (Join-Path $pimTree 'engine/_shared/PIM-CheckedRelease.ps1')
+    $pimChecked = Test-PimCheckedRelease -Root $pimTree
+    if ($pimChecked.ok) {
+        $pimNow = Get-PimDeployReleaseNow
+        # a tenant Invardia does not know yet, with an enrollment key: asked again right after the claim, before anything is made here
+        $pimAskAfterClaim = [bool]($pimNow.unknownTenant -and "$EnrollmentKey".Trim())
+        if (-not $pimAskAfterClaim) { $pimChecked = $pimNow }
+    }
+    if (-not $pimChecked.ok) {
+        . (Join-Path $PSScriptRoot '_PimScriptDoc.ps1')
+        Write-PimNotCheckedLines -Root $pimTree -Reason $pimChecked.reason -Asked:([bool]$pimChecked.asked) -Edition $(if ("$UpdateSource" -eq 'invardia' -or $pimChecked.kind -eq 'code') { 'Pro' } else { 'Community' })
+        Write-Host "To update an installation that is there already, this command downloads the release, checks it and installs it: $(Join-Path $PSScriptRoot 'Update-PimCommunity.ps1') -Apply"
+        throw "Nothing was installed: $(if ($pimChecked.asked) { $pimChecked.reason } else { "the folder '$pimTree' was not checked ($($pimChecked.reason))" })"
+    }
+}
 # framework 12.7: the Documentation line first, and a transcript of the run -- stopped by the file-scope finally at the end
 # of this script on every exit (the plan-only return, the refused enrollment, the trap's rethrow, the final exit), and by
 # the PowerShell.Exiting event on an interrupt.
@@ -962,6 +994,7 @@ if ($script:PimEnrolling) {
             $script:PimEnrolling = $false
             Remove-PimEnrollmentRunDirectory -Path $script:PimEnrollDir; $script:PimEnrollDir = ''
         } else { $enrolWhy = "$($sc.reason)" }
+        if (-not $enrolWhy -and $pimAskAfterClaim) { $pimNow = Get-PimDeployReleaseNow; if (-not $pimNow.ok) { $enrolWhy = "Invardia was asked now whether this release may be installed: $($pimNow.reason)" } }
     }
     if ($enrolWhy) {
         Write-Host "`nENROLLMENT REFUSED: $enrolWhy" -ForegroundColor Red

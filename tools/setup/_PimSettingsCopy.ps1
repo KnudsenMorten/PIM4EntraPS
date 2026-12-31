@@ -30,6 +30,7 @@ $script:PimSettingsNeverCopy = @(
     'AccessGrantMigration',     # ACCESS-ROLLBACK-1: how far THIS environment's access table is, and what its old list held
     'PortalAdmins',
     'EmergencyOverride',        # break-glass state
+    'EmergencyHistoryCheck',    # when the engine last looked for groups an earlier emergency left open
     'EmergencyPassphrase',
     'DownlinkTrust',            # which master signing keys this tenant trusts
     'BaselineTrustedKeys',
@@ -39,8 +40,8 @@ $script:PimSettingsNeverCopy = @(
     'EnvironmentName',          # this environment's own display name (operator 2026-10-04) -- names THIS one
     'DemoMode', 'DemoGuestGroup', # s98: who may act here (a live demo); carried elsewhere it would cap that tenant's people
     'SignedRequests', 'SignedRequestStats', 'SignedRequestJudged', 'SupportChangeHeld', 'SignedProofAlertState', 'SignedRequestsRecorded', 'SignedRequestsTrail', 'SignedRequestsTrailIndex',   # ENFORCE-SAFE-WAY-1 (3.1.97): THIS environment's own observe days and mode; set through PIM Manager only
-    'AdminDeletePins',   # review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
-    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'SupportProposalMailState', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: who approved what HERE, and this tenant's guard limits (set by its SuperAdmin, audited)
+    'AdminDeletePins', 'AdminAccountKnown',   # which account belongs to a name there says nothing here; review 1 fixes 2026-10-13 (decision 54): another environment's pinned account deletes are never this one's
+    'GuardApprovals', 'GuardReleases', 'GuardHolds', 'AdminCheckMail', 'LeaverHoldMail', 'LeaverOpen', 'AlertReceipts', 'SharedPeopleNotGiven', 'SharedPackageRefused', 'AdminTapHeld', 'PassReceivers', 'SupportProposalMailState', 'GuardLimits', 'HybridAdCleanupApproval', 'HybridAdServerAutoGroupsApproval', 'AdServerAutoGroups', 'AdServerAutoGroupsWaiting', 'AdServerAutoGroupsProgress', 'AdCleanupResult', 'AdCleanupLocalAdmin',   # PIM 100.119 B1: who approved what HERE, and this tenant's guard limits (set by its SuperAdmin, audited)
     'SecretHandoverPublicKey', 'SecretHandoverPending', 'SecretHandoverResult',   # the sealed hand-over: THIS installation's key, its sealed copy and its result (another installation refuses them anyway)
     'RelaySecretNameMove',      # SECRETS-WRITE 3.1.89: THIS installation's one-time move of a custom-named relay secret (names its own vault's secret)
     'SecurityReleaseTaken',     # UPDATE-1.6 (g) (3.1.102): which versions THIS installation took as security releases

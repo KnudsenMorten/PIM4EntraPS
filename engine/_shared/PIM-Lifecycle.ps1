@@ -218,9 +218,9 @@ function Get-PimLifecycleItemsFromStore {
                 # 71.23: AutoDisableDate, with the legacy OffboardDate still read. A conflicting row
                 # (both names, different dates) resolves to '' and is therefore not reminded about --
                 # the engine reports the conflict; the calendar must not invent a date for it.
-                $off = if (Get-Command Get-PimAdminAutoDisableDate -ErrorAction SilentlyContinue) { "$((Get-PimAdminAutoDisableDate -Row $r).value)" } else { & $get @('AutoDisableDate','OffboardDate') }
-                if (-not $off) { continue }
-                $offUtc = ConvertTo-PimLifecycleUtc -Value $off
+                $off = (Get-PimAdminAutoDisableDate -Row $r).raw
+                if (-not "$off".Trim()) { continue }
+                $offUtc = ConvertTo-PimEndDateUtc -Value $off   # END-OF-DAY-1: two days before = two whole days before the last one
                 if ($null -eq $offUtc) { $bad++; continue }
                 $mgr = & $get @('ManagerEmail')
                 if ($offUtc -ge $floor) {

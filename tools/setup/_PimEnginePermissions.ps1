@@ -404,6 +404,8 @@ function Invoke-PimEpRest {
         $next = $null
         foreach ($n in '@odata.nextLink', 'nextLink') { if ($page.PSObject.Properties[$n] -and $page.$n) { $next = "$($page.$n)"; break } }
         if (-not $next) { break }
+        if (([uri]$next).GetLeftPart('Authority') -ine ([uri]$uri).GetLeftPart('Authority') -and
+            -not ($Api -eq 'arm' -and $next -match '^https://([a-z0-9-]+\.)*management\.azure\.com(:\d+)?/')) { throw 'the rest of the list is said to be at another address, and that is not asked: the list was not read' }   # NEXTLINK-HOST-PIN-1
         $page = & $send 'GET' $next $null
     }
     $items.ToArray()

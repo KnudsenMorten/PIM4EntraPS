@@ -194,6 +194,7 @@ function Get-PimChangedEntities {
 # this table costs a slow run, never a missed apply. Each target was checked against the provider
 # that reads the entity (Get-PimDesiredRows -Entity ... in PIM-EngineProviders.ps1):
 #   * AdminMembers joins Account-Definitions-Admins as well as PIM-Assignments-Admins.
+#   * GroupOwners reads it too: somebody who is out is no owner any more (LEAVER-EVERY-KIND-1).
 #   * EntraRolePolicies reads every role-assignment entity (Roles-Groups AND Roles-AUs).
 #   * AzRes reads PIM-Definitions-Resources for its scope universe -- that entity is NOT a group
 #     definition (Get-PimGroupDefinitionRows deliberately excludes it), so it maps to the Azure pair.
@@ -201,8 +202,8 @@ function Get-PimChangedEntities {
 # Deliberately NOT reached from here (daily/destructive/plan-only, owned by their own jobs):
 # AdminOffboarding, GroupRetirement, AccessReviews, HybridAdProvisioning.
 $script:PimEntityScopeMap = [ordered]@{
-    'Account-Definitions-Admins'         = @('Admins','AdminTap','AdminMembers')
-    'Account-Definitions-Admins-Central' = @('Admins','AdminTap','AdminMembers')
+    'Account-Definitions-Admins'         = @('Admins','AdminTap','AdminMembers','GroupOwners')
+    'Account-Definitions-Admins-Central' = @('Admins','AdminTap','AdminMembers','GroupOwners')
     'PIM-Assignments-Admins'             = @('AdminMembers')
     'PIM-Assignments-Groups'             = @('GroupMembers')
     'PIM-Assignments-Roles-Groups'       = @('EntraRoles','EntraRolePolicies')
@@ -489,6 +490,12 @@ function Invoke-PimCutoverImport {
                 throw ("Cutover import: '$($f.Name)' contains NO rows. Importing it would DELETE every " +
                        "existing row of '$base'. Refusing -- an empty source file is nearly always a bad " +
                        'export or a truncated copy. Re-export it, or pass -AllowEmptyEntities to clear it deliberately.')
+            }
+            # EVERY-RIGHT-GOES-1: rows, but not one that this list can recognise (a file of something else): every line of the list
+            # would be deleted and nothing put in its place. The same as an empty file.
+            if ($rows.Count -and -not @($rows | Where-Object { Get-PimStoreRowKey -Base $base -Row $_ }).Count) {
+                throw ("Cutover import: not one of the $($rows.Count) row(s) of '$($f.Name)' is a line of '$base' (its columns: $(@($rows[0].PSObject.Properties.Name | Select-Object -First 8) -join ', ')). " +
+                       'Importing it would delete the whole list. Check that it is the right file.')
             }
             # Replace this entity's rows wholesale, inside the shared transaction.
             # 🔴 §100.6 MSP-COLLIDE gap E: EXCEPT the rows the managing tenant sent (Owner=MSP). A v1 CSV is the

@@ -150,6 +150,23 @@ function Test-PimCommitDeltaGuard {
     }
 }
 
+function Get-PimCommitLostRights {
+    <#
+      PURE. EVERY-RIGHT-GOES-1 (Invardia 2026-12-29): the rights of one list (PIM-Assignments-*) that a save takes away: rows that
+      gave something before and afterwards are gone or marked Action = Remove. all = not one of them is left. A deleted right is
+      stored as a removal, so counting deleted rows alone never saw that a list lost everything. Asked besides the ordinary limits;
+      those do not change. Returns @{ all; count; rows }.
+    #>
+    param([Parameter(Mandatory)][string]$Base, [AllowNull()][object[]]$BeforeRows = @(), [AllowNull()][object[]]$AfterRows = @())
+    if ($Base -notlike 'PIM-Assignments-*') { return [pscustomobject]@{ all = $false; count = 0; rows = @() } }
+    $gives = { param($r) if ($null -eq $r) { $false } else { $a = if ($r -is [System.Collections.IDictionary]) { "$($r['Action'])" } elseif ($r.PSObject.Properties['Action']) { "$($r.Action)" } else { '' }; $a.Trim() -ine 'Remove' } }
+    $keyOf = { param($r) "$(Get-PimStoreRowKey -Base $Base -Row $r)".Trim().ToLowerInvariant() }
+    $left = @{}; foreach ($r in @($AfterRows)) { if (& $gives $r) { $k = & $keyOf $r; if ($k) { $left[$k] = $true } } }
+    $had = 0; $lost = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in @($BeforeRows)) { if (& $gives $r) { $k = & $keyOf $r; if ($k) { $had++; if (-not $left.ContainsKey($k)) { $lost.Add($r) } } } }
+    return [pscustomobject]@{ all = ($had -gt 0 -and $lost.Count -eq $had); count = $lost.Count; rows = $lost.ToArray() }
+}
+
 function Test-PimPortalRowsInScope {
     # Server-side PORTAL SCOPE gate for WRITES (PUT /api/csv|data, authoring, revoke).
     # PURE: given the caller's portal profile + the rows a write would AFFECT (the
